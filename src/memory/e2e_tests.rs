@@ -1,16 +1,21 @@
 use crate::memory::adapters::Ctx;
 use crate::memory::api::KnowledgeClient;
-use crate::memory::account_keys::CryptOp;
-use crate::memory::crypto::{EncryptionContext, EncryptionMode};
+use crate::memory::crypto::{EncryptionContext, EncryptionMode, WireRow};
 use crate::memory::fake_astation::UnlockedDevice;
 use crate::memory::fake_station_skills;
 use crate::memory::cred_agent::{CredAgent, CredAgentApi, Reply, Request, error_of, test_agent};
 use crate::paths::CredPaths;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use crate::memory::model::{Memory, Scope, Skill, content_hash, skill_hash};
+use crate::memory::model::{Memory, Scope, Skill, WireMemory, content_hash, skill_hash};
+use crate::memory::row_ops::VaultField;
+use crate::memory::skill_wire::WireSkill;
+use crate::memory::test_rows::repo_op;
 use crate::memory::store::{PendingOp, Store};
 use crate::memory::sync::{SyncOptions, run_sync};
 use crate::vault_client::VaultClient;
+use atem_client::rows::scope::RowScope;
+use atem_client::rows::skill::SealedFiles;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -21,16 +26,19 @@ const NEW_KID: &str = "89abcdef";
 
 #[derive(Clone)]
 pub(crate) struct RelayState {
-    pub(crate) memories: Vec<Memory>,
-    pub(crate) skills: Vec<Skill>,
+    pub(crate) memories: Vec<WireMemory>,
+    pub(crate) skills: Vec<WireSkill>,
+    /// The vault `v-test`: its scope, summary and entries.
+    pub(crate) vault_scope: RowScope,
     pub(crate) vault_summary: String,
     pub(crate) vault_entries: Vec<Value>,
     pub(crate) next_seq: i64,
-    /// The vaults beside `v-test`, by id: their summary and entries (the
-    /// project-name directory, made and written through the vault API).
+    /// The vaults beside `v-test`, all global, by id: their summary and
+    /// entries (the directory of repo names, made and written through the
+    /// vault API).
     pub(crate) vaults: BTreeMap<String, (String, Vec<Value>)>,
     /// The vault lists served (`GET /api/vault`): what reading the
-    /// project-name directory costs first.
+    /// directory of repo names costs first.
     pub(crate) vault_lists: usize,
     /// A vault rewrite call over this many body bytes is refused 413.
     pub(crate) vault_call_limit: Option<usize>,
@@ -41,45 +49,16 @@ pub(crate) struct RelayState {
 impl RelayState {
     /// A relay that stores nothing yet.
     pub(crate) fn empty() -> Self {
-        Self { memories: Vec::new(), skills: Vec::new(), vault_summary: String::new(), vault_entries: Vec::new(), next_seq: 1, vaults: BTreeMap::new(), vault_lists: 0, vault_call_limit: None, vault_calls: Vec::new() }
+        Self { memories: Vec::new(), skills: Vec::new(), vault_scope: RowScope::global(), vault_summary: String::new(), vault_entries: Vec::new(), next_seq: 1, vaults: BTreeMap::new(), vault_lists: 0, vault_call_limit: None, vault_calls: Vec::new() }
     }
 
-    pub(crate) fn seeded() -> Self {
-        let memory = Memory {
-            id: "mem-seed".into(),
-            scope: Scope::Project,
-            project: "github.com/agora/atem".into(),
-            content: "relay starts as plaintext".into(),
-            content_hash: content_hash("relay starts as plaintext"),
-            confidence: "high".into(),
-            source_agent: "test".into(),
-            source_machine: "mac".into(),
-            created_at: 1,
-            seq: 1,
-            ..Memory::default()
-        };
-        let skill = |version: i64, body: &str, seq: i64| {
-            let files = BTreeMap::from([
-                ("SKILL.md".to_string(), body.as_bytes().to_vec()),
-                ("asset.bin".to_string(), vec![0, 159, 146, version as u8]),
-            ]);
-            Skill {
-                scope: Scope::Project,
-                project: "github.com/agora/atem".into(),
-                name: "deploy".into(),
-                version,
-                content_hash: skill_hash(&files),
-                files,
-                source_agent: "test".into(),
-                source_machine: "mac".into(),
-                created_at: version,
-                deleted: false,
-                seq,
-            }
-        };
+    /// A relay of rows and texts no host sealed: a fact and a vault in plain
+    /// text.
+    pub(crate) fn in_plain_text() -> Self {
+        let fact = "relay starts as plaintext";
+        let planted: Memory = Memory { id: "mem-seed".into(), confidence: "high".into(), created_at: 1, seq: 1, ..Memory::default() };
         Self {
-            memories: vec![memory],
-            skills: vec![skill(1, "# deploy v1", 2), skill(2, "# deploy v2", 3)],
+            memories: vec![planted.with(RowScope::global(), fact.into(), content_hash(fact))],
             vault_summary: "production access".into(),
             vault_entries: vec![
                 vault_entry(4, 1, 1, "first secret"),
@@ -87,28 +66,36 @@ impl RelayState {
                 vault_entry(6, 2, 1, "recovery note"),
             ],
             next_seq: 7,
-            vaults: BTreeMap::new(),
-            vault_lists: 0,
-            vault_call_limit: None,
-            vault_calls: Vec::new(),
+            ..Self::empty()
         }
     }
-}
 
-impl RelayState {
-    /// The seeded rows sealed under `context`'s kid, as hosts writing
-    /// under the account's key leave them: what a migration moves to a newer
-    /// kid (a verified host never reads or seals plain text, #130).
+    /// A fact, a skill's two versions and the vault `v-test`, all of the repo
+    /// ATEM_REPO, sealed under `context`'s kid, as hosts writing under the
+    /// account's key leave them: what a migration moves to a newer kid.
     pub(crate) fn sealed_with(context: &EncryptionContext) -> Self {
-        let mut state = Self::seeded();
-        state.memories = context.encrypt_memories(state.memories).unwrap();
-        state.skills = context.encrypt_skills(state.skills).unwrap();
-        state.vault_summary = context
-            .seal("v-test", "summary", state.vault_summary.as_bytes())
+        let repo = || Scope::Repo(ATEM_REPO.into());
+        let skill = |version: i64, body: &str| Skill {
+            version,
+            ..skill_with(
+                "deploy",
+                repo(),
+                &[("SKILL.md", body.as_bytes()), ("asset.bin", &[0, 159, 146, version as u8])],
+                version + 1,
+            )
+        };
+        let mut state = Self::in_plain_text();
+        state.memories = context
+            .seal_memories(vec![fact("mem-seed", repo(), "a fact of this repo", 1)])
             .unwrap();
+        state.skills = context
+            .seal_skills(vec![skill(1, "# deploy v1"), skill(2, "# deploy v2")])
+            .unwrap();
+        let seal = |field, text: &str| context.seal_vault(&[("v-test", field, text)]).unwrap().remove(0);
+        state.vault_scope = context.row_scopes(vec![repo()]).unwrap().remove(0);
+        state.vault_summary = seal(VaultField::Summary, &state.vault_summary);
         for entry in &mut state.vault_entries {
-            let plain = entry["content"].as_str().unwrap().to_string();
-            entry["content"] = json!(context.seal("v-test", "content", plain.as_bytes()).unwrap());
+            entry["content"] = json!(seal(VaultField::Entry, entry["content"].as_str().unwrap()));
         }
         state
     }
@@ -159,27 +146,11 @@ fn clients(base: &str, device: &UnlockedDevice) -> (KnowledgeClient, VaultClient
 }
 
 pub(crate) fn assert_all_encrypted_with(state: &RelayState, kid: &str) {
-    let envelope = format!("e1.{kid}.");
-    let hash = format!("h1.{kid}.");
-    assert!(state.memories.iter().all(|memory| {
-        memory.content.starts_with(&envelope)
-            && memory.content_hash.starts_with(&hash)
-            && memory.project.starts_with(&hash)
-    }));
-    assert!(state.skills.iter().all(|skill| {
-        skill.project.starts_with(&hash)
-            && skill.content_hash.starts_with(&hash)
-            && skill.files.iter().all(|(path, content)| {
-                path.starts_with(&envelope)
-                    && std::str::from_utf8(content).is_ok_and(|text| text.starts_with(&envelope))
-            })
-    }));
-    assert!(state.vault_summary.starts_with(&envelope));
-    assert!(state.vault_entries.iter().all(|entry| {
-        entry["content"]
-            .as_str()
-            .is_some_and(|content| content.starts_with(&envelope))
-    }));
+    let under = |text: &str| text.starts_with(&format!("e1.{kid}."));
+    assert!(state.memories.iter().all(|row| row.is_under(kid) && under(&row.content)));
+    assert!(state.skills.iter().all(|row| row.is_under(kid)));
+    assert!(state.vault_scope.repo().starts_with(&format!("h1.{kid}.")) && under(&state.vault_summary));
+    assert!(state.vault_entries.iter().all(|entry| under(entry["content"].as_str().unwrap())));
 }
 
 pub(crate) async fn stub_relay(state: Arc<Mutex<RelayState>>) -> String {
@@ -270,11 +241,9 @@ fn handle_request(state: &Arc<Mutex<RelayState>>, method: &str, path: &str, body
     let mut state = state.lock().unwrap();
     if method == "GET" && path.starts_with("/api/memory?") {
         let since = since(path);
-        let page: Vec<&Memory> = state.memories.iter().filter(|row| row.seq > since).collect();
+        let page: Vec<&WireMemory> = state.memories.iter().filter(|row| row.seq > since).collect();
         return json!({"memories": page});
     }
-    // Skills as the Station's skill file transport serves
-    // them (`fake_station_skills`), the rows kept in their stored form.
     if method == "GET" && path.starts_with("/api/skills?") {
         let since = since(path);
         return fake_station_skills::page(state.skills.iter().filter(|row| row.seq > since));
@@ -290,15 +259,17 @@ fn handle_request(state: &Arc<Mutex<RelayState>>, method: &str, path: &str, body
                     state.next_seq += 1;
                     let id = op["id"].as_str().unwrap();
                     let memory = state.memories.iter_mut().find(|row| row.id == id).unwrap();
-                    memory.project = op["project"].as_str().unwrap().into();
+                    if op["repo"] != "" {
+                        memory.scope = RowScope::read("repo", "", "", op["repo"].as_str().unwrap()).unwrap();
+                    }
                     memory.content = op["content"].as_str().unwrap().into();
                     memory.content_hash = op["content_hash"].as_str().unwrap().into();
                     memory.seq = seq;
                 }
                 "add" => {
-                    let mut memory: Memory = serde_json::from_value(op["memory"].clone()).unwrap();
+                    let mut memory: WireMemory = serde_json::from_value(op["memory"].clone()).unwrap();
                     if let Some(existing) = state.memories.iter().find(|m| m.id == memory.id ||
-                        (m.content_hash == memory.content_hash && m.scope == memory.scope && m.project == memory.project && m.machine == memory.machine)) {
+                        (m.content_hash == memory.content_hash && m.scope == memory.scope)) {
                         seq = existing.seq;
                         canonical_id = Some(existing.id.clone());
                     } else {
@@ -334,8 +305,9 @@ fn handle_request(state: &Arc<Mutex<RelayState>>, method: &str, path: &str, body
                 .iter_mut()
                 .find(|row| row.name == name && row.version == version)
                 .unwrap();
-            skill.project = op["project"].as_str().unwrap().into();
-            skill.files = crate::memory::model::b64map::deserialize(&op["files"]).unwrap();
+            assert_eq!(op["old_repo"], skill.scope.repo());
+            skill.scope = RowScope::deserialize(op).unwrap();
+            skill.files = SealedFiles::read(BTreeMap::deserialize(&op["files"]).unwrap()).unwrap();
             skill.content_hash = op["content_hash"].as_str().unwrap().into();
             skill.seq = seq;
             json!({"ok": true, "version": version, "seq": state.next_seq})
@@ -343,13 +315,20 @@ fn handle_request(state: &Arc<Mutex<RelayState>>, method: &str, path: &str, body
     }
     if method == "GET" && path.starts_with("/api/vault?") {
         state.vault_lists += 1;
-        let mut list = vec![json!({"vault_id": "v-test", "summary": state.vault_summary})];
-        list.extend(state.vaults.iter().map(|(id, (summary, _))| json!({"vault_id": id, "summary": summary})));
+        let vault = |id: &str, scope: &RowScope, summary: &str| {
+            let mut vault = json!(scope);
+            vault["vault_id"] = json!(id);
+            vault["summary"] = json!(summary);
+            vault
+        };
+        let mut list = vec![vault("v-test", &state.vault_scope, &state.vault_summary)];
+        list.extend(state.vaults.iter().map(|(id, (summary, _))| vault(id, &RowScope::global(), summary)));
         return Value::Array(list);
     }
     // The vaults beside `v-test`: made, given a summary, written and read
     // as the Station does (an append is entry `n`, version 1).
     if method == "POST" && path.starts_with("/api/vault?") {
+        assert_eq!(body["scope"], "global");
         let id = format!("v-{}", state.vaults.len() + 1);
         state.vaults.insert(id.clone(), (body["summary"].as_str().unwrap().into(), Vec::new()));
         return json!({"vault_id": id});
@@ -378,6 +357,7 @@ fn handle_request(state: &Arc<Mutex<RelayState>>, method: &str, path: &str, body
                 return json!({"entry_no": entry_no, "version": 1, "seq": seq});
             }
             ("POST", "encryption") => {
+                assert_eq!(body.get("repo"), None, "only a repo's vault names one");
                 *summary = body["summary"].as_str().unwrap().into();
                 for replacement in body["entries"].as_array().unwrap() {
                     let entry = entries
@@ -395,6 +375,9 @@ fn handle_request(state: &Arc<Mutex<RelayState>>, method: &str, path: &str, body
         return Value::Array(state.vault_entries.clone());
     }
     if method == "POST" && path.starts_with("/api/vault/v-test/encryption?") {
+        if state.vault_scope.scope() == "repo" {
+            state.vault_scope = RowScope::read("repo", "", "", body["repo"].as_str().unwrap()).unwrap();
+        }
         state.vault_summary = body["summary"].as_str().unwrap().into();
         for replacement in body["entries"].as_array().unwrap() {
             let entry = state
@@ -422,7 +405,7 @@ async fn a_vault_call_the_relay_refuses_as_too_large_goes_again_in_smaller_calls
     device.set_key(EncryptionMode::Enabling, OLD_KID, [7; 32]);
 
     // What the whole vault costs in one call.
-    vault.migrate_encryption().await.unwrap();
+    vault.migrate_encryption(&[]).await.unwrap();
     let whole = {
         let mut relay = relay_state.lock().unwrap();
         assert_eq!(relay.vault_calls.len(), 1);
@@ -435,7 +418,7 @@ async fn a_vault_call_the_relay_refuses_as_too_large_goes_again_in_smaller_calls
     device.set_key(EncryptionMode::Enabling, NEW_KID, [8; 32]);
     // The relay takes a little less than that: the call is cut and goes again.
     relay_state.lock().unwrap().vault_call_limit = Some(whole - 1);
-    vault.migrate_encryption().await.unwrap();
+    vault.migrate_encryption(&[]).await.unwrap();
     {
     let relay = relay_state.lock().unwrap();
     assert_eq!(relay.vault_calls.first().map(|c| (c.0, c.1)), Some((3, true)), "{:?}", relay.vault_calls);
@@ -451,7 +434,7 @@ async fn a_vault_call_the_relay_refuses_as_too_large_goes_again_in_smaller_calls
     // One entry version alone refused: the error names it, as before.
     relay_state.lock().unwrap().vault_call_limit = Some(0);
     device.set_key(EncryptionMode::Enabling, "76543210", [9; 32]);
-    let error = format!("{:#}", vault.migrate_encryption().await.unwrap_err());
+    let error = format!("{:#}", vault.migrate_encryption(&[]).await.unwrap_err());
     assert!(error.contains("too large for the relay to re-seal"), "{error}");
 }
 
@@ -466,23 +449,12 @@ async fn real_clients_migrate_upload_pull_and_rotate_every_history_row() {
 
     device.set_key(EncryptionMode::Enabling, OLD_KID, [7; 32]);
     knowledge.migrate_encryption(&[]).await.unwrap();
-    vault.migrate_encryption().await.unwrap();
+    vault.migrate_encryption(&[]).await.unwrap();
     assert_all_encrypted_with(&relay_state.lock().unwrap(), OLD_KID);
     knowledge.verify_encryption_migration().await.unwrap();
     vault.verify_encryption_migration().await.unwrap();
 
-    let upload = Memory {
-        id: "mem-upload".into(),
-        scope: Scope::Project,
-        project: "github.com/agora/atem".into(),
-        content: "new encrypted upload".into(),
-        content_hash: content_hash("new encrypted upload"),
-        confidence: "high".into(),
-        source_agent: "test".into(),
-        source_machine: "mac".into(),
-        created_at: 7,
-        ..Memory::default()
-    };
+    let upload = fact("mem-upload", Scope::Repo(ATEM_REPO.into()), "new encrypted upload", 0);
     let operation = PendingOp::AddMemory {
         memory: upload.clone(),
     };
@@ -493,7 +465,7 @@ async fn real_clients_migrate_upload_pull_and_rotate_every_history_row() {
     let memories = knowledge.pull_memories(0).await.unwrap();
     assert!(memories.iter().any(|memory| {
         memory.id == upload.id
-            && memory.project == upload.project
+            && memory.scope == upload.scope
             && memory.content == upload.content
             && memory.content_hash == upload.content_hash
     }));
@@ -516,10 +488,10 @@ async fn real_clients_migrate_upload_pull_and_rotate_every_history_row() {
     assert!(vault.verify_encryption_migration().await.is_err());
     assert_eq!(
         knowledge.pull_memories(0).await.unwrap()[0].content,
-        "relay starts as plaintext"
+        "a fact of this repo"
     );
     knowledge.migrate_encryption(&[]).await.unwrap();
-    vault.migrate_encryption().await.unwrap();
+    vault.migrate_encryption(&[]).await.unwrap();
     assert_all_encrypted_with(&relay_state.lock().unwrap(), NEW_KID);
     knowledge.verify_encryption_migration().await.unwrap();
     vault.verify_encryption_migration().await.unwrap();
@@ -536,6 +508,28 @@ async fn real_clients_migrate_upload_pull_and_rotate_every_history_row() {
     assert_eq!(vault.read("v-test", None, true).await.unwrap().len(), 3);
 }
 
+/// `atem vault write ID --summary`: alone it writes no entry; with a text it
+/// does both.
+#[tokio::test]
+async fn a_vault_summary_alone_writes_no_entry() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut device = UnlockedDevice::new(directory.path());
+    let relay_state = Arc::new(Mutex::new(sealed_relay(&mut device)));
+    let base = stub_relay(relay_state.clone()).await;
+    let (_, vault) = clients(&base, &device);
+    let id = vault.create(&Scope::Global, "first").await.unwrap().vault_id;
+    let sealed = || relay_state.lock().unwrap().vaults[&id].clone();
+    let before = sealed().0;
+    crate::cli::vault_write(&vault, &id, None, None, Some("second".into())).await.unwrap();
+    assert_ne!(sealed().0, before);
+    assert!(sealed().1.is_empty(), "no entry");
+    let before = sealed().0;
+    crate::cli::vault_write(&vault, &id, None, Some("a note".into()), Some("third".into())).await.unwrap();
+    assert_ne!(sealed().0, before);
+    let entries = vault.read(&id, None, true).await.unwrap();
+    assert_eq!(entries.iter().map(|entry| entry.content.as_str()).collect::<Vec<_>>(), vec!["a note"]);
+}
+
 /// The vault client collaboration reads context with (`encryption_on_only`)
 /// reads only while the counting state is `on`: with no key yet or
 /// migrating it refuses; on, it opens the sealed entries and refuses one the
@@ -545,7 +539,7 @@ async fn a_context_vault_client_reads_only_with_encryption_on() {
     use crate::runtime::collab_context::VAULT_NEEDS_E2E;
     let directory = tempfile::tempdir().unwrap();
     let mut device = UnlockedDevice::new(directory.path());
-    let relay_state = Arc::new(Mutex::new(RelayState::seeded()));
+    let relay_state = Arc::new(Mutex::new(RelayState::in_plain_text()));
     let base = stub_relay(relay_state.clone()).await;
     let (_, vault) = clients(&base, &device);
     let context = clients(&base, &device).1.encryption_on_only();
@@ -554,7 +548,7 @@ async fn a_context_vault_client_reads_only_with_encryption_on() {
     assert_eq!(context.read_back("v-test", 1, 1, 4).await.unwrap_err().to_string(), VAULT_NEEDS_E2E);
     *relay_state.lock().unwrap() = sealed_relay(&mut device);
     device.set_key(EncryptionMode::Enabling, OLD_KID, [7; 32]);
-    vault.migrate_encryption().await.unwrap();
+    vault.migrate_encryption(&[]).await.unwrap();
     assert_eq!(context.read("v-test", None, true).await.unwrap_err().to_string(), VAULT_NEEDS_E2E);
     device.state(EncryptionMode::On, Some(OLD_KID));
     let entries = context.read("v-test", None, true).await.unwrap();
@@ -602,7 +596,7 @@ async fn an_interrupted_migration_runs_again_and_its_report_is_kept() {
 
     let (knowledge, vault) = clients(&base, &device);
     knowledge.migrate_encryption(&[]).await.unwrap();
-    vault.migrate_encryption().await.unwrap();
+    vault.migrate_encryption(&[]).await.unwrap();
     knowledge.verify_encryption_migration().await.unwrap();
     vault.verify_encryption_migration().await.unwrap();
     let first = device.agent.migration_report(OLD_KID, 0).unwrap();
@@ -631,7 +625,7 @@ async fn migration_verification_checks_readback_and_every_vault_history_version(
     assert!(knowledge.verify_encryption_migration().await.is_err());
     assert!(vault.verify_encryption_migration().await.is_err());
     knowledge.migrate_encryption(&[]).await.unwrap();
-    vault.migrate_encryption().await.unwrap();
+    vault.migrate_encryption(&[]).await.unwrap();
     let migrated = state.lock().unwrap().clone();
     state.lock().unwrap().memories[0].content = format!("e1.{OLD_KID}.AA==");
     assert!(knowledge.verify_encryption_migration().await.is_err());
@@ -654,30 +648,14 @@ async fn missing_encryption_key_keeps_sync_operations_queued() {
     let mut device = UnlockedDevice::new(directory.path());
     // On, but no grant yet: the agent holds no K.
     device.state(EncryptionMode::On, Some(OLD_KID));
-    let relay_state = Arc::new(Mutex::new(RelayState::seeded()));
-    let base = stub_relay(relay_state).await;
+    let base = stub_relay(Arc::new(Mutex::new(RelayState::empty()))).await;
     let (knowledge, _) = clients(&base, &device);
     let store = Store::open_in_memory().unwrap();
-    let memory = Memory {
-        id: "mem-queued".into(),
-        scope: Scope::Global,
-        content: "must remain queued".into(),
-        content_hash: content_hash("must remain queued"),
-        confidence: "high".into(),
-        source_agent: "test".into(),
-        source_machine: "mac".into(),
-        created_at: 1,
-        ..Memory::default()
-    };
+    let memory = fact("mem-queued", Scope::Global, "must remain queued", 0);
     store.upsert_memory(&memory).unwrap();
     store.enqueue(&PendingOp::AddMemory { memory }).unwrap();
-    let context = Ctx {
-        home: directory.path().into(),
-        repo: None,
-        atem_id: "atem-1".into(),
-        allow_tracked: false,
-    };
-    let options = SyncOptions { harvest: false, directory: false };
+    let context = ctx(directory.path().into(), None);
+    let options = SyncOptions { harvest: None, directory: false };
 
     let outcome = run_sync(&store, Some(&knowledge), &context, &options).await.unwrap();
     assert!(outcome.relay_error);
@@ -700,19 +678,18 @@ async fn missing_encryption_key_keeps_sync_operations_queued() {
 }
 
 /// Encryption is the only mode (#130): while `on`, what the relay serves in
-/// plain text is never read. A plain fact or vault entry is skipped, and a
-/// plain summary reads as empty.
+/// plain text is never read. A plain fact or vault entry is skipped, a
+/// plain summary reads as empty, and a skill row that isn't sealed refuses
+/// its page (`skill_wire_tests`).
 #[tokio::test]
 async fn relay_injected_plain_text_is_skipped_while_on() {
     let dir = tempfile::tempdir().unwrap();
     let mut device = UnlockedDevice::new(dir.path());
     device.set_key(EncryptionMode::On, OLD_KID, [7; 32]);
-    let state = Arc::new(Mutex::new(RelayState::seeded()));
-    let base = stub_relay(state.clone()).await;
+    let base = stub_relay(Arc::new(Mutex::new(RelayState::in_plain_text()))).await;
     let (knowledge, vault) = clients(&base, &device);
 
     assert!(knowledge.pull_memories(0).await.unwrap().is_empty());
-    assert!(knowledge.pull_skills(0).await.unwrap().is_empty());
     assert_eq!(vault.list().await.unwrap()[0].summary, "");
     assert!(vault.read("v-test", None, true).await.unwrap().is_empty());
 }
@@ -730,7 +707,7 @@ async fn a_rotation_never_takes_plain_text_from_the_relay() {
     let (knowledge, vault) = clients(&base, &device);
     device.set_key(EncryptionMode::Enabling, OLD_KID, [7; 32]);
     knowledge.migrate_encryption(&[]).await.unwrap();
-    vault.migrate_encryption().await.unwrap();
+    vault.migrate_encryption(&[]).await.unwrap();
     device.state(EncryptionMode::On, Some(OLD_KID));
     // A rotation, and a fact the relay plants in plain text.
     device.set_key(EncryptionMode::Enabling, NEW_KID, [8; 32]);
@@ -741,7 +718,7 @@ async fn a_rotation_never_takes_plain_text_from_the_relay() {
         relay.next_seq += 1;
         relay
             .memories
-            .push(fact("mem-planted", Scope::Global, "", planted, seq));
+            .push(fact("mem-planted", Scope::Global, "", seq).with(RowScope::global(), planted.into(), content_hash(planted)));
     }
     let pulled = knowledge.pull_memories(0).await.unwrap();
     assert!(
@@ -751,18 +728,13 @@ async fn a_rotation_never_takes_plain_text_from_the_relay() {
     assert!(pulled.iter().any(|row| row.id == "mem-seed"));
     // Never applied: a sync's pull skips it and goes on.
     let store = Store::open_in_memory().unwrap();
-    let ctx = Ctx {
-        home: directory.path().join("home"),
-        repo: None,
-        atem_id: "atem-1".into(),
-        allow_tracked: false,
-    };
+    let ctx = ctx(directory.path().join("home"), None);
     std::fs::create_dir_all(ctx.home.join(".claude")).unwrap();
     let outcome = run_sync(
         &store,
         Some(&knowledge),
         &ctx,
-        &SyncOptions { harvest: false, directory: false },
+        &SyncOptions { harvest: None, directory: false },
     )
     .await
     .unwrap();
@@ -773,7 +745,7 @@ async fn a_rotation_never_takes_plain_text_from_the_relay() {
     assert!(!block.contains("planted instruction"), "{block}");
     // The migration skips it: never sealed, the rest moved, the read-back passes.
     knowledge.migrate_encryption(&[]).await.unwrap();
-    vault.migrate_encryption().await.unwrap();
+    vault.migrate_encryption(&[]).await.unwrap();
     knowledge.verify_encryption_migration().await.unwrap();
     vault.verify_encryption_migration().await.unwrap();
     {
@@ -799,14 +771,13 @@ async fn a_rotation_never_takes_plain_text_from_the_relay() {
     assert_eq!(report.kid, NEW_KID);
 }
 
-const ATEM_PROJECT: &str = "github.com/agora/atem";
+const ATEM_REPO: &str = "github.com/agora/atem";
 const ELSEWHERE: &str = "github.com/agora/elsewhere";
 
-fn fact(id: &str, scope: Scope, project: &str, content: &str, seq: i64) -> Memory {
+fn fact(id: &str, scope: Scope, content: &str, seq: i64) -> Memory {
     Memory {
         id: id.into(),
         scope,
-        project: project.into(),
         content: content.into(),
         content_hash: content_hash(content),
         confidence: "high".into(),
@@ -818,11 +789,10 @@ fn fact(id: &str, scope: Scope, project: &str, content: &str, seq: i64) -> Memor
     }
 }
 
-fn skill_row(name: &str, scope: Scope, project: &str, body: &str, seq: i64) -> Skill {
-    let files = BTreeMap::from([("SKILL.md".to_string(), body.as_bytes().to_vec())]);
+fn skill_with(name: &str, scope: Scope, files: &[(&str, &[u8])], seq: i64) -> Skill {
+    let files = files.iter().map(|(path, bytes)| (path.to_string(), bytes.to_vec())).collect();
     Skill {
         scope,
-        project: project.into(),
         name: name.into(),
         version: 1,
         content_hash: skill_hash(&files),
@@ -835,13 +805,17 @@ fn skill_row(name: &str, scope: Scope, project: &str, body: &str, seq: i64) -> S
     }
 }
 
+/// This host in `repo`'s checkout (or outside any), in no project.
+fn ctx(home: std::path::PathBuf, repo: Option<crate::memory::repo::RepoInfo>) -> Ctx {
+    let applied = repo.iter().map(|repo| Scope::Repo(repo.key.clone())).chain([Scope::Host("atem-1".into()), Scope::Global]).collect();
+    Ctx { home, repo, atem_id: "atem-1".into(), allow_tracked: false, projects: BTreeMap::new(), applied }
+}
+
 /// Two devices of one account (encryption on, the same `K`) and a relay
-/// holding what `other` sealed: a global fact, a fact for ATEM_PROJECT, one
-/// for ELSEWHERE, a global skill, a skill for ELSEWHERE, then a global fact
-/// and a global skill that carry ELSEWHERE as their project (only the
-/// unresolved filter keeps those out of the global targets). This device
-/// used ATEM_PROJECT only, so it can't name ELSEWHERE's hash. Claude and
-/// Codex are both installed.
+/// holding what `other` sealed: a global fact, a fact for ATEM_REPO, one
+/// for ELSEWHERE, a global skill and a skill for ELSEWHERE. This device used
+/// ATEM_REPO only, so it can't name ELSEWHERE's hash. Claude and Codex are
+/// both installed.
 struct Elsewhere {
     dir: tempfile::TempDir,
     device: UnlockedDevice,
@@ -860,37 +834,23 @@ impl Elsewhere {
         other.set_key(EncryptionMode::On, OLD_KID, [7; 32]);
         let mut device = UnlockedDevice::new(&base_dir.join("this"));
         device.set_key(EncryptionMode::On, OLD_KID, [7; 32]);
-        EncryptionContext::for_astation_with(ASTATION, &device.paths, device.agent.clone())
-            .unwrap()
-            .wire_project(ATEM_PROJECT)
-            .unwrap();
-        let sealer = EncryptionContext::for_astation_with(ASTATION, &other.paths, other.agent.clone()).unwrap();
+        let context = |device: &UnlockedDevice| EncryptionContext::for_astation_with(ASTATION, &device.paths, device.agent.clone()).unwrap();
+        context(&device).row_scopes(vec![Scope::Repo(ATEM_REPO.into())]).unwrap();
+        let sealer = context(&other);
         let memories = sealer
-            .encrypt_memories(vec![
-                fact("mem-global", Scope::Global, "", "run the tests before committing", 1),
-                fact("mem-atem", Scope::Project, ATEM_PROJECT, "atem listens on port 27183", 2),
-                fact("mem-elsewhere", Scope::Project, ELSEWHERE, "elsewhere deploys on fridays", 3),
-                fact("mem-stray", Scope::Global, ELSEWHERE, "a stray global fact", 6),
+            .seal_memories(vec![
+                fact("mem-global", Scope::Global, "run the tests before committing", 1),
+                fact("mem-atem", Scope::Repo(ATEM_REPO.into()), "atem listens on port 27183", 2),
+                fact("mem-elsewhere", Scope::Repo(ELSEWHERE.into()), "elsewhere deploys on fridays", 3),
             ])
             .unwrap();
         let skills = sealer
-            .encrypt_skills(vec![
-                skill_row("lint", Scope::Global, "", "# lint everything", 4),
-                skill_row("ship", Scope::Project, ELSEWHERE, "# ship elsewhere", 5),
-                skill_row("stray", Scope::Global, ELSEWHERE, "# a stray global skill", 7),
+            .seal_skills(vec![
+                skill_with("lint", Scope::Global, &[("SKILL.md", b"# lint everything")], 4),
+                skill_with("ship", Scope::Repo(ELSEWHERE.into()), &[("SKILL.md", b"# ship elsewhere")], 5),
             ])
             .unwrap();
-        let relay = Arc::new(Mutex::new(RelayState {
-            memories,
-            skills,
-            vault_summary: String::new(),
-            vault_entries: Vec::new(),
-            next_seq: 8,
-            vaults: BTreeMap::new(),
-            vault_lists: 0,
-            vault_call_limit: None,
-            vault_calls: Vec::new(),
-        }));
+        let relay = Arc::new(Mutex::new(RelayState { memories, skills, next_seq: 6, ..RelayState::empty() }));
         let base = stub_relay(relay.clone()).await;
         let (knowledge, _) = clients(&base, &device);
         std::fs::create_dir_all(base_dir.join("home/.claude")).unwrap();
@@ -902,41 +862,41 @@ impl Elsewhere {
         self.dir.path().canonicalize().unwrap().join(rel)
     }
 
-    /// A git checkout of `project` (created the first time).
-    fn checkout(&self, project: &str) -> crate::memory::project::RepoInfo {
-        let root = self.path(project.rsplit('/').next().unwrap());
+    /// A git checkout of `repo` (created the first time).
+    fn checkout(&self, repo: &str) -> crate::memory::repo::RepoInfo {
+        let root = self.path(repo.rsplit('/').next().unwrap());
         if !root.exists() {
             std::fs::create_dir_all(&root).unwrap();
             let init = std::process::Command::new("git").arg("-C").arg(&root).args(["init", "-q"]).status();
             assert!(init.unwrap().success());
         }
-        crate::memory::project::RepoInfo { root, key: project.into(), label: project.into() }
+        crate::memory::repo::RepoInfo { root, key: repo.into(), label: repo.into() }
     }
 
     /// One `atem sync`, from `repo` (or outside any checkout).
-    async fn sync(&self, repo: Option<crate::memory::project::RepoInfo>) -> crate::memory::sync::SyncOutcome {
-        let ctx = Ctx { home: self.path("home"), repo, atem_id: "this-mac".into(), allow_tracked: false };
-        run_sync(&self.store, Some(&self.knowledge), &ctx, &SyncOptions { harvest: false, directory: false }).await.unwrap()
+    async fn sync(&self, repo: Option<crate::memory::repo::RepoInfo>) -> crate::memory::sync::SyncOutcome {
+        let ctx = ctx(self.path("home"), repo);
+        run_sync(&self.store, Some(&self.knowledge), &ctx, &SyncOptions { harvest: None, directory: false }).await.unwrap()
     }
 
-    /// One `atem sync` from `project`'s checkout.
-    async fn sync_in(&self, project: &str) -> crate::memory::sync::SyncOutcome {
-        self.sync(Some(self.checkout(project))).await
+    /// One `atem sync` from `repo`'s checkout.
+    async fn sync_in(&self, repo: &str) -> crate::memory::sync::SyncOutcome {
+        self.sync(Some(self.checkout(repo))).await
     }
 
     /// One `atem sync` of `device` (with its own `store` and home), as the
-    /// CLI runs it: with the project-name directory.
+    /// CLI runs it: with the directory of repo names.
     async fn sync_with_directory(
         &self,
         device: &UnlockedDevice,
         store: &Store,
         home: &str,
-        repo: Option<crate::memory::project::RepoInfo>,
+        repo: Option<crate::memory::repo::RepoInfo>,
     ) -> crate::memory::sync::SyncOutcome {
         std::fs::create_dir_all(self.path(home).join(".claude")).unwrap();
         let (knowledge, _) = clients(&self.base, device);
-        let ctx = Ctx { home: self.path(home), repo, atem_id: home.into(), allow_tracked: false };
-        let outcome = run_sync(store, Some(&knowledge), &ctx, &SyncOptions { harvest: false, directory: true }).await.unwrap();
+        let ctx = ctx(self.path(home), repo);
+        let outcome = run_sync(store, Some(&knowledge), &ctx, &SyncOptions { harvest: None, directory: true }).await.unwrap();
         assert!(!outcome.relay_error && !outcome.offline, "{:?}", outcome.notes);
         outcome
     }
@@ -946,7 +906,7 @@ impl Elsewhere {
         clients(&self.base, device).1
     }
 
-    /// The project-name directory's vaults, as the relay keeps them.
+    /// The vaults of the directory of repo names, as the relay keeps them.
     fn directories(&self) -> Vec<(String, Vec<Value>)> {
         self.relay.lock().unwrap().vaults.iter().map(|(id, (_, entries))| (id.clone(), entries.clone())).collect()
     }
@@ -955,20 +915,20 @@ impl Elsewhere {
         std::fs::read_to_string(path).unwrap_or_default()
     }
 
-    /// Every managed block Claude and Codex read in `project`'s checkout,
-    /// global ones included, joined.
-    fn applied(&self, project: &str) -> String {
-        let root = self.checkout(project).root;
+    /// Every managed block Claude and Codex read in `repo`'s checkout, the
+    /// user's own files included, joined.
+    fn applied(&self, repo: &str) -> String {
+        let root = self.checkout(repo).root;
         [self.path("home/.claude/CLAUDE.md"), self.path("home/.codex/AGENTS.md"), root.join("CLAUDE.local.md"), root.join("AGENTS.md")]
             .into_iter()
             .map(|file| self.read(file))
             .collect()
     }
 
-    /// The skill directories Claude and Codex have in `project`'s checkout,
-    /// global ones included.
-    fn installed(&self, project: &str) -> Vec<String> {
-        let root = self.checkout(project).root;
+    /// The skill directories Claude and Codex have in `repo`'s checkout, the
+    /// user's own included.
+    fn installed(&self, repo: &str) -> Vec<String> {
+        let root = self.checkout(repo).root;
         let mut names = Vec::new();
         for dir in [self.path("home/.claude/skills"), self.path("home/.agents/skills"), root.join(".claude/skills"), root.join(".agents/skills")] {
             if let Ok(entries) = std::fs::read_dir(dir) {
@@ -979,8 +939,8 @@ impl Elsewhere {
         names
     }
 
-    fn project_file(&self, project: &str) -> String {
-        self.read(self.checkout(project).root.join("CLAUDE.local.md"))
+    fn repo_file(&self, repo: &str) -> String {
+        self.read(self.checkout(repo).root.join("CLAUDE.local.md"))
     }
 
     fn context(&self, device: &UnlockedDevice) -> EncryptionContext {
@@ -989,7 +949,7 @@ impl Elsewhere {
 
     /// `other` seals and publishes one more row.
     fn publish(&self, memory: Memory) {
-        let mut sealed = self.context(&self.other).encrypt_memories(vec![memory]).unwrap().remove(0);
+        let mut sealed = self.context(&self.other).seal_memories(vec![memory]).unwrap().remove(0);
         let mut relay = self.relay.lock().unwrap();
         sealed.seq = relay.next_seq;
         relay.next_seq += 1;
@@ -1014,212 +974,190 @@ impl Elsewhere {
     }
 }
 
-/// A fact for a project this device can't name doesn't stop the pull: the
-/// rest of the page applies, the fact is kept under its hash and never
-/// applied (not even the stray global rows), both cursors move, and later
-/// syncs go on.
+/// A fact for a repo this device can't name doesn't stop the pull: the rest
+/// of the page applies, the fact is kept under its hash and never applied,
+/// both cursors move, and later syncs go on.
 #[tokio::test]
-async fn a_fact_for_a_project_this_device_cannot_name_is_kept_and_the_pull_goes_on() {
+async fn a_fact_for_a_repo_this_device_cannot_name_is_kept_and_the_pull_goes_on() {
     use crate::memory::store::{memory_cursor_key, skill_cursor_key};
     let world = Elsewhere::new().await;
-    let outcome = world.sync_in(ATEM_PROJECT).await;
+    let outcome = world.sync_in(ATEM_REPO).await;
     assert!(!outcome.relay_error && !outcome.offline, "{:?}", outcome.notes);
-    assert_eq!(outcome.pulled, 7, "four facts and three skills");
-    let hash = world.relay.lock().unwrap().memories[2].project.clone();
+    assert_eq!(outcome.pulled, 5, "three facts and two skills");
+    let hash = world.relay.lock().unwrap().memories[2].scope.repo().to_string();
     let kept = world.store.get_memory("mem-elsewhere").unwrap().expect("the fact is kept");
-    assert_eq!(kept.project, hash, "under the relay's hash: unresolved");
-    assert!(kept.has_unresolved_project());
+    assert_eq!(kept.scope.unnamed(), Some(hash.as_str()), "under the relay's hash");
     assert_eq!(kept.content, "elsewhere deploys on fridays");
-    assert_eq!(world.store.get_memory("mem-atem").unwrap().unwrap().project, ATEM_PROJECT);
-    assert_eq!(world.store.get_state(&memory_cursor_key(ASTATION)).unwrap(), 6);
-    assert_eq!(world.store.get_state(&skill_cursor_key(ASTATION)).unwrap(), 7, "skills are pulled after memories");
-    let applied = world.applied(ATEM_PROJECT);
+    assert_eq!(world.store.get_memory("mem-atem").unwrap().unwrap().scope, Scope::Repo(ATEM_REPO.into()));
+    assert_eq!(world.store.get_state(&memory_cursor_key(ASTATION)).unwrap(), 3);
+    assert_eq!(world.store.get_state(&skill_cursor_key(ASTATION)).unwrap(), 5, "skills are pulled after memories");
+    let applied = world.applied(ATEM_REPO);
     assert!(applied.contains("run the tests before committing"), "{applied}");
     assert!(applied.contains("atem listens on port 27183"), "{applied}");
-    assert!(!applied.contains("fridays") && !applied.contains("stray"), "an unresolved fact is never applied: {applied}");
-    let installed = world.installed(ATEM_PROJECT);
-    assert_eq!(installed, ["lint", "lint"], "Claude's and Codex's global skill, nothing unresolved");
+    assert!(!applied.contains("fridays"), "a fact whose repo has no name here is never applied: {applied}");
+    let installed = world.installed(ATEM_REPO);
+    assert_eq!(installed, ["lint", "lint"], "Claude's and Codex's global skill, nothing of a repo without a name");
 
     // The next sync doesn't stop on that page: a later fact arrives.
-    world.publish(fact("mem-later", Scope::Global, "", "a later fact", 0));
-    let again = world.sync_in(ATEM_PROJECT).await;
+    world.publish(fact("mem-later", Scope::Global, "a later fact", 0));
+    let again = world.sync_in(ATEM_REPO).await;
     assert!(!again.relay_error, "{:?}", again.notes);
-    assert_eq!(world.store.get_state(&memory_cursor_key(ASTATION)).unwrap(), 8);
-    assert!(world.applied(ATEM_PROJECT).contains("a later fact"));
-    assert!(world.store.get_memory("mem-elsewhere").unwrap().unwrap().has_unresolved_project());
+    assert_eq!(world.store.get_state(&memory_cursor_key(ASTATION)).unwrap(), 6);
+    assert!(world.applied(ATEM_REPO).contains("a later fact"));
+    assert!(world.store.get_memory("mem-elsewhere").unwrap().unwrap().scope.is_unnamed());
 }
 
-/// Once this device records the project's name (as a push or a skill
-/// history there would), the fact resolves and is applied for that project
-/// only.
+/// Once this device records the repo's name (as a push or a skill history
+/// there would), the fact gets it and is applied for that repo only.
 #[tokio::test]
-async fn an_unresolved_fact_resolves_once_this_device_records_its_project() {
+async fn a_fact_gets_its_repos_name_once_this_device_records_it() {
     let world = Elsewhere::new().await;
-    world.sync_in(ATEM_PROJECT).await;
-    assert!(world.store.get_memory("mem-elsewhere").unwrap().expect("kept").has_unresolved_project());
-    world.context(&world.device).wire_project(ELSEWHERE).unwrap();
-    let outcome = world.sync_in(ATEM_PROJECT).await;
+    world.sync_in(ATEM_REPO).await;
+    assert!(world.store.get_memory("mem-elsewhere").unwrap().expect("kept").scope.is_unnamed());
+    world.context(&world.device).row_scopes(vec![Scope::Repo(ELSEWHERE.into())]).unwrap();
+    let outcome = world.sync_in(ATEM_REPO).await;
     assert!(!outcome.relay_error, "{:?}", outcome.notes);
-    assert_eq!(world.store.get_memory("mem-elsewhere").unwrap().unwrap().project, ELSEWHERE);
-    assert!(!world.project_file(ATEM_PROJECT).contains("fridays"), "only for its own project");
+    assert_eq!(world.store.get_memory("mem-elsewhere").unwrap().unwrap().scope, Scope::Repo(ELSEWHERE.into()));
+    assert!(!world.repo_file(ATEM_REPO).contains("fridays"), "only for its own repo");
     world.sync_in(ELSEWHERE).await;
-    assert!(world.project_file(ELSEWHERE).contains("elsewhere deploys on fridays"));
+    assert!(world.repo_file(ELSEWHERE).contains("elsewhere deploys on fridays"));
 }
 
-/// A skill for a project this device can't name is kept the same way:
-/// never installed, the skills cursor moves on. A sync from that project's
-/// checkout names the project: the skill is installed there, and the fact
-/// applied.
+/// A skill for a repo this device can't name is kept the same way: never
+/// installed, the skills cursor moves on. A sync from that repo's checkout
+/// names the repo: the skill is installed there, and the fact applied.
 #[tokio::test]
-async fn a_skill_for_a_project_this_device_cannot_name_is_kept_until_it_is_named() {
+async fn a_skill_for_a_repo_this_device_cannot_name_is_kept_until_it_is_named() {
     use crate::memory::store::skill_cursor_key;
     let world = Elsewhere::new().await;
-    let outcome = world.sync_in(ATEM_PROJECT).await;
+    let outcome = world.sync_in(ATEM_REPO).await;
     assert!(!outcome.relay_error, "{:?}", outcome.notes);
-    let hash = world.relay.lock().unwrap().skills[1].project.clone();
-    let kept = world.store.get_skill(Scope::Project, &hash, "ship").unwrap().expect("the skill is kept under its hash");
+    let hash = world.relay.lock().unwrap().skills[1].scope.repo().to_string();
+    let kept = world.store.get_skill(&Scope::Repo(hash.clone()), "ship").unwrap().expect("the skill is kept under its hash");
     assert_eq!(kept.files["SKILL.md"], b"# ship elsewhere");
-    assert!(kept.has_unresolved_project());
-    assert_eq!(world.store.get_state(&skill_cursor_key(ASTATION)).unwrap(), 7);
-    assert_eq!(world.installed(ATEM_PROJECT), ["lint", "lint"], "never installed");
+    assert!(kept.scope.is_unnamed());
+    assert_eq!(world.store.get_state(&skill_cursor_key(ASTATION)).unwrap(), 5);
+    assert_eq!(world.installed(ATEM_REPO), ["lint", "lint"], "never installed");
 
     let outcome = world.sync_in(ELSEWHERE).await;
     assert!(!outcome.relay_error, "{:?}", outcome.notes);
-    assert!(world.store.get_skill(Scope::Project, &hash, "ship").unwrap().is_none());
-    assert_eq!(world.store.get_skill(Scope::Project, ELSEWHERE, "ship").unwrap().unwrap().version, 1);
+    assert!(world.store.get_skill(&Scope::Repo(hash.clone()), "ship").unwrap().is_none());
+    assert_eq!(world.store.get_skill(&Scope::Repo(ELSEWHERE.into()), "ship").unwrap().unwrap().version, 1);
     assert_eq!(world.read(world.checkout(ELSEWHERE).root.join(".claude/skills/ship/SKILL.md")), "# ship elsewhere");
     assert_eq!(world.read(world.checkout(ELSEWHERE).root.join(".agents/skills/ship/SKILL.md")), "# ship elsewhere");
-    assert_eq!(world.store.get_memory("mem-elsewhere").unwrap().unwrap().project, ELSEWHERE);
-    assert!(world.project_file(ELSEWHERE).contains("elsewhere deploys on fridays"));
-    assert!(world.store.unresolved_projects().unwrap().is_empty());
+    assert_eq!(world.store.get_memory("mem-elsewhere").unwrap().unwrap().scope, Scope::Repo(ELSEWHERE.into()));
+    assert!(world.repo_file(ELSEWHERE).contains("elsewhere deploys on fridays"));
+    assert!(world.store.unnamed_repos().unwrap().is_empty());
 }
 
 /// A purge rewrites a skill's version in place with a new seq. Pulled
 /// under its name (the name was recorded first), it wins over the older
-/// unresolved copy: the skill stays purged and is never installed.
+/// copy kept under the hash: the skill stays purged and is never installed.
 #[tokio::test]
-async fn a_purge_pulled_under_the_name_wins_over_the_unresolved_copy() {
+async fn a_purge_pulled_under_the_name_wins_over_the_copy_under_the_hash() {
     let world = Elsewhere::new().await;
-    world.sync_in(ATEM_PROJECT).await;
+    world.sync_in(ATEM_REPO).await;
     {
         let mut relay = world.relay.lock().unwrap();
         let seq = relay.next_seq;
         relay.next_seq += 1;
         let row = &mut relay.skills[1];
-        row.files.clear();
+        row.files = SealedFiles::read(BTreeMap::new()).unwrap();
         row.content_hash.clear();
         row.deleted = true;
         row.seq = seq;
     }
-    world.context(&world.device).wire_project(ELSEWHERE).unwrap();
+    world.context(&world.device).row_scopes(vec![Scope::Repo(ELSEWHERE.into())]).unwrap();
     let outcome = world.sync_in(ELSEWHERE).await;
     assert!(!outcome.relay_error, "{:?}", outcome.notes);
     let stored = world.skills_named("ship");
     assert_eq!(stored.len(), 1, "{stored:?}");
-    assert!(stored[0].deleted && stored[0].files.is_empty() && stored[0].project == ELSEWHERE, "{stored:?}");
+    assert!(stored[0].deleted && stored[0].files.is_empty() && stored[0].scope == Scope::Repo(ELSEWHERE.into()), "{stored:?}");
     assert!(!world.installed(ELSEWHERE).contains(&"ship".to_string()));
 }
 
 /// After a key rotation the relay delivers every row again under the new
 /// key. Skills still stored under the old key's hash, which this device can
-/// never name, are dropped; projects it already knew are hashed under the
-/// new key, so their facts resolve without a sync in their checkout.
+/// never name, are dropped; repos it already knew are hashed under the new
+/// key, so their facts are named without a sync in their checkout.
 #[tokio::test]
-async fn after_a_rotation_old_key_rows_go_and_known_projects_resolve() {
+async fn after_a_rotation_old_key_rows_go_and_known_repos_are_named() {
     let mut world = Elsewhere::new().await;
-    world.sync_in(ATEM_PROJECT).await;
-    let old_hash = world.relay.lock().unwrap().skills[1].project.clone();
-    assert!(world.store.unresolved_projects().unwrap().contains(&old_hash));
+    world.sync_in(ATEM_REPO).await;
+    let old_hash = world.relay.lock().unwrap().skills[1].scope.repo().to_string();
+    assert!(world.store.unnamed_repos().unwrap().contains(&old_hash));
     world.rotate().await;
-    let new_hash = world.relay.lock().unwrap().skills[1].project.clone();
+    let new_hash = world.relay.lock().unwrap().skills[1].scope.repo().to_string();
     assert!(new_hash.starts_with(&format!("h1.{NEW_KID}.")) && new_hash != old_hash);
 
     let outcome = world.sync(None).await;
     assert!(!outcome.relay_error, "{:?}", outcome.notes);
-    assert_eq!(world.store.unresolved_projects().unwrap(), std::slice::from_ref(&new_hash), "nothing under the old key is left");
+    assert_eq!(world.store.unnamed_repos().unwrap(), std::slice::from_ref(&new_hash), "nothing under the old key is left");
     assert_eq!(world.skills_named("ship").len(), 1);
-    assert_eq!(world.store.get_memory("mem-elsewhere").unwrap().unwrap().project, new_hash);
-    assert_eq!(world.store.get_memory("mem-atem").unwrap().unwrap().project, ATEM_PROJECT, "a known project is hashed again");
+    assert_eq!(world.store.get_memory("mem-elsewhere").unwrap().unwrap().scope, Scope::Repo(new_hash));
+    assert_eq!(world.store.get_memory("mem-atem").unwrap().unwrap().scope, Scope::Repo(ATEM_REPO.into()), "a known repo is hashed again");
 
     world.sync_in(ELSEWHERE).await;
-    assert!(world.store.unresolved_projects().unwrap().is_empty());
+    assert!(world.store.unnamed_repos().unwrap().is_empty());
     assert_eq!(world.read(world.checkout(ELSEWHERE).root.join(".claude/skills/ship/SKILL.md")), "# ship elsewhere");
-    assert!(world.project_file(ELSEWHERE).contains("elsewhere deploys on fridays"));
+    assert!(world.repo_file(ELSEWHERE).contains("elsewhere deploys on fridays"));
 }
 
-/// A K rotation on a host that never used a project (Astation's joint
-/// check, #234 7943754046): its pass migrates every row it can name and
-/// leaves the rest as they are (never rewritten or dropped), and the pass
-/// doesn't fail; the read-back counts them, and the report says so
-/// (`remaining`). A row already under the new key whose project it can't
-/// name is checked, not counted. Once the host learns the name (a sync in
-/// that checkout hashes it under the new key), the next pass names the rows
-/// left under the old one, migrates them and reports 0.
+/// A K rotation on a host that never used a repo (Astation's joint check,
+/// #234 7943754046): its pass migrates every row it can name and leaves the
+/// rest as they are (never rewritten or dropped), and the pass doesn't fail;
+/// the read-back counts them, and the report says so (`remaining`). A row
+/// already under the new key whose repo it can't name is checked, not
+/// counted. Once the host learns the name (a sync in that checkout hashes it
+/// under the new key), the next pass names the rows left under the old one,
+/// migrates them and reports 0.
 #[tokio::test]
-async fn a_migration_leaves_rows_of_projects_it_cant_name_and_reports_them() {
+async fn a_migration_leaves_rows_of_repos_it_cant_name_and_reports_them() {
     let mut world = Elsewhere::new().await;
     world.other.set_key(EncryptionMode::Enabling, NEW_KID, [8; 32]);
     world.device.set_key(EncryptionMode::Enabling, NEW_KID, [8; 32]);
     let before = world.relay.lock().unwrap().clone();
-    let under = |value: &str, kid: &str| value.starts_with(&format!("e1.{kid}.")) || value.starts_with(&format!("h1.{kid}."));
-    assert_eq!(world.knowledge.migrate_encryption(&[]).await.unwrap().left, 4, "the rows of ELSEWHERE are left");
-    // Another host writes a fact of a third project under the new key.
-    world.publish(fact("mem-third", Scope::Project, "github.com/agora/third", "a third project", 0));
+    assert_eq!(world.knowledge.migrate_encryption(&[]).await.unwrap().left, 2, "the rows of ELSEWHERE are left");
+    // Another host writes a fact of a third repo under the new key.
+    world.publish(fact("mem-third", Scope::Repo("github.com/agora/third".into()), "a third repo", 0));
     let left = world.knowledge.verify_encryption_migration().await.unwrap();
-    assert_eq!(left, 4, "two facts and two skills of ELSEWHERE; the third project's fact is under the key");
+    assert_eq!(left, 2, "a fact and a skill of ELSEWHERE; the third repo's fact is under the key");
     {
         let relay = world.relay.lock().unwrap();
-        for (id, kept) in [("mem-global", false), ("mem-atem", false), ("mem-elsewhere", true), ("mem-stray", true)] {
-            let now = relay.memories.iter().find(|row| row.id == id).unwrap();
-            let was = before.memories.iter().find(|row| row.id == id).unwrap();
-            if kept {
-                assert_eq!((&now.project, &now.content, &now.content_hash, now.seq), (&was.project, &was.content, &was.content_hash, was.seq), "{id} as it was");
-            } else {
-                assert!(under(&now.content, NEW_KID) && (now.project.is_empty() || under(&now.project, NEW_KID)), "{id} moved");
-            }
-        }
-        for (name, kept) in [("lint", false), ("ship", true), ("stray", true)] {
-            let now = relay.skills.iter().find(|row| row.name == name).unwrap();
-            let was = before.skills.iter().find(|row| row.name == name).unwrap();
-            if kept {
-                assert_eq!((&now.project, &now.files, now.seq), (&was.project, &was.files, was.seq), "{name} as it was");
-            } else {
-                assert!(now.files.keys().all(|path| under(path, NEW_KID)), "{name} moved");
-            }
-        }
+        assert!(relay.memories[0].is_under(NEW_KID) && relay.memories[1].is_under(NEW_KID) && relay.skills[0].is_under(NEW_KID), "moved");
+        assert_eq!((&relay.memories[2], &relay.skills[1]), (&before.memories[2], &before.skills[1]), "as they were");
     }
     let report = world.device.agent.migration_report(NEW_KID, left).unwrap();
-    assert_eq!(report.remaining, 4);
+    assert_eq!(report.remaining, 2);
     let served = world.device.agent.key_status().unwrap();
     assert_eq!(served.migration, Some(report));
     assert_eq!(served.status.need, None, "rows left: no `on` asked, the report still served");
 
     // This host learns the name: a sync in that checkout hashes it under
     // the new key; the next pass names the old key's rows too.
-    world.context(&world.device).wire_project(ELSEWHERE).unwrap();
+    world.context(&world.device).row_scopes(vec![Scope::Repo(ELSEWHERE.into())]).unwrap();
     assert_eq!(world.knowledge.migrate_encryption(&[]).await.unwrap().left, 0);
     assert_eq!(world.knowledge.verify_encryption_migration().await.unwrap(), 0);
     {
         let relay = world.relay.lock().unwrap();
-        assert!(relay.memories.iter().all(|row| under(&row.content, NEW_KID)));
-        assert!(relay.skills.iter().all(|row| (row.project.is_empty() || under(&row.project, NEW_KID)) && row.files.keys().all(|path| under(path, NEW_KID))));
+        assert!(relay.memories.iter().all(|row| row.is_under(NEW_KID)));
+        assert!(relay.skills.iter().all(|row| row.is_under(NEW_KID)));
     }
     let report = world.device.agent.migration_report(NEW_KID, 0).unwrap();
     assert_eq!(report.remaining, 0);
     let pulled = world.knowledge.pull_memories(0).await.unwrap();
     let elsewhere = pulled.iter().find(|row| row.id == "mem-elsewhere").unwrap();
-    assert_eq!((elsewhere.project.as_str(), elsewhere.content.as_str()), (ELSEWHERE, "elsewhere deploys on fridays"));
+    assert_eq!((&elsewhere.scope, elsewhere.content.as_str()), (&Scope::Repo(ELSEWHERE.into()), "elsewhere deploys on fridays"));
 }
 
-/// The project-name directory (Atem's proposal, #234 7943962111 item 2): a
-/// host's sync writes the project keys it records to the account's reserved
-/// vault (`atem.projects`), each sealed under the current kid; a host that
-/// never used one of them reads it there, and its migration names every row
-/// (nothing left). The directory migrates with the vault and still reads
-/// after it.
+/// The directory of repo names: a host's sync writes the repo keys it
+/// records to the account's reserved vault (`atem.repos`), each sealed under
+/// the current kid; a host that never used one of them reads it there, and
+/// its migration names every row (nothing left). The directory migrates with
+/// the vault and still reads after it.
 #[tokio::test]
-async fn a_host_that_never_used_a_project_migrates_it_from_the_directory() {
-    use crate::memory::project_directory::Directory;
+async fn a_host_that_never_used_a_repo_migrates_it_from_the_directory() {
+    use crate::memory::repo_directory::Directory;
     let mut world = Elsewhere::new().await;
     let theirs = Store::open_in_memory().unwrap();
     world.sync_with_directory(&world.other, &theirs, "other-home", None).await;
@@ -1233,52 +1171,98 @@ async fn a_host_that_never_used_a_project_migrates_it_from_the_directory() {
         assert!(!format!("{entries:?}{summary}").contains("agora"), "the relay never sees a name");
     }
     let directory = Directory::load(&world.vault(&world.device)).await.unwrap();
-    assert_eq!(directory.known(), [ATEM_PROJECT, ELSEWHERE]);
+    assert_eq!(directory.known(), [ATEM_REPO, ELSEWHERE]);
     assert!(directory.damaged.is_empty());
 
     // A rotation: this host never used ELSEWHERE, and migrates every row.
     world.other.set_key(EncryptionMode::Enabling, NEW_KID, [8; 32]);
     world.device.set_key(EncryptionMode::Enabling, NEW_KID, [8; 32]);
     let known = Directory::load(&world.vault(&world.device)).await.unwrap().known();
+    assert_eq!(known, [ATEM_REPO, ELSEWHERE]);
     assert_eq!(world.knowledge.migrate_encryption(&known).await.unwrap().left, 0, "nothing left");
     let vault = world.vault(&world.device);
-    vault.migrate_encryption().await.unwrap();
+    vault.migrate_encryption(&[]).await.unwrap();
     assert_eq!(world.knowledge.verify_encryption_migration().await.unwrap(), 0);
     vault.verify_encryption_migration().await.unwrap();
     {
         let relay = world.relay.lock().unwrap();
-        let under = |value: &str| value.is_empty() || value.starts_with(&format!("e1.{NEW_KID}.")) || value.starts_with(&format!("h1.{NEW_KID}."));
-        assert!(relay.memories.iter().all(|row| under(&row.content) && under(&row.project)));
-        assert!(relay.skills.iter().all(|row| under(&row.project) && row.files.keys().all(|path| under(path))));
+        let under = |value: &str| value.starts_with(&format!("e1.{NEW_KID}."));
+        assert!(relay.memories.iter().all(|row| row.is_under(NEW_KID)));
+        assert!(relay.skills.iter().all(|row| row.is_under(NEW_KID)));
         let (summary, entries) = relay.vaults.values().next().unwrap();
         assert!(under(summary) && entries.iter().all(|entry| under(entry["content"].as_str().unwrap())), "the directory migrated with the vault");
     }
-    assert_eq!(Directory::load(&vault).await.unwrap().known(), [ATEM_PROJECT, ELSEWHERE]);
+    assert_eq!(Directory::load(&vault).await.unwrap().known(), [ATEM_REPO, ELSEWHERE]);
     let report = world.device.agent.migration_report(NEW_KID, 0).unwrap();
     assert_eq!(report.remaining, 0);
 }
 
+/// A vault of a repo this host can't name is left whole, texts and hash, and
+/// counts one, as a row of that repo does; once a name is known (the
+/// directory's here) its repo's hash and every text move, and nothing is
+/// left. A vault whose texts are under the key already and whose hash isn't
+/// is still moved.
+#[tokio::test]
+async fn a_migration_leaves_a_vault_of_a_repo_it_cant_name_and_counts_it() {
+    let mut world = Elsewhere::new().await;
+    let scope = |world: &Elsewhere| world.context(&world.other).row_scopes(vec![Scope::Repo(ELSEWHERE.into())]).unwrap().remove(0);
+    let vault_of = |world: &Elsewhere| {
+        let relay = world.relay.lock().unwrap();
+        (relay.vault_scope.clone(), relay.vault_summary.clone(), relay.vault_entries.clone())
+    };
+    let put = |world: &Elsewhere, scope: RowScope| {
+        let texts = [("v-test", VaultField::Summary, "notes"), ("v-test", VaultField::Entry, "one"), ("v-test", VaultField::Entry, "two")];
+        let mut sealed = world.context(&world.other).seal_vault(&texts).unwrap();
+        let mut relay = world.relay.lock().unwrap();
+        relay.vault_entries = vec![vault_entry(8, 1, 2, &sealed.remove(2)), vault_entry(7, 1, 1, &sealed.remove(1))];
+        (relay.vault_scope, relay.vault_summary) = (scope, sealed.remove(0));
+    };
+    let old = scope(&world);
+    put(&world, old.clone());
+    world.other.set_key(EncryptionMode::Enabling, NEW_KID, [8; 32]);
+    world.device.set_key(EncryptionMode::Enabling, NEW_KID, [8; 32]);
+    let vault = world.vault(&world.device);
+    let before = vault_of(&world);
+    vault.migrate_encryption(&[]).await.unwrap();
+    assert_eq!(vault_of(&world), before, "left as it was");
+    assert_eq!(vault.verify_encryption_migration().await.unwrap(), 1);
+
+    vault.migrate_encryption(&[ELSEWHERE.into()]).await.unwrap();
+    assert_eq!(vault.verify_encryption_migration().await.unwrap(), 0);
+    let new = scope(&world);
+    assert!(new.repo().starts_with(&format!("h1.{NEW_KID}.")), "{new:?}");
+    assert_eq!(vault_of(&world).0, new, "the hash every host gives the repo now");
+    assert_eq!(vault.read("v-test", None, true).await.unwrap().iter().map(|entry| entry.content.as_str()).collect::<Vec<_>>(), ["two", "one"]);
+
+    // Every text under the key, the hash still the old one: not done.
+    put(&world, old);
+    assert!(vault.verify_encryption_migration().await.is_err());
+    vault.migrate_encryption(&[]).await.unwrap();
+    assert_eq!(vault_of(&world).0, new);
+    assert_eq!(vault.verify_encryption_migration().await.unwrap(), 0);
+}
+
 /// The directory dedupes: a writer opens it first and adds only what it
-/// lacks, so another sync adds nothing; a host whose pull meets a project
+/// lacks, so another sync adds nothing; a host whose pull meets a repo
 /// hash it can't name reads the directory, names it (no sync in that
 /// checkout), and adds nothing either. Two directory vaults (two hosts made
 /// it at once) read as one set of names; a writer appends to the first.
 #[tokio::test]
 async fn the_directory_dedupes() {
-    use crate::memory::project_directory::{Directory, NAME};
+    use crate::memory::repo_directory::{Directory, NAME};
     let world = Elsewhere::new().await;
     let theirs = Store::open_in_memory().unwrap();
     world.sync_with_directory(&world.other, &theirs, "other-home", None).await;
     world.sync_with_directory(&world.other, &theirs, "other-home", None).await;
     assert_eq!(world.directories()[0].1.len(), 2, "nothing written twice");
-    // This host used ATEM_PROJECT only: its pull meets ELSEWHERE's hash.
-    world.sync_with_directory(&world.device, &world.store, "home", Some(world.checkout(ATEM_PROJECT))).await;
-    assert_eq!(world.store.get_memory("mem-elsewhere").unwrap().unwrap().project, ELSEWHERE, "named from the directory");
-    assert!(world.store.unresolved_projects().unwrap().is_empty());
+    // This host used ATEM_REPO only: its pull meets ELSEWHERE's hash.
+    world.sync_with_directory(&world.device, &world.store, "home", Some(world.checkout(ATEM_REPO))).await;
+    assert_eq!(world.store.get_memory("mem-elsewhere").unwrap().unwrap().scope, Scope::Repo(ELSEWHERE.into()), "named from the directory");
+    assert!(world.store.unnamed_repos().unwrap().is_empty());
     assert_eq!(world.directories()[0].1.len(), 2, "it lacks nothing this host records");
     // A second directory, made at once by another host.
     let vault = world.vault(&world.other);
-    let second = vault.create(NAME).await.unwrap().vault_id;
+    let second = vault.create(&Scope::Global, NAME).await.unwrap().vault_id;
     for name in [ELSEWHERE, "github.com/agora/third"] {
         vault.write(&second, name, None).await.unwrap();
     }
@@ -1287,10 +1271,10 @@ async fn the_directory_dedupes() {
     let directories = world.directories();
     assert_eq!(directories.len(), 2);
     let directory = Directory::load(&vault).await.unwrap();
-    assert_eq!(directory.known(), [ATEM_PROJECT, ELSEWHERE, "github.com/agora/third"]);
+    assert_eq!(directory.known(), [ATEM_REPO, ELSEWHERE, "github.com/agora/third"]);
     assert!(vault.list().await.unwrap().iter().filter(|item| item.summary == NAME).count() == 2);
     let mut directory = directory;
-    assert_eq!(directory.add(&vault, ["github.com/agora/fourth".to_string(), ATEM_PROJECT.into()]).await.unwrap(), 1);
+    assert_eq!(directory.add(&vault, ["github.com/agora/fourth".to_string(), ATEM_REPO.into()]).await.unwrap(), 1);
     let after = world.directories();
     assert_eq!((after[0].1.len(), after[1].1.len()), (3, 2), "appended to the first by id");
 }
@@ -1302,11 +1286,11 @@ async fn the_directory_dedupes() {
 /// another name.
 #[tokio::test]
 async fn a_sync_reads_the_directory_only_when_it_can_serve() {
-    use crate::memory::project_directory::MAX_ADD;
+    use crate::memory::repo_directory::MAX_ADD;
     let world = Elsewhere::new().await;
     let theirs = Store::open_in_memory().unwrap();
     let many: Vec<String> = (0..70).map(|i| format!("github.com/agora/p{i:02}")).collect();
-    world.context(&world.other).wire_projects(&many).unwrap();
+    world.context(&world.other).row_scopes(many.into_iter().map(Scope::Repo).collect()).unwrap();
     let lists = || world.relay.lock().unwrap().vault_lists;
     world.sync_with_directory(&world.other, &theirs, "other-home", None).await;
     assert_eq!(world.directories()[0].1.len(), MAX_ADD, "at most MAX_ADD a sync");
@@ -1316,7 +1300,7 @@ async fn a_sync_reads_the_directory_only_when_it_can_serve() {
     world.sync_with_directory(&world.other, &theirs, "other-home", None).await;
     assert_eq!(lists(), before, "marked published: no directory request");
     // A name it records since: read and added once, then quiet again.
-    world.context(&world.other).wire_project("github.com/agora/new").unwrap();
+    world.context(&world.other).row_scopes(vec![Scope::Repo("github.com/agora/new".into())]).unwrap();
     world.sync_with_directory(&world.other, &theirs, "other-home", None).await;
     assert_eq!(world.directories()[0].1.len(), 73);
     let before = lists();
@@ -1324,29 +1308,29 @@ async fn a_sync_reads_the_directory_only_when_it_can_serve() {
     assert_eq!(lists(), before);
 }
 
-/// A hash no host can name stays unresolved for good: its directory read is
-/// spared an hour while the unresolved set is unchanged (follow-up to the
-/// review of #312, N2); a changed set reads at once.
+/// A hash no host can name stays without a name for good: its directory read
+/// is spared an hour while the set of such hashes is unchanged (follow-up to
+/// the review of #312, N2); a changed set reads at once.
 #[tokio::test]
-async fn an_unchanged_unresolved_set_reads_the_directory_at_most_once_an_hour() {
+async fn an_unchanged_unnamed_set_reads_the_directory_at_most_once_an_hour() {
     let world = Elsewhere::new().await;
-    world.sync_in(ATEM_PROJECT).await;
-    assert!(!world.store.unresolved_projects().unwrap().is_empty());
+    world.sync_in(ATEM_REPO).await;
+    assert!(!world.store.unnamed_repos().unwrap().is_empty());
     let context = world.context(&world.device);
     let (account, kid) = (context.data_account.clone(), context.kid.clone().unwrap());
     let lists = || world.relay.lock().unwrap().vault_lists;
-    let sync = || world.sync_with_directory(&world.device, &world.store, "home", Some(world.checkout(ATEM_PROJECT)));
+    let sync = || world.sync_with_directory(&world.device, &world.store, "home", Some(world.checkout(ATEM_REPO)));
     let before = lists();
     sync().await;
     assert!(lists() > before, "the first sync reads the directory");
-    // Everything it records is published by now: only the unresolved set
+    // Everything it records is published by now: only the unnamed set
     // could ask for a read.
     sync().await;
     let settled = lists();
     sync().await;
     assert_eq!(lists(), settled, "an unchanged set, read within the hour: no directory request");
     // An hour later: read again.
-    let at = format!("directory_unresolved_at:{account}:{kid}");
+    let at = format!("directory_unnamed_at:{account}:{kid}");
     world.store.set_state(&at, crate::memory::model::now_secs() - 3601).unwrap();
     sync().await;
     assert!(lists() > settled, "an hour on, the set is read again");
@@ -1354,13 +1338,13 @@ async fn an_unchanged_unresolved_set_reads_the_directory_at_most_once_an_hour() 
     sync().await;
     assert_eq!(lists(), settled);
     // A changed set reads at once.
-    world.store.set_state(&format!("directory_unresolved:{account}:{kid}"), 1).unwrap();
+    world.store.set_state(&format!("directory_unnamed:{account}:{kid}"), 1).unwrap();
     sync().await;
     assert!(lists() > settled, "a changed set reads at once");
 }
 
-/// A row under a listed kid this host doesn't hold isn't counted as a
-/// project it never used (review of #312, M1): it fails the pass, as any
+/// A row under a listed kid this host doesn't hold isn't counted as a repo
+/// it never used (review of #312, M1): it fails the pass, as any
 /// row under that kid does, with the way to get the key.
 #[tokio::test]
 async fn a_row_under_a_kid_this_host_lacks_fails_the_pass() {
@@ -1386,14 +1370,14 @@ const THIRD_KID: &str = "c0ffee00";
 enum LeftBehind {
     /// Nothing more: ELSEWHERE's rows, their content under OLD_KID.
     Whole,
-    /// `other`'s fact with empty content under OLD_KID: its project hash is
+    /// `other`'s fact with empty content under OLD_KID: its repo hash is
     /// its only sealed field.
     EmptyFact,
     /// `other`'s skill version with no files (a deleted skill's) under
     /// OLD_KID: the same.
     BareSkill,
-    /// This device's replacement of its unresolved fact, pushed at
-    /// `enabling` NEW_KID: its content under NEW_KID, its project still
+    /// This device's replacement of the fact it can't name, pushed at
+    /// `enabling` NEW_KID: its content under NEW_KID, its repo still
     /// OLD_KID's hash, as `replace_memory` keeps it; `other` names it.
     Replaced,
 }
@@ -1401,24 +1385,22 @@ enum LeftBehind {
 /// The main account's incident (Genie and Truck, `on feb70287` blocked),
 /// with `shape`'s row on the relay: both devices at `enabling` NEW_KID,
 /// this device's pass under it left ELSEWHERE's rows whole under OLD_KID
-/// (it can't name that project) and `other` ran none; a manager's `on` of
+/// (it can't name that repo) and `other` ran none; a manager's `on` of
 /// NEW_KID applied anyway on both (the owner's leave-behind), retiring
 /// OLD_KID; then the account rotated on to THIRD_KID, both devices at
 /// `enabling` THIRD_KID, their passes due. Gives the replacement's id for
 /// `Replaced`.
 async fn left_behind(shape: LeftBehind) -> (Elsewhere, Option<String>) {
     let mut world = Elsewhere::new().await;
+    world.relay.lock().unwrap().vault_scope = {
+        let context = world.context(&world.other);
+        context.row_scopes(vec![Scope::Repo(ELSEWHERE.into())]).unwrap().remove(0)
+    };
     match shape {
-        LeftBehind::EmptyFact => world.publish(fact("mem-empty", Scope::Project, ELSEWHERE, "", 0)),
+        LeftBehind::EmptyFact => world.publish(fact("mem-empty", Scope::Repo(ELSEWHERE.into()), "", 0)),
         LeftBehind::BareSkill => {
-            let gone = Skill {
-                files: BTreeMap::new(),
-                content_hash: skill_hash(&BTreeMap::new()),
-                deleted: true,
-                ..skill_row("gone", Scope::Project, ELSEWHERE, "", 0)
-            };
-            let mut sealed = world.context(&world.other).encrypt_skills(vec![gone]).unwrap().remove(0);
-            assert!(sealed.files.is_empty() && sealed.project.starts_with(&format!("h1.{OLD_KID}.")), "{sealed:?}");
+            let gone = Skill { deleted: true, ..skill_with("gone", Scope::Repo(ELSEWHERE.into()), &[], 0) };
+            let mut sealed = world.context(&world.other).seal_skills(vec![gone]).unwrap().remove(0);
             let mut relay = world.relay.lock().unwrap();
             sealed.seq = relay.next_seq;
             relay.next_seq += 1;
@@ -1430,17 +1412,17 @@ async fn left_behind(shape: LeftBehind) -> (Elsewhere, Option<String>) {
     world.device.set_key(EncryptionMode::Enabling, NEW_KID, [8; 32]);
     let mut replaced = None;
     if shape == LeftBehind::Replaced {
-        world.sync_in(ATEM_PROJECT).await;
-        let old = world.store.get_memory("mem-elsewhere").unwrap().expect("kept unresolved");
-        assert!(old.project.starts_with(&format!("h1.{OLD_KID}.")), "{}", old.project);
+        world.sync_in(ATEM_REPO).await;
+        let old = world.store.get_memory("mem-elsewhere").unwrap().expect("kept without a name");
+        assert!(old.scope.id().starts_with(&format!("h1.{OLD_KID}.")), "{old:?}");
         let id = crate::memory::sync::replace_memory(&world.store, &old, "elsewhere deploys on mondays", None, "cli", "this-mac").unwrap();
-        let outcome = world.sync_in(ATEM_PROJECT).await;
+        let outcome = world.sync_in(ATEM_REPO).await;
         assert_eq!(outcome.pushed, 2, "{:?}", outcome.notes);
         let added = world.relay.lock().unwrap().memories.iter().find(|row| row.id == id).cloned().unwrap();
-        assert!(added.content.starts_with(&format!("e1.{NEW_KID}.")) && added.project == old.project, "{added:?}");
+        assert!(added.content.starts_with(&format!("e1.{NEW_KID}.")) && added.scope.repo() == old.scope.id(), "{added:?}");
         replaced = Some(id);
     }
-    let left = 4 + u64::from(shape != LeftBehind::Whole);
+    let left = 2 + u64::from(shape != LeftBehind::Whole);
     assert_eq!(world.knowledge.migrate_encryption(&[]).await.unwrap().left, left, "ELSEWHERE's rows are left whole");
     assert_eq!(world.knowledge.verify_encryption_migration().await.unwrap(), left);
     assert_eq!(world.device.agent.migration_report(NEW_KID, left).unwrap().remaining, left);
@@ -1453,11 +1435,6 @@ async fn left_behind(shape: LeftBehind) -> (Elsewhere, Option<String>) {
     (world, replaced)
 }
 
-/// A value under THIRD_KID (or empty).
-fn under_third(value: &str) -> bool {
-    value.is_empty() || value.starts_with(&format!("e1.{THIRD_KID}.")) || value.starts_with(&format!("h1.{THIRD_KID}."))
-}
-
 /// This device's pass under THIRD_KID on a `left_behind` relay: it
 /// completes with nothing left and a report (`remaining` 0, its `on`
 /// asked), its read-back passes, the rows it names moved under THIRD_KID,
@@ -1468,26 +1445,28 @@ async fn this_device_passes_dropping_what_it_cant_name(world: &Elsewhere) {
     assert_eq!(world.knowledge.migrate_encryption(&[]).await.unwrap().left, 0, "nothing left: it can never name those rows");
     let left = world.knowledge.verify_encryption_migration().await.unwrap();
     assert_eq!(left, 0);
+    let vault = world.vault(&world.device);
+    vault.migrate_encryption(&[]).await.unwrap();
+    assert_eq!(vault.verify_encryption_migration().await.unwrap(), 0, "nor that repo's vault");
+    assert_eq!(world.relay.lock().unwrap().vault_scope, before.vault_scope);
     let report = world.device.agent.migration_report(THIRD_KID, left).unwrap();
     assert_eq!((report.kid.as_str(), report.remaining), (THIRD_KID, 0));
     assert_eq!(world.device.agent.key_status().unwrap().status.need, Some(KeyNeed::On), "its `on` is asked");
     {
         let relay = world.relay.lock().unwrap();
-        for row in &relay.memories {
-            let was = before.memories.iter().find(|was| was.id == row.id).unwrap();
+        for (row, was) in relay.memories.iter().zip(&before.memories) {
             if ["mem-global", "mem-atem"].contains(&row.id.as_str()) {
-                assert!(under_third(&row.content) && under_third(&row.project) && under_third(&row.content_hash), "{} moved", row.id);
+                assert!(row.is_under(THIRD_KID), "{} moved", row.id);
             } else {
-                assert_eq!((&row.project, &row.content, &row.content_hash, row.seq), (&was.project, &was.content, &was.content_hash, was.seq), "{} as it was", row.id);
-                assert!(row.project.starts_with(&format!("h1.{OLD_KID}.")), "{}", row.project);
+                assert_eq!(row, was, "as it was");
+                assert!(row.scope.repo().starts_with(&format!("h1.{OLD_KID}.")), "{row:?}");
             }
         }
-        for row in &relay.skills {
-            let was = before.skills.iter().find(|was| was.name == row.name).unwrap();
+        for (row, was) in relay.skills.iter().zip(&before.skills) {
             if row.name == "lint" {
-                assert!(under_third(&row.project) && row.files.keys().all(|path| under_third(path)), "lint moved");
+                assert!(row.is_under(THIRD_KID), "lint moved");
             } else {
-                assert_eq!((&row.project, &row.files, row.seq), (&was.project, &was.files, was.seq), "{} as it was", row.name);
+                assert_eq!(row, was, "as it was");
             }
         }
     }
@@ -1499,11 +1478,11 @@ async fn this_device_passes_dropping_what_it_cant_name(world: &Elsewhere) {
 }
 
 /// `other`'s pass under THIRD_KID: it names ELSEWHERE (its
-/// project_names.json still records OLD_KID's hash: naming is a lookup), so
+/// repo_names.json still records OLD_KID's hash: naming is a lookup), so
 /// it moves the row this device dropped under THIRD_KID (`moved`: a fact's
 /// id) instead of dropping it, leaving nothing; its pull reads it under its
-/// name. This device's pull then keeps it, unresolved under THIRD_KID's
-/// hash (a listed kid's), as any project it never used. A skill when
+/// name. This device's pull then keeps it, under THIRD_KID's hash (a listed
+/// kid's), as any repo it never used. A skill when
 /// `skill`.
 async fn other_names_and_moves(world: &Elsewhere, moved: &str, skill: bool) {
     let (theirs, _) = clients(&world.base, &world.other);
@@ -1515,31 +1494,31 @@ async fn other_names_and_moves(world: &Elsewhere, moved: &str, skill: bool) {
     if skill {
         let row = world.relay.lock().unwrap().skills.iter().find(|row| row.name == moved).cloned().unwrap();
         let was = before.skills.iter().find(|row| row.name == moved).unwrap();
-        assert!(under_third(&row.project) && under_third(&row.content_hash) && row.seq > was.seq, "{row:?}");
+        assert!(row.is_under(THIRD_KID) && row.seq > was.seq, "{row:?}");
         let pulled = theirs.pull_skills(0).await.unwrap();
-        assert_eq!(pulled.iter().find(|row| row.name == moved).unwrap().project, ELSEWHERE);
+        assert_eq!(pulled.iter().find(|row| row.name == moved).unwrap().scope, Scope::Repo(ELSEWHERE.into()));
         for row in world.knowledge.pull_skills(0).await.unwrap() {
             if row.name == moved {
-                assert_eq!(row.project, world.relay.lock().unwrap().skills.iter().find(|row| row.name == moved).unwrap().project);
+                assert!(row.scope.id().starts_with(&format!("h1.{THIRD_KID}.")), "{row:?}");
                 seen += 1;
             }
         }
     } else {
         let row = world.relay.lock().unwrap().memories.iter().find(|row| row.id == moved).cloned().unwrap();
         let was = before.memories.iter().find(|row| row.id == moved).unwrap();
-        assert!(under_third(&row.project) && under_third(&row.content) && row.seq > was.seq, "{row:?}");
+        assert!(row.is_under(THIRD_KID) && row.seq > was.seq, "{row:?}");
         let pulled = theirs.pull_memories(0).await.unwrap();
         let theirs_row = pulled.iter().find(|row| row.id == moved).unwrap();
-        assert_eq!(theirs_row.project, ELSEWHERE);
+        assert_eq!(theirs_row.scope, Scope::Repo(ELSEWHERE.into()));
         for row in world.knowledge.pull_memories(0).await.unwrap() {
             if row.id == moved {
-                assert!(row.has_unresolved_project() && row.project.starts_with(&format!("h1.{THIRD_KID}.")), "{row:?}");
+                assert!(row.scope.id().starts_with(&format!("h1.{THIRD_KID}.")), "{row:?}");
                 assert_eq!(row.content, theirs_row.content);
                 seen += 1;
             }
         }
     }
-    assert_eq!(seen, 1, "this device keeps it now, unresolved");
+    assert_eq!(seen, 1, "this device keeps it now, under its hash");
 }
 
 /// A row left whole under a kid an applied `on` retired (its content under
@@ -1550,12 +1529,12 @@ async fn a_row_left_whole_under_a_retired_kid_is_still_skipped() {
     this_device_passes_dropping_what_it_cant_name(&world).await;
 }
 
-/// A fact with empty content whose project hash, its only sealed field, is
+/// A fact with empty content whose repo hash, its only sealed field, is
 /// under a kid an applied `on` retired (the incident: `on feb70287`
 /// blocked). This device can't name it and never will (a name is learned
 /// only by hashing under a kid it holds and hasn't retired), so its pass
 /// drops it, never counted: before, the row reached the rewrite and failed
-/// every pass ("encrypted project name is unknown on this Atem"). `other`,
+/// every pass ("encrypted repo name is unknown on this Atem"). `other`,
 /// which recorded the name, moves it under THIRD_KID.
 #[tokio::test]
 async fn a_fact_whose_only_field_is_a_retired_kids_hash_is_dropped_by_a_host_that_cant_name_it() {
@@ -1565,7 +1544,7 @@ async fn a_fact_whose_only_field_is_a_retired_kids_hash_is_dropped_by_a_host_tha
 }
 
 /// A skill version with no files (a deleted skill's) under a retired kid's
-/// project hash: the same.
+/// repo hash: the same.
 #[tokio::test]
 async fn a_skill_whose_only_field_is_a_retired_kids_hash_is_dropped_by_a_host_that_cant_name_it() {
     let (world, _) = left_behind(LeftBehind::BareSkill).await;
@@ -1573,34 +1552,34 @@ async fn a_skill_whose_only_field_is_a_retired_kids_hash_is_dropped_by_a_host_th
     other_names_and_moves(&world, "gone", true).await;
 }
 
-/// A fact this device replaced while it was unresolved keeps its old
-/// project hash, its content under the newer kid (`replace_memory`). After
+/// A fact this device replaced while it couldn't name its repo keeps its old
+/// repo hash, its content under the newer kid (`replace_memory`). After
 /// an `on` retired that hash's kid, this device drops it (in its pass and a
-/// pull); `other`, whose project_names.json still names the hash, keeps it
+/// pull); `other`, whose repo_names.json still names the hash, keeps it
 /// and moves it under THIRD_KID, so the user's fact isn't lost. This
 /// device's next sync drops the facts it stored under that hash
-/// (`Store::resolve_projects`: no hourly directory read for it for good),
-/// and takes the moved fact again, unresolved.
+/// (`Store::resolve_repos`: no hourly directory read for it for good), and
+/// takes the moved fact again, under its new hash.
 #[tokio::test]
 async fn a_fact_replaced_under_a_retired_kids_hash_is_kept_by_the_host_that_names_it() {
     use crate::memory::store::memory_cursor_key;
     let (world, replaced) = left_behind(LeftBehind::Replaced).await;
     let replaced = replaced.unwrap();
-    let old_hash = world.relay.lock().unwrap().memories.iter().find(|row| row.id == replaced).unwrap().project.clone();
+    let old_hash = world.relay.lock().unwrap().memories.iter().find(|row| row.id == replaced).unwrap().scope.repo().to_string();
     this_device_passes_dropping_what_it_cant_name(&world).await;
-    assert!(world.store.unresolved_projects().unwrap().contains(&old_hash));
+    assert!(world.store.unnamed_repos().unwrap().contains(&old_hash));
     let outcome = world.sync(None).await;
     assert!(!outcome.relay_error, "{:?}", outcome.notes);
     assert!(world.store.get_memory(&replaced).unwrap().is_none(), "the stored fact under the dropped hash goes");
     assert!(world.store.get_memory("mem-elsewhere").unwrap().is_none());
-    assert!(world.store.unresolved_projects().unwrap().is_empty(), "nothing left to look up");
+    assert!(world.store.unnamed_repos().unwrap().is_empty(), "nothing left to look up");
     other_names_and_moves(&world, &replaced, false).await;
     let cursor = world.store.get_state(&memory_cursor_key(ASTATION)).unwrap();
     let outcome = world.sync(None).await;
     assert!(!outcome.relay_error, "{:?}", outcome.notes);
     assert!(world.store.get_state(&memory_cursor_key(ASTATION)).unwrap() > cursor);
     let stored = world.store.get_memory(&replaced).unwrap().expect("pulled again under the new hash");
-    assert!(stored.has_unresolved_project() && stored.project.starts_with(&format!("h1.{THIRD_KID}.")), "{stored:?}");
+    assert!(stored.scope.id().starts_with(&format!("h1.{THIRD_KID}.")), "{stored:?}");
     assert_eq!(stored.content, "elsewhere deploys on mondays");
 }
 
@@ -1609,7 +1588,7 @@ async fn a_fact_replaced_under_a_retired_kids_hash_is_kept_by_the_host_that_name
 /// it doesn't hold yet, nothing; once it holds it, under that key.
 #[tokio::test]
 async fn the_directory_is_written_only_while_the_host_can_seal() {
-    use crate::memory::project_directory::Directory;
+    use crate::memory::repo_directory::Directory;
     let mut world = Elsewhere::new().await;
     world.other.state(EncryptionMode::Enabling, Some(NEW_KID));
     let vault = world.vault(&world.other);
@@ -1624,12 +1603,11 @@ async fn the_directory_is_written_only_while_the_host_can_seal() {
 }
 
 /// A damaged entry of the directory is skipped (and logged): one that
-/// doesn't open (another vault's, or changed), one that isn't UTF-8 or isn't
-/// a project key; one the relay wrote in plain text is never read. The rest
+/// doesn't open (another vault's, or changed), one that isn't a repo key; one the relay wrote in plain text is never read. The rest
 /// still names its rows.
 #[tokio::test]
 async fn a_damaged_directory_entry_is_skipped() {
-    use crate::memory::project_directory::Directory;
+    use crate::memory::repo_directory::Directory;
     let world = Elsewhere::new().await;
     let theirs = Store::open_in_memory().unwrap();
     world.sync_with_directory(&world.other, &theirs, "other-home", None).await;
@@ -1643,12 +1621,12 @@ async fn a_damaged_directory_entry_is_skipped() {
         body[at] = if body[at] == 'A' { 'B' } else { 'A' };
         format!("{head}.{}", body.into_iter().collect::<String>())
     };
+    let seal = |id: &str, text: &str| context.seal_vault(&[(id, VaultField::Entry, text)]).unwrap().remove(0);
     let damaged = [
         changed,
-        context.seal("v-other", "content", b"github.com/agora/moved").unwrap(),
-        context.seal(&id, "content", &[0xff, 0xfe]).unwrap(),
-        context.seal(&id, "content", b"h1.0123abcd.not-a-project").unwrap(),
-        context.seal(&id, "content", b"github.com/agora/a b\n").unwrap(),
+        seal("v-other", "github.com/agora/moved"),
+        seal(&id, "h1.0123abcd.not-a-repo"),
+        seal(&id, "github.com/agora/a b\n"),
     ];
     {
         let mut relay = world.relay.lock().unwrap();
@@ -1661,62 +1639,62 @@ async fn a_damaged_directory_entry_is_skipped() {
         }
     }
     let directory = Directory::load(&world.vault(&world.device)).await.unwrap();
-    assert_eq!(directory.known(), [ATEM_PROJECT, ELSEWHERE], "the rest still reads");
-    assert_eq!(directory.damaged, [(id.clone(), 5)], "the plain one is never read, and not counted");
+    assert_eq!(directory.known(), [ATEM_REPO, ELSEWHERE], "the rest still reads");
+    assert_eq!(directory.damaged, [(id.clone(), 4)], "the plain one is never read, and not counted");
     // Its names still name the rows.
     world.sync_with_directory(&world.device, &world.store, "home", None).await;
-    assert_eq!(world.store.get_memory("mem-elsewhere").unwrap().unwrap().project, ELSEWHERE);
+    assert_eq!(world.store.get_memory("mem-elsewhere").unwrap().unwrap().scope, Scope::Repo(ELSEWHERE.into()));
 }
 
-/// Replacing an unresolved fact pushes its successor with the project hash
-/// it came with, never hashed again: the device that knows the project
-/// reads it under its name.
+/// Replacing a fact whose repo this device can't name pushes its successor
+/// with the repo hash it came with, never hashed again: the device that
+/// knows the repo reads it under its name.
 #[tokio::test]
-async fn a_push_after_pulling_an_unresolved_fact_keeps_its_project_hash() {
+async fn a_push_after_pulling_a_fact_without_a_repo_name_keeps_its_hash() {
     let world = Elsewhere::new().await;
-    world.sync_in(ATEM_PROJECT).await;
+    world.sync_in(ATEM_REPO).await;
     let old = world.store.get_memory("mem-elsewhere").unwrap().expect("kept");
-    let hash = old.project.clone();
+    let hash = old.scope.id().to_string();
     let new_id = crate::memory::sync::replace_memory(&world.store, &old, "elsewhere deploys on mondays", None, "cli", "this-mac").unwrap();
-    let outcome = world.sync_in(ATEM_PROJECT).await;
+    let outcome = world.sync_in(ATEM_REPO).await;
     assert!(!outcome.relay_error, "{:?}", outcome.notes);
     assert_eq!(outcome.pushed, 2, "the successor and the invalidation");
     {
         let relay = world.relay.lock().unwrap();
         let added = relay.memories.iter().find(|row| row.id == new_id).unwrap();
-        assert_eq!(added.project, hash, "the hash goes back as it came");
+        assert_eq!(added.scope.repo(), hash, "the hash goes back as it came");
         let replaced = relay.memories.iter().find(|row| row.id == "mem-elsewhere").unwrap();
-        assert_eq!(replaced.project, hash);
+        assert_eq!(replaced.scope.repo(), hash);
         assert_eq!(replaced.superseded_by.as_deref(), Some(new_id.as_str()));
     }
     let (theirs, _) = clients(&world.base, &world.other);
     let pulled = theirs.pull_memories(0).await.unwrap();
     let new = pulled.iter().find(|row| row.id == new_id).unwrap();
-    assert_eq!((new.project.as_str(), new.content.as_str()), (ELSEWHERE, "elsewhere deploys on mondays"));
-    assert!(world.store.get_memory(&new_id).unwrap().unwrap().has_unresolved_project(), "still unresolved here");
-    assert!(!world.applied(ATEM_PROJECT).contains("mondays"));
+    assert_eq!((&new.scope, new.content.as_str()), (&Scope::Repo(ELSEWHERE.into()), "elsewhere deploys on mondays"));
+    assert!(world.store.get_memory(&new_id).unwrap().unwrap().scope.is_unnamed(), "still without a name here");
+    assert!(!world.applied(ATEM_REPO).contains("mondays"));
 }
 
-/// A replacement queued while its fact was unresolved goes out under the
+/// A replacement queued while its fact's repo had no name goes out under the
 /// name this device learned since: here hashed under the new key after a
 /// rotation, never as the old key's hash nobody can name any more.
 #[tokio::test]
-async fn a_replacement_queued_while_unresolved_goes_out_under_the_name_learned_since() {
+async fn a_replacement_queued_without_a_repo_name_goes_out_under_the_name_learned_since() {
     let mut world = Elsewhere::new().await;
-    world.sync_in(ATEM_PROJECT).await;
+    world.sync_in(ATEM_REPO).await;
     let old = world.store.get_memory("mem-elsewhere").unwrap().expect("kept");
     let new_id = crate::memory::sync::replace_memory(&world.store, &old, "elsewhere deploys on mondays", None, "cli", "this-mac").unwrap();
-    world.context(&world.device).wire_project(ELSEWHERE).unwrap();
+    world.context(&world.device).row_scopes(vec![Scope::Repo(ELSEWHERE.into())]).unwrap();
     world.rotate().await;
-    let outcome = world.sync_in(ATEM_PROJECT).await;
+    let outcome = world.sync_in(ATEM_REPO).await;
     assert!(!outcome.relay_error, "{:?}", outcome.notes);
     let added = world.relay.lock().unwrap().memories.iter().find(|row| row.id == new_id).cloned().unwrap();
-    assert!(added.project.starts_with(&format!("h1.{NEW_KID}.")), "{}", added.project);
+    assert!(added.is_under(NEW_KID), "{added:?}");
     let (theirs, _) = clients(&world.base, &world.other);
     let pulled = theirs.pull_memories(0).await.unwrap();
     let new = pulled.iter().find(|row| row.id == new_id).unwrap();
-    assert_eq!((new.project.as_str(), new.content.as_str()), (ELSEWHERE, "elsewhere deploys on mondays"));
-    assert_eq!(world.store.get_memory(&new_id).unwrap().unwrap().project, ELSEWHERE);
+    assert_eq!((&new.scope, new.content.as_str()), (&Scope::Repo(ELSEWHERE.into()), "elsewhere deploys on mondays"));
+    assert_eq!(world.store.get_memory(&new_id).unwrap().unwrap().scope, Scope::Repo(ELSEWHERE.into()));
 }
 
 /// Counts the `Crypt` requests that reach the agent.
@@ -1735,20 +1713,7 @@ impl CredAgentApi for CountingAgent {
 }
 
 fn numbered(n: usize) -> Memory {
-    let content = format!("fact number {n}");
-    Memory {
-        id: format!("mem-{n}"),
-        scope: Scope::Project,
-        project: "github.com/agora/atem".into(),
-        content_hash: content_hash(&content),
-        content,
-        confidence: "high".into(),
-        source_agent: "test".into(),
-        source_machine: "mac".into(),
-        created_at: 1,
-        seq: n as i64 + 1,
-        ..Memory::default()
-    }
+    fact(&format!("mem-{n}"), Scope::Repo(ATEM_REPO.into()), &format!("fact number {n}"), n as i64 + 1)
 }
 
 #[tokio::test]
@@ -1759,11 +1724,10 @@ async fn a_full_pull_and_push_are_one_agent_round_trip_each() {
     let counting = Arc::new(CountingAgent { inner: device.agent.clone(), crypts: AtomicUsize::new(0) });
     let context = EncryptionContext::for_astation_with(ASTATION, &device.paths, counting.clone()).unwrap();
     let plain: Vec<Memory> = (0..200).map(numbered).collect();
-    let sealed = context.encrypt_memories(plain.clone()).unwrap();
+    let sealed = context.seal_memories(plain.clone()).unwrap();
     assert_eq!(counting.crypts.load(Ordering::SeqCst), 1, "200 memories encrypt in one request");
 
-    let mut relay = RelayState::seeded();
-    relay.memories = sealed;
+    let relay = RelayState { memories: sealed, ..RelayState::empty() };
     let base = stub_relay(Arc::new(Mutex::new(relay))).await;
     let knowledge = KnowledgeClient::new(base, "atem-1".into(), "session-1".into(), ASTATION.into())
         .with_encryption(device.paths.clone(), counting.clone());
@@ -1773,7 +1737,7 @@ async fn a_full_pull_and_push_are_one_agent_round_trip_each() {
         pulled.iter().map(|memory| memory.content.as_str()).collect::<Vec<_>>(),
         plain.iter().map(|memory| memory.content.as_str()).collect::<Vec<_>>()
     );
-    assert!(pulled.iter().all(|memory| memory.project == "github.com/agora/atem"));
+    assert!(pulled.iter().all(|memory| memory.scope == Scope::Repo(ATEM_REPO.into())));
     assert_eq!(counting.crypts.load(Ordering::SeqCst), 1, "a 200-memory page opens in one request");
 
     counting.crypts.store(0, Ordering::SeqCst);
@@ -1790,7 +1754,7 @@ fn a_copied_config_directory_yields_no_k() {
     device.set_key(EncryptionMode::On, OLD_KID, [42; 32]);
     EncryptionContext::for_astation_with(ASTATION, &device.paths, device.agent.clone())
         .unwrap()
-        .wire_project("github.com/agora/atem")
+        .row_scopes(vec![Scope::Repo(ATEM_REPO.into())])
         .unwrap();
     let copy = tempfile::tempdir().unwrap();
     let paths = CredPaths::in_dir(copy.path());
@@ -1806,7 +1770,7 @@ fn a_copied_config_directory_yields_no_k() {
             std::fs::copy(entry.path(), paths.dir.join(entry.file_name())).unwrap();
         }
     }
-    assert!(paths.device_keys_sealed.exists() && paths.project_names.exists() && paths.trust.exists());
+    assert!(paths.device_keys_sealed.exists() && paths.repo_names.exists() && paths.trust.exists());
     assert!(!paths.device_keys.exists());
     // No file holds K in any encoding.
     let k = [42u8; 32];
@@ -1823,8 +1787,13 @@ fn a_copied_config_directory_yields_no_k() {
     assert!(!agent.status().unwrap().unlocked);
     let context = EncryptionContext::for_astation_with(ASTATION, &paths, agent.clone()).unwrap();
     assert_eq!(context.mode, EncryptionMode::On);
-    assert!(format!("{:#}", context.seal("mem", "content", b"x").unwrap_err()).contains("atem cred unlock"));
-    assert!(error_of(agent.crypt(ASTATION, vec![CryptOp::keyed_hash(b"x")])).contains("atem cred unlock"));
+    assert!(format!("{:#}", context.seal_vault(&[("v", VaultField::Entry, "x")]).unwrap_err()).contains("atem cred unlock"));
+    assert!(error_of(agent.crypt(ASTATION, vec![repo_op(ATEM_REPO, None)])).contains("atem cred unlock"));
+}
+
+/// `texts` as entries of one vault.
+fn entries(texts: &[String]) -> Vec<(&str, VaultField, &str)> {
+    texts.iter().map(|text| ("v", VaultField::Entry, text.as_str())).collect()
 }
 
 #[test]
@@ -1834,81 +1803,53 @@ fn big_batches_split_and_keep_their_order() {
     device.set_key(EncryptionMode::On, OLD_KID, [7; 32]);
     let counting = Arc::new(CountingAgent { inner: device.agent.clone(), crypts: AtomicUsize::new(0) });
     let context = EncryptionContext::for_astation_with(ASTATION, &device.paths, counting.clone()).unwrap();
-    // Over the operation budget: 1500 fields go in two requests.
-    let plain: Vec<Vec<u8>> = (0..1500).map(|n| format!("field {n}").into_bytes()).collect();
-    let items: Vec<(&str, &str, &[u8])> = plain.iter().map(|bytes| ("v", "content", bytes.as_slice())).collect();
-    let sealed = context.seal_many(&items).unwrap();
-    assert_eq!(counting.crypts.load(Ordering::SeqCst), 2);
-    // Over the byte budget: three fields of 900 KiB go one per request.
-    counting.crypts.store(0, Ordering::SeqCst);
-    let big: Vec<Vec<u8>> = (0..3u8).map(|n| vec![n; 900 << 10]).collect();
-    let items: Vec<(&str, &str, &[u8])> = big.iter().map(|bytes| ("v", "content", bytes.as_slice())).collect();
-    let sealed_big = context.seal_many(&items).unwrap();
-    assert_eq!(counting.crypts.load(Ordering::SeqCst), 3);
-    let opened = context.open_many(&sealed.iter().map(|value| ("v", "content", value.as_str())).collect::<Vec<_>>()).unwrap();
-    assert_eq!(opened, plain);
-    let opened = context.open_many(&sealed_big.iter().map(|value| ("v", "content", value.as_str())).collect::<Vec<_>>()).unwrap();
-    assert_eq!(opened, big);
+    // Over the operation budget: 1500 texts go in two requests. Over the
+    // byte budget: three of 900 KiB go one per request.
+    let many: Vec<String> = (0..1500).map(|n| format!("text {n}")).collect();
+    let big: Vec<String> = ["a", "b", "c"].iter().map(|text| text.repeat(900 << 10)).collect();
+    for (plain, requests) in [(many, 2), (big, 3)] {
+        counting.crypts.store(0, Ordering::SeqCst);
+        let sealed = context.seal_vault(&entries(&plain)).unwrap();
+        assert_eq!(counting.crypts.load(Ordering::SeqCst), requests);
+        let opened: Vec<String> = context.open_vault(&entries(&sealed)).unwrap().into_iter().flatten().collect();
+        assert!(opened == plain);
+    }
 }
 
 #[test]
-fn a_field_too_big_for_one_agent_request_fails_before_any_request() {
+fn a_row_too_big_for_one_agent_request_fails_before_any_request() {
     let directory = tempfile::tempdir().unwrap();
     let mut device = UnlockedDevice::new(directory.path());
     device.set_key(EncryptionMode::On, OLD_KID, [7; 32]);
     let counting = Arc::new(CountingAgent { inner: device.agent.clone(), crypts: AtomicUsize::new(0) });
     let context = EncryptionContext::for_astation_with(ASTATION, &device.paths, counting.clone()).unwrap();
-    let huge = vec![1u8; 5 << 20];
-    let small = b"small".to_vec();
-    let Err(error) = context.seal_many(&[("v", "content", small.as_slice()), ("v", "content", huge.as_slice())]) else {
-        panic!("a 5 MiB field must be refused");
-    };
-    let error = format!("{error:#}");
-    assert!(error.contains(&format!("a field is too large to encrypt ({} bytes)", huge.len())), "{error}");
+    let huge = "x".repeat(5 << 20);
+    let error = context.seal_vault(&[("v", VaultField::Entry, "small"), ("v", VaultField::Entry, &huge)]).unwrap_err();
+    assert!(format!("{error:#}").contains("a row is too large to encrypt ("), "{error:#}");
     assert_eq!(counting.crypts.load(Ordering::SeqCst), 0, "nothing is sent");
     // The largest skill still fits in one request.
     let skill = vec![2u8; crate::memory::skills_fs::MAX_SKILL_BYTES];
-    assert_eq!(context.seal_many(&[("v", "content", skill.as_slice())]).unwrap().len(), 1);
+    assert_eq!(context.seal_skills(vec![skill_with("big", Scope::Global, &[("SKILL.md", &skill)], 0)]).unwrap().len(), 1);
+    assert_eq!(counting.crypts.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
 async fn a_pushed_memory_reads_back_by_its_seq() {
     use crate::memory::sync::push_memory_and_read_back;
     let directory = tempfile::tempdir().unwrap();
-    // Plain on the tests' plain baseline (K rotation v2: a verified host is
-    // never plain, an unverified device syncs nothing), sealed on a
-    // verified one once migrated.
-    let plain = UnlockedDevice::new(&directory.path().join("plain"));
-    let mut device = UnlockedDevice::new(&directory.path().join("sealed"));
-    let relay = Arc::new(Mutex::new(RelayState::seeded()));
-    let base = stub_relay(relay.clone()).await;
-    for encrypted in [false, true] {
-        let device = if encrypted {
-            device.set_key(EncryptionMode::Enabling, OLD_KID, [7; 32]);
-            clients(&base, &device).0.migrate_encryption(&[]).await.unwrap();
-            &device
-        } else {
-            &plain
-        };
-        let client = if encrypted {
-            clients(&base, device).0
-        } else {
-            clients(&base, device)
-                .0
-                .plain_for_test(device.paths.clone())
-        };
-        let memory = Memory { id: format!("mem_{}", if encrypted { "12345678" } else { "f00dbabe" }),
-            content: format!("Exact  bytes with a newline\n{encrypted}"), scope: Scope::Global,
-            content_hash: content_hash(&format!("Exact  bytes with a newline\n{encrypted}")), ..Default::default() };
-        let snapshot = push_memory_and_read_back(&client, &memory).await.unwrap();
-        assert_eq!(snapshot.text, memory.content);
-        assert_eq!(snapshot.digest, atem_client::session::host_work::digest(memory.content.as_bytes()));
-        let mut alias = memory.clone();
-        alias.id.push_str("abcd");
-        let canonical = push_memory_and_read_back(&client, &alias).await.unwrap();
-        assert_eq!(canonical.id, memory.id);
-        assert_eq!(canonical.version, snapshot.version);
-    }
+    let mut device = UnlockedDevice::new(directory.path());
+    device.set_key(EncryptionMode::On, OLD_KID, [7; 32]);
+    let base = stub_relay(Arc::new(Mutex::new(RelayState::empty()))).await;
+    let (client, _) = clients(&base, &device);
+    let memory = fact("mem_12345678", Scope::Global, "Exact  bytes with a newline\n", 0);
+    let snapshot = push_memory_and_read_back(&client, &memory).await.unwrap();
+    assert_eq!(snapshot.text, memory.content);
+    assert_eq!(snapshot.digest, atem_client::session::host_work::digest(memory.content.as_bytes()));
+    let mut alias = memory.clone();
+    alias.id.push_str("abcd");
+    let canonical = push_memory_and_read_back(&client, &alias).await.unwrap();
+    assert_eq!(canonical.id, memory.id);
+    assert_eq!(canonical.version, snapshot.version);
 }
 
 /// A device whose verification goes syncs nothing from then on (one gate,
@@ -1920,12 +1861,11 @@ async fn a_sync_that_starts_encrypting_never_takes_plain_text_after() {
     let directory = tempfile::tempdir().unwrap();
     let mut device = UnlockedDevice::new(directory.path());
     device.set_key(EncryptionMode::On, OLD_KID, [7; 32]);
-    let state = Arc::new(Mutex::new(RelayState::seeded()));
-    let base = stub_relay(state).await;
+    let base = stub_relay(Arc::new(Mutex::new(RelayState::empty()))).await;
     let (knowledge, _) = clients(&base, &device);
     let sync = knowledge.for_sync().await;
     // This device's verification goes: no context any more.
-    device.plain();
+    device.unverify();
     for client in [&sync, &knowledge] {
         let error = client.pull_memories(0).await.unwrap_err().to_string();
         assert!(

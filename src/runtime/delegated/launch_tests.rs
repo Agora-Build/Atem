@@ -15,28 +15,15 @@ use crate::session_protocol::membership::ListState;
 const HOUR_MS: u64 = 3_600_000;
 
 /// `runtime.toml`: the rig's profile `p` (at `revision`), which the phone
-/// may launch too, its routes `r` (`local`) and `rm` (the phone).
+/// may launch too.
 fn phone_toml(root: &Path, revision: u64) -> String {
     format!(
         r#"{head}
-[collab]
-send = true
 [[profiles]]
 id = "p"
 revision = {revision}
 label = "p"
 provider = "claude"
-principals = ["member:owner", "{PHONE}"]
-[[routes]]
-id = "r"
-revision = 1
-profile_id = "p"
-principals = ["local"]
-[[routes]]
-id = "rm"
-revision = 1
-profile_id = "p"
-principals = ["{PHONE}"]
 "#,
         head = rig_toml_head(root)
     )
@@ -50,7 +37,7 @@ fn configure(rig: &mut LocalRig, root: &Path, text: &str) {
     let path = root.join("runtime.toml");
     std::fs::write(&path, text).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    rig.bridge.work.config = Config::load(root).unwrap();
+    rig.bridge.work.config = Config::loaded(root);
 }
 
 /// The rig as a delegated host the phone may launch on (see `delegated`),
@@ -67,6 +54,7 @@ fn launch_host(rig: &mut LocalRig, root: &Path, os: &ManualOs, gate: bool) -> (A
 fn phone_launch(rig: &mut LocalRig, phone: &Authority, ms: u64) -> String {
     let request_id = uuid::Uuid::new_v4().to_string();
     let req = hw::Request::Launch {
+        project_id: None,
         v: 1,
         id: uuid::Uuid::new_v4().to_string(),
         host: rig.bridge.work_host(),
@@ -120,6 +108,7 @@ fn verdict(rig: &LocalRig, id: &str) -> LaunchVerdict {
 /// The worker request a launch is spawned with.
 fn spawn_request(launch: &RemoteLaunch) -> SpawnRequest {
     SpawnRequest {
+        project_id: None,
         model: None,
         models: Vec::new(),
         session_id: SessionId::parse(&launch.session_id).unwrap(),
@@ -359,7 +348,7 @@ fn a_clearable_reason_waits_then_expired_before_the_spawn() {
 /// Design I.4.3, "Launches": a reason that can't clear ends a delegated
 /// launch `failed` at once with the event's detail, nothing spawned: the
 /// sender revoked or removed (`sender revoked`), narrowed off `launch`
-/// (`sender's authorization narrowed`), its profile changed (`route
+/// (`sender's authorization narrowed`), its profile changed (`profile
 /// changed`). Never `outcome_unknown`, also when the reason arrives after
 /// the launch was handed out: its check at the spawn boundary fails it.
 #[test]
@@ -403,7 +392,7 @@ fn an_unclearable_reason_fails_at_once_never_outcome_unknown() {
         let id = phone_launch(&mut rig, &phone, 60_000);
         configure(&mut rig, root, &phone_toml(root, 2));
         assert!(handed(&mut rig).is_empty());
-        failed_with(&rig, &id, details::ROUTE_CHANGED);
+        failed_with(&rig, &id, details::PROFILE_CHANGED);
         configure(&mut rig, root, &phone_toml(root, 1));
         // Handed out, then revoked before its spawn: the check fails it
         // there, nothing spawned, and the launch is `failed`.
@@ -431,10 +420,10 @@ fn an_unclearable_reason_fails_at_once_never_outcome_unknown() {
         std::fs::write(root.join("runtime.toml"), phone_toml(root, 2)).unwrap();
         assert_eq!(
             launches[0].check.as_ref().unwrap()(),
-            PreSpawn::Fail(details::ROUTE_CHANGED)
+            PreSpawn::Fail(details::PROFILE_CHANGED)
         );
         assert!(spawn(&mut rig, root, &launches[0]).await.is_some());
-        failed_with(&rig, &id, details::ROUTE_CHANGED);
+        failed_with(&rig, &id, details::PROFILE_CHANGED);
         // So does its workspace, changed before its spawn (review M4):
         // another directory in its place.
         configure(&mut rig, root, &phone_toml(root, 1));
@@ -446,11 +435,11 @@ fn an_unclearable_reason_fails_at_once_never_outcome_unknown() {
         std::fs::create_dir(root.join("project")).unwrap();
         assert_eq!(
             launches[0].check.as_ref().unwrap()(),
-            PreSpawn::Fail(details::ROUTE_CHANGED)
+            PreSpawn::Fail(details::PROFILE_CHANGED)
         );
         assert!(!(launches[0].guard)());
         assert!(spawn(&mut rig, root, &launches[0]).await.is_some());
-        failed_with(&rig, &id, details::ROUTE_CHANGED);
+        failed_with(&rig, &id, details::PROFILE_CHANGED);
         assert_eq!(rig.sessions.len(), 1, "nothing spawned");
     });
 }
@@ -524,51 +513,34 @@ fn a_receipt_database_fault_still_fences_outcome_unknown() {
     });
 }
 
-/// Hosting §5, unchanged for delegated launches: hosting switched off
-/// (`enabled = false` in a file that loads) and a halted session journal
-/// alone (the device list usable) fence a delegated launch not yet started
-/// (`outcome_unknown`), and hosting on again doesn't revive it; a file that
-/// doesn't load is waited out, in the queue and at the spawn boundary
-/// (nothing spawned yet), the launch starting once it loads.
+/// Hosting §5, unchanged for delegated launches: a device list that
+/// stopped opening and a halted session journal alone (the device list
+/// usable) fence a delegated launch not yet started (`outcome_unknown`),
+/// and the list opening again doesn't revive it. A `runtime.toml` that
+/// isn't TOML holds nothing back: what was last loaded stays in use, in
+/// the queue and at the spawn boundary, and the launch starts.
 #[test]
-fn hosting_off_and_a_halted_journal_alone_still_fence_a_delegated_launch() {
+fn no_list_and_a_halted_journal_alone_still_fence_a_delegated_launch() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let (phone, _) = launch_host(&mut rig, root, &os, true);
-        // A file that doesn't load: it waits, never fenced.
+        // A file that isn't TOML: what was last loaded stays in use, and
+        // the launch starts.
         let id = phone_launch(&mut rig, &phone, 60_000);
-        let good = rig.bridge.work.config.clone();
-        rig.bridge.work.config = Config::default();
-        rig.bridge.work.config_problem = Some("expected a table".into());
-        for _ in 0..3 {
-            assert!(rig.bridge.take_remote_launches().is_empty(), "held");
-        }
-        assert!(rig.bridge.work.pending[&id].permit.load(Ordering::SeqCst));
-        rig.bridge.work.config = good.clone();
-        rig.bridge.work.config_problem = None;
-        let launches = handed(&mut rig);
-        assert_eq!(launches.len(), 1);
-        // Handed out, the file stops loading before the spawn: nothing is
-        // spawned yet, so it waits there too, handed back.
         std::fs::write(root.join("runtime.toml"), "not = [valid").unwrap();
-        let error = spawn(&mut rig, root, &launches[0])
-            .await
-            .expect("not spawned");
-        assert_eq!(error.downcast_ref::<NotSpawned>(), Some(&NotSpawned::Wait));
-        assert_eq!(launch_state(&rig, &id), LaunchState::Starting);
-        configure(&mut rig, root, &phone_toml(root, 1));
         let launches = handed(&mut rig);
         assert_eq!(launches.len(), 1);
         assert!(spawn(&mut rig, root, &launches[0]).await.is_none());
         assert_eq!(launch_state(&rig, &id), LaunchState::Started);
-        // Hosting switched off: fenced, never revived.
+        configure(&mut rig, root, &phone_toml(root, 1));
+        // The device list stops opening: fenced, never revived.
         let id = phone_launch(&mut rig, &phone, 60_000);
-        rig.bridge.work.config.enabled = false;
+        rig.list_fails();
         let launches = rig.bridge.take_remote_launches();
         assert_eq!(launches.len(), 1, "released to fail, never held");
         assert!(!rig.bridge.work.pending[&id].permit.load(Ordering::SeqCst));
-        rig.bridge.work.config = good;
+        rig.list_opens();
         assert_eq!(launches[0].check.as_ref().unwrap()(), PreSpawn::Fence);
         assert!(spawn(&mut rig, root, &launches[0]).await.is_some());
         assert_eq!(launch_state(&rig, &id), LaunchState::OutcomeUnknown);
@@ -592,13 +564,13 @@ fn hosting_off_and_a_halted_journal_alone_still_fence_a_delegated_launch() {
     });
 }
 
-/// V1 senders keep hosting §5's rules: the `host_launch` of a service no
-/// feed covers is v1's (no check, no delegated record), so its sender's
-/// absent channel fences it at once and it is handed out to fail at its
-/// guard, `outcome_unknown`; its stored record has v1's fields only, and its
+/// The `host_launch` of a service no feed covers is guarded by its sender's
+/// channel (hosting §5): no check at the spawn boundary, no admission on its
+/// record. Its sender's absent channel fences it at once, and it is handed
+/// out to fail at its guard, `outcome_unknown`; its stored record has its
 /// workspace and sign-in report (designs/agent-auth.md §3).
 #[test]
-fn v1_launches_unchanged() {
+fn an_uncovered_services_launch_is_guarded_by_its_channel() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
@@ -613,7 +585,8 @@ fn v1_launches_unchanged() {
         );
         // The rig's profile `p`, which the bot may launch.
         configure(&mut rig, root, &phone_toml(root, 1).replace(PHONE, BOT));
-        let id = uncovered(&mut rig, |rig| phone_launch(rig, &s.bot, 60_000));
+        rig.bridge.start_view().standings.clear();
+        let id = phone_launch(&mut rig, &s.bot, 60_000);
         assert!(rig.bridge.work.pending[&id].delegated.is_none());
         let launches = rig.bridge.take_remote_launches();
         assert_eq!(launches.len(), 1, "fenced: no channel of its sender");
@@ -621,11 +594,7 @@ fn v1_launches_unchanged() {
         assert!(!rig.bridge.work.pending[&id].permit.load(Ordering::SeqCst));
         assert!(!(launches[0].guard)());
         let error = spawn(&mut rig, root, &launches[0]).await.expect("fenced");
-        assert_eq!(
-            error.to_string(),
-            "remote launch authorization changed",
-            "v1's refusal"
-        );
+        assert_eq!(error.to_string(), "remote launch authorization changed");
         assert_eq!(launch_state(&rig, &id), LaunchState::OutcomeUnknown);
         let stored: serde_json::Value = serde_json::from_str(
             &rig.bridge
@@ -711,36 +680,13 @@ fn a_launch_waits_without_a_reading_of_the_delegated_clock() {
     });
 }
 
-/// Design I.4.3 "As built" (Task 28 review m2(b)): a launch waiting out a
-/// `runtime.toml` that doesn't load still fails at its expiry on the
-/// delegated clock, `expired before the spawn`: nothing spawned, never
-/// `outcome_unknown`.
-#[test]
-fn the_expiry_fails_a_launch_waiting_out_an_invalid_file() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let os = ManualOs::at(host_now().wall_ms);
-        let (phone, _) = launch_host(&mut rig, root, &os, true);
-        let id = phone_launch(&mut rig, &phone, 60_000);
-        rig.bridge.work.config = Config::default();
-        rig.bridge.work.config_problem = Some("expected a table".into());
-        for _ in 0..3 {
-            assert!(handed(&mut rig).is_empty(), "waits out the file");
-        }
-        assert_eq!(launch_state(&rig, &id), LaunchState::Starting);
-        os.pass(120_000);
-        assert!(handed(&mut rig).is_empty());
-        failed_with(&rig, &id, details::EXPIRED_BEFORE_THE_SPAWN);
-        assert_eq!(rig.sessions.len(), 1, "nothing spawned");
-    });
-}
-
 /// PR 11 (PR 8's launches under PR 10's ruling T32b): while the control
-/// state doesn't read, a covered service's class can't be decided, so its
-/// `host_launch` is `busy` before anything is stored, as its `work_enqueue`
-/// is: never a v1 launch (fenced by its channel, not checked at the spawn
-/// boundary), never `starting`. Once the state reads again (repaired, then
-/// a restart) the same service's launch is a delegated one.
+/// state doesn't read, whether a feed covers a service can't be decided, so
+/// its `host_launch` is `busy` before anything is stored, as its
+/// `work_enqueue` is: never one of a service no feed covers (fenced by its
+/// channel, not checked at the spawn boundary), never `starting`. Once the
+/// state reads again (repaired, then a restart) the same service's launch is
+/// checked at the spawn boundary.
 #[test]
 fn a_damaged_control_state_makes_a_services_launch_busy_storing_nothing() {
     use crate::runtime::delegated::feeds::Feeds;
@@ -779,6 +725,7 @@ fn a_damaged_control_state_makes_a_services_launch_busy_storing_nothing() {
         let launch = |rig: &LocalRig| {
             let request_id = uuid::Uuid::new_v4().to_string();
             let req = hw::Request::Launch {
+                project_id: None,
                 v: 1,
                 id: uuid::Uuid::new_v4().to_string(),
                 host: rig.bridge.work_host(),
@@ -946,7 +893,7 @@ fn a_delegated_launch_over_a_channel_signs_in() {
         assert!(launch.after_sign_in);
         assert!(!rig.bridge.work.pending[&id].signing_in);
         let store = rig.bridge.work.store.as_ref().unwrap();
-        let stored = store.launch(&id).unwrap().unwrap().report.unwrap();
+        let stored = store.launch(&id).unwrap().unwrap().report;
         assert_eq!(stored.check, AuthCheck::Pending);
 
         // Another, revoked while it waits on its sign-in: failed at once.
@@ -967,10 +914,7 @@ fn a_delegated_launch_over_a_channel_signs_in() {
             record.status.detail.as_deref(),
             Some(details::SENDER_REVOKED)
         );
-        assert_eq!(
-            record.report.unwrap().refusal,
-            Some(Refusal::SignInCanceled)
-        );
+        assert_eq!(record.report.refusal, Some(Refusal::SignInCanceled));
     });
 }
 
@@ -1015,7 +959,7 @@ fn a_delegated_launch_signing_in_expires_on_the_delegated_clock() {
         passes(&mut rig, 1);
         assert_eq!(launch_state(&rig, &id), LaunchState::Failed);
         let record = store_launch(&rig, &id);
-        assert_eq!(record.report.unwrap().refusal, Some(Refusal::SignInExpired));
+        assert_eq!(record.report.refusal, Some(Refusal::SignInExpired));
         assert_eq!(rig.sessions.len(), 1, "nothing spawned");
     });
 }

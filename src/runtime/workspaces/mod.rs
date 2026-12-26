@@ -61,7 +61,7 @@
 //!   records under it are retired; nothing on disk is removed because a
 //!   record was retired (Git's worktree metadata included).
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use atem_client::session::workspace::{
     MAX_NAME_BYTES, MAX_ROOTS, RootPath, create_name_ok, is_project_key, is_repo_key,
     is_workspace_id, rel_path_ok, request_path_ok, root_ok,
@@ -287,7 +287,7 @@ pub fn make_dir(spot: &NewSpot) -> std::io::Result<(u64, u64)> {
     Ok((st.st_dev as u64, st.st_ino as u64))
 }
 
-/// The owner's workspace roots (`[workspaces] roots`).
+/// The owner's folders (`runtime.toml`'s `folders`): the workspace roots.
 #[derive(Clone, Debug)]
 pub struct Roots {
     roots: Vec<Root>,
@@ -440,15 +440,8 @@ impl Checker {
 /// would go unseen.
 fn private_gid(uid: u32) -> Option<u32> {
     use std::ffi::CStr;
-    let mut buf = vec![0 as libc::c_char; 16 * 1024];
-    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
-    let mut found: *mut libc::passwd = std::ptr::null_mut();
-    let rc = unsafe { libc::getpwuid_r(uid, &mut pwd, buf.as_mut_ptr(), buf.len(), &mut found) };
-    if rc != 0 || found.is_null() || pwd.pw_name.is_null() {
-        return None;
-    }
-    let user = unsafe { CStr::from_ptr(pwd.pw_name) }.to_bytes().to_vec();
-    let gid = pwd.pw_gid;
+    let account = crate::pty_open::account(uid)?;
+    let gid = account.gid;
     // A group's entry lists its members: grow the buffer while it's short.
     let mut size = 16 * 1024;
     loop {
@@ -471,7 +464,7 @@ fn private_gid(uid: u32) -> Option<u32> {
             members.push(unsafe { CStr::from_ptr(*member) }.to_bytes());
             member = unsafe { member.add(1) };
         }
-        return is_private(name, &members, &user).then_some(gid);
+        return is_private(name, &members, account.name.as_bytes()).then_some(gid);
     }
 }
 
@@ -496,6 +489,7 @@ impl Roots {
     /// its directory (Claude Code reads each `CLAUDE.md` up to `/`), so a
     /// root under a sticky directory others write (`/tmp`) lets them put
     /// one above it.
+    #[cfg(test)]
     pub fn new(configured: &[String]) -> Result<Roots> {
         Self::checked(
             configured,
@@ -504,36 +498,69 @@ impl Roots {
         )
     }
 
+    /// [`Roots::usable`], the first folder that doesn't hold an error.
+    #[cfg(test)]
     fn checked(configured: &[String], home: Option<&Path>, checker: Checker) -> Result<Roots> {
-        if configured.len() > MAX_ROOTS {
-            bail!("at most {MAX_ROOTS} workspace roots");
+        let (roots, skipped) = Self::checked_each(configured, home, checker);
+        match skipped.first() {
+            Some((i, why)) => anyhow::bail!("workspace root {:?}: {why}", configured[*i]),
+            None => Ok(roots),
         }
-        let mut roots = Vec::with_capacity(configured.len());
-        let mut chains = Vec::with_capacity(configured.len());
-        for root in configured {
-            let dir = expand(root, home)
-                .map_err(|why| anyhow::anyhow!("workspace root {root:?}: {why}"))?;
-            let chain = checker.root_chain(&dir).map_err(|(refusal, at)| {
-                anyhow::anyhow!(
-                    "workspace root {root:?}: {} ({})",
-                    refusal.detail(),
-                    at.display()
-                )
-            })?;
-            chains.push(chain);
-            roots.push(Root {
-                configured: root.clone(),
-                dir,
-            });
+    }
+
+    /// The folders of `configured` that hold, in order, each checked as
+    /// above; and those that don't, each with its index in `configured`
+    /// and why. One folder's failure skips that folder alone
+    /// (`runtime.toml`'s `folders`: a bad entry is skipped whole). Of two
+    /// that overlap, the later is the one skipped; so are those past the
+    /// first [`MAX_ROOTS`] that hold.
+    pub fn usable(configured: &[String]) -> (Roots, Vec<(usize, String)>) {
+        Self::checked_each(
+            configured,
+            dirs::home_dir().as_deref(),
+            Checker::this_user(),
+        )
+    }
+
+    fn checked_each(
+        configured: &[String],
+        home: Option<&Path>,
+        checker: Checker,
+    ) -> (Roots, Vec<(usize, String)>) {
+        let mut roots: Vec<Root> = Vec::new();
+        let mut chains: Vec<Vec<DirId>> = Vec::new();
+        let mut skipped = Vec::new();
+        for (i, root) in configured.iter().enumerate() {
+            let why = if roots.len() == MAX_ROOTS {
+                Err(format!("at most {MAX_ROOTS} folders"))
+            } else {
+                expand(root, home).map_err(str::to_owned).and_then(|dir| {
+                    let chain = checker.root_chain(&dir).map_err(|(refusal, at)| {
+                        format!("{} ({})", refusal.detail(), at.display())
+                    })?;
+                    chains.push(chain);
+                    let other = overlap(&chains).map(|(a, _)| a);
+                    match other {
+                        Some(other) => {
+                            chains.pop();
+                            Err(format!(
+                                "it and {:?} overlap (one is, or is inside, the other)",
+                                roots[other].configured
+                            ))
+                        }
+                        None => Ok(dir),
+                    }
+                })
+            };
+            match why {
+                Ok(dir) => roots.push(Root {
+                    configured: root.clone(),
+                    dir,
+                }),
+                Err(why) => skipped.push((i, why)),
+            }
         }
-        if let Some((a, b)) = overlap(&chains) {
-            bail!(
-                "workspace roots {:?} and {:?} overlap (one is, or is inside, the other)",
-                roots[a].configured,
-                roots[b].configured
-            );
-        }
-        Ok(Roots { roots, checker })
+        (Roots { roots, checker }, skipped)
     }
 
     /// The roots as configured, in order (the first is the default spot).
@@ -728,6 +755,16 @@ impl Roots {
             }
         }
         None
+    }
+
+    /// Whether `dir` is one of the folders or below one, whatever symlinks
+    /// either is reached through.
+    pub fn hold(&self, dir: &Path) -> bool {
+        let canonical = |dir: &Path| std::fs::canonicalize(dir).ok();
+        canonical(dir).is_some_and(|dir| {
+            let mut roots = self.roots.iter().filter_map(|root| canonical(&root.dir));
+            roots.any(|root| dir.starts_with(root))
+        })
     }
 
     /// The root configured exactly as `root`.
@@ -925,7 +962,7 @@ pub const PROJECT_KEY_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KeyRead {
     /// Git answered: its repository's `origin`
-    /// ([`atem_client::project::project_key_of_remote`]), else
+    /// ([`atem_client::repo::repo_key_of_remote`]), else
     /// `local:<the repository root's folder name>`.
     Read(String),
     /// No `.git` from the directory up to its root (roots bound the
@@ -955,7 +992,7 @@ impl KeyRead {
     }
 }
 
-/// `at`'s project key, today's rule (`memory::project`) bounded by `at`'s
+/// `at`'s project key, today's rule (`memory::repo`) bounded by `at`'s
 /// root (ruling R10, [`KeyRead`]): its repository's `origin`, else
 /// `local:<the repository root's folder name>`, when a `.git` is on the
 /// way from it up to its root; `local:<its own folder name>` when none is;
@@ -989,7 +1026,7 @@ pub(crate) fn project_key_in(
     slots: Option<&git::Slots>,
 ) -> KeyRead {
     if !git_on_the_way_in(dir, path) {
-        let key = atem_client::project::local_project_key(&git::folder_name(dir));
+        let key = atem_client::repo::local_folder_key(&git::folder_name(dir));
         return match is_project_key(&key) {
             true => KeyRead::NoGit(key),
             false => KeyRead::Unknown,
@@ -1013,7 +1050,7 @@ pub(crate) fn project_key_in(
     }
     match git::run(dir, &["remote", "get-url", "origin"], left()) {
         Ok(url) => {
-            if let Some(key) = atem_client::project::project_key_of_remote(url.trim())
+            if let Some(key) = atem_client::repo::repo_key_of_remote(url.trim())
                 .filter(|key| is_project_key(key))
             {
                 return KeyRead::Read(key);
@@ -1032,7 +1069,7 @@ pub(crate) fn project_key_in(
     match git::run(dir, &["rev-parse", "--show-toplevel"], left()) {
         Ok(top) if !top.trim().is_empty() => {
             let key =
-                atem_client::project::local_project_key(&git::folder_name(Path::new(top.trim())));
+                atem_client::repo::local_folder_key(&git::folder_name(Path::new(top.trim())));
             match is_project_key(&key) {
                 true => KeyRead::Read(key),
                 false => KeyRead::Unknown,

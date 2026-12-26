@@ -54,6 +54,38 @@
     {
       "remote": "https://local:x/y",
       "key": null
+    },
+    {
+      "remote": "user:TOKEN@github.com/org/repo.git",
+      "key": null
+    },
+    {
+      "remote": "https://github.com/org/repo.git?x=1#frag",
+      "key": null
+    },
+    {
+      "remote": "https://host/org/repo@v1",
+      "key": null
+    },
+    {
+      "remote": "https://host/org/re:po",
+      "key": null
+    },
+    {
+      "remote": "https://host/org/repo?x=1",
+      "key": null
+    },
+    {
+      "remote": "https://host/org/repo#frag",
+      "key": null
+    },
+    {
+      "remote": "https://user:TOKEN@github.com/org/repo.git",
+      "key": "github.com/org/repo"
+    },
+    {
+      "remote": "https://user@github.com:8443/org/repo.git",
+      "key": "github.com/org/repo"
     }
   ],
   "field_seals": [
@@ -1263,6 +1295,46 @@
       "salt": "56950376de6bd5fcd7d3e0f8bc025475a544ed997728ec998d867f951f0c45c5",
       "repos": [
         "local:x/y"
+      ],
+      "code": "malformed",
+      "reason": "a repo key isn't canonical"
+    },
+    {
+      "name": "an_at_sign",
+      "project_id": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+      "salt": "56950376de6bd5fcd7d3e0f8bc025475a544ed997728ec998d867f951f0c45c5",
+      "repos": [
+        "github.com/agora-build/atem@v1"
+      ],
+      "code": "malformed",
+      "reason": "a repo key isn't canonical"
+    },
+    {
+      "name": "a_colon",
+      "project_id": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+      "salt": "56950376de6bd5fcd7d3e0f8bc025475a544ed997728ec998d867f951f0c45c5",
+      "repos": [
+        "github.com/agora-build/a:tem"
+      ],
+      "code": "malformed",
+      "reason": "a repo key isn't canonical"
+    },
+    {
+      "name": "a_question_mark",
+      "project_id": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+      "salt": "56950376de6bd5fcd7d3e0f8bc025475a544ed997728ec998d867f951f0c45c5",
+      "repos": [
+        "github.com/agora-build/atem?x=1"
+      ],
+      "code": "malformed",
+      "reason": "a repo key isn't canonical"
+    },
+    {
+      "name": "a_number_sign",
+      "project_id": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+      "salt": "56950376de6bd5fcd7d3e0f8bc025475a544ed997728ec998d867f951f0c45c5",
+      "repos": [
+        "github.com/agora-build/atem#frag"
       ],
       "code": "malformed",
       "reason": "a repo key isn't canonical"

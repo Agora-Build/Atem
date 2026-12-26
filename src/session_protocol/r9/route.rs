@@ -113,18 +113,32 @@ pub enum RouteState {
     Ready {
         id: RouteIdentity,
         key: Arc<HostKey>,
+        /// The device list is held at an action this build doesn't know
+        /// (designs/projects.md §8): the challenge is answered as usual,
+        /// and nothing is announced to the Station
+        /// ([`LinkRoute::announcement`]).
+        held: bool,
     },
 }
 
 impl RouteState {
-    /// The same answer (identity and key) as `other`.
+    /// The same answer (identity, key and hold) as `other`.
     pub fn same(&self, other: &RouteState) -> bool {
         match (self, other) {
             (RouteState::Starting, RouteState::Starting) => true,
             (RouteState::Off(a), RouteState::Off(b)) => a == b,
-            (RouteState::Ready { id: a, key: ka }, RouteState::Ready { id: b, key: kb }) => {
-                a == b && Arc::ptr_eq(ka, kb)
-            }
+            (
+                RouteState::Ready {
+                    id: a,
+                    key: ka,
+                    held: ha,
+                },
+                RouteState::Ready {
+                    id: b,
+                    key: kb,
+                    held: hb,
+                },
+            ) => a == b && Arc::ptr_eq(ka, kb) && ha == hb,
             _ => false,
         }
     }
@@ -168,7 +182,7 @@ struct RouteWho {
 impl RouteWho {
     fn of(state: &RouteState) -> Option<RouteWho> {
         use atem_client::KeyProvider;
-        let RouteState::Ready { id, key } = state else {
+        let RouteState::Ready { id, key, .. } = state else {
             return None;
         };
         Some(RouteWho {
@@ -523,7 +537,7 @@ impl LinkRoute {
             return None;
         }
         let (id, key) = match state {
-            RouteState::Ready { id, key } => (id, key),
+            RouteState::Ready { id, key, .. } => (id, key),
             RouteState::Off(why) => {
                 self.challenge_line(&format!("not answered: {why}"));
                 return None;
@@ -772,11 +786,21 @@ impl LinkRoute {
     /// `host.senders` and `host.native_mail` (designs/offline-tasks.md
     /// §2.4), which the Station takes only on a connection whose latest
     /// proof verified. Nothing after a refusal, a suspension or a reply the
-    /// route didn't count (a duplicate, an earlier proof's), and nothing on
-    /// a socket where this host's identity changed ([`LinkRoute::retired`]).
+    /// route didn't count (a duplicate, an earlier proof's), nothing on a
+    /// socket where this host's identity changed ([`LinkRoute::retired`]),
+    /// and nothing while the device list is held at an action this build
+    /// doesn't know (designs/projects.md §8: on the relay such a host only
+    /// fetches the device list and refuses every `hello`).
     pub fn announcement(&self, verdict: Option<&RouteResult>) -> Option<String> {
         use atem_client::host_features::{HOST_NATIVE_MAIL, HOST_SENDERS, HostFeatures};
         if self.retired() || !matches!(verdict, Some(RouteResult::Routed { .. })) {
+            return None;
+        }
+        let held = matches!(
+            *self.handle.lock().unwrap_or_else(|e| e.into_inner()),
+            RouteState::Ready { held: true, .. }
+        );
+        if held {
             return None;
         }
         HostFeatures::new(&[HOST_SENDERS, HOST_NATIVE_MAIL])
@@ -824,6 +848,7 @@ mod tests {
     /// `host-1` at `log`'s head, signing with `secret(seed)`.
     fn ready_with(log: &TestLog, seed: &str) -> RouteState {
         RouteState::Ready {
+            held: false,
             id: RouteIdentity {
                 account_id: "acct-1".into(),
                 genesis_hash: log.log.genesis_hash(),
@@ -1803,6 +1828,47 @@ mod tests {
         assert!(is_host_challenge(bad));
         assert_eq!(refused.answer_at(bad, at(0)), None);
         assert_eq!(refused.contact(), contact((0, 1), (0, 0, 0)));
+    }
+
+    /// Held at an action this build doesn't know (designs/projects.md §8):
+    /// the host still answers the relay's challenge, its proof at its
+    /// committed head, and its link is held routed on the `ok`; it
+    /// announces no `host_features`. The hold over (it ends only at a
+    /// start, so on a new link), that link's proof's `ok` is followed by
+    /// the announcement.
+    #[test]
+    fn a_held_list_still_proves_its_route_and_announces_nothing() {
+        let mut log = TestLog::genesis("acct-1", &secret("route astation"));
+        log.add_host("host-1", 1, &secret("route host"));
+        let head = log.log.head();
+        let t0 = Instant::now();
+        let at = |ms| after(t0, ms);
+        let RouteState::Ready { id, key, .. } = ready_with(&log, "route host") else {
+            unreachable!()
+        };
+        let state = |held| RouteState::Ready {
+            held,
+            id: id.clone(),
+            key: key.clone(),
+        };
+        let handle = new_handle();
+        set(&handle, state(true));
+        let mut relay = LinkRoute::new(handle.clone(), ROOM, "atem-x");
+        assert!(
+            relay.answer_at(&challenge_for(ROOM).1, at(0)).is_some(),
+            "a held host answers the challenge"
+        );
+        let verdict = relay.on_reply_at(&ok("host-1", head), at(1_000));
+        assert!(matches!(verdict, Some(RouteResult::Routed { .. })));
+        assert_eq!(relay.announcement(verdict.as_ref()), None, "held");
+        // The hold over (a build that knows the action read on): the host
+        // could answer all along, so the change asks for no reconnect, and
+        // the next link's proof is announced.
+        assert!(!set(&handle, state(false)));
+        let mut relay = LinkRoute::new(handle.clone(), ROOM, "atem-x");
+        assert!(relay.answer_at(&challenge_for(ROOM).1, at(0)).is_some());
+        let verdict = relay.on_reply_at(&ok("host-1", head), at(1_000));
+        assert!(relay.announcement(verdict.as_ref()).is_some());
     }
 
     /// #120 7428460136, designs/offline-tasks.md §2.4: one `host_features`

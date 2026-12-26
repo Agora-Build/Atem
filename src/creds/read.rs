@@ -12,47 +12,64 @@
 //!    under its lock) before anything from the directory is used.
 //! 2. This read's index grant at the directory's `index_kid` (none: exit
 //!    3), and the cred agent's `scope_hmac`s and `name_hmac`s under it.
-//! 3. The scopes in order (`Scope::read_order`: the project's, then
-//!    global), each decided from signed data only: a scope not in the
-//!    directory is passed over; one in it that this read's grants don't
-//!    hold at the pinned kid stops the read (exit 3, never a fallback);
-//!    a granted one's manifest must come (exit 1) and be exactly its pin
-//!    (exit 6), a manifest above the pin fetching the directory once more.
-//! 4. A name the manifest lists: its one row (exit 1 when it doesn't come),
-//!    exactly its manifest entry, then the cred agent opens the value under
-//!    this read's scope grant.
+//! 3. For a command, the list of names (`atem.names` in `global`, read as
+//!    any row is), which says what a word means and whether a credential
+//!    exists at all ([`Reader::find`], [`Reader::names`]).
+//! 4. The scopes in order (`Place::order`: the repo's, the project's, this
+//!    host's, then global), each decided from signed data only: a scope not
+//!    in the directory is passed over; one in it that this read's grants
+//!    don't hold at the pinned kid stops the read (exit 3, never a
+//!    fallback); a granted one's manifest must come (exit 1) and be exactly
+//!    its pin (exit 6), a manifest above the pin fetching the directory
+//!    once more.
+//! 5. A name the manifest lists: its one row (exit 1 when it doesn't come),
+//!    exactly its manifest entry, then the cred agent opens it under this
+//!    read's scope grant and answers by its kind (a kind that isn't its
+//!    reference's is refused, exit 6). A row kept to other sessions than
+//!    the caller's is passed over as if it weren't there.
 //!
 //! The manifests the order may need are asked in one `POST read` (manifest
-//! only: no fetch logged), up to the first scope not granted; a value is
-//! fetched only for the name and scope the read returns.
+//! only: no fetch logged), up to the first scope not granted; a row is
+//! fetched only for the list of names and the name and scope the read
+//! returns.
 use std::collections::BTreeMap;
 
 use atem_client::credentials::base_url::{
     DEFAULT_OPENAI_BASE_URL, DEFAULT_UPSTREAM, base_url_ok, key_ok,
 };
+use atem_client::credentials::list::Entry;
+use atem_client::credentials::names::NAMES_LIST;
 use atem_client::credentials::read::{
     ManifestPin, PinnedManifest, ReadGrants, Signed, VerifiedDirectory, check_directory,
     check_manifest, check_row,
 };
 use atem_client::credentials::statements::Row;
-use atem_client::credentials::value::{C1, ct_hash};
-use atem_client::credentials::verify::{Device, VerifiedGrant, verify_grant, verify_row};
-use atem_client::credentials::{CredResult, Floor, Refusal, RefusalClass, Scope};
+use atem_client::credentials::verify::{Device, VerifiedGrant, verify_grant};
+use atem_client::credentials::{Floor, NamesList, Reference, Refusal, RefusalClass, Scope};
 use atem_client::encoding::Hash32;
 use atem_client::membership::Membership;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use zeroize::Zeroizing;
 
+use super::names::{self, HostDefault};
+use super::place::Words;
 use super::station::{CredStation, RowView, StationError};
-use crate::memory::cred_agent::CredAgentApi;
-use crate::memory::cred_keys::{CRED_LOCKED, Coded, CredNameRow, CredScope, LIST_UNAVAILABLE};
+use crate::memory::cred_agent::{CredAgentApi, Request};
+use crate::memory::cred_keys::{
+    CRED_LOCKED, Coded, CredRow, CredScope, LIST_UNAVAILABLE, MAX_NAMES, NO_SECRET, Opened,
+    OpenedContent, is_agora,
+};
 use crate::memory::grant::GrantWire;
 use crate::memory::statements::SignedWire;
 use crate::paths::CredPaths;
+use crate::runtime::session_project::Place;
+use crate::token::TokenSpec;
 
 /// `cred_unavailable`: anything that can clear without a change to the
 /// account's Credentials (exit 1).
 pub const UNAVAILABLE: &str = "cred_unavailable";
+/// `Failure.code`: the owner denied the session a request for it (exit 3).
+pub const DENIED: &str = "denied";
 
 /// Why a read gave no value: `atem cred get`'s exit code, a code (the
 /// shared core's refusal class, `cred_unavailable`, `cred_locked` or
@@ -103,6 +120,7 @@ impl Failure {
         match coded.code.as_str() {
             CRED_LOCKED => Self::new(4, CRED_LOCKED, text),
             LIST_UNAVAILABLE => Self::new(5, LIST_UNAVAILABLE, text),
+            NO_SECRET => Self::new(1, NO_SECRET, text),
             code => match RefusalClass::of_code(code) {
                 Some(class) => Self::new(class.exit(), class.code(), text),
                 None => Self::unavailable(format!("the cred agent: {text}")),
@@ -110,18 +128,36 @@ impl Failure {
         }
     }
 
-    /// Exit 2: not found in any scope of the order.
-    pub fn not_found() -> Self {
-        Self::new(
-            2,
-            RefusalClass::NotListed.code(),
-            "not found in this project or global",
-        )
+    /// Exit 2: `name` isn't in the list of names.
+    pub fn not_listed(name: &str) -> Self {
+        Self::new(2, RefusalClass::NotListed.code(), name)
     }
 
-    /// The scope the read stopped at.
-    pub fn at(mut self, scope: &Scope) -> Self {
-        self.scope.get_or_insert_with(|| scope.clone());
+    /// Exit 3: no scope of the caller's gives it.
+    pub fn no_access(detail: impl Into<String>) -> Self {
+        Self::new(3, RefusalClass::NoGrant.code(), detail)
+    }
+
+    /// Exit 3: the owner denied this session `word`.
+    pub fn denied(word: &str) -> Self {
+        let detail = format!("the owner denied this session's request for {word}");
+        Self::new(3, DENIED, detail)
+    }
+
+    /// The failure of `word`'s lookup, one of several: it names it.
+    pub fn naming(mut self, word: &str) -> Self {
+        if !self.detail.contains(word) {
+            self.detail = format!("{word}: {}", self.detail);
+        }
+        self
+    }
+
+    /// The scope the read stopped at, which the reason then starts with.
+    pub fn at(mut self, scope: &Scope, words: &Words<'_>) -> Self {
+        if self.scope.is_none() {
+            self.detail = format!("{}: {}", words.scope(scope), self.detail);
+            self.scope = Some(scope.clone());
+        }
         self
     }
 
@@ -141,7 +177,7 @@ impl Failure {
 
 /// A statement as received, its base64 decoded (`malformed`, exit 6,
 /// when it isn't standard base64).
-fn signed_of(wire: &SignedWire) -> Result<Signed, Failure> {
+pub(super) fn signed_of(wire: &SignedWire) -> Result<Signed, Failure> {
     let malformed = |what: &str| {
         Failure::new(
             6,
@@ -159,41 +195,79 @@ fn signed_of(wire: &SignedWire) -> Result<Signed, Failure> {
     })
 }
 
-/// A value found: its scope, version and the value itself (wiped when
-/// dropped).
+/// What a lookup takes of the row it finds.
+#[derive(Clone, Debug)]
+pub enum Take {
+    /// What a reader gets (`cred_open`).
+    Content,
+    /// A token its Agora connection signs (`cred_token`).
+    Token(TokenSpec),
+    /// What a start request carries in place of its reference (`cred_key`).
+    Key,
+}
+
+/// A credential found: its reference, the scope and version of its row, the
+/// hash of the row's sealed text (another for each writing of it), and what
+/// was taken of it (a value is wiped when dropped).
 pub struct Found {
+    pub reference: Reference,
     pub scope: Scope,
     pub version: u64,
-    pub value: Zeroizing<String>,
+    pub ct_hash: Hash32,
+    pub content: OpenedContent,
 }
 
 impl std::fmt::Debug for Found {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Found({:?}, v{}, ..)", self.scope, self.version)
+        write!(
+            f,
+            "Found({}, {:?}, v{}, ..)",
+            self.reference.as_str(),
+            self.scope,
+            self.version
+        )
     }
 }
 
-/// One credential in a listing: its display name and version.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Listed {
-    pub name: String,
-    pub version: u64,
+impl Found {
+    /// An Agora connection's App ID.
+    pub fn app_id(&self) -> Option<&str> {
+        match &self.content {
+            OpenedContent::Connection(public) if is_agora(&self.reference) => {
+                public.get("app_id").map(String::as_str)
+            }
+            _ => None,
+        }
+    }
 }
 
-/// One scope of a listing.
+/// The list of names as read, and what of it the caller can use.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ListedScope {
-    /// The scope, when this host can name it (`None`: a project whose key
-    /// isn't known here).
-    pub scope: Option<Scope>,
-    pub scope_hmac: Hash32,
-    /// `None`: in the directory, but not granted to this device at its
-    /// current kid.
-    pub names: Option<Vec<Listed>>,
+pub struct Listing {
+    pub list: NamesList,
+    pub usable: Usable,
 }
 
-/// Which credential the `credentials` launch mode's scope holds
-/// (`resolve_anthropic`, `resolve_openai`).
+/// What a lookup finds.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Usable {
+    /// The scopes of the caller's order it can use: each in the directory
+    /// and granted, up to the first in it that isn't granted, which ends a
+    /// lookup.
+    pub scopes: Vec<Scope>,
+    /// What this host keeps for the caller's session alone, which the list
+    /// of names doesn't say.
+    pub session: Vec<Reference>,
+}
+
+impl Usable {
+    pub fn has(&self, entry: &Entry) -> bool {
+        entry.scopes().iter().any(|s| self.scopes.contains(s))
+            || self.session.iter().any(|r| r.same(entry.reference()))
+    }
+}
+
+/// Which credential the `credentials` launch mode's scope holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyKind {
     /// `ANTHROPIC_API_KEY`, sent upstream as `x-api-key`.
@@ -322,17 +396,6 @@ impl std::fmt::Debug for Resolved {
     }
 }
 
-/// What a launch sheet's preview learns from the directory, the grants and
-/// the manifests only (no value read, so no fetch logged): the scope the
-/// resolution would use, its key's kind and whether it names a base URL.
-/// It promises nothing about the launch (a write may land between).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Previewed {
-    pub scope: Scope,
-    pub kind: KeyKind,
-    pub base_url: bool,
-}
-
 /// The launch mode's refusal: its code, the detail (`base_url_only`,
 /// `both_kinds`, `key_invalid`, `base_url_invalid`, `no_index_grant`,
 /// `none`), the scope, and words naming the scope and name.
@@ -362,20 +425,9 @@ impl From<Failure> for LaunchRefusal {
         Self {
             code: failure.launch_code(),
             detail,
-            text: match &failure.scope {
-                Some(scope) => format!("{}: {}", scope_words(scope), failure.detail),
-                None => failure.detail.clone(),
-            },
             scope: failure.scope,
+            text: failure.detail,
         }
-    }
-}
-
-/// How a scope is named in a message.
-pub fn scope_words(scope: &Scope) -> String {
-    match scope {
-        Scope::Global => "the global scope".into(),
-        Scope::Project(key) => format!("the project scope ({key})"),
     }
 }
 
@@ -444,7 +496,7 @@ struct Manifests {
 }
 
 /// One read's state once `GET device` was taken.
-struct Opened {
+struct Fetched {
     grants: ReadGrants,
     /// The wire of each grant `grants` holds, in its order: what the cred
     /// agent is handed for the grant this read verified.
@@ -454,7 +506,7 @@ struct Opened {
     refetched: bool,
 }
 
-impl Opened {
+impl Fetched {
     /// The wire of `grant`, one of `grants`' own (found by its place).
     fn wire_of(&self, grant: &VerifiedGrant) -> Result<GrantWire, Failure> {
         self.grants
@@ -500,10 +552,10 @@ impl From<Failure> for Stop {
 }
 
 impl Stop {
-    fn at(self, scope: &Scope) -> Self {
+    fn at(self, scope: &Scope, words: &Words<'_>) -> Self {
         match self {
-            Stop::Fail(f) => Stop::Fail(f.at(scope)),
-            Stop::Stale(f) => Stop::Stale(f.at(scope)),
+            Stop::Fail(f) => Stop::Fail(f.at(scope, words)),
+            Stop::Stale(f) => Stop::Stale(f.at(scope, words)),
         }
     }
 }
@@ -523,24 +575,36 @@ fn row_refusal(refusal: Refusal) -> Stop {
 /// One attempt at a read's walk: the read's state, the manifests asked in
 /// it, and the scopes' hmacs under the read's index grant.
 struct Walk<'o> {
-    opened: &'o mut Opened,
+    opened: &'o mut Fetched,
     manifests: &'o mut Manifests,
     hmacs: &'o [(Hash32, Vec<Hash32>)],
 }
 
 /// A read's inputs: the host's committed device list (it judges every
 /// signer), this device (`device_id` and pinned `device_pub`), the cred
-/// directory (the floor, `cred/cred_floors.json` under `state.lock`), the
-/// Station and the cred agent.
+/// directory (the floor, `cred/cred_floors.json`, and the kept list of
+/// names, under `state.lock`), the Station and the cred agent; and where it
+/// is from (its session decides which rows kept to sessions it may use).
 pub struct Reader<'a> {
     pub list: &'a Membership,
     pub device: &'a Device,
     pub cred: &'a CredPaths,
     pub station: &'a dyn CredStation,
     pub agent: &'a dyn CredAgentApi,
+    pub place: &'a Place,
+    /// What the owner denied the caller's session: never given.
+    pub denied: &'a [String],
 }
 
 impl Reader<'_> {
+    fn words(&self) -> Words<'_> {
+        Words {
+            list: self.list,
+            host_id: &self.device.device_id,
+            place: self.place,
+        }
+    }
+
     /// One step on the account's floor, under `state.lock` (written before
     /// it returns when it rose).
     fn floor<T>(&self, step: impl FnOnce(Floor) -> (Floor, T)) -> Result<T, Failure> {
@@ -558,12 +622,21 @@ impl Reader<'_> {
     /// ignored), the floor raised by them, then its directory checked
     /// against the floor and recorded, all in one step on the floor. The
     /// directory is `None` when the Station sent none; the raised floor's
-    /// counter says whether one existed.
+    /// counter says whether one existed. A newer lock statement comes first:
+    /// one that locks this host ends the read.
     #[allow(clippy::type_complexity)]
     fn take(
         &self,
         view: super::station::DeviceView,
     ) -> Result<(ReadGrants, Vec<GrantWire>, Option<VerifiedDirectory>, u64), Failure> {
+        if super::lock::heed(
+            self.list,
+            &self.device.device_id,
+            self.cred,
+            view.lock.as_ref(),
+        )? {
+            return Err(Failure::new(4, CRED_LOCKED, "a manager locked this host"));
+        }
         let mut signed = Vec::new();
         let mut wires = Vec::new();
         for grant in view.grants {
@@ -599,8 +672,9 @@ impl Reader<'_> {
     }
 
     /// `GET device`, its grants verified, the floor raised, the directory
-    /// checked against it and recorded.
-    fn open(&self) -> Result<Opened, Failure> {
+    /// checked against it and recorded; none when the account has no
+    /// credentials directory yet.
+    fn open(&self) -> Result<Option<Fetched>, Failure> {
         let view = self.station.device().map_err(Failure::station)?;
         let (grants, wires, directory, raised) = self.take(view)?;
         let directory = match directory {
@@ -612,20 +686,14 @@ impl Reader<'_> {
                     "the Station sent no credentials directory, but this read's grants or this host's floor show one exists: it withholds it",
                 ));
             }
-            None => {
-                return Err(Failure::new(
-                    3,
-                    RefusalClass::NoGrant.code(),
-                    "this device has no credentials grant yet (the Station holds no credentials directory for this account)",
-                ));
-            }
+            None => return Ok(None),
         };
-        Ok(Opened {
+        Ok(Some(Fetched {
             grants,
             wires,
             directory,
             refetched: false,
-        })
+        }))
     }
 
     /// `GET device` once more, when a step of the read looked like a write
@@ -637,13 +705,13 @@ impl Reader<'_> {
     /// rotation), the read's grants must hold the index grant at the new
     /// kid, else exit 1 (a read again clears it); the caller computes every
     /// hmac again under it. Whether it did.
-    fn refetch(&self, opened: &mut Opened, manifests: &mut Manifests) -> Result<bool, Failure> {
+    fn refetch(&self, opened: &mut Fetched, manifests: &mut Manifests) -> Result<bool, Failure> {
         let view = self.station.device().map_err(Failure::station)?;
         let (grants, wires, directory, _) = self.take(view)?;
         let directory = directory
             .ok_or_else(|| Failure::unavailable("the directory fetched again didn't come"))?;
         let rotated = directory.index_kid != opened.directory.index_kid;
-        *opened = Opened {
+        *opened = Fetched {
             grants,
             wires,
             directory,
@@ -668,14 +736,17 @@ impl Reader<'_> {
     /// `names` under the read's index grant), once more after a `GET
     /// device` again when it stops `Stale` and none was taken yet (the
     /// hmacs computed again when the index key rotated), every scope
-    /// decided again under the new directory.
+    /// decided again under the new directory. None when the account has no
+    /// credentials directory yet.
     fn walk<T>(
         &self,
         scopes: &[Scope],
         names: &[&str],
         mut attempt: impl FnMut(&Self, Walk<'_>) -> Result<T, Stop>,
-    ) -> Result<T, Failure> {
-        let mut opened = self.open()?;
+    ) -> Result<Option<T>, Failure> {
+        let Some(mut opened) = self.open()? else {
+            return Ok(None);
+        };
         let mut manifests = Manifests::default();
         let mut hmacs = self.hmacs(&self.index(&opened)?, scopes, names)?;
         loop {
@@ -685,13 +756,13 @@ impl Reader<'_> {
                 hmacs: &hmacs,
             };
             match attempt(self, walk) {
-                Ok(out) => return Ok(out),
+                Ok(out) => return Ok(Some(out)),
                 Err(Stop::Fail(failure)) => return Err(failure),
                 Err(Stop::Stale(failure)) if opened.refetched => return Err(failure),
                 Err(Stop::Stale(failure)) => {
                     let scope = failure.scope.clone();
                     let again = |f: Failure| match &scope {
-                        Some(s) => f.at(s),
+                        Some(s) => f.at(s, &self.words()),
                         None => f,
                     };
                     if self.refetch(&mut opened, &mut manifests).map_err(again)? {
@@ -705,7 +776,7 @@ impl Reader<'_> {
     }
 
     /// This read's index grant at the directory's `index_kid` (exit 3).
-    fn index(&self, opened: &Opened) -> Result<GrantWire, Failure> {
+    fn index(&self, opened: &Fetched) -> Result<GrantWire, Failure> {
         let grant = opened.grants.index_grant(&opened.directory).map_err(|r| {
             Failure::new(
                 3,
@@ -723,20 +794,11 @@ impl Reader<'_> {
         scopes: &[Scope],
         names: &[&str],
     ) -> Result<Vec<(Hash32, Vec<Hash32>)>, Failure> {
-        // The agent's bounds, a local limit: never an integrity failure.
-        if scopes.len() > crate::memory::cred_keys::MAX_SCOPES
-            || names.len() > crate::memory::cred_keys::MAX_NAMES
-        {
-            return Err(Failure::unavailable(format!(
-                "more than {} scopes to read at once: this host knows too many projects to list them all (`atem cred list` without --all lists the current one)",
-                crate::memory::cred_keys::MAX_SCOPES
-            )));
-        }
         let asked: Vec<CredScope> = scopes.iter().map(CredScope::from).collect();
         let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
         let answered = self
             .agent
-            .cred_hmacs(index, asked, names.clone())
+            .cred_hmacs(self.place.session.as_deref(), index, asked, names.clone())
             .map_err(Failure::agent)?;
         let bad = || Failure::unavailable("the cred agent answered cred_hmacs with another shape");
         if answered.len() != scopes.len() {
@@ -762,7 +824,7 @@ impl Reader<'_> {
     /// The scope grant this read holds at the kid the directory pins for
     /// `scope_hmac`: `None` when the scope isn't in the directory; exit 3
     /// when it is and no grant of this read is at that kid.
-    fn reach(&self, opened: &Opened, scope_hmac: &Hash32) -> Result<Option<GrantWire>, Failure> {
+    fn reach(&self, opened: &Fetched, scope_hmac: &Hash32) -> Result<Option<GrantWire>, Failure> {
         let Some(pin) = opened.directory.pin(scope_hmac) else {
             return Ok(None);
         };
@@ -789,14 +851,14 @@ impl Reader<'_> {
     }
 
     fn fetch_manifests(&self, manifests: &mut Manifests, scopes: &[Hash32]) -> Result<(), Failure> {
-        // At most `wire::MAX_SCOPES` a request (`list --all` may ask more).
-        for chunk in scopes.chunks(super::station::wire::MAX_SCOPES) {
-            let served = self.station.manifests(chunk).map_err(Failure::station)?;
-            for scope in chunk {
-                manifests.asked.push(scope.0);
-                if let Some(m) = served.get(&scope.0) {
-                    manifests.served.insert(scope.0, m.clone());
-                }
+        if scopes.is_empty() {
+            return Ok(());
+        }
+        let served = self.station.manifests(scopes).map_err(Failure::station)?;
+        for scope in scopes {
+            manifests.asked.push(scope.0);
+            if let Some(m) = served.get(&scope.0) {
+                manifests.served.insert(scope.0, m.clone());
             }
         }
         Ok(())
@@ -827,29 +889,23 @@ impl Reader<'_> {
         }
     }
 
-    /// The value of `name_hmac` in a pinned manifest that lists it: its
-    /// row, exactly its manifest entry, then opened by the cred agent under
-    /// `grant`. A row that doesn't come (exit 1) or that isn't its entry
-    /// (exit 6: a write, a delete or a kid rotation in between) is `Stale`.
-    fn value(
+    /// The row of `name` in `scope`, whose pinned manifest lists it as
+    /// `name_hmac`: exactly its manifest entry, then what the cred agent
+    /// gives of it under `grant`, `take`n. None when it is kept to other sessions than the
+    /// caller's (designs/credentials.md "For one session"). A row that
+    /// doesn't come (exit 1) or that isn't its entry (exit 6: a write, a
+    /// delete or a kid rotation in between) is `Stale`. Taken from `kept`
+    /// when it holds the row at its manifest entry (no Station fetch:
+    /// checked again all the same), which keeps the row read here.
+    fn row(
         &self,
         manifest: &PinnedManifest,
         grant: &GrantWire,
         name_hmac: &Hash32,
-    ) -> Result<(Row, Zeroizing<String>), Stop> {
-        self.value_kept(manifest, grant, name_hmac, None)
-    }
-
-    /// [`Reader::value`], first from `kept` when it holds the row of
-    /// `name_hmac` at its manifest entry (no Station fetch: checked again
-    /// all the same), and keeping the row read there.
-    fn value_kept(
-        &self,
-        manifest: &PinnedManifest,
-        grant: &GrantWire,
-        name_hmac: &Hash32,
+        (scope, name): (&Scope, &str),
+        take: &Take,
         mut kept: Option<&mut KeptRows>,
-    ) -> Result<(Row, Zeroizing<String>), Stop> {
+    ) -> Result<Option<(Row, OpenedContent)>, Stop> {
         let served = match kept.as_ref().and_then(|k| k.current(manifest, name_hmac)) {
             Some(view) => view.clone(),
             None => self
@@ -870,250 +926,315 @@ impl Reader<'_> {
             &served.name,
         )
         .map_err(row_refusal)?;
-        let value = self
-            .agent
-            .cred_open(grant, &served.row, &served.value)
-            .map_err(Failure::agent)?;
+        let asked = CredRow {
+            session: self.place.session.clone(),
+            grant: grant.clone(),
+            row: served.row.clone(),
+            value: served.value.clone(),
+            name: name.into(),
+            scope: scope.into(),
+        };
+        let request = match take {
+            Take::Content => Request::CredOpen(asked),
+            Take::Token(token) => Request::CredToken {
+                credential: asked,
+                token: token.clone(),
+            },
+            Take::Key => Request::CredKey(asked),
+        };
+        let Opened { content, sessions } = self.agent.cred_row(request).map_err(Failure::agent)?;
         if let Some(kept) = kept.as_mut() {
             kept.keep(&manifest.scope_hmac, name_hmac, served, &checked);
         }
-        Ok((checked, value))
+        let mine = |session: &String| sessions.contains(session);
+        if !sessions.is_empty() && !self.place.session.as_ref().is_some_and(mine) {
+            return Ok(None);
+        }
+        Ok(Some((checked, content)))
     }
 
-    /// `atem cred get`: `name`'s value in the first scope of `order` that
-    /// lists it, by "Reading"'s rules.
-    pub fn get(&self, order: &[Scope], name: &str) -> Result<Found, Failure> {
-        self.walk(order, &[name], |reader, mut walk| {
+    /// The list of names in `global`, the last of `walk`'s scopes and
+    /// `names[0]` its name's hmac there; empty when there is no such row.
+    /// This host's copy of it is kept (`names::keep`).
+    fn names_list(&self, walk: &mut Walk<'_>) -> Result<NamesList, Stop> {
+        let at = |stop: Stop| stop.at(&Scope::Global, &self.words());
+        let Some((scope_hmac, names)) = walk.hmacs.last() else {
+            return Ok(NamesList::empty());
+        };
+        let list = match self.scope_manifest(walk, scope_hmac).map_err(at)? {
+            Reached::Pinned(manifest, grant) if manifest.entry(&names[0]).is_some() => {
+                let row = self
+                    .row(
+                        &manifest,
+                        &grant,
+                        &names[0],
+                        (&Scope::Global, NAMES_LIST),
+                        &Take::Content,
+                        None,
+                    )
+                    .map_err(at)?;
+                match row {
+                    Some((_, OpenedContent::Names(json))) => names::list_of(&json)
+                        .map_err(|refusal| at(Stop::Fail(Failure::refusal(refusal))))?,
+                    _ => return Err(at(Stop::Fail(another_kind()))),
+                }
+            }
+            _ => NamesList::empty(),
+        };
+        let counter = walk.opened.directory.counter;
+        names::keep(self.cred, self.list.account_id(), counter, &list)
+            .map_err(|e| Failure::unavailable(format!("the list of names can't be kept: {e:#}")))?;
+        Ok(list)
+    }
+
+    /// The commands that show or name credentials: the list of names, read
+    /// as any row is, and what of it a lookup in `order` can use. With
+    /// `kept`, in a session, the rows of this host the list doesn't name are
+    /// looked at too: one may be kept to it.
+    pub fn names(&self, order: &[Scope], kept: bool) -> Result<Listing, Failure> {
+        let read = self.walk(order, &[NAMES_LIST], |reader, mut walk| {
+            let list = reader.names_list(&mut walk)?;
+            let mut usable = Usable::default();
+            let mut host = None;
+            for (scope, (scope_hmac, _)) in order.iter().zip(walk.hmacs) {
+                match reader.reach(walk.opened, scope_hmac) {
+                    Ok(Some(_)) => {
+                        usable.scopes.push(scope.clone());
+                        if matches!(scope, Scope::Host(_)) {
+                            host = Some((scope, *scope_hmac));
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(_) => break,
+                }
+            }
+            if let Some(host) = host.filter(|_| kept && reader.place.session.is_some()) {
+                usable.session = reader.kept_to_session(&mut walk, host, &list, &usable)?;
+            }
+            Ok(Listing { list, usable })
+        })?;
+        Ok(read.unwrap_or_else(|| Listing {
+            list: NamesList::empty(),
+            usable: Usable::default(),
+        }))
+    }
+
+    /// The references of `list` not in `usable` that `host`, this host's
+    /// scope, has a row for all the same: one kept to the caller's session.
+    fn kept_to_session(
+        &self,
+        walk: &mut Walk<'_>,
+        (host, scope_hmac): (&Scope, Hash32),
+        list: &NamesList,
+        usable: &Usable,
+    ) -> Result<Vec<Reference>, Stop> {
+        let at = |stop: Stop| stop.at(host, &self.words());
+        let unnamed: Vec<&Reference> = list
+            .entries()
+            .iter()
+            .filter(|entry| !usable.has(entry))
+            .map(Entry::reference)
+            .collect();
+        let mut kept = Vec::new();
+        let Reached::Pinned(manifest, grant) =
+            self.scope_manifest(walk, &scope_hmac).map_err(at)?
+        else {
+            return Ok(kept);
+        };
+        let index = self.index(walk.opened)?;
+        for references in unnamed.chunks(MAX_NAMES) {
+            let names: Vec<&str> = references.iter().map(|r| r.as_str()).collect();
+            for (_, hmacs) in self.hmacs(&index, std::slice::from_ref(host), &names)? {
+                for (reference, name_hmac) in references.iter().zip(&hmacs) {
+                    if manifest.entry(name_hmac).is_none() {
+                        continue;
+                    }
+                    let row = (host, reference.as_str());
+                    let row = self.row(&manifest, &grant, name_hmac, row, &Take::Content, None);
+                    if row.map_err(at)?.is_some() {
+                        kept.push((*reference).clone());
+                    }
+                }
+            }
+        }
+        Ok(kept)
+    }
+
+    /// The credential `word` means (a reference, or a service alone by its
+    /// default, `defaults` being this host's), `take`n in the first scope
+    /// of `order` that has it (designs/credentials.md "Lookup").
+    pub fn find(
+        &self,
+        order: &[Scope],
+        word: &str,
+        defaults: &[HostDefault],
+        take: &Take,
+    ) -> Result<Found, Failure> {
+        let words = self.words();
+        self.walk(order, &[NAMES_LIST], |reader, mut walk| {
             reader.prefetch(&mut walk)?;
-            for (scope, (scope_hmac, names)) in order.iter().zip(walk.hmacs) {
-                let at = |stop: Stop| stop.at(scope);
-                let Reached::Pinned(manifest, grant) =
-                    reader.scope_manifest(&mut walk, scope_hmac).map_err(at)?
-                else {
-                    continue;
-                };
-                if manifest.entry(&names[0]).is_none() {
+            let list = reader.names_list(&mut walk)?;
+            let reference = meant(&list, defaults, word, self.place)?;
+            if is_denied(reader.denied, reference.as_str()) {
+                return Err(Failure::denied(reference.as_str()).into());
+            }
+            let mut listed = Vec::new();
+            for entry in list.entries() {
+                if entry.reference().same(&reference) {
+                    listed.push(words.scopes(entry.scopes()));
+                }
+            }
+            if listed.is_empty() {
+                return Err(Failure::not_listed(reference.as_str()).into());
+            }
+            let is_for = format!("{} is for {}", reference.as_str(), listed.join(", "));
+            let index = reader.index(walk.opened)?;
+            let hmacs = reader.hmacs(&index, order, &[reference.as_str()])?;
+            match reader.lookup(&mut walk, order, &hmacs, &reference, take) {
+                Ok(Some(found)) => Ok(found),
+                Ok(None) => Err(Failure::no_access(is_for).into()),
+                Err(Stop::Fail(Failure {
+                    exit: 3,
+                    scope: Some(scope),
+                    ..
+                })) => Err(Failure::no_access(format!(
+                    "{is_for}; the lookup stops at {}, whose key this host hasn't been given",
+                    words.scope(&scope)
+                ))
+                .into()),
+                Err(stop) => Err(stop),
+            }
+        })?
+        .ok_or_else(|| Failure::not_listed(word))
+    }
+
+    /// The Agora connection whose App ID is `app_id`, among those a lookup
+    /// in `order` finds, or with none, among those in any scope this host
+    /// has the key of; exit 3 when it is none of them.
+    pub fn of_app_id(&self, order: Option<&[Scope]>, app_id: &str) -> Result<Found, Failure> {
+        let none = || Failure::no_access(format!("no Agora connection has the App ID {app_id}"));
+        let this_host = Scope::Host(self.device.device_id.clone());
+        let scopes = order.unwrap_or(&[Scope::Global]);
+        self.walk(scopes, &[NAMES_LIST], |reader, mut walk| {
+            reader.prefetch(&mut walk)?;
+            let list = reader.names_list(&mut walk)?;
+            for entry in list.entries() {
+                let reference = entry.reference();
+                // Whatever its scopes say: a row kept to sessions isn't
+                // listed there.
+                if !is_agora(reference) {
                     continue;
                 }
-                let (row, value) = reader.value(&manifest, &grant, &names[0]).map_err(at)?;
-                return Ok(Found {
+                let lookups: Vec<&[Scope]> = match order {
+                    Some(order) => vec![order],
+                    None => (entry.scopes().iter())
+                        .chain([&this_host])
+                        .map(std::slice::from_ref)
+                        .collect(),
+                };
+                let index = reader.index(walk.opened)?;
+                for scopes in lookups {
+                    let hmacs = reader.hmacs(&index, scopes, &[reference.as_str()])?;
+                    match reader.lookup(&mut walk, scopes, &hmacs, reference, &Take::Content) {
+                        Ok(Some(found)) if found.app_id() == Some(app_id) => {
+                            if is_denied(reader.denied, reference.as_str()) {
+                                return Err(Failure::denied(reference.as_str()).into());
+                            }
+                            return Ok(found);
+                        }
+                        // Another project's, or one this host can't use.
+                        Ok(_) | Err(Stop::Fail(Failure { exit: 3, .. })) => {}
+                        Err(stop) => return Err(stop),
+                    }
+                }
+            }
+            Err(none().into())
+        })?
+        .ok_or_else(none)
+    }
+
+    /// `reference` in the first scope of `order` that has it, `hmacs` being
+    /// the scopes' hmacs with its own.
+    fn lookup(
+        &self,
+        walk: &mut Walk<'_>,
+        order: &[Scope],
+        hmacs: &[(Hash32, Vec<Hash32>)],
+        reference: &Reference,
+        take: &Take,
+    ) -> Result<Option<Found>, Stop> {
+        for (scope, (scope_hmac, names)) in order.iter().zip(hmacs) {
+            let at = |stop: Stop| stop.at(scope, &self.words());
+            let Reached::Pinned(manifest, grant) =
+                self.scope_manifest(walk, scope_hmac).map_err(at)?
+            else {
+                continue;
+            };
+            if manifest.entry(&names[0]).is_none() {
+                continue;
+            }
+            let row = self
+                .row(
+                    &manifest,
+                    &grant,
+                    &names[0],
+                    (scope, reference.as_str()),
+                    take,
+                    None,
+                )
+                .map_err(at)?;
+            if let Some((row, content)) = row {
+                return Ok(Some(Found {
+                    reference: reference.clone(),
                     scope: scope.clone(),
                     version: row.version,
-                    value,
-                });
+                    ct_hash: row.ct_hash,
+                    content,
+                }));
             }
-            Err(Stop::Fail(Failure::not_found()))
-        })
+        }
+        Ok(None)
     }
 
-    /// `atem cred list`: the display names and versions of `order`'s scopes
-    /// (display-name-only reads: no value fetched), in order. A scope not
-    /// in the directory is left out; the first one in it that this read
-    /// isn't granted stops the listing, as it stops `get` (exit 3).
-    pub fn list(&self, order: &[Scope]) -> Result<Vec<ListedScope>, Failure> {
-        self.walk(order, &[], |reader, mut walk| {
+    /// `name` in `order` as [`Reader::find`] looks it up, without the list
+    /// of names (the shared vectors' reads have none): the value found.
+    #[cfg(test)]
+    pub fn get(&self, order: &[Scope], name: &str) -> Result<Found, Failure> {
+        let reference = Reference::parse(name).map_err(Failure::refusal)?;
+        self.walk(order, &[name], |reader, mut walk| {
             reader.prefetch(&mut walk)?;
-            let mut out = Vec::new();
-            for (scope, (scope_hmac, _)) in order.iter().zip(walk.hmacs) {
-                let at = |stop: Stop| stop.at(scope);
-                let Reached::Pinned(manifest, grant) =
-                    reader.scope_manifest(&mut walk, scope_hmac).map_err(at)?
-                else {
-                    continue;
-                };
-                let names = reader.display_names(&manifest, &grant).map_err(at)?;
-                out.push(ListedScope {
-                    scope: Some(scope.clone()),
-                    scope_hmac: *scope_hmac,
-                    names: Some(names),
-                });
-            }
-            Ok(out)
-        })
+            let hmacs = walk.hmacs;
+            reader
+                .lookup(&mut walk, order, hmacs, &reference, &Take::Content)?
+                .ok_or_else(|| Failure::not_listed(name).into())
+        })?
+        .ok_or_else(no_directory)
     }
 
-    /// `atem cred list --all`: every scope in the directory, named when it
-    /// is one of `known` (global, and the projects this host can name); a
-    /// scope not granted to this device is listed as such, and the listing
-    /// goes on.
-    pub fn list_all(&self, known: &[Scope]) -> Result<Vec<ListedScope>, Failure> {
-        self.walk(known, &[], |reader, mut walk| {
-            let named: Vec<([u8; 32], &Scope)> =
-                walk.hmacs.iter().map(|(h, _)| h.0).zip(known).collect();
-            let pins: Vec<Hash32> = walk
-                .opened
-                .directory
-                .entries
-                .iter()
-                .map(|pin| pin.scope_hmac)
-                .collect();
-            if walk.manifests.asked.is_empty() {
-                let granted: Vec<Hash32> = pins
-                    .iter()
-                    .filter(|h| matches!(reader.reach(walk.opened, h), Ok(Some(_))))
-                    .copied()
-                    .collect();
-                reader.fetch_manifests(walk.manifests, &granted)?;
-            }
-            let mut out = Vec::new();
-            for scope_hmac in pins {
-                let scope = named
-                    .iter()
-                    .find(|(h, _)| *h == scope_hmac.0)
-                    .map(|(_, s)| (*s).clone());
-                let at = |stop: Stop| match &scope {
-                    Some(s) => stop.at(s),
-                    None => stop,
-                };
-                let listed = match reader.reach(walk.opened, &scope_hmac) {
-                    Err(_) => None,
-                    Ok(_) => match reader.scope_manifest(&mut walk, &scope_hmac).map_err(at)? {
-                        Reached::NotInDirectory => continue,
-                        Reached::Pinned(manifest, grant) => {
-                            Some(reader.display_names(&manifest, &grant).map_err(at)?)
-                        }
-                    },
-                };
-                out.push(ListedScope {
-                    scope,
-                    scope_hmac,
-                    names: listed,
-                });
-            }
-            Ok(out)
-        })
-    }
-
-    /// The display names of a pinned manifest's entries, each from its row
-    /// (display-name-only: no value), checked as the shared core checks a
-    /// row against its manifest entry, then opened by the cred agent. A
-    /// name's row that doesn't come, or that isn't its entry, is `Stale`.
-    fn display_names(
-        &self,
-        manifest: &PinnedManifest,
-        grant: &GrantWire,
-    ) -> Result<Vec<Listed>, Stop> {
-        let entries: Vec<Hash32> = manifest.entries.iter().map(|e| e.name_hmac).collect();
-        if entries.is_empty() {
-            return Ok(Vec::new());
-        }
-        let served = self
-            .station
-            .names(&manifest.scope_hmac, &entries)
-            .map_err(Failure::station)?;
-        let mut rows = Vec::new();
-        let mut versions = Vec::new();
-        for name_hmac in &entries {
-            let view = served.get(&name_hmac.0).ok_or_else(|| {
-                Stop::Stale(Failure::unavailable("the row of a listed name didn't come"))
-            })?;
-            let row = signed_of(&view.row)?;
-            let checked = check_name_row(self.list, manifest, name_hmac, &row, &view.name)
-                .map_err(row_refusal)?;
-            versions.push(checked.version);
-            rows.push(CredNameRow {
-                row: view.row.clone(),
-                name: view.name.clone(),
-            });
-        }
-        let names = self.agent.cred_names(grant, rows).map_err(Failure::agent)?;
-        if names.len() != versions.len() {
-            return Err(Stop::Fail(Failure::unavailable(
-                "the cred agent answered cred_names with another count",
-            )));
-        }
-        Ok(names
-            .into_iter()
-            .zip(versions)
-            .map(|(name, version)| Listed { name, version })
-            .collect())
-    }
-
-    /// The `credentials` launch mode's resolution ("The `credentials` launch
-    /// mode"): the scopes in `order`, stopping at the first that holds
-    /// `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` or `ANTHROPIC_BASE_URL`;
-    /// the credential, its kind and the base URL all from that one scope.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn resolve_anthropic(&self, order: &[Scope]) -> Result<Resolved, LaunchRefusal> {
-        self.resolve_key(KeyFamily::Anthropic, order)
-    }
-
-    /// Codex's `credentials` launch: [`Reader::resolve_anthropic`]'s rule
-    /// with `OPENAI_API_KEY` (one kind, sent as a bearer token) and
-    /// `OPENAI_BASE_URL`; an Anthropic key in a scope counts for nothing.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn resolve_openai(&self, order: &[Scope]) -> Result<Resolved, LaunchRefusal> {
-        self.resolve_key(KeyFamily::OpenAi, order)
-    }
-
-    /// `family`'s resolution (`resolve_anthropic`, `resolve_openai`).
+    /// [`Reader::refresh_key`] with no row kept.
+    #[cfg(test)]
     pub fn resolve_key(
         &self,
         family: KeyFamily,
         order: &[Scope],
     ) -> Result<Resolved, LaunchRefusal> {
-        match self.resolve(family, order, true, None)? {
-            Resolution::Resolved(r) => Ok(r),
-            Resolution::Previewed(_) => unreachable!("values were read"),
-        }
+        self.refresh_key(family, order, &mut KeptRows::default())
     }
 
-    /// The launch sheet's preview of [`Reader::resolve_anthropic`]: the
-    /// same walk on the directory, the grants and the manifests only (no
-    /// value read, no fetch logged), so it can't check a value's form.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn preview_anthropic(&self, order: &[Scope]) -> Result<Previewed, LaunchRefusal> {
-        self.preview_key(KeyFamily::Anthropic, order)
-    }
-
-    /// `family`'s preview ([`Reader::preview_anthropic`]).
-    pub fn preview_key(
-        &self,
-        family: KeyFamily,
-        order: &[Scope],
-    ) -> Result<Previewed, LaunchRefusal> {
-        match self.resolve(family, order, false, None)? {
-            Resolution::Previewed(p) => Ok(p),
-            Resolution::Resolved(_) => unreachable!("no value was read"),
-        }
-    }
-
-    /// A `credentials` session's refresh ("While the session runs"): the
-    /// whole of [`Reader::resolve_anthropic`] (the directory against the
-    /// floor, this read's grants, the manifest, an unlocked cred agent),
-    /// but a row is fetched again only when its manifest entry changed
-    /// since `kept` kept it; otherwise the kept row is checked again (its
-    /// signer at the committed head included) and opened again. `kept`
+    /// The `credentials` launch mode's resolution, for a launch and its
+    /// session's refreshes ("The `credentials` launch mode"): the scopes in
+    /// `order`, stopping at the first that holds one of `family`'s keys or
+    /// its base URL; the credential, its kind and the base URL all from that
+    /// one scope. A row is fetched again only when its manifest entry
+    /// changed since `kept` kept it; otherwise the kept row is checked again
+    /// (its signer at the committed head included) and opened again. `kept`
     /// then holds only this resolution's rows.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn refresh_anthropic(
-        &self,
-        order: &[Scope],
-        kept: &mut KeptRows,
-    ) -> Result<Resolved, LaunchRefusal> {
-        self.refresh_key(KeyFamily::Anthropic, order, kept)
-    }
-
-    /// `family`'s refresh ([`Reader::refresh_anthropic`]).
     pub fn refresh_key(
         &self,
         family: KeyFamily,
         order: &[Scope],
         kept: &mut KeptRows,
     ) -> Result<Resolved, LaunchRefusal> {
-        match self.resolve(family, order, true, Some(kept))? {
-            Resolution::Resolved(r) => Ok(r),
-            Resolution::Previewed(_) => unreachable!("values were read"),
-        }
-    }
-
-    fn resolve(
-        &self,
-        family: KeyFamily,
-        order: &[Scope],
-        values: bool,
-        mut kept: Option<&mut KeptRows>,
-    ) -> Result<Resolution, LaunchRefusal> {
         let names = family.names();
         let kinds = family.kinds();
         let base_url = family.base_url();
@@ -1121,104 +1242,104 @@ impl Reader<'_> {
         // refusals) or a failure; only failures go through `Stop`.
         self.walk(order, &names, |reader, mut walk| {
             reader.prefetch(&mut walk)?;
+            // The rows this resolution read, which `kept` keeps.
+            let mut used = Vec::new();
             for (scope, (scope_hmac, hmacs)) in order.iter().zip(walk.hmacs) {
-                let at = |stop: Stop| stop.at(scope);
+                let at = |stop: Stop| stop.at(scope, &self.words());
                 let Reached::Pinned(manifest, grant) =
                     reader.scope_manifest(&mut walk, scope_hmac).map_err(at)?
                 else {
                     continue;
                 };
-                let held: Vec<usize> = (0..kinds.len())
-                    .filter(|i| manifest.entry(&hmacs[*i]).is_some())
-                    .collect();
-                let url_hmac = &hmacs[kinds.len()];
-                let url = manifest.entry(url_hmac).is_some();
-                if held.is_empty() && !url {
-                    continue;
+                // The keys and the base URL it holds; a row kept to other
+                // sessions is as if it weren't there.
+                let mut keys = Vec::new();
+                let mut base = None;
+                for (i, (name, name_hmac)) in names.iter().zip(hmacs).enumerate() {
+                    if manifest.entry(name_hmac).is_none() {
+                        continue;
+                    }
+                    used.push((scope_hmac.0, name_hmac.0));
+                    let row = reader
+                        .row(
+                            &manifest,
+                            &grant,
+                            name_hmac,
+                            (scope, name),
+                            &Take::Content,
+                            Some(&mut *kept),
+                        )
+                        .map_err(at)?;
+                    match row {
+                        None => {}
+                        Some((_, OpenedContent::Value(value))) => match kinds.get(i) {
+                            Some(kind) => keys.push((*kind, value)),
+                            None => base = Some(value),
+                        },
+                        Some(_) => return Err(at(Stop::Fail(another_kind()))),
+                    }
                 }
-                let words = scope_words(scope);
-                let at_kind = match held.as_slice() {
-                    [one] => *one,
+                let words = self.words().scope(scope);
+                let refused =
+                    |detail, text| Ok(Err(LaunchRefusal::no_key(scope, detail, text)));
+                let (kind, credential) = match keys.as_slice() {
+                    [] if base.is_none() => continue,
                     [] => {
-                        return Ok(Err(LaunchRefusal::no_key(
-                            scope,
+                        return refused(
                             "base_url_only",
                             format!(
-                                "{words} holds {base_url} and no key; its base URL never goes with another scope's key"
+                                "{words}: {base_url} is set and no key; a base URL never goes with another scope's key"
                             ),
-                        )));
+                        );
                     }
-                    [a, b, ..] => {
-                        return Ok(Err(LaunchRefusal::no_key(
-                            scope,
+                    [(a, _), (b, _), ..] => {
+                        return refused(
                             "both_kinds",
                             format!(
-                                "{words} holds both {} and {}: keep one",
-                                kinds[*a].name(),
-                                kinds[*b].name()
+                                "{words}: both {} and {} are set; keep one",
+                                a.name(),
+                                b.name()
                             ),
-                        )));
+                        );
                     }
+                    [_] => keys.remove(0),
                 };
-                let kind = kinds[at_kind];
-                if !values {
-                    return Ok(Ok(Resolution::Previewed(Previewed {
-                        scope: scope.clone(),
-                        kind,
-                        base_url: url,
-                    })));
-                }
-                let key_hmac = &hmacs[at_kind];
-                let mut used = vec![(scope_hmac.0, key_hmac.0)];
-                let (_, credential) = reader
-                    .value_kept(&manifest, &grant, key_hmac, kept.as_deref_mut())
-                    .map_err(at)?;
                 if !key_ok(&credential) {
-                    return Ok(Err(LaunchRefusal::no_key(
-                        scope,
+                    return refused(
                         "key_invalid",
                         format!(
                             "{words}: {} isn't 1 to 4,096 bytes of visible ASCII",
                             kind.name()
                         ),
-                    )));
+                    );
                 }
-                let upstream = if url {
-                    used.push((scope_hmac.0, url_hmac.0));
-                    let (_, base) = reader
-                        .value_kept(&manifest, &grant, url_hmac, kept.as_deref_mut())
-                        .map_err(at)?;
-                    if !base_url_ok(&base) {
-                        return Ok(Err(LaunchRefusal::no_key(
-                            scope,
+                let upstream = match base {
+                    None => family.default_upstream().to_string(),
+                    Some(base) if !base_url_ok(&base) => {
+                        return refused(
                             "base_url_invalid",
                             format!(
                                 "{words}: {base_url} isn't an https URL with a DNS name (no user info, query or fragment)"
                             ),
-                        )));
+                        );
                     }
-                    if family == KeyFamily::OpenAi && openai_base_lacks_v1(&base) {
-                        return Ok(Err(LaunchRefusal::no_key(
-                            scope,
+                    Some(base) if family == KeyFamily::OpenAi && openai_base_lacks_v1(&base) => {
+                        return refused(
                             "base_url_invalid",
                             format!(
                                 "{words}: {base_url} is OpenAI's host with no path; it takes `/v1` (https://api.openai.com/v1)"
                             ),
-                        )));
+                        );
                     }
-                    base.to_string()
-                } else {
-                    family.default_upstream().to_string()
+                    Some(base) => base.to_string(),
                 };
-                if let Some(kept) = kept.as_deref_mut() {
-                    kept.retain(&used);
-                }
-                return Ok(Ok(Resolution::Resolved(Resolved {
+                kept.retain(&used);
+                return Ok(Ok(Resolved {
                     scope: scope.clone(),
                     kind,
                     credential,
                     upstream,
-                })));
+                }));
             }
             let listed = match names.as_slice() {
                 [only] => only.to_string(),
@@ -1232,12 +1353,57 @@ impl Reader<'_> {
                 text: format!("no scope holds {listed}"),
             }))
         })?
+        .ok_or_else(no_directory)?
     }
 }
 
-enum Resolution {
-    Resolved(Resolved),
-    Previewed(Previewed),
+/// Whether `word` is one of `denied`, what the owner denied a session.
+pub fn is_denied(denied: &[String], word: &str) -> bool {
+    denied.iter().any(|d| d.eq_ignore_ascii_case(word))
+}
+
+/// What `word` means (designs/credentials.md "Lookup"): the credential of
+/// that name or reference in `list`, else what the service `word` alone
+/// means at `place`. Exit 2 when the list has neither; exit 1 with the
+/// choices when the service has several credentials and no default.
+pub(super) fn meant(
+    list: &NamesList,
+    defaults: &[HostDefault],
+    word: &str,
+    place: &Place,
+) -> Result<Reference, Failure> {
+    if word.contains(':') || list.has_name(word) {
+        return Reference::parse(word).map_err(|_| Failure::not_listed(word));
+    }
+    if let Some((reference, _)) = names::service_alone(list, defaults, word, place) {
+        return Ok(reference);
+    }
+    let choices = list.service_alone(word, None).credentials;
+    if choices.is_empty() {
+        return Err(Failure::not_listed(word));
+    }
+    let choices: Vec<&str> = choices.iter().map(|r| r.as_str()).collect();
+    Err(Failure::new(
+        1,
+        "no_default",
+        format!(
+            "{word} has no default here; name one of {}, or set one with `atem cred default`",
+            choices.join(", ")
+        ),
+    ))
+}
+
+/// Exit 3: the account has no credentials directory yet.
+fn no_directory() -> Failure {
+    Failure::no_access(
+        "this device has no credentials grant yet (the Station holds no credentials directory for this account)",
+    )
+}
+
+/// The cred agent opened a row as another kind than its reference's: it
+/// never does (the shared core refuses the row).
+fn another_kind() -> Failure {
+    Failure::unavailable("the cred agent opened a row as another kind than its name's")
 }
 
 fn above_pin() -> Failure {
@@ -1246,44 +1412,4 @@ fn above_pin() -> Failure {
         RefusalClass::Mismatch.code(),
         "the manifest counter isn't the directory's pin",
     )
-}
-
-/// A row read for its display name only (`atem cred list`: no value text)
-/// against its pinned manifest's entry: the shared core's `check_row`
-/// without the value's own checks (its `c1.` kid and `ct_hash`, which need
-/// the value), the same refusals in the same order. The core has no form
-/// for a display-name-only read yet (Atem's reading).
-fn check_name_row(
-    list: &Membership,
-    manifest: &PinnedManifest,
-    name_hmac: &Hash32,
-    row: &Signed,
-    name_c1: &str,
-) -> CredResult<Row> {
-    let Some(entry) = manifest.entry(name_hmac) else {
-        return Err(Refusal::new(
-            RefusalClass::NotListed,
-            "the name isn't in its manifest",
-        ));
-    };
-    let r = verify_row(list, &row.statement, &row.signature, None)?;
-    let mismatch = |reason: &str| Refusal::new(RefusalClass::Mismatch, reason);
-    if r.scope_hmac != manifest.scope_hmac {
-        return Err(mismatch("the row's scope_hmac isn't its manifest's"));
-    }
-    if r.name_hmac != *name_hmac || r.version != entry.version || r.ct_hash != entry.ct_hash {
-        return Err(mismatch("the row isn't its manifest entry"));
-    }
-    if r.kid != manifest.kid {
-        return Err(mismatch("the row's kid isn't its manifest's"));
-    }
-    if C1::parse(name_c1)?.kid() != r.kid {
-        return Err(mismatch("the display name's c1. kid isn't the row's kid"));
-    }
-    if ct_hash(name_c1) != r.name_ct_hash {
-        return Err(mismatch(
-            "name_ct_hash isn't the SHA-256 of the display name's c1. text",
-        ));
-    }
-    Ok(r)
 }

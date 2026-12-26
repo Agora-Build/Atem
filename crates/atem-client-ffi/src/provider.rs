@@ -169,6 +169,7 @@ impl From<SignLabelKind> for SignLabel {
             SignLabelKind::CredManifest => SignLabel::CredManifest,
             SignLabelKind::ScopeDirectory => SignLabel::ScopeDirectory,
             SignLabelKind::CredGrant => SignLabel::CredGrant,
+            SignLabelKind::HostLock => SignLabel::HostLock,
             SignLabelKind::Custody => SignLabel::Custody,
             SignLabelKind::UnlockGrantV2 => SignLabel::UnlockGrantV2,
             SignLabelKind::AccountStateV2 => SignLabel::AccountStateV2,
@@ -219,6 +220,12 @@ pub fn describe(input: &SigningInput) -> (SigningPurpose, Option<String>) {
         | SignLabel::CredManifest
         | SignLabel::ScopeDirectory
         | SignLabel::CredGrant => (SigningPurpose::Credentials, None),
+        // A manager's host lock statement (designs/credentials.md "Lock by
+        // hand, and the off switch"): the statement alone doesn't say what
+        // it replaces, so the input asks a fresh confirmation. Only
+        // `HostLockRequest`, which holds the previous statement, asks the
+        // routine purpose. Over fields, so no body.
+        SignLabel::HostLock => (SigningPurpose::HostLock, None),
         // A custodian's unlock grant (e2e-encryption.md "Unlock custody
         // (#234)"): a fresh confirmation every time, over fields. The
         // statement alone doesn't say which confirmations the owner gives
@@ -236,6 +243,9 @@ pub fn describe(input: &SigningInput) -> (SigningPurpose, Option<String>) {
         // A host's unlock request, by its unlock-auth key: the host's own
         // signing (the cred agent's key), never an app's; over fields.
         SignLabel::UnlockRequest => (SigningPurpose::HostSigning, None),
+        // A host's machine proof for one unlock request, by the machine's
+        // hardware key: the host's own signing too; over fields.
+        SignLabel::MachineProof => (SigningPurpose::HostSigning, None),
         // A control record (delegated host-work I.5.3), by its signer.
         SignLabel::HostWorkControl => {
             let body = body();
@@ -253,12 +263,11 @@ pub fn describe(input: &SigningInput) -> (SigningPurpose, Option<String>) {
                 Some("remove") => SigningPurpose::Remove,
                 Some("set_roles") => SigningPurpose::Roles,
                 Some("add_host" | "remove_host") => SigningPurpose::Host,
-                // Delegated host work (II.2.2, II.3.1, II.4.1): each asks a
-                // fresh confirmation of the exact body, as every manager
-                // entry does (R9.6 rule 4), under a purpose that says what
-                // is being signed.
+                // Projects (designs/projects.md §2) and a host's
+                // encryption key: each asks a fresh confirmation of the
+                // exact body, as every manager entry does (R9.6 rule 4),
+                // under a purpose that says what is being signed.
                 Some("project_set" | "project_remove") => SigningPurpose::Project,
-                Some("host_sender_revoke" | "host_sender_readmit") => SigningPurpose::HostSender,
                 Some("host_enc_key") => SigningPurpose::HostEncKey,
                 Some("recovery_add" | "recovery_approve" | "recovery_veto") => {
                     SigningPurpose::Recovery
@@ -643,12 +652,10 @@ mod tests {
             ("set_roles", SigningPurpose::Roles),
             ("add_host", SigningPurpose::Host),
             ("remove_host", SigningPurpose::Host),
-            // The delegated host-work actions (II.2.2, II.3.1, II.4.1): each
-            // names what the owner confirms, never `Enroll`.
+            // Projects and a host's encryption key: each names what the
+            // owner confirms, never `Enroll`.
             ("project_set", SigningPurpose::Project),
             ("project_remove", SigningPurpose::Project),
-            ("host_sender_revoke", SigningPurpose::HostSender),
-            ("host_sender_readmit", SigningPurpose::HostSender),
             ("host_enc_key", SigningPurpose::HostEncKey),
             ("recovery_add", SigningPurpose::Recovery),
             ("recovery_approve", SigningPurpose::Recovery),
@@ -817,13 +824,35 @@ mod tests {
         assert!(SigningPurpose::Credentials.needs_fresh_confirmation());
     }
 
+    /// A manager's host lock statement (designs/credentials.md "Lock by
+    /// hand, and the off switch"): from its input alone, a fresh
+    /// confirmation and no body; the routine purpose is only the
+    /// request's, which knows the previous statement.
+    #[test]
+    fn a_host_lock_statement_asks_a_fresh_confirmation_by_itself() {
+        assert_eq!(
+            SignLabel::from(SignLabelKind::HostLock),
+            SignLabel::HostLock
+        );
+        let input = SigningInput::fields(SignLabel::HostLock, &[b"acct-1", b"mgr-1"]);
+        let request = sign_request(&KeyId::new("k"), &input);
+        assert_eq!(request.purpose, SigningPurpose::HostLock);
+        assert!(request.fresh_confirmation);
+        assert_eq!(request.label, "atem-host-lock-v1");
+        assert_eq!(request.input, input.as_bytes());
+        assert_eq!(request.body_json, None);
+        assert!(SigningPurpose::HostLock.needs_fresh_confirmation());
+        assert!(!SigningPurpose::HostLockRoutine.needs_fresh_confirmation());
+    }
+
     /// Unlock custody's statements (e2e-encryption.md "Unlock custody
     /// (#234)"), each over fields, so the input gives no body: a
     /// custodian's grant has its own purpose, `UnlockGrant`, which asks a
     /// fresh confirmation every time ("A custodian's checks of an unlock
     /// request"; its `body_json` comes from `UnlockGrantRequest`, which
-    /// knows the confirmations); a host's request is the host's own
-    /// signing, never an app's.
+    /// knows the confirmations, and asks `UnlockGrantRoutine` for an
+    /// automatic unlock's, which has none); a host's request, and its
+    /// machine proof, are the host's own signing, never an app's.
     #[test]
     fn the_unlock_statements_name_their_purposes() {
         let grant = SigningInput::fields(SignLabel::UnlockGrantV2, &[b"acct-1", b"dev-mac"]);
@@ -836,14 +865,20 @@ mod tests {
         assert_eq!(SignLabel::from(SignLabelKind::Custody), SignLabel::Custody);
         assert!(request.fresh_confirmation);
         assert!(request.purpose.needs_fresh_confirmation());
+        assert!(!SigningPurpose::UnlockGrantRoutine.needs_fresh_confirmation());
         assert_eq!(request.label, "atem-unlock-grant-v2");
         assert_eq!(request.body_json, None);
-        let unlock = SigningInput::fields(SignLabel::UnlockRequest, &[b"acct-1", b"host-a"]);
-        let request = sign_request(&KeyId::new("k"), &unlock);
-        assert_eq!(request.purpose, SigningPurpose::HostSigning);
-        assert!(!request.fresh_confirmation);
-        assert_eq!(request.label, "atem-unlock-request-v1");
-        assert_eq!(request.body_json, None);
+        for (label, text) in [
+            (SignLabel::UnlockRequest, "atem-unlock-request-v1"),
+            (SignLabel::MachineProof, "atem-machine-proof-v1"),
+        ] {
+            let unlock = SigningInput::fields(label, &[b"acct-1", b"host-a"]);
+            let request = sign_request(&KeyId::new("k"), &unlock);
+            assert_eq!(request.purpose, SigningPurpose::HostSigning);
+            assert!(!request.fresh_confirmation);
+            assert_eq!(request.label, text);
+            assert_eq!(request.body_json, None);
+        }
     }
 
     /// K rotation v2's statements (e2e-encryption.md "K rotation v2

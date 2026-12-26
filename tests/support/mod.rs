@@ -11,6 +11,7 @@ pub mod delegated;
 pub mod host_clock;
 pub mod phone;
 pub mod profile;
+pub mod project_repos;
 pub mod r9;
 pub mod r9log;
 pub mod sender;
@@ -60,6 +61,22 @@ pub fn within(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
+/// The store `path` the runtime made (`runtime/host-work.sqlite`), if there
+/// is one: never made here, since the runtime refuses one it didn't make
+/// private. A commit keeps the store locked while the disk syncs, which on a
+/// busy machine takes longer than SQLite's own five seconds: a read waits
+/// for it as long as [`within`].
+pub fn open_store(path: &Path) -> Option<rusqlite::Connection> {
+    use rusqlite::OpenFlags;
+    if !path.exists() {
+        return None;
+    }
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let db = rusqlite::Connection::open_with_flags(path, flags).ok()?;
+    db.busy_timeout(Duration::from_secs(60)).unwrap();
+    Some(db)
+}
+
 /// `/proc/<pid>/stat` field 22 (Linux), `None` once the process is gone.
 pub fn start_time(pid: u32) -> Option<u64> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
@@ -95,10 +112,10 @@ pub fn workspace_root(home: &Path) -> String {
         .to_string()
 }
 
-/// `runtime.toml`'s `[workspaces]` table for agents that run in `home`
-/// ([`workspace_root`]).
-pub fn workspaces_toml(home: &Path) -> String {
-    format!("[workspaces]\nroots = [{:?}]\n", workspace_root(home))
+/// `runtime.toml`'s `folders` line (a top-level key: before any table)
+/// for agents that run in `home` ([`workspace_root`]).
+pub fn folders_toml(home: &Path) -> String {
+    format!("folders = [{:?}]\n", workspace_root(home))
 }
 
 /// Whether a `host_launch` answer says its workspace's project is still
@@ -150,8 +167,17 @@ impl Sandbox {
         // Atem's Codex hooks answered "no" up front: `atem agent launch
         // codex` asks only in tests that remove this.
         let config = home.join(".config").join("atem");
-        std::fs::create_dir_all(&config).unwrap();
+        profile::mark(&config);
         std::fs::write(config.join("config.toml"), "[codex]\nhooks = false\n").unwrap();
+        // Where agents may start, answered up front (no folder): `atem
+        // pair` asks only in tests that remove this, and a test's own
+        // `runtime.toml` replaces it.
+        let runtime = config.join("runtime.toml");
+        std::fs::write(&runtime, "folders = []\n").unwrap();
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o600)).unwrap();
+        // A debug build's machine proof is a fingerprint, whatever hardware
+        // this machine has (`src/runtime/test_hooks.rs`).
+        std::fs::write(config.join("test_fingerprint"), "").unwrap();
         Self {
             dir,
             home,

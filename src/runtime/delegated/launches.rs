@@ -1,11 +1,11 @@
-//! Delegated launches at the spawn boundary (design I.4.3, "Launches";
-//! host-work-v1 §11.6, "Launches"): a delegated sender's `host_launch` is
-//! checked against conditions 2, 2a, 3 (with `launch`), 4 and 5, and its
-//! expiry on the delegated clock, before its worker is spawned
+//! Launches at the spawn boundary (design I.4.3, "Launches"; host-work-v1
+//! §11.6, "Launches"): the `host_launch` of a native member, or of a service a
+//! feed covers, is checked against conditions 2, 2a, 3 (with `launch`), 4 and
+//! 5, and its expiry on the delegated clock, before its worker is spawned
 //! ([`launch_check`]), so a refusal there proves that nothing ran.
 //!
 //! - **A reason that can clear** (the sender held, the gate closed, a
-//!   deferred entry, a scope waiting for unlock) makes it wait in the
+//!   deferred entry) makes it wait in the
 //!   bridge's queue, never handed to the launcher, while its expiry holds;
 //!   one still waiting at its expiry ends `failed` (`expired before the
 //!   spawn`).
@@ -17,18 +17,16 @@
 //!   to `runtime.log` (the launch result has no `detail`, §3).
 //! - **Hosting §5's fences are unchanged** and come first: a
 //!   receipt-database fault, a halted session journal alone (the list
-//!   usable) and hosting switched off fence it (`outcome_unknown`), as every
-//!   other launch; a `runtime.toml` that doesn't load is waited out, its
-//!   expiry still ending it `failed`. Its sender's channel, control
-//!   generation and online state are not conditions, so they never fence it
-//!   (`work_fence_launches` leaves those to the check).
+//!   usable) and a device list no longer pinned fence it
+//!   (`outcome_unknown`), as every other launch. Its sender's channel,
+//!   control generation and online state are not conditions, so they never
+//!   fence it (`work_fence_launches` leaves those to the check).
 //! - **At the spawn boundary** ([`PreSpawnCheck`], before anything is
 //!   written or spawned) the check runs again, with the fences, the file
-//!   re-read (one that doesn't load is waited out there too; a profile it
-//!   no longer approves, or a workspace no longer the same directory at the
-//!   same place of the same project and agent configuration decision, is
-//!   `route changed`) and the pass's `D` from the start view: a wait hands
-//!   the
+//!   re-read (a profile it no longer holds as approved, or a workspace no
+//!   longer the same directory at the same place of the same project and
+//!   agent configuration decision, is `profile changed`) and the pass's `D`
+//!   from the start view: a wait hands the
 //!   launch back to the queue, a refusal fails it. That is the launch's
 //!   linearization point: after the spawn, up to the worker's `start`, its
 //!   guard only fences (`outcome_unknown`, the worker may run), as every
@@ -38,14 +36,14 @@
 //!   `outcome_unknown` (§3), the restart can't tell it never reached the
 //!   launcher.
 //!
-//! Only a delegated sender's (the sender classified delegated, Decision 13):
-//! every other launch, local ones included, keeps its guard and hosting §5's
-//! rules, unchanged.
+//! Every other launch (this host's own, a service's that no feed covers)
+//! keeps its guard and hosting §5's rules.
 use super::*;
 use crate::runtime::adopt::{NotSpawned, PreSpawn, PreSpawnCheck, SpawnGuard};
+use crate::runtime::delegated::DelegatedSender;
 use crate::runtime::delegated::start::{LaunchVerdict, StartLaunch, StartView, launch_check};
 
-/// A delegated sender's launch while it hasn't started.
+/// A launch checked at the spawn boundary, while it hasn't started.
 pub(in crate::runtime) struct DelegatedLaunch {
     /// What the check reads of it.
     pub(in crate::runtime) launch: StartLaunch,
@@ -66,15 +64,13 @@ impl DelegatedLaunch {
 }
 
 /// What the check at the spawn boundary says of delegated launch `d` now,
-/// its permit holding: its expiry on the delegated clock, a file that
-/// doesn't load (`paused`) waited out, no reading of the clock waited out,
-/// else [`launch_check`].
-fn handout_of(view: &StartView, d: &DelegatedLaunch, paused: bool) -> Handout {
+/// its permit holding: its expiry on the delegated clock, no reading of
+/// the clock waited out, else [`launch_check`].
+fn handout_of(view: &StartView, d: &DelegatedLaunch) -> Handout {
     match view.now_d_ms {
         Some(now_d) if now_d >= d.launch.expires_at => {
             Handout::Fail(details::EXPIRED_BEFORE_THE_SPAWN)
         }
-        _ if paused => Handout::Wait("runtime.toml doesn't load"),
         None => Handout::Wait("no reading of the delegated clock"),
         Some(now_d) => match launch_check(view, &d.launch, now_d) {
             LaunchVerdict::Go => Handout::Now,
@@ -106,34 +102,40 @@ fn list_usable(view: &StartView) -> bool {
 
 impl HostBridge {
     /// The launch of `profile` by `a`, expiring at `expires_at`, with its
-    /// permit `permit`: none unless `a` is a delegated sender (its
-    /// admission record, [`HostBridge::admission`], against the profile's
-    /// scope key); else its record, the guard that fences it after the
-    /// spawn and its check at the spawn boundary. `busy` for a service
-    /// whose class can't be decided now (the control state doesn't read,
-    /// ruling T32b): never a v1 launch in its place, and the caller stores
-    /// nothing.
+    /// permit `permit`: none for a service no feed covers, or with no open
+    /// device list; else its record (with `a`'s, [`HostBridge::admission`]),
+    /// the guard that fences it after the spawn and its check at the spawn
+    /// boundary. `busy` for a service whose control state doesn't read (ruling
+    /// T32b), and the caller stores nothing.
     pub(super) fn delegated_launch(
         &self,
         a: &Sender,
         profile: &Profile,
         workspace: &ResolvedWorkspace,
+        named: Option<&str>,
         expires_at: u64,
         permit: &Arc<AtomicBool>,
     ) -> Result<Option<(StartLaunch, SpawnGuard, PreSpawnCheck)>, &'static str> {
-        // A launch has no route: the profile stands for it, and its
-        // `projects` entries are matched against its workspace's project
-        // (kept hashed by `resolve_workspace`).
-        let key = crate::runtime::project_scope::task_project_key(
-            workspace.project.as_deref().unwrap_or_default(),
-        );
-        let Some(admission) = self.admission(a, "", 0, &key)? else {
+        if self.open_list().is_none() {
             return Ok(None);
+        }
+        let admission = self.admission(a)?;
+        let covered = match &admission.sender {
+            DelegatedSender::Service { .. } => self
+                .start_view()
+                .standings
+                .get(&admission.principal)
+                .is_some_and(|standing| standing.coverage.is_some()),
+            _ => true,
         };
+        if !covered {
+            return Ok(None);
+        }
         let launch = StartLaunch {
             admission,
             profile: profile.clone(),
             workspace: workspace.clone(),
+            named: named.map(str::to_string),
             expires_at,
         };
         let (guard, check) = self.delegated_spawn(&launch, permit);
@@ -157,7 +159,7 @@ impl HostBridge {
             profile.clone(),
             launch.workspace.clone(),
         );
-        // After the spawn, up to `start`: the fences, as a v1 launch's
+        // After the spawn, up to `start`: the fences, as every launch's
         // guard, its expiry on the delegated clock.
         let guard: SpawnGuard = Arc::new(move || {
             flag.load(Ordering::SeqCst)
@@ -175,20 +177,14 @@ impl HostBridge {
             launch.clone(),
         );
         let check: PreSpawnCheck = Arc::new(move || {
-            // Hosting §5's fences first: a receipt-database fault, hosting
-            // switched off or a halted journal (the pass's, `permit`), the
-            // file re-read here switching hosting off. One that doesn't
-            // load is waited out (nothing is spawned yet; its approval is
-            // compared once it loads), as in the queue.
+            // Hosting §5's fences first: a receipt-database fault, a list
+            // no longer pinned or a halted journal (the pass's, `permit`).
             if !flag.load(Ordering::SeqCst) {
                 return PreSpawn::Fence;
             }
-            let Ok(config) = Config::load(&dir) else {
-                return PreSpawn::Wait;
-            };
-            if !config.enabled {
-                return PreSpawn::Fence;
-            }
+            // The file is read again here: its profile and folder as they
+            // are now (a file that stopped being TOML: as last loaded).
+            let config = Config::load(&dir).config;
             let verdict = {
                 let view = view
                     .lock()
@@ -218,7 +214,7 @@ impl HostBridge {
                             start.workspace.no_repo_config,
                         ) =>
                 {
-                    PreSpawn::Fail(details::ROUTE_CHANGED)
+                    PreSpawn::Fail(details::PROFILE_CHANGED)
                 }
                 LaunchVerdict::Go => PreSpawn::Go,
             }
@@ -240,23 +236,19 @@ impl HostBridge {
     }
 
     /// Whether hosting §5's fences apply to a delegated launch not yet
-    /// started (`work_fence_launches`): hosting switched off (a file that
-    /// loads, `enabled = false`), a receipt-database fault, or a halted
-    /// session journal alone (the device list usable). A file that doesn't
-    /// load (`paused`) is waited out. Nothing of its sender fences it.
-    pub(super) fn delegated_launch_fenced(&self, paused: bool) -> bool {
-        (!paused && !self.hosting_enabled())
-            || (self.host.journal_halted() && list_usable(&self.start_view()))
+    /// started (`work_fence_launches`): no pinned device list, a
+    /// receipt-database fault, or a halted session journal alone (the
+    /// device list usable). Nothing of its sender fences it.
+    pub(super) fn delegated_launch_fenced(&self) -> bool {
+        !self.hosting_enabled() || (self.host.journal_halted() && list_usable(&self.start_view()))
     }
 
     /// What this pass does with each queued delegated launch that isn't
     /// fenced (its permit holds), by request id: the check at the spawn
     /// boundary against the start view and its `D` (the pass's reading,
-    /// `take_reading`). While the file doesn't load (`paused`) it waits, as
-    /// every launch does, but its expiry still fails it; with no reading of
-    /// the delegated clock it waits. One already in the launcher's hands is
-    /// its check's there.
-    pub(super) fn delegated_handouts(&mut self, paused: bool) -> HashMap<String, Handout> {
+    /// `take_reading`). With no reading of the delegated clock it waits.
+    /// One already in the launcher's hands is its check's there.
+    pub(super) fn delegated_handouts(&mut self) -> HashMap<String, Handout> {
         let mut out = HashMap::new();
         if self.work.pending.values().all(|p| p.delegated.is_none()) {
             return out;
@@ -274,7 +266,7 @@ impl HostBridge {
                 if !p.permit.load(Ordering::SeqCst) {
                     continue;
                 }
-                out.insert(id.clone(), handout_of(&view, d, paused));
+                out.insert(id.clone(), handout_of(&view, d));
             }
         }
         for (id, handout) in &out {
@@ -304,9 +296,9 @@ impl HostBridge {
     /// `request_id` while it isn't queued (it waits on its agent's sign-in,
     /// designs/agent-auth.md §4): a reason that can clear keeps it waiting,
     /// one that can't fails it, as in the queue. None for any other launch.
-    pub(super) fn delegated_verdict(&self, request_id: &str, paused: bool) -> Option<Handout> {
+    pub(super) fn delegated_verdict(&self, request_id: &str) -> Option<Handout> {
         let d = self.work.pending.get(request_id)?.delegated.as_ref()?;
-        Some(handout_of(&self.start_view(), d, paused))
+        Some(handout_of(&self.start_view(), d))
     }
 
     /// A launch handed to the launcher ended: started; failed in its

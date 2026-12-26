@@ -26,22 +26,19 @@
                 "interrupt",
                 "prompt",
                 "view"
-              ],
-              "projects": [
-                "h1.b982533d.abababababababababababababababababababababababababababababababab"
               ]
             }
           },
-          "prev_hash": "beb18469b583c1aa981b09da8ed461538ea6171693d345f63105c5ab5d0aea79",
+          "prev_hash": "c1d106a27493e7132ec6378de222b1622e6eab24a752a14207f3471c1f4fa3a5",
           "seq": 7,
           "signed_at": 1792400006500,
           "signer": "dev-mac",
           "type": "atem-membership-entry",
           "v": 1
         },
-        "sig": "WpY6uDto0wO9PURkEf8voQrU8mS5kGkfJRoD69_LOtFfjZPg1JJ_9Hlg2jt9KCCYXrm88iPTuxeIEmNuwCadpA"
+        "sig": "_W46HoTpPYABTPZwDHyscgg03vsdZbRvOR3WgMTE6WMHsObnAjoxcjdRpMH4WLneOHWdRSkJgJoxo0Y-Qo2KJQ"
       },
-      "entry_hash": "9f35da5c3992106845560624005adf3f6415c5de6936bd6b8533992fed5bde2a",
+      "entry_hash": "5a2d05af9bcd1c42a2210806e313bba4c7f417679df9947e9462b011495eb97c",
       "label": "SO7_add_svc_other",
       "note": "add svc-other, a second service (E5's grant for its own device and key, label \"svc-other auth\"), on E6, by dev-mac: two principals' coverage",
       "on": []
@@ -50,7 +47,7 @@
   "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
   "kind": "vectors",
   "name": "r9-vectors-host-work-control",
-  "note": "Control records (delegated host-work I.5.3 to I.5.5, II.3.1; host-work-v1 §11.1; a host's control feeds read them, and a host sender's need host.senders, both a host's release opt-in, [host_senders] enabled = true). Wire {\"body\":{…},\"sig\"}; signing input enc([\"atem-host-work-control-v1\", jcs(body)]) (R9.1). The device list is r9-vectors-membership-log's log L followed by `chain` (labels of its others, or of this file's own `entries`: SO7_add_svc_other, dev-mac's add of svc-other, a second service, on E6); signers' keys are r9-vectors-keys' (`signed_with`). A service record's principal_key is the r9_svc of the principal's auth_key (SHA-256 of its raw bytes, decision 8), written beside it. `checks`: verify_control's verdict on each chain (valid with the verified signer and, for the principal's own key, the seq that enrolled it; pending or refused with its reason); `parse_error`: the record's parse refuses it (in a feed, refused per record and kept as evidence; over a channel the whole control_records message is invalid_request). `sequences`: ControlState::apply on one host, step by step (the record, the list of the transaction, its feed position or none over a channel, host-work's applied device-list seq) with the record's result, each effect's result, the host's actions and whether the record is kept as evidence; each step applies to the state the step before it left; `state` is ControlState::to_json after the last step (v2: one part per principal, `principals`; each part names its device list, account_id and genesis_hash, and its `records` are the [record_id, digest, issued_at] triples that counted, oldest first; `order` holds one feed per Station origin). A step's position is {origin, feed_id, feed_seq}: a record counts as read at its own feed's position only when origin and feed_id are its body's. Record ids are UUID v4 numbered by record (the X* records, V6_conflicting_id and S13_revoke_under_s4_id reuse another record's id on purpose). Atem's proposals, for Astation's and Auth/Portal's agreement: covers are ordered by (issued_at, record_id); a hold applies from any feed, a release only from the covering feed after its cover and after that feed's last hold or release; record ids are per principal, and another body under an id the same principal's record counted with is evidence (a stop still applies, a cover or release is refused). Each step's `standing` is ControlState::standing of its record's principal after it (held, interrupted, and revoked and coverage {origin, feed_id} when there are). Its `expect.why` is Applied::why's code (host-work-v1 §11.1: the verifier's pending or refusal reason, or list_frozen, not_revoked, revoke_not_applied, order, after_revoke, collision, not_newer, possible_replay, not_after_hold), present exactly when the record is pending or refused or kept as evidence. A sequence with `initial` starts from that state (ControlState::to_json) instead of a new one: its records of svc-discord that aren't the file's are the record `fill`'s body under those record ids (each signed by svc-discord's key and counted, at no position), so svc-discord's records start full. A principal keeps at most 256 counted record ids (MAX_RECORD_IDS): the next evicts the oldest, never the revocation's record nor the coverage's cover, and raises the part's `evicted_floor` to the newest issued_at evicted; a cover or release of a principal not revoked, under an id not counted and issued no later than the floor, is refused as a possible replay and kept as evidence; a hold, revoke or interrupt never is (decision 19, rulings T4a and T4d, agreed with Astation on 2026-11-13, #120 comment 6848326392). A service's part keeps `hold_issued_at`, the newest issued_at of every hold verified while it wasn't revoked (one that held or found it held, read out of order, from another feed, at no position or under a counted id), never lowered or cleared; a release taken in feed order while held lifts the hold only when issued strictly after it, else it is refused with why not_after_hold (no evidence) and takes no position in the feed's order (O1, requested in Astation's review of PR 2, #120 comment 6848326392; for Astation's sign-off). Each effect pending or refused in `expect` carries the step's why (O5, for Astation's sign-off). `snapshots` (Astation #114, items 2 and 6, agreed 2026-11-22): check_snapshot_consistency on station-dev's replacement feed (`candidate_feed_id`, stations.A2) against what the restored Station retained, on L + `chain`: `retained` (record labels, in its feed's order), `snapshot` (in publication order), `origin`, `marks` (each service principal's mark, ms: a record its own key signs is issued after it) `covered` (the services the Station currently covers at the cut, the caller's input: the D cases are Atem's reading of when that ends, agreed with Astation (Astation #114 comments 7208700195 and 7209301522): a service the snapshot itself revokes, by a revoke valid at the head it carries, or one the device list removed at the head, isn't covered, and the snapshot carries its retained stops and no cover, hold or release, covering it anyway being harmless; every other service the Station provisioned there, held or not, revoked in the Portal or not, is) and `provisioned` (the services the Station provisioned at its origin and hasn't handed over, the caller's input, requested by Astation, Astation #114 comment 7208700195; empty: no coverage_dropped check; the P cases; a provisioned service the list doesn't hold at the head is neither covered nor removed, so coverage_dropped fires for it, fail closed: leave a service out of provisioned until its add is in the list, Atem's reading, for Astation's agreement); `expect` is {consistent: true} or the first inconsistency {consistent: false, index, code, principal, record_id?, reason?, effect?, revoke_seq?}: first invalid_retained (a retained record that doesn't verify at the head, but a removed manager's stop: reason verify_control's code, index its position in retained), then record by record, invalid_record (reason: verify_control's code), wrong_origin, not_signed_anew (a cover, hold or release whose signed object is a retained record's), not_candidate_feed, cover_not_first, uncovered_cover, not_above_mark; then, at index the snapshot's length, cover_not_first for a covered principal with no cover, coverage_dropped for a provisioned principal (in sorted order) that is neither in covered, nor revoked by a revoke of that principal the snapshot carries (valid at the head, as every snapshot record is by then), nor removed from the device list at the head (a Portal-only revoke, an expiry, an absent key or a missing reservation never clears coverage; its place in the order is Atem's choice), and each effect of each retained revoke or interrupt_running, in the retained order, that the snapshot alone doesn't keep on a fresh state (a revocation or a due interrupt in force; an interrupt not yet due, of a principal nothing revokes, an interrupt_running of that principal in the snapshot, which a new host holds pending): stop_lost when that retained stop is valid at the head, stop_not_resigned (reason removed_manager) when a removed manager signed it, with record_id that stop, effect `revocation` or `interrupt` and a host principal's revoke_seq. A retained revoke or interrupt_running carried unchanged (its signed object, body and sig, a retained record's) may name any feed of the origin and needs no mark, whoever signed it (Atem's reading of host-work-v1 §11.1 \"Resets\": a current manager's, agreed with Astation, #114 comment 7082464868, item 2; the service's own key's, agreed with Astation (Astation #114 comment 7089435073)); a cover, hold or release is always signed anew, and a record newly signed with the service's own key names the candidate feed and is issued after the mark. Consistency with what is retained only, never the completeness of a history or a clock. `in_force`: the stops each host state has in force (each principal's `revoked` and `interrupted`, only those with one) after the retained records (at no position), after the snapshot alone on a fresh state (a host that never read the old feed) and after the snapshot over the retained state (a host that did), at the list's head, a pending record applied once more after the rest.",
+  "note": "Control records (host-work-v1 §11.1; a host's control feeds read them). Wire {\"body\":{…},\"sig\"}; signing input enc([\"atem-host-work-control-v1\", jcs(body)]) (R9.1). The device list is r9-vectors-membership-log's log L followed by `chain` (labels of its others, or of this file's own `entries`: SO7_add_svc_other, dev-mac's add of svc-other, a second service, on E6); signers' keys are r9-vectors-keys' (`signed_with`). A service record's principal_key is the r9_svc of the principal's auth_key (SHA-256 of its raw bytes, decision 8), written beside it. `checks`: verify_control's verdict on each chain (valid with the verified signer and, for the principal's own key, the seq that enrolled it; pending or refused with its reason); `parse_error`: the record's parse refuses it (in a feed, refused per record and kept as evidence). `sequences`: ControlState::apply on one host, step by step (the record, the list of the transaction, its feed position, or none) with the record's result, each effect's result, the host's actions and whether the record is kept as evidence; each step applies to the state the step before it left; `state` is ControlState::to_json after the last step (v2: one part per principal, `principals`; each part names its device list, account_id and genesis_hash, and its `records` are the [record_id, digest, issued_at] triples that counted, oldest first; `order` holds one feed per Station origin). A step's position is {origin, feed_id, feed_seq}: a record counts as read at its own feed's position only when origin and feed_id are its body's. Record ids are UUID v4 numbered by record (the X* records, V6_conflicting_id and S13_revoke_under_s4_id reuse another record's id on purpose). Atem's proposals, for Astation's and Auth/Portal's agreement: covers are ordered by (issued_at, record_id); a hold applies from any feed, a release only from the covering feed after its cover and after that feed's last hold or release; record ids are per principal, and another body under an id the same principal's record counted with is evidence (a stop still applies, a cover or release is refused). Each step's `standing` is ControlState::standing of its record's principal after it (held, interrupted, and revoked and coverage {origin, feed_id} when there are). Its `expect.why` is Applied::why's code (host-work-v1 §11.1: the verifier's pending or refusal reason, or list_frozen, not_revoked, order, after_revoke, collision, not_newer, possible_replay, not_after_hold), present exactly when the record is pending or refused or kept as evidence. A sequence with `initial` starts from that state (ControlState::to_json) instead of a new one: its records of svc-discord that aren't the file's are the record `fill`'s body under those record ids (each signed by svc-discord's key and counted, at no position), so svc-discord's records start full. A principal keeps at most 256 counted record ids (MAX_RECORD_IDS): the next evicts the oldest, never the revocation's record nor the coverage's cover, and raises the part's `evicted_floor` to the newest issued_at evicted; a cover or release of a principal not revoked, under an id not counted and issued no later than the floor, is refused as a possible replay and kept as evidence; a hold, revoke or interrupt never is (decision 19, rulings T4a and T4d, agreed with Astation on 2026-11-13, #120 comment 6848326392). A service's part keeps `hold_issued_at`, the newest issued_at of every hold verified while it wasn't revoked (one that held or found it held, read out of order, from another feed, at no position or under a counted id), never lowered or cleared; a release taken in feed order while held lifts the hold only when issued strictly after it, else it is refused with why not_after_hold (no evidence) and takes no position in the feed's order (O1, requested in Astation's review of PR 2, #120 comment 6848326392; for Astation's sign-off). Each effect pending or refused in `expect` carries the step's why (O5, for Astation's sign-off). `snapshots` (Astation #114, items 2 and 6, agreed 2026-11-22): check_snapshot_consistency on station-dev's replacement feed (`candidate_feed_id`, stations.A2) against what the restored Station retained, on L + `chain`: `retained` (record labels, in its feed's order), `snapshot` (in publication order), `origin`, `marks` (each service principal's mark, ms: a record its own key signs is issued after it) `covered` (the services the Station currently covers at the cut, the caller's input: the D cases are Atem's reading of when that ends, agreed with Astation (Astation #114 comments 7208700195 and 7209301522): a service the snapshot itself revokes, by a revoke valid at the head it carries, or one the device list removed at the head, isn't covered, and the snapshot carries its retained stops and no cover, hold or release, covering it anyway being harmless; every other service the Station provisioned there, held or not, revoked in the Portal or not, is) and `provisioned` (the services the Station provisioned at its origin and hasn't handed over, the caller's input, requested by Astation, Astation #114 comment 7208700195; empty: no coverage_dropped check; the P cases; a provisioned service the list doesn't hold at the head is neither covered nor removed, so coverage_dropped fires for it, fail closed: leave a service out of provisioned until its add is in the list, Atem's reading, for Astation's agreement); `expect` is {consistent: true} or the first inconsistency {consistent: false, index, code, principal, record_id?, reason?, effect?}: first invalid_retained (a retained record that doesn't verify at the head, but a removed manager's stop: reason verify_control's code, index its position in retained), then record by record, invalid_record (reason: verify_control's code), wrong_origin, not_signed_anew (a cover, hold or release whose signed object is a retained record's), not_candidate_feed, cover_not_first, uncovered_cover, not_above_mark; then, at index the snapshot's length, cover_not_first for a covered principal with no cover, coverage_dropped for a provisioned principal (in sorted order) that is neither in covered, nor revoked by a revoke of that principal the snapshot carries (valid at the head, as every snapshot record is by then), nor removed from the device list at the head (a Portal-only revoke, an expiry, an absent key or a missing reservation never clears coverage; its place in the order is Atem's choice), and each effect of each retained revoke or interrupt_running, in the retained order, that the snapshot alone doesn't keep on a fresh state (a revocation or a due interrupt in force; an interrupt not yet due, of a principal nothing revokes, an interrupt_running of that principal in the snapshot, which a new host holds pending): stop_lost when that retained stop is valid at the head, stop_not_resigned (reason removed_manager) when a removed manager signed it, with record_id that stop, effect `revocation` or `interrupt`. A retained revoke or interrupt_running carried unchanged (its signed object, body and sig, a retained record's) may name any feed of the origin and needs no mark, whoever signed it (Atem's reading of host-work-v1 §11.1 \"Resets\": a current manager's, agreed with Astation, #114 comment 7082464868, item 2; the service's own key's, agreed with Astation (Astation #114 comment 7089435073)); a cover, hold or release is always signed anew, and a record newly signed with the service's own key names the candidate feed and is issued after the mark. Consistency with what is retained only, never the completeness of a history or a clock. `in_force`: the stops each host state has in force (each principal's `revoked` and `interrupted`, only those with one) after the retained records (at no position), after the snapshot alone on a fresh state (a host that never read the old feed) and after the snapshot over the retained state (a host that did), at the list's head, a pending record applied once more after the rest.",
   "records": [
     {
       "checks": [
@@ -924,235 +921,6 @@
       "checks": [
         {
           "chain": [],
-          "reason": "revoke_not_in_list",
-          "verdict": "pending"
-        },
-        {
-          "chain": [
-            "HS7_revoke"
-          ],
-          "signer": "member:dev-mac",
-          "verdict": "valid"
-        }
-      ],
-      "jcs": "{\"about\":{\"by\":\"owner\"},\"account_id\":\"acct-test-1\",\"action\":\"interrupt_running\",\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"issued_at\":1793620930000,\"principal\":\"host:host-a\",\"record_id\":\"00000000-0000-4000-8000-00000000001e\",\"revoke_seq\":7,\"signer\":\"member:dev-mac\",\"type\":\"atem-host-work-control\",\"v\":1}",
-      "label": "H1_interrupt_7",
-      "note": "interrupt host-a's tasks admitted before its revoke at seq 7 (HS7_revoke): pending until the list holds that revoke",
-      "record": {
-        "body": {
-          "about": {
-            "by": "owner"
-          },
-          "account_id": "acct-test-1",
-          "action": "interrupt_running",
-          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
-          "issued_at": 1793620930000,
-          "principal": "host:host-a",
-          "record_id": "00000000-0000-4000-8000-00000000001e",
-          "revoke_seq": 7,
-          "signer": "member:dev-mac",
-          "type": "atem-host-work-control",
-          "v": 1
-        },
-        "sig": "uPDCGBSTPGqBz66DkNy9Ul3mTL0kPBX5hk4Y4-YpIfFctwee_U3Daf2Asdvbxh1Fz_MCp9CLPJAIfARHM__lUg"
-      },
-      "signed_with": "dev-mac",
-      "signing_input_hex": "000000196174656d2d686f73742d776f726b2d636f6e74726f6c2d7631000001587b2261626f7574223a7b226279223a226f776e6572227d2c226163636f756e745f6964223a22616363742d746573742d31222c22616374696f6e223a22696e746572727570745f72756e6e696e67222c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c226973737565645f6174223a313739333632303933303030302c227072696e636970616c223a22686f73743a686f73742d61222c227265636f72645f6964223a2230303030303030302d303030302d343030302d383030302d303030303030303030303165222c227265766f6b655f736571223a372c227369676e6572223a226d656d6265723a6465762d6d6163222c2274797065223a226174656d2d686f73742d776f726b2d636f6e74726f6c222c2276223a317d"
-    },
-    {
-      "checks": [
-        {
-          "chain": [
-            "HS7_revoke"
-          ],
-          "signer": "member:dev-mac",
-          "verdict": "valid"
-        }
-      ],
-      "jcs": "{\"about\":{\"by\":\"owner\"},\"account_id\":\"acct-test-1\",\"action\":\"interrupt_running\",\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"issued_at\":1793620931000,\"principal\":\"host:host-a\",\"record_id\":\"00000000-0000-4000-8000-00000000001f\",\"revoke_seq\":7,\"signer\":\"member:dev-mac\",\"type\":\"atem-host-work-control\",\"v\":1}",
-      "label": "H2_interrupt_7_again",
-      "note": "another record for the same revoke_seq",
-      "record": {
-        "body": {
-          "about": {
-            "by": "owner"
-          },
-          "account_id": "acct-test-1",
-          "action": "interrupt_running",
-          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
-          "issued_at": 1793620931000,
-          "principal": "host:host-a",
-          "record_id": "00000000-0000-4000-8000-00000000001f",
-          "revoke_seq": 7,
-          "signer": "member:dev-mac",
-          "type": "atem-host-work-control",
-          "v": 1
-        },
-        "sig": "9aJ2r-cLRVZ-G6tKoU-WLc0M7GRxqKLS9MxQ0YDfNBEkwo2UbRtNplOaK7LS1cTumDCMr0dQ8kcKDuF7gItZEw"
-      },
-      "signed_with": "dev-mac",
-      "signing_input_hex": "000000196174656d2d686f73742d776f726b2d636f6e74726f6c2d7631000001587b2261626f7574223a7b226279223a226f776e6572227d2c226163636f756e745f6964223a22616363742d746573742d31222c22616374696f6e223a22696e746572727570745f72756e6e696e67222c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c226973737565645f6174223a313739333632303933313030302c227072696e636970616c223a22686f73743a686f73742d61222c227265636f72645f6964223a2230303030303030302d303030302d343030302d383030302d303030303030303030303166222c227265766f6b655f736571223a372c227369676e6572223a226d656d6265723a6465762d6d6163222c2274797065223a226174656d2d686f73742d776f726b2d636f6e74726f6c222c2276223a317d"
-    },
-    {
-      "checks": [
-        {
-          "chain": [
-            "HS7_revoke",
-            "HS8_reverify_a",
-            "HS9_remove_host_a",
-            "HS10_readd_host_a",
-            "HS11_readmit",
-            "HS12_revoke_interrupt"
-          ],
-          "signer": "member:dev-mac",
-          "verdict": "valid"
-        }
-      ],
-      "jcs": "{\"about\":{\"by\":\"owner\"},\"account_id\":\"acct-test-1\",\"action\":\"interrupt_running\",\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"issued_at\":1793620932000,\"principal\":\"host:host-a\",\"record_id\":\"00000000-0000-4000-8000-000000000020\",\"revoke_seq\":12,\"signer\":\"member:dev-mac\",\"type\":\"atem-host-work-control\",\"v\":1}",
-      "label": "H3_interrupt_12",
-      "note": "for HS12_revoke_interrupt, a revoke that carried interrupt_running: true",
-      "record": {
-        "body": {
-          "about": {
-            "by": "owner"
-          },
-          "account_id": "acct-test-1",
-          "action": "interrupt_running",
-          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
-          "issued_at": 1793620932000,
-          "principal": "host:host-a",
-          "record_id": "00000000-0000-4000-8000-000000000020",
-          "revoke_seq": 12,
-          "signer": "member:dev-mac",
-          "type": "atem-host-work-control",
-          "v": 1
-        },
-        "sig": "a_iP-P0cnNKgOamN8rBhWpsgwGu-vrTsrNOWcOS9BgYGcIPA7W-CaInJcU27Xb-4ow2qVToDrV-D9GSH_nJ94A"
-      },
-      "signed_with": "dev-mac",
-      "signing_input_hex": "000000196174656d2d686f73742d776f726b2d636f6e74726f6c2d7631000001597b2261626f7574223a7b226279223a226f776e6572227d2c226163636f756e745f6964223a22616363742d746573742d31222c22616374696f6e223a22696e746572727570745f72756e6e696e67222c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c226973737565645f6174223a313739333632303933323030302c227072696e636970616c223a22686f73743a686f73742d61222c227265636f72645f6964223a2230303030303030302d303030302d343030302d383030302d303030303030303030303230222c227265766f6b655f736571223a31322c227369676e6572223a226d656d6265723a6465762d6d6163222c2274797065223a226174656d2d686f73742d776f726b2d636f6e74726f6c222c2276223a317d"
-    },
-    {
-      "checks": [
-        {
-          "chain": [],
-          "reason": "not_a_revoke",
-          "verdict": "refused"
-        },
-        {
-          "chain": [
-            "HS7_revoke"
-          ],
-          "reason": "not_a_revoke",
-          "verdict": "refused"
-        }
-      ],
-      "jcs": "{\"about\":{\"by\":\"owner\"},\"account_id\":\"acct-test-1\",\"action\":\"interrupt_running\",\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"issued_at\":1793620933000,\"principal\":\"host:host-a\",\"record_id\":\"00000000-0000-4000-8000-000000000021\",\"revoke_seq\":2,\"signer\":\"member:dev-mac\",\"type\":\"atem-host-work-control\",\"v\":1}",
-      "label": "H4_interrupt_not_a_revoke",
-      "note": "revoke_seq 2 names E2 (host-a's add_host), not a revoke of host-a",
-      "record": {
-        "body": {
-          "about": {
-            "by": "owner"
-          },
-          "account_id": "acct-test-1",
-          "action": "interrupt_running",
-          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
-          "issued_at": 1793620933000,
-          "principal": "host:host-a",
-          "record_id": "00000000-0000-4000-8000-000000000021",
-          "revoke_seq": 2,
-          "signer": "member:dev-mac",
-          "type": "atem-host-work-control",
-          "v": 1
-        },
-        "sig": "EP5sL3xg5LnF0RoJnk6X31xBI9xZDao1L50IarpzKzFTiNOtRv6hP81W5VSDK9pTYd6MbHjko1ykgw1SU2M36g"
-      },
-      "signed_with": "dev-mac",
-      "signing_input_hex": "000000196174656d2d686f73742d776f726b2d636f6e74726f6c2d7631000001587b2261626f7574223a7b226279223a226f776e6572227d2c226163636f756e745f6964223a22616363742d746573742d31222c22616374696f6e223a22696e746572727570745f72756e6e696e67222c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c226973737565645f6174223a313739333632303933333030302c227072696e636970616c223a22686f73743a686f73742d61222c227265636f72645f6964223a2230303030303030302d303030302d343030302d383030302d303030303030303030303231222c227265766f6b655f736571223a322c227369676e6572223a226d656d6265723a6465762d6d6163222c2274797065223a226174656d2d686f73742d776f726b2d636f6e74726f6c222c2276223a317d"
-    },
-    {
-      "checks": [
-        {
-          "chain": [],
-          "reason": "principal_unknown",
-          "verdict": "pending"
-        },
-        {
-          "chain": [
-            "HS7_revoke"
-          ],
-          "reason": "principal_unknown",
-          "verdict": "pending"
-        }
-      ],
-      "jcs": "{\"about\":{\"by\":\"owner\"},\"account_id\":\"acct-test-1\",\"action\":\"interrupt_running\",\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"issued_at\":1793620934000,\"principal\":\"host:host-b\",\"record_id\":\"00000000-0000-4000-8000-000000000022\",\"revoke_seq\":99,\"signer\":\"member:dev-mac\",\"type\":\"atem-host-work-control\",\"v\":1}",
-      "label": "H5_interrupt_unknown_host",
-      "note": "host-b has no add_host in the list yet",
-      "record": {
-        "body": {
-          "about": {
-            "by": "owner"
-          },
-          "account_id": "acct-test-1",
-          "action": "interrupt_running",
-          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
-          "issued_at": 1793620934000,
-          "principal": "host:host-b",
-          "record_id": "00000000-0000-4000-8000-000000000022",
-          "revoke_seq": 99,
-          "signer": "member:dev-mac",
-          "type": "atem-host-work-control",
-          "v": 1
-        },
-        "sig": "zJ9s6kk5AuW97IfWsD_kvq6_G3r81So5cat_QGjsjMhEBDfANW61DbtoX_ff1y1joPlHZpyTbO1VedtQbggFhA"
-      },
-      "signed_with": "dev-mac",
-      "signing_input_hex": "000000196174656d2d686f73742d776f726b2d636f6e74726f6c2d7631000001597b2261626f7574223a7b226279223a226f776e6572227d2c226163636f756e745f6964223a22616363742d746573742d31222c22616374696f6e223a22696e746572727570745f72756e6e696e67222c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c226973737565645f6174223a313739333632303933343030302c227072696e636970616c223a22686f73743a686f73742d62222c227265636f72645f6964223a2230303030303030302d303030302d343030302d383030302d303030303030303030303232222c227265766f6b655f736571223a39392c227369676e6572223a226d656d6265723a6465762d6d6163222c2274797065223a226174656d2d686f73742d776f726b2d636f6e74726f6c222c2276223a317d"
-    },
-    {
-      "checks": [
-        {
-          "chain": [],
-          "reason": "host_key_signed",
-          "verdict": "refused"
-        },
-        {
-          "chain": [
-            "HS7_revoke"
-          ],
-          "reason": "host_key_signed",
-          "verdict": "refused"
-        }
-      ],
-      "jcs": "{\"about\":{\"by\":\"owner\"},\"account_id\":\"acct-test-1\",\"action\":\"interrupt_running\",\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"issued_at\":1793620935000,\"principal\":\"host:host-a\",\"record_id\":\"00000000-0000-4000-8000-000000000023\",\"revoke_seq\":7,\"signer\":\"host:host-a\",\"type\":\"atem-host-work-control\",\"v\":1}",
-      "label": "H6_host_key_signed",
-      "note": "signed by host-a's own host_key: a host's key signs no control record",
-      "record": {
-        "body": {
-          "about": {
-            "by": "owner"
-          },
-          "account_id": "acct-test-1",
-          "action": "interrupt_running",
-          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
-          "issued_at": 1793620935000,
-          "principal": "host:host-a",
-          "record_id": "00000000-0000-4000-8000-000000000023",
-          "revoke_seq": 7,
-          "signer": "host:host-a",
-          "type": "atem-host-work-control",
-          "v": 1
-        },
-        "sig": "uSSZTa3d30XkLzkjHcSNg7M5U65SqOmCa7ZCHJn17iswtS_LBCcGa35FXjQRPJfFe5moI6Ou6kaRc_mMC9XnBg"
-      },
-      "signed_with": "host-a",
-      "signing_input_hex": "000000196174656d2d686f73742d776f726b2d636f6e74726f6c2d7631000001557b2261626f7574223a7b226279223a226f776e6572227d2c226163636f756e745f6964223a22616363742d746573742d31222c22616374696f6e223a22696e746572727570745f72756e6e696e67222c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c226973737565645f6174223a313739333632303933353030302c227072696e636970616c223a22686f73743a686f73742d61222c227265636f72645f6964223a2230303030303030302d303030302d343030302d383030302d303030303030303030303233222c227265766f6b655f736571223a372c227369676e6572223a22686f73743a686f73742d61222c2274797065223a226174656d2d686f73742d776f726b2d636f6e74726f6c222c2276223a317d"
-    },
-    {
-      "checks": [
-        {
-          "chain": [],
           "reason": "wrong_account",
           "verdict": "refused"
         }
@@ -1367,36 +1135,10 @@
       "signing_input_hex": "000000196174656d2d686f73742d776f726b2d636f6e74726f6c2d7631000002297b2261626f7574223a7b226279223a226f776e6572222c22696e746567726174696f6e5f6964223a22692d30316a63357a7139783877377636743573347233713270316e30227d2c226163636f756e745f6964223a22616363742d746573742d31222c22616374696f6e223a22636f766572222c22666565645f6964223a2236663163326233612d346435652d346636302d386137622d396330643165326633613462222c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c226973737565645f6174223a313739333632303934353030302c226f726967696e223a2268747470733a2f2f73746174696f6e2d6465762e61676f72612e6275696c64222c227072696e636970616c223a22736572766963653a7376632d646973636f7264222c227072696e636970616c5f6b6579223a2235646239343963353730343038376665613236656366313964326566303966646133616462343465343835636636333436643233623833376637616666376635222c227265636f72645f6964223a2230303030303030302d303030302d343030302d383030302d303030303030303030303031222c227369676e6572223a22736572766963653a7376632d646973636f7264222c2274797065223a226174656d2d686f73742d776f726b2d636f6e74726f6c222c2276223a317d"
     },
     {
-      "jcs": "{\"about\":{\"by\":\"owner\"},\"account_id\":\"acct-test-1\",\"action\":\"release\",\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"issued_at\":1793620950000,\"principal\":\"host:host-a\",\"record_id\":\"00000000-0000-4000-8000-000000000032\",\"signer\":\"member:dev-mac\",\"type\":\"atem-host-work-control\",\"v\":1}",
-      "label": "P1_host_release",
-      "note": "a host principal's release: refused at parse",
-      "parse_error": "not_for_host_principal",
-      "record": {
-        "body": {
-          "about": {
-            "by": "owner"
-          },
-          "account_id": "acct-test-1",
-          "action": "release",
-          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
-          "issued_at": 1793620950000,
-          "principal": "host:host-a",
-          "record_id": "00000000-0000-4000-8000-000000000032",
-          "signer": "member:dev-mac",
-          "type": "atem-host-work-control",
-          "v": 1
-        },
-        "sig": "JwbbNqFtf6JAJYMXVBvw-6p9uU8QlFPC6k0pJB_H8C0qxBGZOW41KMsnrryfO2YCnfEFeUNxQ9cgfBbIiaaE4Q"
-      },
-      "signed_with": "dev-mac",
-      "signing_input_hex": "000000196174656d2d686f73742d776f726b2d636f6e74726f6c2d76310000013f7b2261626f7574223a7b226279223a226f776e6572227d2c226163636f756e745f6964223a22616363742d746573742d31222c22616374696f6e223a2272656c65617365222c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c226973737565645f6174223a313739333632303935303030302c227072696e636970616c223a22686f73743a686f73742d61222c227265636f72645f6964223a2230303030303030302d303030302d343030302d383030302d303030303030303030303332222c227369676e6572223a226d656d6265723a6465762d6d6163222c2274797065223a226174656d2d686f73742d776f726b2d636f6e74726f6c222c2276223a317d"
-    },
-    {
-      "jcs": "{\"about\":{\"by\":\"owner\",\"integration_id\":\"i-01jc5zq9x8w7v6t5s4r3q2p1n0\"},\"account_id\":\"acct-test-1\",\"action\":\"revoke\",\"feed_id\":\"6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b\",\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"interrupt_running\":false,\"issued_at\":1793620952000,\"origin\":\"https://station-dev.agora.build\",\"principal\":\"service:svc-discord\",\"principal_key\":\"5db949c5704087fea26ecf19d2ef09fda3adb44e485cf6346d23b837f7aff7f5\",\"record_id\":\"00000000-0000-4000-8000-000000000034\",\"revoke_seq\":7,\"signer\":\"service:svc-discord\",\"type\":\"atem-host-work-control\",\"v\":1}",
-      "label": "P2_service_revoke_seq",
-      "note": "revoke_seq on a service's record",
-      "parse_error": "field_not_allowed",
-      "r9_svc": "5db949c5704087fea26ecf19d2ef09fda3adb44e485cf6346d23b837f7aff7f5",
+      "jcs": "{\"about\":{\"by\":\"owner\",\"integration_id\":\"i-01jc5zq9x8w7v6t5s4r3q2p1n0\"},\"account_id\":\"acct-test-1\",\"action\":\"interrupt_running\",\"feed_id\":\"6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b\",\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"issued_at\":1793620950000,\"origin\":\"https://station-dev.agora.build\",\"principal\":\"host:host-a\",\"principal_key\":\"5db949c5704087fea26ecf19d2ef09fda3adb44e485cf6346d23b837f7aff7f5\",\"record_id\":\"00000000-0000-4000-8000-000000000032\",\"signer\":\"member:dev-mac\",\"type\":\"atem-host-work-control\",\"v\":1}",
+      "label": "P1_host_principal",
+      "note": "a record about host:host-a: a control record is about a service",
+      "parse_error": "malformed",
       "record": {
         "body": {
           "about": {
@@ -1404,52 +1146,50 @@
             "integration_id": "i-01jc5zq9x8w7v6t5s4r3q2p1n0"
           },
           "account_id": "acct-test-1",
-          "action": "revoke",
-          "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
-          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
-          "interrupt_running": false,
-          "issued_at": 1793620952000,
-          "origin": "https://station-dev.agora.build",
-          "principal": "service:svc-discord",
-          "principal_key": "5db949c5704087fea26ecf19d2ef09fda3adb44e485cf6346d23b837f7aff7f5",
-          "record_id": "00000000-0000-4000-8000-000000000034",
-          "revoke_seq": 7,
-          "signer": "service:svc-discord",
-          "type": "atem-host-work-control",
-          "v": 1
-        },
-        "sig": "xPzIlNyod31nJkpx6OhBEqzn2wMb0i-aiAzhIHVEvxrYjC0xXfOZMnu9IeTHYCsI9S1SuDS4GitTsAg4SUTOCw"
-      },
-      "signed_with": "svc-discord",
-      "signing_input_hex": "000000196174656d2d686f73742d776f726b2d636f6e74726f6c2d7631000002537b2261626f7574223a7b226279223a226f776e6572222c22696e746567726174696f6e5f6964223a22692d30316a63357a7139783877377636743573347233713270316e30227d2c226163636f756e745f6964223a22616363742d746573742d31222c22616374696f6e223a227265766f6b65222c22666565645f6964223a2236663163326233612d346435652d346636302d386137622d396330643165326633613462222c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c22696e746572727570745f72756e6e696e67223a66616c73652c226973737565645f6174223a313739333632303935323030302c226f726967696e223a2268747470733a2f2f73746174696f6e2d6465762e61676f72612e6275696c64222c227072696e636970616c223a22736572766963653a7376632d646973636f7264222c227072696e636970616c5f6b6579223a2235646239343963353730343038376665613236656366313964326566303966646133616462343465343835636636333436643233623833376637616666376635222c227265636f72645f6964223a2230303030303030302d303030302d343030302d383030302d303030303030303030303334222c227265766f6b655f736571223a372c227369676e6572223a22736572766963653a7376632d646973636f7264222c2274797065223a226174656d2d686f73742d776f726b2d636f6e74726f6c222c2276223a317d"
-    },
-    {
-      "jcs": "{\"about\":{\"by\":\"owner\"},\"account_id\":\"acct-test-1\",\"action\":\"interrupt_running\",\"feed_id\":\"6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b\",\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"issued_at\":1793620953000,\"origin\":\"https://station-dev.agora.build\",\"principal\":\"host:host-a\",\"record_id\":\"00000000-0000-4000-8000-000000000035\",\"revoke_seq\":7,\"signer\":\"member:dev-mac\",\"type\":\"atem-host-work-control\",\"v\":1}",
-      "label": "P3_host_feed",
-      "note": "origin and feed_id on a host principal's record (bound to no feed)",
-      "parse_error": "field_not_allowed",
-      "record": {
-        "body": {
-          "about": {
-            "by": "owner"
-          },
-          "account_id": "acct-test-1",
           "action": "interrupt_running",
           "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
           "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
-          "issued_at": 1793620953000,
+          "issued_at": 1793620950000,
           "origin": "https://station-dev.agora.build",
           "principal": "host:host-a",
-          "record_id": "00000000-0000-4000-8000-000000000035",
-          "revoke_seq": 7,
+          "principal_key": "5db949c5704087fea26ecf19d2ef09fda3adb44e485cf6346d23b837f7aff7f5",
+          "record_id": "00000000-0000-4000-8000-000000000032",
           "signer": "member:dev-mac",
           "type": "atem-host-work-control",
           "v": 1
         },
-        "sig": "ID6HC58hUWvHtUhQKEFWTmpHrp3JLkj7Bg0p0ge7gmcic4G2eQdVWwKO6N0QJY8uNlORMVNx-02jmrm4H2bgdg"
+        "sig": "5aI3ti0_DB0QTBXSy9OWFTeI4DS0xoW7Hx660iZaJTpaaWjpWboRp9SM-xXTLJIr8GlSq9c9r0gnYRNEphZG8Q"
       },
       "signed_with": "dev-mac",
-      "signing_input_hex": "000000196174656d2d686f73742d776f726b2d636f6e74726f6c2d7631000001b47b2261626f7574223a7b226279223a226f776e6572227d2c226163636f756e745f6964223a22616363742d746573742d31222c22616374696f6e223a22696e746572727570745f72756e6e696e67222c22666565645f6964223a2236663163326233612d346435652d346636302d386137622d396330643165326633613462222c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c226973737565645f6174223a313739333632303935333030302c226f726967696e223a2268747470733a2f2f73746174696f6e2d6465762e61676f72612e6275696c64222c227072696e636970616c223a22686f73743a686f73742d61222c227265636f72645f6964223a2230303030303030302d303030302d343030302d383030302d303030303030303030303335222c227265766f6b655f736571223a372c227369676e6572223a226d656d6265723a6465762d6d6163222c2274797065223a226174656d2d686f73742d776f726b2d636f6e74726f6c222c2276223a317d"
+      "signing_input_hex": "000000196174656d2d686f73742d776f726b2d636f6e74726f6c2d7631000002287b2261626f7574223a7b226279223a226f776e6572222c22696e746567726174696f6e5f6964223a22692d30316a63357a7139783877377636743573347233713270316e30227d2c226163636f756e745f6964223a22616363742d746573742d31222c22616374696f6e223a22696e746572727570745f72756e6e696e67222c22666565645f6964223a2236663163326233612d346435652d346636302d386137622d396330643165326633613462222c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c226973737565645f6174223a313739333632303935303030302c226f726967696e223a2268747470733a2f2f73746174696f6e2d6465762e61676f72612e6275696c64222c227072696e636970616c223a22686f73743a686f73742d61222c227072696e636970616c5f6b6579223a2235646239343963353730343038376665613236656366313964326566303966646133616462343465343835636636333436643233623833376637616666376635222c227265636f72645f6964223a2230303030303030302d303030302d343030302d383030302d303030303030303030303332222c227369676e6572223a226d656d6265723a6465762d6d6163222c2274797065223a226174656d2d686f73742d776f726b2d636f6e74726f6c222c2276223a317d"
+    },
+    {
+      "jcs": "{\"about\":{\"by\":\"station\",\"integration_id\":\"i-01jc5zq9x8w7v6t5s4r3q2p1n0\"},\"account_id\":\"acct-test-1\",\"action\":\"cover\",\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"issued_at\":1793620951000,\"principal\":\"service:svc-discord\",\"principal_key\":\"5db949c5704087fea26ecf19d2ef09fda3adb44e485cf6346d23b837f7aff7f5\",\"record_id\":\"00000000-0000-4000-8000-000000000035\",\"signer\":\"service:svc-discord\",\"type\":\"atem-host-work-control\",\"v\":1}",
+      "label": "P3_no_feed",
+      "note": "a record without origin and feed_id: every record names its feed",
+      "parse_error": "malformed",
+      "r9_svc": "5db949c5704087fea26ecf19d2ef09fda3adb44e485cf6346d23b837f7aff7f5",
+      "record": {
+        "body": {
+          "about": {
+            "by": "station",
+            "integration_id": "i-01jc5zq9x8w7v6t5s4r3q2p1n0"
+          },
+          "account_id": "acct-test-1",
+          "action": "cover",
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "issued_at": 1793620951000,
+          "principal": "service:svc-discord",
+          "principal_key": "5db949c5704087fea26ecf19d2ef09fda3adb44e485cf6346d23b837f7aff7f5",
+          "record_id": "00000000-0000-4000-8000-000000000035",
+          "signer": "service:svc-discord",
+          "type": "atem-host-work-control",
+          "v": 1
+        },
+        "sig": "g8IAFvZszACwz6IUUnfVcH1wNnGqudu-ytILjzQGYoLH5OECNeWYgRzv-pOGHlC82ygQ3EycJrO949sLGtfgAg"
+      },
+      "signed_with": "svc-discord",
+      "signing_input_hex": "000000196174656d2d686f73742d776f726b2d636f6e74726f6c2d7631000001cf7b2261626f7574223a7b226279223a2273746174696f6e222c22696e746567726174696f6e5f6964223a22692d30316a63357a7139783877377636743573347233713270316e30227d2c226163636f756e745f6964223a22616363742d746573742d31222c22616374696f6e223a22636f766572222c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c226973737565645f6174223a313739333632303935313030302c227072696e636970616c223a22736572766963653a7376632d646973636f7264222c227072696e636970616c5f6b6579223a2235646239343963353730343038376665613236656366313964326566303966646133616462343465343835636636333436643233623833376637616666376635222c227265636f72645f6964223a2230303030303030302d303030302d343030302d383030302d303030303030303030303335222c227369676e6572223a22736572766963653a7376632d646973636f7264222c2274797065223a226174656d2d686f73742d776f726b2d636f6e74726f6c222c2276223a317d"
     },
     {
       "jcs": "{\"about\":{\"by\":\"station\",\"integration_id\":\"i-01jc5zq9x8w7v6t5s4r3q2p1n0\"},\"account_id\":\"acct-test-1\",\"action\":\"cover\",\"feed_id\":\"6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b\",\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"issued_at\":1793620951000,\"note\":\"x\",\"origin\":\"https://station-dev.agora.build\",\"principal\":\"service:svc-discord\",\"principal_key\":\"5db949c5704087fea26ecf19d2ef09fda3adb44e485cf6346d23b837f7aff7f5\",\"record_id\":\"00000000-0000-4000-8000-000000000036\",\"signer\":\"service:svc-discord\",\"type\":\"atem-host-work-control\",\"v\":1}",
@@ -1840,9 +1580,9 @@
           "verdict": "valid"
         }
       ],
-      "jcs": "{\"about\":{\"by\":\"station\",\"integration_id\":\"i-01jc5zq9x8w7v6t5s4r3q2p1n0\"},\"account_id\":\"acct-test-1\",\"action\":\"cover\",\"feed_id\":\"1d2c3b4a-5f6e-4d7c-b8a9-0f1e2d3c4b5a\",\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"issued_at\":1793620967000,\"origin\":\"https://station-b.example.com\",\"principal\":\"service:svc-discord\",\"principal_key\":\"5db949c5704087fea26ecf19d2ef09fda3adb44e485cf6346d23b837f7aff7f5\",\"record_id\":\"00000000-0000-4000-8000-00000000001e\",\"signer\":\"service:svc-discord\",\"type\":\"atem-host-work-control\",\"v\":1}",
-      "label": "X1_cover_under_h1_id",
-      "note": "svc-discord's own cover under the record_id of H1_interrupt_7 (host-a's): a record of another principal never blocks it",
+      "jcs": "{\"about\":{\"by\":\"station\",\"integration_id\":\"i-01jc5zq9x8w7v6t5s4r3q2p1n0\"},\"account_id\":\"acct-test-1\",\"action\":\"cover\",\"feed_id\":\"1d2c3b4a-5f6e-4d7c-b8a9-0f1e2d3c4b5a\",\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"issued_at\":1793620967000,\"origin\":\"https://station-b.example.com\",\"principal\":\"service:svc-discord\",\"principal_key\":\"5db949c5704087fea26ecf19d2ef09fda3adb44e485cf6346d23b837f7aff7f5\",\"record_id\":\"00000000-0000-4000-8000-000000000071\",\"signer\":\"service:svc-discord\",\"type\":\"atem-host-work-control\",\"v\":1}",
+      "label": "X1_cover_under_so2_id",
+      "note": "svc-discord's own cover under the record_id of SO2_revoke (svc-other's): a record of another principal never blocks it",
       "r9_svc": "5db949c5704087fea26ecf19d2ef09fda3adb44e485cf6346d23b837f7aff7f5",
       "record": {
         "body": {
@@ -1858,15 +1598,15 @@
           "origin": "https://station-b.example.com",
           "principal": "service:svc-discord",
           "principal_key": "5db949c5704087fea26ecf19d2ef09fda3adb44e485cf6346d23b837f7aff7f5",
-          "record_id": "00000000-0000-4000-8000-00000000001e",
+          "record_id": "00000000-0000-4000-8000-000000000071",
           "signer": "service:svc-discord",
           "type": "atem-host-work-control",
           "v": 1
         },
-        "sig": "rJQaBF63whKcI_9m-sCkSkgU9i0Slg_H6GNqy8qaQHoiIg2pY3OPErZuqazf5jjefs2XJzVhpCIprvgdH_SnBw"
+        "sig": "4A07S7yIA4_2TaCFu1mBOQ_derreBgR_MdEGrFRHF0q3SjUgAzHzVW7MrBVi7fvBYHLO2uE3MJIzJoiHmhwIBw"
       },
       "signed_with": "svc-discord",
-      "signing_input_hex": "000000196174656d2d686f73742d776f726b2d636f6e74726f6c2d7631000002297b2261626f7574223a7b226279223a2273746174696f6e222c22696e746567726174696f6e5f6964223a22692d30316a63357a7139783877377636743573347233713270316e30227d2c226163636f756e745f6964223a22616363742d746573742d31222c22616374696f6e223a22636f766572222c22666565645f6964223a2231643263336234612d356636652d346437632d623861392d306631653264336334623561222c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c226973737565645f6174223a313739333632303936373030302c226f726967696e223a2268747470733a2f2f73746174696f6e2d622e6578616d706c652e636f6d222c227072696e636970616c223a22736572766963653a7376632d646973636f7264222c227072696e636970616c5f6b6579223a2235646239343963353730343038376665613236656366313964326566303966646133616462343465343835636636333436643233623833376637616666376635222c227265636f72645f6964223a2230303030303030302d303030302d343030302d383030302d303030303030303030303165222c227369676e6572223a22736572766963653a7376632d646973636f7264222c2274797065223a226174656d2d686f73742d776f726b2d636f6e74726f6c222c2276223a317d"
+      "signing_input_hex": "000000196174656d2d686f73742d776f726b2d636f6e74726f6c2d7631000002297b2261626f7574223a7b226279223a2273746174696f6e222c22696e746567726174696f6e5f6964223a22692d30316a63357a7139783877377636743573347233713270316e30227d2c226163636f756e745f6964223a22616363742d746573742d31222c22616374696f6e223a22636f766572222c22666565645f6964223a2231643263336234612d356636652d346437632d623861392d306631653264336334623561222c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c226973737565645f6174223a313739333632303936373030302c226f726967696e223a2268747470733a2f2f73746174696f6e2d622e6578616d706c652e636f6d222c227072696e636970616c223a22736572766963653a7376632d646973636f7264222c227072696e636970616c5f6b6579223a2235646239343963353730343038376665613236656366313964326566303966646133616462343465343835636636333436643233623833376637616666376635222c227265636f72645f6964223a2230303030303030302d303030302d343030302d383030302d303030303030303030303731222c227369676e6572223a22736572766963653a7376632d646973636f7264222c2274797065223a226174656d2d686f73742d776f726b2d636f6e74726f6c222c2276223a317d"
     },
     {
       "checks": [
@@ -3058,7 +2798,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 1,
@@ -3071,7 +2810,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -3092,7 +2831,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 2,
@@ -3105,7 +2843,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -3121,7 +2859,6 @@
             "evidence": false,
             "result": "duplicate"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 2,
@@ -3134,7 +2871,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -3155,7 +2892,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 3,
@@ -3168,7 +2904,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -3189,7 +2925,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 4,
@@ -3202,7 +2937,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": [],
+            "interrupted": false,
             "revoked": "00000000-0000-4000-8000-000000000004"
           }
         },
@@ -3219,7 +2954,6 @@
             "evidence": false,
             "result": "duplicate"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 5,
@@ -3232,7 +2966,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": [],
+            "interrupted": false,
             "revoked": "00000000-0000-4000-8000-000000000004"
           }
         },
@@ -3259,7 +2993,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 6,
@@ -3272,9 +3005,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": [
-              "00000000-0000-4000-8000-000000000004"
-            ],
+            "interrupted": true,
             "revoked": "00000000-0000-4000-8000-000000000004"
           }
         },
@@ -3291,7 +3022,6 @@
             "evidence": false,
             "result": "duplicate"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 7,
@@ -3304,9 +3034,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": [
-              "00000000-0000-4000-8000-000000000004"
-            ],
+            "interrupted": true,
             "revoked": "00000000-0000-4000-8000-000000000004"
           }
         },
@@ -3323,7 +3051,6 @@
             "evidence": false,
             "result": "duplicate"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 8,
@@ -3336,9 +3063,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": [
-              "00000000-0000-4000-8000-000000000004"
-            ],
+            "interrupted": true,
             "revoked": "00000000-0000-4000-8000-000000000004"
           }
         },
@@ -3357,7 +3082,6 @@
             "result": "refused",
             "why": "after_revoke"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 9,
@@ -3370,9 +3094,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": [
-              "00000000-0000-4000-8000-000000000004"
-            ],
+            "interrupted": true,
             "revoked": "00000000-0000-4000-8000-000000000004"
           }
         }
@@ -3423,7 +3145,6 @@
             "result": "refused",
             "why": "removed_manager"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 1,
@@ -3432,7 +3153,7 @@
           "record": "M3_revoke_by_removed_manager",
           "standing": {
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -3462,7 +3183,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 2,
@@ -3471,9 +3191,7 @@
           "record": "M4_revoke_resigned",
           "standing": {
             "held": false,
-            "interrupted": [
-              "00000000-0000-4000-8000-000000000017"
-            ],
+            "interrupted": true,
             "revoked": "00000000-0000-4000-8000-000000000017"
           }
         },
@@ -3497,7 +3215,6 @@
             "result": "refused",
             "why": "removed_manager"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 1,
@@ -3506,9 +3223,7 @@
           "record": "M3_revoke_by_removed_manager",
           "standing": {
             "held": false,
-            "interrupted": [
-              "00000000-0000-4000-8000-000000000017"
-            ],
+            "interrupted": true,
             "revoked": "00000000-0000-4000-8000-000000000017"
           }
         }
@@ -3554,7 +3269,6 @@
             "result": "pending",
             "why": "signer_unknown"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 1,
@@ -3563,7 +3277,7 @@
           "record": "M5_revoke_by_pending_member",
           "standing": {
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -3583,7 +3297,6 @@
             "result": "pending",
             "why": "signer_unknown"
           },
-          "host_applied_seq": 7,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 1,
@@ -3592,7 +3305,7 @@
           "record": "M5_revoke_by_pending_member",
           "standing": {
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -3616,7 +3329,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 8,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 1,
@@ -3625,7 +3337,7 @@
           "record": "M5_revoke_by_pending_member",
           "standing": {
             "held": false,
-            "interrupted": [],
+            "interrupted": false,
             "revoked": "00000000-0000-4000-8000-000000000018"
           }
         }
@@ -3713,7 +3425,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 1,
@@ -3726,7 +3437,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -3747,7 +3458,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 2,
@@ -3760,7 +3470,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -3778,7 +3488,6 @@
             "result": "refused",
             "why": "not_newer"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "1d2c3b4a-5f6e-4d7c-b8a9-0f1e2d3c4b5a",
             "feed_seq": 1,
@@ -3791,7 +3500,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -3809,7 +3518,6 @@
             "result": "refused",
             "why": "order"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "1d2c3b4a-5f6e-4d7c-b8a9-0f1e2d3c4b5a",
             "feed_seq": 2,
@@ -3822,7 +3530,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -3845,7 +3553,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "1d2c3b4a-5f6e-4d7c-b8a9-0f1e2d3c4b5a",
             "feed_seq": 3,
@@ -3858,7 +3565,7 @@
               "origin": "https://station-b.example.com"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -3874,7 +3581,6 @@
             "evidence": false,
             "result": "duplicate"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "1d2c3b4a-5f6e-4d7c-b8a9-0f1e2d3c4b5a",
             "feed_seq": 4,
@@ -3887,7 +3593,7 @@
               "origin": "https://station-b.example.com"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -3905,7 +3611,6 @@
             "result": "refused",
             "why": "order"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 3,
@@ -3918,7 +3623,7 @@
               "origin": "https://station-b.example.com"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -3939,7 +3644,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "1d2c3b4a-5f6e-4d7c-b8a9-0f1e2d3c4b5a",
             "feed_seq": 5,
@@ -3952,7 +3656,7 @@
               "origin": "https://station-b.example.com"
             },
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         }
       ]
@@ -4036,7 +3740,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 1,
@@ -4049,7 +3752,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -4070,7 +3773,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 2,
@@ -4083,7 +3785,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -4106,7 +3808,6 @@
             "evidence": false,
             "result": "duplicate"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
             "feed_seq": 1,
@@ -4119,7 +3820,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -4135,7 +3836,6 @@
             "evidence": false,
             "result": "duplicate"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
             "feed_seq": 2,
@@ -4148,7 +3848,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -4166,7 +3866,6 @@
             "result": "refused",
             "why": "order"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 3,
@@ -4179,7 +3878,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -4200,7 +3899,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
             "feed_seq": 3,
@@ -4213,7 +3911,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         }
       ]
@@ -4287,7 +3985,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
             "feed_seq": 1,
@@ -4300,7 +3997,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -4321,7 +4018,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
             "feed_seq": 2,
@@ -4334,7 +4030,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -4350,7 +4046,6 @@
             "evidence": false,
             "result": "duplicate"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 1,
@@ -4363,7 +4058,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -4381,7 +4076,6 @@
             "result": "refused",
             "why": "order"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 3,
@@ -4394,254 +4088,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": []
-          }
-        }
-      ]
-    },
-    {
-      "label": "Q7_host_interrupt",
-      "note": "revoke_seq names that host's own revoke: pending until the list holds it and host-work applied it (host_applied_seq); one interrupt per revoke_seq; a revoke entry with interrupt_running: true already interrupted",
-      "state": {
-        "account_id": "acct-test-1",
-        "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
-        "principals": {
-          "host:host-a": {
-            "account_id": "acct-test-1",
-            "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
-            "interrupted": [
-              7
-            ],
-            "records": [
-              [
-                "00000000-0000-4000-8000-00000000001e",
-                "9ef0072b1a740b7b033ee654696fe97fa279dc64f5f99f4ceed8d2c301ba2dce",
-                1793620930000
-              ],
-              [
-                "00000000-0000-4000-8000-00000000001f",
-                "2dbd96b041a42bf8e49fbdf15494a96c1713505722006fc13fdabd08eff9791e",
-                1793620931000
-              ],
-              [
-                "00000000-0000-4000-8000-000000000020",
-                "05f2a1b4a9a176b3cb65bd7249abb59f1fafd58fcda6bb578681fc343cf4d1e8",
-                1793620932000
-              ]
-            ]
-          }
-        },
-        "v": 2
-      },
-      "steps": [
-        {
-          "chain": [],
-          "expect": {
-            "actions": [],
-            "effects": [
-              {
-                "effect": "interrupt",
-                "result": "pending",
-                "why": "revoke_not_in_list"
-              }
-            ],
-            "evidence": false,
-            "result": "pending",
-            "why": "revoke_not_in_list"
-          },
-          "host_applied_seq": 6,
-          "record": "H1_interrupt_7",
-          "standing": {
-            "held": false,
-            "interrupted": []
-          }
-        },
-        {
-          "chain": [
-            "HS7_revoke"
-          ],
-          "expect": {
-            "actions": [],
-            "effects": [
-              {
-                "effect": "interrupt",
-                "result": "pending",
-                "why": "revoke_not_applied"
-              }
-            ],
-            "evidence": false,
-            "result": "pending",
-            "why": "revoke_not_applied"
-          },
-          "host_applied_seq": 6,
-          "record": "H1_interrupt_7",
-          "standing": {
-            "held": false,
-            "interrupted": []
-          }
-        },
-        {
-          "chain": [
-            "HS7_revoke"
-          ],
-          "expect": {
-            "actions": [
-              {
-                "principal": "host:host-a",
-                "revocation": "7",
-                "type": "interrupt"
-              }
-            ],
-            "effects": [
-              {
-                "effect": "interrupt",
-                "result": "applied"
-              }
-            ],
-            "evidence": false,
-            "result": "applied"
-          },
-          "host_applied_seq": 7,
-          "record": "H1_interrupt_7",
-          "standing": {
-            "held": false,
-            "interrupted": [
-              "7"
-            ]
-          }
-        },
-        {
-          "chain": [
-            "HS7_revoke"
-          ],
-          "expect": {
-            "actions": [],
-            "effects": [
-              {
-                "effect": "interrupt",
-                "result": "duplicate"
-              }
-            ],
-            "evidence": false,
-            "result": "duplicate"
-          },
-          "host_applied_seq": 7,
-          "pos": {
-            "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
-            "feed_seq": 1,
-            "origin": "https://station-dev.agora.build"
-          },
-          "record": "H2_interrupt_7_again",
-          "standing": {
-            "held": false,
-            "interrupted": [
-              "7"
-            ]
-          }
-        },
-        {
-          "chain": [
-            "HS7_revoke"
-          ],
-          "expect": {
-            "actions": [],
-            "effects": [
-              {
-                "effect": "interrupt",
-                "result": "duplicate"
-              }
-            ],
-            "evidence": false,
-            "result": "duplicate"
-          },
-          "host_applied_seq": 7,
-          "record": "H1_interrupt_7",
-          "standing": {
-            "held": false,
-            "interrupted": [
-              "7"
-            ]
-          }
-        },
-        {
-          "chain": [
-            "HS7_revoke"
-          ],
-          "expect": {
-            "actions": [],
-            "effects": [
-              {
-                "effect": "interrupt",
-                "result": "refused",
-                "why": "not_a_revoke"
-              }
-            ],
-            "evidence": true,
-            "result": "refused",
-            "why": "not_a_revoke"
-          },
-          "host_applied_seq": 7,
-          "record": "H4_interrupt_not_a_revoke",
-          "standing": {
-            "held": false,
-            "interrupted": [
-              "7"
-            ]
-          }
-        },
-        {
-          "chain": [
-            "HS7_revoke"
-          ],
-          "expect": {
-            "actions": [],
-            "effects": [
-              {
-                "effect": "interrupt",
-                "result": "refused",
-                "why": "host_key_signed"
-              }
-            ],
-            "evidence": true,
-            "result": "refused",
-            "why": "host_key_signed"
-          },
-          "host_applied_seq": 7,
-          "record": "H6_host_key_signed",
-          "standing": {
-            "held": false,
-            "interrupted": [
-              "7"
-            ]
-          }
-        },
-        {
-          "chain": [
-            "HS7_revoke",
-            "HS8_reverify_a",
-            "HS9_remove_host_a",
-            "HS10_readd_host_a",
-            "HS11_readmit",
-            "HS12_revoke_interrupt"
-          ],
-          "expect": {
-            "actions": [],
-            "effects": [
-              {
-                "effect": "interrupt",
-                "result": "duplicate"
-              }
-            ],
-            "evidence": false,
-            "result": "duplicate"
-          },
-          "host_applied_seq": 12,
-          "record": "H3_interrupt_12",
-          "standing": {
-            "held": false,
-            "interrupted": [
-              "7"
-            ]
+            "interrupted": false
           }
         }
       ]
@@ -4699,7 +4146,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 1,
@@ -4712,7 +4158,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -4730,7 +4176,6 @@
             "result": "refused",
             "why": "collision"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 2,
@@ -4743,7 +4188,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -4761,7 +4206,6 @@
             "result": "refused",
             "why": "bad_signature"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 3,
@@ -4774,7 +4218,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -4792,7 +4236,6 @@
             "result": "refused",
             "why": "wrong_account"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 4,
@@ -4805,7 +4248,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -4823,7 +4266,6 @@
             "result": "refused",
             "why": "key_mismatch"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 5,
@@ -4836,7 +4278,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -4854,7 +4296,6 @@
             "result": "refused",
             "why": "signer_not_allowed"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 6,
@@ -4867,7 +4308,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -4885,7 +4326,6 @@
             "result": "refused",
             "why": "not_a_service"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 7,
@@ -4894,7 +4334,7 @@
           "record": "V4_not_a_service",
           "standing": {
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -4912,7 +4352,6 @@
             "result": "pending",
             "why": "principal_unknown"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 8,
@@ -4921,7 +4360,7 @@
           "record": "V5_principal_unknown",
           "standing": {
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         }
       ]
@@ -4969,7 +4408,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 1,
@@ -4978,7 +4416,7 @@
           "record": "S8_revoke_unknown_by",
           "standing": {
             "held": false,
-            "interrupted": [],
+            "interrupted": false,
             "revoked": "00000000-0000-4000-8000-000000000008"
           }
         }
@@ -5056,7 +4494,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 1,
@@ -5069,7 +4506,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -5087,7 +4524,6 @@
             "result": "refused",
             "why": "not_newer"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "1d2c3b4a-5f6e-4d7c-b8a9-0f1e2d3c4b5a",
             "feed_seq": 1,
@@ -5100,7 +4536,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -5121,7 +4557,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "1d2c3b4a-5f6e-4d7c-b8a9-0f1e2d3c4b5a",
             "feed_seq": 2,
@@ -5134,7 +4569,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -5152,7 +4587,6 @@
             "result": "refused",
             "why": "order"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "1d2c3b4a-5f6e-4d7c-b8a9-0f1e2d3c4b5a",
             "feed_seq": 3,
@@ -5165,7 +4599,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -5183,7 +4617,6 @@
             "result": "refused",
             "why": "not_after_hold"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 2,
@@ -5196,7 +4629,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -5217,7 +4650,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 3,
@@ -5230,7 +4662,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -5246,7 +4678,6 @@
             "evidence": false,
             "result": "duplicate"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "1d2c3b4a-5f6e-4d7c-b8a9-0f1e2d3c4b5a",
             "feed_seq": 2,
@@ -5259,7 +4690,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         }
       ]
@@ -5338,7 +4769,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 1,
@@ -5351,7 +4781,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -5367,7 +4797,6 @@
             "evidence": false,
             "result": "duplicate"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
             "feed_seq": 1,
@@ -5380,7 +4809,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -5401,7 +4830,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
             "feed_seq": 2,
@@ -5414,7 +4842,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -5432,7 +4860,6 @@
             "result": "refused",
             "why": "order"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
             "feed_seq": 3,
@@ -5445,7 +4872,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -5463,7 +4890,6 @@
             "result": "refused",
             "why": "not_after_hold"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 2,
@@ -5476,7 +4902,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -5497,7 +4923,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 3,
@@ -5510,7 +4935,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         }
       ]
@@ -5560,7 +4985,6 @@
             "result": "pending",
             "why": "not_revoked"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 1,
@@ -5569,7 +4993,7 @@
           "record": "S6_interrupt",
           "standing": {
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -5590,7 +5014,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 2,
@@ -5599,7 +5022,7 @@
           "record": "S4_revoke",
           "standing": {
             "held": false,
-            "interrupted": [],
+            "interrupted": false,
             "revoked": "00000000-0000-4000-8000-000000000004"
           }
         },
@@ -5622,7 +5045,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 1,
@@ -5631,9 +5053,7 @@
           "record": "S6_interrupt",
           "standing": {
             "held": false,
-            "interrupted": [
-              "00000000-0000-4000-8000-000000000004"
-            ],
+            "interrupted": true,
             "revoked": "00000000-0000-4000-8000-000000000004"
           }
         },
@@ -5650,7 +5070,6 @@
             "evidence": false,
             "result": "duplicate"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 1,
@@ -5659,9 +5078,7 @@
           "record": "S6_interrupt",
           "standing": {
             "held": false,
-            "interrupted": [
-              "00000000-0000-4000-8000-000000000004"
-            ],
+            "interrupted": true,
             "revoked": "00000000-0000-4000-8000-000000000004"
           }
         }
@@ -5746,7 +5163,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 1,
@@ -5759,7 +5175,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -5780,7 +5196,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 2,
@@ -5793,7 +5208,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -5814,7 +5229,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 5,
@@ -5827,7 +5241,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -5848,7 +5262,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 3,
@@ -5861,7 +5274,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -5879,7 +5292,6 @@
             "result": "refused",
             "why": "order"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 4,
@@ -5892,7 +5304,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -5913,7 +5325,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 6,
@@ -5926,7 +5337,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         }
       ]
@@ -5998,7 +5409,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "1d2c3b4a-5f6e-4d7c-b8a9-0f1e2d3c4b5a",
             "feed_seq": 1,
@@ -6007,7 +5417,7 @@
           "record": "B4_hold",
           "standing": {
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -6025,7 +5435,6 @@
             "result": "refused",
             "why": "order"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "1d2c3b4a-5f6e-4d7c-b8a9-0f1e2d3c4b5a",
             "feed_seq": 2,
@@ -6034,7 +5443,7 @@
           "record": "B2_release",
           "standing": {
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -6057,7 +5466,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "1d2c3b4a-5f6e-4d7c-b8a9-0f1e2d3c4b5a",
             "feed_seq": 3,
@@ -6070,7 +5478,7 @@
               "origin": "https://station-b.example.com"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -6091,7 +5499,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "1d2c3b4a-5f6e-4d7c-b8a9-0f1e2d3c4b5a",
             "feed_seq": 4,
@@ -6104,7 +5511,7 @@
               "origin": "https://station-b.example.com"
             },
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         }
       ]
@@ -6186,7 +5593,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 1,
@@ -6199,7 +5605,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -6222,7 +5628,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "1d2c3b4a-5f6e-4d7c-b8a9-0f1e2d3c4b5a",
             "feed_seq": 1,
@@ -6235,7 +5640,7 @@
               "origin": "https://station-b.example.com"
             },
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -6251,7 +5656,6 @@
             "evidence": false,
             "result": "duplicate"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 1,
@@ -6264,7 +5668,7 @@
               "origin": "https://station-b.example.com"
             },
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -6285,7 +5689,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 2,
@@ -6298,7 +5701,7 @@
               "origin": "https://station-b.example.com"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -6316,7 +5719,6 @@
             "result": "refused",
             "why": "order"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 3,
@@ -6329,7 +5731,7 @@
               "origin": "https://station-b.example.com"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -6350,7 +5752,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "1d2c3b4a-5f6e-4d7c-b8a9-0f1e2d3c4b5a",
             "feed_seq": 2,
@@ -6363,7 +5764,7 @@
               "origin": "https://station-b.example.com"
             },
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         }
       ]
@@ -6426,7 +5827,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "1d2c3b4a-5f6e-4d7c-b8a9-0f1e2d3c4b5a",
             "feed_seq": 1,
@@ -6439,7 +5839,7 @@
               "origin": "https://station-b.example.com"
             },
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -6457,7 +5857,6 @@
             "result": "refused",
             "why": "not_newer"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 1,
@@ -6470,7 +5869,7 @@
               "origin": "https://station-b.example.com"
             },
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -6493,7 +5892,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 2,
@@ -6506,7 +5904,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         }
       ]
@@ -6518,26 +5916,12 @@
         "account_id": "acct-test-1",
         "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
         "principals": {
-          "host:host-a": {
-            "account_id": "acct-test-1",
-            "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
-            "interrupted": [
-              7
-            ],
-            "records": [
-              [
-                "00000000-0000-4000-8000-00000000001e",
-                "9ef0072b1a740b7b033ee654696fe97fa279dc64f5f99f4ceed8d2c301ba2dce",
-                1793620930000
-              ]
-            ]
-          },
           "service:svc-discord": {
             "account_id": "acct-test-1",
             "coverage": {
               "cover": {
                 "issued_at": 1793620967000,
-                "record_id": "00000000-0000-4000-8000-00000000001e"
+                "record_id": "00000000-0000-4000-8000-000000000071"
               },
               "feed_id": "1d2c3b4a-5f6e-4d7c-b8a9-0f1e2d3c4b5a",
               "origin": "https://station-b.example.com",
@@ -6548,11 +5932,25 @@
             "interrupted": false,
             "records": [
               [
-                "00000000-0000-4000-8000-00000000001e",
-                "ae40b4d1bb4c3922a5ea1817f51234d300a8aa4e9ccbe81c97dd41e7e62db0a2",
+                "00000000-0000-4000-8000-000000000071",
+                "303b2c6265fb37c6ba0d859cd9a10c3f92f0ef095d73d2b087bd8706f66e63e8",
                 1793620967000
               ]
             ]
+          },
+          "service:svc-other": {
+            "account_id": "acct-test-1",
+            "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+            "held": false,
+            "interrupted": false,
+            "records": [
+              [
+                "00000000-0000-4000-8000-000000000071",
+                "09d8dac9f8caf015db0d18cda76c337f4dfba3a20212c1250bff3af0cc6b0803",
+                1793621013000
+              ]
+            ],
+            "revoked_by": "00000000-0000-4000-8000-000000000071"
           }
         },
         "v": 2
@@ -6560,7 +5958,7 @@
       "steps": [
         {
           "chain": [
-            "HS7_revoke"
+            "SO7_add_svc_other"
           ],
           "expect": {
             "actions": [
@@ -6580,55 +5978,56 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 7,
           "pos": {
             "feed_id": "1d2c3b4a-5f6e-4d7c-b8a9-0f1e2d3c4b5a",
             "feed_seq": 1,
             "origin": "https://station-b.example.com"
           },
-          "record": "X1_cover_under_h1_id",
+          "record": "X1_cover_under_so2_id",
           "standing": {
             "coverage": {
               "feed_id": "1d2c3b4a-5f6e-4d7c-b8a9-0f1e2d3c4b5a",
               "origin": "https://station-b.example.com"
             },
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
           "chain": [
-            "HS7_revoke"
+            "SO7_add_svc_other"
           ],
           "expect": {
             "actions": [
               {
-                "principal": "host:host-a",
-                "revocation": "7",
-                "type": "interrupt"
+                "principal": "service:svc-other",
+                "type": "revoke"
               }
             ],
             "effects": [
               {
-                "effect": "interrupt",
+                "effect": "revocation",
                 "result": "applied"
               }
             ],
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 7,
-          "record": "H1_interrupt_7",
+          "pos": {
+            "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
+            "feed_seq": 1,
+            "origin": "https://station-dev.agora.build"
+          },
+          "record": "SO2_revoke",
           "standing": {
             "held": false,
-            "interrupted": [
-              "7"
-            ]
+            "interrupted": false,
+            "revoked": "00000000-0000-4000-8000-000000000071"
           }
         },
         {
           "chain": [
-            "HS7_revoke"
+            "SO7_add_svc_other"
           ],
           "expect": {
             "actions": [],
@@ -6641,44 +6040,46 @@
             "evidence": false,
             "result": "duplicate"
           },
-          "host_applied_seq": 7,
           "pos": {
             "feed_id": "1d2c3b4a-5f6e-4d7c-b8a9-0f1e2d3c4b5a",
             "feed_seq": 1,
             "origin": "https://station-b.example.com"
           },
-          "record": "X1_cover_under_h1_id",
+          "record": "X1_cover_under_so2_id",
           "standing": {
             "coverage": {
               "feed_id": "1d2c3b4a-5f6e-4d7c-b8a9-0f1e2d3c4b5a",
               "origin": "https://station-b.example.com"
             },
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
           "chain": [
-            "HS7_revoke"
+            "SO7_add_svc_other"
           ],
           "expect": {
             "actions": [],
             "effects": [
               {
-                "effect": "interrupt",
+                "effect": "revocation",
                 "result": "duplicate"
               }
             ],
             "evidence": false,
             "result": "duplicate"
           },
-          "host_applied_seq": 7,
-          "record": "H1_interrupt_7",
+          "pos": {
+            "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
+            "feed_seq": 1,
+            "origin": "https://station-dev.agora.build"
+          },
+          "record": "SO2_revoke",
           "standing": {
             "held": false,
-            "interrupted": [
-              "7"
-            ]
+            "interrupted": false,
+            "revoked": "00000000-0000-4000-8000-000000000071"
           }
         }
       ]
@@ -6753,7 +6154,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 1,
@@ -6766,7 +6166,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -6787,7 +6187,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 2,
@@ -6800,7 +6199,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -6821,7 +6220,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 3,
@@ -6834,7 +6232,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -6856,7 +6254,6 @@
             "result": "applied",
             "why": "collision"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 4,
@@ -6869,7 +6266,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -6887,7 +6284,6 @@
             "result": "refused",
             "why": "collision"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 5,
@@ -6900,7 +6296,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -6918,7 +6314,6 @@
             "result": "refused",
             "why": "collision"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 6,
@@ -6931,7 +6326,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -6962,7 +6357,6 @@
             "result": "applied",
             "why": "collision"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 7,
@@ -6975,9 +6369,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": [
-              "00000000-0000-4000-8000-000000000001"
-            ],
+            "interrupted": true,
             "revoked": "00000000-0000-4000-8000-000000000001"
           }
         },
@@ -6999,7 +6391,6 @@
             "result": "duplicate",
             "why": "collision"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 7,
@@ -7012,9 +6403,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": [
-              "00000000-0000-4000-8000-000000000001"
-            ],
+            "interrupted": true,
             "revoked": "00000000-0000-4000-8000-000000000001"
           }
         },
@@ -7031,7 +6420,6 @@
             "evidence": false,
             "result": "duplicate"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 1,
@@ -7044,9 +6432,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": [
-              "00000000-0000-4000-8000-000000000001"
-            ],
+            "interrupted": true,
             "revoked": "00000000-0000-4000-8000-000000000001"
           }
         }
@@ -9696,7 +9082,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 4,
@@ -9709,7 +9094,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -9725,7 +9110,6 @@
             "evidence": false,
             "result": "duplicate"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 5,
@@ -9738,7 +9122,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -9756,7 +9140,6 @@
             "result": "refused",
             "why": "possible_replay"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 6,
@@ -9769,7 +9152,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -9790,7 +9173,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 7,
@@ -9803,7 +9185,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -9824,7 +9206,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 8,
@@ -9837,7 +9218,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -9855,7 +9236,6 @@
             "result": "refused",
             "why": "possible_replay"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "1d2c3b4a-5f6e-4d7c-b8a9-0f1e2d3c4b5a",
             "feed_seq": 1,
@@ -9868,7 +9248,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         }
       ]
@@ -12494,7 +11874,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 6,
@@ -12503,9 +11882,7 @@
           "record": "S5_revoke_interrupt",
           "standing": {
             "held": false,
-            "interrupted": [
-              "00000000-0000-4000-8000-000000000004"
-            ],
+            "interrupted": true,
             "revoked": "00000000-0000-4000-8000-000000000004"
           }
         },
@@ -12522,7 +11899,6 @@
             "evidence": false,
             "result": "duplicate"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 7,
@@ -12531,9 +11907,7 @@
           "record": "M1_revoke",
           "standing": {
             "held": false,
-            "interrupted": [
-              "00000000-0000-4000-8000-000000000004"
-            ],
+            "interrupted": true,
             "revoked": "00000000-0000-4000-8000-000000000004"
           }
         },
@@ -12550,7 +11924,6 @@
             "evidence": false,
             "result": "duplicate"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 4,
@@ -12559,9 +11932,7 @@
           "record": "S4_revoke",
           "standing": {
             "held": false,
-            "interrupted": [
-              "00000000-0000-4000-8000-000000000004"
-            ],
+            "interrupted": true,
             "revoked": "00000000-0000-4000-8000-000000000004"
           }
         },
@@ -12578,7 +11949,6 @@
             "evidence": false,
             "result": "duplicate"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 8,
@@ -12587,9 +11957,7 @@
           "record": "M2_interrupt",
           "standing": {
             "held": false,
-            "interrupted": [
-              "00000000-0000-4000-8000-000000000004"
-            ],
+            "interrupted": true,
             "revoked": "00000000-0000-4000-8000-000000000004"
           }
         },
@@ -12608,7 +11976,6 @@
             "result": "refused",
             "why": "after_revoke"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 9,
@@ -12617,9 +11984,7 @@
           "record": "S7_hold_after_revoke",
           "standing": {
             "held": false,
-            "interrupted": [
-              "00000000-0000-4000-8000-000000000004"
-            ],
+            "interrupted": true,
             "revoked": "00000000-0000-4000-8000-000000000004"
           }
         }
@@ -12704,7 +12069,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 1,
@@ -12717,7 +12081,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -12738,7 +12102,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 2,
@@ -12751,7 +12114,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -12769,7 +12132,6 @@
             "result": "refused",
             "why": "order"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 2,
@@ -12782,7 +12144,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -12803,7 +12165,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 3,
@@ -12816,7 +12177,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -12837,7 +12198,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 4,
@@ -12850,7 +12210,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -12868,7 +12228,6 @@
             "result": "refused",
             "why": "not_after_hold"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 5,
@@ -12881,7 +12240,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -12899,7 +12258,6 @@
             "result": "refused",
             "why": "not_after_hold"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 6,
@@ -12912,7 +12270,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -12933,7 +12291,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 7,
@@ -12946,7 +12303,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         }
       ]
@@ -13020,7 +12377,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 1,
@@ -13033,7 +12389,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -13054,7 +12410,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 2,
@@ -13067,7 +12422,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -13085,7 +12440,6 @@
             "result": "refused",
             "why": "not_after_hold"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 3,
@@ -13098,7 +12452,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -13119,7 +12473,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 4,
@@ -13132,7 +12485,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         }
       ]
@@ -13211,7 +12564,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 1,
@@ -13224,7 +12576,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -13245,7 +12597,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 2,
@@ -13258,7 +12609,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -13274,7 +12625,6 @@
             "evidence": false,
             "result": "duplicate"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 3,
@@ -13287,7 +12637,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -13305,7 +12655,6 @@
             "result": "refused",
             "why": "not_after_hold"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 4,
@@ -13318,7 +12667,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -13339,7 +12688,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 5,
@@ -13352,14 +12700,14 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         }
       ]
     },
     {
       "label": "Q24_holds_from_another_feed_no_position_or_a_colliding_id",
-      "note": "every verified hold's time counts, wherever it was read: station-b's hold (a feed that doesn't cover), a hold over a channel (no position) and a hold under a counted record id (evidence, applied as a stop); a release of the covering feed issued before each is refused, one issued after them all lifts the hold",
+      "note": "every verified hold's time counts, wherever it was read: station-b's hold (a feed that doesn't cover), a hold read at no position and a hold under a counted record id (evidence, applied as a stop); a release of the covering feed issued before each is refused, one issued after them all lifts the hold",
       "state": {
         "account_id": "acct-test-1",
         "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
@@ -13444,7 +12792,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 1,
@@ -13457,7 +12804,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -13478,7 +12825,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 2,
@@ -13491,7 +12837,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -13512,7 +12858,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 3,
@@ -13525,7 +12870,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -13546,7 +12891,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "1d2c3b4a-5f6e-4d7c-b8a9-0f1e2d3c4b5a",
             "feed_seq": 1,
@@ -13559,7 +12903,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -13577,7 +12921,6 @@
             "result": "refused",
             "why": "not_after_hold"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 4,
@@ -13590,7 +12933,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -13606,7 +12949,6 @@
             "evidence": false,
             "result": "duplicate"
           },
-          "host_applied_seq": 6,
           "record": "S9_hold",
           "standing": {
             "coverage": {
@@ -13614,7 +12956,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -13632,7 +12974,6 @@
             "result": "refused",
             "why": "not_after_hold"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 4,
@@ -13645,7 +12986,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -13662,7 +13003,6 @@
             "result": "duplicate",
             "why": "collision"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 5,
@@ -13675,7 +13015,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -13693,7 +13033,6 @@
             "result": "refused",
             "why": "not_after_hold"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 6,
@@ -13706,7 +13045,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -13727,7 +13066,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 6,
@@ -13740,7 +13078,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         }
       ]
@@ -16386,7 +15724,6 @@
             "result": "refused",
             "why": "not_after_hold"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 3,
@@ -16399,7 +15736,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -16415,7 +15752,6 @@
             "evidence": false,
             "result": "duplicate"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 4,
@@ -16428,7 +15764,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -16446,7 +15782,6 @@
             "result": "refused",
             "why": "not_after_hold"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 5,
@@ -16459,7 +15794,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -16480,7 +15815,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 5,
@@ -16493,7 +15827,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         }
       ]
@@ -16580,7 +15914,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 1,
@@ -16593,7 +15926,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -16614,7 +15947,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 2,
@@ -16627,7 +15959,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -16650,7 +15982,6 @@
             "evidence": false,
             "result": "duplicate"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
             "feed_seq": 1,
@@ -16663,7 +15994,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -16681,7 +16012,6 @@
             "result": "refused",
             "why": "not_after_hold"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
             "feed_seq": 2,
@@ -16694,7 +16024,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -16717,7 +16047,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "1d2c3b4a-5f6e-4d7c-b8a9-0f1e2d3c4b5a",
             "feed_seq": 1,
@@ -16730,7 +16059,7 @@
               "origin": "https://station-b.example.com"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -16748,7 +16077,6 @@
             "result": "refused",
             "why": "not_after_hold"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "1d2c3b4a-5f6e-4d7c-b8a9-0f1e2d3c4b5a",
             "feed_seq": 2,
@@ -16761,7 +16089,7 @@
               "origin": "https://station-b.example.com"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -16782,7 +16110,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "1d2c3b4a-5f6e-4d7c-b8a9-0f1e2d3c4b5a",
             "feed_seq": 3,
@@ -16795,7 +16122,7 @@
               "origin": "https://station-b.example.com"
             },
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         }
       ]
@@ -16870,7 +16197,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 1,
@@ -16883,7 +16209,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -16904,7 +16230,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 2,
@@ -16917,7 +16242,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -16938,7 +16263,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 3,
@@ -16951,7 +16275,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": [],
+            "interrupted": false,
             "revoked": "00000000-0000-4000-8000-000000000004"
           }
         },
@@ -16970,7 +16294,6 @@
             "result": "refused",
             "why": "after_revoke"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 4,
@@ -16983,7 +16306,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": [],
+            "interrupted": false,
             "revoked": "00000000-0000-4000-8000-000000000004"
           }
         },
@@ -17002,7 +16325,6 @@
             "result": "refused",
             "why": "after_revoke"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 5,
@@ -17015,7 +16337,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": [],
+            "interrupted": false,
             "revoked": "00000000-0000-4000-8000-000000000004"
           }
         }
@@ -17085,7 +16407,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 1,
@@ -17098,7 +16419,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -17119,7 +16440,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 2,
@@ -17132,7 +16452,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": [],
+            "interrupted": false,
             "revoked": "00000000-0000-4000-8000-000000000014"
           }
         },
@@ -17149,7 +16469,6 @@
             "evidence": false,
             "result": "duplicate"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
             "feed_seq": 1,
@@ -17162,7 +16481,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": [],
+            "interrupted": false,
             "revoked": "00000000-0000-4000-8000-000000000014"
           }
         },
@@ -17179,7 +16498,6 @@
             "evidence": false,
             "result": "duplicate"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
             "feed_seq": 2,
@@ -17192,7 +16510,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": [],
+            "interrupted": false,
             "revoked": "00000000-0000-4000-8000-000000000014"
           }
         }
@@ -17257,7 +16575,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
             "feed_seq": 1,
@@ -17270,7 +16587,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -17291,7 +16608,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
             "feed_seq": 2,
@@ -17304,7 +16620,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": [],
+            "interrupted": false,
             "revoked": "00000000-0000-4000-8000-000000000014"
           }
         }
@@ -17374,7 +16690,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 1,
@@ -17387,7 +16702,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -17417,7 +16732,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 2,
@@ -17430,9 +16744,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": [
-              "00000000-0000-4000-8000-000000000064"
-            ],
+            "interrupted": true,
             "revoked": "00000000-0000-4000-8000-000000000064"
           }
         },
@@ -17449,7 +16761,6 @@
             "evidence": false,
             "result": "duplicate"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
             "feed_seq": 1,
@@ -17462,9 +16773,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": [
-              "00000000-0000-4000-8000-000000000064"
-            ],
+            "interrupted": true,
             "revoked": "00000000-0000-4000-8000-000000000064"
           }
         },
@@ -17485,7 +16794,6 @@
             "evidence": false,
             "result": "duplicate"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
             "feed_seq": 2,
@@ -17498,9 +16806,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": [
-              "00000000-0000-4000-8000-000000000064"
-            ],
+            "interrupted": true,
             "revoked": "00000000-0000-4000-8000-000000000064"
           }
         }
@@ -17565,7 +16871,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
             "feed_seq": 1,
@@ -17578,7 +16883,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -17608,7 +16913,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
             "feed_seq": 2,
@@ -17621,9 +16925,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": [
-              "00000000-0000-4000-8000-000000000064"
-            ],
+            "interrupted": true,
             "revoked": "00000000-0000-4000-8000-000000000064"
           }
         }
@@ -17688,7 +16990,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
             "feed_seq": 1,
@@ -17701,7 +17002,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -17724,7 +17025,6 @@
             "result": "refused",
             "why": "removed_manager"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
             "feed_seq": 2,
@@ -17737,7 +17037,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -17767,7 +17067,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
             "feed_seq": 3,
@@ -17780,9 +17079,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": false,
-            "interrupted": [
-              "00000000-0000-4000-8000-000000000065"
-            ],
+            "interrupted": true,
             "revoked": "00000000-0000-4000-8000-000000000065"
           }
         }
@@ -20432,7 +19729,6 @@
             "evidence": false,
             "result": "applied"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 4,
@@ -20445,7 +19741,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -20461,7 +19757,6 @@
             "evidence": false,
             "result": "duplicate"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
             "feed_seq": 5,
@@ -20474,7 +19769,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         },
         {
@@ -20492,7 +19787,6 @@
             "result": "refused",
             "why": "possible_replay"
           },
-          "host_applied_seq": 6,
           "pos": {
             "feed_id": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
             "feed_seq": 1,
@@ -20505,7 +19799,7 @@
               "origin": "https://station-dev.agora.build"
             },
             "held": true,
-            "interrupted": []
+            "interrupted": false
           }
         }
       ]
@@ -20534,19 +19828,19 @@
       "in_force": {
         "retained": {
           "service:svc-discord": {
-            "interrupted": [],
+            "interrupted": false,
             "revoked": "00000000-0000-4000-8000-000000000014"
           }
         },
         "snapshot": {
           "service:svc-discord": {
-            "interrupted": [],
+            "interrupted": false,
             "revoked": "00000000-0000-4000-8000-000000000014"
           }
         },
         "snapshot_over_retained": {
           "service:svc-discord": {
-            "interrupted": [],
+            "interrupted": false,
             "revoked": "00000000-0000-4000-8000-000000000014"
           }
         }
@@ -20579,25 +19873,19 @@
       "in_force": {
         "retained": {
           "service:svc-discord": {
-            "interrupted": [
-              "00000000-0000-4000-8000-000000000064"
-            ],
+            "interrupted": true,
             "revoked": "00000000-0000-4000-8000-000000000064"
           }
         },
         "snapshot": {
           "service:svc-discord": {
-            "interrupted": [
-              "00000000-0000-4000-8000-000000000064"
-            ],
+            "interrupted": true,
             "revoked": "00000000-0000-4000-8000-000000000064"
           }
         },
         "snapshot_over_retained": {
           "service:svc-discord": {
-            "interrupted": [
-              "00000000-0000-4000-8000-000000000064"
-            ],
+            "interrupted": true,
             "revoked": "00000000-0000-4000-8000-000000000064"
           }
         }
@@ -20631,17 +19919,13 @@
         "retained": {},
         "snapshot": {
           "service:svc-discord": {
-            "interrupted": [
-              "00000000-0000-4000-8000-000000000065"
-            ],
+            "interrupted": true,
             "revoked": "00000000-0000-4000-8000-000000000065"
           }
         },
         "snapshot_over_retained": {
           "service:svc-discord": {
-            "interrupted": [
-              "00000000-0000-4000-8000-000000000065"
-            ],
+            "interrupted": true,
             "revoked": "00000000-0000-4000-8000-000000000065"
           }
         }
@@ -20693,50 +19977,6 @@
     },
     {
       "candidate_feed_id": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
-      "chain": [
-        "HS7_revoke"
-      ],
-      "covered": [],
-      "expect": {
-        "consistent": true
-      },
-      "in_force": {
-        "retained": {
-          "host:host-a": {
-            "interrupted": [
-              "7"
-            ]
-          }
-        },
-        "snapshot": {
-          "host:host-a": {
-            "interrupted": [
-              "7"
-            ]
-          }
-        },
-        "snapshot_over_retained": {
-          "host:host-a": {
-            "interrupted": [
-              "7"
-            ]
-          }
-        }
-      },
-      "label": "N5_host_interrupt_carried",
-      "marks": {},
-      "note": "a host principal's interrupt (bound to no feed) carried unchanged; no service is covered, so no cover and no mark",
-      "origin": "https://station-dev.agora.build",
-      "provisioned": [],
-      "retained": [
-        "H1_interrupt_7"
-      ],
-      "snapshot": [
-        "H1_interrupt_7"
-      ]
-    },
-    {
-      "candidate_feed_id": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
       "chain": [],
       "covered": [
         "service:svc-discord"
@@ -20747,25 +19987,19 @@
       "in_force": {
         "retained": {
           "service:svc-discord": {
-            "interrupted": [
-              "00000000-0000-4000-8000-000000000014"
-            ],
+            "interrupted": true,
             "revoked": "00000000-0000-4000-8000-000000000014"
           }
         },
         "snapshot": {
           "service:svc-discord": {
-            "interrupted": [
-              "00000000-0000-4000-8000-000000000014"
-            ],
+            "interrupted": true,
             "revoked": "00000000-0000-4000-8000-000000000014"
           }
         },
         "snapshot_over_retained": {
           "service:svc-discord": {
-            "interrupted": [
-              "00000000-0000-4000-8000-000000000014"
-            ],
+            "interrupted": true,
             "revoked": "00000000-0000-4000-8000-000000000014"
           }
         }
@@ -20840,13 +20074,13 @@
         "retained": {},
         "snapshot": {
           "service:svc-discord": {
-            "interrupted": [],
+            "interrupted": false,
             "revoked": "00000000-0000-4000-8000-000000000066"
           }
         },
         "snapshot_over_retained": {
           "service:svc-discord": {
-            "interrupted": [],
+            "interrupted": false,
             "revoked": "00000000-0000-4000-8000-000000000066"
           }
         }
@@ -20882,19 +20116,19 @@
       "in_force": {
         "retained": {
           "service:svc-discord": {
-            "interrupted": [],
+            "interrupted": false,
             "revoked": "00000000-0000-4000-8000-000000000004"
           }
         },
         "snapshot": {
           "service:svc-discord": {
-            "interrupted": [],
+            "interrupted": false,
             "revoked": "00000000-0000-4000-8000-000000000068"
           }
         },
         "snapshot_over_retained": {
           "service:svc-discord": {
-            "interrupted": [],
+            "interrupted": false,
             "revoked": "00000000-0000-4000-8000-000000000004"
           }
         }
@@ -21087,18 +20321,14 @@
       "in_force": {
         "retained": {
           "service:svc-discord": {
-            "interrupted": [
-              "00000000-0000-4000-8000-000000000064"
-            ],
+            "interrupted": true,
             "revoked": "00000000-0000-4000-8000-000000000064"
           }
         },
         "snapshot": {},
         "snapshot_over_retained": {
           "service:svc-discord": {
-            "interrupted": [
-              "00000000-0000-4000-8000-000000000064"
-            ],
+            "interrupted": true,
             "revoked": "00000000-0000-4000-8000-000000000064"
           }
         }
@@ -21135,23 +20365,19 @@
       "in_force": {
         "retained": {
           "service:svc-discord": {
-            "interrupted": [
-              "00000000-0000-4000-8000-000000000064"
-            ],
+            "interrupted": true,
             "revoked": "00000000-0000-4000-8000-000000000064"
           }
         },
         "snapshot": {
           "service:svc-discord": {
-            "interrupted": [],
+            "interrupted": false,
             "revoked": "00000000-0000-4000-8000-000000000014"
           }
         },
         "snapshot_over_retained": {
           "service:svc-discord": {
-            "interrupted": [
-              "00000000-0000-4000-8000-000000000064"
-            ],
+            "interrupted": true,
             "revoked": "00000000-0000-4000-8000-000000000064"
           }
         }
@@ -21174,48 +20400,6 @@
     },
     {
       "candidate_feed_id": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
-      "chain": [
-        "HS7_revoke"
-      ],
-      "covered": [],
-      "expect": {
-        "code": "stop_lost",
-        "consistent": false,
-        "effect": "interrupt",
-        "index": 0,
-        "principal": "host:host-a",
-        "record_id": "00000000-0000-4000-8000-00000000001e",
-        "revoke_seq": 7
-      },
-      "in_force": {
-        "retained": {
-          "host:host-a": {
-            "interrupted": [
-              "7"
-            ]
-          }
-        },
-        "snapshot": {},
-        "snapshot_over_retained": {
-          "host:host-a": {
-            "interrupted": [
-              "7"
-            ]
-          }
-        }
-      },
-      "label": "I11_host_interrupt_lost",
-      "marks": {},
-      "note": "a host principal's interrupt in force from the retained records, lost: its revoke_seq named",
-      "origin": "https://station-dev.agora.build",
-      "provisioned": [],
-      "retained": [
-        "H1_interrupt_7"
-      ],
-      "snapshot": []
-    },
-    {
-      "candidate_feed_id": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
       "chain": [],
       "covered": [
         "service:svc-discord"
@@ -21226,25 +20410,19 @@
       "in_force": {
         "retained": {
           "service:svc-discord": {
-            "interrupted": [
-              "00000000-0000-4000-8000-000000000004"
-            ],
+            "interrupted": true,
             "revoked": "00000000-0000-4000-8000-000000000004"
           }
         },
         "snapshot": {
           "service:svc-discord": {
-            "interrupted": [
-              "00000000-0000-4000-8000-000000000004"
-            ],
+            "interrupted": true,
             "revoked": "00000000-0000-4000-8000-000000000004"
           }
         },
         "snapshot_over_retained": {
           "service:svc-discord": {
-            "interrupted": [
-              "00000000-0000-4000-8000-000000000004"
-            ],
+            "interrupted": true,
             "revoked": "00000000-0000-4000-8000-000000000004"
           }
         }
@@ -21283,19 +20461,19 @@
       "in_force": {
         "retained": {
           "service:svc-discord": {
-            "interrupted": [],
+            "interrupted": false,
             "revoked": "00000000-0000-4000-8000-000000000004"
           }
         },
         "snapshot": {
           "service:svc-discord": {
-            "interrupted": [],
+            "interrupted": false,
             "revoked": "00000000-0000-4000-8000-000000000069"
           }
         },
         "snapshot_over_retained": {
           "service:svc-discord": {
-            "interrupted": [],
+            "interrupted": false,
             "revoked": "00000000-0000-4000-8000-000000000004"
           }
         }
@@ -21573,13 +20751,13 @@
         "retained": {},
         "snapshot": {
           "service:svc-discord": {
-            "interrupted": [],
+            "interrupted": false,
             "revoked": "00000000-0000-4000-8000-000000000014"
           }
         },
         "snapshot_over_retained": {
           "service:svc-discord": {
-            "interrupted": [],
+            "interrupted": false,
             "revoked": "00000000-0000-4000-8000-000000000014"
           }
         }
@@ -21747,15 +20925,13 @@
         "retained": {},
         "snapshot": {
           "service:svc-discord": {
-            "interrupted": [],
+            "interrupted": false,
             "revoked": "00000000-0000-4000-8000-000000000014"
           }
         },
         "snapshot_over_retained": {
           "service:svc-discord": {
-            "interrupted": [
-              "00000000-0000-4000-8000-000000000014"
-            ],
+            "interrupted": true,
             "revoked": "00000000-0000-4000-8000-000000000014"
           }
         }
@@ -21792,19 +20968,19 @@
       "in_force": {
         "retained": {
           "service:svc-discord": {
-            "interrupted": [],
+            "interrupted": false,
             "revoked": "00000000-0000-4000-8000-000000000004"
           }
         },
         "snapshot": {
           "service:svc-discord": {
-            "interrupted": [],
+            "interrupted": false,
             "revoked": "00000000-0000-4000-8000-000000000004"
           }
         },
         "snapshot_over_retained": {
           "service:svc-discord": {
-            "interrupted": [],
+            "interrupted": false,
             "revoked": "00000000-0000-4000-8000-000000000004"
           }
         }
@@ -21841,19 +21017,19 @@
       "in_force": {
         "retained": {
           "service:svc-discord": {
-            "interrupted": [],
+            "interrupted": false,
             "revoked": "00000000-0000-4000-8000-000000000014"
           }
         },
         "snapshot": {
           "service:svc-discord": {
-            "interrupted": [],
+            "interrupted": false,
             "revoked": "00000000-0000-4000-8000-000000000014"
           }
         },
         "snapshot_over_retained": {
           "service:svc-discord": {
-            "interrupted": [],
+            "interrupted": false,
             "revoked": "00000000-0000-4000-8000-000000000014"
           }
         }
@@ -21942,25 +21118,19 @@
       "in_force": {
         "retained": {
           "service:svc-discord": {
-            "interrupted": [
-              "00000000-0000-4000-8000-000000000005"
-            ],
+            "interrupted": true,
             "revoked": "00000000-0000-4000-8000-000000000005"
           }
         },
         "snapshot": {
           "service:svc-discord": {
-            "interrupted": [
-              "00000000-0000-4000-8000-000000000005"
-            ],
+            "interrupted": true,
             "revoked": "00000000-0000-4000-8000-000000000005"
           }
         },
         "snapshot_over_retained": {
           "service:svc-discord": {
-            "interrupted": [
-              "00000000-0000-4000-8000-000000000005"
-            ],
+            "interrupted": true,
             "revoked": "00000000-0000-4000-8000-000000000005"
           }
         }
@@ -21991,25 +21161,19 @@
       "in_force": {
         "retained": {
           "service:svc-discord": {
-            "interrupted": [
-              "00000000-0000-4000-8000-000000000064"
-            ],
+            "interrupted": true,
             "revoked": "00000000-0000-4000-8000-000000000064"
           }
         },
         "snapshot": {
           "service:svc-discord": {
-            "interrupted": [
-              "00000000-0000-4000-8000-000000000064"
-            ],
+            "interrupted": true,
             "revoked": "00000000-0000-4000-8000-000000000064"
           }
         },
         "snapshot_over_retained": {
           "service:svc-discord": {
-            "interrupted": [
-              "00000000-0000-4000-8000-000000000064"
-            ],
+            "interrupted": true,
             "revoked": "00000000-0000-4000-8000-000000000064"
           }
         }
@@ -22039,19 +21203,19 @@
       "in_force": {
         "retained": {
           "service:svc-discord": {
-            "interrupted": [],
+            "interrupted": false,
             "revoked": "00000000-0000-4000-8000-000000000014"
           }
         },
         "snapshot": {
           "service:svc-discord": {
-            "interrupted": [],
+            "interrupted": false,
             "revoked": "00000000-0000-4000-8000-000000000014"
           }
         },
         "snapshot_over_retained": {
           "service:svc-discord": {
-            "interrupted": [],
+            "interrupted": false,
             "revoked": "00000000-0000-4000-8000-000000000014"
           }
         }
@@ -22082,25 +21246,19 @@
       "in_force": {
         "retained": {
           "service:svc-discord": {
-            "interrupted": [
-              "00000000-0000-4000-8000-000000000005"
-            ],
+            "interrupted": true,
             "revoked": "00000000-0000-4000-8000-000000000005"
           }
         },
         "snapshot": {
           "service:svc-discord": {
-            "interrupted": [
-              "00000000-0000-4000-8000-000000000005"
-            ],
+            "interrupted": true,
             "revoked": "00000000-0000-4000-8000-000000000005"
           }
         },
         "snapshot_over_retained": {
           "service:svc-discord": {
-            "interrupted": [
-              "00000000-0000-4000-8000-000000000005"
-            ],
+            "interrupted": true,
             "revoked": "00000000-0000-4000-8000-000000000005"
           }
         }
@@ -22136,25 +21294,19 @@
       "in_force": {
         "retained": {
           "service:svc-discord": {
-            "interrupted": [
-              "00000000-0000-4000-8000-000000000005"
-            ],
+            "interrupted": true,
             "revoked": "00000000-0000-4000-8000-000000000005"
           }
         },
         "snapshot": {
           "service:svc-discord": {
-            "interrupted": [
-              "00000000-0000-4000-8000-000000000005"
-            ],
+            "interrupted": true,
             "revoked": "00000000-0000-4000-8000-000000000005"
           }
         },
         "snapshot_over_retained": {
           "service:svc-discord": {
-            "interrupted": [
-              "00000000-0000-4000-8000-000000000005"
-            ],
+            "interrupted": true,
             "revoked": "00000000-0000-4000-8000-000000000005"
           }
         }
@@ -22247,17 +21399,13 @@
         "retained": {},
         "snapshot": {
           "service:svc-discord": {
-            "interrupted": [
-              "00000000-0000-4000-8000-000000000017"
-            ],
+            "interrupted": true,
             "revoked": "00000000-0000-4000-8000-000000000017"
           }
         },
         "snapshot_over_retained": {
           "service:svc-discord": {
-            "interrupted": [
-              "00000000-0000-4000-8000-000000000017"
-            ],
+            "interrupted": true,
             "revoked": "00000000-0000-4000-8000-000000000017"
           }
         }
@@ -22288,17 +21436,13 @@
         "retained": {},
         "snapshot": {
           "service:svc-discord": {
-            "interrupted": [
-              "00000000-0000-4000-8000-000000000017"
-            ],
+            "interrupted": true,
             "revoked": "00000000-0000-4000-8000-000000000017"
           }
         },
         "snapshot_over_retained": {
           "service:svc-discord": {
-            "interrupted": [
-              "00000000-0000-4000-8000-000000000017"
-            ],
+            "interrupted": true,
             "revoked": "00000000-0000-4000-8000-000000000017"
           }
         }
@@ -22331,17 +21475,13 @@
         "retained": {},
         "snapshot": {
           "service:svc-discord": {
-            "interrupted": [
-              "00000000-0000-4000-8000-000000000065"
-            ],
+            "interrupted": true,
             "revoked": "00000000-0000-4000-8000-000000000065"
           }
         },
         "snapshot_over_retained": {
           "service:svc-discord": {
-            "interrupted": [
-              "00000000-0000-4000-8000-000000000065"
-            ],
+            "interrupted": true,
             "revoked": "00000000-0000-4000-8000-000000000065"
           }
         }
@@ -22378,23 +21518,19 @@
       "in_force": {
         "retained": {
           "service:svc-discord": {
-            "interrupted": [
-              "00000000-0000-4000-8000-000000000014"
-            ],
+            "interrupted": true,
             "revoked": "00000000-0000-4000-8000-000000000014"
           }
         },
         "snapshot": {
           "service:svc-discord": {
-            "interrupted": [],
+            "interrupted": false,
             "revoked": "00000000-0000-4000-8000-000000000014"
           }
         },
         "snapshot_over_retained": {
           "service:svc-discord": {
-            "interrupted": [
-              "00000000-0000-4000-8000-000000000014"
-            ],
+            "interrupted": true,
             "revoked": "00000000-0000-4000-8000-000000000014"
           }
         }
@@ -22430,19 +21566,19 @@
       "in_force": {
         "retained": {
           "service:svc-discord": {
-            "interrupted": [],
+            "interrupted": false,
             "revoked": "00000000-0000-4000-8000-000000000014"
           }
         },
         "snapshot": {
           "service:svc-discord": {
-            "interrupted": [],
+            "interrupted": false,
             "revoked": "00000000-0000-4000-8000-000000000014"
           }
         },
         "snapshot_over_retained": {
           "service:svc-discord": {
-            "interrupted": [],
+            "interrupted": false,
             "revoked": "00000000-0000-4000-8000-000000000014"
           }
         }
@@ -22594,19 +21730,19 @@
       "in_force": {
         "retained": {
           "service:svc-discord": {
-            "interrupted": [],
+            "interrupted": false,
             "revoked": "00000000-0000-4000-8000-000000000014"
           }
         },
         "snapshot": {
           "service:svc-discord": {
-            "interrupted": [],
+            "interrupted": false,
             "revoked": "00000000-0000-4000-8000-000000000014"
           }
         },
         "snapshot_over_retained": {
           "service:svc-discord": {
-            "interrupted": [],
+            "interrupted": false,
             "revoked": "00000000-0000-4000-8000-000000000014"
           }
         }
@@ -22674,18 +21810,14 @@
       "in_force": {
         "retained": {
           "service:svc-discord": {
-            "interrupted": [
-              "00000000-0000-4000-8000-000000000064"
-            ],
+            "interrupted": true,
             "revoked": "00000000-0000-4000-8000-000000000064"
           }
         },
         "snapshot": {},
         "snapshot_over_retained": {
           "service:svc-discord": {
-            "interrupted": [
-              "00000000-0000-4000-8000-000000000064"
-            ],
+            "interrupted": true,
             "revoked": "00000000-0000-4000-8000-000000000064"
           }
         }
@@ -22720,19 +21852,19 @@
       "in_force": {
         "retained": {
           "service:svc-discord": {
-            "interrupted": [],
+            "interrupted": false,
             "revoked": "00000000-0000-4000-8000-000000000014"
           }
         },
         "snapshot": {
           "service:svc-discord": {
-            "interrupted": [],
+            "interrupted": false,
             "revoked": "00000000-0000-4000-8000-000000000014"
           }
         },
         "snapshot_over_retained": {
           "service:svc-discord": {
-            "interrupted": [],
+            "interrupted": false,
             "revoked": "00000000-0000-4000-8000-000000000014"
           }
         }
@@ -22771,19 +21903,19 @@
       "in_force": {
         "retained": {
           "service:svc-other": {
-            "interrupted": [],
+            "interrupted": false,
             "revoked": "00000000-0000-4000-8000-000000000071"
           }
         },
         "snapshot": {
           "service:svc-other": {
-            "interrupted": [],
+            "interrupted": false,
             "revoked": "00000000-0000-4000-8000-000000000071"
           }
         },
         "snapshot_over_retained": {
           "service:svc-other": {
-            "interrupted": [],
+            "interrupted": false,
             "revoked": "00000000-0000-4000-8000-000000000071"
           }
         }
@@ -22819,31 +21951,31 @@
       "in_force": {
         "retained": {
           "service:svc-discord": {
-            "interrupted": [],
+            "interrupted": false,
             "revoked": "00000000-0000-4000-8000-000000000014"
           },
           "service:svc-other": {
-            "interrupted": [],
+            "interrupted": false,
             "revoked": "00000000-0000-4000-8000-000000000071"
           }
         },
         "snapshot": {
           "service:svc-discord": {
-            "interrupted": [],
+            "interrupted": false,
             "revoked": "00000000-0000-4000-8000-000000000014"
           },
           "service:svc-other": {
-            "interrupted": [],
+            "interrupted": false,
             "revoked": "00000000-0000-4000-8000-000000000071"
           }
         },
         "snapshot_over_retained": {
           "service:svc-discord": {
-            "interrupted": [],
+            "interrupted": false,
             "revoked": "00000000-0000-4000-8000-000000000014"
           },
           "service:svc-other": {
-            "interrupted": [],
+            "interrupted": false,
             "revoked": "00000000-0000-4000-8000-000000000071"
           }
         }
@@ -22883,19 +22015,19 @@
       "in_force": {
         "retained": {
           "service:svc-discord": {
-            "interrupted": [],
+            "interrupted": false,
             "revoked": "00000000-0000-4000-8000-000000000014"
           }
         },
         "snapshot": {
           "service:svc-discord": {
-            "interrupted": [],
+            "interrupted": false,
             "revoked": "00000000-0000-4000-8000-000000000014"
           }
         },
         "snapshot_over_retained": {
           "service:svc-discord": {
-            "interrupted": [],
+            "interrupted": false,
             "revoked": "00000000-0000-4000-8000-000000000014"
           }
         }

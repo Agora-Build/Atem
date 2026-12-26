@@ -137,14 +137,6 @@ impl Book {
         )
         .unwrap()
     }
-
-    /// An account key `K` by kid (`K-gen-3`, `K-evil`), if the book has it.
-    pub fn k_by_kid(&self, kid: &str) -> Option<[u8; 32]> {
-        self.keys.as_object().unwrap().values().find_map(|entry| {
-            (entry.get("kid").and_then(Value::as_str) == Some(kid))
-                .then(|| unhex32(entry["secret_hex"].as_str().unwrap()))
-        })
-    }
 }
 
 pub fn hex16(text: &str) -> [u8; 16] {

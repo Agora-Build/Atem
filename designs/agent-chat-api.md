@@ -4,16 +4,12 @@ A developer guide for clients of Atem's agent chat: Astation's native chat, a
 mobile app, a Discord-style bot, a headless tool. It tells you what to send,
 what you get back and what to do when something goes wrong.
 
-This is a guide, not the contract. Contracts: `designs/protocol/atem-session-v1.md`
-(r8, its appendix authoritative: revision admission, history pages and
-coverage, receipt results, chat Send that acquires the lease, lease-free
-approval answers; plus sessions, leases, receipts, approvals and Atem session
-rules from r7.x; r9 on every host: the same messages
-inside an end-to-end `atem-ch1` channel, appendix "r9"), `designs/agent-chat-host.md`
-(chat-v1 host side) and `designs/protocol/README.md` (the protocols and where
-their tests run). Field names below were checked against `src/chat/wire.rs`,
-`src/chat/session.rs`, `src/chat/history.rs`, `src/chat/adapter.rs`,
-`src/session_protocol/` and `src/runtime/host_bridge.rs`.
+This is a guide, not the contract. The contracts are
+[protocol/atem-session-v1.md](protocol/atem-session-v1.md) (its appendices "r8"
+and "r9" win over the text before them) and
+[agent-chat-host.md](agent-chat-host.md), the host's side of chat-v1.
+[protocol/README.md](protocol/README.md) lists the protocols and says where their
+tests run. The message types are in `src/chat/wire.rs`.
 
 ## 1. Model
 
@@ -27,8 +23,7 @@ Atem runtime (host) ── Atem's link ── relay or Astation :8080 ── you
 ```
 
 - **Session** = one original agent process the user launched with
-  `atem agent launch` (or a remote launch from a host-approved profile, since
-  v0.8.2). Chat never starts another agent or session. The session
+  `atem agent launch`, or a client launched from one of the host's profiles. Chat never starts another agent or session. The session
   id is `ses-` + 12 base32 characters and is also the chat `agentId`.
 - **Conversation** = a client's view of a session, named by your own
   `conversationId` (1-128 bytes). It holds no state of its own: closing it
@@ -218,22 +213,21 @@ Reply, in order: `opened` (sequence 0), the newest page as
   (`[{rule_id, label, scope}]`, section 5.5); `[]` without `control`.
 - Approval cards (messages with an `approval` part) appear in history and live
   only for attachments with `control`.
-- **Task turns** (`chat.task_turns`; agreed with Astation, #120
-  7689758065): the user message of a task's prompt carries
-  `"task":{"task_id":"b7e20b49-…","prompt":"Tell me time"}`, live,
-  recovered and in every page, for view-only attachments too. `task_id` is
-  the task's id (a `work_enqueue` task's `task_id`, a message's agent
-  recipient's `recipient_id`, a delegated task's, a local collaboration
-  task's; a result delivery, a reply delivered as data, carries none);
-  `prompt` is the sender's own text,
-  redacted, without Atem's framing, absent when blank or no longer kept (a
-  day after the task settled past its deadline). The message's text stays
-  the framed prompt. Show such a message as a task bubble from
-  `task.prompt` (the framed text when it is absent), linked to the task by
-  `task_id`. The mark counts in `content_bytes`. After a broker restart
-  the host marks the adopted history again (such a message then reads
-  `origin: local`, without `requestId`); a task turn whose user message
-  the host never saw carries none.
+- **Task turns** (`chat.task_turns`; agreed with Astation, #120 7689758065):
+  the user message of a task's prompt carries
+  `"task":{"task_id":"b7e20b49-…","prompt":"Tell me time"}`, live, recovered
+  and in every page, for view-only attachments too. `task_id` is the item's
+  id (a `work_enqueue` task's `task_id`, a message's id, the same for each
+  agent that took it, a host sender's item's, a local one's; a result
+  delivery, a reply delivered as data, carries none); `prompt` is the
+  sender's own text, redacted, without Atem's framing, absent when blank or
+  no longer kept (a day after the task settled past its deadline). The
+  message's text stays the framed prompt. Show such a message as a task
+  bubble from `task.prompt` (the framed text when it is absent), linked to
+  the task by `task_id`. The mark counts in `content_bytes`. After a broker
+  restart the host marks the adopted history again (such a message then
+  reads `origin: local`, without `requestId`); a task turn whose user
+  message the host never saw carries none.
 - If chat is not available for a running session the answer is
   `error{code:"busy", text:"chat is not available for this agent: <reason>"}`
   and no conversation. An exited agent's history stays readable.
@@ -371,12 +365,8 @@ Two equivalent forms; the chat form answers in chat ops.
   `the agent is asking a question in the terminal; answer it there, then
   send` (while the agent works; at any time for Codex's plan and rate-limit
   prompts, which refuse every prompt, section 3.4), `a task is running;
-  send when it ends`,
-  `restart the agent to send while it works` (its worker from a build
-  before force send, while the agent works) (Atem's readings, for
-  Astation's agreement). A chat-v1 `submit` carrying `deliver` is refused
-  `invalid_request`. A host from before the feature reads `deliver` as a
-  plain prompt (its decoder ignores unknown fields).
+  send when it ends` (Atem's readings, for Astation's agreement). A chat-v1
+  `submit` carrying `deliver` is refused `invalid_request`.
 
 ### 3.3 Receipt states and their chat form
 
@@ -573,9 +563,8 @@ The final card carries the reason as `reason`.
 ### 5.4 Notifications
 
 The host sends the relay (not you) sealed `push_hint`/`push_seen` messages
-(appendix "r9", §R9.9); relays and apps use them for push notifications. The
-clear `push_approval` and `push_resolved` messages of r8 hosts were removed in
-v0.9.0 (#128). A hint's `expires_at` is when the agent gives up
+(appendix "r9", §R9.9); relays and apps use them for push notifications. A
+hint's `expires_at` is when the agent gives up
 (Claude 600 s, Codex 300 s). Best effort: approvals pending across a broker
 restart are released without a resolved hint, so a notification may linger and
 a tap returns `stale_target`.
@@ -749,17 +738,16 @@ Ops: the channel's `hello` (`revision: 9`), `list`, chat `open`/`submit` or sess
 - **Not implemented:** attachments or images in chat prompts (task screenshots
   reach agents through directed work since v0.8.2,
   [host work v1](protocol/atem-host-work-v1.md#6-attachments-and-mark)).
-- There is no r8 host any more (v0.9.0, #128): a host without a
-  pinned device list serves no chat at all. A host with a device list (r9,
-  v0.8.0; `designs/account-trust.md`)
-  admits several devices, services and browsers at once, each in its own
+- A host without a pinned device list serves no chat at all. A host with one
+  (`designs/account-trust.md`) admits several devices, services and browsers at once, each in its own
   end-to-end `atem-ch1` channel the relay can't read.
-- Remote session launch (v0.8.2) only from launch profiles the host approved
-  in `runtime.toml` (`atem runtime check` validates them; contract
+- Remote session launch (v0.8.2) only from the host's profiles (the two
+  built in, and `runtime.toml`'s), in a folder `runtime.toml` lists (contract
   [protocol/atem-host-work-v1.md](protocol/atem-host-work-v1.md)); otherwise
   sessions start locally with `atem agent launch` (or the bare `atem` menu)
-  and clients attach to what is already running. **Not implemented:**
-  installing Atem as an OS service ([agent-hosting.md](agent-hosting.md)).
+  and clients attach to what is already running. A paired host's runtime
+  starts with the machine through its per-user service
+  ([agent-hosting.md](agent-hosting.md), section 3).
 - Sizes: prompt 32 768 bytes; message 131 072 bytes (≤ 2048 parts); a history
   page 50 messages / 256 KiB of content / 1 MiB serialized (older pages and
   lookups with `history`, 8 a second); `receipt.result` 32 reply ids; 8

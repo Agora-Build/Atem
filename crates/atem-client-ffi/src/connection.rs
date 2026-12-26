@@ -69,6 +69,10 @@ impl From<&CoreNextStep> for NextStep {
                 entry_hash: entry_hash.to_hex(),
                 effective_at: *effective_at,
             },
+            CoreNextStep::HostNeedsUpdate { seq, action } => NextStep::HostNeedsUpdate {
+                seq: *seq,
+                action: action.clone(),
+            },
             CoreNextStep::RetryLater => NextStep::RetryLater,
             CoreNextStep::Stop => NextStep::Stop,
         }
@@ -106,6 +110,7 @@ fn welcome_info(w: &Welcome) -> WelcomeInfo {
         scope_json: w.scope.as_ref().map(|s| canonical_lossy(&s.to_json())),
         verifier: w.verifier().map(Into::into),
         display_name: w.display_name.as_ref().map(|n| n.as_str().to_owned()),
+        cred: w.cred.as_ref().map(crate::cred_requests::state_info),
         json: canonical_lossy(&w.to_json()),
     }
 }
@@ -136,14 +141,15 @@ fn session_info(d: &wire::Descriptor) -> SessionInfo {
             at: m.at(),
             preview: m.preview().into(),
         }),
+        project_id: d.project_id.clone(),
         json: canonical_lossy(&value),
     }
 }
 
 /// One session descriptor (session-v1 §4, the JSON of an entry of a
 /// `sessions` message or a `session_changed`'s `descriptor`) as the
-/// registry reads it: `None` when a v1 field is broken (the descriptor is
-/// refused as a whole); else its `SessionInfo`, its optional fields
+/// registry reads it: `None` when a v1 field or `project_id` is broken (the
+/// descriptor is refused as a whole); else its `SessionInfo`, its optional fields
 /// (`model`, `models`, `sign_in`, `last_message`) as read, a value the
 /// core doesn't know read as absent. What `sessions()` holds for it; the
 /// vectors `session/descriptors-v1` run through it.
@@ -159,7 +165,10 @@ pub fn session_descriptor_read(descriptor_json: String) -> Option<SessionInfo> {
 /// the `error_json` of `AtemError::Refused`), the one rule the connection
 /// applies (`NextStep` there): a `busy` naming a recovery
 /// (`entry_hash`, `effective_at`) is `HostWaitsForRecovery`, the host
-/// paired during the account's recovery and waiting for it (#234 item 2).
+/// paired during the account's recovery and waiting for it (#234 item 2);
+/// a `busy` carrying `unknown_action` is `HostNeedsUpdate{seq, action}`,
+/// the host's list held at an entry its Atem doesn't know
+/// (designs/projects.md §8), whatever else the error carries.
 /// Refused `Invalid` `malformed` for anything the connection would not read
 /// as a session `error` (the first record would be `malformed` there).
 /// Vectors: `r9-vectors-held-tail`'s `hello_refusals`.
@@ -254,9 +263,8 @@ fn event_info(event: Event) -> ClientEvent {
         },
         Event::GrantRevoked { re } => ClientEvent::GrantRevoked { re },
         Event::Seen { re } => ClientEvent::Seen { re },
-        Event::HostSendersStatus(status) => ClientEvent::HostSendersStatus {
-            re: status.re,
-            state: status.state.as_str().into(),
+        Event::CredChanged(cred) => ClientEvent::CredChanged {
+            cred: crate::cred_requests::state_info(&cred),
         },
         Event::Error(e) => error_event(&e, false),
         Event::Fenced(e) => error_event(&e, true),
@@ -882,11 +890,6 @@ impl ClientConnection {
         self.request(|a| a.revoke_grant(&grant_id, now_ms))
     }
 
-    /// Query after an authenticated welcome advertises `host.senders.status`.
-    pub fn host_senders_status(&self, now_ms: u64) -> Result<Outgoing> {
-        self.request(|a| a.host_senders_status(now_ms))
-    }
-
     /// `host_enc_key_new` (feature `host.senders` or `host.native_mail`,
     /// designs/offline-tasks.md §3.1; the routine rotation of
     /// a host's encryption key, agreed with Astation on 2026-11-23): a
@@ -912,7 +915,8 @@ impl ClientConnection {
     /// arrives as a `session` `Family` event (`unlock_pending_read`) only
     /// when its request's SHA-256 is the hint's `request_hash`; another
     /// request fails `on_frame` `malformed` ("not the hinted request") and
-    /// closes the channel: show the owner nothing. Refusals arrive as
+    /// closes the channel: show the owner nothing. So does one that doesn't
+    /// read or names another host than the channel's. Refusals arrive as
     /// `ClientEvent::Error` with `re` this `id`.
     pub fn send_unlock_get(
         &self,
@@ -972,6 +976,158 @@ impl ClientConnection {
             .map(crate::account_key::grant_wire_of)
             .collect();
         self.request(|a| a.send_key_put(state.as_ref(), &grants, now_ms))
+    }
+
+    /// `cred_requests` (feature `host.creds`; designs/credentials.md
+    /// "Requests"): a custodian reads the access requests the host has open.
+    /// Refused (`Request` "host feature not available", nothing sealed) to a
+    /// host that doesn't list `host.creds`. The answer, a
+    /// `cred_requests_result` echoing this request's `id`, arrives as a
+    /// `session` `Family` event (`cred_requests_result_read`); one that
+    /// answers nothing asked fails `on_frame` `malformed` and closes the
+    /// channel, as for the three below. Refusals arrive as
+    /// `ClientEvent::Error` with `re` this `id`.
+    pub fn send_cred_requests(&self, now_ms: u64) -> Result<Outgoing> {
+        self.request(|a| a.send_cred_requests(now_ms))
+    }
+
+    /// `cred_answer` (feature `host.creds`): the owner's answer to the
+    /// access request `request_id`. On an approval commit the credential to
+    /// the Station first. The answer, a `cred_answer_result`, arrives as a
+    /// `session` `Family` event (`cred_answer_result_read`): `Ended` when
+    /// the request already had an answer or had ended.
+    pub fn send_cred_answer(
+        &self,
+        request_id: String,
+        answer: crate::cred_requests::CredAnswer,
+        now_ms: u64,
+    ) -> Result<Outgoing> {
+        let answer = crate::cred_requests::answer_of(answer);
+        self.request(|a| a.send_cred_answer(&request_id, answer, now_ms))
+    }
+
+    /// `host_lock` (feature `host.creds`; designs/credentials.md "Lock by
+    /// hand, and the off switch"): the host's newest lock statement
+    /// (`HostLockRequest`), after the Station has it. The answer, a
+    /// `host_lock_result`, arrives as a `session` `Family` event
+    /// (`host_lock_result_read`) with the counter of the newest statement
+    /// the host applied; the host's lock state follows
+    /// (`ClientEvent::CredChanged`).
+    pub fn send_host_lock(
+        &self,
+        lock: crate::credentials::CredSigned,
+        now_ms: u64,
+    ) -> Result<Outgoing> {
+        let lock = crate::cred_requests::lock_of(lock);
+        self.request(|a| a.send_host_lock(&lock, now_ms))
+    }
+
+    /// `unlock_begin` (feature `host.creds`; designs/credentials.md
+    /// "Unlock"): Unlock Host: the host opens an unlock for the whole host,
+    /// or returns the open one. The answer, an `unlock_pending`, arrives as
+    /// a `session` `Family` event (`unlock_pending_read`); answer it with
+    /// `send_unlock_answer`. A request that doesn't read or names another
+    /// host than the channel's fails `on_frame` `malformed`. `stale_target` from a host that is `unlocked`.
+    pub fn send_unlock_begin(&self, now_ms: u64) -> Result<Outgoing> {
+        self.request(|a| a.send_unlock_begin(now_ms))
+    }
+
+    /// `work_resume` (feature `host.work`; designs/messages-and-tasks.md
+    /// §9): a person's decision that the task `task_id`, Paused with its
+    /// turn over, is delivered to its agent again. `request_id` is a UUID
+    /// v4 the app keeps: the same request again returns the task's status
+    /// and does nothing more. Refused (`Request` "host feature not
+    /// available", nothing sealed) to a host that doesn't list `host.work`.
+    /// The answer, a `host_work_result` with this request's `id` as `re`
+    /// and the task's status, arrives as a `session` `Family` event
+    /// (`item_result_read`); one that doesn't answer it fails `on_frame`
+    /// `malformed` and closes the channel. Refusals arrive as
+    /// `ClientEvent::Error` with `re` this `id`.
+    pub fn send_work_resume(
+        &self,
+        task_id: String,
+        request_id: String,
+        now_ms: u64,
+    ) -> Result<Outgoing> {
+        self.request(|a| a.send_work_resume(&task_id, &request_id, now_ms))
+    }
+
+    /// `work_done` (feature `host.work`; §9): a person's decision that the
+    /// task `task_id`, Paused with its turn over, is done as it stands
+    /// (Completed, its answer what its turn left). Sent and answered as
+    /// `send_work_resume`.
+    pub fn send_work_done(
+        &self,
+        task_id: String,
+        request_id: String,
+        now_ms: u64,
+    ) -> Result<Outgoing> {
+        self.request(|a| a.send_work_done(&task_id, &request_id, now_ms))
+    }
+
+    /// `work_cancel` (feature `host.work`; designs/messages-and-tasks.md
+    /// §9, §10): cancel the task or the message `item_id`. Refused
+    /// (`Request` "host feature not available", nothing sealed) to a host
+    /// that doesn't list `host.work`. The answer, a `host_work_result`
+    /// with this request's `id` as `re` and the item's status in the one
+    /// status shape, arrives as a `session` `Family` event
+    /// (`item_result_read`); one that doesn't answer it (another item's
+    /// status, or host work's own `task` or `message` shape) fails
+    /// `on_frame` `malformed` and closes the channel. Refusals arrive as
+    /// `ClientEvent::Error` with `re` this `id`. The same op through
+    /// `send` is host work's request, answered in host work's shape.
+    pub fn send_work_cancel(&self, item_id: String, now_ms: u64) -> Result<Outgoing> {
+        self.request(|a| a.send_work_cancel(&item_id, now_ms))
+    }
+
+    /// `work_query` (feature `host.work`; §4.2): the status of the task
+    /// `task_id`. Sent and answered as `send_work_cancel`.
+    pub fn send_work_query(&self, task_id: String, now_ms: u64) -> Result<Outgoing> {
+        self.request(|a| a.send_work_query(&task_id, now_ms))
+    }
+
+    /// `message_query` (feature `host.messages`; §4.2): the status of the
+    /// message `message_id`. Sent and answered as `send_work_cancel`; for a
+    /// message to `astation` a member device reads, the answer's item
+    /// carries the message's content too (`ItemInfo.content`, §4.3).
+    pub fn send_message_query(&self, message_id: String, now_ms: u64) -> Result<Outgoing> {
+        self.request(|a| a.send_message_query(&message_id, now_ms))
+    }
+
+    /// `work_interrupt` (feature `host.work`; host-work-v1 §11.2, §4.2):
+    /// interrupt the running turn of the task `task_id`. With
+    /// `rollback_task_id`, a fresh UUID v4 other than `task_id`, the host
+    /// also queues a rollback task under that id; that form goes only to a
+    /// host that lists `host.interrupt_rollback` too. Sent and answered as
+    /// `send_work_cancel`: the answer is the interrupted task's status
+    /// (follow the rollback task with `send_work_query`).
+    pub fn send_work_interrupt(
+        &self,
+        task_id: String,
+        rollback_task_id: Option<String>,
+        now_ms: u64,
+    ) -> Result<Outgoing> {
+        self.request(|a| a.send_work_interrupt(&task_id, rollback_task_id.as_deref(), now_ms))
+    }
+
+    /// `activity_list` (feature `host.activity`; §12): the host's activity
+    /// entries with `seq` above `after` (0 for the start), of one project
+    /// with `project_id`, at most 64 a page. Refused (`Request` "host
+    /// feature not available") to a host that doesn't list `host.activity`.
+    /// The answer, a `host_work_result` with this request's `id` as `re`,
+    /// arrives as a `session` `Family` event (`item_result_read`: the page,
+    /// its `next` the cursor to ask with again, while `more`); a page that
+    /// doesn't follow the cursor or the project asked for fails `on_frame`
+    /// `malformed` and closes the channel. Once one is answered, the host's
+    /// `activity_changed` messages arrive on this channel as `session`
+    /// `Family` events too (`activity_changed_read`).
+    pub fn send_activity_list(
+        &self,
+        project_id: Option<String>,
+        after: u64,
+        now_ms: u64,
+    ) -> Result<Outgoing> {
+        self.request(|a| a.send_activity_list(project_id.as_deref(), after, now_ms))
     }
 
     /// `membership{entries}`: entries carried on the open channel (a new

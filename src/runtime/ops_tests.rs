@@ -4,6 +4,9 @@
 //! and the cred agent are temp ones (`OpEnv`).
 use crate::app::App;
 use crate::memory::cred_agent::{CredAgentApi, test_agent};
+use crate::memory::crypto::WireRow;
+use crate::memory::model::Scope;
+use crate::memory::row_ops::VaultField;
 use crate::memory::statements::{DeviceVerified, FakeAstation, SignedWire};
 use crate::memory::verification::transcript_for;
 use crate::paths::CredPaths;
@@ -11,12 +14,11 @@ use crate::runtime::broker::{InProcess, Launcher};
 use crate::runtime::client::RuntimeClient;
 use crate::runtime::ops::{BUSY, OpEnv};
 use crate::runtime::protocol::{
-    AnswerValue, AskKind, ClientMsg, LaunchEnv, OpKind, OpOptions, PrintLevel, RuntimeMsg,
-    SessionSummary,
+    AnswerValue, ClientMsg, LaunchEnv, OpKind, PrintLevel, RuntimeMsg, SessionSummary,
 };
 use crate::runtime::server::{Options, serve};
 use crate::runtime::test_r9::{ChannelPeer, Link, Next, client_ms, mac_identity, pin_list};
-use crate::session_protocol::membership::r9log::TestLog;
+use crate::session_protocol::membership::r9log::{MAC, TestLog};
 use crate::session_protocol::wire::Op as SessionOp;
 use crate::websocket_client::{AstationClient, AstationMessage};
 use atem_client::connect::Event;
@@ -209,28 +211,27 @@ impl Peer {
         }
     }
 
-    /// A session-v1 request; its id.
-    fn request(&self, op: &str, fields: Value) -> String {
-        let id = uuid::Uuid::new_v4().to_string();
-        let mut data = json!({"v": 1, "op": op, "id": id});
-        for (k, v) in fields.as_object().unwrap() {
-            data[k] = v.clone();
-        }
-        self.send_json(json!({"type": "session", "data": data}));
-        id
+    /// The runtime serves this link and handled everything sent on it so
+    /// far: a frame for a channel it doesn't hold is closed
+    /// `unknown_channel` (session-v1 §R9.7a).
+    async fn served(&mut self) {
+        let handle = format!("ghost-{}", uuid::Uuid::new_v4());
+        self.send_json(channel_frame(&handle));
+        let at = self.wait_from(0, |v| v["channel"] == handle.as_str()).await;
+        assert_eq!(self.seen[at]["reason"], "unknown_channel");
     }
+}
 
-    async fn reply(&mut self, id: &str) -> Value {
-        let at = self
-            .wait_from(0, |v| v["type"] == "session" && v["data"]["re"] == id)
-            .await;
-        self.seen[at]["data"].clone()
-    }
+/// A channel envelope for `handle` (session-v1 §R9.7a) with an empty frame.
+fn channel_frame(handle: &str) -> Value {
+    json!({"type": "channel", "event": "frame", "channel": handle, "frame": {}})
+}
 
-    /// session-v1 hello; the welcome (or the error).
-    async fn hello(&mut self) -> Value {
-        let id = self.request("hello", json!({"revision": 8}));
-        self.reply(&id).await
+/// A message no operation takes.
+fn noise(n: usize) -> AstationMessage {
+    AstationMessage::StatusUpdate {
+        status: format!("noise-{n}"),
+        data: Default::default(),
     }
 }
 
@@ -372,9 +373,8 @@ struct Verifier {
     /// `verifyCommit.host_trust_gen` (§R9.2).
     advertised: u64,
     /// host-work-v1 §11.5: Astation appends the host's `host_enc_key`
-    /// right after its `add_host` (the account's signing gate open); false:
-    /// the `add_host` only (the gate closed, or the key entry's append
-    /// failed).
+    /// right after its `add_host`; false: the `add_host` only (the key
+    /// entry's append failed).
     key_entry: bool,
     /// The public half of the host encryption key the last reveal carried.
     revealed: std::cell::Cell<Option<[u8; 32]>>,
@@ -532,6 +532,20 @@ impl Verifier {
         .unwrap_or_else(|e| panic!("Astation refuses the reveal: {e}"))
     }
 
+    /// This host as `reveal` names it, at `host_trust_gen`.
+    fn revealed_host(
+        &self,
+        reveal: &Value,
+        host_trust_gen: u64,
+    ) -> atem_client::membership::HostRecord {
+        crate::session_protocol::membership::r9log::revealed_host(
+            &reveal["data"],
+            &self.device_id,
+            host_trust_gen,
+        )
+        .unwrap_or_else(|e| panic!("Astation refuses the reveal: {e}"))
+    }
+
     /// Waits for `verifyReveal`; the signed `deviceVerified` for it, with
     /// the device list ending at this host's `add_host` (trust generation
     /// `host_trust_gen`, the revealed host channel key), or at the
@@ -543,12 +557,6 @@ impl Verifier {
 
     /// [`Verifier::certificate`] for the `verifyReveal` already read.
     fn certificate_with(&self, reveal: &Value, host_trust_gen: u64) -> AstationMessage {
-        let host_pub: [u8; 32] = atem_client::encoding::b64u_decode(
-            reveal["data"]["host_channel_pub"].as_str().unwrap(),
-        )
-        .unwrap()
-        .try_into()
-        .unwrap();
         // Astation copies the advertised generation into the add_host.
         assert_eq!(self.advertised, host_trust_gen, "the binding's generation");
         let (enc_pub, enc_sig) = self.revealed_key(reveal);
@@ -559,9 +567,8 @@ impl Verifier {
         {
             self.log.borrow_mut().k_backup(&[KID]);
         }
-        self.log
-            .borrow_mut()
-            .add_host_pub(&self.device_id, self.advertised, &host_pub);
+        let host = self.revealed_host(reveal, self.advertised);
+        self.log.borrow_mut().add_host_as(MAC, host);
         // Under the same confirmation, the host's key right after it.
         if self.key_entry {
             self.log.borrow_mut().host_enc_key_entry(
@@ -733,6 +740,7 @@ impl Runtime {
                 ]),
                 rows: 24,
                 cols: 80,
+                project: None,
             })
             .await
             .unwrap();
@@ -798,13 +806,12 @@ struct Op {
 }
 
 impl Op {
-    async fn start(mut client: RuntimeClient, kind: OpKind, options: OpOptions) -> Self {
+    async fn start(mut client: RuntimeClient, kind: OpKind) -> Self {
         let request_id = uuid::Uuid::new_v4().to_string();
         client
             .send(&ClientMsg::AstationOp {
                 request_id: request_id.clone(),
                 kind,
-                options,
             })
             .await
             .unwrap();
@@ -817,7 +824,7 @@ impl Op {
     }
 
     /// The next `ask` (its question id), keeping prints.
-    async fn ask(&mut self) -> (u64, AskKind, String) {
+    async fn ask(&mut self) -> (u64, String) {
         let id = self.request_id.clone();
         let printed = &mut self.printed;
         expect(&mut self.client, |m| match m {
@@ -830,9 +837,8 @@ impl Op {
             RuntimeMsg::Ask {
                 request_id,
                 question_id,
-                kind,
                 text,
-            } if request_id == id => Some((question_id, kind, text)),
+            } if request_id == id => Some((question_id, text)),
             RuntimeMsg::Done { error, .. } => panic!("done before a question: {error:?}"),
             _ => None,
         })
@@ -924,12 +930,11 @@ async fn verify_until_the_question(
     peer: &mut Peer,
     account: &str,
 ) -> (Op, u64, AstationMessage, Verifier) {
-    let op = Op::start(rt.client().await, OpKind::PairVerify, OpOptions::default()).await;
+    let op = Op::start(rt.client().await, OpKind::Pair).await;
     let verifier = Verifier::keys(peer, account).await;
     let certificate = verifier.certificate(peer, trust_gen(&rt.profile)).await;
     let mut op = op;
-    let (question, kind, text) = op.ask().await;
-    assert_eq!(kind, AskKind::YesNo);
+    let (question, text) = op.ask().await;
     assert_eq!(text, crate::pair_verify::CODES_QUESTION);
     assert!(
         op.printed
@@ -942,7 +947,7 @@ async fn verify_until_the_question(
 }
 
 #[test]
-fn pair_verify_runs_on_the_runtimes_link_and_sessions_stay_attached() {
+fn verifying_a_pairing_runs_on_the_runtimes_link_and_sessions_stay_attached() {
     local(async {
         let dir = Rc::new(short_dir());
         paired(&dir.path().join("profile"));
@@ -951,15 +956,6 @@ fn pair_verify_runs_on_the_runtimes_link_and_sessions_stay_attached() {
         let rt = Runtime::start(dir, Some(&url), Arc::new(test_agent(&keys))).await;
         let mut frontend = rt.client().await;
         let session = rt.attached_session(&mut frontend).await;
-        // No list yet: the link's r8 hello is refused, naming the missing pin.
-        let refused = peer.hello().await;
-        assert_eq!(refused["code"], "unsupported_version", "{refused}");
-        assert_eq!(
-            refused["detail"],
-            crate::runtime::host_bridge::R8_REFUSED_NO_PIN,
-            "{refused}"
-        );
-
         let (mut op, question, certificate, verifier) =
             verify_until_the_question(&rt, &mut peer, "acct-op").await;
         op.answer(question, AnswerValue::Yes).await;
@@ -982,22 +978,16 @@ fn pair_verify_runs_on_the_runtimes_link_and_sessions_stay_attached() {
         );
 
         // The same link (never reconnected) carries r9 now: the device
-        // list pinned while the runtime ran is picked up, an r8 hello is
-        // refused (no compatibility) and the Mac, the list's genesis member,
-        // is admitted through the channel envelope on that link.
+        // list pinned while the runtime ran is picked up and the Mac, the
+        // list's genesis member, is admitted through the channel envelope on
+        // that link.
         assert!(
             !peer.drain(Duration::from_millis(200)).await,
             "the link closed"
         );
-        let refused = peer.hello().await;
-        assert_eq!(refused["op"], "error", "{refused}");
-        assert_eq!(refused["code"], "unsupported_version");
-        assert_eq!(refused["revision"], 9);
         let mac = atem_client::connect::Identity::native(
-            crate::session_protocol::membership::r9log::MAC,
-            crate::session_protocol::membership::r9log::auth(
-                crate::session_protocol::membership::r9log::MAC,
-            ),
+            MAC,
+            crate::session_protocol::membership::r9log::auth(MAC),
         );
         let log = verifier.log.into_inner();
         let mut channels = ChannelPeer::default();
@@ -1034,6 +1024,51 @@ fn pair_verify_runs_on_the_runtimes_link_and_sessions_stay_attached() {
     });
 }
 
+/// The runtime decides what `atem pair` does by the profile's state when
+/// the operation runs (`status::pair_start`), whatever the command read
+/// before it: it verifies a pairing that isn't verified, prints a verified
+/// one's status, and refuses a revoked one.
+#[test]
+fn atem_pair_follows_the_profiles_state_when_the_operation_runs() {
+    local(async {
+        let dir = Rc::new(short_dir());
+        paired(&dir.path().join("profile"));
+        let (url, mut peer) = Peer::listen().await;
+        let keys = CredPaths::in_dir(&dir.path().join("profile"));
+        let rt = Runtime::start(dir, Some(&url), Arc::new(test_agent(&keys))).await;
+        // Paired, not verified: `verifyCommit` on the pairing's own link.
+        let (mut op, question, certificate, _) =
+            verify_until_the_question(&rt, &mut peer, "acct-op").await;
+        assert!(peer.seen.iter().any(|m| m["type"] == "verifyCommit"));
+        op.answer(question, AnswerValue::Yes).await;
+        peer.send(&certificate);
+        op.done().await.unwrap();
+        // Verified with its list pinned: the status, and nothing sent.
+        let from = peer.seen.len();
+        let mut op = Op::start(rt.client().await, OpKind::Pair).await;
+        op.done().await.unwrap();
+        let last = op.printed.last().unwrap();
+        assert!(last.ends_with(crate::status::ALREADY_PAIRED), "{last}");
+        // Revoked: refused, and nothing sent.
+        let mut trust: Value =
+            serde_json::from_str(&std::fs::read_to_string(&keys.trust).unwrap()).unwrap();
+        trust["revoked"] = json!({"astation_id": ASTATION, "at": 1_700_000_000u64});
+        std::fs::write(&keys.trust, trust.to_string()).unwrap();
+        let mut op = Op::start(rt.client().await, OpKind::Pair).await;
+        let error = op.done().await.unwrap_err();
+        assert_eq!(error, crate::status::revoked_message(ASTATION));
+        peer.drain(Duration::from_millis(200)).await;
+        assert!(
+            !peer.seen[from..]
+                .iter()
+                .any(|m| m["type"] == "verifyCommit"),
+            "{:?}",
+            &peer.seen[from..]
+        );
+        rt.shutdown().await;
+    });
+}
+
 #[test]
 fn a_cli_gone_mid_verification_aborts_it_and_a_late_certificate_is_dropped() {
     local(async {
@@ -1056,7 +1091,7 @@ fn a_cli_gone_mid_verification_aborts_it_and_a_late_certificate_is_dropped() {
         peer.drain(Duration::from_millis(500)).await;
         assert!(!verified_as(&rt.keys(), "acct-op"));
         // The operation ended: another one runs.
-        let mut next = Op::start(rt.client().await, OpKind::PairVerify, OpOptions::default()).await;
+        let mut next = Op::start(rt.client().await, OpKind::Pair).await;
         next.printed("Verifying this device").await;
         rt.shutdown().await;
     });
@@ -1093,8 +1128,7 @@ fn a_lost_link_fails_the_verification_without_replay() {
             .unwrap();
         shows(&mut frontend, "STILL").await;
         // Nothing is replayed: a new verification needs the link, which is gone.
-        let mut again =
-            Op::start(rt.client().await, OpKind::PairVerify, OpOptions::default()).await;
+        let mut again = Op::start(rt.client().await, OpKind::Pair).await;
         let error = again.done().await.unwrap_err();
         assert!(error.contains("isn't connected to Astation"), "{error}");
         rt.shutdown().await;
@@ -1126,9 +1160,7 @@ fn a_certificate_then_a_1013_close_verifies(ahead: usize) {
         op.answer(question, AnswerValue::Yes).await;
         op.printed("Waiting for your Astation device").await;
         for n in 0..ahead {
-            peer.send(&AstationMessage::Heartbeat {
-                timestamp: n.to_string(),
-            });
+            peer.send(&noise(n));
         }
         peer.send(&certificate);
         peer.close_again();
@@ -1170,9 +1202,7 @@ fn the_pump_routes_a_certificate_queued_behind_a_backlog() {
         let (mut app, peer) = linked_app(&profile, relay()).await;
         let mut op = op_on_link(&mut app);
         for n in 0..40 {
-            peer.send(&AstationMessage::Heartbeat {
-                timestamp: n.to_string(),
-            });
+            peer.send(&noise(n));
         }
         let signer = FakeAstation::new();
         peer.send(&AstationMessage::DeviceVerified {
@@ -1204,7 +1234,7 @@ fn the_pump_routes_a_certificate_queued_behind_a_backlog() {
 }
 
 /// The profile's verification with `ASTATION` forgotten (its device list
-/// and host channel key stay), so `atem pair verify` runs the ceremony
+/// and host channel key stay), so `atem pair` runs the ceremony
 /// again, as Astation's re-verify of a route-proved host does.
 fn unverify(keys: &CredPaths) {
     let mut trust: Value =
@@ -1345,7 +1375,7 @@ fn the_reconnect_after_a_reverify_proves_its_route_with_the_new_key() {
             app.astation_client.set_via_for_test(relay());
         })
         .await;
-        let mut op = Op::start(rt.client().await, OpKind::PairVerify, OpOptions::default()).await;
+        let mut op = Op::start(rt.client().await, OpKind::Pair).await;
         let verifier = verifier.again(&mut peer).await;
         let certificate = verifier
             .certificate(&mut peer, trust_gen(&rt.profile))
@@ -1353,7 +1383,7 @@ fn the_reconnect_after_a_reverify_proves_its_route_with_the_new_key() {
         // The relay holds the grown list (Astation published the add_host).
         let new_head = verifier.log.borrow().log.head();
         *relay_log.borrow_mut() = Some(verifier.log.into_inner().log);
-        let (question, _, _) = op.ask().await;
+        let (question, _) = op.ask().await;
         op.answer(question, AnswerValue::Yes).await;
         op.printed("Waiting for your Astation device").await;
         peer.send(&certificate);
@@ -1402,8 +1432,8 @@ fn a_second_operation_is_refused_while_one_runs() {
         let keys = CredPaths::in_dir(&dir.path().join("profile"));
         let rt = Runtime::start(dir, Some(&url), Arc::new(test_agent(&keys))).await;
         let (mut op, question, _, _) = verify_until_the_question(&rt, &mut peer, "acct-op").await;
-        for kind in [OpKind::CredUnlock, OpKind::Pair, OpKind::PairVerify] {
-            let mut second = Op::start(rt.client().await, kind, OpOptions::default()).await;
+        for kind in [OpKind::CredUnlock, OpKind::Pair] {
+            let mut second = Op::start(rt.client().await, kind).await;
             assert_eq!(second.done().await.unwrap_err(), BUSY);
         }
         // The first one is unaffected: a refusal of the code ends it.
@@ -1438,9 +1468,8 @@ fn a_reply_without_an_operation_is_dropped() {
             held: None,
             unlock_id: None,
         });
-        // Handled in order: once the hello after them is answered, they were.
         let mut peer = peer;
-        peer.hello().await;
+        peer.served().await;
         assert!(!rt.keys().trust.exists(), "nothing was applied");
         rt.shutdown().await;
     });
@@ -1448,8 +1477,8 @@ fn a_reply_without_an_operation_is_dropped() {
 
 /// `atem cred unlock` on the runtime's link: the paired Astation, a
 /// custodian at the committed head, releases the key with its
-/// `atem-unlock-grant-v2`; no rotation or escrow follows on the link (the
-/// runtime's driver rotates to the custodians); the sessions stay attached.
+/// `atem-unlock-grant-v2`; no rotation follows on the link (the runtime's
+/// driver rotates to the custodians); the sessions stay attached.
 #[test]
 fn cred_unlock_runs_on_the_runtimes_link_while_sessions_stay_attached() {
     use crate::memory::fake_astation::sealed_device;
@@ -1486,8 +1515,11 @@ fn cred_unlock_runs_on_the_runtimes_link_while_sessions_stay_attached() {
             .subscribe_until(&mut peer, &session.id, &session.generation, "READY")
             .await;
 
-        let mut op = Op::start(rt.client().await, OpKind::CredUnlock, OpOptions::default()).await;
-        let request = peer.next("unlockRequest").await;
+        // The one unlock: the host asked by itself as it started, or the
+        // command did.
+        let mut op = Op::start(rt.client().await, OpKind::CredUnlock).await;
+        let at = peer.wait_from(0, |v| v["type"] == "unlockRequest").await;
+        let request = peer.seen[at].clone();
         // Unlock custody: every request names its unlock.
         assert!(request["data"]["unlock_id"].is_string(), "{request}");
         let grant = server.grant_unlock(&signed_request(&request)).unwrap();
@@ -1592,64 +1624,6 @@ impl Custody {
     }
 }
 
-/// The cutover (the custody plan's row 13): `atem cred unlock` on a host
-/// paired before custody (keys and pins, no custody state) fails with the
-/// text to pair again, before anything else: its keys locked or unlocked,
-/// its recorded home verified or not (never the reset text, review M8);
-/// nothing goes on the link.
-#[test]
-fn cred_unlock_on_a_host_paired_before_custody_says_to_pair_again() {
-    use crate::memory::trust::TrustStore;
-    for (unlocked, stale_home) in [(false, false), (true, false), (false, true)] {
-        local(async move {
-            let mut c = Custody::start_prepared(|keys, agent, server, device| {
-                TrustStore::update(&keys.trust, |trust| {
-                    trust.clear_custody_for_test();
-                    Ok(())
-                })
-                .unwrap();
-                if stale_home {
-                    let mut raw: Value =
-                        serde_json::from_slice(&std::fs::read(&keys.trust).unwrap()).unwrap();
-                    raw["home_astation"] = json!("astation-gone");
-                    crate::paths::write_test_file(&keys.trust, raw.to_string());
-                }
-                if unlocked {
-                    agent
-                        .load_unlocked(
-                            crate::memory::fake_astation::DEVICE_ID,
-                            device,
-                            "0a1b2c3d",
-                            &server.storage_keys["0a1b2c3d"],
-                        )
-                        .unwrap();
-                }
-                assert!(crate::memory::custody::paired_before_custody(keys));
-            })
-            .await;
-            let mut op = Op::start(
-                c.rt.client().await,
-                OpKind::CredUnlock,
-                OpOptions::default(),
-            )
-            .await;
-            let error = op.done().await.unwrap_err();
-            assert_eq!(
-                error,
-                crate::memory::custody::BEFORE_CUSTODY_TEXT,
-                "unlocked {unlocked}, stale home {stale_home}"
-            );
-            c.peer.drain(Duration::from_millis(200)).await;
-            assert!(
-                !c.peer.seen.iter().any(|m| m["type"] == "unlockRequest"),
-                "{:?}",
-                c.peer.seen
-            );
-            c.rt.shutdown().await;
-        });
-    }
-}
-
 /// The request the peer received, as a custodian reads it.
 fn signed_request(request: &Value) -> SignedWire {
     SignedWire {
@@ -1660,19 +1634,14 @@ fn signed_request(request: &Value) -> SignedWire {
 
 /// Unlock custody: the runtime's `atem cred unlock` asks the
 /// paired Astation as a custodian (`unlockRequest` with `unlock_id`) and
-/// unlocks with its `atem-unlock-grant-v2`; no v1 rotation follows (the
-/// rotation to the custodians is the runtime's driver's).
+/// unlocks with its `atem-unlock-grant-v2`; no rotation follows on the link
+/// (the rotation to the custodians is the runtime's driver's).
 #[test]
 fn cred_unlock_takes_a_custodians_v2_grant() {
     local(async {
         let mut c = Custody::start().await;
         let custodian = c.custodian("0a1b2c3d", c.key);
-        let mut op = Op::start(
-            c.rt.client().await,
-            OpKind::CredUnlock,
-            OpOptions::default(),
-        )
-        .await;
+        let mut op = Op::start(c.rt.client().await, OpKind::CredUnlock).await;
         let request = c.peer.next("unlockRequest").await;
         let unlock_id = request["data"]["unlock_id"].as_str().unwrap();
         assert_eq!(
@@ -1711,12 +1680,7 @@ fn cred_unlock_takes_a_custodians_v2_grant() {
 fn cred_unlock_ends_at_the_owners_denial() {
     local(async {
         let mut c = Custody::start().await;
-        let mut op = Op::start(
-            c.rt.client().await,
-            OpKind::CredUnlock,
-            OpOptions::default(),
-        )
-        .await;
+        let mut op = Op::start(c.rt.client().await, OpKind::CredUnlock).await;
         c.peer.next("unlockRequest").await;
         c.peer.send(&AstationMessage::UnlockDenied {
             reason: "no".into(),
@@ -1756,12 +1720,7 @@ fn cred_unlock_retries_for_a_held_kid() {
         .save_to(&keys.device_keys_prev)
         .unwrap();
         let custodian = c.custodian("4e5f6a7b", [0x44; 32]);
-        let mut op = Op::start(
-            c.rt.client().await,
-            OpKind::CredUnlock,
-            OpOptions::default(),
-        )
-        .await;
+        let mut op = Op::start(c.rt.client().await, OpKind::CredUnlock).await;
         let first = c.peer.next("unlockRequest").await;
         c.peer
             .send(&custodian.answer(&signed_request(&first)).message());
@@ -1851,7 +1810,7 @@ fn pairing_frames_are_read_strictly_on_the_receive_path() {
     });
 }
 
-/// A record without a binding (left by v0.7.2's background reconnect) is
+/// A record without a binding (a pairing that stopped before it) is
 /// not a pairing: `atem pair` proceeds and replaces it.
 #[test]
 fn pair_replaces_a_record_without_a_binding() {
@@ -1914,7 +1873,7 @@ fn first_pairing(leftover: Option<&str>) {
         .unwrap();
         let keys = CredPaths::in_dir(&profile);
         let rt = Runtime::start(dir, None, Arc::new(test_agent(&keys))).await;
-        let mut op = Op::start(rt.client().await, OpKind::Pair, OpOptions::default()).await;
+        let mut op = Op::start(rt.client().await, OpKind::Pair).await;
 
         grant_a_local_pairing(&mut peer, &mut op).await;
         // Local pairing: the authenticated loopback challenge named
@@ -1924,7 +1883,7 @@ fn first_pairing(leftover: Option<&str>) {
         let verifier = Verifier::keys(&mut peer, "acct-new").await;
         let generation = trust_gen(&rt.profile);
         let certificate = verifier.certificate(&mut peer, generation).await;
-        let (question, _, _) = op.ask().await;
+        let (question, _) = op.ask().await;
         op.answer(question, AnswerValue::Yes).await;
         op.printed("Waiting for your Astation device").await;
         peer.send(&certificate);
@@ -1936,23 +1895,10 @@ fn first_pairing(leftover: Option<&str>) {
             !peer.seen.iter().any(|m| m["type"] == "pairing"),
             "no bootstrap on a local link"
         );
-        // No credentials line: the messages that would name SSO, never the
-        // bare letters, which a base32 safety code can spell.
-        assert!(
-            !op.printed
-                .iter()
-                .any(|l| l.contains("SSO credentials") || l.contains("(SSO"))
-        );
 
         let src = crate::profile::Sources::in_dir(&rt.profile);
         let binding = crate::pairing::load(&src).unwrap().binding.unwrap();
         assert_eq!(binding.astation_id, ASTATION);
-        // No Login fabricated: pairing never signs the owner in (#234 item 3).
-        assert!(
-            !crate::paths::ProfilePaths::in_dir(&rt.profile)
-                .login
-                .exists()
-        );
         assert_eq!(record(&rt.profile).astation_id, ASTATION);
         assert_eq!(
             record(&rt.profile).session.unwrap().session_id,
@@ -2010,12 +1956,12 @@ fn a_first_pairing_keeps_its_local_link_on_a_paired_host() {
             |env| env.with_install_settle(INSTALL_SETTLE),
         )
         .await;
-        let mut op = Op::start(rt.client().await, OpKind::Pair, OpOptions::default()).await;
+        let mut op = Op::start(rt.client().await, OpKind::Pair).await;
         grant_a_local_pairing(&mut peer, &mut op).await;
         let verifier = Verifier::keys(&mut peer, "acct-new").await;
         let generation = trust_gen(&rt.profile);
         let certificate = verifier.certificate(&mut peer, generation).await;
-        let (question, _, _) = op.ask().await;
+        let (question, _) = op.ask().await;
         op.answer(question, AnswerValue::Yes).await;
         op.printed("Waiting for your Astation device").await;
         peer.send(&certificate);
@@ -2049,14 +1995,14 @@ fn a_pairing_installs_the_grant_its_certificate_carries() {
         let (dir, mut peer, keys) = unpaired_local_profile().await;
         let agent: Arc<dyn CredAgentApi> = Arc::new(test_agent(&keys));
         let rt = Runtime::start(dir, None, agent.clone()).await;
-        let mut op = Op::start(rt.client().await, OpKind::Pair, OpOptions::default()).await;
+        let mut op = Op::start(rt.client().await, OpKind::Pair).await;
         grant_a_local_pairing(&mut peer, &mut op).await;
         let mut verifier = Verifier::keys(&mut peer, "acct-new").await;
         verifier.encryption_on = true;
         verifier.grant = Some([9u8; 32]);
         let generation = trust_gen(&rt.profile);
         let certificate = verifier.certificate(&mut peer, generation).await;
-        let (question, _, _) = op.ask().await;
+        let (question, _) = op.ask().await;
         op.answer(question, AnswerValue::Yes).await;
         op.printed("Waiting for your Astation device").await;
         peer.send(&certificate);
@@ -2086,13 +2032,13 @@ fn a_pairing_without_the_key_says_the_host_asks_the_managers() {
         let (dir, mut peer, keys) = unpaired_local_profile().await;
         let agent: Arc<dyn CredAgentApi> = Arc::new(test_agent(&keys));
         let rt = Runtime::start(dir, None, agent.clone()).await;
-        let mut op = Op::start(rt.client().await, OpKind::Pair, OpOptions::default()).await;
+        let mut op = Op::start(rt.client().await, OpKind::Pair).await;
         grant_a_local_pairing(&mut peer, &mut op).await;
         let mut verifier = Verifier::keys(&mut peer, "acct-new").await;
         verifier.encryption_on = true;
         let generation = trust_gen(&rt.profile);
         let certificate = verifier.certificate(&mut peer, generation).await;
-        let (question, _, _) = op.ask().await;
+        let (question, _) = op.ask().await;
         op.answer(question, AnswerValue::Yes).await;
         op.printed("Waiting for your Astation device").await;
         let started = Instant::now();
@@ -2155,7 +2101,7 @@ fn atem_pair_draws_fresh_keys_and_escrows_nothing() {
             |env| env.with_install_settle(INSTALL_SETTLE),
         )
         .await;
-        let mut op = Op::start(rt.client().await, OpKind::Pair, OpOptions::default()).await;
+        let mut op = Op::start(rt.client().await, OpKind::Pair).await;
         grant_a_local_pairing(&mut peer, &mut op).await;
         let verifier = Verifier::keys(&mut peer, "acct-new").await;
         let generation = trust_gen(&rt.profile);
@@ -2166,7 +2112,7 @@ fn atem_pair_draws_fresh_keys_and_escrows_nothing() {
             "fresh keys, not the sealed ones"
         );
         let certificate = verifier.certificate_with(&reveal, generation);
-        let (question, _, _) = op.ask().await;
+        let (question, _) = op.ask().await;
         op.answer(question, AnswerValue::Yes).await;
         op.printed("Waiting for your Astation device").await;
         peer.send(&certificate);
@@ -2209,82 +2155,6 @@ fn atem_pair_draws_fresh_keys_and_escrows_nothing() {
         );
         assert!(keys.device_keys.exists(), "the plain file stays");
         assert!(verified_as(&rt.keys(), "acct-new"));
-        rt.shutdown().await;
-    });
-}
-
-/// The cutover (the custody plan's row 13): a host paired before custody
-/// (verified pins and sealed keys, no custody state, no floor; `atem
-/// unpair` ran, as its `Custody:` line says) pairs again with `atem pair`:
-/// fresh device keys, the old files retired, the pairing's custody state
-/// started at the pin, so it is a host paired before custody no more, and
-/// custody is pending until the runtime's first rotation.
-#[test]
-fn a_host_paired_before_custody_pairs_again_with_fresh_keys() {
-    local(async {
-        use crate::memory::custody::paired_before_custody;
-        use crate::memory::fake_astation::sealed_device;
-        use crate::memory::trust::TrustStore;
-        let dir = Rc::new(short_dir());
-        let profile = dir.path().join("profile");
-        std::fs::create_dir_all(&profile).unwrap();
-        let (keys, _, old) = sealed_device(&profile, "0a1b2c3d");
-        // Paired before custody: no custody state; `atem unpair` removed
-        // the pairing and its device list.
-        TrustStore::update(&keys.trust, |trust| {
-            trust.clear_custody_for_test();
-            Ok(())
-        })
-        .unwrap();
-        std::fs::remove_file(
-            crate::paths::ProfilePaths::in_dir(&profile)
-                .pairing
-                .membership,
-        )
-        .unwrap();
-        assert!(paired_before_custody(&keys));
-        let (url, mut peer) = Peer::listen().await;
-        std::fs::write(
-            profile.join("config.toml"),
-            format!(
-                "astation_ws = \"{url}\"\nastation_relay_url = \"http://127.0.0.1:1\"\natem_id = \"{ATEM_ID}\"\n"
-            ),
-        )
-        .unwrap();
-        let agent: Arc<dyn CredAgentApi> = Arc::new(test_agent(&keys));
-        let before = agent.custody_status().unwrap();
-        assert!(before.before_custody, "{before:?}");
-        let rt = Runtime::start_full(dir, None, agent.clone(), |_| {}, |env| env).await;
-        let mut op = Op::start(rt.client().await, OpKind::Pair, OpOptions::default()).await;
-        grant_a_local_pairing(&mut peer, &mut op).await;
-        let verifier = Verifier::keys(&mut peer, "acct-new").await;
-        let generation = trust_gen(&rt.profile);
-        let reveal = peer.next("verifyReveal").await;
-        assert_ne!(
-            reveal["data"]["device_sign_pub"],
-            STANDARD.encode(old.device_sign_pub()),
-            "fresh keys"
-        );
-        let certificate = verifier.certificate_with(&reveal, generation);
-        let (question, _, _) = op.ask().await;
-        op.answer(question, AnswerValue::Yes).await;
-        peer.send(&certificate);
-        op.done().await.unwrap();
-        assert_eq!(op.custody_gen, Some(generation), "{:?}", op.printed);
-        assert!(!named(&keys.dir, "device_keys.sealed.retired-").is_empty());
-        assert!(!paired_before_custody(&keys), "custody's state started");
-        assert!(
-            TrustStore::load_from(&keys.trust)
-                .unwrap()
-                .custody()
-                .is_some()
-        );
-        let after = agent.custody_status().unwrap();
-        assert!(!after.before_custody && after.pending, "{after:?}");
-        assert_eq!(
-            STANDARD.encode(agent.public_keys().unwrap().1),
-            reveal["data"]["device_sign_pub"].as_str().unwrap()
-        );
         rt.shutdown().await;
     });
 }
@@ -2347,18 +2217,18 @@ fn named(dir: &Path, prefix: &str) -> Vec<String> {
 
 /// The review's C1: an `atem pair` with the same
 /// Astation that the user cancels at the codes leaves cred/state.json's old
-/// verification (as `atem unpair` does), so the `atem pair verify` that
+/// verification (as `atem unpair` does), so the `atem pair` that
 /// follows is a rerun; it still draws fresh keys (no legacy rerun note or
 /// question), retiring the old files at the pin, and the agent ends with
 /// the new keys. The cancelled ceremony touched nothing: the old files,
 /// their pin and the agent's unlocked old keys stay until then. Under
 /// encryption `on` `K` is asked for again with the new device key.
 #[test]
-fn a_cancelled_re_pair_then_pair_verify_draws_fresh_keys() {
+fn a_cancelled_re_pair_then_pair_draws_fresh_keys() {
     local(async {
         let (rt, mut peer, agent, keys, old) = custody_re_pair_profile().await;
         let old_sealed = std::fs::read(&keys.device_keys_sealed).unwrap();
-        let mut op = Op::start(rt.client().await, OpKind::Pair, OpOptions::default()).await;
+        let mut op = Op::start(rt.client().await, OpKind::Pair).await;
         grant_a_local_pairing(&mut peer, &mut op).await;
         let _cancelled = Verifier::keys(&mut peer, "acct-new").await;
         let reveal = peer.next("verifyReveal").await;
@@ -2366,7 +2236,7 @@ fn a_cancelled_re_pair_then_pair_verify_draws_fresh_keys() {
             reveal["data"]["device_sign_pub"],
             STANDARD.encode(old.device_sign_pub())
         );
-        let (question, _, _) = op.ask().await;
+        let (question, _) = op.ask().await;
         op.answer(question, AnswerValue::No).await;
         assert!(op.done().await.is_err(), "cancelled");
         assert_eq!(op.custody_gen, None);
@@ -2376,8 +2246,8 @@ fn a_cancelled_re_pair_then_pair_verify_draws_fresh_keys() {
         assert_eq!(agent.public_keys().unwrap().1, old.device_sign_pub());
         assert!(verified_as(&keys, crate::memory::fake_astation::ACCOUNT));
 
-        // The retry: a rerun by verify_start's reading, fresh keys all the same.
-        let mut op = Op::start(rt.client().await, OpKind::PairVerify, OpOptions::default()).await;
+        // The retry: a rerun by pair_start's reading, fresh keys all the same.
+        let mut op = Op::start(rt.client().await, OpKind::Pair).await;
         let mut verifier = Verifier::keys(&mut peer, "acct-new").await;
         verifier.encryption_on = true;
         let generation = trust_gen(&rt.profile);
@@ -2395,7 +2265,7 @@ fn a_cancelled_re_pair_then_pair_verify_draws_fresh_keys() {
         // certificate (K rotation v2: no `keyRequest`).
         verifier.grant = Some([9u8; 32]);
         let certificate = verifier.certificate_with(&reveal, generation);
-        let (question, _, text) = op.ask().await;
+        let (question, text) = op.ask().await;
         assert_eq!(
             text,
             crate::pair_verify::CODES_QUESTION,
@@ -2429,12 +2299,11 @@ fn a_cancelled_re_pair_then_pair_verify_draws_fresh_keys() {
     });
 }
 
-/// `atem pair verify`'s first verification of a pairing behind the custody
-/// gate, on a device whose key files no Astation pins (a reset's
-/// leftovers): fresh keys, the old files retired at the pin, no escrow,
-/// `done` naming the pinned generation.
+/// The first verification of an existing pairing, on a device whose key
+/// files no Astation pins (a reset's leftovers): fresh keys, the old files
+/// retired at the pin, `done` naming the pinned generation.
 #[test]
-fn pair_verify_draws_fresh_keys() {
+fn verifying_an_existing_pairing_draws_fresh_keys() {
     local(async {
         use crate::memory::fake_astation::sealed_device;
         let dir = Rc::new(short_dir());
@@ -2446,7 +2315,7 @@ fn pair_verify_draws_fresh_keys() {
         let (url, mut peer) = Peer::listen().await;
         let agent: Arc<dyn CredAgentApi> = Arc::new(test_agent(&keys));
         let rt = Runtime::start_full(dir, Some(&url), agent.clone(), |_| {}, |env| env).await;
-        let mut op = Op::start(rt.client().await, OpKind::PairVerify, OpOptions::default()).await;
+        let mut op = Op::start(rt.client().await, OpKind::Pair).await;
         let verifier = Verifier::keys(&mut peer, "acct-op").await;
         let generation = trust_gen(&rt.profile);
         let reveal = peer.next("verifyReveal").await;
@@ -2455,7 +2324,7 @@ fn pair_verify_draws_fresh_keys() {
             STANDARD.encode(old.device_sign_pub())
         );
         let certificate = verifier.certificate_with(&reveal, generation);
-        let (question, _, _) = op.ask().await;
+        let (question, _) = op.ask().await;
         op.answer(question, AnswerValue::Yes).await;
         peer.send(&certificate);
         op.done().await.unwrap();
@@ -2479,18 +2348,18 @@ fn pair_verify_draws_fresh_keys() {
 /// them, before the pin): the list is pinned, `custody_begin` would find
 /// this device unverified, the agent is locked, and a restarted agent
 /// leaves the old plain keys alone. The ceremony's verification is the
-/// next `atem pair verify`'s to redo.
+/// next `atem pair`'s to redo.
 #[test]
 fn a_crash_after_the_pin_leaves_no_old_key_pinned() {
     local(async {
         let (rt, mut peer, agent, keys, old) = custody_re_pair_profile().await;
         crate::memory::verification::crash_at(&keys, "after_pin");
-        let mut op = Op::start(rt.client().await, OpKind::Pair, OpOptions::default()).await;
+        let mut op = Op::start(rt.client().await, OpKind::Pair).await;
         grant_a_local_pairing(&mut peer, &mut op).await;
         let verifier = Verifier::keys(&mut peer, "acct-new").await;
         let generation = trust_gen(&rt.profile);
         let certificate = verifier.certificate(&mut peer, generation).await;
-        let (question, _, _) = op.ask().await;
+        let (question, _) = op.ask().await;
         op.answer(question, AnswerValue::Yes).await;
         peer.send(&certificate);
         assert!(op.done().await.is_err(), "the crash ends it");
@@ -2540,7 +2409,7 @@ fn an_unanswered_verification_fails() {
             |env| env.with_first_reply_wait(Duration::from_millis(300)),
         )
         .await;
-        let mut op = Op::start(rt.client().await, OpKind::PairVerify, OpOptions::default()).await;
+        let mut op = Op::start(rt.client().await, OpKind::Pair).await;
         peer.next("verifyCommit").await;
         let error = op.done().await.unwrap_err();
         assert_eq!(
@@ -2584,8 +2453,8 @@ const SIGN_IN_FIRST: &str = "Sign in to Agora.Build in Settings > Account to con
 /// would send it.
 const RETIRED_MODE: &str = r#"{"type":"encryptionMode","data":{"account_state":null}}"#;
 
-/// The output of a verification Astation stopped, for `atem pair` and
-/// `atem pair verify` alike: the reason as the last printed line, after
+/// The output of a verification Astation stopped, on `atem pair`'s two
+/// paths alike: the reason as the last printed line, after
 /// `after`, then the error that says the device is paired but not verified.
 /// Nothing lands between the reason and the error, no line says the
 /// pairing failed, and none mentions the retired encryption message sent
@@ -2594,7 +2463,7 @@ fn assert_stopped_verification_output(printed: &[String], error: &str, after: &s
     assert_eq!(error, crate::pair_verify::PAIRED_NOT_VERIFIED);
     assert!(error.starts_with("Paired, but"), "{error}");
     assert!(
-        error.contains("'atem pair verify'"),
+        error.contains("run 'atem pair' again"),
         "the next step is in the error: {error}"
     );
     let reason = line_with(printed, "Astation stopped device verification");
@@ -2632,7 +2501,7 @@ fn a_stopped_verification_ends_atem_pair_with_one_clear_message() {
         .unwrap();
         let keys = CredPaths::in_dir(&profile);
         let rt = Runtime::start(dir, None, Arc::new(test_agent(&keys))).await;
-        let mut op = Op::start(rt.client().await, OpKind::Pair, OpOptions::default()).await;
+        let mut op = Op::start(rt.client().await, OpKind::Pair).await;
         grant_a_local_pairing(&mut peer, &mut op).await;
         peer.next("verifyCommit").await;
         // A retired encryption message during the ceremony (K rotation v2):
@@ -2658,16 +2527,16 @@ fn a_stopped_verification_ends_atem_pair_with_one_clear_message() {
     });
 }
 
-/// `atem pair verify` on an existing pairing ends with the same message.
+/// `atem pair` on an existing pairing ends with the same message.
 #[test]
-fn a_stopped_verification_ends_atem_pair_verify_with_the_same_message() {
+fn a_stopped_verification_of_an_existing_pairing_ends_with_the_same_message() {
     local(async {
         let dir = Rc::new(short_dir());
         paired(&dir.path().join("profile"));
         let (url, mut peer) = Peer::listen().await;
         let keys = CredPaths::in_dir(&dir.path().join("profile"));
         let rt = Runtime::start(dir, Some(&url), Arc::new(test_agent(&keys))).await;
-        let mut op = Op::start(rt.client().await, OpKind::PairVerify, OpOptions::default()).await;
+        let mut op = Op::start(rt.client().await, OpKind::Pair).await;
         peer.next("verifyCommit").await;
         let _ = peer.to_atem.send(RETIRED_MODE.to_string());
         peer.send(&AstationMessage::VerifyAbort {
@@ -2773,7 +2642,7 @@ fn the_cli_side_renders_answers_and_ends_with_done() {
         fn print(&mut self, level: PrintLevel, text: &str) {
             self.printed.push((level, text.to_string()));
         }
-        async fn ask(&mut self, _: AskKind, text: &str) -> AnswerValue {
+        async fn ask(&mut self, text: &str) -> AnswerValue {
             self.asked.push(text.to_string());
             AnswerValue::NoTerminal("no tty".into())
         }
@@ -2789,12 +2658,7 @@ fn the_cli_side_renders_answers_and_ends_with_done() {
             printed: Vec::new(),
             asked: Vec::new(),
         };
-        let run = run_with(
-            client,
-            OpKind::PairVerify,
-            OpOptions::default(),
-            &mut script,
-        );
+        let run = run_with(client, OpKind::Pair, &mut script);
         let astation = async {
             let _verifier = Verifier::keys(&mut peer, "acct-op").await;
             peer.next("verifyReveal").await;
@@ -2842,19 +2706,17 @@ fn routing_is_by_operation_and_link() {
     // No operation: operation replies are dropped, the rest goes on.
     assert!(app.route_to_op(verify_abort()).is_none());
     let (tx, mut rx) = mpsc::channel(4);
-    app.op_route = Some(crate::app::op_route::OpRoute { link_gen: 4, tx });
+    app.op_route = Some(crate::app::op_route::OpRoute {
+        link_gen: 4,
+        txs: vec![tx],
+    });
     assert!(app.route_to_op(verify_abort()).is_none());
-    assert!(
-        app.route_to_op(AstationMessage::Heartbeat {
-            timestamp: "1".into()
-        })
-        .is_some()
-    );
+    assert!(app.route_to_op(noise(1)).is_some());
     assert!(matches!(
         rx.try_recv(),
         Ok(AstationMessage::VerifyAbort { .. })
     ));
-    assert!(rx.try_recv().is_err(), "the heartbeat went on");
+    assert!(rx.try_recv().is_err(), "the other message went on");
     // Another link's replies never reach it.
     app.astation_link_gen = 5;
     assert!(app.route_to_op(verify_abort()).is_none());
@@ -2867,8 +2729,7 @@ const SECOND_KID: &str = "89abcdef";
 /// A device of an account whose relay data is sealed under the first key
 /// (`on` FIRST_KID), now rotating to SECOND_KID (`enabling`, its K held,
 /// unlocked, its storage key held by a custodian), paired with `ASTATION`,
-/// its relay data in a stub relay (`plain`: the seeded rows left in plain
-/// text instead, as an account from before encryption has them).
+/// its relay data in a stub relay (`plain`: rows in plain text instead).
 async fn migrating_device(
     profile: &Path,
     plain: bool,
@@ -2882,7 +2743,7 @@ async fn migrating_device(
     let mut device = crate::memory::fake_astation::UnlockedDevice::new(profile);
     device.set_key(EncryptionMode::On, FIRST_KID, [7; 32]);
     let state = if plain {
-        RelayState::seeded()
+        RelayState::in_plain_text()
     } else {
         let (paths, agent) = (device.paths.clone(), device.agent.clone());
         let carried = crate::test_profile::carry();
@@ -2906,6 +2767,15 @@ async fn migrating_device(
     .unwrap();
     device.set_key(EncryptionMode::Enabling, SECOND_KID, [8; 32]);
     (device, relay)
+}
+
+/// The summary and the one entry of a directory of repo names kept in vault
+/// `id`: the repo the seeded rows are of.
+fn directory(id: &str) -> [(&str, VaultField, &str); 2] {
+    [
+        (id, VaultField::Summary, crate::memory::repo_directory::NAME),
+        (id, VaultField::RepoName, "github.com/agora/atem"),
+    ]
 }
 
 /// The runtime's migrator for `device` in `profile`, run off the test's
@@ -2974,14 +2844,13 @@ fn the_runtimes_migrator_moves_the_relay_data_and_the_agent_keeps_the_report() {
     });
 }
 
-/// The runtime's migrator on a host that never used the account's project
-/// (its project_names.json forgotten, as on a freshly paired host): the
-/// pass doesn't fail; it migrates the vault and leaves the fact and both
-/// skill versions under that project as they are, and the agent keeps a
-/// report that says so (`remaining`, which `key_info` serves). Once the
+/// The runtime's migrator on a host that never used the account's repo
+/// (its repo_names.json forgotten, as on a freshly paired host): the
+/// pass doesn't fail; it leaves the fact, both skill versions and the vault
+/// under that repo as they are, and the agent keeps a report that says so (`remaining`, which `key_info` serves). Once the
 /// host learns the name, the next pass migrates them and reports 0.
 #[test]
-fn the_runtimes_migrator_leaves_rows_of_unknown_projects_and_reports_them() {
+fn the_runtimes_migrator_leaves_rows_of_unknown_repos_and_reports_them() {
     local(async {
         let dir = short_dir();
         let profile = dir.path().join("profile");
@@ -2995,8 +2864,8 @@ fn the_runtimes_migrator_leaves_rows_of_unknown_projects_and_reports_them() {
         })
         .await
         .unwrap();
-        crate::memory::project_names::forget_account_at(
-            &device.paths.project_names,
+        crate::memory::repo_names::forget_account_at(
+            &device.paths.repo_names,
             &context.data_account,
         )
         .unwrap();
@@ -3009,8 +2878,8 @@ fn the_runtimes_migrator_leaves_rows_of_unknown_projects_and_reports_them() {
         };
         assert_eq!(
             (report.kid.as_str(), report.remaining),
-            (SECOND_KID, 3),
-            "one fact, two skill versions"
+            (SECOND_KID, 4),
+            "one fact, two skill versions, one vault"
         );
         {
             let relay = relay.lock().unwrap();
@@ -3019,12 +2888,9 @@ fn the_runtimes_migrator_leaves_rows_of_unknown_projects_and_reports_them() {
                 "left as it was"
             );
             assert_eq!(relay.skills[0].files, before.skills[0].files);
-            assert!(
-                relay
-                    .vault_summary
-                    .starts_with(&format!("e1.{SECOND_KID}.")),
-                "the vault migrates whole"
-            );
+            assert_eq!(relay.vault_scope, before.vault_scope);
+            assert_eq!(relay.vault_summary, before.vault_summary);
+            assert_eq!(relay.vault_entries, before.vault_entries);
         }
         let key_status = device.agent.key_status().unwrap();
         assert_eq!(key_status.migration, Some(report.clone()));
@@ -3041,18 +2907,16 @@ fn the_runtimes_migrator_leaves_rows_of_unknown_projects_and_reports_them() {
             Migrated::Unchanged
         );
         assert_eq!(relay.lock().unwrap().next_seq, seq);
-        // project_names.json changed (a name of another project): a pass,
+        // repo_names.json changed (a name of another repo): a pass,
         // which still can't name these rows.
-        let wire = |context: crate::memory::crypto::EncryptionContext, project: &'static str| {
-            let carried = crate::test_profile::carry();
-            tokio::task::spawn_blocking(move || {
-                let _scope = carried.enter();
-                context.wire_project(project).unwrap();
-            })
-        };
-        wire(context.clone(), "github.com/agora/unrelated")
-            .await
-            .unwrap();
+        let (hasher, carried) = (context.clone(), crate::test_profile::carry());
+        tokio::task::spawn_blocking(move || {
+            let _scope = carried.enter();
+            let unrelated = Scope::Repo("github.com/agora/unrelated".into());
+            hasher.row_scopes(vec![unrelated]).unwrap();
+        })
+        .await
+        .unwrap();
         let Migrated::Reported { report, inputs } =
             run_migrator_with(&profile, &device, Some(inputs))
                 .await
@@ -3060,7 +2924,7 @@ fn the_runtimes_migrator_leaves_rows_of_unknown_projects_and_reports_them() {
         else {
             panic!("a pass")
         };
-        assert_eq!(report.remaining, 3);
+        assert_eq!(report.remaining, 4);
         assert_eq!(
             run_migrator_with(&profile, &device, Some(inputs.clone()))
                 .await
@@ -3071,18 +2935,7 @@ fn the_runtimes_migrator_leaves_rows_of_unknown_projects_and_reports_them() {
         let (sealer, seal) = (context.clone(), crate::test_profile::carry());
         let sealed = tokio::task::spawn_blocking(move || {
             let _scope = seal.enter();
-            [
-                sealer
-                    .seal(
-                        "v-9",
-                        "summary",
-                        crate::memory::project_directory::NAME.as_bytes(),
-                    )
-                    .unwrap(),
-                sealer
-                    .seal("v-9", "content", b"github.com/agora/atem")
-                    .unwrap(),
-            ]
+            sealer.seal_vault(&directory("v-9")).unwrap()
         })
         .await
         .unwrap();
@@ -3109,8 +2962,8 @@ fn the_runtimes_migrator_leaves_rows_of_unknown_projects_and_reports_them() {
     });
 }
 
-/// The runtime's pass publishes this host's names to the project-name
-/// directory (review of #312, I2): a host whose owner and agents run no
+/// The runtime's pass publishes this host's names to the directory of repo
+/// names (review of #312, I2): a host whose owner and agents run no
 /// memory command still adds what it knows, sealed under the current kid.
 #[test]
 fn the_runtimes_pass_publishes_this_hosts_names() {
@@ -3144,9 +2997,9 @@ fn the_runtimes_pass_publishes_this_hosts_names() {
             )
             .unwrap();
             context
-                .open_many(&[
-                    (id.as_str(), "summary", summary.as_str()),
-                    (id.as_str(), "content", entry.as_str()),
+                .open_vault(&[
+                    (id.as_str(), VaultField::Summary, summary.as_str()),
+                    (id.as_str(), VaultField::RepoName, entry.as_str()),
                 ])
                 .unwrap()
         })
@@ -3154,7 +3007,7 @@ fn the_runtimes_pass_publishes_this_hosts_names() {
         .unwrap();
         assert_eq!(
             opened,
-            [b"atem.projects".to_vec(), b"github.com/agora/atem".to_vec()]
+            ["atem.repos", "github.com/agora/atem"].map(|text| Some(text.to_string()))
         );
         // Another pass adds nothing: it holds the name.
         run_migrator(&profile, &device)
@@ -3176,14 +3029,13 @@ fn the_runtimes_pass_publishes_this_hosts_names() {
     });
 }
 
-/// The runtime's migrator reads the project-name directory first: a host
-/// that never used the account's project (its project_names.json
-/// forgotten) names it from the directory another host wrote, and migrates
+/// The runtime's migrator reads the directory of repo names first: a host
+/// that never used the account's repo (its repo_names.json forgotten) names
+/// it from the directory another host wrote, and migrates
 /// every row (nothing left).
 #[test]
-fn the_runtimes_migrator_names_projects_from_the_directory() {
+fn the_runtimes_migrator_names_repos_from_the_directory() {
     local(async {
-        use crate::memory::project_directory::NAME;
         let dir = short_dir();
         let profile = dir.path().join("profile");
         let (device, relay) = migrating_device(&profile, false).await;
@@ -3195,18 +3047,12 @@ fn the_runtimes_migrator_names_projects_from_the_directory() {
                 ASTATION, &paths, agent,
             )
             .unwrap();
-            let sealed = [
-                context.seal("v-1", "summary", NAME.as_bytes()).unwrap(),
-                context
-                    .seal("v-1", "content", b"github.com/agora/atem")
-                    .unwrap(),
-            ];
+            let sealed = context.seal_vault(&directory("v-1")).unwrap();
             (context.data_account.clone(), sealed)
         })
         .await
         .unwrap();
-        crate::memory::project_names::forget_account_at(&device.paths.project_names, &account)
-            .unwrap();
+        crate::memory::repo_names::forget_account_at(&device.paths.repo_names, &account).unwrap();
         // Another host's directory, as the relay keeps it.
         relay.lock().unwrap().vaults.insert(
             "v-1".into(),
@@ -3226,12 +3072,7 @@ fn the_runtimes_migrator_names_projects_from_the_directory() {
                 .content
                 .starts_with(&format!("e1.{SECOND_KID}."))
         );
-        assert!(
-            relay
-                .skills
-                .iter()
-                .all(|skill| skill.project.starts_with(&format!("h1.{SECOND_KID}.")))
-        );
+        assert!(relay.skills.iter().all(|skill| skill.is_under(SECOND_KID)));
     });
 }
 
@@ -3247,16 +3088,8 @@ fn a_migration_tried_again_rewrites_nothing_on_the_relay() {
         let snapshot = |relay: &crate::memory::e2e_tests::RelayState| {
             (
                 relay.next_seq,
-                relay
-                    .memories
-                    .iter()
-                    .map(|m| m.content.clone())
-                    .collect::<Vec<_>>(),
-                relay
-                    .skills
-                    .iter()
-                    .map(|s| (s.project.clone(), s.files.clone()))
-                    .collect::<Vec<_>>(),
+                relay.memories.clone(),
+                relay.skills.clone(),
                 relay.vault_summary.clone(),
                 relay.vault_entries.clone(),
             )
@@ -3300,8 +3133,7 @@ fn a_migration_tried_again_rewrites_nothing_on_the_relay() {
 }
 
 /// A device migrating to the account's first key (`enabling FIRST_KID`, no
-/// key before it), its relay holding the account's rows from before
-/// encryption, in plain text.
+/// key before it), its relay holding rows in plain text.
 async fn first_key_device(
     profile: &Path,
 ) -> (
@@ -3313,7 +3145,7 @@ async fn first_key_device(
     paired(profile);
     let mut device = crate::memory::fake_astation::UnlockedDevice::new(profile);
     device.set_key(EncryptionMode::Enabling, FIRST_KID, [7; 32]);
-    let relay = Arc::new(std::sync::Mutex::new(RelayState::seeded()));
+    let relay = Arc::new(std::sync::Mutex::new(RelayState::in_plain_text()));
     let base = stub_relay(relay.clone()).await;
     std::fs::write(
         profile.join("config.toml"),
@@ -3326,8 +3158,8 @@ async fn first_key_device(
 /// Encryption is the only mode (#130), and a row under a kid no `k_backup`
 /// lists is no better (owner decision 2026-12-21): a host never reads,
 /// applies or seals either, under the account's first key and during a
-/// rotation. The relay keeps an account's rows from before encryption
-/// (plain), and a fact is planted under an unlisted kid: the migration
+/// rotation. The relay holds plain rows, and a fact is planted under an
+/// unlisted kid: the migration
 /// skips them (never sealed, left as they are on the relay) and still
 /// reports; a pull skips them (never applied) and its cursor passes them.
 #[test]
@@ -3345,15 +3177,18 @@ fn a_plain_row_is_never_sealed_or_applied() {
                 let mut relay = relay.lock().unwrap();
                 let seq = relay.next_seq;
                 relay.next_seq += 1;
-                relay.memories.push(crate::memory::model::Memory {
+                let planted: crate::memory::model::Memory = crate::memory::model::Memory {
                     id: "mem-planted".into(),
-                    content: "e1.deadbeef.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
-                        .into(),
-                    content_hash: format!("h1.deadbeef.{}", "00".repeat(32)),
                     confidence: "high".into(),
                     seq,
                     ..Default::default()
-                });
+                };
+                let sealed = "e1.deadbeef.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+                relay.memories.push(planted.with(
+                    atem_client::rows::scope::RowScope::global(),
+                    sealed.into(),
+                    format!("h1.deadbeef.{}", "00".repeat(32)),
+                ));
             }
             let report = run_migrator(&profile, &device).await.unwrap();
             assert!(report.is_some(), "{case}: plain rows don't hold the report");
@@ -3366,13 +3201,6 @@ fn a_plain_row_is_never_sealed_or_applied() {
                 assert!(
                     relay.memories[1].content.starts_with("e1.deadbeef."),
                     "{case}: an unlisted kid's row is left as it is"
-                );
-                assert!(
-                    relay
-                        .skills
-                        .iter()
-                        .all(|skill| !skill.project.starts_with("h1.")),
-                    "{case}"
                 );
                 assert_eq!(
                     relay.vault_summary, "",
@@ -3410,6 +3238,8 @@ fn a_plain_row_is_never_sealed_or_applied() {
                 repo: None,
                 atem_id: "atem-1".into(),
                 allow_tracked: false,
+                projects: Default::default(),
+                applied: vec![Scope::Global],
             };
             std::fs::create_dir_all(ctx.home.join(".claude")).unwrap();
             let outcome = crate::memory::sync::run_sync(
@@ -3417,7 +3247,7 @@ fn a_plain_row_is_never_sealed_or_applied() {
                 Some(&knowledge),
                 &ctx,
                 &crate::memory::sync::SyncOptions {
-                    harvest: false,
+                    harvest: None,
                     directory: false,
                 },
             )
@@ -3516,8 +3346,10 @@ fn a_replayed_row_under_an_on_retired_kid_is_skipped_and_the_pass_reports() {
                 ..Default::default()
             };
             (
-                old.encrypt_memories(vec![memory]).unwrap().remove(0),
-                old.seal("v-test", "content", b"an old entry").unwrap(),
+                old.seal_memories(vec![memory]).unwrap().remove(0),
+                old.seal_vault(&[("v-test", VaultField::Entry, "an old entry")])
+                    .unwrap()
+                    .remove(0),
             )
         })
         .await
@@ -3532,7 +3364,7 @@ fn a_replayed_row_under_an_on_retired_kid_is_skipped_and_the_pass_reports() {
         state.next_seq += 1;
         state
             .memories
-            .push(crate::memory::model::Memory { seq, ..memory });
+            .push(crate::memory::model::WireMemory { seq, ..memory });
         let entry_no = state.vault_entries.len() + 1;
         state.vault_entries.push(json!({"seq": seq + 1, "entry_no": entry_no, "version": 1,
             "kind": "content", "writer_id": "seed", "content": entry, "created_at": "2026-11-08T00:00:00Z"}));
@@ -3598,39 +3430,38 @@ fn a_lagging_list_never_blanks_a_newer_kids_vault() {
         );
         let carried = crate::test_profile::carry();
         let (paths, agent) = (newer.paths.clone(), newer.agent.clone());
-        let (summary, entry) = tokio::task::spawn_blocking(move || {
+        let sealed = tokio::task::spawn_blocking(move || {
             let _scope = carried.enter();
             let context = crate::memory::crypto::EncryptionContext::for_astation_live(
                 ASTATION, &paths, agent,
             )
             .unwrap();
-            (
-                context
-                    .seal("v-test", "summary", b"a newer key's vault")
-                    .unwrap(),
-                context
-                    .seal("v-test", "content", b"a newer key's entry")
-                    .unwrap(),
-            )
+            context
+                .seal_vault(&[
+                    ("v-test", VaultField::Summary, "a newer key's vault"),
+                    ("v-test", VaultField::Entry, "a newer key's entry"),
+                ])
+                .unwrap()
         })
         .await
         .unwrap();
         {
             let mut relay = relay.lock().unwrap();
-            relay.vault_summary = summary.clone();
+            relay.vault_scope = atem_client::rows::scope::RowScope::global();
+            relay.vault_summary = sealed[0].clone();
             for entry_row in &mut relay.vault_entries {
-                entry_row["content"] = json!(entry);
+                entry_row["content"] = json!(sealed[1]);
             }
         }
         let report = run_migrator(&profile, &device).await.unwrap();
         assert!(report.is_some());
         let relay = relay.lock().unwrap();
-        assert_eq!(relay.vault_summary, summary, "never blanked");
+        assert_eq!(relay.vault_summary, sealed[0], "never blanked");
         assert!(
             relay
                 .vault_entries
                 .iter()
-                .all(|row| row["content"] == json!(entry))
+                .all(|row| row["content"] == sealed[1])
         );
         assert!(
             relay
@@ -3641,96 +3472,54 @@ fn a_lagging_list_never_blanks_a_newer_kids_vault() {
     });
 }
 
-/// `credentialSync` is retired (owner decision 2026-12-12, #234 item 3):
-/// one Astation still sent is an unknown message on the link, with no
-/// effect (nothing saved, in the link's profile or any other) and no
-/// answer.
+/// Messages of types nothing reads (a `credentialSync`, the link's key
+/// messages before K rotation v2) have no effect (nothing saved, in the
+/// link's profile or any other) and no answer.
 #[test]
-fn an_incoming_credential_sync_has_no_effect() {
+fn a_message_of_an_unknown_type_has_no_effect() {
     local(async {
         let elsewhere = crate::config::AtemConfig::config_dir();
         let dir = short_dir();
         let profile = dir.path().join("profile");
         paired(&profile);
         let (mut app, mut peer) = linked_app(&profile, relay()).await;
+        app.hosted = Some(Default::default());
         let before = crate::status::tests::snapshot(&profile);
         peer.send_json(json!({"type": "credentialSync", "data": {
             "access_token": "synced",
             "refresh_token": "r",
-            "expires_at": crate::credentials::now_secs() + 3600,
+            "expires_at": crate::memory::unlock::now_secs() + 3600,
             "login_id": "me",
             "astation_id": ASTATION,
             "save_credentials": true,
         }}));
-        // A mark task after it, answered at once: once that answer comes,
-        // the credentialSync before it was read.
-        peer.send_json(json!({"type": "markTaskAssignment", "data": {"taskId": "t-1"}}));
+        peer.send_json(json!({"type": "encryptionMode", "data": {"account_state": {"statement": "AA==", "signature": "AA=="}}}));
+        peer.send_json(json!({"type": "keyGrant", "data": {"grant": null}}));
+        peer.send_json(json!({"type": "keyRequest", "data": {"public_key": "AA=="}}));
+        peer.send_json(json!({"type": "encryptionMigrationComplete", "data": {"mode": "on", "kid": "0123abcd"}}));
+        // A channel envelope after them, kept for the broker: once it is
+        // there, those before it were handled.
+        peer.send_json(channel_frame("ch-1"));
         tokio::time::timeout(WAIT, async {
-            while !peer.seen.iter().any(|m| m["type"] == "markTaskResult") {
+            while app.hosted.as_ref().unwrap().channels.is_empty() {
                 app.process_astation_messages().await;
-                peer.drain(Duration::from_millis(20)).await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
-        .expect("the mark task was answered");
+        .expect("the envelope was kept");
         assert!(app.astation_connected, "the link stays");
         assert_eq!(app.status_message, None);
         assert_eq!(crate::status::tests::snapshot(&profile), before);
-        assert!(!crate::paths::ProfilePaths::in_dir(&profile).login.exists());
         let elsewhere = crate::paths::ProfilePaths::in_dir(&elsewhere);
-        assert!(!elsewhere.login.exists() && !elsewhere.pairing.record.exists());
+        assert!(!elsewhere.pairing.record.exists());
         assert!(!peer.drain(Duration::from_millis(200)).await);
-        // The mark task's answer only (besides the link's own Station
-        // route request): nothing for the credentialSync.
-        let answers: Vec<_> = peer
-            .seen
-            .iter()
-            .filter(|m| m["type"] != "stationRoute")
-            .collect();
-        assert_eq!(answers.len(), 1, "{:?}", peer.seen);
-        assert_eq!(answers[0]["type"], "markTaskResult");
-    });
-}
-
-/// K rotation v2 retired the link's key messages (review 2 of PR B, M6):
-/// an older Astation's `encryptionMode`, `keyGrant`, `keyRequest` and
-/// `encryptionMigrationComplete`, each sent twice, are dropped by the
-/// link's reader, unanswered and with no effect: nothing in the profile
-/// changes, the link stays, and only the mark task after them is answered.
-#[test]
-fn the_links_retired_key_messages_are_dropped_unanswered() {
-    local(async {
-        let dir = short_dir();
-        let profile = dir.path().join("profile");
-        paired(&profile);
-        let (mut app, mut peer) = linked_app(&profile, relay()).await;
-        let before = crate::status::tests::snapshot(&profile);
-        for _ in 0..2 {
-            peer.send_json(json!({"type": "encryptionMode", "data": {"account_state": {"statement": "AA==", "signature": "AA=="}}}));
-            peer.send_json(json!({"type": "keyGrant", "data": {"grant": null}}));
-            peer.send_json(json!({"type": "keyRequest", "data": {"public_key": "AA=="}}));
-            peer.send_json(json!({"type": "encryptionMigrationComplete", "data": {"mode": "on", "kid": "0123abcd"}}));
-        }
-        peer.send_json(json!({"type": "markTaskAssignment", "data": {"taskId": "t-1"}}));
-        tokio::time::timeout(WAIT, async {
-            while !peer.seen.iter().any(|m| m["type"] == "markTaskResult") {
-                app.process_astation_messages().await;
-                peer.drain(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("the mark task was answered");
-        assert!(app.astation_connected, "the link stays");
-        assert_eq!(app.status_message, None);
-        assert_eq!(crate::status::tests::snapshot(&profile), before);
-        assert!(!peer.drain(Duration::from_millis(200)).await);
-        let answers: Vec<_> = peer
-            .seen
-            .iter()
-            .filter(|m| m["type"] != "stationRoute")
-            .collect();
-        assert_eq!(answers.len(), 1, "{:?}", peer.seen);
-        assert_eq!(answers[0]["type"], "markTaskResult");
+        // Nothing but the link's own Station route request.
+        assert!(
+            peer.seen.iter().all(|m| m["type"] == "stationRoute"),
+            "{:?}",
+            peer.seen
+        );
     });
 }
 
@@ -3891,7 +3680,7 @@ fn op_on_link(app: &mut App) -> mpsc::Receiver<AstationMessage> {
     let (tx, rx) = mpsc::channel(4);
     app.op_route = Some(crate::app::op_route::OpRoute {
         link_gen: app.astation_link_gen,
-        tx,
+        txs: vec![tx],
     });
     rx
 }
@@ -4186,10 +3975,8 @@ fn the_plaintext_transport_policy_has_no_effect() {
     });
 }
 
-/// v1's storage-key escrow messages are gone since unlock custody's cutover
-/// (the custody plan's row 13; no compatibility, the owner's decision of
-/// 2026-12-19): each is an unknown message the reader drops, unanswered;
-/// nothing in cred/ changes, and the link stays.
+/// A `storageKey*` message is an unknown message, which the reader drops,
+/// unanswered: nothing in cred/ changes, and the link stays.
 #[test]
 fn the_storage_key_messages_have_no_effect() {
     local(async {
@@ -4481,6 +4268,34 @@ fn the_runtime_is_not_replaced_while_an_operation_runs() {
     });
 }
 
+/// The unlock a locked host asks for by itself is in no person's way: the
+/// runtime can be replaced, and it ends for `atem pair`. One that makes no
+/// new pairing leaves the host locked, so it asks again.
+#[test]
+fn the_hosts_own_unlock_holds_up_no_pairing_and_no_restart() {
+    local(async {
+        let mut c = Custody::start().await;
+        c.peer.wait_from(0, |v| v["type"] == "unlockRequest").await;
+        let mut other = c.rt.client().await;
+        other.send(&ClientMsg::Restart).await.unwrap();
+        expect(&mut other, |m| {
+            matches!(m, RuntimeMsg::Restarting).then_some(())
+        })
+        .await;
+
+        let mut c = Custody::start().await;
+        let asked = |v: &Value| v["type"] == "unlockRequest";
+        let first = c.peer.wait_from(0, asked).await;
+        // Not "another pairing or unlock is in progress".
+        let mut op = Op::start(c.rt.client().await, OpKind::Pair).await;
+        op.done().await.unwrap();
+        let again = c.peer.wait_from(first + 1, asked).await;
+        let id = |at: usize| c.peer.seen[at]["data"]["unlock_id"].clone();
+        assert_ne!(id(first), id(again));
+        c.rt.shutdown().await;
+    });
+}
+
 /// r9 (no compatibility): an Astation whose `verifyKeys` names no device
 /// list can't pair; Atem aborts the verification and pins nothing.
 #[test]
@@ -4491,7 +4306,7 @@ fn a_verify_keys_without_a_genesis_is_refused() {
         let (url, mut peer) = Peer::listen().await;
         let keys = CredPaths::in_dir(&dir.path().join("profile"));
         let rt = Runtime::start(dir, Some(&url), Arc::new(test_agent(&keys))).await;
-        let mut op = Op::start(rt.client().await, OpKind::PairVerify, OpOptions::default()).await;
+        let mut op = Op::start(rt.client().await, OpKind::Pair).await;
         peer.next("verifyCommit").await;
         let fake = FakeAstation::new();
         peer.send(&AstationMessage::VerifyKeys {
@@ -4541,8 +4356,7 @@ fn a_verify_keys_without_a_valid_account_is_refused() {
             let (url, mut peer) = Peer::listen().await;
             let keys = CredPaths::in_dir(&dir.path().join("profile"));
             let rt = Runtime::start(dir, Some(&url), Arc::new(test_agent(&keys))).await;
-            let mut op =
-                Op::start(rt.client().await, OpKind::PairVerify, OpOptions::default()).await;
+            let mut op = Op::start(rt.client().await, OpKind::Pair).await;
             peer.next("verifyCommit").await;
             let fake = FakeAstation::new();
             peer.send(&AstationMessage::VerifyKeys {
@@ -4612,8 +4426,7 @@ fn the_reveal_carries_a_new_encryption_key_recorded_before_it() {
         let pairing = crate::paths::ProfilePaths::in_dir(&rt.profile).pairing;
         let mut revealed = Vec::new();
         for attempt in 1..=2 {
-            let mut op =
-                Op::start(rt.client().await, OpKind::PairVerify, OpOptions::default()).await;
+            let mut op = Op::start(rt.client().await, OpKind::Pair).await;
             let verifier = Verifier::keys(&mut peer, "acct-op").await;
             let reveal = peer.next("verifyReveal").await;
             let (enc_pub, _) = verifier.revealed_key(&reveal);
@@ -4627,7 +4440,7 @@ fn the_reveal_carries_a_new_encryption_key_recorded_before_it() {
                 "the key file only at the pin"
             );
             // The code refused: the ceremony aborts.
-            let (question, _, _) = op.ask().await;
+            let (question, _) = op.ask().await;
             op.answer(question, AnswerValue::No).await;
             let abort = peer.next("verifyAbort").await;
             assert_eq!(abort["data"]["reason"], "codes didn't match on atem");
@@ -4651,8 +4464,8 @@ fn the_reveal_carries_a_new_encryption_key_recorded_before_it() {
 /// revealed as `pairing/host_enc_key` (its trust generation, its id
 /// recorded), whether `deviceVerified`'s entries end at the `host_enc_key`
 /// Astation appended for it (the pinned list then names it) or at the
-/// `add_host` (the signing gate closed, or the append failed: no key entry
-/// yet, and `host_enc_key_get` later hands out this same key).
+/// `add_host` (the append failed: no key entry yet, and `host_enc_key_get`
+/// later hands out this same key).
 #[test]
 fn a_verified_host_keeps_the_key_it_revealed_with_or_without_its_entry() {
     for key_entry in [true, false] {
@@ -4662,15 +4475,14 @@ fn a_verified_host_keeps_the_key_it_revealed_with_or_without_its_entry() {
             let (url, mut peer) = Peer::listen().await;
             let keys = CredPaths::in_dir(&dir.path().join("profile"));
             let rt = Runtime::start(dir, Some(&url), Arc::new(test_agent(&keys))).await;
-            let mut op =
-                Op::start(rt.client().await, OpKind::PairVerify, OpOptions::default()).await;
+            let mut op = Op::start(rt.client().await, OpKind::Pair).await;
             let mut verifier = Verifier::keys(&mut peer, "acct-op").await;
             verifier.key_entry = key_entry;
             let certificate = verifier
                 .certificate(&mut peer, trust_gen(&rt.profile))
                 .await;
             let enc_pub = verifier.revealed.get().unwrap();
-            let (question, _, _) = op.ask().await;
+            let (question, _) = op.ask().await;
             op.answer(question, AnswerValue::Yes).await;
             op.printed("Waiting for your Astation device").await;
             peer.send(&certificate);
@@ -4728,20 +4540,12 @@ fn a_key_entry_for_another_key_fails_the_verification() {
         let (url, mut peer) = Peer::listen().await;
         let keys = CredPaths::in_dir(&dir.path().join("profile"));
         let rt = Runtime::start(dir, Some(&url), Arc::new(test_agent(&keys))).await;
-        let mut op = Op::start(rt.client().await, OpKind::PairVerify, OpOptions::default()).await;
+        let mut op = Op::start(rt.client().await, OpKind::Pair).await;
         let verifier = Verifier::keys(&mut peer, "acct-op").await;
         let reveal = peer.next("verifyReveal").await;
         let (_, enc_sig) = verifier.revealed_key(&reveal);
-        let host_pub: [u8; 32] = atem_client::encoding::b64u_decode(
-            reveal["data"]["host_channel_pub"].as_str().unwrap(),
-        )
-        .unwrap()
-        .try_into()
-        .unwrap();
-        verifier
-            .log
-            .borrow_mut()
-            .add_host_pub(&verifier.device_id, verifier.advertised, &host_pub);
+        let host = verifier.revealed_host(&reveal, verifier.advertised);
+        verifier.log.borrow_mut().add_host_as(MAC, host);
         // Another key under the reveal's enc_sig: the chain doesn't verify.
         let entry = crate::session_protocol::membership::r9log::secret("another enc key");
         let other: [u8; 32] =
@@ -4756,16 +4560,10 @@ fn a_key_entry_for_another_key_fails_the_verification() {
         )
         .unwrap();
         let mut wire = verifier.log.borrow().wire();
-        let body = verifier.log.borrow().log.draft(
-            crate::session_protocol::membership::r9log::MAC,
-            1,
-            &action,
-        );
+        let body = verifier.log.borrow().log.draft(MAC, 1, &action);
         let signed = atem_client::membership::sign_entry(
             &verifier.log.borrow().keys,
-            &crate::session_protocol::membership::r9log::auth(
-                crate::session_protocol::membership::r9log::MAC,
-            ),
+            &crate::session_protocol::membership::r9log::auth(MAC),
             body,
         )
         .unwrap();
@@ -4784,7 +4582,7 @@ fn a_key_entry_for_another_key_fails_the_verification() {
             },
             _ => unreachable!(),
         };
-        let (question, _, _) = op.ask().await;
+        let (question, _) = op.ask().await;
         op.answer(question, AnswerValue::Yes).await;
         op.printed("Waiting for your Astation device").await;
         peer.send(&certificate);
@@ -4824,7 +4622,7 @@ fn the_reveal_waits_for_the_record() {
         let rt = Runtime::start(dir, Some(&url), Arc::new(test_agent(&keys))).await;
         let pairing = crate::paths::ProfilePaths::in_dir(&rt.profile).pairing;
         let held = record_gate::hold(&pairing.host_enc_generated);
-        let mut op = Op::start(rt.client().await, OpKind::PairVerify, OpOptions::default()).await;
+        let mut op = Op::start(rt.client().await, OpKind::Pair).await;
         let verifier = Verifier::keys(&mut peer, "acct-op").await;
         // Atem reaches the record write and waits there.
         tokio::time::timeout(WAIT, async {
@@ -4851,7 +4649,7 @@ fn the_reveal_waits_for_the_record() {
             Some(json!({"v": 2, "host_trust_gen": verifier.advertised,
                 "kids": [kid_of(&enc_pub)], "retired": [], "requests": []}))
         );
-        let (question, _, _) = op.ask().await;
+        let (question, _) = op.ask().await;
         op.answer(question, AnswerValue::No).await;
         peer.next("verifyAbort").await;
         assert!(op.done().await.is_err());
@@ -4873,7 +4671,7 @@ fn a_key_whose_id_cant_be_recorded_is_never_revealed() {
         let (url, mut peer) = Peer::listen().await;
         let keys = CredPaths::in_dir(&dir.path().join("profile"));
         let rt = Runtime::start(dir, Some(&url), Arc::new(test_agent(&keys))).await;
-        let mut op = Op::start(rt.client().await, OpKind::PairVerify, OpOptions::default()).await;
+        let mut op = Op::start(rt.client().await, OpKind::Pair).await;
         let _verifier = Verifier::keys(&mut peer, "acct-op").await;
         let abort = peer.next("verifyAbort").await;
         assert_eq!(
@@ -4910,7 +4708,7 @@ fn a_certificate_for_another_account_than_verify_keys_named_is_refused() {
         let (url, mut peer) = Peer::listen().await;
         let keys = CredPaths::in_dir(&dir.path().join("profile"));
         let rt = Runtime::start(dir, Some(&url), Arc::new(test_agent(&keys))).await;
-        let mut op = Op::start(rt.client().await, OpKind::PairVerify, OpOptions::default()).await;
+        let mut op = Op::start(rt.client().await, OpKind::Pair).await;
         let verifier = Verifier::keys_naming(&mut peer, "acct-op", "acct-other").await;
         let reveal = peer.next("verifyReveal").await;
         // The reveal's enc_sig names the account verifyKeys did.
@@ -4922,18 +4720,10 @@ fn a_certificate_for_another_account_than_verify_keys_named_is_refused() {
             verifier.advertised,
         )
         .expect("vouched for verifyKeys' account");
-        let host_pub: [u8; 32] = atem_client::encoding::b64u_decode(
-            reveal["data"]["host_channel_pub"].as_str().unwrap(),
-        )
-        .unwrap()
-        .try_into()
-        .unwrap();
-        verifier
-            .log
-            .borrow_mut()
-            .add_host_pub(&verifier.device_id, verifier.advertised, &host_pub);
+        let host = verifier.revealed_host(&reveal, verifier.advertised);
+        verifier.log.borrow_mut().add_host_as(MAC, host);
         let certificate = verifier.certificate_for(&reveal);
-        let (question, _, _) = op.ask().await;
+        let (question, _) = op.ask().await;
         op.answer(question, AnswerValue::Yes).await;
         op.printed("Waiting for your Astation device").await;
         peer.send(&certificate);
@@ -4958,7 +4748,7 @@ fn a_certificate_for_another_account_than_verify_keys_named_is_refused() {
     });
 }
 
-/// Every `atem pair verify` ceremony runs in the next host trust
+/// Every verification of an existing pairing runs in the next host trust
 /// generation (durable before `verifyCommit`): a retry after an aborted
 /// ceremony reveals a fresh `host_channel_key`, which Astation can only add
 /// at a higher generation than an `add_host` it may already have signed.
@@ -4974,8 +4764,7 @@ fn each_verification_runs_in_the_next_trust_generation_and_keeps_the_pairing() {
         let start = trust_gen(&rt.profile);
         let session = record(&rt.profile).session.unwrap().session_id;
         for attempt in 1..=2u64 {
-            let mut op =
-                Op::start(rt.client().await, OpKind::PairVerify, OpOptions::default()).await;
+            let mut op = Op::start(rt.client().await, OpKind::Pair).await;
             let commit = peer.next("verifyCommit").await;
             assert_eq!(
                 commit["data"]["host_trust_gen"],
@@ -5000,7 +4789,7 @@ fn each_verification_runs_in_the_next_trust_generation_and_keeps_the_pairing() {
 }
 
 /// The rebind persists across a runtime restart: after an aborted
-/// ceremony the runtime stops; a new runtime's `pair verify` goes one
+/// ceremony the runtime stops; a new runtime's verification goes one
 /// generation higher again.
 #[test]
 fn the_next_generation_survives_a_runtime_restart() {
@@ -5011,7 +4800,7 @@ fn the_next_generation_survives_a_runtime_restart() {
         let keys = CredPaths::in_dir(&dir.path().join("profile"));
         let rt = Runtime::start(dir.clone(), Some(&url), Arc::new(test_agent(&keys))).await;
         let start = trust_gen(&rt.profile);
-        let mut op = Op::start(rt.client().await, OpKind::PairVerify, OpOptions::default()).await;
+        let mut op = Op::start(rt.client().await, OpKind::Pair).await;
         assert_eq!(
             peer.next("verifyCommit").await["data"]["host_trust_gen"],
             start + 1
@@ -5030,7 +4819,7 @@ fn the_next_generation_survives_a_runtime_restart() {
             start + 1,
             "durable across the restart"
         );
-        let mut op = Op::start(rt.client().await, OpKind::PairVerify, OpOptions::default()).await;
+        let mut op = Op::start(rt.client().await, OpKind::Pair).await;
         assert_eq!(
             peer.next("verifyCommit").await["data"]["host_trust_gen"],
             start + 2
@@ -5064,8 +4853,7 @@ fn a_failed_rebind_sends_no_verify_commit() {
             } else {
                 _before = Some(crate::memory::crypto::fail_writes_to(&record));
             }
-            let mut op =
-                Op::start(rt.client().await, OpKind::PairVerify, OpOptions::default()).await;
+            let mut op = Op::start(rt.client().await, OpKind::Pair).await;
             assert!(op.done().await.is_err(), "after_rename {after_rename}");
             peer.drain(Duration::from_millis(300)).await;
             assert!(
@@ -5089,7 +4877,7 @@ fn a_device_list_for_another_host_key_fails_the_verification() {
         let (url, mut peer) = Peer::listen().await;
         let keys = CredPaths::in_dir(&dir.path().join("profile"));
         let rt = Runtime::start(dir, Some(&url), Arc::new(test_agent(&keys))).await;
-        let mut op = Op::start(rt.client().await, OpKind::PairVerify, OpOptions::default()).await;
+        let mut op = Op::start(rt.client().await, OpKind::Pair).await;
         let verifier = Verifier::keys(&mut peer, "acct-op").await;
         let reveal = peer.next("verifyReveal").await;
         assert!(reveal["data"]["host_channel_pub"].is_string());
@@ -5098,7 +4886,7 @@ fn a_device_list_for_another_host_key_fails_the_verification() {
             trust_gen(&rt.profile),
             &[9; 32],
         );
-        let (question, _, _) = op.ask().await;
+        let (question, _) = op.ask().await;
         op.answer(question, AnswerValue::Yes).await;
         op.printed("Waiting for your Astation device").await;
         let certificate = match verifier.certificate_for(&reveal) {
@@ -5140,37 +4928,55 @@ fn a_device_list_for_another_host_key_fails_the_verification() {
 /// mismatched) is refused; nothing is pinned or trusted.
 #[test]
 fn an_add_host_for_another_generation_fails_the_verification() {
-    local(async {
+    an_add_host_fails_the_verification(
+        |host| host.host_trust_gen += 1,
+        "host key or trust generation",
+    );
+}
+
+/// The `add_host` carries the machine `verifyReveal` named (designs/
+/// credentials.md "The machine proof"): another one, or none, is refused.
+#[test]
+fn an_add_host_for_another_machine_fails_the_verification() {
+    use atem_client::membership::Machine;
+    let value = atem_client::encoding::Hash32([9; 32]);
+    for machine in [Some(Machine::Fingerprint { value }), None] {
+        an_add_host_fails_the_verification(
+            move |host| {
+                assert!(matches!(host.machine, Some(Machine::Fingerprint { .. })));
+                host.machine = machine;
+            },
+            "the machine this ceremony revealed",
+        );
+    }
+}
+
+/// Astation changes this host's `add_host` from what the ceremony said:
+/// Atem aborts with a reason that contains `reason`, and pins nothing.
+fn an_add_host_fails_the_verification(
+    change: impl FnOnce(&mut atem_client::membership::HostRecord) + 'static,
+    reason: &'static str,
+) {
+    local(async move {
         let dir = Rc::new(short_dir());
         paired(&dir.path().join("profile"));
         let (url, mut peer) = Peer::listen().await;
         let keys = CredPaths::in_dir(&dir.path().join("profile"));
         let rt = Runtime::start(dir, Some(&url), Arc::new(test_agent(&keys))).await;
-        let mut op = Op::start(rt.client().await, OpKind::PairVerify, OpOptions::default()).await;
+        let mut op = Op::start(rt.client().await, OpKind::Pair).await;
         let verifier = Verifier::keys(&mut peer, "acct-op").await;
         assert_eq!(verifier.advertised, trust_gen(&rt.profile));
         let reveal = peer.next("verifyReveal").await;
-        let host_pub: [u8; 32] = atem_client::encoding::b64u_decode(
-            reveal["data"]["host_channel_pub"].as_str().unwrap(),
-        )
-        .unwrap()
-        .try_into()
-        .unwrap();
-        verifier.log.borrow_mut().add_host_pub(
-            &verifier.device_id,
-            verifier.advertised + 1,
-            &host_pub,
-        );
-        let (question, _, _) = op.ask().await;
+        let mut host = verifier.revealed_host(&reveal, verifier.advertised);
+        change(&mut host);
+        verifier.log.borrow_mut().add_host_as(MAC, host);
+        let (question, _) = op.ask().await;
         op.answer(question, AnswerValue::Yes).await;
         op.printed("Waiting for your Astation device").await;
         peer.send(&verifier.certificate_for(&reveal));
         let abort = peer.next("verifyAbort").await;
         assert!(
-            abort["data"]["reason"]
-                .as_str()
-                .unwrap()
-                .contains("host key or trust generation"),
+            abort["data"]["reason"].as_str().unwrap().contains(reason),
             "{abort}"
         );
         assert_eq!(
@@ -5198,7 +5004,7 @@ fn an_unreadable_frozen_genesis_aborts_before_touch_id() {
         let (url, mut peer) = Peer::listen().await;
         let keys = CredPaths::in_dir(&dir.path().join("profile"));
         let rt = Runtime::start(dir, Some(&url), Arc::new(test_agent(&keys))).await;
-        let mut op = Op::start(rt.client().await, OpKind::PairVerify, OpOptions::default()).await;
+        let mut op = Op::start(rt.client().await, OpKind::Pair).await;
         let _verifier = Verifier::keys(&mut peer, "acct-op").await;
         // The next message is the abort: no reveal, no question.
         let abort = peer.next("verifyAbort").await;
@@ -5250,8 +5056,8 @@ fn device_keys_of(pin: &crate::memory::trust::AstationTrust) -> [String; 3] {
 /// A host verified with `ASTATION` (as `acct-op`) before device lists were
 /// pinned: a first verification, then its device list's files gone (as a
 /// pin taken back leaves them), the runtime that ran it stopped. Its cred
-/// agent (unlocked; the first escrow refused, so the plain key file stays)
-/// and Astation's side, to verify again.
+/// agent (unlocked; the plain key file still there: no custody rotation
+/// completed) and Astation's side, to verify again.
 async fn verified_without_a_list(dir: &Rc<tempfile::TempDir>) -> (Arc<dyn CredAgentApi>, Verifier) {
     let profile = dir.path().join("profile");
     paired(&profile);
@@ -5278,20 +5084,18 @@ async fn verified_without_a_list(dir: &Rc<tempfile::TempDir>) -> (Arc<dyn CredAg
     (agent, verifier)
 }
 
-/// `atem pair verify`'s offline decision for the profile at `profile`.
-fn verify_start_of(profile: &Path) -> crate::status::VerifyStart {
-    crate::status::verify_start(&crate::profile::Sources::in_dir(profile)).unwrap()
+/// A paired profile's offline decision for the profile at `profile`.
+fn pair_start_of(profile: &Path) -> crate::status::PairStart {
+    crate::status::pair_start(&crate::profile::Sources::in_dir(profile)).unwrap()
 }
 
 /// Owner decision 2026-11-08 (#128): a host verified before device lists
-/// were pinned has none, and `atem pair verify` runs the ceremony again in
+/// were pinned has none, and `atem pair` runs the ceremony again in
 /// the next host trust generation, pinning the list the certificate
-/// carries. Like every verification since unlock custody's cutover (the
-/// custody plan's rows 12 and 13) it draws fresh device keys, with no note
-/// or question first. The same Astation's pin is updated (a new safety
-/// code) over the fresh keys, the pairing and its session stay, and the
-/// Mac is admitted through an r9 channel on the same link once the list is
-/// pinned.
+/// carries. Like every verification it draws fresh device keys, with no note
+/// or question first. The same Astation's pin is updated (a new safety code)
+/// over the fresh keys, the pairing and its session stay, and the Mac is
+/// admitted through an r9 channel on the same link once the list is pinned.
 #[test]
 fn a_verified_host_without_a_device_list_verifies_again_and_pins_one() {
     local(async {
@@ -5303,8 +5107,8 @@ fn a_verified_host_without_a_device_list_verifies_again_and_pins_one() {
         let start = trust_gen(&profile);
         let session = record(&profile).session.unwrap().session_id;
         assert_eq!(
-            verify_start_of(&profile),
-            crate::status::VerifyStart::Verify {
+            pair_start_of(&profile),
+            crate::status::PairStart::Verify {
                 astation_id: ASTATION.into(),
             }
         );
@@ -5313,12 +5117,12 @@ fn a_verified_host_without_a_device_list_verifies_again_and_pins_one() {
         let mut frontend = rt.client().await;
         let agent_session = rt.attached_session(&mut frontend).await;
 
-        let mut op = Op::start(rt.client().await, OpKind::PairVerify, OpOptions::default()).await;
+        let mut op = Op::start(rt.client().await, OpKind::Pair).await;
         let verifier = verifier.again(&mut peer).await;
         assert_eq!(verifier.advertised, start + 1, "the next trust generation");
         assert_eq!(trust_gen(&profile), start + 1, "durable first");
         let certificate = verifier.certificate(&mut peer, start + 1).await;
-        let (question, _, _) = op.ask().await;
+        let (question, _) = op.ask().await;
         op.answer(question, AnswerValue::Yes).await;
         op.printed("Waiting for your Astation device").await;
         peer.send(&certificate);
@@ -5353,29 +5157,22 @@ fn a_verified_host_without_a_device_list_verifies_again_and_pins_one() {
         assert_eq!(record(&profile).session.unwrap().session_id, session);
         assert_eq!(trust_gen(&profile), start + 1);
         // Verified with a list: nothing more to do, nothing to hint.
-        assert_eq!(
-            verify_start_of(&profile),
-            crate::status::VerifyStart::AlreadyVerified(crate::status::already_verified_message(
-                &after.safety_code
-            ))
-        );
+        assert!(matches!(
+            pair_start_of(&profile),
+            crate::status::PairStart::AlreadyPaired(_)
+        ));
         let src = crate::profile::Sources::in_dir(&profile);
         let notes = crate::status::gather_with(&src, None).notes;
         assert!(
             !notes.iter().any(|n| n.contains("to pin a device list")),
             "{notes:?}"
         );
-        // Pinned: the link stays, r8 is refused as on every host with a
-        // list, and the Mac is admitted through a channel on that link and
-        // sees the session in the host's new trust generation.
+        // Pinned: the link stays, and the Mac is admitted through a channel
+        // on it and sees the session in the host's new trust generation.
         assert!(
             !peer.drain(Duration::from_millis(300)).await,
             "the link stays"
         );
-        let refused = peer.hello().await;
-        assert_eq!(refused["op"], "error", "{refused}");
-        assert_eq!(refused["code"], "unsupported_version");
-        assert_eq!(refused["revision"], 9);
         let log = verifier.log.into_inner();
         let mut viewer = Viewer::open(&mut peer, &log, ATEM_ID, "mac-1").await;
         assert_eq!(viewer.attached.welcome().host_trust_gen, start + 1);
@@ -5385,7 +5182,7 @@ fn a_verified_host_without_a_device_list_verifies_again_and_pins_one() {
 }
 
 /// A first verification that fails with device-list files left behind
-/// keeps its own last line: `atem pair verify` again pins over them (the
+/// keeps its own last line: `atem pair` again pins over them (the
 /// pin removes leftovers first), so no re-pairing is asked for.
 #[test]
 fn a_failed_first_verification_with_leftovers_keeps_its_last_line() {

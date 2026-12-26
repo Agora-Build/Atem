@@ -1,5 +1,12 @@
 # atem serv convo — ConvoAI agent configuration
-# Copy to ~/.config/atem/convo.toml (chmod 0600 — contains API keys)
+# Copy to ~/.config/atem/convo.toml (chmod 0600 — it may contain API keys)
+#
+# Any text here may name a credential kept in Astation in place of its value:
+#   "credential:NAME"          a named value
+#   "credential:Service:name"  a connection: its API key (Agora: its App ID)
+#   "credential:Service"       the default connection of that service
+# Atem reads it when an agent starts, for the start request only
+# (`atem cred list` shows yours).
 #
 # Override per-command via CLI: --channel, --rtc-user-id, --agent-user-id, --config
 #
@@ -13,6 +20,12 @@
 
 # ── [atem] — runtime control surface ────────────────────────────────
 [atem]
+# The Agora project the agents run in. Required: Atem never picks one the
+# file doesn't name. An App ID ("0123…"), an Agora connection
+# ("credential:Agora:prod"), or the default one. The connection's certificate
+# signs the tokens. AGORA_APP_ID in the environment replaces it.
+app_id = "credential:Agora"
+
 # Channel is auto-generated when omitted:
 #   "atem-convo-<app_id[..12]>-<ts>-<rand4>"
 # Pin a fixed channel only when you need a stable name across runs.
@@ -49,9 +62,6 @@ env = "ga"
 # order). Omit to show all available. e.g. envs = ["ga", "eap"] hides HIPAA.
 # Hosts/prefixes still come from the built-in defaults unless overridden below.
 # envs = ["ga", "eap"]
-
-# The legacy `hipaa = true` still works — it's an alias for `env = "hipaa"`.
-# hipaa = false
 
 # Add or override environments here — no code change needed. Each entry
 # becomes a selectable radio in the web UI. Merged over the built-ins by
@@ -111,8 +121,9 @@ preset = "expertise_ai_poc, _akool_test_expertise"
 # under [atem] (or the "Enable Avatar" checkbox on the web page).
 #
 # atem auto-generates agora_channel (= voice channel), agora_uid
-# (random 5-digit), and agora_token (minted from active project's
-# appid + cert) when not provided in [agent.avatar.params].
+# (random 5-digit), and agora_token (signed for the project above, or for
+# the avatar's own `agora_appid`) when not provided in
+# [agent.avatar.params].
 #
 # vendor + avatar_id are required by Agora.
 #
@@ -121,15 +132,17 @@ preset = "expertise_ai_poc, _akool_test_expertise"
 # avatar_id = "dvp_Sean_agora"
 #
 # [agent.avatar.params]
-# api_key     = "<vendor api key>"
+# api_key     = "<vendor api key>"        # or "credential:Akool"
 # host        = "ws://..."                # vendor-specific endpoint
-# agora_appid = "..."                     # override project for minting
+# agora_appid = "credential:Agora:avatar" # the avatar's own Agora project; an
+#                                         # App ID with no connection of yours
+#                                         # needs agora_app_cert too
 # agora_token = "..."                     # pre-minted; atem uses verbatim
 
 # ── LLM ──────────────────────────────────────────────────────────────
 [agent.llm]
 url              = "https://api.groq.com/openai/v1/chat/completions"
-api_key          = "<llm api key>"
+api_key          = "<llm api key>"      # or "credential:Groq"
 greeting_message = "Hi, how can I help?"
 failure_message  = "Error, please hold on."
 

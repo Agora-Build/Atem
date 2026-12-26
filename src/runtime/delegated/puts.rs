@@ -110,7 +110,7 @@ impl PutClient {
 
     /// Whether puts may go on this link: its latest `heads` announced this
     /// host's mailbox (rule 1), and its identity hasn't moved.
-    pub fn announced(&self) -> bool {
+    fn announced(&self) -> bool {
         self.link.is_some() && !self.moved && !self.suspended && self.announced
     }
 
@@ -159,7 +159,7 @@ impl PutClient {
     /// store to refuse.
     pub fn take(&mut self, due: Vec<Due>, place: Place) -> Vec<MailboxPut> {
         let mut out = Vec::new();
-        if self.link.is_none() || self.moved || self.suspended || !self.announced {
+        if !self.announced() {
             return out;
         }
         for row in due {

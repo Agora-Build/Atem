@@ -1,10 +1,10 @@
 //! Mail between hosts (delegated host-work design II.4.2, II.4.4;
 //! `designs/protocol/atem-host-work-v1.md` §11.5): the `atem-envelope` a host
-//! sender seals to the receiving host (a request, a cancel or a complete) and
-//! the `atem-result` the host that ran the work sends back (a status, a
-//! refusal or a result). A host announces `host.senders` and sends these
-//! only when opted in (`[host_senders] enabled = true`, a release opt-in,
-//! default off; or a debug build's hook).
+//! sender seals to the receiving host (a request, or a decision about one)
+//! and the `atem-result` the receiving host sends back: a receipt, the
+//! item's status with its reason and a completed task's answer
+//! (`designs/messages-and-tasks.md` §7). Every paired host announces
+//! `host.senders`.
 //!
 //! Host role only (feature `host`, never in an app build, like `sign_seen`):
 //! sealing signs with a host's `host_key`, opening uses its host encryption
@@ -14,13 +14,12 @@
 //!
 //! - **Seal**: `seal_envelope` and `seal_result` take the body's fields
 //!   (`MailFieldsData`: both hosts, `enc_kid`, `id`, the times,
-//!   `signed_at_head`), the plaintext as JSON (one of the shapes, read by the
+//!   `signed_at_head`, an envelope's item), the plaintext as JSON (one of the shapes, read by the
 //!   receiver's own strict parse: no `null`, exactly its fields; its
 //!   canonical form is what is sealed) and the recipient's host encryption
 //!   key, and return the object's wire JSON (canonical). The provider signs
-//!   with `host_key_id` under purpose `HostSigning`. A plaintext over its
-//!   bound (a request's Message 240 KiB, every other plaintext 240 KiB) is
-//!   refused before anything is sealed.
+//!   with `host_key_id` under purpose `HostSigning`. A plaintext over
+//!   240 KiB is refused before anything is sealed.
 //! - **Judge**: `open_envelope` (the receiver's checks 1 to 6) and
 //!   `accept_result` (the sending host's check of a result against its
 //!   outbox row) return a verdict for every signed object. An error is only
@@ -46,16 +45,18 @@ use atem_client::canonical::{Numbers, StrictValue, jcs, parse_strict};
 use atem_client::encoding::{Hash32, hex_decode_array};
 use atem_client::host_mail::{
     self, EnvelopePlain, EnvelopeVerdict, ExpectedResult, HostRef, MAX_MAIL_OBJECT_BYTES,
-    MailFields, Recipient, ResultPlain, ResultVerdict,
+    MailFields, MailItem, Recipient, ResultVerdict,
 };
 use atem_client::membership::Head;
 use atem_client::provider::{KeyId, KeyProvider};
+use atem_client::session::items::Receipt;
 use atem_client::{Error, SignedObject};
 
 use crate::encoding::safe_int;
 use crate::error::{AtemError, Result};
+use crate::items::kind_of;
 use crate::log::{MembershipLog, object_json};
-use crate::mailbox::MailHostData;
+use crate::mailbox::{MailHostData, MailItemData};
 use crate::types::{LogHead, PublicKeyData};
 
 record! {
@@ -71,13 +72,15 @@ record! {
         pub recipient: MailHostData,
         /// The short id of the recipient's host encryption key (16 hex).
         pub enc_kid: String,
-        /// The object's id (UUID v4): an envelope's is its request's
-        /// `message_id`.
+        /// The object's id (UUID v4): a request's is its item's id, any
+        /// other object's a fresh one.
         pub id: String,
         pub created_at: u64,
         pub expires_at: u64,
         /// The head of the sender's own device list when it signs.
         pub signed_at_head: LogHead,
+        /// An envelope's item; none for a result.
+        pub item: Option<MailItemData>,
     }
 }
 
@@ -113,15 +116,11 @@ record! {
 }
 
 record! {
-    /// The sending host's outbox row for one message to one host: the host
-    /// (and generation) the envelopes went to, the request's `message_id`,
-    /// the ids of the cancel and complete envelopes sent for it, and the
-    /// task ids of its recorded resolution.
+    /// The sending host's outbox row for one item: the host (and
+    /// generation) its envelopes went to and the item's id.
     pub struct MailOutboxData {
         pub recipient: MailHostData,
-        pub message_id: String,
-        pub cancel_complete_ids: Vec<String>,
-        pub task_ids: Vec<String>,
+        pub item_id: String,
     }
 }
 
@@ -129,8 +128,8 @@ data_enum! {
     /// The receiver's verdict on an envelope.
     pub enum EnvelopeVerdictInfo {
         /// Checks 1 to 6 passed: the plaintext (canonical JSON) and the
-        /// sender's principal, `host:<host_id>`. The host-work checks of a
-        /// message (route, project, ops, target) are the host's.
+        /// sender's principal, `host:<host_id>`. Which session the item
+        /// goes to is the host's.
         Open { plain_json: String, sender: String },
         /// Signed at a head beyond this host's list (which may hold the
         /// sender's newer standing, or the key it is sealed to, a key this
@@ -144,8 +143,9 @@ data_enum! {
         /// the host keeps it under. Nothing is reported, and it claims no id.
         Refused { reason: String, evidence: String },
         /// Refused after the signature verified and the sealed part matched:
-        /// the host reports it to the sender (a status naming `object_id`,
-        /// `refused: invalid_request`), and it claims `(sender_host.host_id,
+        /// the host tells the sender with a receipt of `object_id`,
+        /// Cancelled with the reason of `reason` (`messaging off`, `sender
+        /// left the project`, `expired`, else `not accepted`), and it claims `(sender_host.host_id,
         /// object_id)`; `sender_host.host_trust_gen` says which `add_host`
         /// key verified the copy.
         RefusedAuthenticated {
@@ -164,12 +164,14 @@ data_enum! {
 data_enum! {
     /// The sending host's verdict on a result.
     pub enum ResultVerdictInfo {
-        /// It answers the row and its sender is a current, authorized host.
+        /// It answers the row and its sender is a current host this host may
+        /// message: the receipt, its canonical JSON.
         Accepted { plain_json: String, sender: String },
-        /// It verified and answers the row, but its sender is revoked or
-        /// removed: kept as data, never delivered; `reason` is the return
-        /// grant's detail (`result not delivered: sender revoked` or
-        /// `… sender removed`).
+        /// It verified and answers the row, but its sender is a host the
+        /// list removed, or one no live project with `messaging` holds with
+        /// this host: kept as data, never delivered; `reason` is the return
+        /// grant's detail (`result not delivered: sender removed` or
+        /// `… no project with messaging holds both hosts`).
         NotDelivered {
             plain_json: String,
             sender: String,
@@ -210,7 +212,7 @@ fn kid(enc_kid: &str) -> Result<[u8; 8]> {
 
 impl MailFieldsData {
     fn to_fields(&self) -> Result<MailFields> {
-        let fields = MailFields {
+        Ok(MailFields {
             account_id: self.account_id.clone(),
             genesis_hash: Hash32::from_hex(&self.genesis_hash)?,
             sender: self.sender.host_ref()?,
@@ -223,9 +225,11 @@ impl MailFieldsData {
                 seq: safe_int(self.signed_at_head.seq, "signed_at_head.seq")?,
                 hash: Hash32::from_hex(&self.signed_at_head.hash)?,
             },
-        };
-        fields.check()?;
-        Ok(fields)
+            item: self.item.as_ref().map(|item| MailItem {
+                kind: kind_of(item.kind),
+                project_id: item.project_id.clone(),
+            }),
+        })
     }
 }
 
@@ -254,9 +258,7 @@ impl MailOutboxData {
     fn to_expected(&self) -> Result<ExpectedResult> {
         Ok(ExpectedResult {
             recipient: self.recipient.host_ref()?,
-            message_id: self.message_id.clone(),
-            cancel_complete_ids: self.cancel_complete_ids.clone(),
-            task_ids: self.task_ids.clone(),
+            item_id: self.item_id.clone(),
         })
     }
 }
@@ -291,6 +293,11 @@ fn plain_text(
         Ok(b) => Ok(String::from_utf8_lossy(&b).into_owned()),
         Err(e) => Err((e.code().into(), e.to_string())),
     }
+}
+
+/// A receipt's canonical JSON.
+fn receipt_json(receipt: &Receipt) -> String {
+    String::from_utf8_lossy(&receipt.to_bytes()).into_owned()
 }
 
 impl From<EnvelopeVerdict> for EnvelopeVerdictInfo {
@@ -330,23 +337,19 @@ impl From<EnvelopeVerdict> for EnvelopeVerdictInfo {
 
 impl From<ResultVerdict> for ResultVerdictInfo {
     fn from(v: ResultVerdict) -> Self {
-        let unavailable = |(code, detail)| ResultVerdictInfo::Unavailable { code, detail };
         match v {
-            ResultVerdict::Accepted { plain, sender } => match plain_text(plain.to_bytes()) {
-                Ok(plain_json) => ResultVerdictInfo::Accepted { plain_json, sender },
-                Err(e) => unavailable(e),
+            ResultVerdict::Accepted { receipt, sender } => ResultVerdictInfo::Accepted {
+                plain_json: receipt_json(&receipt),
+                sender,
             },
             ResultVerdict::NotDelivered {
-                plain,
+                receipt,
                 sender,
                 reason,
-            } => match plain_text(plain.to_bytes()) {
-                Ok(plain_json) => ResultVerdictInfo::NotDelivered {
-                    plain_json,
-                    sender,
-                    reason: reason.into(),
-                },
-                Err(e) => unavailable(e),
+            } => ResultVerdictInfo::NotDelivered {
+                plain_json: receipt_json(&receipt),
+                sender,
+                reason: reason.into(),
             },
             ResultVerdict::Pending {
                 host_id,
@@ -409,12 +412,12 @@ pub(crate) fn seal_result_with(
     plain_json: &str,
     recipient_enc: &PublicKeyData,
 ) -> Result<String> {
-    let plain = ResultPlain::parse(&plaintext(plain_json)?)?;
+    let receipt = Receipt::parse(&plaintext(plain_json)?).map_err(AtemError::malformed)?;
     let object = host_mail::seal_result(
         provider,
         &KeyId::new(host_key_id),
         &fields.to_fields()?,
-        &plain,
+        &receipt,
         &recipient_enc.to_key()?,
     )?;
     Ok(object_json(&object))
@@ -450,12 +453,12 @@ pub(crate) fn seal_result_with_ikm_with(
     recipient_enc: &PublicKeyData,
     ikm_e: &[u8],
 ) -> Result<String> {
-    let plain = ResultPlain::parse(&plaintext(plain_json)?)?;
+    let receipt = Receipt::parse(&plaintext(plain_json)?).map_err(AtemError::malformed)?;
     let object = host_mail::seal_result_with_ikm(
         provider,
         &KeyId::new(host_key_id),
         &fields.to_fields()?,
-        &plain,
+        &receipt,
         &recipient_enc.to_key()?,
         &ikm(ikm_e)?,
     )?;
@@ -491,10 +494,10 @@ pub(crate) fn accept_result_with(
     Ok(host_mail::accept_result(&object, &list, &me, &outbox, provider, now_ms).into())
 }
 
-/// Seals `plain_json` (`{"kind":"request","message":…}`, `{"kind":"cancel",
-/// "task_id":…}` or `{"kind":"complete","task_id":…,"result":…}`) to the
-/// recipient host's encryption key `recipient_enc` (its `enc_kid` must be
-/// `fields.enc_kid`) and signs the body with `host_key_id` (an Ed25519
+/// Seals `plain_json` (`{"kind":"request","target":…,"workflow_id":…,
+/// "from_session"?,"text":…,"context":…,"reply_to"?}` or `{"kind":…,"id":…}`,
+/// `kind` `cancel`, `resume` or `done`) to the recipient host's encryption key
+/// `recipient_enc` (its `enc_kid` must be `fields.enc_kid`) and signs the body with `host_key_id` (an Ed25519
 /// `host_key`, purpose `HostSigning`): the `atem-envelope`'s wire JSON.
 #[cfg(feature = "uniffi")]
 #[uniffi::export]
@@ -514,9 +517,8 @@ pub fn seal_envelope(
     )
 }
 
-/// As `seal_envelope`, an `atem-result` (`{"kind":"status","message_id":…,
-/// "recipients":[…]}`, `{"kind":"status","object_id":…,"refused":…}` or
-/// `{"kind":"result","task_id":…,"reply":…}`).
+/// As `seal_envelope`, an `atem-result`: a receipt, `{"kind":"receipt",
+/// "id":…,"status":…,"reason"?,"at":…,"n":…,"answer"?}`.
 #[cfg(feature = "uniffi")]
 #[uniffi::export]
 pub fn seal_result(
@@ -708,12 +710,12 @@ mod tests {
         );
     }
 
-    /// A verdict whose plaintext can't be written back is no Open or
-    /// Accepted with an empty plaintext: nothing is decided.
+    /// A verdict whose plaintext can't be written back is no Open with an
+    /// empty plaintext: nothing is decided.
     #[test]
     fn a_plaintext_that_does_not_serialize_is_unavailable() {
         let bad_envelope = EnvelopePlain::Cancel {
-            task_id: "not a task id".into(),
+            id: "not an item's id".into(),
         };
         let got = EnvelopeVerdictInfo::from(EnvelopeVerdict::Open {
             plain: bad_envelope,
@@ -722,27 +724,6 @@ mod tests {
         assert!(
             matches!(got, EnvelopeVerdictInfo::Unavailable { .. }),
             "{got:?}"
-        );
-        let bad_result = || ResultPlain::Refusal {
-            object_id: "not an id".into(),
-            refused: "not a code".into(),
-        };
-        let accepted = ResultVerdictInfo::from(ResultVerdict::Accepted {
-            plain: bad_result(),
-            sender: "host:host-b".into(),
-        });
-        assert!(
-            matches!(accepted, ResultVerdictInfo::Unavailable { .. }),
-            "{accepted:?}"
-        );
-        let kept = ResultVerdictInfo::from(ResultVerdict::NotDelivered {
-            plain: bad_result(),
-            sender: "host:host-b".into(),
-            reason: "result not delivered: sender revoked",
-        });
-        assert!(
-            matches!(kept, ResultVerdictInfo::Unavailable { .. }),
-            "{kept:?}"
         );
     }
 }

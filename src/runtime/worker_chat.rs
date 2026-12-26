@@ -304,6 +304,7 @@ mod tests {
             },
             turn_id: "t".into(),
             created_at_ms: 1,
+            error: false,
         }
     }
 

@@ -1,15 +1,12 @@
-//! Signed project grants in the device list (delegated host-work design
-//! II.2.2): `project_set` and `project_remove`, through the public API the
-//! way a host or a managing device drives the verifier. Each test builds its
-//! own log with its own software keys.
-use std::collections::BTreeSet;
-
+//! Projects in the device list (designs/projects.md §2, §6, §10):
+//! `project_set` and `project_remove`, through the public API the way a host
+//! or a managing device drives the verifier. Each test builds its own log
+//! with its own software keys.
 use atem_client::encoding::{Hash32, b64u};
 use atem_client::membership::{
     Action, ChangeRefusal, Check, Effect, Entry, HostNow, HostRecord, Invalid, MAX_ENTRIES,
-    MAX_HOSTS, Member, MemberKind, Membership, Project, ProjectOp, Role, RolesChange, check_body,
-    check_change, draft_on, host_sender_readmit, host_sender_revoke, project_remove, project_set,
-    sign_entry,
+    MAX_HOSTS, MAX_PROJECTS, Member, MemberKind, Membership, Project, Role, RolesChange,
+    address_from_name, check_body, check_change, draft_on, project_remove, project_set, sign_entry,
 };
 use atem_client::{Alg, KeyId, PublicKey, SoftwareKeys};
 use serde_json::{Value, json};
@@ -17,12 +14,9 @@ use serde_json::{Value, json};
 const ACCOUNT: &str = "acct-projects";
 const ALL: [Role; 3] = [Role::Control, Role::Manage, Role::View];
 const T0: u64 = 1_793_620_800_000;
-const EVERY_OP: [ProjectOp; 4] = [
-    ProjectOp::Launch,
-    ProjectOp::Message,
-    ProjectOp::Notify,
-    ProjectOp::Prompt,
-];
+const P: &str = "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3";
+const Q: &str = "8b1d4c7e-2a6f-4e39-b05d-71c8e3f9a4d2";
+const R: &str = "c5e2a1f8-93b4-4d07-8a6e-0f4b7d2c9e15";
 
 fn now(wall_ms: u64) -> HostNow {
     HostNow {
@@ -108,19 +102,26 @@ impl Log {
                 host_id: host_id.into(),
                 host_trust_gen,
                 host_key: self.host_key.clone(),
+                machine: None,
             },
         });
     }
 
-    fn remove_host(&mut self, host_id: &str) {
+    fn remove_host(&mut self, host_id: &str) -> Vec<Effect> {
         self.apply(Action::RemoveHost {
             host_id: host_id.into(),
-        });
+        })
     }
 
-    fn set(&mut self, name: &str, hosts: &[&str], ops: &[ProjectOp]) -> Vec<Effect> {
-        let action = project_set(name, hosts.iter().copied(), ops.iter().copied(), self.at)
-            .unwrap_or_else(|e| panic!("{name}: {e}"));
+    /// A `project_set` of `project`, applied.
+    fn set(&mut self, project: Project) -> Vec<Effect> {
+        let action =
+            project_set(project.clone(), self.at).unwrap_or_else(|e| panic!("{project:?}: {e}"));
+        self.apply(action)
+    }
+
+    fn remove(&mut self, project_id: &str) -> Vec<Effect> {
+        let action = project_remove(project_id, self.at).unwrap();
         self.apply(action)
     }
 
@@ -138,23 +139,30 @@ impl Log {
         )
         .unwrap();
         assert_eq!(fresh.deferred, None);
-        let projects = |m: &Membership| m.projects().cloned().collect::<Vec<_>>();
-        assert_eq!(projects(&fresh.membership), projects(&self.m));
-        for host in ["host-a", "host-b", "host-c", "host-d"] {
-            assert_eq!(
-                fresh.membership.host_projects(host),
-                self.m.host_projects(host)
-            );
-        }
+        assert_eq!(fresh.unknown_action, None);
+        assert_eq!(fresh.membership, self.m);
     }
 }
 
-fn ops(list: &[ProjectOp]) -> BTreeSet<ProjectOp> {
-    list.iter().copied().collect()
+/// The project `id` named `name` at `address` with `hosts`, messaging on,
+/// no repos.
+fn project(id: &str, name: &str, address: &str, hosts: &[&str]) -> Project {
+    Project {
+        id: id.into(),
+        name: name.into(),
+        address: address.into(),
+        hosts: hosts.iter().map(|h| h.to_string()).collect(),
+        messaging: true,
+        repos_hash: None,
+    }
 }
 
-fn hosts(n: usize) -> Vec<String> {
-    (0..n).map(|i| format!("host-{i:02}")).collect()
+fn filler_id(n: usize) -> String {
+    format!("00000000-0000-4000-8000-{n:012}")
+}
+
+fn ids<'a>(projects: impl IntoIterator<Item = &'a Project>) -> Vec<&'a str> {
+    projects.into_iter().map(|p| p.id.as_str()).collect()
 }
 
 /// An unsigned body after a placeholder head: the verifier's structural
@@ -171,8 +179,21 @@ fn body(fields: Value) -> Value {
     body
 }
 
-fn project_body(project: Value) -> Value {
+fn good_project() -> Value {
+    json!({"id": P, "name": "Truck and Genie", "address": "truck-genie",
+           "hosts": ["host-a", "host-b"], "messaging": true, "repos_hash": "ab".repeat(32)})
+}
+
+fn set_body(project: Value) -> Value {
     body(json!({"action": "project_set", "project": project}))
+}
+
+fn remove_body(project_id: Value) -> Value {
+    body(json!({"action": "project_remove", "project_id": project_id}))
+}
+
+fn read(body: &Value) -> Result<Action, Invalid> {
+    check_body(body).map(|e| e.action)
 }
 
 /// Parsed as received: the wire bytes `{"body", "sig"}`.
@@ -182,515 +203,495 @@ fn parse_wire(body: Value) -> Result<Entry, Invalid> {
 }
 
 #[test]
-fn project_set_valid_and_replaces_whole_state() {
+fn a_project_set_gives_the_project_its_whole_state() {
     let mut log = Log::new();
     for host in ["host-a", "host-b", "host-c"] {
         log.add_host(host, 1);
     }
-    let effects = log.set("astation", &["host-a", "host-b"], &EVERY_OP);
+    let first = Project {
+        repos_hash: Some(Hash32([7; 32])),
+        ..project(P, "Truck and Genie", "truck-genie", &["host-a", "host-b"])
+    };
+    let effects = log.set(first.clone());
     assert_eq!(
         effects.last(),
         Some(&Effect::ProjectSet {
-            name: "astation".into()
+            project_id: P.into()
         })
     );
-    assert_eq!(
-        log.m.project("astation"),
-        Some(&Project {
-            name: "astation".into(),
-            hosts: vec!["host-a".into(), "host-b".into()],
-            ops: EVERY_OP.to_vec(),
-        })
-    );
-    assert_eq!(log.m.host_projects("host-a"), ["astation"]);
-    assert_eq!(log.m.host_projects("host-b"), ["astation"]);
+    assert_eq!(log.m.project(P), Some(&first));
+    assert_eq!(ids(log.m.projects()), [P]);
+    assert_eq!(log.m.project_by_address("TRUCK-genie"), Some(&first));
+    assert_eq!(log.m.project_by_address("truck"), None);
+    assert_eq!(ids(log.m.host_projects("host-a")), [P]);
+    assert_eq!(ids(log.m.host_projects("host-b")), [P]);
     assert!(log.m.host_projects("host-c").is_empty());
-    assert_eq!(
-        log.m.project_ops_between("host-a", "host-b"),
-        ops(&EVERY_OP)
-    );
+    assert!(!log.m.project_removed(P));
     log.assert_replays();
 
-    // The body is the project's whole new state: another host list and
-    // fewer ops replace both, nothing is merged.
-    let effects = log.set("astation", &["host-b", "host-c"], &[ProjectOp::Message]);
-    assert!(effects.contains(&Effect::ProjectSet {
-        name: "astation".into()
-    }));
-    let project = log.m.project("astation").unwrap();
-    assert_eq!(project.hosts, ["host-b", "host-c"]);
-    assert_eq!(project.ops, [ProjectOp::Message]);
+    // A set naming a live id replaces the project's whole state, a rename
+    // included: nothing is merged.
+    let second = Project {
+        messaging: false,
+        ..project(P, "卡车", "trucks", &["host-b", "host-c"])
+    };
+    log.set(second.clone());
+    assert_eq!(log.m.project(P), Some(&second));
     assert_eq!(log.m.projects().count(), 1);
+    assert_eq!(log.m.project_by_address("truck-genie"), None);
     assert!(log.m.host_projects("host-a").is_empty());
-    assert_eq!(log.m.host_projects("host-c"), ["astation"]);
-    assert!(log.m.project_ops_between("host-a", "host-b").is_empty());
+    assert_eq!(ids(log.m.host_projects("host-c")), [P]);
+    // The same state again is a valid entry too.
     assert_eq!(
-        log.m.project_ops_between("host-b", "host-c"),
-        ops(&[ProjectOp::Message])
+        log.check(&project_set(second, log.at).unwrap()),
+        Check::Valid
     );
-    // The same state again is a valid entry too (it takes an entry).
+    // No hosts at all is a project; so is one host.
+    log.set(project(Q, "Empty", "empty", &[]));
+    log.set(project(R, "Alone", "alone", &["host-a"]));
+    assert_eq!(ids(log.m.projects()), [P, Q, R]);
+    assert!(log.m.project(Q).unwrap().hosts.is_empty());
+    log.assert_replays();
+}
+
+/// designs/projects.md §2's table, the first row of its details: every
+/// field of `project` follows the table, read when the entry is read.
+#[test]
+fn every_field_follows_the_table() {
+    assert!(read(&set_body(good_project())).is_ok());
+    let edit = |field: &str, value: Value| {
+        let mut project = good_project();
+        project[field] = value;
+        read(&set_body(project))
+    };
+    let long_hosts: Vec<String> = (0..65).map(|i| format!("host-{i:02}")).collect();
+    for (field, bad) in [
+        ("id", json!("3F0C9A52-7D1E-4B8A-9C46-2E5D8F71A0B3")),
+        ("id", json!("3f0c9a52-7d1e-1b8a-9c46-2e5d8f71a0b3")),
+        ("id", json!("3f0c9a527d1e4b8a9c462e5d8f71a0b3")),
+        ("id", json!("truck-genie")),
+        ("id", json!(7)),
+        ("name", json!("")),
+        ("name", json!("a".repeat(257))),
+        ("name", json!("tab\there")),
+        ("name", json!("del\u{7f}")),
+        ("name", json!("c1\u{85}")),
+        ("name", json!(true)),
+        ("address", json!("")),
+        ("address", json!("a".repeat(33))),
+        ("address", json!("truck_genie")),
+        ("address", json!("truck genie")),
+        ("address", json!("卡车")),
+        ("address", json!("astation")),
+        ("address", json!("AStation")),
+        ("hosts", json!("host-a")),
+        ("hosts", json!(["host/a"])),
+        ("hosts", json!([""])),
+        ("hosts", json!(long_hosts)),
+        ("messaging", json!("true")),
+        ("messaging", json!(1)),
+        ("repos_hash", json!("AB".repeat(32))),
+        ("repos_hash", json!("ab".repeat(31))),
+        ("repos_hash", json!("")),
+    ] {
+        assert_eq!(
+            edit(field, bad.clone()),
+            Err(Invalid::BadProject),
+            "{field} {bad}"
+        );
+    }
+    for (field, good) in [
+        ("name", json!("a".repeat(256))),
+        ("name", json!("卡车 🚚 \u{a0}")),
+        ("address", json!("a".repeat(32))),
+        ("address", json!("Truck-Genie-2")),
+        ("address", json!("astation-2")),
+        ("address", json!("-")),
+        ("hosts", json!([])),
+        ("hosts", json!(long_hosts[..64])),
+        ("messaging", json!(false)),
+    ] {
+        assert!(edit(field, good.clone()).is_ok(), "{field} {good}");
+    }
+    // `repos_hash` absent: the project has no repos. Every other field is
+    // required.
+    let without = |field: &str| {
+        let mut project = good_project();
+        project.as_object_mut().unwrap().remove(field);
+        read(&set_body(project))
+    };
+    assert!(matches!(
+        without("repos_hash"),
+        Ok(Action::ProjectSet { project }) if project.repos_hash.is_none()
+    ));
+    for field in ["id", "name", "address", "hosts", "messaging"] {
+        assert_eq!(without(field), Err(Invalid::BadProject), "{field}");
+    }
+    for not_an_object in [json!("p"), json!(7), json!(true)] {
+        assert_eq!(read(&set_body(not_an_object)), Err(Invalid::BadProject));
+    }
+    assert!(matches!(
+        read(&body(json!({"action": "project_set"}))),
+        Err(Invalid::Malformed(_))
+    ));
+    // `hosts` is a set on the wire: unsorted or repeated is R9.2's
+    // `array_not_canonical`, before the project's own rules.
+    for hosts in [json!(["host-b", "host-a"]), json!(["host-a", "host-a"])] {
+        assert_eq!(
+            edit("hosts", hosts.clone()),
+            Err(Invalid::ArrayNotCanonical),
+            "{hosts}"
+        );
+    }
+    let mut unsorted_and_bad = good_project();
+    unsorted_and_bad["hosts"] = json!(["host-b", "host-a"]);
+    unsorted_and_bad["address"] = json!("astation");
     assert_eq!(
-        log.check(&project_set("astation", ["host-b", "host-c"], [ProjectOp::Message], 0).unwrap()),
+        read(&set_body(unsorted_and_bad)),
+        Err(Invalid::ArrayNotCanonical)
+    );
+    // `project` holds exactly its fields; so does the body.
+    for (field, value) in [("ops", json!("launch")), ("archived", json!(false))] {
+        assert_eq!(edit(field, value), Err(Invalid::UnknownField), "{field}");
+    }
+    let mut beside = set_body(good_project());
+    beside["project_id"] = json!(P);
+    assert_eq!(read(&beside), Err(Invalid::UnknownField));
+    // No null anywhere.
+    assert_eq!(
+        parse_wire(set_body({
+            let mut project = good_project();
+            project["repos_hash"] = Value::Null;
+            project
+        }))
+        .map(|e| e.action),
+        Err(Invalid::Malformed("null"))
+    );
+    // The body stays within R9.1's 4,096-byte cap: 64 hosts with long ids
+    // don't fit.
+    let wide: Vec<String> = (0..64)
+        .map(|i| format!("{}-{i:02}", "h".repeat(100)))
+        .collect();
+    assert_eq!(edit("hosts", json!(wide)), Err(Invalid::TooLarge));
+    assert_eq!(Invalid::BadProject.code(), "bad_project");
+
+    // `project_remove` carries `project_id` in place of `project`.
+    assert_eq!(
+        read(&remove_body(json!(P))),
+        Ok(Action::ProjectRemove {
+            project_id: P.into()
+        })
+    );
+    for bad in [
+        json!("truck-genie"),
+        json!(P.to_uppercase()),
+        json!(""),
+        json!(7),
+    ] {
+        assert_eq!(
+            read(&remove_body(bad.clone())),
+            Err(Invalid::BadProject),
+            "{bad}"
+        );
+    }
+    assert!(matches!(
+        read(&body(json!({"action": "project_remove"}))),
+        Err(Invalid::Malformed(_))
+    ));
+    let mut with_project = remove_body(json!(P));
+    with_project["project"] = good_project();
+    assert_eq!(read(&with_project), Err(Invalid::UnknownField));
+    assert_eq!(
+        read(&remove_body(json!([P]))),
+        Err(Invalid::ArrayNotCanonical),
+        "an array only where a set is"
+    );
+}
+
+/// The details after R9.2's own checks come in designs/projects.md §2's
+/// order: `project_removed`, `not_a_host`, `address_taken`,
+/// `too_many_projects`. Each adjacent pair is an entry that breaks both
+/// rules and gets the earlier one's detail.
+#[test]
+fn the_chain_rules_come_in_their_order() {
+    let mut log = Log::new();
+    log.add_host("host-a", 1);
+    log.add_host("host-b", 1);
+    log.set(project(P, "One", "one", &["host-a"]));
+    log.set(project(Q, "Two", "two", &[]));
+    log.remove(Q);
+    let invalid = |log: &Log, project: Project| match log.check(&project_set(project, T0).unwrap())
+    {
+        Check::Invalid(reason) => reason.code(),
+        other => panic!("{other:?}"),
+    };
+
+    // Each rule alone.
+    assert_eq!(
+        invalid(&log, project(Q, "Two", "two", &[])),
+        "project_removed"
+    );
+    assert_eq!(
+        invalid(&log, project(R, "Three", "three", &["host-z"])),
+        "not_a_host"
+    );
+    assert_eq!(
+        invalid(&log, project(R, "Three", "ONE", &[])),
+        "address_taken"
+    );
+
+    // project_removed before not_a_host.
+    assert_eq!(
+        invalid(&log, project(Q, "Two", "two", &["host-z"])),
+        "project_removed"
+    );
+    // not_a_host before address_taken.
+    assert_eq!(
+        invalid(&log, project(R, "Three", "one", &["host-z"])),
+        "not_a_host"
+    );
+    // project_removed before address_taken.
+    assert_eq!(
+        invalid(&log, project(Q, "Two", "one", &[])),
+        "project_removed"
+    );
+
+    // Fill the list: 64 live projects.
+    for n in log.m.projects().count()..MAX_PROJECTS {
+        log.set(project(
+            &filler_id(n),
+            "Filler",
+            &format!("filler-{n}"),
+            &[],
+        ));
+    }
+    assert_eq!(log.m.projects().count(), MAX_PROJECTS);
+    assert_eq!(
+        invalid(&log, project(R, "Three", "three", &[])),
+        "too_many_projects"
+    );
+    // address_taken before too_many_projects.
+    assert_eq!(
+        invalid(&log, project(R, "Three", "Filler-7", &[])),
+        "address_taken"
+    );
+    // not_a_host before too_many_projects.
+    assert_eq!(
+        invalid(&log, project(R, "Three", "three", &["host-z"])),
+        "not_a_host"
+    );
+    // A live project's new state adds no project: it still fits, keeps its
+    // own address, and may not take another's.
+    let seventh = filler_id(7);
+    assert_eq!(
+        log.check(&project_set(project(&seventh, "Renamed", "FILLER-7", &["host-b"]), T0).unwrap()),
+        Check::Valid
+    );
+    assert_eq!(
+        invalid(&log, project(&seventh, "Renamed", "filler-8", &[])),
+        "address_taken"
+    );
+    // A removal makes room again.
+    log.remove(&filler_id(9));
+    assert_eq!(
+        log.check(&project_set(project(R, "Three", "filler-9", &[]), T0).unwrap()),
         Check::Valid
     );
     log.assert_replays();
-}
 
-#[test]
-fn project_name_grammar() {
-    let set = |name: &str| project_set(name, ["host-a", "host-b"], [ProjectOp::Launch], T0);
-    for bad in [
-        String::new(),
-        "a".repeat(33),
-        "Astation".into(),
-        "astation_1".into(),
-        "astation.1".into(),
-        "astation 1".into(),
-        "astatión".into(),
-    ] {
-        assert_eq!(set(&bad), Err(Invalid::BadProject), "{bad:?}");
+    // The first row comes when the entry is read, so before every chain
+    // rule (a removed id with a reserved address), and R9.2's own checks
+    // before the project's (a signer without `manage`, below).
+    let mut bad = log.m.draft(
+        "dev-mac",
+        T0,
+        &project_set(project(Q, "Two", "two", &[]), T0).unwrap(),
+    );
+    bad["project"]["address"] = json!("astation");
+    assert_eq!(read(&bad), Err(Invalid::BadProject));
+
+    // `project_remove`: its id names a live project.
+    for gone in [Q, R] {
         assert_eq!(
-            project_remove(&bad, T0),
-            Err(Invalid::BadProject),
-            "{bad:?}"
+            log.check(&project_remove(gone, T0).unwrap()),
+            Check::Invalid(Invalid::NotAProject),
+            "{gone}"
         );
     }
-    for good in [
-        "a",
-        "0",
-        "-",
-        "astation-2",
-        &"z9-".repeat(10),
-        &"a".repeat(32),
+    for code in [
+        (Invalid::ProjectRemoved, "project_removed"),
+        (Invalid::NotAHost, "not_a_host"),
+        (Invalid::AddressTaken, "address_taken"),
+        (Invalid::TooManyProjects, "too_many_projects"),
+        (Invalid::NotAProject, "not_a_project"),
     ] {
-        assert!(set(good).is_ok(), "{good:?}");
-        assert!(project_remove(good, T0).is_ok(), "{good:?}");
+        assert_eq!(code.0.code(), code.1);
     }
-    assert_eq!(Invalid::BadProject.code(), "bad_project");
-    // The same rule on received bytes.
-    assert_eq!(
-        check_body(&project_body(
-            json!({"name": "Astation", "hosts": ["host-a", "host-b"], "ops": ["launch"]})
-        ))
-        .map(|e| e.action),
-        Err(Invalid::BadProject)
-    );
-    assert_eq!(
-        check_body(&body(json!({"action": "project_remove", "name": ""}))).map(|e| e.action),
-        Err(Invalid::BadProject)
-    );
 }
 
 #[test]
-fn hosts_set_of_2_to_64_current_hosts() {
-    let launch = [ProjectOp::Launch];
-    // Shape: 2 to 64 hosts, each an id.
-    assert_eq!(
-        project_set("p", ["host-a"], launch, T0),
-        Err(Invalid::BadProject)
-    );
-    assert_eq!(
-        project_set("p", Vec::<String>::new(), launch, T0),
-        Err(Invalid::BadProject)
-    );
-    assert_eq!(
-        project_set("p", hosts(65), launch, T0),
-        Err(Invalid::BadProject)
-    );
-    assert_eq!(
-        project_set("p", ["host-a", "host/b"], launch, T0),
-        Err(Invalid::BadProject)
-    );
-    assert_eq!(MAX_HOSTS, 64);
-
-    // A set on the wire: sorted by bytes, no duplicates.
-    for list in [json!(["host-a", "host-a"]), json!(["host-b", "host-a"])] {
-        assert_eq!(
-            check_body(&project_body(
-                json!({"name": "p", "hosts": list, "ops": ["launch"]})
-            ))
-            .map(|e| e.action),
-            Err(Invalid::ArrayNotCanonical),
-            "{list}"
-        );
-    }
-    // A hand-built action out of order fails at signing, as the verifier
-    // would refuse it.
-    let mut log = Log::new();
-    let unsorted = Action::ProjectSet {
-        project: Project {
-            name: "p".into(),
-            hosts: vec!["host-b".into(), "host-a".into()],
-            ops: vec![ProjectOp::Launch],
-        },
-    };
-    assert_eq!(log.sign(&unsorted), Err(Invalid::ArrayNotCanonical));
-    // The builder takes any order and repeats: a set.
-    let Action::ProjectSet { project } =
-        project_set("p", ["host-b", "host-a", "host-b"], launch, T0).unwrap()
-    else {
-        panic!("a project_set");
-    };
-    assert_eq!(project.hosts, ["host-a", "host-b"]);
-
-    // Each one current at seq-1: an add_host and no later remove_host.
-    for host in ["host-a", "host-b", "host-c"] {
-        log.add_host(host, 1);
-    }
-    log.remove_host("host-c");
-    let refused = |log: &Log, list: &[&str]| {
-        log.check(&project_set("p", list.iter().copied(), launch, T0).unwrap())
-    };
-    assert_eq!(
-        refused(&log, &["host-a", "host-c"]),
-        Check::Invalid(Invalid::NotAHost)
-    );
-    assert_eq!(
-        refused(&log, &["host-a", "host-z"]),
-        Check::Invalid(Invalid::NotAHost)
-    );
-    assert_eq!(refused(&log, &["host-a", "host-b"]), Check::Valid);
-
-    // 64 current hosts, the most a log holds and a project lists.
-    let mut log = Log::new();
-    for host in hosts(MAX_HOSTS) {
-        log.add_host(&host, 1);
-    }
-    let effects = log.apply(project_set("all", hosts(MAX_HOSTS), launch, log.at).unwrap());
-    assert!(effects.contains(&Effect::ProjectSet { name: "all".into() }));
-    assert_eq!(log.m.project("all").unwrap().hosts.len(), 64);
-    assert_eq!(log.m.host_projects("host-63"), ["all"]);
-}
-
-#[test]
-fn notify_needs_message_and_prompt() {
-    use ProjectOp::*;
-    let set = |list: &[ProjectOp]| project_set("p", ["host-a", "host-b"], list.iter().copied(), T0);
-    for bad in [
-        &[Notify][..],
-        &[Message, Notify],
-        &[Notify, Prompt],
-        &[Launch, Notify],
-        &[Launch, Message, Notify],
-    ] {
-        assert_eq!(set(bad), Err(Invalid::BadProject), "{bad:?}");
-    }
-    for good in [
-        &[Message, Notify, Prompt][..],
-        &EVERY_OP,
-        &[Launch],
-        &[Message],
-        &[Prompt],
-        &[Message, Prompt],
-    ] {
-        let Action::ProjectSet { project } = set(good).unwrap() else {
-            panic!("a project_set");
-        };
-        assert_eq!(project.ops, good);
-    }
-    // On received bytes too.
-    assert_eq!(
-        check_body(&project_body(
-            json!({"name": "p", "hosts": ["host-a", "host-b"], "ops": ["message", "notify"]})
-        ))
-        .map(|e| e.action),
-        Err(Invalid::BadProject)
-    );
-}
-
-#[test]
-fn ops_empty_or_unknown_refused() {
-    assert_eq!(
-        project_set("p", ["host-a", "host-b"], [], T0),
-        Err(Invalid::BadProject)
-    );
-    // Wire names, in canonical (byte) order.
-    assert_eq!(
-        EVERY_OP.map(ProjectOp::as_str),
-        ["launch", "message", "notify", "prompt"]
-    );
-    for op in EVERY_OP {
-        assert_eq!(ProjectOp::parse(op.as_str()), Some(op));
-    }
-    // A service op that isn't a project op, an unknown one, none, or a
-    // name of another case.
-    for list in [
-        json!([]),
-        json!(["fly"]),
-        json!(["launch", "view"]),
-        json!(["approval", "launch"]),
-        json!(["Launch"]),
-    ] {
-        assert_eq!(
-            check_body(&project_body(
-                json!({"name": "p", "hosts": ["host-a", "host-b"], "ops": list})
-            ))
-            .map(|e| e.action),
-            Err(Invalid::BadProject),
-            "{list}"
-        );
-    }
-    assert_eq!(
-        check_body(&project_body(
-            json!({"name": "p", "hosts": ["host-a", "host-b"], "ops": ["prompt", "launch"]})
-        ))
-        .map(|e| e.action),
-        Err(Invalid::ArrayNotCanonical)
-    );
-}
-
-#[test]
-fn project_remove_needs_project_in_effect() {
+fn a_removed_project_frees_its_address_and_never_returns() {
     let mut log = Log::new();
     log.add_host("host-a", 1);
     log.add_host("host-b", 1);
-    let remove = |name: &str| project_remove(name, T0).unwrap();
-    assert_eq!(
-        log.check(&remove("astation")),
-        Check::Invalid(Invalid::NotAProject)
-    );
-    assert_eq!(Invalid::NotAProject.code(), "not_a_project");
-    log.set("astation", &["host-a", "host-b"], &[ProjectOp::Launch]);
-    log.set("chisel", &["host-a", "host-b"], &[ProjectOp::Message]);
-    assert_eq!(
-        log.check(&remove("atem")),
-        Check::Invalid(Invalid::NotAProject)
-    );
-    let effects = log.apply(remove("astation"));
+    log.set(project(P, "One", "one", &["host-a", "host-b"]));
+    assert!(log.m.may_message("host-a", "host-b"));
+    let effects = log.remove(P);
     assert_eq!(
         effects.last(),
         Some(&Effect::ProjectRemoved {
-            name: "astation".into()
+            project_id: P.into()
         })
     );
-    assert_eq!(log.m.project("astation"), None);
-    assert_eq!(log.m.host_projects("host-a"), ["chisel"]);
+    assert_eq!(log.m.project(P), None);
+    assert!(log.m.project_removed(P));
+    assert_eq!(log.m.projects().count(), 0);
+    assert!(log.m.host_projects("host-a").is_empty());
+    assert!(!log.m.may_message("host-a", "host-b"));
+    // The id is never set again, whatever the state; a second removal
+    // names no live project.
     assert_eq!(
-        log.m.project_ops_between("host-a", "host-b"),
-        ops(&[ProjectOp::Message])
+        log.check(&project_set(project(P, "One", "one", &["host-a", "host-b"]), T0).unwrap()),
+        Check::Invalid(Invalid::ProjectRemoved)
     );
     assert_eq!(
-        log.check(&remove("astation")),
+        log.check(&project_remove(P, T0).unwrap()),
         Check::Invalid(Invalid::NotAProject)
     );
-    log.assert_replays();
-    // A removed project's name can be set again.
-    log.set("astation", &["host-a", "host-b"], &[ProjectOp::Prompt]);
+    // The address is free again.
+    log.set(project(Q, "One again", "ONE", &["host-a"]));
     assert_eq!(
-        log.m.project_ops_between("host-a", "host-b"),
-        ops(&[ProjectOp::Message, ProjectOp::Prompt])
+        log.m.project_by_address("one").map(|p| p.id.as_str()),
+        Some(Q)
+    );
+    assert!(!log.m.project_removed(Q));
+    assert!(
+        !log.m.project_removed(R),
+        "an id never set was never removed"
     );
     log.assert_replays();
 }
 
+/// `remove_host` takes the host out of every live project at once, with no
+/// entry signed for it; a project left with no hosts stays live; a host
+/// added after its removal is in no project until a `project_set` lists it.
 #[test]
-fn remove_host_ends_membership() {
+fn remove_host_takes_the_host_out_of_every_project() {
     let mut log = Log::new();
     for host in ["host-a", "host-b", "host-c"] {
         log.add_host(host, 1);
     }
-    log.set("p", &["host-a", "host-b", "host-c"], &[ProjectOp::Launch]);
-    log.set("q", &["host-b", "host-c"], &[ProjectOp::Message]);
-    log.remove_host("host-c");
-    // Out of every project at once; the projects stay, as signed.
+    log.set(project(P, "One", "one", &["host-a", "host-b", "host-c"]));
+    log.set(project(Q, "Two", "two", &["host-c"]));
+    log.set(project(R, "Three", "three", &["host-a", "host-b"]));
+    let seq = log.m.head().seq;
+    let effects = log.remove_host("host-c");
+    assert_eq!(log.m.head().seq, seq + 1, "no entry but the remove_host");
+    assert!(effects.contains(&Effect::HostRemoved {
+        host_id: "host-c".into()
+    }));
+    assert_eq!(log.m.project(P).unwrap().hosts, ["host-a", "host-b"]);
+    assert!(log.m.project(Q).unwrap().hosts.is_empty());
+    assert_eq!(
+        ids(log.m.projects()),
+        [P, Q, R],
+        "a project with no hosts stays live"
+    );
     assert!(log.m.host_projects("host-c").is_empty());
-    assert_eq!(log.m.project_hosts("p"), ["host-a", "host-b"]);
-    assert_eq!(log.m.project_hosts("q"), ["host-b"]);
-    assert_eq!(
-        log.m.project("p").unwrap().hosts,
-        ["host-a", "host-b", "host-c"]
-    );
-    assert!(log.m.project_ops_between("host-a", "host-c").is_empty());
-    assert!(log.m.project_ops_between("host-b", "host-c").is_empty());
-    assert_eq!(
-        log.m.project_ops_between("host-a", "host-b"),
-        ops(&[ProjectOp::Launch])
-    );
-    assert_eq!(log.m.host_projects("host-b"), ["p", "q"]);
+    assert!(!log.m.may_message("host-a", "host-c"));
+    assert!(log.m.may_message("host-a", "host-b"));
     log.assert_replays();
-    // A project with one host left grants nothing, and is still in effect:
-    // it can be removed.
-    log.remove_host("host-b");
-    assert!(log.m.project_ops_between("host-a", "host-b").is_empty());
-    assert_eq!(log.m.host_projects("host-a"), ["p"]);
-    assert!(log.m.project_hosts("q").is_empty());
-    assert_eq!(log.m.projects().count(), 2);
+    // A removed host is no current host: no project may list it.
+    assert_eq!(
+        log.check(&project_set(project(Q, "Two", "two", &["host-c"]), T0).unwrap()),
+        Check::Invalid(Invalid::NotAHost)
+    );
+
+    // Added again: in no project until a set lists it.
+    log.add_host("host-c", 2);
+    assert!(log.m.host_projects("host-c").is_empty());
+    assert_eq!(log.m.project(P).unwrap().hosts, ["host-a", "host-b"]);
+    assert!(!log.m.may_message("host-a", "host-c"));
+    log.set(project(P, "One", "one", &["host-a", "host-c"]));
+    assert_eq!(ids(log.m.host_projects("host-c")), [P]);
+    assert!(log.m.may_message("host-a", "host-c"));
+    assert!(log.m.host_projects("host-b").iter().all(|p| p.id == R));
     log.assert_replays();
-    log.apply(project_remove("q", log.at).unwrap());
-    assert_eq!(log.m.projects().count(), 1);
 }
 
+/// An `add_host` of a current host at a higher generation (the host paired
+/// again) changes no project.
 #[test]
-fn readded_host_needs_new_project_set() {
+fn a_host_paired_again_keeps_its_projects() {
     let mut log = Log::new();
     log.add_host("host-a", 1);
     log.add_host("host-b", 1);
-    log.set("p", &["host-a", "host-b"], &EVERY_OP);
-    log.remove_host("host-b");
-    log.add_host("host-b", 2);
-    assert!(log.m.host("host-b").is_some());
-    // Current again, but no project counts it until one lists it anew.
-    assert!(log.m.host_projects("host-b").is_empty());
-    assert_eq!(log.m.project_hosts("p"), ["host-a"]);
-    assert!(log.m.project_ops_between("host-a", "host-b").is_empty());
-    log.assert_replays();
-    log.set("p", &["host-a", "host-b"], &EVERY_OP);
-    assert_eq!(log.m.host_projects("host-b"), ["p"]);
-    assert_eq!(
-        log.m.project_ops_between("host-a", "host-b"),
-        ops(&EVERY_OP)
-    );
+    log.set(project(P, "One", "one", &["host-a", "host-b"]));
+    log.set(project(Q, "Two", "two", &["host-a"]));
+    let before: Vec<Project> = log.m.projects().cloned().collect();
+    log.add_host("host-a", 2);
+    assert_eq!(log.m.host("host-a").unwrap().host_trust_gen, 2);
+    assert_eq!(log.m.projects().cloned().collect::<Vec<_>>(), before);
+    assert_eq!(ids(log.m.host_projects("host-a")), [P, Q]);
+    assert!(log.m.may_message("host-a", "host-b"));
     log.assert_replays();
 }
 
+/// designs/projects.md §6: two hosts may message each other when both are
+/// current hosts in one live project whose `messaging` is `true`.
 #[test]
-fn reverified_host_keeps_membership() {
+fn messaging_needs_one_live_project_with_messaging_holding_both() {
     let mut log = Log::new();
-    log.add_host("host-a", 1);
-    log.add_host("host-b", 1);
-    log.set(
-        "p",
-        &["host-a", "host-b"],
-        &[ProjectOp::Message, ProjectOp::Prompt],
-    );
-    // A newer add_host without a removal: `atem pair verify`.
-    log.add_host("host-b", 2);
-    assert_eq!(log.m.host("host-b").unwrap().host_trust_gen, 2);
-    assert_eq!(log.m.host_projects("host-b"), ["p"]);
-    assert_eq!(log.m.project_hosts("p"), ["host-a", "host-b"]);
-    assert_eq!(
-        log.m.project_ops_between("host-b", "host-a"),
-        ops(&[ProjectOp::Message, ProjectOp::Prompt])
-    );
-    log.assert_replays();
-}
-
-#[test]
-fn project_ops_between_is_union_of_current_projects() {
-    use ProjectOp::*;
-    let mut log = Log::new();
-    for host in ["host-a", "host-b", "host-c", "host-d"] {
+    for host in ["host-a", "host-b", "host-c"] {
         log.add_host(host, 1);
     }
-    log.set("p1", &["host-a", "host-b"], &[Launch]);
-    log.set("p2", &["host-a", "host-b", "host-c"], &[Message]);
-    log.set("p3", &["host-b", "host-c"], &[Message, Notify, Prompt]);
-    let between = |log: &Log, a: &str, b: &str| log.m.project_ops_between(a, b);
-    assert_eq!(between(&log, "host-a", "host-b"), ops(&[Launch, Message]));
-    // Both ways: every host it lists may send to every other one.
-    assert_eq!(between(&log, "host-b", "host-a"), ops(&[Launch, Message]));
-    assert_eq!(
-        between(&log, "host-b", "host-c"),
-        ops(&[Message, Notify, Prompt])
-    );
-    assert_eq!(between(&log, "host-a", "host-c"), ops(&[Message]));
-    // No project lists both; a host and itself; a host never added.
-    assert!(between(&log, "host-a", "host-d").is_empty());
-    assert!(between(&log, "host-a", "host-a").is_empty());
-    assert!(between(&log, "host-a", "host-z").is_empty());
-    assert_eq!(log.m.host_projects("host-b"), ["p1", "p2", "p3"]);
-    assert!(log.m.host_projects("host-d").is_empty());
-    assert_eq!(
-        log.m
-            .projects()
-            .map(|p| p.name.as_str())
-            .collect::<Vec<_>>(),
-        ["p1", "p2", "p3"]
-    );
-    // A removed project, a narrowed one.
-    log.apply(project_remove("p2", log.at).unwrap());
-    assert!(between(&log, "host-a", "host-c").is_empty());
-    assert_eq!(between(&log, "host-a", "host-b"), ops(&[Launch]));
-    log.set("p3", &["host-b", "host-c"], &[Prompt]);
-    assert_eq!(between(&log, "host-c", "host-b"), ops(&[Prompt]));
-    log.assert_replays();
-}
-
-#[test]
-fn unknown_field_and_null_refused() {
-    let project = || json!({"name": "p", "hosts": ["host-a", "host-b"], "ops": ["launch"]});
-    assert!(check_body(&project_body(project())).is_ok());
-    // An unknown field inside `project`, beside it, or another action's.
-    let mut extra = project();
-    extra["note"] = json!("x");
-    assert_eq!(
-        check_body(&project_body(extra)).map(|e| e.action),
-        Err(Invalid::UnknownField)
-    );
-    let mut beside = project_body(project());
-    beside["name"] = json!("p");
-    assert_eq!(
-        check_body(&beside).map(|e| e.action),
-        Err(Invalid::UnknownField)
-    );
-    assert_eq!(
-        check_body(&body(
-            json!({"action": "project_remove", "name": "p", "project": project()})
-        ))
-        .map(|e| e.action),
-        Err(Invalid::UnknownField)
-    );
-    assert_eq!(
-        check_body(&body(
-            json!({"action": "project_remove", "name": "p", "host_id": "host-a"})
-        ))
-        .map(|e| e.action),
-        Err(Invalid::UnknownField)
-    );
-    // Every field is required; none is `null`.
-    for field in ["name", "hosts", "ops"] {
-        let mut missing = project();
-        missing.as_object_mut().unwrap().remove(field);
-        assert!(
-            matches!(
-                check_body(&project_body(missing)).map(|e| e.action),
-                Err(Invalid::Malformed(_))
-            ),
-            "{field}"
-        );
-        let mut null = project();
-        null[field] = Value::Null;
-        assert_eq!(
-            parse_wire(project_body(null)).map(|e| e.action),
-            Err(Invalid::Malformed("null")),
-            "{field}"
-        );
-    }
-    assert_eq!(
-        parse_wire(project_body(Value::Null)).map(|e| e.action),
-        Err(Invalid::Malformed("null"))
-    );
-    assert_eq!(
-        parse_wire(body(json!({"action": "project_remove", "name": null}))).map(|e| e.action),
-        Err(Invalid::Malformed("null"))
-    );
-    assert!(matches!(
-        check_body(&body(json!({"action": "project_remove"}))).map(|e| e.action),
-        Err(Invalid::Malformed(_))
+    assert!(!log.m.may_message("host-a", "host-b"), "no project");
+    let quiet = Project {
+        messaging: false,
+        ..project(P, "Quiet", "quiet", &["host-a", "host-b"])
+    };
+    log.set(quiet.clone());
+    assert!(log.m.messaging_projects("host-a", "host-b").is_empty());
+    assert!(!log.m.may_message("host-a", "host-b"), "messaging is false");
+    // Two projects that each hold one of the two don't add up.
+    log.set(project(Q, "Loud", "loud", &["host-b", "host-c"]));
+    log.set(project(R, "Other", "other", &["host-a"]));
+    assert!(!log.m.may_message("host-a", "host-b"));
+    assert!(!log.m.may_message("host-a", "host-c"));
+    assert!(log.m.may_message("host-b", "host-c"));
+    assert!(log.m.may_message("host-c", "host-b"), "either way");
+    assert_eq!(ids(log.m.messaging_projects("host-c", "host-b")), [Q]);
+    // A host and itself are not two hosts; a host the list never held is
+    // in no project.
+    assert!(!log.m.may_message("host-b", "host-b"));
+    assert!(!log.m.may_message("host-b", "host-z"));
+    // Every project that holds both, by id.
+    log.set(project(
+        P,
+        "Quiet no more",
+        "quiet",
+        &["host-a", "host-b", "host-c"],
     ));
-    // Mistyped.
-    for (field, value) in [
-        ("name", json!(7)),
-        ("hosts", json!("host-a")),
-        ("ops", json!({"launch": true})),
-    ] {
-        let mut mistyped = project();
-        mistyped[field] = value;
-        assert!(check_body(&project_body(mistyped)).is_err(), "{field}");
-    }
-    assert!(check_body(&project_body(json!(["p"]))).is_err());
-    // Arrays only where a project's sets are.
-    assert_eq!(
-        check_body(&body(json!({"action": "project_remove", "name": ["p"]}))).map(|e| e.action),
-        Err(Invalid::ArrayNotCanonical)
-    );
+    assert_eq!(ids(log.m.messaging_projects("host-b", "host-c")), [P, Q]);
+    assert!(log.m.may_message("host-a", "host-b"));
+    // Switched off, left out, removed: each ends it.
+    log.set(quiet);
+    assert!(!log.m.may_message("host-a", "host-b"));
+    log.set(project(Q, "Loud", "loud", &["host-c"]));
+    assert!(!log.m.may_message("host-b", "host-c"));
+    log.set(project(Q, "Loud", "loud", &["host-b", "host-c"]));
+    log.remove(Q);
+    assert!(!log.m.may_message("host-b", "host-c"));
+    // A project with messaging may list a host that has no `host_enc_key`:
+    // none of these hosts has one.
+    assert!(log.m.host_enc_key("host-a").is_none());
+    log.assert_replays();
 }
 
 #[test]
 fn project_entries_need_a_native_manager() {
     let mut log = Log::new();
     log.add_host("host-a", 1);
-    log.add_host("host-b", 1);
     let mut phone_keys = SoftwareKeys::new();
     let phone = Member {
         device_id: "dev-phone".into(),
@@ -701,11 +702,14 @@ fn project_entries_need_a_native_manager() {
         },
     };
     log.apply(Action::Add { member: phone });
-    log.set("p", &["host-a", "host-b"], &[ProjectOp::Launch]);
-    // A native member without `manage`.
+    log.set(project(P, "One", "one", &["host-a"]));
+    // A native member without `manage`: R9.2's check, before the project's
+    // own (a set that also takes a live address and lists no current host,
+    // a removal of an id that names no project).
     for action in [
-        project_set("q", ["host-a", "host-b"], [ProjectOp::Launch], T0).unwrap(),
-        project_remove("p", T0).unwrap(),
+        project_set(project(Q, "Two", "one", &["host-z"]), T0).unwrap(),
+        project_remove(Q, T0).unwrap(),
+        project_remove(P, T0).unwrap(),
     ] {
         let body = log.m.draft("dev-phone", log.at, &action);
         let entry = sign_entry(&phone_keys, &auth(), body).unwrap();
@@ -716,71 +720,162 @@ fn project_entries_need_a_native_manager() {
         );
     }
     // The recovery key signs only `recovery_add`.
-    let mut by_kit = body(json!({"action": "project_remove", "name": "p"}));
-    by_kit["signer"] = json!("recovery");
-    assert_eq!(
-        check_body(&by_kit).map(|e| e.action),
-        Err(Invalid::RecoverySignerAction)
-    );
+    for mut by_kit in [remove_body(json!(P)), set_body(good_project())] {
+        by_kit["signer"] = json!("recovery");
+        assert_eq!(read(&by_kit), Err(Invalid::RecoverySignerAction));
+    }
 }
 
 #[test]
-fn draft_round_trips_through_check_body() {
+fn the_builders_make_what_the_verifier_reads() {
     let mut log = Log::new();
     log.add_host("host-a", 1);
     log.add_host("host-b", 1);
-    let set = project_set("astation", ["host-a", "host-b"], EVERY_OP, T0).unwrap();
+    // `hosts` is a set: any order, duplicates collapse.
+    let set = project_set(
+        Project {
+            repos_hash: Some(Hash32([0xab; 32])),
+            ..project(
+                P,
+                "Truck and Genie",
+                "truck-genie",
+                &["host-b", "host-a", "host-b"],
+            )
+        },
+        T0,
+    )
+    .unwrap();
     let body = log.m.draft("dev-mac", T0, &set);
-    // The design's example body (II.2.2), field for field.
+    // The design's example body (designs/projects.md §2), field for field.
     assert_eq!(body["action"], "project_set");
-    assert_eq!(
-        body["project"],
-        json!({"name": "astation", "hosts": ["host-a", "host-b"],
-               "ops": ["launch", "message", "notify", "prompt"]})
-    );
-    assert_eq!(check_body(&body).unwrap().action, set);
+    assert_eq!(body["project"], good_project());
+    assert_eq!(read(&body).unwrap(), set);
     let entry = log.sign(&set).unwrap();
     assert_eq!(entry.action, set);
     assert_eq!(entry.subject(), None);
     // As received: the signed wire bytes parse back to the same entry.
     let again = Entry::parse_bytes(entry.object().to_json().to_string().as_bytes()).unwrap();
     assert_eq!(again, entry);
+    // A hand-built action out of order fails at signing, as the verifier
+    // would refuse it.
+    let unsorted = Action::ProjectSet {
+        project: project(P, "n", "a", &["host-b", "host-a"]),
+    };
+    assert_eq!(log.sign(&unsorted), Err(Invalid::ArrayNotCanonical));
+    // The builder refuses what the verifier's reading would.
+    for bad in [
+        project("not-an-id", "n", "a", &[]),
+        project(P, "", "a", &[]),
+        project(P, "n", "astation", &[]),
+        project(P, "n", "a", &["host/a"]),
+    ] {
+        assert_eq!(
+            project_set(bad.clone(), T0),
+            Err(Invalid::BadProject),
+            "{bad:?}"
+        );
+    }
 
-    let remove = project_remove("astation", T0).unwrap();
+    let remove = project_remove(P, T0).unwrap();
     assert_eq!(
         remove,
         Action::ProjectRemove {
-            name: "astation".into()
+            project_id: P.into()
         }
     );
     let body = log.m.draft("dev-mac", T0, &remove);
     assert_eq!(body["action"], "project_remove");
-    assert_eq!(body["name"], "astation");
-    assert_eq!(check_body(&body).unwrap().action, remove);
+    assert_eq!(body["project_id"], P);
+    assert_eq!(read(&body).unwrap(), remove);
+    assert_eq!(project_remove("one", T0), Err(Invalid::BadProject));
     assert_eq!(set.name(), "project_set");
     assert_eq!(remove.name(), "project_remove");
     assert!(!set.is_pending_type() && !remove.is_pending_type());
 }
 
+/// The address a manager's app makes from a name, against the list's live
+/// projects.
 #[test]
-fn check_change_counts_capacity_only() {
+fn an_address_is_made_from_a_name_against_the_list() {
     let mut log = Log::new();
-    for host in hosts(MAX_HOSTS) {
-        log.add_host(&host, 1);
+    assert_eq!(log.m.project_address("Truck and Genie"), "Truck-and-Genie");
+    log.set(project(P, "Truck and Genie", "truck-and-genie", &[]));
+    assert_eq!(
+        log.m.project_address("Truck and Genie"),
+        "Truck-and-Genie-2"
+    );
+    log.set(project(Q, "Truck and Genie", "Truck-and-Genie-2", &[]));
+    assert_eq!(
+        log.m.project_address("truck  and  genie"),
+        "truck-and-genie-3"
+    );
+    // A removed project's address is free again.
+    log.remove(P);
+    assert_eq!(log.m.project_address("Truck and Genie"), "Truck-and-Genie");
+    // `astation` is reserved; a name that keeps no character is `project`.
+    assert_eq!(log.m.project_address("Astation"), "Astation-2");
+    assert_eq!(log.m.project_address("卡车"), "project");
+    // What it makes is an address the verifier takes.
+    for name in ["Truck and Genie", "astation", "卡车", "", &"x".repeat(300)] {
+        let address = log.m.project_address(name);
+        let made = project(R, "n", &address, &[]);
+        assert_eq!(
+            log.check(&project_set(made, T0).unwrap()),
+            Check::Valid,
+            "{name:?} gave {address:?}"
+        );
     }
-    let pair = || hosts(2);
-    let set = project_set("p", pair(), [ProjectOp::Launch], log.at).unwrap();
+    let none: [&str; 0] = [];
+    assert_eq!(address_from_name("a/b", none), "a-b");
+}
+
+#[test]
+fn check_change_knows_the_project_limit() {
+    let mut log = Log::new();
+    for n in 0..MAX_HOSTS {
+        log.add_host(&format!("host-{n:02}"), 1);
+    }
+    let set = project_set(project(P, "One", "one", &["host-00", "host-01"]), log.at).unwrap();
     // Hosts full: a project adds no host.
     assert_eq!(check_change(&log.m, &set, log.at), Ok(()));
     log.apply(set.clone());
-    // Never paced: the same project again at once, a narrowing, a widening,
-    // a removal.
-    let wider = project_set("p", hosts(3), EVERY_OP, log.at).unwrap();
-    let remove = project_remove("p", log.at).unwrap();
+    // Never paced: the same project again at once, another state, a
+    // removal.
+    let wider = project_set(
+        project(P, "One", "one", &["host-00", "host-01", "host-02"]),
+        log.at,
+    )
+    .unwrap();
+    let remove = project_remove(P, log.at).unwrap();
     for action in [&set, &wider, &remove] {
         assert_eq!(check_change(&log.m, action, log.at), Ok(()), "{action:?}");
         assert_eq!(check_change(&log.m, action, 0), Ok(()), "{action:?}");
     }
+    // 64 live projects: no set of an id that isn't live; a live project's
+    // change and a removal still fit.
+    for n in 1..MAX_PROJECTS {
+        log.set(project(
+            &filler_id(n),
+            "Filler",
+            &format!("filler-{n}"),
+            &[],
+        ));
+    }
+    let another = project_set(project(Q, "Two", "two", &[]), log.at).unwrap();
+    assert_eq!(
+        check_change(&log.m, &another, log.at),
+        Err(ChangeRefusal::ProjectsFull)
+    );
+    assert_eq!(
+        log.check(&another),
+        Check::Invalid(Invalid::TooManyProjects),
+        "what the verifier would say"
+    );
+    for action in [&set, &wider, &remove] {
+        assert_eq!(check_change(&log.m, action, log.at), Ok(()), "{action:?}");
+    }
+    log.remove(&filler_id(1));
+    assert_eq!(check_change(&log.m, &another, log.at), Ok(()));
     // A full log: no entry at all.
     let phone = {
         let mut keys = SoftwareKeys::new();
@@ -809,7 +904,7 @@ fn check_change_counts_capacity_only() {
         let entry = parse_wire(log.m.draft("dev-mac", log.at, &action)).unwrap();
         log.m.append_unchecked_for_tests(entry, &now(log.at));
     }
-    for action in [&set, &wider, &remove] {
+    for action in [&set, &wider, &remove, &another] {
         assert_eq!(
             check_change(&log.m, action, log.at),
             Err(ChangeRefusal::LogFull),
@@ -818,29 +913,32 @@ fn check_change_counts_capacity_only() {
     }
 }
 
-/// The list as of each entry (`Membership::prefixes`, delegated host-work
-/// design II.8: a project entry judged on the list as it was then) is the
-/// list `verify_chain` derives from that prefix of the entries, with the
-/// same genesis pin and clock: its projects, the hosts they list, the hosts
-/// and their standing as senders, at every position, read forward once.
+/// The list as of each entry (`Membership::prefixes`; designs/projects.md
+/// §10: each host acts on what its own committed list says, entry by
+/// entry) is the list `verify_chain` derives from that prefix of the
+/// entries, with the same genesis pin and clock: its projects, the hosts in
+/// them and who may message whom, at every position, read forward once.
 #[test]
 fn the_list_as_of_each_entry_is_the_verified_prefix() {
     let mut log = Log::new();
     for host in ["host-a", "host-b", "host-c"] {
         log.add_host(host, 1);
     }
-    log.set("p", &["host-a", "host-b"], &EVERY_OP);
-    log.set("p", &["host-a", "host-b"], &[ProjectOp::Message]);
-    log.set("p", &["host-a", "host-b"], &EVERY_OP);
-    log.set("q", &["host-a", "host-c"], &[ProjectOp::Message]);
-    log.apply(project_remove("q", log.at).unwrap());
-    log.set("q", &["host-a", "host-c"], &[ProjectOp::Launch]);
-    log.apply(host_sender_revoke("host-b", true, log.at).unwrap());
-    log.apply(host_sender_readmit("host-b", log.at).unwrap());
+    log.set(project(P, "One", "one", &["host-a", "host-b"]));
+    log.set(Project {
+        messaging: false,
+        ..project(P, "One", "one", &["host-a", "host-b"])
+    });
+    log.set(project(P, "One", "uno", &["host-a", "host-b"]));
+    log.set(project(Q, "Two", "two", &["host-a", "host-c"]));
+    log.remove(Q);
+    log.set(project(R, "Three", "two", &["host-a", "host-c"]));
     log.remove_host("host-c");
     log.add_host("host-c", 2);
-    log.set("q", &["host-a", "host-c"], &EVERY_OP);
+    log.add_host("host-b", 2);
+    log.set(project(R, "Three", "two", &["host-a", "host-c"]));
     let head = log.m.head().seq;
+    let hosts = ["host-a", "host-b", "host-c", "host-z"];
     let mut prefixes = log.m.prefixes();
     for seq in 1..=head {
         let len = usize::try_from(seq).unwrap();
@@ -855,29 +953,41 @@ fn the_list_as_of_each_entry_is_the_verified_prefix() {
         let view = prefixes.as_of(seq).unwrap();
         let then = &fresh.membership;
         assert_eq!(view.head(), then.head());
-        let projects: Vec<&str> = then.projects().map(|p| p.name.as_str()).collect();
-        for name in ["p", "q", "r"] {
-            assert_eq!(view.project(name), then.project(name), "{name} as of {seq}");
-            assert_eq!(view.project_hosts(name), then.project_hosts(name));
+        assert_eq!(
+            view.projects().collect::<Vec<_>>(),
+            then.projects().collect::<Vec<_>>(),
+            "as of {seq}"
+        );
+        for id in [P, Q, R] {
+            assert_eq!(view.project(id), then.project(id), "{id} as of {seq}");
+            assert_eq!(view.project_removed(id), then.project_removed(id));
         }
-        assert!(projects.iter().all(|name| view.project(name).is_some()));
-        for host in ["host-a", "host-b", "host-c", "host-z"] {
+        for address in ["one", "uno", "two"] {
+            assert_eq!(
+                view.project_by_address(address),
+                then.project_by_address(address)
+            );
+        }
+        for host in hosts {
             assert_eq!(view.host(host), then.host(host), "{host} as of {seq}");
             assert_eq!(view.host_projects(host), then.host_projects(host));
-            assert_eq!(
-                view.host_sender_state(host),
-                then.host_sender_state(host),
-                "{host} as of {seq}"
-            );
             assert_eq!(
                 view.host_membership_epoch(host),
                 then.host_membership_epoch(host)
             );
+            for other in hosts {
+                assert_eq!(
+                    view.messaging_projects(host, other),
+                    then.messaging_projects(host, other),
+                    "{host} and {other} as of {seq}"
+                );
+                assert_eq!(view.may_message(host, other), then.may_message(host, other));
+            }
         }
     }
     let last = prefixes.as_of(head).unwrap();
     assert_eq!(last.head(), log.m.head());
-    assert_eq!(last.project("q"), log.m.project("q"));
+    assert_eq!(last.project(R), log.m.project(R));
     assert!(prefixes.as_of(head - 1).is_none(), "never backwards");
     assert!(prefixes.as_of(head + 1).is_none());
 }

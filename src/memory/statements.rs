@@ -9,11 +9,10 @@ use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
+use crate::memory::encoding::{dec, read_u64};
 #[cfg(test)]
-use crate::memory::encoding::u64_field;
-use crate::memory::encoding::{dec, enc, read_u64};
+use crate::memory::encoding::{enc, u64_field};
 
 /// A statement as it travels: its exact encoded bytes and a 64-byte `r ‖ s`
 /// signature, both base64.
@@ -115,15 +114,18 @@ impl DeviceVerified {
     }
 }
 
+/// The `sealed_hash` of a sealed key (tests seal them as a manager does).
+#[cfg(test)]
 pub fn sealed_hash(encapped: &[u8], ciphertext: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
     Sha256::digest(enc(&[encapped, ciphertext])).into()
 }
 
 // `atem-unlock-request-v1`, `SHA-256` of its exact bytes and the seal's
 // `atem-unlock-info-v1`: the shared core's one definition (plan ruling O29;
 // e2e-encryption.md "Unlock custody (#234)"), which every custodian reads.
-// Step 2a's bytes are unchanged (kat_tests.rs). The reader is strict: a
-// ticket must be empty until build step 7.
+// Step 2a's bytes are unchanged (kat_tests.rs). The reader is strict: the
+// ticket is always empty.
 pub use atem_client::custody::unlock::UnlockRequest;
 #[cfg(test)]
 pub use atem_client::custody::unlock::{request_hash as unlock_request_hash, unlock_info};
@@ -305,7 +307,7 @@ mod tests {
         assert_eq!(UnlockRequest::parse(&bytes).unwrap(), request);
         assert_eq!(
             unlock_request_hash(&bytes).0,
-            <[u8; 32]>::from(Sha256::digest(&bytes))
+            <[u8; 32]>::from(<sha2::Sha256 as sha2::Digest>::digest(&bytes))
         );
         assert_ne!(
             unlock_info("acct", "dev", "0a1b2c3d", &[4; 32]),

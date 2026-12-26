@@ -257,8 +257,9 @@ impl Profile {
     }
 
     /// The agent's environment under `mode` (from [`Profile::auth_mode`]):
-    /// [`Profile::env`], with the provider key names removed for `oauth`,
-    /// and the check the mode leaves. `none` is exactly [`Profile::env`].
+    /// the profile's own (`Profile::env_with`), with the provider key names
+    /// removed for `oauth`, and the check the mode leaves. `none` is exactly
+    /// the profile's own.
     pub fn launch_env(&self, mode: AuthMode) -> Result<ModeEnv> {
         self.launch_env_with(mode, |name| std::env::var(name).ok())
     }
@@ -321,7 +322,8 @@ fn holds_key(env: &LaunchEnv) -> bool {
 }
 
 /// What is wrong with a profile's `auth`, `model` and `models`, if
-/// anything (`Config::validate` names the profile).
+/// anything (the loader, `host_work::Config::load`, names the profile and
+/// skips it).
 pub(super) fn profile_problem(p: &Profile) -> Option<String> {
     if let Some(auth) = &p.auth {
         if auth.is_empty() || auth.len() > 4 {
@@ -452,7 +454,8 @@ const CODEX_VALUE_FLAGS: &[&str] = &[
 ];
 
 /// The first of `args` (Codex's, in order) a `credentials` launch refuses,
-/// as words for a message: `--` (Atem's own arguments go last, and after it
+/// as words for a message (a flag's own name, never an argument's text):
+/// `--` (Atem's own arguments go last, and after it
 /// Codex would read them as its prompt), `-c`/`--config` (`-cK=V`,
 /// `--config=K=V`),
 /// `-p`/`--profile` (`-pNAME`, `--profile=NAME`), `--oss`,
@@ -503,7 +506,8 @@ pub fn codex_args_refused(args: &[String]) -> Option<String> {
             && arg
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
-        return word.then(|| format!("the subcommand `{arg}`"));
+        // Named, never shown: an argument can hold a secret.
+        return word.then(|| "a subcommand (a word that is no option's value)".to_string());
     }
     None
 }

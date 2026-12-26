@@ -419,61 +419,37 @@ fn unavailable_selected_relay_has_no_direct_or_default_fallback() {
     assert!(!log.contains("token-1"));
 }
 
-/// A selection an older build saved (`{offer, direct_blocked}`, the host
-/// policy's fields, removed) is dropped at the runtime's first connect,
-/// with one runtime.log line, and the host connects (here, locally, with
-/// no list pinned). A selection of this build's shape that doesn't read
-/// still fails closed: no connect at all.
+/// A selection that doesn't read fails closed: no connect at all.
 #[test]
-fn an_older_builds_selection_is_dropped_and_a_damaged_one_fails_closed() {
-    for older in [true, false] {
-        let sandbox = Sandbox::new();
-        support::profile::write_pairing(&sandbox.config(), ASTATION, 1);
-        let path = sandbox.config().join("pairing/station_route.json");
-        let offer = json!({
-            "request": {
-                "id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
-                "context": {"astation_id": ASTATION, "atem_id": "atem-test",
-                    "binding_id": "binding-1", "host_trust_gen": 1,
-                    "session_id": "session-1", "host_device_id": null,
-                    "account_id": null, "genesis_hash": null},
-                "route_revision": 0,
-            },
-            "relay_url": "https://station-dev.agora.build",
-            "proof": "A".repeat(43),
-        });
-        let file = if older {
-            let mut offer = offer;
-            offer["request"]["policy_revision"] = json!(0);
-            offer["relay_only"] = json!(true);
-            json!({"offer": offer, "direct_blocked": true})
-        } else {
-            // This build's shape, damaged: its proof lost.
-            let mut offer = offer;
-            offer.as_object_mut().unwrap().remove("proof");
-            json!({"offer": offer})
-        };
-        std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
-        let (source, fallback) = (FakeAstation::start(), FakeAstation::start());
-        let mut runtime = start(&sandbox, &source, &fallback);
-        let connected = within_secs(if older { 30 } else { 3 }, || {
-            source
-                .events
-                .try_iter()
-                .any(|e| matches!(e, Event::Authenticated(_)))
-        });
-        assert_eq!(connected, older, "older {older}");
-        assert!(runtime.0.try_wait().unwrap().is_none());
-        assert_eq!(path.exists(), !older, "older {older}");
-        assert!(fallback.events.try_recv().is_err(), "older {older}");
-        let log = std::fs::read_to_string(sandbox.dir.path().join("runtime.log")).unwrap();
-        assert_eq!(
-            log.matches("the selected Station an older build saved")
-                .count(),
-            usize::from(older),
-            "{log}"
-        );
-    }
+fn a_damaged_selection_fails_closed() {
+    let sandbox = Sandbox::new();
+    support::profile::write_pairing(&sandbox.config(), ASTATION, 1);
+    let path = sandbox.config().join("pairing/station_route.json");
+    // Its proof lost.
+    let file = json!({"offer": {
+        "request": {
+            "id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+            "context": {"astation_id": ASTATION, "atem_id": "atem-test",
+                "binding_id": "binding-1", "host_trust_gen": 1,
+                "session_id": "session-1", "host_device_id": null,
+                "account_id": null, "genesis_hash": null},
+            "route_revision": 0,
+        },
+        "relay_url": "https://station-dev.agora.build",
+    }});
+    std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+    let (source, fallback) = (FakeAstation::start(), FakeAstation::start());
+    let mut runtime = start(&sandbox, &source, &fallback);
+    let connected = within_secs(3, || {
+        source
+            .events
+            .try_iter()
+            .any(|e| matches!(e, Event::Authenticated(_)))
+    });
+    assert!(!connected);
+    assert!(runtime.0.try_wait().unwrap().is_none());
+    assert!(path.exists());
+    assert!(fallback.events.try_recv().is_err());
 }
 
 /// Whether `f` holds within `secs` (polled every 50 ms).
@@ -742,7 +718,7 @@ fn fake_station_speaks_only_the_shared_builders() {
         origin: FS_ORIGIN.into(),
         feed_id: feed_id.clone(),
         cursor: 2,
-        results: vec![AckResult::Record {
+        results: vec![AckResult {
             record_id: revoke_id,
             effects: vec![
                 effect(EffectKind::Revocation, ApplicationResult::Applied),
@@ -1057,7 +1033,7 @@ fn fake_station_reset_mints_a_feed_and_snapshots_each_principals_state() {
     // ones; its revoke as it is.
     for (anew, old) in [(&snapshot[0], &cover), (&snapshot[1], &hold)] {
         assert_eq!(anew.action(), old.action());
-        assert_eq!(anew.feed(), Some((FS_ORIGIN, new_feed.as_str())));
+        assert_eq!(anew.feed(), (FS_ORIGIN, new_feed.as_str()));
         assert_ne!(anew.record_id(), old.record_id());
         assert!(anew.issued_at() > old.issued_at());
         assert_eq!(anew.signer(), &ControlSigner::Principal);
@@ -1079,23 +1055,22 @@ fn fake_station_reset_mints_a_feed_and_snapshots_each_principals_state() {
             feed_seq,
         })
     };
-    let seq = log.log.head().seq;
     let (mut fresh, mut seen) = (ControlState::new(&log.log), ControlState::new(&log.log));
     for (n, rec) in [&cover, &hold, &revoke].into_iter().enumerate() {
         seen = seen
-            .apply(rec, &log.log, at(&old_feed, n as u64 + 1), seq)
+            .apply(rec, &log.log, at(&old_feed, n as u64 + 1))
             .next;
     }
     for (n, rec) in snapshot.iter().enumerate() {
         let pos = at(&new_feed, n as u64 + 1);
-        let applied = fresh.apply(rec, &log.log, pos.clone(), seq);
+        let applied = fresh.apply(rec, &log.log, pos.clone());
         assert_eq!(
             applied.applied.record_result,
             ApplicationResult::Applied,
             "{n}"
         );
         fresh = applied.next;
-        let again = seen.apply(rec, &log.log, pos, seq);
+        let again = seen.apply(rec, &log.log, pos);
         assert_eq!(
             again.applied.record_result,
             ApplicationResult::Duplicate,

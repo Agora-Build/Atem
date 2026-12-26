@@ -1,5 +1,4 @@
 //! Runs the real `atem runtime` binary on a temp HOME and runtime dir.
-#![cfg(unix)]
 // Only the profile fixtures (a sealed pairing record), not the whole
 // sandbox, whose own tests run in the binaries that use it.
 #[path = "support/profile.rs"]
@@ -243,6 +242,7 @@ fn a_stop_while_the_journal_lock_waits_exits_at_once() {
         .tempdir_in("/tmp")
         .unwrap();
     let (home, run) = (dir.path().join("home"), dir.path().join("run"));
+    profile::mark(&home.join(".config/atem"));
     let journal = home.join(".config/atem/runtime/journal");
     std::fs::DirBuilder::new()
         .recursive(true)
@@ -315,6 +315,7 @@ fn an_unreadable_pairing_record_never_tries_the_local_astation() {
         std::fs::create_dir_all(&run).unwrap();
         std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
         let config = home.join(".config").join("atem");
+        profile::mark(&config);
         let pairing = config.join("pairing");
         std::fs::create_dir_all(&pairing).unwrap();
         std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o700)).unwrap();

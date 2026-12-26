@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use atem_client::{KeyId, KeyProvider as _, SoftwareKeys};
 use atem_client_ffi::AtemError;
+use atem_client_ffi::items::item_status_info;
 use atem_client_ffi::log::MembershipLog;
 use atem_client_ffi::provider::{AppKeyProvider, ProviderError};
 use atem_client_ffi::push::{
@@ -169,7 +170,6 @@ fn every_task_hint_verifies_and_opens_for_its_sender_only() {
             )
         );
         assert_eq!(code(hint.approval().unwrap_err()), "malformed");
-        assert_eq!(code(hint.alert().unwrap_err()), "malformed");
         let entry: Value = serde_json::from_str(&hint.ack_json()).unwrap();
         assert_eq!(entry, *ack);
         entries.push(hint.ack_json());
@@ -186,8 +186,8 @@ fn every_task_hint_verifies_and_opens_for_its_sender_only() {
         assert_eq!(sealed_hash, s(&d["sealed_hash"]));
         let HintContent::TaskStatus {
             task_id,
-            state,
-            detail,
+            status,
+            reason,
         } = hint
             .open(keys.clone(), format!("{device_id}/enc"), device_id.clone())
             .unwrap()
@@ -195,7 +195,11 @@ fn every_task_hint_verifies_and_opens_for_its_sender_only() {
             panic!("a task_status hint's content");
         };
         assert_eq!(
-            json!({"detail": detail, "state": state, "task_id": task_id}),
+            json!({
+                "detail": reason.map(|r| r.text).unwrap_or_default(),
+                "state": item_status_info(status).name,
+                "task_id": task_id,
+            }),
             d["facts"]
         );
         let other = if device_id == "dev-mac" {
@@ -238,7 +242,7 @@ fn every_refused_task_hint_gives_its_code() {
     let log = log_l();
     let hints = f["task_status"].as_array().unwrap();
     let cases = f["task_status_invalid"].as_array().unwrap();
-    assert!(cases.len() >= 30, "{}", cases.len());
+    assert!(cases.len() >= 29, "{}", cases.len());
     for c in cases {
         let at = u(&c["now"]);
         for field in ["client", "relay"] {
@@ -353,19 +357,7 @@ fn each_kind_reads_as_its_own() {
     .unwrap();
     assert!(matches!(open.state(), HintStateInfo::Open { .. }));
     assert_eq!(code(open.task().unwrap_err()), "malformed");
-    let alert = verify_push_hint(
-        f["outcome_unknown"][0].to_string(),
-        log.clone(),
-        now,
-        PushVerifier::Client,
-    )
-    .unwrap();
-    assert!(matches!(
-        alert.state(),
-        HintStateInfo::OutcomeUnknown { .. }
-    ));
-    assert_eq!(code(alert.task().unwrap_err()), "malformed");
-    // An unknown kind is still the alert verifier's `malformed`.
+    // An unknown kind is `malformed`.
     let mut other: Value = f["task_status"][0].clone();
     other["body"]["kind"] = json!("task_settled");
     assert_eq!(

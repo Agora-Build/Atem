@@ -1,15 +1,19 @@
 // The shared r9 vectors (designs/protocol/fixtures/r9-vectors-*.json), the
 // host-work prompt-framing vectors (fixtures/host-work/prompt-framing-v1.json,
 // framing-size-v1.json), the host-work request, result_id, answers, reply
-// result, routes result and workspace result vectors
-// (fixtures/host-work/requests-v1.json) and the session descriptor vectors
+// result and workspace result vectors
+// (fixtures/host-work/requests-v1.json), the item vectors
+// (fixtures/host-work/items-v1.json) and the session descriptor vectors
 // (fixtures/session/descriptors-v1.json), the identity vectors
 // (fixtures/session/identity-v1.json), the account Credentials vectors
-// (fixtures/credentials/credentials-v1.json), the unlock custody vectors
+// (fixtures/credentials/credentials-v1.json), the host lock vectors
+// (fixtures/credentials/host-lock-v1.json), the credential request vectors
+// (fixtures/credentials/cred-requests-v1.json), the unlock custody vectors
 // (fixtures/custody/custody-v1.json), the K rotation v2 vectors
-// (fixtures/keys/keys-v1.json) and the project repos document vectors
-// (fixtures/projects/project-repos-v1.json) run through the WASM binding
-// under Node. Usage:
+// (fixtures/keys/keys-v1.json), the project repos document vectors
+// (fixtures/projects/project-repos-v1.json) and the memory, skill and vault
+// row vectors (fixtures/rows/rows-v1.json) run through the WASM binding under
+// Node. Usage:
 //   node conformance.mjs <wasm-bindgen nodejs pkg dir> <fixtures dir>
 // The same checks run through Kotlin (bindings/kotlin/Conformance.kt) and
 // Swift (bindings/swift/Tests/…/ConformanceTests.swift).
@@ -45,6 +49,10 @@ function eq(a, b, what = "") {
   const sb = typeof b === "string" ? b : str(b);
   if (sa !== sb) throw new Error(`${what} expected ${sb} got ${sa}`);
 }
+// Equal whatever order their object keys are in.
+const sorted = (v) =>
+  Array.isArray(v) ? v.map(sorted) : v && typeof v === "object" ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sorted(v[k])])) : v;
+const same = (a, b, what) => eq(str(sorted(a)), str(sorted(b)), what);
 function throwsCode(f, code) {
   try {
     f();
@@ -120,11 +128,15 @@ check("log L verifies to its head", () => eq(logL().head(), { seq: mlog.head.seq
 check("every entry: jcs, signing input, entry_hash", () => {
   for (const v of [...mlog.log, ...mlog.others]) {
     if (v.label === "K7_current_no_kit_sig") continue;
-    // A set out of order: the signed-object parse itself refuses it.
-    if (v.reason === "array_not_canonical") {
-      throwsCode(() => m.signedObjectInfo(str(v.entry)), "array_not_canonical");
+    // A set out of order, a body over the size cap: the signed-object parse
+    // itself refuses it.
+    if (v.reason === "array_not_canonical" || v.reason === "too_large") {
+      throwsCode(() => m.signedObjectInfo(str(v.entry)), v.reason);
       continue;
     }
+    // An entry of an action this verifier doesn't know is read by the log
+    // alone (designs/projects.md §8).
+    if (v.hold !== undefined) continue;
     const info = m.signedObjectInfo(str(v.entry));
     if (v.jcs !== undefined) eq(info.bodyJcs, v.jcs, `${v.label} jcs`);
     if (v.signing_input_hex !== undefined) eq(hex(info.signingInput), v.signing_input_hex, `${v.label} input`);
@@ -181,12 +193,16 @@ check("a recovery_add waits 24 h on the verifier's clock", () => {
 // during the account's recovery and waiting for it, host_waits_for_recovery
 // with the recovery's entryHash and when it takes effect on the host's
 // clock (effectiveAt), apart from this device's own wait_for_recovery; a
-// record the connection wouldn't read throws malformed.
+// busy carrying unknown_action is a host held at an entry of an action its
+// verifier doesn't know (designs/projects.md §8), host_needs_update with
+// the entry's seq and action; a record the connection wouldn't read throws
+// malformed.
 const heldTail = load("r9-vectors-held-tail");
-check("hello refusals: the next step, a waiting host's recovery among them", () => {
+check("hello refusals: the next step, a waiting host's recovery and a host that needs an update among them", () => {
   const refusals = heldTail.hello_refusals;
-  eq(refusals.length, 12);
+  eq(refusals.length, 20);
   let waits = 0;
+  let updates = 0;
   for (const c of refusals) {
     if (c.next === null) {
       throwsCode(() => m.refusedNextStep(str(c.error)), "malformed");
@@ -196,10 +212,13 @@ check("hello refusals: the next step, a waiting host's recovery among them", () 
     if ("entry_hash" in c.next) want.entryHash = c.next.entry_hash;
     if ("effective_at" in c.next) want.effectiveAt = c.next.effective_at;
     if ("need_before" in c.next) want.needBefore = c.next.need_before;
+    if ("seq" in c.next) want.seq = c.next.seq;
+    if ("action" in c.next) want.action = c.next.action;
     if (want.type === "host_waits_for_recovery") waits++;
-    eq(m.refusedNextStep(str(c.error)), want, c.case);
+    if (want.type === "host_needs_update") updates++;
+    same(m.refusedNextStep(str(c.error)), want, c.case);
   }
-  eq(waits, 2);
+  eq([waits, updates], [2, 3]);
 });
 check("the log's durable snapshot restores against the app's anchors", () => {
   const log = logL();
@@ -307,9 +326,9 @@ check("service builders: add, set_roles, renewal, narrowing (§R9.6)", () => {
   const day = 86400000;
   const svcKey = unhex(keys["svc-discord"].auth.pub_hex);
   // E5's member, rebuilt from its parts in another order: the vector's bytes.
-  const shuffled = { hosts: svc.scope.hosts, projects: [...svc.scope.projects].reverse(), ops: ["prompt", "interrupt"] };
+  const shuffled = { hosts: svc.scope.hosts, ops: [...svc.scope.ops].reverse().filter((op) => op !== "view") };
   eq(m.serviceAddAction("svc-discord", "ed25519", svcKey, shuffled, svc.expires_at, at), m.canonicalJson(str({ action: "add", member: svc })));
-  eq(log.serviceGrant("svc-discord"), { scope: { hosts: svc.scope.hosts, projects: svc.scope.projects, sessions: null, ops: svc.scope.ops }, expiresAt: svc.expires_at });
+  eq(log.serviceGrant("svc-discord"), { scope: { hosts: svc.scope.hosts, projects: null, sessions: null, ops: svc.scope.ops }, expiresAt: svc.expires_at });
   eq(log.serviceGrant("dev-phone") ?? null, null);
   const newSvc = m.serviceAddAction("svc-new", "ed25519", svcKey, { hosts: ["host-a"], ops: ["prompt"], sessions: ["ses-bbbbbbbbbbbb", "ses-aaaaaaaaaaaa"] }, at + 3600000, at);
   eq(JSON.parse(newSvc).member.scope, { hosts: ["host-a"], ops: ["prompt", "view"], sessions: ["ses-aaaaaaaaaaaa", "ses-bbbbbbbbbbbb"] });
@@ -348,53 +367,70 @@ check("service key fingerprint r9_svc (atem-client vectors)", () => {
 // The host's own vector (src/memory/account_keys.rs H1_VECTOR): h1. of
 // "github.com/agora/atem" under K = [7; 32], kid 0123abcd.
 const H1_VECTOR = "h1.0123abcd.777eda018c9c9736a84728e10308571167773f209924bf052477a1283cfd7cb6";
-check("project keys and hashes (§R9.6)", () => {
-  eq(m.projectKeyOfRemote("git@github.com:Agora-Build/Atem.git"), "github.com/agora-build/atem");
-  eq(m.projectKeyOfRemote("https://user:tok@github.com/Agora-Build/Atem.git/"), "github.com/agora-build/atem");
-  eq(m.projectKeyOfRemote("file:///srv/repo.git") ?? null, null);
-  eq(m.localProjectKey("Scratch"), "local:Scratch");
-  eq(hex(m.projectHashInput("github.com/agora/atem")), hex(utf8("github.com/agora/atem")));
-  eq(m.projectHash({ kid: "0123abcd", k: new Uint8Array(32).fill(7) }, "github.com/agora/atem"), H1_VECTOR);
-  const mac = createHmac("sha256", Buffer.alloc(32, 7)).update(m.projectHashInput("github.com/agora/atem")).digest();
-  eq(m.projectHashFromMac("0123abcd", new Uint8Array(mac)), H1_VECTOR);
-  throwsCode(() => m.projectHashFromMac("01.23", new Uint8Array(mac)), "malformed");
-  throwsCode(() => m.projectHashFromMac("0123abcd", new Uint8Array(31)), "malformed");
-  eq(m.isProjectHash(byLabel.E5.entry.body.member.scope.projects[0]), true);
-  eq(m.isProjectHash("h1.0123abcd.zz"), false);
+check("repo keys and their keyed hashes", () => {
+  eq(m.repoKeyOfRemote("git@github.com:Agora-Build/Atem.git"), "github.com/agora-build/atem");
+  eq(m.repoKeyOfRemote("https://user:tok@github.com/Agora-Build/Atem.git/"), "github.com/agora-build/atem");
+  eq(m.repoKeyOfRemote("file:///srv/repo.git") ?? null, null);
+  eq(m.localFolderKey("Scratch"), "local:Scratch");
+  eq(hex(m.repoKeyHashInput("github.com/agora/atem")), hex(utf8("github.com/agora/atem")));
+  eq(m.repoKeyHash({ kid: "0123abcd", k: new Uint8Array(32).fill(7) }, "github.com/agora/atem"), H1_VECTOR);
+  const mac = createHmac("sha256", Buffer.alloc(32, 7)).update(m.repoKeyHashInput("github.com/agora/atem")).digest();
+  eq(m.repoKeyHashFromMac("0123abcd", new Uint8Array(mac)), H1_VECTOR);
+  throwsCode(() => m.repoKeyHashFromMac("01.23", new Uint8Array(mac)), "malformed");
+  throwsCode(() => m.repoKeyHashFromMac("0123abcd", new Uint8Array(31)), "malformed");
+  eq(m.isRepoKeyHash(H1_VECTOR), true);
+  eq(m.isRepoKeyHash("h1.0123abcd.zz"), false);
 });
 
-// ----------------------------------- delegated host work: device-list actions
-// The vectors of `others` that follow a `chain` on log L (P*, EK*, HS*): a
-// valid one carries `expect`, the state a verifier derives after it (read
-// here through the log's queries); a refused one `valid: false` and `reason`
-// (`evaluate` stops with it at index 0; a body the signed-object parse
-// refuses, `array_not_canonical`, never reaches the log: `evaluate` throws).
-// `project_set`, `project_remove`, `host_sender_revoke`,
-// `host_sender_readmit` and `host_enc_key` are also rebuilt by their
-// builders, byte for byte, where a builder can write the body.
-const FIVE = ["project_set", "project_remove", "host_sender_revoke", "host_sender_readmit", "host_enc_key"];
-const delegated = mlog.others.filter((v) => v.chain !== undefined);
-const sorted = (v) =>
-  Array.isArray(v) ? v.map(sorted) : v && typeof v === "object" ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sorted(v[k])])) : v;
-const same = (a, b, what) => eq(str(sorted(a)), str(sorted(b)), what);
+// ------------------------- the device list: projects, a host's encryption key
+// The vectors of `others` that follow a `chain` on log L (P*, F*, H*, SV*,
+// U*, EK*; designs/projects.md): a valid one may carry `expect`, the state
+// a verifier derives after it (read here through the log's queries: the
+// live projects, the removed ones, the hosts that may message each other, a
+// host's machine proof and its encryption keys); a held one `hold`, the
+// entry of an action this verifier doesn't know that the list is held at
+// (`evaluate` and `extend` stop there, `unknownAction` says where); a
+// refused one `valid: false` and `reason` (`evaluate` stops with it at
+// index 0; a body the signed-object parse refuses, `array_not_canonical`
+// or `too_large`, never reaches the log: `evaluate` throws). `project_set`,
+// `project_remove` and `host_enc_key` are also rebuilt by their builders,
+// byte for byte, where a builder can write the body.
+const BUILT = ["project_set", "project_remove", "host_enc_key"];
+// The projects the P* vectors use.
+const PROJECTS = ["3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3", "8b1d4c7e-2a6f-4e39-b05d-71c8e3f9a4d2", "c5e2a1f8-93b4-4d07-8a6e-0f4b7d2c9e15"];
+const chained = mlog.others.filter((v) => v.chain !== undefined);
 const logAfter = (chain) => {
   const log = logL();
-  eq(log.extend(chain.map(entry), NOW).stop, null, `chain ${chain}`);
+  // A carriage holds at most 64 entries.
+  for (let i = 0; i < chain.length; i += 32) eq(log.extend(chain.slice(i, i + 32).map(entry), NOW).stop, null, `chain ${chain}`);
   return log;
 };
 const hostKeyName = (hostId, gen) => (gen === 1 ? hostId : `${hostId}-gen-${gen}`);
 const encKeyOf = (k) => ({ alg: k.alg, raw: b64u(k.pub) });
+const pubOut = (raw) => Buffer.from(raw).toString("base64url");
+const idsOf = (projects) => projects.map((p) => p.id);
+// A project as the vectors' `expect` states it.
+const projectOut = (p) => {
+  const out = { name: p.name, address: p.address, hosts: p.hosts, messaging: p.messaging };
+  if (p.reposHash !== null) out.repos_hash = p.reposHash;
+  return out;
+};
+// What the vectors' `expect` writes down, read through the queries.
 const stateOf = (log) => {
-  const state = { hosts: {}, projects: {}, host_senders: {}, host_enc_keys: {} };
-  const keyOut = (k) => ({ enc_kid: k.encKid, pub: Buffer.from(k.key.raw).toString("base64url"), seq: k.seq, host_trust_gen: k.hostTrustGen });
+  const state = { hosts: {}, projects: {}, removed_projects: [], messaging: [], host_enc_keys: {} };
+  const machines = {};
+  const keyOut = (k) => ({ enc_kid: k.encKid, pub: pubOut(k.key.raw), seq: k.seq, host_trust_gen: k.hostTrustGen });
   for (const id of ["host-a", "host-b"]) {
     const host = log.host(id);
-    if (host) state.hosts[id] = host.hostTrustGen;
-    const sender = log.hostSenderState(id);
     const epoch = log.hostMembershipEpoch(id) ?? null;
-    if (sender) {
-      state.host_senders[id] = { state: sender.type, seq: sender.type === "authorized" ? sender.generation : sender.seq };
-      if (epoch !== null) state.host_senders[id].membership_epoch = epoch;
+    if (host) {
+      state.hosts[id] = host.hostTrustGen;
+      if (epoch === null) throw new Error(`${id}: a host without a membership epoch`);
+      if (host.machine) {
+        machines[id] = { kind: host.machine.kind };
+        if (host.machine.key) machines[id].key = { alg: host.machine.key.alg, pub: pubOut(host.machine.key.raw) };
+        if (host.machine.value !== null) machines[id].value = host.machine.value;
+      }
     } else eq(epoch, null, `${id} epoch without an add_host`);
     const keysOf = log.hostEncKey(id);
     if (keysOf) {
@@ -402,24 +438,59 @@ const stateOf = (log) => {
       if (keysOf.previous) state.host_enc_keys[id].previous = { ...keyOut(keysOf.previous.key), retired: keysOf.previous.retired, replaced_at_seq: keysOf.previous.replacedAtSeq };
     }
   }
-  for (const p of log.projects()) state.projects[p.name] = { hosts: p.hosts, members: p.members, ops: p.ops };
+  for (const p of log.projects()) state.projects[p.id] = projectOut(p);
+  state.removed_projects = PROJECTS.filter((id) => log.projectRemoved(id));
+  const granted = idsOf(log.messagingProjects("host-a", "host-b"));
+  if (granted.length > 0) state.messaging = [{ hosts: ["host-a", "host-b"], projects: granted }];
+  if (Object.keys(machines).length > 0) state.machines = machines;
   return state;
 };
-const opsBetween = (expect, a, b) => {
-  if (a === b) return [];
-  const ops = new Set();
-  for (const p of Object.values(expect.projects)) if (p.members.includes(a) && p.members.includes(b)) for (const op of p.ops) ops.add(op);
-  return [...ops].sort();
-};
-check("device-list actions: the queries read every vector's expect, refusals carry their reason", () => {
+check("device list: the queries read every vector's expect, refusals carry their reason, a held list says where it is held", () => {
   let valid = 0;
+  let stated = 0;
   let refused = 0;
-  for (const v of delegated) {
+  let thrown = 0;
+  let held = 0;
+  for (const v of chained) {
     const log = logAfter(v.chain);
+    const before = log.head();
+    if (v.hold !== undefined) {
+      held++;
+      const stop = { type: "unknown_action", index: 0, seq: v.hold.seq, action: v.hold.action };
+      // A look changes nothing; an extend remembers where it stopped.
+      const looked = log.evaluate([entry(v.label)], NOW);
+      same(looked.stop, stop, v.label);
+      eq(looked.appended, 0, v.label);
+      eq(log.unknownAction(), null, v.label);
+      const r = log.extend([entry(v.label)], NOW);
+      same(r.stop, stop, v.label);
+      eq(r.appended, 0, v.label);
+      eq(log.head(), before, `${v.label}: nothing committed`);
+      eq(log.frozen(), null, `${v.label}: nothing frozen`);
+      same(log.unknownAction(), v.hold, v.label);
+      same(log.snapshot().unknownAction(), v.hold, v.label);
+      // The whole chain read at once: the entries before it, and the hold.
+      const read = m.MembershipLog.verify(ACCOUNT, GENESIS, [...L, ...v.chain.map(entry), entry(v.label)], NOW);
+      eq(read.head(), before, v.label);
+      same(read.unknownAction(), v.hold, v.label);
+      continue;
+    }
     if (v.valid === false) {
       refused++;
-      if (v.reason === "array_not_canonical") throwsCode(() => log.evaluate([entry(v.label)], NOW), v.reason);
-      else eq(log.evaluate([entry(v.label)], NOW).stop, { type: "invalid", index: 0, code: v.reason }, v.label);
+      let r = null;
+      try {
+        r = log.evaluate([entry(v.label)], NOW);
+      } catch (e) {
+        // The parse refuses it before the log sees it: `evaluate` throws
+        // that code, nothing is carried.
+        if (e.code !== v.reason || !["array_not_canonical", "too_large"].includes(v.reason)) throw new Error(`${v.label}: ${e.kind}/${e.code}/${e.detail}`);
+        thrown++;
+      }
+      if (r !== null) {
+        eq(r.stop, { type: "invalid", index: 0, code: v.reason }, v.label);
+        eq(r.appended, 0, v.label);
+      }
+      eq(log.unknownAction(), null, `${v.label}: no hold`);
       continue;
     }
     valid++;
@@ -427,43 +498,115 @@ check("device-list actions: the queries read every vector's expect, refusals car
     eq(r.stop, null, v.label);
     eq(r.appended, 1, v.label);
     eq(r.head.hash, v.entry_hash, v.label);
+    eq(log.unknownAction(), null, v.label);
+    if (v.expect === undefined) continue;
+    stated++;
     same(stateOf(log), v.expect, v.label);
-    for (const [a, b] of [["host-a", "host-b"], ["host-b", "host-a"], ["host-a", "host-a"]]) eq(log.projectOpsBetween(a, b), opsBetween(v.expect, a, b), `${v.label} ${a} ${b}`);
-    for (const id of ["host-a", "host-b"]) eq(log.hostProjects(id), Object.entries(v.expect.projects).filter(([, p]) => p.members.includes(id)).map(([name]) => name).sort(), `${v.label} ${id}`);
+    const granted = v.expect.messaging.length > 0 ? v.expect.messaging[0].projects : [];
+    for (const [a, b] of [["host-a", "host-b"], ["host-b", "host-a"]]) {
+      eq(idsOf(log.messagingProjects(a, b)), granted, `${v.label} ${a} ${b}`);
+      eq(log.mayMessage(a, b), granted.length > 0, `${v.label} ${a} ${b}`);
+    }
+    // A host and itself are not two hosts.
+    eq(log.mayMessage("host-a", "host-a"), false, v.label);
+    eq(log.messagingProjects("host-a", "host-a"), [], v.label);
+    for (const id of ["host-a", "host-b"]) eq(idsOf(log.hostProjects(id)), Object.entries(v.expect.projects).filter(([, p]) => p.hosts.includes(id)).map(([pid]) => pid).sort(), `${v.label} ${id}`);
+    for (const p of log.projects()) {
+      same(log.project(p.id), p, v.label);
+      same(log.projectByAddress(p.address.toUpperCase()), p, `${v.label}: an address is compared ignoring ASCII case`);
+      eq(log.projectRemoved(p.id), false, v.label);
+    }
+    for (const id of v.expect.removed_projects) eq(log.project(id), null, v.label);
   }
-  if (valid < 34 || refused < 35) throw new Error(`${valid} valid, ${refused} refused`);
+  eq(held, 3);
+  // The sets out of order of the actions this verifier knows, and the body
+  // over the size cap.
+  eq(thrown, 5);
+  if (valid < 100 || stated < 29 || refused < 87) throw new Error(`${valid} valid (${stated} with expect), ${refused} refused`);
 });
+check("device list: a carriage commits up to an unknown action and stops there; the hold ends when the head moves; one that doesn't hold is refused", () => {
+  const log = logL();
+  const r = log.extend(["P7_add_host_b", "P8_set", "U9_hold"].map(entry), NOW);
+  eq(r.appended, 2);
+  same(r.stop, { type: "unknown_action", index: 2, seq: 9, action: "project_archive" });
+  eq(log.head().seq, 8);
+  same(log.unknownAction(), { seq: 9, action: "project_archive" });
+  // The entries before it count: the project is live.
+  eq(log.projects().length, 1);
+  // Nothing behind the held entry is read.
+  const again = log.extend(["U9_hold", "P9_second"].map(entry), NOW);
+  eq(again.appended, 0);
+  eq(log.head().seq, 8);
+  // Another entry at that seq this verifier knows moves the head: the hold
+  // it remembered names no next entry any more.
+  const moved = log.extend([entry("P9_second")], NOW);
+  eq(moved.appended, 1);
+  eq(moved.stop, null);
+  eq(log.unknownAction(), null);
+  // An unknown action that doesn't hold (not one past the head) refuses the
+  // chain it is read in, and a carriage whole.
+  const e = throwsCode(() => m.MembershipLog.verify(ACCOUNT, GENESIS, [...L, entry("U7_wrong_seq")], NOW), "malformed");
+  eq(e.kind, "membership");
+  eq(e.index, 6);
+  const fresh = logL();
+  const refused = fresh.extend(["P7_add_host_b", "U7_wrong_seq"].map(entry), NOW);
+  eq(refused.appended, 0);
+  eq(refused.stop, { type: "invalid", index: 1, code: "malformed" });
+  eq(fresh.head().seq, 6);
+  eq(fresh.unknownAction(), null);
+});
+// The project a `project_set` body carries, when every field has the type
+// the builder takes (`null` for a body no caller of the builder can
+// express: a field missing or of another type).
+const projectOf = (project) => {
+  if (project === null || typeof project !== "object" || Array.isArray(project)) return null;
+  const { id, name, address, hosts, messaging, repos_hash: reposHash } = project;
+  if (typeof id !== "string" || typeof name !== "string" || typeof address !== "string" || typeof messaging !== "boolean") return null;
+  if (!Array.isArray(hosts) || !hosts.every((h) => typeof h === "string")) return null;
+  if (reposHash !== undefined && typeof reposHash !== "string") return null;
+  return reposHash === undefined ? { id, name, address, hosts, messaging } : { id, name, address, hosts, messaging, reposHash };
+};
 const buildAction = (body) => {
   const at = body.signed_at;
   switch (body.action) {
-    case "project_set": return m.projectSetAction(body.project.name, body.project.hosts, body.project.ops, at);
-    case "project_remove": return m.projectRemoveAction(body.name, at);
-    case "host_sender_revoke": return m.hostSenderRevokeAction(body.host_id, body.interrupt_running, at);
-    case "host_sender_readmit": return m.hostSenderReadmitAction(body.host_id, at);
+    case "project_set": return m.projectSetAction(projectOf(body.project), at);
+    case "project_remove": return m.projectRemoveAction(body.project_id, at);
     case "host_enc_key": return m.hostEncKeyAction(body.host_id, body.host_trust_gen, body.enc_key.alg, b64u(body.enc_key.pub), body.enc_sig, body.retire_previous === true, at);
     default: throw new Error(body.action);
   }
 };
 // A body no builder writes: another signer's entry (a builder's action is
 // drafted for the signer that asks), or a shape outside the builders' inputs
-// (`retire_previous: false`, a revoke without `interrupt_running`, a field
+// (`retire_previous: false`, a field of another type or missing, a field
 // the action doesn't have, a set out of order).
 const unbuildable = (v) =>
   v.entry.body.signer !== "dev-mac" ||
   v.entry.body.retire_previous === false ||
-  (v.entry.body.action === "host_sender_revoke" && typeof v.entry.body.interrupt_running !== "boolean") ||
+  (v.entry.body.action === "project_set" && projectOf(v.entry.body.project) === null) ||
+  (v.entry.body.action === "project_remove" && typeof v.entry.body.project_id !== "string") ||
   v.reason === "unknown_field" ||
   v.reason === "array_not_canonical";
-const ADVICE = ["already_revoked", "not_revoked", "enc_key_reused"];
-check("device-list actions: the builders reproduce the vectors; check_change advises on a redundant revoke or readmit and a reused key; change_advisories on an early second rotation", () => {
+const UNBUILT = [
+  "P9_bad_before_signer", "P11_signer_before_removed", "P8_id_missing", "P8_name_number", "P8_hosts_missing", "P8_messaging_missing",
+  "P8_messaging_string", "P8_project_string", "P8_hosts_unsorted", "P8_hosts_duplicate", "P8_unknown_field", "P9_remove_with_project",
+  "P9_set_by_service", "P9_set_by_recovery", "P9_set_by_phone", "EK8_retire_false",
+];
+check("device list: the builders reproduce the vectors; check_change advises on a new project beside 64 live ones and a reused key; change_advisories on an early second rotation", () => {
   let built = 0;
+  let refusedByBuilder = 0;
+  let full = 0;
   let advised = 0;
-  for (const v of delegated.filter((x) => FIVE.includes(x.entry.body.action))) {
+  const unbuilt = [];
+  for (const v of chained.filter((x) => BUILT.includes(x.entry.body.action))) {
     const body = v.entry.body;
-    if (unbuildable(v)) continue;
+    if (unbuildable(v)) {
+      unbuilt.push(v.label);
+      continue;
+    }
     // A shape the verifier refuses by itself is the builder's refusal too.
     if (["bad_project", "malformed", "wrong_alg"].includes(v.reason)) {
       throwsCode(() => buildAction(body), v.reason);
+      refusedByBuilder++;
       continue;
     }
     const log = logAfter(v.chain);
@@ -471,7 +614,11 @@ check("device-list actions: the builders reproduce the vectors; check_change adv
     built++;
     eq(log.draftEntry("dev-mac", body.signed_at, action), v.jcs, v.label);
     const advice = log.checkChange(action, body.signed_at);
-    eq(advice, ADVICE.includes(v.reason) ? { type: v.reason } : null, `${v.label} check_change`);
+    // A project that isn't live, beside 64 live ones.
+    const newAtTheLimit = body.action === "project_set" && log.projects().length === 64 && log.project(body.project.id) === null;
+    if (newAtTheLimit) full++;
+    eq(advice, newAtTheLimit ? { type: "projects_full" } : v.reason === "enc_key_reused" ? { type: "enc_key_reused" } : null, `${v.label} check_change`);
+    if (v.reason === "too_many_projects") eq(advice, { type: "projects_full" }, v.label);
     // change_advisories: check_change's refusal, else previous_key_window
     // for a host_enc_key of a host whose previous key isn't retired and was
     // replaced by an entry signed less than 24 h before.
@@ -482,25 +629,105 @@ check("device-list actions: the builders reproduce the vectors; check_change adv
     eq(log.changeAdvisories(action, body.signed_at), { refusal: advice, advisories: window }, `${v.label} change_advisories`);
     advised += window.length;
   }
-  if (built < 38) throw new Error(`${built} built`);
+  // A new project beside 64: the one the verifier refuses for it, and the
+  // one it refuses for its address first; one that follows a removal is let
+  // through.
+  eq(full, 2);
+  // Every vector of the three actions reproduces through its builder, but
+  // those no builder writes and the shapes the builder itself refuses.
+  eq(unbuilt, UNBUILT);
+  if (built < 100 || refusedByBuilder < 20) throw new Error(`${built} built, ${refusedByBuilder} refused by the builder`);
   if (advised < 1) throw new Error(`${advised} advised`);
 });
-check("device-list actions: shapes the verifier refuses by itself", () => {
-  const two = ["host-a", "host-b"];
-  throwsCode(() => m.projectSetAction("astation", two, ["deploy"], 1), "bad_project");
-  throwsCode(() => m.projectSetAction("astation", two, [], 1), "bad_project");
-  throwsCode(() => m.projectSetAction("astation", ["host-a"], ["message"], 1), "bad_project");
-  throwsCode(() => m.projectSetAction("Astation", two, ["message"], 1), "bad_project");
-  throwsCode(() => m.projectSetAction("astation", two, ["notify", "prompt"], 1), "bad_project");
-  throwsCode(() => m.projectRemoveAction("Bad Name", 1), "bad_project");
-  throwsCode(() => m.hostSenderRevokeAction("Not an id", false, 1), "malformed");
-  throwsCode(() => m.hostSenderReadmitAction("", 1), "malformed");
+check("device list: shapes the verifier refuses by itself", () => {
+  const good = () => ({ id: PROJECTS[0], name: "Atem", address: "atem", hosts: ["host-b", "host-a", "host-b"], messaging: true });
+  // A project's hosts are a set, in any order.
+  const built = `{"action":"project_set","project":{"address":"atem","hosts":["host-a","host-b"],"id":"${PROJECTS[0]}","messaging":true,"name":"Atem"}}`;
+  eq(m.projectSetAction(good(), 1), built);
+  eq(m.projectSetAction({ ...good(), reposHash: null }, 1), built, "no repos");
+  const edits = [
+    (p) => (p.id = p.id.toUpperCase()),
+    (p) => (p.id = "atem"),
+    (p) => (p.name = ""),
+    (p) => (p.name = "a\nb"),
+    (p) => (p.address = "astation"),
+    (p) => (p.address = "AStation"),
+    (p) => (p.address = "a_b"),
+    (p) => (p.hosts = ["Not an id"]),
+    (p) => (p.reposHash = "AB".repeat(32)),
+    (p) => (p.reposHash = "ab".repeat(31)),
+  ];
+  for (const [i, edit] of edits.entries()) {
+    const project = good();
+    edit(project);
+    const e = throwsCode(() => m.projectSetAction(project, 1), "bad_project");
+    eq(e.code, "membership_invalid", `edit ${i}`);
+  }
+  // A project is exactly its fields.
+  throwsCode(() => m.projectSetAction({ ...good(), ops: ["message"] }, 1), "malformed");
+  throwsCode(() => m.projectSetAction({ ...good(), messaging: "true" }, 1), "malformed");
+  throwsCode(() => m.projectSetAction("atem", 1), "malformed");
+  throwsCode(() => m.projectRemoveAction("atem", 1), "bad_project");
+  throwsCode(() => m.projectRemoveAction(PROJECTS[0].toUpperCase(), 1), "bad_project");
+  eq(m.projectRemoveAction(PROJECTS[0], 1), `{"action":"project_remove","project_id":"${PROJECTS[0]}"}`);
   const ek = byLabel.EK7_set.entry.body;
   throwsCode(() => m.hostEncKeyAction("host-a", 1, "ed25519", unhex(keys["host-a"].host_key.pub_hex), ek.enc_sig, false, 1), "wrong_alg");
   throwsCode(() => m.hostEncKeyAction("host-a", 1, "x25519", b64u(ek.enc_key.pub), "AAAA", false, 1), "malformed");
   throwsCode(() => m.hostEncKeyAction("host-a", 1, "x25519", b64u(ek.enc_key.pub), `${ek.enc_sig}=`, false, 1), "malformed");
 });
-check("device-list actions: verifyHostEncSig binds every field of a host's enc_sig", () => {
+// The address an app gives a project (designs/projects.md §2; the vectors'
+// `addresses`): through the export, and the log's own form, which passes
+// its live projects' addresses.
+check("device list: an address is made from a name", () => {
+  if (mlog.addresses.length < 18) throw new Error(`${mlog.addresses.length} cases`);
+  for (const c of mlog.addresses) eq(m.projectAddressFromName(c.name, c.taken), c.address, str(c.name));
+  // P8_set's project has the address `atem`.
+  const log = logAfter(["P7_add_host_b", "P8_set"]);
+  eq(log.projectAddress("Atem"), "Atem-2");
+  eq(log.projectAddress("Truck and Genie"), "Truck-and-Genie");
+  eq(log.projectAddress("Atem"), m.projectAddressFromName("Atem", ["atem"]));
+});
+// A service scope's `projects` are project ids (the SV7* vectors): the
+// builder writes their bodies and refuses what the verifier refuses, and the
+// log reads the grant back.
+check("device list: a service scope lists project ids", () => {
+  let built = 0;
+  let refused = 0;
+  for (const v of chained.filter((x) => x.label.startsWith("SV7_"))) {
+    // A set out of order: the builder sorts what it is given.
+    if (v.reason === "array_not_canonical") continue;
+    const body = v.entry.body;
+    const scope = { hosts: body.scope.hosts, ops: body.scope.ops };
+    if (body.scope.projects !== undefined) scope.projects = body.scope.projects;
+    if (body.scope.sessions !== undefined) scope.sessions = body.scope.sessions;
+    if (v.reason !== undefined) {
+      refused++;
+      throwsCode(() => m.serviceSetRolesAction(body.device_id, scope, body.expires_at, body.signed_at), v.reason);
+      continue;
+    }
+    built++;
+    const log = logL();
+    eq(log.draftEntry("dev-mac", body.signed_at, m.serviceSetRolesAction(body.device_id, scope, body.expires_at, body.signed_at)), v.jcs, v.label);
+    eq(log.extend([entry(v.label)], NOW).stop, null, v.label);
+    eq(log.serviceGrant("svc-discord").scope, { hosts: scope.hosts, projects: scope.projects ?? null, sessions: scope.sessions ?? null, ops: scope.ops }, v.label);
+  }
+  eq([built, refused], [3, 5]);
+});
+// What a host replays from an entry: its effects.
+check("device list: the effects name a project set or removed and a host's key", () => {
+  const effects = (label) => {
+    const r = logAfter(byLabel[label].chain).evaluate([entry(label)], NOW);
+    eq(r.stop, null, label);
+    return r.effects.map((e) => str(sorted(e)));
+  };
+  const has = (label, effect) => {
+    if (!effects(label).includes(str(sorted(effect)))) throw new Error(`${label}: ${effects(label)}`);
+  };
+  has("P8_set", { type: "project_set", projectId: PROJECTS[0] });
+  has("P10_remove", { type: "project_removed", projectId: PROJECTS[0] });
+  has("EK9_rotate_retire", { type: "host_enc_key_set", hostId: "host-a", retirePrevious: true });
+});
+check("device list: verifyHostEncSig binds every field of a host's enc_sig", () => {
   const ek = byLabel.EK7_set.entry.body;
   const hostA = ["ed25519", unhex(keys["host-a"].host_key.pub_hex)];
   const verify = (host, account, genesis, hostId, gen, key, sig) => m.verifyHostEncSig(...host, account, genesis, hostId, gen, key.alg, key.raw, sig);
@@ -522,7 +749,7 @@ check("device-list actions: verifyHostEncSig binds every field of a host's enc_s
   for (const gen of [-1, 1.5, 2 ** 53]) eq(verify(hostA, ACCOUNT, GENESIS, "host-a", gen, key, ek.enc_sig), false, `generation ${gen}`);
   // Every enc_sig of the vectors whose binding fields parse (they carry
   // enc_sig_input_hex) verifies under the host key of its generation, but the bad one.
-  for (const v of delegated.filter((x) => x.enc_sig_input_hex !== undefined)) {
+  for (const v of chained.filter((x) => x.enc_sig_input_hex !== undefined)) {
     const b = v.entry.body;
     const host = ["ed25519", unhex(keys[hostKeyName(b.host_id, b.host_trust_gen)].host_key.pub_hex)];
     eq(verify(host, ACCOUNT, GENESIS, b.host_id, b.host_trust_gen, encKeyOf(b.enc_key), b.enc_sig), v.reason !== "bad_enc_sig", v.label);
@@ -532,32 +759,33 @@ check("device-list actions: verifyHostEncSig binds every field of a host's enc_s
 // -------------------------------------------- the verifier's own inventory
 // r9-vectors-delegated-wire's `verifier`: what this binding's verifier
 // reports about itself (session-v1 R9.2 "How a verifier reports itself";
-// Atem's proposal, for Astation's agreement): version 2, the sixteen
-// actions, sorted by bytes, each once; every action the
-// membership-log vectors sign is one of them.
+// Atem's proposal, for Astation's agreement): version 3, the fourteen
+// actions, sorted by bytes, each once; every action the membership-log
+// vectors sign is one of them, but the unknown action of the U* vectors.
 const wireShapes = load("r9-vectors-delegated-wire");
 check("verifier inventory: version and known actions (R9.2)", () => {
   const ours = m.verifierInventory();
   same(ours, wireShapes.verifier, "this binding's verifier");
-  eq(ours.version, 2);
-  eq(ours.actions.length, 16);
+  eq(ours.version, 3);
+  eq(ours.actions.length, 14);
   const bytes = (s) => Buffer.from(s, "utf8");
   for (let i = 1; i < ours.actions.length; i++) {
     if (Buffer.compare(bytes(ours.actions[i - 1]), bytes(ours.actions[i])) >= 0) throw new Error(`not sorted at ${ours.actions[i]}`);
   }
+  const unknown = ["project_archive", "Project-Archive"];
   for (const v of [...mlog.log, ...mlog.others]) {
-    if (!ours.actions.includes(v.entry.body.action)) throw new Error(`${v.label}: ${v.entry.body.action} isn't listed`);
+    const action = v.entry.body.action;
+    if (ours.actions.includes(action) === unknown.includes(action)) throw new Error(`${v.label}: ${action}`);
   }
-  for (const a of FIVE) if (!ours.actions.includes(a)) throw new Error(`${a} isn't listed`);
+  for (const a of BUILT) if (!ours.actions.includes(a)) throw new Error(`${a} isn't listed`);
 });
 
-// ---------------------------- the signing gate's requirement of each body
-// r9-vectors-required-verifier (session-v1 R9.2 "How the signing gate uses
-// it"; Atem's proposal, for Astation's agreement): each unsigned body's
-// requirement, or its refusal as membership/membership_invalid with the
-// case's reason.
+// ---------------------------- the device check's requirement of each body
+// r9-vectors-required-verifier (session-v1 R9.2 "The device check's
+// helper"; designs/projects.md §9): each unsigned body's requirement, or its
+// refusal as membership/membership_invalid with the case's reason.
 const requirements = load("r9-vectors-required-verifier").cases;
-check("required verifier: the cases", () => eq(requirements.length, 56));
+check("required verifier: the cases", () => eq(requirements.length, 58));
 for (const value of requirements) {
   check(`required verifier: ${value.label}`, () => {
     if (value.reject) {
@@ -867,7 +1095,7 @@ check("signer report: the synchronous signer, with a software key", () => {
   store.insertP256("dev-mac/auth", unhex(keys["dev-mac"].auth.secret_hex));
   const log = srepLog(c);
   const sign = (key) => m.signSignerReport(store, log, str(c.challenge), c.signer, c.slot, c.station, srepJournal(c), key, c.now_ms);
-  const records = ["phone_revoke", "phone_interrupt", "phone_host_interrupt"].map((l) => m.canonicalJson(str(srep.records.find((r) => r.label === l).record)));
+  const records = ["phone_revoke", "phone_interrupt", "phone_plain_revoke"].map((l) => m.canonicalJson(str(srep.records.find((r) => r.label === l).record)));
   const roster = srepJournal(c).processes;
   const v = m.verifySignerReport(log, sign(c.key), str(c.challenge), records, roster, c.now_ms);
   eq(v.process, m.verifierReportProcess(), "process");
@@ -1031,31 +1259,31 @@ const ctl = load("r9-vectors-host-work-control");
 // service_add, SO7), resolved by label in their chains as L's are.
 for (const e of ctl.entries) byLabel[e.label] = e;
 const ctlByLabel = Object.fromEntries(ctl.records.map((r) => [r.label, r]));
-const CONTROL_FIELDS = ["type", "v", "account_id", "genesis_hash", "origin", "feed_id", "principal", "principal_key", "signer", "action", "interrupt_running", "revoke_seq", "record_id", "issued_at", "about"];
-// The typed body of a record's body JSON (null: a field the body doesn't have).
+const CONTROL_FIELDS = ["type", "v", "account_id", "genesis_hash", "origin", "feed_id", "principal", "principal_key", "signer", "action", "interrupt_running", "record_id", "issued_at", "about"];
+// The typed body of a record's body JSON (null for a body it can't express:
+// a field the body doesn't have, or one it requires missing).
 const controlBodyOf = (b) => {
   if (!Object.keys(b).every((k) => CONTROL_FIELDS.includes(k))) return null;
-  const opt = (v) => (v === undefined ? null : v);
+  if ([b.origin, b.feed_id, b.principal_key, b.about.integration_id].some((v) => typeof v !== "string")) return null;
   return {
     accountId: b.account_id,
     genesisHash: b.genesis_hash,
-    origin: opt(b.origin),
-    feedId: opt(b.feed_id),
+    origin: b.origin,
+    feedId: b.feed_id,
     principal: b.principal,
-    principalKey: opt(b.principal_key),
+    principalKey: b.principal_key,
     signer: b.signer,
     action: b.action,
-    interruptRunning: opt(b.interrupt_running),
-    revokeSeq: opt(b.revoke_seq),
+    interruptRunning: b.interrupt_running === undefined ? null : b.interrupt_running,
     recordId: b.record_id,
     issuedAt: b.issued_at,
-    integrationId: opt(b.about.integration_id),
+    integrationId: b.about.integration_id,
     by: b.about.by,
   };
 };
-// A test key by name: a member's auth key, or a host's host_key.
+// A test key by name: a member's auth key.
 const testKey = (name) => {
-  const k = keys[name].auth ?? keys[name].host_key;
+  const k = keys[name].auth;
   return { alg: k.alg, pub: unhex(k.pub_hex), secret: unhex(k.secret_hex) };
 };
 const verdictOf = (chain, got) => {
@@ -1101,10 +1329,13 @@ check("control records: every record parses and verifies on its chains as the ve
 });
 check("control records: the builders reproduce every record; a body the parse refuses is refused", () => {
   let built = 0;
+  const unbuilt = [];
   for (const r of ctl.records) {
     const body = controlBodyOf(r.record.body);
     if (body === null) {
-      eq(r.parse_error, "unknown_field", r.label);
+      // An unknown field, or no feed or integration.
+      if (!["unknown_field", "malformed"].includes(r.parse_error)) throw new Error(`${r.label}: ${r.parse_error}`);
+      unbuilt.push(r.label);
       continue;
     }
     const key = testKey(r.signed_with);
@@ -1128,6 +1359,7 @@ check("control records: the builders reproduce every record; a body the parse re
     built++;
   }
   if (built < 44) throw new Error(`${built} built`);
+  eq(unbuilt, ["P3_no_feed", "P4_unknown_field", "P6_no_integration_id"]);
   // A field the body doesn't name (here snake_case) is refused, never dropped.
   throwsCode(() => m.controlRecordSigningInput({ ...controlBodyOf(ctl.records[0].record.body), feed_id: "x" }), "malformed");
 });
@@ -1155,7 +1387,7 @@ check("control records: every sequence's per-effect results, standing and state 
     let state = q.initial === undefined ? new m.ControlStateHandle(logL()) : m.ControlStateHandle.fromJson(logL(), m.canonicalJson(str(q.initial)));
     q.steps.forEach((step, i) => {
       const principal = ctlByLabel[step.record].record.body.principal;
-      const t = state.apply(str(ctlByLabel[step.record].record), logAfter(step.chain), ctlPos(step.pos), step.host_applied_seq);
+      const t = state.apply(str(ctlByLabel[step.record].record), logAfter(step.chain), ctlPos(step.pos));
       const got = t.applied;
       same(controlAppliedOut(got), step.expect, `${q.label} step ${i + 1}`);
       same(controlStandingOf(t.next.standing(principal)), step.standing, `${q.label} step ${i + 1} standing`);
@@ -1179,33 +1411,36 @@ check("control records: every sequence's per-effect results, standing and state 
   throwsCode(() => m.ControlStateHandle.fromJson(logL(), "["), "malformed");
 });
 check("control records: a state's parts per principal load in any order, only as written", () => {
+  // Q17 holds two services' parts.
   const q = ctl.sequences.find((x) => x.label === "Q17_record_ids_per_principal");
   const state = m.ControlStateHandle.fromJson(logL(), m.canonicalJson(str(q.state)));
   const parts = controlPartsOf(state);
-  same(parts.map((p) => p.principal), ["host:host-a", "service:svc-discord"]);
+  same(parts.map((p) => p.principal), ["service:svc-discord", "service:svc-other"]);
   for (const part of parts) eq(part.partJson, m.canonicalJson(str(q.state.principals[part.principal])), part.principal);
   eq(m.controlStateFromParts(logL(), [...parts].reverse()).state.toJson(), state.toJson(), "any order");
   eq(m.controlStateFromParts(logL(), []).state.toJson(), new m.ControlStateHandle(logL()).toJson(), "none");
-  eq(state.part("service:svc-other"), undefined);
-  same(controlStandingOf(state.standing("member:dev-mac")), { held: false, interrupted: [] });
-  throwsCode(() => m.controlStateFromParts(logL(), [parts[1], parts[1]]), "stored_invalid");
+  eq(state.part("service:svc-none"), undefined);
+  same(controlStandingOf(state.standing("member:dev-mac")), { held: false, interrupted: false });
+  throwsCode(() => m.controlStateFromParts(logL(), [parts[0], parts[0]]), "stored_invalid");
   throwsCode(() => m.controlStateFromParts(logL(), [{ principal: "service:svc-discord", partJson: "{" }]), "malformed");
-  throwsCode(() => m.controlStateFromParts(logL(), [{ principal: "service:svc-discord", partJson: parts[0].partJson }]), "stored_invalid");
-  throwsCode(() => m.controlStateFromParts(logL(), [{ principal: "svc-discord", partJson: parts[1].partJson }]), "stored_invalid");
+  // A key that names no service.
+  throwsCode(() => m.controlStateFromParts(logL(), [{ principal: "host:host-a", partJson: parts[0].partJson }]), "stored_invalid");
+  throwsCode(() => m.controlStateFromParts(logL(), [{ principal: "member:dev-mac", partJson: parts[0].partJson }]), "stored_invalid");
+  throwsCode(() => m.controlStateFromParts(logL(), [{ principal: "svc-discord", partJson: parts[0].partJson }]), "stored_invalid");
   // A part names exactly its two fields.
-  throwsCode(() => m.controlStateFromParts(logL(), [{ ...parts[1], part_json: parts[1].partJson }]), "malformed");
+  throwsCode(() => m.controlStateFromParts(logL(), [{ ...parts[0], part_json: parts[0].partJson }]), "malformed");
   // A part whose device list can't be read might be this list's: it fails.
-  throwsCode(() => m.controlStateFromParts(logL(), [{ principal: "host:host-a", partJson: parts[0].partJson.replace(ctl.genesis_hash, "zz") }]), "stored_invalid");
+  throwsCode(() => m.controlStateFromParts(logL(), [{ principal: "service:svc-other", partJson: parts[1].partJson.replace(ctl.genesis_hash, "zz") }]), "stored_invalid");
   // Each part names its device list: another list's (an earlier pairing's
   // leftovers) is skipped and reported for deletion, this list's loads.
-  const otherAccount = { principal: "service:svc-discord", partJson: parts[1].partJson.replace('"acct-test-1"', '"acct-other"') };
-  const otherGenesis = { principal: "host:host-a", partJson: parts[0].partJson.replace(ctl.genesis_hash, "11".repeat(32)) };
-  const mixed = m.controlStateFromParts(logL(), [otherGenesis, parts[1]]);
-  same(mixed.foreign, ["host:host-a"]);
+  const otherAccount = { principal: "service:svc-discord", partJson: parts[0].partJson.replace('"acct-test-1"', '"acct-other"') };
+  const otherGenesis = { principal: "service:svc-other", partJson: parts[1].partJson.replace(ctl.genesis_hash, "11".repeat(32)) };
+  const mixed = m.controlStateFromParts(logL(), [otherGenesis, parts[0]]);
+  same(mixed.foreign, ["service:svc-other"]);
   same(mixed.state.principals(), ["service:svc-discord"]);
-  eq(mixed.state.part("service:svc-discord"), parts[1].partJson);
+  eq(mixed.state.part("service:svc-discord"), parts[0].partJson);
   const foreign = m.controlStateFromParts(logL(), [otherAccount, otherGenesis]);
-  same(foreign.foreign, ["host:host-a", "service:svc-discord"]);
+  same(foreign.foreign, ["service:svc-discord", "service:svc-other"]);
   eq(foreign.state.toJson(), new m.ControlStateHandle(logL()).toJson());
 });
 check("control records: a failed commit loses no effect (apply leaves its handle as it was)", () => {
@@ -1213,17 +1448,17 @@ check("control records: a failed commit loses no effect (apply leaves its handle
   const before = state.toJson();
   const record = str(ctlByLabel.S5_revoke_interrupt.record);
   const pos = ctlPos({ origin: ctl.stations.A.origin, feed_id: ctl.stations.A.feed_id, feed_seq: 1 });
-  const first = state.apply(record, logL(), pos, 6);
+  const first = state.apply(record, logL(), pos);
   eq(first.applied.actions.length, 2);
   // The caller's transaction failed: apply again to the handle it kept.
   eq(state.toJson(), before);
-  const again = state.apply(record, logL(), pos, 6);
+  const again = state.apply(record, logL(), pos);
   same(again.applied, first.applied, "the same results and actions");
   eq(again.next.toJson(), first.next.toJson());
   // Committed: the next state goes on, and the record is a duplicate.
-  eq(again.next.apply(record, logL(), pos, 6).applied.result, "duplicate");
+  eq(again.next.apply(record, logL(), pos).applied.result, "duplicate");
   // A position names its Station's origin too.
-  throwsCode(() => state.apply(record, logL(), { feedId: ctl.stations.A.feed_id, feedSeq: 1 }, 6), "malformed");
+  throwsCode(() => state.apply(record, logL(), { feedId: ctl.stations.A.feed_id, feedSeq: 1 }), "malformed");
 });
 
 // ------------------------------- delegated host work: the Station's side
@@ -1390,7 +1625,6 @@ const snapshotOut = (a) => {
   if (a.recordId !== null) v.record_id = a.recordId;
   if (a.reason !== null) v.reason = a.reason;
   if (a.effect !== null) v.effect = a.effect;
-  if (a.revokeSeq !== null) v.revoke_seq = a.revokeSeq;
   return v;
 };
 check("control snapshots: every case through checkControlSnapshotConsistency", () => {
@@ -1461,7 +1695,7 @@ check("resigned copy: every record verifies on its chains as `checks` says", () 
       verdicts++;
     }
   }
-  if (verdicts < 100) throw new Error(`${verdicts} verdicts`);
+  if (verdicts < 84) throw new Error(`${verdicts} verdicts`);
 });
 check("resigned copy: every case through checkResignedCopy", () => {
   same(m.resignedCopyCodes(), rcopy.codes, "codes");
@@ -1475,8 +1709,7 @@ check("resigned copy: every case through checkResignedCopy", () => {
       continue;
     }
     const v = judge();
-    const out = { original_record_id: v.originalRecordId, copy_record_id: v.copyRecordId, signer: v.signer, principal: v.principal, action: v.action };
-    if (v.feed !== null && v.feed !== undefined) out.feed = v.feed;
+    const out = { original_record_id: v.originalRecordId, copy_record_id: v.copyRecordId, signer: v.signer, principal: v.principal, action: v.action, feed: v.feed };
     same(out, c.expect, c.label);
   }
   same([...codes].sort(), [...rcopy.codes].sort(), "every code");
@@ -1581,6 +1814,27 @@ check("Station calls: fixture acks read and write back; pages, heads and fetches
   throwsCode(() => m.relayDecodeToHost(m.relayControlSync(request, origin, undefined, 0)), "wrong_message");
   throwsCode(() => m.relayDecodeToStation(str({ type: "relay", op: "push_hint", hints: [] })), "wrong_message");
   throwsCode(() => m.relayDecodeToStation("{"), "not_strict");
+});
+// designs/protocol/fixtures/r9-vectors-host-route.json's `removed` section
+// (designs/projects.md §10): a route proof checked as a removed host's.
+check("host route: a removed host's proof names its host, the trust generation of its key and the entry that removed it (projects.md §10)", () => {
+  const route = load("r9-vectors-host-route");
+  const own = Object.fromEntries(route.entries.map((e) => [e.label, str(e.entry)]));
+  const logOf = (chain) => m.MembershipLog.verify(ACCOUNT, GENESIS, [...L, ...chain.map((label) => own[label])], NOW);
+  const nonce = unhex(route.challenge.nonce_hex);
+  const { room, atem_id: atemId } = route.challenge;
+  const run = (c) => m.verifyRemovedHostRoute(logOf(c.chain), str(c.message.proof), nonce, room, atemId);
+  const { valid, invalid } = route.removed;
+  eq(valid.length, 4, "valid cases");
+  for (const c of valid) {
+    eq(run(c), { hostId: c.expect.host_id, hostTrustGen: c.expect.host_trust_gen, removedAtSeq: c.expect.removed_at_seq }, c.label);
+  }
+  eq(invalid.length, 16, "invalid cases");
+  for (const c of invalid) {
+    const e = throwsCode(() => run(c), c.code);
+    eq([e.kind, e.code], ["invalid", c.code], c.label);
+  }
+  throwsCode(() => m.verifyRemovedHostRoute(logOf(valid[0].chain), str(valid[0].message.proof), nonce.slice(0, 31), room, atemId), "malformed");
 });
 check("Station calls: the three refusals exactly and read strictly; a stale-association ack refused without disclosure or ledger advance", () => {
   const refusals = [
@@ -1703,11 +1957,7 @@ check("Station calls: the byte goldens build exactly, read back to their fields 
             host_id: read.ack.hostId,
             host_trust_gen: read.ack.hostTrustGen,
             origin: read.ack.origin,
-            results: read.ack.results.map((r) =>
-              r.type === "entry"
-                ? { applied_seq: r.appliedSeq, effects: r.effects.map(effectOut), entry: { entry_hash: r.entryHash, seq: r.seq } }
-                : { effects: r.effects.map(effectOut), record_id: r.recordId },
-            ),
+            results: read.ack.results.map((r) => ({ effects: r.effects.map(effectOut), record_id: r.recordId })),
           },
           f,
           `${name} decoded`,
@@ -1808,6 +2058,8 @@ const mailFields = (b) => ({
   createdAt: b.created_at,
   expiresAt: b.expires_at,
   signedAtHead: { seq: b.signed_at_head.seq, hash: b.signed_at_head.hash },
+  // An envelope's item; a result has none.
+  ...(b.kind === undefined ? {} : { item: { kind: b.kind, projectId: b.project_id } }),
 });
 // The keys it accepts, and every key it made (`generated`), by their key ids.
 const mailRecipient = (r) => ({
@@ -1815,7 +2067,7 @@ const mailRecipient = (r) => ({
   keys: r.keys.map((name) => ({ keyId: name, encKid: m.encKid(encRaw(name)) })),
   generated: r.generated.map((name) => m.encKid(encRaw(name))),
 });
-const mailOutbox = (o) => ({ recipient: mailHost(o.recipient), messageId: o.message_id, cancelCompleteIds: o.cancel_complete_ids, taskIds: o.task_ids });
+const mailOutbox = (o) => ({ recipient: mailHost(o.recipient), itemId: o.item_id });
 // A verdict as `expect` writes it; an open's plaintext against the object's.
 const mailExpect = (c, got) => {
   const { type, plainJson, hostId, hostTrustGen, objectId, senderHost, ...rest } = got;
@@ -1846,7 +2098,7 @@ check("host mail: the builders reproduce every built object; a fresh seal opens;
     built++;
   }
   if (built < 20) throw new Error(`${built} built`);
-  const B = ["M7_add_host_b", "M8_enc_a", "M9_enc_b", "M10_add_host_evil"];
+  const B = ["M7_add_host_b", "M8_enc_a", "M9_enc_b", "M10_add_host_evil", "M11_project"];
   const toB = mailRecipient({ host_id: "host-b", host_trust_gen: 1, keys: ["host-b-enc-1"], generated: ["host-b-enc-1"] });
   const req = mailObject.request;
   const fresh = m.sealEnvelope(store, "host-a", mailFields(req.object.body), req.sealed.plaintext, encRaw("host-b-enc-1"));
@@ -1855,13 +2107,13 @@ check("host mail: the builders reproduce every built object; a fresh seal opens;
   const loose = mailObject.plaintext_not_canonical;
   const canonical = m.sealEnvelope(store, "host-a", mailFields(loose.object.body), loose.sealed.plaintext, encRaw("host-b-enc-1"));
   eq(m.openEnvelope(canonical, mailList(B), toB, store, mail.now).plainJson, m.canonicalJson(loose.sealed.plaintext));
-  const status = mailObject.status;
-  const freshResult = m.sealResult(store, "host-b", mailFields(status.object.body), status.sealed.plaintext, encRaw("host-a-enc-1"));
+  const receipt = mailObject.delivered;
+  const freshResult = m.sealResult(store, "host-b", mailFields(receipt.object.body), receipt.sealed.plaintext, encRaw("host-a-enc-1"));
   const toA = mailRecipient({ host_id: "host-a", host_trust_gen: 1, keys: ["host-a-enc-1"], generated: ["host-a-enc-1"] });
-  const row = mailOutbox(mail.checks.find((c) => c.label === "status_accepted").outbox);
+  const row = mailOutbox(mail.checks.find((c) => c.label === "delivered_accepted").outbox);
   eq(m.acceptResult(freshResult, mailList(B), toA, row, store, mail.now).type, "accepted");
   throwsCode(() => m.sealEnvelope(store, "host-a", mailFields(mailObject.plaintext_null.object.body), mailObject.plaintext_null.sealed.plaintext, encRaw("host-b-enc-1")), "null_value");
-  throwsCode(() => m.sealResult(store, "host-b", mailFields(mailObject.dropped_reply.object.body), mailObject.dropped_reply.sealed.plaintext, encRaw("host-a-enc-1")), "malformed");
+  throwsCode(() => m.sealResult(store, "host-b", mailFields(mailObject.receipt_dropped_answer.object.body), mailObject.receipt_dropped_answer.sealed.plaintext, encRaw("host-a-enc-1")), "malformed");
   // The enc_kid names the key sealed to.
   throwsCode(() => m.sealEnvelope(store, "host-a", mailFields(req.object.body), req.sealed.plaintext, encRaw("host-a-enc-1")), "malformed");
 });
@@ -1935,8 +2187,7 @@ const natMail = (label) => {
 const natStop = (text) => {
   const v = JSON.parse(text);
   if (v.kind === "cancel") return { type: "cancel", taskId: v.task_id };
-  if (v.kind === "interrupt") return v.rollback ? { type: "interrupt", taskId: v.task_id, rollbackTaskId: v.rollback.task_id } : { type: "interrupt", taskId: v.task_id };
-  return { type: "complete", taskId: v.task_id, resultJson: str(v.result) };
+  return v.rollback ? { type: "interrupt", taskId: v.task_id, rollbackTaskId: v.rollback.task_id } : { type: "interrupt", taskId: v.task_id };
 };
 const toHostB = () => mailRecipient({ host_id: "host-b", host_trust_gen: 1, keys: ["host-b-enc-1"], generated: ["host-b-enc-1"] });
 check("native mail: the entries extend log L to their hashes", () => {
@@ -2016,11 +2267,11 @@ check("native mail: the phone's builders seal what the host opens; what no host 
     same(got, want, label);
   };
   const t = JSON.parse(natObject.task.sealed.plaintext);
-  const task = m.nativeMailSealTask(store, "dev-phone/auth", b(), natMail("task"), t.route_id, t.route_revision, str(t.task));
+  const task = m.nativeMailSealTask(store, "dev-phone/auth", b(), natMail("task"), str(t.task));
   sameBody(task, "task");
   if (Buffer.byteLength(task.objectJson) <= 4096) throw new Error("a task over 4 KiB");
   eq(opened(task), { type: "open", plainJson: unpadded(natObject.task.sealed.plaintext), sender: "member:dev-phone" });
-  for (const label of ["cancel", "interrupt", "interrupt_rollback", "complete"]) {
+  for (const label of ["cancel", "interrupt", "interrupt_rollback"]) {
     const text = natObject[label].sealed.plaintext;
     const stop = m.nativeMailSealStop(store, "dev-phone/auth", b(), natMail(label), natStop(text));
     sameBody(stop, label);
@@ -2029,7 +2280,7 @@ check("native mail: the phone's builders seal what the host opens; what no host 
   }
   // Ed25519 (dev-desk).
   const d = JSON.parse(natObject.task_desk.sealed.plaintext);
-  const desk = m.nativeMailSealTask(store, "dev-desk/auth", b(), natMail("task_desk"), d.route_id, d.route_revision, str(d.task));
+  const desk = m.nativeMailSealTask(store, "dev-desk/auth", b(), natMail("task_desk"), str(d.task));
   eq(opened(desk).sender, "member:dev-desk");
   // Refused before anything is signed, naming why.
   const cancel = natStop(natObject.cancel.sealed.plaintext);
@@ -2206,70 +2457,9 @@ check("open hints verify and open for their device only", () => {
     store.insertX25519("enc", unhex(push.recipient_secrets[d.device_id]));
     const plain = JSON.parse(d.plain_jcs);
     eq(hint.open(store, "enc", d.device_id), { type: "approval", tool: plain.tool, summary: plain.summary });
-    throwsCode(() => hint.alert(), "malformed");
     const other = d.device_id === "dev-phone" ? "dev-mac" : "dev-phone";
     throwsCode(() => hint.open(store, "enc", other), "malformed");
   });
-});
-check("outcome_unknown hints verify and open for their device only", () => {
-  push.outcome_unknown.forEach((h, i) => {
-    const d = push.outcome_unknown_details[i];
-    const hint = m.verifyPushHint(str(h), logL(), NOWP, "client");
-    eq(hint.state(), { type: "outcome_unknown", deviceId: d.device_id, encKid: d.enc_kid, sealedHash: d.sealed_hash });
-    eq(hex(m.signedObjectInfo(str(h)).signingInput), d.signing_input_hex);
-    hint.checkSealed();
-    eq(hint.createdAt(), h.body.created_at);
-    eq(hint.expiresAt(), h.body.expires_at);
-    eq(hint.alert(), { accountId: h.body.account_id, genesisHash: h.body.genesis_hash, hostId: h.body.host_id, hostTrustGen: h.body.host_trust_gen, alertId: h.body.alert_id });
-    throwsCode(() => hint.approval(), "malformed");
-    eq(JSON.parse(hint.ackJson()), push.outcome_unknown_acks[i]);
-    const store = new m.SoftwareKeyStore();
-    store.insertX25519("enc", unhex(push.recipient_secrets[d.device_id]));
-    eq(hint.open(store, "enc", d.device_id), { type: "outcome_unknown", taskId: d.facts.task_id, sessionId: d.facts.session_id, sender: d.facts.sender, reason: d.facts.reason });
-    const other = d.device_id === "dev-phone" ? "dev-mac" : "dev-phone";
-    throwsCode(() => hint.open(store, "enc", other), "malformed");
-  });
-});
-check("outcome_unknown hints: refusals, dedup and acks", () => {
-  const sealedTo = (device) => {
-    const store = new m.SoftwareKeyStore();
-    store.insertX25519("enc", unhex(push.recipient_secrets[device]));
-    return store;
-  };
-  for (const c of push.outcome_unknown_invalid) {
-    if (["malformed", "binding", "invalid_times", "skew"].includes(c.code)) {
-      for (const verifier of ["client", "relay"]) {
-        throwsCode(() => m.verifyPushHint(str(c.hint), logL(), NOWP, verifier), c.code);
-      }
-    }
-  }
-  const verified = (h) => m.verifyPushHint(str(h), logL(), NOWP, "client");
-  const book = new m.PushHintBook();
-  eq(book.offer(verified(push.outcome_unknown[0])), "accepted");
-  eq(book.offer(verified(push.outcome_unknown[0])), "idempotent");
-  eq(book.offer(verified(push.outcome_unknown[1])), "accepted");
-  const duplicate = push.outcome_unknown_invalid.find((c) => c.code === "duplicate");
-  throwsCode(() => book.offer(verified(duplicate.hint)), "duplicate");
-  // A swapped sealed part verifies (its body and signature are the host's)
-  // and is refused where the sealed part counts.
-  const swapped = verified(push.outcome_unknown_invalid.find((c) => c.code === "bad_sealed").hint);
-  throwsCode(() => swapped.checkSealed(), "bad_sealed");
-  throwsCode(() => new m.PushHintBook().offer(swapped), "bad_sealed");
-  throwsCode(() => swapped.open(sealedTo("dev-phone"), "enc", "dev-phone"), "open_failed");
-  // Well signed and well sealed, but the sealed facts aren't a delegated
-  // sender's UUID v4 task, or the reason is blank: verified and kept,
-  // refused at open.
-  for (const c of push.outcome_unknown_invalid_facts) {
-    for (const verifier of ["client", "relay"]) m.verifyPushHint(str(c.hint), logL(), NOWP, verifier);
-    const hint = verified(c.hint);
-    hint.checkSealed();
-    throwsCode(() => hint.open(sealedTo(c.device_id), "enc", c.device_id), c.code);
-  }
-  // The ack entries, and an approval hint is no alert.
-  const acks = push.outcome_unknown.map((h) => verified(h).ackJson());
-  eq(m.parsePushAck(m.pushAckMessage(acks)), acks);
-  eq(acks.map((a) => JSON.parse(a)), push.outcome_unknown_acks);
-  throwsCode(() => m.verifyPushHint(str(push.open[0]), logL(), NOWP, "client").alert(), "malformed");
 });
 // The task_status hints (designs/offline-tasks.md §4.4).
 check("task_status hints verify and open for their sender only", () => {
@@ -2283,11 +2473,10 @@ check("task_status hints verify and open for their sender only", () => {
     eq(hint.expiresAt(), h.body.expires_at);
     eq(hint.task(), { accountId: h.body.account_id, genesisHash: h.body.genesis_hash, hostId: h.body.host_id, hostTrustGen: h.body.host_trust_gen, hintId: h.body.hint_id });
     throwsCode(() => hint.approval(), "malformed");
-    throwsCode(() => hint.alert(), "malformed");
     eq(JSON.parse(hint.ackJson()), push.task_status_acks[i]);
     const store = new m.SoftwareKeyStore();
     store.insertX25519("enc", unhex(push.recipient_secrets[d.device_id]));
-    eq(hint.open(store, "enc", d.device_id), { type: "task_status", taskId: d.facts.task_id, state: d.facts.state, detail: d.facts.detail });
+    eq(hint.open(store, "enc", d.device_id), { type: "task_status", taskId: d.facts.task_id, status: d.facts.state, reason: d.facts.detail === "" ? null : m.itemReasonRead(d.facts.state, d.facts.detail) });
     const other = d.device_id === "dev-phone" ? "dev-mac" : "dev-phone";
     throwsCode(() => hint.open(store, "enc", other), "malformed");
   });
@@ -2329,6 +2518,97 @@ check("task_status hints: refusals, a later hint dominating, refused facts and a
   eq(m.parsePushAck(m.pushAckMessage(acks)), acks);
   eq(acks.map((a) => JSON.parse(a)), push.task_status_acks);
   for (const c of push.task_status_invalid_acks) throwsCode(() => m.pushAckMessage([str(c.ack)]), "malformed");
+});
+// The astation_message hints (designs/messages-and-tasks.md §4.3): an agent's
+// message to the people in Astation, one hint to each member device holding
+// manage; its own verifier and object, as an unlock's and a key need's.
+check("astation_message hints verify and open for their recipient only", () => {
+  eq(push.astation_message.length, 4);
+  push.astation_message.forEach((h, i) => {
+    const d = push.astation_message_details[i];
+    const hint = m.verifyAstationMessageHint(str(h), logL(), NOWP, "client");
+    eq(m.verifyAstationMessageHint(str(h), logL(), NOWP, "relay").json(), hint.json());
+    eq(hex(m.signedObjectInfo(str(h)).signingInput), d.signing_input_hex);
+    hint.checkSealed();
+    eq(hint.createdAt(), h.body.created_at);
+    eq(hint.expiresAt(), h.body.expires_at);
+    eq(hint.hint(), { accountId: h.body.account_id, genesisHash: h.body.genesis_hash, hostId: h.body.host_id, hostTrustGen: h.body.host_trust_gen, hintId: h.body.hint_id });
+    eq(hint.deviceId(), d.device_id);
+    eq(hint.encKid(), d.enc_kid);
+    eq(hint.sealedHash(), d.sealed_hash);
+    eq(JSON.parse(hint.ackJson()), push.astation_message_acks[i]);
+    const store = new m.SoftwareKeyStore();
+    store.insertX25519("enc", unhex(push.recipient_secrets[d.device_id]));
+    const plain = hint.open(store, "enc", d.device_id);
+    eq({ message_id: plain.messageId, from_session: plain.fromSession ?? null, text: plain.text },
+      { message_id: d.facts.message_id, from_session: d.facts.from_session ?? null, text: d.facts.text });
+    const other = d.device_id === "dev-phone" ? "dev-mac" : "dev-phone";
+    throwsCode(() => hint.open(store, "enc", other), "malformed");
+  });
+});
+check("astation_message hints: refusals, sequences, refused facts, the other kinds and acks", () => {
+  const hints = push.astation_message;
+  eq(push.astation_message_invalid.length, 29);
+  for (const c of push.astation_message_invalid) {
+    for (const field of ["client", "relay"]) {
+      const book = new m.PushHintBook();
+      for (const i of c.book) book.offerAstationMessage(m.verifyAstationMessageHint(str(hints[i]), logL(), c.now, field));
+      let got;
+      try {
+        got = book.offerAstationMessage(m.verifyAstationMessageHint(str(c.hint), logL(), c.now, field));
+      } catch (e) {
+        got = e.code;
+      }
+      eq(got, c[field], `${c.name} (${field})`);
+    }
+  }
+  // Nothing dominates a message's hint: the same bytes again are
+  // idempotent, another hint for the same message and device a duplicate.
+  eq(push.astation_message_sequences.length, 6);
+  for (const seq of push.astation_message_sequences) {
+    const book = new m.PushHintBook();
+    const verdicts = seq.hints.map((i) => {
+      try {
+        return book.offerAstationMessage(m.verifyAstationMessageHint(str(hints[i]), logL(), NOWP, "relay"));
+      } catch (e) {
+        return e.code;
+      }
+    });
+    eq(verdicts, seq.verdicts, seq.name);
+  }
+  // Well signed and well sealed, but sealed facts the recipient refuses:
+  // verified and kept, refused at open.
+  eq(push.astation_message_invalid_facts.length, 11);
+  for (const c of push.astation_message_invalid_facts) {
+    for (const verifier of ["client", "relay"]) m.verifyAstationMessageHint(str(c.hint), logL(), NOWP, verifier);
+    const hint = m.verifyAstationMessageHint(str(c.hint), logL(), NOWP, "client");
+    hint.checkSealed();
+    const store = new m.SoftwareKeyStore();
+    store.insertX25519("enc", unhex(push.recipient_secrets[c.device_id]));
+    throwsCode(() => hint.open(store, "enc", c.device_id), c.code);
+  }
+  // Each kind's verifier refuses the other kinds' hints (approvals and
+  // task hints share verifyPushHint).
+  const verifiers = {
+    astation_message: m.verifyAstationMessageHint,
+    unlock: m.verifyUnlockHint,
+    key: m.verifyKeyHint,
+    approval: m.verifyPushHint,
+    task: m.verifyPushHint,
+  };
+  eq(push.astation_message_cross_kind.length, 9);
+  for (const c of push.astation_message_cross_kind) {
+    const hint = c.index === undefined ? push[c.from] : push[c.from][c.index];
+    for (const verifier of ["client", "relay"]) {
+      throwsCode(() => verifiers[c.verifier](str(hint), logL(), NOWP, verifier), c.code);
+    }
+  }
+  // The ack entries, and those of the kind that don't read.
+  const acks = hints.map((h) => m.verifyAstationMessageHint(str(h), logL(), NOWP, "client").ackJson());
+  eq(m.parsePushAck(m.pushAckMessage(acks)), acks);
+  eq(acks.map((a) => JSON.parse(a)), push.astation_message_acks);
+  eq(push.astation_message_invalid_acks.length, 9);
+  for (const c of push.astation_message_invalid_acks) throwsCode(() => m.pushAckMessage([str(c.ack)]), "malformed");
 });
 check("resolved and seen", () => {
   const r = m.verifyPushHint(str(push.resolved), logL(), NOWP, "client");
@@ -2439,7 +2719,7 @@ check("framing: Unicode version, escape cases, marker check (III.2)", () => {
 });
 check("framing: rendered prompts byte for byte, tags from their bits (vectors only)", () => {
   const bits = tagBitsOf(framing.tag);
-  eq(framing.prompts.length, 9);
+  eq(framing.prompts.length, 12);
   for (const p of framing.prompts) {
     const rendered = m.framingRenderForVectors(str(p.input), bits);
     eq(rendered, p.rendered, p.name);
@@ -2488,9 +2768,9 @@ check("framing: the host-result header's prompts byte for byte, its refusals and
   }
   // What is never rendered: a host result naming a session, a sender that
   // isn't a host principal, and anything but another host's reply as the
-  // runtime delivers it (a context read back, another closing, a mark, a
+  // runtime delivers it (a context read back, a closing line, a mark, a
   // screenshot).
-  eq(framingHost.refused.length, 14);
+  eq(framingHost.refused.length, 12);
   for (const r of framingHost.refused) throwsCode(() => m.framingRenderForVectors(str(r.input), bits), r.code);
   // The longest first and last lines are within the worst case the size
   // checks count, which is prompt-framing-v1.json's: the bound doesn't move.
@@ -2556,20 +2836,17 @@ check("host work: result_id known answers and the reply check (§11.5)", () => {
   eq(requests.result_ids.length, 2);
   for (const c of requests.result_ids) eq(m.hostWorkResultId(c.task_id), c.result_id, c.name);
   const replies = requests.answers.filter((c) => c.result.result.kind === "reply" && c.request.data.op === "reply_query");
-  eq(replies.length, 9);
+  eq(replies.length, 7);
   for (const c of replies) {
     const reply = c.result.result.reply;
     eq(reply === null || reply.result_id === m.hostWorkResultId(c.request.data.task_id), c.answers, c.name);
   }
 });
-// Every request case read as the core reads it (what sendJson seals): the
-// owner's work_query, reply_query, work_interrupt and work_resolve name a
-// host sender's selector task (its UUID v5, host-work-v1 §11.2, §11.5), read
-// as strictly as a UUID v4; the other task ops keep a UUID v4. And every
+// Every request case read as the core reads it (what sendJson seals). And every
 // answers case correlated as the connection correlates a result it reads.
-check("host work: request vectors and result correlation (§11.2, §11.5)", () => {
+check("host work: request vectors and result correlation", () => {
   for (const c of requests.cases) eq(m.hostWorkRequestValid(c.raw !== undefined ? c.raw : str(c.message)), c.valid, c.name);
-  for (const name of ["work_query_selector_task", "reply_query_selector_task", "work_interrupt_selector_task", "work_resolve_selector_task", "list_routes", "list_routes_of_a_session", "list_workspace_routes", "list_workspace_routes_of_a_session", "approved_profile_launch_workspace_id", "approved_profile_launch_workspace_path", "approved_profile_launch_workspace_create", "workspace_list", "workspace_browse_root", "workspace_delete", "agent_options", "launch_report", "launch_sign_in_code", "launch_with_auth_none", "launch_with_auth_and_model"]) {
+  for (const name of ["enqueue_to_a_project", "enqueue_with_a_mark", "approved_profile_launch_workspace_id", "approved_profile_launch_workspace_path", "approved_profile_launch_workspace_create", "workspace_list", "workspace_browse_root", "workspace_delete", "agent_options", "launch_report", "launch_sign_in_code", "launch_with_auth_none", "launch_with_auth_and_model"]) {
     if (!requests.cases.some((c) => c.name === name && c.valid)) throw new Error(`${name} missing`);
   }
   // A launch without its workspace isn't sealed any more (host.workspaces).
@@ -2577,7 +2854,7 @@ check("host work: request vectors and result correlation (§11.2, §11.5)", () =
     if (!requests.cases.some((c) => c.name === name && !c.valid)) throw new Error(`${name} missing`);
   }
   eq(m.hostWorkRequestValid("not json"), false);
-  eq(requests.answers.length, 90);
+  eq(requests.answers.length, 58);
   for (const c of requests.answers) eq(m.hostWorkResultAnswers(str(c.request), str(c.result)), c.answers, c.name);
   // Read as strictly as the connection reads a record: a duplicate key
   // (here a wrong `re` before the right one) is no result.
@@ -2586,71 +2863,71 @@ check("host work: request vectors and result correlation (§11.2, §11.5)", () =
   eq(m.hostWorkResultAnswers(str(answering.request), doubled), false, "a duplicate key");
 });
 
-// The owner's reply_query of a host sender's selector task (host-work-v1
-// §11.2; Astation's ask, #120 comment 7082465179): the request reads and its
-// uppercase, version 3 and variant forms don't; no reply yet and a reply in
-// each state answer it, each with the selector task's own result_id; another
-// task's reply, the same reply to a work_query and a status to the
+// A reply_query of a task (host-work-v1 §4 "Reply"): the request reads and
+// its UUID v5, uppercase, version 3 and variant forms don't; no reply yet and
+// a reply in each state answer it, each with the task's own result_id; another
+// task's reply, the same reply to a work_query and a task's status to the
 // reply_query answer nothing.
-check("host work: the owner's reply_query of a selector task (§11.2)", () => {
+check("host work: a task's replies answer its reply_query (§4)", () => {
   const named = (list, name) => {
     const c = requests[list].find((x) => x.name === name);
     if (!c) throw new Error(`${name} missing`);
     return c;
   };
   for (const [name, valid] of [
-    ["reply_query_selector_task", true],
-    ["reply_query_selector_task_upper_case", false],
+    ["reply_query", true],
+    ["reply_query_task_id_version_5", false],
+    ["reply_query_task_id_upper_case", false],
     ["reply_query_task_id_version_3", false],
     ["reply_query_task_id_variant", false],
   ]) {
     eq(named("cases", name).valid, valid, name);
     eq(m.hostWorkRequestValid(str(named("cases", name).message)), valid, name);
   }
-  const selector = named("cases", "reply_query_selector_task").message.data.task_id;
+  const task = named("cases", "reply_query").message.data.task_id;
   for (const [name, state] of [
-    ["null_reply_answers_its_selector_task", null],
-    ["reply_publishing_answers_its_selector_task", "publishing"],
-    ["reply_submitted_answers_its_selector_task", "submitted"],
-    ["reply_refused_answers_its_selector_task", "refused"],
-    ["reply_dropped_answers_its_selector_task", "submitted"],
+    ["null_reply_answers", null],
+    ["reply_publishing_answers_its_task", "publishing"],
+    ["reply_submitted_answers_its_task", "submitted"],
+    ["reply_refused_answers_its_task", "refused"],
+    ["reply_dropped_answers_its_task", "submitted"],
   ]) {
     const c = named("answers", name);
     eq(c.request.data.op, "reply_query", name);
-    eq(c.request.data.task_id, selector, name);
+    eq(c.request.data.task_id, task, name);
     const reply = c.result.result.reply;
     if (state === null) eq(reply, null, name);
     else {
       eq(reply.state, state, name);
-      eq(reply.result_id, m.hostWorkResultId(selector), name);
+      eq(reply.result_id, m.hostWorkResultId(task), name);
     }
     eq(m.hostWorkResultAnswers(str(c.request), str(c.result)), true, name);
   }
-  eq(named("answers", "reply_dropped_answers_its_selector_task").result.result.reply.dropped, true);
+  eq(named("answers", "reply_dropped_answers_its_task").result.result.reply.dropped, true);
   for (const name of [
-    "another_tasks_reply_does_not_answer_a_selector_task",
+    "reply_for_another_task_does_not_answer",
     "a_reply_does_not_answer_a_work_query",
-    "a_work_status_does_not_answer_a_reply_query",
+    "an_item_does_not_answer_a_reply_query",
   ]) {
     const c = named("answers", name);
-    eq(c.request.data.task_id, selector, name);
+    eq(c.request.data.task_id, task, name);
     eq(m.hostWorkResultAnswers(str(c.request), str(c.result)), false, name);
   }
 });
 
 // Every reply result of the vectors (results, host-work-v1 §4 "Reply")
-// through hostWorkResultAnswers, as the answer to the owner's reply_query of
-// the selector task (reply_query_selector_task, whose id and host every
+// through hostWorkResultAnswers, as the answer to the reply_query of the task
+// (reply_query, whose id and host every
 // result names): as written, a case answers exactly when it is valid and its
-// result_id is the selector task's (reply_submitted's and reply_dropped's
-// name no task, so they don't); moved to the selector task's result_id (each
+// result_id is the task's (reply_submitted's and reply_dropped's
+// name no task, so they don't); moved to the task's result_id (each
 // case whose own is a lowercase UUID v5: not the two about the id's form),
 // exactly when it is valid.
-check("host work: reply results read as the core reads them (§4, §11.2)", () => {
-  const request = requests.cases.find((c) => c.name === "reply_query_selector_task").message;
+check("host work: reply results read as the core reads them (§4)", () => {
+  const request = requests.cases.find((c) => c.name === "reply_query").message;
   const derived = m.hostWorkResultId(request.data.task_id);
   const replies = requests.results.filter((c) => c.result.result.kind === "reply");
-  eq(replies.length, 15);
+  eq(replies.length, 13);
   let moved = 0;
   for (const c of replies) {
     const id = c.result.result.reply.result_id;
@@ -2658,65 +2935,28 @@ check("host work: reply results read as the core reads them (§4, §11.2)", () =
     if (/^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id)) {
       const result = JSON.parse(str(c.result));
       result.result.reply.result_id = derived;
-      eq(m.hostWorkResultAnswers(str(request), str(result)), c.valid, `${c.name}: as the selector task's`);
+      eq(m.hostWorkResultAnswers(str(request), str(result)), c.valid, `${c.name}: as the task's`);
       moved++;
     }
   }
-  eq(moved, 13);
+  eq(moved, 11);
 });
 
-// Every work result of the vectors (results, host-work-v1 §4 "Status")
-// through hostWorkResultAnswers, as the answer to the work_query of its own
-// task (work_query, whose id and host every result names, with the result's
-// task_id): it answers exactly when it is valid. Among them a completed
-// status whose result is the snapshot naming its task's own reply, with the
-// reply's digest and without, a selector task's too (designs/task-results.md
-// §1.2, agreed with Astation, #120 7689758065), and every other result
-// snapshot refused.
-check("host work: work results read as the core reads them (task results)", () => {
+// Every item result of the vectors (results,
+// designs/messages-and-tasks.md §4.2) through hostWorkResultAnswers, as the
+// answer to the work_query of its own task (work_query, whose id and host
+// every result names, with the item's id): it answers exactly when it is
+// valid.
+check("host work: item results read as the core reads them", () => {
   const query = requests.cases.find((c) => c.name === "work_query").message;
   eq(m.hostWorkRequestValid(str(query)), true, "work_query");
-  const works = requests.results.filter((c) => c.result.result.kind === "work");
-  eq(works.length, 48);
-  let naming = 0;
-  for (const c of works) {
+  const results = requests.results.filter((c) => c.result.result.kind === "item");
+  eq(results.length, 12);
+  for (const c of results) {
     const request = JSON.parse(str(query));
-    request.data.task_id = c.result.result.work.task_id;
+    request.data.task_id = c.result.result.item.id;
     eq(m.hostWorkResultAnswers(str(request), str(c.result)), c.valid, c.name);
-    const result = c.result.result.work.result;
-    if (c.valid && result && result.kind === "result") naming++;
   }
-  eq(naming, 5);
-  for (const name of ["work_completed_naming_another_tasks_reply", "work_completed_result_copies_the_reply", "work_completed_naming_another_version"]) {
-    if (!works.some((c) => c.name === name && !c.valid)) throw new Error(`${name} missing`);
-  }
-});
-
-// Every routes result of the vectors (results; host_routes, agreed with
-// Astation, #120 comment 7370905131) through hostWorkResultAnswers, as the
-// answer to host_routes (list_routes, whose id and host every result names):
-// it answers exactly when it is valid; asked for one session
-// (list_routes_of_a_session), a valid result answers only when every route
-// lists that session at the process generation asked.
-check("host work: routes results read as the core reads them (host_routes)", () => {
-  const named = (name) => requests.cases.find((c) => c.name === name).message;
-  const all = named("list_routes");
-  const one = named("list_routes_of_a_session");
-  eq(m.hostWorkRequestValid(str(all)), true, "list_routes");
-  eq(m.hostWorkRequestValid(str(one)), true, "list_routes_of_a_session");
-  const routes = requests.results.filter((c) => c.result.result.kind === "routes");
-  eq(routes.length, 36);
-  let listed = 0;
-  for (const c of routes) {
-    eq(m.hostWorkResultAnswers(str(all), str(c.result)), c.valid, c.name);
-    if (!c.valid) continue;
-    const listsIt = c.result.result.routes.every((r) =>
-      r.sessions.some((s) => s.session_id === one.data.session_id && s.process_gen === one.data.process_gen),
-    );
-    if (listsIt) listed++;
-    eq(m.hostWorkResultAnswers(str(one), str(c.result)), listsIt, `${c.name}: asked for one session`);
-  }
-  eq(listed > 0, true, "a result listing the session");
 });
 
 // Every workspaces, browse, workspace_deleted, launch and launch_report
@@ -2731,7 +2971,7 @@ check("host work: routes results read as the core reads them (host_routes)", () 
 // a credentials launch past the key proxy).
 check("host work: workspace results read as the core reads them (host.workspaces)", () => {
   for (const [kind, name, count] of [
-    ["workspaces", "workspace_list", 73],
+    ["workspaces", "workspace_list", 76],
     ["browse", "workspace_browse_subdirectory", 44],
     ["workspace_deleted", "workspace_delete", 6],
     ["launch", "recover_launch", 22],
@@ -2750,58 +2990,11 @@ check("host work: workspace results read as the core reads them (host.workspaces
   eq(refused, [["oauth", "refused"], ["credentials", "refused"], ["none", "refused"], ["env", "refused"]], "settings_args");
 });
 
-// host_routes' workspace form (include_workspace: true; Astation's choice,
-// #120 comment 7476817767): every workspace_routes result through
-// hostWorkResultAnswers as the answer to list_workspace_routes (whose id and
-// host every result names) answers exactly when it is valid, and one naming
-// a session only when every route lists it; no valid result of either form
-// answers the other form's request; hostWorkWorkspaceRoutesAllowed holds
-// only with both host.routes and host.workspaces listed.
-check("host work: workspace routes results read as the core reads them (include_workspace)", () => {
-  const named = (name) => requests.cases.find((c) => c.name === name).message;
-  const opted = named("list_workspace_routes");
-  const plain = named("list_routes");
-  const one = named("list_workspace_routes_of_a_session");
-  eq(m.hostWorkRequestValid(str(opted)), true, "list_workspace_routes");
-  eq(m.hostWorkRequestValid(str(one)), true, "list_workspace_routes_of_a_session");
-  eq(m.hostWorkRequestValid(str(named("host_routes_include_workspace_false"))), false, "include_workspace false");
-  const routes = requests.results.filter((c) => c.result.result.kind === "workspace_routes");
-  eq(routes.length, 46);
-  let listed = 0;
-  for (const c of routes) {
-    eq(m.hostWorkResultAnswers(str(opted), str(c.result)), c.valid, c.name);
-    eq(m.hostWorkResultAnswers(str(plain), str(c.result)), false, `${c.name}: the ordinary request`);
-    if (!c.valid) continue;
-    const listsIt = c.result.result.routes.every((r) =>
-      r.sessions.some((s) => s.session_id === one.data.session_id && s.process_gen === one.data.process_gen),
-    );
-    if (listsIt) listed++;
-    eq(m.hostWorkResultAnswers(str(one), str(c.result)), listsIt, `${c.name}: asked for one session`);
-  }
-  eq(listed > 0, true, "a result listing the session");
-  // One session runs in one workspace: in two workspaces across routes, the
-  // whole list is refused, for every request; in one, it answers both.
-  const result = (name) => routes.find((c) => c.name === name).result;
-  for (const name of ["workspace_routes_one_session_in_two_workspaces", "workspace_routes_named_session_in_two_workspaces"]) {
-    for (const request of [opted, one]) eq(m.hostWorkResultAnswers(str(request), str(result(name))), false, name);
-  }
-  for (const request of [opted, one]) {
-    eq(m.hostWorkResultAnswers(str(request), str(result("workspace_routes_one_session_in_two_routes_one_workspace"))), true, "one workspace");
-  }
-  for (const c of requests.results.filter((r) => r.result.result.kind === "routes" && r.valid)) {
-    eq(m.hostWorkResultAnswers(str(opted), str(c.result)), false, `${c.name}: the workspace request`);
-  }
-  eq(m.hostWorkWorkspaceRoutesAllowed(["host.routes", "host.workspaces"]), true, "both features");
-  eq(m.hostWorkWorkspaceRoutesAllowed(["host.routes"]), false, "host.routes alone");
-  eq(m.hostWorkWorkspaceRoutesAllowed(["host.workspaces"]), false, "host.workspaces alone");
-  eq(m.hostWorkWorkspaceRoutesAllowed([]), false, "none");
-});
-
 // work_interrupt's rollback (host.interrupt_rollback; owner decision
 // 2026-12-15, for Astation's agreement) and every gate case: whether a host
 // whose welcome lists `features` takes the named request, as sendJson checks
 // it before sealing (its op's feature, and each gated form's own: rollback
-// needs host.interrupt_rollback beside host.delegated).
+// needs host.interrupt_rollback beside host.work).
 // hostWorkInterruptRollbackAllowed holds only with both listed.
 check("host work: the gates, work_interrupt's rollback among them", () => {
   const named = (name) => {
@@ -2813,13 +3006,13 @@ check("host work: the gates, work_interrupt's rollback among them", () => {
   for (const name of ["work_interrupt_rollback_of_itself", "work_interrupt_rollback_task_id_must_be_uuid_v4", "work_interrupt_rollback_unknown_field", "work_interrupt_rollback_null"]) {
     eq(named(name).valid, false, name);
   }
-  eq(requests.gates.length, 14);
+  eq(requests.gates.length, 8);
   for (const g of requests.gates) {
     eq(m.hostWorkRequestAvailable(str(named(g.request).message), g.features), g.available, g.name);
   }
-  eq(m.hostWorkRequestAvailable("not json", ["host.delegated"]), false, "not json");
-  eq(m.hostWorkInterruptRollbackAllowed(["host.delegated", "host.interrupt_rollback"]), true, "both features");
-  eq(m.hostWorkInterruptRollbackAllowed(["host.delegated"]), false, "host.delegated alone");
+  eq(m.hostWorkRequestAvailable("not json", ["host.work"]), false, "not json");
+  eq(m.hostWorkInterruptRollbackAllowed(["host.work", "host.interrupt_rollback"]), true, "both features");
+  eq(m.hostWorkInterruptRollbackAllowed(["host.work"]), false, "host.work alone");
   eq(m.hostWorkInterruptRollbackAllowed(["host.interrupt_rollback"]), false, "host.interrupt_rollback alone");
   eq(m.hostWorkInterruptRollbackAllowed([]), false, "none");
 });
@@ -2829,7 +3022,7 @@ check("host work: the gates, work_interrupt's rollback among them", () => {
 // verdict is hostWorkRollbackRefused's (the stop alone would be served), and
 // the host's own reasons are hostWorkRollbackRefusalTexts' after its prefix.
 check("host work: rollback refusals", () => {
-  eq(requests.rollback_refusals.length, 11);
+  eq(requests.rollback_refusals.length, 9);
   for (const c of requests.rollback_refusals) {
     eq(m.hostWorkRollbackRefused(c.detail), c.rollback_refused, c.name);
   }
@@ -2837,17 +3030,269 @@ check("host work: rollback refusals", () => {
   const detail = (name) => requests.rollback_refusals.find((c) => c.name === name).detail;
   eq(detail("rollback_of_a_rollback"), texts.prefix + texts.rollbackOfARollback, "rollback_of_a_rollback");
   eq(detail("already_rolled_back"), texts.prefix + texts.alreadyRolledBack, "already_rolled_back");
-  eq(detail("hosting_paused"), texts.prefix + texts.hostingPaused, "hosting_paused");
+});
+
+// ------------------------------------------------------------------- items
+// Items of v0.20.0 (designs/messages-and-tasks.md) over
+// designs/protocol/fixtures/host-work/items-v1.json: a message or a task,
+// its eight statuses and their reasons, an item's status and an activity
+// entry as an app reads them, addresses, a channel request's target, and
+// the eight requests (work_resume, work_done, work_cancel, work_query,
+// message_publish, message_query, work_interrupt and activity_list) with
+// their results and activity_changed. A refused value is `malformed` with
+// the core's reason (the vectors' `why`) as its detail.
+const items = loadWork("items-v1");
+const refusedFor = (f, why, what) => {
+  try {
+    f();
+  } catch (e) {
+    if (e.code === "malformed" && e.detail === why) return;
+    throw new Error(`${what}: expected malformed/${why}, got ${e.code}/${e.detail}`);
+  }
+  throw new Error(`${what}: expected malformed/${why}, nothing thrown`);
+};
+// What was read, written again as the vectors write it.
+const reasonObject = (r) => {
+  const out = { name: r.kind };
+  if (r.host != null) out.host = r.host;
+  if (r.k != null) {
+    out.k = r.k;
+    out.n = r.n;
+  }
+  if (r.sessions.length > 0) out.sessions = r.sessions;
+  if (r.turnOver != null) out.turn_over = r.turnOver;
+  return out;
+};
+const itemObject = (i) => {
+  const out = { id: i.id, kind: i.kind, status: i.status, n: i.n, at: i.at };
+  if (i.reason != null) out.reason = i.reason.text;
+  if (i.content != null) {
+    out.text = i.content.text;
+    out.context = i.content.context.map((c) => JSON.parse(c));
+    if (i.content.fromSession != null) out.from_session = i.content.fromSession;
+  }
+  return out;
+};
+const entryObject = (e) => {
+  const out = { seq: e.seq, id: e.id, kind: e.kind, status: e.status, n: e.n, created_at: e.createdAt, changed_at: e.changedAt, from: { sender: e.from.sender } };
+  if (e.projectId != null) out.project_id = e.projectId;
+  if (e.from.session != null) out.from.session = e.from.session;
+  if (e.to.type === "astation") out.to = { astation: true };
+  else out.to = e.to.sessions.length > 0 ? { host_id: e.to.hostId, sessions: e.to.sessions } : { host_id: e.to.hostId };
+  if (e.reason != null) out.reason = e.reason.text;
+  return out;
+};
+// The builder call for a `target` object's members; null for one the
+// builders' arguments can't express (a member of another type or one they
+// don't have, both forms or neither).
+const targetBuilder = (t) => {
+  if (t === null || typeof t !== "object" || Array.isArray(t)) return null;
+  const known = ["account_id", "atem_device_id", "host_trust_gen", "session_id", "process_gen", "project_id", "repo", "session"];
+  if (Object.keys(t).some((k) => !known.includes(k))) return null;
+  const text = (k) => typeof t[k] === "string";
+  if (!text("account_id") || !text("atem_device_id") || !Number.isSafeInteger(t.host_trust_gen)) return null;
+  const aimed = ["session_id", "process_gen", "project_id", "repo", "session"].filter((k) => k in t);
+  if ("session_id" in t || "process_gen" in t) {
+    if (aimed.length !== 2 || !text("session_id") || !text("process_gen")) return null;
+    return () => m.itemTargetSession(t.account_id, t.atem_device_id, t.host_trust_gen, t.session_id, t.process_gen);
+  }
+  if (!text("project_id") || aimed.some((k) => !text(k))) return null;
+  return () => m.itemTargetProject(t.account_id, t.atem_device_id, t.host_trust_gen, t.project_id, t.repo, t.session);
+};
+check("items: every status and reason reads as the vectors say (§5, §6)", () => {
+  eq(items.statuses.length, 8);
+  for (const c of items.statuses) {
+    const status = m.itemStatusRead(c.status);
+    eq(status, c.status);
+    const info = m.itemStatusInfo(status);
+    same({ status: info.name, finished_message: m.itemFinished("message", status), finished_task: m.itemFinished("task", status), receipt: info.inReceipt, message: info.message, task: info.task }, c, c.status);
+  }
+  for (const name of ["", "Sent", "done", "failed"]) eq(m.itemStatusRead(name) ?? null, null, name);
+  throwsCode(() => m.itemStatusInfo("done"), "malformed");
+  throwsCode(() => m.itemFinished("note", "completed"), "malformed");
+  eq(items.reasons.length, 28);
+  for (const c of items.reasons) {
+    const reason = m.itemReasonRead(c.status, c.text);
+    eq(reason.text, c.text);
+    same(reasonObject(reason), c.reason, c.text);
+  }
+  // A text the table doesn't hold beside that status keeps its text.
+  eq(items.reasons_unknown.length, 30);
+  for (const c of items.reasons_unknown) {
+    const reason = m.itemReasonRead(c.status, c.text);
+    eq(reason.text, c.text);
+    same(reasonObject(reason), { name: "unknown" }, c.text);
+  }
+  eq(items.reasons_refused.length, 10);
+  for (const c of items.reasons_refused) {
+    for (const s of items.statuses) eq(m.itemReasonRead(s.status, c.text) ?? null, null, `${c.name} beside ${s.status}`);
+  }
+});
+check("items: items, entries and addresses read as the vectors say; targets are built (§3, §4, §12)", () => {
+  eq(items.items.length, 26);
+  for (const c of items.items) same(itemObject(m.itemRead(str(c.result.item))), c.result.item, c.name);
+  // A sending host's own status of an item it sent, before the target's
+  // first receipt: sent, relayed, or a cancelled it recorded, with n 0.
+  const own = items.items.map((c) => m.itemRead(str(c.result.item))).filter((i) => Number(i.n) === 0);
+  eq(own.length, 7);
+  eq([...new Set(own.map((i) => i.status))].sort(), ["cancelled", "relayed", "sent"]);
+  eq(items.items_refused.length, 47);
+  for (const c of items.items_refused) refusedFor(() => m.itemRead(str(c.result.item)), c.why, c.name);
+  throwsCode(() => m.itemRead('{"n":1,"n":2}'), "not_strict_json");
+  // Of two statuses of one item on one host, the higher counter is kept.
+  eq(m.itemReplaces(2, 1), true);
+  eq(m.itemReplaces(1, 1), false);
+  eq(m.itemReplaces(1, 2), false);
+  eq(items.entries.length, 11);
+  for (const c of items.entries) same(entryObject(m.activityEntryRead(str(c.entry))), c.entry, c.name);
+  eq(items.entries_refused.length, 40);
+  for (const c of items.entries_refused) refusedFor(() => m.activityEntryRead(str(c.entry)), c.why, c.name);
+  eq(items.addresses.length, 15);
+  for (const c of items.addresses) {
+    const address = m.itemAddressParse(c.text);
+    if (c.astation) {
+      eq(address, { type: "astation" }, c.text);
+      continue;
+    }
+    same({ type: address.type, project: address.project, host: address.host ?? null, repo: address.repo ?? null, session: address.session ?? null },
+      { type: "project", project: c.project, host: c.host ?? null, repo: c.repo ?? null, session: c.session ?? null }, c.text);
+    eq(m.itemAddressFormat(c.project, c.host, c.repo, c.session), c.text, `${c.text}: formatted`);
+  }
+  eq(m.itemAddressParse("Astation"), { type: "astation" }, "the word in any case");
+  eq(items.addresses_refused.length, 27);
+  for (const c of items.addresses_refused) refusedFor(() => m.itemAddressParse(c.text), c.why, c.text);
+  refusedFor(() => m.itemAddressFormat("atem", undefined, "atem", undefined), "host", "a repo part with no host part");
+  refusedFor(() => m.itemAddressFormat("astation", undefined, undefined, undefined), "project", "the word is no project");
+  eq(items.targets.length, 6);
+  for (const c of items.targets) eq(targetBuilder(c.target)(), m.canonicalJson(str(c.target)), c.name);
+  // The refused targets the builders' arguments can express, each with its
+  // reason; the others can't be asked of a builder at all.
+  eq(items.targets_refused.length, 22);
+  const built = [];
+  for (const c of items.targets_refused) {
+    const build = targetBuilder(c.target);
+    if (build === null) continue;
+    refusedFor(build, c.why, c.name);
+    built.push(c.name);
+  }
+  eq(built.length, 10, `the refused targets a builder is asked for: ${built}`);
+});
+// A `work_interrupt` that carries a `rollback`: it needs
+// `host.interrupt_rollback` beside its feature, and a gate names it with
+// `rollback: true`.
+const asksRollback = (c) => "rollback" in c.message.data;
+check("items: the eight requests, their results and activity_changed (§4.2, §9, §12)", () => {
+  const session = (data) => str({ type: "session", data });
+  eq(items.requests.length, 13);
+  for (const c of items.requests) {
+    m.itemRequestCheck(str(c.message));
+    eq(m.itemRequestAvailable(str(c.message), [c.feature]), !asksRollback(c), `${c.name}: its feature`);
+    eq(m.itemRequestAvailable(str(c.message), [c.feature, "host.interrupt_rollback"]), true, `${c.name}: its feature and a rollback's`);
+    eq(m.itemRequestAvailable(str(c.message), []), false, `${c.name}: no feature`);
+  }
+  eq(items.requests_refused.length, 47);
+  for (const c of items.requests_refused) {
+    refusedFor(() => m.itemRequestCheck(str(c.message)), c.why, c.name);
+    eq(m.itemRequestAvailable(str(c.message), ["host.work", "host.activity"]), false, c.name);
+  }
+  eq(items.gates.length, 20);
+  for (const g of items.gates) {
+    const request = items.requests.find((c) => c.message.data.op === g.request && asksRollback(c) === (g.rollback === true));
+    eq(m.itemRequestAvailable(str(request.message), g.features), g.available, str(g));
+  }
+  throwsCode(() => m.itemRequestCheck("not json"), "not_strict_json");
+  refusedFor(() => m.itemRequestCheck(str(items.requests[0].message.data)), "not a session message", "a request's data alone");
+  // A result as the Family event carries it: the whole session message.
+  eq(items.results.length, 18);
+  for (const c of items.results) {
+    const read = m.itemResultRead(session(c.result));
+    eq(read.id, c.result.id, c.name);
+    eq(read.re, c.result.re, c.name);
+    const body = read.result.type === "item"
+      ? { kind: "item", item: itemObject(read.result.item) }
+      : { kind: "activity", entries: read.result.page.entries.map(entryObject), next: read.result.page.next, more: read.result.page.more };
+    same(body, c.result.result, c.name);
+    refusedFor(() => m.itemResultRead(str(c.result)), "not a session message", c.name);
+  }
+  eq(items.results_refused.length, 19);
+  for (const c of items.results_refused) refusedFor(() => m.itemResultRead(session(c.result)), c.why, c.name);
+  eq(items.answers.length, 48);
+  for (const c of items.answers) eq(m.itemResultAnswers(str(c.request), session(c.result)), c.answers, c.name);
+  eq(items.activity_changed.length, 3);
+  for (const c of items.activity_changed) {
+    const changed = m.activityChangedRead(str(c.message));
+    eq(changed.id, c.message.data.id, c.name);
+    same(entryObject(changed.entry), c.message.data.entry, c.name);
+  }
+  eq(items.activity_changed_refused.length, 8);
+  for (const c of items.activity_changed_refused) refusedFor(() => m.activityChangedRead(str(c.message)), c.why, c.name);
+  // The typed sends: a connection that isn't attached refuses each
+  // (`request`), its arguments converted first; the bindings' Rust tests
+  // send them to a host.
+  const conn = new m.ClientConnection("host-a", "native", "dev-phone", "dev-phone/auth", undefined, undefined);
+  const task = items.requests[0].message.data.task_id;
+  const decision = items.requests[0].message.data.request_id;
+  throwsCode(() => conn.sendWorkResume(task, decision, 1000), "request");
+  throwsCode(() => conn.sendWorkDone(task, decision, 1000), "request");
+  throwsCode(() => conn.sendActivityList(undefined, 0, 1000), "request");
+  throwsCode(() => conn.sendActivityList(undefined, -1, 1000), "malformed");
+});
+check("items: work_cancel, work_query, message_query and work_interrupt, answered with the one status shape (§4.2, §10)", () => {
+  const session = (data) => str({ type: "session", data });
+  // Each of the four with the feature a host lists to serve it.
+  const features = { work_cancel: "host.work", work_query: "host.work", message_query: "host.messages", work_interrupt: "host.work" };
+  const four = items.requests.filter((c) => c.message.data.op in features);
+  eq(four.length, 6);
+  for (const c of four) eq(c.feature, features[c.message.data.op], c.name);
+  eq(four.filter((c) => c.message.data.op === "work_cancel").length, 2, "a cancel of a task, and one of a message");
+  // An interrupt's rollback goes only to a host listing
+  // host.interrupt_rollback too.
+  const rollback = four.filter(asksRollback);
+  eq(rollback.length, 1);
+  eq(rollback[0].message.data.op, "work_interrupt");
+  const asked = str(rollback[0].message);
+  eq(m.itemRequestAvailable(asked, ["host.work", "host.interrupt_rollback"]), true);
+  eq(m.itemRequestAvailable(asked, ["host.work"]), false);
+  eq(m.itemRequestAvailable(asked, ["host.interrupt_rollback"]), false);
+  eq(m.itemRequestAvailable(asked, ["host.reply", "host.interrupt_rollback"]), false);
+  // The answers: the status of the item the request names.
+  const answers = items.answers.filter((c) => c.request.data.op in features);
+  eq(answers.length, 22);
+  eq(answers.filter((c) => c.answers).length, 12);
+  for (const c of answers) {
+    eq(m.itemResultAnswers(str(c.request), session(c.result)), c.answers, c.name);
+    if (!c.answers) continue;
+    const read = m.itemResultRead(session(c.result));
+    eq(read.result.type, "item", c.name);
+    const d = c.request.data;
+    eq(read.result.item.id, d.op === "message_query" ? d.message_id : d.task_id, c.name);
+  }
+  // A cancel names a task or a message; only a message's query brings a
+  // message's content.
+  const content = answers.filter((c) => c.result.result.item !== undefined && "text" in c.result.result.item);
+  eq(content.map((c) => [c.request.data.op, c.answers]), [["message_query", true], ["work_cancel", false]]);
+  eq(answers.some((c) => c.answers && c.request.data.op === "work_cancel" && c.result.result.item.kind === "message"), true);
+  // The typed sends: a connection that isn't attached refuses each
+  // (`request`); the bindings' Rust tests send them to a host.
+  const conn = new m.ClientConnection("host-a", "native", "dev-phone", "dev-phone/auth", undefined, undefined);
+  const task = rollback[0].message.data.task_id;
+  const message = four.find((c) => c.message.data.op === "message_query").message.data.message_id;
+  throwsCode(() => conn.sendWorkCancel(task, 1000), "request");
+  throwsCode(() => conn.sendWorkQuery(task, 1000), "request");
+  throwsCode(() => conn.sendMessageQuery(message, 1000), "request");
+  throwsCode(() => conn.sendWorkInterrupt(task, undefined, 1000), "request");
+  throwsCode(() => conn.sendWorkInterrupt(task, rollback[0].message.data.rollback.task_id, 1000), "request");
 });
 
 // ------------------------------------------------------ session descriptors
 // designs/protocol/fixtures/session/descriptors-v1.json (session-v1 §4): each
 // descriptor refused (null), or read with its optional fields as the case
 // says (model, models, signIn and lastMessage, session.last_message): a value
-// the core doesn't know reads as absent, never a refused descriptor.
+// the core doesn't know reads as absent, never a refused descriptor; projectId
+// (projects.md §4) in another form than a UUID v4 refuses it.
 const descriptors = JSON.parse(readFileSync(join(fixturesDir, "session", "descriptors-v1.json"), "utf8"));
 check("session descriptors: each read as the vectors say", () => {
-  eq(descriptors.cases.length, 49);
+  eq(descriptors.cases.length, 56);
   for (const c of descriptors.cases) {
     let text = c.raw;
     if (text === undefined) {
@@ -2866,7 +3311,7 @@ check("session descriptors: each read as the vectors say", () => {
       at: info.lastMessage.at,
       preview: info.lastMessage.preview,
     };
-    same({ model: info.model ?? null, models: info.models, sign_in: info.signIn ?? null, last_message: last }, c.read, c.name);
+    same({ model: info.model ?? null, models: info.models, sign_in: info.signIn ?? null, last_message: last, project_id: info.projectId ?? null }, c.read, c.name);
   }
 });
 
@@ -2892,13 +3337,17 @@ check("identity: atem_id and display_name as the vectors say", () => {
 });
 
 // ------------------------------------------------------ account Credentials
-// designs/protocol/fixtures/credentials/credentials-v1.json (e2e-encryption
-// "Test vectors (build step 5)"), with credentials/device-list-v1.json, its
-// inputs.device_list signed: the derivations, the c1. seals, the four
-// statements built and verified against that log, the grants' seals, every
-// refusal (class and reason), the cap, the whole reads, the floor, the
-// base-URL and key rules, and a manager's CredStatementRequest and signer.
-// Counters, versions and dirCounter are bigints.
+// designs/protocol/fixtures/credentials/credentials-v1.json (designs/
+// credentials.md; e2e-encryption "Test vectors (build step 5)"), with
+// credentials/device-list-v1.json, its inputs.device_list signed: the four
+// scopes and the references, a sealed value of each kind and the list of
+// names, the c1. seals, the four statements built and verified against that
+// log, the grants' seals, every refusal (class and reason), the cap, the
+// whole reads, the floor, the base-URL and key rules, a manager's
+// CredStatementRequest and signer, a whole commit through CredCommit (byte
+// for byte, and which confirmation it asks), a commit's keys granted to
+// hosts, and who holds which key. Counters, versions and dirCounter are
+// bigints.
 const cred = JSON.parse(readFileSync(join(fixturesDir, "credentials", "credentials-v1.json"), "utf8"));
 const credList = JSON.parse(readFileSync(join(fixturesDir, "credentials", "device-list-v1.json"), "utf8"));
 const credLog = () =>
@@ -2924,18 +3373,158 @@ function credRefusal(f) {
   }
   throw new Error("expected a credential refusal");
 }
+// The vectors' shapes as the records an app passes: a scope `{scope, id?}`,
+// a content `{kind, …}`, a names list, a key `{kid, key}`.
+const credGlobal = { kind: "global", id: null };
+const credScopeOf = (j) => ({ kind: j.scope, id: j.id ?? null });
+const credScopesOf = (a) => a.map(credScopeOf);
+const credScopeNamed = (kind) =>
+  ({ kind, id: { global: null, host: cred.inputs.host_id, project: cred.inputs.project_id, repo: cred.inputs.repo_key }[kind] });
+const credListOf = (j) => ({
+  entries: j.entries.map((e) => ({ reference: e.ref, service: e.service ?? null, description: e.description, scopes: credScopesOf(e.scopes) })),
+  defaults: j.defaults.map((d) => ({ service: d.service, reference: d.ref, projectId: d.project_id ?? null })),
+});
+const credFieldsOf = (o) => Object.keys(o).sort().map((name) => ({ name, value: o[name] }));
+const credContentOf = (j) => {
+  const sessions = j.sessions ?? [];
+  if (j.kind === "value") return { type: "value", value: j.value, sessions };
+  if (j.kind === "connection") return { type: "connection", publicFields: credFieldsOf(j.public), secretFields: credFieldsOf(j.secret), sessions };
+  if (j.kind === "names") return { type: "names", list: credListOf(j) };
+  throw new Error(`no such kind: ${j.kind}`);
+};
+const credKeyOf = (j) => ({ kid: j.kid, key: unhex(j.key) });
+const credStartFloor = () => ({ counter: 0n, hash: null });
+// The binding a sealed row of the vectors is under.
+const credRowBinding = (r) => {
+  const scopeHmac = m.credScopeHmac(credIndex, credScopeOf(r.scope));
+  const nameHmac = m.credNameHmac(credIndex, scopeHmac, r.ref);
+  eq(nameHmac, r.name_hmac, r.ref);
+  return { account: credAccount, scopeHmac, kid: r.kid, nameHmac, version: r.version };
+};
+// The device list's keys: the software store's P-256 is RFC 6979.
+const credStore = () => {
+  const store = new m.SoftwareKeyStore();
+  for (const mem of cred.inputs.device_list) {
+    if (mem.alg === "p256") store.insertP256(mem.device_id, unhex(mem.secret));
+    else store.insertEd25519(mem.device_id, unhex(mem.secret));
+  }
+  return store;
+};
 check("credentials: derivations, remotes and names", () => {
-  eq(m.credScopeHmac(credIndex, null), credScope("global"));
-  eq(m.credScopeHmac(credIndex, cred.inputs.project_key), credScope("project"));
-  for (const c of cred.remotes.same_scope) eq(m.credScopeHmac(credIndex, m.projectKeyOfRemote(c.remote)), c.scope_hmac, c.remote);
-  eq(credRefusal(() => m.credScopeHmac(credIndex, cred.remotes.label_is_never_hashed.label))[0], "malformed");
-  for (const k of cred.remotes.no_scope) eq(credRefusal(() => m.credScopeHmac(credIndex, k))[0], "malformed", k);
+  for (const kind of ["global", "host", "project", "repo"]) eq(m.credScopeHmac(credIndex, credScopeNamed(kind)), credScope(kind), kind);
+  const repo = (id) => ({ kind: "repo", id });
+  for (const c of cred.remotes.same_scope) {
+    eq(m.repoKeyOfRemote(c.remote), c.repo_key, c.remote);
+    eq(m.credScopeHmac(credIndex, repo(c.repo_key)), c.scope_hmac, c.remote);
+  }
+  eq(credRefusal(() => m.credScopeHmac(credIndex, repo(cred.remotes.label_is_never_hashed.label)))[0], "malformed");
+  for (const k of cred.remotes.no_scope) {
+    eq(credRefusal(() => m.credScopeHmac(credIndex, repo(k)))[0], "malformed", k);
+    // A `local:` key is no repo: the lookup has no repo scope.
+    eq(m.credReadOrder(k, null, null), [credGlobal], k);
+  }
   for (const n of cred.names.valid) eq(m.credNameValid(n), true, n);
   for (const n of cred.names.invalid) eq(m.credNameValid(n), false, n);
-  for (const sp of cred.names.same_hmac.spellings) eq(m.credNameHmac(credIndex, credScope("project"), sp), cred.names.same_hmac.name_hmac);
+  eq(cred.names.same_hmac.scope, "repo");
+  for (const sp of cred.names.same_hmac.spellings) eq(m.credNameHmac(credIndex, credScope("repo"), sp), cred.names.same_hmac.name_hmac);
   const per = cred.names.per_scope;
-  eq(m.credNameHmac(credIndex, credScope("global"), per.name), per.global);
-  eq(m.credNameHmac(credIndex, credScope("project"), per.name), per.project);
+  for (const scope of ["global", "repo"]) eq(m.credNameHmac(credIndex, credScope(scope), per.name), per[scope], scope);
+  for (const [service, valid] of [["Agora", true], ["Fish Audio", true], ["", false], [" Agora", false], ["Agora:", false]]) {
+    eq(m.credServiceValid(service), valid, service);
+  }
+});
+check("credentials: the four scopes, the lookup's order and the references", () => {
+  // A scope takes its own id. The two kinds a typed binding can't write
+  // are refused here by the binding's own reader of the scope.
+  eq(cred.scopes.invalid.length, 21);
+  let typed = 0;
+  for (const c of cred.scopes.invalid) {
+    if (["global", "host", "project", "repo"].includes(c.scope)) typed++;
+    eq(credRefusal(() => m.credScopeHmac(credIndex, credScopeOf(c)))[0], "malformed", str(c));
+  }
+  eq(typed, 19);
+  eq(cred.scopes.order.length, 6);
+  for (const c of cred.scopes.order) eq(m.credReadOrder(c.repo ?? null, c.project ?? null, c.host ?? null), credScopesOf(c.order), str(c));
+  eq(credRefusal(() => m.credReadOrder(null, "not-a-uuid", null))[0], "malformed");
+  const repo = credScope("repo");
+  const r = cred.references;
+  eq(r.valid.length, 14);
+  for (const c of r.valid) {
+    eq(m.credReference(c.ref), { kind: c.kind, service: c.service ?? null, key: c.lower }, c.ref);
+    eq(m.credNameHmac(credIndex, repo, c.ref), c.name_hmac, c.ref);
+  }
+  eq(r.invalid.length, 17);
+  for (const c of r.invalid) {
+    eq(credRefusal(() => m.credReference(c.ref)), ["malformed", c.reason], str(c));
+    eq(credRefusal(() => m.credNameHmac(credIndex, repo, c.ref)), ["malformed", c.reason], str(c));
+  }
+  for (const sp of r.same_hmac.spellings) eq(m.credNameHmac(credIndex, repo, sp), r.same_hmac.name_hmac, sp);
+  r.not_the_same.refs.forEach((ref, i) => eq(m.credNameHmac(credIndex, repo, ref), r.not_the_same.name_hmacs[i], ref));
+});
+check("credentials: a sealed value of each kind, written and read strictly", () => {
+  const sv = cred.sealed_values;
+  eq(sv.valid.length, 12);
+  for (const c of sv.valid) {
+    const content = credContentOf(c.content);
+    eq(m.credContentJson(c.ref, credScopeOf(c.scope), content), c.json, c.ref);
+    eq(m.credContentParse(c.json), content, c.json);
+  }
+  eq(sv.reads_as.length, 4);
+  for (const c of sv.reads_as) eq(m.credContentParse(c.json), credContentOf(c.content), c.json);
+  eq(sv.invalid.length, 54);
+  for (const c of sv.invalid) eq(credRefusal(() => m.credContentParse(c.json)), ["malformed", c.reason], c.json);
+  eq(sv.refused_for.length, 14);
+  for (const c of sv.refused_for) {
+    const content = m.credContentParse(c.json);
+    eq(credRefusal(() => m.credContentJson(c.ref, credScopeOf(c.scope), content)), ["malformed", c.reason], c.json);
+  }
+  // The bound is on the JSON as written.
+  const value = (bytes) => ({ type: "value", value: "x".repeat(bytes), sessions: [] });
+  eq(m.credContentJson("NAME", credGlobal, value(sv.bound.value_bytes_that_fit)).length, sv.bound.bytes);
+  eq(credRefusal(() => m.credContentJson("NAME", credGlobal, value(sv.bound.value_bytes_that_fit + 1))),
+    ["malformed", "a sealed value is at most 65,536 bytes"]);
+});
+check("credentials: the list of names", () => {
+  const nl = cred.names_list;
+  const listJson = (content) => m.credContentJson("atem.names", credGlobal, content);
+  eq(nl.valid.length, 2);
+  for (const c of nl.valid) {
+    const content = credContentOf(c.content);
+    eq(listJson(content), c.json);
+    eq(m.credContentParse(c.json), content);
+  }
+  eq(nl.invalid.length, 44);
+  for (const c of nl.invalid) eq(credRefusal(() => m.credContentParse(c.json)), ["malformed", c.reason], c.json);
+  // The counts' bounds.
+  eq(nl.bounds.length, 4);
+  for (const c of nl.bounds) {
+    const entry = (reference) => ({ reference, service: null, description: "", scopes: [credGlobal] });
+    const list = c.what === "entries"
+      ? { entries: Array.from({ length: c.count }, (_, i) => entry(`N${String(i).padStart(4, "0")}`)), defaults: [] }
+      : { entries: [entry("Agora:dev")],
+          defaults: Array.from({ length: c.count }, (_, i) => ({ service: "Agora", reference: "Agora:dev",
+            projectId: `${i.toString(16).padStart(8, "0")}-0000-4000-8000-000000000000` })) };
+    if (c.reason == null) {
+      const text = utf8(listJson({ type: "names", list }));
+      eq(text.length, c.bytes, `${c.what} ${c.count}`);
+      eq(m.credStatementHash(text), c.sha256, `${c.what} ${c.count}`);
+    } else {
+      eq(credRefusal(() => m.credNamesHasName(list, "N0000")), ["malformed", c.reason], `${c.what} ${c.count}`);
+    }
+  }
+  // What a service alone means, and which word is a named value.
+  const lookup = nl.lookup;
+  const list = m.credContentParse(lookup.json).list;
+  eq(lookup.service_alone.length, 9);
+  for (const c of lookup.service_alone) {
+    eq(m.credNamesServiceAlone(list, c.service, c.project_id ?? null),
+      { projectDefault: c.project_default ?? null, defaultEverywhere: c.default ?? null, credentials: c.credentials, only: c.only ?? null }, str(c));
+  }
+  eq(lookup.has_name.length, 9);
+  for (const c of lookup.has_name) eq(m.credNamesHasName(list, c.word), c.named_value, c.word);
+  // An entry is found by its reference in a scope it lists, and in no other.
+  for (const e of list.entries) for (const scope of e.scopes) eq(m.credNamesEntry(list, e.reference, scope), e, e.reference);
+  eq(m.credNamesEntry(list, list.entries[0].reference, { kind: "host", id: "host-elsewhere" }), null);
 });
 check("credentials: rows, c1. texts and their statements", () => {
   const log = credLog();
@@ -2943,16 +3532,21 @@ check("credentials: rows, c1. texts and their statements", () => {
     const sk = cred.inputs.scope_keys[r.scope];
     const binding = { account: credAccount, scopeHmac: credScope(r.scope), kid: sk.kid, nameHmac: r.name_hmac, version: r.version };
     const key = unhex(sk.key);
+    const scope = credScopeNamed(r.scope);
+    // The row's value is the sealed JSON of a named value.
+    const content = { type: "value", value: r.value, sessions: [] };
+    eq(m.credContentJson(r.name, scope, content), r.sealed);
     eq(hex(m.credAssociatedData("value", binding)), r.value_aad);
     eq(hex(m.credAssociatedData("display_name", binding)), r.name_aad);
-    eq(m.credSealWithNonce("value", key, binding, r.value, unhex(r.value_nonce)), r.value_c1);
-    eq(m.credSealWithNonce("display_name", key, binding, r.name, unhex(r.name_nonce)), r.name_c1);
+    eq(m.credSealValueWithNonce(key, binding, r.name, scope, content, unhex(r.value_nonce)), r.value_c1);
+    eq(m.credSealNameWithNonce(key, binding, r.name, unhex(r.name_nonce)), r.name_c1);
     eq(m.credCtHash(r.value_c1), r.ct_hash);
     eq(m.credCtHash(r.name_c1), r.name_ct_hash);
-    eq(m.credOpen("value", key, binding, r.value_c1), r.value);
-    eq(m.credOpen("display_name", key, binding, r.name_c1), r.name);
-    eq(credRefusal(() => m.credOpen("display_name", key, binding, r.value_c1))[0], "mismatch");
-    eq(m.credOpen("value", key, binding, m.credSeal("value", key, binding, r.value)), r.value);
+    eq(m.credOpenValue(key, binding, r.name, scope, r.value_c1), content);
+    eq(m.credOpenName(key, binding, r.name_c1), r.name);
+    eq(credRefusal(() => m.credOpenName(key, binding, r.value_c1))[0], "mismatch");
+    eq(m.credOpenValue(key, binding, r.name, scope, m.credSealValue(key, binding, r.name, scope, content)), content);
+    eq(m.credOpenName(key, binding, m.credSealName(key, binding, r.name)), r.name);
     const row = {
       type: "row",
       row: { account: credAccount, signer: credSigner, scopeHmac: credScope(r.scope), kid: sk.kid, nameHmac: r.name_hmac,
@@ -2967,6 +3561,23 @@ check("credentials: rows, c1. texts and their statements", () => {
     const verified = m.verifyCredStatement(log, "row", bytes, unhex(r.signature), null, r.value_c1);
     eq(verified.row.ctHash, r.ct_hash);
   }
+  // A connection, one for a session, and the list of names.
+  eq(cred.sealed_values.rows.length, 3);
+  for (const r of cred.sealed_values.rows) {
+    const key = unhex(r.key);
+    const scope = credScopeOf(r.scope);
+    const binding = credRowBinding(r);
+    const content = credContentOf(r.content);
+    eq(m.credSealValueWithNonce(key, binding, r.ref, scope, content, unhex(r.value_nonce)), r.value_c1, r.ref);
+    eq(m.credSealNameWithNonce(key, binding, r.ref, unhex(r.name_nonce)), r.name_c1, r.ref);
+    eq(m.credOpenValue(key, binding, r.ref, scope, r.value_c1), content, r.ref);
+    eq(m.credOpenName(key, binding, r.name_c1), r.ref);
+  }
+  // A row whose value isn't a sealed value's JSON: an integrity failure.
+  const bare = cred.sealed_values.not_sealed_json;
+  eq(credRefusal(() => m.credOpenValue(unhex(bare.key), credRowBinding(bare), bare.ref, credScopeOf(bare.scope), bare.value_c1)),
+    [bare.class, bare.reason]);
+  eq(m.credRefusalExit(bare.class), 6);
 });
 check("credentials: manifests, the directory and grants", () => {
   const log = credLog();
@@ -3041,7 +3652,7 @@ check("credentials: every refusal, its class and reason in the order, and the ca
 check("credentials: whole reads and the floor", () => {
   const log = credLog();
   const grants = cred.grants.map(credSigned);
-  eq(cred.reads.length, 13);
+  eq(cred.reads.length, 15);
   for (const c of cred.reads) {
     const o = m.credCheckRead(log, {
       device: credDevice, floor: credFloor(c.floor), grants: c.grant_refs.map((i) => grants[i]), directory: credSigned(c.directory),
@@ -3114,11 +3725,7 @@ check("credentials: the base-URL and key rules", () => {
 });
 check("credentials: a manager's request and signer (a fresh confirmation)", () => {
   const log = credLog();
-  const store = new m.SoftwareKeyStore();
-  for (const mem of cred.inputs.device_list) {
-    if (mem.alg === "p256") store.insertP256(mem.device_id, unhex(mem.secret));
-    else store.insertEd25519(mem.device_id, unhex(mem.secret));
-  }
+  const store = credStore();
   for (const [kind, v] of [["row", cred.rows[2]], ["manifest", cred.manifests[1]], ["directory", cred.directory], ["grant", cred.grants[0]]]) {
     const statement = unhex(v.statement);
     const request = new m.CredStatementRequest(log, kind, statement, "mgr-1", "mgr-1");
@@ -3142,6 +3749,426 @@ check("credentials: a manager's request and signer (a fresh confirmation)", () =
   }
   eq(String(m.credTakeoverCounter(7n)), String(7n + (1n << 32n)));
   eq(credRefusal(() => m.credCheckCounter(7n, 7n))[0], "counter_refused");
+});
+
+// A commit case's input (the directory and each scope's state as the Station
+// gave them, the app's floor at its start) and its changes.
+const credCommitInput = (c) => ({
+  signer: c.signer,
+  index: credKeyOf(cred.commits.index),
+  floor: credStartFloor(),
+  directory: c.directory ? credSigned(c.directory) : null,
+  scopes: c.scopes.map((s) => ({
+    scope: credScopeOf(s.scope),
+    key: credKeyOf(s),
+    manifest: credSigned(s.manifest),
+    rows: s.rows.map((r) => ({ row: credSigned(r), valueC1: r.value_c1, nameC1: r.name_c1 })),
+  })),
+});
+const credChangeOf = (j) => {
+  const scope = j.scope ? credScopeOf(j.scope) : null;
+  switch (j.change) {
+    case "put": return { type: "put", scope, reference: j.ref, content: credContentOf(j.content) };
+    case "delete": return { type: "delete", scope, reference: j.ref };
+    case "add_scope": return { type: "add_scope", scope, key: credKeyOf(j) };
+    case "delete_scope": return { type: "delete_scope", scope };
+    case "new_key": return { type: "new_key", scope, key: credKeyOf(j) };
+    case "new_index_key": return { type: "new_index_key", key: credKeyOf(j) };
+    case "names": return { type: "names", list: credListOf(j.content) };
+    case "remove_sessions": return { type: "remove_sessions", scope, reference: j.ref, sessions: j.sessions };
+    default: throw new Error(`no such change: ${j.change}`);
+  }
+};
+const credChangesOf = (c) => c.changes.map(credChangeOf);
+const credKeyToGrantOf = (j) =>
+  ({ grantType: j.type, scope: j.scope ? credScopeOf(j.scope) : null, scopeHmac: j.scope_hmac ?? null, kid: j.kid, dirCounter: BigInt(j.dir_counter) });
+const credGrantStr = (g) => ({ ...g, dirCounter: String(g.dirCounter) });
+check("credentials: a commit, byte for byte, says which confirmation it asks", () => {
+  const log = credLog();
+  const store = credStore();
+  eq(cred.commits.cases.length, 21);
+  const routine = [];
+  for (const c of cred.commits.cases) {
+    const e = c.expect;
+    const nonces = c.nonces.map(unhex);
+    const commit = m.CredCommit.withNonces(log, credCommitInput(c), credChangesOf(c), "mgr-1", nonces);
+    eq(commit.confirmation(), e.confirmation, c.name);
+    if (commit.confirmation() === "routine") routine.push(c.name);
+    const rows = commit.rows();
+    eq(rows.length, e.rows.length, c.name);
+    rows.forEach((row, i) => {
+      const x = e.rows[i];
+      eq(row.scope, credScopeOf(x.scope), c.name);
+      eq([row.scopeHmac, row.nameHmac, row.valueC1, row.nameC1, hex(row.statement)],
+        [x.scope_hmac, x.name_hmac, x.value_c1, x.name_c1, x.statement], c.name);
+      eq(String(m.credStatementParse("row", row.statement).row.version), String(x.version), c.name);
+    });
+    eq(commit.deletedRows(), e.deleted_rows.map((d) => ({ scopeHmac: d.scope_hmac, nameHmac: d.name_hmac })), c.name);
+    eq(commit.manifests().map(hex), e.manifests.map((x) => x.statement), c.name);
+    eq(commit.deletedScopes(), e.deleted_scopes, c.name);
+    eq(hex(commit.directory()), e.directory.statement, c.name);
+    eq(commit.grants().map(credGrantStr), e.grants.map((g) => credGrantStr(credKeyToGrantOf(g))), c.name);
+    eq(commit.size(), e.size, c.name);
+    // What the signer's key is asked: one request per statement, in the
+    // commit's order, its purpose the commit's confirmation.
+    const signed = [...e.rows, ...e.manifests, e.directory];
+    eq(commit.statements().map(hex), signed.map((x) => x.statement), c.name);
+    const requests = commit.signRequests();
+    eq(requests.length, signed.length, c.name);
+    requests.forEach((sr, i) => {
+      eq(sr.purpose, e.confirmation === "routine" ? "credentials_routine" : "credentials", c.name);
+      eq(sr.freshConfirmation, e.confirmation === "fresh", c.name);
+      eq(sr.keyId, "mgr-1");
+      eq(sr.bodyJson ?? null, null, "no body");
+      eq(hex(sr.input), signed[i].statement, c.name);
+    });
+    // RFC 6979: the vectors' signatures, through finish and through the
+    // signer; a signature of another statement, or another number of them,
+    // is refused.
+    const signatures = signed.map((x) => unhex(x.signature));
+    eq(commit.finish(signatures).map((x) => [hex(x.statement), hex(x.signature)]), signed.map((x) => [x.statement, x.signature]), c.name);
+    eq(m.signCredCommit(store, commit).map((x) => hex(x.signature)), signed.map((x) => x.signature), c.name);
+    eq(credRefusal(() => commit.finish(signatures.slice(1))), ["malformed", "a commit takes one signature for each of its statements"], c.name);
+    eq(credRefusal(() => commit.finish([...signatures.slice(1), signatures[0]]))[0], "bad_signature", c.name);
+    // Two nonces for every row it seals.
+    eq(credRefusal(() => m.CredCommit.withNonces(log, credCommitInput(c), credChangesOf(c), "mgr-1", [...nonces, new Uint8Array(24)])),
+      ["malformed", "a commit takes two nonces for every row it seals"], c.name);
+    // With nonces of its own: the same confirmation, other seals, and a
+    // reader takes it (the directory above the one before, each manifest
+    // its pin, each row its manifest's entry).
+    const fresh = new m.CredCommit(log, credCommitInput(c), credChangesOf(c), "mgr-1");
+    eq(fresh.confirmation(), e.confirmation, c.name);
+    const freshRows = fresh.rows();
+    freshRows.forEach((row, i) => eq(row.valueC1 !== e.rows[i].value_c1, true, c.name));
+    const all = m.signCredCommit(store, fresh);
+    const floor = c.directory ? m.credCheckDirectory(log, credStartFloor(), credSigned(c.directory)).floor : credStartFloor();
+    const directory = all[all.length - 1];
+    const checked = m.credCheckDirectory(log, floor, directory);
+    eq(String(checked.floor.counter), String(BigInt(floor.counter) + 1n), c.name);
+    for (const manifest of all.slice(freshRows.length, all.length - 1)) {
+      const scopeHmac = m.credStatementParse("manifest", manifest.statement).manifest.scopeHmac;
+      eq(m.credCheckManifest(log, checked.floor, directory, scopeHmac, manifest).type, "pinned", c.name);
+      freshRows.forEach((row, i) => {
+        if (row.scopeHmac === scopeHmac) m.credCheckRow(log, checked.floor, directory, scopeHmac, manifest, row.nameHmac, all[i], row.valueC1, row.nameC1);
+      });
+    }
+  }
+  eq(routine, [
+    "a_new_key_from_the_service", "a_session_ended", "a_new_key_with_its_sessions_row",
+    "the_last_session_ended", "a_connection_ticked_as_a_whole", "another_connection_ticked",
+    "only_the_secret_changed",
+  ]);
+});
+check("credentials: a commit that breaks a rule, or isn't on a verified state, is refused", () => {
+  const log = credLog();
+  eq(cred.commits.refused.length, 42);
+  // A manifest that isn't the directory's pin, or isn't its scope's, is
+  // refused by the binding's own check of the state, in the reader's words.
+  const bindingsWords = {
+    a_stale_manifest: "the manifest counter isn't the directory's pin",
+    a_manifest_of_another_scope: "the manifest's scope_hmac isn't the scope asked for (not in the directory)",
+  };
+  for (const c of cred.commits.refused) {
+    const [code, detail] = credRefusal(() => new m.CredCommit(log, credCommitInput(c), credChangesOf(c), c.signer));
+    eq(code, c.class, c.name);
+    eq(detail, bindingsWords[c.name] ?? c.reason, c.name);
+  }
+  // What the binding checks itself before the core builds: the directory
+  // against the app's floor, each manifest as the directory's pin, and a
+  // first commit only on a floor that saw no directory.
+  const c = cred.commits.cases.find((x) => x.name === "a_new_key_from_the_service");
+  const build = (of, edit) => {
+    const input = credCommitInput(of);
+    edit(input);
+    return new m.CredCommit(log, input, credChangesOf(of), "mgr-1");
+  };
+  build(c, () => {});
+  eq(credRefusal(() => build(c, (i) => { i.directory.signature[7] ^= 1; }))[0], "bad_signature", "a forged directory");
+  eq(credRefusal(() => build(c, (i) => { i.floor = { counter: 1n << 40n, hash: null }; }))[0], "mismatch", "below the floor");
+  eq(credRefusal(() => build(c, (i) => { i.scopes[0].manifest.signature[7] ^= 1; }))[0], "bad_signature", "a forged manifest");
+  eq(credRefusal(() => build(c, (i) => { i.directory = null; })), ["mismatch", "a scope's manifest isn't the directory's pin"]);
+  const first = cred.commits.cases[0];
+  eq(first.directory, null, "the account's first commit");
+  eq(credRefusal(() => build(first, (i) => { i.floor = { counter: 3n, hash: null }; }))[0], "counter_refused");
+  eq(credRefusal(() => build(first, (i) => { i.index.key = i.index.key.slice(1); }))[0], "malformed", "a short index key");
+});
+check("credentials: a commit at its size is taken, one over it refused", () => {
+  const z = cred.commits.size;
+  const scope = credScopeOf(z.scope);
+  const put = (i, length) => ({
+    type: "put", scope, reference: `LARGE_${String(i).padStart(3, "0")}`,
+    content: { type: "value", value: "x".repeat(length), sessions: [z.session] },
+  });
+  const build = (last) => {
+    const changes = [{ type: "add_scope", scope, key: credKeyOf(z) }];
+    for (let i = 0; i < z.rows; i++) changes.push(put(i, i === z.rows - 1 ? last : z.largest));
+    const input = { signer: credSigner, index: credKeyOf(cred.commits.index), floor: credStartFloor(), directory: null, scopes: [] };
+    return new m.CredCommit(credLog(), input, changes, credSigner);
+  };
+  const [at, over] = z.cases;
+  eq(at.size, z.max);
+  eq(build(at.last).size(), at.size);
+  eq(credRefusal(() => build(over.last)), [over.class, over.reason]);
+});
+check("credentials: a commit's keys, granted to current hosts", () => {
+  const log = credLog();
+  const store = credStore();
+  eq(cred.commits.grants.length, 4);
+  for (const g of cred.commits.grants) {
+    eq(g.device_id, credDevice.deviceId);
+    const toGrant = credKeyToGrantOf(g.grant);
+    // The vector's ephemeral: its seal and its statement byte for byte;
+    // signed as any one statement, with a fresh confirmation.
+    const made = m.credGrantRequestWithIkm(log, "mgr-1", toGrant, credKeyOf(g), credDevice, unhex(g.ikm_e));
+    eq([hex(made.sealed.encappedKey), hex(made.sealed.ciphertext), hex(made.statement)], [g.encapped_key, g.ciphertext, g.statement]);
+    const sr = new m.CredStatementRequest(log, "grant", made.statement, "mgr-1", "mgr-1").signRequest();
+    eq([sr.purpose, sr.freshConfirmation], ["credentials", true]);
+    eq(hex(m.signCredStatement(store, log, "grant", made.statement, "mgr-1", "mgr-1")), g.signature);
+    // A fresh ephemeral: another seal, which its statement names; the host
+    // takes it.
+    const fresh = m.credGrantRequest(log, "mgr-1", toGrant, credKeyOf(g), credDevice);
+    eq(hex(fresh.sealed.encappedKey) !== g.encapped_key, true);
+    const parsed = m.credStatementParse("grant", fresh.statement).grant;
+    eq([parsed.sealedHash, parsed.kid, parsed.scopeHmac ?? null, String(parsed.dirCounter), parsed.grantType, parsed.deviceId, hex(parsed.devicePub)],
+      [fresh.sealed.sealedHash, toGrant.kid, toGrant.scopeHmac, String(toGrant.dirCounter), toGrant.grantType, credDevice.deviceId, cred.derived.device_pub]);
+    const signature = m.signCredStatement(store, log, "grant", fresh.statement, "mgr-1", "mgr-1");
+    m.verifyCredStatement(log, "grant", fresh.statement, signature, credDevice, null);
+  }
+  eq(cred.commits.grants_refused.length, 4);
+  for (const g of cred.commits.grants_refused) {
+    const to = { deviceId: g.device_id, devicePub: unhex(g.device_pub) };
+    eq(credRefusal(() => m.credGrantRequest(log, "mgr-1", credKeyToGrantOf(g.grant), credKeyOf(g), to)), [g.class, g.reason], g.about);
+  }
+  // A signer a reader refuses signs no grant.
+  const g0 = cred.commits.grants[0];
+  eq(credRefusal(() => m.credGrantRequest(log, "viewer-1", credKeyToGrantOf(g0.grant), credKeyOf(g0), credDevice))[0], "signer_not_manager");
+  // The keys a committed directory pins; never from one the app didn't verify.
+  const held = cred.commits.held;
+  eq(held.keys.length, 5);
+  for (const k of held.keys) {
+    const get = () =>
+      k.scope
+        ? m.credKeyToGrantScope(log, credStartFloor(), credSigned(held.directory), credKeyOf(cred.commits.index), credScopeOf(k.scope))
+        : m.credKeyToGrantIndex(log, credStartFloor(), credSigned(held.directory));
+    if (k.expect) eq(credGrantStr(get()), credGrantStr(credKeyToGrantOf(k.expect)), str(k));
+    else eq(credRefusal(get), [k.class, k.reason], str(k));
+  }
+  const forged = credSigned(held.directory);
+  forged.signature[9] ^= 1;
+  eq(credRefusal(() => m.credKeyToGrantIndex(log, credStartFloor(), forged))[0], "bad_signature");
+});
+check("credentials: who holds which key, and what a list's change calls for", () => {
+  const h = cred.holders;
+  const view = (j) => ({
+    hosts: j.hosts ?? [],
+    projects: j.projects.map((p) => ({ projectId: p.project_id, hosts: p.hosts ?? [], repos: p.repos ?? [] })),
+  });
+  const good = view(h.called_for[0].view);
+  eq(h.invalid.length, 10);
+  for (const c of h.invalid) {
+    eq(credRefusal(() => m.credKeysCalledFor(view(c), [])), ["malformed", c.reason], str(c));
+    // As either side of a change, too.
+    eq(credRefusal(() => m.credChangeCallsFor(good, view(c), [])), ["malformed", c.reason], str(c));
+    eq(credRefusal(() => m.credChangeCallsFor(view(c), good, [])), ["malformed", c.reason], str(c));
+  }
+  eq(h.called_for.length, 4);
+  for (const c of h.called_for) {
+    eq(m.credKeysCalledFor(view(c.view), credScopesOf(c.scopes)), c.expect.map((e) => ({ hostId: e.host_id, scopes: credScopesOf(e.scopes) })), c.about);
+  }
+  eq(h.changes.length, 6);
+  for (const c of h.changes) {
+    eq(m.credChangeCallsFor(view(c.before), view(c.after), credScopesOf(c.scopes)),
+      { indexKey: c.expect.index_key, newKeys: credScopesOf(c.expect.new_keys), deleted: credScopesOf(c.expect.deleted) }, c.name);
+  }
+});
+
+// ------------------------------------------------------------ the host lock
+// designs/protocol/fixtures/credentials/host-lock-v1.json (designs/
+// credentials.md, "Lock by hand, and the off switch"), over the credentials
+// vectors' device list: the statement read strictly, a manager's
+// HostLockRequest (the host's previous statement passed as a Station gave
+// it, {statement, signature} or null; its counter, the confirmation the core
+// says it asks and the purpose its signRequest() carries), the signer, and
+// the three verifiers (a Station's, a custodian's, the host's own), every
+// refusal by class and reason: the same checks as Kotlin and Swift.
+// Counters are bigints; a request's time goes in as a number (ms) and comes
+// out a bigint.
+const hl = JSON.parse(readFileSync(join(fixturesDir, "credentials", "host-lock-v1.json"), "utf8"));
+const hlFields = (l) => ({ account: l.account, signer: l.signer, hostId: l.hostId, counter: String(l.counter), locked: l.locked, auto: l.auto, time: String(l.time) });
+const hlFrozen = () => {
+  const frozen = credLog();
+  frozen.extend([str(credList.fork)], { wallMs: credList.now.wall_ms, monoMs: credList.now.mono_ms, bootId: credList.now.boot_id });
+  eq(frozen.frozen() != null, true, "the fork freezes the list");
+  return frozen;
+};
+// The vectors' signers: the software store's P-256 is RFC 6979.
+const hlStore = () => {
+  const store = new m.SoftwareKeyStore();
+  for (const mem of hl.inputs.signers) {
+    if (mem.alg === "p256") store.insertP256(mem.device_id, unhex(mem.secret));
+    else store.insertEd25519(mem.device_id, unhex(mem.secret));
+  }
+  return store;
+};
+check("host lock: statements read strictly, and refused by every function that takes one", () => {
+  const log = credLog();
+  eq(hl.statements.length, 10);
+  for (const c of hl.statements) {
+    eq(hlFields(m.hostLockParse(unhex(c.statement))),
+      { account: c.account, signer: c.signer, hostId: c.host_id, counter: c.counter, locked: c.locked, auto: c.auto, time: c.time }, c.name);
+  }
+  eq(hl.parse_refused.length, 28);
+  for (const c of hl.parse_refused) {
+    const statement = unhex(c.statement);
+    const expect = [c.class, c.reason];
+    eq(credRefusal(() => m.hostLockParse(statement)), expect, c.name);
+    eq(credRefusal(() => m.verifyHostLock(log, statement, new Uint8Array(64), 0n)), expect, c.name);
+    eq(credRefusal(() => m.verifyHostLockForCustodian(log, statement, new Uint8Array(64), 0n)), expect, c.name);
+    eq(credRefusal(() => m.verifyHostLockForHost(log, statement, new Uint8Array(64), "dev-1", 0n)), expect, c.name);
+    const previous = { statement, signature: new Uint8Array(64) };
+    eq(credRefusal(() => new m.HostLockRequest(log, "mgr-1", "dev-1", true, true, 1, previous, "mgr-1")), expect, c.name);
+  }
+});
+check("host lock: a manager's request sets the counter and says its confirmation (routine, or fresh toward access)", () => {
+  const log = credLog();
+  const frozen = hlFrozen();
+  const store = hlStore();
+  eq(hl.requests.length, 89);
+  let routine = 0;
+  let fresh = 0;
+  let refused = 0;
+  // After a previous statement that can't be checked (its signer isn't a
+  // current manager): how many asked the fresh confirmation, how many none.
+  const unchecked = [0, 0];
+  for (const c of hl.requests) {
+    const list = c.frozen ? frozen : log;
+    // The previous statement, passed through as a Station gave it.
+    const previous = () => (c.previous === null ? null : { statement: unhex(c.previous.statement), signature: unhex(c.previous.signature) });
+    const build = () =>
+      new m.HostLockRequest(list, c.signer, c.host_id, c.locked, c.auto, Number(c.time), previous(), c.signer);
+    if (c.expect.class !== undefined) {
+      eq(credRefusal(build), [c.expect.class, c.expect.reason], c.name);
+      refused++;
+      continue;
+    }
+    const request = build();
+    // The confirmation, and the purpose the key is asked with.
+    const confirmation = request.confirmation();
+    eq(confirmation, c.expect.confirmation, c.name);
+    if (confirmation === "fresh") fresh++;
+    else routine++;
+    const sr = request.signRequest();
+    eq(sr.purpose, confirmation === "fresh" ? "host_lock" : "host_lock_routine", c.name);
+    eq(sr.freshConfirmation, confirmation === "fresh", c.name);
+    eq(sr.keyId, c.signer, c.name);
+    eq(sr.label, "atem-host-lock-v1");
+    eq(sr.bodyJson ?? null, null, "no body");
+    eq(hex(sr.input), c.expect.statement, "the statement is the input");
+    // The statement: the counter set, the fields as asked.
+    eq(hex(request.statementBytes()), c.expect.statement, c.name);
+    const lock = request.statement();
+    eq(hlFields(lock),
+      { account: hl.inputs.account, signer: c.signer, hostId: c.host_id, counter: c.expect.counter, locked: c.locked, auto: c.auto, time: c.time }, c.name);
+    eq(hlFields(m.hostLockParse(request.statementBytes())), hlFields(lock), c.name);
+    // Signed at once: the vectors' signature, which a Station takes.
+    const signature = m.signHostLock(store, request);
+    eq(hex(signature), c.expect.signature, c.name);
+    eq(hex(request.finish(signature)), c.expect.signature, c.name);
+    eq(hlFields(m.verifyHostLock(list, request.statementBytes(), signature, lock.counter - 1n)), hlFields(lock), c.name);
+    // A custodian that saw the previous statement takes it, and again once
+    // seen.
+    for (const seen of [lock.counter - 1n, lock.counter]) {
+      eq(hlFields(m.verifyHostLockForCustodian(list, request.statementBytes(), signature, seen)), hlFields(lock), c.name);
+    }
+    const before = previous();
+    if (before === null) {
+      eq([String(lock.counter), confirmation], ["1", "routine"], c.name);
+      continue;
+    }
+    const beforeCounter = m.hostLockParse(before.statement).counter;
+    eq(String(lock.counter), String(beforeCounter + 1n), c.name);
+    // One a custodian can't check leaves only `locked` set with `auto` clear
+    // routine.
+    let cantBeChecked = null;
+    try {
+      m.verifyHostLockForCustodian(list, before.statement, before.signature, beforeCounter);
+    } catch (e) {
+      cantBeChecked = e.code;
+    }
+    if (cantBeChecked !== null) {
+      eq(cantBeChecked, "signer_not_manager", c.name);
+      eq(confirmation === "routine", c.locked && !c.auto, c.name);
+      unchecked[confirmation === "fresh" ? 0 : 1]++;
+    }
+  }
+  eq([routine, fresh, refused], [25, 23, 41]);
+  eq(unchecked, [14, 7]);
+  // finish takes only the signer's signature over the held statement.
+  const request = new m.HostLockRequest(log, "mgr-1", "dev-1", false, true, 7, null, "mgr-1");
+  eq(credRefusal(() => request.finish(new Uint8Array(63))), ["bad_signature", "a signature is 64 bytes"]);
+  const other = new m.HostLockRequest(log, "mgr-1", "dev-1", false, true, 7, null, "mgr-old");
+  eq(credRefusal(() => m.signHostLock(store, other))[0], "bad_signature");
+});
+check("host lock: a Station verifies, each refusal by its class and reason", () => {
+  const log = credLog();
+  const frozen = hlFrozen();
+  eq(hl.verify.length, 40);
+  let accepted = 0;
+  for (const c of hl.verify) {
+    const verify = () => m.verifyHostLock(c.frozen ? frozen : log, unhex(c.statement), unhex(c.signature), BigInt(c.held_counter));
+    if (c.expect.accepted) {
+      eq(hlFields(verify()), hlFields(m.hostLockParse(unhex(c.statement))), c.name);
+      accepted++;
+    } else {
+      eq(credRefusal(verify), [c.expect.class, c.expect.reason], c.name);
+    }
+  }
+  eq(accepted, 8);
+});
+check("host lock: a custodian verifies the statement it read, its counter not below the highest it has seen", () => {
+  const log = credLog();
+  const frozen = hlFrozen();
+  eq(hl.verify_for_custodian.length, 42);
+  let accepted = 0;
+  let again = 0;
+  for (const c of hl.verify_for_custodian) {
+    const seen = BigInt(c.highest_seen);
+    const verify = () => m.verifyHostLockForCustodian(c.frozen ? frozen : log, unhex(c.statement), unhex(c.signature), seen);
+    if (c.expect.accepted) {
+      const lock = verify();
+      eq(hlFields(lock), hlFields(m.hostLockParse(unhex(c.statement))), c.name);
+      eq(lock.counter >= seen, true, c.name);
+      if (lock.counter === seen) again++;
+      accepted++;
+    } else {
+      eq(credRefusal(verify), [c.expect.class, c.expect.reason], c.name);
+    }
+  }
+  // Two of them the statement the custodian saw already, read again.
+  eq([accepted, again], [11, 2]);
+});
+check("host lock: the host verifies its own, a past manager's only when it takes access away, on a frozen list too", () => {
+  const log = credLog();
+  const frozen = hlFrozen();
+  eq(hl.verify_for_host.length, 48);
+  let accepted = 0;
+  // On a frozen list: accepted, and refused by another code than list_frozen.
+  const onFrozen = [0, 0];
+  for (const c of hl.verify_for_host) {
+    const verify = () =>
+      m.verifyHostLockForHost(c.frozen ? frozen : log, unhex(c.statement), unhex(c.signature), c.host_id, BigInt(c.applied_counter));
+    if (c.expect.accepted) {
+      eq(hlFields(verify()), hlFields(m.hostLockParse(unhex(c.statement))), c.name);
+      accepted++;
+      if (c.frozen) onFrozen[0]++;
+    } else {
+      eq(credRefusal(verify), [c.expect.class, c.expect.reason], c.name);
+      eq(c.expect.class !== "list_frozen", true, c.name);
+      if (c.frozen) onFrozen[1]++;
+    }
+  }
+  eq(accepted, 13);
+  eq(onFrozen, [3, 8]);
 });
 
 // ------------------------------------------------------- unlock custody
@@ -3191,6 +4218,8 @@ check("custody: the custodians and standings at every head", () => {
   eq(m.custodyStanding(custLogs[13], "dev-desk"), "not_p256");
   eq(m.custodyStanding(custLogs[13], "dev-newmac"), "custodian");
   eq(m.custodyReadLabel(), "astation-custody-read-v1");
+  eq(m.rowsRequestLabel(), "astation-rows-request-v1");
+  eq(m.hostUnlockedLabel(), "astation-host-unlocked-v1");
 });
 check("custody: every object reads with its derived values", () => {
   let read = 0;
@@ -3700,6 +4729,199 @@ check("key_needed hints: verify, open, acks, refusals and the other kinds", () =
   eq(book.offerKey(m.verifyKeyHint(str(hints[1]), logL(), nowK, "client")), "ignored_after_resolved");
 });
 
+// ---------- credential requests, lock states and automatic unlock
+// designs/protocol/fixtures/credentials/cred-requests-v1.json (designs/
+// credentials.md "Requests", "Lock states", "Unlock"), over the credentials
+// vectors' device list with the file's own hosts, and r9-vectors-push-hint's
+// cred part: the same checks as Kotlin and Swift.
+const cq = JSON.parse(readFileSync(join(fixturesDir, "credentials", "cred-requests-v1.json"), "utf8"));
+const cqLog = m.MembershipLog.verify(credList.account_id, credList.genesis_hash,
+  [...credList.entries, ...cq.inputs.entries].map(str),
+  { wallMs: credList.now.wall_ms, monoMs: credList.now.mono_ms, bootId: credList.now.boot_id });
+// What `read` makes of the case's JSON: its value, or undefined once the
+// refusal's reason is the case's.
+const cqRead = (c, read) => {
+  let got;
+  try {
+    got = read(c.json);
+  } catch (e) {
+    eq([e.code, e.detail], ["malformed", c.expect.refused], c.name);
+    return undefined;
+  }
+  eq(c.expect, { accepted: true }, c.name);
+  return got;
+};
+// The host's message is the case's but for its fresh id.
+const cqSame = (c, message) => {
+  const [got, want] = [JSON.parse(message), JSON.parse(c.json)];
+  eq(got.data.id !== want.data.id, true, c.name);
+  got.data.id = want.data.id;
+  same(got, want, c.name);
+};
+const cqProof = (p) =>
+  p.kind === "fingerprint" ? { type: p.kind, value: p.value } : { type: p.kind, sig: new Uint8Array(Buffer.from(p.sig, "base64")) };
+check("credential requests: the access requests, read and written", () => {
+  for (const c of cq.requests) {
+    const request = cqRead(c, m.credRequestRead);
+    if (request === undefined) continue;
+    eq(request.expiresAt - request.createdAt, 86400000, c.name);
+    eq(m.credRequestJson(request), c.json, c.name);
+  }
+});
+check("credential requests: the host.creds messages both ways", () => {
+  const fromHost = {
+    cred_requests_result: [m.credRequestsResultRead, (r) => m.credRequestsResultMessage(r.re, r.requests)],
+    cred_answer_result: [m.credAnswerResultRead, (r) => m.credAnswerResultMessage(r.re, r.requestId, r.outcome)],
+    host_lock_result: [m.hostLockResultRead, (r) => m.hostLockResultMessage(r.re, BigInt(r.counter))],
+  };
+  for (const c of cq.messages) {
+    if (c.to === "client") {
+      const [read, write] = fromHost[c.op];
+      const result = cqRead(c, read);
+      if (result !== undefined) cqSame(c, write(result));
+      continue;
+    }
+    const request = cqRead(c, m.credsRequestRead);
+    if (request === undefined) continue;
+    const { data } = JSON.parse(c.json);
+    eq([request.type, request.id], [data.op, data.id], c.name);
+    if (data.op === "cred_answer") eq([request.requestId, request.answer], [data.request_id, data.answer], c.name);
+    if (data.op === "host_lock") {
+      eq([request.lock.statement, request.lock.signature].map((b) => Buffer.from(b).toString("base64")),
+        [data.lock.statement, data.lock.signature], c.name);
+    }
+  }
+});
+check("unlock: what an unlock_pending says of itself", () => {
+  for (const c of cq.asks) {
+    const pending = cqRead(c, m.unlockPendingRead);
+    if (pending === undefined) continue;
+    const { ask } = JSON.parse(c.json).data;
+    eq([pending.ask.by.type, pending.ask.by.sessionId ?? null, pending.ask.why ?? null],
+      [ask.by, ask.session_id ?? null, ask.why ?? null], c.name);
+    eq(str(pending.ask.machine ?? null), str(ask.machine ? cqProof(ask.machine) : null), c.name);
+    cqSame(c, m.unlockPendingMessage(pending.re, pending.unlockId, pending.request, pending.signature, pending.ask));
+  }
+});
+check("unlock: the machine proofs", () => {
+  for (const c of cq.machine_proofs) {
+    const proof = cqProof(c.proof);
+    const verify = () => m.verifyMachineProof(cqLog, c.host_id, c.request_hash, proof);
+    if (c.expect.accepted) verify();
+    else eq(custody(verify).code, c.expect.refused, c.name);
+    if (c.key_signature === undefined) continue;
+    eq(hex(m.machineProofInput(cq.inputs.account, c.host_id, c.request_hash)), c.input, c.name);
+    // The hardware key's own signature has a high S; the proof's is low.
+    eq(m.machineProofSigned(c.proof.kind, unhex(c.key_signature)), proof, c.name);
+  }
+  throwsCode(() => m.verifyMachineProof(cqLog, "host-tpm", "ab".repeat(32), { type: "tpm2", sig: new Uint8Array(63) }), "malformed");
+});
+check("unlock: automatic unlock, and its grant that asks nobody", () => {
+  const manager = hl.inputs.signers.find((k) => k.device_id === "mgr-1");
+  const store = new m.SoftwareKeyStore();
+  store.insertP256("mgr-1/auth", unhex(manager.secret));
+  let released = 0;
+  for (const c of cq.auto.cases) {
+    const pending = m.unlockPendingRead(c.pending);
+    const { evidence } = c;
+    const given = {
+      ownChannel: evidence.own_channel,
+      lock: evidence.lock ? { type: "statement", signed: credSigned(evidence.lock) } : { type: "has_none" },
+      highestSeen: BigInt(evidence.highest_seen),
+      sameNetwork: evidence.same_network,
+      onlyLink: evidence.only_link,
+    };
+    const run = (sent = given) => m.unlockCheckRequestAuto(cqLog, c.custodian, c.held === null ? undefined : cq.auto.copies[c.held],
+      pending.request, pending.signature, c.now, pending.ask, sent);
+    if (c.name === "a_host_with_no_statement_and_none_seen") {
+      // Only the Station's answer says that it has none.
+      const { lock, ...unread } = given;
+      for (const wrong of [unread, { ...given, lock: undefined }, { ...given, lock: null }]) throwsCode(() => run(wrong), "malformed");
+    }
+    if (c.expect.refused !== undefined) {
+      const refusal = custody(() => run());
+      eq([refusal.code, refusal.denied.code], [c.expect.refused, c.expect.refused], c.name);
+      continue;
+    }
+    const decided = run();
+    if (c.expect.condition !== undefined) {
+      eq(decided, { type: "ask_person", condition: c.expect.condition, reason: c.expect.reason }, c.name);
+      continue;
+    }
+    eq([decided.type, c.expect.released], ["release", true], c.name);
+    eq(decided.checked.verdict().type, "auto_release", c.name);
+    eq(decided.checked.mode() ?? null, null, c.name);
+    const request = new m.UnlockGrantRequest(cqLog, decided.checked, unhex(cq.auto.storage_key), c.now, "mgr-1/auth");
+    const sr = request.signRequest();
+    eq([sr.purpose, sr.freshConfirmation, request.confirmations()], ["unlock_grant_routine", false, []], c.name);
+    const grant = m.signUnlockGrant(store, request, [], cqLog, c.now);
+    eq(m.unlockCheckGrant(cqLog, grant, pending.request, cq.inputs.account, "host-tpm").signer(), "mgr-1", c.name);
+    released += 1;
+  }
+  eq(released, 4);
+});
+check("lock states: read and written", () => {
+  for (const c of cq.states) {
+    const state = cqRead(c, m.credStateRead);
+    if (state === undefined) continue;
+    const wire = JSON.parse(c.json);
+    eq([state.state.type, state.cause, state.since, state.lock], [wire.state, wire.cause, wire.since, wire.lock], c.name);
+    eq([state.state.sessions ?? null, state.by ?? null], [wire.sessions ?? null, wire.by ?? null], c.name);
+    eq(state.defaults.map((d) => [d.service, d.reference, d.scope.projectId ?? null, d.scope.sessionId ?? null]),
+      wire.defaults.map((d) => [d.service, d.ref, d.project_id ?? null, d.session_id ?? null]), c.name);
+    eq(m.credStateJson(state), c.json, c.name);
+  }
+});
+check("cred_requested hints: verify, open, acks, refusals and the other kinds", () => {
+  const hints = push.cred_requested;
+  const at = push.verifier_now;
+  const store = new m.SoftwareKeyStore();
+  for (const device of ["dev-mac", "dev-phone"]) store.insertX25519(`${device}/enc`, unhex(push.recipient_secrets[device]));
+  const read = (h, now, verifier) => m.verifyCredRequestHint(str(h), logL(), now, verifier);
+  hints.forEach((h, i) => {
+    read(h, at, "relay");
+    const hint = read(h, at, "client");
+    hint.checkSealed();
+    eq(hint.ackJson(), kcanon(push.cred_requested_acks[i]));
+    eq(hint.expiresAt() - hint.createdAt(), 900000);
+    eq(hint.request().requestId, h.body.request_id);
+    const state = hint.state();
+    if (state.type === "open") {
+      const request = hint.open(store, `${state.deviceId}/enc`, state.deviceId);
+      eq(m.credRequestJson(request), push.cred_requested_details[i].plain_jcs);
+      const other = state.deviceId === "dev-mac" ? "dev-phone" : "dev-mac";
+      throwsCode(() => hint.open(store, `${other}/enc`, other), "malformed");
+    } else {
+      eq([state.reason, state.resolvedAt], [h.body.reason, h.body.resolved_at]);
+    }
+    for (const verify of [m.verifyPushHint, m.verifyUnlockHint, m.verifyKeyHint]) {
+      throwsCode(() => verify(str(h), logL(), at, "client"), "malformed");
+    }
+  });
+  for (const c of push.cred_requested_invalid) {
+    for (const field of ["client", "relay"]) {
+      const book = new m.PushHintBook();
+      for (const i of c.book) book.offerCredRequest(read(hints[i], c.now, field));
+      let got = "accepted";
+      try {
+        book.offerCredRequest(read(c.hint, c.now, field));
+      } catch (e) {
+        got = e.code;
+      }
+      eq(got, c[field], `${c.name} (${field})`);
+    }
+  }
+  for (const c of push.cred_cross_kind) {
+    if (c.verifier === "cred") throwsCode(() => read(push[c.from][c.index], at, "client"), c.code);
+  }
+  for (const c of push.cred_requested_invalid_acks) throwsCode(() => m.pushAckMessage([str(c.ack)]), "malformed");
+  const book = new m.PushHintBook();
+  const about = read(hints[0], at, "client").request();
+  const offer = (i) => book.offerCredRequest(read(hints[i], at, "client"));
+  eq([offer(0), offer(0), book.isCredRequestResolved(about)], ["accepted", "idempotent", false]);
+  eq([offer(3), book.isCredRequestResolved(about), offer(1)], ["accepted", true, "ignored_after_resolved"]);
+});
+
 // ------------------------------- the field seal and a project's repos document
 const pr = JSON.parse(readFileSync(join(fixturesDir, "projects", "project-repos-v1.json"), "utf8"));
 const prK = (kid) => unhex(pr.inputs.k[kid].secret);
@@ -3747,7 +4969,7 @@ check("project repos: documents built, read, hashed, sealed and opened", () => {
     }
   }
   for (const c of pr.remotes) {
-    const key = m.projectKeyOfRemote(c.remote);
+    const key = m.repoKeyOfRemote(c.remote);
     eq(key ?? null, c.key, c.remote);
     if (key !== undefined) eq(m.projectReposBuild(pr.documents[0].project_id, [key]).repos, [c.key]);
   }
@@ -3781,6 +5003,141 @@ check("project repos: an opened document accepted for its entry, in order", () =
     else eq(refusal("repos", accept), [c.code, c.reason], c.name);
   }
   eq(refusal("invalid", () => m.projectReposAccept(utf8("{}"), "AB", ""))[0], "malformed");
+});
+
+// session_projects of host-work/requests-v1.json (projects.md §4): which
+// projects match a session, and which one it belongs to.
+check("session projects: the matches and the session's project", () => {
+  const { projects: list, documents: texts, cases } = requests.session_projects;
+  const projects = list.map(({ repos_hash: reposHash, ...p }) => ({ ...p, reposHash }));
+  const documents = texts.map((t) => utf8(t));
+  eq(cases.length, 17);
+  for (const c of cases) {
+    const matches = m.matchingProjects(projects, documents, c.host_id, c.repo_key ?? undefined);
+    eq(matches.map((p) => p.id), c.matches, c.name);
+    eq(m.sessionProject(matches, c.named ?? undefined)?.id ?? null, c.project_id, c.name);
+  }
+  eq(refusal("repos", () => m.matchingProjects(projects, [utf8("{}")], "h", undefined))[0], "malformed");
+});
+
+// ---------------------------------------------- memory, skill and vault rows
+const rw = JSON.parse(readFileSync(join(fixturesDir, "rows", "rows-v1.json"), "utf8"));
+const rwKid = rw.inputs.kid;
+const rwK = (kid = rwKid) => unhex(rw.inputs.k[kid].secret);
+const rowRefused = (f, code, what) => eq(refusal("field", f)[0], code, what);
+// A freshly sealed text, opened as the record and field of a listed one.
+const boundAs = (text, listed) => eq(hex(m.fieldOpen(rwKid, rwK(), listed.record, listed.field, text)), listed.plain_hex);
+check("rows: the four scope fields, built, read and refused", () => {
+  for (const c of rw.scopes) {
+    const { scope, host, project } = c.scope;
+    const built = {
+      global: () => m.rowScopeGlobal(),
+      host: () => m.rowScopeHost(host),
+      project: () => m.rowScopeProject(project),
+      repo: () => m.rowScopeRepo(rwKid, rwK(), c.repo_key),
+    }[scope]();
+    same(built, c.scope, c.name);
+    m.rowScopeCheck(c.scope);
+  }
+  for (const c of rw.scopes_refused) {
+    rowRefused(() => m.rowScopeCheck(c.scope), "bad_row", c.name);
+    rowRefused(() => m.factSeal(rwKid, rwK(), "mem-1", c.scope, "text"), "bad_row", c.name);
+  }
+  for (const key of rw.repo_keys_refused) rowRefused(() => m.rowScopeRepo(rwKid, rwK(), key), "bad_row", key);
+  rowRefused(() => m.rowScopeRepo(rwKid, new Uint8Array(31), "github.com/a/b"), "bad_key");
+});
+check("rows: a fact, sealed, hashed and opened", () => {
+  const c = rw.fact;
+  eq(m.factOpen(rwKid, rwK(), c.id, c.sealed.text), c.content);
+  const sealed = m.factSeal(rwKid, rwK(), c.id, c.scope, c.content);
+  same(sealed.scope, c.scope);
+  eq(sealed.contentHash, c.content_hash);
+  boundAs(sealed.content, c.sealed);
+  rowRefused(() => m.factSeal(rwKid, rwK(), c.id, c.scope, ""), "bad_row");
+});
+check("rows: a skill version, sealed, hashed and opened", () => {
+  const c = rw.skill;
+  const plain = c.files.map((f) => ({ path: f.path, bytes: unhex(f.bytes_hex) }));
+  const seal = (files) => m.skillSeal(rwKid, rwK(), c.scope, c.skill, c.version, files);
+  const sealed = seal(plain);
+  eq(sealed.contentHash, c.content_hash);
+  const listed = Object.fromEntries(c.files.map((f) => [f.sealed_path.text, f.sealed_file.text]));
+  for (const files of [listed, sealed.files]) {
+    eq(Object.values(files).filter((text) => text === "").length, 1, "the empty file");
+    const opened = m.skillOpen(rwKid, rwK(), c.scope, c.skill, c.version, files);
+    eq(opened.map((f) => [f.path, hex(f.bytes)]), c.files.map((f) => [f.path, f.bytes_hex]));
+  }
+  for (const r of rw.skills_refused) {
+    rowRefused(() => m.skillOpen(r.kid, rwK(r.kid), r.scope, r.skill, r.version, r.files), r.code, r.name);
+  }
+  for (const r of rw.skill_seals_refused) {
+    rowRefused(() => seal(r.paths.map((path) => ({ path, bytes: utf8("text") }))), "bad_row", r.name);
+  }
+});
+check("rows: a vault and the directory of repo names", () => {
+  for (const c of [rw.vault, rw.directory]) {
+    const directory = c === rw.directory;
+    const summary = c.summary.plain;
+    eq(summary === m.repoDirectorySummary(), directory);
+    eq(m.vaultSummaryOpen(rwKid, rwK(), c.id, c.summary.sealed.text), summary);
+    boundAs(m.vaultSummarySeal(rwKid, rwK(), c.id, summary), c.summary.sealed);
+    const seal = directory ? m.repoDirectoryEntrySeal : m.vaultEntrySeal;
+    for (const entry of c.entries) {
+      eq(m.vaultEntryOpen(rwKid, rwK(), c.id, entry.sealed.text), entry.plain);
+      boundAs(seal(rwKid, rwK(), c.id, entry.plain), entry.sealed);
+    }
+  }
+  const { id, read } = rw.directory;
+  const got = m.repoDirectoryRead(rwKid, rwK(), id, read.entries);
+  same(got.names, Object.fromEntries(read.names.map((n) => [n.repo, n.name])));
+  eq(got.skipped, read.skipped);
+  for (const key of rw.repo_keys_refused) rowRefused(() => m.repoDirectoryEntrySeal(rwKid, rwK(), id, key), "bad_row", key);
+  const open = { fact: m.factOpen, summary: m.vaultSummaryOpen, entry: m.vaultEntryOpen };
+  for (const c of rw.texts_refused) rowRefused(() => open[c.row](c.kid, rwK(c.kid), c.id, c.text), c.code, c.name);
+});
+check("rows: a stored row, sealed again under a new account key", () => {
+  const { kids, repo_keys: repoKeys } = rw.reseal;
+  const held = kids.map((kid) => ({ kid, k: rwK(kid) }));
+  const reseal = {
+    facts: (keys, { content_hash: contentHash, ...row }) => m.factReseal(keys, rwKid, repoKeys, { ...row, contentHash }),
+    skills: (keys, { content_hash: contentHash, skill: name, ...row }) =>
+      m.skillReseal(keys, rwKid, repoKeys, { ...row, name, contentHash }),
+    vaults: (keys, { entries, ...row }) =>
+      m.vaultReseal(keys, rwKid, repoKeys, { ...row, entries: entries.map(({ entry_no: entryNo, ...e }) => ({ entryNo, ...e })) }),
+  };
+  // A body's sealed texts, opened, in place of them.
+  const opened = {
+    facts: (row, b) => ({ ...b, content: m.factOpen(rwKid, rwK(), row.id, b.content) }),
+    skills: (row, b) => {
+      const scope = { scope: b.scope, host: b.host, project: b.project, repo: b.repo };
+      const files = m.skillOpen(rwKid, rwK(), scope, b.name, b.version, b.files);
+      return { ...b, files: files.map((f) => [f.path, hex(f.bytes)]) };
+    },
+    vaults: (row, b) => ({
+      ...b,
+      summary: m.vaultSummaryOpen(rwKid, rwK(), row.id, b.summary),
+      entries: b.entries.map((e) => ({ ...e, content: m.vaultEntryOpen(rwKid, rwK(), row.id, e.content) })),
+    }),
+  };
+  for (const kind of ["facts", "skills", "vaults"]) {
+    for (const c of rw.reseal[kind]) {
+      const run = () => reseal[kind](held, c.row);
+      if (c.gives === "refused") {
+        rowRefused(run, c.code, c.name);
+        continue;
+      }
+      const got = run();
+      eq(got.type, c.gives, c.name);
+      if (c.body) same(opened[kind](c.row, JSON.parse(got.body)), opened[kind](c.row, c.body), c.name);
+    }
+    for (const [keys, code] of [
+      [[...held, { kid: "0123abcd", k: new Uint8Array(31) }], "bad_key"],
+      [[...held, { kid: kids[0], k: new Uint8Array(32) }], "key_conflict"],
+      [held.filter(({ kid }) => kid !== rwKid), "unavailable_kid"],
+    ]) {
+      rowRefused(() => reseal[kind](keys, rw.reseal[kind][0].row), code, kind);
+    }
+  }
 });
 
 console.log(`wasm conformance: ${passed} passed, ${failures.length} failed`);

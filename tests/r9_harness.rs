@@ -239,7 +239,10 @@ fn harness() {
         );
     }
     write_pin(&sandbox.config(), &log, HOST, 1, &host_seed);
+    // The host's own Station, online: a paired host reads its control
+    // feed, and admits a service only once it has.
     let astation = FakeAstation::start();
+    let _station = support::station::Online::unproved(&astation, &log, HOST, 1);
     let runtime_log = sandbox.dir.path().join("runtime.log");
     let out = std::fs::File::create(&runtime_log).unwrap();
     let mut runtime: Child = Command::new(support::atem_bin())
@@ -261,6 +264,7 @@ fn harness() {
         config.join("runtime.socket").exists()
     });
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        support::station::Online::checked(&sandbox);
         run(
             &sandbox, &astation, &mut log, &phone_ids, &bot_ids, browsers, &mut t,
         )

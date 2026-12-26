@@ -3,10 +3,8 @@
 //! `(0, none)` until a read raises it, kept in `cred/cred_floors.json`.
 //!
 //! A file of its own, beside `cred/state.json` and under its lock
-//! (`state.lock`): no atem build before it reads or writes this file, so an
-//! older build still running after an upgrade (a runtime, a cred agent)
-//! that rewrites `state.json` can't drop the floor. Written atomically
-//! (`write_private`: a temp, fsync, rename), and only ever raised: a step
+//! (`state.lock`), so nothing that rewrites `state.json` can drop the
+//! floor. Written atomically (`write_private`: a temp, fsync, rename), and only ever raised: a step
 //! writes only a higher counter, or the hash of the directory accepted at
 //! a counter that recorded none. It survives `atem unpair` and every key
 //! rotation (nothing removes it), and there is no command that lowers it.
@@ -152,7 +150,7 @@ mod tests {
 
     /// One floor per account, `(0, none)` until raised, written only when
     /// it rises, never lowered, beside `state.json` and kept whatever is
-    /// done to it (an older build's rewrite, `atem unpair`'s forget).
+    /// done to it (a rewrite, `atem unpair`'s forget).
     #[test]
     fn the_floor_is_kept_per_account_and_only_rises() {
         let (_dir, paths) = paths();
@@ -200,8 +198,7 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(read("acct-1"), Floor::new(9, Some(h)).unwrap());
-        // `state.json` rewritten as an older build would (no floor in it):
-        // the floor stays; so does the forget of a revocation.
+        // `state.json` rewritten (no floor in it): the floor stays; so does the forget of a revocation.
         crate::paths::write_test_file(&paths.trust, json!({"version": 1}).to_string());
         TrustStore::update(&paths.trust, |store| {
             store.record_revoked("astation-1", 1);

@@ -20,7 +20,7 @@
   "clients": [
    {
     "name": "c1",
-    "attachment_gen": "33333333-3333-4333-8333-333333333333",
+    "attachment_gen": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
     "permissions": [
      "view",
      "control"
@@ -30,55 +30,6 @@
   ]
  },
  "steps": [
-  {
-   "send": "c1",
-   "json": {
-    "type": "session",
-    "data": {
-     "v": 1,
-     "op": "hello",
-     "id": "11111111-1111-4111-8111-000000000001",
-     "revision": 8
-    }
-   }
-  },
-  {
-   "deliver_to_client": "c1",
-   "json": {
-    "type": "session",
-    "data": {
-     "v": 1,
-     "op": "welcome",
-     "id": "11111111-1111-4111-8111-000000000901",
-     "re": "11111111-1111-4111-8111-000000000001",
-     "account_id": "account-a",
-     "atem_device_id": "host-a",
-     "host_trust_gen": 1,
-     "runtime_gen": "55555555-5555-4555-8555-555555555555",
-     "controller_session": "12121212-1212-4212-8212-121212121212",
-     "attachment_gen": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
-     "client_kind": "native",
-     "permissions": [
-      "view",
-      "control"
-     ],
-     "authorization_ms_left": 86400000,
-     "server_time": 1760500000000,
-     "revision": 8,
-     "features": [
-      "chat.history_end",
-      "chat.history",
-      "chat.lookup",
-      "chat.coverage",
-      "receipt.result",
-      "approval.session_rules",
-      "approval.card_reason",
-      "chat.send_acquire",
-      "approval.lease_free"
-     ]
-    }
-   }
-  },
   {
    "send": "c1",
    "json": {
@@ -317,53 +268,8 @@
    }
   },
   {
-   "send": "c1",
-   "json": {
-    "type": "session",
-    "data": {
-     "v": 1,
-     "op": "hello",
-     "id": "11111111-1111-4111-8111-000000000006",
-     "revision": 8
-    }
-   }
-  },
-  {
-   "deliver_to_client": "c1",
-   "json": {
-    "type": "session",
-    "data": {
-     "v": 1,
-     "op": "welcome",
-     "id": "11111111-1111-4111-8111-000000000907",
-     "re": "11111111-1111-4111-8111-000000000006",
-     "account_id": "account-a",
-     "atem_device_id": "host-a",
-     "host_trust_gen": 1,
-     "runtime_gen": "55555555-5555-4555-8555-555555555555",
-     "controller_session": "14141414-1414-4414-8414-141414141414",
-     "attachment_gen": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
-     "client_kind": "native",
-     "permissions": [
-      "view",
-      "control"
-     ],
-     "authorization_ms_left": 86400000,
-     "server_time": 1760500000000,
-     "revision": 8,
-     "features": [
-      "chat.history_end",
-      "chat.history",
-      "chat.lookup",
-      "chat.coverage",
-      "receipt.result",
-      "approval.session_rules",
-      "approval.card_reason",
-      "chat.send_acquire",
-      "approval.lease_free"
-     ]
-    }
-   }
+   "reconnect": "c1",
+   "attachment_gen": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
   },
   {
    "send": "c1",
@@ -579,5 +485,5 @@
    }
   }
  ],
- "note": "Client side, appendix §F reply rule (t = fake monotonic clock, ms). The lease on an admitting receipt never restores control that was lost while the reply was in flight. (1) Local input revoked the lease (epoch 2) before the receipt naming epoch 1 arrived: lower than an epoch seen since the Send, dropped. (2) A takeover by another controller (epoch 4) beat the receipt naming epoch 3: dropped. (3) The attachment was replaced (a second hello, new welcome) before the receipt of a Send sent on the old one arrived: not outstanding on the current attachment, dropped. (4) The receipt of a Send sent at t=3000 arrives at t=18000: deadline = 3000 + 15000 = now, so control stays off (expiry is now >= deadline). A timely receipt (sent at 20000, applied at 20100) gives control until 20000 + 15000 = 35000. On one ordered link the host sends the receipt before such a lease_changed; these orders arise between Astation's own layers (native or API callers behind one attachment), and the client must hold either way."
+ "note": "Client side, appendix §F reply rule (t = fake monotonic clock, ms). The lease on an admitting receipt never restores control that was lost while the reply was in flight. (1) Local input revoked the lease (epoch 2) before the receipt naming epoch 1 arrived: lower than an epoch seen since the Send, dropped. (2) A takeover by another controller (epoch 4) beat the receipt naming epoch 3: dropped. (3) A new attachment replaced this one before the receipt of a Send sent on the old one arrived: not outstanding on the current attachment, dropped. (4) The receipt of a Send sent at t=3000 arrives at t=18000: deadline = 3000 + 15000 = now, so control stays off (expiry is now >= deadline). A timely receipt (sent at 20000, applied at 20100) gives control until 20000 + 15000 = 35000. On one ordered link the host sends the receipt before such a lease_changed; these orders arise between Astation's own layers (native or API callers behind one attachment), and the client must hold either way."
 }

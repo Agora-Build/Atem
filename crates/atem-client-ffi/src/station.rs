@@ -1,9 +1,7 @@
 //! The Station's side of delegated host work (design I.5.8;
 //! `designs/protocol/atem-host-work-v1.md` §11.4): the relay calls a host
 //! makes to its Station and their answers, and the Station's reference
-//! acknowledgment ledger. A host makes these calls with its control feeds
-//! on: opted in (`[host_senders] enabled = true`, a release opt-in, default
-//! off), or in host-work-v1 §11's controls-only mode.
+//! acknowledgment ledger. Every paired host makes these calls.
 //!
 //! These are production exports for Station builders (plan decision 6): a
 //! Station that isn't written in Rust uses them instead of reimplementing
@@ -41,6 +39,12 @@
 //!   Astation #114, items 2 and 6): consistency only, never that a
 //!   history, a clock or an author's stops are complete.
 //!
+//! - **A removed host's route proof.** `verify_removed_host_route` checks
+//!   a route proof as a host's the list removed (`designs/projects.md`
+//!   §10): the host, the trust generation of the key that signed and the
+//!   `seq` of the entry that removed it, for the 60 seconds a Station
+//!   still answers that host's `membership_fetch`.
+//!
 //! Errors: input a reader, a builder or the ledger refuses is
 //! `Invalid{code}` (the relay's `too_large`, `not_strict`, `wrong_message`,
 //! `unknown_field`, `malformed`; a record's parse codes; the ledger's
@@ -54,9 +58,9 @@ use atem_client::canonical::{Numbers, parse_strict};
 use atem_client::control::{
     Accept, AckLedger, AckResult, ApplicationResult, CallRefused, ControlAck, ControlRecord,
     ControlSync, ControlSyncResult, CustodyPut, CustodyPutResult, EffectKind, EffectResult,
-    EffectWhy, EntryRef, FeedEntry, FeedHead, Heads, LedgerAlert, LedgerTransition,
-    LinkAssociation, MembershipFetch, MembershipFetchResult, RefusalCode, RefusedCall, RelayError,
-    Report, ReportAnswer, ReportIntent, SnapshotConsistency, SnapshotInput, SyncMismatch, ToHost,
+    EffectWhy, FeedEntry, FeedHead, Heads, LedgerAlert, LedgerTransition, LinkAssociation,
+    MembershipFetch, MembershipFetchResult, RefusalCode, RefusedCall, RelayError, Report,
+    ReportAnswer, ReportIntent, SnapshotConsistency, SnapshotInput, SyncMismatch, ToHost,
     ToStation, check_snapshot_consistency,
 };
 use atem_client::custody::Outcome;
@@ -161,28 +165,11 @@ impl ControlAckInfo {
         let results = self
             .results
             .iter()
-            .map(|r| {
-                Ok(match r {
-                    RelayAckResult::Record { record_id, effects } => AckResult::Record {
-                        record_id: record_id.clone(),
-                        effects: effects_of(effects),
-                    },
-                    RelayAckResult::Entry {
-                        seq,
-                        entry_hash,
-                        applied_seq,
-                        effects,
-                    } => AckResult::Entry {
-                        entry: EntryRef {
-                            seq: *seq,
-                            entry_hash: hash_of(entry_hash)?,
-                        },
-                        applied_seq: *applied_seq,
-                        effects: effects_of(effects),
-                    },
-                })
+            .map(|r| AckResult {
+                record_id: r.record_id.clone(),
+                effects: effects_of(&r.effects),
             })
-            .collect::<Result<Vec<_>>>()?;
+            .collect();
         Ok(ControlAck {
             account_id: self.account_id.clone(),
             genesis_hash: hash_of(&self.genesis_hash)?,
@@ -207,21 +194,9 @@ impl ControlAckInfo {
             results: ack
                 .results
                 .iter()
-                .map(|r| match r {
-                    AckResult::Record { record_id, effects } => RelayAckResult::Record {
-                        record_id: record_id.clone(),
-                        effects: effects_info(effects),
-                    },
-                    AckResult::Entry {
-                        entry,
-                        applied_seq,
-                        effects,
-                    } => RelayAckResult::Entry {
-                        seq: entry.seq,
-                        entry_hash: entry.entry_hash.to_hex(),
-                        applied_seq: *applied_seq,
-                        effects: effects_info(effects),
-                    },
+                .map(|r| RelayAckResult {
+                    record_id: r.record_id.clone(),
+                    effects: effects_info(&r.effects),
                 })
                 .collect(),
         }
@@ -545,7 +520,7 @@ pub fn relay_control_ack(ack: ControlAckInfo) -> Result<String> {
 
 /// `host_features{features}` (host → Station): what this connection
 /// supports, sent once after each verified route proof on that connection
-/// (`host.senders` is the one defined name; #120 7428460136). Each name is
+/// (`host.senders` and `host.native_mail` are the defined names). Each name is
 /// 1 to 64 bytes of `[a-z0-9._-]`, at most 8, distinct (`Invalid` otherwise).
 /// Unsigned: the proof already authenticated the connection.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
@@ -650,6 +625,67 @@ pub fn relay_control_sync_refused(code: RelayRefusalCode) -> Result<String> {
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn relay_membership_fetch_refused(code: RelayRefusalCode) -> Result<String> {
     refused(RefusedCall::MembershipFetch, code)
+}
+
+record! {
+    /// Who signed a route proof `verify_removed_host_route` verified: a
+    /// host the list removed. Never a route.
+    pub struct RemovedHostRoute {
+        pub host_id: String,
+        /// The trust generation of the host's newest `add_host` before its
+        /// removal, whose `host_channel_key` signed the proof.
+        pub host_trust_gen: u64,
+        /// The `seq` of the `remove_host` entry that removed it: the last
+        /// entry a Station carries to it (`designs/projects.md` §10).
+        pub removed_at_seq: u64,
+    }
+}
+
+/// A route proof (`{"body","sig"}`, the `proof` of a `host_route` relay
+/// message, as received) checked as a **removed** host's
+/// (`designs/projects.md` §10), against the Station's own list and its own
+/// challenge (`nonce`, 32 bytes; `room`) and the connection's `atem_id`.
+/// For the Station that refused the route `unknown_host` and still answers
+/// that host's `membership_fetch` for 60 seconds, up to the entry that
+/// removed it: this says whether the proof is by such a host, and gives no
+/// route.
+///
+/// Every check of the route proof (session-v1 R9.7b) in its order, with
+/// its codes, as `Invalid{code}`: `malformed`; `frozen` (the list);
+/// `wrong_account`; `unknown_host` (`host_id` is no removed host at the
+/// list's head: a current host, or one never added); `bad_signature` (not
+/// by the key of its newest `add_host` before the removal); `stale_log`,
+/// `fork` (the proof's `head` against the list); `nonce_mismatch`,
+/// `room_mismatch`, `atem_id_mismatch`. A `nonce` that isn't 32 bytes is
+/// `Invalid{malformed}` before anything is read.
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+pub fn verify_removed_host_route(
+    log: Arc<MembershipLog>,
+    proof_json: String,
+    nonce: Vec<u8>,
+    room: String,
+    atem_id: String,
+) -> Result<RemovedHostRoute> {
+    let nonce: [u8; atem_client::host_route::NONCE_BYTES] = nonce
+        .as_slice()
+        .try_into()
+        .map_err(|_| AtemError::malformed("the challenge's nonce is 32 bytes"))?;
+    let route = atem_client::host_route::verify_removed_host_route(
+        &log.lock(),
+        proof_json.as_bytes(),
+        &nonce,
+        &room,
+        &atem_id,
+    )
+    .map_err(|refusal| AtemError::Invalid {
+        code: refusal.code().into(),
+        detail: refusal.to_string(),
+    })?;
+    Ok(RemovedHostRoute {
+        host_id: route.host_id,
+        host_trust_gen: route.host_trust_gen,
+        removed_at_seq: route.removed_at_seq,
+    })
 }
 
 /// `control_ack_refused{code}` (Station → host): the reply to an ack
@@ -1126,7 +1162,6 @@ pub fn check_control_snapshot_consistency(
             record_id: i.record_id,
             reason: i.reason,
             effect: i.effect.map(|e| e.code().into()),
-            revoke_seq: i.revoke_seq,
         },
     })
 }

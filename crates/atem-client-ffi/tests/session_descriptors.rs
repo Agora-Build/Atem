@@ -47,6 +47,7 @@ fn shared_descriptors_through_the_production_binding() {
             "models": info.models,
             "sign_in": info.sign_in,
             "last_message": last,
+            "project_id": info.project_id,
         });
         assert_eq!(got, case["read"], "{name}");
         // The row's own JSON carries exactly what was read.

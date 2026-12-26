@@ -50,14 +50,14 @@ fn request_at(host: &Host, challenge: &UnlockChallenge, time: u64) -> SignedWire
 
 /// A new unlock: its challenge, the kids the files carry, its request.
 fn ask(host: &Host) -> (UnlockChallenge, Vec<String>, SignedWire) {
-    let (challenge, kids) = host.agent.custody_unlock_begin(None).unwrap();
+    let (challenge, kids) = host.agent.custody_unlock_begin(None, None).unwrap();
     let request = request_at(host, &challenge, now_secs());
     (challenge, kids, request)
 }
 
 /// The unlock's one retry, for `kid`.
 fn retry(host: &Host, kid: &str) -> (UnlockChallenge, SignedWire) {
-    let (challenge, _) = host.agent.custody_unlock_begin(Some(kid)).unwrap();
+    let (challenge, _) = host.agent.custody_unlock_begin(None, Some(kid)).unwrap();
     let request = request_at(host, &challenge, now_secs());
     (challenge, request)
 }
@@ -118,9 +118,9 @@ fn unlocked(storage_kid: &str, signer: &str, file: &str, via_prev: bool) -> Unlo
 // ------------------------------------------------------------ the grant
 
 /// A custodian's v2 grant for the newest file's kid unlocks; nothing else
-/// does: a v1 grant (the home Astation's step 2a statement), a signer the
-/// list doesn't hold, an Ed25519 manager or a demoted one. The first grant
-/// wins, and every `E` of the unlock goes with it.
+/// does: another statement (`atem-unlock-grant-v1`), a signer the list
+/// doesn't hold, an Ed25519 manager or a demoted one. The first grant wins,
+/// and every `E` of the unlock goes with it.
 #[test]
 fn a_custodians_v2_grant_unlocks_and_nothing_else_does() {
     let host = locked_host();
@@ -136,8 +136,7 @@ fn a_custodians_v2_grant_unlocks_and_nothing_else_does() {
     assert_eq!(kids, [OLD_KID]);
     let mac = custodian(&host, "dev-mac");
     let good = mac.grant(&request, OLD_KID, &OLD_KEY);
-    // v1's statement (`atem-unlock-grant-v1`, retired at the cutover) in
-    // the grant's place.
+    // Another statement (`atem-unlock-grant-v1`) in the grant's place.
     let v1 = UnlockGrantWire {
         grant: SignedWire {
             statement: base64(&v1_grant_statement(OLD_KID, [1; 32], [2; 32])),
@@ -175,17 +174,16 @@ fn a_custodians_v2_grant_unlocks_and_nothing_else_does() {
     let phone = custodian(&host, "dev-phone").grant(&request, OLD_KID, &OLD_KEY);
     assert_eq!(code(finish(&host, &request, &phone)), "already_unlocked");
     assert_eq!(
-        code(host.agent.custody_unlock_begin(None)),
+        code(host.agent.custody_unlock_begin(None, None)),
         "already_unlocked"
     );
-    // No escrow field is written for a custodian's grant.
+    // An unlock writes no `escrowed_storage_kid`.
     let written = std::fs::read_to_string(&host.cred.trust).unwrap();
     assert!(!written.contains("escrowed_storage_kid"), "{written}");
 }
 
-/// v1's `atem-unlock-grant-v1` statement (the home Astation's, retired at
-/// unlock custody's cutover): label, account, `sign_gen` 1, device, kid,
-/// request hash, sealed hash.
+/// An `atem-unlock-grant-v1` statement, which no host accepts: label,
+/// account, `sign_gen` 1, device, kid, request hash, sealed hash.
 fn v1_grant_statement(kid: &str, request_hash: [u8; 32], sealed: [u8; 32]) -> Vec<u8> {
     use crate::memory::encoding::{enc, u64_field};
     enc(&[
@@ -244,8 +242,7 @@ fn e_is_kept_until_a_grants_key_opens_the_file() {
 /// The custody vectors' `grant_checks` through the agent, with the vectors'
 /// `E` (32 × aa) in flight for their request and host-a's sealed file under
 /// epoch 2's kid: each outcome is the core's, and an accepted grant unlocks
-/// with the vectors' key. Every case is judged at a committed head: the
-/// home's branch and its cases are gone (owner decision 2026-12-16; no list
+/// with the vectors' key. Every case is judged at a committed head (no list
 /// pinned is `list_unavailable`,
 /// `grants_are_judged_at_the_committed_head_and_need_one`).
 #[test]
@@ -319,7 +316,7 @@ fn the_cores_custodian_grant_is_what_the_host_accepts() {
     let mut store = ReferenceStore::default();
     let (copies, key) = host.rotate(&mut store, 7);
     host.restart();
-    let (challenge, kids) = host.agent.custody_unlock_begin(None).unwrap();
+    let (challenge, kids) = host.agent.custody_unlock_begin(None, None).unwrap();
     assert_eq!(challenge.storage_kid, copies.storage_kid);
     assert_eq!(kids, [copies.storage_kid.clone(), OLD_KID.into()]);
     // The custodian's clock, and a request made by it.
@@ -381,25 +378,25 @@ fn the_retry_is_one_beside_the_first_for_a_kid_a_file_carries() {
     let host = locked_host();
     file(&host, &host.cred.device_keys_prev, "4e5f6a7b", &[0x44; 32]);
     assert_eq!(
-        code(host.agent.custody_unlock_begin(Some("4e5f6a7b"))),
+        code(host.agent.custody_unlock_begin(None, Some("4e5f6a7b"))),
         "no_unlock",
         "no unlock to retry"
     );
     let (_, kids, first) = ask(&host);
     assert_eq!(kids, [OLD_KID, "4e5f6a7b"]);
     assert_eq!(
-        code(host.agent.custody_unlock_begin(Some(OLD_KID))),
+        code(host.agent.custody_unlock_begin(None, Some(OLD_KID))),
         "no_unlock",
         "asked already"
     );
     assert_eq!(
-        code(host.agent.custody_unlock_begin(Some("ffffffff"))),
+        code(host.agent.custody_unlock_begin(None, Some("ffffffff"))),
         "no_file"
     );
     let (challenge, second) = retry(&host, "4e5f6a7b");
     assert_eq!(challenge.storage_kid, "4e5f6a7b");
     assert_eq!(
-        code(host.agent.custody_unlock_begin(Some("4e5f6a7b"))),
+        code(host.agent.custody_unlock_begin(None, Some("4e5f6a7b"))),
         "no_unlock",
         "one retry"
     );
@@ -434,8 +431,8 @@ fn the_retry_is_one_beside_the_first_for_a_kid_a_file_carries() {
 
 /// The host judges grants at its committed head whatever its state ("When
 /// the list is frozen, held, …, the agent accepts grants by the last
-/// committed head"); with no list pinned there is nothing to judge by and
-/// no home's branch (owner decision 2026-12-16).
+/// committed head"); with no list pinned there is nothing to judge by, and
+/// no grant is accepted, the home Astation's neither.
 #[test]
 fn grants_are_judged_at_the_committed_head_and_need_one() {
     let host = locked_host();
@@ -456,7 +453,7 @@ fn grants_are_judged_at_the_committed_head_and_need_one() {
         "list_unavailable"
     );
     assert_eq!(
-        code(host.agent.custody_unlock_begin(None)),
+        code(host.agent.custody_unlock_begin(None, None)),
         "list_unavailable"
     );
     // A request that isn't the host's own: not in flight.
@@ -806,7 +803,7 @@ fn no_current_file() {
     std::fs::remove_file(&host.cred.device_keys_sealed).unwrap();
     let error = host
         .agent
-        .custody_unlock_begin(None)
+        .custody_unlock_begin(None, None)
         .unwrap_err()
         .to_string();
     assert!(error.contains("no sealed keys"), "{error}");
@@ -1031,9 +1028,7 @@ fn the_swap_trades_the_two_files_byte_for_byte() {
     let swapped = custody_grant::swap_files(&paths, &mut moved).unwrap();
     assert!(moved);
     eprintln!("this filesystem's swap: {swapped:?}");
-    if cfg!(any(target_os = "linux", target_os = "macos")) {
-        assert_eq!(swapped, custody_grant::Swapped::Exchanged);
-    }
+    assert_eq!(swapped, custody_grant::Swapped::Exchanged);
     assert_eq!(std::fs::read(&paths.device_keys_sealed).unwrap(), b"prev");
     assert_eq!(std::fs::read(&paths.device_keys_prev).unwrap(), b"current");
 }
@@ -1261,5 +1256,181 @@ fn a_custodians_grant_owes_a_rotation() {
     assert!(
         !host.agent.custody_status().unwrap().unlock_owed,
         "completed"
+    );
+}
+
+// ------------------------------------------------------------ lock states
+
+/// An unlock for `session` (none: the whole host): its request.
+fn ask_for(host: &Host, session: Option<&str>) -> SignedWire {
+    let (challenge, _) = host.agent.custody_unlock_begin(session, None).unwrap();
+    request_at(host, &challenge, now_secs())
+}
+
+/// The sessions the agent serves; none while it serves everyone.
+fn served(host: &Host) -> Option<Vec<String>> {
+    let open = host.agent.status().unwrap().open.expect("open");
+    open.sessions.map(|ids| ids.into_iter().collect())
+}
+
+/// Whether the agent refuses a credential op of a caller in `session`
+/// because its keys aren't open for it (a grant that isn't one is refused
+/// otherwise).
+fn shut(host: &Host, session: Option<&str>) -> bool {
+    let nothing = crate::memory::grant::GrantWire {
+        signed: SignedWire {
+            statement: String::new(),
+            signature: String::new(),
+        },
+        encapped_key: String::new(),
+        ciphertext: String::new(),
+    };
+    code(host.agent.cred_hmacs(session, &nothing, vec![], vec![])) == "cred_locked"
+}
+
+/// A grant for one session opens the keys for that session's callers
+/// alone; one for another session serves both; the session's end closes
+/// them with the last, and an unlock that asks meanwhile goes on. A grant
+/// for the whole host serves everyone, whatever session ends.
+#[test]
+fn a_session_grant_opens_the_keys_for_that_session_alone() {
+    let host = locked_host();
+    let mac = custodian(&host, "dev-mac");
+    let open = |session: Option<&str>| {
+        let request = ask_for(&host, session);
+        finish(&host, &request, &mac.grant(&request, OLD_KID, &OLD_KEY)).unwrap()
+    };
+    open(Some("ses-1"));
+    assert_eq!(served(&host), Some(vec!["ses-1".into()]));
+    assert_eq!(
+        host.agent.status().unwrap().open.unwrap().by.as_deref(),
+        Some("dev-mac")
+    );
+    assert!(!shut(&host, Some("ses-1")));
+    assert!(shut(&host, None) && shut(&host, Some("ses-2")));
+    assert_eq!(
+        code(host.agent.custody_unlock_begin(Some("ses-1"), None)),
+        "already_unlocked"
+    );
+
+    open(Some("ses-2"));
+    assert_eq!(served(&host), Some(vec!["ses-1".into(), "ses-2".into()]));
+    host.agent.session_ended("ses-1").unwrap();
+    assert!(shut(&host, Some("ses-1")) && !shut(&host, Some("ses-2")));
+    let whole = ask_for(&host, None);
+    host.agent.session_ended("ses-2").unwrap();
+    assert!(!host.agent.status().unwrap().unlocked, "the last one ended");
+    assert!(shut(&host, Some("ses-2")));
+
+    // The whole host's unlock asked before: its grant still opens.
+    finish(&host, &whole, &mac.grant(&whole, OLD_KID, &OLD_KEY)).unwrap();
+    assert_eq!(served(&host), None);
+    assert!(!shut(&host, None) && !shut(&host, Some("ses-2")));
+    host.agent.session_ended("ses-2").unwrap();
+    assert!(!shut(&host, None), "open for everyone");
+    assert_eq!(
+        code(host.agent.custody_unlock_begin(Some("ses-3"), None)),
+        "already_unlocked"
+    );
+}
+
+/// A grant for the whole host while the keys are open for a session widens
+/// them to everyone, and drops that session's other requests.
+#[test]
+fn a_whole_host_grant_widens_a_sessions() {
+    let host = locked_host();
+    let mac = custodian(&host, "dev-mac");
+    let granted = |request: &SignedWire| mac.grant(request, OLD_KID, &OLD_KEY);
+    let one = ask_for(&host, Some("ses-1"));
+    let two = ask_for(&host, Some("ses-2"));
+    let whole = ask_for(&host, None);
+    finish(&host, &one, &granted(&one)).unwrap();
+    finish(&host, &whole, &granted(&whole)).unwrap();
+    assert_eq!(served(&host), None);
+    assert_eq!(
+        code(finish(&host, &two, &granted(&two))),
+        "already_unlocked"
+    );
+    assert_whole(&host, None);
+}
+
+/// A grant for the whole host ends the lock by `atem cred lock`, whatever
+/// the two clocks say; one for a session leaves it.
+#[test]
+fn a_whole_host_grant_ends_the_lock_by_command() {
+    use crate::memory::host_lock;
+    let host = locked_host();
+    let mac = custodian(&host, "dev-mac");
+    let since = || host_lock::load(&host.cred).command_since;
+    host_lock::update(&host.cred, |kept| kept.command_since = Some(u64::MAX)).unwrap();
+    let one = ask_for(&host, Some("ses-1"));
+    finish(&host, &one, &mac.grant(&one, OLD_KID, &OLD_KEY)).unwrap();
+    assert_eq!(served(&host), Some(vec!["ses-1".into()]));
+    assert_eq!(since(), Some(u64::MAX));
+    let whole = ask_for(&host, None);
+    finish(&host, &whole, &mac.grant(&whole, OLD_KID, &OLD_KEY)).unwrap();
+    assert_eq!(served(&host), None);
+    assert_eq!(since(), None);
+}
+
+/// While the newest lock statement has `locked` set, no grant opens the
+/// keys; the same grant does once a newer statement cleared it.
+#[test]
+fn no_grant_opens_the_keys_while_a_manager_keeps_them_locked() {
+    use crate::memory::host_lock::{self, Applied};
+    use atem_client::account_key::SignedStatement;
+    use atem_client::credentials::HostLock;
+    let host = locked_host();
+    let apply = |counter: u64, locked: bool| {
+        let statement = HostLock {
+            account: ACCOUNT.into(),
+            signer: "dev-phone".into(),
+            host_id: "host-a".into(),
+            counter,
+            locked,
+            auto: true,
+            time: 1,
+        };
+        let signed = SignedStatement {
+            statement: statement.encode(),
+            signature: vec![0; 64],
+        };
+        let applied = Applied {
+            statement,
+            signed,
+            at: 1,
+        };
+        host_lock::update(&host.cred, |kept| kept.applied = Some(applied)).unwrap();
+    };
+    let request = ask_for(&host, None);
+    let grant = custodian(&host, "dev-mac").grant(&request, OLD_KID, &OLD_KEY);
+    apply(1, true);
+    assert_eq!(
+        code(finish(&host, &request, &grant)),
+        custody_grant::LOCKED_BY_MANAGER
+    );
+    assert!(!host.agent.status().unwrap().unlocked);
+    apply(2, false);
+    finish(&host, &request, &grant).unwrap();
+    assert_eq!(served(&host), None);
+}
+
+/// A host locked before its first custody rotation (its plain
+/// `device_keys` file still there): the agent's next start doesn't open the
+/// file, and no unlock is asked for keys no custodian holds.
+#[test]
+fn a_host_locked_before_its_first_rotation_stays_locked() {
+    let mut host = Host::new("host-a", 7);
+    host.keys.save_to(&host.cred.device_keys).unwrap();
+    host.restart();
+    assert!(host.agent.status().unwrap().unlocked, "as paired");
+    crate::memory::host_lock::update(&host.cred, |kept| kept.command_since = Some(1)).unwrap();
+    host.keys.save_to(&host.cred.device_keys).unwrap();
+    host.restart();
+    assert!(!host.agent.status().unwrap().unlocked);
+    assert!(host.cred.device_keys.exists());
+    let refused = host.agent.custody_unlock_begin(None, None).unwrap_err();
+    assert!(
+        refused.to_string().contains("pair again") || refused.to_string().contains("atem pair")
     );
 }

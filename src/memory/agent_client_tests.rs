@@ -8,6 +8,7 @@ use super::tests::{
     start_agent, start_scripted_agent, start_stoppable_agent,
 };
 use super::*;
+use crate::memory::test_rows;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 
@@ -43,7 +44,7 @@ pub(super) fn served_device(dir: &Path) -> (crate::memory::fake_astation::Unlock
 fn seal_one(client: &dyn CredAgentApi) -> Result<Vec<CryptOut>> {
     client.crypt(
         crate::memory::fake_astation::ASTATION_ID,
-        vec![CryptOp::seal("mem-1", "content", b"a fact")],
+        vec![test_rows::seal_op("v-1", "an entry")],
     )
 }
 
@@ -274,8 +275,7 @@ async fn a_whole_sync_uses_one_agent_connection() {
         let content = format!("fact number {n}");
         let memory = Memory {
             id: format!("mem-{n}"),
-            scope: Scope::Project,
-            project: "github.com/agora/atem".into(),
+            scope: Scope::Repo("github.com/agora/atem".into()),
             content_hash: content_hash(&content),
             content,
             confidence: "high".into(),
@@ -295,13 +295,15 @@ async fn a_whole_sync_uses_one_agent_connection() {
         repo: None,
         atem_id: "atem-1".into(),
         allow_tracked: false,
+        projects: Default::default(),
+        applied: Vec::new(),
     };
     let out = run_sync(
         &store,
         Some(&knowledge),
         &ctx,
         &SyncOptions {
-            harvest: false,
+            harvest: None,
             directory: false,
         },
     )
@@ -527,10 +529,9 @@ fn a_lock_between_two_requests_on_one_connection_is_seen() {
     assert!(error.contains("isn't running"), "{error}");
 }
 
-/// An unlocked agent of another build.
-/// A previous release's unlocked agent, as it answers `status` (its
-/// `escrowed`: this build's `custodian_held`).
-const OTHER_UNLOCKED: &str = r#"{"v":2,"ok":true,"reply":{"kind":"status","unlocked":true,"storage_kid":"0a1b2c3d","escrowed":true,"build":"0.0.0+other"}}"#;
+/// Another build's unlocked agent, as it answers `status`: with a field
+/// this build doesn't know, and without `custodian_held`.
+const OTHER_UNLOCKED: &str = r#"{"v":2,"ok":true,"reply":{"kind":"status","unlocked":true,"storage_kid":"0a1b2c3d","a_field_of_that_build":true,"build":"0.0.0+other"}}"#;
 
 #[test]
 fn an_agent_restarted_as_another_build_is_checked_on_the_new_connection() {
@@ -692,7 +693,7 @@ fn an_answered_request_leaves_nothing_in_the_agents_connection_buffers() {
 
 #[test]
 fn the_next_requests_first_bytes_stay_and_nothing_of_the_answered_one() {
-    let first = br#"{"op":"crypt","astation_id":"a","ops":[{"seal":{"plain":"SECRET-ONE"}}],"v":2}
+    let first = br#"{"op":"load_unlocked","device":"SECRET-ONE","v":2}
 "#;
     let next = br#"{"op":"status""#;
     let mut lines = Lines::new();
@@ -717,7 +718,7 @@ fn the_next_requests_first_bytes_stay_and_nothing_of_the_answered_one() {
 #[test]
 fn a_big_answered_request_gives_its_buffer_back() {
     let big = format!(
-        "{{\"op\":\"crypt\",\"plain\":\"SECRET-{}\",\"v\":2}}\n",
+        "{{\"op\":\"key_put\",\"grants\":\"SECRET-{}\",\"v\":2}}\n",
         "x".repeat(20 << 10)
     );
     let mut lines = Lines::new();
@@ -756,27 +757,24 @@ pub(super) fn start_reporting_agent(dir: &Path) -> (PathBuf, HeldLog) {
 
 #[test]
 fn the_agent_wipes_what_a_request_left_once_it_has_answered() {
-    use base64::{Engine, engine::general_purpose::STANDARD};
     let dir = short_dir();
     let (socket, held) = start_reporting_agent(dir.path());
     let client = CredAgentClient::at(socket);
-    // Read and answered: the locked agent refuses it.
-    let error = format!(
-        "{:#}",
-        client
-            .crypt(
-                "astation-1",
-                vec![CryptOp::seal("r", "f", b"SECRET-PLAIN-TEXT")]
-            )
-            .err()
-            .unwrap()
-    );
-    assert!(error.contains(crate::memory::cred_agent::LOCKED), "{error}");
+    let secret = || Zeroizing::new("SECRET-KEY".to_string());
+    // Read and answered: keys that don't read are refused.
+    let refused = client.call(Request::LoadUnlocked {
+        device_id: "dev".into(),
+        device: secret(),
+        device_sign: secret(),
+        unlock_auth: secret(),
+        storage_kid: "abcd1234".into(),
+        storage_key: secret(),
+    });
+    assert!(refused.is_err());
     assert!(eventually(|| !held.lock().unwrap().is_empty()));
-    let on_the_wire = STANDARD.encode(b"SECRET-PLAIN-TEXT");
     for bytes in held.lock().unwrap().iter() {
         assert!(
-            !holds(bytes, on_the_wire.as_bytes()),
+            !holds(bytes, b"SECRET-KEY"),
             "{}",
             String::from_utf8_lossy(bytes)
         );
@@ -1156,6 +1154,19 @@ fn running_as_root() -> bool {
 /// `running_agent`'s), from a session whose runtime dir is `run`.
 fn never_starting(config: &Path, run: &Path) -> CredAgentClient {
     CredAgentClient::finding(config, Some(run.as_os_str().to_owned()), None)
+}
+
+/// The runtime sees the lock `atem cred lock` wrote and may stop the agent
+/// before the command does: the host is locked, and the command says so.
+#[test]
+fn an_agent_another_process_stopped_first_is_locked() {
+    let dir = short_dir();
+    let socket = start_agent(dir.path(), own_uid());
+    let command = CredAgentClient::at(socket.clone());
+    assert!(command.status().is_ok(), "it runs");
+    assert!(CredAgentClient::at(socket).lock_and_stop().unwrap());
+    let message = crate::memory::unlock::lock_keys_message(Some(&command)).unwrap();
+    assert!(message.starts_with("Locked"), "{message}");
 }
 
 #[test]

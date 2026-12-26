@@ -1,9 +1,5 @@
 # Atem Identity (`instance_id`, `atem_id`, `display_name`)
 
-Status: implemented. `atem_id` ASCII only and `display_name`: owner
-decision 2026-12-16.
-Owner: Brent G
-
 ## Goal
 
 Give every atem install a **stable, unique identity** that the relay can use to
@@ -16,13 +12,15 @@ tell multiple atems apart in a room, that the signed device list can name
 
 | Id | Form | Purpose | Persisted |
 |----|------|---------|-----------|
-| `instance_id` | UUID v4 (e.g. `550e8400-e29b-41d4-a716-446655440000`) | canonical unique identity; the value `atem_id` is derived from; the vault client id | `config.toml` |
+| `instance_id` | UUID v4 (e.g. `550e8400-e29b-41d4-a716-446655440000`) | canonical unique identity; the value `atem_id` is derived from | `config.toml` |
 | `atem_id` | `<host>[-<filler>]-<suffix:8>`, ASCII only (e.g. `mbp-e29b41d4a-550e8400`) | the relay room id, and the host's `atem_device_id` (`host_id`) in the signed device list | `config.toml` |
 | `display_name` | 1–64 characters, any script (e.g. `私のパソコン 🚀`) | what people call the host, for Astation's apps to show beside the `atem_id` (Atem's proposal) | `config.toml` (optional) |
 
 `instance_id` and `atem_id` are generated once and frozen, so they survive
 restarts. `atem_id` is also frozen against hostname changes (it's stored,
-not recomputed each connect).
+not recomputed each connect). When an older Atem's profile is set aside, the
+new `config.toml` keeps all three, each that is valid (agent-runtime.md, "The
+first run on an older Atem's profile").
 
 ### `instance_id`
 
@@ -47,8 +45,8 @@ shared core's, so Astation's apps use it too): 1–128 bytes of
 `[A-Za-z0-9-]` of an id's ASCII, so a `.`, `_` or `:` would name another
 room than the host's. Every place that reads a stored `atem_id` uses it
 (`AtemConfig::load`, `AtemConfig::stored_atem_id`, `identity::atem_id`,
-`atem status`); the selectors' `atem:<atem_id>` (`session::select`) and the
-selected Station's routing context (`station_route`) check the same rule.
+`atem status`); the selected Station's routing context (`station_route`) checks
+the same rule.
 
 **Built once** (`identity::build_atem_id(hostname, instance_id)`), then
 stored (`identity::atem_id`: the stored id when it is one, else built and
@@ -82,48 +80,12 @@ Examples (instance id `550e8400-e29b-41d4-a716-446655440000`):
 Ids generated before 2026-10-01 have no separator, for example
 `Geniedc1649f-956631ec`. They are ASCII and stay as they are.
 
-**No migration.** A stored `atem_id` outside the rule (a non-ASCII one an
-older build made) reads as none (`AtemConfig::load`,
-`AtemConfig::stored_atem_id`) and is replaced at its next load by a fresh
-ASCII id, built as above (`identity::atem_id`; the runtime resolves it at
-its start). One line goes to `runtime.log`:
-
-```
-atem: this host's atem_id "<old>" isn't ASCII letters, digits and - only; replaced by "<new>". Its relay room changed: pair again (atem unpair, then atem pair)
-```
-
-Nothing of the old id is kept (no display name made from it, no note, no
-`atem status` line). Atem and Astation are upgraded together (owner,
-2026-12-16): no compatibility path. What a host whose id was non-ASCII
-loses, for the release notes:
-
-- **Its pairing.** Its relay room changed, so Astation no longer reaches
-  it: pair again (`atem unpair`, then `atem pair`).
-- **Its device keys, if they are sealed under the old id** (a host verified
-  with its home Astation before device lists). Pairing again is all it
-  takes: since unlock custody's cutover every pairing draws fresh device
-  keys and sets the old key files aside as `<name>.retired-<stamp>` (keep
-  them a while: they hold older memory keys older data may need), and the
-  current memory key is granted again (moving `~/.config/atem/cred` aside
-  by hand, the reset this design first named, would also lose the
-  credentials floor, the custody floor and the project names). The
-  runtime.log line names no reset. The old certificate's pins and the keys
-  sealed under the old id are lost.
-- **Its ownership of its Memory facts**, which Atem records by `atem_id`
-  (`source_machine`, the harvest's origins, machine scope):
-  - facts harvested from Claude's memory files under the old id are no
-    longer this host's: editing such a file adds a new fact and leaves the
-    old one valid (both injected into every agent on every machine), and
-    deleting it no longer invalidates its fact;
-  - machine-scoped facts and skills recorded under the old id drop out of
-    `atem memory list` and are no longer applied here;
-  - Claude's own project facts from this host are echoed into
-    `CLAUDE.local.md`, since they no longer read as this machine's.
-
-  Re-harvesting starts fresh under the new id. To clean up, review the
-  facts with `atem memory list --history` and retire the stale ones with
-  `atem memory invalidate <id>`. (The vault is unaffected: its client id
-  is the `instance_id`.)
+**An id outside the rule.** A stored `atem_id` that breaks the rule
+(`config.toml` is edited by hand too) reads as none (`AtemConfig::load`,
+`AtemConfig::stored_atem_id`), and a fresh one, built as above, takes its
+place (`identity::atem_id`; the runtime resolves it at its start). Nothing of
+the old value is kept. The host's relay room is the new id's, so a paired
+host must be paired again.
 
 ### `display_name`: any script
 
@@ -173,6 +135,12 @@ app shows the `atem_id` beside the name ("Showing a name", below).
 
 A name travels only in its canonical form: what the rule gives back for it
 unchanged (`DisplayName::read`).
+
+A project's `name` takes the same rule from the apps, which apply it before
+they sign a name and when they show one; the device list's verifier doesn't
+(it checks 1 to 256 bytes with no control character, so its verdict never
+depends on a Unicode version: [projects.md](projects.md) §2,
+`membership::projects::project_name_ok`).
 
 **Where it comes from** (`identity::display_name`):
 
@@ -285,7 +253,7 @@ All three are surfaced by `atem config show`.
 
 `src/identity.rs`: the id's shape and charset (non-ASCII dropped, filler
 only when nothing is left), stability, uniqueness, a stored id kept, a
-non-ASCII or `.`/`_`/`:` id replaced with one log line and nothing kept,
+non-ASCII or `.`/`_`/`:` id replaced and nothing of it kept,
 the display name's sources and the host line. `crates/atem-client`: the
 rules and `session/identity-v1.json`, the welcome's `display_name`; the
 FFI and the Swift, Kotlin and WASM suites run the same vectors;

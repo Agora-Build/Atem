@@ -6,15 +6,18 @@
 //! `approval_seen`, and the fences: each attachment is fenced on its own
 //! (its `attachment_gen`), a principal's attachments together (its §H
 //! `control_gen`). An op of a feature the welcome doesn't list (such as
-//! `control_records`, `host_enc_key_get` and `host_enc_key_new`, of
-//! `host.senders`, listed with hosting on) is `unsupported_version`; with it
-//! listed, `control_records` is handed to the runtime
-//! ([`ControlRecordsCall`]) and the two key ops served. With `host.unlock` listed (unlock
+//! `host_enc_key_get` and `host_enc_key_new`, of `host.senders`, listed
+//! with hosting on) is `unsupported_version`; with it listed, the two key
+//! ops are served. With `host.unlock` listed (unlock
 //! custody's carrier, session-v1 R9.15: the runtime's custody on a host with
 //! a pinned list), `unlock_get` and `unlock_answer` of a custodian at the
 //! committed head are handed to the runtime ([`UnlockCall`]), which holds
 //! the unlock and answers them, and the unlock's hints are signed here
-//! ([`R9Host::unlock_opened`], [`R9Host::unlock_closed`]).
+//! ([`R9Host::episode_opened`], [`R9Host::episodes_closed`]). The host's lock
+//! state is in a native member's welcome, and each attached one is told when
+//! it changes ([`R9Host::set_cred`]); while there is one, `host.creds` is
+//! listed and its four requests go to the runtime the same way
+//! ([`CredsCall`], R9.17).
 //!
 //! Sans-I/O. The transport seam is the channel envelope ([`envelope`]):
 //! [`R9Host::link_up`]/[`R9Host::link_down`] for Atem's link, every
@@ -36,13 +39,15 @@
 //! messages for an r9 attachment back here ([`R9Host::deliver`]) to be
 //! filtered by scope, sealed and queued.
 //!
-//! A `projects` scope (§R9.6) is compared with one copy of the sessions'
-//! launch-project hashes, the session host's ([`HostProjects`]): a
-//! request's authorization here, [`R9Host::deliver`]'s filter (the
-//! runtime passes it) and the session host's own `session_changed`
-//! decisions. Only chat-v1 and terminal-v1 delivery
-//! ([`R9Host::deliver_family`]) and `host_routes` read the runtime's
-//! `ProjectScopes`, which the runtime keeps in step with it.
+//! A `projects` scope (designs/projects.md §7) is compared with one copy
+//! of the project each session belongs to, the session host's
+//! ([`HostProjects`]): a request's authorization here, the filters of
+//! [`R9Host::deliver`] and [`R9Host::deliver_family`] (the runtime passes
+//! it) and the session host's own `session_changed` decisions.
+#[cfg(test)]
+mod cred_request_tests;
+#[cfg(test)]
+mod creds_tests;
 #[cfg(test)]
 mod deny_text_tests;
 pub mod envelope;
@@ -56,9 +61,9 @@ mod host_enc_rotation_tests;
 #[cfg(test)]
 mod host_enc_tests;
 #[cfg(test)]
-mod host_senders_status_tests;
-#[cfg(test)]
 mod keys_tests;
+#[cfg(test)]
+mod needs_update_tests;
 pub mod peek;
 pub mod push;
 #[cfg(test)]
@@ -87,11 +92,13 @@ use atem_client::canonical::StrictValue;
 use atem_client::channel::responder::{AwaitFinish, HostContext, InitLimiter, Responder};
 use atem_client::channel::wire::{self as chwire, Frame};
 use atem_client::channel::{Channel, ChannelError, ClearCode, Principal};
+use atem_client::credentials::CredRequest;
 use atem_client::membership::{Admission, HostNow, MemberStatus};
 use atem_client::principal::{
     Authority, BrowserGrant, ClientKind, Denied, GRANT_ISSUED_AHEAD_MS, GRANT_MAX_LIFETIME_MS,
     Need, Op, Permission, Refusal, RevokedGrants, SessionRef, admission_error,
 };
+use atem_client::push::{KeyPlain, UnlockPlain};
 use atem_client::session::r9::{
     self, Hello, PendingRecovery, R9_FEATURES, REVISION, SessionError, Welcome, code,
 };
@@ -100,6 +107,7 @@ use envelope::{Event, Transport, reason};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// §R9.7a "Bounds".
 #[derive(Debug, Clone, Copy)]
@@ -165,10 +173,6 @@ pub const DETAIL_UNCHECKED: &str = "revocations not yet checked";
 /// `hello`s, until a `release`. The start check's text for its held tasks
 /// (host-work-v1 §11.6).
 pub const DETAIL_PAUSED: &str = "paused";
-
-/// The detail of the refusal of a form session-v1 §0 removed (equal to
-/// `app::hosted::REMOVED_OP`, which the r8 link answers with).
-const REMOVED_OP_DETAIL: &str = "removed in atem-session r6";
 
 /// What the pairing directory vouches for, for the revoked grants (§R9.6).
 pub struct PairingVouch {
@@ -269,15 +273,15 @@ impl HostKey {
     }
 
     /// An `atem-result` this host signs back to a host sender (delegated
-    /// host-work II.4.4): a status object sealed to `recipient_enc` (the
+    /// host-work II.4.4): an item's receipt sealed to `recipient_enc` (the
     /// shared core's `seal_result`).
     pub fn seal_result(
         &self,
         fields: &atem_client::host_mail::MailFields,
-        plain: &atem_client::host_mail::ResultPlain,
+        receipt: &atem_client::session::items::Receipt,
         recipient_enc: &atem_client::PublicKey,
     ) -> atem_client::Result<atem_client::SignedObject> {
-        atem_client::host_mail::seal_result(&self.keys, &self.id, fields, plain, recipient_enc)
+        atem_client::host_mail::seal_result(&self.keys, &self.id, fields, receipt, recipient_enc)
     }
 }
 
@@ -308,38 +312,35 @@ pub struct Now {
     pub host: HostNow,
 }
 
-/// How a session's recorded launch project matches a service scope's
-/// `projects` entry (`h1.<kid>.<hash>`, §R9.6). `None` while it can't be
-/// told (no project recorded, a locked cred agent): the session is then
-/// out of scope (fail closed).
-pub trait ProjectScope {
-    fn matches(&self, session_id: &str, entry: &str) -> Option<bool>;
+/// The project each session belongs to (its id; designs/projects.md §4),
+/// which a service scope's `projects` are compared with (§7). `None` for a
+/// session that belongs to none: it is out of such a scope.
+pub trait SessionProjects {
+    fn project(&self, session_id: &str) -> Option<&str>;
 }
 
-/// The session host's own copy of the sessions' launch-project hashes
-/// (`SessionHost::launch_projects_of`): what [`R9Host::deliver`] filters
-/// the registry and the rest of the session host's messages with, the
-/// copy the session host decides its `session_changed` with, so a session
-/// a snapshot lists is never one whose changes are held back, and a
-/// removal reaches whoever saw the session.
+/// The session host's own copy of the project each session belongs to
+/// (`SessionHost::session_project`): what [`R9Host::deliver`] filters the
+/// registry and the rest of the session host's messages with, the copy the
+/// session host decides its `session_changed` with, so a session a
+/// snapshot lists is never one whose changes are held back, and a removal
+/// reaches whoever saw the session.
 pub struct HostProjects<'a, J: Journal>(pub &'a SessionHost<J>);
 
-impl<J: Journal> ProjectScope for HostProjects<'_, J> {
-    fn matches(&self, session_id: &str, entry: &str) -> Option<bool> {
-        self.0
-            .launch_projects_of(session_id)
-            .map(|hashes| hashes.contains(entry))
+impl<J: Journal> SessionProjects for HostProjects<'_, J> {
+    fn project(&self, session_id: &str) -> Option<&str> {
+        self.0.session_project(session_id)
     }
 }
 
-/// No launch project is recorded: every `projects` scope leaves sessions
-/// out (pending), never in. Tests (the runtime has its `ProjectScopes`).
+/// No session belongs to a project: every `projects` scope leaves
+/// sessions out. Tests.
 #[cfg(test)]
 pub struct NoProjects;
 
 #[cfg(test)]
-impl ProjectScope for NoProjects {
-    fn matches(&self, _: &str, _: &str) -> Option<bool> {
+impl SessionProjects for NoProjects {
+    fn project(&self, _: &str) -> Option<&str> {
         None
     }
 }
@@ -358,18 +359,9 @@ struct Attached {
     grant: Option<atem_client::SignedObject>,
     /// A native member's latest carriage (its `hello`'s, then each
     /// `membership` op's) left the host holding what it carried last (design
-    /// I.5.8, "Native senders"): its delegated tasks pass the revocation
+    /// I.5.8, "Native senders"): its tasks pass the revocation
     /// gate while this channel is open.
     caught_up: bool,
-    /// Its welcome listed `host.delegated`: while hosting is paused, the
-    /// host takes `work_interrupt` only from such a channel (ruling T27a,
-    /// Task 27 review I1). With hosting on, host-work ops are judged by the
-    /// host's current features, not the channel's welcome.
-    offered_delegated: bool,
-    /// Its welcome listed `host.senders`: while hosting is paused, the host
-    /// takes `control_records` only from such a channel (a stop, as
-    /// `work_interrupt` is).
-    offered_senders: bool,
 }
 
 enum Phase {
@@ -428,22 +420,6 @@ impl From<&'static str> for HostWorkError {
     }
 }
 
-/// A native member's `control_records` (session-v1 R9.3, R9.8; host-work-v1
-/// §11.1 "Carriage"), with `host.senders` listed: read strictly and waiting
-/// for the runtime, which holds the control state and answers it
-/// ([`R9Host::control_records_reply`]).
-pub struct ControlRecordsCall {
-    pub attachment: String,
-    /// The carrier's principal: it gets no authority from carrying; it only
-    /// names where the records came from (their alerts' rate limits).
-    pub carrier: String,
-    pub request: atem_client::session::r9::ControlRecordsRequest,
-}
-
-/// The most `control_records` calls waiting for the runtime; one more is
-/// `busy`.
-const MAX_CONTROL_RECORDS_CALLS: usize = 16;
-
 /// An unlock op of a custodian at the host's committed head (session-v1
 /// R9.15, `host.unlock`), read strictly and checked here in
 /// `host_enc_key_get`'s order (`unsupported_version`, `invalid_request`,
@@ -464,8 +440,17 @@ pub enum UnlockOp {
 }
 
 /// The most unlock calls waiting for the runtime (it takes them every
-/// pass); one more is `busy`.
+/// pass), and the most `host.creds` requests; one more is `busy`.
 const MAX_UNLOCK_CALLS: usize = 64;
+
+/// A request of `host.creds` by a custodian at the host's committed head
+/// (session-v1 R9.17), read strictly and checked here in `unlock_get`'s
+/// order, waiting for the runtime, which answers it
+/// ([`R9Host::creds_reply`]).
+pub struct CredsCall {
+    pub attachment: String,
+    pub request: atem_client::session::creds::CredsRequest,
+}
 
 /// A `host.keys` op of a custodian at the host's committed head (K rotation
 /// v2, session-v1 R9.16), read strictly and checked here in
@@ -489,10 +474,6 @@ pub enum KeysOp {
 
 pub struct R9Host {
     host_work_enabled: bool,
-    /// While host work is off (hosting paused), `work_interrupt` and
-    /// `work_cancel` are still taken: stops (ruling T27a; `work_cancel` by
-    /// the ruling of 2026-12-18), when the runtime can serve them.
-    host_work_stops: bool,
     /// Unlock custody's carrier (`host.unlock`, session-v1 R9.15): custody
     /// runs on this host (its gate, a pinned list), as the runtime says
     /// each pass ([`R9Host::set_unlock_feature`]).
@@ -502,6 +483,13 @@ pub struct R9Host {
     /// Hints signed by the pass for custodians promoted while an unlock is
     /// open, per unlock, not taken by the runtime yet.
     unlock_hinted: Vec<(String, Vec<String>)>,
+    /// This host's lock state as its native members read it, none without a
+    /// pinned list ([`R9Host::set_cred`]).
+    cred: Option<atem_client::session::creds::CredState>,
+    /// The `host.creds` requests waiting for the runtime, oldest first.
+    creds_calls: VecDeque<CredsCall>,
+    /// A custodian's channel was welcomed ([`R9Host::take_custodian_came`]).
+    custodian_came: bool,
     /// K rotation v2's carrier (`host.keys`, session-v1 R9.16): served on a
     /// host with a pinned list, hosting on or off, as the runtime says each
     /// pass ([`R9Host::set_keys_feature`]).
@@ -512,7 +500,6 @@ pub struct R9Host {
     /// episode is open, per `need_id`, not taken by the runtime yet.
     key_hinted: Vec<(String, Vec<String>)>,
     host_work_requests: VecDeque<HostWorkRequest>,
-    control_records: VecDeque<ControlRecordsCall>,
     limits: Limits,
     /// The live link generation.
     link: Option<u64>,
@@ -535,7 +522,9 @@ pub struct R9Host {
     /// Lifecycle closes in `global` (flagged `true` there): each holds its channel's slot until it
     /// is sent, so open channels plus these never pass `open_channels`.
     lifecycle: usize,
-    revoked: RevokedGrants,
+    /// Shared with the start check of browser grants' tasks
+    /// ([`R9Host::revoked_grants`]).
+    revoked: Arc<RevokedGrants>,
     revoked_until: BTreeMap<String, u64>,
     revoked_path: Option<PathBuf>,
     /// The bound's copy in `pairing/` (`revoked_floor`), outside the
@@ -621,6 +610,33 @@ fn log(line: &str) {
     eprintln!("atem runtime: r9: {line}");
 }
 
+/// `fact`'s device's `enc_key`, while it takes that hint: a native member at
+/// `log`'s head holding `control` for a task's, `manage` for a message's.
+/// None otherwise, with a line.
+fn hint_recipient(
+    log: &atem_client::membership::Membership,
+    fact: &push::HintFact,
+) -> Option<atem_client::PublicKey> {
+    use atem_client::push::{astation_message_recipients, task_hint_recipient};
+    let (key, role) = match fact.told {
+        push::Told::Task(_) => (task_hint_recipient(log, &fact.device_id), "control"),
+        push::Told::Message(_) => (
+            astation_message_recipients(log)
+                .into_iter()
+                .find(|(device, _)| *device == fact.device_id)
+                .map(|(_, key)| key),
+            "manage",
+        ),
+    };
+    if key.is_none() {
+        eprintln!(
+            "atem runtime: r9: push: task hint {}: {} is no recipient (no native member holding {role}); no hint",
+            fact.hint_id, fact.device_id
+        );
+    }
+    key
+}
+
 /// A native member holding `manage` at the head, with the key it was
 /// admitted with (checked when each request is handled: roles change under
 /// a live channel).
@@ -703,8 +719,8 @@ pub(crate) fn is_station_message(op: &str) -> bool {
 
 /// Unlock custody's message the Station sends a host (e2e-encryption.md
 /// "Unlock custody (#234)", "The Station"): the answer to its put, never
-/// the host's own `custody_put`. The Station link takes it in every build
-/// since the cutover ([`R9Host::relay_message_stamped`]).
+/// the host's own `custody_put`. The Station link takes it
+/// ([`R9Host::relay_message_stamped`]).
 pub(crate) fn is_custody_message_to_host(op: &str) -> bool {
     op == atem_client::control::relay::op::CUSTODY_PUT_RESULT
 }
@@ -750,6 +766,19 @@ fn recovery_wait_error(
     e
 }
 
+/// What a `hello` gets on a host whose device list is held at an action
+/// its build doesn't know (designs/projects.md §8): `busy`, naming the
+/// entry, so the client can say the host needs an update.
+fn needs_update_error(
+    at: &atem_client::membership::UnknownAction,
+    re: Option<&str>,
+) -> SessionError {
+    SessionError {
+        re: re.map(str::to_owned),
+        ..SessionError::host_needs_update(at.clone())
+    }
+}
+
 fn error(code: &str, re: Option<&str>, detail: Option<&str>) -> SessionError {
     SessionError {
         re: re.map(str::to_owned),
@@ -769,28 +798,23 @@ fn close_reason(e: &ChannelError) -> &'static str {
     }
 }
 
-/// The features of an op that exists only for delegated host work (plan
-/// decision 4), any one of which listed serves it; the first is the one a
-/// refusal names: `control_records` is `host.senders`'s;
-/// `host_enc_key_get` and `host_enc_key_new` are `host.senders`'s and
-/// `host.native_mail`'s; `work_interrupt` and
-/// `work_resolve` are `host.delegated`'s; `alert_list` is `host.alerts`'s,
-/// which no host lists;
-/// and, not delegated work's but refused the same way, `unlock_get` and
-/// `unlock_answer` are `host.unlock`'s (unlock custody, session-v1 R9.15),
-/// `key_get` and `key_put` `host.keys`' (K rotation v2, R9.16).
-fn delegated_features_of(op: &str) -> Option<&'static [&'static str]> {
-    use atem_client::session::host_work::{
-        ALERTS_FEATURE, DELEGATED_FEATURE, NATIVE_MAIL_FEATURE, SENDERS_FEATURE,
-    };
+/// The features of an op a host may not serve, any one of which listed
+/// serves it; the first is the one a refusal names: `host_enc_key_get` and
+/// `host_enc_key_new` are `host.senders`'s and `host.native_mail`'s,
+/// `unlock_get` and `unlock_answer` `host.unlock`'s (unlock custody,
+/// session-v1 R9.15), `key_get` and `key_put` `host.keys`' (K rotation v2,
+/// R9.16), `cred_requests`, `cred_answer`, `host_lock` and `unlock_begin`
+/// `host.creds`' (R9.17).
+fn features_of(op: &str) -> Option<&'static [&'static str]> {
+    use atem_client::session::host_work::{NATIVE_MAIL_FEATURE, SENDERS_FEATURE};
     use atem_client::session::unlock::UNLOCK_FEATURE;
     match op {
         "unlock_get" | "unlock_answer" => Some(&[UNLOCK_FEATURE]),
         "key_get" | "key_put" => Some(&[atem_client::session::keys::KEYS_FEATURE]),
-        "control_records" => Some(&[SENDERS_FEATURE]),
+        "cred_requests" | "cred_answer" | "host_lock" | "unlock_begin" => {
+            Some(&[atem_client::session::creds::CREDS_FEATURE])
+        }
         "host_enc_key_get" | "host_enc_key_new" => Some(&[SENDERS_FEATURE, NATIVE_MAIL_FEATURE]),
-        "work_interrupt" | "work_resolve" => Some(&[DELEGATED_FEATURE]),
-        "alert_list" => Some(&[ALERTS_FEATURE]),
         _ => None,
     }
 }
@@ -860,42 +884,6 @@ impl R9Host {
         }
     }
 
-    /// While host work is off (hosting paused), whether `work_interrupt` of
-    /// `host.delegated` is still taken and queued for the runtime: a stop
-    /// always wins (ruling T27a,
-    /// like the deadline's interrupt, T26a). The runtime says so only while
-    /// it can serve it (its store recovered, no receipt-database fault).
-    /// Only from a channel whose welcome listed `host.delegated` (one
-    /// welcomed before the pause; Task 27 review I1). So is `work_cancel`,
-    /// a stop that starts nothing (the coordinator's ruling of 2026-12-18,
-    /// Atem's reading for Astation's agreement; as the native mailbox's
-    /// `cancel` is served then), its checks unchanged; the runtime serves
-    /// it only for a delegated task, a v1 task's `busy`. `control_records` of
-    /// `host.senders` is a stop too (host senders' later interrupts): taken
-    /// the same way, from a channel whose welcome listed `host.senders`.
-    /// Nothing else is taken, and no welcome lists more for it.
-    pub fn enable_host_work_stops(&mut self, enabled: bool) {
-        self.host_work_stops = enabled;
-    }
-
-    /// The open channel of `attachment` was offered `host.delegated` in its
-    /// welcome.
-    fn offered_delegated(&self, attachment: &str) -> bool {
-        self.by_attachment
-            .get(attachment)
-            .and_then(|handle| self.chans.get(handle))
-            .is_some_and(|c| matches!(&c.phase, Phase::Open(a) if a.offered_delegated))
-    }
-
-    /// The open channel of `attachment` was offered `host.senders` in its
-    /// welcome.
-    fn offered_senders(&self, attachment: &str) -> bool {
-        self.by_attachment
-            .get(attachment)
-            .and_then(|handle| self.chans.get(handle))
-            .is_some_and(|c| matches!(&c.phase, Phase::Open(a) if a.offered_senders))
-    }
-
     /// Whether the welcome lists `host.unlock` and the unlock ops are
     /// served (session-v1 R9.15): unlock custody runs here (its gate on a
     /// host with a pinned list, `HostBridge::custody_runs`), set by the
@@ -920,25 +908,64 @@ impl R9Host {
         self.keys = keys;
     }
 
+    /// This host's lock state (designs/credentials.md "Lock states"), set
+    /// by the runtime while a list is pinned: `host.creds` is listed and
+    /// served, a native member's welcome carries it, and each attached one is
+    /// sent `cred_changed` when it is another than before. With none, calls
+    /// still waiting for the runtime are dropped.
+    pub fn set_cred(
+        &mut self,
+        cred: Option<atem_client::session::creds::CredState>,
+        now_mono: u64,
+    ) {
+        if cred == self.cred {
+            return;
+        }
+        let before = std::mem::replace(&mut self.cred, cred);
+        let Some(cred) = &self.cred else {
+            self.creds_calls.clear();
+            return;
+        };
+        if before.is_none() {
+            return;
+        }
+        let Ok(changed) = atem_client::session::creds::CredChanged::new(cred.clone()) else {
+            return;
+        };
+        let changed = changed.to_json().to_string();
+        let natives: Vec<String> = self
+            .chans
+            .values()
+            .filter_map(|chan| match &chan.phase {
+                Phase::Open(a) if a.authority.client_kind == ClientKind::Native => {
+                    Some(a.attachment.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        for attachment in natives {
+            self.seal_to(&attachment, changed.as_bytes(), now_mono);
+        }
+    }
+
     /// The features a welcome lists: the one source of what this host takes
     /// (an op of a feature not listed here is `unsupported_version`,
-    /// session-v1 §A). `host.senders.status` is also available with hosting off.
+    /// session-v1 §A).
     pub(crate) fn advertised_features(&self) -> Vec<String> {
         let mut features: Vec<String> = crate::session_protocol::revision::FEATURES
             .iter()
             .map(|f| f.to_string())
             .collect();
         features.extend(R9_FEATURES.iter().map(|f| f.to_string()));
-        features.push(atem_client::session::host_senders_status::FEATURE.to_owned());
         if self.host_work_enabled {
             features.extend([
                 atem_client::session::host_work::LAUNCH_FEATURE.to_owned(),
                 atem_client::session::host_work::WORK_FEATURE.to_owned(),
                 atem_client::session::host_work::REPLY_FEATURE.to_owned(),
-                // `host_routes`, the routes a task composer may name
-                // (agreed with Astation, #120 comment 7370905131).
-                atem_client::session::host_work::ROUTES_FEATURE.to_owned(),
-                atem_client::session::messages::FEATURE.to_owned(),
+                atem_client::session::items::MESSAGES_FEATURE.to_owned(),
+                // For a native member holding `manage`, asked on each request
+                // (designs/messages-and-tasks.md §12).
+                atem_client::session::items::ACTIVITY_FEATURE.to_owned(),
                 atem_client::session::attachments::FEATURE.to_owned(),
                 // `host_launch`'s required `workspace`
                 // (designs/agent-workspaces.md §4): a client sends a launch
@@ -946,12 +973,6 @@ impl R9Host {
                 atem_client::session::workspace::WORKSPACES_FEATURE.to_owned(),
                 // Sign-in modes and models (designs/agent-auth.md §3).
                 atem_client::session::host_work::AGENT_OPTIONS_FEATURE.to_owned(),
-                // `work_enqueue` tasks complete at their turn's end, with
-                // its final answer as their result (designs/task-results.md
-                // §1.2): a feature of no op, so a client offers no
-                // "Complete" for tasks.
-                atem_client::session::host_work::TURN_RESULTS_FEATURE.to_owned(),
-                atem_client::session::host_work::DELEGATED_FEATURE.to_owned(),
                 // A host that reads natives' sealed objects from its native
                 // mailbox: a phone may seal to it while it is offline
                 // (designs/offline-tasks.md §3.1, §7.1).
@@ -974,38 +995,16 @@ impl R9Host {
         if self.keys {
             features.push(atem_client::session::keys::KEYS_FEATURE.to_owned());
         }
+        // The host's lock state and its requests (session-v1 R9.17), on
+        // every host with a pinned list.
+        if self.cred.is_some() {
+            features.push(atem_client::session::creds::CREDS_FEATURE.to_owned());
+        }
         features
     }
 
     pub fn take_host_work(&mut self) -> Vec<HostWorkRequest> {
         self.host_work_requests.drain(..).collect()
-    }
-
-    /// The `control_records` calls waiting for the runtime, oldest first.
-    pub fn take_control_records(&mut self) -> Vec<ControlRecordsCall> {
-        self.control_records.drain(..).collect()
-    }
-
-    /// The runtime's answer to the `control_records` `re` that came on
-    /// `attachment`: its `control_records_result` (one result per record, in
-    /// order), or a refusal naming the request. Nothing when the attachment
-    /// is gone.
-    pub fn control_records_reply(
-        &mut self,
-        attachment: &str,
-        re: &str,
-        result: Result<Vec<atem_client::session::r9::RecordResult>, HostWorkError>,
-        now: u64,
-    ) {
-        let bytes = match result {
-            Ok(results) => {
-                atem_client::session::r9::control_records_result(&new_id(), re, &results)
-                    .to_string()
-                    .into_bytes()
-            }
-            Err(e) => error(e.code, Some(re), e.detail.as_deref()).to_bytes(),
-        };
-        self.seal_to(attachment, &bytes, now);
     }
 
     pub fn current_work_authority<J: Journal>(
@@ -1022,6 +1021,7 @@ impl R9Host {
         };
         if m.is_frozen()
             || m.held().is_some()
+            || m.needs_update().is_some()
             || m.faulted().is_some()
             || parts.host.journal_halted()
             || parts.now.host.mono_ms >= a.channel.deadline_ms()
@@ -1080,6 +1080,22 @@ impl R9Host {
         self.seal_to(attachment, &bytes, now);
     }
 
+    /// `activity_changed` on `attachment` (designs/messages-and-tasks.md
+    /// §12): what the runtime sends there after an answered `activity_list`.
+    /// Nothing when the attachment is gone.
+    pub fn activity_changed(
+        &mut self,
+        attachment: &str,
+        entry: atem_client::session::items::Entry,
+        now: u64,
+    ) {
+        let changed = atem_client::session::items::ActivityChanged {
+            id: new_id(),
+            entry,
+        };
+        self.seal_to(attachment, changed.to_json().to_string().as_bytes(), now);
+    }
+
     /// An engine with these bounds; revoked grants are journaled in
     /// `journal_dir/revoked_grants` (none: memory only, tests).
     pub fn new(limits: Limits, journal_dir: Option<&Path>) -> Self {
@@ -1099,15 +1115,16 @@ impl R9Host {
         let revoked_path = journal_dir.map(|d| d.join(REVOKED_GRANTS_FILE));
         let mut host = R9Host {
             host_work_enabled: false,
-            host_work_stops: false,
             unlock: false,
             unlock_calls: VecDeque::new(),
             unlock_hinted: Vec::new(),
+            cred: None,
+            creds_calls: VecDeque::new(),
+            custodian_came: false,
             keys: false,
             keys_calls: VecDeque::new(),
             key_hinted: Vec::new(),
             host_work_requests: VecDeque::new(),
-            control_records: VecDeque::new(),
             limits,
             link: None,
             chans: BTreeMap::new(),
@@ -1121,7 +1138,7 @@ impl R9Host {
             approval_order: VecDeque::new(),
             global: VecDeque::new(),
             lifecycle: 0,
-            revoked: RevokedGrants::new(),
+            revoked: Default::default(),
             revoked_until: BTreeMap::new(),
             revoked_path,
             quarantine: None,
@@ -1225,7 +1242,7 @@ impl R9Host {
     /// Design I.5.8 ("Native senders"): `principal` (a native member, with
     /// the auth key `key`, its raw bytes) holds an open channel whose
     /// `hello` carriage brought this host up to the native's own head: its
-    /// delegated tasks pass the revocation gate while it lasts. (The
+    /// tasks pass the revocation gate while it lasts. (The
     /// runtime reads them all at once, `caught_up_natives`.)
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn native_caught_up(&self, principal: &str, key: &[u8]) -> bool {
@@ -1252,6 +1269,13 @@ impl R9Host {
                 _ => None,
             })
             .collect()
+    }
+
+    /// The revoked browser grants, for the start check of their tasks: none
+    /// while they couldn't be read (the quarantine), when nobody knows
+    /// whether a grant was revoked.
+    pub fn revoked_grants(&self) -> Option<Arc<RevokedGrants>> {
+        self.quarantine.is_none().then(|| self.revoked.clone())
     }
 
     /// The r9 attachments, with their principals.
@@ -1874,6 +1898,10 @@ impl R9Host {
                     // A pairing's held tail (#234 item 2): this host's own
                     // `add_host` waits behind the account's recovery.
                     MHello::RecoveryWait(wait) => Err(recovery_wait_error(wait, re.as_deref())),
+                    // Held at an action this build doesn't know
+                    // (designs/projects.md §8): every `hello` refused, the
+                    // carriage it brought kept or left unread.
+                    MHello::NeedsUpdate(at) => Err(needs_update_error(&at, re.as_deref())),
                     MHello::NotRecorded => {
                         Err(error(code::BUSY, re.as_deref(), Some(DETAIL_NOT_RECORDED)))
                     }
@@ -1909,6 +1937,8 @@ impl R9Host {
                     ))
                 } else if let Some(wait) = m.recovery_wait(&now) {
                     Err(recovery_wait_error(wait, re.as_deref()))
+                } else if let Some(at) = m.needs_update() {
+                    Err(needs_update_error(at, re.as_deref()))
                 } else if membership.more
                     && hello
                         .grant
@@ -2021,10 +2051,6 @@ impl R9Host {
             principal: authority.name(),
             attachment_gen: attachment.clone(),
             permissions,
-            client_kind: match authority.client_kind {
-                ClientKind::Browser => r8::ClientKind::Browser,
-                ClientKind::Native | ClientKind::Service => r8::ClientKind::Native,
-            },
             authorization_ms: ms_left,
         };
         if let Err(why) = parts.host.connect(attach) {
@@ -2055,12 +2081,6 @@ impl R9Host {
         effects.extend(parts.host.take_effects());
         let ctx = parts.host.context().clone();
         let features = self.advertised_features();
-        let offered_delegated = features
-            .iter()
-            .any(|f| f == atem_client::session::host_work::DELEGATED_FEATURE);
-        let offered_senders = features
-            .iter()
-            .any(|f| f == atem_client::session::host_work::SENDERS_FEATURE);
         let welcome = Welcome {
             id: new_id(),
             re: re.clone(),
@@ -2098,6 +2118,10 @@ impl R9Host {
             display_name: (authority.client_kind == ClientKind::Native)
                 .then(|| self.display_name.clone())
                 .flatten(),
+            // The host's lock state, to native members only (R9.17).
+            cred: (authority.client_kind == ClientKind::Native)
+                .then(|| self.cred.clone())
+                .flatten(),
         };
         let frame = match channel.seal(&welcome.to_bytes(), mono) {
             Ok(frame) => frame,
@@ -2114,6 +2138,7 @@ impl R9Host {
             authority.client_kind.as_str(),
             transport.map_or("?", Transport::as_str)
         ));
+        self.custodian_came |= unlock_custodian(m.membership(), &authority).is_some();
         let chan = self.chans.get_mut(handle).expect("checked");
         let text = envelope::frame(handle, &frame);
         chan.queued += text.len();
@@ -2124,8 +2149,6 @@ impl R9Host {
             authority,
             grant: hello.grant.clone(),
             caught_up,
-            offered_delegated,
-            offered_senders,
         }));
         self.by_attachment.insert(attachment, handle.to_string());
         effects
@@ -2151,9 +2174,52 @@ impl R9Host {
     ) -> Vec<Effect> {
         self.note_fences(&result.fences);
         self.push_recipients(parts);
-        let effects = self.fence_issued(&result.fences, parts);
+        let mut effects = self.fence_issued(&result.fences, parts);
         if result.announce {
             self.announce_except(except, parts);
+        }
+        effects.extend(self.close_for_update(parts));
+        effects
+    }
+
+    /// Held at an action this build doesn't know (designs/projects.md §8):
+    /// every channel open when the hold begins closes with the refusal a
+    /// `hello` gets. Nobody is fenced: an attachment ends as with its link
+    /// lost, and a turn that runs runs on.
+    fn close_for_update<J: Journal>(&mut self, parts: &mut Parts<'_, J>) -> Vec<Effect> {
+        let DeviceList::Open { m, .. } = &parts.list else {
+            return Vec::new();
+        };
+        let Some(at) = m.needs_update().cloned() else {
+            return Vec::new();
+        };
+        let mono = parts.now.host.mono_ms;
+        let mut effects = Vec::new();
+        for (handle, chan) in self.chans.iter_mut() {
+            if !matches!(chan.phase, Phase::Open(_)) {
+                continue;
+            }
+            let Phase::Open(mut a) = std::mem::replace(&mut chan.phase, Phase::Closing) else {
+                continue;
+            };
+            if let Ok(frame) = a
+                .channel
+                .seal(&needs_update_error(&at, None).to_bytes(), mono)
+            {
+                let text = envelope::frame(handle, &frame);
+                chan.queued += text.len();
+                chan.queue.push_back(text);
+            }
+            a.channel.close();
+            chan.close.get_or_insert(reason::CLOSED);
+            self.by_attachment.remove(&a.attachment);
+            log(&format!(
+                "{} closed: the device list is held at entry {} (action `{}`), which this build doesn't know",
+                a.authority.name(),
+                at.seq,
+                at.action
+            ));
+            effects.extend(parts.host.disconnect(&a.attachment));
         }
         effects
     }
@@ -2329,7 +2395,7 @@ impl R9Host {
     ///
     /// Only services: a native member or a browser grant named here is
     /// ignored (a hold is signed by the service's own key). Nothing here
-    /// touches a delegated task: their attempts run under the `host-work`
+    /// touches a task: their attempts run under the `host-work`
     /// principal, which no fence names, and the hold's own effects on them
     /// are the record's.
     pub fn set_held_services<J: Journal>(
@@ -2414,15 +2480,8 @@ impl R9Host {
         let re = data.get("id").and_then(Value::as_str).map(str::to_owned);
         let refuse = |me: &mut Self, code: &str, detail: Option<&str>| {
             let bytes = match family.as_str() {
-                // A retired family has no shape of its own (§0): the
-                // session `error` the client's reader takes.
-                f if f.is_empty()
-                    || f == "session"
-                    || atem_client::session::wire::REMOVED_FAMILIES.contains(&f) =>
-                {
-                    error(code, re.as_deref(), detail).to_bytes()
-                }
-                _ => family_error(&family, &data, code),
+                "terminal" | "agentChat" => family_error(&family, &data, code),
+                _ => error(code, re.as_deref(), detail).to_bytes(),
             };
             me.seal_to(att, &bytes, mono);
         };
@@ -2440,22 +2499,6 @@ impl R9Host {
         let need = match Need::of_request(&family, &data) {
             Ok(need) => need,
             Err(denied) => {
-                // A form session-v1 §0 removed (a retired family, terminal-v1's
-                // `control`, ...) is answered as the r8 link answers it: a
-                // session `error`, `unsupported_version`, nothing run. The
-                // shared decoder's own classification, asked only here (the
-                // op is unknown to the authority check, so no right is
-                // spent); the hold's refusal above stays first.
-                if atem_client::session::wire::decode(plain).is_err_and(|e| e.removed.is_some()) {
-                    let bytes = error(
-                        code::UNSUPPORTED_VERSION,
-                        re.as_deref(),
-                        Some(REMOVED_OP_DETAIL),
-                    )
-                    .to_bytes();
-                    self.seal_to(att, &bytes, mono);
-                    return Vec::new();
-                }
                 refuse(self, denied.code(), None);
                 return Vec::new();
             }
@@ -2466,17 +2509,14 @@ impl R9Host {
                 // Out of scope and nonexistent take the same path: the
                 // scope is evaluated either way, then existence decides.
                 let host_id = parts.host.context().atem_device_id.clone();
-                // The session host's copy of the launch projects, the one
+                // The session host's copy of the session's project, the one
                 // its registry is listed and announced with.
-                let projects = HostProjects(&*parts.host);
-                let matches = |entry: &str| projects.matches(sid, entry);
                 let r = SessionRef {
                     host_id: &host_id,
                     session_id: sid,
-                    project_matches: &matches,
+                    project_id: parts.host.session_project(sid),
                 };
-                let in_scope =
-                    authority.session_in_scope(r.host_id, r.session_id, r.project_matches);
+                let in_scope = authority.session_in_scope(r.host_id, r.session_id, r.project_id);
                 let exists = parts.host.descriptor_of(sid).is_some();
                 if exists && in_scope {
                     authority.authorize(need, Some(Some(&r)))
@@ -2498,78 +2538,38 @@ impl R9Host {
             return Vec::new();
         }
         if family == "session" {
-            // The feature of a delegated-work op this host doesn't
-            // advertise, if the op is one: after the authority check (a
-            // principal outside the op's right still learns `forbidden`),
-            // before anything is read.
-            let op = data.get("op").and_then(Value::as_str);
-            // A stop always wins: while hosting is paused, `work_interrupt`,
-            // `work_cancel` (a stop that starts nothing: the coordinator's
-            // ruling of 2026-12-18, Atem's reading for Astation's
-            // agreement) and `control_records` (host senders' later
-            // interrupts) are still taken when the runtime can serve them,
-            // from a channel whose welcome listed their feature
-            // (`host.delegated` for the first two).
-            let stop_while_paused = !self.host_work_enabled
-                && self.host_work_stops
-                && match op {
-                    Some("work_interrupt" | "work_cancel") => self.offered_delegated(att),
-                    Some("control_records") => self.offered_senders(att),
-                    _ => false,
-                };
-            let unadvertised = op
-                .and_then(delegated_features_of)
-                .filter(|features| {
-                    let advertised = self.advertised_features();
-                    !features
-                        .iter()
-                        .any(|feature| advertised.iter().any(|f| f == feature))
-                })
-                .map(|features| features[0])
-                .filter(|_| !stop_while_paused);
             if matches!(
                 data.get("op").and_then(Value::as_str),
                 Some(
                     "host_profiles"
-                        | "host_routes"
                         | "host_launch"
                         | "host_launch_query"
                         | "host_agent_options"
                         | "host_launch_report"
                         | "host_launch_sign_in"
                         | "work_enqueue"
+                        | "message_publish"
                         | "work_query"
+                        | "message_query"
                         | "reply_query"
                         | "work_cancel"
-                        | "work_complete"
                         | "work_interrupt"
-                        | "work_resolve"
-                        | "alert_list"
-                        | "message_publish"
-                        | "message_query"
+                        | "work_resume"
+                        | "work_done"
+                        | "activity_list"
                         | "attachment_put"
                         | "workspace_list"
                         | "workspace_browse"
                         | "workspace_delete"
                 )
             ) {
-                // A host-work op of a feature this host doesn't advertise
-                // (`alert_list`'s; any with hosting off) is refused as every
-                // host-work request the host can't take is (`busy`, host-work
-                // v1 §7), naming the feature; it is never decoded or queued.
-                // Advertised, it is queued for the runtime like the others.
-                if let Some(feature) = unadvertised {
-                    refuse(
-                        self,
-                        code::BUSY,
-                        Some(&format!("{feature} is not advertised")),
-                    );
-                } else if !(self.host_work_enabled || stop_while_paused)
-                    || self.host_work_requests.len() >= 64
-                {
+                // Queued for the runtime; one the host can't take is `busy`
+                // (host-work v1 §7), never decoded or queued.
+                if !self.host_work_enabled || self.host_work_requests.len() >= 64 {
                     refuse(self, code::BUSY, Some("agent hosting is disabled or busy"));
                 } else {
-                    match atem_client::session::host_work::Request::decode(plain) {
+                    use atem_client::session::host_work::Request;
+                    match Request::decode(plain) {
                         Ok(request) => self.host_work_requests.push_back(HostWorkRequest {
                             attachment: att.to_owned(),
                             request,
@@ -2579,7 +2579,20 @@ impl R9Host {
                 }
                 return Vec::new();
             }
-            // A session op of such a feature: `unsupported_version`.
+            // The feature of an op this host doesn't advertise, if it is such
+            // an op: after the authority check (a principal outside the op's
+            // right still learns `forbidden`), before anything is read.
+            let unadvertised = data
+                .get("op")
+                .and_then(Value::as_str)
+                .and_then(features_of)
+                .filter(|features| {
+                    let advertised = self.advertised_features();
+                    !features
+                        .iter()
+                        .any(|feature| advertised.iter().any(|f| f == feature))
+                })
+                .map(|features| features[0]);
             if let Some(feature) = unadvertised {
                 refuse(
                     self,
@@ -2590,63 +2603,11 @@ impl R9Host {
             }
             match data.get("op").and_then(Value::as_str) {
                 Some("membership") => return self.membership_op(att, plain, re.as_deref(), parts),
-                // `host.senders` listed (else refused above): a native
-                // member's (the authority check above) host principals'
-                // records, read strictly, one that doesn't parse or a
-                // service's spoiling the whole message (host-work-v1 §11.1,
-                // "Carriage"); the runtime applies them and answers.
-                Some("control_records") => {
-                    if self.control_records.len() >= MAX_CONTROL_RECORDS_CALLS {
-                        refuse(self, code::BUSY, None);
-                        return Vec::new();
-                    }
-                    match atem_client::session::r9::ControlRecordsRequest::decode(plain) {
-                        Ok(request) => self.control_records.push_back(ControlRecordsCall {
-                            attachment: att.to_owned(),
-                            carrier: authority.name(),
-                            request,
-                        }),
-                        Err(why) => refuse(self, code::INVALID_REQUEST, Some(why)),
-                    }
-                    return Vec::new();
-                }
                 Some("revoke_grant") => {
                     return self.revoke_grant(att, authority, &data, re.as_deref(), parts);
                 }
                 Some("approval_seen") => {
                     self.approval_seen(att, authority, &data, re.as_deref(), parts);
-                    return Vec::new();
-                }
-                Some(atem_client::session::host_senders_status::REQUEST) => {
-                    use atem_client::session::host_senders_status::{State, Status, read_request};
-                    let DeviceList::Open { m, .. } = &parts.list else {
-                        refuse(self, code::BUSY, Some(DETAIL_UNPAIRED));
-                        return Vec::new();
-                    };
-                    if m.held().is_some() {
-                        refuse(self, code::BUSY, Some(DETAIL_NOT_RECONCILED));
-                        return Vec::new();
-                    }
-                    if !holds_manage(m, authority) {
-                        refuse(self, code::FORBIDDEN, None);
-                        return Vec::new();
-                    }
-                    match read_request(plain) {
-                        Ok(re) => {
-                            let state = if self.host_work_enabled {
-                                State::Enabled
-                            } else {
-                                State::Paused
-                            };
-                            let status = Status {
-                                id: new_id(),
-                                re,
-                                state,
-                            };
-                            self.seal_to(att, status.to_json().to_string().as_bytes(), mono);
-                        }
-                        Err(_) => refuse(self, code::INVALID_REQUEST, None),
-                    }
                     return Vec::new();
                 }
                 // Only with either feature listed (refused above otherwise).
@@ -2668,6 +2629,11 @@ impl R9Host {
                 Some(op @ ("key_get" | "key_put")) => {
                     let get = op == "key_get";
                     self.keys_op(att, authority, plain, get, re.as_deref(), parts);
+                    return Vec::new();
+                }
+                // Only with `host.creds` listed (refused above otherwise).
+                Some("cred_requests" | "cred_answer" | "host_lock" | "unlock_begin") => {
+                    self.creds_op(att, authority, plain, re.as_deref(), parts);
                     return Vec::new();
                 }
                 _ => {}
@@ -2888,6 +2854,60 @@ impl R9Host {
     /// The unlock ops waiting for the runtime, oldest first.
     pub fn take_unlock_calls(&mut self) -> Vec<UnlockCall> {
         self.unlock_calls.drain(..).collect()
+    }
+
+    /// One of `host.creds`' four requests (session-v1 R9.17; only with it
+    /// listed, else `unsupported_version` above), judged as `unlock_get` is:
+    /// read strictly, then the caller a custodian at the committed head.
+    /// Then handed to the runtime ([`CredsCall`]).
+    fn creds_op<J: Journal>(
+        &mut self,
+        att: &str,
+        authority: &Authority,
+        plain: &[u8],
+        re: Option<&str>,
+        parts: &mut Parts<'_, J>,
+    ) {
+        use atem_client::session::creds::{CredsError, CredsRequest};
+        let mono = parts.now.host.mono_ms;
+        let custodian = match &parts.list {
+            DeviceList::Open { m, .. } => unlock_custodian(m.membership(), authority),
+            _ => None,
+        };
+        let refusal = match CredsRequest::decode(plain) {
+            Err(why) => CredsError::InvalidRequest(why.into()),
+            Ok(_) if custodian.is_none() => CredsError::Forbidden,
+            Ok(_) if self.creds_calls.len() >= MAX_UNLOCK_CALLS => {
+                self.input_log.log(mono, || {
+                    "a credentials request refused busy (too many waiting)".into()
+                });
+                return self.seal_to(att, &error(code::BUSY, re, None).to_bytes(), mono);
+            }
+            Ok(request) => {
+                return self.creds_calls.push_back(CredsCall {
+                    attachment: att.to_owned(),
+                    request,
+                });
+            }
+        };
+        self.seal_to(att, &refusal.to_error(re).to_bytes(), mono);
+    }
+
+    /// The `host.creds` requests waiting for the runtime, oldest first.
+    pub fn take_creds_calls(&mut self) -> Vec<CredsCall> {
+        self.creds_calls.drain(..).collect()
+    }
+
+    /// Whether an unlock custodian's channel was welcomed since the last
+    /// call.
+    pub fn take_custodian_came(&mut self) -> bool {
+        std::mem::take(&mut self.custodian_came)
+    }
+
+    /// The runtime's answer to a `host.creds` request that came on
+    /// `attachment`. Nothing when the attachment is gone.
+    pub fn creds_reply(&mut self, attachment: &str, bytes: &[u8], now_mono: u64) {
+        self.seal_to(attachment, bytes, now_mono);
     }
 
     /// `key_get` or `key_put` (K rotation v2, session-v1 R9.16; only with
@@ -3118,7 +3138,10 @@ impl R9Host {
             // after the host's trusted time (a wall clock that went back
             // can't shorten it).
             .unwrap_or(self.trusted_now(wall) + GRANT_MAX_LIFETIME_MS + GRANT_ISSUED_AHEAD_MS);
-        if self.revoked.revoke(&grant_id, until, wall).is_err() {
+        if Arc::make_mut(&mut self.revoked)
+            .revoke(&grant_id, until, wall)
+            .is_err()
+        {
             // Not recorded (a later hello with that grant isn't refused),
             // but a live browser is fenced at once anyway (fail closed).
             log("revoked grants journal full; a live browser is fenced in memory only");
@@ -3291,13 +3314,12 @@ impl R9Host {
             .resolved(approval_id, &reason, signer_of(&parts.list), wall);
     }
 
-    /// A delegated native task was admitted or settled (designs/offline-
+    /// A native's task was admitted or settled (designs/offline-
     /// tasks.md §4.4; the bridge hands it over once its record is committed,
     /// so it is durable before any hint shows it): one `task_status` hint to
     /// its sender device, while that device is a native member holding
     /// `control` at the head (`push::task_hint_recipient`), the task, its
-    /// state and its detail (cut to the hint's bound,
-    /// `push::task_hint_detail`) sealed to it (R9.9). Only while the welcome
+    /// status and its reason sealed to it (R9.9). Only while the welcome
     /// lists `host.task_hints` ([`R9Host::task_hints_advertised`]), and never
     /// while push is suppressed (`push_suppressed`). A task admitted or
     /// settled while either holds is never hinted for it later. While the
@@ -3306,11 +3328,7 @@ impl R9Host {
     /// then, so the relay's skew bound never refuses it for the outage. A
     /// new task's fact finding no room waits too, signed as room frees
     /// ([`R9Host::sign_waiting_tasks`]). Only a recipient's fact waits.
-    pub fn task_status<J: Journal>(
-        &mut self,
-        fact: &push::TaskStatusFact,
-        parts: &mut Parts<'_, J>,
-    ) {
+    pub fn task_status<J: Journal>(&mut self, fact: &push::HintFact, parts: &mut Parts<'_, J>) {
         if !self.host_work_enabled {
             return;
         }
@@ -3326,19 +3344,39 @@ impl R9Host {
         let DeviceList::Open { m, .. } = &parts.list else {
             return;
         };
-        if atem_client::push::task_hint_recipient(m.membership(), &fact.device_id).is_none() {
-            eprintln!(
-                "atem runtime: r9: push: task hint {}: {} is no recipient (no native member holding control); no hint",
-                fact.hint_id, fact.device_id
-            );
-            self.push.drop_pending_task(&fact.hint_id);
+        if hint_recipient(m.membership(), fact).is_none() {
+            self.push.drop_pending_task(fact);
             return;
         }
-        if !self.push.task_signable(&fact.hint_id) {
+        if !self.push.task_signable(&fact.slot()) {
             self.push.defer_task(fact.clone());
             return;
         }
         self.sign_task(fact, parts);
+    }
+
+    /// A message to the people in Astation was recorded
+    /// (designs/messages-and-tasks.md §4.3): one `astation_message` hint to
+    /// each native member holding `manage` at the head, `plain` sealed to it,
+    /// all of one fresh `hint_id`. Each goes as a `task_status` hint does
+    /// ([`R9Host::task_status`]).
+    pub fn astation_message<J: Journal>(
+        &mut self,
+        plain: &atem_client::push::AstationMessagePlain,
+        parts: &mut Parts<'_, J>,
+    ) {
+        let DeviceList::Open { m, .. } = &parts.list else {
+            return;
+        };
+        let hint_id = uuid::Uuid::new_v4().to_string();
+        for (device_id, _) in atem_client::push::astation_message_recipients(m.membership()) {
+            let fact = push::HintFact {
+                hint_id: hint_id.clone(),
+                device_id,
+                told: push::Told::Message(plain.clone()),
+            };
+            self.task_status(&fact, parts);
+        }
     }
 
     /// The facts waiting ([`push::HostPush::defer_task`]) that can be
@@ -3358,7 +3396,7 @@ impl R9Host {
 
     /// Signs `fact`'s hint now (the link is up and there is room): its
     /// recipient read again at the head.
-    fn sign_task<J: Journal>(&mut self, fact: &push::TaskStatusFact, parts: &mut Parts<'_, J>) {
+    fn sign_task<J: Journal>(&mut self, fact: &push::HintFact, parts: &mut Parts<'_, J>) {
         let wall = parts.now.host.wall_ms;
         let DeviceList::Open { m, .. } = &parts.list else {
             return;
@@ -3370,115 +3408,68 @@ impl R9Host {
             pin.host_trust_gen,
             &fact.hint_id,
         );
-        let Some(enc_key) = atem_client::push::task_hint_recipient(m.membership(), &fact.device_id)
-        else {
-            eprintln!(
-                "atem runtime: r9: push: task hint {}: {} is no recipient (no native member holding control); no hint",
-                fact.hint_id, fact.device_id
-            );
+        let Some(enc_key) = hint_recipient(m.membership(), fact) else {
             return;
-        };
-        let plain = atem_client::push::TaskPlain {
-            task_id: fact.task_id.clone(),
-            state: fact.state,
-            detail: atem_client::push::task_hint_detail(&fact.detail),
         };
         self.push.task_status(
             key,
             &fact.device_id,
             &enc_key,
-            plain,
+            fact.told.clone(),
             signer_of(&parts.list),
             wall,
         );
     }
 
-    /// An unlock asked (R9.9's `unlock_requested`, unlock custody): its
-    /// hints, one per custodian at the committed head, the request's hash
-    /// (`request_hash`) sealed to each. `created_at` is the request's, on
-    /// the host clock; the runtime hands an unlock over only while the link
-    /// can carry its hints, within 120 s of it. Gives the custodians
-    /// hinted, or why no hint goes (suppressed, no list, ...).
-    pub fn unlock_opened<J: Journal>(
+    /// An episode `id` opened at `created_at` (§R9.9's `unlock_requested`,
+    /// `key_needed` and `cred_requested`): its open hints, one per custodian
+    /// at the committed head but those in `had`, who had theirs, `plain`
+    /// sealed to each. `created_at` is on the host clock; the runtime hands an
+    /// episode over only while the link can carry its hints
+    /// ([`HostPush::episode_opened`]). Gives the custodians hinted, or why no
+    /// hint goes (suppressed, no list, ...).
+    pub fn episode_opened<P: push::HostKind, J: Journal>(
         &mut self,
-        unlock_id: &str,
+        id: &str,
         created_at: u64,
-        request_hash: atem_client::encoding::Hash32,
+        plain: P,
+        had: &[String],
         parts: &mut Parts<'_, J>,
     ) -> Result<Vec<String>, String> {
         self.push.suppress(push_suppressed(parts));
         let wall = parts.now.host.wall_ms;
-        let Some(key) = unlock_push_key(&parts.list, unlock_id) else {
+        let Some(key) = episode_key(&parts.list, id) else {
             return Err(push::NO_LIST.to_string());
         };
-        let plain = atem_client::push::UnlockPlain { request_hash };
         self.push
-            .unlock_opened(key, created_at, &plain, signer_of(&parts.list), wall)
+            .episode_opened(key, created_at, plain, had, signer_of(&parts.list), wall)
     }
 
-    /// These unlocks ended (`reason`): each one's resolved hint, once.
-    pub fn unlock_closed<J: Journal>(
+    /// These episodes ended (`reason`): each one's resolved hint, once.
+    pub fn episodes_closed<P: push::HostKind, J: Journal>(
         &mut self,
-        unlock_ids: &[String],
-        reason: atem_client::push::UnlockReason,
+        ids: &[String],
+        reason: P::Reason,
         parts: &mut Parts<'_, J>,
     ) {
         self.push.suppress(push_suppressed(parts));
         let wall = parts.now.host.wall_ms;
         self.push
-            .unlock_closed(unlock_ids, reason, signer_of(&parts.list), wall);
+            .episodes_closed::<P>(ids, reason, signer_of(&parts.list), wall);
     }
 
-    /// The unlocks one of whose open hints the relay acknowledged.
-    pub fn unlock_delivered(&self) -> Vec<String> {
-        self.push.unlock_delivered()
+    /// The episodes tracked, each with the custodians whose open hint the
+    /// relay acknowledged.
+    pub fn episodes_delivered<P: push::HostKind>(&mut self) -> Vec<(String, Vec<String>)> {
+        self.push.episodes_delivered::<P>()
     }
 
-    /// Why no `key_needed` hint may be signed now (push's own reasons: a
-    /// halted journal, a frozen, faulted or held list, the recovery wait),
-    /// so the runtime opens no episode meanwhile (review 2 of PR B, M2).
-    pub fn key_hints_suppressed<J: Journal>(&self, parts: &Parts<'_, J>) -> Option<&'static str> {
+    /// Why no hint may be signed now (push's own reasons: a halted journal, a
+    /// frozen, faulted or held list, the recovery wait), so the runtime opens
+    /// no episode of a key need or an access request meanwhile (review 2 of
+    /// PR B, M2).
+    pub fn hints_suppressed<J: Journal>(&self, parts: &Parts<'_, J>) -> Option<&'static str> {
         push_suppressed(parts)
-    }
-
-    /// A key need's episode `need_id` opened at `created_at` (K rotation
-    /// v2, §R9.9's `key_needed`): its open hints, one per custodian at the
-    /// head, `plain` (the current kid, the need) sealed to each. Gives the
-    /// custodians hinted, or why none was.
-    pub fn key_need_opened<J: Journal>(
-        &mut self,
-        need_id: &str,
-        created_at: u64,
-        plain: atem_client::push::KeyPlain,
-        parts: &mut Parts<'_, J>,
-    ) -> Result<Vec<String>, String> {
-        self.push.suppress(push_suppressed(parts));
-        let wall = parts.now.host.wall_ms;
-        let DeviceList::Open { m, .. } = &parts.list else {
-            return Err(push::NO_LIST.to_string());
-        };
-        let pin = m.pin_of();
-        let key = atem_client::push::KeyNeedKey::new(
-            m.membership(),
-            &pin.host_id,
-            pin.host_trust_gen,
-            need_id,
-        );
-        self.push
-            .key_need_opened(key, created_at, &plain, signer_of(&parts.list), wall)
-    }
-
-    /// These key needs ended (`reason`): each one's resolved hint, once.
-    pub fn key_need_closed<J: Journal>(
-        &mut self,
-        need_ids: &[String],
-        reason: atem_client::push::KeyReason,
-        parts: &mut Parts<'_, J>,
-    ) {
-        self.push.suppress(push_suppressed(parts));
-        let wall = parts.now.host.wall_ms;
-        self.push
-            .key_need_closed(need_ids, reason, signer_of(&parts.list), wall);
     }
 
     /// Hints the pass signed for custodians promoted while a key need's
@@ -3513,15 +3504,14 @@ impl R9Host {
     /// link judges it at its place on the socket (designs/offline-tasks.md
     /// §3.7; [`R9Host::take_station_stamped`]).
     pub fn relay_message_stamped(&mut self, text: &str, stamp: Option<route::RouteContact>) {
-        // The `op` alone is peeked with no whole-value parse (the host's
-        // Station link runs in every build since unlock custody's cutover,
-        // #234): a Station page that isn't strict JSON elsewhere (a lone
-        // surrogate) still reaches the Station link, whose strict reader
-        // refuses it as a Station fault (host-work-v1 §11.4; Task 30 review
-        // 5); one the peek can't read (a duplicate `op` key, a page cut
-        // short) by its top-level names, scanned (`peek`, Task 33 review
-        // m2). The Station's custody put answers among them (#234), and
-        // its mailbox messages to this host (host-work-v1 §11.5).
+        // The `op` alone is peeked with no whole-value parse: a Station
+        // page that isn't strict JSON elsewhere (a lone surrogate) still
+        // reaches the Station link, whose strict reader refuses it as a
+        // Station fault (host-work-v1 §11.4; Task 30 review 5); one the
+        // peek can't read (a duplicate `op` key, a page cut short) by its
+        // top-level names, scanned (`peek`, Task 33 review m2). The
+        // Station's custody put answers among them (#234), and its mailbox
+        // messages to this host (host-work-v1 §11.5).
         #[derive(serde::Deserialize)]
         struct Peek {
             op: Option<String>,
@@ -3602,7 +3592,7 @@ impl R9Host {
         &mut self,
         att: &str,
         message: &R8Envelope,
-        projects: &dyn ProjectScope,
+        projects: &dyn SessionProjects,
         host_id: &str,
         now_mono: u64,
     ) {
@@ -3638,14 +3628,14 @@ impl R9Host {
         att: &str,
         sid: &str,
         text: &str,
-        projects: &dyn ProjectScope,
+        projects: &dyn SessionProjects,
         host_id: &str,
         now_mono: u64,
     ) {
         let Some(authority) = self.authority_of(att) else {
             return;
         };
-        if !authority.session_in_scope(host_id, sid, &|e| projects.matches(sid, e)) {
+        if !authority.session_in_scope(host_id, sid, projects.project(sid)) {
             return;
         }
         self.seal_to(att, text.as_bytes(), now_mono);
@@ -3658,24 +3648,6 @@ impl R9Host {
             .get(att)
             .and_then(|h| self.chans.get(h))
             .map_or(0, |c| c.queued)
-    }
-
-    /// The kids the live attachments' service `projects` scopes name
-    /// (`h1.<kid>.<hash>`): the keyed hashes the runtime must know.
-    pub fn scope_project_kids(&self) -> std::collections::BTreeSet<String> {
-        self.chans
-            .values()
-            .filter_map(|c| match &c.phase {
-                Phase::Open(a) => a.authority.scope.as_ref()?.projects.clone(),
-                _ => None,
-            })
-            .flatten()
-            .filter_map(|e| {
-                e.strip_prefix("h1.")
-                    .and_then(|r| r.split_once('.'))
-                    .map(|(kid, _)| kid.to_string())
-            })
-            .collect()
     }
 
     /// Whether the r9 attachment `att` may see approvals (cards, rules):
@@ -3843,6 +3815,9 @@ impl R9Host {
         self.last_mono = mono;
         self.browsers_refused(wall, mono);
         let mut effects = self.reap(parts);
+        // A hold a carriage outside any channel began (the host's own
+        // fetch): the open channels close with it.
+        effects.extend(self.close_for_update(parts));
         let mut timeouts = Vec::new();
         let mut ended = Vec::new();
         let mut expired = Vec::new();
@@ -3883,7 +3858,7 @@ impl R9Host {
             effects.extend(parts.host.fence_principal(&principal, 0));
         }
         let before = self.revoked.len();
-        self.revoked.prune(wall);
+        Arc::make_mut(&mut self.revoked).prune(wall);
         if self.revoked.len() < before {
             // An entry pruned at this wall time would name a valid grant
             // again if the clock went back below it.
@@ -3897,12 +3872,19 @@ impl R9Host {
         // A custodian promoted while an unlock is open gets its hint
         // (unlock custody: "the host resends the hints when its custodian
         // set changes").
-        let hinted = self.push.unlock_custodians(signer_of(&parts.list), wall);
+        let hinted = self
+            .push
+            .episode_custodians::<UnlockPlain>(signer_of(&parts.list), wall);
         self.unlock_hinted.extend(hinted);
         // So does one promoted while a key need's episode is open (K
         // rotation v2).
-        let hinted = self.push.key_need_custodians(signer_of(&parts.list), wall);
+        let hinted = self
+            .push
+            .episode_custodians::<KeyPlain>(signer_of(&parts.list), wall);
         self.key_hinted.extend(hinted);
+        // And one promoted while an access request is open.
+        self.push
+            .episode_custodians::<CredRequest>(signer_of(&parts.list), wall);
         effects
     }
 
@@ -3974,7 +3956,7 @@ impl R9Host {
             } => {
                 for (id, until) in map {
                     self.revoked_until.insert(id.clone(), until);
-                    let _ = self.revoked.revoke(&id, until, 0);
+                    let _ = Arc::make_mut(&mut self.revoked).revoke(&id, until, 0);
                 }
                 record = quarantine;
                 false
@@ -4208,6 +4190,11 @@ fn push_suppressed<J: Journal>(parts: &Parts<'_, J>) -> Option<&'static str> {
         DeviceList::Open { m, .. } if m.is_frozen() => Some("device list frozen"),
         DeviceList::Open { m, .. } if m.faulted().is_some() => Some("device list faulted"),
         DeviceList::Open { m, .. } if m.held().is_some() => Some("device list held"),
+        // Held at an action this build doesn't know (designs/projects.md
+        // §8): no push hint.
+        DeviceList::Open { m, .. } if m.needs_update().is_some() => {
+            Some(crate::session_protocol::membership::NEEDS_UPDATE_HELD)
+        }
         // Paired during the account's recovery (#234 item 2): its own
         // `add_host` isn't in its committed list yet, so no device would
         // take a hint it signs.
@@ -4281,19 +4268,18 @@ pub(crate) fn keys_manager(
     .then(|| device_id.clone())
 }
 
-/// An unlock's push identity on this host (R9.9, `unlock_requested`): the
-/// pinned list's account and genesis, this host and its trust generation,
-/// the `unlock_id`.
-fn unlock_push_key(list: &DeviceList<'_>, unlock_id: &str) -> Option<atem_client::push::UnlockKey> {
+/// An episode's push identity on this host (R9.9): the pinned list's account
+/// and genesis, this host and its trust generation, the episode's own `id`.
+fn episode_key(list: &DeviceList<'_>, id: &str) -> Option<atem_client::push::EpisodeKey> {
     let DeviceList::Open { m, .. } = list else {
         return None;
     };
     let pin = m.pin_of();
-    Some(atem_client::push::UnlockKey::new(
+    Some(atem_client::push::EpisodeKey::new(
         m.membership(),
         &pin.host_id,
         pin.host_trust_gen,
-        unlock_id,
+        id,
     ))
 }
 
@@ -4343,15 +4329,14 @@ fn invalid_of(
 fn scoped(
     authority: &Authority,
     message: &R8Envelope,
-    projects: &dyn ProjectScope,
+    projects: &dyn SessionProjects,
     host_id: &str,
     approval_session: &dyn Fn(&str) -> Option<String>,
 ) -> Option<R8Envelope> {
     let Some(scope) = &authority.scope else {
         return Some(message.clone());
     };
-    let in_scope =
-        |sid: &str| authority.session_in_scope(host_id, sid, &|e| projects.matches(sid, e));
+    let in_scope = |sid: &str| authority.session_in_scope(host_id, sid, projects.project(sid));
     let approvals = scope.ops.contains(&Op::Approval);
     let R8Envelope::Session(m) = message else {
         return Some(message.clone());

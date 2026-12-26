@@ -102,6 +102,7 @@ fn the_ceremonys_key_is_handed_out_unset_and_accepted_once_an_entry_sets_it() {
         1,
         &secret(SEED),
         &ceremony,
+        None,
     )
     .unwrap();
     let mut r = Rot {

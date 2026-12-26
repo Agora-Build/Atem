@@ -4,7 +4,7 @@
 // host at an earlier trust generation, in its account and genesis), the
 // bound, the record in the current store and a file that can't be read.
 use super::*;
-use crate::runtime::delegated::{mailbox_store, native_mail_store};
+use crate::runtime::delegated::mailbox_store;
 use atem_client::encoding::Hash32;
 use atem_client::session::host_work::HostTarget;
 use serde_json::json;
@@ -33,8 +33,6 @@ fn identity(account: &str, host_trust_gen: u64, genesis: u8) -> HostIdentity {
 fn retired(dir: &Path, old: &HostIdentity, host: &[u64], native: &[u64]) -> std::path::PathBuf {
     let store = Store::open(dir).unwrap();
     store.bind(&old.host).unwrap();
-    mailbox_store::prepare(&store).unwrap();
-    native_mail_store::prepare(&store).unwrap();
     for (kind, mailbox, owed) in [
         (MailboxKind::Host, MAILBOX, host),
         (MailboxKind::Native, NATIVE, native),
@@ -134,7 +132,6 @@ fn answered_dones_are_recorded_and_an_answered_store_is_done_with() {
     let now = identity("acct", 2, 9);
     let store = current(dir.path(), &now);
     let mut logged = BTreeSet::new();
-    prepare(&store).unwrap();
     answered(&store, &file, MAILBOX, 3).unwrap();
     answered(&store, &file, MAILBOX, 3).unwrap();
     let found = scan(&store, &now, AT + 1_000, None, &mut logged).unwrap();

@@ -26,9 +26,8 @@ pub struct Welcome {
     pub astation: bool,
     /// Why remote sessions are off in this runtime, if they are.
     pub host_error: Option<String>,
-    /// The worker protocol its workers speak (`None`: from before the
-    /// field, i.e. worker protocol 1).
-    pub worker_protocol: Option<u32>,
+    /// The worker protocol its workers speak.
+    pub worker_protocol: u32,
     /// Its r9 device list, when it has one.
     pub device_list: Option<super::protocol::DeviceListStatus>,
 }
@@ -47,9 +46,6 @@ pub struct Locator {
     /// `runtime.replaced`: the last time a client replaced the runtime by
     /// its own build (the guard against two builds replacing each other).
     pub replaced: PathBuf,
-    /// The config dir, whose `runtime.toml` must pass `atem runtime check`
-    /// before the runtime is replaced.
-    pub config: PathBuf,
 }
 
 impl Locator {
@@ -71,7 +67,6 @@ impl Locator {
             log: files.log,
             lock: files.lock,
             replaced: config_dir.join("runtime.replaced"),
-            config: config_dir.to_path_buf(),
         }
     }
 
@@ -84,7 +79,6 @@ impl Locator {
             log: dir.join("runtime.log"),
             lock: dir.join("runtime.lock"),
             replaced: dir.join("runtime.replaced"),
-            config: dir.to_path_buf(),
         }
     }
 }
@@ -97,8 +91,8 @@ pub struct RuntimeClient {
 }
 
 /// The environment `atem runtime` is started with: what it needs to find its
-/// files and settings plus variables explicitly approved in enabled launch
-/// profiles, never the user's whole environment. Local sessions get their
+/// files and settings plus the variables `runtime.toml`'s profiles name
+/// (`env_names`), never the user's whole environment. Local sessions get their
 /// launching frontend's environment instead. `ATEM_TEST_*` hooks are never
 /// forwarded, even when named in a profile.
 pub fn runtime_env_from(
@@ -122,12 +116,10 @@ pub fn runtime_env_from(
 fn start_runtime(log: &Path) -> Result<()> {
     let exe = std::env::current_exe().context("could not find the atem executable")?;
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
-    let config = super::host_work::Config::load(&crate::config::AtemConfig::config_dir())
-        .unwrap_or_default();
+    let config = super::host_work::Config::load(&crate::config::AtemConfig::config_dir()).config;
     let approved: Vec<&str> = config
         .profiles
         .iter()
-        .filter(|_| config.enabled)
         .flat_map(|p| p.env_names.iter().map(String::as_str))
         .collect();
     let envs = runtime_env_from(std::env::vars_os(), &approved);
@@ -136,12 +128,11 @@ fn start_runtime(log: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Starts the runtime through its installed service (`restart`: after one
-/// was stopped to be replaced), else detached, as when the service manager
-/// refuses.
-fn start_by_service(log: &Path, restart: bool) -> Result<()> {
+/// Starts the runtime through its installed service, as `how` says, else
+/// detached, as when the service manager refuses.
+fn start_by_service(log: &Path, how: crate::service::Start) -> Result<()> {
     let service = crate::service::find();
-    match crate::service::start(service.as_ref(), &crate::service::System, restart) {
+    match crate::service::start(service.as_ref(), &crate::service::System, how) {
         Some(Ok(())) => Ok(()),
         Some(Err(error)) => {
             crate::diagnostics::warn(format!(
@@ -170,10 +161,10 @@ impl RuntimeClient {
     pub async fn connect_or_start() -> Result<Self> {
         let locator = Locator::default_paths();
         let log = locator.log.clone();
-        let start = || start_by_service(&log, false);
+        let start = || start_by_service(&log, crate::service::Start::ThisBuild);
         let client = Self::connect_or_start_with(&locator, start, START_WAIT).await?;
         let own = crate::memory::cred_agent::build_id();
-        let restart = || start_by_service(&log, true);
+        let restart = || start_by_service(&log, crate::service::Start::Restart);
         replace_other_build(client, &locator, own, &restart, START_WAIT, |line| {
             crate::diagnostics::warn(line)
         })
@@ -189,25 +180,14 @@ impl RuntimeClient {
         Self::connect_existing_at(&Locator::default_paths()).await
     }
 
-    /// [`RuntimeClient::connect_existing`] for the owner's own commands
-    /// (`atem task …`): `absent` says why none answering is an error.
-    pub async fn connect_existing_with(absent: &str) -> Result<Self> {
-        Self::connect_existing_as(&Locator::default_paths(), absent).await
-    }
-
     pub(crate) async fn connect_existing_at(locator: &Locator) -> Result<Self> {
-        Self::connect_existing_as(locator, "no Atem runtime is running; agents run inside one")
-            .await
-    }
-
-    async fn connect_existing_as(locator: &Locator, absent: &str) -> Result<Self> {
         match Self::connect(locator).await {
             Ok(client) if client.welcome.protocol != PROTOCOL => bail!(
                 "the Atem runtime speaks protocol {}, this atem speaks protocol {PROTOCOL}; use the atem that started the runtime",
                 client.welcome.protocol
             ),
             Ok(client) => Ok(client),
-            Err(Failure::Absent) => bail!("{absent}"),
+            Err(Failure::Absent) => bail!("no Atem runtime is running; agents run inside one"),
             Err(Failure::Restarting) => {
                 bail!("the Atem runtime is restarting; try again in a moment")
             }
@@ -215,14 +195,18 @@ impl RuntimeClient {
         }
     }
 
-    /// A frontend's way back after its runtime restarted: the next runtime
-    /// (started by the client that asked for the restart; this build's when
-    /// none comes up), never replacing it.
+    /// The way to the runtime of a frontend after its runtime restarted, and
+    /// of `atem cred`, which agents run inside it: the next runtime
+    /// (started by the client that asked for the restart), never replacing
+    /// it. When none comes up, the service as installed is started, its
+    /// unit neither rewritten nor restarted (a frontend of an older build
+    /// would otherwise stop the newer runtime); with no service, this
+    /// build's runtime.
     pub async fn reconnect() -> Result<Self> {
         let locator = Locator::default_paths();
         let log = locator.log.clone();
-        Self::connect_or_start_with(&locator, &move || start_by_service(&log, false), START_WAIT)
-            .await
+        let start = move || start_by_service(&log, crate::service::Start::Installed);
+        Self::connect_or_start_with(&locator, &start, START_WAIT).await
     }
 
     /// The runtime at `locator`, if one answers; `passive`: a client that
@@ -339,7 +323,7 @@ impl RuntimeClient {
                 pid: 0,
                 astation: false,
                 host_error: None,
-                worker_protocol: None,
+                worker_protocol: 0,
                 device_list: None,
             },
         };
@@ -553,12 +537,6 @@ pub enum Kept {
     Flapping { build: String },
     /// An Astation operation runs in it.
     Busy,
-    /// It doesn't know `restart` and its process can't be confirmed for a
-    /// signal.
-    Unconfirmed,
-    /// `runtime.toml` doesn't pass `atem runtime check` as this build reads
-    /// it: the new runtime would start without hosting.
-    HostConfig { problem: String },
 }
 
 /// What `kept` means for the user, about the runtime of build `theirs`.
@@ -579,20 +557,6 @@ pub fn kept_message(kept: &Kept, theirs: &str, own: &str) -> String {
         Kept::Busy => format!(
             "{head}; it is kept while it is busy (an Astation operation runs, or a session is starting). Run `atem runtime restart` when that ends."
         ),
-        Kept::Unconfirmed => format!(
-            "{head} and can't be restarted from here. Stop it (`atem agent list` shows its pid), then retry; its sessions keep running."
-        ),
-        Kept::HostConfig { problem } => {
-            let fix =
-                "Fix it (`atem runtime check` shows the problem), then run `atem runtime restart`.";
-            if theirs == own {
-                format!("Atem's runtime wasn't restarted: runtime.toml: {problem}. {fix}")
-            } else {
-                format!(
-                    "{head}; it is kept because runtime.toml doesn't pass this build's check: {problem}. {fix}"
-                )
-            }
-        }
     }
 }
 
@@ -616,13 +580,13 @@ fn record_replacement(path: &Path, from: &str, to: &str) {
 /// Whether `client`'s runtime can be replaced by build `own` now: `Err`
 /// says why it is kept. `flap_guard`: refuse within `REPLACE_WINDOW` of
 /// the last replacement (an explicit `atem runtime restart` skips it).
-/// `runtime.toml` must pass `atem runtime check` either way.
+/// Whatever `runtime.toml` says: one mistake in it keeps no runtime.
 async fn may_replace(
     client: &mut RuntimeClient,
     locator: &Locator,
     flap_guard: bool,
 ) -> Result<(), Kept> {
-    let theirs = client.welcome.worker_protocol.unwrap_or(1);
+    let theirs = client.welcome.worker_protocol;
     if theirs != super::worker_protocol::WORKER_PROTOCOL {
         let sessions = super::commands::sessions(client)
             .await
@@ -642,18 +606,10 @@ async fn may_replace(
     {
         return Err(Kept::Flapping { build });
     }
-    if let Err(problem) = super::host_work::validate(&locator.config) {
-        return Err(Kept::HostConfig {
-            problem: format!("{problem:#}"),
-        });
-    }
     Ok(())
 }
 
-/// Asks `client`'s runtime to exit for a restart (an older runtime that
-/// doesn't know `restart` gets SIGTERM, only when `runtime.lock` names its
-/// pid and that pid is confirmed as this user's `atem runtime`), then waits
-/// for it to go.
+/// Asks `client`'s runtime to exit for a restart, then waits for it to go.
 async fn stop_for_restart(
     mut client: RuntimeClient,
     locator: &Locator,
@@ -679,17 +635,7 @@ async fn stop_for_restart(
         Err(text) if text.starts_with(BUSY_RESTART) => return Ok(Err(Kept::Busy)),
         // Already on its way out (another client asked first): just wait for it.
         Err(text) if text == crate::runtime::server::RESTARTING_NOW => {}
-        Err(_) => {
-            // A runtime from before `restart`: a confirmed SIGTERM ends it
-            // as cleanly (workers survive; the journal is closed).
-            let pid = client.welcome.pid;
-            if crate::daemon::read_lock_pid(&locator.lock) != Some(pid)
-                || !crate::daemon::confirmed_atem_pid(pid, "runtime")
-            {
-                return Ok(Err(Kept::Unconfirmed));
-            }
-            unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
-        }
+        Err(text) => bail!("the atem runtime refused to restart: {text}"),
     }
     let old = client.welcome.pid;
     drop(client);
@@ -731,9 +677,7 @@ async fn old_runtime_gone(locator: &Locator, old: u32) -> bool {
 /// from the runtime's. Passive clients (`atem status`, `atem --version`, the
 /// menu's background look) never replace.
 ///
-/// How: `restart` (a runtime from before it gets SIGTERM, only when
-/// `runtime.lock` names its pid and that pid is confirmed as this user's
-/// `atem runtime`), wait until the old one is gone, `start` this build,
+/// How: `restart`, wait until the old one is gone, `start` this build,
 /// which adopts the workers; `note` gets "Atem's runtime updated to <new>
 /// (was <old>); sessions kept.". Only ever toward the client's own build.
 ///
@@ -743,9 +687,7 @@ async fn old_runtime_gone(locator: &Locator, old: u32) -> bool {
 ///   them; the running sessions that block it are named);
 /// - an Astation operation (pairing, verification, unlock) runs in it;
 /// - it was replaced less than `REPLACE_WINDOW` ago (`runtime.replaced`):
-///   two atem builds in use would otherwise keep replacing each other;
-/// - `runtime.toml` doesn't pass `atem runtime check` as this build reads
-///   it (`host_work::validate`): the new runtime would start without hosting.
+///   two atem builds in use would otherwise keep replacing each other.
 ///
 /// `atem runtime restart` (`restart_runtime`) applies it on request,
 /// without the anti-flap guard.
@@ -813,75 +755,30 @@ pub(crate) async fn restart_runtime(
     ))
 }
 
-/// `atem runtime start`: initialize the disabled configuration if missing,
-/// then start or reuse this profile's runtime without replacing another build.
-pub async fn start() -> Result<()> {
-    let dir = crate::config::AtemConfig::config_dir();
-    let created = super::host_work::ensure_config(&dir)?;
-    let config = super::host_work::Config::load(&dir)?;
-    let locator = Locator::default_paths();
-    let existing = RuntimeClient::existing_at(&locator, true).await?;
-    let was_running = existing.is_some();
-    let client = match existing {
-        Some(client) => client,
-        None => {
-            let log = locator.log.clone();
-            RuntimeClient::connect_or_start_with(&locator, move || start_runtime(&log), START_WAIT)
-                .await?
-        }
-    };
-    println!(
-        "Atem's runtime is {} (pid {}, protocol {}, build {}).",
-        if was_running {
-            "already running"
-        } else {
-            "running"
-        },
-        client.welcome.pid,
-        client.welcome.protocol,
-        client.welcome.build
-    );
-    if created {
-        println!(
-            "Created {} (hosting disabled).",
-            dir.join(super::host_work::CONFIG_FILE).display()
-        );
-    }
-    println!(
-        "Remote launch and notification configuration: {} ({}).",
-        if config.enabled {
-            "enabled"
-        } else {
-            "disabled"
-        },
-        dir.join(super::host_work::CONFIG_FILE).display()
-    );
-    if !config.enabled {
-        println!(
-            "The on-demand idle timeout still applies. Configure profiles/routes, then run `atem runtime check`."
-        );
-    }
-    if let Some(error) = &client.welcome.host_error {
-        println!("{error}");
-    }
-    if client.welcome.build != crate::memory::cred_agent::build_id() {
-        println!("Another build is running; use `atem runtime restart` to switch builds.");
-    }
-    println!("Runtime log: {}", locator.log.display());
-    Ok(())
-}
+/// What `atem runtime restart` prints when no runtime was running and
+/// moving the service to this build started one (`service::follow`).
+const STARTED_BY_SERVICE: &str =
+    "Atem's runtime wasn't running; the Atem service now runs this build and started it.";
 
 /// `atem runtime restart` for this user's runtime.
 pub async fn restart() -> Result<()> {
     let locator = Locator::default_paths();
     let log = locator.log.clone();
-    let start = move || start_by_service(&log, true);
+    let start = move || start_by_service(&log, crate::service::Start::Restart);
     let own = crate::memory::cred_agent::build_id();
     // With nothing to restart, the service still moves to this build.
     if RuntimeClient::existing_at(&locator, true).await?.is_none() {
         let service = crate::service::find();
-        if let Err(error) = crate::service::follow(service.as_ref(), &crate::service::System) {
-            crate::diagnostics::warn(format!("Couldn't update the Atem service ({error})."));
+        match crate::service::follow(service.as_ref(), &crate::service::System) {
+            // The service manager started one as it read the new file.
+            Ok(true) => {
+                println!("{STARTED_BY_SERVICE}");
+                return Ok(());
+            }
+            Ok(false) => {}
+            Err(error) => {
+                crate::diagnostics::warn(format!("Couldn't update the Atem service ({error})."))
+            }
         }
     }
     println!(
@@ -903,8 +800,9 @@ pub enum Look {
     Unreachable(String),
     Running {
         welcome: Welcome,
-        /// `None`: a runtime from before `status`.
-        status: Option<RuntimeStatus>,
+        status: RuntimeStatus,
+        /// Which session this process is in; `None`: it didn't say in time.
+        caller: Option<crate::runtime::session_project::Caller>,
     },
 }
 
@@ -912,10 +810,7 @@ impl Look {
     /// The sessions it reported.
     pub fn sessions(&self) -> &[SessionSummary] {
         match self {
-            Look::Running {
-                status: Some(status),
-                ..
-            } => &status.sessions,
+            Look::Running { status, .. } => &status.sessions,
             _ => &[],
         }
     }
@@ -970,9 +865,7 @@ pub fn look(locator: &Locator, timeout: Duration) -> Look {
     #[allow(clippy::large_enum_variant)]
     enum Read {
         Message(RuntimeMsg),
-        /// Closed without a word.
-        Closed,
-        /// Reset (`gone`): the runtime went away with our bytes unread.
+        /// Closed, or reset (`gone`): the runtime went away.
         Gone,
     }
     let next = |reader: &mut BufReader<StdStream>| -> Result<Read, String> {
@@ -980,13 +873,12 @@ pub fn look(locator: &Locator, timeout: Duration) -> Look {
         if left.is_zero() {
             return Err("it didn't answer in time".into());
         }
-        reader
-            .get_ref()
-            .set_read_timeout(Some(left))
-            .map_err(|e| e.to_string())?;
+        // macOS refuses this (EINVAL) once the runtime has closed the
+        // connection; the read below then returns at once.
+        let _ = reader.get_ref().set_read_timeout(Some(left));
         let mut line = String::new();
         match reader.read_line(&mut line) {
-            Ok(0) => Ok(Read::Closed),
+            Ok(0) => Ok(Read::Gone),
             Ok(_) => decode_runtime(&line)
                 .map(Read::Message)
                 .map_err(|e| e.to_string()),
@@ -1030,8 +922,7 @@ pub fn look(locator: &Locator, timeout: Duration) -> Look {
         Ok(Read::Message(other)) => {
             return Look::Unreachable(format!("unexpected reply {}", other_op(&other)));
         }
-        // Closed without a word, or reset: it was going away.
-        Ok(Read::Closed | Read::Gone) => return Look::NotRunning,
+        Ok(Read::Gone) => return Look::NotRunning,
         Err(error) => return Look::Unreachable(error),
     };
     if let Err(error) = writer.write_all(encode_client(&ClientMsg::Status).as_bytes()) {
@@ -1042,27 +933,35 @@ pub fn look(locator: &Locator, timeout: Duration) -> Look {
             Look::Unreachable(error.to_string())
         };
     }
-    loop {
+    let status = loop {
         match next(&mut reader) {
-            Ok(Read::Message(RuntimeMsg::Status { status })) => {
-                return Look::Running {
-                    welcome,
-                    status: Some(status),
-                };
-            }
-            // A runtime from before `status` refuses the unknown op.
-            Ok(Read::Message(RuntimeMsg::Error { .. }) | Read::Closed) => {
-                return Look::Running {
-                    welcome,
-                    status: None,
-                };
-            }
-            // Reset after its welcome: it went away while we looked, no
-            // runtime of an older build.
+            Ok(Read::Message(RuntimeMsg::Status { status })) => break status,
+            Ok(Read::Message(RuntimeMsg::Error { text, .. })) => return Look::Unreachable(text),
             Ok(Read::Gone) => return Look::NotRunning,
             Ok(Read::Message(_)) => {}
             Err(error) => return Look::Unreachable(error),
         }
+    };
+    let mut caller = None;
+    if writer
+        .write_all(encode_client(&ClientMsg::Caller).as_bytes())
+        .is_ok()
+    {
+        while let Ok(Read::Message(message)) = next(&mut reader) {
+            match message {
+                RuntimeMsg::Caller(answer) => {
+                    caller = Some(answer);
+                    break;
+                }
+                RuntimeMsg::Error { .. } => break,
+                _ => {}
+            }
+        }
+    }
+    Look::Running {
+        welcome,
+        status,
+        caller,
     }
 }
 
@@ -1079,13 +978,10 @@ mod tests {
     use std::io::{Error, ErrorKind};
 
     /// A runtime that welcomes a passive look and then dies with its
-    /// `status` request unread resets the look: no runtime answers, not "a
-    /// runtime from before `status`" (cleanup review, minor 4).
-    // Linux only: a macOS AF_UNIX peer closing with unread data gives EOF,
-    // not a reset, so there a dying runtime reads as one from before `status`.
-    #[cfg(target_os = "linux")]
+    /// `status` request unread resets the look (on macOS it only closes):
+    /// no runtime answers.
     #[test]
-    fn a_runtime_reset_after_its_welcome_is_not_running() {
+    fn a_runtime_gone_after_its_welcome_is_not_running() {
         use super::super::protocol::{PROTOCOL, RuntimeMsg, encode_runtime};
         use super::{Locator, Look, look};
         use std::io::{BufRead, Write};
@@ -1107,7 +1003,7 @@ mod tests {
                 pid: 1,
                 astation: false,
                 host_error: None,
-                worker_protocol: None,
+                worker_protocol: 1,
                 device_list: None,
             };
             (&stream)
@@ -1123,13 +1019,7 @@ mod tests {
         });
         let seen = look(&locator, std::time::Duration::from_secs(5));
         runtime.join().unwrap();
-        let what = match seen {
-            Look::NotRunning => "not running",
-            Look::Unreachable(_) => "unreachable",
-            Look::Running { status: None, .. } => "running, from before status",
-            Look::Running { .. } => "running",
-        };
-        assert_eq!(what, "not running");
+        assert_eq!(seen, Look::NotRunning);
     }
 
     #[test]

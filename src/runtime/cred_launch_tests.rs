@@ -84,10 +84,10 @@ impl Upstream {
 }
 
 /// The resolver the refreshes ask: each answer in turn (the last again),
-/// the projects and providers it was asked for kept.
+/// the places and providers it was asked for kept.
 struct Scripted {
     answers: Mutex<Vec<Result<WireCredential, CredRefused>>>,
-    asked: Mutex<Vec<Option<String>>>,
+    asked: Mutex<Vec<Place>>,
     providers: Mutex<Vec<Provider>>,
     calls: AtomicUsize,
 }
@@ -96,14 +96,23 @@ impl CredResolver for Scripted {
     fn resolve(
         &self,
         provider: Provider,
-        project: Option<&str>,
+        place: &Place,
         _: &mut KeptRows,
     ) -> Result<WireCredential, CredRefused> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        self.asked.lock().unwrap().push(project.map(str::to_owned));
+        self.asked.lock().unwrap().push(place.clone());
         self.providers.lock().unwrap().push(provider);
         let answers = self.answers.lock().unwrap();
         answers.first().cloned().expect("an answer")
+    }
+}
+
+/// Where these sessions look their key up from.
+fn place(sid: &SessionId) -> Place {
+    Place {
+        session: Some(sid.as_str().into()),
+        repo: Some("github.com/agora-build/dialf".into()),
+        project: None,
     }
 }
 
@@ -195,6 +204,7 @@ impl Rig {
             chat_root: dir.path().join("chat"),
         });
         let request = SpawnRequest {
+            project_id: None,
             model: None,
             models: Vec::new(),
             session_id: SessionId::new(),
@@ -280,7 +290,7 @@ impl Rig {
                 s.pump();
             }
             if let Some(resolver) = resolver {
-                refresh_pass(&mut self.sessions, resolver, &|_| true);
+                refresh_pass(&mut self.sessions, resolver, &|sid, _| Some(Ok(place(sid))));
             }
             if done(self) {
                 return;
@@ -336,8 +346,7 @@ impl Rig {
                 s.exit_status,
                 s.worker_sender().is_some(),
                 s.cred.as_ref().map_or("none".to_string(), |c| format!(
-                    "project {:?}, refresh asked {:?}, resolving {}",
-                    c.project,
+                    "refresh asked {:?}, resolving {}",
                     c.asked,
                     c.busy.load(Ordering::SeqCst)
                 )),
@@ -529,11 +538,7 @@ async fn the_agent_reaches_the_upstream_only_through_its_proxy() {
         resolver.calls.load(Ordering::SeqCst) >= 1
     })
     .await;
-    assert_eq!(
-        resolver.asked.lock().unwrap()[0].as_deref(),
-        Some("github.com/agora-build/dialf"),
-        "the launch's project"
-    );
+    assert_eq!(resolver.asked.lock().unwrap()[0], place(&rig.sid));
     upstream.status.store(200, Ordering::SeqCst);
     let mut newer = false;
     for _ in 0..50 {
@@ -549,7 +554,7 @@ async fn the_agent_reaches_the_upstream_only_through_its_proxy() {
     // `atem cred lock`: dropped at once, refused without the upstream (the
     // worker takes the drop as it comes; a moment for it).
     let before = upstream.seen().len();
-    assert_eq!(drop_all(&mut rig.sessions), 1);
+    assert_eq!(drop_all(&mut rig.sessions, Refusal::CredLocked), 1);
     for s in rig.sessions.values_mut() {
         s.pump();
     }
@@ -586,7 +591,7 @@ async fn the_agent_reaches_the_upstream_only_through_its_proxy() {
 /// `CODEX_API_KEY` gone; never `forced_login_method`); a request as its
 /// provider sends one reaches the upstream at `/v1/responses` with the real
 /// key as a bearer token, never the token; a refresh resolves Codex's key
-/// (the OpenAI one) for the launch's project; `atem cred lock` has the
+/// (the OpenAI one) from the session's place; `atem cred lock` has the
 /// proxy refuse `cred_locked` in OpenAI's error shape, nothing upstream.
 #[tokio::test]
 async fn codex_reaches_the_upstream_only_through_its_proxy() {
@@ -646,7 +651,7 @@ async fn codex_reaches_the_upstream_only_through_its_proxy() {
     );
     assert_eq!(seen[0].api_key, None);
 
-    // An upstream 401: a refresh for Codex's key, the launch's project.
+    // An upstream 401: a refresh for Codex's key, from the session's place.
     let resolver = scripted(Ok(openai(NEWER, &format!("{}/v1", upstream.base))));
     let as_resolver: Resolver = resolver.clone();
     upstream.status.store(401, Ordering::SeqCst);
@@ -656,10 +661,7 @@ async fn codex_reaches_the_upstream_only_through_its_proxy() {
     })
     .await;
     assert_eq!(resolver.providers.lock().unwrap()[0], Provider::Codex);
-    assert_eq!(
-        resolver.asked.lock().unwrap()[0].as_deref(),
-        Some("github.com/agora-build/dialf")
-    );
+    assert_eq!(resolver.asked.lock().unwrap()[0], place(&rig.sid));
     upstream.status.store(200, Ordering::SeqCst);
     let mut newer = false;
     for _ in 0..50 {
@@ -675,7 +677,7 @@ async fn codex_reaches_the_upstream_only_through_its_proxy() {
 
     // `atem cred lock`.
     let before = upstream.seen().len();
-    assert_eq!(drop_all(&mut rig.sessions), 1);
+    assert_eq!(drop_all(&mut rig.sessions, Refusal::CredLocked), 1);
     for s in rig.sessions.values_mut() {
         s.pump();
     }
@@ -708,6 +710,7 @@ async fn a_credential_of_another_provider_starts_nothing() {
         chat_root: dir.path().join("chat"),
     });
     let request = SpawnRequest {
+        project_id: None,
         model: None,
         models: Vec::new(),
         session_id: SessionId::new(),
@@ -776,8 +779,7 @@ async fn a_refresh_refused_drops_the_credential() {
 
 /// A new broker (a runtime restart) adopts the worker: the proxy goes on
 /// at the same address with the same token and the same key, the adopted
-/// session refreshes it for the launch's project (from the worker's
-/// record), and the old broker's state is gone.
+/// session refreshes it, and the old broker's state is gone.
 #[tokio::test]
 async fn a_new_broker_keeps_the_sessions_proxy() {
     let upstream = Upstream::start().await;
@@ -800,10 +802,7 @@ async fn a_new_broker_keeps_the_sessions_proxy() {
         adoption.status()
     );
     let session = BrokerSession::from_adoption(adoption).unwrap();
-    assert_eq!(
-        session.cred.as_ref().unwrap().project.as_deref(),
-        Some("github.com/agora-build/dialf")
-    );
+    assert!(session.cred.is_some());
     rig.sessions.insert(sid.clone(), session);
     assert_eq!(rig.request(None).await.0, 200);
     let seen = upstream.seen();
@@ -831,6 +830,7 @@ async fn a_credential_goes_with_its_mode_only() {
         chat_root: dir.path().join("chat"),
     });
     let request = SpawnRequest {
+        project_id: None,
         model: None,
         models: Vec::new(),
         session_id: SessionId::new(),
@@ -863,6 +863,7 @@ async fn a_credential_goes_with_its_mode_only() {
     let extra = launcher
         .spawn_guarded(
             SpawnRequest {
+                project_id: None,
                 credentials: false,
                 ..request
             },
@@ -912,12 +913,8 @@ fn a_refusal_says_why_in_words() {
         });
         assert_eq!(r.refusal, refusal);
     }
-    // A project that couldn't be read is never read as global alone.
-    assert_eq!(
-        project_of(None).unwrap_err().refusal,
-        Refusal::CredUnavailable
-    );
-    assert_eq!(project_of(Some("local:/w")), Ok("local:/w"));
+    // A place that can't be told is never read as global alone.
+    assert_eq!(no_place("why").refusal, Refusal::CredUnavailable);
 }
 
 /// `atem cred lock` with no runtime (the broker gone, or restarting): the
@@ -975,10 +972,37 @@ async fn with_no_runtime_a_lock_drops_the_key_within_a_refresh() {
     );
 }
 
-/// A session no longer allowed a key (its profile no longer lists
-/// `credentials`, hosting off, no pinned list: `refresh_pass`'s `allowed`)
-/// is answered `cred_unavailable` with `drop`: its credential goes at once,
-/// nothing read.
+/// A session whose place can't be told yet is answered `cred_unavailable`:
+/// nothing read, its key kept.
+#[tokio::test]
+async fn a_session_whose_place_cant_be_told_keeps_its_key() {
+    let upstream = Upstream::start().await;
+    let mut rig = Rig::launch(&upstream).await;
+    let resolver = scripted(Ok(credential(NEWER, &upstream.base)));
+    let as_resolver: Resolver = resolver.clone();
+    upstream.status.store(401, Ordering::SeqCst);
+    assert_eq!(rig.request(None).await.0, 401);
+    // The refresh the 401 asked for: its place can't be told.
+    let answered = std::cell::Cell::new(false);
+    rig.until("a refresh asked", |r| {
+        r.sessions[&r.sid].cred.as_ref().unwrap().wants()
+    })
+    .await;
+    refresh_pass(&mut rig.sessions, &as_resolver, &|_, _| {
+        answered.set(true);
+        Some(Err("the repos aren't read".into()))
+    });
+    assert!(answered.get());
+    upstream.status.store(200, Ordering::SeqCst);
+    assert_eq!(rig.request(None).await.0, 200, "kept");
+    assert_eq!(resolver.calls.load(Ordering::SeqCst), 0, "nothing read");
+    rig.session().stop().unwrap();
+}
+
+/// A session no longer allowed a key (its profile no longer in use or no
+/// longer listing `credentials`, no pinned list: no `place` in
+/// `refresh_pass`) is answered `cred_unavailable` with `drop`: its
+/// credential goes at once, nothing read.
 #[tokio::test]
 async fn a_session_no_longer_allowed_drops_its_key() {
     let upstream = Upstream::start().await;
@@ -993,7 +1017,7 @@ async fn a_session_no_longer_allowed_drops_its_key() {
         for s in rig.sessions.values_mut() {
             s.pump();
         }
-        refresh_pass(&mut rig.sessions, &as_resolver, &|_| false);
+        refresh_pass(&mut rig.sessions, &as_resolver, &|_, _| None);
         upstream.status.store(200, Ordering::SeqCst);
         let (status, body) = rig.request(None).await;
         if status == 503 {

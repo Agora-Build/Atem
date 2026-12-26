@@ -5,14 +5,11 @@
 //! and an app's own check of its reply `answers` cases (a reply answers its
 //! `reply_query` only with the asked task's `result_id`; no reply yet
 //! always does); the core's request reader (`host_work_request_valid`) over
-//! every request case, the owner's ops naming a host sender's selector task
-//! (§11.2) among them; and its result correlation
-//! (`host_work_result_answers`) over every `answers` case, the owner's
-//! `reply_query` of a selector task in each reply state among them, every
-//! `work` result as the answer to its own task's `work_query` (a completed
+//! every request case; and its result correlation
+//! (`host_work_result_answers`) over every `answers` case, a `reply_query`
+//! of a task in each reply state among them, every `work` result as the answer to its own task's `work_query` (a completed
 //! status naming its task's own reply among them, designs/task-results.md
-//! §1.2), and `host_routes` (`host.routes`, agreed with Astation, #120 comment
-//! 7370905131) with every `routes` result, and agent workspaces
+//! §1.2), and agent workspaces
 //! (`host.workspaces`: `host_launch` with its required `workspace`,
 //! `workspace_list`, `workspace_browse`, `workspace_delete`) with every
 //! `workspaces`, `browse` and `workspace_deleted` result. The Swift, Kotlin
@@ -48,8 +45,7 @@ fn result_ids_match_the_known_answers() {
 
 /// An app that holds a `reply_query` and its result checks the reply as
 /// the core does (`Response::answers`, applied by `ClientConnection` to
-/// every result it reads): every `reply_query` answered by a reply, a host
-/// sender's selector task's among them.
+/// every result it reads): every `reply_query` answered by a reply.
 #[test]
 fn an_app_checks_a_reply_against_its_task() {
     let file = vectors();
@@ -61,7 +57,7 @@ fn an_app_checks_a_reply_against_its_task() {
             c["result"]["result"]["kind"] == "reply" && c["request"]["data"]["op"] == "reply_query"
         })
         .collect();
-    assert_eq!(cases.len(), 9);
+    assert_eq!(cases.len(), 7);
     for case in cases {
         let task = case["request"]["data"]["task_id"].as_str().unwrap();
         let reply = &case["result"]["result"]["reply"];
@@ -78,10 +74,8 @@ fn an_app_checks_a_reply_against_its_task() {
 
 /// Every request case of the vectors through the bindings' export
 /// (`host_work_request_valid`): what the shared core's reader takes, so
-/// what `ClientConnection::send_json` seals; the owner's four ops with a
-/// host sender's selector task (its UUID v5, host-work-v1 §11.2, §11.5)
-/// among the valid, their uppercase, other versions and variants refused,
-/// and the other task ops keeping a UUID v4.
+/// what `ClientConnection::send_json` seals; a task's id a lowercase UUID v4
+/// in every op.
 #[test]
 fn every_request_case_reads_as_the_vectors_say() {
     use atem_client_ffi::host_work::host_work_request_valid;
@@ -100,14 +94,8 @@ fn every_request_case_reads_as_the_vectors_say() {
         );
     }
     for name in [
-        "work_query_selector_task",
-        "reply_query_selector_task",
-        "work_interrupt_selector_task",
-        "work_resolve_selector_task",
-        "list_routes",
-        "list_routes_of_a_session",
-        "list_workspace_routes",
-        "list_workspace_routes_of_a_session",
+        "enqueue_to_a_project",
+        "enqueue_with_a_mark",
         "approved_profile_launch_workspace_id",
         "approved_profile_launch_workspace_path",
         "approved_profile_launch_workspace_create",
@@ -120,7 +108,6 @@ fn every_request_case_reads_as_the_vectors_say() {
         "launch_with_auth_none",
         "launch_with_auth_and_model",
         "work_interrupt_with_rollback",
-        "work_interrupt_selector_task_with_rollback",
     ] {
         assert!(
             cases
@@ -162,13 +149,13 @@ fn every_request_case_reads_as_the_vectors_say() {
 
 /// Every `answers` case through `host_work_result_answers`: the result
 /// read as the connection reads it and taken only when it answers the
-/// request, a selector task's status answering what named it.
+/// request.
 #[test]
 fn every_answers_case_correlates_as_the_vectors_say() {
     use atem_client_ffi::host_work::host_work_result_answers;
     let file = vectors();
     let cases = file["answers"].as_array().unwrap();
-    assert_eq!(cases.len(), 90);
+    assert_eq!(cases.len(), 58);
     for case in cases {
         assert_eq!(
             host_work_result_answers(case["request"].to_string(), case["result"].to_string()),
@@ -187,15 +174,14 @@ fn every_answers_case_correlates_as_the_vectors_say() {
     ));
 }
 
-/// The owner's `reply_query` of a host sender's selector task (host-work-v1
-/// §11.2; Astation's ask, #120 comment 7082465179), through the exports:
-/// the request reads, its uppercase, version 3 and variant forms don't; no
-/// reply yet and a reply in each state (`publishing`, `submitted`,
-/// `refused`, dropped) answer it, each with the selector task's own
+/// A `reply_query` of a task (host-work-v1 §4 "Reply"), through the
+/// exports: the request reads, naming a UUID v5 or an upper-case id it
+/// doesn't; no reply yet and a reply in each state (`publishing`,
+/// `submitted`, `refused`, dropped) answer it, each with the task's own
 /// `result_id`; another task's reply, the same reply to a `work_query` and
 /// a status to the `reply_query` answer nothing.
 #[test]
-fn the_owners_reply_query_of_a_selector_task() {
+fn a_tasks_replies_answer_its_reply_query() {
     use atem_client_ffi::host_work::{host_work_request_valid, host_work_result_answers};
     let file = vectors();
     let named = |list: &str, name: &str| -> Value {
@@ -208,8 +194,9 @@ fn the_owners_reply_query_of_a_selector_task() {
             .clone()
     };
     for (name, valid) in [
-        ("reply_query_selector_task", true),
-        ("reply_query_selector_task_upper_case", false),
+        ("reply_query", true),
+        ("reply_query_task_id_version_5", false),
+        ("reply_query_task_id_upper_case", false),
         ("reply_query_task_id_version_3", false),
         ("reply_query_task_id_variant", false),
     ] {
@@ -221,26 +208,20 @@ fn the_owners_reply_query_of_a_selector_task() {
             "{name}"
         );
     }
-    let selector = named("cases", "reply_query_selector_task")["message"]["data"]["task_id"]
+    let task = named("cases", "reply_query")["message"]["data"]["task_id"]
         .as_str()
         .unwrap()
         .to_owned();
     for (name, state) in [
-        ("null_reply_answers_its_selector_task", None),
-        (
-            "reply_publishing_answers_its_selector_task",
-            Some("publishing"),
-        ),
-        (
-            "reply_submitted_answers_its_selector_task",
-            Some("submitted"),
-        ),
-        ("reply_refused_answers_its_selector_task", Some("refused")),
-        ("reply_dropped_answers_its_selector_task", Some("submitted")),
+        ("null_reply_answers", None),
+        ("reply_publishing_answers_its_task", Some("publishing")),
+        ("reply_submitted_answers_its_task", Some("submitted")),
+        ("reply_refused_answers_its_task", Some("refused")),
+        ("reply_dropped_answers_its_task", Some("submitted")),
     ] {
         let case = named("answers", name);
         assert_eq!(case["request"]["data"]["op"], "reply_query", "{name}");
-        assert_eq!(case["request"]["data"]["task_id"], selector, "{name}");
+        assert_eq!(case["request"]["data"]["task_id"], task, "{name}");
         let reply = &case["result"]["result"]["reply"];
         match state {
             None => assert!(reply.is_null(), "{name}"),
@@ -248,7 +229,7 @@ fn the_owners_reply_query_of_a_selector_task() {
                 assert_eq!(reply["state"], state, "{name}");
                 assert_eq!(
                     reply["result_id"].as_str(),
-                    Some(host_work_result_id(selector.clone()).as_str()),
+                    Some(host_work_result_id(task.clone()).as_str()),
                     "{name}"
                 );
             }
@@ -259,16 +240,16 @@ fn the_owners_reply_query_of_a_selector_task() {
         );
     }
     assert_eq!(
-        named("answers", "reply_dropped_answers_its_selector_task")["result"]["result"]["reply"]["dropped"],
+        named("answers", "reply_dropped_answers_its_task")["result"]["result"]["reply"]["dropped"],
         true
     );
     for name in [
-        "another_tasks_reply_does_not_answer_a_selector_task",
+        "reply_for_another_task_does_not_answer",
         "a_reply_does_not_answer_a_work_query",
-        "a_work_status_does_not_answer_a_reply_query",
+        "an_item_does_not_answer_a_reply_query",
     ] {
         let case = named("answers", name);
-        assert_eq!(case["request"]["data"]["task_id"], selector, "{name}");
+        assert_eq!(case["request"]["data"]["task_id"], task, "{name}");
         assert!(
             !host_work_result_answers(case["request"].to_string(), case["result"].to_string()),
             "{name}"
@@ -278,11 +259,11 @@ fn the_owners_reply_query_of_a_selector_task() {
 
 /// Every `reply` result of the vectors (`results`, host-work-v1 §4
 /// "Reply") through `host_work_result_answers`, as the answer to the
-/// owner's `reply_query` of the selector task (`reply_query_selector_task`,
-/// whose `id` and `host` every result names): as written, a case answers
-/// exactly when it is valid and its `result_id` is the selector task's
+/// `reply_query` of the task (`reply_query`, whose `id` and `host` every
+/// result names): as written, a case answers
+/// exactly when it is valid and its `result_id` is the task's
 /// (`reply_submitted`'s and `reply_dropped`'s name no task, so they don't);
-/// and moved to the selector task's `result_id` (each case whose own is a
+/// and moved to the task's `result_id` (each case whose own is a
 /// lowercase UUID v5: not the two about the id's form), exactly when it is
 /// valid. So every reply form, positive and negative, is read by the
 /// bindings as the core reads it.
@@ -294,7 +275,7 @@ fn every_reply_result_reads_as_the_vectors_say() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|c| c["name"] == "reply_query_selector_task")
+        .find(|c| c["name"] == "reply_query")
         .unwrap()["message"]
         .clone();
     let derived = host_work_result_id(request["data"]["task_id"].as_str().unwrap().into());
@@ -304,7 +285,7 @@ fn every_reply_result_reads_as_the_vectors_say() {
         .iter()
         .filter(|c| c["result"]["result"]["kind"] == "reply")
         .collect();
-    assert_eq!(replies.len(), 15);
+    assert_eq!(replies.len(), 13);
     let lowercase_v5 = |id: &str| {
         id.len() == 36
             && id.bytes().enumerate().all(|(i, c)| match i {
@@ -331,26 +312,22 @@ fn every_reply_result_reads_as_the_vectors_say() {
             assert_eq!(
                 host_work_result_answers(request.to_string(), moved.to_string()),
                 valid,
-                "{}: as the selector task's",
+                "{}: as the task's",
                 case["name"]
             );
             moved_cases += 1;
         }
     }
-    assert_eq!(moved_cases, 13);
+    assert_eq!(moved_cases, 11);
 }
 
-/// Every `work` result of the vectors (`results`, host-work-v1 §4
-/// "Status") through `host_work_result_answers`, as the answer to the
-/// `work_query` of its own task (`work_query`, whose `id` and `host` every
-/// result names, with the result's `task_id`): it answers exactly when it
-/// is valid. Among them a `completed` status whose `result` is the snapshot
-/// naming its task's own reply, with the reply's digest and without, a
-/// selector task's too (designs/task-results.md §1.2, agreed with
-/// Astation, #120 7689758065), and every other `result` snapshot refused:
-/// the form reaches an app as the core reads it.
+/// Every `item` result of the vectors (`results`,
+/// designs/messages-and-tasks.md §4.2) through `host_work_result_answers`,
+/// as the answer to the `work_query` of its own task (`work_query`, whose
+/// `id` and `host` every result names, with the item's `id`): it answers
+/// exactly when it is valid.
 #[test]
-fn every_work_result_reads_as_the_vectors_say() {
+fn every_item_result_reads_as_the_vectors_say() {
     use atem_client_ffi::host_work::{host_work_request_valid, host_work_result_answers};
     let file = vectors();
     let query = file["cases"]
@@ -361,41 +338,21 @@ fn every_work_result_reads_as_the_vectors_say() {
         .unwrap()["message"]
         .clone();
     assert!(host_work_request_valid(query.to_string()));
-    let works: Vec<&Value> = file["results"]
+    let items: Vec<&Value> = file["results"]
         .as_array()
         .unwrap()
         .iter()
-        .filter(|c| c["result"]["result"]["kind"] == "work")
+        .filter(|c| c["result"]["result"]["kind"] == "item")
         .collect();
-    assert_eq!(works.len(), 48);
-    let mut naming = 0;
-    for case in works {
-        let work = &case["result"]["result"]["work"];
+    assert_eq!(items.len(), 12);
+    for case in items {
         let mut request = query.clone();
-        request["data"]["task_id"] = work["task_id"].clone();
+        request["data"]["task_id"] = case["result"]["result"]["item"]["id"].clone();
         assert_eq!(
             host_work_result_answers(request.to_string(), case["result"].to_string()),
             case["valid"].as_bool().unwrap(),
             "{}",
             case["name"]
-        );
-        if case["valid"] == true && work["result"]["kind"] == "result" {
-            naming += 1;
-        }
-    }
-    assert_eq!(naming, 5);
-    for name in [
-        "work_completed_naming_another_tasks_reply",
-        "work_completed_result_copies_the_reply",
-        "work_completed_naming_another_version",
-    ] {
-        assert!(
-            file["results"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|c| c["name"] == name && c["valid"] == false),
-            "{name}"
         );
     }
 }
@@ -412,15 +369,13 @@ fn a_result_with_a_duplicate_key_answers_nothing() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|c| c["name"] == "work_status_answers_its_selector_task")
+        .find(|c| c["name"] == "item_answers_its_task")
         .unwrap();
     let request = case["request"].to_string();
     let text = case["result"].to_string();
     assert!(host_work_result_answers(request.clone(), text.clone()));
     let re = case["result"]["re"].as_str().unwrap();
-    let task = case["result"]["result"]["work"]["task_id"]
-        .as_str()
-        .unwrap();
+    let task = case["result"]["result"]["item"]["id"].as_str().unwrap();
     let other = "99999999-9999-4999-8999-999999999999";
     for (what, damaged) in [
         (
@@ -440,10 +395,10 @@ fn a_result_with_a_duplicate_key_answers_nothing() {
             ),
         ),
         (
-            "the work's task_id twice",
+            "the item's id twice",
             text.replacen(
-                &format!(r#""task_id":"{task}""#),
-                &format!(r#""task_id":"{other}","task_id":"{task}""#),
+                &format!(r#""id":"{task}""#),
+                &format!(r#""id":"{other}","id":"{task}""#),
                 1,
             ),
         ),
@@ -458,69 +413,6 @@ fn a_result_with_a_duplicate_key_answers_nothing() {
             "{what}"
         );
     }
-}
-
-/// Every `routes` result of the vectors (`results`) through
-/// `host_work_result_answers`, as the answer to `host_routes`
-/// (`list_routes`, whose `id` and `host` every result names): it answers
-/// exactly when it is valid, so every routes form, positive and negative, is
-/// read by the bindings as the core reads it; and asked for one session, a
-/// result answers only when every route lists that session at the process
-/// generation asked.
-#[test]
-fn every_routes_result_reads_as_the_vectors_say() {
-    use atem_client_ffi::host_work::{host_work_request_valid, host_work_result_answers};
-    let file = vectors();
-    let named = |name: &str| -> Value {
-        file["cases"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|c| c["name"] == name)
-            .unwrap_or_else(|| panic!("{name}"))["message"]
-            .clone()
-    };
-    let all = named("list_routes");
-    assert!(host_work_request_valid(all.to_string()));
-    let routes: Vec<&Value> = file["results"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|c| c["result"]["result"]["kind"] == "routes")
-        .collect();
-    assert_eq!(routes.len(), 36);
-    for case in &routes {
-        assert_eq!(
-            host_work_result_answers(all.to_string(), case["result"].to_string()),
-            case["valid"].as_bool().unwrap(),
-            "{}",
-            case["name"]
-        );
-    }
-    let one = named("list_routes_of_a_session");
-    let (session_id, process_gen) = (&one["data"]["session_id"], &one["data"]["process_gen"]);
-    let mut listed = 0;
-    for case in routes.iter().filter(|c| c["valid"] == true) {
-        let lists_it = case["result"]["result"]["routes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|r| {
-                r["sessions"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|s| &s["session_id"] == session_id && &s["process_gen"] == process_gen)
-            });
-        listed += usize::from(lists_it);
-        assert_eq!(
-            host_work_result_answers(one.to_string(), case["result"].to_string()),
-            lists_it,
-            "{}: asked for one session",
-            case["name"]
-        );
-    }
-    assert!(listed > 0);
 }
 
 /// Every `workspaces`, `browse`, `workspace_deleted`, `launch` and
@@ -549,7 +441,7 @@ fn every_workspace_result_reads_as_the_vectors_say() {
             .clone()
     };
     for (kind, request, count) in [
-        ("workspaces", "workspace_list", 73),
+        ("workspaces", "workspace_list", 76),
         ("browse", "workspace_browse_subdirectory", 44),
         ("workspace_deleted", "workspace_delete", 6),
         // A launch's status: a detail only on a failed launch (Stage 2).
@@ -606,148 +498,10 @@ fn every_workspace_result_reads_as_the_vectors_say() {
     );
 }
 
-/// `host_routes`' workspace form (Astation's choice, #120 comment
-/// 7476817767) through the exports: every `workspace_routes` result of the
-/// vectors answers `list_workspace_routes` (`include_workspace: true`,
-/// whose `id` and `host` every result names) exactly when it is valid, and
-/// one naming a session only when every route lists it; no valid result of
-/// either form answers the other form's request; and the gate
-/// (`host_work_workspace_routes_allowed`) holds only with both
-/// `host.routes` and `host.workspaces` listed.
-#[test]
-fn every_workspace_routes_result_reads_as_the_vectors_say() {
-    use atem_client_ffi::host_work::{
-        host_work_request_valid, host_work_result_answers, host_work_workspace_routes_allowed,
-    };
-    let file = vectors();
-    let named = |name: &str| -> Value {
-        file["cases"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|c| c["name"] == name)
-            .unwrap_or_else(|| panic!("{name}"))["message"]
-            .clone()
-    };
-    let opted = named("list_workspace_routes");
-    let plain = named("list_routes");
-    assert!(host_work_request_valid(opted.to_string()));
-    for (name, valid) in [
-        ("host_routes_include_workspace_false", false),
-        ("host_routes_include_workspace_string", false),
-        ("list_workspace_routes_of_a_session", true),
-    ] {
-        assert_eq!(
-            host_work_request_valid(named(name).to_string()),
-            valid,
-            "{name}"
-        );
-    }
-    let of_kind = |kind: &str| -> Vec<Value> {
-        file["results"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|c| c["result"]["result"]["kind"] == kind)
-            .cloned()
-            .collect()
-    };
-    let workspace_routes = of_kind("workspace_routes");
-    assert_eq!(workspace_routes.len(), 46);
-    for case in &workspace_routes {
-        let valid = case["valid"].as_bool().unwrap();
-        assert_eq!(
-            host_work_result_answers(opted.to_string(), case["result"].to_string()),
-            valid,
-            "{}",
-            case["name"]
-        );
-        assert!(
-            !host_work_result_answers(plain.to_string(), case["result"].to_string()),
-            "{}: the ordinary request",
-            case["name"]
-        );
-    }
-    for case in of_kind("routes").iter().filter(|c| c["valid"] == true) {
-        assert!(
-            !host_work_result_answers(opted.to_string(), case["result"].to_string()),
-            "{}: the workspace request",
-            case["name"]
-        );
-    }
-    let one = named("list_workspace_routes_of_a_session");
-    let (session_id, process_gen) = (&one["data"]["session_id"], &one["data"]["process_gen"]);
-    let mut listed = 0;
-    for case in workspace_routes.iter().filter(|c| c["valid"] == true) {
-        let lists_it = case["result"]["result"]["routes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|r| {
-                r["sessions"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|s| &s["session_id"] == session_id && &s["process_gen"] == process_gen)
-            });
-        listed += usize::from(lists_it);
-        assert_eq!(
-            host_work_result_answers(one.to_string(), case["result"].to_string()),
-            lists_it,
-            "{}: asked for one session",
-            case["name"]
-        );
-    }
-    assert!(listed > 0);
-    // One session runs in one workspace: listed under two routes in two
-    // workspaces, the whole list is refused, for every request; in one
-    // workspace, it answers both.
-    let result_named = |name: &str| -> String {
-        workspace_routes
-            .iter()
-            .find(|c| c["name"] == name)
-            .unwrap_or_else(|| panic!("{name}"))["result"]
-            .to_string()
-    };
-    for name in [
-        "workspace_routes_one_session_in_two_workspaces",
-        "workspace_routes_named_session_in_two_workspaces",
-    ] {
-        for request in [&opted, &one] {
-            assert!(
-                !host_work_result_answers(request.to_string(), result_named(name)),
-                "{name}"
-            );
-        }
-    }
-    for request in [&opted, &one] {
-        assert!(host_work_result_answers(
-            request.to_string(),
-            result_named("workspace_routes_one_session_in_two_routes_one_workspace")
-        ));
-    }
-    let features = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
-    assert!(host_work_workspace_routes_allowed(features(&[
-        "host.routes",
-        "host.workspaces"
-    ])));
-    for names in [
-        &["host.routes"][..],
-        &["host.workspaces"][..],
-        &[][..],
-        &["host.work", "host.launch"][..],
-    ] {
-        assert!(
-            !host_work_workspace_routes_allowed(features(names)),
-            "{names:?}"
-        );
-    }
-}
-
 /// The `gates` vectors through `host_work_request_available`: whether a
 /// host whose welcome lists `features` takes each named request, as
 /// `ClientConnection::send_json` checks it before sealing (`work_interrupt`
-/// with `rollback` needs `host.interrupt_rollback` beside `host.delegated`;
+/// with `rollback` needs `host.interrupt_rollback` beside `host.work`;
 /// owner decision 2026-12-15, for Astation's agreement). And
 /// `host_work_interrupt_rollback_allowed`, the gate alone: both listed.
 #[test]
@@ -758,7 +512,7 @@ fn every_gate_case_reads_as_the_vectors_say() {
     let file = vectors();
     let cases = file["cases"].as_array().unwrap();
     let gates = file["gates"].as_array().unwrap();
-    assert_eq!(gates.len(), 14);
+    assert_eq!(gates.len(), 8);
     for gate in gates {
         let named = cases
             .iter()
@@ -774,15 +528,15 @@ fn every_gate_case_reads_as_the_vectors_say() {
     }
     assert!(!host_work_request_available(
         "not json".into(),
-        vec!["host.delegated".into()]
+        vec!["host.work".into()]
     ));
     let features = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
     assert!(host_work_interrupt_rollback_allowed(features(&[
-        "host.delegated",
+        "host.work",
         "host.interrupt_rollback"
     ])));
     for names in [
-        &["host.delegated"][..],
+        &["host.work"][..],
         &["host.interrupt_rollback"][..],
         &[][..],
     ] {
@@ -805,7 +559,7 @@ fn an_app_reads_a_rollback_refusal() {
     };
     let file = vectors();
     let cases = file["rollback_refusals"].as_array().unwrap();
-    assert_eq!(cases.len(), 11);
+    assert_eq!(cases.len(), 9);
     for case in cases {
         assert_eq!(
             host_work_rollback_refused(case["detail"].as_str().unwrap().into()),
@@ -824,7 +578,6 @@ fn an_app_reads_a_rollback_refusal() {
     for (name, why) in [
         ("rollback_of_a_rollback", &texts.rollback_of_a_rollback),
         ("already_rolled_back", &texts.already_rolled_back),
-        ("hosting_paused", &texts.hosting_paused),
     ] {
         assert_eq!(detail(name), format!("{}{why}", texts.prefix), "{name}");
     }

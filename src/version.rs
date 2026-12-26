@@ -3,14 +3,15 @@
 //! each separately running part — the runtime, the cred agent and the
 //! sessions' workers — with its build, only while it runs. They are found by
 //! the same passive looks `atem status` uses (`runtime::client::look`,
-//! `cred_agent::look`): nothing is started, kept running or written.
+//! `cred_agent::look`): nothing is started, kept running or written. With
+//! no profile of this layout (`profile::ready`) it is the first line alone.
 
 use crate::memory::cred_agent::AgentLook;
 use crate::runtime::client::{Look, version_of};
 use std::collections::BTreeMap;
 
 /// The first line: `atem 0.8.0 (build …) · protocol r9 · device-list
-/// verifier v2 (16 actions)`: the atem-session revision this build speaks
+/// verifier v3 (14 actions)`: the atem-session revision this build speaks
 /// (designs/protocol/README.md) and its device-list verifier, the version
 /// and action count its r9 welcome reports (session-v1 R9.2 "How a verifier
 /// reports itself").
@@ -90,25 +91,24 @@ pub fn render_with_host(
         }
     }
     // The running sessions' workers, grouped by build.
-    let mut builds: BTreeMap<Option<&str>, usize> = BTreeMap::new();
+    let mut builds: BTreeMap<&str, usize> = BTreeMap::new();
     for session in runtime.sessions().iter().filter(|s| s.state == "running") {
-        *builds.entry(session.worker_build.as_deref()).or_default() += 1;
+        if let Some(build) = &session.worker_build {
+            *builds.entry(build).or_default() += 1;
+        }
     }
     let groups: Vec<String> = builds
         .iter()
-        .map(|(build, n)| match build {
-            Some(build) => {
-                let tag = if *build == own {
-                    "same as CLI"
-                } else {
-                    "another build: kept until its session ends"
-                };
-                format!(
-                    "{n} running: {} (build {build})  [{tag}]",
-                    version_of(build)
-                )
-            }
-            None => format!("{n} running: build unknown (started by an older atem)"),
+        .map(|(build, n)| {
+            let tag = if *build == own {
+                "same as CLI"
+            } else {
+                "another build: kept until its session ends"
+            };
+            format!(
+                "{n} running: {} (build {build})  [{tag}]",
+                version_of(build)
+            )
         })
         .collect();
     if !groups.is_empty() {
@@ -117,10 +117,15 @@ pub fn render_with_host(
     out
 }
 
-/// `atem --version` (blocking: socket I/O).
+/// `atem --version` (blocking: socket I/O). Without a profile, or with an
+/// older Atem's (`profile::ready`), the first line alone: nothing else is
+/// read.
 pub fn text() -> String {
     use crate::runtime::client::{LOOK_TIMEOUT, Locator, look};
     let own = crate::memory::cred_agent::build_id();
+    if !crate::profile::is_ready() {
+        return format!("{}\n", first_line(own));
+    }
     let runtime = look(&Locator::default_paths(), LOOK_TIMEOUT);
     let paths = crate::paths::CredPaths::default_paths();
     let agent = crate::memory::cred_agent::look(&paths, LOOK_TIMEOUT);
@@ -148,17 +153,18 @@ mod tests {
                 pid: 42,
                 astation: true,
                 host_error: None,
-                worker_protocol: Some(1),
+                worker_protocol: 1,
                 device_list: None,
             },
-            status: Some(RuntimeStatus {
+            status: RuntimeStatus {
                 sessions,
                 ..Default::default()
-            }),
+            },
+            caller: None,
         }
     }
 
-    fn session(state: &str, build: Option<&str>) -> SessionSummary {
+    fn session(state: &str, build: &str) -> SessionSummary {
         SessionSummary {
             id: "ses-aaaaaaaaaaaa".into(),
             provider: "claude".into(),
@@ -172,7 +178,7 @@ mod tests {
             rows: 24,
             cols: 80,
             generation: "g".into(),
-            worker_build: build.map(str::to_string),
+            worker_build: Some(build.into()),
         }
     }
 
@@ -180,12 +186,11 @@ mod tests {
         Some(Ok((
             AgentStatus {
                 unlocked,
+                open: None,
                 storage_kid: None,
                 custodian_held: true,
                 older_build: build != OWN,
                 build: build.into(),
-                creds: true,
-                custody: true,
             },
             pid,
         )))
@@ -195,7 +200,7 @@ mod tests {
     fn nothing_running_is_one_line_with_the_protocol() {
         assert_eq!(
             render(OWN, &Look::NotRunning, &None),
-            "atem 0.7.2 (build 0.7.2+100.000000000-5) \u{b7} protocol r9 \u{b7} device-list verifier v2 (16 actions)\n"
+            "atem 0.7.2 (build 0.7.2+100.000000000-5) \u{b7} protocol r9 \u{b7} device-list verifier v3 (14 actions)\n"
         );
     }
 
@@ -222,7 +227,7 @@ mod tests {
     fn version_prints_the_device_list_verifier() {
         let text = render(OWN, &Look::NotRunning, &None);
         assert!(
-            text.ends_with(" \u{b7} device-list verifier v2 (16 actions)\n"),
+            text.ends_with(" \u{b7} device-list verifier v3 (14 actions)\n"),
             "{text}"
         );
         let first = first_line(OWN);
@@ -240,7 +245,7 @@ mod tests {
             text.lines()
                 .next()
                 .unwrap()
-                .ends_with("device-list verifier v2 (16 actions)"),
+                .ends_with("device-list verifier v3 (14 actions)"),
             "{text}"
         );
     }
@@ -250,11 +255,10 @@ mod tests {
         let runtime = running(
             OWN,
             vec![
-                session("running", Some(OWN)),
-                session("running", Some(OWN)),
-                session("running", Some(OLD)),
-                session("running", None),
-                session("exited", Some(OLD)),
+                session("running", OWN),
+                session("running", OWN),
+                session("running", OLD),
+                session("exited", OLD),
             ],
         );
         let text = render(OWN, &runtime, &agent(OLD, true, Some(7)));
@@ -277,7 +281,6 @@ mod tests {
             lines[3].contains("1 running: 0.7.1 (build 0.7.1+90.000000000-4)  [another build"),
             "{text}"
         );
-        assert!(lines[3].contains("1 running: build unknown"), "{text}");
     }
 
     #[test]

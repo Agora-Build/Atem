@@ -8,7 +8,7 @@ use super::file_journal::FileJournal;
 use super::fixtures::{HostEvent, HostUnderTest};
 use super::host::*;
 use super::journal::{self, ControlState, Journal, MemJournal, Refusal};
-use super::wire::{ClientKind, Permission, ReceiptKind, ReceiptState, Target};
+use super::wire::{Permission, ReceiptKind, ReceiptState, Target};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -508,7 +508,6 @@ fn a_principal_is_an_opaque_id() {
         principal: principal.into(),
         attachment_gen: "dddddddd-dddd-4ddd-8ddd-dddddddddddd".into(),
         permissions: vec![Permission::View],
-        client_kind: ClientKind::Native,
         authorization_ms: 1000,
     };
     assert!(rt.host.connect(attach("")).is_err());
@@ -674,7 +673,6 @@ fn recovered_work_is_resolved_before_a_connect_changes_control() {
         principal: "c1".into(),
         attachment_gen: C1.into(),
         permissions: vec![Permission::View],
-        client_kind: ClientKind::Native,
         authorization_ms: 1000,
     })
     .unwrap();

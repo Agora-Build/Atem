@@ -38,8 +38,9 @@ use support::{Book, Clock, Vectors, genesis_hash, unhex32};
 const WALL: u64 = 1_793_264_001_000;
 const SES_A: &str = "ses-aaaaaaaaaaaa";
 const SES_B: &str = "ses-bbbbbbbbbbbb";
-const ABAB: &str = "h1.b982533d.abababababababababababababababababababababababababababababababab";
-const CDCD: &str = "h1.b982533d.cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+/// The projects the two sessions belong to, by id.
+const PROJECT_A: &str = "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3";
+const PROJECT_C: &str = "c5e2a1f8-93b4-4d07-8a6e-0f4b7d2c9e15";
 const APPROVAL: &str = "8c3e9d6b-1f40-4b52-8dae-4f5a6b7c8d9e";
 
 fn send(stream: &mut impl Write, frame: &[u8]) -> bool {
@@ -85,12 +86,12 @@ impl Host {
             HostSession {
                 session_id: SES_A.into(),
                 process_gen: "22222222-2222-4222-8222-222222222222".into(),
-                project: ABAB.into(),
+                project: Some(PROJECT_A.into()),
             },
             HostSession {
                 session_id: SES_B.into(),
                 process_gen: "33333333-3333-4333-8333-333333333333".into(),
-                project: CDCD.into(),
+                project: Some(PROJECT_C.into()),
             },
         ];
         Host {
@@ -429,8 +430,9 @@ fn kotlin_phone_and_wasm_browser_use_the_host_over_tcp() {
 }
 
 /// A Node bot (the WASM build, its service key in a `SoftwareKeyStore`)
-/// as `svc-discord` (§R9.6: hosts `host-a`, projects ses-a's hash, ops
-/// `interrupt`, `prompt`, `view`; E5) against the host, over loopback TCP.
+/// as `svc-discord` (§R9.6: hosts `host-a`, ops `interrupt`, `prompt`,
+/// `view`; E5), its scope narrowed to ses-a's project as a `set_roles`
+/// listing it would, against the host, over loopback TCP.
 ///
 /// Proves, through the binding:
 /// - admission: welcomed as `service:svc-discord`, client kind `service`,
@@ -455,6 +457,11 @@ fn wasm_bot_is_admitted_as_a_service_within_its_scope_until_it_expires() {
     let bot_js = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("bindings/js/bot.mjs");
 
     let host = Host::new();
+    host.core.lock().unwrap().authority_override = Some(|authority| {
+        if let Some(scope) = authority.scope.as_mut() {
+            scope.projects = Some(vec![PROJECT_A.into()]);
+        }
+    });
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let host_port = listener.local_addr().unwrap().port();
     host.serve(listener);

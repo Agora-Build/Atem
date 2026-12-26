@@ -3,7 +3,8 @@
 //! refused as a whole for a broken v1 field, else its optional fields as
 //! read (`model`, `models`, `sign_in`, designs/agent-auth.md §4, §5; and
 //! `last_message`, feature `session.last_message`), a value the core
-//! doesn't know read as absent.
+//! doesn't know read as absent; and `project_id` (designs/projects.md §4),
+//! refused in any form but its own.
 //!
 //! `write_descriptor_vectors` (ignored) writes the file from
 //! `descriptor_vectors`, whose expected readings are written here by hand.
@@ -20,7 +21,10 @@ use support::{fixtures_dir, load};
 
 const FILE: &str = "session/descriptors-v1";
 
-const NOTE: &str = "Session descriptors as a sessions or session_changed message carries them (session-v1 §4), and what a client core reads from each: valid false when the text isn't strict JSON (a duplicate key, a lone surrogate or an integer literal past 2^53-1, anywhere, last_message included: checked first, as for any session message) or a v1 field is broken (the descriptor is refused as a whole), else read: its optional fields as read. A reader takes any value of model, models, sign_in or last_message it doesn't know as absent (read null, models []) and never refuses the descriptor for it; a last_message reads only as a host may write it (its unknown fields left out): message_id an opaque id (1-128 bytes of [A-Za-z0-9._:-]), role user or assistant, at an integer 0 to 2^53-1, preview 1-160 Unicode scalar values on one line (words one space apart, no other white space, none at either end, no control character). A case's descriptor is the base with the fields in set set and those in unset removed; raw, when present, is the exact text instead (a fraction, a duplicate key, a lone surrogate, an unsafe integer).";
+const NOTE: &str = "Session descriptors as a sessions or session_changed message carries them (session-v1 §4), and what a client core reads from each: valid false when the text isn't strict JSON (a duplicate key, a lone surrogate or an integer literal past 2^53-1, anywhere, last_message included: checked first, as for any session message) or a v1 field or project_id is broken (the descriptor is refused as a whole), else read: its optional fields as read. A reader takes any value of model, models, sign_in or last_message it doesn't know as absent (read null, models []) and never refuses the descriptor for it; a last_message reads only as a host may write it (its unknown fields left out): message_id an opaque id (1-128 bytes of [A-Za-z0-9._:-]), role user or assistant, at an integer 0 to 2^53-1, preview 1-160 Unicode scalar values on one line (words one space apart, no other white space, none at either end, no control character). project_id (projects.md §4), the project the session belongs to, is refused as a v1 field is when it is there and no lowercase UUID v4 (null included); absent when there is none. A case's descriptor is the base with the fields in set set and those in unset removed; raw, when present, is the exact text instead (a fraction, a duplicate key, a lone surrogate, an unsafe integer).";
+
+/// A project's id.
+const PROJECT: &str = "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3";
 
 /// The base descriptor: every v1 field, no optional one.
 fn base() -> Value {
@@ -60,7 +64,7 @@ fn last_without(field: &str) -> Value {
 
 /// What a valid descriptor's optional fields read as.
 fn read(model: Value, models: Value, sign_in: Value, last_message: Value) -> Value {
-    json!({"model": model, "models": models, "sign_in": sign_in, "last_message": last_message})
+    json!({"model": model, "models": models, "sign_in": sign_in, "last_message": last_message, "project_id": null})
 }
 
 fn absent() -> Value {
@@ -70,6 +74,13 @@ fn absent() -> Value {
 /// Only `last_message` read.
 fn reads_last(last_message: Value) -> Value {
     read(Value::Null, json!([]), Value::Null, last_message)
+}
+
+/// Only `project_id` read.
+fn reads_project(project_id: &str) -> Value {
+    let mut v = absent();
+    v["project_id"] = json!(project_id);
+    v
 }
 
 /// A case: the base with `set`, read as `read` (`None`: refused).
@@ -268,6 +279,28 @@ fn descriptor_vectors() -> Value {
         json!({"process_gen": "not-a-uuid", "last_message": last()}),
         None,
     ));
+    cases.push(case(
+        "project_id",
+        json!({ "project_id": PROJECT }),
+        Some(reads_project(PROJECT)),
+    ));
+    for (name, value) in [
+        ("null", Value::Null),
+        ("empty", json!("")),
+        ("upper_case", json!(PROJECT.to_uppercase())),
+        (
+            "a_version_5_uuid",
+            json!("005c9723-949b-57f6-bfb1-db9b896dcfed"),
+        ),
+        ("an_address", json!("truck-genie")),
+        ("a_number", json!(1)),
+    ] {
+        cases.push(case(
+            &format!("project_id_{name}_refuses_the_descriptor"),
+            json!({ "project_id": value }),
+            None,
+        ));
+    }
     let mut missing = case(
         "a_missing_v1_field_refuses_the_descriptor",
         json!({"last_message": last()}),
@@ -374,10 +407,16 @@ fn descriptors_read_as_the_vectors_say() {
             "models": d.models,
             "sign_in": d.sign_in,
             "last_message": d.last_message,
+            "project_id": d.project_id,
         });
         assert_eq!(got, case["read"], "{name}");
-        // Written back, a kept `last_message` is the one read.
+        // Written back, a kept `project_id` or `last_message` is the one read.
         let written = serde_json::to_value(&d).unwrap();
+        assert_eq!(
+            written.get("project_id").cloned().unwrap_or(Value::Null),
+            case["read"]["project_id"],
+            "{name}"
+        );
         assert_eq!(
             written.get("last_message").cloned().unwrap_or(Value::Null),
             case["read"]["last_message"],

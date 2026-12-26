@@ -1,14 +1,16 @@
-# §9 proposal: one pairing, many devices on the same account
+# Account trust: one pairing, many devices on the same account
 
-Status: implemented (atem-session r9: `crates/atem-client` membership
-verifier, `src/session_protocol/membership/`) and released in Atem v0.8.0 (2026-10-31). Atem-side proposal for joint review, 2026-10-16; freshness and forks
-replaced by the user's final decision of 2026-10-19 (§3.5, re-pairing as the reset; exact rules and formats in the
-r9 appendix of [protocol/atem-session-v1.md](protocol/atem-session-v1.md), §R9.1–§R9.13). Answers
-atem-session §9 ("trust anchor, membership,
-freshness") for the user's decision: **Atem pairs once; the user's other
-devices on the same account (Mac, iPhone, iPad) reach it without pairing
-again — not by trusting the account login, and not by forwarding through the
-Mac.** Diagrams: [account-trust-diagrams.html](account-trust-diagrams.html) (open it in a browser, e.g. via `atem serv files designs/account-trust-diagrams.html`).
+Atem pairs once. The user's other devices on the same account (Mac, iPhone,
+iPad, Android) then reach it without pairing again. Atem doesn't trust the
+account login for that, and nothing goes through the Mac: it trusts a signed
+list of the account's devices.
+
+This document says why, and what each side keeps. The exact rules and formats
+are the r9 appendix of
+[protocol/atem-session-v1.md](protocol/atem-session-v1.md) (R9.1 to R9.17) and,
+for the list's actions and projects, [projects.md](projects.md). Diagrams:
+[account-trust-diagrams.html](account-trust-diagrams.html) (open it in a
+browser, for example with `atem serv files`).
 
 ## 1. Idea in one paragraph
 
@@ -27,12 +29,12 @@ signatures that chain back to what it pinned.
 | Piece | Where it lives | What it is |
 |---|---|---|
 | Device key | each native Astation (Secure Enclave / platform keystore) | P-256 signing key + X25519 key; never leaves the device; on a manager the signing key requires Face ID / Touch ID (key policy, not protocol) |
-| Membership log | relay stores it (untrusted storage), every trusted device and Atem keep copies; behind the debug-only `host.delegated` hook (delegated host work, step 4) Atem also fetches it from its Station over its own link (§3.4) | append-only list of signed entries |
+| Membership log | relay stores it (untrusted storage), every trusted device and Atem keep copies; Atem also fetches it from its Station over its own link (§3.4) | append-only list of signed entries |
 | Log entry | in the log | `{account_id, seq, prev_hash, action: add\|remove\|set_roles, device_id, device_sign_pub, device_enc_pub, roles, signer_device_id, signed_at}` + signature by a device whose roles include `manage` at `seq-1` |
 | Genesis | entry `seq = 1` | `add` of the first Astation by itself, roles `manage, view, control`, plus the Recovery Kit's public key (`recovery_sign_pub`) |
 | Recovery Kit | offline, saved by the user (password manager, printed QR + phrase, or another device) | Astation account-recovery feature: a mandatory Ed25519 key created at account setup; never a member; used only in Astation's restore-account flow when every Astation device is lost |
 | Atem pin | Atem's `pairing/membership.json`, beside `pairing/pairing.enc` and `pairing/trust_gen` | `{account_id, genesis_hash, host_trust_gen, recovery_sign_pub, head:{seq, hash}, entries, evidence, frozen?}`; the head only moves forward and is made durable before anything depends on it |
-| Host keys | Atem's `pairing/host_channel_key` (0600, plain, so a host whose cred agent is locked still uses it); `pairing/host_enc_key` beside it (made in the verification ceremony in every build and kept with the pin, and by a debug build whose hook turned `host.senders` on at a start of a host that holds none, with `pairing/host_enc_generated`, the ids of the keys it made; host-work-v1 §11.5) | `host_channel_key` (Ed25519) is the `host_key` of the host's `add_host`, new at every pairing and `atem pair verify`; it signs channel acceptances, push hints (approval hints, and `outcome_unknown` hints behind the debug-only `host.alerts` hook, delegated host work step 4), seen records and route proofs and never encrypts. **Planned** (delegated host work II.4.1, option (b), stage 3: every build makes it in the verification ceremony, which requires it; a debug build only with the hook's `host.senders` uses it; signed only behind the signing gate, session-v1 R9.2 "Host senders and projects"): an X25519 `enc_key`, the only key a host could receive mail with. The host makes it in each verification ceremony, with each new `host_channel_key` (and, on a host paired earlier, at the first start of a debug build with the hook), vouches for it with `enc_sig` by its `host_key`, and the ceremony's one fresh confirmation, or a native manager's own, installs it with a `host_enc_key` entry; host senders' envelopes and results are sealed to it (II.4). A rotation keeps the previous key 24 h on the host's clock unless `retire_previous` retires it at once; a newer `add_host` or `remove_host` voids both; `atem unpair` deletes the file |
+| Host keys | Atem's `pairing/host_channel_key` (0600, plain, so a host whose cred agent is locked still uses it); `pairing/host_enc_key` beside it (made in the verification ceremony and kept with the pin, or at the start of a host that holds none, with `pairing/host_enc_generated`, the ids of the keys it made; host-work-v1 §11.5); on a Mac with a Secure Enclave, `pairing/enclave_key` (made and kept as `host_enc_key` is) | `host_channel_key` (Ed25519) is the `host_key` of the host's `add_host`, new at every verification (`atem pair`, a first pairing's or an existing pairing's); it signs channel acceptances, push hints (approval hints), seen records and route proofs and never encrypts. A host that was removed deletes it with its device keys (`credentials.md`, "A removed host"). `host_enc_key` (session-v1 R9.2, "The host encryption key") is an X25519 `enc_key`, the only key a host receives mail with. The host makes it in each verification ceremony, with each new `host_channel_key` (and at the start of a host that holds none), vouches for it with `enc_sig` by its `host_key`, and the ceremony's one fresh confirmation, or a native manager's own, installs it with a `host_enc_key` entry; host senders' envelopes and results are sealed to it (II.4). A rotation keeps the previous key 24 h on the host's clock unless `retire_previous` retires it at once; a newer `add_host` or `remove_host` voids both; `atem unpair` deletes the file. `enclave_key` is the blob of the key that proves this Mac (credentials.md, "The machine proof"): only its own Enclave opens it |
 
 Roles: `view` (see sessions/output), `control` (take the lease, type, submit;
 answer the agent's permission prompts without the lease, r8 §G), `manage` (add/remove devices).
@@ -87,12 +89,8 @@ Atem keeps its head durably, so it never goes back to an older list. There are
 no revocation acknowledgements.
 **Updated in step 4 (2026-11-13; delegated host-work IX.1 Q7):** Atem also
 fetches the log from its Station itself, over its one link (§R9.3, delegated
-host-work I.5.8), with the control feeds on: a host that opted in
-(`[host_senders] enabled = true`, since #227), or one in host-work-v1 §11's
-controls-only mode; a host that is off gets entries only from devices that
-connect. A debug build also fetches when its runtime was started with the
-debug-only hook that turns `host.delegated` on (`ATEM_TEST_HOST_FEATURES`),
-and debug builds also have a carriage test hook.
+host-work I.5.8), on every host with a pinned device list. Debug builds
+also have a carriage test hook.
 
 ### 3.5 Freshness and forks (user decision, 2026-10-19)
 
@@ -243,10 +241,6 @@ recovery took effect; it waits its own 24 hours:
   unchanged; nothing changes for Astation. (The `busy` refusal's
   `entry_hash` and `effective_at` are fields `recovery_pending` already
   carries, which the shared core reads on any error.)
-- **Downgrade.** An older build reads `membership.json` without its `held`
-  (an unknown field) and drops it at its next write: the host is then one
-  its own list doesn't hold, which fails closed, and is paired again
-  (`atem unpair`, then `atem pair`).
 
 Without the kit, a lost-everything account re-pairs each Atem host (`atem
 unpair`, `atem pair`), a new genesis and trust generation; account data and
@@ -260,7 +254,7 @@ encryption keys are kept as today.
 | Forward through the paired Mac | Phone stops working when the Mac sleeps; Mac becomes a single point of failure |
 | Pair every device with every Atem | Exactly what the user doesn't want; N×M ceremonies |
 | One shared account private key copied to all devices | Can't stay in Secure Enclave; a leak can't be revoked per device |
-| **Signed device list pinned at pairing (chosen, implemented)** | Pair once; add a device once; per-device revocation; relay is only storage |
+| **Signed device list pinned at pairing (chosen)** | Pair once; add a device once; per-device revocation; relay is only storage |
 
 ## 5. What changes on each side
 
@@ -271,24 +265,9 @@ connection. **Relay:** store and serve the log per account (append-only,
 reject non-chaining appends as a convenience — not trusted). **Atem:** verify
 the chain, pin at pairing, a durable head, apply suffixes before admission,
 the conflict rule and freeze message, applying the recovery-key entry like any entry, challenge/response in `hello`, roles → permissions, accept many attachments at
-once (built in r9; before it the runtime admitted only the paired Astation).
+once.
 
-## 6. Steps
-
-1. **Membership** (this proposal): log format, signatures, pairing pin,
-   add/remove, the suffix carried on every connection, the conflict rule and
-   freeze, re-pairing as the reset, the Recovery Kit as account recovery — plus shared fixtures (valid chain, conflict
-   by a removed key, conflict by a current manager, removed device, rollback,
-   recovery-key entry, wrong account).
-1b. **Approvals from chat/mobile:** prompt-bound `approval_request` /
-   `approval` submissions by any attachment with `control` (see question 3).
-2. **End-to-end channel:** ephemeral X25519 + device keys → session keys for
-   the atem-session channel over relay and direct; relay can no longer read
-   terminal or chat traffic.
-3. **Browser QR grants:** a native device signs `{browser key, target, scope,
-   expiry ≤ 1 h}`; the browser proves its key on connect; same checks.
-
-## 6a. Approvals in chat and on mobile (step 1b)
+## 6a. Approvals in chat and on mobile
 
 Since r8 (atem-session appendix §G) any attachment with `control` may answer the
 agent's permission prompts from the chat view or a phone, for the exact pending
@@ -414,8 +393,7 @@ approval requests. Notification delivery and lease ownership are independent:
 2. Atem asks the relay (over its authenticated link) to push it: a
    host-signed `push_hint` per
    member with `control`, tool and summary HPKE-sealed to its `enc_key`
-   (§R9.9). The clear r8 form (`push_approval`) was removed in v0.9.0
-   (#128). The relay delivers via **APNs (iOS) / FCM (Android)** to every
+   (§R9.9). The relay delivers via **APNs (iOS) / FCM (Android)** to every
    device on the account with `control`, online or not. Astation owns the push
    credentials, device token registration and the notification UI.
 3. The notification shows "Claude on Genie wants to run `npm test`" (tool +
@@ -472,7 +450,7 @@ terminal session with an app-server conversation.
    e2e-encryption.md "Unlock custody (#234)", agreed with Astation, #120
    7727695614; the home Astation's escrow is retired), and a
    manager that pairs and verifies hosts
-   (`atem pair`, `atem pair verify`, with its own biometric confirmation),
+   (`atem pair`, with its own biometric confirmation),
    signs device-list entries and makes Station binding proofs. A phone-only
    account can do everything a Mac-managed one can. Atem's protocol has no Mac
    dependency: pairing and verification also run over the relay. Only the
@@ -495,5 +473,4 @@ terminal session with an app-server conversation.
    prompt is still the one pending, then records the receipt. Delivery to the
    agent (to be verified per agent): preferably the agent's own structured
    permission hook (Claude Code's permission hook answering allow/deny), else the
-   exact keypress for that prompt. Built as its own step after membership (§6
-   step 1b).
+   exact keypress for that prompt.

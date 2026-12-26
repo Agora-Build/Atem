@@ -1,8 +1,9 @@
 //! The mailbox's two signed, sealed objects between hosts (delegated
-//! host-work design II.4.2, II.4.4, III.1): **`atem-envelope`**, which a host
-//! sender signs and seals to the receiving host (a request, a cancel or a
-//! complete), and **`atem-result`**, which the host that ran the work sends
-//! back (a status, a refusal or a result). They follow R9.9's push hint: a
+//! host-work design II.4.2, II.4.4, III.1; designs/messages-and-tasks.md
+//! §4.1): **`atem-envelope`**, which a host signs and seals to the receiving
+//! host (an item, or a decision about one), and **`atem-result`**, with
+//! which that host tells the sender the item's status there (a receipt,
+//! [`crate::session::items::Receipt`]). They follow R9.9's push hint: a
 //! signed body that names both hosts and the hash of the sealed part, with
 //! the sealed part (`enc`, `ct`) beside it.
 //!
@@ -11,14 +12,17 @@
 //!          "sender":{"host_id","host_trust_gen"},
 //!          "recipient":{"host_id","host_trust_gen","enc_kid"},
 //!          "id":…,"created_at":…,"expires_at":…,
-//!          "signed_at_head":{"seq","hash"},"sealed_hash":…},
+//!          "signed_at_head":{"seq","hash"},"sealed_hash":…,
+//!          "kind":…,"project_id":…},
 //!  "sig":…,"enc":…,"ct":…}
 //! ```
 //!
+//! A result's body has no `kind` and no `project_id`.
+//!
 //! - [`body`]: [`MailBody`] (the signed body and its strict reader),
 //!   [`MailFields`] (the body before the seal names its `sealed_hash`),
-//!   [`HostRef`], and the plaintexts that are sealed: [`EnvelopePlain`] and
-//!   [`ResultPlain`] (canonical JSON, read back exactly);
+//!   [`HostRef`], [`MailItem`], and the plaintext an envelope seals:
+//!   [`EnvelopePlain`] (canonical JSON, read back exactly);
 //! - [`seal`]: [`seal_envelope`] and [`seal_result`] (HPKE base mode with
 //!   R9.9's suite and empty AAD, `info` binding both hosts and the ids, then
 //!   Ed25519 by the sender's `host_key`), their inverse [`unseal_envelope`]
@@ -31,8 +35,8 @@
 //!   they judge from the host's device list, identity, keys and clock, and
 //!   return a verdict (open, pending, refused, refused-authenticated);
 //! - [`native`]: a third object, a native member's **`atem-native-envelope`**
-//!   (designs/offline-tasks.md §1): a phone's task, cancel, interrupt or
-//!   complete, signed by its device-list `auth_key` and sealed to a host for
+//!   (designs/offline-tasks.md §1): a phone's task, cancel or interrupt,
+//!   signed by its device-list `auth_key` and sealed to a host for
 //!   its native mailbox, with the receiver's checks
 //!   ([`open_native_envelope`]), the sender's `control` history
 //!   ([`native_standing`]) and the phone's recipient ([`native_recipient`]).
@@ -45,17 +49,14 @@
 //!
 //! [`body`], [`seal`] and [`verified`] build, seal, open and read: they judge
 //! nothing a receiver decides from its own state and clock (the sender's
-//! authorization, its generation and `signed_at_head`, the times, that the
-//! plaintext's ids equal the body's): those are [`receive`]'s checks (II.4.2
-//! steps 1 to 6). Step 7, the host-work checks of a message (route, project,
-//! ops, target), and what is stored, counted or delivered are the host's.
+//! authorization, its generation and `signed_at_head`, the times, what an
+//! item may hold): those are [`receive`]'s checks (II.4.2 steps 1 to 6).
+//! Which session an item goes to, and what is stored, counted or delivered,
+//! are the host's.
 //!
 //! **Bounds.** A signed body's `jcs` is at most 4,096 bytes (R9.1). What is
-//! sealed is bounded by [`MAX_PLAINTEXT_BYTES`] (240 KiB): a request's
-//! *Message* (a host sender's Message keeps host-work-v1 §5's bound, II.4.2)
-//! and the *whole plaintext* of every other envelope kind and of a result. A
-//! request's plaintext adds its 29-byte wrapper to the Message. The whole
-//! object, as it arrives, is at most [`MAX_MAIL_OBJECT_BYTES`] (512 KiB; owner
+//! sealed is at most [`MAX_PLAINTEXT_BYTES`] (240 KiB). The whole object, as
+//! it arrives, is at most [`MAX_MAIL_OBJECT_BYTES`] (512 KiB; owner
 //! decision 2026-11-07, choice 13): a sealed 240 KiB plaintext is about 330 KB
 //! after base64url, so every sealed object fits a mailbox call.
 //!
@@ -64,7 +65,6 @@
 //! `None`) and refuses an array holding one; reading refuses any `null`.
 use crate::canonical::{self, Numbers};
 use crate::error::Result;
-use crate::session::messages::MAX_MESSAGE_BYTES;
 use crate::signed::SignedObject;
 
 pub mod body;
@@ -78,7 +78,7 @@ mod test_support;
 pub mod verified;
 
 pub use body::{
-    EnvelopePlain, HostRef, MailBody, MailFields, MailKind, REFUSAL_CODES, ResultPlain,
+    EnvelopePlain, HostRef, ItemRequest, MailBody, MailFields, MailItem, MailKind, SealedTarget,
 };
 pub use mailbox::object_hash;
 #[cfg(feature = "test-vectors")]
@@ -91,7 +91,7 @@ pub use native::{
 };
 pub use receive::{
     AmongVerdict, EnvelopeVerdict, ExpectedResult, Recipient, ResultVerdict, accept_result,
-    accept_result_among, evidence_hash, open_envelope,
+    accept_result_among, cancelled, evidence_hash, open_envelope,
 };
 pub use reference::{
     CurrentHosts, MailboxTransition, Quota, Quotas, ReferenceMailbox, Reset, Usage,
@@ -101,13 +101,9 @@ pub use seal::{seal_envelope, seal_info, seal_result, unseal_envelope, unseal_re
 pub use seal::{seal_envelope_with_ikm, seal_result_with_ikm};
 pub use verified::{VerifiedMail, VerifiedNative};
 
-/// The bound on what is sealed: 240 KiB, host-work-v1 §5's Message bound,
-/// which the shared core keeps as its one. It applies to a request's
-/// *Message* (a host sender's Message keeps it, II.4.2, so a valid 240 KiB
-/// Message stays sendable; the request's plaintext adds its 29-byte wrapper)
-/// and to the *whole plaintext* of every other envelope kind and of a result.
-/// Every sealed object then fits [`MAX_MAIL_OBJECT_BYTES`].
-pub const MAX_PLAINTEXT_BYTES: usize = MAX_MESSAGE_BYTES;
+/// The bound on what is sealed, whatever the object: 240 KiB. Every sealed
+/// object then fits [`MAX_MAIL_OBJECT_BYTES`].
+pub const MAX_PLAINTEXT_BYTES: usize = 240 * 1024;
 
 /// One mailbox object's wire bytes are at most this long (II.4.2, "Size";
 /// owner decision 2026-11-07, choice 13). Checked before anything is parsed

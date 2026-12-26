@@ -6,6 +6,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 use tokio_tungstenite::tungstenite::Message;
@@ -84,6 +85,9 @@ pub struct FakeAstation {
     /// /api/…`) on Astation's own port goes, byte for byte, once a test
     /// set it ([`FakeAstation::forward_api`]): a fake HTTP Station.
     api: Arc<Mutex<Option<String>>>,
+    /// While clear, a new connection waits unanswered
+    /// ([`FakeAstation::reachable`]).
+    up: Arc<AtomicBool>,
 }
 
 /// A relay fake's refusal of every new host connection with
@@ -197,6 +201,13 @@ impl FakeAstation {
         *self.api.lock().unwrap() = Some(base.trim_start_matches("http://").to_string());
     }
 
+    /// Whether this fake can be reached from now on: while it can't, a new
+    /// connection gets no answer (a host whose network isn't up). Not a
+    /// relay fake ([`FakeAstation::start_relay`]).
+    pub fn reachable(&self, up: bool) {
+        self.up.store(up, Ordering::SeqCst);
+    }
+
     /// Astation's local link (`ASTATION_WS`, [`FakeAstation::url`]); also
     /// reached as a relay with no challenge ([`FakeAstation::relay_base`]).
     pub fn start() -> Self {
@@ -233,6 +244,8 @@ impl FakeAstation {
         let rooms = relay_rooms.then(|| relay_nonces.clone());
         let api: Arc<Mutex<Option<String>>> = Arc::default();
         let forward = api.clone();
+        let up = Arc::new(AtomicBool::new(true));
+        let reachable = up.clone();
         std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -248,6 +261,9 @@ impl FakeAstation {
                     let Ok((stream, _)) = listener.accept().await else {
                         return;
                     };
+                    while !reachable.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
                     // The Station's API over HTTP, when a test set where.
                     let to = forward.lock().unwrap().clone();
                     if let Some(to) = to
@@ -294,6 +310,7 @@ impl FakeAstation {
             relay: false,
             suspension: Suspension::default(),
             api,
+            up,
         }
     }
 
@@ -632,7 +649,7 @@ pub fn write_verified_pairing(config: &Path, account: &str, device: &str, trust_
 pub fn write_verified_trust(config: &Path, account: &str, device: &str) {
     let entry = json!({
         "device_id": device, "data_account": account, "sign_gen": 1,
-        "astation_sign_pub": "", "astation_enc_pub": "", "recovery_sign_pub": "",
+        "astation_sign_pub": "", "recovery_sign_pub": "",
         "device_pub": "", "device_sign_pub": "", "unlock_auth_pub": "",
         "safety_code": "",
     });
@@ -645,7 +662,7 @@ pub fn write_verified_trust(config: &Path, account: &str, device: &str) {
 }
 
 /// Writes `config`'s trust state with no Astation verified (the pairing
-/// left as it is): `atem pair verify` then runs its ceremony.
+/// left as it is): `atem pair` then runs its ceremony.
 pub fn write_unverified_trust(config: &Path) {
     std::fs::create_dir_all(super::profile::CredPaths::in_dir(config).dir).unwrap();
     std::fs::write(
@@ -710,7 +727,7 @@ pub fn write_encryption_mode(config: &Path, log: &mut super::r9log::TestLog, mod
 /// checks of the reveal (the host's encryption key and `enc_sig` among
 /// them), the device list grown with the host's `add_host` and, under the
 /// same confirmation, the `host_enc_key` of the revealed key at the next
-/// `seq` (unless the account's signing gate is closed), and the signed
+/// `seq` (`key_entry`), and the signed
 /// `deviceVerified` (the account has no key: no state, no grants).
 pub struct Ceremony {
     pub account: String,
@@ -796,7 +813,7 @@ impl Ceremony {
         reveal: &Value,
         key_entry: bool,
     ) -> Result<(Value, [u8; 32]), String> {
-        use atem_client::encoding::{b64u_decode, enc, u64_field};
+        use atem_client::encoding::{enc, u64_field};
         use base64::Engine;
         let commit = self.commit.clone().ok_or("no verifyCommit")?;
         let host_id = commit["device_id"].as_str().ok_or("device_id")?.to_owned();
@@ -808,26 +825,21 @@ impl Ceremony {
             &host_id,
             host_trust_gen,
         )?;
-        let key32 = |name: &str, b64u: bool| -> Result<[u8; 32], String> {
+        let key32 = |name: &str| -> Result<[u8; 32], String> {
             let text = reveal[name].as_str().ok_or(name.to_string())?;
-            let bytes = if b64u {
-                b64u_decode(text).map_err(|e| e.to_string())?
-            } else {
-                base64::engine::general_purpose::STANDARD
-                    .decode(text)
-                    .map_err(|e| e.to_string())?
-            };
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(text)
+                .map_err(|e| e.to_string())?;
             bytes.try_into().map_err(|_| format!("{name} length"))
         };
-        let host_pub = key32("host_channel_pub", true)?;
+        let host = super::r9log::revealed_host(reveal, &host_id, host_trust_gen)?;
         let commitment: [u8; 32] = base64::engine::general_purpose::STANDARD
             .decode(commit["commitment"].as_str().ok_or("commitment")?)
             .map_err(|e| e.to_string())?
             .try_into()
             .map_err(|_| "commitment length")?;
         // One confirmation: the add_host, then the host's key right after.
-        self.log
-            .add_host_pub_by(&self.signer, &host_id, host_trust_gen, &host_pub);
+        self.log.add_host_as(&self.signer, host);
         if key_entry {
             self.log.host_enc_key_entry_by(
                 &self.signer,
@@ -840,7 +852,7 @@ impl Ceremony {
         let transcript: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(enc(&[
             b"atem-verify-transcript-v1",
             &commitment,
-            &key32("nonce", false)?,
+            &key32("nonce")?,
             &self.nonce_s,
         ]))
         .into();
@@ -849,9 +861,9 @@ impl Ceremony {
             self.account.as_bytes(),
             &u64_field(1),
             host_id.as_bytes(),
-            &key32("device_pub", false)?,
-            &key32("device_sign_pub", false)?,
-            &key32("unlock_auth_pub", false)?,
+            &key32("device_pub")?,
+            &key32("device_sign_pub")?,
+            &key32("unlock_auth_pub")?,
             &transcript,
             &u64_field(1),
         ]);
@@ -1035,6 +1047,7 @@ impl FakeAstation {
                 relay: true,
                 suspension,
                 api: Arc::default(),
+                up: Arc::new(AtomicBool::new(true)),
             },
             relay,
         )

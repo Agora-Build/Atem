@@ -22,9 +22,9 @@
 //! A mailbox reads and writes only while the store is this identity's (the
 //! control feeds loaded for the committed device list and the host's
 //! identity, the receipt database healthy, a pinned list): another
-//! identity's store, kept while hosting is paused across a re-verify, takes
-//! nothing and owes nothing on this link. With a mailbox's feature off
-//! nothing of it runs: no table is made, no call goes.
+//! identity's store, not yet moved aside after a re-verify, takes nothing
+//! and owes nothing on this link. With a mailbox's feature off
+//! nothing of it runs: no call goes.
 use super::*;
 use crate::runtime::delegated::mailbox::{MAX_LIVE_DONES, MailboxClient, MailboxKind, PageCheck};
 use crate::runtime::delegated::mailbox_store::{self, Commit, Judge};
@@ -47,7 +47,6 @@ pub(super) fn log_limited(count: &AtomicU64, line: impl FnOnce() -> String) {
 
 /// Each mailbox's own count per kind of line (by [`slot`]), so one
 /// mailbox's lasting fault never spends the other's log lines.
-static UNPREPARED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 static UNREADABLE: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 static UNJUDGED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 static UNPRUNED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -76,9 +75,6 @@ const KINDS: [MailboxKind; 2] = [MailboxKind::Host, MailboxKind::Native];
 /// native mailbox's `work.native_mail`).
 #[derive(Debug, Default)]
 pub(super) struct MailState {
-    /// The identity whose store has the mailbox's tables
-    /// ([`HostBridge::mail_observe`]).
-    pub(super) prepared: Option<HostTarget>,
     /// The device-list head, the room freed (`mailbox_store::freed_in`) and
     /// the host keys' changes (`host_keys_changed`) the mailbox's waiting
     /// objects were last judged again at.
@@ -179,8 +175,7 @@ impl HostBridge {
     }
 
     /// Each running mailbox's store as committed, for its client (none:
-    /// not loaded, or a stored state of another identity, fail closed). A
-    /// mailbox's tables are made in this identity's store first.
+    /// not loaded, or a stored state of another identity, fail closed).
     pub(crate) fn mail_observe(&mut self) {
         for kind in KINDS {
             self.mail_observe_of(kind);
@@ -190,29 +185,6 @@ impl HostBridge {
     pub(crate) fn mail_observe_of(&mut self, kind: MailboxKind) {
         if self.station.is_none() {
             return;
-        }
-        if let Some((store, identity)) = self.mail_store()
-            && self.mail_state_prepared(kind) != Some(&identity.host)
-        {
-            let made = match kind {
-                // The sending host's outbox tables too (`remote_send`),
-                // admission's (`admit`) and the results back's
-                // (`results_back`).
-                MailboxKind::Host => mailbox_store::prepare(store)
-                    .and_then(|()| crate::runtime::delegated::remote_send::prepare(store))
-                    .and_then(|()| crate::runtime::delegated::admit::prepare(store))
-                    .and_then(|()| crate::runtime::delegated::results_back::prepare(store)),
-                MailboxKind::Native => native_mail_store::prepare(store),
-            };
-            match made {
-                Ok(()) => self.mail_state(kind).prepared = Some(identity.host),
-                Err(error) => log_limited(&UNPREPARED[slot(kind)], || {
-                    format!(
-                        "atem runtime: {}'s tables couldn't be made ({error:#})",
-                        noun(kind)
-                    )
-                }),
-            }
         }
         let observed =
             self.mail_store().and_then(|(store, identity)| {
@@ -231,14 +203,6 @@ impl HostBridge {
             });
         if let Some(station) = self.station.as_mut() {
             station.client_mut(kind).observe(observed);
-        }
-    }
-
-    /// The identity whose store has the mailbox `kind`'s tables.
-    fn mail_state_prepared(&self, kind: MailboxKind) -> Option<&HostTarget> {
-        match kind {
-            MailboxKind::Host => self.work.mail.prepared.as_ref(),
-            MailboxKind::Native => self.work.native_mail.prepared.as_ref(),
         }
     }
 
@@ -679,7 +643,6 @@ impl HostBridge {
             // can no longer come (review M1: here, never under an anchor).
             MailboxKind::Host => mailbox_store::prune(store, now_ms)
                 .and_then(|_| crate::runtime::delegated::admit::prune_stops(&store.db, now_ms))
-                .and_then(|_| crate::runtime::delegated::admit::prune_refusals(&store.db, now_ms))
                 .and_then(|_| {
                     crate::runtime::delegated::results_back::prune_replies(&store.db, now_ms)
                 })
@@ -857,9 +820,6 @@ impl HostBridge {
     /// a sync due asked; then the sending host's puts.
     pub(crate) fn mail_tick(&mut self, now_mono: u64) {
         for kind in KINDS {
-            // The tables made first (N1), then the waiting objects and
-            // pruning.
-            self.mail_observe_of(kind);
             self.mail_rejudge(kind);
             self.mail_prune(kind);
             self.mail_observe_of(kind);

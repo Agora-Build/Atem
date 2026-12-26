@@ -34,9 +34,7 @@
 //!    absent, `signer_unknown` (the host's list may be behind); an Ed25519
 //!    manager, `signer_not_p256`; removed, demoted or a service,
 //!    `signer_not_custodian`. A host with no list pinned has no judge, so
-//!    it accepts no grant: there is no home Astation's branch (owner
-//!    decision 2026-12-16: no legacy migration; every existing host pairs
-//!    again at the switch-over);
+//!    it accepts no grant, the home Astation's neither;
 //! 3. `bad_signature`: not 64 bytes, a high S, or not verifying with the
 //!    signer's `auth_key`;
 //! 4. `mismatch`: another `account` or `device_id` than the host's own, a
@@ -342,8 +340,7 @@ impl std::fmt::Display for GrantRefusal {
 impl std::error::Error for GrantRefusal {}
 
 /// Who judges a grant's signer (step 2): the host's committed device list.
-/// A host with no list pinned has no judge and accepts no grant (owner
-/// decision 2026-12-16: no home Astation's branch).
+/// A host with no list pinned has no judge and accepts no grant.
 #[derive(Debug, Clone, Copy)]
 pub struct Judge<'a>(&'a Membership);
 
@@ -607,7 +604,7 @@ fn recheck(
         ));
     }
     let held = require_held(list, Some(checked.held()), &request.device_id)?;
-    let verdict = release_verdict(request, held, now_ms, checked.mode())?;
+    let verdict = release_verdict(request, held, now_ms, checked.release())?;
     if verdict.confirmations() != checked.verdict().confirmations() {
         return Err(RequestRefusal::new(
             DeniedCode::CopyTooOld,

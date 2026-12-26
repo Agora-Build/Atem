@@ -1,12 +1,11 @@
-//! The CLI side of an Astation operation (`atem pair`, `atem pair verify`,
-//! `atem cred unlock|projects`): asks `atem runtime` (started on demand) to
-//! run it on its link, shows what it prints, answers its questions from the
-//! terminal (`/dev/tty`, never stdin) and ends with its result. It never opens a connection to Astation itself.
+//! The CLI side of an Astation operation (`atem pair`, `atem cred unlock`):
+//! asks `atem runtime` (started on demand) to run it on its link, shows what
+//! it prints, answers its questions from the terminal (`/dev/tty`, never
+//! stdin) and ends with its result. It never opens a connection to Astation
+//! itself.
 
 use super::client::RuntimeClient;
-use super::protocol::{
-    AnswerValue, AskKind, ClientMsg, OpKind, OpOptions, PrintLevel, RuntimeMsg, RuntimeStatus,
-};
+use super::protocol::{AnswerValue, ClientMsg, OpKind, PrintLevel, RuntimeMsg, RuntimeStatus};
 use crate::pair_verify::CodeAnswer;
 use anyhow::{Result, anyhow, bail};
 use std::time::Duration;
@@ -18,7 +17,7 @@ pub const NO_RUNTIME: &str =
 /// How the CLI shows an operation and answers its questions.
 pub(crate) trait CliUi {
     fn print(&mut self, level: PrintLevel, text: &str);
-    fn ask(&mut self, kind: AskKind, text: &str) -> impl std::future::Future<Output = AnswerValue>;
+    fn ask(&mut self, text: &str) -> impl std::future::Future<Output = AnswerValue>;
 }
 
 /// The terminal: output on stdout/stderr, answers from `/dev/tty`.
@@ -28,23 +27,20 @@ impl CliUi for Terminal {
     fn print(&mut self, level: PrintLevel, text: &str) {
         match level {
             PrintLevel::Info => println!("{text}"),
-            PrintLevel::Warn | PrintLevel::Error => eprintln!("{text}"),
+            PrintLevel::Warn => eprintln!("{text}"),
         }
     }
 
-    async fn ask(&mut self, kind: AskKind, text: &str) -> AnswerValue {
+    async fn ask(&mut self, text: &str) -> AnswerValue {
         let text = crate::memory::unlock::shown(text);
-        let answer = tokio::task::spawn_blocking(move || match kind {
-            AskKind::YesNo => {
-                match crate::pair_verify::prompt_yes_no(&format!("{text} Type y or n: ")) {
-                    CodeAnswer::Match => AnswerValue::Yes,
-                    CodeAnswer::Refused => AnswerValue::No,
-                    CodeAnswer::NoTerminal(detail) => AnswerValue::NoTerminal(detail),
-                    CodeAnswer::Unanswered(detail) => AnswerValue::Unanswered(detail),
-                    CodeAnswer::Interrupted => AnswerValue::Unanswered("interrupted".into()),
-                }
+        let answer = tokio::task::spawn_blocking(move || {
+            match crate::pair_verify::prompt_yes_no(&format!("{text} Type y or n: ")) {
+                CodeAnswer::Match => AnswerValue::Yes,
+                CodeAnswer::Refused => AnswerValue::No,
+                CodeAnswer::NoTerminal(detail) => AnswerValue::NoTerminal(detail),
+                CodeAnswer::Unanswered(detail) => AnswerValue::Unanswered(detail),
+                CodeAnswer::Interrupted => AnswerValue::Unanswered("interrupted".into()),
             }
-            AskKind::Text => text_answer(crate::pair_verify::prompt_text(&format!("{text} "))),
         })
         .await;
         answer.unwrap_or_else(|error| AnswerValue::Unanswered(error.to_string()))
@@ -60,46 +56,31 @@ impl CliUi for StderrTerminal {
         eprintln!("{text}");
     }
 
-    async fn ask(&mut self, kind: AskKind, text: &str) -> AnswerValue {
-        Terminal.ask(kind, text).await
-    }
-}
-
-/// A text answer read from the terminal (`prompt_text`): the line, or why
-/// there is none in the reader's own words.
-fn text_answer(read: Result<String, CodeAnswer>) -> AnswerValue {
-    match read {
-        Ok(line) => AnswerValue::Text(line),
-        Err(CodeAnswer::NoTerminal(detail)) => AnswerValue::NoTerminal(detail),
-        Err(CodeAnswer::Unanswered(detail)) => AnswerValue::Unanswered(detail),
-        // `prompt_text` gives none of these; no answer either way.
-        Err(CodeAnswer::Interrupted | CodeAnswer::Match | CodeAnswer::Refused) => {
-            AnswerValue::Unanswered("interrupted".into())
-        }
+    async fn ask(&mut self, text: &str) -> AnswerValue {
+        Terminal.ask(text).await
     }
 }
 
 /// Runs `kind` in this user's runtime (started if needed), on the terminal.
-pub async fn run(kind: OpKind, options: OpOptions) -> Result<()> {
+pub async fn run(kind: OpKind) -> Result<()> {
     let client = RuntimeClient::connect_or_start()
         .await
         .map_err(|error| anyhow!("{NO_RUNTIME}: {error:#}"))?;
-    run_with(client, kind, options, &mut Terminal).await
+    run_with(client, kind, &mut Terminal).await
 }
 
 /// [`run`], printing only on stderr (`StderrTerminal`).
-pub async fn run_on_stderr(kind: OpKind, options: OpOptions) -> Result<()> {
+pub async fn run_on_stderr(kind: OpKind) -> Result<()> {
     let client = RuntimeClient::connect_or_start()
         .await
         .map_err(|error| anyhow!("{NO_RUNTIME}: {error:#}"))?;
-    run_with(client, kind, options, &mut StderrTerminal).await
+    run_with(client, kind, &mut StderrTerminal).await
 }
 
 /// Runs `kind` through `client`, shown on `ui`; the operation's result.
 pub(crate) async fn run_with(
     mut client: RuntimeClient,
     kind: OpKind,
-    options: OpOptions,
     ui: &mut impl CliUi,
 ) -> Result<()> {
     let request_id = uuid::Uuid::new_v4().to_string();
@@ -107,7 +88,6 @@ pub(crate) async fn run_with(
         .send(&ClientMsg::AstationOp {
             request_id: request_id.clone(),
             kind,
-            options,
         })
         .await?;
     loop {
@@ -124,10 +104,9 @@ pub(crate) async fn run_with(
             Some(RuntimeMsg::Ask {
                 request_id: re,
                 question_id,
-                kind,
                 text,
             }) if re == request_id => {
-                let value = ui.ask(kind, &text).await;
+                let value = ui.ask(&text).await;
                 client
                     .send(&ClientMsg::Answer {
                         request_id: request_id.clone(),
@@ -313,27 +292,5 @@ mod tests {
         assert!(pending[2].contains("`atem status` shows when it completes"));
         // No status: the pending lines alone.
         assert_eq!(custody_lines(None, false).len(), 2);
-    }
-
-    /// A text answer read from the terminal: its line, or why there is none
-    /// in the reader's own words (Ctrl-D at `Continue? [y/N]` says the
-    /// terminal closed, never a debug form).
-    #[test]
-    fn a_text_answer_says_why_there_is_none_plainly() {
-        assert_eq!(text_answer(Ok("y".into())), AnswerValue::Text("y".into()));
-        assert_eq!(
-            text_answer(Err(CodeAnswer::NoTerminal("no tty".into()))),
-            AnswerValue::NoTerminal("no tty".into())
-        );
-        assert_eq!(
-            text_answer(Err(CodeAnswer::Unanswered(
-                "the terminal closed before you answered".into()
-            ))),
-            AnswerValue::Unanswered("the terminal closed before you answered".into())
-        );
-        assert_eq!(
-            text_answer(Err(CodeAnswer::Interrupted)),
-            AnswerValue::Unanswered("interrupted".into())
-        );
     }
 }

@@ -1,6 +1,5 @@
-// Unlock custody's plumbing in the bridge (#234, the custody plan's row 7;
-// in every build since the cutover, row 13), on the local rig: what runs on
-// a host with a pinned device list, and what doesn't without one.
+// Unlock custody's plumbing in the bridge (#234), on the local rig: what
+// runs on a host with a pinned device list, and what doesn't without one.
 // Included into the host-work bridge's local tests (`include!`), beside
 // the rig. The transport is the binary test's
 // (`tests/custody_plumbing_binary.rs`).
@@ -39,31 +38,28 @@ fn calls(sent: &mut crate::websocket_client::SentForTest) -> Vec<Value> {
 }
 
 /// The custody plan's rows 7 and 13: custody runs on a host with a pinned
-/// device list (`custody_runs`), and on no other
-/// (the rig's stand-in for a pinned list, with no list to seal for, runs
-/// none).
+/// device list (`custody_runs`), and on no other.
 #[test]
 fn custody_runs_with_a_pinned_list() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        assert!(rig.bridge.list_pinned(), "the stand-in");
+        rig.unpin();
         assert!(!rig.bridge.custody_runs(), "no list pinned");
         pin_phone_log(&mut rig, root);
         assert!(rig.bridge.custody_runs(), "a pinned list");
     });
 }
 
-/// The custody plan's row 7(b) (e2e-encryption.md "A rotation", "Build
-/// change"): the delegated clock `D` is built whenever custody runs: the
-/// host-work store opens for it with agent hosting off, and the clock
-/// writes its row, with no control table made. With no list pinned, no
-/// store opened with hosting off, no clock.
+/// The delegated clock `D` is built whenever custody runs
+/// (e2e-encryption.md "A rotation"): on a host with a pinned device list the
+/// host-work store opens and the clock writes its row. With no list pinned,
+/// no store is made and no clock built.
 #[test]
 fn the_delegated_clock_is_built_whenever_custody_runs() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        // A host with agent hosting off (no `runtime.toml` here) and no
-        // store open yet.
+        // No list pinned, and no store yet.
+        rig.unpin();
         let fresh = |rig: &mut LocalRig| {
             rig.bridge.work.store = None;
             rig.bridge.work.clock = None;
@@ -81,8 +77,8 @@ fn the_delegated_clock_is_built_whenever_custody_runs() {
         pin_phone_log(&mut rig, root);
         fresh(&mut rig);
         rig.bridge.work_config();
-        assert!(!rig.bridge.hosting_enabled());
-        assert!(rig.bridge.work.store.is_some(), "opened for custody");
+        assert!(rig.bridge.hosting_enabled());
+        assert!(rig.bridge.work.store.is_some(), "opened with the list");
         rig.bridge.ensure_clock();
         assert!(rig.bridge.work.clock.is_some(), "built for custody");
         rig.bridge.work.clock_due = Instant::now();
@@ -92,14 +88,6 @@ fn the_delegated_clock_is_built_whenever_custody_runs() {
             .query_row("SELECT count(*) FROM clock", [], |r| r.get(0))
             .unwrap();
         assert_eq!(rows, 1, "the clock's row");
-        let tables: i64 = db
-            .query_row(
-                "SELECT count(*) FROM sqlite_master WHERE name LIKE 'control%'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(tables, 0, "no control table with hosting off");
     });
 }
 
@@ -115,6 +103,7 @@ fn the_station_link_carries_custodys_puts() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let mut sent = rig.app.astation_client.capture_sent_for_test();
+        rig.unpin();
         rig.app.astation_routed = true;
         rig.app.astation_link_gen = 7;
         pass(&mut rig);
@@ -222,7 +211,8 @@ fn a_local_link_carries_no_station_link() {
 /// passes; once the host runs under the pin, the link comes up under the
 /// pin's identity, no identity reconnect is due (the old association's end
 /// would have read as the host's identity changing on its link), and one
-/// line says it is no longer withheld.
+/// line says it is no longer withheld. An access request of the earlier
+/// identity is offered to none of the new list's custodians.
 #[test]
 fn a_pin_opened_before_its_identity_withholds_the_station_link() {
     use crate::runtime::host_bridge::{BEFORE_OPEN, PIN_WITHHELD_SAID};
@@ -230,6 +220,7 @@ fn a_pin_opened_before_its_identity_withholds_the_station_link() {
     use crate::session_protocol::membership::{HostPin, MembershipHost};
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
+        rig.unpin();
         rig.app.astation_routed = true;
         rig.app.astation_link_gen = 7;
         rig.app.astation_client.socket_id_for_test(41);
@@ -255,6 +246,8 @@ fn a_pin_opened_before_its_identity_withholds_the_station_link() {
             &seed,
         )
         .unwrap();
+        rig.fresh_store();
+        kept::add(db(&rig), &made_at(host_now().wall_ms)).unwrap();
         let aside = root.join("membership.json.aside");
         std::fs::rename(&pairing.membership, &aside).unwrap();
         // The list lands after the reopen read the pin, before the open.
@@ -282,7 +275,13 @@ fn a_pin_opened_before_its_identity_withholds_the_station_link() {
             let station = rig.bridge.station.as_ref().expect("custody runs");
             assert!(station.link().is_none(), "withheld for the pin");
             assert_eq!(rig.app.identity_reconnect, None);
+            assert_eq!(rig.bridge.r9.episodes_delivered::<CredRequest>(), []);
         }
+        let id = uuid::Uuid::new_v4().to_string();
+        let answer = custodian(&mut rig, CredsRequest::Requests { id });
+        assert_eq!(answer["data"]["code"], "busy", "{answer}");
+        let asked = rig.bridge.cred_request(None, FISH.into(), WHY.into());
+        assert!(asked.is_err(), "it would go with the earlier store");
         let said = PIN_WITHHELD_SAID.with(|said| said.borrow().clone());
         assert_eq!(said.len(), 1, "once: {said:?}");
         assert!(
@@ -302,6 +301,7 @@ fn a_pin_opened_before_its_identity_withholds_the_station_link() {
             assert_eq!(link.map(|l| (l.link_gen, l.socket)), Some((7, 41)));
             assert_eq!(rig.app.identity_reconnect, None, "no identity move");
         }
+        assert!(open(&mut rig).is_empty(), "a store of its own");
         assert!(!rig.app.identity_reconnect_due(false, false));
         let said = PIN_WITHHELD_SAID.with(|said| said.borrow().clone());
         assert_eq!(said.len(), 2, "{said:?}");
@@ -372,13 +372,14 @@ fn an_answer_read_in_its_puts_deadline_pass_counts() {
     });
 }
 
-/// Row 7's review, M3: on a custody-only host (agent hosting off), a
-/// host-work store that can't be opened (here: not private) is said once
-/// (`custody_store_error`, runtime.log), not retried every pass but after
-/// [`CUSTODY_STORE_RETRY`], and the clock waits for it; once it opens, the
-/// clock is built and the error clears.
+/// Row 7's review, M3, on every host with a pinned device list (hosting
+/// on, custody running): a host-work store that can't be opened (here: not
+/// private) is said once with why (`store_retry`, runtime.log), not tried
+/// every pass but after [`STORE_RETRY`], and hosting and the delegated
+/// clock wait for it, with no fault recorded; once it opens, hosting is on,
+/// the clock is built and the reason clears. No restart is needed.
 #[test]
-fn a_custody_store_that_cant_open_is_said_and_retried_after_a_minute() {
+fn a_store_that_cant_open_on_a_pinned_host_is_said_and_retried_after_a_minute() {
     use std::os::unix::fs::PermissionsExt;
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
@@ -391,10 +392,13 @@ fn a_custody_store_that_cant_open_is_said_and_retried_after_a_minute() {
         rig.bridge.work.refresh = Instant::now();
         rig.bridge.work_config();
         assert!(rig.bridge.work.store.is_none());
-        let (error, retry) = rig.bridge.work.custody_store.clone().expect("said");
-        assert!(error.contains("not private"), "{error}");
-        assert!(retry >= Instant::now() + CUSTODY_STORE_RETRY - Duration::from_secs(5));
-        // Fixed, but not tried again before the minute is out.
+        assert!(!rig.bridge.work.error, "tried again, never a fault");
+        assert!(!rig.bridge.hosting_enabled(), "hosting waits for the store");
+        let (why, retry) = rig.bridge.work.store_retry.clone().expect("said");
+        assert!(why.contains("not private"), "{why}");
+        assert!(retry >= Instant::now() + STORE_RETRY - Duration::from_secs(5));
+        // Fixed, but not tried again before the minute is out: the pin
+        // doesn't open it at every pass either.
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
         rig.bridge.work.refresh = Instant::now();
         rig.bridge.work_config();
@@ -404,27 +408,29 @@ fn a_custody_store_that_cant_open_is_said_and_retried_after_a_minute() {
             rig.bridge.work.clock.is_none(),
             "the clock waits for the store"
         );
-        // The minute out: opened, the error cleared, the clock built.
-        rig.bridge.work.custody_store.as_mut().unwrap().1 = Instant::now();
+        // The minute out: opened, the reason cleared, hosting on, the
+        // clock built.
+        rig.bridge.work.store_retry.as_mut().unwrap().1 = Instant::now();
         rig.bridge.work.refresh = Instant::now();
         rig.bridge.work_config();
-        assert!(rig.bridge.work.store.is_some());
-        assert!(rig.bridge.work.custody_store.is_none());
+        assert!(rig.bridge.work.store.is_some(), "opened after the minute");
+        assert!(rig.bridge.work.store_retry.is_none());
+        assert!(!rig.bridge.work.error);
+        assert!(rig.bridge.hosting_enabled());
         rig.bridge.ensure_clock();
         assert!(rig.bridge.work.clock.is_some());
     });
 }
 
-/// Where custody doesn't run (no device list pinned), a store that exists
-/// and can't be opened with hosting off is held back a minute as custody's
-/// is (never tried every pass: a locked store would stall each one), and
-/// opens at the first look after it.
+/// Without a pinned device list, a store that exists and can't be opened
+/// is held back a minute the same way (never tried every pass: a locked
+/// store would stall each one), and opens at the first look after it.
 #[test]
-fn a_store_that_cant_open_without_custody_is_retried_after_a_minute() {
+fn a_store_that_cant_open_without_a_list_is_retried_after_a_minute() {
     use std::os::unix::fs::PermissionsExt;
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        rig.bridge.list_pinned_in_test = false;
+        rig.unpin();
         assert!(!rig.bridge.custody_runs());
         let file = root.join("runtime/host-work.sqlite");
         rig.bridge.work.store = None;
@@ -434,18 +440,19 @@ fn a_store_that_cant_open_without_custody_is_retried_after_a_minute() {
         rig.bridge.work_config();
         assert!(!rig.bridge.hosting_enabled());
         assert!(rig.bridge.work.store.is_none());
-        let (_, retry) = rig.bridge.work.custody_store.clone().expect("held back");
-        assert!(retry > Instant::now() + Duration::from_secs(50));
+        assert!(!rig.bridge.work.error, "tried again, never a fault");
+        let (_, retry) = rig.bridge.work.store_retry.clone().expect("held back");
+        assert!(retry > Instant::now() + STORE_RETRY - Duration::from_secs(10));
         // Readable again, but not looked at before the minute passed.
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
         rig.bridge.work.refresh = Instant::now();
         rig.bridge.work_config();
         assert!(rig.bridge.work.store.is_none(), "held back");
-        rig.bridge.work.custody_store.as_mut().unwrap().1 = Instant::now();
+        rig.bridge.work.store_retry.as_mut().unwrap().1 = Instant::now();
         rig.bridge.work.refresh = Instant::now();
         rig.bridge.work_config();
         assert!(rig.bridge.work.store.is_some(), "opened after the minute");
-        assert!(rig.bridge.work.custody_store.is_none());
+        assert!(rig.bridge.work.store_retry.is_none());
     });
 }
 
@@ -457,9 +464,9 @@ const OLD_KEY: [u8; 32] = [0x23; 32];
 
 /// The rig's host ("host" in "acct", `pin_phone_log`'s list: the Mac its
 /// one custodian) verified with this device's keys pinned and its custody
-/// state started (as every pairing since the cutover leaves it), its
-/// sealed file under `OLD_KID`, and an in-process cred agent unlocked with
-/// that file's key, given to the rotation driver.
+/// state started (as every pairing leaves it), its sealed file under
+/// `OLD_KID`, and an in-process cred agent unlocked with that file's key,
+/// given to the rotation driver.
 fn custody_agent(
     rig: &mut LocalRig,
     root: &Path,

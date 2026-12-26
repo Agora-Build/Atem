@@ -89,6 +89,7 @@ pub(super) fn pin_list_by(
         trust_gen,
         &seed,
         &key,
+        None,
     )
     .expect("the list pins");
     log

@@ -9,9 +9,8 @@
 //!
 //! - `host_route_ok` holds the link with no Astation, well past the old
 //!   10 s authentication deadline, for r9 only: a phone is admitted over
-//!   it, an r8 `hello` and an Astation operation are not served, and a
-//!   later Astation `auth_required` makes it an authenticated link, its
-//!   channels kept;
+//!   it, and a later Astation `auth_required` makes it an authenticated
+//!   link, its channels kept;
 //! - an `ok` that isn't for this link's proof (before the challenge,
 //!   another host, a head the host doesn't hold, a late one on a retried
 //!   link) is ignored and never holds the link;
@@ -90,7 +89,7 @@ impl Rig {
     }
 
     /// [`Rig::start`]; `verified: false`: paired, device not verified yet
-    /// (`atem pair verify` then runs as an Astation operation).
+    /// (`atem pair` then runs its verification as an Astation operation).
     fn start_with(verified: bool, held: bool, plan: fn(u64, Value) -> Reply) -> Rig {
         Self::start_full(verified, held, true, AuthReply::Authenticated, plan)
     }
@@ -356,15 +355,31 @@ fn denied_after_auth_required_keeps_the_route(plan: fn(u64, Value) -> Reply) {
         plan,
     );
     rig.proof(1, Duration::from_secs(20));
+    // The line's last words: the runtime writes it in pieces.
     within("the denial to be logged", || {
-        rig.runtime_log()
-            .contains("Astation didn't authenticate the routed relay link")
+        rig.runtime_log().contains("the link stays routed for r9")
     });
     let log = rig.runtime_log();
     assert!(log.contains("host_route ok at head"), "{log}");
     assert!(log.contains("relay route held (no Astation)"), "{log}");
     assert!(log.contains("expired or was refused"), "{log}");
-    assert!(rig.status().contains("r9 routed (no Astation)"));
+    // The runtime started a second ago and is still making its stores:
+    // `atem status` gives it 500 ms to answer and says `unknown` otherwise,
+    // so the status is read again for a while, and shown if it never says
+    // the link is routed.
+    let mut status = rig.status();
+    for _ in 0..20 {
+        if status.contains("r9 routed (no Astation)") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+        status = rig.status();
+    }
+    assert!(
+        status.contains("r9 routed (no Astation)"),
+        "{status}\n{}",
+        rig.runtime_log()
+    );
     let mut router = Router::on(&rig.relay, 1);
     let phone = Identity::native("dev-phone", auth("dev-phone"));
     let mut attached = router
@@ -513,8 +528,7 @@ fn a_held_host_is_reconciled_over_carrier_a() {
 }
 
 /// (a), (d): routed with no Astation, held three times past the old
-/// deadline while a phone is admitted over it; r8 and an Astation
-/// operation are not served; Astation's later `auth_required` upgrades it,
+/// deadline while a phone is admitted over it; Astation's later `auth_required` upgrades it,
 /// and the phone's channel stays (session-v1 R9.7a item 6 as amended:
 /// Atem's amendment at Astation's request, #120 7669966860).
 #[test]
@@ -540,16 +554,6 @@ fn a_routed_host_is_held_for_r9_only_until_astation_authenticates_it() {
     let mut attached = router
         .connect("ph1", &rig.log, HOST, &phone)
         .unwrap_or_else(|e| panic!("{e:?}"));
-    // An r8 hello is not served on it.
-    router.send_raw(
-        json!({"type": "session", "data": {"v": 1, "op": "hello", "id": "r8-hello",
-                                          "revision": 8}})
-        .to_string(),
-    );
-    let until = Instant::now() + Duration::from_millis(1_500);
-    while let Some(v) = router.other_within(until.saturating_duration_since(Instant::now())) {
-        assert_ne!(v["type"], "session", "an r8 reply on the routed link: {v}");
-    }
     // Astation authenticates the same link later (granting a new session,
     // as on a connect): it becomes Astation's and the session is saved.
     // The host's identity is unchanged, so the channel opened while it was
@@ -597,9 +601,9 @@ fn a_denied_astation_authentication_keeps_the_routed_link() {
         .unwrap_or_else(|e| panic!("{e:?}"));
     *rig.relay.auth.lock().unwrap() = AuthReply::Deny("session revoked".into());
     rig.relay.send(1, auth_required("relay").to_string());
+    // The line's last words: the runtime writes it in pieces.
     within("the denial to be logged", || {
-        rig.runtime_log()
-            .contains("Astation didn't authenticate the routed relay link")
+        rig.runtime_log().contains("the link stays routed for r9")
     });
     let log = rig.runtime_log();
     assert!(log.contains("expired or was refused"), "{log}");
@@ -614,7 +618,7 @@ fn a_denied_astation_authentication_keeps_the_routed_link() {
     assert!(rig.status().contains("r9 routed (no Astation)"));
     // An Astation operation gets the advice at once (no 15 s wait).
     let started = Instant::now();
-    let (out, err, ok) = rig.sandbox.atem(&["pair", "verify"]);
+    let (out, err, ok) = rig.sandbox.atem(&["pair"]);
     let text = format!("{out}{err}");
     assert!(!ok, "{text}");
     assert!(text.contains("expired or was refused"), "{text}");
@@ -789,7 +793,7 @@ fn a_refusal_before_the_proof_is_ignored() {
 }
 
 /// Route acknowledgement only carries r9: an Astation operation (`atem
-/// pair verify` on a device not verified yet) never runs on a routed link;
+/// pair` on a device not verified yet) never runs on a routed link;
 /// it waits for an Astation link and fails, and the routed link stays.
 #[test]
 fn an_astation_operation_is_refused_on_a_routed_link() {
@@ -798,7 +802,7 @@ fn an_astation_operation_is_refused_on_a_routed_link() {
     within("the route to be held", || {
         rig.runtime_log().contains("relay route held (no Astation)")
     });
-    let (out, err, ok) = rig.sandbox.atem(&["pair", "verify"]);
+    let (out, err, ok) = rig.sandbox.atem(&["pair"]);
     let text = format!("{out}{err}");
     assert!(!ok, "{text}");
     assert!(text.contains("isn't connected to Astation"), "{text}");
@@ -926,12 +930,14 @@ fn a_503_at_the_upgrade_is_retried_soon_once() {
         .lines()
         .filter_map(|line| {
             // A line starts with its UTC time.
-            line.split_once(' ')?.1.strip_prefix(
-                "atem runtime: relay: HTTP 503 at the WebSocket upgrade; next try in ",
-            )?
-            .strip_suffix(" ms")?
-            .parse()
-            .ok()
+            line.split_once(' ')?
+                .1
+                .strip_prefix(
+                    "atem runtime: relay: HTTP 503 at the WebSocket upgrade; next try in ",
+                )?
+                .strip_suffix(" ms")?
+                .parse()
+                .ok()
         })
         .collect();
     assert!(
@@ -1081,7 +1087,7 @@ fn a_host_pinned_over_carrier_a_reconnects_once_to_prove_its_route() {
     rig.reconnected_to_prove();
 }
 
-/// Task 12 (b): a running Astation operation (`atem pair verify` waiting
+/// Task 12 (b): a running Astation operation (`atem pair`'s verification waiting
 /// for Astation's keys) delays the reconnect after a pin until it ends.
 #[test]
 fn a_running_astation_operation_delays_the_reconnect() {
@@ -1094,7 +1100,7 @@ fn a_running_astation_operation_delays_the_reconnect() {
     );
     let _router = Router::new(&rig.relay);
     let mut verify = Command::new(env!("CARGO_BIN_EXE_atem"))
-        .args(["pair", "verify"])
+        .args(["pair"])
         .env_clear()
         .envs(rig.sandbox.env())
         .current_dir(&rig.sandbox.home)
@@ -1132,7 +1138,9 @@ fn a_running_astation_operation_delays_the_reconnect() {
 /// host connects only through the relay; Astation dropped its local Station
 /// proxy): a local (loopback) Astation link that connected before its host
 /// pinned a list is dropped once the list is pinned, and the host
-/// reconnects through the relay, once (no local reconnect for the route).
+/// reconnects through the relay, once (no local reconnect for the route);
+/// once more only when its first relay link came up before the list
+/// opened and so proved no route.
 #[test]
 fn a_local_link_gives_way_to_the_relay_once_for_a_pin() {
     let sandbox = Sandbox::new();
@@ -1189,7 +1197,20 @@ fn a_local_link_gives_way_to_the_relay_once_for_a_pin() {
     let text = runtime_log();
     let _ = runtime.kill();
     let _ = runtime.wait();
-    assert_eq!(reconnected.len(), 1, "once: {reconnected:?}\n{text}");
+    // A pass that read the pin while `write_pin` was still writing it (its
+    // key there, the list not yet) takes the host as paired with a list
+    // that doesn't open: the local link gives way at once, and the relay
+    // link that follows can't answer its challenge. Once the list opens,
+    // the runtime reconnects that relay link, once, to prove its route.
+    let unanswered = text.contains("r9: host_challenge not answered: device list failed");
+    let links = if unanswered { 2 } else { 1 };
+    assert_eq!(reconnected.len(), links, "once: {reconnected:?}\n{text}");
+    assert_eq!(
+        text.matches("r9: relay link reconnecting to prove its route")
+            .count(),
+        links - 1,
+        "{text}"
+    );
     assert!(astation.sender().ended(local), "the local link dropped");
 }
 

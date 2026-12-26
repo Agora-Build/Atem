@@ -4,9 +4,7 @@
 //! A profile is paired with at most one Astation. Its record holds the
 //! Astation id, the pairing binding once `atem pair` created it, and the
 //! session Astation granted (its id and token prove this device at each
-//! connect). It holds no Agora login: the Agora tools use the user's own
-//! `atem login` (`credentialSync` retired, owner decision 2026-12-12, #234
-//! item 3).
+//! connect).
 //!
 //! Every pairing gets a binding: a random id, made in the next host trust
 //! generation. `atem unpair` commits the next generation *before* it removes
@@ -14,14 +12,11 @@
 //! (a binding of an older generation than `trust_gen` is no binding). The
 //! generation never decreases or repeats; it survives unpairing. A floor
 //! copy lives in `cred/trust_gen_floor`, beside the device id Astation keys
-//! its own floor by. The generation is the highest of the two files, the
-//! record's binding and the legacy `pairing.json` (where it lived until
-//! v0.7.1; moving here restarted it at 1, below generations Astation had
-//! already accepted), so losing `pairing/` or either file never lowers it.
+//! its own floor by. The generation is the highest of the two files and the
+//! record's binding, so losing `pairing/` or either file never lowers it.
 //! An unreadable one fails closed; its error says how to recover (`damaged`).
 //! A new generation goes to the floor copy first; a file found below the
-//! generation is raised to it under the lock (`capture`); `pairing.json` is
-//! only read, never written or removed.
+//! generation is raised to it under the lock (`capture`).
 //!
 //! Asynchronous Astation work (authentication, re-authentication,
 //! verification, unlock, credential reports) captures the state when it starts (`Captured`) and applies
@@ -32,9 +27,9 @@ use crate::records::{BindingRecord, PairingRecord, SavedSession};
 use anyhow::{Context, Result, anyhow, bail};
 use std::sync::Arc;
 
-use crate::credentials::now_secs;
 use crate::memory::cred_agent::{CredAgentApi, Reply, Request};
 use crate::memory::trust::{TrustLock, TrustStore};
+use crate::memory::unlock::now_secs;
 use crate::paths::PairingPaths;
 use crate::profile::Sources;
 
@@ -133,13 +128,9 @@ impl PairingRecord {
 /// The file at `path`, never through a symlink.
 fn read_no_follow(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
     let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
+    options.read(true).custom_flags(libc::O_NOFOLLOW);
     let mut raw = Vec::new();
     options.open(path)?.read_to_end(&mut raw)?;
     Ok(raw)
@@ -148,8 +139,8 @@ fn read_no_follow(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
 /// Removes the record (nothing when there is none).
 fn remove_record(paths: &PairingPaths) -> Result<()> {
     match std::fs::remove_file(&paths.station_route) {
-        Ok(()) => {},
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
     match std::fs::remove_file(&paths.record) {
@@ -209,40 +200,6 @@ fn write_gen_file(path: &std::path::Path, generation: u64) -> Result<()> {
     crate::memory::crypto::write_private(path, format!("{generation}\n").as_bytes())
 }
 
-/// The legacy `pairing.json` (until v0.7.1), exactly as that version wrote
-/// it.
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-#[allow(dead_code)] // Parsed to check the shape; only the generation is used.
-struct LegacyPairing {
-    version: u8,
-    host_trust_gen: u64,
-    #[serde(default)]
-    binding_id: Option<String>,
-    #[serde(default)]
-    astation_id: Option<String>,
-    #[serde(default)]
-    created_at: Option<u64>,
-}
-
-/// The legacy `pairing.json`'s generation (0 without the file); an error
-/// when it can't be read or isn't that file's version 1.
-fn read_legacy_gen(path: &std::path::Path) -> Result<u64> {
-    let Some(raw) = read_optional(path)? else {
-        return Ok(0);
-    };
-    let legacy: LegacyPairing = serde_json::from_slice(&raw)
-        .with_context(|| format!("{} is unreadable", path.display()))?;
-    if legacy.version != 1 {
-        bail!(
-            "{} is unreadable (version {})",
-            path.display(),
-            legacy.version
-        );
-    }
-    Ok(legacy.host_trust_gen)
-}
-
 /// `error` (reading the generation file at `path`) with what to do about it.
 /// Both copies are written before a generation is used, so with the other
 /// one readable (`copy`) the damaged one can go: the next capture rebuilds
@@ -271,11 +228,10 @@ fn damaged(
 }
 
 /// What the profile holds of the generation: `pairing/trust_gen`, the floor
-/// copy `cred/trust_gen_floor`, the legacy `pairing.json` and the record.
+/// copy `cred/trust_gen_floor` and the record.
 struct Generations {
     file: u64,
     floor: u64,
-    legacy: u64,
     record: Option<PairingRecord>,
 }
 
@@ -293,22 +249,15 @@ impl Generations {
     fn files(src: &Sources) -> Result<Self> {
         let file_path = &src.paths.pairing.trust_gen;
         let floor_path = &src.paths.cred.trust_gen_floor;
-        let legacy_path = &src.paths.legacy_pairing;
-        match (
-            read_gen_file(file_path),
-            read_gen_file(floor_path),
-            read_legacy_gen(legacy_path),
-        ) {
-            (Ok(file), Ok(floor), Ok(legacy)) => Ok(Self {
+        match (read_gen_file(file_path), read_gen_file(floor_path)) {
+            (Ok(file), Ok(floor)) => Ok(Self {
                 file,
                 floor,
-                legacy,
                 record: None,
             }),
-            (Err(error), Ok(floor), _) => Err(damaged(error, file_path, Some((floor_path, floor)))),
-            (Ok(file), Err(error), _) => Err(damaged(error, floor_path, Some((file_path, file)))),
-            (Err(error), Err(_), _) => Err(damaged(error, file_path, None)),
-            (Ok(_), Ok(_), Err(error)) => Err(damaged(error, legacy_path, None)),
+            (Err(error), Ok(floor)) => Err(damaged(error, file_path, Some((floor_path, floor)))),
+            (Ok(file), Err(error)) => Err(damaged(error, floor_path, Some((file_path, file)))),
+            (Err(error), Err(_)) => Err(damaged(error, file_path, None)),
         }
     }
 
@@ -320,7 +269,7 @@ impl Generations {
             .as_ref()
             .and_then(|record| record.binding.as_ref())
             .map_or(0, |binding| binding.host_trust_gen);
-        self.file.max(self.floor).max(self.legacy).max(bound)
+        self.file.max(self.floor).max(bound)
     }
 
     fn state(self) -> TrustState {
@@ -450,15 +399,15 @@ pub enum LeftoversRemoved {
     Nothing,
     /// r9 device-list files (and with them any host encryption key).
     DeviceList,
-    /// Only a host encryption key and its record, which grant nothing
-    /// without a device list (an older build's unpair left them).
+    /// Only a host encryption key or its record, which grant nothing
+    /// without a device list (a verification that was taken back).
     HostEncKey,
 }
 
 /// `atem unpair` on a profile that isn't paired but still holds r9
 /// device-list files (an unpair that stopped midway), or only a host
-/// encryption key and its record (an older build's unpair, which doesn't
-/// know them, left them): removes them, under `trust_gen.lock`.
+/// encryption key or its record (a verification that was taken back):
+/// removes them, under `trust_gen.lock`.
 pub fn remove_device_list_leftovers(src: &Sources) -> Result<LeftoversRemoved> {
     use crate::session_protocol::membership;
     let _lock = lock(src)?;
@@ -510,7 +459,8 @@ pub fn bind_new(src: &Sources, expected: &TrustState, astation_id: &str) -> Resu
     })
 }
 
-/// `atem pair verify`: every verification ceremony reveals a fresh
+/// The verification of an existing pairing (`atem pair` on a paired
+/// host): every verification ceremony reveals a fresh
 /// `host_channel_key`, so it runs under a new binding in the next trust
 /// generation (a host binding change, §R9.2): an `add_host` a previous,
 /// aborted ceremony may have had signed names a key this host never kept,
@@ -811,7 +761,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// `atem pair verify`'s rebind: the next generation, durable, the
+    /// A new verification's rebind: the next generation, durable, the
     /// pairing and its session kept; refused (nothing written) when the
     /// pairing moved meanwhile, for another Astation or with no record.
     #[test]
@@ -922,7 +872,6 @@ pub(crate) mod tests {
         let raw = std::fs::read(&paths.record).unwrap();
         assert!(!String::from_utf8_lossy(&raw).contains("astation-1"));
         assert_eq!(std::fs::read_to_string(&paths.trust_gen).unwrap(), "1\n");
-        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             for path in [&paths.record, &paths.trust_gen] {
@@ -1255,12 +1204,11 @@ pub(crate) mod tests {
         assert!(!crate::runtime::state_dir(r8.path()).exists());
     }
 
-    /// An older build's `atem unpair` (which doesn't know the host
-    /// encryption key's files) left them on a profile that is now unpaired:
-    /// they are no device-list leftover (the profile opens as no list), but
-    /// `atem unpair` still removes them, and says it removed only them.
+    /// The host encryption key's files on a profile that isn't paired: they
+    /// are no device-list leftover (the profile opens as no list), but `atem
+    /// unpair` still removes them, and says it removed only them.
     #[test]
-    fn unpair_removes_a_host_encryption_key_an_older_unpair_left() {
+    fn unpair_removes_a_host_encryption_key_without_a_device_list() {
         let dir = tempfile::tempdir().unwrap();
         let src = Sources::in_dir(dir.path());
         let paths = &src.paths.pairing;
@@ -1358,15 +1306,6 @@ pub(crate) mod tests {
             error.contains("restore") && !error.contains("mv "),
             "{error}"
         );
-        // The legacy pairing.json has no copy either.
-        crate::paths::write_test_file(file, b"7\n");
-        crate::paths::write_test_file(floor, b"7\n");
-        std::fs::write(&src.paths.legacy_pairing, b"not json").unwrap();
-        let error = format!("{:#}", load(&src).unwrap_err());
-        assert!(
-            error.contains("restore") && error.contains("pairing.json"),
-            "{error}"
-        );
     }
 
     #[test]
@@ -1381,71 +1320,6 @@ pub(crate) mod tests {
         record.session = Some(session);
         assert!(record.session_expired());
         assert!(record.session_for("astation-1").is_none());
-    }
-
-    /// Writes, at `dir`, the `pairing.enc` an earlier build wrote for a
-    /// pairing with `astation_id` (bound, with a session) that Astation
-    /// shared a fresh login with (`credentialSync`, retired: #234 item 3):
-    /// the retired `shared`, `save_credentials` and `disconnected_at`.
-    pub(crate) fn write_with_retired_shared_login(dir: &std::path::Path, astation_id: &str) {
-        let paths = crate::paths::ProfilePaths::in_dir(dir).pairing;
-        let old = serde_json::json!({
-            "astation_id": astation_id,
-            "binding": {"binding_id": "binding-1", "host_trust_gen": 1, "created_at": 1},
-            "session": {
-                "session_id": "session-1",
-                "token": "token-1",
-                "hostname": "host",
-                "last_activity": now_secs(),
-            },
-            "shared": {
-                "issuer": "sso2.agora.io",
-                "subject": "shared-login",
-                "tokens": {
-                    "access_token": "shared-access",
-                    "refresh_token": "shared-refresh",
-                    "expires_at": now_secs() + 3600,
-                },
-                "connections": {},
-            },
-            "save_credentials": true,
-            "disconnected_at": null,
-        });
-        let sealed =
-            crate::machine_key::encrypt(crate::machine_key::PAIRING, old.to_string().as_bytes())
-                .unwrap();
-        crate::memory::crypto::write_private(&paths.record, &sealed).unwrap();
-        write_gen_file(&paths.trust_gen, 1).unwrap();
-    }
-
-    /// A `pairing.enc` an earlier build wrote with the login Astation used
-    /// to share still loads, its pairing intact; the next save leaves the
-    /// retired fields out.
-    #[test]
-    fn a_record_with_the_retired_shared_login_still_loads() {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = crate::paths::ProfilePaths::in_dir(dir.path()).pairing;
-        write_with_retired_shared_login(dir.path(), "astation-1");
-        let record = PairingRecord::load(&paths).unwrap().unwrap();
-        assert_eq!(record.astation_id, "astation-1");
-        assert_eq!(record.binding.as_ref().unwrap().binding_id, "binding-1");
-        assert_eq!(record.session_for("astation-1").unwrap().token, "token-1");
-        // Still the current pairing, bound in generation 1.
-        let src = Sources::in_dir(dir.path());
-        let state = load(&src).unwrap();
-        assert_eq!(state.host_trust_gen, 1);
-        assert_eq!(state.binding.unwrap().binding_id, "binding-1");
-        record.save(&paths).unwrap();
-        let plain = crate::machine_key::decrypt(
-            crate::machine_key::PAIRING,
-            &std::fs::read(&paths.record).unwrap(),
-        )
-        .unwrap();
-        let saved: serde_json::Value = serde_json::from_slice(&plain).unwrap();
-        for retired in ["shared", "save_credentials", "disconnected_at"] {
-            assert!(saved.get(retired).is_none(), "{retired} written again");
-        }
-        assert_eq!(PairingRecord::load(&paths).unwrap().unwrap(), record);
     }
 
     /// Fails every request it gets.
@@ -1558,7 +1432,6 @@ pub(crate) mod tests {
     #[test]
     fn a_profile_without_a_floor_copy_gets_one_at_the_first_capture() {
         let dir = tempfile::tempdir().unwrap();
-        // An existing profile: written before the floor copy existed.
         write_bound(dir.path(), "astation-1", 4, "binding-4", ("s", "t"));
         let src = Sources::in_dir(dir.path());
         assert!(!src.paths.cred.trust_gen_floor.exists());
@@ -1576,93 +1449,6 @@ pub(crate) mod tests {
         assert_eq!((floor(&src), file(&src)), (9, 9));
         // The old binding (4) is no longer current.
         assert!(load(&src).unwrap().binding.is_none());
-    }
-
-    const LEGACY_6: &[u8] = br#"{
-  "version": 1,
-  "host_trust_gen": 6,
-  "binding_id": "legacy-binding",
-  "astation_id": "astation-1",
-  "created_at": 1
-}"#;
-
-    /// Astation's #91: a profile upgraded across the move to `pairing/`.
-    #[test]
-    fn the_legacy_pairing_json_is_a_floor_the_generation_never_goes_below() {
-        let dir = tempfile::tempdir().unwrap();
-        let src = Sources::in_dir(dir.path());
-        std::fs::write(&src.paths.legacy_pairing, LEGACY_6).unwrap();
-        write_bound(dir.path(), "astation-1", 3, "binding-3", ("s", "t"));
-        let state = load(&src).unwrap();
-        assert_eq!(state.host_trust_gen, 6);
-        assert!(state.binding.is_none(), "the binding at 3 is not current");
-        let before = capture(&src).unwrap();
-        assert_eq!(before, state);
-        assert_eq!((floor(&src), file(&src)), (6, 6), "raised at the capture");
-        assert_eq!(
-            std::fs::read(&src.paths.legacy_pairing).unwrap(),
-            LEGACY_6,
-            "kept as is"
-        );
-        // `atem pair` replaces the stale binding above everything seen.
-        let after = bind_new(&src, &before, "astation-1").unwrap();
-        assert_eq!(after.host_trust_gen, 7);
-        assert_eq!(load(&src).unwrap(), after);
-        let mut issued = vec![after.host_trust_gen];
-        for _ in 0..2 {
-            issued.push(unpair(&src).unwrap());
-            let before = capture(&src).unwrap();
-            paired_record("astation-1")
-                .save(&src.paths.pairing)
-                .unwrap();
-            issued.push(
-                bind_new(&src, &before, "astation-1")
-                    .unwrap()
-                    .host_trust_gen,
-            );
-        }
-        assert_eq!(issued, [7, 8, 9, 10, 11]);
-        // Without `pairing/`, the floor copy holds.
-        std::fs::remove_dir_all(dir.path().join("pairing")).unwrap();
-        assert_eq!(capture(&src).unwrap().host_trust_gen, 11);
-        assert_eq!(unpair(&src).unwrap(), 12);
-    }
-
-    #[test]
-    fn an_unreadable_legacy_pairing_json_fails_closed() {
-        for contents in [
-            &b"not json"[..],
-            br#"{"version":2,"host_trust_gen":6}"#,
-            br#"{"version":1,"host_trust_gen":6,"extra":1}"#,
-            br#"{"version":1}"#,
-        ] {
-            let dir = tempfile::tempdir().unwrap();
-            let src = Sources::in_dir(dir.path());
-            std::fs::write(&src.paths.legacy_pairing, contents).unwrap();
-            assert!(load(&src).is_err());
-            assert!(capture(&src).is_err());
-            assert!(unpair(&src).is_err());
-            assert!(
-                bind_new(
-                    &src,
-                    &load(&src).unwrap_or(TrustState {
-                        host_trust_gen: 0,
-                        binding: None,
-                    }),
-                    "astation-1"
-                )
-                .is_err()
-            );
-        }
-        #[cfg(unix)]
-        {
-            let dir = tempfile::tempdir().unwrap();
-            let src = Sources::in_dir(dir.path());
-            let target = dir.path().join("elsewhere.json");
-            std::fs::write(&target, LEGACY_6).unwrap();
-            std::os::unix::fs::symlink(&target, &src.paths.legacy_pairing).unwrap();
-            assert!(load(&src).is_err(), "never through a symlink");
-        }
     }
 
     #[test]

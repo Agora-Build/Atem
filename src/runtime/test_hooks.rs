@@ -13,6 +13,8 @@
 //!     check, until it is removed;
 //!   - `<dir>/hold_approvals` exists: the worker's approvals pass (reading
 //!     requests, hooks that ended) is skipped until it is removed;
+//!   - `<dir>/hold_record` exists: the worker, its agent started, writes no
+//!     record and says no `hello` until it is removed;
 //!   - `<dir>/fail_next_enqueue`: the next paste (a dispatched prompt) is
 //!     refused before anything is queued;
 //!   - `<dir>/fail_next_partial`: the next paste writes the first half of
@@ -67,11 +69,17 @@
 //!   verification, in place of 60 s
 //!   (`op_client::CUSTODY_WAIT`; the custody plan's row 12), so the binary
 //!   test of its "custody pending" path is short.
-//! - `ATEM_TEST_CRED_STATION=<file>`, read by `atem cred get|list`: the
-//!   Station's credentials API answered from `<file>` (`creds::station::
-//!   FileStation`, its requests appended to `<file>.fetches`), since that
-//!   API has no agreed HTTP wire yet (`creds::station::API_PENDING`); the
-//!   binary tests run the vectors' reads through it.
+//! - `<profile>/test_fingerprint`, a file the tests' sandbox writes, not a
+//!   variable (a client never passes those to a runtime it starts): the
+//!   machine proof is a fingerprint whatever hardware the machine has
+//!   (`machine_proof`). Debug builds only: a release build doesn't read it,
+//!   and a binary test that pairs (they run on Linux only) then tries
+//!   `/dev/tpmrm0`, which gives a fingerprint where the user can't open it.
+//!   Unit tests use no hardware key in any build.
+//! - `ATEM_TEST_CRED_STATION=<file>`, read by `atem cred
+//!   get|list|default`: the Station's credentials API answered from `<file>`
+//!   (`creds::station::FileStation`, its requests appended to
+//!   `<file>.fetches`).
 //!
 //! For unlock custody's rotation driver (#234, the custody plan's row 9;
 //! `tests/custody_binary.rs`), with `<ATEM_TEST_PTY_FAULTS dir>` markers
@@ -120,11 +128,6 @@
 //!   per link (the fixtures connect clients back to back on a host clock
 //!   that only they move; the envelope fixtures, which check the limit,
 //!   leave it on).
-//! - `ATEM_TEST_PROJECT_HASHES=<file>` (`{"<project key>": {"<kid>":
-//!   "h1.<kid>.<hash>"}}`): the service `projects` scopes' keyed hashes
-//!   come from this table instead of the cred agent (the fixtures name
-//!   project hashes, never a `K`); everything else of the scope check is
-//!   the runtime's own.
 //! - `ATEM_TEST_SESSION_ID=<ses-…>` in a `launch` request's environment:
 //!   the session gets that id (the fixtures' signed browser grants name
 //!   their session).
@@ -169,7 +172,7 @@
 //!   `RuntimeClient` never passes it on (as every `ATEM_TEST_*`); release
 //!   builds compile it out.
 //! - `<ATEM_TEST_PTY_FAULTS dir>/crash_after_attempt_commit`: the runtime
-//!   kills itself (`SIGKILL`) right after the next delegated attempt's row
+//!   kills itself (`SIGKILL`) right after the next attempt's row
 //!   committed, before its submit (VII.A test 7).
 //! - VII.A test 7's other crash points (Task 37), each a marker in the same
 //!   directory, used once: the runtime kills itself (`SIGKILL`) at the
@@ -512,9 +515,18 @@ mod imp {
         faults_dir().is_some_and(|dir| dir.join("hold_approvals").exists())
     }
 
+    pub fn record_held() -> bool {
+        faults_dir().is_some_and(|dir| dir.join("hold_record").exists())
+    }
+
     pub fn hold_writes() {
         let Some(dir) = faults_dir() else { return };
         let hold = dir.join("hold");
+        if hold.exists() {
+            // A write reached the hold: the fixture runner waits for this
+            // line before its next step.
+            used(dir, "held_write");
+        }
         while hold.exists() {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
@@ -629,11 +641,6 @@ mod imp {
     pub fn managed_settings_root() -> Option<&'static PathBuf> {
         static CELL: OnceLock<Option<PathBuf>> = OnceLock::new();
         env_path("ATEM_TEST_MANAGED_SETTINGS", &CELL)
-    }
-
-    pub fn project_hashes() -> Option<&'static PathBuf> {
-        static CELL: OnceLock<Option<PathBuf>> = OnceLock::new();
-        env_path("ATEM_TEST_PROJECT_HASHES", &CELL)
     }
 
     pub fn state_dump() -> Option<&'static PathBuf> {
@@ -840,15 +847,26 @@ pub fn cred_station() -> Option<std::path::PathBuf> {
     None
 }
 
-/// The upstream a `credentials` session's key proxy forwards to in place
-/// of the credential's own (`ATEM_TEST_CRED_UPSTREAM`, read once by the
-/// runtime: an `http://127.0.0.1:<port>` fake), in debug builds only.
+/// The upstream a key proxy forwards to in place of the credential's own
+/// (`ATEM_TEST_CRED_UPSTREAM`, read once, by the runtime for a
+/// `credentials` session and by `atem cred run`: an
+/// `http://127.0.0.1:<port>` fake), in debug builds only.
 #[cfg_attr(any(test, not(debug_assertions)), allow(dead_code))]
 pub fn cred_upstream() -> Option<String> {
     #[cfg(debug_assertions)]
     return imp::cred_upstream();
     #[cfg(not(debug_assertions))]
     None
+}
+
+/// The profile whose `pairing/` is `pairing` uses no hardware key for its
+/// machine proof (`<profile>/test_fingerprint`; every unit test's).
+pub fn fingerprint_only(pairing: &std::path::Path) -> bool {
+    cfg!(test)
+        || cfg!(debug_assertions)
+            && pairing
+                .parent()
+                .is_some_and(|profile| profile.join("test_fingerprint").exists())
 }
 
 /// The build this process reports instead of its own, when one is set.
@@ -863,6 +881,14 @@ pub fn build() -> Option<String> {
 pub fn approvals_held() -> bool {
     #[cfg(debug_assertions)]
     return imp::approvals_held();
+    #[cfg(not(debug_assertions))]
+    false
+}
+
+/// The worker's record waits (`<pty faults>/hold_record`).
+pub fn record_held() -> bool {
+    #[cfg(debug_assertions)]
+    return imp::record_held();
     #[cfg(not(debug_assertions))]
     false
 }
@@ -889,7 +915,7 @@ pub fn fail_next_partial() -> bool {
     false
 }
 
-/// The runtime kills itself right after the next delegated attempt's
+/// The runtime kills itself right after the next attempt's
 /// commit, before its submit (`<ATEM_TEST_PTY_FAULTS dir>/
 /// crash_after_attempt_commit`, once).
 #[cfg_attr(test, allow(dead_code))]
@@ -1145,16 +1171,6 @@ pub fn no_init_limit() -> bool {
     return imp::no_init_limit();
     #[cfg(not(debug_assertions))]
     false
-}
-
-/// The project-hash table replacing the cred agent's keyed hashes
-/// (`ATEM_TEST_PROJECT_HASHES`).
-#[cfg_attr(not(debug_assertions), allow(dead_code))]
-pub fn project_hashes() -> Option<std::path::PathBuf> {
-    #[cfg(debug_assertions)]
-    return imp::project_hashes().cloned();
-    #[cfg(not(debug_assertions))]
-    None
 }
 
 /// Where the broker writes the state the fixtures assert

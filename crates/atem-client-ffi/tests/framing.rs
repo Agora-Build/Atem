@@ -297,7 +297,7 @@ mod rendering {
         // The tag's bits give the tag back (the vectors' own rule).
         assert_eq!(core::Tag::from_bits(bits_of(tag)).as_str(), tag);
         let prompts = file["prompts"].as_array().unwrap();
-        assert_eq!(prompts.len(), 9);
+        assert_eq!(prompts.len(), 12);
         for case in prompts {
             let rendered = framing_render_for_vectors(case["input"].to_string(), bits_of(tag))
                 .unwrap_or_else(|e| panic!("{}: {e}", case["name"]));
@@ -363,7 +363,7 @@ mod rendering {
             assert!(!first.contains(" session "));
         }
         let refused = file["refused"].as_array().unwrap();
-        assert_eq!(refused.len(), 14);
+        assert_eq!(refused.len(), 12);
         for case in refused {
             let e = framing_render_for_vectors(case["input"].to_string(), bits_of(tag))
                 .expect_err(str_of(case, "name"));

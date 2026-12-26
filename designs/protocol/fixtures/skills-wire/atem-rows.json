@@ -11,23 +11,10 @@
           "e1.0123abcd.AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ==": "e1.0123abcd.AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg=="
         },
         "files_encoding": "e1-text",
+        "host": "",
         "name": "demo",
         "project": "",
-        "scope": "global",
-        "seq": 7,
-        "source_agent": "test",
-        "source_machine": "synthetic",
-        "version": 1
-      },
-      "stored": {
-        "content_hash": "h1.0123abcd.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "created_at": 1700000000,
-        "deleted": false,
-        "files": {
-          "e1.0123abcd.AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ==": "ZTEuMDEyM2FiY2QuQWdJQ0FnSUNBZ0lDQWdJQ0FnSUNBZ0lDQWdJQ0FnSUNBZ0lDQWdJQ0FnSUNBZ0lDQWdJQ0FnPT0="
-        },
-        "name": "demo",
-        "project": "",
+        "repo": "",
         "scope": "global",
         "seq": 7,
         "source_agent": "test",
@@ -47,24 +34,10 @@
           "e1.0123abcd.AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAw==": ""
         },
         "files_encoding": "e1-text",
+        "host": "",
         "name": "demo",
         "project": "",
-        "scope": "global",
-        "seq": 7,
-        "source_agent": "test",
-        "source_machine": "synthetic",
-        "version": 1
-      },
-      "stored": {
-        "content_hash": "h1.0123abcd.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "created_at": 1700000000,
-        "deleted": false,
-        "files": {
-          "e1.0123abcd.AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ==": "ZTEuMDEyM2FiY2QuQWdJQ0FnSUNBZ0lDQWdJQ0FnSUNBZ0lDQWdJQ0FnSUNBZ0lDQWdJQ0FnSUNBZ0lDQWdJQ0FnPT0=",
-          "e1.0123abcd.AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAw==": ""
-        },
-        "name": "demo",
-        "project": "",
+        "repo": "",
         "scope": "global",
         "seq": 7,
         "source_agent": "test",
@@ -81,147 +54,10 @@
         "deleted": false,
         "files": {},
         "files_encoding": "e1-text",
+        "host": "",
         "name": "demo",
         "project": "",
-        "scope": "global",
-        "seq": 7,
-        "source_agent": "test",
-        "source_machine": "synthetic",
-        "version": 1
-      },
-      "stored": {
-        "content_hash": "h1.0123abcd.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "created_at": 1700000000,
-        "deleted": false,
-        "files": {},
-        "name": "demo",
-        "project": "",
-        "scope": "global",
-        "seq": 7,
-        "source_agent": "test",
-        "source_machine": "synthetic",
-        "version": 1
-      }
-    },
-    {
-      "expect": "accept",
-      "name": "base64: a sealed row with an empty file",
-      "row": {
-        "content_hash": "h1.0123abcd.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "created_at": 1700000000,
-        "deleted": false,
-        "files": {
-          "e1.0123abcd.AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ==": "ZTEuMDEyM2FiY2QuQWdJQ0FnSUNBZ0lDQWdJQ0FnSUNBZ0lDQWdJQ0FnSUNBZ0lDQWdJQ0FnSUNBZ0lDQWdJQ0FnPT0=",
-          "e1.0123abcd.AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAw==": ""
-        },
-        "files_encoding": "base64",
-        "name": "demo",
-        "project": "",
-        "scope": "global",
-        "seq": 7,
-        "source_agent": "test",
-        "source_machine": "synthetic",
-        "version": 1
-      },
-      "served": {
-        "content_hash": "h1.0123abcd.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "created_at": 1700000000,
-        "deleted": false,
-        "files": {
-          "e1.0123abcd.AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ==": "e1.0123abcd.AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg==",
-          "e1.0123abcd.AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAw==": ""
-        },
-        "files_encoding": "e1-text",
-        "name": "demo",
-        "project": "",
-        "scope": "global",
-        "seq": 7,
-        "source_agent": "test",
-        "source_machine": "synthetic",
-        "version": 1
-      },
-      "stored": {
-        "content_hash": "h1.0123abcd.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "created_at": 1700000000,
-        "deleted": false,
-        "files": {
-          "e1.0123abcd.AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ==": "ZTEuMDEyM2FiY2QuQWdJQ0FnSUNBZ0lDQWdJQ0FnSUNBZ0lDQWdJQ0FnSUNBZ0lDQWdJQ0FnSUNBZ0lDQWdJQ0FnPT0=",
-          "e1.0123abcd.AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAw==": ""
-        },
-        "name": "demo",
-        "project": "",
-        "scope": "global",
-        "seq": 7,
-        "source_agent": "test",
-        "source_machine": "synthetic",
-        "version": 1
-      }
-    },
-    {
-      "expect": "accept",
-      "name": "base64: a plain file",
-      "row": {
-        "content_hash": "h1.0123abcd.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "created_at": 1700000000,
-        "deleted": false,
-        "files": {
-          "SKILL.md": "IyBwbGFpbgo="
-        },
-        "files_encoding": "base64",
-        "name": "demo",
-        "project": "",
-        "scope": "global",
-        "seq": 7,
-        "source_agent": "test",
-        "source_machine": "synthetic",
-        "version": 1
-      },
-      "stored": {
-        "content_hash": "h1.0123abcd.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "created_at": 1700000000,
-        "deleted": false,
-        "files": {
-          "SKILL.md": "IyBwbGFpbgo="
-        },
-        "name": "demo",
-        "project": "",
-        "scope": "global",
-        "seq": 7,
-        "source_agent": "test",
-        "source_machine": "synthetic",
-        "version": 1
-      }
-    },
-    {
-      "expect": "accept",
-      "name": "base64: a binary file and an empty one",
-      "row": {
-        "content_hash": "h1.0123abcd.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "created_at": 1700000000,
-        "deleted": false,
-        "files": {
-          "asset.bin": "AJ+S/w==",
-          "empty.md": ""
-        },
-        "files_encoding": "base64",
-        "name": "demo",
-        "project": "",
-        "scope": "global",
-        "seq": 7,
-        "source_agent": "test",
-        "source_machine": "synthetic",
-        "version": 1
-      },
-      "stored": {
-        "content_hash": "h1.0123abcd.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "created_at": 1700000000,
-        "deleted": false,
-        "files": {
-          "asset.bin": "AJ+S/w==",
-          "empty.md": ""
-        },
-        "name": "demo",
-        "project": "",
+        "repo": "",
         "scope": "global",
         "seq": 7,
         "source_agent": "test",
@@ -240,8 +76,10 @@
         "files": {
           "e1.0123abcd.AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ==": "e1.0123abcd.AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg=="
         },
+        "host": "",
         "name": "demo",
         "project": "",
+        "repo": "",
         "scope": "global",
         "seq": 7,
         "source_agent": "test",
@@ -261,8 +99,10 @@
           "e1.0123abcd.AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ==": "e1.0123abcd.AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg=="
         },
         "files_encoding": "guess",
+        "host": "",
         "name": "demo",
         "project": "",
+        "repo": "",
         "scope": "global",
         "seq": 7,
         "source_agent": "test",
@@ -282,8 +122,10 @@
           "e1.0123abcd.AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ==": "e1.0123abcd.AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg=="
         },
         "files_encoding": true,
+        "host": "",
         "name": "demo",
         "project": "",
+        "repo": "",
         "scope": "global",
         "seq": 7,
         "source_agent": "test",
@@ -304,8 +146,10 @@
           "e1.0123abcd.AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAw==": "plaintext"
         },
         "files_encoding": "e1-text",
+        "host": "",
         "name": "demo",
         "project": "",
+        "repo": "",
         "scope": "global",
         "seq": 7,
         "source_agent": "test",
@@ -326,8 +170,10 @@
           "e1.0123abcd.AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ==": "e1.0123abcd.AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg=="
         },
         "files_encoding": "e1-text",
+        "host": "",
         "name": "demo",
         "project": "",
+        "repo": "",
         "scope": "global",
         "seq": 7,
         "source_agent": "test",
@@ -347,8 +193,10 @@
           "": ""
         },
         "files_encoding": "e1-text",
+        "host": "",
         "name": "demo",
         "project": "",
+        "repo": "",
         "scope": "global",
         "seq": 7,
         "source_agent": "test",
@@ -368,8 +216,10 @@
           "e1.0123abcd.AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ==": "e1.0123abcd.bad"
         },
         "files_encoding": "e1-text",
+        "host": "",
         "name": "demo",
         "project": "",
+        "repo": "",
         "scope": "global",
         "seq": 7,
         "source_agent": "test",
@@ -389,8 +239,10 @@
           "e1.0123abcd.AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ==": "e1.0123abcd.AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIC"
         },
         "files_encoding": "e1-text",
+        "host": "",
         "name": "demo",
         "project": "",
+        "repo": "",
         "scope": "global",
         "seq": 7,
         "source_agent": "test",
@@ -410,8 +262,10 @@
           "e1.0123abcd.AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ==": "e1.0123ABCD.AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg=="
         },
         "files_encoding": "e1-text",
+        "host": "",
         "name": "demo",
         "project": "",
+        "repo": "",
         "scope": "global",
         "seq": 7,
         "source_agent": "test",
@@ -431,71 +285,10 @@
           "e1.0123abcd.AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ==": "ZTEuMDEyM2FiY2QuQWdJQ0FnSUNBZ0lDQWdJQ0FnSUNBZ0lDQWdJQ0FnSUNBZ0lDQWdJQ0FnSUNBZ0lDQWdJQ0FnPT0="
         },
         "files_encoding": "e1-text",
+        "host": "",
         "name": "demo",
         "project": "",
-        "scope": "global",
-        "seq": 7,
-        "source_agent": "test",
-        "source_machine": "synthetic",
-        "version": 1
-      }
-    },
-    {
-      "error": "invalid skill files encoding",
-      "expect": "refuse",
-      "name": "base64: invalid base64",
-      "row": {
-        "content_hash": "h1.0123abcd.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "created_at": 1700000000,
-        "deleted": false,
-        "files": {
-          "SKILL.md": "not base64!"
-        },
-        "files_encoding": "base64",
-        "name": "demo",
-        "project": "",
-        "scope": "global",
-        "seq": 7,
-        "source_agent": "test",
-        "source_machine": "synthetic",
-        "version": 1
-      }
-    },
-    {
-      "error": "invalid skill files encoding",
-      "expect": "refuse",
-      "name": "base64: unpadded base64",
-      "row": {
-        "content_hash": "h1.0123abcd.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "created_at": 1700000000,
-        "deleted": false,
-        "files": {
-          "SKILL.md": "aGVsbG8"
-        },
-        "files_encoding": "base64",
-        "name": "demo",
-        "project": "",
-        "scope": "global",
-        "seq": 7,
-        "source_agent": "test",
-        "source_machine": "synthetic",
-        "version": 1
-      }
-    },
-    {
-      "error": "invalid skill files encoding",
-      "expect": "refuse",
-      "name": "a file value that isn't a string",
-      "row": {
-        "content_hash": "h1.0123abcd.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "created_at": 1700000000,
-        "deleted": false,
-        "files": {
-          "SKILL.md": 5
-        },
-        "files_encoding": "base64",
-        "name": "demo",
-        "project": "",
+        "repo": "",
         "scope": "global",
         "seq": 7,
         "source_agent": "test",
@@ -504,5 +297,5 @@
       }
     }
   ],
-  "description": "Atem's synthetic skill rows: what the client and the Station accept (and store, in the legacy form) or refuse (`error`: the Station's 400). Envelopes are structural only, not valid ciphertext."
+  "description": "Atem's synthetic skill rows as the Station's skill routes carry them: each is one the client and the Station both accept, or one both refuse, with the Station's 400 in `error`. The envelopes are structural only."
 }

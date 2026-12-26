@@ -6,7 +6,7 @@
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Deserializer};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// Deserialize a user-id field that's either a TOML string or a TOML
@@ -81,6 +81,12 @@ pub struct ConvoConfig {
     /// `[atem]` block — atem-local control surface (HIPAA routing,
     /// geofence, avatar opt-in, encryption). See `AtemSection`.
     pub atem: Option<AtemSection>,
+
+    /// The file's `credential:` references (designs/credentials.md
+    /// "Connections on the host"). Everything else here keeps them as the
+    /// file writes them; a start request gets their values.
+    #[serde(skip)]
+    pub references: BTreeSet<String>,
 }
 
 /// One ConvoAI REST environment. The `/join` (etc.) URL is built as
@@ -135,11 +141,14 @@ pub fn default_environments() -> Vec<EnvDef> {
 
 /// atem-local control fields that DO NOT pass through to Agora's
 /// /join body. atem reads each and decides what to dispatch / build:
-/// e.g. `env`/`hipaa` switch the `/join` URL; `[atem.encryption]`
+/// e.g. `env` switches the `/join` URL; `[atem.encryption]`
 /// gates whether `properties.rtc.encryption_*` is emitted at all.
 #[derive(Debug, Deserialize, Default, Clone)]
 #[serde(default, deny_unknown_fields)]
 pub struct AtemSection {
+    /// The Agora project the agents run in ([`ConvoConfig::app_id`]).
+    pub app_id: Option<String>,
+
     /// RTC channel name. Auto-generated when omitted as
     /// `atem-convo-<app_id[..12]>-<ts>-<rand4>`. Overridable via
     /// `--channel`. Forwarded to ConvoAI's /join as `properties.channel`.
@@ -155,7 +164,7 @@ pub struct AtemSection {
 
     /// Which ConvoAI REST environment to use — must match an entry `name`
     /// (built-in `ga`/`eap`/`hipaa`, or a custom `[[atem.environments]]`).
-    /// Default "ga". When unset, `hipaa = true` (below) still selects "hipaa".
+    /// Default "ga".
     pub env: Option<String>,
 
     /// Allowlist of environment names to show in the UI, in this order.
@@ -170,10 +179,6 @@ pub struct AtemSection {
     /// change needed. Each entry becomes a radio option in the web UI
     /// (subject to `envs` above).
     pub environments: Vec<EnvDef>,
-
-    /// Deprecated alias for `env = "hipaa"`. Route through Agora's
-    /// HIPAA-compliant `/hipaa/api/...` endpoint. Default false.
-    pub hipaa: Option<bool>,
 
     /// Geofence area: GLOBAL (default) | NORTH_AMERICA | EUROPE | ASIA |
     /// JAPAN | INDIA. None / "GLOBAL" → no geofence sent.
@@ -220,18 +225,60 @@ pub struct EncryptionConfig {
 }
 
 impl ConvoConfig {
-    /// If `[agent.avatar.params]` carries both `agora_appid` and
-    /// `agora_app_cert`, return them. These are used by the caller to
-    /// mint a fresh avatar RTC token (akool and similar vendors run
-    /// their video in their OWN Agora project, not the user's, so we
-    /// need a token scoped to that appid). Returns None when the user
-    /// has pre-minted a token and put it in `agora_token` directly.
-    pub fn avatar_mint_credentials(&self) -> Option<(String, String)> {
-        let av = self.agent.as_ref()?.avatar.as_ref()?;
-        let appid = av.params.get("agora_appid")?.as_str()?.to_string();
-        let cert  = av.params.get("agora_app_cert")?.as_str()?.to_string();
-        if appid.is_empty() || cert.is_empty() { return None; }
-        Some((appid, cert))
+    /// The Agora project of `[atem].app_id`: an App ID, or a reference to an
+    /// Agora connection. Required: Atem never picks one the file doesn't
+    /// name.
+    pub fn app_id(&self) -> Result<&str> {
+        self.atem
+            .as_ref()
+            .and_then(|atem| atem.app_id.as_deref())
+            .filter(|app_id| !app_id.is_empty())
+            .context(
+                "convo.toml doesn't say which Agora project to use: set `app_id` under [atem] to an App ID, \
+                 to \"credential:Agora:<name>\" (`atem cred list Agora` shows yours) \
+                 or to \"credential:Agora\" for the default one",
+            )
+    }
+
+    /// Refuses a reference where Atem reads the text itself and shows it: the
+    /// channel, the users, the environments and the geofence are on the page,
+    /// in the log and in `atem serv list`; and `page`, the page needs the
+    /// encryption key itself to join.
+    pub fn check_references(&self, page: bool) -> Result<()> {
+        let atem = self.atem.as_ref();
+        let encryption = atem.and_then(|a| a.encryption.as_ref()).filter(|_| page);
+        let mut shown = vec![
+            ("[atem].channel", atem.and_then(|a| a.channel.as_deref())),
+            ("[atem].rtc_user_id", atem.and_then(|a| a.rtc_user_id.as_deref())),
+            ("[atem].env", atem.and_then(|a| a.env.as_deref())),
+            ("[atem].geofence", atem.and_then(|a| a.geofence.as_deref())),
+            ("[agent].user_id", self.agent.as_ref().and_then(|a| a.user_id.as_deref())),
+            ("[atem.encryption].key", encryption.map(|e| e.key.as_str())),
+            ("[atem.encryption].salt", encryption.map(|e| e.salt.as_str())),
+        ];
+        if let Some(atem) = atem {
+            shown.extend(atem.envs.iter().map(|name| ("[atem].envs", Some(name.as_str()))));
+            for env in &atem.environments {
+                shown.push(("[[atem.environments]].name", Some(env.name.as_str())));
+                shown.push(("[[atem.environments]].force_geofence", env.force_geofence.as_deref()));
+            }
+        }
+        for (name, value) in shown {
+            if value.and_then(crate::creds::agora::reference).is_some() {
+                anyhow::bail!("{name} in convo.toml is shown on the page, so it can't be a credential");
+            }
+        }
+        Ok(())
+    }
+
+    /// The Agora project `[agent.avatar.params]` names for the avatar's
+    /// token (akool and similar vendors run their video in their OWN Agora
+    /// project, not the user's): `agora_appid`, and `agora_app_cert` when
+    /// the file has it.
+    pub fn avatar_project(&self) -> Option<(&str, Option<&str>)> {
+        let params = &self.agent.as_ref()?.avatar.as_ref()?.params;
+        let param = |name| params.get(name).and_then(|v| v.as_str()).filter(|v| !v.is_empty());
+        Some((param("agora_appid")?, param("agora_app_cert")))
     }
 
     /// True iff `[agent.avatar.params]` already has an agora_token.
@@ -309,19 +356,13 @@ impl ConvoConfig {
         envs
     }
 
-    /// The selected environment name: `[atem].env`, else legacy
-    /// `[atem].hipaa = true` → "hipaa", else "ga".
+    /// The selected environment name: `[atem].env`, else "ga".
     pub fn env_name(&self) -> String {
-        let atem = self.atem.as_ref();
-        atem.and_then(|a| a.env.clone())
+        self.atem
+            .as_ref()
+            .and_then(|a| a.env.clone())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| {
-                if atem.and_then(|a| a.hipaa).unwrap_or(false) {
-                    "hipaa".into()
-                } else {
-                    "ga".into()
-                }
-            })
+            .unwrap_or_else(|| "ga".into())
     }
 }
 
@@ -424,9 +465,25 @@ impl ConvoConfig {
     pub fn from_file(path: &Path) -> Result<Self> {
         let content = std::fs::read_to_string(path)
             .with_context(|| format!("Failed to read config file: {}", path.display()))?;
-        let cfg: ConvoConfig = toml::from_str(&content)
-            .with_context(|| format!("Failed to parse {}", path.display()))?;
+        Self::parse(&content).with_context(|| format!("Failed to parse {}", path.display()))
+    }
+
+    fn parse(content: &str) -> Result<Self> {
+        let mut cfg: ConvoConfig = toml::from_str(content)?;
+        collect_references(&toml::from_str(content)?, &mut cfg.references);
         Ok(cfg)
+    }
+}
+
+/// Every string value under `value` that is a `credential:` reference.
+fn collect_references(value: &toml::Value, into: &mut BTreeSet<String>) {
+    match value {
+        toml::Value::String(text) if crate::creds::agora::reference(text).is_some() => {
+            into.insert(text.clone());
+        }
+        toml::Value::Array(all) => all.iter().for_each(|v| collect_references(v, into)),
+        toml::Value::Table(all) => all.values().for_each(|v| collect_references(v, into)),
+        _ => {}
     }
 }
 
@@ -816,8 +873,7 @@ pub struct ResolvedConfig {
     pub presets:           Vec<String>,
     /// ConvoAI environment (TOML default): "ga" | "eap" | "hipaa". The UI
     /// radio + background mode both honour this; the browser form can still
-    /// switch it. Resolved from `[atem].env`, falling back to the legacy
-    /// `[atem].hipaa = true` → "hipaa".
+    /// switch it. Resolved from `[atem].env`.
     pub env:               String,
     /// All available environments (built-ins merged with
     /// `[[atem.environments]]`). The web UI renders one radio per entry.
@@ -1068,17 +1124,17 @@ mod tests {
     }
 
     #[test]
-    fn parses_atem_section_hipaa_and_geofence() {
+    fn parses_atem_section_env_and_geofence() {
         let cfg: ConvoConfig = toml::from_str(r#"
             [atem]
             channel  = "c"
-            hipaa    = true
+            env      = "hipaa"
             geofence = "NORTH_AMERICA"
             [agent]
             user_id = "1001"
         "#).unwrap();
         let a = cfg.atem.unwrap();
-        assert_eq!(a.hipaa, Some(true));
+        assert_eq!(a.env.as_deref(), Some("hipaa"));
         assert_eq!(a.geofence.as_deref(), Some("NORTH_AMERICA"));
     }
 
@@ -1105,7 +1161,7 @@ mod tests {
         let cfg: ConvoConfig = toml::from_str(r#"
             [atem]
             channel       = "c"
-            hipaa         = true
+            env           = "hipaa"
             geofence      = "ASIA"
             enable_avatar = true
             [atem.encryption]
@@ -1118,7 +1174,7 @@ mod tests {
         let r = cfg.resolve(&CliOverrides {
             channel: None, rtc_user_id: None, agent_user_id: None,
         }).unwrap();
-        assert_eq!(r.env, "hipaa"); // legacy hipaa = true → env "hipaa"
+        assert_eq!(r.env, "hipaa");
         assert_eq!(r.geofence, "ASIA");
         assert!(r.enable_avatar);
         assert_eq!(r.encryption_mode, 7);
@@ -1139,7 +1195,7 @@ mod tests {
         let r = cfg.resolve(&CliOverrides {
             channel: None, rtc_user_id: None, agent_user_id: None,
         }).unwrap();
-        assert_eq!(r.env, "ga"); // no env / no hipaa → default "ga"
+        assert_eq!(r.env, "ga"); // no env → default "ga"
         assert!(!r.enable_avatar);
         assert_eq!(r.geofence, "");
         assert_eq!(r.encryption_mode, 0);
@@ -1164,13 +1220,17 @@ mod tests {
     }
 
     #[test]
-    fn env_falls_back_to_ga_then_hipaa_alias() {
-        // Neither env nor hipaa → "ga".
+    fn env_falls_back_to_ga() {
         let none: ConvoConfig = toml::from_str("[agent]\nuser_id=\"1\"").unwrap();
         assert_eq!(none.env_name(), "ga");
-        // Legacy hipaa = true (no env) → "hipaa".
-        let legacy: ConvoConfig = toml::from_str("[atem]\nhipaa = true\n[agent]\nuser_id=\"1\"").unwrap();
-        assert_eq!(legacy.env_name(), "hipaa");
+    }
+
+    /// A key Atem doesn't know is refused by name, never ignored: a file
+    /// that asks for `hipaa = true` must not run without it.
+    #[test]
+    fn an_unknown_atem_key_is_refused_by_name() {
+        let error = format!("{:#}", ConvoConfig::parse("[atem]\nhipaa = true").unwrap_err());
+        assert!(error.contains("unknown field `hipaa`"), "{error}");
     }
 
     #[test]
@@ -1240,12 +1300,12 @@ mod tests {
 
     #[test]
     fn env_clamped_to_shown_when_allowlist_excludes_it() {
-        // Legacy hipaa=true would select "hipaa", but the allowlist hides it →
-        // clamp the default to the first shown env.
+        // `env` names "hipaa", but the allowlist hides it → clamp the default
+        // to the first shown env.
         let cfg: ConvoConfig = toml::from_str(r#"
             [atem]
             channel = "c"
-            hipaa = true
+            env = "hipaa"
             envs = ["ga", "eap"]
             [agent]
             user_id = "1"
@@ -1910,7 +1970,7 @@ agora_app_cert = "<SECRET>"
     }
 
     #[test]
-    fn avatar_mint_credentials_reads_appid_and_cert() {
+    fn avatar_project_reads_appid_and_cert() {
         let toml_str = r#"
 [agent.avatar]
 vendor = "akool"
@@ -1919,19 +1979,104 @@ agora_appid    = "54fa"
 agora_app_cert = "cert-bytes"
 "#;
         let cfg: ConvoConfig = toml::from_str(toml_str).unwrap();
-        let (appid, cert) = cfg.avatar_mint_credentials().unwrap();
-        assert_eq!(appid, "54fa");
-        assert_eq!(cert,  "cert-bytes");
+        assert_eq!(cfg.avatar_project(), Some(("54fa", Some("cert-bytes"))));
+    }
+
+    /// With no certificate the App ID or reference is a connection's.
+    #[test]
+    fn avatar_project_needs_only_the_appid() {
+        let project = |params: &str| {
+            let text = format!("[agent.avatar.params]\n{params}");
+            let cfg = ConvoConfig::parse(&text).unwrap();
+            cfg.avatar_project()
+                .map(|(app_id, cert)| (app_id.to_string(), cert.is_some()))
+        };
+        assert_eq!(
+            project(r#"agora_appid = "credential:Agora:avatar""#),
+            Some(("credential:Agora:avatar".into(), false))
+        );
+        assert_eq!(project(r#"agora_app_cert = "c""#), None);
+    }
+
+    /// Every string value may be a reference, wherever it is; they are kept
+    /// as the file writes them.
+    #[test]
+    fn references_are_collected_from_every_value() {
+        let cfg = ConvoConfig::parse(
+            r#"
+[atem]
+app_id = "credential:Agora:dev"
+[[atem.environments]]
+name = "mine"
+headers = { x-key = "credential:HEADER" }
+[agent.llm]
+api_key = "credential:OpenAI"
+[[agent.llm.system_messages]]
+role = "system"
+content = "the word credential: alone names nothing here"
+[[agent.llm.mcp_servers]]
+headers = { Authorization = "credential:MCP" }
+[agent.tts.params.voice_setting]
+keys = ["credential:TTS:one", "credential:TTS:one"]
+"#,
+        )
+        .unwrap();
+        let found: Vec<&str> = cfg.references.iter().map(String::as_str).collect();
+        assert_eq!(
+            found,
+            [
+                "credential:Agora:dev",
+                "credential:HEADER",
+                "credential:MCP",
+                "credential:OpenAI",
+                "credential:TTS:one",
+            ]
+        );
+        assert_eq!(cfg.app_id().unwrap(), "credential:Agora:dev");
+        let llm = cfg.agent.unwrap().llm.unwrap();
+        assert_eq!(llm.api_key.as_deref(), Some("credential:OpenAI"));
     }
 
     #[test]
-    fn avatar_mint_credentials_none_without_both() {
-        let toml_str = r#"
-[agent.avatar.params]
-agora_appid = "54fa"
-"#;
-        let cfg: ConvoConfig = toml::from_str(toml_str).unwrap();
-        assert!(cfg.avatar_mint_credentials().is_none());
+    fn the_agora_project_is_required() {
+        for text in ["", "[atem]", "[atem]\napp_id = \"\""] {
+            let error = ConvoConfig::parse(text).unwrap().app_id().unwrap_err();
+            assert!(error.to_string().contains("credential:Agora:<name>"), "{error}");
+        }
+    }
+
+    /// The channel, the users, the environments and the geofence are read
+    /// by Atem itself and shown, and the page needs the encryption key.
+    #[test]
+    fn a_shown_value_is_no_reference() {
+        let refused = |text: &str, page| {
+            let refused = ConvoConfig::parse(text).unwrap().check_references(page);
+            refused.map_err(|e| e.to_string()).err()
+        };
+        for (text, name) in [
+            ("[atem]\nchannel = \"credential:A\"", "[atem].channel"),
+            ("[atem]\nrtc_user_id = \"credential:A\"", "[atem].rtc_user_id"),
+            ("[agent]\nuser_id = \"credential:A\"", "[agent].user_id"),
+            ("[atem]\nenv = \"credential:A\"", "[atem].env"),
+            ("[atem]\nenvs = [\"ga\", \"credential:A\"]", "[atem].envs"),
+            ("[atem]\ngeofence = \"credential:A\"", "[atem].geofence"),
+            (
+                "[[atem.environments]]\nname = \"credential:A\"",
+                "[[atem.environments]].name",
+            ),
+            (
+                "[[atem.environments]]\nname = \"a\"\nforce_geofence = \"credential:A\"",
+                "[[atem.environments]].force_geofence",
+            ),
+        ] {
+            assert!(refused(text, false).unwrap().starts_with(name));
+        }
+        let key = "[atem.encryption]\nkey = \"credential:A\"";
+        assert_eq!(refused(key, false), None);
+        assert!(refused(key, true).unwrap().starts_with("[atem.encryption].key"));
+        assert_eq!(refused("[agent.llm]\napi_key = \"credential:A\"", true), None);
+        let host = "[[atem.environments]]\nname = \"a\"\nhost = \"credential:A\"";
+        assert_eq!(refused(host, true), None);
     }
 
     #[test]

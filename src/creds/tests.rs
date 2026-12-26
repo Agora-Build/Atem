@@ -1,11 +1,12 @@
 //! The host's read path against the vectors
-//! (`designs/protocol/fixtures/credentials/credentials-v1.json`): the 13
+//! (`designs/protocol/fixtures/credentials/credentials-v1.json`): the 15
 //! whole reads, the 11 `cred_get` cases, the 39 `resolve_anthropic` cases
-//! and the 17 `resolve_openai` cases (Codex's key), each through `Reader` with the real in-process cred agent (its
-//! credential ops, the device key of 32 × 11) and the Station's answers
-//! made by `scenario` with the shared core's builders; and what the cases
-//! leave to the host (fetches, the floor in `cred/state.json`, refusals of
-//! the agent, the command's choices).
+//! and the 17 `resolve_openai` cases (Codex's key), each through `Reader`
+//! with the real in-process cred agent (its credential ops, the device key
+//! of 32 × 11) and the Station's answers made by `scenario` with the shared
+//! core's builders; and what the cases leave to the host (fetches, the
+//! floor in `cred/state.json`, refusals of the agent). The list of names, the defaults and the lookup of a command
+//! are `lookup_tests`'.
 use std::sync::{Arc, Mutex};
 
 use atem_client::credentials::{Floor, Scope};
@@ -15,16 +16,17 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
-use super::cmd::{self, Choice, Local};
+use super::cmd::{self, Local};
 use super::fake_http::{Answer, FakeHttp, Length};
-use super::read::{Failure, Reader};
+use super::read::{Failure, Found, KeyFamily, Reader};
 use super::scenario::{self, Account};
 use super::station::{CredStation, FileStation, HttpStation};
 use crate::memory::cred_agent::{CredAgent, CredAgentApi, Reply, Request};
-use crate::memory::cred_keys::{CredNameRow, CredScope};
+use crate::memory::cred_keys::{CredRow, CredScope, Opened, OpenedContent};
 use crate::memory::grant::GrantWire;
 use crate::memory::statements::SignedWire;
 use crate::paths::ProfilePaths;
+use crate::runtime::session_project::Place;
 
 fn s(v: &Value) -> &str {
     v.as_str().unwrap_or_else(|| panic!("not a string: {v}"))
@@ -32,14 +34,29 @@ fn s(v: &Value) -> &str {
 
 /// A host: a temp profile with the vectors' device list pinned for `dev-1`,
 /// and an in-process cred agent unlocked with `dev-1`'s keys.
-struct Host {
+pub(super) struct Host {
     _dir: tempfile::TempDir,
-    paths: ProfilePaths,
-    list: Membership,
-    agent: Arc<Mutex<CredAgent>>,
+    pub paths: ProfilePaths,
+    pub list: Membership,
+    pub agent: Arc<Mutex<CredAgent>>,
 }
 
-fn private(path: &std::path::Path, text: &str) {
+/// No session, no repo, no project.
+static NOWHERE: Place = Place {
+    session: None,
+    repo: None,
+    project: None,
+};
+
+/// The named value found.
+pub(super) fn value(found: &Found) -> &str {
+    match &found.content {
+        OpenedContent::Value(value) => value,
+        _ => panic!("not a named value: {found:?}"),
+    }
+}
+
+pub(super) fn private(path: &std::path::Path, text: &str) {
     use std::os::unix::fs::PermissionsExt;
     let dir = path.parent().unwrap();
     std::fs::create_dir_all(dir).unwrap();
@@ -49,7 +66,7 @@ fn private(path: &std::path::Path, text: &str) {
 }
 
 impl Host {
-    fn new() -> Self {
+    pub fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let paths = ProfilePaths::in_dir(&dir.path().join("atem"));
         let list = scenario::device_list();
@@ -88,6 +105,8 @@ impl Host {
             cred: &self.paths.cred,
             station,
             agent: &self.agent,
+            place: &NOWHERE,
+            denied: &[],
         }
     }
 
@@ -108,7 +127,7 @@ impl Host {
             .unwrap();
     }
 
-    fn local(&self) -> Local {
+    pub fn local(&self) -> Local {
         Local {
             list: self.list.clone(),
             device: scenario::device(),
@@ -121,44 +140,44 @@ fn floor_json(f: Floor) -> Value {
     json!({"counter": f.counter(), "hash": f.hash().map(|h| h.to_hex())})
 }
 
-/// "project" or "global", as the vectors name a scope.
+/// "repo" or "global", as the vectors name a scope.
 fn scope_name(scope: &Scope) -> &'static str {
-    match scope {
-        Scope::Global => "global",
-        Scope::Project(_) => "project",
-    }
+    scope.kind()
 }
 
-/// The read order of a case's `project` (a key, a `local:` key, or none).
+/// The read order of a case's `repo` (a key, a `local:` key, or none).
 fn case_order(case: &Value) -> Vec<Scope> {
-    Scope::read_order(case["project"].as_str()).unwrap()
+    Scope::read_order(case["repo"].as_str(), None, None).unwrap()
 }
 
-/// The vectors' 13 whole reads of the project's `ANTHROPIC_API_KEY`,
-/// through the host: the Station answers with each read's statements, the
-/// floor starts at each read's, and the exit, the refusal's class and
-/// reason and the floor after (in `cred/state.json`) are the vectors'.
+/// The vectors' 15 whole reads through the host (13 of the repo's
+/// `ANTHROPIC_API_KEY`, 2 of a name in `global` after a new index key): the
+/// Station answers with each read's statements, the floor starts at each
+/// read's, and the exit, the refusal's class and reason and the floor after
+/// (in `cred/state.json`) are the vectors'.
 #[test]
 fn the_vectors_whole_reads_through_the_host() {
     let v = scenario::vectors();
     let reads = v["reads"].as_array().unwrap();
-    assert_eq!(reads.len(), 13);
+    assert_eq!(reads.len(), 15);
     let device = scenario::device();
     for case in reads {
         let name = s(&case["case"]);
         let host = Host::new();
         host.set_floor(&case["floor"]);
         let station = FileStation::new(scenario::read_case_doc(&v, case));
-        let order = Scope::read_order(Some(s(&v["inputs"]["project_key"]))).unwrap();
-        let got = host
-            .reader(&station, &device)
-            .get(&order, "ANTHROPIC_API_KEY");
+        let order = Scope::read_order(Some(s(&v["inputs"]["repo_key"])), None, None).unwrap();
+        let got = host.reader(&station, &device).get(&order, s(&case["name"]));
         let expect = &case["expect"];
         match got {
             Ok(found) => {
                 assert_eq!(expect["exit"], 0, "{name}");
-                assert_eq!(&*found.value, "sk-ant-test-dialf", "{name}");
-                assert_eq!(scope_name(&found.scope), "project", "{name}");
+                assert_eq!(value(&found), s(&expect["value"]), "{name}");
+                assert_eq!(
+                    scope_name(&found.scope),
+                    s(&case["scope"]["scope"]),
+                    "{name}"
+                );
             }
             Err(failure) => {
                 assert_eq!(
@@ -167,15 +186,15 @@ fn the_vectors_whole_reads_through_the_host() {
                     "{name}: {failure:?}"
                 );
                 assert_eq!(failure.code, s(&expect["class"]), "{name}");
-                assert_eq!(failure.detail, s(&expect["reason"]), "{name}");
+                // After its scope, when it stopped at one.
+                let reason = s(&expect["reason"]);
+                assert!(failure.detail.ends_with(reason), "{name}: {failure:?}");
             }
         }
         assert_eq!(floor_json(host.floor()), expect["floor_after"], "{name}");
         // Read again: the floor kept, nothing lowered.
         let again = FileStation::new(scenario::read_case_doc(&v, case));
-        let _ = host
-            .reader(&again, &device)
-            .get(&order, "ANTHROPIC_API_KEY");
+        let _ = host.reader(&again, &device).get(&order, s(&case["name"]));
         assert_eq!(
             floor_json(host.floor()),
             expect["floor_after"],
@@ -213,7 +232,7 @@ fn the_vectors_cred_get_cases() {
                     .find(|(k, _)| k.eq_ignore_ascii_case(s(&case["name"])))
                     .unwrap()
                     .1;
-                assert_eq!(&*found.value, s(want), "{name}");
+                assert_eq!(value(found), s(want), "{name}");
                 assert_eq!(found.version, 1);
             }
             Err(failure) => {
@@ -252,9 +271,7 @@ fn the_vectors_cred_get_cases() {
 
 /// The vectors' 39 `resolve_anthropic` cases: the scope, key and header
 /// and upstream of a resolution, or the refusal's code, detail and scope;
-/// the credential itself is the scope's. The preview (manifests only)
-/// agrees with every case it can decide without a value, and fetches no
-/// value.
+/// the credential itself is the scope's.
 #[test]
 fn the_vectors_resolve_anthropic_cases() {
     let v = scenario::vectors();
@@ -265,10 +282,10 @@ fn the_vectors_resolve_anthropic_cases() {
         let name = s(&case["case"]);
         let host = Host::new();
         let doc = scenario::case_doc(&account, &v, case);
-        let station = FileStation::new(doc.clone());
+        let station = FileStation::new(doc);
         let reader = host.reader(&station, &account.device);
         let expect = &case["expect"];
-        match reader.resolve_anthropic(&case_order(case)) {
+        match reader.resolve_key(KeyFamily::Anthropic, &case_order(case)) {
             Ok(resolved) => {
                 assert!(expect.get("refused").is_none(), "{name}: {resolved:?}");
                 assert_eq!(scope_name(&resolved.scope), s(&expect["scope"]), "{name}");
@@ -299,37 +316,6 @@ fn the_vectors_resolve_anthropic_cases() {
                 );
             }
         }
-        // The preview: the same scope and kind, no value fetched (the same
-        // directory: another one at the floor's counter would be refused).
-        let preview_station = FileStation::new(doc);
-        let preview = host
-            .reader(&preview_station, &account.device)
-            .preview_anthropic(&case_order(case));
-        assert!(
-            preview_station
-                .fetches()
-                .iter()
-                .all(|f| !f.starts_with("row ")),
-            "{name}"
-        );
-        match (
-            preview,
-            expect.get("refused").and_then(Value::as_str),
-            expect["detail"].as_str(),
-        ) {
-            (Ok(p), None, _) => {
-                assert_eq!(scope_name(&p.scope), s(&expect["scope"]), "{name}");
-                assert_eq!(p.kind.name(), s(&expect["key"]), "{name}");
-            }
-            // Only a value tells these (or a row that doesn't come).
-            (Ok(_), Some("no_key"), Some("key_invalid" | "base_url_invalid")) => {}
-            (Ok(_), Some("cred_unavailable"), _) => {}
-            (Err(p), Some(code), detail) => {
-                assert_eq!(p.code, code, "{name}");
-                assert_eq!(p.detail, detail, "{name}");
-            }
-            (got, want, _) => panic!("{name}: preview {got:?}, expected {want:?}"),
-        }
     }
 }
 
@@ -337,11 +323,8 @@ fn the_vectors_resolve_anthropic_cases() {
 /// the scope, `OPENAI_API_KEY` sent as a bearer token and the upstream
 /// (the scope's `OPENAI_BASE_URL`, else `https://api.openai.com/v1`), or the
 /// refusal's code, detail and scope; an Anthropic key counts for nothing.
-/// The preview agrees as `resolve_anthropic`'s does, fetching no value;
-/// a refresh with the rows kept gives the same.
 #[test]
 fn the_vectors_resolve_openai_cases() {
-    use super::read::KeyFamily;
     let v = scenario::vectors();
     let cases = v["resolve_openai"].as_array().unwrap();
     assert_eq!(cases.len(), 17);
@@ -350,10 +333,10 @@ fn the_vectors_resolve_openai_cases() {
         let name = s(&case["case"]);
         let host = Host::new();
         let doc = scenario::case_doc(&account, &v, case);
-        let station = FileStation::new(doc.clone());
+        let station = FileStation::new(doc);
         let reader = host.reader(&station, &account.device);
         let expect = &case["expect"];
-        match reader.resolve_openai(&case_order(case)) {
+        match reader.resolve_key(KeyFamily::OpenAi, &case_order(case)) {
             Ok(resolved) => {
                 assert!(expect.get("refused").is_none(), "{name}: {resolved:?}");
                 assert_eq!(scope_name(&resolved.scope), s(&expect["scope"]), "{name}");
@@ -369,15 +352,6 @@ fn the_vectors_resolve_openai_cases() {
                     .unwrap()
                     .1;
                 assert_eq!(&*resolved.credential, s(key), "{name}");
-                // A refresh with nothing kept reads the same.
-                let again = FileStation::new(doc.clone());
-                let mut kept = super::read::KeptRows::default();
-                let refreshed = host
-                    .reader(&again, &account.device)
-                    .refresh_key(KeyFamily::OpenAi, &case_order(case), &mut kept)
-                    .unwrap();
-                assert_eq!(&*refreshed.credential, s(key), "{name}");
-                assert_eq!(refreshed.upstream, resolved.upstream, "{name}");
             }
             Err(refused) => {
                 assert_eq!(refused.code, s(&expect["refused"]), "{name}: {refused:?}");
@@ -394,38 +368,10 @@ fn the_vectors_resolve_openai_cases() {
                 assert!(!refused.text.contains("ANTHROPIC"), "{name}: {refused:?}");
             }
         }
-        let preview_station = FileStation::new(doc);
-        let preview = host
-            .reader(&preview_station, &account.device)
-            .preview_key(KeyFamily::OpenAi, &case_order(case));
-        assert!(
-            preview_station
-                .fetches()
-                .iter()
-                .all(|f| !f.starts_with("row ")),
-            "{name}"
-        );
-        match (
-            preview,
-            expect.get("refused").and_then(Value::as_str),
-            expect["detail"].as_str(),
-        ) {
-            (Ok(p), None, _) => {
-                assert_eq!(scope_name(&p.scope), s(&expect["scope"]), "{name}");
-                assert_eq!(p.kind.name(), s(&expect["key"]), "{name}");
-            }
-            (Ok(_), Some("no_key"), Some("key_invalid" | "base_url_invalid")) => {}
-            (Ok(_), Some("cred_unavailable"), _) => {}
-            (Err(p), Some(code), detail) => {
-                assert_eq!(p.code, code, "{name}");
-                assert_eq!(p.detail, detail, "{name}");
-            }
-            (got, want, _) => panic!("{name}: preview {got:?}, expected {want:?}"),
-        }
     }
 }
 
-/// A `credentials` session's refresh (`Reader::refresh_anthropic`): the
+/// A `credentials` session's refresh (`Reader::refresh_key`): the
 /// first reads both of its scope's rows (the key and the base URL) and
 /// keeps them; the next one, with the same manifest, reads the directory,
 /// the grants and the manifest again but no row (no fetch logged), and
@@ -436,7 +382,7 @@ fn a_refresh_reads_a_row_again_only_when_its_entry_changed() {
     let v = scenario::vectors();
     let account = Account::new();
     let case = &v["resolve_anthropic"][0];
-    assert_eq!(s(&case["case"]), "project key and base URL");
+    assert_eq!(s(&case["case"]), "repo key and base URL");
     let doc = scenario::case_doc(&account, &v, case);
     let order = case_order(case);
     let host = Host::new();
@@ -451,7 +397,7 @@ fn a_refresh_reads_a_row_again_only_when_its_entry_changed() {
     let station = FileStation::new(doc.clone());
     let first = host
         .reader(&station, &account.device)
-        .refresh_anthropic(&order, &mut kept)
+        .refresh_key(KeyFamily::Anthropic, &order, &mut kept)
         .unwrap();
     assert_eq!(&*first.credential, "sk-ant-test-dialf");
     assert_eq!(first.upstream, "https://gateway.example.com/anthropic");
@@ -460,7 +406,7 @@ fn a_refresh_reads_a_row_again_only_when_its_entry_changed() {
     let station = FileStation::new(doc.clone());
     let again = host
         .reader(&station, &account.device)
-        .refresh_anthropic(&order, &mut kept)
+        .refresh_key(KeyFamily::Anthropic, &order, &mut kept)
         .unwrap();
     assert_eq!(&*again.credential, "sk-ant-test-dialf");
     assert_eq!(again.upstream, first.upstream);
@@ -476,13 +422,13 @@ fn a_refresh_reads_a_row_again_only_when_its_entry_changed() {
     // counter is another's; the scenario seals every value afresh, so the
     // base URL's entry changed too): both rows read again.
     let mut changed = case.clone();
-    changed["scopes"]["project"]["entries"]["ANTHROPIC_API_KEY"] = json!("sk-ant-test-rotated");
+    changed["scopes"]["repo"]["entries"]["ANTHROPIC_API_KEY"] = json!("sk-ant-test-rotated");
     let changed_doc = scenario::case_doc(&account, &v, &changed);
     let host = Host::new();
     let station = FileStation::new(changed_doc.clone());
     let rotated = host
         .reader(&station, &account.device)
-        .refresh_anthropic(&order, &mut kept)
+        .refresh_key(KeyFamily::Anthropic, &order, &mut kept)
         .unwrap();
     assert_eq!(&*rotated.credential, "sk-ant-test-rotated");
     assert_eq!(rows(&station), 2, "{:?}", station.fetches());
@@ -491,7 +437,7 @@ fn a_refresh_reads_a_row_again_only_when_its_entry_changed() {
     let station = FileStation::new(changed_doc);
     let kept_again = host
         .reader(&station, &account.device)
-        .refresh_anthropic(&order, &mut kept)
+        .refresh_key(KeyFamily::Anthropic, &order, &mut kept)
         .unwrap();
     assert_eq!(&*kept_again.credential, "sk-ant-test-rotated");
     assert_eq!(rows(&station), 0, "{:?}", station.fetches());
@@ -527,26 +473,25 @@ fn the_vectors_floor_sequence_through_the_state_file() {
 }
 
 /// The scenario of the vectors' first `cred_get` case ("found in the
-/// project scope"): both scopes hold `OPENAI_API_KEY`.
-fn found_in_project(account: &Account) -> Value {
+/// repo scope"): both scopes hold `OPENAI_API_KEY`.
+fn found_in_repo(account: &Account) -> Value {
     let v = scenario::vectors();
     scenario::case_doc(account, &v, &v["cred_get"][0])
 }
 
 /// What a read fetches: `GET device`, the manifests of the order in one
-/// manifest-only request, and only the row it returns; a list fetches
-/// display names, never a value.
+/// manifest-only request, and only the row it returns.
 #[test]
 fn a_read_fetches_only_the_value_it_returns() {
     let account = Account::new();
-    let doc = found_in_project(&account);
+    let doc = found_in_repo(&account);
     let host = Host::new();
-    let order = Scope::read_order(Some("github.com/agora-build/dialf")).unwrap();
-    let project = account.index.scope_hmac(&order[0]).to_hex();
+    let order = Scope::read_order(Some("github.com/agora-build/dialf"), None, None).unwrap();
+    let repo = account.index.scope_hmac(&order[0]).to_hex();
     let global = account.index.scope_hmac(&Scope::Global).to_hex();
     let name = account
         .index
-        .name_hmac(&Hash32::from_hex(&project).unwrap(), "OPENAI_API_KEY")
+        .name_hmac(&Hash32::from_hex(&repo).unwrap(), "OPENAI_API_KEY")
         .unwrap()
         .to_hex();
     let station = FileStation::new(doc.clone());
@@ -554,115 +499,23 @@ fn a_read_fetches_only_the_value_it_returns() {
         .reader(&station, &account.device)
         .get(&order, "openai_api_key")
         .unwrap();
-    assert_eq!(&*found.value, "sk-o");
+    assert_eq!(value(&found), "sk-o");
     assert_eq!(
         station.fetches(),
         [
             "device".to_string(),
-            format!("manifests {project},{global}"),
-            format!("row {project} {name}"),
+            format!("manifests {repo},{global}"),
+            format!("row {repo} {name}"),
         ]
     );
     // `--global`: the global value only.
-    let station = FileStation::new(doc.clone());
+    let station = FileStation::new(doc);
     let found = host
         .reader(&station, &account.device)
         .get(&[Scope::Global], "OPENAI_API_KEY")
         .unwrap();
     assert_eq!(found.scope, Scope::Global);
     assert_eq!(station.fetches()[1], format!("manifests {global}"));
-    // A list: names and versions, no value.
-    let station = FileStation::new(doc);
-    let listed = host.reader(&station, &account.device).list(&order).unwrap();
-    assert!(
-        station.fetches().iter().all(|f| !f.starts_with("row ")),
-        "{:?}",
-        station.fetches()
-    );
-    assert_eq!(listed.len(), 2);
-    for scope in &listed {
-        let names = scope.names.as_ref().unwrap();
-        assert_eq!(names.len(), 1);
-        assert_eq!(
-            (names[0].name.as_str(), names[0].version),
-            ("OPENAI_API_KEY", 1)
-        );
-    }
-    assert_eq!(listed[0].scope, Some(order[0].clone()));
-    assert_eq!(listed[1].scope, Some(Scope::Global));
-}
-
-/// `atem cred list`'s rules: a scope not in the directory is left out; one
-/// in it but not granted stops the listing (exit 3), as it stops `get`;
-/// `--all` lists every scope, naming the ones this host knows, and goes on
-/// past one not granted.
-#[test]
-fn a_listing_follows_the_read_order() {
-    let account = Account::new();
-    let v = scenario::vectors();
-    let host = Host::new();
-    let order = Scope::read_order(Some("github.com/agora-build/dialf")).unwrap();
-    // "project scope not granted: exit 3, no fallback".
-    let doc = scenario::case_doc(&account, &v, &v["cred_get"][2]);
-    let station = FileStation::new(doc.clone());
-    let refused = host
-        .reader(&station, &account.device)
-        .list(&order)
-        .unwrap_err();
-    assert_eq!(
-        (refused.exit, refused.scope.clone()),
-        (3, Some(order[0].clone()))
-    );
-    let station = FileStation::new(doc);
-    let all = host
-        .reader(&station, &account.device)
-        .list_all(&[Scope::Global])
-        .unwrap();
-    assert_eq!(all.len(), 2);
-    let unnamed = all.iter().find(|l| l.scope.is_none()).unwrap();
-    assert_eq!(unnamed.names, None);
-    let global = all.iter().find(|l| l.scope == Some(Scope::Global)).unwrap();
-    assert_eq!(global.names.as_ref().unwrap()[0].name, "OPENAI_API_KEY");
-    // "project has no scope: global": the project left out (another host:
-    // another directory at the same counter is refused by this one's floor).
-    let host = Host::new();
-    let station = FileStation::new(scenario::case_doc(&account, &v, &v["cred_get"][6]));
-    let listed = host.reader(&station, &account.device).list(&order).unwrap();
-    assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].scope, Some(Scope::Global));
-}
-
-/// A display name served for a listing is its row's, exactly its manifest
-/// entry's: another row's display name is refused (exit 6), never shown.
-#[test]
-fn a_listing_refuses_a_name_row_that_isnt_its_entry() {
-    let account = Account::new();
-    let mut doc = found_in_project(&account);
-    let order = Scope::read_order(Some("github.com/agora-build/dialf")).unwrap();
-    let project = account.index.scope_hmac(&order[0]).to_hex();
-    let global = account.index.scope_hmac(&Scope::Global).to_hex();
-    let rows = doc["rows"].as_object_mut().unwrap();
-    let global_row = rows[&global]
-        .as_object()
-        .unwrap()
-        .values()
-        .next()
-        .unwrap()
-        .clone();
-    for row in rows[&project].as_object_mut().unwrap().values_mut() {
-        row["name"] = global_row["name"].clone();
-    }
-    let host = Host::new();
-    let station = FileStation::new(doc);
-    let refused = host
-        .reader(&station, &account.device)
-        .list(&order)
-        .unwrap_err();
-    assert_eq!(refused.exit, 6);
-    assert_eq!(
-        refused.detail,
-        "the display name's c1. kid isn't the row's kid"
-    );
 }
 
 /// The Station unreachable or refusing is exit 1 (`cred_unavailable`),
@@ -672,8 +525,8 @@ fn a_listing_refuses_a_name_row_that_isnt_its_entry() {
 fn the_station_failing_and_what_it_omits() {
     let account = Account::new();
     let host = Host::new();
-    let order = Scope::read_order(None).unwrap();
-    let mut doc = found_in_project(&account);
+    let order = Scope::read_order(None, None, None).unwrap();
+    let mut doc = found_in_repo(&account);
     doc["unreachable"] = json!("connection refused");
     let station = FileStation::new(doc);
     let failure = host
@@ -689,7 +542,7 @@ fn the_station_failing_and_what_it_omits() {
 
     // A grant that doesn't decode, and one for another device: ignored.
     let v = scenario::vectors();
-    let mut doc = found_in_project(&account);
+    let mut doc = found_in_repo(&account);
     let bad = v["refusals"]
         .as_array()
         .unwrap()
@@ -711,7 +564,7 @@ fn the_station_failing_and_what_it_omits() {
         .reader(&station, &account.device)
         .get(&order, "OPENAI_API_KEY")
         .unwrap();
-    assert_eq!(&*found.value, "sk-o");
+    assert_eq!(value(&found), "sk-o");
 
     // No directory, while this host's floor shows one existed: withheld,
     // exit 1 (never "no grant yet").
@@ -728,7 +581,7 @@ fn the_station_failing_and_what_it_omits() {
     assert!(failure.detail.contains("withholds"), "{}", failure.detail);
     // So too on a fresh host when a verified grant shows one existed.
     let fresh = Host::new();
-    let mut withheld = found_in_project(&account);
+    let mut withheld = found_in_repo(&account);
     withheld["device"][0]["directory"] = Value::Null;
     let station = FileStation::new(withheld);
     let failure = fresh
@@ -747,7 +600,7 @@ fn the_station_failing_and_what_it_omits() {
     assert_eq!(station.fetches(), ["device"]);
     let refused = fresh
         .reader(&station, &account.device)
-        .resolve_anthropic(&order)
+        .resolve_key(KeyFamily::Anthropic, &order)
         .unwrap_err();
     assert_eq!(
         (refused.code, refused.detail),
@@ -756,8 +609,7 @@ fn the_station_failing_and_what_it_omits() {
 }
 
 /// The cred agent's credential ops against the vectors: the hmacs under
-/// the index grant, a value and a display name under a scope grant, each
-/// grant judged by the agent itself (the committed list, this device);
+/// the index grant, a value under a scope grant, each grant judged by the agent itself (the committed list, this device);
 /// keys kept by statement until a lock; a locked agent `cred_locked`; no
 /// committed list `list_unavailable`.
 #[test]
@@ -768,7 +620,7 @@ fn the_agents_credential_ops() {
     let capacities = host.agent.lock().unwrap().creds_capacities();
     assert!(capacities.0 > 256 && capacities.1 > 256, "{capacities:?}");
     let status = agent.status().unwrap();
-    assert!(status.creds && status.unlocked);
+    assert!(status.unlocked);
     let wire = |g: &Value| -> GrantWire {
         serde_json::from_value(json!({
             "signed": {"statement": STANDARD.encode(scenario::unhex(s(&g["statement"]))),
@@ -783,76 +635,72 @@ fn the_agents_credential_ops() {
         signature: STANDARD.encode(scenario::unhex(s(&x["signature"]))),
     };
     let index = wire(&v["grants"][0]);
-    let project = wire(&v["grants"][2]);
+    let repo = wire(&v["grants"][2]);
+    let repo_scope = Scope::repo("github.com/agora-build/dialf").unwrap();
+    let global_scope = || CredScope::from(&Scope::Global);
     let hmacs = agent
         .cred_hmacs(
+            None,
             &index,
-            vec![
-                CredScope::Project {
-                    key: "github.com/agora-build/dialf".into(),
-                },
-                CredScope::Global,
-            ],
+            vec![CredScope::from(&repo_scope), global_scope()],
             vec!["OPENAI_API_KEY".into(), "openai_api_key".into()],
         )
         .unwrap();
-    assert_eq!(hmacs[0].scope_hmac, s(&v["derived"]["scope_hmac_project"]));
+    assert_eq!(hmacs[0].scope_hmac, s(&v["derived"]["scope_hmac_repo"]));
     assert_eq!(hmacs[1].scope_hmac, s(&v["derived"]["scope_hmac_global"]));
     assert_eq!(
         hmacs[0].name_hmacs,
-        vec![s(&v["names"]["per_scope"]["project"]).to_string(); 2]
+        vec![s(&v["names"]["per_scope"]["repo"]).to_string(); 2]
     );
     assert_eq!(
         hmacs[1].name_hmacs[0],
         s(&v["names"]["per_scope"]["global"])
     );
     let row = &v["rows"][2];
-    assert_eq!(s(&row["scope"]), "project");
-    let value = agent
-        .cred_open(&project, &signed(row), s(&row["value_c1"]))
-        .unwrap();
-    assert_eq!(&*value, s(&row["value"]));
-    let names = agent
-        .cred_names(
-            &project,
-            vec![CredNameRow {
-                row: signed(row),
-                name: s(&row["name_c1"]).into(),
-            }],
-        )
-        .unwrap();
-    assert_eq!(names, [s(&row["name"])]);
+    assert_eq!(s(&row["scope"]), "repo");
+    let open = |grant: &GrantWire, text: &str, name: &str, scope: &Scope| {
+        agent.cred_row(Request::CredOpen(CredRow {
+            session: None,
+            grant: grant.clone(),
+            row: signed(row),
+            value: text.into(),
+            name: name.into(),
+            scope: scope.into(),
+        }))
+    };
+    let opened = open(&repo, s(&row["value_c1"]), s(&row["name"]), &repo_scope).unwrap();
+    let expected = Opened {
+        content: OpenedContent::Value(s(&row["value"]).to_string().into()),
+        sessions: Vec::new(),
+    };
+    assert!(opened == expected, "{opened:?}");
+    // The row's value is a named value's sealed JSON: asked as a
+    // connection's, it is refused.
+    let refused =
+        Failure::agent(open(&repo, s(&row["value_c1"]), "Agora:dev", &repo_scope).unwrap_err());
+    assert_eq!((refused.exit, refused.code.as_str()), (6, "mismatch"));
     assert_eq!(host.agent.lock().unwrap().creds_opened(), 2);
     // Allocated for the bound up front: opening keys grew nothing.
     assert_eq!(host.agent.lock().unwrap().creds_capacities(), capacities);
     let code = |e: anyhow::Error| Failure::agent(e);
-    // The index grant is no scope grant; the global grant opens no project row.
-    let refused = code(
-        agent
-            .cred_open(&index, &signed(row), s(&row["value_c1"]))
-            .unwrap_err(),
-    );
+    // The index grant is no scope grant; the global grant opens no repo row.
+    let refused =
+        code(open(&index, s(&row["value_c1"]), s(&row["name"]), &repo_scope).unwrap_err());
     assert_eq!(
         (refused.exit, refused.detail.as_str()),
         (6, "not a credentials scope grant")
     );
     let global = wire(&v["grants"][1]);
-    let refused = code(
-        agent
-            .cred_open(&global, &signed(row), s(&row["value_c1"]))
-            .unwrap_err(),
-    );
+    let refused =
+        code(open(&global, s(&row["value_c1"]), s(&row["name"]), &repo_scope).unwrap_err());
     assert_eq!(
         (refused.exit, refused.detail.as_str()),
         (6, "the row isn't in the grant's scope at its kid")
     );
     // Another value's text: the row's ct_hash refuses it.
     let other = &v["rows"][3];
-    let refused = code(
-        agent
-            .cred_open(&project, &signed(row), s(&other["value_c1"]))
-            .unwrap_err(),
-    );
+    let refused =
+        code(open(&repo, s(&other["value_c1"]), s(&row["name"]), &repo_scope).unwrap_err());
     assert_eq!(refused.exit, 6);
     // A grant for another device: the agent's own verification refuses it.
     let bad = v["refusals"]
@@ -861,11 +709,11 @@ fn the_agents_credential_ops() {
         .iter()
         .find(|c| c["name"] == "grant for another device_id")
         .unwrap();
-    let mut other_device = project.clone();
+    let mut other_device = repo.clone();
     other_device.signed = signed(bad);
     let refused = code(
         agent
-            .cred_hmacs(&other_device, vec![CredScope::Global], vec![])
+            .cred_hmacs(None, &other_device, vec![global_scope()], vec![])
             .unwrap_err(),
     );
     assert_eq!((refused.exit, refused.code.as_str()), (6, "mismatch"));
@@ -873,9 +721,11 @@ fn the_agents_credential_ops() {
     let refused = code(
         agent
             .cred_hmacs(
+                None,
                 &index,
-                vec![CredScope::Project {
-                    key: "local:scratch".into(),
+                vec![CredScope {
+                    kind: "repo".into(),
+                    id: Some("local:scratch".into()),
                 }],
                 vec![],
             )
@@ -890,7 +740,7 @@ fn the_agents_credential_ops() {
     .unwrap();
     let refused = code(
         agent
-            .cred_hmacs(&index, vec![CredScope::Global], vec![])
+            .cred_hmacs(None, &index, vec![global_scope()], vec![])
             .unwrap_err(),
     );
     assert_eq!(
@@ -902,7 +752,7 @@ fn the_agents_credential_ops() {
     assert_eq!(host.agent.lock().unwrap().creds_opened(), 0);
     let refused = code(
         agent
-            .cred_hmacs(&index, vec![CredScope::Global], vec![])
+            .cred_hmacs(None, &index, vec![global_scope()], vec![])
             .unwrap_err(),
     );
     assert_eq!((refused.exit, refused.code.as_str()), (4, "cred_locked"));
@@ -910,7 +760,7 @@ fn the_agents_credential_ops() {
 }
 
 /// The agent a read uses (`cmd::ready`): none running or locked is exit 4,
-/// an agent of a build without the credential ops exit 1 with what to do.
+/// an unlocked agent of another build exit 1 with what to do.
 #[test]
 fn the_agent_a_read_uses() {
     let (_dir, _scope) = crate::test_profile::temp();
@@ -918,34 +768,33 @@ fn the_agent_a_read_uses() {
         CredAgent::new(crate::paths::CredPaths::default_paths()).unwrap(),
     ));
     let _agent = crate::test_profile::use_agent(locked.clone());
-    let refused = cmd::ready(None).err().unwrap();
+    let refused = cmd::ready(None, None).err().unwrap();
     assert_eq!((refused.exit, refused.code.as_str()), (4, "cred_locked"));
-    let refused = cmd::ready(Some(locked)).err().unwrap();
+    let refused = cmd::ready(Some(locked), None).err().unwrap();
     assert_eq!(refused.exit, 4);
     assert_eq!(
         refused.detail,
         "this device's keys are locked; run `atem cred unlock`"
     );
 
-    /// An unlocked agent of a build before the credential ops.
+    /// An unlocked agent of another build.
     struct Older;
     impl CredAgentApi for Older {
         fn call(&self, request: Request) -> anyhow::Result<Reply> {
             match request {
                 Request::Status => Ok(Reply::Status {
                     unlocked: true,
+                    open: None,
                     storage_kid: None,
                     custodian_held: true,
                     build: "0.0.0+older".into(),
                     frames: None,
-                    creds: None,
-                    custody: None,
                 }),
                 _ => anyhow::bail!("cred agent request is malformed: unknown variant `cred_hmacs`"),
             }
         }
     }
-    let refused = cmd::ready(Some(Arc::new(Older))).err().unwrap();
+    let refused = cmd::ready(Some(Arc::new(Older)), None).err().unwrap();
     assert_eq!(refused.exit, 1);
     assert!(
         refused.detail.contains("atem cred lock"),
@@ -1017,87 +866,33 @@ fn the_committed_list_fails_closed() {
     std::fs::remove_file(&pairing.membership).unwrap();
     let refused = committed_list(pairing).unwrap_err();
     assert_eq!(refused.state, "not_pinned");
-    assert!(refused.text.contains("atem pair verify"));
-}
-
-/// `--project` names a project by its key, a remote or a short name this
-/// host knows; only the lowercase canonical key is ever read.
-#[test]
-fn a_project_is_named_by_its_key_a_remote_or_a_short_name() {
-    let host = Host::new();
-    let local = host.local();
-    let key = |raw: &str| cmd::project_key(raw, &local, None);
-    for raw in [
-        "github.com/agora-build/dialf",
-        "github.com/Agora-Build/DialF",
-        "git@github.com:Agora-Build/DialF.git",
-        "https://github.com/agora-build/dialf",
-    ] {
-        assert_eq!(key(raw).unwrap(), "github.com/agora-build/dialf", "{raw}");
-    }
-    assert_eq!(key("local:scratch").unwrap(), "local:scratch");
-    assert_eq!(key("dialf").unwrap_err().exit, 1);
-    crate::memory::project_names::remember(
-        &local.cred.project_names,
-        "acct-1",
-        [(
-            "h1.0123abcd.aa".to_string(),
-            "github.com/agora-build/dialf".to_string(),
-        )],
-    )
-    .unwrap();
-    assert_eq!(key("DialF").unwrap(), "github.com/agora-build/dialf");
-    crate::memory::project_names::remember(
-        &local.cred.project_names,
-        "acct-1",
-        [(
-            "h1.0123abcd.bb".to_string(),
-            "gitlab.com/other/dialf".to_string(),
-        )],
-    )
-    .unwrap();
-    assert!(
-        key("dialf")
-            .unwrap_err()
-            .detail
-            .contains("several projects")
-    );
-    assert_eq!(
-        cmd::order(
-            &Choice::Project("github.com/agora-build/dialf".into()),
-            &local,
-            None
-        )
-        .unwrap(),
-        Scope::read_order(Some("github.com/agora-build/dialf")).unwrap()
-    );
-    assert_eq!(
-        cmd::order(&Choice::Global, &local, None).unwrap(),
-        [Scope::Global]
-    );
-    assert_eq!(
-        cmd::order(&Choice::Project("local:scratch".into()), &local, None).unwrap(),
-        [Scope::Global]
-    );
+    assert!(refused.text.contains("`atem pair` pins one"));
 }
 
 /// What `get` says for each exit (stderr), never a value.
 #[test]
 fn the_messages_name_the_scope_and_the_reason() {
-    let project = Scope::project("github.com/agora-build/dialf").unwrap();
+    const REPO: &str = "github.com/agora-build/dialf";
+    let local = Host::new().local();
+    let place = Place {
+        repo: Some(REPO.into()),
+        ..Place::default()
+    };
+    let words = local.words(&place);
     let f = Failure::new(
         3,
         "no_grant",
         "no grant for the scope at the kid the directory pins",
     )
-    .at(&project);
+    .at(&Scope::repo(REPO).unwrap(), &words)
+    .at(&Scope::Global, &words);
     assert_eq!(
-        cmd::message(&f, Some("X")),
-        "no grant: the project scope (github.com/agora-build/dialf): no grant for the scope at the kid the directory pins"
+        cmd::message(&f),
+        "No access here: this repo: no grant for the scope at the kid the directory pins"
     );
     assert_eq!(
-        cmd::message(&Failure::not_found(), Some("X")),
-        "X not found in this project or global"
+        cmd::message(&Failure::not_listed("X")),
+        "No such credential: X"
     );
     let f = Failure::new(
         6,
@@ -1105,9 +900,12 @@ fn the_messages_name_the_scope_and_the_reason() {
         "directory counter 7 is below this host's floor 8",
     );
     assert_eq!(
-        cmd::message(&f, None),
+        cmd::message(&f),
         "integrity failure (mismatch): directory counter 7 is below this host's floor 8"
     );
+    for (exit, words) in [(4, "Locked: why"), (5, "Not paired: why"), (1, "why")] {
+        assert_eq!(cmd::message(&Failure::new(exit, "x", "why")), words);
+    }
 }
 
 /// The proposal's examples (e2e-encryption.md "The Station's credentials
@@ -1294,7 +1092,7 @@ fn an_answer_or_request_outside_the_wire() {
     // Through the read: a refusing Station is exit 1, its status named.
     let account = Account::new();
     let host = Host::new();
-    let mut doc = found_in_project(&account);
+    let mut doc = found_in_repo(&account);
     doc["refuse"] = json!({"status": 403, "error": "forbidden"});
     let station = FileStation::new(doc);
     let failure = host
@@ -1320,7 +1118,7 @@ fn an_answer_or_request_outside_the_wire() {
 #[test]
 fn an_index_key_rotation_during_a_read() {
     let account = Account::new();
-    let order = Scope::read_order(Some("github.com/agora-build/dialf")).unwrap();
+    let order = Scope::read_order(Some("github.com/agora-build/dialf"), None, None).unwrap();
     let rotated = atem_client::credentials::IndexKeys::derive(&scenario::ROTATED_INDEX_KEY);
     let new_scope = rotated.scope_hmac(&order[0]);
     let new_name = rotated.name_hmac(&new_scope, "OPENAI_API_KEY").unwrap();
@@ -1332,7 +1130,7 @@ fn an_index_key_rotation_during_a_read() {
         .get(&order, "openai_api_key")
         .unwrap();
     assert_eq!(
-        (found.value.as_str(), found.scope.clone()),
+        (value(&found), found.scope.clone()),
         ("sk-rotated", order[0].clone())
     );
     let fetches = station.fetches();
@@ -1348,18 +1146,12 @@ fn an_index_key_rotation_during_a_read() {
     // The floor followed the directory fetched again.
     assert_eq!(host.floor().counter(), 8);
 
-    // A listing and the launch's resolution see the renamed scope too.
-    let host = Host::new();
-    let station = FileStation::new(scenario::rotation_doc(&account, true));
-    let listed = host.reader(&station, &account.device).list(&order).unwrap();
-    assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].scope_hmac, new_scope);
-    assert_eq!(listed[0].names.as_ref().unwrap()[0].name, "OPENAI_API_KEY");
+    // The launch's resolution sees the renamed scope too.
     let host = Host::new();
     let station = FileStation::new(scenario::rotation_doc(&account, true));
     let refused = host
         .reader(&station, &account.device)
-        .resolve_anthropic(&order)
+        .resolve_key(KeyFamily::Anthropic, &order)
         .unwrap_err();
     assert_eq!((refused.code, refused.detail), ("no_key", Some("none")));
 
@@ -1420,7 +1212,7 @@ fn a_stations_words_reach_stderr_plain() {
     // Through a read: the message the command prints.
     let account = Account::new();
     let host = Host::new();
-    let mut doc = found_in_project(&account);
+    let mut doc = found_in_repo(&account);
     doc["refuse"] =
         json!({"status": 403, "error": "forbidden", "detail": format!("go{osc52}away")});
     let station = FileStation::new(doc);
@@ -1428,7 +1220,7 @@ fn a_stations_words_reach_stderr_plain() {
         .reader(&station, &account.device)
         .get(&[Scope::Global], "OPENAI_API_KEY")
         .unwrap_err();
-    let message = cmd::message(&failure, Some("OPENAI_API_KEY"));
+    let message = cmd::message(&failure);
     assert!(!message.chars().any(|c| c.is_control()), "{message:?}");
     assert!(
         message.contains("403 forbidden (go]52;c;cm0gLXJmIH4=away)"),
@@ -1521,7 +1313,7 @@ fn a_value_crosses_the_socket_as_base64() {
         }
     }
     let value = "-----BEGIN KEY-----\n\"q\": [1, 2]\n-----END KEY-----\n";
-    let line = json!({"v": 2, "ok": true, "reply": {"kind": "cred_value", "value_b64": STANDARD.encode(value)}})
+    let line = json!({"v": 2, "ok": true, "reply": {"kind": "cred_value", "value_b64": STANDARD.encode(value), "sessions": ["ses-abcdefghij23"]}})
         .to_string();
     assert!(!line.contains("\\n"), "no escape on the wire: {line}");
     let wire: GrantWire = serde_json::from_value(json!({
@@ -1532,11 +1324,20 @@ fn a_value_crosses_the_socket_as_base64() {
         statement: String::new(),
         signature: String::new(),
     };
-    let opened = Socket(line).cred_open(&wire, &row, "c1.x").unwrap();
-    assert_eq!(&*opened, value);
+    let asked = Request::CredOpen(CredRow {
+        session: None,
+        grant: wire,
+        row,
+        value: "c1.x".into(),
+        name: "KEY".into(),
+        scope: CredScope::from(&Scope::Global),
+    });
+    let opened = Socket(line).cred_row(asked).unwrap();
+    assert!(matches!(&opened.content, OpenedContent::Value(v) if v.as_str() == value));
+    assert_eq!(opened.sessions, ["ses-abcdefghij23"]);
     let refused =
         Socket(r#"{"v":2,"ok":true,"reply":{"kind":"cred_value","value_b64":"%%"}}"#.into())
-            .cred_open(&wire, &row, "c1.x")
+            .cred_row(Request::Status)
             .unwrap_err();
     assert!(refused.to_string().contains("isn't base64"), "{refused}");
 }
@@ -1551,7 +1352,7 @@ fn a_value_crosses_the_socket_as_base64() {
 fn a_write_between_a_reads_requests() {
     use scenario::Race;
     let account = Account::new();
-    let order = Scope::read_order(Some("github.com/agora-build/dialf")).unwrap();
+    let order = Scope::read_order(Some("github.com/agora-build/dialf"), None, None).unwrap();
     let read = |race: Race| {
         let host = Host::new();
         let station = FileStation::new(scenario::race_doc(&account, race, "OPENAI_API_KEY"));
@@ -1570,18 +1371,18 @@ fn a_write_between_a_reads_requests() {
     // A write: the newer value, from the newer directory.
     let (got, fetches, floor) = read(Race::Write);
     let found = got.unwrap();
-    assert_eq!((found.value.as_str(), found.version), ("sk-new", 2));
+    assert_eq!((value(&found), found.version), ("sk-new", 2));
     assert_eq!(found.scope, order[0]);
     assert_eq!(
         kinds(&fetches),
         ["device", "manifests", "row", "device", "manifests", "row"]
     );
     assert_eq!(floor, 8);
-    // A delete: the project no longer lists it; global's value.
+    // A delete: the repo no longer lists it; global's value.
     let (got, fetches, _) = read(Race::Delete);
     let found = got.unwrap();
     assert_eq!(
-        (found.value.as_str(), found.scope.clone()),
+        (value(&found), found.scope.clone()),
         ("sk-global", Scope::Global)
     );
     assert_eq!(devices(&fetches), 2);
@@ -1589,39 +1390,20 @@ fn a_write_between_a_reads_requests() {
     // directory, the value re-encrypted under it at its version.
     let (got, fetches, _) = read(Race::KidRotation);
     let found = got.unwrap();
-    assert_eq!((found.value.as_str(), found.version), ("sk-old", 1));
+    assert_eq!((value(&found), found.version), ("sk-old", 1));
     assert_eq!(devices(&fetches), 2);
     // No move: still above its entry after `GET device` again: exit 6.
     let (got, fetches, _) = read(Race::StaleRow);
     let failure = got.unwrap_err();
     assert_eq!((failure.exit, failure.code.as_str()), (6, "mismatch"));
-    assert_eq!(failure.detail, "the row isn't its manifest entry");
+    assert!(
+        failure
+            .detail
+            .ends_with(": the row isn't its manifest entry"),
+        "{failure:?}"
+    );
     assert_eq!(failure.scope, Some(order[0].clone()));
     assert_eq!(devices(&fetches), 2);
-
-    // The `names` form: a listing sees the write too, or fails as `get`.
-    let host = Host::new();
-    let station = FileStation::new(scenario::race_doc(&account, Race::Write, "OPENAI_API_KEY"));
-    let listed = host.reader(&station, &account.device).list(&order).unwrap();
-    assert_eq!(
-        kinds(&station.fetches())[..4],
-        ["device", "manifests", "names", "device"]
-    );
-    assert_eq!(listed[0].names.as_ref().unwrap()[0].version, 2);
-    let host = Host::new();
-    let station = FileStation::new(scenario::race_doc(
-        &account,
-        Race::StaleRow,
-        "OPENAI_API_KEY",
-    ));
-    let refused = host
-        .reader(&station, &account.device)
-        .list(&order)
-        .unwrap_err();
-    assert_eq!(
-        (refused.exit, refused.detail.as_str()),
-        (6, "the row isn't its manifest entry")
-    );
 
     // The launch's resolution (the same walk): a write between its
     // manifests and its key's row resolves the newer key; a delete falls to
@@ -1630,7 +1412,7 @@ fn a_write_between_a_reads_requests() {
         let host = Host::new();
         let station = FileStation::new(scenario::race_doc(&account, race, "ANTHROPIC_API_KEY"));
         host.reader(&station, &account.device)
-            .resolve_anthropic(&order)
+            .resolve_key(KeyFamily::Anthropic, &order)
     };
     let resolved = resolve(Race::Write).unwrap();
     assert_eq!(
@@ -1663,7 +1445,7 @@ fn a_write_between_a_reads_requests() {
 #[test]
 fn a_grant_at_its_own_directorys_counter() {
     let account = Account::new();
-    let order = Scope::read_order(Some("github.com/agora-build/dialf")).unwrap();
+    let order = Scope::read_order(Some("github.com/agora-build/dialf"), None, None).unwrap();
     let (doc, d7) = scenario::rotation_commit_doc(&account);
     let host = Host::new();
     host.set_floor(&json!({"counter": 7, "hash": d7.to_hex()}));
@@ -1672,7 +1454,7 @@ fn a_grant_at_its_own_directorys_counter() {
         .reader(&station, &account.device)
         .get(&order, "OPENAI_API_KEY")
         .unwrap();
-    assert_eq!(found.value.as_str(), "sk-rotated");
+    assert_eq!(value(&found), "sk-rotated");
     let floor = host.floor();
     assert_eq!(floor.counter(), 8);
     assert!(floor.hash().is_some());
@@ -1756,7 +1538,7 @@ fn the_wire_as_agreed() {
     );
     let account = Account::new();
     let host = Host::new();
-    let mut doc = found_in_project(&account);
+    let mut doc = found_in_repo(&account);
     doc["refuse"] = json!({"status": 429, "error": "rate_limited"});
     let station = FileStation::new(doc);
     let failure = host
@@ -1791,13 +1573,13 @@ fn http_station(base: &str) -> HttpStation {
 }
 
 /// What a read gave, comparable: the value found, or the whole failure.
-fn outcome(got: Result<super::read::Found, Failure>) -> String {
+fn outcome(got: Result<Found, Failure>) -> String {
     match got {
         Ok(found) => format!(
             "found {:?} v{} {:?}",
             found.scope,
             found.version,
-            found.value.as_str()
+            value(&found)
         ),
         Err(failure) => format!("{failure:?}"),
     }
@@ -1813,7 +1595,7 @@ struct HttpCase {
     floor: Option<Value>,
 }
 
-/// Every vector read, a listing, the index-key rotation and each write
+/// Every vector read, the index-key rotation and each write
 /// between a read's requests give over HTTP exactly what the stand-in
 /// gives in process: the same value or failure, the same requests in the
 /// same order (a `GET device` again included) and the same floor.
@@ -1836,12 +1618,12 @@ fn the_vectors_over_http_are_the_stand_ins() {
         reads.push(HttpCase {
             name: s(&case["case"]).into(),
             doc: scenario::read_case_doc(&v, case),
-            order: Scope::read_order(Some(s(&v["inputs"]["project_key"]))).unwrap(),
-            credential: "ANTHROPIC_API_KEY".into(),
+            order: Scope::read_order(Some(s(&v["inputs"]["repo_key"])), None, None).unwrap(),
+            credential: s(&case["name"]).into(),
             floor: Some(case["floor"].clone()),
         });
     }
-    let dialf = Scope::read_order(Some("github.com/agora-build/dialf")).unwrap();
+    let dialf = Scope::read_order(Some("github.com/agora-build/dialf"), None, None).unwrap();
     for granted in [true, false] {
         reads.push(HttpCase {
             name: format!("index-key rotation, granted {granted}"),
@@ -1865,7 +1647,7 @@ fn the_vectors_over_http_are_the_stand_ins() {
             floor: None,
         });
     }
-    assert_eq!(reads.len(), 11 + 13 + 2 + 4);
+    assert_eq!(reads.len(), 11 + 15 + 2 + 4);
     for HttpCase {
         name,
         doc,
@@ -1900,7 +1682,7 @@ fn the_vectors_over_http_are_the_stand_ins() {
         assert_eq!(kept(&remote), kept(&direct), "{name}");
     }
 
-    // The launch's resolution and a listing.
+    // The launch's resolution.
     for case in v["resolve_anthropic"].as_array().unwrap() {
         let name = s(&case["case"]);
         let doc = scenario::case_doc(&account, &v, case);
@@ -1910,7 +1692,7 @@ fn the_vectors_over_http_are_the_stand_ins() {
             "{:?}",
             direct
                 .reader(&station, &account.device)
-                .resolve_anthropic(&case_order(case))
+                .resolve_key(KeyFamily::Anthropic, &case_order(case))
                 .map(|r| (r.credential.to_string(), r))
         );
         let remote = Host::new();
@@ -1920,27 +1702,12 @@ fn the_vectors_over_http_are_the_stand_ins() {
             "{:?}",
             remote
                 .reader(&client, &account.device)
-                .resolve_anthropic(&case_order(case))
+                .resolve_key(KeyFamily::Anthropic, &case_order(case))
                 .map(|r| (r.credential.to_string(), r))
         );
         assert_eq!(got, want, "{name}");
         assert_eq!(served.fetches(), station.fetches(), "{name}");
     }
-    let doc = scenario::case_doc(&account, &v, &v["resolve_anthropic"][0]);
-    let station = FileStation::new(doc.clone());
-    let want = Host::new()
-        .reader(&station, &account.device)
-        .list(&dialf)
-        .unwrap();
-    let (served, http) = over_http(FileStation::new(doc));
-    let got = Host::new()
-        .reader(&http_station(&http.base), &account.device)
-        .list(&dialf)
-        .unwrap();
-    assert_eq!(got, want);
-    assert!(!got.is_empty());
-    assert_eq!(served.fetches(), station.fetches());
-    assert!(served.fetches().iter().all(|f| !f.starts_with("row ")));
 }
 
 /// Over HTTP each request is the agreed wire: `GET device` with no body,
@@ -1953,12 +1720,12 @@ fn the_vectors_over_http_are_the_stand_ins() {
 fn over_http_each_request_is_the_wire() {
     use super::station::wire;
     let account = Account::new();
-    let (_, http) = over_http(FileStation::new(found_in_project(&account)));
+    let (_, http) = over_http(FileStation::new(found_in_repo(&account)));
     let found = Host::new()
         .reader(&http_station(&http.base), &account.device)
         .get(&[Scope::Global], "OPENAI_API_KEY")
         .unwrap();
-    assert_eq!(found.value.as_str(), "sk-o");
+    assert_eq!(value(&found), "sk-o");
     let asked = http.asked();
     assert_eq!(
         asked
@@ -1983,7 +1750,7 @@ fn over_http_each_request_is_the_wire() {
         }
     }
     // `?id=` percent-encoded, as `wire::url` builds it.
-    let (_, http) = over_http(FileStation::new(found_in_project(&account)));
+    let (_, http) = over_http(FileStation::new(found_in_repo(&account)));
     let client = HttpStation::new(&http.base, "dev 1/a&b", "sess-1").unwrap();
     let _ = client.device();
     assert_eq!(http.asked()[0].query, "id=dev%201%2Fa%26b");
@@ -2067,10 +1834,10 @@ fn http_station_runs_from_any_thread() {
         Host::new()
             .reader(&http_station(base), &account.device)
             .get(&[Scope::Global], "OPENAI_API_KEY")
-            .map(|f| f.value.to_string())
+            .map(|f| value(&f).to_string())
     };
     // No runtime around.
-    let (_, http) = over_http(FileStation::new(found_in_project(&account)));
+    let (_, http) = over_http(FileStation::new(found_in_repo(&account)));
     assert_eq!(read(&http.base).unwrap(), "sk-o");
     for flavor in ["current", "multi"] {
         let runtime = match flavor {
@@ -2082,16 +1849,16 @@ fn http_station_runs_from_any_thread() {
         .unwrap();
         runtime.block_on(async {
             // On the async task's own thread.
-            let (_, http) = over_http(FileStation::new(found_in_project(&account)));
+            let (_, http) = over_http(FileStation::new(found_in_repo(&account)));
             assert_eq!(read(&http.base).unwrap(), "sk-o", "{flavor}");
             // Made outside, called inside.
             let station = http_station(&http.base);
-            let (_, again) = over_http(FileStation::new(found_in_project(&account)));
+            let (_, again) = over_http(FileStation::new(found_in_repo(&account)));
             drop(station);
             let station = http_station(&again.base);
             assert!(station.device().is_ok(), "{flavor}");
             // On a blocking thread.
-            let (_, http) = over_http(FileStation::new(found_in_project(&account)));
+            let (_, http) = over_http(FileStation::new(found_in_repo(&account)));
             let base = http.base.clone();
             let device = tokio::task::spawn_blocking(move || http_station(&base).device().is_ok())
                 .await
@@ -2246,7 +2013,7 @@ fn over_http_every_refusal_is_exit_1() {
 
     // A value read the Station answers 503 (a serialization conflict it
     // couldn't retry away): exit 1, nothing asked again.
-    let station = Arc::new(FileStation::new(found_in_project(&account)));
+    let station = Arc::new(FileStation::new(found_in_repo(&account)));
     let serving = station.clone();
     let http = FakeHttp::start(move |asked| {
         if asked.method == "POST" && String::from_utf8_lossy(&asked.body).contains(r#""value""#) {
@@ -2263,7 +2030,10 @@ fn over_http_every_refusal_is_exit_1() {
         .unwrap_err();
     assert_eq!(
         (failure.exit, failure.detail.as_str()),
-        (1, "the Station: POST read refused: 503 unavailable")
+        (
+            1,
+            "every host: the Station: POST read refused: 503 unavailable"
+        )
     );
     assert_eq!(http.asked().len(), 3);
 
@@ -2277,6 +2047,6 @@ fn over_http_every_refusal_is_exit_1() {
         .unwrap_err();
     assert_eq!(failure.exit, 3, "{failure:?}");
     assert!(failure.detail.contains("no credentials grant yet"));
-    let message = cmd::message(&failure, Some("OPENAI_API_KEY"));
-    assert!(message.starts_with("no grant: "), "{message}");
+    let message = cmd::message(&failure);
+    assert!(message.starts_with("No access here: "), "{message}");
 }

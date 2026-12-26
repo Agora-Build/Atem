@@ -1277,7 +1277,9 @@ mod script {
     /// A synchronous event waits longer for a live holder than an async
     /// one; a PreToolUse it can't publish blocks its tool (exit 2, nothing
     /// left behind: no call), any other keeps its marker (a lost event
-    /// Atem detects). Never dropped silently.
+    /// Atem detects). Never dropped silently. Its wait ends by a timer
+    /// shorter than Codex's timeout; what the hook's own commands add to
+    /// that is the machine's speed, so the timer is checked, not the total.
     #[test]
     fn a_synchronous_event_that_cant_publish_blocks_or_leaves_its_marker() {
         for (event, fixture, code, marker) in [
@@ -1287,19 +1289,32 @@ mod script {
             let (s, script) = session();
             let lock = s.path().join("events/seq.lock");
             std::os::unix::fs::symlink(std::process::id().to_string(), &lock).unwrap();
-            let started = Instant::now();
-            let (got, stderr) = run_code(
-                &event_command(&script, event),
-                s.path(),
-                &hook_fixture(fixture),
+            // The script's `sleep`, which notes how long each one is.
+            let bin = tempfile::tempdir().unwrap();
+            let (sleep, slept) = (bin.path().join("sleep"), bin.path().join("slept"));
+            fs::write(
+                &sleep,
+                format!(
+                    "#!/bin/sh\necho \"$1\" >> '{}'\nexec /bin/sleep \"$1\"\n",
+                    slept.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&sleep, fs::Permissions::from_mode(0o700)).unwrap();
+            let command = format!(
+                "PATH='{}':\"$PATH\"; export PATH; {}",
+                bin.path().display(),
+                event_command(&script, event)
             );
+            let started = Instant::now();
+            let (got, stderr) = run_code(&command, s.path(), &hook_fixture(fixture));
             let took = started.elapsed();
             assert_eq!(got, Some(code), "{event}: {stderr}");
             assert!(took >= Duration::from_secs(5), "{event} waited: {took:?}");
-            assert!(
-                took < Duration::from_secs(9),
-                "{event}: within its 10 s: {took:?}"
-            );
+            let slept = fs::read_to_string(&slept).unwrap();
+            let timers: Vec<u64> = slept.lines().filter_map(|s| s.parse().ok()).collect();
+            assert_eq!(timers, [6], "{event}: one timer, the rest are polls");
+            assert!(timers[0] < SYNC_EVENT_TIMEOUT, "{event}");
             assert!(event_files(s.path()).is_empty(), "{event}");
             assert_eq!(!markers(s.path()).is_empty(), marker, "{event}");
             if code == 2 {

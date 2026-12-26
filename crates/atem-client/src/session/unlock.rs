@@ -5,9 +5,10 @@
 //! the host, fetches the request and answers it:
 //!
 //! - `unlock_get{id, unlock_id}` ([`unlock_get`], [`UnlockGet`]) →
-//!   `unlock_pending{re, unlock_id, request, signature}` ([`UnlockPending`]):
-//!   the `atem-unlock-request-v1` statement's exact bytes and its unlock-auth
-//!   signature, standard base64. The custodian checks the bytes against the
+//!   `unlock_pending{re, unlock_id, request, signature, ask}`
+//!   ([`UnlockPending`]): the `atem-unlock-request-v1` statement's exact
+//!   bytes and its unlock-auth signature, standard base64, and what the
+//!   unlock says about itself ([`crate::custody::unlock::Ask`]). The custodian checks the bytes against the
 //!   hint's `request_hash` ([`UnlockPending::matches`]), then runs its checks
 //!   ([`crate::custody::unlock::check_request`]);
 //! - `unlock_answer{id, unlock_id, grant | denied}`, exactly one of the two
@@ -92,7 +93,7 @@ use crate::canonical::{StrictValue, jcs};
 use crate::channel::{MAX_PLAINTEXT, Principal};
 use crate::custody::custodians::custodian;
 use crate::custody::unlock::{
-    Answer, GrantRefusal, GrantWire, MAX_STATEMENT_BYTES, RequestRefusal, Step,
+    Answer, Ask, GrantRefusal, GrantWire, MAX_STATEMENT_BYTES, RequestRefusal, Step,
 };
 use crate::encoding::Hash32;
 use crate::host_route::{MAX_SERVICE_TEXT_BYTES, service_text_ok};
@@ -105,7 +106,7 @@ pub use crate::custody::unlock::{DeniedCode, HeldKid, UNLOCK_TTL_MS};
 
 /// The feature a host lists in its welcome when it serves these ops
 /// (e2e-encryption.md: "listed in every welcome on a host with a pinned
-/// list"; Atem's host does, in every build since the custody cutover).
+/// list").
 pub const UNLOCK_FEATURE: &str = "host.unlock";
 
 /// A denial's `reason` is at most this many bytes of UTF-8.
@@ -214,9 +215,10 @@ impl UnlockGet {
 
 // -------------------------------------------------------- unlock_pending
 
-/// `unlock_pending{re, unlock_id, request, signature}` (H→C): the answer to
-/// one `unlock_get`, the `atem-unlock-request-v1` statement's exact bytes
-/// and its 64-byte unlock-auth signature.
+/// `unlock_pending{re, unlock_id, request, signature, ask}` (H→C): the
+/// answer to one `unlock_get`, or to one `unlock_begin`
+/// ([`super::creds`]): the `atem-unlock-request-v1` statement's exact bytes,
+/// its 64-byte unlock-auth signature, and the unlock's `ask`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnlockPending {
     pub id: String,
@@ -226,15 +228,19 @@ pub struct UnlockPending {
     /// The statement, 1 byte to 1 KiB.
     pub request: Vec<u8>,
     pub signature: [u8; 64],
+    /// Who asks, for which session, why, and the machine proof.
+    pub ask: Ask,
 }
 
 impl UnlockPending {
-    /// The host's answer to the `unlock_get` `re` (a fresh `id`).
+    /// The host's answer to the `unlock_get` or `unlock_begin` `re` (a
+    /// fresh `id`).
     pub fn new(
         re: &str,
         unlock_id: &str,
         request: &[u8],
         signature: &[u8; 64],
+        ask: Ask,
     ) -> Result<Self, &'static str> {
         if !is_uuid_v4(re) {
             return Err("re");
@@ -245,12 +251,14 @@ impl UnlockPending {
         if request.is_empty() || request.len() > MAX_STATEMENT_BYTES {
             return Err("request");
         }
+        ask.check()?;
         Ok(UnlockPending {
             id: crate::session::new_id(),
             re: re.to_owned(),
             unlock_id: unlock_id.to_owned(),
             request: request.to_vec(),
             signature: *signature,
+            ask,
         })
     }
 
@@ -261,18 +269,19 @@ impl UnlockPending {
             "unlock_id": self.unlock_id,
             "request": STANDARD.encode(&self.request),
             "signature": STANDARD.encode(self.signature),
+            "ask": self.ask.to_json(),
         }))
     }
 
     /// Reads an `unlock_pending`'s `data`: exactly its fields, UUID v4 ids,
     /// a request of 1 byte to 1 KiB and a 64-byte signature, each standard
-    /// base64 with canonical padding.
+    /// base64 with canonical padding, and an `ask` ([`Ask::from_json`]).
     pub fn from_data(data: &Value) -> Result<Self, &'static str> {
         let o = data.as_object().ok_or("data")?;
         exact(
             o,
             "unlock_pending",
-            &["id", "re", "unlock_id", "request", "signature"],
+            &["id", "re", "unlock_id", "request", "signature", "ask"],
         )
         .ok_or("fields")?;
         let request = b64(o.get("request"), MAX_STATEMENT_BYTES)
@@ -287,6 +296,7 @@ impl UnlockPending {
             unlock_id: uuid(o, "unlock_id")?,
             request,
             signature,
+            ask: Ask::from_json(&o["ask"])?,
         })
     }
 

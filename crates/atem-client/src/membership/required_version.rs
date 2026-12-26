@@ -1,26 +1,24 @@
-//! The signing gate's compatibility requirement for one unsigned entry body
-//! (session-v1 R9.2 "How the signing gate uses it"; the shared helper the
-//! gate's adoption waited on, built as **Atem's proposal, for Astation's
-//! agreement**).
+//! The device check's requirement for one unsigned entry body
+//! (designs/projects.md §9).
 //!
-//! An entry needs a requirement when some released verifier refuses it:
-//! the requirement names the first verifier version
-//! ([`VERIFIER_VERSION`](super::VERIFIER_VERSION)) that accepts it. Today
-//! those are the five delegated host-work actions (version 2) and a service
-//! `add` or `set_roles` whose scope carries `launch`, `message` or `notify`
-//! (version 1; v0.8.0 and v0.8.1 lack those ops). Every other entry is
-//! accepted by every release from v0.8.0 to v0.8.5 and needs none.
+//! Before an app signs a `project_set` or `project_remove`, or a service's
+//! `add` or `set_roles` whose scope holds `launch`, `message` or `notify`,
+//! every verifier of the account must have confirmed that it knows the
+//! entry's action at a version at least the first that accepts the entry:
+//! [`VERIFIER_VERSION`](super::VERIFIER_VERSION) 3 for every action. No
+//! other entry waits for the check; a `host_enc_key` waits only with the
+//! project entry of its batch, on that entry's requirement.
+//!
 //! The actions are classified by an exhaustive match, the scope ops by
-//! `OP_SINCE`, one entry per op of [`OPS`] in its order: a new action or
+//! `OP_CHECKED`, one entry per op of [`OPS`] in its order: a new action or
 //! op doesn't build, or fails `the_op_table_classifies_every_op`, until it
-//! is classified here. A new rule for an existing action has no such guard
-//! (see [`VERIFIER_VERSION`](super::VERIFIER_VERSION)).
+//! is classified here.
 use super::entry::OPS;
 use super::{Action, Invalid, MemberKind, RolesChange, Scope, check_body};
 use crate::canonical::StrictValue;
 use crate::signed::MAX_OBJECT_BYTES;
 
-/// What a verifier must report before a signer signs the entry: the
+/// What a verifier must have confirmed before a signer signs the entry: the
 /// entry's `action` and the first version that accepts it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifierRequirement {
@@ -28,33 +26,29 @@ pub struct VerifierRequirement {
     pub minimum_version: u32,
 }
 
-/// The first version that accepts `project_set`, `project_remove`,
-/// `host_sender_revoke`, `host_sender_readmit` and `host_enc_key`.
-const DELEGATED_ACTIONS_SINCE: u32 = 2;
+/// The first version that accepts an entry the device check covers.
+const CHECKED_SINCE: u32 = 3;
 
-/// Each scope op of [`OPS`], in its order, with the first version that
-/// accepts a service scope carrying it: `None` for R9.6's seven, which
-/// every release from v0.8.0 accepts, `Some(1)` for the three v0.8.2 added
-/// (host-work-v1 §2 "Ops"). Its length is `OPS`'s, so an op added there
-/// doesn't build until it is classified here, and
+/// Each scope op of [`OPS`], in its order, with whether a service scope
+/// holding it waits for the device check. Its length is `OPS`'s, so an op
+/// added there doesn't build until it is classified here, and
 /// `the_op_table_classifies_every_op` checks the names.
-const OP_SINCE: [(&str, Option<u32>); OPS.len()] = [
-    ("approval", None),
-    ("interrupt", None),
-    ("launch", Some(1)),
-    ("message", Some(1)),
-    ("notify", Some(1)),
-    ("prompt", None),
-    ("rule_revoke", None),
-    ("stop", None),
-    ("terminal", None),
-    ("view", None),
+const OP_CHECKED: [(&str, bool); OPS.len()] = [
+    ("approval", false),
+    ("interrupt", false),
+    ("launch", true),
+    ("message", true),
+    ("notify", true),
+    ("prompt", false),
+    ("rule_revoke", false),
+    ("stop", false),
+    ("terminal", false),
+    ("view", false),
 ];
 
-/// The requirement of one unsigned membership-entry body, for R9.2's
-/// all-verifier signing gate: `None` for an entry every release from
-/// v0.8.0 to v0.8.5 accepts, else the action and the first version that
-/// accepts it.
+/// The requirement of one unsigned membership-entry body, for the device
+/// check: `None` for an entry that doesn't wait for it, else the action and
+/// the first version that accepts the entry.
 ///
 /// `body_json` is the body as JSON text (not the `{body, sig}` object). It
 /// is read strictly (strict I-JSON, at most 16 KiB, no duplicate key at any
@@ -65,9 +59,7 @@ const OP_SINCE: [(&str, Option<u32>); OPS.len()] = [
 ///
 /// This checks neither the signature nor the chain (a body of the right
 /// shape may still be refused on its chain), authenticates no verifier and
-/// grants no signing authority. The caller still needs those checks and
-/// current, authenticated support from every verifier of the account for a
-/// returned requirement.
+/// grants no signing authority.
 ///
 /// # Errors
 ///
@@ -84,19 +76,15 @@ const OP_SINCE: [(&str, Option<u32>); OPS.len()] = [
 pub fn required_version(body_json: &[u8]) -> Result<Option<VerifierRequirement>, Invalid> {
     let body = StrictValue::parse(body_json, MAX_OBJECT_BYTES).map_err(crate::Error::from)?;
     let entry = check_body(body.value())?;
-    let minimum_version = match &entry.action {
-        Action::ProjectSet { .. }
-        | Action::ProjectRemove { .. }
-        | Action::HostSenderRevoke { .. }
-        | Action::HostSenderReadmit { .. }
-        | Action::HostEncKey { .. } => Some(DELEGATED_ACTIONS_SINCE),
+    let checked = match &entry.action {
+        Action::ProjectSet { .. } | Action::ProjectRemove { .. } => true,
         Action::Add { member } => match &member.kind {
-            MemberKind::Service { scope, .. } => scope_version(scope)?,
-            MemberKind::Native { .. } => None,
+            MemberKind::Service { scope, .. } => scope_checked(scope)?,
+            MemberKind::Native { .. } => false,
         },
         Action::SetRoles { change, .. } => match change {
-            RolesChange::Service { scope, .. } => scope_version(scope)?,
-            RolesChange::Native(_) => None,
+            RolesChange::Service { scope, .. } => scope_checked(scope)?,
+            RolesChange::Native(_) => false,
         },
         Action::Genesis { .. }
         | Action::Remove { .. }
@@ -106,27 +94,28 @@ pub fn required_version(body_json: &[u8]) -> Result<Option<VerifierRequirement>,
         | Action::SetRecoveryKey { .. }
         | Action::RecoveryApprove { .. }
         | Action::RecoveryVeto { .. }
-        | Action::KBackup(_) => None,
+        | Action::KBackup(_)
+        | Action::HostEncKey { .. } => false,
     };
-    Ok(minimum_version.map(|minimum_version| VerifierRequirement {
+    Ok(checked.then(|| VerifierRequirement {
         action: entry.action.name(),
-        minimum_version,
+        minimum_version: CHECKED_SINCE,
     }))
 }
 
-/// The highest first version of the scope's ops. An op [`OP_SINCE`] doesn't
-/// list can't get here (`Entry::parse` refuses an op outside [`OPS`]), and
-/// is refused rather than read as needing nothing.
-fn scope_version(scope: &Scope) -> Result<Option<u32>, Invalid> {
-    let mut version = None;
+/// Whether any of the scope's ops waits for the check. An op [`OP_CHECKED`]
+/// doesn't list can't get here (`Entry::parse` refuses an op outside
+/// [`OPS`]), and is refused rather than read as needing nothing.
+fn scope_checked(scope: &Scope) -> Result<bool, Invalid> {
+    let mut checked = false;
     for op in &scope.ops {
-        let (_, since) = OP_SINCE
+        let (_, op_checked) = OP_CHECKED
             .iter()
             .find(|(name, _)| name == op)
             .ok_or(Invalid::BadScope)?;
-        version = version.max(*since);
+        checked |= *op_checked;
     }
-    Ok(version)
+    Ok(checked)
 }
 
 #[cfg(test)]
@@ -145,64 +134,43 @@ mod tests {
 
     /// The table names exactly the verifier's ops, in their order: an op
     /// renamed in [`OPS`] fails here (one added there doesn't build) until
-    /// the table gives it a version.
+    /// the table classifies it.
     #[test]
     fn the_op_table_classifies_every_op() {
-        let names: Vec<&str> = OP_SINCE.iter().map(|(name, _)| *name).collect();
+        let names: Vec<&str> = OP_CHECKED.iter().map(|(name, _)| *name).collect();
         assert_eq!(names, OPS);
     }
 
-    /// The ops that need no version are exactly the seven v0.8.0 shipped
-    /// (its `OPS`): a new op given `None` by mistake fails here, so it can't
-    /// be read as one every verifier knows, even with the vectors
-    /// regenerated.
+    /// The ops that wait for the check are exactly section 9's three.
     #[test]
-    fn only_v0_8_0s_seven_ops_need_no_version() {
-        let none: Vec<&str> = OP_SINCE
+    fn only_launch_message_and_notify_wait() {
+        let checked: Vec<&str> = OP_CHECKED
             .iter()
-            .filter(|(_, since)| since.is_none())
+            .filter(|(_, checked)| *checked)
             .map(|(name, _)| *name)
             .collect();
-        assert_eq!(
-            none,
-            [
-                "approval",
-                "interrupt",
-                "prompt",
-                "rule_revoke",
-                "stop",
-                "terminal",
-                "view"
-            ]
-        );
+        assert_eq!(checked, ["launch", "message", "notify"]);
     }
 
-    /// No entry asks for more than this verifier reports, and a requirement
-    /// is a version (1 or more).
+    /// No entry asks for more than this verifier reports.
     #[test]
     fn no_requirement_is_above_this_verifier() {
-        let versions = OP_SINCE
-            .iter()
-            .filter_map(|(_, since)| *since)
-            .chain([DELEGATED_ACTIONS_SINCE]);
-        for version in versions {
-            assert!((1..=VERIFIER_VERSION).contains(&version), "{version}");
-        }
+        assert_eq!(CHECKED_SINCE, VERIFIER_VERSION);
     }
 
-    /// A scope needs its highest op's version; an op outside the table is
-    /// refused, never read as needing none.
+    /// A scope waits when any of its ops does; an op outside the table is
+    /// refused, never read as needing nothing.
     #[test]
-    fn a_scope_needs_its_highest_op() {
-        assert_eq!(scope_version(&scope(&["view"])), Ok(None));
-        assert_eq!(scope_version(&scope(&OPS[..2])), Ok(None));
-        assert_eq!(scope_version(&scope(&OPS)), Ok(Some(1)));
+    fn a_scope_waits_for_any_checked_op() {
+        assert_eq!(scope_checked(&scope(&["view"])), Ok(false));
+        assert_eq!(scope_checked(&scope(&OPS[..2])), Ok(false));
+        assert_eq!(scope_checked(&scope(&OPS)), Ok(true));
         assert_eq!(
-            scope_version(&scope(&["interrupt", "notify", "view"])),
-            Ok(Some(1))
+            scope_checked(&scope(&["interrupt", "notify", "view"])),
+            Ok(true)
         );
         assert_eq!(
-            scope_version(&scope(&["task", "view"])),
+            scope_checked(&scope(&["task", "view"])),
             Err(Invalid::BadScope)
         );
     }

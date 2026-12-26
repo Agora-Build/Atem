@@ -18,9 +18,14 @@ use std::os::unix::fs::PermissionsExt;
 const WAIT: Duration = Duration::from_secs(60);
 
 fn aa_native(device: &str) -> Authority {
+    aa_with_roles(device, &["control", "view"])
+}
+
+/// The native member `device` holding `roles`.
+fn aa_with_roles(device: &str, roles: &[&str]) -> Authority {
     let mut log = TestLog::genesis("acct", &secret("agent auth astation"));
     log.add_host("host", 1, &secret("agent auth host"));
-    log.add_native(device, &["control", "view"]);
+    log.add_native(device, roles);
     Authority::resolve(
         &log.log,
         &Principal::Native {
@@ -52,6 +57,7 @@ fn aa_fixture(name: &str) -> PathBuf {
 /// `member:other` (the runtime's own attachment launches any). The two with `oauth` take their CLI and
 /// its state from a dotenv file: the fake CLIs, signed out
 /// (`<root>/claude-auth`, `<root>/codex-auth`), HOME `<root>/home`.
+/// Its own Station's gate is open, so a native's launch spawns.
 fn aa_configure(rig: &mut LocalRig) {
     aa_configure_with(rig, "");
 }
@@ -88,22 +94,21 @@ fn aa_configure_with(rig: &mut LocalRig, extra: &str) {
         );
     }
     let names = r#"["HOME", "CLAUDE_CLI_BIN", "CODEX_CLI_BIN", "FAKE_AUTH_FILE", "FAKE_LOGIN_CODE", "FAKE_LOGIN_APPROVE", "CLAUDE_CONFIG_DIR"]"#;
-    let everyone = r#"["member:dev-phone", "member:other"]"#;
     let text = format!(
         "{head}[[profiles]]\nid = \"claude\"\nrevision = 1\nlabel = \"Claude\"\nprovider = \
-         \"claude\"\nprincipals = {everyone}\nauth = [\"oauth\", \"env\"]\nmodel = \
+         \"claude\"\nauth = [\"oauth\", \"env\"]\nmodel = \
          \"sonnet\"\nmodels = [\"sonnet\", \"opus\"]\nenv_names = {names}\nenv_file = \
          {claude:?}\n[[profiles]]\nid = \"codex\"\nrevision = 1\nlabel = \"Codex\"\nprovider = \
-         \"codex\"\nprincipals = {everyone}\nauth = [\"oauth\"]\nenv_names = {names}\nenv_file = \
+         \"codex\"\nauth = [\"oauth\"]\nenv_names = {names}\nenv_file = \
          {codex:?}\n[[profiles]]\nid = \"plain\"\nrevision = 1\nlabel = \"Plain\"\nprovider = \
-         \"claude\"\nprincipals = [\"member:dev-phone\"]\n{extra}",
+         \"claude\"\n{extra}",
         head = rig_toml_head(&root),
         claude = root.join("claude.env").to_str().unwrap(),
         codex = root.join("codex.env").to_str().unwrap(),
     );
     let path = root.join("runtime.toml");
     aa_private(&path, &text);
-    rig.bridge.work.config = Config::load(&root).unwrap();
+    rig.launches_spawn(Config::loaded(&root));
 }
 
 fn aa_ask(rig: &mut LocalRig, a: &Sender, req: &hw::Request) -> Result<ResultBody, HostWorkError> {
@@ -134,6 +139,7 @@ fn aa_launch_req(
     model: Option<&str>,
 ) -> hw::Request {
     hw::Request::Launch {
+        project_id: None,
         v: 1,
         id: aa_id(),
         host: rig.bridge.work_host(),
@@ -400,6 +406,14 @@ fn aa_phone(rig: &mut LocalRig) -> Sender {
     phone
 }
 
+/// A service no feed covers, its channel open on `att-aa`: its launch keeps
+/// to its channel, where a native's is checked at the spawn boundary.
+fn aa_bot(rig: &mut LocalRig) -> Sender {
+    let bot = Sender::Remote(Box::new(rig_service("svc-rig")));
+    aa_open(rig, "att-aa", &bot);
+    bot
+}
+
 /// [`aa_signs_in`] with the login's environment `env`.
 fn aa_signs_in_with(rig: &mut LocalRig, request_id: &str, bin: Option<&str>, env: &[(&str, &str)]) {
     let launch = aa_take(rig, request_id);
@@ -479,18 +493,20 @@ fn aa_options_list_each_launchable_profile() {
         };
         let order: Vec<&str> = profiles.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(order, ["claude", "codex", "plain"]);
-        // Only what host_profiles lists to the caller.
+        // Only what host_profiles lists to the caller: every profile to
+        // whoever may launch (pairing is the consent), none to a device
+        // that may only view.
         let other = Sender::Remote(Box::new(aa_native("other")));
         let asked = req(&rig);
         let ResultBody::AgentOptions { options } = aa_ask(&mut rig, &other, &asked).unwrap() else {
             panic!("options");
         };
         let ids: Vec<&str> = options.iter().map(|o| o.profile_id.as_str()).collect();
-        assert_eq!(ids, ["claude", "codex"]);
-        let stranger = Sender::Remote(Box::new(aa_native("stranger")));
+        assert_eq!(ids, ["claude", "codex", "plain"]);
+        let viewer = Sender::Remote(Box::new(aa_with_roles("viewer", &["view"])));
         let asked = req(&rig);
         assert_eq!(
-            aa_ask(&mut rig, &stranger, &asked),
+            aa_ask(&mut rig, &viewer, &asked),
             Ok(ResultBody::AgentOptions { options: vec![] })
         );
     });
@@ -560,11 +576,12 @@ fn aa_a_launch_takes_only_what_its_profile_approves() {
     });
 }
 
-/// `auth` and `model` enter the launch's digest: the same request id with
-/// either changed is `request_id_reused`, the same content answers the
-/// recorded launch; a launch naming neither digests exactly as before them.
+/// `auth`, `model` and `project_id` enter the launch's digest, the shared
+/// core's (`Request::launch_digest`): the same request id with any of them
+/// changed is `request_id_reused`, the same content answers the recorded
+/// launch.
 #[test]
-fn aa_auth_and_model_enter_the_digest() {
+fn aa_auth_model_and_project_enter_the_digest() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         aa_configure(&mut rig);
@@ -603,27 +620,21 @@ fn aa_auth_and_model_enter_the_digest() {
             aa_ask(&mut rig, &phone, &req),
             Ok(ResultBody::Launch { launch })
         );
-        // Neither: the digest from before them.
-        let plain = aa_id();
-        let req = aa_launch_req(&rig, &plain, "plain", None, None);
-        aa_ask(&mut rig, &phone, &req).unwrap();
-        let hw::Request::Launch {
-            host,
-            profile_id,
-            profile_revision,
-            expires_at,
-            workspace,
-            ..
-        } = &req
-        else {
-            unreachable!()
-        };
-        let before = hw::digest(
-            &serde_json::to_vec(&(host, profile_id, profile_revision, expires_at, workspace))
-                .unwrap(),
+        // The project it names, too.
+        let mut req = again(&rig, Some(AuthMode::Oauth), Some("opus"));
+        if let hw::Request::Launch { project_id, .. } = &mut req {
+            *project_id = Some(aa_id());
+        }
+        assert_eq!(
+            aa_ask(&mut rig, &phone, &req),
+            Err(aa_refused("request_id_reused", None))
         );
+        // The digest kept is the shared core's.
         let store = rig.bridge.work.store.as_ref().unwrap();
-        assert_eq!(store.launch(&plain).unwrap().unwrap().digest, before);
+        assert_eq!(
+            store.launch(&id).unwrap().unwrap().digest,
+            first.launch_digest().unwrap()
+        );
     });
 }
 
@@ -681,7 +692,7 @@ fn aa_a_report_follows_its_launch() {
             .unwrap()
             .replacen("revision = 1", "revision = 2", 1);
         aa_private(&rig.root.join("runtime.toml"), &text);
-        rig.bridge.work.config = Config::load(&rig.root).unwrap();
+        rig.bridge.work.config = Config::loaded(&rig.root);
         let req = req(&rig, &key);
         assert_eq!(
             aa_ask(&mut rig, &phone, &req),
@@ -690,7 +701,7 @@ fn aa_a_report_follows_its_launch() {
     });
 }
 
-/// A resolver answering `answer` and keeping the projects it was asked for.
+/// A resolver answering `answer` and keeping the places it was asked for.
 struct AaCreds {
     answer: std::sync::Mutex<
         Result<
@@ -698,7 +709,7 @@ struct AaCreds {
             crate::runtime::cred_launch::CredRefused,
         >,
     >,
-    asked: std::sync::Mutex<Vec<Option<String>>>,
+    asked: std::sync::Mutex<Vec<crate::runtime::session_project::Place>>,
     /// Whose key each resolution was for.
     providers: std::sync::Mutex<Vec<crate::session::Provider>>,
 }
@@ -707,13 +718,13 @@ impl crate::runtime::cred_launch::CredResolver for AaCreds {
     fn resolve(
         &self,
         provider: crate::session::Provider,
-        project: Option<&str>,
+        place: &crate::runtime::session_project::Place,
         _: &mut crate::creds::read::KeptRows,
     ) -> Result<
         crate::runtime::worker_protocol::WireCredential,
         crate::runtime::cred_launch::CredRefused,
     > {
-        self.asked.lock().unwrap().push(project.map(str::to_owned));
+        self.asked.lock().unwrap().push(place.clone());
         self.providers.lock().unwrap().push(provider);
         self.answer.lock().unwrap().clone()
     }
@@ -722,7 +733,7 @@ impl crate::runtime::cred_launch::CredResolver for AaCreds {
 /// The `credentials` mode as the bridge serves it (designs/agent-auth.md
 /// §2, §3; e2e-encryption.md "The `credentials` launch mode"): listed in
 /// the profile's options; a launch resolves the account's credential
-/// before its spawn, for its workspace's project, and hands it on with a
+/// before its spawn, looked up from its place, and hands it on with a
 /// request in the mode (check `key`); each refusal (`no_key` and the
 /// `cred_*` codes) spawns nothing, reports its code and fails the launch
 /// with its words; a key in the settings refuses `settings_key` before any
@@ -743,13 +754,12 @@ fn aa_a_credentials_launch_resolves_its_key_before_the_spawn() {
             &mut rig,
             &format!(
                 "[[profiles]]\nid = \"keyed\"\nrevision = 1\nlabel = \"Keyed\"\nprovider = \
-                 \"claude\"\nprincipals = [\"member:dev-phone\"]\nauth = [\"credentials\", \
+                 \"claude\"\nauth = [\"credentials\", \
                  \"oauth\"]\nenv_names = [\"HOME\", \"CLAUDE_CLI_BIN\", \"FAKE_AUTH_FILE\", \
                  \"FAKE_LOGIN_CODE\"]\nenv_file = {claude_env:?}\n[[profiles]]\nid = \"set\"\nrevision \
-                 = 1\nlabel = \"Set\"\nprovider = \"claude\"\nprincipals = [\"member:dev-phone\"]\nauth \
+                 = 1\nlabel = \"Set\"\nprovider = \"claude\"\nauth \
                  = [\"credentials\"]\nenv_names = [\"CLAUDE_CLI_ARGS\"]\nenv_file = {set_env:?}\n[[profiles]]\nid = \
-                 \"rel\"\nrevision = 1\nlabel = \"Rel\"\nprovider = \"claude\"\nprincipals = \
-                 [\"member:dev-phone\"]\nauth = [\"credentials\"]\nenv_names = [\"HOME\"]\nenv_file = \
+                 \"rel\"\nrevision = 1\nlabel = \"Rel\"\nprovider = \"claude\"\nauth = [\"credentials\"]\nenv_names = [\"HOME\"]\nenv_file = \
                  {rel_env:?}\n",
                 rel_env = rel_env
             ),
@@ -797,13 +807,11 @@ fn aa_a_credentials_launch_resolves_its_key_before_the_spawn() {
             Some("sk-ant-dummy-aa-0001")
         );
         assert!(ready.refused.is_none());
-        // The workspace's project, as the launch read it; no key name in
-        // the agent's environment.
-        assert_eq!(
-            creds.asked.lock().unwrap().last().unwrap(),
-            &launch.workspace.project
-        );
-        assert!(launch.workspace.project.is_some());
+        // From the launch's place, its session's; no key name in the
+        // agent's environment.
+        let place = launch.place.clone().unwrap();
+        assert_eq!(creds.asked.lock().unwrap().last().unwrap(), &place);
+        assert_eq!(place.session.as_ref(), Some(&launch.session_id));
         assert_eq!(
             creds.providers.lock().unwrap().last(),
             Some(&crate::session::Provider::Claude),
@@ -890,18 +898,12 @@ fn aa_a_credentials_launch_resolves_its_key_before_the_spawn() {
         assert!(ready.credential.is_none());
         assert_eq!(creds.asked.lock().unwrap().len(), reads, "nothing read");
 
-        // Each refresh's check: a pinned list, hosting on, and the profile
+        // Each refresh's check: a pinned list (hosting on) and the profile
         // still listing `credentials`.
-        rig.bridge.list_pinned_in_test = true;
         assert!(rig.bridge.credentials_allowed(Some("keyed")));
         assert!(!rig.bridge.credentials_allowed(Some("claude")));
         assert!(!rig.bridge.credentials_allowed(Some("gone")));
         assert!(!rig.bridge.credentials_allowed(None));
-        rig.bridge.work.config.enabled = false;
-        assert!(!rig.bridge.credentials_allowed(Some("keyed")));
-        rig.bridge.work.config.enabled = true;
-        rig.bridge.list_pinned_in_test = false;
-        assert!(!rig.bridge.credentials_allowed(Some("keyed")));
 
         // The guard refusing at the preparation but passing by the spawn
         // (it re-reads `runtime.toml`): prepared again, the key read then.
@@ -999,6 +1001,10 @@ fn aa_a_credentials_launch_resolves_its_key_before_the_spawn() {
                 Some("auth mode is not approved by the profile")
             ))
         );
+
+        // No pinned list: no credential for any profile.
+        rig.unpin();
+        assert!(!rig.bridge.credentials_allowed(Some("keyed")));
     });
 }
 
@@ -1032,11 +1038,11 @@ fn aa_a_codex_credentials_launch_resolves_its_openai_key() {
             &mut rig,
             &format!(
                 "[[profiles]]\nid = \"cx\"\nrevision = 1\nlabel = \"Cx\"\nprovider = \
-                 \"codex\"\nprincipals = [\"member:dev-phone\"]\nauth = [\"credentials\", \
+                 \"codex\"\nauth = [\"credentials\", \
                  \"oauth\"]\nenv_names = [\"OPENAI_API_KEY\", \"OPENAI_BASE_URL\", \
                  \"CODEX_API_KEY\", \"CODEX_ACCESS_TOKEN\", \"CODEX_OSS_PORT\"]\nenv_file = \
                  {keyed_env:?}\n[[profiles]]\nid = \"cx-args\"\nrevision = 1\nlabel = \
-                 \"Cx args\"\nprovider = \"codex\"\nprincipals = [\"member:dev-phone\"]\nauth = \
+                 \"Cx args\"\nprovider = \"codex\"\nauth = \
                  [\"credentials\"]\nenv_names = [\"CODEX_CLI_ARGS\"]\nenv_file = {args_env:?}\n"
             ),
         );
@@ -1087,8 +1093,8 @@ fn aa_a_codex_credentials_launch_resolves_its_openai_key() {
             "Codex's OpenAI key"
         );
         assert_eq!(
-            creds.asked.lock().unwrap().last().unwrap(),
-            &launch.workspace.project
+            creds.asked.lock().unwrap().last(),
+            launch.place.as_ref().ok()
         );
         for name in [
             "OPENAI_API_KEY",
@@ -1366,7 +1372,7 @@ fn aa_a_launch_passing_settings_is_refused_settings_args_in_every_mode() {
             &mut rig,
             &format!(
                 "[[profiles]]\nid = \"set\"\nrevision = 1\nlabel = \"Set\"\nprovider = \
-                 \"claude\"\nprincipals = [\"member:dev-phone\"]\nauth = [\"oauth\", \"none\", \
+                 \"claude\"\nauth = [\"oauth\", \"none\", \
                  \"env\"]\nenv_names = [\"CLAUDE_CLI_ARGS\"]\nenv_file = {set_env:?}\n"
             ),
         );
@@ -1487,7 +1493,7 @@ fn aa_a_claude_sign_in_takes_its_choice_then_its_code() {
         assert_eq!(report.auth.check, AuthCheck::SigningIn);
         assert_eq!(aa_sign_in_state(&report), Some(ao::SignInState::Verifying));
         let store = rig.bridge.work.store.as_ref().unwrap();
-        let stored = store.launch(&id).unwrap().unwrap().report.unwrap();
+        let stored = store.launch(&id).unwrap().unwrap().report;
         assert_eq!(stored.check, AuthCheck::Pending);
         assert_eq!(aa_state(&rig, &id), LaunchState::Starting);
         assert!(
@@ -1594,7 +1600,7 @@ fn aa_launches_share_a_sign_in_only_within_one_login_identity() {
         aa_configure_with(
             &mut rig,
             "[[profiles]]\nid = \"claude-other\"\nrevision = 1\nlabel = \"Claude \
-             too\"\nprovider = \"claude\"\nprincipals = [\"member:other\"]\nauth = \
+             too\"\nprovider = \"claude\"\nauth = \
              [\"oauth\"]\n",
         );
         let script = aa_scripted(&mut rig);
@@ -1930,18 +1936,18 @@ fn aa_a_fenced_or_expired_launch_stops_waiting() {
         let mut rig = LocalRig::new(root).await;
         aa_configure(&mut rig);
         let script = aa_scripted(&mut rig);
-        let phone = aa_phone(&mut rig);
-        let fenced = aa_launch(&mut rig, &phone, "claude", None, None);
+        let bot = aa_bot(&mut rig);
+        let fenced = aa_launch(&mut rig, &bot, "claude", None, None);
         aa_signs_in(&mut rig, &fenced, Some("/fake/claude"));
-        let expired = aa_launch(&mut rig, &phone, "claude", None, None);
+        let expired = aa_launch(&mut rig, &bot, "claude", None, None);
         aa_signs_in(&mut rig, &expired, Some("/fake/claude"));
-        let kept = aa_launch(&mut rig, &phone, "claude", None, None);
+        let kept = aa_launch(&mut rig, &bot, "claude", None, None);
         aa_signs_in(&mut rig, &kept, Some("/fake/claude"));
         let soon = host_now().wall_ms + 60_000;
         rig.bridge.work.pending.get_mut(&kept).unwrap().expires_at = soon;
-        let report = aa_report(&mut rig, &phone, &kept);
+        let report = aa_report(&mut rig, &bot, &kept);
         assert_eq!(report.sign_in.unwrap().expires_at, soon);
-        let report = aa_report(&mut rig, &phone, &fenced);
+        let report = aa_report(&mut rig, &bot, &fenced);
         let sign_in_ends = report.sign_in.unwrap().expires_at;
         assert!(sign_in_ends > soon && sign_in_ends <= host_now().wall_ms + 10 * 60_000);
         rig.bridge.work.pending[&fenced]
@@ -1958,15 +1964,15 @@ fn aa_a_fenced_or_expired_launch_stops_waiting() {
             (&fenced, Refusal::SignInCanceled),
             (&expired, Refusal::SignInExpired),
         ] {
-            let report = aa_report(&mut rig, &phone, id);
+            let report = aa_report(&mut rig, &bot, id);
             assert_eq!(report.refusal, Some(refusal));
             assert_eq!(aa_state(&rig, id), LaunchState::Failed);
         }
-        let report = aa_report(&mut rig, &phone, &kept);
+        let report = aa_report(&mut rig, &bot, &kept);
         assert_eq!(aa_sign_in_state(&report), Some(ao::SignInState::Choose));
         assert!(script.lock().unwrap().starts.is_empty());
-        // The phone fenced through §H: `kept` fails at once.
-        let effects = rig.bridge.host.fence_principal("member:dev-phone", 0);
+        // The service fenced through §H: `kept` fails at once.
+        let effects = rig.bridge.host.fence_principal("service:svc-rig", 0);
         rig.bridge.exec(
             effects,
             &mut Cx {
@@ -1982,10 +1988,7 @@ fn aa_a_fenced_or_expired_launch_stops_waiting() {
             record.status.detail.as_deref(),
             Some(SIGN_IN_CONTROL_CHANGED)
         );
-        assert_eq!(
-            record.report.unwrap().refusal,
-            Some(Refusal::SignInCanceled)
-        );
+        assert_eq!(record.report.refusal, Some(Refusal::SignInCanceled));
         assert!(rig.bridge.work.sign_ins.is_empty());
     });
 }
@@ -2002,24 +2005,24 @@ fn aa_a_launch_signing_in_outlives_its_channel() {
         let mut rig = LocalRig::new(root).await;
         aa_configure(&mut rig);
         let script = aa_scripted(&mut rig);
-        let phone = aa_phone(&mut rig);
-        let other = Sender::Remote(Box::new(aa_native("other")));
-        let id = aa_launch(&mut rig, &phone, "claude", None, None);
+        let bot = aa_bot(&mut rig);
+        let other = Sender::Remote(Box::new(rig_service("svc-rig-2")));
+        let id = aa_launch(&mut rig, &bot, "claude", None, None);
         aa_signs_in(&mut rig, &id, Some("/fake/claude"));
         // The channel closes: still signing in, fences and passes after.
         aa_close(&mut rig, "att-aa");
         rig.bridge.work_fence_launches();
         rig.bridge.sign_in_pass();
         assert!(rig.bridge.work.pending[&id].permit.load(Ordering::SeqCst));
-        let report = aa_report(&mut rig, &phone, &id);
+        let report = aa_report(&mut rig, &bot, &id);
         assert_eq!(report.auth.check, AuthCheck::SigningIn);
-        // Another channel of the phone drives it on.
-        aa_open(&mut rig, "att-aa-2", &phone);
+        // Another channel of the service drives it on.
+        aa_open(&mut rig, "att-aa-2", &bot);
         rig.bridge.work_fence_launches();
         assert_eq!(rig.bridge.work.pending[&id].attachment, "att-aa-2");
         aa_sign_in(
             &mut rig,
-            &phone,
+            &bot,
             &id,
             SignInAction::Start,
             Some(SignInKind::Claudeai),
@@ -2035,12 +2038,12 @@ fn aa_a_launch_signing_in_outlives_its_channel() {
                 user_code: None,
             },
         );
-        aa_until(&mut rig, &phone, &id, |r| {
+        aa_until(&mut rig, &bot, &id, |r| {
             aa_sign_in_state(r) == Some(ao::SignInState::Open)
         });
         aa_sign_in(
             &mut rig,
-            &phone,
+            &bot,
             &id,
             SignInAction::Code,
             None,
@@ -2048,13 +2051,13 @@ fn aa_a_launch_signing_in_outlives_its_channel() {
         )
         .unwrap();
         aa_codes(&script, 1);
-        // Signed in with no channel of the phone open (another principal's
+        // Signed in with no channel of the service open (another principal's
         // is): held, `verifying`, its record still `signing_in`.
         aa_close(&mut rig, "att-aa-2");
         aa_open(&mut rig, "att-other", &other);
         aa_set(&script, SignInState::Exited { success: true });
         aa_until_held(&mut rig, &id);
-        let report = aa_report(&mut rig, &phone, &id);
+        let report = aa_report(&mut rig, &bot, &id);
         assert_eq!(aa_sign_in_state(&report), Some(ao::SignInState::Verifying));
         for _ in 0..3 {
             rig.bridge.work_fence_launches();
@@ -2062,11 +2065,11 @@ fn aa_a_launch_signing_in_outlives_its_channel() {
         }
         assert!(rig.bridge.take_remote_launches().is_empty());
         let store = rig.bridge.work.store.as_ref().unwrap();
-        let stored = store.launch(&id).unwrap().unwrap().report.unwrap();
+        let stored = store.launch(&id).unwrap().unwrap().report;
         assert_eq!(stored.check, AuthCheck::SigningIn);
         assert_eq!(aa_state(&rig, &id), LaunchState::Starting);
-        // A channel of the phone opens: handed on over it.
-        aa_open(&mut rig, "att-aa-3", &phone);
+        // A channel of the service opens: handed on over it.
+        aa_open(&mut rig, "att-aa-3", &bot);
         aa_until_through(&mut rig, &id);
         assert_eq!(rig.bridge.work.pending[&id].attachment, "att-aa-3");
         let launch = aa_take(&mut rig, &id);
@@ -2080,7 +2083,7 @@ fn aa_a_launch_signing_in_outlives_its_channel() {
         assert!(!rig.bridge.work.pending[&id].permit.load(Ordering::SeqCst));
 
         // Another one, signed in while no channel opens until its expiry.
-        let late = aa_launch(&mut rig, &phone, "codex", None, None);
+        let late = aa_launch(&mut rig, &bot, "codex", None, None);
         aa_signs_in(&mut rig, &late, Some("/fake/codex"));
         aa_close(&mut rig, "att-aa");
         aa_close(&mut rig, "att-aa-3");
@@ -2089,7 +2092,7 @@ fn aa_a_launch_signing_in_outlives_its_channel() {
         rig.bridge.work.pending.get_mut(&late).unwrap().expires_at = 0;
         rig.bridge.sign_in_pass();
         assert_eq!(aa_state(&rig, &late), LaunchState::Failed);
-        let report = aa_report(&mut rig, &phone, &late);
+        let report = aa_report(&mut rig, &bot, &late);
         assert_eq!(report.refusal, Some(Refusal::SignInExpired));
     });
 }
@@ -2342,8 +2345,8 @@ fn aa_a_launch_fenced_by_its_closing_channel_still_signs_in() {
         let mut rig = LocalRig::new(root).await;
         aa_configure(&mut rig);
         let _script = aa_scripted(&mut rig);
-        let phone = aa_phone(&mut rig);
-        let id = aa_launch(&mut rig, &phone, "claude", None, None);
+        let bot = aa_bot(&mut rig);
+        let id = aa_launch(&mut rig, &bot, "claude", None, None);
         let launch = aa_take(&mut rig, &id);
         // Its status check runs; its channel closes meanwhile.
         aa_close(&mut rig, "att-aa");
@@ -2362,10 +2365,10 @@ fn aa_a_launch_fenced_by_its_closing_channel_still_signs_in() {
             rig.bridge.work_fence_launches();
             rig.bridge.sign_in_pass();
         }
-        let report = aa_report(&mut rig, &phone, &id);
+        let report = aa_report(&mut rig, &bot, &id);
         assert_eq!(aa_sign_in_state(&report), Some(ao::SignInState::Choose));
-        // The phone fenced through §H while away.
-        let effects = rig.bridge.host.fence_principal("member:dev-phone", 0);
+        // The service fenced through §H while away.
+        let effects = rig.bridge.host.fence_principal("service:svc-rig", 0);
         rig.bridge.exec(
             effects,
             &mut Cx {
@@ -2381,10 +2384,7 @@ fn aa_a_launch_fenced_by_its_closing_channel_still_signs_in() {
             record.status.detail.as_deref(),
             Some(SIGN_IN_CONTROL_CHANGED)
         );
-        assert_eq!(
-            record.report.unwrap().refusal,
-            Some(Refusal::SignInCanceled)
-        );
+        assert_eq!(record.report.refusal, Some(Refusal::SignInCanceled));
     });
 }
 
@@ -2397,14 +2397,14 @@ fn aa_a_busy_service_keeps_waiting_and_a_revoked_one_fails() {
         let mut rig = LocalRig::new(root).await;
         aa_configure(&mut rig);
         let _script = aa_scripted(&mut rig);
-        let phone = aa_phone(&mut rig);
-        let id = aa_launch(&mut rig, &phone, "claude", None, None);
+        let bot = aa_bot(&mut rig);
+        let id = aa_launch(&mut rig, &bot, "claude", None, None);
         aa_signs_in(&mut rig, &id, Some("/fake/claude"));
         rig.bridge
             .work
             .sign_ins
             .refused
-            .insert("member:dev-phone".into(), "busy");
+            .insert("service:svc-rig".into(), "busy");
         for _ in 0..3 {
             rig.bridge.work_fence_launches();
             rig.bridge.sign_in_pass();
@@ -2415,11 +2415,11 @@ fn aa_a_busy_service_keeps_waiting_and_a_revoked_one_fails() {
             .work
             .sign_ins
             .refused
-            .insert("member:dev-phone".into(), "forbidden");
+            .insert("service:svc-rig".into(), "forbidden");
         rig.bridge.work_fence_launches();
         rig.bridge.sign_in_pass();
         assert_eq!(aa_state(&rig, &id), LaunchState::Failed);
-        let report = aa_report(&mut rig, &phone, &id);
+        let report = aa_report(&mut rig, &bot, &id);
         assert_eq!(report.refusal, Some(Refusal::SignInCanceled));
     });
 }

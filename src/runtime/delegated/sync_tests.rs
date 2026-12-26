@@ -5,9 +5,9 @@
 // bot's key, the feed store and the delegated clock on a manual clock, and
 // the host's link to its own Station.
 use super::*;
+use crate::runtime::delegated::FeedRef;
 use crate::runtime::delegated::feeds::signed_record;
 use crate::runtime::delegated::station::LinkKind;
-use crate::runtime::delegated::{ControlView, FeedRef};
 use crate::runtime::host_clock::os::{OsReading, Synced as OsSynced};
 use crate::session_protocol::membership::r9log::{TestLog, secret};
 use atem_client::control::{ControlAction, ControlRecord, FeedEntry, FeedHead};
@@ -88,26 +88,29 @@ fn serving(log: &TestLog) -> ListState {
         membership: Arc::new(log.log.clone()),
         frozen: false,
         held: false,
+        needs_update: false,
         faulted: false,
         unpaired: false,
         deferred: None,
     }
 }
 
-fn native() -> DelegatedSender {
-    DelegatedSender::Native {
-        device_id: "dev-phone".into(),
-    }
+/// A sender with the feed covering it, as a gate is asked.
+type Whose = (DelegatedSender, Option<FeedRef>);
+
+fn native() -> Whose {
+    let device_id = "dev-phone".into();
+    (DelegatedSender::Native { device_id }, None)
 }
 
-fn service(origin: &str) -> DelegatedSender {
-    DelegatedSender::Service {
-        device_id: "svc-bot".into(),
-        feed: FeedRef {
-            origin: origin.into(),
-            feed_id: FEED.into(),
-        },
-    }
+/// The bot, covered by the feed of `origin`.
+fn service(origin: &str) -> Whose {
+    let device_id = "svc-bot".into();
+    let feed = FeedRef {
+        origin: origin.into(),
+        feed_id: FEED.into(),
+    };
+    (DelegatedSender::Service { device_id }, Some(feed))
 }
 
 /// A store, the list, the feed store and the clock on a manual clock, and
@@ -257,7 +260,7 @@ impl Rig {
         self.pass(SEC);
     }
 
-    /// `atem pair verify` on the live link (a new host identity, the next
+    /// A new verification on the live link (a new host identity, the next
     /// trust generation, the same device list): the store replaced by a
     /// fresh one bound to it, never read, as hosting's pass replaces it
     /// (`work_store_ready`), the clock's record moved there and its feeds
@@ -271,12 +274,7 @@ impl Rig {
             host_trust_gen: 2,
             ..host()
         };
-        let (store, _aside) = old
-            .replace(self.wall(), |fresh| {
-                fresh.bind(&next)?;
-                FeedStore::prepare(fresh)
-            })
-            .unwrap();
+        let (store, _aside) = old.replace(self.wall(), |fresh| fresh.bind(&next)).unwrap();
         self.store = store;
         self.clock.moved(&self.store);
         self.feeds = self.load_feeds();
@@ -404,7 +402,6 @@ impl Rig {
                     store: &self.store,
                     feeds: &mut self.feeds,
                     list,
-                    applied_seq: 0,
                 }),
             )
             .unwrap();
@@ -427,7 +424,7 @@ impl Rig {
 
     /// The gate of `sender`, with the device-list part the host's own
     /// Station's (fetched up to its head).
-    fn open(&self, sender: &DelegatedSender) -> bool {
+    fn open(&self, sender: &Whose) -> bool {
         self.sync.open_for(sender, Some(ORIGIN))
     }
 
@@ -2317,7 +2314,6 @@ fn a_page_asked_under_another_device_list_applies_nothing() {
                 store: &store,
                 feeds: &mut feeds,
                 list: &list,
-                applied_seq: 0,
             }),
         )
         .unwrap();

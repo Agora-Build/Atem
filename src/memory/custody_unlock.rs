@@ -1,10 +1,12 @@
-//! Unlock custody's `atem cred unlock` (e2e-encryption.md "Unlock custody
-//! (#234)", "Unlock requests: the carrier", "`atem cred unlock`"; agreed
-//! with Astation, #120 7727695614, and its answers on #234 7777373284;
-//! plan rows 10 and 11): the runtime's side of the command when its custody
-//! gate is on. One unlock asks every custodian at the host's committed head
-//! at once, over two paths that share one run (`runtime::custody::unlock`,
-//! [`Unlocks`]):
+//! Unlock custody's unlock (e2e-encryption.md "Unlock custody (#234)",
+//! "Unlock requests: the carrier", "`atem cred unlock`"; agreed with
+//! Astation, #120 7727695614, and its answers on #234 7777373284; plan rows
+//! 10 and 11): the runtime's side of `atem cred unlock`, of an app's
+//! `unlock_begin`, of a session's unlock and of a host that starts. Its
+//! [`Ask`] says which, on both paths, with the machine proof of each request
+//! (designs/credentials.md "The machine proof"). One unlock asks every
+//! custodian at the host's committed head at once, over two paths that share
+//! one run (`runtime::custody::unlock`, [`Unlocks`]):
 //! - **the hints** (row 11): the runtime's bridge signs an
 //!   `unlock_requested` hint to each custodian and answers its
 //!   `unlock_get` and `unlock_answer` over r9 (`runtime::custody::carrier`);
@@ -38,13 +40,11 @@
 //! head (or no list) it stops at once with the reset steps ("No custodian
 //! left").
 //!
-//! **`revoked`** on the link: today's recording stays (plan ruling O16, and
-//! Astation's item 8: "If the Mac-link record still guards something now
-//! that `--again` is gone, keep it"): the `revoked` flag is recorded in
+//! **`revoked`** on the link: the `revoked` flag is recorded in
 //! `cred/state.json` before the run judges the denial (plan-fixes row 10,
 //! row 3's review R25), whatever its code: the run itself keeps `revoked`
-//! only beside `owner_denied`. `atem status` shows it, and `atem pair
-//! verify` refuses; `atem unpair` then `atem pair` set the host up again.
+//! only beside `owner_denied`. `atem status` shows it, and `atem pair`
+//! refuses; `atem unpair` then `atem pair` set the host up again.
 //! An r9 custodian's "Deny and revoke" (`owner_denied` with `revoked`) is
 //! named in the command's error only: Astation commits `remove_host` right
 //! after it, and that entry is the revocation (Astation's item 8; Atem's
@@ -52,7 +52,10 @@
 //! list's entry records it).
 use anyhow::{Result, anyhow, bail};
 use atem_client::custody::custodians;
-use atem_client::custody::unlock::{Answer, DeniedCode, HeldKid, UnlockGrantV2};
+use atem_client::custody::unlock::{
+    Answer, Ask, AskedBy, DeniedCode, HeldKid, MachineProof, UnlockGrantV2, machine_proof_input,
+    request_hash,
+};
 use atem_client::session::unlock::UnlockOutcome;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::future::Future;
@@ -62,16 +65,17 @@ use std::time::Duration;
 
 use crate::memory::cred_agent::{CredAgentApi, RESET, blocking, build_unlock_request};
 use crate::memory::cred_keys::Coded;
-use crate::memory::custody_grant::{self, ALREADY_UNLOCKED};
+use crate::memory::custody_grant::{self, ALREADY_UNLOCKED, LOCKED_BY_MANAGER};
 use crate::memory::device_keys::UnlockAuthKey;
-use crate::memory::statements::SignedWire;
 use crate::memory::storage_key::UnlockGrantWire;
 use crate::memory::trust::TrustStore;
 use crate::memory::unlock::{AstationLink, boot_id, now_secs, shown};
 use crate::paths::CredPaths;
-use crate::runtime::custody::unlock::{Event, GrantEnd, Judged, Outcome, Request, RunId, Unlocks};
+use crate::runtime::custody::unlock::{
+    Event, GrantEnd, Judged, Outcome, Request, RunId, Unlocks, session_of,
+};
 use crate::runtime::protocol::PrintLevel;
-use crate::session_protocol::membership::committed_head;
+use crate::session_protocol::membership::{committed_head, committed_host};
 use crate::websocket_client::AstationMessage;
 
 /// What an unlock gave.
@@ -82,6 +86,19 @@ pub struct Granted {
     /// none when the keys were unlocked otherwise meanwhile.
     pub signer: Option<String>,
 }
+
+/// The owner denied the unlock: a session that asked for it opens no other
+/// (designs/credentials.md "Unlock").
+#[derive(Debug)]
+pub struct OwnerDenied(String);
+
+impl std::fmt::Display for OwnerDenied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for OwnerDenied {}
 
 /// The custodians at the host's committed head, by device id, and the
 /// paired Astation's own id there when it is one of them (its pinned
@@ -162,43 +179,76 @@ struct Sent {
 
 /// A new request of the unlock: the agent's challenge (for the newest
 /// file, or the retry's `kid`), signed by the unlock-auth key, with a fresh
-/// `unlock_id`. Gives the kids the host's files carry too.
-async fn ask(
+/// `unlock_id` and its machine proof. Gives the kids the host's files carry
+/// too.
+async fn new_request(
     unlocks: &Unlocks,
     agent: &Arc<dyn CredAgentApi>,
     paths: &CredPaths,
+    by: &AskedBy,
     retry_kid: Option<&str>,
     ttl: Duration,
-) -> Result<(Request, SignedWire, Vec<String>)> {
-    let (agent, paths, retry_kid) = (agent.clone(), paths.clone(), retry_kid.map(str::to_string));
-    let (wire, kid, kids) = blocking(move || {
-        let (challenge, kids) = agent.custody_unlock_begin(retry_kid.as_deref())?;
+) -> Result<(Request, Vec<String>)> {
+    let (agent, paths, by) = (agent.clone(), paths.clone(), by.clone());
+    let retry_kid = retry_kid.map(str::to_string);
+    let (statement, signature, ask, kid, kids) = blocking(move || {
+        let (challenge, kids) =
+            agent.custody_unlock_begin(session_of(&by), retry_kid.as_deref())?;
         let unlock_auth = UnlockAuthKey::load_from(&paths.unlock_auth_key)?
             .ok_or_else(|| anyhow!("unlock_auth_key is missing. {RESET}"))?;
-        let request = build_unlock_request(&challenge, &boot_id(), now_secs(), &unlock_auth);
-        Ok((request, challenge.storage_kid, kids))
+        let wire = build_unlock_request(&challenge, &boot_id(), now_secs(), &unlock_auth);
+        let statement = STANDARD.decode(&wire.statement)?;
+        let signature: [u8; 64] = STANDARD
+            .decode(&wire.signature)?
+            .try_into()
+            .map_err(|_| anyhow!("the unlock request's signature isn't 64 bytes"))?;
+        let machine = machine_proof(&paths, &statement)
+            .inspect_err(|why| {
+                eprintln!(
+                    "atem runtime: unlock custody: this unlock goes without a machine proof, so an app asks its person: {why}"
+                )
+            })
+            .ok();
+        let ask = Ask {
+            by,
+            why: None,
+            machine,
+        };
+        Ok((statement, signature, ask, challenge.storage_kid, kids))
     })
     .await?;
-    let statement = STANDARD.decode(&wire.statement)?;
-    let signature: [u8; 64] = STANDARD
-        .decode(&wire.signature)?
-        .try_into()
-        .map_err(|_| anyhow!("the unlock request's signature isn't 64 bytes"))?;
     let request = unlocks.request(
         uuid::Uuid::new_v4().to_string(),
         statement,
         signature,
+        ask,
         kid,
         ttl.as_millis() as u64,
     );
-    Ok((request, wire, kids))
+    Ok((request, kids))
 }
 
-async fn send<L: AstationLink>(link: &mut L, unlock_id: &str, wire: &SignedWire) -> Result<()> {
+/// The proof for the request `statement`, of the kind this host's own
+/// `add_host` names at its pinned list; or why there is none.
+fn machine_proof(paths: &CredPaths, statement: &[u8]) -> Result<MachineProof, String> {
+    let pairing = crate::paths::ProfilePaths::in_dir(paths.profile_dir()).pairing;
+    let host = committed_host(&pairing).map_err(|refused| refused.text)?;
+    let machine = host
+        .list
+        .host(&host.host_id)
+        .and_then(|record| record.machine.as_ref())
+        .ok_or("this host's device list names no machine for it; pair it again")?;
+    let account = host.list.account_id();
+    let input = machine_proof_input(account, &host.host_id, &request_hash(statement));
+    crate::machine_proof::prove(machine, &pairing, &input)
+}
+
+async fn send<L: AstationLink>(link: &mut L, request: &Request) -> Result<()> {
     link.send(AstationMessage::UnlockRequest {
-        request: wire.statement.clone(),
-        signature: wire.signature.clone(),
-        unlock_id: unlock_id.to_string(),
+        request: STANDARD.encode(&request.statement),
+        signature: STANDARD.encode(request.signature),
+        unlock_id: request.unlock_id.clone(),
+        ask: request.ask.to_json(),
     })
     .await
 }
@@ -216,8 +266,8 @@ fn refusal_text(code: DeniedCode) -> &'static str {
     }
 }
 
-/// Cancels the run if the command ends before it (its CLI went away, an
-/// error): its unlocks are resolved, later answers `ended`, and, unless a
+/// Leaves the run, cancelling it if the operation ends before it (its CLI
+/// went away, an error): its unlocks are resolved, later answers `ended`, and, unless a
 /// grant ended it or the command dropped them already (`ended`), the run's
 /// `E`s go in the agent (`custody_unlock_end`, on a thread of its own: the
 /// command's future may be dropped anywhere).
@@ -229,15 +279,12 @@ struct RunGuard<'a> {
 
 impl Drop for RunGuard<'_> {
     fn drop(&mut self) {
-        self.unlocks.cancel(self.run);
-        let granted = matches!(
-            self.unlocks.outcome(self.run),
-            Some(Outcome::Granted { .. })
-        );
-        if self.ended || granted {
+        let requests = self.unlocks.requests_of(self.run);
+        let outcome = self.unlocks.leave(self.run);
+        if self.ended || matches!(outcome, Some(Outcome::Granted { .. })) {
             return;
         }
-        if let Some((agent, requests)) = self.unlocks.requests_of(self.run) {
+        if let Some((agent, requests)) = requests {
             std::thread::spawn(move || {
                 if let Err(error) = agent.custody_unlock_end(&requests) {
                     eprintln!(
@@ -251,10 +298,9 @@ impl Drop for RunGuard<'_> {
 
 /// The run ended otherwise than by a grant (denied, expired, cancelled, or
 /// the keys unlocked meanwhile): its `E`s go in the agent before the end is
-/// reported (`custody_unlock_end`; the custody plan's row 13, row 11's
-/// review I1), so a grant for one of its requests after it finds no unlock
-/// in flight. One the agent can't take is said, and the next unlock drops
-/// them anyway.
+/// reported (`custody_unlock_end`), so a grant for one of its requests
+/// after it finds no unlock in flight. One the agent can't take is said, and
+/// the next unlock drops them anyway.
 async fn end_in_agent(
     unlocks: &Unlocks,
     run: RunId,
@@ -285,20 +331,22 @@ enum Wake<L> {
 /// How often the wait looks at expiry itself (the bridge's pass does too).
 const POLL: Duration = Duration::from_millis(250);
 
-/// One unlock (the module docs): its first request, the shared run, both
-/// paths until it ends. `say` shows a line to the user; `ttl` is each
-/// request's life (300 s). Gives the grant, or the reason the keys stay
-/// locked.
+/// One unlock (the module docs), asked for by `by`: its first request, the
+/// shared run, both paths until it ends. `say` shows a line to the user;
+/// `ttl` is each request's life (300 s). Gives the grant, or the reason the
+/// keys stay locked ([`OwnerDenied`] among them).
 pub(crate) async fn unlock<L: AstationLink>(
     unlocks: &Unlocks,
     agent: &Arc<dyn CredAgentApi>,
     paths: &CredPaths,
+    by: &AskedBy,
     link: &mut Option<LinkPath<'_, L>>,
     say: &(dyn Fn(PrintLevel, &str) + Send + Sync),
     ttl: Duration,
 ) -> Result<Granted> {
-    let (first, first_wire, mut file_kids) = ask(unlocks, agent, paths, None, ttl).await?;
-    let first_id = first.unlock_id.clone();
+    let (first, mut file_kids) = new_request(unlocks, agent, paths, by, None, ttl).await?;
+    // Every request of the run, as the link sends it.
+    let mut requests = vec![first.clone()];
     let run = unlocks.start(agent.clone(), first);
     let mut guard = RunGuard {
         unlocks,
@@ -306,8 +354,6 @@ pub(crate) async fn unlock<L: AstationLink>(
         ended: false,
     };
     let mut version = unlocks.subscribe();
-    // Every request of the run, its wire as the link sends it.
-    let mut wires: Vec<(String, SignedWire)> = vec![(first_id, first_wire)];
     let mut sent: Vec<Sent> = Vec::new();
     let mut revoked = false;
     let mut said_v1 = false;
@@ -316,7 +362,7 @@ pub(crate) async fn unlock<L: AstationLink>(
         && let LinkSlot::Up(l) = &mut path.slot
     {
         link_used = true;
-        if let Err(error) = send_all(l, &wires, &mut sent, unlocks, run).await {
+        if let Err(error) = send_all(l, &requests, &mut sent, unlocks, run).await {
             link_failed(path, &error, say);
         }
     }
@@ -327,11 +373,12 @@ pub(crate) async fn unlock<L: AstationLink>(
                     unlocks,
                     agent,
                     paths,
+                    by,
                     run,
                     &held,
                     ttl,
                     &mut file_kids,
-                    &mut wires,
+                    &mut requests,
                     &mut sent,
                     link,
                     say,
@@ -371,7 +418,7 @@ pub(crate) async fn unlock<L: AstationLink>(
                 let path = link.as_mut().expect("a link path");
                 say(PrintLevel::Info, &format!("Approve on {} too…", path.who()));
                 link_used = true;
-                match send_all(&mut l, &wires, &mut sent, unlocks, run).await {
+                match send_all(&mut l, &requests, &mut sent, unlocks, run).await {
                     Ok(()) => path.slot = LinkSlot::Up(l),
                     Err(error) => link_failed(path, &error, say),
                 }
@@ -393,7 +440,7 @@ pub(crate) async fn unlock<L: AstationLink>(
                     unlocks,
                     paths,
                     run,
-                    &wires,
+                    &requests,
                     &mut sent,
                     link,
                     say,
@@ -406,11 +453,12 @@ pub(crate) async fn unlock<L: AstationLink>(
                         unlocks,
                         agent,
                         paths,
+                        by,
                         run,
                         &held,
                         ttl,
                         &mut file_kids,
-                        &mut wires,
+                        &mut requests,
                         &mut sent,
                         link,
                         say,
@@ -466,12 +514,13 @@ pub(crate) async fn unlock<L: AstationLink>(
             } else {
                 revoked_note
             };
-            bail!(
+            Err(anyhow::Error::new(OwnerDenied(format!(
                 "{} denied the unlock: {}{note}",
                 who(&custodian),
                 shown(&reason)
-            )
+            ))))
         }
+        Outcome::Withdrawn(why) => bail!("The keys stay locked: {why}"),
         Outcome::Expired | Outcome::Cancelled => {
             let recorded: Vec<String> = unlocks
                 .recorded(run)
@@ -522,16 +571,17 @@ fn link_failed<L>(
 /// Sends every request of the run still open, not sent yet, on the link.
 async fn send_all<L: AstationLink>(
     l: &mut L,
-    wires: &[(String, SignedWire)],
+    requests: &[Request],
     sent: &mut Vec<Sent>,
     unlocks: &Unlocks,
     run: RunId,
 ) -> Result<()> {
-    for (unlock_id, wire) in wires {
+    for request in requests {
+        let unlock_id = &request.unlock_id;
         if !unlocks.is_open(run, unlock_id) || sent.iter().any(|s| &s.unlock_id == unlock_id) {
             continue;
         }
-        send(l, unlock_id, wire).await?;
+        send(l, request).await?;
         sent.push(Sent {
             unlock_id: unlock_id.clone(),
             done: false,
@@ -625,11 +675,12 @@ async fn retry<L: AstationLink>(
     unlocks: &Unlocks,
     agent: &Arc<dyn CredAgentApi>,
     paths: &CredPaths,
+    by: &AskedBy,
     run: RunId,
     held: &HeldKid,
     ttl: Duration,
     file_kids: &mut Vec<String>,
-    wires: &mut Vec<(String, SignedWire)>,
+    requests: &mut Vec<Request>,
     sent: &mut Vec<Sent>,
     link: &mut Option<LinkPath<'_, L>>,
     say: &(dyn Fn(PrintLevel, &str) + Send + Sync),
@@ -638,7 +689,7 @@ async fn retry<L: AstationLink>(
     let Some(kid) = unlocks.retry_kid(run, held, &kids) else {
         return Ok(());
     };
-    let (request, wire, kids) = match ask(unlocks, agent, paths, Some(&kid), ttl).await {
+    let (request, kids) = match new_request(unlocks, agent, paths, by, Some(&kid), ttl).await {
         Ok(asked) => asked,
         Err(error) => {
             say(
@@ -652,18 +703,17 @@ async fn retry<L: AstationLink>(
         }
     };
     *file_kids = kids;
-    let unlock_id = request.unlock_id.clone();
-    if !unlocks.retry(run, request) {
+    if !unlocks.retry(run, request.clone()) {
         return Ok(());
     }
     say(
         PrintLevel::Info,
         &format!("Asking again, for storage key {kid}, which it holds…"),
     );
-    wires.push((unlock_id, wire));
+    requests.push(request);
     if let Some(path) = link.as_mut()
         && let LinkSlot::Up(l) = &mut path.slot
-        && let Err(error) = send_all(l, wires, sent, unlocks, run).await
+        && let Err(error) = send_all(l, requests, sent, unlocks, run).await
     {
         link_failed(path, &error, say);
     }
@@ -679,7 +729,7 @@ async fn on_link_message<L: AstationLink>(
     unlocks: &Unlocks,
     paths: &CredPaths,
     run: RunId,
-    wires: &[(String, SignedWire)],
+    requests: &[Request],
     sent: &mut [Sent],
     link: &mut Option<LinkPath<'_, L>>,
     say: &(dyn Fn(PrintLevel, &str) + Send + Sync),
@@ -723,19 +773,15 @@ async fn on_link_message<L: AstationLink>(
                     return Ok(None);
                 }
             };
-            let Some((unlock_id, _)) = wires.iter().find(|(id, wire)| {
-                unlocks.is_open(run, id)
-                    && STANDARD
-                        .decode(&wire.statement)
-                        .ok()
-                        .map(|s| atem_client::custody::unlock::request_hash(&s))
-                        == Some(statement.request_hash)
+            let Some(answered) = requests.iter().find(|request| {
+                unlocks.is_open(run, &request.unlock_id)
+                    && request.request_hash() == statement.request_hash
             }) else {
                 return Ok(None);
             };
             // Counted on the run while the agent judges it, as the r9
             // path's are: no other end of the run is final meanwhile.
-            let Some(ticket) = unlocks.begin_grant(unlock_id, unlocks.now()) else {
+            let Some(ticket) = unlocks.begin_grant(&answered.unlock_id, unlocks.now()) else {
                 return Ok(None);
             };
             let (finisher, request) = (ticket.agent.clone(), ticket.request.clone());
@@ -755,7 +801,11 @@ async fn on_link_message<L: AstationLink>(
                         unlocks.end_grant(&ticket, GrantEnd::AlreadyUnlocked);
                         return Ok(None);
                     }
-                    unlocks.end_grant(&ticket, GrantEnd::NotTaken);
+                    let end = match code.as_deref() {
+                        Some(LOCKED_BY_MANAGER) => GrantEnd::LockedByManager,
+                        _ => GrantEnd::NotTaken,
+                    };
+                    unlocks.end_grant(&ticket, end);
                     let error = shown(&format!("{error:#}"));
                     let text = match code.as_deref() {
                         Some(code) if custody_grant::refuses_the_grant(code) => format!(
@@ -803,10 +853,12 @@ async fn on_link_message<L: AstationLink>(
             // echoes `unlock_id` (asked of Astation, row 10's review M4),
             // so a late denial of an earlier run's request answers nothing
             // here; else the oldest still waiting on the link (R53: one
-            // waits at a time).
+            // waits at a time), while no other unlock is open that it may
+            // answer.
             let named = named.as_ref().and_then(serde_json::Value::as_str);
             let answered = match named {
                 Some(id) => sent.iter_mut().find(|s| !s.done && s.unlock_id == id),
+                None if unlocks.open_runs() > 1 => None,
                 None => sent
                     .iter_mut()
                     .find(|s| !s.done && unlocks.is_open(run, &s.unlock_id)),

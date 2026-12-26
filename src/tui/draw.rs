@@ -40,9 +40,9 @@ pub(crate) fn draw_ui(frame: &mut Frame, app: &mut App) {
     // Main content based on mode
     match app.mode {
         AppMode::MainMenu => draw_main_menu(frame, chunks[1], app),
-        AppMode::TokenGeneration => draw_output_view(frame, chunks[1], app),
         AppMode::CommandExecution => draw_command_input(frame, chunks[1], app),
         AppMode::AgentPanel => draw_agent_panel(frame, chunks[1], app),
+        AppMode::Credentials => app.credentials.draw(frame, chunks[1]),
     }
 
     // Footer
@@ -52,14 +52,12 @@ pub(crate) fn draw_ui(frame: &mut Frame, app: &mut App) {
         AppMode::AgentPanel => {
             "\u{2191}\u{2193}/jk: Navigate | Enter: Open | r: Refresh | b: Back"
         }
-        AppMode::TokenGeneration if !app.cached_projects.is_empty() => {
-            if app.show_certificates {
-                "s: Hide Certificates | b: Back | q: Quit"
-            } else {
-                "s: Show Certificates | b: Back | q: Quit"
-            }
+        AppMode::Credentials if app.credentials.typing() => {
+            "Type the reason + Enter: Ask for access | Esc: Cancel"
         }
-        _ => "b: Back | q: Quit",
+        AppMode::Credentials => {
+            "\u{2191}\u{2193}/jk: Navigate | Enter: Ask for access | r: Refresh | b: Back"
+        }
     };
 
     let footer_text = if let Some(status) = &app.status_message {
@@ -89,56 +87,18 @@ pub(crate) fn draw_ui(frame: &mut Frame, app: &mut App) {
 }
 
 pub(crate) fn draw_main_menu(frame: &mut Frame, area: ratatui::layout::Rect, app: &App) {
-    // Build credential status line: the user's own login only.
-    let paths = crate::paths::ProfilePaths::default_paths();
-    let (cred_line, cred_style) = if let Ok(Some(login)) = crate::records::Login::load(&paths.login)
-    {
-        let id = login.subject.as_deref().unwrap_or("-");
-        (
-            format!("\u{1f511} Logged in (SSO: {})", id),
-            Style::default().fg(Color::Green),
-        )
-    } else {
-        (
-            "\u{26a0}\u{fe0f}  Not logged in — run `atem login`".to_string(),
-            Style::default().fg(Color::Yellow),
-        )
-    };
-
-    let cred_paragraph = Paragraph::new(cred_line)
-        .style(cred_style)
-        .block(Block::default().borders(Borders::NONE));
-
     // The atem runtime holds the Astation link; the menu shows its state.
-    let pairing_line = if !app.astation_connected {
-        Some("Astation \u{2717} (the atem runtime holds the connection; pair to control agents remotely)")
-    } else {
-        None
-    };
-
-    let num_status_lines = 1 + if pairing_line.is_some() { 1 } else { 0 };
-
-    // Split area: status lines + menu list
-    let chunks = ratatui::layout::Layout::default()
+    let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(num_status_lines), Constraint::Min(0)])
+        .constraints([
+            Constraint::Length(u16::from(!app.astation_connected)),
+            Constraint::Min(0),
+        ])
         .split(area);
-
-    if let Some(pairing_text) = pairing_line {
-        // Two status lines: credential + pairing
-        let status_chunks = ratatui::layout::Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Length(1), Constraint::Length(1)])
-            .split(chunks[0]);
-
-        frame.render_widget(cred_paragraph, status_chunks[0]);
-
-        let pairing_paragraph = Paragraph::new(pairing_text)
-            .style(Style::default().fg(Color::DarkGray))
-            .block(Block::default().borders(Borders::NONE));
-        frame.render_widget(pairing_paragraph, status_chunks[1]);
-    } else {
-        frame.render_widget(cred_paragraph, chunks[0]);
+    if !app.astation_connected {
+        let pairing = Paragraph::new("Astation \u{2717} (the atem runtime holds the connection; pair to control agents remotely)")
+            .style(Style::default().fg(Color::DarkGray));
+        frame.render_widget(pairing, chunks[0]);
     }
 
     let items: Vec<ListItem> = app
@@ -168,20 +128,6 @@ pub(crate) fn draw_main_menu(frame: &mut Frame, area: ratatui::layout::Rect, app
         .highlight_style(Style::default().add_modifier(Modifier::BOLD));
 
     frame.render_widget(list, chunks[1]);
-}
-
-pub(crate) fn draw_output_view(frame: &mut Frame, area: ratatui::layout::Rect, app: &App) {
-    let output = Paragraph::new(app.output_text.as_str())
-        .style(Style::default().fg(Color::White))
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title("Output")
-                .border_style(Style::default().fg(Color::Green)),
-        )
-        .wrap(Wrap { trim: true });
-
-    frame.render_widget(output, area);
 }
 
 pub(crate) fn draw_command_input(frame: &mut Frame, area: ratatui::layout::Rect, app: &App) {

@@ -19,7 +19,6 @@ use crate::SignedObject;
 use crate::canonical::{StrictValue, jcs};
 use crate::channel::carriage::Carriage;
 use crate::channel::{ClientProof, MAX_PLAINTEXT, Principal};
-use crate::control::{ApplicationResult, Applied, ControlRecord, EffectKind, EffectResult};
 use crate::encoding::{b64u, b64u_decode};
 use crate::membership::Head;
 use crate::session::wire::is_uuid_v4;
@@ -226,10 +225,14 @@ pub mod code {
     pub const UNKNOWN_SESSION: &str = "unknown_session";
 }
 
+/// The detail of a held host's `busy` (designs/projects.md §8).
+pub const HOST_NEEDS_UPDATE: &str = "this host needs an update";
+
 /// A session `error` with r9's fields (§R9.11): `head`, `index`, `detail`
 /// and `need_before` for `membership_invalid`; `head` for
 /// `membership_incomplete`; `entry_hash`/`effective_at` for
-/// `recovery_pending`; `revision` for `unsupported_version`.
+/// `recovery_pending`; `revision` for `unsupported_version`;
+/// `unknown_action` for a held host's `busy` (designs/projects.md §8).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SessionError {
     pub id: Option<String>,
@@ -242,6 +245,8 @@ pub struct SessionError {
     pub need_before: Option<u64>,
     pub entry_hash: Option<crate::Hash32>,
     pub effective_at: Option<u64>,
+    /// Where the host's device list is held (designs/projects.md §8).
+    pub unknown_action: Option<crate::membership::UnknownAction>,
     /// r8 §F: the lease holder a `lease_held` names (a confirmed takeover
     /// sends it back as `expected_controller`).
     pub controller: Option<crate::session::wire::Controller>,
@@ -255,6 +260,16 @@ impl SessionError {
             id: Some(crate::session::new_id()),
             code: code.to_owned(),
             ..Default::default()
+        }
+    }
+
+    /// A held host's refusal of a `hello` (designs/projects.md §8): `busy`,
+    /// [`HOST_NEEDS_UPDATE`], with where its list is held.
+    pub fn host_needs_update(unknown: crate::membership::UnknownAction) -> Self {
+        SessionError {
+            detail: Some(HOST_NEEDS_UPDATE.to_owned()),
+            unknown_action: Some(unknown),
+            ..SessionError::new(code::BUSY)
         }
     }
 
@@ -290,6 +305,9 @@ impl SessionError {
         }
         if let Some(at) = self.effective_at {
             data.insert("effective_at".into(), json!(at));
+        }
+        if let Some(unknown) = &self.unknown_action {
+            data.insert("unknown_action".into(), unknown.to_json());
         }
         if let Some(c) = &self.controller {
             data.insert(
@@ -340,6 +358,10 @@ impl SessionError {
                 Some(h) => Some(crate::Hash32::from_hex(h.as_str()?).ok()?),
             },
             effective_at: opt_u64("effective_at")?,
+            unknown_action: match object.get("unknown_action") {
+                None => None,
+                Some(u) => Some(crate::membership::UnknownAction::from_json(u)?),
+            },
             controller: match object.get("controller") {
                 None | Some(Value::Null) => None,
                 Some(c) => Some(crate::session::wire::Controller {
@@ -407,9 +429,10 @@ fn pending_list(value: &Value) -> Option<Vec<PendingRecovery>> {
 /// The r9 `welcome` (§R9.8): r8's fields with `revision: 9`, plus the
 /// principal, its kind, permissions and scope, the head after the carriage,
 /// `pending_recovery` (always present), `channel_id`, the host verifier's
-/// report `verifier` (optional; Atem's proposal, for Astation's agreement)
-/// and the host's `display_name` (optional; Atem's proposal, for
-/// Astation's agreement: designs/atem-identity.md).
+/// report `verifier` (optional; Atem's proposal, for Astation's agreement),
+/// the host's `display_name` (optional; Atem's proposal, for Astation's
+/// agreement: designs/atem-identity.md) and its lock state `cred` (optional:
+/// designs/credentials.md "Lock states").
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Welcome {
     pub id: String,
@@ -441,6 +464,10 @@ pub struct Welcome {
     /// never in its place (names aren't unique), in a bidi isolate
     /// (designs/atem-identity.md "Showing a name").
     pub display_name: Option<crate::identity::DisplayName>,
+    /// The host's lock state ([`crate::session::creds::CredState`], checked
+    /// by its rules): a host sends it to native members only, never `null`.
+    /// `cred_changed` replaces it.
+    pub cred: Option<crate::session::creds::CredState>,
 }
 
 impl Welcome {
@@ -477,6 +504,9 @@ impl Welcome {
         if let Some(name) = &self.display_name {
             data["display_name"] = json!(name.as_str());
         }
+        if let Some(cred) = &self.cred {
+            data["cred"] = cred.to_json();
+        }
         json!({"type": "session", "data": data})
     }
 
@@ -485,14 +515,16 @@ impl Welcome {
     }
 
     /// Reads a `welcome`'s `data` (unknown fields ignored, §1; every field
-    /// above required, `scope`, `verifier` and `display_name` optional,
-    /// `verifier` read strictly inside:
+    /// above required, `scope`, `verifier`, `display_name` and `cred`
+    /// optional, `verifier` read strictly inside:
     /// [`crate::membership::VerifierInventory::from_json`]; `display_name`
-    /// a string in its canonical form: [`crate::identity::DisplayName::read`]).
+    /// a string in its canonical form: [`crate::identity::DisplayName::read`];
+    /// `cred` strictly: [`crate::session::creds::CredState::from_json`]).
     /// The client's checks against its own state are [`crate::connect`]'s.
     pub fn from_data(data: &Value) -> Result<Welcome, &'static str> {
         use crate::membership::VerifierInventory;
         use crate::principal::{ClientKind, Permission, ScopeView};
+        use crate::session::creds::CredState;
         let o = data.as_object().ok_or("welcome")?;
         if o.get("op").and_then(Value::as_str) != Some("welcome") {
             return Err("op");
@@ -562,6 +594,10 @@ impl Welcome {
                         .ok_or("display_name")?,
                 ),
             },
+            cred: match o.get("cred") {
+                None => None,
+                Some(v) => Some(CredState::from_json(v).map_err(|_| "cred")?),
+            },
         })
     }
 }
@@ -617,314 +653,6 @@ pub fn approval_seen(id: &str, binding: &Value, approval_id: &str) -> Value {
 /// `seen{re}` (H→C).
 pub fn seen(id: &str, re: &str) -> Value {
     session(json!({"v": 1, "op": "seen", "id": id, "re": re}))
-}
-
-/// The most records one `control_records` message carries.
-pub const MAX_CONTROL_RECORDS: usize = 64;
-/// The most bytes one `control_records` message is: its plaintext, as sealed.
-pub const MAX_CONTROL_RECORDS_BYTES: usize = 256 * 1024;
-/// Why a `control_records` message holding a service's record is refused.
-const NOT_A_HOST_RECORD: &str = "not a host principal's record";
-
-/// `control_records{records}` (C→H, feature [`SENDERS_FEATURE`]): control
-/// records carried to the host on an open channel, the signed objects as
-/// they are. It is for native members, as `membership` is for entries, and
-/// the host answers one [`ControlRecordsResult`]. It carries **host
-/// principals' records only** (`host:<host_id>`, a native manager's
-/// `interrupt_running`): a service's record travels only in its Station's
-/// feed, and a message holding one is refused whole.
-///
-/// **Carriage order.** A carrier sends `membership` up to its head before
-/// `control_records` on a channel: a record is verified against the device
-/// list the host has applied. One whose principal or native signer isn't
-/// in that list yet waits (`pending`, `principal_unknown` or
-/// `signer_unknown`), but one signed by a native the list holds without
-/// `manage`, a promotion the host hasn't applied yet included, is refused
-/// (`signer_not_allowed`), not held for the entry to come; delivering the
-/// same record again after `membership` brought the host to the promotion
-/// is enough (a refused record takes no `record_id`).
-///
-/// **A carrier gets no authority from carrying** ("trust the signature, not
-/// the sender", account-trust §3.5): the host verifies each record against
-/// its own device list and applies it as I.5.5 says, whoever sent it. A
-/// message is one to 64 records and at most 256 KiB: [`MAX_CONTROL_RECORDS`]
-/// and [`MAX_CONTROL_RECORDS_BYTES`]. Nothing here advertises the op: a
-/// client never sends it to a host that didn't list the feature, and a host
-/// that didn't refuses it.
-///
-/// `Err` for what the host would refuse: none, too many, a service's
-/// record, over the size.
-///
-/// [`SENDERS_FEATURE`]: crate::session::host_work::SENDERS_FEATURE
-pub fn control_records_op(id: &str, records: &[ControlRecord]) -> Result<Value, &'static str> {
-    if records.is_empty() {
-        return Err("no records");
-    }
-    if records.len() > MAX_CONTROL_RECORDS {
-        return Err("too many records");
-    }
-    if !records.iter().all(|r| r.principal().is_host()) {
-        return Err(NOT_A_HOST_RECORD);
-    }
-    let message = session(json!({"v": 1, "op": "control_records", "id": id,
-        "records": records.iter().map(|r| r.object().to_json()).collect::<Vec<_>>()}));
-    if message.to_string().len() > MAX_CONTROL_RECORDS_BYTES {
-        return Err("message too large");
-    }
-    Ok(message)
-}
-
-/// A `control_records` message as the host reads it: the records, parsed
-/// (structure only; verifying and applying them is the host's, I.5.4 and
-/// I.5.5), in the order sent.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ControlRecordsRequest {
-    pub id: String,
-    pub records: Vec<ControlRecord>,
-}
-
-impl ControlRecordsRequest {
-    /// Reads a received plaintext, strictly (I-JSON, no duplicate keys,
-    /// integers only): exactly `{"type":"session","data":{"v":1,"op":
-    /// "control_records","id":<UUID v4>,"records":[…]}}`, one to 64 records
-    /// of at most 256 KiB in all. Each record must parse as a control
-    /// record of a host principal (`host:<host_id>`); one that doesn't, or a
-    /// service's record, spoils the message, and nothing is read partly.
-    /// `Err` is a short reason, fit for the error's `detail`.
-    pub fn decode(plain: &[u8]) -> Result<Self, &'static str> {
-        let root = StrictValue::parse(plain, MAX_CONTROL_RECORDS_BYTES).map_err(|e| match e {
-            crate::canonical::StrictError::TooLarge => "message too large",
-            _ => "not strict JSON",
-        })?;
-        const SHAPE: &str = "not a control_records message";
-        let shape = |ok: bool| if ok { Ok(()) } else { Err(SHAPE) };
-        let value = root.value();
-        shape(value.as_object().is_some_and(|o| o.len() == 2) && value["type"] == "session")?;
-        let data = value["data"].as_object().ok_or(SHAPE)?;
-        shape(
-            data.len() == 4
-                && data.get("v").and_then(Value::as_u64) == Some(1)
-                && data.get("op").and_then(Value::as_str) == Some("control_records"),
-        )?;
-        let id = data
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|id| is_uuid_v4(id))
-            .ok_or(SHAPE)?
-            .to_owned();
-        let items = root
-            .get("data")
-            .and_then(|d| d.get("records"))
-            .and_then(|r| r.items())
-            .ok_or(SHAPE)?;
-        if items.is_empty() {
-            return Err("no records");
-        }
-        if items.len() > MAX_CONTROL_RECORDS {
-            return Err("too many records");
-        }
-        let records = items
-            .iter()
-            .map(|item| {
-                let record = SignedObject::from_strict(item)
-                    .ok()
-                    .and_then(|object| ControlRecord::from_signed(object).ok())
-                    .ok_or("not a control record")?;
-                if record.principal().is_host() {
-                    Ok(record)
-                } else {
-                    Err(NOT_A_HOST_RECORD)
-                }
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(ControlRecordsRequest { id, records })
-    }
-}
-
-/// One record's result in a `control_records_result`: the record's, and
-/// each effect it carries with its own (I.5.8, "results and counts are per
-/// effect"). The words are [`ApplicationResult::code`] and
-/// [`EffectKind::code`]; the record's `result` follows from its `effects`
-/// by host-work-v1 §11.1's rule ([`ApplicationResult::of_effects`]), and a
-/// result that doesn't is malformed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RecordResult {
-    pub record_id: String,
-    pub result: ApplicationResult,
-    /// Every effect the record carries, once each, with no reason (`why`
-    /// `None`): a `control_records_result` carries none (step 3's wire,
-    /// unchanged; typed reasons, O5, are the Station acknowledgment's).
-    /// Build it from the state with [`RecordResult::of`], which clears
-    /// them; writing one with a reason stops a debug build.
-    pub effects: Vec<EffectResult>,
-}
-
-impl RecordResult {
-    /// The result of `rec` as the state applied it: its record and effect
-    /// results, without the effects' reasons, which this wire doesn't carry
-    /// (step 3's, unchanged; typed reasons are the Station
-    /// acknowledgment's, O5). So it equals its own decoded copy.
-    pub fn of(rec: &ControlRecord, applied: &Applied) -> Self {
-        RecordResult {
-            record_id: rec.record_id().to_owned(),
-            result: applied.record_result,
-            effects: applied
-                .effects
-                .iter()
-                .map(|e| EffectResult {
-                    effect: e.effect,
-                    result: e.result,
-                    why: None,
-                })
-                .collect(),
-        }
-    }
-
-    fn to_json(&self) -> Value {
-        // The wire has no reason: one here would be dropped silently, and
-        // the result would no longer equal its decoded copy.
-        debug_assert!(
-            self.effects.iter().all(|e| e.why.is_none()),
-            "a control_records_result carries no reason (build it with RecordResult::of)"
-        );
-        json!({"record_id": self.record_id, "result": self.result.code(),
-            "effects": self.effects.iter().map(|e| json!({
-                "effect": e.effect.code(), "result": e.result.code()})).collect::<Vec<_>>()})
-    }
-
-    fn from_json(value: &Value) -> Result<Self, &'static str> {
-        let o = value
-            .as_object()
-            .filter(|o| o.len() == 3)
-            .ok_or("results")?;
-        let record_id = o
-            .get("record_id")
-            .and_then(Value::as_str)
-            .filter(|id| is_uuid_v4(id))
-            .ok_or("record_id")?
-            .to_owned();
-        let result = o
-            .get("result")
-            .and_then(Value::as_str)
-            .and_then(ApplicationResult::from_code)
-            .ok_or("result")?;
-        let mut effects: Vec<EffectResult> = Vec::new();
-        for item in o
-            .get("effects")
-            .and_then(Value::as_array)
-            .filter(|a| !a.is_empty())
-            .ok_or("effects")?
-        {
-            let e = item.as_object().filter(|e| e.len() == 2).ok_or("effects")?;
-            let effect = e
-                .get("effect")
-                .and_then(Value::as_str)
-                .and_then(EffectKind::from_code)
-                .ok_or("effects")?;
-            let result = e
-                .get("result")
-                .and_then(Value::as_str)
-                .and_then(ApplicationResult::from_code)
-                .ok_or("effects")?;
-            if effects.iter().any(|seen| seen.effect == effect) {
-                return Err("effects");
-            }
-            // A `control_records_result` carries no reason (step 3's
-            // wire, unchanged; O5 is the acknowledgment's).
-            effects.push(EffectResult {
-                effect,
-                result,
-                why: None,
-            });
-        }
-        // The record's result follows from its effects' (§11.1).
-        if result != ApplicationResult::of_effects(&effects) {
-            return Err("result");
-        }
-        Ok(RecordResult {
-            record_id,
-            result,
-            effects,
-        })
-    }
-}
-
-/// `control_records_result{re, results}` (H→C): the answer to one
-/// `control_records`, one result per record, in the order sent.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ControlRecordsResult {
-    pub id: String,
-    /// The `id` of the `control_records` it answers.
-    pub re: String,
-    pub results: Vec<RecordResult>,
-}
-
-impl ControlRecordsResult {
-    /// Reads a `control_records_result`'s `data`: exactly its fields, the
-    /// words of the vocabulary, UUID v4 ids, and one to 64 results, each
-    /// record's `result` the one its `effects` give.
-    pub fn from_data(data: &Value) -> Result<Self, &'static str> {
-        let o = data.as_object().ok_or("data")?;
-        if o.get("op").and_then(Value::as_str) != Some("control_records_result") {
-            return Err("op");
-        }
-        if o.get("v").and_then(Value::as_u64) != Some(1) {
-            return Err("v");
-        }
-        if o.len() != 5 {
-            return Err("fields");
-        }
-        let uuid = |k: &'static str| -> Result<String, &'static str> {
-            o.get(k)
-                .and_then(Value::as_str)
-                .filter(|s| is_uuid_v4(s))
-                .map(str::to_owned)
-                .ok_or(k)
-        };
-        let results = o
-            .get("results")
-            .and_then(Value::as_array)
-            .filter(|a| (1..=MAX_CONTROL_RECORDS).contains(&a.len()))
-            .ok_or("results")?
-            .iter()
-            .map(RecordResult::from_json)
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(ControlRecordsResult {
-            id: uuid("id")?,
-            re: uuid("re")?,
-            results,
-        })
-    }
-
-    /// The wire message.
-    pub fn to_json(&self) -> Value {
-        session(
-            json!({"v": 1, "op": "control_records_result", "id": self.id, "re": self.re,
-            "results": self.results.iter().map(RecordResult::to_json).collect::<Vec<_>>()}),
-        )
-    }
-
-    /// Whether this answers the request `request_id` that carried
-    /// `record_ids`: its `re`, and one result per record, in order.
-    pub fn answers(&self, request_id: &str, record_ids: &[String]) -> bool {
-        self.re == request_id
-            && self.results.len() == record_ids.len()
-            && self
-                .results
-                .iter()
-                .zip(record_ids)
-                .all(|(result, id)| &result.record_id == id)
-    }
-}
-
-/// `control_records_result{re, results}` (H→C).
-pub fn control_records_result(id: &str, re: &str, results: &[RecordResult]) -> Value {
-    ControlRecordsResult {
-        id: id.into(),
-        re: re.into(),
-        results: results.to_vec(),
-    }
-    .to_json()
 }
 
 /// Whether a host whose welcome lists `features` serves `host_enc_key_get`
@@ -1222,7 +950,7 @@ impl HostEncKey {
 pub enum Incoming {
     Welcome(Box<Welcome>),
     /// A session `error` with r9's fields (also for r8's codes).
-    Error(SessionError),
+    Error(Box<SessionError>),
     MembershipHead {
         re: Option<String>,
         head: Head,
@@ -1235,14 +963,11 @@ pub enum Incoming {
         re: String,
     },
     HostWorkResult(Box<crate::session::host_work::Response>),
-    HostSendersStatus(crate::session::host_senders_status::Status),
-    /// A `control_records_result` (H→C).
-    ControlRecordsResult(ControlRecordsResult),
     /// A `host_enc_key` (H→C), the answer to `host_enc_key_get` or
     /// `host_enc_key_new`.
     HostEncKey(Box<HostEncKey>),
     /// An `unlock_pending` (H→C), the answer to `unlock_get` (unlock
-    /// custody, feature `host.unlock`).
+    /// custody, feature `host.unlock`) or `unlock_begin` (`host.creds`).
     UnlockPending(Box<crate::session::unlock::UnlockPending>),
     /// An `unlock_result` (H→C), the answer to `unlock_answer`.
     UnlockResult(crate::session::unlock::UnlockResult),
@@ -1251,6 +976,15 @@ pub enum Incoming {
     KeyInfo(Box<crate::session::keys::KeyInfo>),
     /// A `key_put_result` (H→C), the answer to `key_put`.
     KeyPutResult(crate::session::keys::KeyPutResult),
+    /// A `cred_requests_result` (H→C), the answer to `cred_requests`
+    /// (feature `host.creds`).
+    CredRequestsResult(Box<crate::session::creds::CredRequestsResult>),
+    /// A `cred_answer_result` (H→C), the answer to `cred_answer`.
+    CredAnswerResult(crate::session::creds::CredAnswerResult),
+    /// A `host_lock_result` (H→C), the answer to `host_lock`.
+    HostLockResult(crate::session::creds::HostLockResult),
+    /// A `cred_changed` (H→C): the host's lock state changed.
+    CredChanged(Box<crate::session::creds::CredChanged>),
     /// Any other message (r8's session ops, terminal-v1, chat-v1).
     Other,
 }
@@ -1272,7 +1006,7 @@ impl Incoming {
         let re = || data.get("re").and_then(Value::as_str).map(str::to_owned);
         Ok(match data.get("op").and_then(Value::as_str).ok_or("op")? {
             "welcome" => Incoming::Welcome(Box::new(Welcome::from_data(data)?)),
-            "error" => Incoming::Error(SessionError::from_data(data).ok_or("error")?),
+            "error" => Incoming::Error(Box::new(SessionError::from_data(data).ok_or("error")?)),
             "membership_head" => Incoming::MembershipHead {
                 re: re(),
                 head: data.get("head").and_then(Head::from_json).ok_or("head")?,
@@ -1290,12 +1024,6 @@ impl Incoming {
             "host_work_result" => Incoming::HostWorkResult(Box::new(
                 crate::session::host_work::Response::from_data(data)?,
             )),
-            crate::session::host_senders_status::RESULT => Incoming::HostSendersStatus(
-                crate::session::host_senders_status::Status::from_message(&root)?,
-            ),
-            "control_records_result" => {
-                Incoming::ControlRecordsResult(ControlRecordsResult::from_data(data)?)
-            }
             "host_enc_key" => Incoming::HostEncKey(Box::new(HostEncKey::from_data(data)?)),
             "unlock_pending" => Incoming::UnlockPending(Box::new(
                 crate::session::unlock::UnlockPending::from_data(data)?,
@@ -1309,6 +1037,18 @@ impl Incoming {
             "key_put_result" => {
                 Incoming::KeyPutResult(crate::session::keys::KeyPutResult::from_data(data)?)
             }
+            "cred_requests_result" => Incoming::CredRequestsResult(Box::new(
+                crate::session::creds::CredRequestsResult::from_data(data)?,
+            )),
+            "cred_answer_result" => Incoming::CredAnswerResult(
+                crate::session::creds::CredAnswerResult::from_data(data)?,
+            ),
+            "host_lock_result" => {
+                Incoming::HostLockResult(crate::session::creds::HostLockResult::from_data(data)?)
+            }
+            "cred_changed" => Incoming::CredChanged(Box::new(
+                crate::session::creds::CredChanged::from_data(data)?,
+            )),
             _ => Incoming::Other,
         })
     }
@@ -1317,497 +1057,6 @@ impl Incoming {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// `control_records` and its result (delegated host-work design II.3.1,
-    /// plan Task 12).
-    mod control_records {
-        use super::*;
-
-        const ID: &str = "aaaaaaaa-0000-4000-8000-0000000000c1";
-        const RE: &str = "aaaaaaaa-0000-4000-8000-0000000000c2";
-
-        /// A host principal's `interrupt_running`, number `n` (the record id
-        /// varies; the signature is of the right shape, which the parse
-        /// never verifies).
-        fn record(n: u64) -> ControlRecord {
-            let body = json!({
-                "type": "atem-host-work-control", "v": 1,
-                "account_id": "acct-test-1", "genesis_hash": "11".repeat(32),
-                "principal": "host:host-a", "signer": "member:dev-mac",
-                "action": "interrupt_running", "revoke_seq": 7,
-                "record_id": format!("0b9a8c7d-6e5f-4a3b-9c2d-{n:012x}"),
-                "issued_at": 1_793_620_800_000u64,
-                "about": {"by": "owner"},
-            });
-            ControlRecord::parse(
-                json!({"body": body, "sig": b64u(&[7u8; 64])})
-                    .to_string()
-                    .as_bytes(),
-            )
-            .unwrap()
-        }
-
-        fn records(count: u64) -> Vec<ControlRecord> {
-            (1..=count).map(record).collect()
-        }
-
-        /// A service's record (a native manager's revoke of `service:svc-1`),
-        /// number `n`: well formed, but its place is its Station's feed.
-        fn service_record(n: u64) -> ControlRecord {
-            let body = json!({
-                "type": "atem-host-work-control", "v": 1,
-                "account_id": "acct-test-1", "genesis_hash": "11".repeat(32),
-                "origin": "https://station-dev.agora.build",
-                "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
-                "principal": "service:svc-1", "principal_key": "22".repeat(32),
-                "signer": "member:dev-mac",
-                "action": "revoke", "interrupt_running": true,
-                "record_id": format!("0b9a8c7d-6e5f-4a3b-9c2d-{n:012x}"),
-                "issued_at": 1_793_620_800_000u64,
-                "about": {"integration_id": "i-01jc5zq9x8w7v6t5s4r3q2p1n0", "by": "owner"},
-            });
-            ControlRecord::parse(
-                json!({"body": body, "sig": b64u(&[7u8; 64])})
-                    .to_string()
-                    .as_bytes(),
-            )
-            .unwrap()
-        }
-
-        fn ids(records: &[ControlRecord]) -> Vec<String> {
-            records.iter().map(|r| r.record_id().to_owned()).collect()
-        }
-
-        fn effect(effect: EffectKind, result: ApplicationResult) -> EffectResult {
-            EffectResult {
-                effect,
-                result,
-                why: None,
-            }
-        }
-
-        fn results_for(records: &[ControlRecord]) -> Vec<RecordResult> {
-            records
-                .iter()
-                .enumerate()
-                .map(|(i, r)| match i % 3 {
-                    0 => RecordResult {
-                        record_id: r.record_id().to_owned(),
-                        result: ApplicationResult::Applied,
-                        effects: vec![effect(EffectKind::Interrupt, ApplicationResult::Applied)],
-                    },
-                    1 => RecordResult {
-                        record_id: r.record_id().to_owned(),
-                        result: ApplicationResult::Pending,
-                        effects: vec![
-                            effect(EffectKind::Revocation, ApplicationResult::Duplicate),
-                            effect(EffectKind::Interrupt, ApplicationResult::Pending),
-                        ],
-                    },
-                    _ => RecordResult {
-                        record_id: r.record_id().to_owned(),
-                        result: ApplicationResult::Refused,
-                        effects: vec![effect(EffectKind::Interrupt, ApplicationResult::Refused)],
-                    },
-                })
-                .collect()
-        }
-
-        fn bytes(message: &Value) -> Vec<u8> {
-            message.to_string().into_bytes()
-        }
-
-        /// The message, as sent and as the host reads it.
-        #[test]
-        fn control_records_round_trip() {
-            let sent = records(3);
-            let message = control_records_op(ID, &sent).unwrap();
-            assert_eq!(message["type"], "session");
-            let data = &message["data"];
-            assert_eq!(data["v"], 1);
-            assert_eq!(data["op"], "control_records");
-            assert_eq!(data["id"], ID);
-            assert_eq!(data.as_object().unwrap().len(), 4);
-            for (wire, record) in data["records"].as_array().unwrap().iter().zip(&sent) {
-                assert_eq!(wire, &record.object().to_json(), "the signed object as is");
-            }
-            // The host reads exactly what was sent, in order.
-            let plain = bytes(&message);
-            assert!(plain.len() <= MAX_CONTROL_RECORDS_BYTES);
-            let read = ControlRecordsRequest::decode(&plain).unwrap();
-            assert_eq!(read.id, ID);
-            assert_eq!(read.records, sent);
-            // The client classifies its own op as nothing it reads.
-            assert_eq!(Incoming::parse(&plain), Ok(Incoming::Other));
-
-            // The result: one per record, per-effect results; written and
-            // read again, bound to the request.
-            let results = results_for(&sent);
-            let reply = control_records_result(RE, ID, &results);
-            assert_eq!(reply["type"], "session");
-            assert_eq!(reply["data"]["op"], "control_records_result");
-            assert_eq!(reply["data"]["v"], 1);
-            assert_eq!(reply["data"]["id"], RE);
-            assert_eq!(reply["data"]["re"], ID);
-            assert_eq!(
-                reply["data"]["results"][1],
-                json!({
-                    "record_id": sent[1].record_id(),
-                    "result": "pending",
-                    "effects": [
-                        {"effect": "revocation", "result": "duplicate"},
-                        {"effect": "interrupt", "result": "pending"},
-                    ],
-                })
-            );
-            let Ok(Incoming::ControlRecordsResult(got)) = Incoming::parse(&bytes(&reply)) else {
-                panic!("a control_records_result");
-            };
-            assert_eq!(got.id, RE);
-            assert_eq!(got.re, ID);
-            assert_eq!(got.results, results);
-            assert!(got.answers(ID, &ids(&sent)));
-            assert_eq!(got.to_json(), reply);
-            // Not another request, not the same records in another order,
-            // not fewer or more.
-            assert!(!got.answers(RE, &ids(&sent)));
-            let mut swapped = ids(&sent);
-            swapped.swap(0, 1);
-            assert!(!got.answers(ID, &swapped));
-            assert!(!got.answers(ID, &ids(&sent)[..2]));
-            let mut more = ids(&sent);
-            more.push(record(9).record_id().to_owned());
-            assert!(!got.answers(ID, &more));
-        }
-
-        /// At most 64 records, and at least one: 65 are refused by the
-        /// builder and by the host's reading, and an empty message too.
-        #[test]
-        fn sixty_five_records_refused() {
-            let all = records(65);
-            let ok = control_records_op(ID, &all[..64]).unwrap();
-            assert_eq!(
-                ControlRecordsRequest::decode(&bytes(&ok))
-                    .unwrap()
-                    .records
-                    .len(),
-                64
-            );
-            assert_eq!(
-                control_records_op(ID, &all).unwrap_err(),
-                "too many records"
-            );
-            // A message built by hand with 65.
-            let mut over = ok.clone();
-            over["data"]["records"]
-                .as_array_mut()
-                .unwrap()
-                .push(all[64].object().to_json());
-            assert_eq!(
-                ControlRecordsRequest::decode(&bytes(&over)).unwrap_err(),
-                "too many records"
-            );
-            // None is no message.
-            assert_eq!(control_records_op(ID, &[]).unwrap_err(), "no records");
-            let mut none = ok;
-            none["data"]["records"] = json!([]);
-            assert_eq!(
-                ControlRecordsRequest::decode(&bytes(&none)).unwrap_err(),
-                "no records"
-            );
-        }
-
-        /// The message is at most 256 KiB as sealed (its plaintext): the
-        /// limit itself passes, one byte more is refused, whatever the
-        /// count.
-        #[test]
-        fn over_256_kib_refused() {
-            let message = control_records_op(ID, &records(2)).unwrap();
-            let mut plain = bytes(&message);
-            plain.resize(MAX_CONTROL_RECORDS_BYTES, b' ');
-            assert_eq!(
-                ControlRecordsRequest::decode(&plain).unwrap().records.len(),
-                2
-            );
-            plain.push(b' ');
-            assert_eq!(
-                ControlRecordsRequest::decode(&plain).unwrap_err(),
-                "message too large"
-            );
-        }
-
-        /// What else the host refuses: not strict JSON, another shape, a
-        /// record that isn't a control record. Nothing is read partly.
-        #[test]
-        fn control_records_decode_is_strict() {
-            let good = control_records_op(ID, &records(2)).unwrap();
-            assert!(ControlRecordsRequest::decode(&bytes(&good)).is_ok());
-            let refused = |message: &Value, why: &str| {
-                assert_eq!(
-                    ControlRecordsRequest::decode(&bytes(message)).unwrap_err(),
-                    why,
-                    "{message}"
-                );
-            };
-            let edit = |f: &dyn Fn(&mut Value)| {
-                let mut m = good.clone();
-                f(&mut m);
-                m
-            };
-            let shape = "not a control_records message";
-            refused(&edit(&|m| m["data"]["v"] = json!(2)), shape);
-            refused(&edit(&|m| m["data"]["op"] = json!("membership")), shape);
-            refused(&edit(&|m| m["data"]["id"] = json!("not-a-uuid")), shape);
-            refused(&edit(&|m| m["data"]["extra"] = json!(1)), shape);
-            refused(&edit(&|m| m["extra"] = json!(1)), shape);
-            refused(&edit(&|m| m["type"] = json!("terminal")), shape);
-            refused(&edit(&|m| m["data"]["records"] = json!({})), shape);
-            refused(
-                &edit(&|m| {
-                    m["data"].as_object_mut().unwrap().remove("records");
-                }),
-                shape,
-            );
-            // One that isn't a control record spoils the message.
-            let bad = "not a control record";
-            refused(&edit(&|m| m["data"]["records"][1] = json!("x")), bad);
-            refused(
-                &edit(&|m| m["data"]["records"][1]["body"]["action"] = json!("pause")),
-                bad,
-            );
-            refused(&edit(&|m| m["data"]["records"][1]["extra"] = json!(1)), bad);
-            // A device-list entry is no control record.
-            refused(
-                &edit(&|m| {
-                    m["data"]["records"][1]["body"]["type"] = json!("atem-membership-entry");
-                }),
-                bad,
-            );
-            // Not strict JSON: a duplicate key, a fraction, garbage.
-            let text = String::from_utf8(bytes(&good)).unwrap();
-            let dup = text.replacen("\"v\":1", "\"v\":1,\"v\":1", 1);
-            assert_eq!(
-                ControlRecordsRequest::decode(dup.as_bytes()).unwrap_err(),
-                "not strict JSON"
-            );
-            let frac = text.replacen("\"revoke_seq\":7", "\"revoke_seq\":7.5", 1);
-            assert_eq!(
-                ControlRecordsRequest::decode(frac.as_bytes()).unwrap_err(),
-                "not strict JSON"
-            );
-            assert_eq!(
-                ControlRecordsRequest::decode(b"{").unwrap_err(),
-                "not strict JSON"
-            );
-        }
-
-        /// Host principals' records only: a service's record travels in its
-        /// Station's feed, never on a channel. The builder refuses one, and
-        /// the host's reading refuses the whole message (nothing of it is
-        /// applied), alone or beside host principals' records.
-        #[test]
-        fn a_service_record_is_refused_whole() {
-            let why = "not a host principal's record";
-            assert_eq!(
-                control_records_op(ID, &[service_record(1)]).unwrap_err(),
-                why
-            );
-            let mixed = [record(1), service_record(2), record(3)];
-            assert_eq!(control_records_op(ID, &mixed).unwrap_err(), why);
-            // Built by hand: refused whole when read.
-            let mut message = control_records_op(ID, &records(3)).unwrap();
-            message["data"]["records"][1] = service_record(2).object().to_json();
-            assert_eq!(
-                ControlRecordsRequest::decode(&bytes(&message)).unwrap_err(),
-                why
-            );
-            message["data"]["records"] = json!([service_record(1).object().to_json()]);
-            assert_eq!(
-                ControlRecordsRequest::decode(&bytes(&message)).unwrap_err(),
-                why
-            );
-        }
-
-        fn parse_result(data: &Value) -> Result<ControlRecordsResult, &'static str> {
-            match Incoming::parse(&bytes(&json!({"type": "session", "data": data})))? {
-                Incoming::ControlRecordsResult(r) => Ok(r),
-                other => panic!("not a result: {other:?}"),
-            }
-        }
-
-        /// A record's `result` follows from its effects by §11.1's rule:
-        /// `applied` when any effect is, `duplicate` when every effect is,
-        /// else `pending` when any is, else `refused`. One that says
-        /// otherwise is a malformed result, whatever its words.
-        #[test]
-        fn control_records_result_refuses_a_record_result_inconsistent_with_its_effects() {
-            use ApplicationResult::{Applied, Duplicate, Pending, Refused};
-            use EffectKind::{Interrupt, Revocation};
-            let sent = records(1);
-            let good = control_records_result(RE, ID, &results_for(&sent))["data"].clone();
-            let cases: [(&[(EffectKind, ApplicationResult)], ApplicationResult); 9] = [
-                (&[(Interrupt, Applied)], Applied),
-                (&[(Interrupt, Duplicate)], Duplicate),
-                (&[(Interrupt, Pending)], Pending),
-                (&[(Interrupt, Refused)], Refused),
-                (&[(Revocation, Duplicate), (Interrupt, Applied)], Applied),
-                (&[(Revocation, Refused), (Interrupt, Applied)], Applied),
-                (
-                    &[(Revocation, Duplicate), (Interrupt, Duplicate)],
-                    Duplicate,
-                ),
-                (&[(Revocation, Duplicate), (Interrupt, Pending)], Pending),
-                (&[(Revocation, Refused), (Interrupt, Duplicate)], Refused),
-            ];
-            for (effects, want) in cases {
-                let wire: Vec<Value> = effects
-                    .iter()
-                    .map(|(e, r)| json!({"effect": e.code(), "result": r.code()}))
-                    .collect();
-                for result in [Applied, Duplicate, Pending, Refused] {
-                    let mut d = good.clone();
-                    d["results"][0]["effects"] = json!(wire);
-                    d["results"][0]["result"] = json!(result.code());
-                    let got = parse_result(&d);
-                    if result == want {
-                        let r = got.unwrap_or_else(|e| panic!("{d}: {e}"));
-                        assert_eq!(r.results[0].result, want);
-                    } else {
-                        assert!(got.is_err(), "{} beside {wire:?}", result.code());
-                    }
-                }
-            }
-            // The rule is the state's own.
-            for (effects, want) in cases {
-                let effects: Vec<EffectResult> =
-                    effects.iter().map(|&(e, r)| effect(e, r)).collect();
-                assert_eq!(ApplicationResult::of_effects(&effects), want);
-            }
-        }
-
-        /// A host builds a record's result from what the state applied: its
-        /// reasons (O5) are the acknowledgment's, not this wire's, so the
-        /// result carries none and equals its own decoded copy. A result
-        /// built by hand with a reason is a bug: debug builds stop at it.
-        #[test]
-        fn a_result_from_the_state_carries_no_reason() {
-            use crate::control::{Applied, EffectWhy, Why};
-            let applied = Applied {
-                record_result: ApplicationResult::Refused,
-                effects: vec![EffectResult {
-                    effect: EffectKind::Interrupt,
-                    result: ApplicationResult::Refused,
-                    why: Some(EffectWhy::Known(Why::Order)),
-                }],
-                actions: Vec::new(),
-                evidence: false,
-                why: Some(Why::Order),
-            };
-            let sent = records(1);
-            let result = RecordResult::of(&sent[0], &applied);
-            assert_eq!(result.record_id, sent[0].record_id());
-            assert_eq!(result.result, ApplicationResult::Refused);
-            assert_eq!(
-                result.effects,
-                vec![effect(EffectKind::Interrupt, ApplicationResult::Refused)]
-            );
-            let wire = control_records_result(RE, ID, std::slice::from_ref(&result));
-            let read = parse_result(&wire["data"]).unwrap();
-            assert_eq!(read.results, vec![result]);
-        }
-
-        #[cfg(debug_assertions)]
-        #[test]
-        #[should_panic(expected = "carries no reason")]
-        fn a_hand_built_result_with_a_reason_stops_debug_builds() {
-            use crate::control::{EffectWhy, Why};
-            let result = RecordResult {
-                record_id: records(1)[0].record_id().to_owned(),
-                result: ApplicationResult::Refused,
-                effects: vec![EffectResult {
-                    effect: EffectKind::Interrupt,
-                    result: ApplicationResult::Refused,
-                    why: Some(EffectWhy::Known(Why::Order)),
-                }],
-            };
-            control_records_result(RE, ID, &[result]);
-        }
-
-        /// The result's words are the four results and the five effects,
-        /// exact; a result is exactly the fields of the form.
-        #[test]
-        fn result_vocabulary_strict() {
-            let sent = records(2);
-            let good = control_records_result(RE, ID, &results_for(&sent))["data"].clone();
-            assert!(parse_result(&good).is_ok());
-            // Every result word on every effect word is read.
-            for result in ["applied", "duplicate", "pending", "refused"] {
-                for kind in ["revocation", "interrupt", "hold", "release", "cover"] {
-                    let mut d = good.clone();
-                    d["results"][0]["result"] = json!(result);
-                    d["results"][0]["effects"] = json!([{"effect": kind, "result": result}]);
-                    let r = parse_result(&d).unwrap();
-                    assert_eq!(r.results[0].result.code(), result);
-                    assert_eq!(r.results[0].effects[0].effect.code(), kind);
-                }
-            }
-            // Anything else is refused: other words, case, types.
-            let refused = |f: &dyn Fn(&mut Value)| {
-                let mut d = good.clone();
-                f(&mut d);
-                assert!(parse_result(&d).is_err(), "{d}");
-            };
-            for word in ["done", "Applied", "APPLIED", "ok", "failed", "", "applied "] {
-                refused(&|d| d["results"][0]["result"] = json!(word));
-                refused(&|d| d["results"][0]["effects"][0]["result"] = json!(word));
-            }
-            for word in ["stop", "Interrupt", "revoke", "pause", "", "interrupt "] {
-                refused(&|d| d["results"][0]["effects"][0]["effect"] = json!(word));
-            }
-            refused(&|d| d["results"][0]["result"] = json!(1));
-            refused(&|d| d["results"][0]["result"] = json!(null));
-            refused(&|d| d["results"][0]["effects"][0]["effect"] = json!(null));
-            // The form: every field, no more, the right types.
-            refused(&|d| d["v"] = json!(2));
-            refused(&|d| d["extra"] = json!(1));
-            refused(&|d| {
-                d.as_object_mut().unwrap().remove("re");
-            });
-            refused(&|d| d["re"] = json!("not-a-uuid"));
-            refused(&|d| d["id"] = json!("not-a-uuid"));
-            refused(&|d| d["results"][0]["extra"] = json!(1));
-            refused(&|d| d["results"][0]["effects"][0]["extra"] = json!(1));
-            refused(&|d| {
-                d["results"][0].as_object_mut().unwrap().remove("effects");
-            });
-            refused(&|d| {
-                d["results"][0].as_object_mut().unwrap().remove("record_id");
-            });
-            refused(&|d| d["results"][0]["record_id"] = json!("not-a-uuid"));
-            refused(&|d| d["results"][0]["effects"] = json!([]));
-            // An effect appears once.
-            refused(&|d| {
-                d["results"][0]["effects"] = json!([
-                    {"effect": "interrupt", "result": "applied"},
-                    {"effect": "interrupt", "result": "duplicate"},
-                ]);
-            });
-            refused(&|d| d["results"] = json!([]));
-            refused(&|d| d["results"] = json!({}));
-            // At most one per record of a message of 64.
-            let many = results_for(&records(65));
-            refused(&|d| {
-                d["results"] = serde_json::to_value(
-                many.iter().map(|r| json!({
-                    "record_id": r.record_id,
-                    "result": r.result.code(),
-                    "effects": r.effects.iter()
-                        .map(|e| json!({"effect": e.effect.code(), "result": e.result.code()}))
-                        .collect::<Vec<_>>(),
-                })).collect::<Vec<_>>()).unwrap()
-            });
-        }
-    }
 
     /// `host_enc_key_get` and its answer (delegated host-work design II.4.1:
     /// the manager gets `{enc_pub, enc_sig}` from the host over its channel).
@@ -2106,6 +1355,7 @@ mod tests {
                 channel_id: "ch-1".into(),
                 verifier: None,
                 display_name: None,
+                cred: None,
             }
         }
 
@@ -2128,19 +1378,19 @@ mod tests {
         fn welcome_reads_an_optional_verifier() {
             let ours = VerifierInventory::ours();
             assert_eq!(ours.actions(), known_actions());
-            let data = data_with(json!({"version": 2, "actions": known_actions()}));
+            let data = data_with(json!({"version": 3, "actions": known_actions()}));
             let w = read(&data).unwrap();
             assert_eq!(w.verifier(), Some(&ours));
             assert_eq!(w.to_json()["data"], data, "written back as read");
 
             // A newer host may know actions this build doesn't: its names
             // are read, never judged.
-            let newer = data_with(json!({"version": 3, "actions": ["add", "zz_later_action"]}));
+            let newer = data_with(json!({"version": 4, "actions": ["add", "zz_later_action"]}));
             let w = read(&newer).unwrap();
             let v = w.verifier().unwrap();
             assert_eq!(
                 (v.version(), v.actions()),
-                (3, &["add".to_owned(), "zz_later_action".to_owned()][..])
+                (4, &["add".to_owned(), "zz_later_action".to_owned()][..])
             );
 
             // The bounds: 64 names, a 32-byte name, the largest version.
@@ -2168,10 +1418,10 @@ mod tests {
                 ("not an object", json!([2, ["add"]])),
                 (
                     "unknown field",
-                    json!({"version": 2, "actions": ["add"], "extra": 1}),
+                    json!({"version": 3, "actions": ["add"], "extra": 1}),
                 ),
                 ("no version", json!({"actions": ["add"]})),
-                ("no actions", json!({"version": 2})),
+                ("no actions", json!({"version": 3})),
                 ("version 0", json!({"version": 0, "actions": ["add"]})),
                 (
                     "version negative",
@@ -2183,7 +1433,7 @@ mod tests {
                 ),
                 (
                     "version a string",
-                    json!({"version": "2", "actions": ["add"]}),
+                    json!({"version": "3", "actions": ["add"]}),
                 ),
                 (
                     "version above u32",
@@ -2191,31 +1441,31 @@ mod tests {
                 ),
                 (
                     "actions not an array",
-                    json!({"version": 2, "actions": "add"}),
+                    json!({"version": 3, "actions": "add"}),
                 ),
-                ("no action", json!({"version": 2, "actions": []})),
-                ("65 actions", json!({"version": 2, "actions": many})),
+                ("no action", json!({"version": 3, "actions": []})),
+                ("65 actions", json!({"version": 3, "actions": many})),
                 (
                     "not sorted",
-                    json!({"version": 2, "actions": ["remove", "add"]}),
+                    json!({"version": 3, "actions": ["remove", "add"]}),
                 ),
                 (
                     "a duplicate",
-                    json!({"version": 2, "actions": ["add", "add"]}),
+                    json!({"version": 3, "actions": ["add", "add"]}),
                 ),
-                ("not a string", json!({"version": 2, "actions": ["add", 7]})),
-                ("empty name", json!({"version": 2, "actions": [""]})),
-                ("upper case", json!({"version": 2, "actions": ["Add"]})),
-                ("a hyphen", json!({"version": 2, "actions": ["add-host"]})),
+                ("not a string", json!({"version": 3, "actions": ["add", 7]})),
+                ("empty name", json!({"version": 3, "actions": [""]})),
+                ("upper case", json!({"version": 3, "actions": ["Add"]})),
+                ("a hyphen", json!({"version": 3, "actions": ["add-host"]})),
                 (
                     "a leading digit",
-                    json!({"version": 2, "actions": ["1add"]}),
+                    json!({"version": 3, "actions": ["1add"]}),
                 ),
                 (
                     "a leading underscore",
-                    json!({"version": 2, "actions": ["_add"]}),
+                    json!({"version": 3, "actions": ["_add"]}),
                 ),
-                ("33 bytes", json!({"version": 2, "actions": [long]})),
+                ("33 bytes", json!({"version": 3, "actions": [long]})),
             ] {
                 assert_eq!(
                     read(&data_with(verifier)).map(|_| ()),
@@ -2239,7 +1489,7 @@ mod tests {
             let mut more = data.clone();
             more["later_field"] = json!({"x": 1});
             assert_eq!(read(&more).unwrap(), welcome());
-            let mut both = data_with(json!({"version": 2, "actions": known_actions()}));
+            let mut both = data_with(json!({"version": 3, "actions": known_actions()}));
             both["later_field"] = json!(1);
             assert_eq!(
                 read(&both).unwrap().verifier(),
@@ -2286,6 +1536,34 @@ mod tests {
                 let mut data = welcome().to_json()["data"].clone();
                 data["display_name"] = name;
                 assert_eq!(read(&data).map(|_| ()), Err("display_name"), "{why}");
+            }
+        }
+
+        /// The welcome's optional `cred` (designs/credentials.md "Lock
+        /// states"): absent as before, written back as read; one that isn't
+        /// a `cred` state refuses the welcome.
+        #[test]
+        fn welcome_reads_an_optional_cred_and_refuses_a_malformed_one() {
+            let data = welcome().to_json()["data"].clone();
+            assert!(data.get("cred").is_none(), "nothing written without one");
+            let locked = json!({"state": "locked", "since": 1_793_264_007_000_u64,
+                "cause": "start", "lock": 0, "defaults": []});
+            let mut with = data.clone();
+            with["cred"] = locked.clone();
+            let w = read(&with).unwrap();
+            assert_eq!(w.cred.as_ref().unwrap().to_json(), locked);
+            assert_eq!(w.to_json()["data"], with, "written back as read");
+            let mut open = locked;
+            open["state"] = json!("unlocked");
+            for (why, cred) in [
+                ("null", json!(null)),
+                ("a word", json!("locked")),
+                ("a member it hasn't", json!({"state": "locked"})),
+                ("an open state no grant caused", open),
+            ] {
+                let mut data = data.clone();
+                data["cred"] = cred;
+                assert_eq!(read(&data).map(|_| ()), Err("cred"), "{why}");
             }
         }
     }

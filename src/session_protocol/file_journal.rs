@@ -185,12 +185,8 @@ enum Disk {
         payload_digest: String,
         payload: Value,
         updated_at: u64,
-        /// r8 §H. A record from before r8 has neither: its principal is
-        /// unknown (empty) and it is resolved at the first r8 start, which
-        /// never follows a clean close.
-        #[serde(default)]
+        /// r8 §H.
         principal: String,
-        #[serde(default)]
         control_gen: u64,
         /// Session-v1 R9.14 item 2: only a `host-work` prompt's record has
         /// it, so every other record is written as before.
@@ -836,12 +832,14 @@ impl FileJournal {
 
     /// Compacts a log once it is larger than `bytes` (and than twice its
     /// size after the last compaction).
+    #[cfg(test)]
     pub fn with_compact_threshold(mut self, bytes: u64) -> Self {
         self.compact_bytes = bytes;
         self
     }
 
     /// Why appends are refused, after a write or sync error.
+    #[cfg(test)]
     pub fn failed(&self) -> Option<&str> {
         self.failed.as_deref()
     }
@@ -1009,16 +1007,9 @@ impl FileJournal {
         })
     }
 
-    /// A small framed file (`<len> <crc> <json>\n`) that must parse whole,
-    /// or `None` when it doesn't exist. A damaged one is an error.
-    fn read_framed<T: serde::de::DeserializeOwned>(
-        &self,
-        name: &str,
-    ) -> Result<Option<T>, JournalError> {
-        self.read_framed_within(name, MAX_RECORD_BYTES)
-    }
-
-    /// [`FileJournal::read_framed`] with a record of at most `max` bytes.
+    /// A small framed file (`<len> <crc> <json>\n`, its record at most `max`
+    /// bytes) that must parse whole, or `None` when it doesn't exist. A
+    /// damaged one is an error.
     fn read_framed_within<T: serde::de::DeserializeOwned>(
         &self,
         name: &str,
@@ -1293,6 +1284,7 @@ impl FileJournal {
     }
 
     /// Compacts every session log now.
+    #[cfg(test)]
     pub fn compact_all(&mut self) -> Result<(), JournalError> {
         if let Some(f) = &self.failed {
             return Err(JournalError(f.clone()));

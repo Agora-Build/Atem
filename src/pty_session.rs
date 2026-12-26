@@ -184,8 +184,16 @@ pub struct PtyInput {
     prompts_held: Arc<PromptHolds>,
 }
 
+/// Whether `bytes`, typed at the terminal, may leave a draft in the agent's
+/// input. An Esc alone types nothing: an interrupt's, the host's own or a
+/// person's, may reach the agent just after its turn ended.
+pub fn may_leave_a_draft(bytes: &[u8]) -> bool {
+    bytes != b"\x1b"
+}
+
 impl PtyInput {
-    /// Count of fenced terminal writes, not respond() or pastes.
+    /// Count of fenced terminal writes that [`may_leave_a_draft`], not
+    /// respond() or pastes.
     pub fn input_count(&self) -> u64 {
         self.inputs.load(Ordering::SeqCst)
     }
@@ -240,8 +248,11 @@ impl PtyInput {
         sequence: u64,
         not_after: Option<u64>,
     ) -> Result<()> {
+        let counts = may_leave_a_draft(&data);
         self.enqueue_fenced_request(data, epoch, sequence, not_after, false, (false, false))?;
-        self.inputs.fetch_add(1, Ordering::SeqCst);
+        if counts {
+            self.inputs.fetch_add(1, Ordering::SeqCst);
+        }
         Ok(())
     }
 
@@ -431,7 +442,6 @@ impl Agent {
     /// reaped by that call (it could exit before `try_wait`, which would then
     /// reap it with its group left): only a look that saw it exited reaps it.
     fn reap(&mut self, stopping: &AtomicBool) -> std::io::Result<Option<ExitStatus>> {
-        #[cfg(unix)]
         if !self.reaped
             && stopping.load(Ordering::SeqCst)
             && let Some(pid) = self.child.process_id()
@@ -529,7 +539,6 @@ fn stop_child(child: Arc<Mutex<Agent>>, stopping: Arc<AtomicBool>) {
             if !matches!(child.reap(&stopping), Ok(None)) {
                 return;
             }
-            #[cfg(unix)]
             if let Some(pid) = child.process_id() {
                 // The PTY child owns a session/process group. Notify its tools too,
                 // and wake any stopped one (as the kernel does at a hangup), which
@@ -550,7 +559,6 @@ fn stop_child(child: Arc<Mutex<Agent>>, stopping: Arc<AtomicBool>) {
                 // The whole group, before the agent is reaped (its pid, and so
                 // the group id, can't be recycled until then): a tool that
                 // ignored the hangup would otherwise outlive the session.
-                #[cfg(unix)]
                 if let Some(pid) = child.process_id() {
                     signal_group(pid, libc::SIGKILL);
                 }
@@ -1074,7 +1082,8 @@ mod tests {
             ]
         );
         assert_eq!(destination, b"new");
-        // Writes count as terminal input; pastes don't.
+        // Writes count as terminal input; pastes and an Esc alone don't.
+        input.write_fenced(b"\x1b".to_vec(), 4, 4, None).unwrap();
         assert_eq!(input.input_count(), 2);
         assert!(input.write_fenced(Vec::new(), 4, 4, None).is_err());
         assert!(

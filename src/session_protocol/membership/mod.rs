@@ -41,7 +41,7 @@
 //! unpair` (which removes the list first, under `trust_gen.lock`) or a new
 //! pin, the old host never writes again. A list that exists but can't be
 //! opened is [`DeviceList::Failed`], distinct from no list: r9 admission is
-//! refused on it (Task 7); r8 is unaffected.
+//! refused on it.
 //!
 //! **At start** ([`MembershipHost::open`], before any remote admission and
 //! before the session host resolves recovered work): `membership.json` and
@@ -86,9 +86,10 @@ use atem_client::membership::entry::{Action, Member, MemberKind, Role};
 use atem_client::membership::stored::{freeze_to_json, parse_freeze};
 use atem_client::membership::{
     Admission, Capacity, CapacityLevel, Effect as Change, Evaluation, Head, HeldTail, HostNow,
-    Membership, RECOVERY_WAIT_MS, RecoveryState, Stop,
+    Membership, RECOVERY_WAIT_MS, RecoveryState, Stop, UnknownAction,
 };
 use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
 use std::path::Path;
 use store::{DlFile, Store, WriteError};
 
@@ -113,12 +114,16 @@ const LEFTOVERS: [DlFile; 7] = [
 ];
 /// Files removed with a device list (`atem unpair`, its leftovers' removal;
 /// a pin replaces them with its ceremony's, a pin taken back removes the
-/// key and keeps the record of the id its reveal handed out) that are no
-/// leftover: the host encryption key and its record (`r9::host_enc`) grant
-/// nothing without the list, so ones left behind (by a build that doesn't
-/// know them, or an aborted ceremony's record) don't fail the list's start
-/// closed and count as no device-list file.
-pub(super) const DELETE_ONLY: [DlFile; 2] = [DlFile::HostEncKey, DlFile::HostEncGenerated];
+/// keys and keeps the record of the id its reveal handed out) that are no
+/// leftover: the host encryption key and its record (`r9::host_enc`), and a
+/// Mac's machine proof key (`machine_proof`), grant nothing without the
+/// list, so ones left behind (an aborted ceremony's record) don't fail the
+/// list's start closed and count as no device-list file.
+pub(super) const DELETE_ONLY: [DlFile; 3] = [
+    DlFile::HostEncKey,
+    DlFile::HostEncGenerated,
+    DlFile::EnclaveKey,
+];
 /// A device-list write fault is recorded: `membership.fault` or its mirror
 /// in the journal's directory, in any state.
 fn fault_recorded(store: &Store) -> bool {
@@ -355,6 +360,9 @@ pub enum Hello {
     /// `busy` with the wait's detail: this host's own `add_host` is held
     /// behind the account's pending recovery (#234 item 2).
     RecoveryWait(RecoveryWait),
+    /// `busy` "this host needs an update", naming the entry: the list is
+    /// held at an unknown action (designs/projects.md §8).
+    NeedsUpdate(UnknownAction),
 }
 
 /// An `init` before any key work (§R9.3, §R9.4).
@@ -376,8 +384,7 @@ pub enum DeviceList {
     None,
     Open,
     /// It exists but couldn't be opened (damaged, unsynced, an applied head
-    /// it doesn't hold): r9 admission must be refused (Task 7); r8 is
-    /// unaffected.
+    /// it doesn't hold): r9 admission must be refused.
     Failed,
 }
 
@@ -402,11 +409,43 @@ pub enum Held {
     IntentMismatch(Head),
 }
 
+/// The hold at an unknown action (designs/projects.md §8): the entry the
+/// list is held at, which this build doesn't know, and what the carriage
+/// that brought it held from that entry on, as received. Nothing from that
+/// entry on is committed; kept in `membership.json` (`unknown_action`), so
+/// a build that knows the action reads on from it at its start
+/// ([`MembershipHost::open`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnknownHold {
+    pub at: UnknownAction,
+    pub kept: Vec<StrictValue>,
+}
+
+/// Why a host held at an unknown action sends no push hint, starts no
+/// custody rotation and serves no remote client.
+pub const NEEDS_UPDATE_HELD: &str = "the device list is held at an action this build doesn't know";
+
+/// `Device list:`'s text on a host held at `at` (`atem status`).
+pub fn needs_update_list_text(at: &UnknownAction) -> String {
+    format!(
+        "held at entry {} (action `{}`, which this build doesn't know); update Atem",
+        at.seq, at.action
+    )
+}
+
+/// `Authorization:`'s text on a host held at `at` (`atem status`).
+pub fn needs_update_authorization_text(at: &UnknownAction) -> String {
+    format!(
+        "not authorized (the device list is held at entry {}, action `{}`, which this build doesn't know: update Atem; nothing is served until then)",
+        at.seq, at.action
+    )
+}
+
 /// Where the host's last carriage stopped at a deferred entry (design
 /// I.4.3, "Deferred entries"; step 4): the entry the carriage stopped
 /// before, and when the wait it depends on ends on this host, as
 /// estimated then (R9.5). While there is one, every unstarted delegated
-/// remote task waits (`device list update pending`). The host stores no
+/// remote task waits (`host not ready`). The host stores no
 /// deferred entry, so this names none: only where it stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeferredStop {
@@ -431,6 +470,10 @@ pub struct ListState {
     /// Held after a recorded fault or a carriage record that can't be
     /// reconciled (§R9.3).
     pub held: bool,
+    /// Held at an action this build doesn't know (designs/projects.md §8):
+    /// what is committed stands, and nothing new starts until an updated
+    /// build reads on.
+    pub needs_update: bool,
     /// A write fault in this run.
     pub faulted: bool,
     /// The list was removed (`atem unpair`) while the runtime ran.
@@ -477,6 +520,9 @@ pub struct MembershipHost {
     /// Applying the held entries stopped at one of them in this run
     /// ([`MembershipHost::apply_held`]): tried no more until a restart.
     held_failed: bool,
+    /// The hold at an unknown action ([`UnknownHold`]), while it lasts: this
+    /// run commits nothing at or beyond its entry.
+    unknown: Option<UnknownHold>,
     /// Host-work's start view of the list (Decision 16).
     publisher: Option<Publisher>,
     /// Told each commit that moves the head, before it is written.
@@ -565,7 +611,8 @@ pub struct HostRemoved {
 /// list `m`: the list no longer holds it (`Membership::host` is `None`; a
 /// pinned list held its `add_host`), with the `seq` of the latest
 /// `remove_host` naming it, if one does. The one predicate the device
-/// list's status, the route, custody and `atem status` read. It reads the
+/// list's status, the route, the lock state (all three through
+/// [`MembershipHost::removed`]), custody and `atem status` read. It reads the
 /// committed head only: a reader says what the list's own state (frozen,
 /// held, faulted, a write to replay) says first, and "removed" only of an
 /// open list.
@@ -573,13 +620,19 @@ pub fn host_removed_at(m: &Membership, host_id: &str) -> Option<HostRemoved> {
     if m.host(host_id).is_some() {
         return None;
     }
-    let seq = (1..=m.head().seq).rev().find(|seq| {
+    let seq = last_removal(m, host_id);
+    Some(HostRemoved { seq })
+}
+
+/// The `seq` of the latest `remove_host` in `m` naming `host_id`; the host
+/// may have been added again since.
+pub fn last_removal(m: &Membership, host_id: &str) -> Option<u64> {
+    (1..=m.head().seq).rev().find(|seq| {
         matches!(
             m.entry(*seq).map(|e| &e.action),
             Some(Action::RemoveHost { host_id: removed }) if removed == host_id
         )
-    });
-    Some(HostRemoved { seq })
+    })
 }
 
 /// The `Device list:` text of a removed host ([`host_removed_at`]): the
@@ -606,8 +659,8 @@ pub fn host_removed_text(removed: HostRemoved) -> String {
 /// no route and starts no custody rotation.
 ///
 /// The wait counts time this host runs: within one boot from the pin,
-/// across a reboot only what was persisted (§R9.5 "Timing"; the runtime
-/// stays up while it waits, `HostBridge::recovery_holds_runtime`).
+/// across a reboot only what was persisted (§R9.5 "Timing"; a paired
+/// host's runtime never exits when idle, so it runs while it waits).
 ///
 /// An older build reads such a `membership.json` without its `held` (an
 /// unknown field) and drops it at its next write: the host is then one its
@@ -966,7 +1019,7 @@ impl MembershipHost {
     ) -> Result<(), String> {
         let store = Store::new(pairing, journal_dir);
         let _lock = store.lock().map_err(|e| e.to_string())?;
-        Self::pin_locked(pairing, journal_dir, pin, m, None, host_seed, None).map(|_| ())
+        Self::pin_locked(pairing, journal_dir, pin, m, None, host_seed, None, None).map(|_| ())
     }
 
     /// [`MembershipHost::pin`] for a caller already holding
@@ -976,6 +1029,8 @@ impl MembershipHost {
     /// (`r9::host_enc::keep_at_pin`): the record of its id, written before
     /// the reveal, stays (rebuilt if it was lost meanwhile). Without one
     /// (tests) the key and its record go like every other earlier file.
+    /// `enclave_key` is the blob of the machine proof's key the ceremony
+    /// made on a Mac with a Secure Enclave (`machine_proof`).
     /// With `held` (a pairing during the account's pending recovery, #234
     /// item 2) the entries held behind it are kept in `membership.json` with
     /// the list (`RecoveryWait`); the recovery's wait started when the
@@ -990,6 +1045,7 @@ impl MembershipHost {
         held: Option<&HeldTail>,
         host_seed: &[u8; 32],
         enc_key: Option<&crate::session_protocol::r9::host_enc::CeremonyKey>,
+        enclave_key: Option<&[u8]>,
     ) -> Result<Vec<String>, String> {
         let mut store = Store::new(pairing, journal_dir);
         #[cfg(test)]
@@ -1016,6 +1072,11 @@ impl MembershipHost {
                 .map_err(|e| format!("cannot keep the host encryption key: {e}"))?,
             None => Vec::new(),
         };
+        if let Some(blob) = enclave_key {
+            store
+                .replace(DlFile::EnclaveKey, blob)
+                .map_err(|e| e.to_string())?;
+        }
         let applied = Applied {
             head: m.head(),
             frozen: m.frozen().is_some(),
@@ -1034,7 +1095,7 @@ impl MembershipHost {
         // The list last: until it is there, whatever was written is a
         // leftover that fails closed.
         store
-            .replace(DlFile::State, &state_bytes(m, pin, held, None))
+            .replace(DlFile::State, &state_bytes(m, pin, held, None, None))
             .map_err(|e| e.to_string())?;
         Ok(lines)
     }
@@ -1106,6 +1167,7 @@ impl MembershipHost {
             pin,
             checkpoint: previous_checkpoint,
             held: held_tail,
+            unknown: kept,
         } = parse_state(&value).ok_or_else(damaged)?;
         // A held tail whose recovery is still pending verifies as it will
         // apply (#234 item 2): a file that says otherwise was changed.
@@ -1183,6 +1245,7 @@ impl MembershipHost {
             deferred: None,
             held_tail,
             held_failed: false,
+            unknown: None,
             publisher: None,
             commit_watch: watch,
             #[cfg(test)]
@@ -1235,6 +1298,27 @@ impl MembershipHost {
                     if fault_recorded(&host.store) {
                         let _ = host.store.remove(DlFile::Carriage);
                     }
+                }
+            }
+        }
+        // The entries kept at an unknown action, read again as the
+        // carriage they came in (designs/projects.md §8): a build that
+        // knows the action commits them and reads on; any other is held
+        // there again. A frozen or faulted list reads nothing.
+        if let Some(hold) = kept {
+            if host.is_frozen() || host.faulted.is_some() {
+                host.unknown = Some(hold);
+            } else {
+                let result = host.commit_carriage(&hold.kept, now, fences, true);
+                fenced.extend(result.fences);
+                if host.unknown.is_none() && host.faulted.is_none() {
+                    log(&format!(
+                        "entry {} (action `{}`), which an earlier build didn't know, is read now (head {}); the hold is over",
+                        hold.at.seq,
+                        hold.at.action,
+                        host.m.head().seq
+                    ));
+                    host.write_state(now, fences, &mut fenced);
                 }
             }
         }
@@ -1336,20 +1420,15 @@ impl MembershipHost {
         }
     }
 
-    /// Whether a host paired during the account's recovery keeps its
-    /// runtime up (#234 item 2): while it waits on an open list (not frozen,
-    /// faulted or held, not removed by `atem unpair`), or its held entries
-    /// are about to apply. A list whose own state stops it never decides
-    /// its recovery, so it holds nothing.
-    pub fn recovery_holds_runtime(&self, now: &HostNow) -> bool {
-        !self.is_frozen()
-            && self.faulted.is_none()
-            && self.held.is_none()
-            && !self.unpaired
-            && matches!(
-                self.recovery_wait(now),
-                Some(RecoveryWait::Waiting { .. } | RecoveryWait::TakingEffect)
-            )
+    /// Whether this host was removed ([`host_removed_at`]). Not while a
+    /// pairing's held tail waits for the account's recovery: this host's new
+    /// `add_host` is in it, and the committed list still ends in an earlier
+    /// removal, or in none.
+    pub fn removed(&self, now: &HostNow) -> Option<HostRemoved> {
+        match self.recovery_wait(now) {
+            Some(_) => None,
+            None => host_removed_at(&self.m, &self.pin.host_id),
+        }
     }
 
     /// A pairing's held tail, while one is kept.
@@ -1504,6 +1583,7 @@ impl MembershipHost {
             membership: std::sync::Arc::new(self.m.clone()),
             frozen: self.is_frozen(),
             held: self.held.is_some(),
+            needs_update: self.unknown.is_some(),
             faulted: self.faulted.is_some(),
             unpaired: self.unpaired,
             deferred: self.deferred,
@@ -1520,7 +1600,7 @@ impl MembershipHost {
     }
 
     /// The deferral `membership_deferred` keeps (none without the file). One
-    /// that can't be read holds delegated work as a deferral at the next
+    /// that can't be read holds tasks as a deferral at the next
     /// `seq` naming no pending entry (fail closed), until a pending entry's
     /// wait ends or a carriage commits past it.
     fn read_deferred(&mut self) -> Option<DeferredStop> {
@@ -1645,6 +1725,55 @@ impl MembershipHost {
         self.held.as_ref()
     }
 
+    /// The entry the list is held at, of an action this build doesn't know
+    /// (designs/projects.md §8): nothing is served until a build that knows
+    /// it reads on. None on a frozen list, which says so itself.
+    pub fn needs_update(&self) -> Option<&UnknownAction> {
+        self.unknown
+            .as_ref()
+            .filter(|_| !self.is_frozen())
+            .map(|hold| &hold.at)
+    }
+
+    /// The entries of `carried` this host may still read: all of them, or,
+    /// held at an unknown action, those at a stored `seq` (a conflicting
+    /// history is still judged, §R9.4); nothing from the held entry on.
+    fn before_hold<'a>(&self, carried: &'a [StrictValue]) -> &'a [StrictValue] {
+        if self.unknown.is_none() {
+            return carried;
+        }
+        let head = self.m.head().seq;
+        let stored = carried
+            .iter()
+            .take_while(|value| {
+                value
+                    .value()
+                    .pointer("/body/seq")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|seq| seq <= head)
+            })
+            .count();
+        &carried[..stored]
+    }
+
+    /// Notes the hold `eval` began (designs/projects.md §8): the entry it
+    /// stopped at, of an action this build doesn't know, and what `carried`
+    /// held from it on. True when it did; the caller writes it.
+    fn keep_unknown(&mut self, eval: &Evaluation, carried: &[StrictValue]) -> bool {
+        let Some(Stop::UnknownAction { index, unknown }) = &eval.stop else {
+            return false;
+        };
+        log(&format!(
+            "held at entry {} (action `{}`, which this build doesn't know): nothing from it on is committed and no remote client is served; update Atem",
+            unknown.seq, unknown.action
+        ));
+        self.unknown = Some(UnknownHold {
+            at: unknown.clone(),
+            kept: carried[*index..].to_vec(),
+        });
+        true
+    }
+
     /// An intent beyond the head (`membership_unclean`).
     #[cfg(any(test, debug_assertions))]
     pub fn unclean(&self) -> Option<Head> {
@@ -1680,12 +1809,16 @@ impl MembershipHost {
         self.unpaired
     }
 
-    /// Whether the device list is still there; once it is gone (`atem
-    /// unpair`, which removes it under `trust_gen.lock`) this host never
-    /// writes again, so an unpaired list isn't brought back. Callers that
-    /// write hold the lock.
+    /// Whether the device list is there; once it is gone (`atem unpair`, which
+    /// removes it under `trust_gen.lock`) this host never writes again, so an
+    /// unpaired list isn't brought back. A pairing removes it too, and writes
+    /// the new one last: gone while that lock is held says nothing yet.
     fn still_paired(&mut self) -> bool {
-        if !self.unpaired && !store::present(&self.store.path(DlFile::State)) {
+        let gone = |store: &Store| !store::present(&store.path(DlFile::State));
+        if !self.unpaired && gone(&self.store) {
+            if self.store.locked() || !gone(&self.store) {
+                return false;
+            }
             log("the device list was removed (atem unpair); remote membership stops");
             self.unpaired = true;
             self.publish();
@@ -1832,6 +1965,7 @@ impl MembershipHost {
         if self.faulted.is_some() {
             return CarriageResult::plain(Carried::Refused);
         }
+        let carried = self.before_hold(carried);
         // §R9.3 step 0: only a carriage within the bounds is recorded; one
         // past them is refused (`carriage_too_large`) before any write.
         if !self.holds_anything_new(carried) || past_carriage_bounds(carried) {
@@ -1901,7 +2035,31 @@ impl MembershipHost {
         if froze {
             return self.commit_freeze(eval, now, fences, replay);
         }
+        let held_now = self.keep_unknown(&eval, carried);
         if !eval.changed(&self.m) {
+            // The hold alone: written before anything acts on it.
+            if held_now {
+                if let Err(e) = self.store.replace(
+                    DlFile::State,
+                    &state_bytes(
+                        &self.m,
+                        &self.pin,
+                        self.held_tail.as_ref(),
+                        self.unknown.as_ref(),
+                        None,
+                    ),
+                ) {
+                    log(&format!("cannot write the device list: {e}"));
+                    self.fail(e, Scope::none(), now, fences, &mut fenced);
+                    return CarriageResult {
+                        carried: Carried::NotRecorded,
+                        evaluation: None,
+                        fences: fenced,
+                        announce: false,
+                    };
+                }
+                self.publish();
+            }
             self.remove_leftover(DlFile::Carriage);
             if self.deferred_changes(&eval) {
                 self.note_stop(&eval, now);
@@ -1922,6 +2080,7 @@ impl MembershipHost {
                 .all(|e| matches!(e, Change::Evidence(_)));
         if evidence_only
             && !replay
+            && !held_now
             && self
                 .evidence_written_at
                 .is_some_and(|at| now.mono_ms.saturating_sub(at) < EVIDENCE_PERSIST_MS)
@@ -1961,7 +2120,13 @@ impl MembershipHost {
         }
         if let Err(e) = self.store.replace(
             DlFile::State,
-            &state_bytes(&eval.next, &self.pin, self.held_tail.as_ref(), None),
+            &state_bytes(
+                &eval.next,
+                &self.pin,
+                self.held_tail.as_ref(),
+                self.unknown.as_ref(),
+                None,
+            ),
         ) {
             log(&format!("cannot write the device list: {e}"));
             self.fail(e, planned, now, fences, &mut fenced);
@@ -2051,7 +2216,13 @@ impl MembershipHost {
             .and_then(|()| {
                 self.store.replace(
                     DlFile::State,
-                    &state_bytes(&eval.next, &self.pin, self.held_tail.as_ref(), None),
+                    &state_bytes(
+                        &eval.next,
+                        &self.pin,
+                        self.held_tail.as_ref(),
+                        self.unknown.as_ref(),
+                        None,
+                    ),
                 )
             });
         // In memory at once, whatever the disk says, and in host-work's
@@ -2177,8 +2348,6 @@ impl MembershipHost {
                 // "Crash safety: effects belong to R9.3's step 4").
                 Change::ProjectSet { .. }
                 | Change::ProjectRemoved { .. }
-                | Change::HostSenderRevoked { .. }
-                | Change::HostSenderReadmitted { .. }
                 | Change::HostEncKeySet { .. } => continue,
             };
             if let Some(state) = eval.next.member(device) {
@@ -2225,8 +2394,6 @@ impl MembershipHost {
                 // keyed to host-work's applied seq, not to this one.
                 Action::ProjectSet { .. }
                 | Action::ProjectRemove { .. }
-                | Action::HostSenderRevoke { .. }
-                | Action::HostSenderReadmit { .. }
                 | Action::HostEncKey { .. } => continue,
             };
             if let Some(state) = self.m.member(&device) {
@@ -2310,7 +2477,13 @@ impl MembershipHost {
     fn write_state(&mut self, now: &HostNow, fences: &mut dyn Fences, fenced: &mut Vec<Fence>) {
         if let Err(e) = self.store.replace(
             DlFile::State,
-            &state_bytes(&self.m, &self.pin, self.held_tail.as_ref(), None),
+            &state_bytes(
+                &self.m,
+                &self.pin,
+                self.held_tail.as_ref(),
+                self.unknown.as_ref(),
+                None,
+            ),
         ) {
             log(&format!("cannot write the device list: {e}"));
             let scope = if self.is_frozen() {
@@ -2402,6 +2575,11 @@ impl MembershipHost {
         // wait).
         if let Some(wait) = self.recovery_wait(now) {
             return Hello::RecoveryWait(wait);
+        }
+        // Held at an unknown action (designs/projects.md §8): every `hello`
+        // is refused, after its carriage.
+        if let Some(at) = self.needs_update() {
+            return Hello::NeedsUpdate(at.clone());
         }
         let admission = match carriage.and_then(|c| c.evaluation.as_ref()) {
             Some(eval) => eval.admission(device_id, more, now),
@@ -2516,7 +2694,13 @@ impl MembershipHost {
             let changes = next.advance(now);
             if let Err(e) = self.store.replace(
                 DlFile::State,
-                &state_bytes(&next, &self.pin, self.held_tail.as_ref(), None),
+                &state_bytes(
+                    &next,
+                    &self.pin,
+                    self.held_tail.as_ref(),
+                    self.unknown.as_ref(),
+                    None,
+                ),
             ) {
                 log(&format!("cannot record a recovery decision: {e}"));
                 self.fail(e, Scope::none(), now, fences, &mut fenced);
@@ -2549,7 +2733,13 @@ impl MembershipHost {
             };
             if let Err(e) = self.store.replace(
                 DlFile::State,
-                &state_bytes(&self.m, &self.pin, self.held_tail.as_ref(), None),
+                &state_bytes(
+                    &self.m,
+                    &self.pin,
+                    self.held_tail.as_ref(),
+                    self.unknown.as_ref(),
+                    None,
+                ),
             ) {
                 log(&format!("cannot record the time waited: {e}"));
                 self.fail(e, Scope::none(), now, fences, &mut fenced);
@@ -2585,6 +2775,7 @@ impl MembershipHost {
                 &self.m,
                 &self.pin,
                 self.held_tail.as_ref(),
+                self.unknown.as_ref(),
                 Some(checkpoint),
             ),
         ) {
@@ -2603,6 +2794,7 @@ fn state_bytes(
     m: &Membership,
     pin: &HostPin,
     held: Option<&HeldTail>,
+    unknown: Option<&UnknownHold>,
     checkpoint: Option<Value>,
 ) -> Vec<u8> {
     let mut object = Map::new();
@@ -2623,10 +2815,38 @@ fn state_bytes(
                    "entries": held.entries.iter().map(|e| e.object().to_json()).collect::<Vec<_>>()}),
         );
     }
+    // The hold at an unknown action (designs/projects.md §8): where, and
+    // what was received from that entry on.
+    if let Some(hold) = unknown {
+        object.insert(
+            "unknown_action".into(),
+            json!({"seq": hold.at.seq, "action": hold.at.action,
+                   "entries": hold.kept.iter().map(|e| e.value().clone()).collect::<Vec<_>>()}),
+        );
+    }
     if let Some(checkpoint) = checkpoint {
         object.insert("checkpoint".into(), checkpoint);
     }
     Value::Object(object).to_string().into_bytes()
+}
+
+/// `membership.json`'s `unknown_action` (the hold at an unknown action):
+/// `Some(None)` without one, `None` when it doesn't read.
+fn parse_unknown(value: &Value) -> Option<Option<UnknownHold>> {
+    let Some(hold) = value.get("unknown_action") else {
+        return Some(None);
+    };
+    let at = UnknownAction::from_json(hold)?;
+    let kept = hold
+        .get("entries")?
+        .as_array()?
+        .iter()
+        .map(|v| StrictValue::parse(v.to_string().as_bytes(), usize::MAX).ok())
+        .collect::<Option<Vec<_>>>()?;
+    if kept.is_empty() {
+        return None;
+    }
+    Some(Some(UnknownHold { at, kept }))
 }
 
 /// `membership.json`'s `held` (a pairing's held tail): `Some(None)` without
@@ -2658,6 +2878,7 @@ struct State {
     pin: HostPin,
     checkpoint: Option<u64>,
     held: Option<HeldTail>,
+    unknown: Option<UnknownHold>,
 }
 
 fn parse_state(value: &Value) -> Option<State> {
@@ -2686,11 +2907,16 @@ fn parse_state(value: &Value) -> Option<State> {
         log("membership.json refused: its held entries don't read");
         return None;
     };
+    let Some(unknown) = parse_unknown(value) else {
+        log("membership.json refused: the entries kept at an unknown action don't read");
+        return None;
+    };
     Some(State {
         m,
         pin,
         checkpoint,
         held,
+        unknown,
     })
 }
 
@@ -2892,6 +3118,11 @@ pub fn host_channel_seed(
     host: Option<&HostRecord>,
     host_id: &str,
 ) -> Result<zeroize::Zeroizing<[u8; 32]>, String> {
+    let Some(host) = host else {
+        return Err(format!(
+            "{HOST_REMOVED} ({host_id}); remote access is off; re-pair: atem unpair, then atem pair"
+        ));
+    };
     let path = &pairing.host_channel_key;
     let bytes = store::read_private(path)
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?
@@ -2918,11 +3149,6 @@ pub fn host_channel_seed(
     let public = ed25519_dalek::SigningKey::from_bytes(&seed)
         .verifying_key()
         .to_bytes();
-    let Some(host) = host else {
-        return Err(format!(
-            "{HOST_REMOVED} ({host_id}); remote access is off; re-pair: atem unpair, then atem pair"
-        ));
-    };
     if host.host_key.as_bytes() != &public[..] {
         return Err(format!(
             "{} isn't the key the device list names for {host_id}; re-pair this host (atem unpair, then atem pair)",
@@ -3042,11 +3268,6 @@ pub fn forget_leftovers(pairing: &PairingPaths) -> Result<(), String> {
     }
     // Not a leftover (a stale one is dropped when a list opens): best effort.
     let _ = store.remove(DlFile::Deferred);
-    // An older build's host policy (session-v1 §R9.8a, removed): read by
-    // nothing now, so only tidied away, best effort.
-    for name in ["host_policy.json", "host_policy.pending"] {
-        let _ = std::fs::remove_file(pairing.dir().join(name));
-    }
     Ok(())
 }
 
@@ -3082,44 +3303,6 @@ pub fn peek_pin_genesis(pairing: &PairingPaths) -> Option<(String, HostPin, Stri
     ))
 }
 
-/// The pinned device list's active members as launch principals, read
-/// only (`atem runtime check`): `(principal, what it is, may launch)`.
-/// Natives may launch with `control`; a service with `launch` in its scope,
-/// no session restriction (a launch makes a new session) and an unexpired
-/// grant. `None` without a readable list.
-pub fn passive_principals(pairing: &PairingPaths) -> Option<Vec<(String, String, bool)>> {
-    use atem_client::membership::{MemberKind, Role};
-    let State { m, .. } = store::read_private(&pairing.membership)
-        .ok()
-        .flatten()
-        .and_then(|b| parse_json(&b))
-        .and_then(|v| parse_state(&v))?;
-    let now = host_now().wall_ms;
-    Some(
-        m.members()
-            .into_iter()
-            .filter_map(|id| m.member(id))
-            .map(|state| match &state.member.kind {
-                MemberKind::Native { roles, .. } => {
-                    let names: Vec<&str> = roles.iter().map(|r| r.as_str()).collect();
-                    (
-                        format!("member:{}", state.member.device_id),
-                        format!("device ({})", names.join(", ")),
-                        roles.contains(&Role::Control),
-                    )
-                }
-                MemberKind::Service { scope, expires_at } => (
-                    format!("service:{}", state.member.device_id),
-                    format!("service ({})", scope.ops.join(", ")),
-                    scope.ops.iter().any(|op| op == "launch")
-                        && scope.sessions.is_none()
-                        && *expires_at > now,
-                ),
-            })
-            .collect(),
-    )
-}
-
 /// The device list as the files say, read without writing anything (for
 /// `atem status` with no runtime running): `None` without any r9 file;
 /// else (state, what it means, its capacity when it could be read, pending
@@ -3151,7 +3334,14 @@ pub fn passive_status(
         .flatten()
         .and_then(|b| parse_json(&b))
         .and_then(|v| parse_state(&v));
-    let Some(State { m, pin, held, .. }) = parsed else {
+    let Some(State {
+        m,
+        pin,
+        held,
+        unknown,
+        ..
+    }) = parsed
+    else {
         return Some((
             "failed",
             format!(
@@ -3202,6 +3392,15 @@ pub fn passive_status(
             pending,
         ));
     }
+    // Held at an action this build doesn't know (designs/projects.md §8).
+    if let Some(hold) = &unknown {
+        return Some((
+            "update",
+            needs_update_list_text(&hold.at),
+            capacity,
+            pending,
+        ));
+    }
     // The list's own state first (above): waiting for the account's
     // recovery (#234 item 2: this host's own `add_host` held behind it, or
     // never applying) and "removed" are readings of an open committed head.
@@ -3246,7 +3445,7 @@ pub struct ListRefused {
 /// signers at the committed head outside the runtime: account Credentials
 /// (e2e-encryption.md "Reading" step 1; `atem cred get`, the cred agent's
 /// credential ops). Refused, naming the list's state, when none is pinned
-/// (`atem pair verify` pins one), when it doesn't read, when it is frozen
+/// (`atem pair` pins one), when it doesn't read, when it is frozen
 /// (a fork: it verifies nothing), or while a recorded write fault holds it.
 /// An unfinished write a plain crash left (a carriage or an intent) is no
 /// refusal: `membership.json` is still the committed head, and the runtime's
@@ -3270,11 +3469,85 @@ pub fn committed_list(pairing: &PairingPaths) -> Result<Membership, ListRefused>
 pub fn committed_head(
     pairing: &PairingPaths,
 ) -> Result<(Membership, Option<ListRefused>), ListRefused> {
+    let (m, unreconciled, _) = read_committed(pairing)?;
+    Ok((m, unreconciled))
+}
+
+/// This host at its committed device list, for a reader outside the runtime
+/// that deletes by it (`memory::may_hold`).
+pub struct CommittedHost {
+    pub list: Membership,
+    pub host_id: String,
+    /// Whether `list` says what this host may hold: not while a pairing
+    /// waits for the account's recovery, as in [`MembershipHost::removed`].
+    pub settled: bool,
+}
+
+impl CommittedHost {
+    /// The projects this host is in: address by id.
+    pub fn projects(&self) -> BTreeMap<String, String> {
+        host_projects(&self.list, &self.host_id)
+    }
+
+    /// The projects this host is in, each with the `seq` of the entry that
+    /// last put it there: one it left and is in again has a later one.
+    pub fn joined(&self) -> BTreeMap<String, u64> {
+        let mut joined = BTreeMap::new();
+        for entry in self.list.entries() {
+            match &entry.action {
+                Action::ProjectSet { project } if project.hosts.contains(&self.host_id) => {
+                    joined.entry(project.id.clone()).or_insert(entry.seq);
+                }
+                Action::ProjectSet { project } => _ = joined.remove(&project.id),
+                Action::ProjectRemove { project_id } => _ = joined.remove(project_id),
+                Action::RemoveHost { host_id } if *host_id == self.host_id => joined.clear(),
+                _ => {}
+            }
+        }
+        joined
+    }
+
+    /// The `seq` of its latest own `remove_host`, though it may have been
+    /// paired again since.
+    pub fn removal(&self) -> Option<u64> {
+        last_removal(&self.list, &self.host_id)
+    }
+}
+
+/// The projects `list` has the host `host_id` in: address by id.
+pub fn host_projects(list: &Membership, host_id: &str) -> BTreeMap<String, String> {
+    let projects = list.host_projects(host_id).into_iter();
+    projects
+        .map(|project| (project.id.clone(), project.address.clone()))
+        .collect()
+}
+
+/// [`committed_head`]'s files with what they say of this host, in one read
+/// of `membership.json`. Refused as it is.
+pub fn committed_host(pairing: &PairingPaths) -> Result<CommittedHost, ListRefused> {
+    let (list, _, value) = read_committed(pairing)?;
+    let host_id = value["host"]["host_id"].as_str().unwrap_or_default();
+    let waits = match parse_held(&value) {
+        Some(held) => recovery_wait_of(&list, held.as_ref(), &host_now()).is_some(),
+        None => true,
+    };
+    Ok(CommittedHost {
+        host_id: host_id.into(),
+        settled: !waits && !host_id.is_empty(),
+        list,
+    })
+}
+
+/// The committed list, why it isn't reconciled, and `membership.json` as it
+/// was read.
+fn read_committed(
+    pairing: &PairingPaths,
+) -> Result<(Membership, Option<ListRefused>, Value), ListRefused> {
     const REPAIR: &str = "re-pair this host: atem unpair, then atem pair";
     if !store::present(&pairing.membership) {
         return Err(ListRefused {
             state: "not_pinned",
-            text: "no device list is pinned (`atem pair verify` pins one)".into(),
+            text: "no device list is pinned (`atem pair` pins one)".into(),
         });
     }
     let failed = || ListRefused {
@@ -3306,16 +3579,16 @@ pub fn committed_head(
             state: "frozen",
             text: format!("the device list is frozen (conflicting signed history); {REPAIR}"),
         };
-        return Ok((m, Some(frozen)));
+        return Ok((m, Some(frozen), value));
     }
     if fault_recorded(&Store::new(pairing, &journal_of(pairing))) {
         let held = ListRefused {
             state: "held",
             text: "the device list is held (a device-list write fault is recorded); a managing device reconciles it when it connects".into(),
         };
-        return Ok((m, Some(held)));
+        return Ok((m, Some(held), value));
     }
-    Ok((m, None))
+    Ok((m, None, value))
 }
 
 /// The latest wall time a pinned device list vouches for (§R9.6): its
@@ -3372,6 +3645,21 @@ pub fn list_stamp(pairing: &PairingPaths) -> Vec<Option<(u64, u64, i64, i64)>> {
         .collect()
 }
 
+/// Deletes `host_channel_key` of a host its account removed: every channel
+/// ended with the removal, it proves no route any more, and a pairing makes
+/// a new one. So does its machine proof's key on a Mac (`machine_proof`).
+/// (`host_enc_key`'s keys went when the list voided them: `r9::host_enc`.)
+pub fn forget_host_key(pairing: &PairingPaths) -> anyhow::Result<()> {
+    let mut store = Store::new(pairing, &journal_of(pairing));
+    let _lock = store.lock()?;
+    for file in [DlFile::HostChannelKey, DlFile::EnclaveKey] {
+        store
+            .remove(file)
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+    }
+    Ok(())
+}
+
 /// Whether the profile holds a device list or any r9 leftover.
 pub fn has_device_list_files(pairing: &PairingPaths) -> bool {
     let store = Store::new(pairing, &journal_of(pairing));
@@ -3379,8 +3667,9 @@ pub fn has_device_list_files(pairing: &PairingPaths) -> bool {
 }
 
 /// Whether the profile holds a file removed with a device list that is no
-/// leftover (`DELETE_ONLY`: the host encryption key, its record): only
-/// `atem unpair` asks, to remove them where nothing else would.
+/// leftover (`DELETE_ONLY`: the host encryption key, its record, a Mac's
+/// machine proof key): only `atem unpair` asks, to remove them where nothing
+/// else would.
 pub fn has_delete_only_files(pairing: &PairingPaths) -> bool {
     let store = Store::new(pairing, &journal_of(pairing));
     DELETE_ONLY.into_iter().any(|f| store.present(f))

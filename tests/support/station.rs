@@ -81,16 +81,12 @@
 //!   unavailable) or, with `Reply::Station`, the Station's (the relay hands
 //!   it the challenge's nonce and the proof). The Station challenges again
 //!   on the same socket only when the test says ([`FakeStation::challenge`],
-//!   session-v1 R9.7b's fresh challenge, Astation PR #268);
-//!   [`FakeStation::suspend_at_proof`] suspends the account at the proof
-//!   only (B-1, no notice: a link that never proved), and
-//!   [`FakeStation::lose_verdicts`] loses the next verdicts on their way
-//!   (none reaches the host, and the link isn't served).
+//!   session-v1 R9.7b's fresh challenge, Astation PR #268).
 //! - `host_features` (#120 7428460136, agreed with Astation): the host's
 //!   announcement of what the connection supports, read with the shared
 //!   strict reader (`atem_client::host_features`), taken only on a link
 //!   whose latest proof verified (its `host_route_ok` sent); one before
-//!   any proof, after a refused, suspended or lost one, or one the reader
+//!   any proof, after a refused or suspended one, or one the reader
 //!   refuses is ignored, and kept as ignored
 //!   ([`FakeStation::host_features`]). A new challenge or proof on the
 //!   link, a refusal, a suspension and the link's end retire it. A link a
@@ -189,14 +185,10 @@
 //!   [`FakeStation::roll_back_mailbox`] (the head back under the same id, a
 //!   Station fault); a page delivered late is a held call
 //!   ([`FakeStation::hold_mailbox`]) answered later.
-//!   [`FakeStation::store_unchecked`] stores an object with no intake check
-//!   (a Station that misroutes).
 //!
 //! What a well-behaved Station never does, for the host's defences:
 //! [`FakeStation::heads_with`] (heads naming any feeds, another origin's
-//! included), [`FakeStation::heads_naming_the_mailbox`] (the host's mailbox
-//! on a link that didn't announce `host.senders`: a Station that sends it
-//! to every host), [`FakeStation::append_gap`] (positions left out, which §11.4
+//! included), [`FakeStation::append_gap`] (positions left out, which §11.4
 //! allows) and [`FakeStation::truncate`] (the feed rolled back under the
 //! same `feed_id`: a head below the host's cursor). Messages outside the
 //! contract (over 256 KiB, not strict JSON, a record the parser refuses)
@@ -219,7 +211,6 @@ use atem_client::custody::{ReferenceStore, Slot, slot_of};
 use atem_client::encoding::Hash32;
 pub use atem_client::host_features::{HOST_NATIVE_MAIL, HOST_SENDERS};
 use atem_client::host_features::{HostFeatures, is_host_features};
-use atem_client::host_mail::MailBody;
 use atem_client::host_mail::mailbox::{
     MailboxCallRefused, MailboxDone, MailboxDoneResult, MailboxEntry, MailboxPut,
     MailboxPutRefused, MailboxRefusedCall, MailboxStored, MailboxSync, MailboxSyncResult,
@@ -524,6 +515,8 @@ pub struct FakeStation {
     retired_below: u64,
     /// Records signed so far (their `record_id`s).
     minted: u64,
+    /// `issued_at` of the last record made (`record_for`).
+    issued: u64,
     /// While set, each link must prove its host first
     /// ([`FakeStation::require_relay_proof`]): the challenges open, by link, the
     /// links where a proof ever verified (the Station's `heads` go there
@@ -590,9 +583,6 @@ pub struct FakeStation {
     suspended: Option<String>,
     relay_suspension: super::astation::Suspension,
     relay: bool,
-    /// The verdicts on the host's next proofs lost on their way
-    /// ([`FakeStation::lose_verdicts`]).
-    lost_verdicts: u64,
     /// Unlock custody's slots of the host's account (#234), the shared
     /// core's reference store; how many of the next answers are lost; and
     /// every answer the Station made, by link (sent or lost).
@@ -640,6 +630,7 @@ impl FakeStation {
             sent_on: Vec::new(),
             retired_below: 0,
             minted: 0,
+            issued: 0,
             proof: None,
             unruled: Vec::new(),
             challenges: HashMap::new(),
@@ -667,7 +658,6 @@ impl FakeStation {
             suspended: None,
             relay_suspension: astation.suspension(),
             relay: astation.is_relay(),
-            lost_verdicts: 0,
             custody: ReferenceStore::default(),
             lost_custody_results: 0,
             custody_answers: Vec::new(),
@@ -717,28 +707,6 @@ impl FakeStation {
         }
     }
 
-    /// The account's service suspended at the route proof only (III.5,
-    /// B-1): a proof that verifies is refused `service_suspended` with
-    /// `text` and the links' calls are refused, with no notice and no link
-    /// closed: an account suspended before the link proved its host (on
-    /// a kept link, before its first proof). Until
-    /// [`FakeStation::restore`].
-    pub fn suspend_at_proof(&mut self, text: &str) {
-        self.suspended = Some(text.to_owned());
-        if self.relay {
-            *self.relay_suspension.lock().unwrap() = Some(text.to_owned());
-        }
-        self.retire_suspended();
-    }
-
-    /// The verdicts on the host's next `n` proofs are lost on their way: the
-    /// host gets none, and the link isn't served for them (a forwarding
-    /// attempt held). Each proof is still checked and kept
-    /// ([`FakeStation::proofs`]).
-    pub fn lose_verdicts(&mut self, n: u64) {
-        self.lost_verdicts = n;
-    }
-
     /// The account's service again (III.5, "Re-enabling"): new host
     /// connections are routed on their proof again, and the links' calls
     /// served. A link a fake that isn't a relay kept through the suspension
@@ -746,11 +714,6 @@ impl FakeStation {
     pub fn restore(&mut self) {
         self.suspended = None;
         *self.relay_suspension.lock().unwrap() = None;
-    }
-
-    /// The account's service is suspended here now.
-    pub fn is_suspended(&self) -> bool {
-        self.suspended.is_some()
     }
 
     /// On a relay fake: from now on a link's calls are served, and its
@@ -1156,7 +1119,9 @@ impl FakeStation {
     /// A record of the served account's feed about `service:<service>`,
     /// signed with that service's key as [`TestLog`] makes it: what a
     /// Station issues for its integration (`i-<service>`, `about.by`
-    /// `owner`), at the Station's time. Not stored: [`FakeStation::append`].
+    /// `owner`), at the Station's time and after the record before it (a
+    /// release lifts only a hold of an earlier millisecond). Not stored:
+    /// [`FakeStation::append`].
     pub fn record_for(&mut self, service: &str, action: ControlAction) -> SignedObject {
         let keys = service_key(service);
         let public = keys.public_key(&auth(service)).unwrap();
@@ -1165,21 +1130,22 @@ impl FakeStation {
         let body = ControlBody {
             account_id: served.account_id.clone(),
             genesis_hash: served.genesis_hash,
-            feed: Some(ControlFeed {
+            feed: ControlFeed {
                 origin: self.origin.clone(),
                 feed_id: served.feed_id.clone(),
-            }),
-            principal: ControlPrincipal::Service(service.to_owned()),
-            principal_key: Some(principal_key_of(&public).unwrap()),
+            },
+            principal: ControlPrincipal::service(service).expect("a service id"),
+            principal_key: principal_key_of(&public).unwrap(),
             signer: ControlSigner::Principal,
             action,
             record_id,
-            issued_at: self.now(),
+            issued_at: self.time.unwrap_or_else(|| self.now().max(self.issued + 1)),
             about: ControlAbout {
-                integration_id: Some(format!("i-{service}")),
+                integration_id: format!("i-{service}"),
                 by: "owner".into(),
             },
         };
+        self.issued = body.issued_at;
         build_control(&keys, &auth(service), &body).expect("a record the parser reads")
     }
 
@@ -1201,42 +1167,6 @@ impl FakeStation {
         // `host.native_mail` (designs/offline-tasks.md §2.4).
         let mailbox = self.announced(link, HOST_SENDERS);
         let native = self.announced(link, HOST_NATIVE_MAIL);
-        self.heads_on(link, feeds, mailbox, native);
-    }
-
-    /// [`FakeStation::heads_now`] naming the host's own mailbox whether or
-    /// not the link announced `host.senders`: a Station that sends it to
-    /// every host (never a well-behaved one; for the host's defences).
-    pub fn heads_naming_the_mailbox(&mut self) {
-        let link = self.link.expect("serve the host's link first");
-        let feed = self.feed_head_now();
-        self.heads_on(link, vec![feed], true, false);
-    }
-
-    /// [`FakeStation::heads_now`] naming the host's native mailbox whether
-    /// or not the link announced `host.native_mail` (never a well-behaved
-    /// Station; for the host's defences).
-    pub fn heads_naming_the_native_mailbox(&mut self) {
-        let link = self.link.expect("serve the host's link first");
-        let feed = self.feed_head_now();
-        let mailbox = self.announced(link, HOST_SENDERS);
-        self.heads_on(link, vec![feed], mailbox, true);
-    }
-
-    /// The served account's feed's head, at the Station's time.
-    fn feed_head_now(&self) -> FeedHead {
-        let served = self.served();
-        FeedHead {
-            origin: self.origin.clone(),
-            feed_id: served.feed_id.clone(),
-            head: served.feed_head(),
-            station_time: self.now(),
-        }
-    }
-
-    /// `heads` naming `feeds` on `link` now, with the host's own mailbox
-    /// when `mailbox`, and its native mailbox when `native`.
-    fn heads_on(&mut self, link: u64, feeds: Vec<FeedHead>, mailbox: bool, native: bool) {
         let heads = Heads {
             feeds,
             membership: self.served().head,
@@ -1266,6 +1196,17 @@ impl FakeStation {
         .expect("heads within the builder's bounds");
         self.out.send(link, heads.to_string());
         self.last_heads = Some(Instant::now());
+    }
+
+    /// The served account's feed's head, at the Station's time.
+    fn feed_head_now(&self) -> FeedHead {
+        let served = self.served();
+        FeedHead {
+            origin: self.origin.clone(),
+            feed_id: served.feed_id.clone(),
+            head: served.feed_head(),
+            station_time: self.now(),
+        }
     }
 
     /// No `heads` of its own while on: none for a new link, a stored
@@ -1464,13 +1405,8 @@ impl FakeStation {
             (Ok(route), None) => RelayReply::ok(route),
             (Err(refusal), _) => RelayReply::refused(refusal),
         };
-        let lost = self.lost_verdicts > 0;
-        if lost {
-            self.lost_verdicts -= 1;
-        } else {
-            self.out.send(link, reply.to_json().to_string());
-        }
-        let verified = verdict.is_ok() && self.suspended.is_none() && !lost;
+        self.out.send(link, reply.to_json().to_string());
+        let verified = verdict.is_ok() && self.suspended.is_none();
         self.proofs.push(ProofSeen {
             link,
             nonce,
@@ -1592,7 +1528,7 @@ impl FakeStation {
                     .filter(|r| {
                         matches!(
                             r.action(),
-                            ControlAction::Revoke { .. } | ControlAction::InterruptRunning { .. }
+                            ControlAction::Revoke { .. } | ControlAction::InterruptRunning
                         )
                     })
                     .map(|r| (*r).clone()),
@@ -1604,19 +1540,17 @@ impl FakeStation {
     /// `record` signed anew for the served feed with its service's key,
     /// issued after it; as it is when the Station doesn't hold that key.
     fn anew(&mut self, record: &ControlRecord) -> ControlRecord {
-        let ControlPrincipal::Service(service) = record.principal() else {
-            return record.clone();
-        };
+        let service = record.principal().id();
         let keys = service_key(service);
         let public = keys.public_key(&auth(service)).unwrap();
-        if principal_key_of(&public).ok() != record.principal_key() {
+        if principal_key_of(&public).ok() != Some(record.principal_key()) {
             return record.clone();
         }
         let mut body = record.body().clone();
-        body.feed = Some(ControlFeed {
+        body.feed = ControlFeed {
             origin: self.origin.clone(),
             feed_id: self.served().feed_id.clone(),
-        });
+        };
         body.signer = ControlSigner::Principal;
         body.record_id = self.mint();
         body.issued_at = self.now().max(record.issued_at() + 1);
@@ -2078,26 +2012,6 @@ impl FakeStation {
         self.stored_answer(&put)
     }
 
-    /// Stores `object` in the host's own mailbox (its current trust
-    /// generation) with no intake check, as a Station that misroutes or
-    /// skipped its checks does: its position. Its key is the body's sender
-    /// and `id`, when the body reads.
-    pub fn store_unchecked(&mut self, object: &SignedObject) -> u64 {
-        let body = MailBody::from_object(object).ok().map(|(_, body)| body);
-        let stored = Stored {
-            sender: body
-                .as_ref()
-                .map_or(String::new(), |b| b.sender.host_id.clone()),
-            id: body.as_ref().map_or(String::new(), |b| b.id.clone()),
-            hash: object_hash(object),
-            expires_at: body.map_or(u64::MAX, |b| b.expires_at),
-            bytes: object.to_json().to_string().len(),
-            object: object.clone(),
-        };
-        let recipient = (self.host_id.clone(), self.host_trust_gen);
-        self.store_at(&recipient, stored)
-    }
-
     /// The host's own mailbox is reset (a Station restored or its store
     /// lost, rule 2): a new `mailbox_id`, never used before; with `keep`,
     /// the objects it still stored are stored again in the new one, in
@@ -2360,6 +2274,7 @@ impl FakeStation {
             .values()
             .find(|s| s.sender == f.device_id && s.id == f.id)
             .map(|s| s.hash);
+        let online = self.is_online(&recipient.0);
         let answer = |refused: Option<PutRefusal>| match refused {
             Some(code) => MailboxPutRefused {
                 request_id: put.request_id.clone(),
@@ -2372,6 +2287,7 @@ impl FakeStation {
             None => MailboxStored {
                 request_id: put.request_id.clone(),
                 id: f.id.clone(),
+                online,
             }
             .to_json()
             .expect("a stored answer")
@@ -2572,16 +2488,24 @@ impl FakeStation {
             && account_bytes + size <= quota.per_account_bytes
     }
 
+    /// Whether `host_id` has a link to the Station, as a put's
+    /// `mailbox_stored` says (`online`): the host it serves by its link, any
+    /// other always.
+    fn is_online(&self, host_id: &str) -> bool {
+        host_id != self.host_id || self.link.is_some_and(|link| !self.out.ended(link))
+    }
+
     /// `mailbox_stored` for `put`, unless the next one is lost.
     fn stored_answer(&mut self, put: &MailboxPut) -> Option<String> {
         if self.drop_stored > 0 {
             self.drop_stored -= 1;
             return None;
         }
-        let id = put.mail().expect("a put that reads").1.id;
+        let mail = put.mail().expect("a put that reads").1;
         let stored = MailboxStored {
             request_id: put.request_id.clone(),
-            id,
+            id: mail.id,
+            online: self.is_online(&mail.recipient.host_id),
         };
         Some(stored.to_json().expect("a stored answer").to_string())
     }
@@ -2857,6 +2781,67 @@ impl Online {
         Online {
             _pump: Pump::start(station.clone()),
             station,
+        }
+    }
+
+    /// The Station's feed covers `service` from now on: until it does, the
+    /// service's tasks wait, `host not ready`.
+    pub fn cover(&self, service: &str) {
+        let mut station = self.station.lock().unwrap();
+        let record = station.record_for(service, ControlAction::Cover);
+        station.append(record);
+    }
+
+    /// [`Online::start`] on a fake Astation whose relay challenges no host
+    /// ([`FakeAstation::start`]), for the r9 rigs: the Station serves the
+    /// link Astation authenticated with no route proof (so a host whose
+    /// list moved past `log` is still served), `log`'s device list and an
+    /// empty control feed. A paired host reads its Station's control feed
+    /// and admits a service only once it has.
+    pub fn unproved(
+        astation: &FakeAstation,
+        log: &TestLog,
+        host_id: &str,
+        host_trust_gen: u64,
+    ) -> Online {
+        let station = FakeStation::new(
+            astation,
+            &astation.relay_base(),
+            log,
+            host_id,
+            host_trust_gen,
+        );
+        let station = std::sync::Arc::new(std::sync::Mutex::new(station));
+        Online {
+            _pump: Pump::start(station.clone()),
+            station,
+        }
+    }
+
+    /// Waits until the runtime of `sandbox` read its Station's control
+    /// feed (`atem status`'s `Control feeds: revocations checked`): until
+    /// then a service's `hello` is `busy`, `revocations not yet checked`.
+    /// Not for a host that reads no feed (a held or frozen list).
+    #[track_caller]
+    pub fn checked(sandbox: &super::Sandbox) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let (out, err, _) = sandbox.atem(&["status"]);
+            let line = out
+                .lines()
+                .find_map(|l| l.strip_prefix("Control feeds:"))
+                .map(|v| v.trim().to_string());
+            if line
+                .as_deref()
+                .is_some_and(|l| l.starts_with("revocations checked"))
+            {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the Station's control feed was never read: {line:?}\n{out}{err}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
 }

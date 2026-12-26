@@ -55,8 +55,8 @@ fn array_rule(label: SignLabel, path: &[&str]) -> Option<ArrayKind> {
         (SignLabel::MembershipEntry, ["k_backup", "kids"]) => Some(ArrayKind::Sequence {
             max: MAX_BACKUP_KEYS,
         }),
-        // A project grant's hosts and ops (delegated host-work II.2.2).
-        (SignLabel::MembershipEntry, ["project", "hosts" | "ops"]) => Some(ArrayKind::Set),
+        // A project's hosts (designs/projects.md §2).
+        (SignLabel::MembershipEntry, ["project", "hosts"]) => Some(ArrayKind::Set),
         (SignLabel::BrowserGrant, ["ops"]) => Some(ArrayKind::Set),
         // A verifier report's inventory (`member_report`, R9.2).
         (SignLabel::VerifierReport, ["verifier", "actions"]) => Some(ArrayKind::Set),

@@ -65,10 +65,6 @@ pub fn process_start_time(pid: u32) -> Option<u64> {
                 .saturating_add(info.pbi_start_tvusec),
         )
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        None
-    }
 }
 
 /// Process `pid`'s parent pid and command name, as the OS reports them
@@ -107,10 +103,6 @@ pub fn process_parent_and_name(pid: u32) -> Option<(u32, String)> {
             .map(|c| *c as u8 as char)
             .collect();
         Some((info.pbi_ppid, name))
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        None
     }
 }
 
@@ -194,6 +186,8 @@ pub struct SpawnRequest {
     /// The workspace `cwd` is (designs/agent-workspaces.md §5); none for a
     /// local launch outside every root.
     pub workspace: Option<SpawnWorkspace>,
+    /// The project the launch named (its id; designs/projects.md §4).
+    pub project_id: Option<String>,
     /// The repo's own agent configuration stays out (§5).
     pub no_repo_config: bool,
     /// The model it launches with (in `args` already) and the models its
@@ -251,8 +245,8 @@ pub struct WorkerInfo {
     pub exited: Option<String>,
     /// The worker runs a chat adapter (the session offers chat-v1).
     pub chat: bool,
-    /// The worker's atem build, when its hello says.
-    pub build: Option<String>,
+    /// The worker's atem build.
+    pub build: String,
     /// Its record's model, offered models and sign-in state
     /// (designs/agent-auth.md §4, §5).
     pub model: Option<String>,
@@ -692,7 +686,7 @@ pub async fn launch_project(request: &SpawnRequest) -> Option<String> {
         return workspace.project.clone();
     }
     let cwd = request.cwd.clone();
-    tokio::task::spawn_blocking(move || crate::memory::project::project_key_for(&cwd))
+    tokio::task::spawn_blocking(move || crate::memory::repo::repo_key_for(&cwd))
         .await
         .ok()
 }

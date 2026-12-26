@@ -1,9 +1,6 @@
 //! The host authority for atem-session v1 (contract r8, the inner protocol
 //! of r9's channels): attachments, welcomed only as r9 channels are
-//! (`welcome_r9`, R9.8; session-v1 "No r8 admission": every `hello` it
-//! reads, one that doesn't decode included, is `unsupported_version` naming
-//! revision 9, [`R8_REMOVED`], and nothing else happens; ops of unadvertised
-//! features and the forms r8 removed are `unsupported_version`), the session
+//! (`welcome_r9`, R9.8), the session
 //! registry with a per-attachment `seq` (§4), control leases with
 //! input-epoch fencing (§5), submissions with durable receipts (§6) and
 //! errors without disclosure (§7).
@@ -15,10 +12,10 @@
 //! `Effect`s the runtime must perform, in order. Durability goes through the
 //! `Journal`: a receipt state is reported only after its record is durable.
 //!
-//! There are no legacy paths (§0): removed message families and ops are
-//! answered `unsupported_version` and change nothing, and every remote
-//! mutation is a session-v1 request (or a bound terminal-v1/chat-v1 request)
-//! carrying `binding` and the current lease, after `welcome`.
+//! Every remote mutation is a session-v1 request (or a bound
+//! terminal-v1/chat-v1 request) carrying `binding` and the current lease,
+//! after `welcome` (§0); a message that doesn't decode is answered
+//! `unsupported_version` and changes nothing.
 //!
 //! The PTY write boundary is the runtime's: right before writing a queued
 //! remote chunk it calls `admit_write(session, input_epoch, now)`; transfer,
@@ -28,10 +25,11 @@
 //!
 //! Refused terminal-v1 requests are answered with terminal-v1 `error`, and a
 //! chat-v1 `submit` hears about its request through chat-v1 ops
-//! (`Effect::Chat`); removed forms get a session `error` without `re`.
+//! (`Effect::Chat`); a message that doesn't decode gets a session `error`
+//! without `re`.
 //!
 //! Approvals (r7): the runtime opens an agent permission prompt with
-//! `open_approval`, whoever holds the lease (delivery is independent of
+//! `open_approval_at`, whoever holds the lease (delivery is independent of
 //! control): subscribed attachments with `control` get `approval_request`
 //! (again after every `list`) and `Effect::PushApproval` asks the relay to
 //! push it to the account's devices. Any attachment with `control` answers
@@ -84,17 +82,17 @@
 //!
 //! Registry scope (§4, §R9.6): an r9 attachment's authority
 //! (`scope_attachment`, from its channel's admission) says which sessions
-//! it may see; with the keyed hashes of each session's launch project, as
-//! the runtime learns them (`registry_rescope`), it decides every
+//! it may see; with the project each session belongs to, as the runtime
+//! tells it (`registry_rescope`; designs/projects.md §4), it decides every
 //! `session_changed` the host makes (`sees_session`,
 //! `Authority::session_in_scope`): one out of an attachment's scope is
 //! never sent to it, so it spends no `seq` of that attachment's. r9's own
-//! filter reads the same hashes (`launch_projects_of`), so a session a
+//! filter reads the same project (`session_project`), so a session a
 //! snapshot lists is never one whose changes are held back. A session that
 //! leaves an attachment's scope leaves its list at once: the attachment is
 //! sent an unsolicited `sessions` snapshot (no `re`) at its next `seq`,
 //! which leaves the session out (agreed with Astation, #120 7689564172).
-//! The runtime forgets a session's hashes (`forget_projects`) once its
+//! The runtime forgets a session's project (`forget_project`) once its
 //! removal went out.
 //!
 //! Atem session rules (r7.2): the runtime reports a session's active rules
@@ -108,7 +106,7 @@
 //!
 //! Delegated host work (session-v1 R9.14): the host-local `host-work`
 //! principal has one internal attachment, connected and welcomed by the
-//! runtime (`welcome_r9`; a `hello` on it is `unauthorized`) with `view` and
+//! runtime (`welcome_r9`) with `view` and
 //! `control`. It is no remote principal and is never fenced: its `control_gen`
 //! stays 1 through device-list fences, freezes and faults. It submits only
 //! through `submit_host_work`, whose provenance (`task_id`, `sender`) is
@@ -138,9 +136,9 @@ use super::journal::{self, ControlState, Journal, JournalError, Record, Refusal,
 use super::revision::{FEATURES, RECEIPT_RESULT};
 use super::wire::{
     self, Activity, AlwaysRule, ApprovalAnswer, ApprovalCloseReason, ApprovalDecision,
-    ApprovalRequest, Binding, ClientKind, Controller, Coverage, DecodeError, Descriptor, Envelope,
-    ErrorCode, FamilyMessage, LeaseChangeReason, MAX_IN_FLIGHT, MAX_PROMPT_BYTES, Op, Permission,
-    Receipt, ReceiptKind, ReceiptLease, ReceiptResult, ReceiptState, RuleRevoke, SessionMessage,
+    ApprovalRequest, Binding, Controller, Coverage, DecodeError, Descriptor, Envelope, ErrorCode,
+    FamilyMessage, LeaseChangeReason, MAX_IN_FLIGHT, MAX_PROMPT_BYTES, Op, Permission, Receipt,
+    ReceiptKind, ReceiptLease, ReceiptResult, ReceiptState, RuleRevoke, SessionMessage,
     SessionState, Target, TerminalRequest,
 };
 use crate::chat::history::valid_page_id;
@@ -165,7 +163,7 @@ pub const OBSERVE_MS: u64 = 10_000;
 pub const LEASE_EPOCH_BLOCK: u64 = 64;
 /// Default per-session receipt bound (`receipt_limit` beyond it).
 pub const DEFAULT_MAX_RECEIPTS: usize = 4096;
-/// Pending approvals per session; `open_approval` refuses beyond it.
+/// Pending approvals per session; `open_approval_at` refuses beyond it.
 pub const MAX_PENDING_APPROVALS: usize = 16;
 /// A handed-off answer the agent hasn't confirmed by then (above Claude
 /// Code's 600 s hook timeout) is `outcome_unknown`.
@@ -219,17 +217,7 @@ pub const DETAIL_APPROVAL_WAITING: &str = "an approval is waiting; answer it, th
 /// `request_user_input` or plan prompt): its Enter would pick an answer.
 pub const DETAIL_QUESTION_ON_SCREEN: &str =
     "the agent is asking a question in the terminal; answer it there, then send";
-/// A force send refused (`busy`) while the agent works, its worker from a
-/// build before force send (it can't hold one for a question).
-pub const DETAIL_RESTART_TO_FORCE_SEND: &str = "restart the agent to send while it works";
 pub const DETAIL_TURN_INTERRUPTED: &str = "interrupted";
-/// The detail of every `hello` the session host reads (session-v1 "No r8
-/// admission"): `unsupported_version`, `revision: 9`, nothing else happens.
-/// It can't tell a host with a device list from one without; no remote
-/// `hello` reaches it (the runtime answers the link's itself, and r9
-/// admission refuses one inside a channel).
-pub const R8_REMOVED: &str =
-    "atem-session r8 admission is removed: connect through an atem-ch1 channel (revision 9)";
 /// A `host-work` request its start check refused, or host-work withdrew
 /// (session-v1 R9.14 items 3, 4): `rejected` before any effect.
 pub const DETAIL_WITHDRAWN_BY_HOST: &str = "withdrawn by the host";
@@ -292,7 +280,6 @@ pub struct Attach {
     pub principal: String,
     pub attachment_gen: String,
     pub permissions: Vec<Permission>,
-    pub client_kind: ClientKind,
     /// Remaining authorization of the authenticated link.
     pub authorization_ms: u64,
 }
@@ -462,8 +449,7 @@ pub enum ChatReply {
         code: String,
         text: String,
         /// `false` for a request that never enters the conversation's
-        /// sequenced stream (r8 §A: a removed form or an op of an
-        /// unadvertised feature), so an open conversation's sequence is not
+        /// sequenced stream (§A: an op of an unadvertised feature), so an open conversation's sequence is not
         /// advanced by it.
         sequenced: bool,
         /// The holder a `lease_held` names (r8 §F).
@@ -616,7 +602,7 @@ pub struct StartRequest<'a> {
     pub request_id: &'a str,
     pub session_id: &'a str,
     pub process_gen: &'a str,
-    /// The delegated task and sender it attempts (R9.14 item 2).
+    /// The task and sender it attempts (R9.14 item 2).
     pub provenance: &'a Provenance,
 }
 
@@ -713,6 +699,7 @@ pub enum HostInterrupt {
 impl Withdrawal {
     /// Its name in the drive hook's results and the fixtures
     /// (`host_work_withdraw`).
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
     pub fn as_str(self) -> &'static str {
         match self {
             Withdrawal::Rejected => "rejected",
@@ -728,6 +715,7 @@ impl Withdrawal {
 impl HostInterrupt {
     /// Its name in the drive hook's results and the fixtures
     /// (`host_work_interrupt`).
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
     pub fn as_str(&self) -> &'static str {
         match self {
             HostInterrupt::Written(_) => "written",
@@ -845,7 +833,6 @@ struct Attachment {
     principal: String,
     controller_session: Option<String>,
     permissions: Vec<Permission>,
-    client_kind: ClientKind,
     authorization_deadline: u64,
     /// Registry messages sent in this epoch, once subscribed by `list`.
     registry_seq: Option<u64>,
@@ -881,9 +868,6 @@ struct Entry {
     /// behind the executing prompt. Kept in memory only: recovered after a
     /// restart, an accepted one runs as a plain prompt.
     force_send: bool,
-    /// A task's prompt (host work's dispatch said so, `mark_task`): while
-    /// it executes its turn is the task's.
-    task: bool,
 }
 
 pub type IdSource = Box<dyn FnMut() -> String + Send>;
@@ -920,20 +904,21 @@ pub struct SessionHost<J: Journal> {
     /// runtime reported them (r7.2). Not persisted: the workers report
     /// them again.
     rules: BTreeMap<String, (String, Vec<AlwaysRule>)>,
-    /// session_id → the keyed hashes of its launch project
-    /// (`h1.<kid>.<hash>`) the runtime knows (`registry_rescope`): what a
-    /// `projects` scope is compared with (§R9.6), here and by r9's filter.
-    /// None known: in no such scope. Kept past a removal until the runtime
-    /// forgets it (`forget_projects`), so the removal reaches whoever saw
-    /// the session.
-    launch_projects: HashMap<String, BTreeSet<String>>,
+    /// session_id → the id of the project it belongs to, as the runtime
+    /// told it (`registry_rescope`; designs/projects.md §4): what a
+    /// `projects` scope is compared with (§7), here and by r9's filter. No
+    /// entry: it belongs to none, so it is in no such scope. Kept past a
+    /// removal until the runtime forgets it (`forget_project`), so the
+    /// removal reaches whoever saw the session.
+    session_projects: HashMap<String, String>,
     /// Admission order of the next new request.
     next_order: u64,
     /// principal → its control state (r8 §H).
     principals: BTreeMap<String, PrincipalState>,
-    /// Principals the runtime's own records outside this journal still
-    /// name (unfinished host-work tasks): their control states are never
-    /// forgotten (`prune_principals`), so a fence stays visible to them.
+    /// Principals the runtime still names outside this journal (launches
+    /// waiting for their workspace or sign-in): their control states are
+    /// never forgotten (`prune_principals`), so a fence stays visible to
+    /// them.
     kept: HashSet<String>,
     /// A journal write failed in this run (r8 §I): no more writes, no
     /// welcome, no dispatch, no remote byte, until the restart.
@@ -981,6 +966,7 @@ impl<J: Journal> SessionHost<J> {
     /// with `recover` once the surviving sessions are registered). The
     /// previous run's clean-close record is discarded (as after a run that
     /// didn't end cleanly); a runtime start uses `open`.
+    #[cfg(test)]
     pub fn new(
         ctx: HostContext,
         config: HostConfig,
@@ -1020,7 +1006,7 @@ impl<J: Journal> SessionHost<J> {
             approvals: BTreeMap::new(),
             approvals_opened: 0,
             rules: BTreeMap::new(),
-            launch_projects: HashMap::new(),
+            session_projects: HashMap::new(),
             next_order: 0,
             principals: BTreeMap::new(),
             kept: HashSet::new(),
@@ -1049,6 +1035,7 @@ impl<J: Journal> SessionHost<J> {
     }
 
     /// Whether the previous run ended with a clean close naming its epoch.
+    #[cfg(test)]
     pub fn previous_run_clean(&self) -> bool {
         self.previous_clean
     }
@@ -1124,8 +1111,8 @@ impl<J: Journal> SessionHost<J> {
     /// grant connects again it starts a new control state, which no earlier
     /// work can use. Members and Astation principals are bounded by the
     /// device list and the pairing and are kept, and so is every principal
-    /// the runtime keeps (`keep_principals`): a task it holds compares its
-    /// control generation with the one it was accepted under.
+    /// the runtime keeps (`keep_principals`): a launch that waits compares
+    /// its sender's control generation with the one it was accepted under.
     fn prune_principals(&mut self, writing: &str) {
         if !self
             .principals
@@ -1207,10 +1194,12 @@ impl<J: Journal> SessionHost<J> {
         ))
     }
 
+    #[cfg(test)]
     pub fn journal(&self) -> &J {
         &self.journal
     }
 
+    #[cfg(test)]
     pub fn journal_mut(&mut self) -> &mut J {
         &mut self.journal
     }
@@ -1220,6 +1209,7 @@ impl<J: Journal> SessionHost<J> {
         self.lease_floors.get(session_id).copied().unwrap_or(0)
     }
 
+    #[cfg(test)]
     pub fn now(&self) -> u64 {
         self.now
     }
@@ -1230,6 +1220,7 @@ impl<J: Journal> SessionHost<J> {
 
     /// The session host's wall clock (ms): an offset plus its monotonic
     /// clock (r8 receipts and descriptors, `welcome.server_time`).
+    #[cfg(test)]
     pub fn wall_ms(&self) -> u64 {
         self.wall()
     }
@@ -1354,7 +1345,6 @@ impl<J: Journal> SessionHost<J> {
                 principal: a.principal,
                 controller_session: None,
                 permissions: a.permissions,
-                client_kind: a.client_kind,
                 authorization_deadline: deadline,
                 registry_seq: None,
                 streams: HashMap::new(),
@@ -1375,7 +1365,7 @@ impl<J: Journal> SessionHost<J> {
 
     /// Whether attachment `att` may see session `sid`: an r9 attachment by
     /// its scope (`Authority::session_in_scope`, on this host, with the
-    /// session's launch-project hashes as the runtime last gave them), the
+    /// project the session belongs to as the runtime last told it), the
     /// runtime's own every session. False for an attachment it doesn't
     /// have.
     pub fn sees_session(&self, att: &str, sid: &str) -> bool {
@@ -1383,24 +1373,22 @@ impl<J: Journal> SessionHost<J> {
             return false;
         };
         a.scope.as_ref().is_none_or(|authority| {
-            authority.session_in_scope(&self.ctx.atem_device_id, sid, &|entry| {
-                self.launch_projects_of(sid).map(|p| p.contains(entry))
-            })
+            authority.session_in_scope(&self.ctx.atem_device_id, sid, self.session_project(sid))
         })
     }
 
-    /// The keyed hashes of session `sid`'s launch project as the runtime
-    /// last gave them (`registry_rescope`); `None` while none is known
+    /// The id of the project session `sid` belongs to, as the runtime last
+    /// told it (`registry_rescope`); `None` for one that belongs to none
     /// (in no `projects` scope). What r9's filter compares a scope with too.
-    pub fn launch_projects_of(&self, sid: &str) -> Option<&BTreeSet<String>> {
-        self.launch_projects.get(sid)
+    pub fn session_project(&self, sid: &str) -> Option<&str> {
+        self.session_projects.get(sid).map(String::as_str)
     }
 
-    /// Forgets session `sid`'s launch-project hashes: once its removal went
-    /// out (the runtime's pass, after the removal's effects), or for a
-    /// session the host never registered.
-    pub fn forget_projects(&mut self, sid: &str) {
-        self.launch_projects.remove(sid);
+    /// Forgets session `sid`'s project: once its removal went out (the
+    /// runtime's pass, after the removal's effects), or for a session the
+    /// host never registered.
+    pub fn forget_project(&mut self, sid: &str) {
+        self.session_projects.remove(sid);
     }
 
     /// The principal's link authenticated with (`has`) or without `control`.
@@ -1450,7 +1438,7 @@ impl<J: Journal> SessionHost<J> {
     ///
     /// The `host-work` principal is never fenced (session-v1 R9.14 item 1):
     /// its `control_gen` stays 1, and a frozen, faulted or held device list
-    /// or a halted journal stops delegated tasks through the start check.
+    /// or a halted journal stops tasks through the start check.
     fn fence(&mut self, principal: &str, raise: bool, fence_seq: u64, all_attachments: bool) {
         if is_host_work(principal) {
             return;
@@ -1520,6 +1508,7 @@ impl<J: Journal> SessionHost<J> {
     // ── r9 membership fences (§R9.3, §R9.4) ──
 
     /// The newest membership entry that fenced `principal` (0: none).
+    #[cfg(test)]
     pub fn fence_seq(&self, principal: &str) -> u64 {
         self.principal(principal).fence_seq
     }
@@ -1535,28 +1524,13 @@ impl<J: Journal> SessionHost<J> {
         self.principal(principal).control
     }
 
-    /// A digest of every principal's `control_gen` (a principal the host
-    /// doesn't keep has generation 1): it changes whenever one is raised (a
-    /// fence) or forgotten, so the runtime re-checks what was accepted
-    /// under them only then; a welcome or a disconnect changes nothing.
-    /// Independent of order; the count is part of it.
-    pub fn control_gens(&self) -> (usize, u64) {
-        use std::hash::{Hash, Hasher};
-        let digest = self.principals.iter().fold(0u64, |acc, (name, st)| {
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            (name, st.control_gen).hash(&mut h);
-            acc ^ h.finish()
-        });
-        (self.principals.len(), digest)
-    }
-
-    /// The principals the runtime's records outside this journal name, in
+    /// The principals the runtime names outside this journal, in
     /// place of the previous set: their control states are kept.
     pub fn keep_principals(&mut self, principals: HashSet<String>) {
         self.kept = principals;
     }
 
-    /// One more principal the runtime's records name (`keep_principals`).
+    /// One more principal the runtime names (`keep_principals`).
     pub fn keep_principal(&mut self, principal: &str) {
         self.kept.insert(principal.to_string());
     }
@@ -1626,7 +1600,7 @@ impl<J: Journal> SessionHost<J> {
             }
         }
         for e in self.receipts.values() {
-            if e.stored.state == ReceiptState::Accepted && !e.stored.principal.is_empty() {
+            if e.stored.state == ReceiptState::Accepted {
                 all.insert(e.stored.principal.clone());
             }
         }
@@ -2151,6 +2125,7 @@ impl<J: Journal> SessionHost<J> {
     /// The session no longer accepts submissions; its receipts are kept for
     /// `RECEIPT_RETENTION_MS`. With `process_gone` its executing work is
     /// finished as after `process_exited`; otherwise it may still complete.
+    #[cfg(test)]
     pub fn close_session(&mut self, session_id: &str, process_gone: bool) -> Vec<Effect> {
         let Some(s) = self.sessions.get_mut(session_id) else {
             return Vec::new();
@@ -2212,6 +2187,7 @@ impl<J: Journal> SessionHost<J> {
     /// Leases end, the old process's executing work is `outcome_unknown`
     /// ("agent exited") and its accepted work rejected; terminal streams of
     /// the old process close.
+    #[cfg(test)]
     pub fn replace_process(
         &mut self,
         session_id: &str,
@@ -2461,7 +2437,6 @@ impl<J: Journal> SessionHost<J> {
                     chat: None,
                     turn_id: None,
                     force_send: false,
-                    task: false,
                 };
                 (rid, entry)
             })
@@ -2560,9 +2535,8 @@ impl<J: Journal> SessionHost<J> {
     ///   chat showing another turn, or one that never arrived within
     ///   `RECONCILE_MS` (`outcome could not be established`): the turn may
     ///   still run, but no turn state proves it current, and the interrupt
-    ///   writes no blind Esc, so an intent can't be delivered; the owner
-    ///   learns of it from the host's unresolved alerts (`atem task list
-    ///   --unknown`).
+    ///   writes no blind Esc, so an intent can't be delivered; its task is
+    ///   Paused, `needs a decision`.
     ///
     /// Until the adopted chat arrives the receipt stays `executing` and the
     /// interrupt's turn check refuses (`NotCurrentTurn`, no turn state):
@@ -2738,7 +2712,6 @@ impl<J: Journal> SessionHost<J> {
                 chat: None,
                 turn_id: None,
                 force_send: false,
-                task: false,
             },
         );
         Ok(())
@@ -2812,6 +2785,7 @@ impl<J: Journal> SessionHost<J> {
     }
 
     /// Live attachments that were welcomed (r8 fixtures' `attachments`).
+    #[cfg(test)]
     pub fn welcomed_attachments(&self) -> usize {
         self.attachments.values().filter(|a| a.welcomed()).count()
     }
@@ -2921,6 +2895,7 @@ impl<J: Journal> SessionHost<J> {
 
     /// Receipts `attachment` could read with `receipt_query` (view
     /// permission, current trust generation, a visible session).
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
     pub fn receipts_visible(&self, attachment: &str) -> usize {
         let Some(a) = self.attachments.get(attachment) else {
             return 0;
@@ -2972,9 +2947,7 @@ impl<J: Journal> SessionHost<J> {
             return self.take();
         }
         match msg {
-            // Removed ops (§0) and invalid representations: no effect. A
-            // `hello` that doesn't decode is refused as any `hello` is.
-            Err(e) if e.hello => self.refuse_hello(attachment, e.id),
+            // An unknown op or an invalid representation: no effect.
             Err(e) => self.error(attachment, e.id, e.code, None),
             Ok(Envelope::Session(m)) => self.on_session(attachment, m),
             Ok(Envelope::Family(f)) => self.on_family(attachment, f),
@@ -3229,7 +3202,6 @@ impl<J: Journal> SessionHost<J> {
         let op = Op::Error {
             code,
             detail,
-            revision: None,
             controller: None,
         };
         self.send(attachment, re, op);
@@ -3254,26 +3226,9 @@ impl<J: Journal> SessionHost<J> {
         let op = Op::Error {
             code,
             detail: detail.map(str::to_string),
-            revision: None,
             controller: refused.controller,
         };
         self.send(att, re, op);
-    }
-
-    /// A `hello` (any revision, or one that doesn't decode) is
-    /// `unsupported_version` naming revision 9, with [`R8_REMOVED`], and
-    /// nothing else happens (session-v1 "No r8 admission": r9 clients come
-    /// through `atem-ch1`, §R9.7a, and are welcomed with `welcome_r9`). Only
-    /// the `host-work` attachment's decoded `hello` is `unauthorized` instead
-    /// (R9.14 item 1).
-    fn refuse_hello(&mut self, attachment: &str, re: Option<String>) {
-        let op = Op::Error {
-            code: ErrorCode::UnsupportedVersion,
-            detail: Some(R8_REMOVED.to_string()),
-            revision: Some(atem_client::session::r9::REVISION),
-            controller: None,
-        };
-        self.send(attachment, re, op);
     }
 
     /// r9 (§R9.8): welcomes the connected attachment `att` admitted through
@@ -3328,7 +3283,7 @@ impl<J: Journal> SessionHost<J> {
             return Err(ErrorCode::Busy);
         }
         if !a.welcomed() {
-            // Any session op before welcome is a removed form (§0).
+            // Nothing is served before `welcome` (§3).
             return Err(ErrorCode::UnsupportedVersion);
         }
         if self.halted {
@@ -3342,50 +3297,36 @@ impl<J: Journal> SessionHost<J> {
 
     fn on_session(&mut self, att: &str, m: SessionMessage) {
         let re = Some(m.id.clone());
-        let result = match m.op {
-            // R9.14 item 1: never welcomed over a link, only through the
-            // runtime's internal path (`welcome_r9`).
-            Op::Hello { .. } if is_host_work(&self.attachments[att].principal) => {
-                Err(ErrorCode::Unauthorized)
-            }
-            Op::Hello { .. } => {
-                self.refuse_hello(att, re);
-                return;
-            }
-            Op::ResumeProof { .. } => Err(ErrorCode::Unauthorized),
-            op => self.admit_request(att).and_then(|()| match op {
-                Op::List {} => self.list(att, re.clone()),
-                Op::Acquire { binding, takeover } => {
-                    self.acquire(att, re.clone(), &binding, takeover)
-                }
-                Op::Renew { binding } => self.on_renew(att, re.clone(), &binding),
-                Op::Release { binding } => self.on_release(att, re.clone(), &binding),
-                Op::Submit {
-                    binding,
-                    request_id,
-                    kind,
-                    payload,
+        let result = self.admit_request(att).and_then(|()| match m.op {
+            Op::List {} => self.list(att, re.clone()),
+            Op::Acquire { binding, takeover } => self.acquire(att, re.clone(), &binding, takeover),
+            Op::Renew { binding } => self.on_renew(att, re.clone(), &binding),
+            Op::Release { binding } => self.on_release(att, re.clone(), &binding),
+            Op::Submit {
+                binding,
+                request_id,
+                kind,
+                payload,
+                acquire,
+                takeover,
+                expected_controller,
+                deliver,
+            } => {
+                let send = SendParams {
                     acquire,
                     takeover,
                     expected_controller,
                     deliver,
-                } => {
-                    let send = SendParams {
-                        acquire,
-                        takeover,
-                        expected_controller,
-                        deliver,
-                    };
-                    self.submit_session(att, re.clone(), &binding, &request_id, kind, payload, send)
-                }
-                Op::ReceiptQuery {
-                    binding,
-                    request_ids,
-                } => self.receipt_query(att, re.clone(), &binding, &request_ids),
-                // Host-to-client ops are not requests.
-                _ => Err(ErrorCode::UnsupportedVersion),
-            }),
-        };
+                };
+                self.submit_session(att, re.clone(), &binding, &request_id, kind, payload, send)
+            }
+            Op::ReceiptQuery {
+                binding,
+                request_ids,
+            } => self.receipt_query(att, re.clone(), &binding, &request_ids),
+            // Host-to-client ops are not requests.
+            _ => Err(ErrorCode::UnsupportedVersion),
+        });
         if let Err(code) = result {
             self.refuse(att, re, code);
         }
@@ -3460,6 +3401,8 @@ impl<J: Journal> SessionHost<J> {
             // Per viewer, from the runtime's chat history: filled in as each
             // attachment's copy is sent (`session.last_message`).
             last_message: None,
+            // The project it belongs to (designs/projects.md §4).
+            project_id: self.session_project(&s.spec.session_id).map(str::to_string),
         }
     }
 
@@ -3557,25 +3500,25 @@ impl<J: Journal> SessionHost<J> {
         true
     }
 
-    /// The keyed hashes of session `sid`'s launch project the runtime knows
-    /// now (`h1.<kid>.<hash>`, §R9.6), what `projects` scopes are compared
+    /// The project session `sid` belongs to now (its id; none: it belongs
+    /// to none; designs/projects.md §4), what `projects` scopes are compared
     /// with (given before the session is registered too): one session's
     /// [`SessionHost::registry_rescope_all`].
-    pub fn registry_rescope(&mut self, sid: &str, hashes: BTreeSet<String>) {
-        self.registry_rescope_all(vec![(sid.to_string(), hashes)]);
+    pub fn registry_rescope(&mut self, sid: &str, project: Option<String>) {
+        self.registry_rescope_all(vec![(sid.to_string(), project)]);
     }
 
-    /// The keyed hashes of each session's launch project the runtime knows
-    /// now, for every session whose hashes changed at once (the runtime's
-    /// project pass; given before a session is registered too). Who may
-    /// see them may have changed; for the sessions the host has, each
-    /// subscribed viewer:
+    /// The project each session belongs to now, for every session whose
+    /// project changed at once (given before a session is registered too).
+    /// Who may see them may have changed; for the sessions the host has,
+    /// each subscribed viewer:
     /// - that saw one of them and doesn't any more is sent one unsolicited
     ///   `sessions` snapshot (no `re`) at its next `seq`, listing what it
     ///   sees now (those of them it came to see included): the session
     ///   leaves its list at once (§4, agreed with Astation, #120
     ///   7689564172);
-    /// - else, that sees one now and didn't, is sent its descriptor;
+    /// - else, that sees one now, is sent its descriptor (which names its
+    ///   project);
     /// - else gets nothing.
     ///
     /// Then, to one that came to see any and may answer approvals, their
@@ -3584,9 +3527,10 @@ impl<J: Journal> SessionHost<J> {
     /// it left.
     ///
     /// Its effects are taken with [`SessionHost::take_effects`].
-    pub fn registry_rescope_all(&mut self, changes: Vec<(String, BTreeSet<String>)>) {
+    pub fn registry_rescope_all(&mut self, changes: Vec<(String, Option<String>)>) {
         let known: Vec<String> = changes
             .iter()
+            .filter(|(sid, project)| self.session_project(sid) != project.as_deref())
             .map(|(sid, _)| sid.clone())
             .filter(|sid| self.sessions.contains_key(sid))
             .collect();
@@ -3604,26 +3548,28 @@ impl<J: Journal> SessionHost<J> {
                 (a, saw)
             })
             .collect();
-        for (sid, hashes) in changes {
-            if hashes.is_empty() {
-                self.launch_projects.remove(&sid);
-            } else {
-                self.launch_projects.insert(sid, hashes);
-            }
+        for (sid, project) in changes {
+            match project {
+                Some(project) => self.session_projects.insert(sid, project),
+                None => self.session_projects.remove(&sid),
+            };
         }
         for (att, saw) in before {
             let sees = sight(self, &att);
-            let gained: Vec<&String> = known
-                .iter()
-                .zip(saw.iter().zip(&sees))
-                .filter(|(_, (saw, sees))| !**saw && **sees)
-                .map(|(sid, _)| sid)
-                .collect();
+            let picked = |pick: fn(bool, bool) -> bool| -> Vec<&String> {
+                known
+                    .iter()
+                    .zip(saw.iter().zip(&sees))
+                    .filter(|(_, (saw, sees))| pick(**saw, **sees))
+                    .map(|(sid, _)| sid)
+                    .collect()
+            };
+            let gained = picked(|saw, sees| !saw && sees);
             if saw.iter().zip(&sees).any(|(saw, sees)| *saw && !*sees) {
                 self.send_snapshot(&att, None);
             } else {
-                for sid in &gained {
-                    let descriptor = self.descriptor(&self.sessions[*sid]);
+                for sid in picked(|_, sees| sees) {
+                    let descriptor = self.descriptor(&self.sessions[sid]);
                     self.send_descriptor(&att, &descriptor);
                 }
             }
@@ -4166,7 +4112,6 @@ impl<J: Journal> SessionHost<J> {
                 chat,
                 turn_id: None,
                 force_send,
-                task: false,
             },
         );
         // §F step 11: only now the lease moves, then the reply carries it.
@@ -4255,7 +4200,6 @@ impl<J: Journal> SessionHost<J> {
                     chat: None,
                     turn_id: None,
                     force_send: false,
-                    task: false,
                 });
                 self.out.push(Effect::Chat {
                     attachment: att.to_string(),
@@ -4308,15 +4252,14 @@ impl<J: Journal> SessionHost<J> {
         }
     }
 
-    /// Why a force send to `sid` is refused now: a task's turn runs there
-    /// (an executing prompt of host work's, `mark_task`, or of the
-    /// `host-work` principal), else what the runtime last said is on the
-    /// agent's screen (`set_force_send_block`).
+    /// Why a force send to `sid` is refused now: a task's turn runs there (an
+    /// executing prompt of the `host-work` principal), else what the runtime
+    /// last said is on the agent's screen (`set_force_send_block`).
     fn force_send_refusal(&self, sid: &str) -> Option<&'static str> {
         let task = self.receipts_of(sid).any(|e| {
             e.stored.kind == ReceiptKind::Prompt
                 && e.stored.state == ReceiptState::Executing
-                && (e.task || e.stored.provenance.is_some())
+                && e.stored.provenance.is_some()
         });
         if task {
             return Some(DETAIL_TASK_RUNNING);
@@ -4348,16 +4291,6 @@ impl<J: Journal> SessionHost<J> {
     /// (`set_prompt_block`); host work waits while it is.
     pub fn prompt_block(&self, sid: &str) -> Option<&'static str> {
         self.sessions.get(sid).and_then(|s| s.prompt_block)
-    }
-
-    /// Host work's dispatch: the prompt `rid` is a task's (a local, remote
-    /// or delivery task's): while it executes, its turn refuses force
-    /// sends. In memory only (after a restart an executing v1 task prompt
-    /// is `outcome_unknown`; a `host-work` one has its provenance).
-    pub fn mark_task(&mut self, rid: &str) {
-        if let Some(e) = self.receipts.get_mut(rid) {
-            e.task = true;
-        }
     }
 
     /// The request `rid` is a force send (`deliver: "force_send"`) of this
@@ -4554,25 +4487,11 @@ impl<J: Journal> SessionHost<J> {
     /// `MAX_PENDING_APPROVALS` are pending — whoever holds the lease.
     /// Subscribed attachments with `control` get `approval_request`, and the
     /// relay is asked to push it (`Effect::PushApproval`). The effects are
-    /// returned either way.
-    pub fn open_approval(
-        &mut self,
-        session_id: &str,
-        process_gen: &str,
-        info: ApprovalInfo,
-        now: u64,
-    ) -> (Result<String, String>, Vec<Effect>) {
-        self.tick(now);
-        let wall = self.wall();
-        let opened = self.open_checked(session_id, process_gen, info, wall);
-        (opened, self.take())
-    }
-
-    /// [`SessionHost::open_approval`] with its `created_at` taken from the
-    /// caller's wall clock `wall` (the runtime's host clock, §R9.5: the
-    /// session host's own wall is an offset fixed at its start plus a
-    /// monotonic clock that stands still while the machine sleeps; the
-    /// approval's `created_at` is the card's and its push hints', §R9.9).
+    /// returned either way. Its `created_at` is the caller's wall clock
+    /// `wall` (the runtime's host clock, §R9.5: the session host's own wall
+    /// is an offset fixed at its start plus a monotonic clock that stands
+    /// still while the machine sleeps; the approval's `created_at` is the
+    /// card's and its push hints', §R9.9).
     pub fn open_approval_at(
         &mut self,
         session_id: &str,
@@ -4582,6 +4501,22 @@ impl<J: Journal> SessionHost<J> {
         wall: u64,
     ) -> (Result<String, String>, Vec<Effect>) {
         self.tick(now);
+        let opened = self.open_checked(session_id, process_gen, info, wall);
+        (opened, self.take())
+    }
+
+    /// [`SessionHost::open_approval_at`] at the session host's own wall
+    /// clock.
+    #[cfg(test)]
+    pub fn open_approval(
+        &mut self,
+        session_id: &str,
+        process_gen: &str,
+        info: ApprovalInfo,
+        now: u64,
+    ) -> (Result<String, String>, Vec<Effect>) {
+        self.tick(now);
+        let wall = self.wall();
         let opened = self.open_checked(session_id, process_gen, info, wall);
         (opened, self.take())
     }
@@ -4997,8 +4932,7 @@ impl<J: Journal> SessionHost<J> {
     }
 
     /// A refused terminal-v1 or chat-v1 request is answered in its own family
-    /// (removed forms never get here: they fail decoding and get a session
-    /// `error`). Nothing about other targets is disclosed.
+    /// (one that doesn't decode never gets here: it gets a session `error`). Nothing about other targets is disclosed.
     fn family_error(
         &mut self,
         att: &str,

@@ -47,14 +47,15 @@
 //! (#234 7777373284 item 3, agreed): the retry is a new unlock and no field
 //! links the two (a custodian holds one kid per host, so on any one device
 //! only one of the two reaches a prompt); when the run ends the host signs a
-//! resolved hint for both `unlock_id`s ([`crate::push::close_unlocks`], with
-//! [`crate::push::UnlockReason::of_end`]).
+//! resolved hint for both `unlock_id`s ([`crate::push::HostEpisode::close`],
+//! with [`crate::push::UnlockReason::of_end`]).
 //!
 //! **`revoked`** (plan ruling O16): the owner's "Deny and revoke" is
 //! `owner_denied` with `revoked`; [`Ended::OwnerDenied`] keeps it with the
-//! custodian that sent it, so the host records a hint naming that device
-//! (shown in `atem status`). Only the Astation-link path keeps today's
-//! `revoked` recording, which blocks `atem pair verify`. Beside an automatic
+//! custodian that sent it, so the host can name it in the command's error.
+//! It isn't recorded (that custodian's `remove_host` entry is the
+//! revocation); only a `revoked` over the Astation link is, and it blocks a
+//! new verification. Beside an automatic
 //! refusal `revoked` means nothing and is dropped (Atem's reading, for
 //! Astation's agreement: "Deny and revoke" is the owner's).
 use super::check::{DeniedCode, HeldKid};

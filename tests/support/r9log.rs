@@ -5,11 +5,11 @@
 #![allow(dead_code)]
 
 use atem_client::canonical::StrictValue;
-use atem_client::encoding::{Hash32, b64u};
+use atem_client::encoding::Hash32;
 use atem_client::membership::entry::{
     Action, HostRecord, Member, MemberKind, Role, RolesChange, Scope,
 };
-use atem_client::membership::{Entry, Head, HostNow, Membership, sign_entry};
+use atem_client::membership::{Entry, Head, HostNow, Machine, Membership, sign_entry};
 use atem_client::principal::{BrowserGrant, Op};
 use atem_client::{Alg, KeyId, PublicKey, SignedObject, SoftwareKeys};
 use serde_json::Value;
@@ -62,6 +62,21 @@ fn ed_pub(seed: &[u8; 32]) -> [u8; 32] {
 pub fn secret(label: &str) -> [u8; 32] {
     use sha2::Digest;
     sha2::Sha256::digest(format!("atem-r9-test-log {label}")).into()
+}
+
+/// A project id for tests: the UUID v4 made from `label` (the same label,
+/// the same id).
+pub fn project_id(label: &str) -> String {
+    let b = secret(&format!("project {label}"));
+    let hex: String = b[..16].iter().map(|x| format!("{x:02x}")).collect();
+    format!(
+        "{}-{}-4{}-8{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[13..16],
+        &hex[17..20],
+        &hex[20..32]
+    )
 }
 
 pub fn auth(device: &str) -> KeyId {
@@ -234,6 +249,60 @@ impl TestLog {
         self.add_host_pub(host_id, host_trust_gen, &ed_pub(host_seed))
     }
 
+    /// A `project_set` by the Mac (designs/projects.md §2): the project
+    /// whose address and name are `address`, its id [`project_id`] of it,
+    /// with `hosts` and `messaging`, no repos. Its id.
+    pub fn set_project(&mut self, address: &str, hosts: &[&str], messaging: bool) -> String {
+        self.set_project_repos(address, hosts, messaging, None)
+    }
+
+    /// [`TestLog::set_project`] naming the repos document `repos_hash`.
+    pub fn set_project_repos(
+        &mut self,
+        address: &str,
+        hosts: &[&str],
+        messaging: bool,
+        repos_hash: Option<atem_client::encoding::Hash32>,
+    ) -> String {
+        let id = project_id(address);
+        let project = atem_client::membership::Project {
+            id: id.clone(),
+            name: address.to_owned(),
+            address: address.to_owned(),
+            hosts: hosts.iter().map(|h| h.to_string()).collect(),
+            messaging,
+            repos_hash,
+        };
+        self.append(
+            MAC,
+            atem_client::membership::project_set(project, now_wall()).unwrap(),
+        );
+        id
+    }
+
+    /// A `project_remove` by the Mac of the project [`TestLog::set_project`]
+    /// made for `address`.
+    pub fn remove_project(&mut self, address: &str) -> Value {
+        self.append(
+            MAC,
+            atem_client::membership::project_remove(&project_id(address), now_wall()).unwrap(),
+        )
+    }
+
+    /// An entry by `signer` on the head whose action, `action`, no verifier
+    /// knows: a `project_remove`'s body under that name. Signed, never
+    /// appended to this log (a verifier holds at it, designs/projects.md
+    /// §8); its wire form.
+    pub fn unknown_action(&self, signer: &str, action: &str) -> Value {
+        let removal =
+            atem_client::membership::project_remove(&project_id("unknown"), now_wall()).unwrap();
+        let mut body = self.log.draft(signer, now_wall(), &removal);
+        body["action"] = action.into();
+        SignedObject::sign(&self.keys, &auth(signer), body)
+            .unwrap()
+            .to_json()
+    }
+
     pub fn add_host_pub(
         &mut self,
         host_id: &str,
@@ -255,7 +324,14 @@ impl TestLog {
             host_id: host_id.into(),
             host_trust_gen,
             host_key: PublicKey::new(Alg::Ed25519, host_pub).unwrap(),
+            machine: None,
         };
+        self.add_host_as(signer, host)
+    }
+
+    /// An `add_host` of exactly `host` ([`revealed_host`] in a pairing),
+    /// signed by the manager `signer`.
+    pub fn add_host_as(&mut self, signer: &str, host: HostRecord) -> Value {
         self.append(signer, Action::AddHost { host })
     }
 
@@ -334,8 +410,8 @@ impl TestLog {
         self.add_service_projects(device, hosts, None, sessions, ops, expires_at)
     }
 
-    /// [`TestLog::add_service`] with a `projects` scope (`h1.<kid>.<hash>`
-    /// entries, §R9.6).
+    /// [`TestLog::add_service`] with a `projects` scope (project ids,
+    /// designs/projects.md §7).
     pub fn add_service_projects(
         &mut self,
         device: &str,
@@ -556,6 +632,39 @@ impl TestLog {
         seal_copy(&keys, &host_key, &rotation, &custodian, &[epoch as u8; 32]).expect("a copy")
     }
 
+    /// The lock statement `counter` of host `host_id` (designs/credentials.md
+    /// "Unlock"), signed now by the native member `signer`: whatever the
+    /// counter before it was, and whether or not it is a manager.
+    pub fn host_lock(
+        &self,
+        signer: &str,
+        host_id: &str,
+        counter: u64,
+        (locked, auto): (bool, bool),
+    ) -> atem_client::account_key::SignedStatement {
+        use atem_client::KeyProvider;
+        let lock = atem_client::credentials::HostLock {
+            account: self.account.clone(),
+            signer: signer.into(),
+            host_id: host_id.into(),
+            counter,
+            locked,
+            auto,
+            time: now_wall(),
+        };
+        let signed = self
+            .keys
+            .sign(&auth(signer), &lock.signing_input())
+            .unwrap();
+        // Low S, as a manager's app sends it.
+        let signature = p256::ecdsa::Signature::from_slice(&signed).unwrap();
+        let signature = signature.normalize_s().unwrap_or(signature);
+        atem_client::account_key::SignedStatement {
+            signature: signature.to_bytes().to_vec(),
+            statement: lock.encode(),
+        }
+    }
+
     /// Every entry, wire form.
     pub fn wire(&self) -> Vec<Value> {
         self.entries.iter().map(|e| e.object().to_json()).collect()
@@ -652,7 +761,7 @@ impl TestLog {
 
     /// A service `svc-big-<n>` whose entry's body is as near the 4,096-byte
     /// bound as its scope gets: sixteen 128-character hosts, then project
-    /// hashes, then session ids, each added while the body stays within it
+    /// ids, then session ids, each added while the body stays within it
     /// (more than 4,000 bytes).
     pub fn near_max_service(&self, head: Head, n: usize) -> Value {
         use atem_client::membership::ServiceScope;
@@ -661,7 +770,7 @@ impl TestLog {
             .map(|j| format!("{:x<128}", format!("h{n}-{j}-")))
             .collect();
         let fits = |scope: &ServiceScope| self.service_body(head, &id, scope);
-        let project = |k: usize| format!("h1.0a0b0c0d.{:064x}", n * 100 + k);
+        let project = |k: usize| format!("0a0b0c0d-0000-4000-8000-{:012x}", n * 100 + k);
         let session = |k: usize| {
             let digits = format!("{:012}", n * 100 + k);
             let base32: String = digits
@@ -694,6 +803,42 @@ impl TestLog {
         );
         body
     }
+}
+
+/// The host a `verifyReveal`'s `data` names: its `host_channel_pub` and its
+/// `machine` (designs/credentials.md, "The machine proof"), which Astation
+/// copies unchanged into the `add_host` it signs. `host_id` and
+/// `host_trust_gen` are the `verifyCommit`'s.
+pub fn revealed_host(
+    reveal: &Value,
+    host_id: &str,
+    host_trust_gen: u64,
+) -> Result<HostRecord, String> {
+    use atem_client::encoding::b64u_decode;
+    let host_pub = reveal["host_channel_pub"]
+        .as_str()
+        .and_then(|p| b64u_decode(p).ok())
+        .ok_or("host_channel_pub")?;
+    let machine = &reveal["machine"];
+    let key = || PublicKey::from_json(&machine["key"]).map_err(|e| format!("machine: {e}"));
+    let machine = match machine["kind"].as_str() {
+        Some("secure_enclave") => Machine::SecureEnclave { key: key()? },
+        Some("tpm2") => Machine::Tpm2 { key: key()? },
+        Some("fingerprint") => Machine::Fingerprint {
+            value: Hash32::from_hex(machine["value"].as_str().unwrap_or_default())
+                .map_err(|e| format!("machine: {e}"))?,
+        },
+        _ => return Err("no machine".into()),
+    };
+    if reveal["machine"] != machine.to_json() {
+        return Err("another form of machine".into());
+    }
+    Ok(HostRecord {
+        host_id: host_id.into(),
+        host_trust_gen,
+        host_key: PublicKey::new(Alg::Ed25519, &host_pub).map_err(|e| e.to_string())?,
+        machine: Some(machine),
+    })
 }
 
 /// Astation's checks of a `verifyReveal`'s `host_enc_key` (host-work-v1
@@ -760,19 +905,13 @@ pub fn reveal_host_enc_key(
     Ok((enc_pub, enc_sig))
 }
 
-/// `b64u` of a host channel key's public half.
-pub fn host_pub_b64u(seed: &[u8; 32]) -> String {
-    b64u(&ed_pub(seed))
-}
-
-/// The device-list entries of the delegated host-work design, for a list
-/// where `host_id` is a current host at `host_trust_gen` whose `host_key` is
-/// the Ed25519 key of `host_seed`, each valid after the one before it: an
-/// `add_host` of `other_host` (a project lists at least two hosts), then one
-/// of each new action: `project_set` (twice) and `project_remove` (II.2.2),
-/// `host_sender_revoke` and `host_sender_readmit` of `host_id` (II.3.1) and
-/// its `host_enc_key` (II.4.1, the `enc_sig` signed with `host_seed`).
-pub fn delegated_actions(
+/// The device-list entries about projects and a host's encryption key,
+/// for a list where `host_id` is a current host at `host_trust_gen` whose
+/// `host_key` is the Ed25519 key of `host_seed`, each valid after the one
+/// before it: an `add_host` of `other_host`, a `project_set` (twice: made,
+/// then changed) and a `project_remove` (designs/projects.md §2), and the
+/// host's `host_enc_key` (the `enc_sig` signed with `host_seed`).
+pub fn project_actions(
     account: &str,
     genesis: &Hash32,
     host_id: &str,
@@ -783,8 +922,7 @@ pub fn delegated_actions(
 ) -> Vec<Action> {
     use atem_client::KeyProvider;
     use atem_client::membership::{
-        ProjectOp, host_enc_key, host_sender_readmit, host_sender_revoke, project_remove,
-        project_set, sign_host_enc_key,
+        Project, host_enc_key, project_remove, project_set, sign_host_enc_key,
     };
     let mut keys = SoftwareKeys::new();
     let host_key = KeyId::new("host key");
@@ -802,7 +940,14 @@ pub fn delegated_actions(
         enc_key.as_32().unwrap(),
     )
     .unwrap();
-    let hosts = [host_id, other_host];
+    let demo = |messaging: bool| Project {
+        id: project_id("demo"),
+        name: "Demo".into(),
+        address: "demo".into(),
+        hosts: vec![host_id.into(), other_host.into()],
+        messaging,
+        repos_hash: None,
+    };
     vec![
         Action::AddHost {
             host: HostRecord {
@@ -810,25 +955,12 @@ pub fn delegated_actions(
                 host_trust_gen: 1,
                 host_key: PublicKey::new(Alg::Ed25519, &ed_pub(&secret("other host seed")))
                     .unwrap(),
+                machine: None,
             },
         },
-        project_set(
-            "demo",
-            hosts,
-            [ProjectOp::Launch, ProjectOp::Message],
-            signed_at,
-        )
-        .unwrap(),
-        project_set(
-            "demo",
-            hosts,
-            [ProjectOp::Message, ProjectOp::Notify, ProjectOp::Prompt],
-            signed_at,
-        )
-        .unwrap(),
-        project_remove("demo", signed_at).unwrap(),
-        host_sender_revoke(host_id, true, signed_at).unwrap(),
-        host_sender_readmit(host_id, signed_at).unwrap(),
+        project_set(demo(false), signed_at).unwrap(),
+        project_set(demo(true), signed_at).unwrap(),
+        project_remove(&project_id("demo"), signed_at).unwrap(),
         host_enc_key(
             host_id,
             host_trust_gen,

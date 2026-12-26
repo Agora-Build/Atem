@@ -1,15 +1,13 @@
 # Agent sign-in modes and models
 
-**Status: being implemented** (owner decision, Astation #327, 2026-12-12).
-The runtime serves §1 to §5, apart from §4's sign-in of a session that turns
-out signed out and its restart with `--resume` (not implemented). The
-`credentials` mode is built for Claude Code (#236 item 5) and for Codex
-(owner decision 2026-12-20, #236 7903606597; Atem's check report, #236
-7904065698); its contract and Atem's readings:
-[e2e-encryption.md](e2e-encryption.md) "The `credentials` launch mode".
-Extends [agent-hosting.md](agent-hosting.md) §2 and §5,
+How an agent signs in to its provider, and which model it runs. It extends
+[agent-hosting.md](agent-hosting.md) §2 and §5,
 [host-work v1](protocol/atem-host-work-v1.md) and
-[session v1](protocol/atem-session-v1.md).
+[session v1](protocol/atem-session-v1.md). The `credentials` mode's contract is
+in [e2e-encryption.md](e2e-encryption.md), "The `credentials` launch mode".
+
+**Not implemented:** the sign-in of a session that turns out signed out, and its
+restart with `--resume` (§4).
 
 A launched agent authenticates to its provider in exactly one way, which
 the person launching chooses from what the profile approves. Nothing falls
@@ -19,16 +17,16 @@ per profile, a list a launch may pick from, and a switch after launch.
 
 | Mode | Where authentication comes from |
 |---|---|
-| `env` | The profile's environment: `env_file`, then the runtime's own environment, as before this design |
+| `env` | The profile's environment: `env_file`, then the runtime's own environment |
 | `oauth` | The provider CLI's own browser sign-in on the host: for Claude a Claude subscription, an Anthropic Console account or SSO; for Codex a ChatGPT sign-in. If it is signed out, the sign-in link goes to Astation |
 | `none` | Atem doesn't handle sign-in. The agent runs Claude or Codex exactly as the host has it set up: an existing login, Bedrock, Vertex AI, Microsoft Foundry, or a key in the CLI's own settings. The person running the host takes care of it |
-| `credentials` | The account's provider key from Atem Credentials (the workspace's project scope, then global): Claude Code's Anthropic credential, Codex's OpenAI key (`OPENAI_API_KEY`). It goes through a per-session key proxy on the host: the agent never holds it |
+| `credentials` | The account's provider key from Atem Credentials (the session's scopes in order: its repo, its project, this host, then `global`): Claude Code's Anthropic credential, Codex's OpenAI key (`OPENAI_API_KEY`). It goes through a per-session key proxy on the host: the agent never holds it |
 
 ## 1. Profile fields (`runtime.toml`)
 
 | Field | Rule |
 |---|---|
-| `auth` | Optional list of 1–4 distinct modes from `env`, `oauth`, `none` and `credentials`. The first is the default. A `codex` profile listing `credentials` whose `args` pass an argument that mode refuses (§2, `codex_args`) doesn't load, naming it. Absent: the same as `["none"]`, which is the behavior from before this design |
+| `auth` | Optional list of 1–4 distinct modes from `env`, `oauth`, `none` and `credentials`. The first is the default. A `codex` profile listing `credentials` whose `args` pass an argument that mode refuses (§2, `codex_args`) is skipped, the problem naming it. Absent: the same as `["none"]` |
 | `model` | Optional model name, the default at launch. Must be in `models` when `models` is set |
 | `models` | Optional list of 1–32 distinct model names a launch may pick and a session may switch to. With `model` set and `models` absent, the list is `[model]` |
 
@@ -37,8 +35,7 @@ With `model` or `models` set, `args` may not choose a model itself:
 `--model`, `--model=…`, and for Codex `-m` and `-m…`, are refused, and so
 are they in the arguments the agent gets first from its environment
 (`CLAUDE_CLI_ARGS`, `CODEX_CLI_ARGS`, when the profile approves them: the
-environment is refused when it is built, at a launch and by `atem runtime
-check`, naming the variable). Other arguments can still choose a model, and
+environment is refused when it is built, at a launch, naming the variable). Other arguments can still choose a model, and
 Atem doesn't look inside them: Codex's `-c model=…` (or a `model` in its
 `config.toml`). The descriptor's `model` is then what Atem asked for, not
 what runs.
@@ -51,19 +48,17 @@ approval hooks) before any other argument. Claude Code takes one
 without chat and approvals) or be ignored; Atem merges no settings files.
 So, in every mode:
 - a `claude` profile whose `args` pass `--settings` or `--settings=…`
-  doesn't load: `Config::validate`'s error names the profile and the field
-  and says why, and `atem runtime check` and `atem status`'s `Agent
-  hosting:` line show it as any load error (use `model`/`models`,
-  `env_file` or Claude Code's user settings instead);
+  is skipped: the problem names the profile and the field and says why,
+  and `atem status` shows it on a `runtime.toml:` line as any problem of
+  the file (use `model`/`models`, `env_file` or Claude Code's user
+  settings instead);
 - a Claude Code launch whose arguments pass one anyway (the agent's
   environment's `CLAUDE_CLI_ARGS`: a profile's environment, or a local
   launch's) is
   refused before its spawn: a remote, delegated or on-message launch with
   `settings_args` (its report `refused` with the code, the launch `failed`
   with a detail), a local `atem agent launch claude --settings …` with a
-  message, no worker started. `atem runtime check` flags a Claude
-  profile's `CLAUDE_CLI_ARGS` (from `env_file` or its approved names)
-  passing one, as it flags a model flag there, with the launch's own text.
+  message, no worker started.
 
 `settings_key` stays for a key found in Claude Code's settings (§2).
 
@@ -72,13 +67,11 @@ its key proxy with a model provider of its own, given last with `-c`, and
 `--no-daemon`. Arguments that could replace that provider, route around
 it or run Codex as anything but its interactive TUI are refused in that
 mode only (`-c` is how a user picks Codex's settings in the others): a
-`codex` profile listing `credentials` whose `args` pass one doesn't load,
+`codex` profile listing `credentials` whose `args` pass one is skipped,
 and a Codex `credentials` launch whose arguments pass one anyway (the
 agent's environment's `CODEX_CLI_ARGS`) is refused before its spawn with
 `codex_args` (its report `refused` with the code, the launch `failed` with
-a detail); `atem runtime check` flags such a profile's `CODEX_CLI_ARGS`
-with the launch's text, never the value, as it does Claude Code's
-`CLAUDE_CLI_ARGS` passing `--settings`.
+a detail).
 
 These fields are launch settings, under the profile `revision` rule of
 [agent-hosting.md](agent-hosting.md) §2 ("Reloads"): raise `revision` when
@@ -173,7 +166,7 @@ Then:
 
 **`credentials`** (Claude Code) takes the same keys as `env`, under the same
 names. Only the source and the delivery differ: the key comes from the
-account's Atem Credentials (the workspace's project scope, then global)
+account's Atem Credentials (the session's scopes in order: its repo, its project, this host, then `global`)
 instead of the host, and it reaches the agent through a per-session local
 proxy instead of its environment. As for `oauth`, the provider key names are
 removed from the agent's environment and the settings check runs (a key, a
@@ -470,15 +463,13 @@ waits for the one under way to end (its report shows `opening`, nothing of
 the other sign-in), then runs its own. The login is killed once no launch
 waits on it.
 
-Only a launch with no channel behind it fails at once when it finds an
-`oauth` CLI signed out: a local launch, a launch on message through a local
-route, and a host sender's launch on message. It fails `sign_in_failed`,
+Only a launch with no channel behind it, a local one, fails at once when it
+finds an `oauth` CLI signed out. It fails `sign_in_failed`,
 `detail` "the agent's CLI is signed out: sign in on the host (`claude auth
 login` / `codex login`) and launch again"; no login starts that nobody could
 see. (`atem agent launch` takes no profile, so no mode applies to it.) Every
 launch that came over a channel signs in: a native member's, a service's or a
-browser's, a delegated sender's included (a native member's or covered
-service's `host_launch` on a host running `host.delegated`).
+browser's.
 
 A launch waiting on its sign-in is bound to its principal, not the channel it
 came on: it outlives that channel closing (a phone backgrounded mid
@@ -593,7 +584,7 @@ seen.
 
 ## 6. What managers see
 
-`atem runtime check` adds each profile's modes and models. Astation shows
+Astation shows
 the mode picker and model picker on its launch sheet (only with more than one
 choice), the report after launch, the sign-in card while `signing_in`, and a
 model chip in the chat header for a session with `models`.

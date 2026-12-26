@@ -74,6 +74,9 @@ pub enum ClientMsg {
         env: LaunchEnv,
         rows: u16,
         cols: u16,
+        /// The project it names, by address (`atem agent launch --project`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
     },
     /// → `attached` (a restore snapshot), then `output`
     Attach {
@@ -117,36 +120,25 @@ pub enum ClientMsg {
     MessageSend {
         request: super::collab::SendRequest,
     },
+    /// A page of this host's activity list after the number `after`, the
+    /// asking session's items alone from inside one → `message_items`
+    MessageList {
+        after: u64,
+    },
     MessageReply {
         request: super::collab::ReplyRequest,
     },
-    /// The sending agent (or, outside any session, the owner) completes a
-    /// local task. → `message_completed`
-    MessageComplete {
-        task_id: String,
-    },
+    /// `id`: an item's id, or a start of it.
     MessageStatus {
-        message_id: Option<String>,
+        id: String,
     },
-    MessageCancel {
-        task_id: String,
+    /// A person's decision about an item (`atem message cancel`, `resume`,
+    /// `done`).
+    MessageDecide {
+        id: String,
+        decision: super::delegated::decisions::Decision,
     },
-    MessageDirectory {
-        selector: Option<String>,
-    },
-    /// The owner's view of the delegated tasks whose outcome is unknown and
-    /// unresolved (`atem task list --unknown`; host-work-v1 §11.6 "On the
-    /// host"). From the owner's terminal only. → `task_list`
-    TaskList {
-        unknown: bool,
-    },
-    /// The owner resolves a delegated task of unknown outcome on this host
-    /// (`atem task resolve`; its `resolved.by` is `local`). From the owner's
-    /// terminal only. → `task_resolved`
-    TaskResolve {
-        task_id: String,
-        resolution: LocalResolution,
-    },
+    MessageDirectory,
     Stop {
         session_id: String,
     },
@@ -157,6 +149,22 @@ pub enum ClientMsg {
     /// session's worker drops its credential at once (designs/agent-auth.md
     /// §2). → `notice` `Credentials dropped`
     CredLock,
+    /// This host's newest lock statement, as a read's `GET device` brought
+    /// it: judged, kept and followed as one over a channel. → `notice`
+    /// `Lock statement judged`, once it is
+    HostLock {
+        lock: crate::memory::statements::SignedWire,
+    },
+    /// Where the caller's credentials are looked up from (`atem cred`):
+    /// which session it is in, by its verified process ancestry. → `caller`
+    Caller,
+    /// The managers are asked for access to `reference`
+    /// (designs/credentials.md "Requests"), for the caller's session or a
+    /// terminal. → `cred_requested`
+    CredRequest {
+        reference: String,
+        why: String,
+    },
     /// → `status`: the Astation link, the session attachment, the journal
     /// and the sessions (`atem status`, `atem --version`; read-only).
     Status,
@@ -169,8 +177,6 @@ pub enum ClientMsg {
     AstationOp {
         request_id: String,
         kind: OpKind,
-        #[serde(default)]
-        options: OpOptions,
     },
     /// The answer to an `ask`.
     Answer {
@@ -180,93 +186,38 @@ pub enum ClientMsg {
     },
 }
 
-/// How `atem task resolve` settles a task (step 4's open question 2): as
-/// `failed`, with the owner's detail or, without one, `resolved as failed on
-/// the host`; or as `done`, with one context snapshot the runtime captures
-/// and publishes as `atem message reply` does (`--memory ID` or `--vault
-/// ID:ENTRY@VERSION`), and no free text.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum LocalResolution {
-    Failed {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        detail: Option<String>,
-    },
-    Done {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        memory: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        vault: Option<String>,
-    },
-}
-
-/// One unresolved outcome as `atem task list --unknown` shows it: the task,
-/// its session, its sender, why its outcome is unknown and when it became
-/// so (the host's wall clock, Unix ms).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UnknownTask {
-    pub task_id: String,
-    pub session_id: String,
-    pub sender: String,
-    pub reason: String,
-    pub at_ms: u64,
-}
-
 /// The Astation operations a client may ask the runtime to run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OpKind {
-    /// First pairing (`atem pair`).
+    /// `atem pair`, by the profile's state: pair and verify, or verify an
+    /// existing pairing.
     Pair,
-    /// `atem pair verify`.
-    PairVerify,
+    /// `atem cred unlock`, or the unlock a credential read needs: in an agent
+    /// session for that session only, else for the whole host
+    /// (designs/credentials.md "Unlock").
     CredUnlock,
-    CredProjects,
 }
 
 impl OpKind {
     pub fn as_str(self) -> &'static str {
         match self {
             OpKind::Pair => "pair",
-            OpKind::PairVerify => "pair_verify",
             OpKind::CredUnlock => "cred_unlock",
-            OpKind::CredProjects => "cred_projects",
         }
     }
 }
 
-/// An operation's options.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OpOptions {
-    /// `cred_projects`: the client's working directory (its Git project).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cwd: Option<PathBuf>,
-    /// Run only for the owner at a terminal outside any agent session (the
-    /// check `atem task` gets: `owner_only`): `atem cred get`'s unlock
-    /// (e2e-encryption.md "Commands", #236 review M10). Same-user: a
-    /// correctness guard, not a security boundary.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub owner_only: bool,
-}
-
-/// What a client answered: `yes`/`no` (yes_no), `text`, or why it couldn't
-/// (`no_terminal`: nothing to ask on; `unanswered`: the terminal closed).
+/// What a client answered to an `ask` (a yes-or-no question): `yes`, `no`, or
+/// why it couldn't (`no_terminal`: nothing to ask on; `unanswered`: the
+/// terminal closed).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "text", rename_all = "snake_case")]
 pub enum AnswerValue {
     Yes,
     No,
-    Text(String),
     NoTerminal(String),
     Unanswered(String),
-}
-
-/// How an `ask` is answered.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AskKind {
-    YesNo,
-    Text,
 }
 
 /// How a `print` is shown.
@@ -275,7 +226,6 @@ pub enum AskKind {
 pub enum PrintLevel {
     Info,
     Warn,
-    Error,
 }
 
 impl ClientMsg {
@@ -292,16 +242,17 @@ impl ClientMsg {
             ClientMsg::ApprovalsAnswered { .. } => "approvals_answered",
             ClientMsg::List => "list",
             ClientMsg::MessageSend { .. } => "message_send",
+            ClientMsg::MessageList { .. } => "message_list",
             ClientMsg::MessageReply { .. } => "message_reply",
-            ClientMsg::MessageComplete { .. } => "message_complete",
             ClientMsg::MessageStatus { .. } => "message_status",
-            ClientMsg::MessageCancel { .. } => "message_cancel",
-            ClientMsg::MessageDirectory { .. } => "message_directory",
-            ClientMsg::TaskList { .. } => "task_list",
-            ClientMsg::TaskResolve { .. } => "task_resolve",
+            ClientMsg::MessageDecide { .. } => "message_decide",
+            ClientMsg::MessageDirectory => "message_directory",
             ClientMsg::Stop { .. } => "stop",
             ClientMsg::Reload => "reload",
             ClientMsg::CredLock => "cred_lock",
+            ClientMsg::HostLock { .. } => "host_lock",
+            ClientMsg::Caller => "caller",
+            ClientMsg::CredRequest { .. } => "cred_request",
             ClientMsg::Status => "status",
             ClientMsg::Restart => "restart",
             ClientMsg::AstationOp { .. } => "astation_op",
@@ -353,7 +304,8 @@ pub struct SessionSummary {
     /// The process generation: changes with every process (terminal-v1's
     /// generation).
     pub generation: String,
-    /// The atem build of the session's worker (its `hello`), when it says.
+    /// The atem build of the session's worker (its `hello`), while it has
+    /// one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_build: Option<String>,
 }
@@ -476,22 +428,21 @@ pub struct RuntimeStatus {
     /// doesn't read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feeds: Option<String>,
-    /// The delegated tasks' line (host-work-v1 §11.6 "On the host"): only
-    /// on a host with a pinned device list, or while a delegated task is
-    /// open or an outcome unresolved.
+    /// The tasks' line (host-work-v1 §11.6 "On the host"): only
+    /// on a host with a pinned device list, or while a task is
+    /// open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub delegated: Option<DelegatedStatus>,
+    pub tasks: Option<TasksStatus>,
     /// The created workspaces' line (designs/agent-workspaces.md §3,
     /// "Lifecycle"; `HostBridge::workspaces_status`): only with hosting on
     /// and a created workspace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspaces: Option<WorkspacesStatus>,
     /// Unlock custody's line (e2e-encryption.md "Unlock custody (#234)";
-    /// the custody plan's row 9, `HostBridge::custody_status`): only while
-    /// custody runs (a pinned list; every build since the cutover):
-    /// custody pending until the first rotation completes (Astation's item
-    /// 7, #234 7777373284), who holds the key, a rotation under way, what
-    /// one waits for, an alarm, no custodian.
+    /// `HostBridge::custody_status`): only while custody runs (on a host
+    /// with a pinned list): custody pending until the first rotation
+    /// completes (Astation's item 7, #234 7777373284), who holds the key, a
+    /// rotation under way, what one waits for, an alarm, no custodian.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custody: Option<String>,
     /// Unlock custody's progress as the rotation driver last read the cred
@@ -499,11 +450,51 @@ pub struct RuntimeStatus {
     /// pair` waits for (the custody plan's row 12, ruling O7).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custody_progress: Option<CustodyProgress>,
+    /// Since when and why the keys are locked, while they are and a list is
+    /// pinned (`HostBridge::locked_status`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locked: Option<LockedStatus>,
     /// K rotation v2's `Memory key:` line (`HostBridge::keys_status`):
     /// only while a list is pinned; the account's current key and what this
     /// host waits for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keys: Option<String>,
+    /// The projects this host is in (`HostBridge::projects_status`,
+    /// designs/projects.md §3, §4): each by address, with its repos or why
+    /// it has none here; only while a list is pinned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projects: Option<String>,
+    /// `runtime.toml` as the runtime uses it (`HostBridge::
+    /// host_config_status`): the folders in use and what its last read
+    /// skipped; none before its first read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_config: Option<HostConfigStatus>,
+}
+
+/// Since when and why this host's keys are locked, as its native members
+/// read it (session-v1 R9.17).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LockedStatus {
+    /// Ms on the host's clock.
+    pub since: u64,
+    /// `CredCause`'s word.
+    pub cause: String,
+    /// The manager whose statement locked them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+}
+
+/// What `atem status`'s `Folders:` and `runtime.toml:` lines show.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostConfigStatus {
+    /// The folders agents may start under: `runtime.toml`'s `folders` that
+    /// passed their checks on disk, as written there.
+    #[serde(default)]
+    pub folders: Vec<String>,
+    /// What of the file isn't in use, and why (never a value that could
+    /// be a secret).
+    #[serde(default)]
+    pub problems: Vec<String>,
 }
 
 /// Unlock custody's progress (`RuntimeStatus::custody_progress`).
@@ -527,11 +518,12 @@ impl CustodyProgress {
     }
 }
 
-/// What `atem status`'s `Delegated:` line shows.
+/// What `atem status`'s `Tasks:` line shows.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DelegatedStatus {
-    /// Delegated tasks of unknown outcome nobody resolved yet.
-    pub unresolved: u32,
+pub struct TasksStatus {
+    /// Tasks Paused with their turn over: each waits for a decision
+    /// (designs/messages-and-tasks.md §9).
+    pub undecided: u32,
 }
 
 /// What `atem status`'s `Workspaces:` line shows, as the runtime last read
@@ -546,29 +538,6 @@ pub struct WorkspacesStatus {
     /// Those idle past `idle_days` and safe to remove: due at the next
     /// daily expiry.
     pub expiring: u32,
-}
-
-/// `atem message cancel` or `complete` of a task on another host (host
-/// senders): its host and what became of the stop.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RemoteStop {
-    pub host: String,
-    pub outcome: StopOutcome,
-}
-
-/// What became of a stop of a task on another host.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StopOutcome {
-    /// Sealed and committed now; put until the host's status shows it.
-    Sent,
-    /// A `complete` of a task the host's status doesn't show awaiting its
-    /// result yet: held, sent once a status does.
-    Queued,
-    /// An earlier one of the task still stands (held or sent): nothing new.
-    Pending,
-    /// The host's status already shows its effect: nothing sent.
-    Done,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -589,10 +558,8 @@ pub enum RuntimeMsg {
         /// could not start), if they are.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         host_error: Option<String>,
-        /// The worker protocol its workers speak (`None`: a runtime from
-        /// before the field, which speaks worker protocol 1).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        worker_protocol: Option<u32>,
+        /// The worker protocol its workers speak.
+        worker_protocol: u32,
         /// Its r9 device list (`device_list` follows on every change).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         device_list: Option<DeviceListStatus>,
@@ -627,14 +594,20 @@ pub enum RuntimeMsg {
     Sessions {
         sessions: Vec<SessionSummary>,
     },
+    /// The item a send, or a reply to a session's message, made; `left_out`:
+    /// the project's hosts it doesn't go to, for they have no encryption key.
     MessageSent {
-        message_id: String,
-        /// The hosts a `project:` fan-out skipped, each `<host>: <why>`
-        /// (host senders).
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        skipped: Vec<String>,
+        id: String,
+        left_out: Vec<String>,
     },
-    /// The task's one reply as recorded: `publishing`, `submitted`, or
+    /// `message_list`'s answer; `host_id` is this host's, `session` the asking
+    /// session, if one asked.
+    MessageItems {
+        host_id: String,
+        session: Option<String>,
+        page: atem_client::session::items::Activity,
+    },
+    /// The item's one reply as recorded: `publishing`, `submitted`, or
     /// `refused` (`detail` says why; a corrected reply replaces it).
     MessageReplied {
         task_id: String,
@@ -642,38 +615,16 @@ pub enum RuntimeMsg {
         state: super::collab::results::ReplyState,
         detail: String,
     },
-    MessageCompleted {
-        task_id: String,
-        /// A task on another host (host senders, behind the debug-only
-        /// hook): its host, and what became of the `complete`.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        remote: Option<RemoteStop>,
-    },
     MessageStatus {
-        messages: Vec<super::collab::MessageView>,
+        item: super::collab::ItemView,
     },
-    MessageCancelled {
-        task_id: String,
-        /// A task on another host: its host, and what became of the
-        /// `cancel`.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        remote: Option<RemoteStop>,
+    /// The item as the decision left it: decided, or still what it was until
+    /// its turn has stopped, or its host says so.
+    MessageDecided {
+        item: super::collab::ItemView,
     },
     MessageDirectory {
-        rows: Vec<super::collab::DirectoryRow>,
-    },
-    /// The unresolved outcomes, in the host's order.
-    TaskList {
-        tasks: Vec<UnknownTask>,
-    },
-    /// The task as resolved (committed before this is sent): `failed` or
-    /// `completed`, its detail, and who resolved it (`local`, or the first
-    /// resolver when the same resolution came before).
-    TaskResolved {
-        task_id: String,
-        state: String,
-        detail: String,
-        by: String,
+        directory: super::collab::Directory,
     },
     Detached {
         session_id: String,
@@ -694,6 +645,16 @@ pub enum RuntimeMsg {
     Astation {
         connected: bool,
     },
+    /// The answer to `caller`: its session with the repo key of its
+    /// workspace, when this host is in a live project that holds it, and the
+    /// id of its project, or `untold`, why those two can't be told yet, and
+    /// what the owner denied it; nothing for a caller in no session.
+    Caller(crate::runtime::session_project::Caller),
+    /// The answer to `cred_request`: the open request; none when the owner
+    /// denied the caller's session one for the same reference.
+    CredRequested {
+        request_id: Option<String>,
+    },
     /// The answer to `status`.
     Status {
         status: RuntimeStatus,
@@ -709,11 +670,11 @@ pub enum RuntimeMsg {
         level: PrintLevel,
         text: String,
     },
-    /// A question of the operation `request_id`, answered with `answer`.
+    /// A yes-or-no question of the operation `request_id`, answered with
+    /// `answer`.
     Ask {
         request_id: String,
         question_id: u64,
-        kind: AskKind,
         text: String,
     },
     /// The operation `request_id` ended.
@@ -928,6 +889,7 @@ mod tests {
                 env: LaunchEnv(vec![("PATH".into(), "/bin".into())]),
                 rows: 24,
                 cols: 80,
+                project: None,
             },
             ClientMsg::Attach {
                 session_id: "ses-abcdefghijkl".into(),
@@ -955,18 +917,24 @@ mod tests {
             },
             ClientMsg::Reload,
             ClientMsg::CredLock,
-            ClientMsg::AstationOp {
-                request_id: "r".into(),
-                kind: OpKind::PairVerify,
-                options: OpOptions::default(),
+            ClientMsg::HostLock {
+                lock: crate::memory::statements::SignedWire {
+                    statement: "YQ==".into(),
+                    signature: "Yg==".into(),
+                },
+            },
+            ClientMsg::Caller,
+            ClientMsg::CredRequest {
+                reference: "FISH_AUDIO_DEMO_KEY".into(),
+                why: "Run the audio test".into(),
             },
             ClientMsg::AstationOp {
                 request_id: "r".into(),
-                kind: OpKind::CredProjects,
-                options: OpOptions {
-                    cwd: Some("/w".into()),
-                    owner_only: true,
-                },
+                kind: OpKind::Pair,
+            },
+            ClientMsg::AstationOp {
+                request_id: "r".into(),
+                kind: OpKind::CredUnlock,
             },
             ClientMsg::Answer {
                 request_id: "r".into(),
@@ -998,7 +966,7 @@ mod tests {
                 pid: 7,
                 astation: true,
                 host_error: Some("remote sessions disabled: x".into()),
-                worker_protocol: Some(1),
+                worker_protocol: 1,
                 device_list: None,
             },
             RuntimeMsg::Launched { session: summary() },
@@ -1030,6 +998,27 @@ mod tests {
             },
             RuntimeMsg::Session { session: summary() },
             RuntimeMsg::Astation { connected: false },
+            RuntimeMsg::Caller(Default::default()),
+            RuntimeMsg::Caller(crate::runtime::session_project::Caller::in_session(
+                "ses-abcdefghijkl",
+                Ok(crate::runtime::session_project::Place {
+                    session: None,
+                    repo: Some("github.com/agora-build/atem".into()),
+                    project: None,
+                }),
+            )),
+            RuntimeMsg::Caller(crate::runtime::session_project::Caller::in_session(
+                "ses-abcdefghijkl",
+                Err("why".into()),
+            )),
+            RuntimeMsg::Caller(crate::runtime::session_project::Caller {
+                denied: vec!["FISH_AUDIO_DEMO_KEY".into()],
+                ..Default::default()
+            }),
+            RuntimeMsg::CredRequested { request_id: None },
+            RuntimeMsg::CredRequested {
+                request_id: Some("3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3".into()),
+            },
             RuntimeMsg::Notice { text: "n".into() },
             RuntimeMsg::Print {
                 request_id: "r".into(),
@@ -1039,7 +1028,6 @@ mod tests {
             RuntimeMsg::Ask {
                 request_id: "r".into(),
                 question_id: 1,
-                kind: AskKind::YesNo,
                 text: "q".into(),
             },
             RuntimeMsg::Done {
@@ -1134,6 +1122,7 @@ mod tests {
             env: LaunchEnv(env),
             rows: 24,
             cols: 80,
+            project: None,
         };
         let many = (0..513).map(|i| (format!("K{i}"), "v".into())).collect();
         assert!(decode_client(&encode_client(&launch(many))).is_err());
@@ -1148,6 +1137,7 @@ mod tests {
             env: LaunchEnv::default(),
             rows: 24,
             cols: 80,
+            project: None,
         };
         assert!(decode_client(&encode_client(&args)).is_err());
     }
@@ -1161,6 +1151,7 @@ mod tests {
             env: LaunchEnv(vec![("ANTHROPIC_API_KEY".into(), "sk-secret".into())]),
             rows: 24,
             cols: 80,
+            project: None,
         };
         let debug = format!("{message:?}");
         assert!(

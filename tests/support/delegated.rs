@@ -1,7 +1,7 @@
 //! What the delegated host-work binary tests share (`delegated_binary`,
 //! `control_feed_binary`, `native_mail_binary`): an encrypted r9 client of
 //! the host ([`Dev`]), its tasks and how the host's store holds them, the
-//! fake agent's turns, and the `runtime.toml` that turns agent hosting on.
+//! fake agent's turns, and the host's `runtime.toml`.
 //! The host's ids are the test's ([`HostIds`]); its rig names its profile
 //! and fake agent ([`HostRig`]).
 
@@ -64,32 +64,22 @@ pub trait HostRig {
     }
 }
 
-/// `runtime.toml` with agent hosting on: `home`'s parent its workspace
-/// root, the profile `backend` (the fake Claude, its environment from
-/// `env_file`; its launches name `home`, `home_workspace`) and its route of
-/// the same name (any workspace), both for `principals`.
-pub fn hosting_toml(home: &Path, env_file: &Path, principals: &[String]) -> String {
-    let principals = format!("{principals:?}");
+/// The host's `runtime.toml`: `home`'s parent its folder, the profile
+/// `backend` (the fake Claude, its environment from `env_file`; its
+/// launches name `home`, `home_workspace`).
+pub fn hosting_toml(home: &Path, env_file: &Path) -> String {
     format!(
         r#"
-version = 2
-enabled = true
-{workspaces}
+{folders}
 [[profiles]]
 id = "backend"
 revision = 1
 label = "Backend"
 provider = "claude"
-principals = {principals}
 env_names = ["CLAUDE_CLI_BIN", "FAKE_DIR"]
 env_file = {env_file:?}
-[[routes]]
-id = "backend"
-revision = 1
-profile_id = "backend"
-principals = {principals}
 "#,
-        workspaces = super::workspaces_toml(home),
+        folders = super::folders_toml(home),
         env_file = env_file.to_str().unwrap()
     )
 }
@@ -341,24 +331,21 @@ pub fn task(ids: HostIds, launch: &Value, text: &str, ms: u64) -> Value {
     task_until(ids, launch, text, r9log::host_now().wall_ms + ms)
 }
 
-/// `work_enqueue` of `task` on the route `backend`.
+/// `work_enqueue` of `task`.
 pub fn enqueue_data(ids: HostIds, task: &Value) -> Value {
-    json!({"op":"work_enqueue","host":ids.json(),"route_id":"backend","route_revision":1,
-        "task":task})
+    json!({"op":"work_enqueue","host":ids.json(),"task":task})
 }
 
-/// `dev` enqueues `task`: the reply's `work`.
+/// `dev` enqueues `task`: the reply's `item`.
 pub fn enqueue(dev: &mut Dev, r: &mut Router, task: &Value) -> Value {
     let reply = dev.request(r, enqueue_data(dev.ids, task));
-    assert!(reply["result"]["work"].is_object(), "{reply}");
-    reply["result"]["work"].clone()
+    assert!(reply["result"]["item"].is_object(), "{reply}");
+    reply["result"]["item"].clone()
 }
 
 /// The host-work store (`runtime/host-work.sqlite`).
 pub fn host_db(rig: &impl HostRig) -> rusqlite::Connection {
-    let db = rusqlite::Connection::open(rig.config_dir().join("runtime/host-work.sqlite")).unwrap();
-    db.busy_timeout(Duration::from_secs(5)).unwrap();
-    db
+    super::open_store(&rig.config_dir().join("runtime/host-work.sqlite")).expect("the store")
 }
 
 /// Task `tid`'s record as `runtime/host-work.sqlite` stores it.
@@ -373,23 +360,36 @@ pub fn record(rig: &impl HostRig, tid: &Value) -> Value {
     serde_json::from_str(&record).unwrap()
 }
 
-/// Task `tid`'s status as stored (whatever its sender may read).
+/// Task `tid`'s status as stored (whatever its sender may read): its
+/// `status`, its `reason` (`""`: none) and its `n`.
 pub fn stored(rig: &impl HostRig, tid: &Value) -> Value {
-    record(rig, tid)["status"].clone()
+    host_db(rig)
+        .query_row(
+            "SELECT status,reason,n FROM work WHERE id=?1",
+            [tid.as_str().unwrap()],
+            |r| {
+                let reason: Option<String> = r.get(1)?;
+                Ok(
+                    json!({"status": r.get::<_, String>(0)?, "reason": reason.unwrap_or_default(),
+                    "n": r.get::<_, u64>(2)?}),
+                )
+            },
+        )
+        .unwrap()
 }
 
-/// Waits until task `tid` is stored in `state`, with `detail`.
+/// Waits until task `tid` is stored in `status`, with `reason` (`""`: none).
 #[track_caller]
-pub fn wait_stored(rig: &impl HostRig, tid: &Value, state: &str, detail: &str) {
+pub fn wait_stored(rig: &impl HostRig, tid: &Value, status: &str, reason: &str) {
     let deadline = Instant::now() + WAIT;
     loop {
-        let status = stored(rig, tid);
-        if status["state"] == state && status["detail"] == detail {
+        let now = stored(rig, tid);
+        if now["status"] == status && now["reason"] == reason {
             return;
         }
         assert!(
             Instant::now() < deadline,
-            "expected {state} ({detail}): {status}"
+            "expected {status} ({reason}): {now}"
         );
         std::thread::sleep(Duration::from_millis(40));
     }
@@ -399,7 +399,7 @@ pub fn wait_stored(rig: &impl HostRig, tid: &Value, state: &str, detail: &str) {
 pub fn attempts(rig: &impl HostRig, tid: &Value) -> Vec<(String, Option<String>)> {
     let db = host_db(rig);
     let mut q = db
-        .prepare(r#"SELECT attempt_id,"end" FROM attempts WHERE task_id=?1 ORDER BY n"#)
+        .prepare(r#"SELECT attempt_id,"end" FROM attempts WHERE task_id=?1 ORDER BY rowid"#)
         .unwrap();
     q.query_map([tid.as_str().unwrap()], |r| Ok((r.get(0)?, r.get(1)?)))
         .unwrap()
@@ -417,12 +417,11 @@ pub fn input(rig: &impl HostRig) -> String {
 #[track_caller]
 pub fn in_turn(rig: &impl HostRig, tid: &Value, text: &str) {
     within("the task's prompt", || input(rig).contains(text));
-    wait_stored(rig, tid, "submitted", "in the agent's turn");
+    wait_stored(rig, tid, "working", "");
 }
 
-/// The rig's agent ends its turn: task `tid` completes with its answer (a
-/// `work_enqueue` task, designs/task-results.md §1.4), or awaits its
-/// result (a message's task).
+/// The rig's agent ends its turn: task `tid` completes with its answer
+/// (designs/messages-and-tasks.md §8).
 #[track_caller]
 pub fn complete_turn(rig: &impl HostRig, tid: &Value) {
     complete_turn_with(
@@ -442,7 +441,7 @@ pub fn complete_turn_with(rig: &impl HostRig, tid: &Value, content: &Value) {
     let deadline = Instant::now() + WAIT;
     loop {
         let status = stored(rig, tid);
-        if status["state"] == "awaiting_result" || status["state"] == "completed" {
+        if status["status"] == "completed" {
             return;
         }
         assert!(Instant::now() < deadline, "the turn never ended: {status}");
@@ -464,34 +463,26 @@ pub fn escs(rig: &impl HostRig) -> usize {
     text.matches('\x1b').count() - text.matches("\x1b[").count()
 }
 
-/// One interrupt intent as `runtime/host-work.sqlite` stores it.
-#[derive(Debug)]
+/// One stop of an attempt as `runtime/host-work.sqlite` stores it.
+#[derive(Debug, PartialEq, Eq)]
 pub struct Intent {
     pub attempt_id: String,
-    pub reason: String,
-    /// A revocation's record id (none for a deadline).
-    pub revocation: Option<String>,
     pub done: bool,
-    pub delivered_turn: Option<String>,
 }
 
-/// Task `tid`'s interrupt intents, oldest first (none before the table
-/// exists).
+/// Task `tid`'s stops, oldest first. Why the task ends by one is its
+/// record's `ending` ([`ending`]).
 pub fn intents(rig: &impl HostRig, tid: &Value) -> Vec<Intent> {
     let db = host_db(rig);
-    let Ok(mut q) = db.prepare(
-        "SELECT attempt_id,reason,revocation,done_ms IS NOT NULL,delivered_turn FROM intents
-        WHERE task_id=?1 ORDER BY rowid",
-    ) else {
-        return Vec::new();
-    };
+    let mut q = db
+        .prepare(
+            "SELECT attempt_id,done_ms IS NOT NULL FROM intents WHERE task_id=?1 ORDER BY rowid",
+        )
+        .unwrap();
     q.query_map([tid.as_str().unwrap()], |r| {
         Ok(Intent {
             attempt_id: r.get(0)?,
-            reason: r.get(1)?,
-            revocation: r.get(2)?,
-            done: r.get(3)?,
-            delivered_turn: r.get(4)?,
+            done: r.get(1)?,
         })
     })
     .unwrap()
@@ -499,13 +490,20 @@ pub fn intents(rig: &impl HostRig, tid: &Value) -> Vec<Intent> {
     .collect()
 }
 
-/// Every interrupt intent of the store, as (task, reason) in order: what a
-/// page that applies nothing must leave as it was.
+/// Why task `tid` is Cancelled once its attempt has stopped (`""`: nothing
+/// ends it).
+pub fn ending(rig: &impl HostRig, tid: &Value) -> String {
+    let record = record(rig, tid);
+    record["ending"].as_str().unwrap_or_default().to_string()
+}
+
+/// Every stop of the store, as (task, attempt) in order: what a page that
+/// applies nothing must leave as it was.
 pub fn all_intents(rig: &impl HostRig) -> Vec<(String, String)> {
     let db = host_db(rig);
-    let Ok(mut q) = db.prepare("SELECT task_id,reason FROM intents ORDER BY rowid") else {
-        return Vec::new();
-    };
+    let mut q = db
+        .prepare("SELECT task_id,attempt_id FROM intents ORDER BY rowid")
+        .unwrap();
     q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
         .unwrap()
         .map(Result::unwrap)

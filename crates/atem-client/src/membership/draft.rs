@@ -8,7 +8,9 @@ use crate::encoding::Hash32;
 use crate::provider::{KeyId, KeyProvider};
 use crate::signed::SignedObject;
 
-use super::entry::{Action, HostRecord, KBackupRecord, KitMode, Member, MemberKind, Scope};
+use super::entry::{
+    Action, HostRecord, KBackupRecord, KitMode, Machine, Member, MemberKind, Scope,
+};
 use super::{Entry, Invalid, Membership};
 
 impl Scope {
@@ -62,11 +64,28 @@ impl KBackupRecord {
 
 impl HostRecord {
     pub fn to_json(&self) -> Value {
-        json!({
+        let mut host = json!({
             "host_id": self.host_id,
             "host_trust_gen": self.host_trust_gen,
             "host_key": self.host_key.to_json(),
-        })
+        });
+        if let Some(machine) = &self.machine {
+            host["machine"] = machine.to_json();
+        }
+        host
+    }
+}
+
+impl Machine {
+    pub fn to_json(&self) -> Value {
+        match self {
+            Machine::SecureEnclave { key } | Machine::Tpm2 { key } => {
+                json!({"kind": self.kind(), "key": key.to_json()})
+            }
+            Machine::Fingerprint { value } => {
+                json!({"kind": self.kind(), "value": value.to_hex()})
+            }
+        }
     }
 }
 
@@ -105,12 +124,7 @@ impl Action {
             }
             Action::KBackup(record) => json!({"k_backup": record.to_json()}),
             Action::ProjectSet { project } => json!({"project": project.to_json()}),
-            Action::ProjectRemove { name } => json!({"name": name}),
-            Action::HostSenderRevoke {
-                host_id,
-                interrupt_running,
-            } => json!({"host_id": host_id, "interrupt_running": interrupt_running}),
-            Action::HostSenderReadmit { host_id } => json!({"host_id": host_id}),
+            Action::ProjectRemove { project_id } => json!({"project_id": project_id}),
             Action::HostEncKey {
                 host_id,
                 host_trust_gen,
@@ -202,7 +216,7 @@ pub fn sign_entry_cosigned(
 }
 
 /// The action as the verifier parses it, for the typed builders (services,
-/// projects, host senders, host encryption keys): drafted on a placeholder chain position
+/// projects, host encryption keys): drafted on a placeholder chain position
 /// (account, `seq`, hashes and signer don't affect the action's own rules)
 /// at `signed_at` (a service's expiry bound counts from it), then
 /// [`check_body`].

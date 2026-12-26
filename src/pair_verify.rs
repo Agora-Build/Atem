@@ -1,4 +1,4 @@
-//! `atem pair` and `atem pair verify` device verification: the safety-code confirmation (read from
+//! `atem pair`'s device verification: the safety-code confirmation (read from
 //! the terminal, never from stdin) and what happens when verification fails
 //! (the pending pin is dropped and Astation is told, unless it cancelled).
 
@@ -41,7 +41,6 @@ pub(crate) trait Terminal: Read + Write {
     fn discard_pending(&mut self);
 }
 
-#[cfg(unix)]
 impl Terminal for std::fs::File {
     fn discard_pending(&mut self) {
         use std::os::unix::io::AsRawFd;
@@ -70,7 +69,7 @@ pub(crate) fn ask_yes_no<T: Terminal>(terminal: &mut T, prompt: &str) -> CodeAns
         {
             return CodeAnswer::Unanswered(format!("couldn't write to the terminal ({error})"));
         }
-        match read_line(terminal) {
+        match read_line(terminal, MAX_LINE) {
             Ok(None) => {
                 return CodeAnswer::Unanswered(
                     "the terminal closed before you answered".to_string(),
@@ -91,8 +90,9 @@ pub(crate) fn ask_yes_no<T: Terminal>(terminal: &mut T, prompt: &str) -> CodeAns
     }
 }
 
-/// One line, read a byte at a time (no read-ahead). `None` at end of input.
-fn read_line<R: Read>(input: &mut R) -> io::Result<Option<String>> {
+/// One line, read a byte at a time (no read-ahead), cut at `max` bytes.
+/// `None` at end of input.
+pub(crate) fn read_line<R: Read>(input: &mut R, max: usize) -> io::Result<Option<String>> {
     let mut line = Vec::new();
     let mut byte = [0u8; 1];
     loop {
@@ -101,7 +101,7 @@ fn read_line<R: Read>(input: &mut R) -> io::Result<Option<String>> {
             Ok(0) => break,
             Ok(_) if byte[0] == b'\n' => break,
             Ok(_) => {
-                if line.len() < MAX_LINE {
+                if line.len() < max {
                     line.push(byte[0]);
                 }
             }
@@ -126,7 +126,6 @@ pub(crate) fn confirm_with<T: Terminal>(
 /// Asks `prompt` on the controlling terminal (`/dev/tty`), never stdin: an
 /// answer piped in (`yes | atem pair`) or typed ahead is not a person
 /// comparing the codes.
-#[cfg(unix)]
 pub(crate) fn prompt_yes_no(prompt: &str) -> CodeAnswer {
     confirm_with(
         || {
@@ -140,7 +139,6 @@ pub(crate) fn prompt_yes_no(prompt: &str) -> CodeAnswer {
 }
 
 /// Reads one line of text from the controlling terminal (`/dev/tty`).
-#[cfg(unix)]
 pub(crate) fn prompt_text(prompt: &str) -> Result<String, CodeAnswer> {
     let mut terminal = std::fs::OpenOptions::new()
         .read(true)
@@ -154,7 +152,7 @@ pub(crate) fn prompt_text(prompt: &str) -> Result<String, CodeAnswer> {
         .map_err(|error| {
             CodeAnswer::Unanswered(format!("couldn't write to the terminal ({error})"))
         })?;
-    match read_line(&mut terminal) {
+    match read_line(&mut terminal, MAX_LINE) {
         Ok(Some(line)) => Ok(line.trim().to_string()),
         Ok(None) => Err(CodeAnswer::Unanswered(
             "the terminal closed before you answered".to_string(),
@@ -163,41 +161,6 @@ pub(crate) fn prompt_text(prompt: &str) -> Result<String, CodeAnswer> {
             "couldn't read your answer from the terminal ({error})"
         ))),
     }
-}
-
-/// atem ships for Linux and macOS only; elsewhere the answer comes from stdin.
-#[cfg(not(unix))]
-pub(crate) fn prompt_text(prompt: &str) -> Result<String, CodeAnswer> {
-    print!("{prompt}");
-    let _ = io::stdout().flush();
-    let mut line = String::new();
-    io::stdin()
-        .read_line(&mut line)
-        .map_err(|error| CodeAnswer::Unanswered(error.to_string()))?;
-    Ok(line.trim().to_string())
-}
-
-/// atem ships for Linux and macOS only; elsewhere the answer comes from stdin.
-#[cfg(not(unix))]
-pub(crate) fn prompt_yes_no(prompt: &str) -> CodeAnswer {
-    struct Console;
-    impl Read for Console {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            io::stdin().read(buf)
-        }
-    }
-    impl Write for Console {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            io::stdout().write(buf)
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            io::stdout().flush()
-        }
-    }
-    impl Terminal for Console {
-        fn discard_pending(&mut self) {}
-    }
-    confirm_with(|| Ok(Console), prompt)
 }
 
 /// A device verification that failed after Astation was shown the code.
@@ -259,7 +222,7 @@ pub(crate) fn code_failure(answer: CodeAnswer) -> Option<VerifyFailure> {
         CodeAnswer::NoTerminal(detail) => Some(VerifyFailure::local(
             "no terminal to compare the code",
             anyhow!(
-                "Device verification needs a terminal to compare the safety code ({detail}); run `atem pair verify` in an interactive terminal."
+                "Device verification needs a terminal to compare the safety code ({detail}); run `atem pair` in an interactive terminal."
             ),
         )),
     }
@@ -336,7 +299,7 @@ pub(crate) fn verify_keys_account(
         None | Some(serde_json::Value::Null) => Err(VerifyFailure::local(
             "Atem needs the account in verifyKeys (account_id)",
             anyhow!(
-                "This Astation doesn't name the account in its keys yet (verifyKeys.account_id). Update Astation, then run `atem pair verify`."
+                "This Astation doesn't name the account in its keys yet (verifyKeys.account_id). Update Astation, then run `atem pair`."
             ),
         )),
         Some(serde_json::Value::String(account))
@@ -427,6 +390,9 @@ pub(crate) struct HostPinning<'a> {
     /// The host encryption key this ceremony made, recorded and revealed
     /// (host-work-v1 §11.5): kept as `pairing/host_enc_key` with the pin.
     pub enc_key: &'a crate::session_protocol::r9::host_enc::CeremonyKey,
+    /// What this ceremony revealed of this machine; its Secure Enclave key's
+    /// blob is kept as `pairing/enclave_key` with the pin.
+    pub machine: &'a crate::machine_proof::Registered,
 }
 
 /// Applies Astation's `deviceVerified` only while the pairing the
@@ -436,10 +402,11 @@ pub(crate) struct HostPinning<'a> {
 /// than `verifyKeys` did is refused (host-work-v1 §11.5). Then the device
 /// list it carries is verified (r9 §R9.2: the whole chain, this host's
 /// `add_host` signed by the verified Astation, a genesis never frozen here;
-/// ending at that `add_host` or at the revealed key's `host_enc_key` right
-/// after it) and pinned with the host channel key and the ceremony's
-/// encryption key; then `complete_verification`; if that fails, the pin is
-/// taken back. `agent` must not be a `BoundAgent` (the lock is already held).
+/// carrying the revealed `machine`, ending at that `add_host` or at the
+/// revealed key's `host_enc_key` right after it) and pinned with the host
+/// channel key and the ceremony's other keys; then `complete_verification`;
+/// if that fails, the pin is taken back. `agent` must not be a `BoundAgent`
+/// (the lock is already held).
 /// With the outcome, when the pinned list holds this host's own `add_host`
 /// behind the account's pending recovery (#234 item 2), when that recovery
 /// takes effect on this host's clock (wall ms, an estimate).
@@ -487,6 +454,7 @@ pub(crate) fn apply_device_verified(
             host_pub,
             enc_pub: *host.enc_key.enc_pub(),
             enc_sig: *host.enc_key.enc_sig(),
+            machine: &host.machine.machine,
         };
         let now = host_now();
         let log = pin::verify_pairing_log(reply.membership.as_ref(), &inputs, pairing, &now)
@@ -504,6 +472,7 @@ pub(crate) fn apply_device_verified(
             host_trust_gen,
             host.host_seed,
             host.enc_key,
+            host.machine.enclave_key.as_deref(),
         )
         .map_err(|e| anyhow!("couldn't pin the device list: {e}"))?;
         crate::memory::verification::crash_point(paths, "after_pin");
@@ -585,14 +554,14 @@ pub(crate) async fn abandon_verification(
     failure.error
 }
 
-/// What `atem pair` and `atem pair verify` end with when the verification
-/// failed. True for both: `atem pair` saved the pairing before it verified,
-/// and `atem pair verify` only runs on a pairing that exists. The reason is
-/// the warning line printed just before it.
-pub(crate) const PAIRED_NOT_VERIFIED: &str = "Paired, but this device isn't verified yet. Fix the problem above, then run 'atem pair verify'.";
+/// What `atem pair` ends with when the verification failed. True on both
+/// its paths: a first pairing saved the pairing before it verified, and the
+/// verification of an existing pairing only runs on one that exists. The
+/// reason is the warning line printed just before it.
+pub(crate) const PAIRED_NOT_VERIFIED: &str = "Paired, but this device isn't verified yet. Fix the problem above, then run 'atem pair' again.";
 
-/// `atem pair` after the pairing was saved, and `atem pair verify`: a failed
-/// verification shows its reason (one warning line), then ends the command
+/// `atem pair` after the pairing was saved, on a first pairing or an
+/// existing one: a failed verification shows its reason (one warning line), then ends the command
 /// with `failed` (`PAIRED_NOT_VERIFIED`), so the exit status is nonzero and
 /// the last line says what is and isn't done. The pairing stays saved
 /// either way.
@@ -814,7 +783,7 @@ mod tests {
         );
         let message = failure.error().to_string();
         assert!(message.contains("needs a terminal"), "{message}");
-        assert!(message.contains("run `atem pair verify` in an interactive terminal"));
+        assert!(message.contains("run `atem pair` in an interactive terminal"));
     }
 
     #[test]
@@ -836,7 +805,6 @@ mod tests {
 
     /// A real pseudo-terminal: a `y` typed before the prompt is flushed from
     /// the kernel's input queue; the `n` typed after the prompt answers.
-    #[cfg(unix)]
     #[test]
     fn a_real_terminal_discards_keys_typed_before_the_prompt() {
         let pair = crate::pty_open::open(24, 80).expect("openpty");
@@ -984,8 +952,8 @@ mod tests {
         assert!(server.await.unwrap().is_empty());
     }
 
-    /// `atem pair` (the pairing was just saved) and `atem pair verify` (it
-    /// already existed) both end here: one warning line with the reason, then
+    /// `atem pair` on a first pairing (the pairing was just saved) and on an
+    /// existing one both end here: one warning line with the reason, then
     /// an error that says the pairing stands and the device isn't verified.
     #[test]
     fn pair_fails_after_a_failed_verification() {
@@ -1010,7 +978,7 @@ mod tests {
         assert_eq!(error.to_string(), PAIRED_NOT_VERIFIED);
         assert_eq!(
             error.to_string(),
-            "Paired, but this device isn't verified yet. Fix the problem above, then run 'atem pair verify'."
+            "Paired, but this device isn't verified yet. Fix the problem above, then run 'atem pair' again."
         );
         // The last line must not read as if pairing failed.
         assert!(
@@ -1056,6 +1024,7 @@ mod tests {
                 },
             )
             .unwrap();
+            let machine = crate::machine_proof::register(&src.paths.pairing);
             let before = crate::status::tests::snapshot(dir.path());
             let reply = DeviceVerifiedReply {
                 device_verified: wire(),
@@ -1077,6 +1046,7 @@ mod tests {
                 host_seed: &[9; 32],
                 account_id: "acct",
                 enc_key: &enc_key,
+                machine: &machine,
             };
             let error = apply_device_verified(
                 &capture,

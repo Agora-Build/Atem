@@ -18,7 +18,7 @@
 mod support;
 
 use atem_client::connect::Identity;
-use atem_client::control::{AckResult, ControlAck, ControlAction, ToStation};
+use atem_client::control::{ControlAck, ControlAction, ToStation};
 use atem_client::membership::ServiceScope;
 use serde_json::{Value, json};
 use std::cell::Cell;
@@ -49,8 +49,8 @@ const HOUR: u64 = 3_600_000;
 const TEXT: &str = "service suspended: account disabled at Agora.Build";
 /// What `atem status` shows of it.
 const SHOWN: &str = "service suspended: account disabled at Agora.Build";
-const GATE_CLOSED: &str = "revocations not yet checked";
-const BEHIND: &str = "waiting for an earlier task on this session";
+/// What `atem status` says of the control feeds while the gate is closed.
+const UNCHECKED: &str = "revocations not yet checked";
 /// The connect loop's retry after a failed or suspended connect.
 const RETRY: Duration = Duration::from_secs(30);
 const IDS: HostIds = HostIds {
@@ -107,14 +107,9 @@ impl Rig {
             &env_file,
             &json!({"CLAUDE_CLI_BIN": bin, "FAKE_DIR": fake}).to_string(),
         );
-        let principals = [
-            format!("member:{MAC}"),
-            format!("member:{PHONE}"),
-            format!("service:{SVC}"),
-        ];
         private(
             &sandbox.config().join("runtime.toml"),
-            &hosting_toml(&sandbox.home, &env_file, &principals),
+            &hosting_toml(&sandbox.home, &env_file),
         );
         // The relay's challenge at connect is the Station's: the fake
         // Station verifies the proof and answers the verdict.
@@ -376,7 +371,7 @@ impl Rig {
             "mailbox_cursor",
             "mailbox_dones",
             "mail_outbox",
-            "remote_deliveries",
+            "item_envelopes",
         ] {
             let found: i64 = db
                 .query_row(
@@ -431,7 +426,7 @@ impl Rig {
             "mailbox_cursor": rows("SELECT * FROM mailbox_cursor"),
             "mailbox_dones": rows("SELECT * FROM mailbox_dones"),
             "mail_outbox": rows("SELECT * FROM mail_outbox"),
-            "remote_deliveries": rows("SELECT * FROM remote_deliveries"),
+            "item_envelopes": rows("SELECT * FROM item_envelopes"),
         })
     }
 }
@@ -458,9 +453,7 @@ fn hex(bytes: Vec<u8>) -> String {
 
 /// Whether `ack` carries a result for `record_id`.
 fn names(ack: &ControlAck, record_id: &str) -> bool {
-    ack.results
-        .iter()
-        .any(|r| matches!(r, AckResult::Record { record_id: id, .. } if id == record_id))
+    ack.results.iter().any(|r| r.record_id == record_id)
 }
 
 /// III.5 on a routed host (B-1, B-2, B-3 and the re-enabling): the Station
@@ -492,7 +485,7 @@ fn a_suspended_routed_host_keeps_its_state_retries_and_resumes_once_restored() {
         enqueue(&mut svc, &mut r, t);
     }
     in_turn(&rig, &first["task_id"], "SUSPENDED_FIRST");
-    wait_stored(&rig, &second["task_id"], "blocked", BEHIND);
+    wait_stored(&rig, &second["task_id"], "delivered", "agent working");
     rig.within("the cover's ack", || rig.acks_naming(&cover) == 1);
     let cursor = rig.dump()["station"]["feed"]["synced"]["cursor"].clone();
     let kept = rig.kept();
@@ -508,11 +501,11 @@ fn a_suspended_routed_host_keeps_its_state_retries_and_resumes_once_restored() {
     rig.status_line("Relay:", &format!("not connected ({SHOWN}; retrying)"));
     rig.status_line(
         "Control feeds:",
-        &format!("{GATE_CLOSED} ({}: {SHOWN}; retrying)", rig.origin()),
+        &format!("{UNCHECKED} ({}: {SHOWN}; retrying)", rig.origin()),
     );
     // The running turn goes on; nothing was cancelled.
-    assert_eq!(stored(&rig, &first["task_id"])["state"], "submitted");
-    assert_eq!(stored(&rig, &second["task_id"])["state"], "blocked");
+    assert_eq!(stored(&rig, &first["task_id"])["status"], "working");
+    assert_eq!(stored(&rig, &second["task_id"])["status"], "delivered");
     // The service's channel is gone (its router close, or the link's loss
     // right after it: a_router_close_for_a_suspended_service_fences_only_its_channel).
     rig.within("the channels closed", || rig.dump()["channels"] == 0);
@@ -548,7 +541,7 @@ fn a_suspended_routed_host_keeps_its_state_retries_and_resumes_once_restored() {
 
     // The turn ends: the next task waits behind the closed gate.
     complete_turn(&rig, &first["task_id"]);
-    wait_stored(&rig, &second["task_id"], "blocked", GATE_CLOSED);
+    wait_stored(&rig, &second["task_id"], "delivered", "host not ready");
     never_ran(&rig, &second["task_id"], "SUSPENDED_SECOND");
 
     // Service returns: routed on the next attempt, the gate's full sync.
@@ -613,10 +606,13 @@ fn the_host_shows_the_text_drops_the_link_after_10_s_and_retries() {
         dropped >= Duration::from_secs(9) && dropped < Duration::from_secs(25),
         "dropped after {dropped:?}"
     );
-    assert!(
+    // The runtime prints the line, then closes the socket; the line reaches
+    // runtime.log through the log's time-prefix process, so it may land
+    // after the relay saw the close.
+    rig.within("the drop's runtime.log line", || {
         rig.runtime_log()
             .contains("didn't close this host's link within 10 s of its service_suspended")
-    );
+    });
     rig.status_line("Relay:", &format!("not connected ({SHOWN}; retrying)"));
     // The next connect: 30 s after the drop, refused at its proof.
     let refused = rig.next_link(old);
@@ -629,7 +625,7 @@ fn the_host_shows_the_text_drops_the_link_after_10_s_and_retries() {
         matches!(rig.relay_event(Duration::from_millis(100)), Some(RelayEvent::Closed(n)) if n == refused)
     });
     rig.status_line("Relay:", &format!("not connected ({SHOWN}; retrying)"));
-    rig.status_line("Control feeds:", GATE_CLOSED);
+    rig.status_line("Control feeds:", UNCHECKED);
     assert_eq!(rig.kept(), kept, "no trust or state change");
     rig.station().restore();
     let link = rig.next_link(refused);
@@ -652,6 +648,17 @@ fn a_router_close_for_a_suspended_service_fences_only_its_channel() {
     std::thread::sleep(Duration::from_millis(1_100));
     let mac = Identity::native(MAC, auth(MAC));
     let mut mac_channel = r.connect("mac-1", &rig.log, HOST, &mac).unwrap();
+    // The state dump (debug builds only) is written at the end of the pass
+    // that welcomed the Mac; its welcome can reach this test before that.
+    // A release build writes none: the snapshot's dump parts are null
+    // before and after.
+    if cfg!(debug_assertions) {
+        rig.within("the Mac's principal in the state dump", || {
+            rig.dump()["membership"]["control_gen"]
+                .get(format!("member:{MAC}"))
+                .is_some()
+        });
+    }
     let kept = rig.kept();
     r.send_raw(
         json!({"type": "channel", "event": "close", "channel": "ph-1",

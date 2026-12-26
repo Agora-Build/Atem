@@ -180,7 +180,7 @@ fn profile(dir: &Path, verified: bool) {
     if verified {
         let entry = json!({
             "device_id": DEVICE, "data_account": ACCOUNT, "sign_gen": 1,
-            "astation_sign_pub": "", "astation_enc_pub": "", "recovery_sign_pub": "",
+            "astation_sign_pub": "", "recovery_sign_pub": "",
             "device_pub": "", "device_sign_pub": "", "unlock_auth_pub": "",
             "safety_code": "", "epoch_floor": 0, "account_state": null, "account_epoch": 0,
         });
@@ -241,8 +241,7 @@ impl Peer {
 
     /// Records a message from the link. Over a channel, the router's
     /// envelope is replaced in `seen` by the session-family messages inside
-    /// it, as the r8 link carried them (a `close` by `{"type":"channel_closed"}`),
-    /// so a test reads the same values either way; everything else stays.
+    /// it (a `close` by `{"type":"channel_closed"}`); everything else stays.
     /// `seen` is only ever appended to: `ChannelPeer`'s read positions are
     /// used for the handshake alone.
     fn receive(&mut self, message: Value) {
@@ -339,9 +338,8 @@ impl Peer {
         }
     }
 
-    /// The session: an r9 channel opened for `who` on a pinned runtime, its
-    /// `welcome` as the r8 link's JSON was. The link itself carries none
-    /// (every host refuses an r8 `hello`).
+    /// The session: an r9 channel opened for `who` on a pinned runtime; its
+    /// `welcome` as JSON. The link itself carries none.
     async fn hello(&mut self) -> Value {
         let log = self
             .pinned
@@ -350,6 +348,16 @@ impl Peer {
         let welcome = self.open_channel(&log).await;
         self.pinned = Some(log);
         welcome
+    }
+
+    /// The runtime serves its link: a frame for a channel it doesn't hold
+    /// is closed `unknown_channel` (§R9.7a).
+    async fn served(&mut self) {
+        let handle = format!("ghost-{}", uuid::Uuid::new_v4());
+        let frame = json!({"type": "channel", "event": "frame", "channel": handle, "frame": {}});
+        self.to_atem.send(frame.to_string()).unwrap();
+        let at = self.wait_from(0, |v| v["channel"] == handle.as_str()).await;
+        assert_eq!(self.seen[at]["reason"], "unknown_channel");
     }
 
     async fn open_channel(&mut self, log: &TestLog) -> Value {
@@ -496,7 +504,7 @@ impl Runtime {
     /// `start(true)` on a profile with a pinned device list (the Mac with
     /// `control, manage, view`, plus this host): `Peer::hello` opens an r9
     /// channel on it, so a test reaches the session host as a native
-    /// member does, and the runtime refuses r8 as every pinned host does.
+    /// member does.
     pub(in crate::runtime) async fn start_pinned() -> Self {
         Self::start_pinned_with(|_| {}).await
     }
@@ -666,6 +674,7 @@ impl Runtime {
                 ]),
                 rows: 24,
                 cols: 80,
+                project: None,
             })
             .await
             .unwrap();
@@ -1461,49 +1470,6 @@ fn open_with_before_is_refused_and_the_conversation_goes_on() {
 }
 
 #[test]
-fn legacy_mark_assignment_cannot_inject_local_origin_input() {
-    local(async {
-        let mut rt = Runtime::start(true).await;
-        let mut client = rt.client().await;
-        let project = rt.dir.path().join("project");
-        std::fs::create_dir_all(project.join(".chisel/tasks")).unwrap();
-        std::fs::write(
-            project.join(".chisel/tasks/t1.json"),
-            json!({"title":"must not execute"}).to_string(),
-        )
-        .unwrap();
-        let agent = script(
-            rt.dir.path(),
-            "recorder",
-            "stty -echo\nprintf 'READY\\r\\n'\nsleep 1\nexec cat >> typed.txt",
-        );
-        let typed = project.join("typed.txt");
-        let session = rt
-            .launch(&mut client, "claude", &agent, Some(&project))
-            .await;
-        // The refusal is the link's own: no attachment is needed.
-        rt.peer
-            .send(json!({"type":"markTaskAssignment","data":{"taskId":"t1","receivedAtMs":0}}));
-        let result = rt.peer.wait(|v| v["type"] == "markTaskResult").await;
-        assert_eq!(result["data"]["success"], false);
-        assert!(
-            result["data"]["message"]
-                .as_str()
-                .unwrap()
-                .contains("message_publish")
-        );
-        rt.peer.drain(Duration::from_millis(250)).await;
-        assert!(
-            !std::fs::read_to_string(&typed)
-                .unwrap_or_default()
-                .contains("must not execute")
-        );
-        let _ = session;
-        rt.shutdown().await;
-    });
-}
-
-#[test]
 fn a_stop_submission_completes_when_the_agent_exits() {
     local(async {
         let mut rt = Runtime::start_pinned().await;
@@ -1559,6 +1525,7 @@ async fn session_running(dir: &Path, agent: &Path) -> crate::runtime::broker::Br
         chat_root: dir.join("chat"),
     });
     let request = SpawnRequest {
+        project_id: None,
         model: None,
         models: Vec::new(),
         session_id: crate::session::SessionId::new(),
@@ -1826,11 +1793,6 @@ fn a_new_identity_on_the_link_still_moves_the_host() {
         })
         .await
         .unwrap_or_else(|_| panic!("the link's identity never moved the host: epoch {}", read()));
-        // The link itself still gets no session.
-        let id = rt.peer.request("hello", json!({"revision": 8}));
-        let refused = rt.peer.reply(&id).await;
-        assert_eq!(refused["code"], "unsupported_version", "{refused}");
-        assert_eq!(refused["revision"], 9, "{refused}");
         // Nothing moves it again while the link stays.
         rt.peer.drain(Duration::from_millis(300)).await;
         assert_eq!(read().trim(), "2");
@@ -1899,6 +1861,7 @@ fn interrupts_write_esc_only_while_a_turn_is_known_to_run() {
                 ]),
                 rows: 24,
                 cols: 80,
+                project: None,
             })
             .await
             .unwrap();
@@ -1963,92 +1926,18 @@ fn interrupts_write_esc_only_while_a_turn_is_known_to_run() {
     });
 }
 
-/// Every host refuses an r8 `hello` on its link (session-v1 "No r8
-/// admission"): one with no device list answers the link as a pinned host
-/// does (`a_pinned_hosts_link_answers_without_a_session`), the `hello`'s
-/// detail naming the missing pin, and runtime.log said why at the start.
-#[test]
-fn an_unpinned_host_refuses_r8_and_names_the_missing_pin() {
-    use super::R8_REFUSED_NO_PIN;
-    local(async {
-        super::NO_LIST_SAID.with(|said| said.set(0));
-        let mut rt = Runtime::start(true).await;
-        let peer = &mut rt.peer;
-        let sent = [
-            peer.request("hello", json!({"revision": 8})),
-            peer.request("hello", json!({"revision": 9})),
-            peer.request("hello", json!({})),
-            peer.request("list", json!({})),
-        ];
-        // A hello (any revision, or none): `unsupported_version`, revision 9,
-        // and why: no device list.
-        for (n, id) in sent[..3].iter().enumerate() {
-            let r = peer.reply(id).await;
-            assert_eq!(
-                (r["op"].as_str(), r["code"].as_str()),
-                (Some("error"), Some("unsupported_version")),
-                "hello {n}: {r}"
-            );
-            assert_eq!(r["revision"], 9, "hello {n}: {r}");
-            assert_eq!(r["detail"], R8_REFUSED_NO_PIN, "hello {n}: {r}");
-            assert_eq!(r["re"], id.as_str());
-        }
-        // A `list` before any hello: the same code, no revision or detail.
-        let r = peer.reply(&sent[3]).await;
-        assert_eq!(
-            (r["op"].as_str(), r["code"].as_str()),
-            (Some("error"), Some("unsupported_version")),
-            "list: {r}"
-        );
-        assert!(
-            r.get("revision").is_none() && r.get("detail").is_none(),
-            "list: {r}"
-        );
-        assert_eq!(r["re"], sent[3].as_str());
-        // A terminal `subscribe` and a chat `open`: a session `error`
-        // `unsupported_version`, nothing more, in the order sent.
-        peer.send(json!({"type": "terminal", "data": {
-            "v": 1, "op": "subscribe", "terminal_id": "ses-aaaaaaaaaaaa"}}));
-        peer.send(json!({"type": "agentChat", "data": {
-            "v": 1, "op": "open", "conversationId": "c1", "agentId": "ses-aaaaaaaaaaaa"}}));
-        let from = peer.seen.len();
-        peer.drain(Duration::from_millis(800)).await;
-        let later: Vec<&Value> = peer.seen[from..].iter().collect();
-        assert_eq!(later.len(), 2, "{later:#?}");
-        for r in later {
-            assert_eq!(r["type"], "session", "{r}");
-            let d = &r["data"];
-            assert_eq!(
-                (d["op"].as_str(), d["code"].as_str()),
-                (Some("error"), Some("unsupported_version")),
-                "{r}"
-            );
-            for absent in ["re", "revision", "detail"] {
-                assert!(d.get(absent).is_none(), "{absent} in {r}");
-            }
-        }
-        // runtime.log: the start line, once.
-        assert_eq!(super::NO_LIST_SAID.with(std::cell::Cell::get), 1);
-        rt.shutdown().await;
-    });
-}
-
 /// runtime.log says why a paired host serves no remote session: once when
-/// the runtime starts with no device list (not again at every pass or
-/// refused `hello`), never on a host with a list, once more when that list
+/// the runtime starts with no device list (not again at every pass), never
+/// on a host with a list, once more when that list
 /// goes away while the host is still paired, and never on a host that isn't
-/// paired (`atem pair verify` would answer "Not paired").
+/// paired (`atem pair` comes first).
 #[test]
 fn the_runtime_says_why_once_at_start() {
-    use super::R8_REFUSED;
     let said = || super::NO_LIST_SAID.with(std::cell::Cell::get);
     local(async {
         super::NO_LIST_SAID.with(|n| n.set(0));
         let mut rt = Runtime::start(true).await;
-        for _ in 0..3 {
-            let id = rt.peer.request("hello", json!({"revision": 8}));
-            rt.peer.reply(&id).await;
-        }
+        rt.peer.served().await;
         rt.peer.drain(Duration::from_millis(500)).await;
         assert_eq!(said(), 1, "once at start");
         rt.shutdown().await;
@@ -2056,8 +1945,7 @@ fn the_runtime_says_why_once_at_start() {
     local(async {
         super::NO_LIST_SAID.with(|n| n.set(0));
         let mut rt = Runtime::start_pinned().await;
-        let id = rt.peer.request("hello", json!({"revision": 8}));
-        assert_eq!(rt.peer.reply(&id).await["detail"], R8_REFUSED);
+        rt.peer.served().await;
         assert_eq!(said(), 0, "a host with a list");
         // The list goes away, the pairing stays: its files removed as
         // `atem unpair` removes them (the runtime journal's mirror of its
@@ -2072,9 +1960,9 @@ fn the_runtime_says_why_once_at_start() {
         })
         .await
         .expect("the list went away unsaid");
-        // Unlock custody's Station link (every build since the cutover)
-        // loses its identity with the list: the link reconnects (§11.4 "An
-        // identity change"), which this sandbox never does.
+        // The Station link loses its identity with the list: the link
+        // reconnects (§11.4 "An identity change"), which this sandbox never
+        // does.
         until_link_closed(&mut rt.peer).await;
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(said(), 1, "once when the list went away");
@@ -2095,16 +1983,14 @@ fn the_runtime_says_why_once_at_start() {
     });
 }
 
-/// The link carries no session authority on any host (session-v1 "No r8
-/// admission"): 24 h on the monotonic clock never drops it, a host without a
+/// The link carries no session authority on any host (session-v1 "Channels
+/// only"): 24 h on the monotonic clock never drops it, a host without a
 /// device list included (each r9 channel has its own lifetime, §R9.7a).
 #[test]
 fn the_link_has_no_authorization_deadline() {
     local(async {
         let mut rt = Runtime::start(true).await;
-        let id = rt.peer.request("hello", json!({"revision": 8}));
-        let refused = rt.peer.reply(&id).await;
-        assert_eq!(refused["code"], "unsupported_version", "{refused}");
+        rt.peer.served().await;
         let day = 24 * 60 * 60 * 1000;
         rt.clock.skip(day + 1);
         let closed = tokio::time::timeout(Duration::from_millis(1_500), async {
@@ -2295,7 +2181,7 @@ fn a_re_authentication_under_another_host_identity_ends_the_links_channels() {
         // The device's verification now names another account.
         let entry = json!({
             "device_id": DEVICE, "data_account": "acct-other", "sign_gen": 1,
-            "astation_sign_pub": "", "astation_enc_pub": "", "recovery_sign_pub": "",
+            "astation_sign_pub": "", "recovery_sign_pub": "",
             "device_pub": "", "device_sign_pub": "", "unlock_auth_pub": "",
             "safety_code": "", "epoch_floor": 0, "account_state": null, "account_epoch": 0,
         });
@@ -2311,10 +2197,10 @@ fn a_re_authentication_under_another_host_identity_ends_the_links_channels() {
             other => panic!("the channel outlived the identity change: {other:?}"),
         }
         drop(link);
-        // Then the socket itself goes (§11.4 "An identity change": unlock
-        // custody's Station link, in every build since the cutover), so the
-        // next link is authenticated under the new identity; nothing more
-        // of the channel came before it.
+        // Then the socket itself goes (§11.4 "An identity change": the
+        // Station link of a host with a pinned list), so the next link is
+        // authenticated under the new identity; nothing more of the channel
+        // came before it.
         let from = rt.peer.seen.len();
         until_link_closed(&mut rt.peer).await;
         assert!(
@@ -2383,7 +2269,7 @@ fn a_re_pin_or_an_unpair_in_the_window_ends_the_links_channels() {
     }
 }
 
-/// A `reload` (`atem logout`, say) while Astation authenticates the link
+/// A `reload` while Astation authenticates the link
 /// again: the link is still the live one, so it is kept with its channel
 /// (no parallel connect replaces it), and served after Astation answers.
 #[test]
@@ -2455,9 +2341,7 @@ fn a_failed_re_authentication_ends_the_links_channels_with_the_socket() {
 fn a_changed_pairing_drops_the_link_without_a_reload() {
     local(async {
         let mut rt = Runtime::start(true).await;
-        // The link is served (its hello refused: it carries no session).
-        let id = rt.peer.request("hello", json!({"revision": 8}));
-        assert_eq!(rt.peer.reply(&id).await["code"], "unsupported_version");
+        rt.peer.served().await;
         let profile = crate::profile::Sources::in_dir(&rt.dir.path().join("profile"));
         crate::pairing::unpair(&profile).unwrap();
         tokio::time::timeout(WAIT, async {
@@ -2796,6 +2680,7 @@ impl Runtime {
                 ),
                 rows: 24,
                 cols: 80,
+                project: None,
             })
             .await
             .unwrap();
@@ -3146,6 +3031,7 @@ async fn approval_codex(dir: &Path, fake: &Path) -> crate::runtime::broker::Brok
         chat_root: dir.join("chat"),
     });
     let request = SpawnRequest {
+        project_id: None,
         model: None,
         models: Vec::new(),
         session_id: crate::session::SessionId::new(),
@@ -3427,6 +3313,7 @@ impl Runtime {
                 ]),
                 rows: 24,
                 cols: 80,
+                project: None,
             })
             .await
             .unwrap();
@@ -4317,6 +4204,7 @@ async fn host_rebinds_drop_the_workers_session_rules() {
         chat_root: dir.path().join("chat"),
     });
     let request = SpawnRequest {
+        project_id: None,
         model: None,
         models: Vec::new(),
         session_id: crate::session::SessionId::new(),
@@ -4392,181 +4280,6 @@ async fn host_rebinds_drop_the_workers_session_rules() {
     }
 }
 
-// ── Refusal lines in runtime.log ──
-
-const MARKER: &str = "SECRET-MARKER-7f3a";
-
-/// The refusal lines written on this thread so far.
-fn refusal_lines() -> Vec<String> {
-    super::refusal_log::WRITTEN.with(|w| w.borrow().clone())
-}
-
-/// Waits until a refusal line `pick` accepts was written; that line.
-async fn refusal_line(pick: impl Fn(&str) -> bool) -> String {
-    tokio::time::timeout(WAIT, async {
-        loop {
-            if let Some(line) = refusal_lines().into_iter().find(|l| pick(l)) {
-                return line;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("no such refusal line; written: {:#?}", refusal_lines()))
-}
-
-/// The link carries no session (every host refuses r8): each request on it
-/// is refused `unsupported_version` with one runtime.log line naming its
-/// family, op, kind and session and why, never its content (a decode
-/// failure keeps its category and a field name).
-#[test]
-fn refused_requests_are_logged_by_family_op_and_code_without_their_content() {
-    local(async {
-        super::refusal_log::WRITTEN.with(|w| w.borrow_mut().clear());
-        let mut rt = Runtime::start(true).await;
-        let (sid, pg) = ("ses-aaaaaaaaaaaa", uuid::Uuid::new_v4().to_string());
-        let peer = &mut rt.peer;
-        peer.attachment = uuid::Uuid::new_v4().to_string();
-
-        // An r8 hello, and why it is refused.
-        let id = peer.request("hello", json!({"revision": 8}));
-        assert_eq!(peer.reply(&id).await["code"], "unsupported_version");
-        let line = refusal_line(|l| l.contains("refused session/hello")).await;
-        assert_eq!(
-            line,
-            "atem runtime: refused session/hello unsupported_version (no device list pinned)"
-        );
-
-        // A chat-v1 revoke of the wrong shape: a decode failure whose serde
-        // error names the field (and would echo values).
-        peer.chat(
-            "submit",
-            "conv-1",
-            sid,
-            &pg,
-            json!({"generation": pg, "requestId": uuid::Uuid::new_v4().to_string(),
-                   "approval_rule_revoke": {"rule": MARKER}}),
-        );
-        let line = refusal_line(|l| l.contains("refused agentChat/submit")).await;
-        assert_eq!(
-            line,
-            format!(
-                "atem runtime: refused agentChat/submit kind=approval_rule_revoke \
-                 unsupported_version session={sid} \
-                 (decode: agentChat: approval_rule_revoke: unknown field `rule`)"
-            )
-        );
-
-        // A session-v1 submit whose kind is a value serde would echo.
-        let id = peer.request(
-            "submit",
-            json!({"binding": peer.binding(sid, &pg, None),
-                   "request_id": uuid::Uuid::new_v4().to_string(),
-                   "kind": MARKER, "payload": {"text": MARKER}}),
-        );
-        assert_eq!(peer.reply(&id).await["code"], "unsupported_version");
-        let line = refusal_line(|l| l.contains("refused session/submit")).await;
-        assert_eq!(
-            line,
-            format!(
-                "atem runtime: refused session/submit unsupported_version session={sid} \
-                 (decode: unknown variant)"
-            )
-        );
-
-        // A session-v1 revoke whose payload has the wrong shape.
-        let id = peer.request(
-            "submit",
-            json!({"binding": peer.binding(sid, &pg, None),
-                   "request_id": uuid::Uuid::new_v4().to_string(),
-                   "kind": "approval_rule_revoke", "payload": {"rule": MARKER}}),
-        );
-        assert_eq!(peer.reply(&id).await["code"], "unsupported_version");
-        let line = refusal_line(|l| {
-            l.contains("kind=approval_rule_revoke") && l.contains("session/submit")
-        })
-        .await;
-        assert!(
-            line.starts_with(&format!(
-                "atem runtime: refused session/submit kind=approval_rule_revoke \
-                 unsupported_version session={sid} (decode: "
-            )),
-            "{line}"
-        );
-
-        // A well-formed terminal-v1 subscribe: the link has no session.
-        peer.terminal("subscribe", sid, &pg, json!({}), None);
-        let line = refusal_line(|l| l.contains("refused terminal/subscribe")).await;
-        assert_eq!(
-            line,
-            format!(
-                "atem runtime: refused terminal/subscribe unsupported_version session={sid} \
-                 (no session on the link)"
-            )
-        );
-
-        for line in refusal_lines() {
-            assert!(!line.contains(MARKER), "{line}");
-            assert!(!line.contains('{'), "{line}");
-        }
-        rt.shutdown().await;
-    });
-}
-
-/// A link that isn't a verified pairing is refused as any link is, its
-/// lines written the same way.
-#[test]
-fn an_unverified_link_is_refused_and_logged_as_any_link() {
-    local(async {
-        super::refusal_log::WRITTEN.with(|w| w.borrow_mut().clear());
-        let mut rt = Runtime::start(false).await;
-        let peer = &mut rt.peer;
-        let id = peer.request("list", json!({}));
-        assert_eq!(peer.reply(&id).await["code"], "unsupported_version");
-        let line = refusal_line(|l| l.contains("refused session/list")).await;
-        assert_eq!(
-            line,
-            "atem runtime: refused session/list unsupported_version (no session on the link)"
-        );
-        let id = uuid::Uuid::new_v4().to_string();
-        peer.send(json!({"type":"session","data":{"v":1,"op":"hello","id":id,"x":MARKER}}));
-        let refused = peer.reply(&id).await;
-        assert_eq!(refused["code"], "unsupported_version", "{refused}");
-        assert_eq!(refused["revision"], 9, "{refused}");
-        let line = refusal_line(|l| l.contains("refused session/hello")).await;
-        assert_eq!(
-            line,
-            "atem runtime: refused session/hello unsupported_version (no device list pinned)"
-        );
-        assert!(refusal_lines().iter().all(|l| !l.contains(MARKER)));
-        rt.shutdown().await;
-    });
-}
-
-#[test]
-fn a_looping_client_gets_twenty_refusal_lines_per_window_and_a_summary() {
-    local(async {
-        super::refusal_log::WRITTEN.with(|w| w.borrow_mut().clear());
-        let mut rt = Runtime::start(true).await;
-        let peer = &mut rt.peer;
-        let mut last = String::new();
-        for _ in 0..35 {
-            last = uuid::Uuid::new_v4().to_string();
-            peer.send(json!({"type":"session","data":{"v":2,"op":"list","id":last,"x":MARKER}}));
-        }
-        peer.reply(&last).await;
-        let refused = |lines: &[String]| lines.iter().filter(|l| l.contains("refused ")).count();
-        assert_eq!(refused(&refusal_lines()), 20, "{:#?}", refusal_lines());
-        assert!(!refusal_lines().iter().any(|l| l.contains("suppressed")));
-        // The window ends: one summary line for the other 15.
-        rt.clock.skip(super::refusal_log::WINDOW_MS);
-        let line = refusal_line(|l| l.contains("suppressed")).await;
-        assert_eq!(line, "atem runtime: \u{2026} 15 more refusals suppressed");
-        assert_eq!(refused(&refusal_lines()), 20);
-        rt.shutdown().await;
-    });
-}
-
 // ── receipt result replies (r8 §D) ──
 
 fn message(
@@ -4586,6 +4299,7 @@ fn message(
             markdown: "x".into(),
         }],
         task: None,
+        error: false,
     }
 }
 
@@ -4797,74 +4511,6 @@ fn no_host_sends_a_clear_push() {
     });
 }
 
-/// What a pinned host's bare Astation link answers today with no session
-/// (characterization, #128): an r8 `hello`, a revision 9 one, one with no
-/// revision, a `list` before any hello, a terminal-v1 `subscribe` and a
-/// chat-v1 `open`.
-#[test]
-fn a_pinned_hosts_link_answers_without_a_session() {
-    local(async {
-        let mut rt = Runtime::start_pinned().await;
-        let peer = &mut rt.peer;
-        // Never `hello`: the link stays bare, no channel.
-        let sent = [
-            peer.request("hello", json!({"revision": 8})),
-            peer.request("hello", json!({"revision": 9})),
-            peer.request("hello", json!({})),
-            peer.request("list", json!({})),
-        ];
-        let detail = "this host has a device list: connect with atem-session revision 9";
-        // A hello (any revision, or none): `unsupported_version`, revision 9.
-        for (n, id) in sent[..3].iter().enumerate() {
-            let r = peer.reply(id).await;
-            assert_eq!(
-                (r["op"].as_str(), r["code"].as_str()),
-                (Some("error"), Some("unsupported_version")),
-                "hello {n}: {r}"
-            );
-            assert_eq!(r["revision"], 9, "hello {n}: {r}");
-            assert_eq!(r["detail"], detail, "hello {n}: {r}");
-            assert_eq!(r["re"], id.as_str());
-        }
-        // A `list` before any hello: the same code, but no revision or detail.
-        let r = peer.reply(&sent[3]).await;
-        assert_eq!(
-            (r["op"].as_str(), r["code"].as_str()),
-            (Some("error"), Some("unsupported_version")),
-            "list: {r}"
-        );
-        assert!(
-            r.get("revision").is_none() && r.get("detail").is_none(),
-            "list: {r}"
-        );
-        assert_eq!(r["re"], sent[3].as_str());
-        // A terminal `subscribe` and a chat `open` (they carry no request id,
-        // so no `re`): a session `error` `unsupported_version`, nothing more,
-        // in the order sent.
-        peer.send(json!({"type": "terminal", "data": {
-            "v": 1, "op": "subscribe", "terminal_id": "ses-aaaaaaaaaaaa"}}));
-        peer.send(json!({"type": "agentChat", "data": {
-            "v": 1, "op": "open", "conversationId": "c1", "agentId": "ses-aaaaaaaaaaaa"}}));
-        let from = peer.seen.len();
-        peer.drain(Duration::from_millis(800)).await;
-        let later: Vec<&Value> = peer.seen[from..].iter().collect();
-        assert_eq!(later.len(), 2, "{later:#?}");
-        for r in later {
-            assert_eq!(r["type"], "session", "{r}");
-            let d = &r["data"];
-            assert_eq!(
-                (d["op"].as_str(), d["code"].as_str()),
-                (Some("error"), Some("unsupported_version")),
-                "{r}"
-            );
-            for absent in ["re", "revision", "detail"] {
-                assert!(d.get(absent).is_none(), "{absent} in {r}");
-            }
-        }
-        rt.shutdown().await;
-    });
-}
-
 /// M-b (66ea556): a pin seen half written (its key and applied head, the
 /// list not yet) is opened once it is finished, even when the list lands
 /// right after the reopen read the files: the stamp kept is the one read
@@ -4879,9 +4525,7 @@ fn a_pin_finished_right_after_a_reopen_is_opened_on_the_next_pass() {
     local(async {
         let mut rt = Runtime::start(true).await;
         let mut client = rt.client().await;
-        // The runtime serves its link (an r8 hello refused: no list yet).
-        let id = rt.peer.request("hello", json!({"revision": 8}));
-        assert_eq!(rt.peer.reply(&id).await["code"], "unsupported_version");
+        rt.peer.served().await;
         let pairing = crate::paths::ProfilePaths::in_dir(&rt.dir.path().join("profile")).pairing;
         let journal = rt.dir.path().join("state").join("journal");
         // The whole pin, written elsewhere first.
@@ -5019,6 +4663,41 @@ fn a_lost_journal_takes_an_epoch_above_every_recorded_one() {
     );
 }
 
+/// designs/projects.md §4: a runtime just started judges a request it gets
+/// before its first pass by the repos documents it keeps: here a launch that
+/// names its project.
+#[test]
+fn the_kept_repos_documents_are_known_before_the_first_pass() {
+    use crate::session_protocol::membership::r9log::{TestLog, project_id, secret};
+    use crate::session_protocol::membership::{HostPin, MembershipHost};
+    use atem_client::project_repos::ReposDocument;
+    const REPO: &str = "github.com/agora-build/dialf";
+    let dir = short_dir();
+    let sources = crate::profile::Sources::in_dir(&dir.path().join("profile"));
+    let journal = dir.path().join("runtime").join("journal");
+    let document = ReposDocument::build(&project_id("dialf"), &[REPO]).unwrap();
+    let kept = (dir.path().join("runtime"))
+        .join(crate::runtime::project_documents::DIR)
+        .join(document.repos_hash().to_hex());
+    crate::paths::write_test_file(&kept, document.bytes());
+    let mut log = TestLog::genesis(ACCOUNT, &secret("bridge astation"));
+    log.add_host(DEVICE, TRUST_GEN, &secret("bridge host"));
+    log.set_project_repos("dialf", &[DEVICE], false, Some(document.repos_hash()));
+    let pin = HostPin {
+        host_id: DEVICE.into(),
+        host_trust_gen: TRUST_GEN,
+    };
+    let host = secret("bridge host");
+    MembershipHost::pin(&sources.paths.pairing, &journal, &pin, &log.log, &host).unwrap();
+
+    let bridge = super::HostBridge::open(&journal, Some(&sources), Clock::default()).unwrap();
+    let launch = |address| {
+        let projects = bridge.local_projects();
+        projects.launch(|| Some(REPO.into()), Some(address))
+    };
+    assert_eq!(launch("dialf"), Ok(Some(project_id("dialf"))));
+}
+
 /// §R9.7b: the relay link answers the relay's `host_challenge` only on a
 /// host with a pinned device list that can serve, at most once per
 /// challenge and one at a time, for
@@ -5061,8 +4740,6 @@ fn the_host_route_is_answered_only_with_a_pinned_list_that_can_serve() {
     };
     MembershipHost::pin(&pairing, &journal, &pin, &log.log, &secret("bridge host")).unwrap();
     let bridge = super::HostBridge::open(&journal, Some(&sources), Clock::default()).unwrap();
-    // Nothing held: no recovery wait keeps the runtime up (#234 item 2).
-    assert!(!bridge.recovery_holds_runtime());
     route::set(&handle, bridge.route_state());
     let mut link = LinkRoute::new(handle.clone(), ROOM, ATEM_ID);
     let first = HostChallenge::new(ROOM);
@@ -5104,12 +4781,12 @@ fn the_host_route_is_answered_only_with_a_pinned_list_that_can_serve() {
     drop(bridge);
 }
 
-/// Astation's 6a (the cutover's follow-up): Astation's "Deny and revoke"
-/// commits `remove_host` of this host. The pinned list still opens, but it
-/// no longer holds this host: the route signs no proof the relay would
-/// refuse (`unknown_host`), so nothing reconnects for one, and the device
-/// list's status is `removed`, with the entry and how to re-pair, from the
-/// runtime and from the files alike.
+/// Astation's 6a: Astation's "Deny and revoke" commits `remove_host` of
+/// this host. The pinned list still opens, but it no longer holds this
+/// host: the route signs no proof the relay would refuse (`unknown_host`),
+/// so nothing reconnects for one, and the device list's status is
+/// `removed`, with the entry and how to re-pair, from the runtime and from
+/// the files alike.
 #[test]
 fn a_host_its_list_removed_answers_no_host_challenge_and_says_so() {
     use crate::session_protocol::membership::r9log::{MAC, TestLog, secret};
@@ -5408,6 +5085,7 @@ fn a_host_paired_during_the_accounts_recovery_waits_with_no_route() {
         Some(&held),
         &secret("bridge host"),
         None,
+        None,
     )
     .unwrap();
     let bridge = super::HostBridge::open(&journal, Some(&sources), Clock::default()).unwrap();
@@ -5448,14 +5126,6 @@ fn a_host_paired_during_the_accounts_recovery_waits_with_no_route() {
         "paired, waiting for the recovery (usable after about 24 h more of this host running)"
     );
     assert!(passive_recovery_wait(&pairing).is_some());
-    // The runtime stays up while it waits on an open list (re-review M3)…
-    assert!(bridge.recovery_holds_runtime());
-    drop(bridge);
-    // …and not once the list's own state stops it (a freeze file that
-    // doesn't read: frozen).
-    crate::paths::write_test_file(&pairing.freeze, b"{damaged");
-    let bridge = super::HostBridge::open(&journal, Some(&sources), Clock::default()).unwrap();
-    assert!(!bridge.recovery_holds_runtime());
 }
 
 /// §R9.7b: a frozen device list answers no challenge.
@@ -5492,28 +5162,22 @@ fn a_frozen_host_answers_no_host_challenge() {
     );
 }
 
-/// Task 17 review M4 (design I.1.3, Decision 13): at the call site a
-/// native member is delegated only while the host's device list is open
-/// and serving (pinned, not held, frozen or faulted); otherwise it is v1, whatever the list says of it.
+/// Design I.1.3: a task is admitted only while the host's device list is
+/// open and serving (pinned, not held, frozen or faulted).
 #[test]
-fn a_native_member_is_v1_unless_the_device_list_is_open() {
-    use crate::runtime::delegated::{DelegatedSender, SenderClass};
+fn the_device_list_is_open_only_while_it_serves() {
     use crate::session_protocol::membership::r9log::{TestLog, secret};
     use crate::session_protocol::membership::{HostPin, MembershipHost};
-    let native = SenderClass::Delegated(DelegatedSender::Native {
-        device_id: "dev-phone".into(),
-    });
-    let class = |sources: &crate::profile::Sources, journal: &Path| {
+    let open = |sources: &crate::profile::Sources, journal: &Path| {
         let bridge = super::HostBridge::open(journal, Some(sources), Clock::default()).unwrap();
-        bridge.sender_class("member:dev-phone")
+        bridge.open_list().is_some()
     };
-    // A profile with this host's list pinned, a native phone on it.
+    // A profile with this host's list pinned.
     let pinned = |dir: &tempfile::TempDir| {
         let sources = crate::profile::Sources::in_dir(&dir.path().join("profile"));
         let journal = dir.path().join("journal");
         let mut log = TestLog::genesis(ACCOUNT, &secret("bridge astation"));
         log.add_host(DEVICE, TRUST_GEN, &secret("bridge host"));
-        log.add_native("dev-phone", &["control", "view"]);
         let pin = HostPin {
             host_id: DEVICE.into(),
             host_trust_gen: TRUST_GEN,
@@ -5532,34 +5196,31 @@ fn a_native_member_is_v1_unless_the_device_list_is_open() {
     // No device list.
     let dir = short_dir();
     let sources = crate::profile::Sources::in_dir(&dir.path().join("profile"));
-    assert_eq!(
-        class(&sources, &dir.path().join("journal")),
-        SenderClass::V1
-    );
+    assert!(!open(&sources, &dir.path().join("journal")));
 
-    // Pinned and serving: delegated.
+    // Pinned and serving.
     let dir = short_dir();
     let (sources, journal) = pinned(&dir);
-    assert_eq!(class(&sources, &journal), native);
+    assert!(open(&sources, &journal));
 
     // Held (a fault record).
     crate::paths::write_test_file(
         &sources.paths.pairing.fault,
         json!({"v": 1, "runtime_epoch": 1}).to_string(),
     );
-    assert_eq!(class(&sources, &journal), SenderClass::V1);
+    assert!(!open(&sources, &journal));
 
     // Frozen (a freeze file that can't be read: frozen, fail closed).
     let dir = short_dir();
     let (sources, journal) = pinned(&dir);
     crate::paths::write_test_file(&sources.paths.pairing.freeze, b"{damaged");
-    assert_eq!(class(&sources, &journal), SenderClass::V1);
+    assert!(!open(&sources, &journal));
 
     // Damaged (fails to open).
     let dir = short_dir();
     let (sources, journal) = pinned(&dir);
     crate::paths::write_test_file(&sources.paths.pairing.membership, b"{damaged");
-    assert_eq!(class(&sources, &journal), SenderClass::V1);
+    assert!(!open(&sources, &journal));
 }
 
 // ── The `host-work` principal (session-v1 R9.14 item 1) ──
@@ -5615,12 +5276,11 @@ fn host_work_has_its_internal_attachment() {
 }
 
 /// A new attachment (and so a new `controller_session`) at every start,
-/// the session host's restart under a new identity included; a `hello` on
-/// it is `unauthorized`, and nothing addressed to it leaves the host.
+/// the session host's restart under a new identity included, and nothing
+/// addressed to it leaves the host.
 #[test]
-fn host_work_attachment_is_new_at_each_start_and_never_welcomed_over_a_link() {
-    use crate::session_protocol::host::Effect;
-    use crate::session_protocol::wire::{Envelope, ErrorCode, HOST_WORK_PRINCIPAL, Op};
+fn host_work_attachment_is_new_at_each_start_and_never_leaves_the_host() {
+    use crate::session_protocol::wire::HOST_WORK_PRINCIPAL;
     let _profile = crate::test_profile::temp();
     let dir = short_dir();
     let journal = dir.path().join("journal");
@@ -5635,35 +5295,6 @@ fn host_work_attachment_is_new_at_each_start_and_never_welcomed_over_a_link() {
     let mut bridge = open();
     pass(&mut bridge, &mut app);
     let first = bridge.host_work_attachment().unwrap().to_string();
-    // Welcomed only through the internal path: a `hello` on it is refused
-    // `unauthorized` (R9.14 item 1), and nothing else happens.
-    let hello = json!({"type": "session", "data": {"v": 1, "op": "hello",
-        "id": uuid::Uuid::new_v4().to_string(), "revision": 8}});
-    let now = bridge.clock.now();
-    let effects = bridge
-        .host
-        .receive(&first, hello.to_string().as_bytes(), now);
-    assert_eq!(effects.len(), 1, "{effects:?}");
-    let sent: Vec<&Op> = effects
-        .iter()
-        .filter_map(|e| match e {
-            Effect::Send {
-                attachment,
-                message: Envelope::Session(m),
-            } if *attachment == first => Some(&m.op),
-            _ => None,
-        })
-        .collect();
-    assert!(
-        matches!(
-            sent.as_slice(),
-            [Op::Error {
-                code: ErrorCode::Unauthorized,
-                ..
-            }]
-        ),
-        "{sent:?}"
-    );
     // Nothing addressed to it leaves the host (`send`, `send_chat`: r9
     // channels only).
     assert!(!bridge.r9.owns(&first));
@@ -5712,7 +5343,7 @@ fn host_work_renews_every_5s_while_its_turn_runs_and_releases_at_the_end() {
     use crate::session_protocol::host::{
         Attach, DispatchReport, LEASE_MS, Provenance, SessionSpec,
     };
-    use crate::session_protocol::wire::{ClientKind, Permission, ReceiptState};
+    use crate::session_protocol::wire::{Permission, ReceiptState};
     let _profile = crate::test_profile::temp();
     let dir = short_dir();
     // Moved only by the test: no margin against real time (PR 5 review I3).
@@ -5784,7 +5415,6 @@ fn host_work_renews_every_5s_while_its_turn_runs_and_releases_at_the_end() {
             principal: "c1".into(),
             attachment_gen: c1.clone(),
             permissions: vec![Permission::View, Permission::Control],
-            client_kind: ClientKind::Native,
             authorization_ms: 24 * 60 * 60 * 1000,
         })
         .unwrap();
@@ -6197,7 +5827,7 @@ async fn an_error_after_queueing_is_reported_once() {
 /// to it goes nowhere).
 fn native(bridge: &mut super::HostBridge) -> String {
     use crate::session_protocol::host::Attach;
-    use crate::session_protocol::wire::{ClientKind, Permission};
+    use crate::session_protocol::wire::Permission;
     let att = uuid::Uuid::new_v4().to_string();
     bridge
         .host
@@ -6206,7 +5836,6 @@ fn native(bridge: &mut super::HostBridge) -> String {
             principal: "c1".into(),
             attachment_gen: att.clone(),
             permissions: vec![Permission::View, Permission::Control],
-            client_kind: ClientKind::Native,
             authorization_ms: 24 * 60 * 60 * 1000,
         })
         .unwrap();
@@ -7361,7 +6990,7 @@ fn host_enc_key(pairing: &crate::paths::PairingPaths) -> Option<(u64, Vec<u8>)> 
 /// A runtime start on a pinned host that has no host encryption key (its
 /// key file lost, or paired before it existed) makes one for its trust
 /// generation, and the next start keeps it. A re-pin read while it runs
-/// (`atem pair verify`: the next generation) gets a new key. With no pinned
+/// (a new verification: the next generation) gets a new key. With no pinned
 /// list, none is made.
 #[test]
 fn the_host_enc_key_is_made_at_start_on_a_pinned_host() {
@@ -7401,7 +7030,7 @@ fn the_host_enc_key_is_made_at_start_on_a_pinned_host() {
         "kept"
     );
 
-    // `atem pair verify` while it runs: the new pin (which took the old key
+    // A new verification while it runs: the new pin (which took the old key
     // away) is read at the next pass, and its generation gets a new key.
     log.add_host(DEVICE, TRUST_GEN + 1, &secret("bridge host 2"));
     pin(&log, TRUST_GEN + 1, "bridge host 2");

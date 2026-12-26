@@ -3,8 +3,8 @@
 //! own device-list fetch and the sync of its own Station's control feed
 //! over its one link, and the revocation gate they open, against the fake
 //! Station (tests/support/station.rs). A temp profile with a
-//! pinned device list and agent hosting on (`runtime.toml`: a profile and a
-//! route for the Mac, the phone and the service, the fake Claude); the
+//! pinned device list (`runtime.toml`: a profile,
+//! the phone and the service, the fake Claude); the
 //! fake Astation as the relay with Astation in the room (a paired host
 //! connects only through the relay), or routing the link on its host route
 //! proof (§R9.7b); encrypted r9
@@ -19,7 +19,7 @@ mod support;
 use atem_client::connect::{Event as ClientEvent, Identity};
 use atem_client::control::relay::MAX_RELAY_MESSAGE_BYTES;
 use atem_client::control::{
-    AckResult, CallRefused, ControlAck, ControlAction, ControlSync, ControlSyncResult, FeedEntry,
+    CallRefused, ControlAck, ControlAction, ControlSync, ControlSyncResult, FeedEntry,
     MembershipFetch, MembershipFetchResult, RefusalCode, RefusedCall, RelayError, ToStation,
 };
 use atem_client::membership::ServiceScope;
@@ -35,12 +35,12 @@ use support::astation::{
 use support::delegated::WAIT;
 use support::delegated::{
     Dev, HostIds, HostRig, all_intents, complete_turn, enqueue, enqueue_data, escs, host_db,
-    hosting_toml, in_turn, input, intents, never_ran, private, record, refused_hello, replace,
-    stored, take_over, task, uuid, wait_stored,
+    hosting_toml, in_turn, input, intents, never_ran, private, record, refused_hello, stored,
+    take_over, task, uuid, wait_stored,
 };
 use support::host_clock::HostClock;
 use support::r9::{Router, write_pin};
-use support::r9log::{self, MAC, TestLog, auth, secret};
+use support::r9log::{self, TestLog, auth, secret};
 use support::station::{FakeStation, Held, OTHER_ACCOUNT, ProofSeen, Pump, StaleFeed};
 use support::{Sandbox, within};
 
@@ -54,12 +54,17 @@ const SVC: &str = "svc-work";
 const SVC_OPS: [&str; 5] = ["launch", "message", "notify", "prompt", "view"];
 const MIN: u64 = 60_000;
 const HOUR: u64 = 60 * MIN;
-/// What a delegated task waits with while its sender's gate is closed.
+/// What `atem status` says of the control feeds while the gate is closed.
 const GATE_CLOSED: &str = "revocations not yet checked";
-const BEHIND: &str = "waiting for an earlier task on this session";
-/// What a held sender's task waits with (§11.6 "Details").
+/// Why a task waits (designs/messages-and-tasks.md §6): its sender's gate is
+/// closed, an earlier task has its agent, its sender is held; and why a
+/// revoked sender's is Cancelled.
+const NOT_READY: &str = "host not ready";
+const BEHIND: &str = "agent working";
+const ON_HOLD: &str = "sender on hold";
+const REVOKED: &str = "sender removed";
+/// What a held service's own requests are refused with.
 const PAUSED: &str = "paused";
-const REVOKED: &str = "sender revoked";
 /// The feed part's reasons, as `atem status` gives them (`sync::Closed`).
 const REFUSED: &str = "Station refused feed access (forbidden); retrying";
 const RESET: &str = "the control feed was reset; reading it again from position 0";
@@ -75,7 +80,8 @@ const OTHER_FEED: &str = "Station sent a page that doesn't answer its call (anot
 const OTHER_ORIGIN: &str = "Station sent a page that doesn't answer its call (another origin)";
 const UNSOLICITED: &str = "Station sent a page for a call this host never made";
 /// The stored control state that doesn't read (`HostBridge::feeds_status`).
-const DAMAGED: &str = "the stored control state doesn't read; no delegated task starts. Restore ";
+const DAMAGED: &str =
+    "the stored control state doesn't read; no remote sender's task starts. Restore ";
 /// The host's deadline for a `control_sync` (`sync::SYNC_TIMEOUT_MS`: the
 /// Station's 30 s and a 5 s grace).
 const SYNC_DEADLINE: u64 = 35_000;
@@ -166,7 +172,7 @@ impl Rig {
             );
         }
         write_pin(&sandbox.config(), &log, HOST, 1, &host_seed);
-        // Agent hosting on: the feeds load and sync only with it.
+        // The host's profile, its fake agent.
         let fake = sandbox.dir.path().join("fake");
         std::fs::create_dir_all(&fake).unwrap();
         let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -176,14 +182,9 @@ impl Rig {
             &env_file,
             &json!({"CLAUDE_CLI_BIN": bin, "FAKE_DIR": fake}).to_string(),
         );
-        let principals = [
-            format!("member:{MAC}"),
-            format!("member:{PHONE}"),
-            format!("service:{SVC}"),
-        ];
         private(
             &sandbox.config().join("runtime.toml"),
-            &hosting_toml(&sandbox.home, &env_file, &principals),
+            &hosting_toml(&sandbox.home, &env_file),
         );
         let head = log.log.head();
         let head = json!({"seq": head.seq, "hash": head.hash.to_hex()});
@@ -482,14 +483,17 @@ impl Rig {
     /// serves until the host's own Station's gate is open: whatever the
     /// host still has to read again (a reset, the start's recovery). Only
     /// for a gate known closed before (a dump from before the `heads` would
-    /// show one open already).
+    /// show one open already). On a link that announced `host.native_mail`
+    /// the native mailbox is read too, as in `cover_and_open`: a sync the
+    /// host sends after this returns stays unanswered, and a native's task
+    /// then waits, `host not ready`.
     #[track_caller]
     fn open_gate(&self) {
         let deadline = Instant::now() + WAIT;
         loop {
             for _ in 0..10 {
                 self.station().serve(self.link());
-                if self.gate_open() {
+                if self.gate_open() && self.native_mail_read() {
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(50));
@@ -512,13 +516,25 @@ impl Rig {
         let at = self.append(SVC, ControlAction::Cover);
         self.clock.add_mono(1_000);
         self.announce();
-        // A native's tasks wait for its native mailbox too, once announced
-        // (designs/offline-tasks.md §3.7).
+        // A native's tasks wait for its native mailbox too (§3.7): read
+        // here, or its sync stays unanswered once this returns and the
+        // native's task waits, `host not ready`.
         self.serve_until("the cover read", |rig| {
-            rig.cursor() == Some(at)
-                && rig.gate_open()
-                && rig.dump()["station"]["native_part"] != "closed"
+            rig.cursor() == Some(at) && rig.gate_open() && rig.native_mail_read()
         });
+    }
+
+    /// Whether the host read its native mailbox to its head (the dump's
+    /// `native_part` is `open`; closed, it says `closed: <why>`), on a
+    /// link it announced `host.native_mail` on ([`Rig::prove`]). On any
+    /// other link the part stays closed (the host can't tell whether a
+    /// native mailbox is announced) and no native's task starts: nothing
+    /// to wait for.
+    fn native_mail_read(&self) -> bool {
+        let announced = self
+            .station()
+            .announced(self.link(), support::station::HOST_NATIVE_MAIL);
+        !announced || self.dump()["station"]["native_part"] == "open"
     }
 
     /// A record of the Station's about `service:<service>`, stored at the
@@ -734,7 +750,7 @@ impl Rig {
             .map(Result::unwrap)
             .collect();
         let mut q = db
-            .prepare("SELECT id, state FROM work ORDER BY rowid")
+            .prepare("SELECT id, status FROM work ORDER BY rowid")
             .unwrap();
         let tasks = q
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -885,7 +901,7 @@ fn auth_required_again(rig: &Rig, n: u8) {
 
 // ── r9 clients and their tasks ──
 
-/// Task `tid`'s admission record (`None`: v1).
+/// Task `tid`'s admission record.
 fn admission(rig: &Rig, tid: &Value) -> Value {
     record(rig, tid)["delegated"].clone()
 }
@@ -1254,9 +1270,8 @@ fn the_hosts_station_calls_match_the_goldens() {
 }
 
 /// I.5.8, §11.4 "The gate", §11.6 "Details" (VII.A tests 14 and 15's
-/// gate): an unstarted remote task of a delegated sender waits `blocked`,
-/// `revocations not yet checked`, until the host's own Station's gate
-/// opens, and never earlier: not at the Station's `heads`, only once the
+/// gate): an unstarted remote task of a delegated sender waits Delivered,
+/// `host not ready`, until the host's own Station's gate opens, and never earlier: not at the Station's `heads`, only once the
 /// feed they announce is read to its head (its page, answered by the
 /// Station). A native member's task (the phone, its own channel gone)
 /// waits for the host's own Station's gate; a service's for the gate of
@@ -1270,7 +1285,7 @@ fn the_hosts_station_calls_match_the_goldens() {
     not(debug_assertions),
     ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
-fn a_remote_task_waits_revocations_not_yet_checked_until_the_gate_opens() {
+fn a_remote_task_waits_host_not_ready_until_the_gate_opens() {
     let rig = Rig::full(Via::Astation);
     rig.prove();
     // Proved, no `heads` yet: the feed part and the native mailbox's part
@@ -1303,7 +1318,7 @@ fn a_remote_task_waits_revocations_not_yet_checked_until_the_gate_opens() {
     let busy = task(IDS, &launch, "GATE_BUSY", HOUR);
     enqueue(&mut phone, &mut r, &busy);
     in_turn(&rig, &busy["task_id"], "GATE_BUSY");
-    // The phone's next task (a native member: delegated); the phone goes.
+    // The phone's next task; the phone goes.
     let native = task(IDS, &launch, "GATE_NATIVE", HOUR);
     enqueue(&mut phone, &mut r, &native);
     assert_eq!(
@@ -1319,11 +1334,11 @@ fn a_remote_task_waits_revocations_not_yet_checked_until_the_gate_opens() {
         rig.dump()["channels"].as_u64() == Some(open - 1)
     });
     complete_turn(&rig, &busy["task_id"]);
-    wait_stored(&rig, &native["task_id"], "blocked", GATE_CLOSED);
+    wait_stored(&rig, &native["task_id"], "delivered", NOT_READY);
     // Asked and not answered: still closed.
     rig.two_passes();
     assert!(!rig.gate_open(), "{}", rig.dump()["station"]);
-    assert_eq!(stored(&rig, &native["task_id"])["detail"], GATE_CLOSED);
+    assert_eq!(stored(&rig, &native["task_id"])["reason"], NOT_READY);
     never_ran(&rig, &native["task_id"], "GATE_NATIVE");
     // Reading the feed: "(0 of 0)", or "again since the start" when the
     // start's recovery (which closes every Station's gate until its feed is
@@ -1335,8 +1350,8 @@ fn a_remote_task_waits_revocations_not_yet_checked_until_the_gate_opens() {
     complete_turn(&rig, &native["task_id"]);
     rig.status_feeds(&format!("revocations checked ({})", rig.origin()));
 
-    // A feed covering the service from now on: its tasks are delegated,
-    // waiting for its coverage's origin's gate.
+    // A feed covering the service from now on: its tasks wait for its
+    // coverage's origin's gate.
     let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
     rig.cover_and_open();
     // No heads for 60 s on the host's clock: the gate closes.
@@ -1350,8 +1365,7 @@ fn a_remote_task_waits_revocations_not_yet_checked_until_the_gate_opens() {
         format!("service:{SVC}"),
         "{admitted}"
     );
-    assert_eq!(admitted["feed"]["origin"], rig.origin(), "{admitted}");
-    wait_stored(&rig, &covered["task_id"], "blocked", GATE_CLOSED);
+    wait_stored(&rig, &covered["task_id"], "delivered", NOT_READY);
     rig.status_feeds(&format!("{GATE_CLOSED} ({NO_HEADS_60S})"));
     rig.two_passes();
     never_ran(&rig, &covered["task_id"], "GATE_SERVICE");
@@ -1439,7 +1453,7 @@ fn another_accounts_records_apply_nothing() {
     // The gate stays closed: the service's task waits, never cancelled.
     let t = task(IDS, &launch, "OTHER_ACCOUNT_REVOKE", HOUR);
     enqueue(&mut svc, &mut r, &t);
-    wait_stored(&rig, &t["task_id"], "blocked", GATE_CLOSED);
+    wait_stored(&rig, &t["task_id"], "delivered", NOT_READY);
     assert!(!rig.gate_open());
 
     // The host's own account again: its own feed read from 0, the gate
@@ -1690,16 +1704,14 @@ fn the_reference_ledger_counts_each_effect_once() {
     assert_eq!(kinds, ["revocation_applied", "revoked"], "{reports}");
     let first = rig.station().acks_sent();
     let revoke_id = match &first.last().unwrap().results[..] {
-        [atem_client::control::AckResult::Record { record_id, .. }] => record_id.clone(),
+        [result] => result.record_id.clone(),
         other => panic!("the revoke's result: {other:?}"),
     };
     let sent_again = |rig: &Rig, before: usize| {
         rig.serve_until("the revoke's result sent again", |rig| {
-            rig.station().acks_sent()[before..].iter().any(|ack| {
-                ack.results.iter().any(|r| {
-                    matches!(r, atem_client::control::AckResult::Record { record_id, .. } if *record_id == revoke_id)
-                })
-            })
+            rig.station().acks_sent()[before..]
+                .iter()
+                .any(|ack| ack.results.iter().any(|r| r.record_id == revoke_id))
         });
     };
     // A new connection: sent again (once the Station's `heads` came on
@@ -1740,12 +1752,7 @@ fn the_reference_ledger_counts_each_effect_once() {
     let results: Vec<&str> = copied
         .results
         .iter()
-        .flat_map(|r| match r {
-            atem_client::control::AckResult::Record { effects, .. } => {
-                effects.iter().map(|e| e.result.code()).collect::<Vec<_>>()
-            }
-            _ => Vec::new(),
-        })
+        .flat_map(|r| r.effects.iter().map(|e| e.result.code()))
         .collect();
     assert!(results.contains(&"duplicate"), "{copied:?}");
     assert_eq!((done(&rig), pending(&rig)), (counted, reports));
@@ -1758,7 +1765,7 @@ fn the_reference_ledger_counts_each_effect_once() {
 /// and applies a revocation. The Station online as a Station is: it covers
 /// the service, the gate opens (`atem status` says so), the service's
 /// session runs a task and queues another; the Station's revoke (no
-/// interrupt) cancels the queued one, `sender revoked`, never run, and the
+/// interrupt) cancels the queued one, `sender removed`, never run, and the
 /// running turn goes on to its end.
 #[test]
 #[cfg_attr(
@@ -1780,13 +1787,9 @@ fn a_routed_host_syncs_the_feed_and_opens_the_gate() {
     let second = task(IDS, &launch, "ROUTED_SECOND", HOUR);
     for t in [&first, &second] {
         enqueue(&mut svc, &mut r, t);
-        assert_eq!(
-            admission(&rig, &t["task_id"])["feed"]["origin"],
-            rig.origin()
-        );
     }
     in_turn(&rig, &first["task_id"], "ROUTED_FIRST");
-    wait_stored(&rig, &second["task_id"], "blocked", BEHIND);
+    wait_stored(&rig, &second["task_id"], "delivered", BEHIND);
     // The Station revokes the service: the host reads it on its routed link.
     rig.append(
         SVC,
@@ -1800,7 +1803,7 @@ fn a_routed_host_syncs_the_feed_and_opens_the_gate() {
     within("the cursor past the revoke", || rig.cursor() == Some(2));
     assert_eq!(rig.dump()["station"]["link"]["kind"], "routed");
     // The running turn goes on (no interrupt) and ends on its own.
-    assert_eq!(stored(&rig, &first["task_id"])["state"], "submitted");
+    assert_eq!(stored(&rig, &first["task_id"])["status"], "working");
     complete_turn(&rig, &first["task_id"]);
     never_ran(&rig, &second["task_id"], "ROUTED_SECOND");
     assert!(rig.syncs().iter().all(|s| s.origin == rig.origin()));
@@ -1823,7 +1826,7 @@ fn routed_turn<'r>(rig: &'r Rig, prompt: &str) -> (Router<'r>, Dev, String, Valu
         enqueue(&mut svc, &mut r, t);
     }
     in_turn(rig, &first["task_id"], prompt);
-    wait_stored(rig, &second["task_id"], "blocked", BEHIND);
+    wait_stored(rig, &second["task_id"], "delivered", BEHIND);
     (r, svc, sid, first, second)
 }
 
@@ -1842,10 +1845,10 @@ fn takeover_revoked(phone: &mut Dev, r: &mut Router) {
 /// holding `control`, has taken the session's lease over from the service's
 /// running turn when the Station revokes the service with
 /// `interrupt_running: true`. The host cancels the service's queued task,
-/// writes an interrupt intent (reason `revoke`) for the running one,
-/// revokes the phone's takeover and writes the Esc on its own authority,
-/// once; a later `interrupt_running` record adds nothing. The turn, ended
-/// interrupted, reads `turn interrupted`.
+/// writes an interrupt intent for the running one, revokes the phone's
+/// takeover and writes the Esc on its own authority, once; a later
+/// `interrupt_running` record adds nothing. Its turn stopped, the task is
+/// Cancelled, `sender removed`.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -1865,37 +1868,26 @@ fn a_routed_hosts_revoke_with_interrupt_running_interrupts_the_turn_after_a_take
     );
     wait_stored(&rig, &second["task_id"], "cancelled", REVOKED);
     let tid = &first["task_id"];
-    within("the revoke's interrupt", || {
-        intents(&rig, tid)
-            .first()
-            .is_some_and(|i| i.delivered_turn.is_some())
-    });
+    within("the Esc", || escs(&rig) == 1);
     let stored_intents = intents(&rig, tid);
     let [intent] = stored_intents.as_slice() else {
         panic!("one intent: {stored_intents:?}");
     };
+    assert_eq!(record(&rig, tid)["attempt_id"], intent.attempt_id.as_str());
     assert_eq!(
-        (
-            intent.attempt_id.as_str(),
-            intent.reason.as_str(),
-            intent.revocation.is_some()
-        ),
-        (
-            stored(&rig, tid)["receipt_id"].as_str().unwrap(),
-            "revoke",
-            true
-        )
+        stored(&rig, tid)["status"],
+        "working",
+        "until its turn stops"
     );
-    within("the Esc", || escs(&rig) == 1);
     takeover_revoked(&mut phone, &mut r);
     // A later `interrupt_running` record: nothing more.
-    let later = rig.append(SVC, ControlAction::InterruptRunning { revoke_seq: None });
+    let later = rig.append(SVC, ControlAction::InterruptRunning);
     within("the later record read", || rig.cursor() >= Some(later));
     rig.two_passes();
     assert_eq!(intents(&rig, tid).len(), 1);
     assert_eq!(escs(&rig), 1);
     std::fs::write(rig.fake.join("interrupt"), "").unwrap();
-    wait_stored(&rig, tid, "failed", "turn interrupted");
+    wait_stored(&rig, tid, "cancelled", REVOKED);
     assert_eq!(escs(&rig), 1);
     never_ran(&rig, &second["task_id"], "INTERRUPTED_ROUTED_BEHIND");
     assert_eq!(rig.dump()["station"]["link"]["kind"], "routed");
@@ -1925,33 +1917,27 @@ fn a_later_interrupt_running_record_interrupts_a_routed_hosts_turn_after_a_takeo
     let tid = &first["task_id"];
     assert!(intents(&rig, tid).is_empty());
     assert_eq!(escs(&rig), 0);
-    assert_eq!(stored(&rig, tid)["state"], "submitted");
+    assert_eq!(stored(&rig, tid)["status"], "working");
     let mut phone = Dev::new(&mut r, IDS, &rig.log, PHONE, false);
     take_over(&mut phone, &mut r, &sid);
-    rig.append(SVC, ControlAction::InterruptRunning { revoke_seq: None });
-    within("the later record's interrupt", || {
-        intents(&rig, tid)
-            .first()
-            .is_some_and(|i| i.reason == "revoke" && i.delivered_turn.is_some())
-    });
+    rig.append(SVC, ControlAction::InterruptRunning);
     within("the Esc", || escs(&rig) == 1);
     takeover_revoked(&mut phone, &mut r);
     rig.two_passes();
     assert_eq!(escs(&rig), 1);
     std::fs::write(rig.fake.join("interrupt"), "").unwrap();
-    wait_stored(&rig, tid, "failed", "turn interrupted");
+    wait_stored(&rig, tid, "cancelled", REVOKED);
     assert_eq!(intents(&rig, tid).len(), 1);
 }
 
 /// Rulings T35c (review I1, I2) and T35d (A): what a revoked service and a
-/// native get from the host's r9 engine across restarts, in three states
-/// of the control state. Loaded: the revoked service's `hello` is refused
+/// native get from the host's r9 engine across restarts, in two states of
+/// the control state. Loaded: the revoked service's `hello` is refused
 /// (`unauthorized`, `revoked`), from the stored state alone (the last run's
 /// memory is gone). Damaged: every service's is `busy` (`revocations not
-/// yet checked`), as host work answers it. Started with hosting paused: the
-/// store keeps a control state of this identity, which loads anyway, so the
-/// revoked service is refused as revoked. The phone, a native member, is
-/// admitted in all three.
+/// yet checked`), as host work answers it; repaired, the revoked service
+/// is refused as revoked again. The phone, a native member, is admitted in
+/// both.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -1997,73 +1983,16 @@ fn a_revoked_service_is_refused_across_restarts_and_every_service_is_busy_while_
         assert_eq!(refused_hello(&mut r, IDS, &rig.log, SVC, true), busy);
         Dev::new(&mut r, IDS, &rig.log, PHONE, false);
     }
-    // Repaired, and started with hosting paused: the store keeps a control
-    // state of this identity, which loads anyway (ruling T35d, A).
+    // Repaired: loaded, refused as revoked again.
     rig.kill();
     rig.set_part(&principal, &revoked);
-    let toml = rig.sandbox.config().join("runtime.toml");
-    let hosting = std::fs::read_to_string(&toml).unwrap();
-    replace(&toml, "version = 2\nenabled = maybe\n");
     rig.start_again();
-    within("the pause", || {
-        rig.runtime_log()
-            .contains("agent hosting is off until it is fixed")
-    });
-    within("the feeds loaded while paused", || rig.cursor() == Some(at));
-    {
-        let mut r = Router::on(&rig.astation, rig.link());
-        assert_eq!(
-            refused_hello(&mut r, IDS, &rig.log, SVC, true),
-            ("unauthorized".to_string(), Some("revoked".to_string()))
-        );
-        Dev::new(&mut r, IDS, &rig.log, PHONE, false);
-    }
-    // Hosting back: loaded, refused as revoked again.
-    replace(&toml, &hosting);
     within("the feeds loaded", || rig.cursor() == Some(at));
     let mut r = Router::on(&rig.astation, rig.link());
     assert_eq!(
         refused_hello(&mut r, IDS, &rig.log, SVC, true),
         ("unauthorized".to_string(), Some("revoked".to_string()))
     );
-}
-
-/// Ruling T35d, A: a host that keeps no control
-/// state (hosting never configured: no `runtime.toml`, no store) refuses
-/// no service: its `hello` is admitted, the phone's too.
-#[test]
-#[cfg_attr(
-    not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
-)]
-fn a_host_that_keeps_no_control_state_refuses_no_service() {
-    let mut rig = Rig::full(Via::Astation);
-    rig.kill();
-    std::fs::remove_file(rig.sandbox.config().join("runtime.toml")).unwrap();
-    // The store, if the first run made one before the kill.
-    for name in [
-        "host-work.sqlite",
-        "host-work.sqlite-wal",
-        "host-work.sqlite-shm",
-    ] {
-        let _ = std::fs::remove_file(rig.sandbox.config().join("runtime").join(name));
-    }
-    rig.start_again();
-    rig.two_passes();
-    let mut r = Router::on(&rig.astation, rig.link());
-    Dev::new(&mut r, IDS, &rig.log, SVC, true);
-    Dev::new(&mut r, IDS, &rig.log, PHONE, false);
-    // Unlock custody (every pinned host since its cutover) opens the store
-    // for its clock: it keeps no control state all the same.
-    let db = rig.db();
-    let tables: i64 = db
-        .query_row(
-            "SELECT count(*) FROM sqlite_master WHERE name LIKE 'control%'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(tables, 0, "no control state kept");
 }
 
 /// VII.A test 18 (design I.6.5, §11.4 "Station time"): a `heads` with a
@@ -2099,7 +2028,7 @@ fn a_station_clock_a_year_ahead_closes_the_gate_alerts_once_and_expires_nothing(
     assert!(rig.floor_offset() <= floor, "the floor doesn't move");
     let t = task(IDS, &launch, "A_YEAR_AHEAD", HOUR);
     enqueue(&mut svc, &mut r, &t);
-    wait_stored(&rig, &t["task_id"], "blocked", GATE_CLOSED);
+    wait_stored(&rig, &t["task_id"], "delivered", NOT_READY);
     // A page a year ahead: its record applies; and heads again.
     rig.append("svc-other", ControlAction::Cover);
     rig.clock.add_mono(1_000);
@@ -2117,8 +2046,8 @@ fn a_station_clock_a_year_ahead_closes_the_gate_alerts_once_and_expires_nothing(
     assert_eq!(ahead(&rig), 1, "one alert: {}", rig.runtime_log());
     rig.status_feeds(&format!("{GATE_CLOSED} ({CLOCK_AHEAD})"));
     assert_eq!(
-        stored(&rig, &t["task_id"])["state"],
-        "blocked",
+        stored(&rig, &t["task_id"])["status"],
+        "delivered",
         "not expired"
     );
     never_ran(&rig, &t["task_id"], "A_YEAR_AHEAD");
@@ -2170,9 +2099,9 @@ fn restored_from_backup(mode: StaleFeed) {
     rig.cover_and_open();
     let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
     let launch = svc.session(&mut r, &rig);
-    // A hold: the service's task waits, paused. Enqueued before the hold
-    // is read (a held service has no channel: its hold fences it), host
-    // work's scheduling held meanwhile so it stays queued.
+    // A hold: the service's task waits. Enqueued before the hold is read (a
+    // held service has no channel: its hold fences it), host work's
+    // scheduling held meanwhile so it isn't started.
     let held_task = task(IDS, &launch, "HELD_THROUGH_THE_RESTORE", HOUR);
     queued_before_the_hold(&rig, &mut svc, &mut r, &held_task);
     rig.append(SVC, ControlAction::Hold);
@@ -2180,7 +2109,7 @@ fn restored_from_backup(mode: StaleFeed) {
     rig.announce();
     rig.serve_until("the hold read", |rig| rig.cursor() == Some(2));
     resume_host_work(&rig);
-    wait_stored(&rig, &held_task["task_id"], "blocked", PAUSED);
+    wait_stored(&rig, &held_task["task_id"], "delivered", ON_HOLD);
     // A record more: the host's call for it in flight when the Station is
     // restored from a backup.
     rig.append("svc-other", ControlAction::Cover);
@@ -2259,7 +2188,7 @@ fn restored_from_backup(mode: StaleFeed) {
     assert!(rig.reset_marks().is_empty());
     // No stop lost: the hold carried over.
     rig.two_passes();
-    wait_stored(&rig, &held_task["task_id"], "blocked", PAUSED);
+    wait_stored(&rig, &held_task["task_id"], "delivered", ON_HOLD);
     never_ran(&rig, &held_task["task_id"], "HELD_THROUGH_THE_RESTORE");
     // The new feed releases it.
     rig.append(SVC, ControlAction::Release);
@@ -2301,7 +2230,7 @@ fn rolled_back_across_a_crash() {
         assert_eq!(rig.reset_marks(), [(rig.origin(), String::new())]);
         t = task(IDS, &launch, "AFTER_THE_ROLLBACK", HOUR);
         enqueue(&mut svc, &mut r, &t);
-        wait_stored(&rig, &t["task_id"], "blocked", GATE_CLOSED);
+        wait_stored(&rig, &t["task_id"], "delivered", NOT_READY);
         // Killed with its read from 0 unanswered.
         drop(call);
     }
@@ -2331,7 +2260,7 @@ fn rolled_back_across_a_crash() {
     assert!(!rig.gate_open());
     assert_eq!(rig.feed()["closed"], RESET, "{}", rig.feed());
     rig.status_feeds(&format!("{GATE_CLOSED} ({RESET})"));
-    wait_stored(&rig, &t["task_id"], "blocked", GATE_CLOSED);
+    wait_stored(&rig, &t["task_id"], "delivered", NOT_READY);
     rig.station().answer_held(call).unwrap();
     wait_stored(&rig, &t["task_id"], "cancelled", REVOKED);
     rig.open_gate();
@@ -2347,12 +2276,12 @@ fn rolled_back_across_a_crash() {
 
 /// Task 32 review I1 (ruling T32b), whole runtime: a stored control part
 /// that doesn't read fails the feeds' load at the next start. The service
-/// is then `busy` (never v1: its revocation, hold and coverage can't be
+/// is then `busy` (its revocation, hold and coverage can't be
 /// checked): since ruling T35c its `hello` already (`revocations not yet
 /// checked`), so no request of it reaches host work (whose own `busy`, with
 /// nothing stored, is the bridge's tests'); `atem status` names the way
 /// out. The row repaired and the runtime started again, the same service
-/// is what its control state says: covered, so delegated.
+/// is what its control state says: covered.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -2401,23 +2330,21 @@ fn a_damaged_control_part_keeps_a_services_requests_busy_until_repaired() {
     enqueue(&mut svc, &mut r, &t);
     let admitted = admission(&rig, &t["task_id"]);
     assert_eq!(admitted["principal"], principal, "{admitted}");
-    assert_eq!(admitted["feed"]["origin"], rig.origin(), "{admitted}");
     in_turn(&rig, &t["task_id"], "AFTER_THE_REPAIR");
 }
 
 /// Task 33 review I1, whole runtime (the gate never opens on an unread
-/// page): the link drops while hosting runs (and stays down a while:
-/// Astation refuses the next authentication), hosting pauses (a
-/// `runtime.toml` that doesn't load), the link comes back, and the Station
-/// has rolled its feed back under the same `feed_id`. The sync runs in the
-/// pause: the feed is read again from 0, and the gate opens only once that
-/// read lowered the cursor (never at the old cursor 3).
+/// page): the link drops (and stays down a while: Astation refuses the
+/// next authentication), the link comes back, and the Station has rolled
+/// its feed back under the same `feed_id`. The feed is read again from 0,
+/// and the gate opens only once that read lowered the cursor (never at the
+/// old cursor 3).
 #[test]
 #[cfg_attr(
     not(debug_assertions),
     ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
-fn a_reset_read_in_a_pause_after_the_link_dropped_lowers_the_cursor_first() {
+fn a_reset_read_after_the_link_dropped_lowers_the_cursor_first() {
     let rig = Rig::full(Via::Astation);
     rig.cover_and_open();
     rig.append("svc-other", ControlAction::Cover);
@@ -2427,21 +2354,12 @@ fn a_reset_read_in_a_pause_after_the_link_dropped_lowers_the_cursor_first() {
     rig.serve_until("the feed read to 3", |rig| {
         rig.cursor() == Some(3) && rig.gate_open()
     });
-    // The link drops, hosting on, and stays down.
+    // The link drops and stays down.
     *rig.astation.auth.lock().unwrap() = AuthReply::Deny("not now".into());
     let dropped = rig.link();
     rig.astation.close(dropped);
     rig.until_station("the link down", |s| s["link"].is_null());
     rig.two_passes();
-    // Hosting pauses.
-    replace(
-        &rig.sandbox.config().join("runtime.toml"),
-        "version = 2\nenabled = maybe\n",
-    );
-    within("the pause", || {
-        rig.runtime_log()
-            .contains("agent hosting is off until it is fixed")
-    });
     // The link comes back (Astation's next authentication: 30 s on).
     *rig.astation.auth.lock().unwrap() = AuthReply::Authenticated;
     let link = rig.next_link(dropped);
@@ -2471,12 +2389,6 @@ fn a_reset_read_in_a_pause_after_the_link_dropped_lowers_the_cursor_first() {
         open
     });
     assert!(rig.reset_marks().is_empty());
-    // Hosting stayed paused throughout.
-    assert!(
-        !rig.runtime_log().contains("runtime.toml is valid again"),
-        "{}",
-        rig.runtime_log()
-    );
 }
 
 /// Ruling C1b-a (wire rule 11; Astation's "same-cursor retries" and
@@ -2592,7 +2504,7 @@ fn a_reauthentication_mid_read_never_reads_past_a_revoke() {
         assert_eq!(sync_of(&old), rig.sync(65));
         let t = task(IDS, &launch, "PAST_THE_REVOKE", HOUR);
         enqueue(&mut svc, &mut r, &t);
-        wait_stored(&rig, &t["task_id"], "blocked", GATE_CLOSED);
+        wait_stored(&rig, &t["task_id"], "delivered", NOT_READY);
         // Re-authenticated mid-read: the new generation asks afresh.
         reauthenticate(&rig, 0xd);
         assert_eq!(rig.feed()["in_flight"], Value::Null, "retired");
@@ -2645,7 +2557,7 @@ fn a_reauthentication_mid_read_never_reads_past_a_revoke() {
         assert_eq!(sync_of(&old), rig.sync(3));
         let t = task(IDS, &launch, "PAST_THE_ROLLBACK", HOUR);
         enqueue(&mut svc, &mut r, &t);
-        wait_stored(&rig, &t["task_id"], "blocked", GATE_CLOSED);
+        wait_stored(&rig, &t["task_id"], "delivered", NOT_READY);
         // The Station rolls back to 1; re-authenticated (a new link
         // generation for the Station link; the service's channel, its
         // host identity unchanged, is kept: session-v1 R9.7a lifecycle
@@ -2823,8 +2735,8 @@ fn mismatched_echoes_and_unsolicited_pages_apply_nothing() {
         assert!(all_intents(rig).is_empty(), "{what}: no intent");
         assert_eq!(escs(rig), 0, "{what}: no interrupt");
         assert_eq!(
-            stored(rig, &running["task_id"])["state"],
-            "submitted",
+            stored(rig, &running["task_id"])["status"],
+            "working",
             "{what}"
         );
     };
@@ -2890,7 +2802,7 @@ fn mismatched_echoes_and_unsolicited_pages_apply_nothing() {
         rig.status_feeds(&format!("{GATE_CLOSED} ({text})"));
         if n == 1 {
             enqueue(&mut svc, &mut r, &t);
-            wait_stored(&rig, &t["task_id"], "blocked", GATE_CLOSED);
+            wait_stored(&rig, &t["task_id"], "delivered", BEHIND);
             within("the fault alert", || {
                 rig.runtime_log().contains(OTHER_AFTER)
             });
@@ -2995,7 +2907,7 @@ fn a_page_that_doesnt_read_applies_nothing_and_retires_the_call() {
     within("the fault alert", || rig.runtime_log().contains(MALFORMED));
     let t = task(IDS, &launch, "BEHIND_A_FAULT", HOUR);
     enqueue(&mut svc, &mut r, &t);
-    wait_stored(&rig, &t["task_id"], "blocked", GATE_CLOSED);
+    wait_stored(&rig, &t["task_id"], "delivered", NOT_READY);
     // The Station's own page for it: drained.
     rig.station().answer_held(call).unwrap();
     rig.until_feed("drained", |f| f["drained"] == 1);
@@ -3104,18 +3016,15 @@ fn counted(rig: &Rig) -> Vec<(String, String, String)> {
 
 /// The effects and results of `record_id` in `ack`, as wire codes.
 fn result_in(ack: &ControlAck, record_id: &str) -> Option<Vec<(String, String)>> {
-    ack.results.iter().find_map(|r| match r {
-        AckResult::Record {
-            record_id: id,
-            effects,
-        } if id == record_id => Some(
-            effects
+    ack.results
+        .iter()
+        .find(|r| r.record_id == record_id)
+        .map(|r| {
+            r.effects
                 .iter()
                 .map(|e| (e.effect.code().to_string(), e.result.code().to_string()))
-                .collect(),
-        ),
-        _ => None,
-    })
+                .collect()
+        })
 }
 
 /// How many of the host's acks the Station read so far carry a result for
@@ -3180,13 +3089,13 @@ fn task_ids(rig: &Rig) -> Vec<String> {
 }
 
 /// Host-work's scheduling held (`hold_host_work`), then `svc` enqueues `t`:
-/// it stays `queued` until [`resume_host_work`], so a hold read meanwhile
-/// finds it unstarted (a held service can't enqueue after its hold: the
+/// it isn't started until [`resume_host_work`], so a hold read meanwhile
+/// finds it so (a held service can't enqueue after its hold: the
 /// hold fences its channel, host-work-v1 §11.1).
 fn queued_before_the_hold(rig: &Rig, svc: &mut Dev, r: &mut Router, t: &Value) {
     rig.fault("hold_host_work");
     rig.two_passes();
-    assert_eq!(enqueue(svc, r, t)["state"], "queued");
+    assert_eq!(enqueue(svc, r, t)["status"], "delivered");
 }
 
 /// Host-work's scheduling goes on (`hold_host_work` removed).
@@ -3195,15 +3104,14 @@ fn resume_host_work(rig: &Rig) {
 }
 
 /// VII.A test 3, its first half (design I.3.3 "Revocation", I.5.5 steps 1
-/// and 2; host-work-v1 §11.1, "The effects on tasks, as built in step 4"):
+/// and 2; host-work-v1 §11.1, "The effects on tasks"):
 /// the Station revokes the covered service without `interrupt_running`
 /// while its task's turn runs, a second of its tasks and the phone's task
 /// queued behind it. The service's queued task is cancelled (`sender
-/// revoked`), never run; its running turn is left alone (no intent, no
+/// removed`), never run; its running turn is left alone (no intent, no
 /// Esc) and finishes. That task then completes at its turn's end with its
-/// answer (designs/task-results.md §1.4: a revoke leaves a started turn
-/// alone, and its end completes the task), and its deadline passing later
-/// changes nothing. The phone's task, another sender's, runs
+/// answer (designs/messages-and-tasks.md §10: a revoke cancels only what
+/// hasn't started), and its deadline passing later changes nothing. The phone's task, another sender's, runs
 /// once the turn ends. The revoke's result reaches the Station only once
 /// the service is fenced (Task 36 review note 3, as its re-review worded
 /// it: on the wire the `control_ack` may precede the channel's `close`
@@ -3234,7 +3142,7 @@ fn revoke_without_interrupt_lets_the_running_turn_finish() {
     enqueue(&mut phone, &mut r, &other);
     in_turn(&rig, &running["task_id"], "REVOKED_TURN_RUNS");
     for t in [&queued, &other] {
-        wait_stored(&rig, &t["task_id"], "blocked", BEHIND);
+        wait_stored(&rig, &t["task_id"], "delivered", BEHIND);
     }
     // The revoke: its page answered, its result's ack held.
     let (at, revoke) = append_id(
@@ -3289,22 +3197,16 @@ fn revoke_without_interrupt_lets_the_running_turn_finish() {
     let tid = &running["task_id"];
     assert!(intents(&rig, tid).is_empty(), "no intent");
     assert_eq!(escs(&rig), 0, "no interrupt");
-    assert_eq!(stored(&rig, tid)["state"], "submitted");
+    assert_eq!(stored(&rig, tid)["status"], "working");
     // It finishes and completes with its answer; the phone's task runs
     // then.
     complete_turn(&rig, tid);
-    wait_stored(
-        &rig,
-        tid,
-        "completed",
-        "turn done; its final answer is the reply",
-    );
     in_turn(&rig, &other["task_id"], "ANOTHER_SENDERS");
     complete_turn(&rig, &other["task_id"]);
     // Past its deadline it stays so: completed, never expired.
     rig.clock.add_mono(HOUR + MIN);
     rig.two_passes();
-    assert_eq!(stored(&rig, tid)["state"], "completed");
+    assert_eq!(stored(&rig, tid)["status"], "completed");
     never_ran(&rig, &queued["task_id"], "REVOKED_QUEUED");
     let text = input(&rig);
     for prompt in ["REVOKED_TURN_RUNS", "ANOTHER_SENDERS"] {
@@ -3326,10 +3228,10 @@ fn revoke_without_interrupt_lets_the_running_turn_finish() {
 /// routed twins are above): the phone, a native member holding `control`,
 /// takes the session's lease over from the covered service's running turn;
 /// the Station then revokes the service with `interrupt_running: true`.
-/// Its queued task is cancelled; an intent (`revoke`) is written for the
-/// running attempt and carried out with host authority: the phone's lease
-/// is revoked (`lease_changed`, `revoked`) and one Esc written. The turn
-/// ends interrupted: `turn interrupted`. The ledger counts the revocation
+/// Its queued task is cancelled; an intent is written for the running
+/// attempt and carried out with host authority: the phone's lease is revoked
+/// (`lease_changed`, `revoked`) and one Esc written. Its turn stopped, the
+/// task is Cancelled, `sender removed`. The ledger counts the revocation
 /// and the interrupt, once each. A restart writes no second Esc (the
 /// intent is done), and the service stays refused.
 #[test]
@@ -3352,7 +3254,7 @@ fn revoke_with_interrupt_after_a_native_takeover() {
             enqueue(&mut svc, &mut r, t);
         }
         in_turn(&rig, &first["task_id"], "TAKEN_OVER_TURN");
-        wait_stored(&rig, &second["task_id"], "blocked", BEHIND);
+        wait_stored(&rig, &second["task_id"], "delivered", BEHIND);
         let mut phone = Dev::new(&mut r, IDS, &rig.log, PHONE, false);
         take_over(&mut phone, &mut r, &sid);
         assert_eq!(escs(&rig), 0);
@@ -3368,24 +3270,12 @@ fn revoke_with_interrupt_after_a_native_takeover() {
         rig.serve_until("the revoke read", |rig| rig.cursor() == Some(at));
         wait_stored(&rig, &second["task_id"], "cancelled", REVOKED);
         let tid = &first["task_id"];
-        within("the revoke's interrupt", || {
-            intents(&rig, tid)
-                .first()
-                .is_some_and(|i| i.delivered_turn.is_some())
-        });
+        within("the Esc", || escs(&rig) == 1);
         let stored_intents = intents(&rig, tid);
         let [intent] = stored_intents.as_slice() else {
             panic!("one intent: {stored_intents:?}");
         };
-        assert_eq!(
-            (intent.reason.as_str(), intent.revocation.as_deref()),
-            ("revoke", Some(revoke.as_str()))
-        );
-        assert_eq!(
-            intent.attempt_id,
-            stored(&rig, tid)["receipt_id"].as_str().unwrap()
-        );
-        within("the Esc", || escs(&rig) == 1);
+        assert_eq!(record(&rig, tid)["attempt_id"], intent.attempt_id.as_str());
         takeover_revoked(&mut phone, &mut r);
         // Counted: the revocation and its interrupt, each once.
         rig.serve_until("both effects counted", |rig| counted(rig).len() == 2);
@@ -3397,7 +3287,7 @@ fn revoke_with_interrupt_after_a_native_takeover() {
             ]
         );
         std::fs::write(rig.fake.join("interrupt"), "").unwrap();
-        wait_stored(&rig, tid, "failed", "turn interrupted");
+        wait_stored(&rig, tid, "cancelled", REVOKED);
         within("the intent done", || intents(&rig, tid)[0].done);
         (first, second, revoke)
     };
@@ -3413,10 +3303,7 @@ fn revoke_with_interrupt_after_a_native_takeover() {
     );
     assert_eq!(escs(&rig), 1);
     assert_eq!(intents(&rig, &first["task_id"]).len(), 1);
-    assert_eq!(
-        stored(&rig, &first["task_id"])["detail"],
-        "turn interrupted"
-    );
+    assert_eq!(stored(&rig, &first["task_id"])["reason"], REVOKED);
     never_ran(&rig, &second["task_id"], "TAKEN_OVER_BEHIND");
     assert_eq!(input(&rig).matches("TAKEN_OVER_TURN").count(), 1);
     rig.serve_until("the results sent again", |rig| {
@@ -3431,11 +3318,10 @@ fn revoke_with_interrupt_after_a_native_takeover() {
 /// link drops, and Astation refuses it for a while) with the covered
 /// service's task in its turn and another of its tasks queued behind it.
 /// Meanwhile the Station revokes the service and the turn ends: the queued
-/// task doesn't start (`revocations not yet checked`, the gate closed with
-/// the link). Back online, the gate stays closed until the host read the
-/// revoke, whose page cancels the queued task (`sender revoked`): it never
-/// started. The turn that ended completed its task (designs/task-results.md
-/// §1.4), and the revocation is counted once.
+/// task doesn't start (`host not ready`, the gate closed with the link). Back
+/// online, the gate stays closed until the host read the revoke, whose page
+/// cancels the queued task (`sender removed`): it never started. The turn that
+/// ended completed its task, and the revocation is counted once.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -3455,7 +3341,7 @@ fn revoke_while_offline_then_reconnect_never_starts() {
             enqueue(&mut svc, &mut r, t);
         }
         in_turn(&rig, &running["task_id"], "OFFLINE_RUNNING");
-        wait_stored(&rig, &queued["task_id"], "blocked", BEHIND);
+        wait_stored(&rig, &queued["task_id"], "delivered", BEHIND);
         (running, queued)
     };
     // Offline, and kept so.
@@ -3471,7 +3357,7 @@ fn revoke_while_offline_then_reconnect_never_starts() {
         },
     );
     complete_turn(&rig, &running["task_id"]);
-    wait_stored(&rig, &queued["task_id"], "blocked", GATE_CLOSED);
+    wait_stored(&rig, &queued["task_id"], "delivered", NOT_READY);
     rig.two_passes();
     assert!(rig.dump()["station"]["link"].is_null(), "still offline");
     never_ran(&rig, &queued["task_id"], "OFFLINE_QUEUED");
@@ -3490,14 +3376,14 @@ fn revoke_while_offline_then_reconnect_never_starts() {
     assert_eq!(sync_of(&call), rig.sync(at - 1));
     rig.two_passes();
     assert!(!rig.gate_open());
-    assert_eq!(stored(&rig, &queued["task_id"])["detail"], GATE_CLOSED);
+    assert_eq!(stored(&rig, &queued["task_id"])["reason"], NOT_READY);
     never_ran(&rig, &queued["task_id"], "OFFLINE_QUEUED");
     rig.station().answer_held(call).unwrap();
     wait_stored(&rig, &queued["task_id"], "cancelled", REVOKED);
     rig.serve_until("open again", |rig| rig.gate_open());
     never_ran(&rig, &queued["task_id"], "OFFLINE_QUEUED");
     // The running turn finished: its task completed at its end.
-    assert_eq!(stored(&rig, &running["task_id"])["state"], "completed");
+    assert_eq!(stored(&rig, &running["task_id"])["status"], "completed");
     assert_eq!(input(&rig).matches("OFFLINE_RUNNING").count(), 1);
     rig.serve_until("the revocation counted", |rig| !counted(rig).is_empty());
     assert_eq!(
@@ -3508,11 +3394,10 @@ fn revoke_while_offline_then_reconnect_never_starts() {
 
 /// VII.A test 4, its second half ("Kill the runtime during the sync and
 /// repeat"; Task 35 review, notes for Task 37: no partial cursor, tasks or
-/// intents; a restart with a damaged control state and a revoked service
-/// holding a pre-cover v1 task): the runtime is killed (`SIGKILL`) during
-/// the sync that brings a revoke of the service, three times. The phone's
-/// task is in its turn; behind it wait a task of the service's admitted
-/// before its cover (v1) and a delegated one. The kills: with the `control_sync`
+/// intents; a restart with a damaged control state and a revoked service):
+/// the runtime is killed (`SIGKILL`) during the sync that brings a revoke of
+/// the service, three times. The phone's task is in its turn; behind it
+/// waits a task of the service's. The kills: with the `control_sync`
 /// in flight; while the revoke's page is applied (crash point
 /// `crash_during_record_application`, the record's effects written in the
 /// open transaction); and right after that page's commit, before its
@@ -3520,17 +3405,13 @@ fn revoke_while_offline_then_reconnect_never_starts() {
 /// `crash_after_page_commit`). The first two leave nothing of the page:
 /// the stored cursor, the service's control part, the tasks, the intents
 /// and the book as they were, nothing counted. The third leaves all of it:
-/// the cursor past the revoke, the service revoked, the delegated task
-/// cancelled, the revoke's result owed, unsent. Started again with that
-/// control state damaged: the service's `hello` is `busy`, and when the
-/// phone's turn ends the service's v1 task isn't dispatched (it waits for a
-/// channel the service can't get). Repaired: the revoke's result goes once
-/// (counted once, its row marked sent) and the service's `hello` is refused
-/// as revoked. The revoke's fence, lost with the third run, is written at
-/// the load (Task 37 review I1): the v1 task ends as without the crash
-/// (`failed`, `sender's authority changed`, §11.1) and holds its session no
-/// more, so a later task of the phone's runs there. Neither queued task
-/// ever ran; the turn ran once.
+/// the cursor past the revoke, the service revoked, its task cancelled, the
+/// revoke's result owed, unsent. Started again with that control state
+/// damaged: the service's `hello` is `busy`. Repaired: the revoke's result
+/// goes once (counted once, its row marked sent) and the service's `hello`
+/// is refused as revoked. The revoke's fence, lost with the third run, is
+/// written at the load (Task 37 review I1). A later task of the phone's runs
+/// on the session; the queued one never ran; the turn ran once.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -3540,7 +3421,7 @@ fn kill_during_the_sync_and_repeat() {
     let mut rig = Rig::full(Via::Astation);
     rig.prove();
     let principal = format!("service:{SVC}");
-    let (launch, running, v1, queued, covered, at, revoke) = {
+    let (launch, running, queued, covered, at, revoke) = {
         let mut r = Router::on(&rig.astation, rig.link());
         // The feed read once (empty): services are admitted.
         rig.open_gate();
@@ -3550,17 +3431,11 @@ fn kill_during_the_sync_and_repeat() {
         let running = task(IDS, &launch, "SYNC_KILLED_RUNNING", HOUR);
         enqueue(&mut phone, &mut r, &running);
         in_turn(&rig, &running["task_id"], "SYNC_KILLED_RUNNING");
-        // Before its cover the service's task keeps v1.
-        let v1 = task(IDS, &launch, "SYNC_KILLED_V1", HOUR);
-        enqueue(&mut svc, &mut r, &v1);
-        assert!(admission(&rig, &v1["task_id"]).is_null(), "v1");
-        wait_stored(&rig, &v1["task_id"], "blocked", BEHIND);
-        // Covered: its next task is delegated.
         rig.cover_and_open();
         let queued = task(IDS, &launch, "SYNC_KILLED_QUEUED", HOUR);
         enqueue(&mut svc, &mut r, &queued);
         assert_eq!(admission(&rig, &queued["task_id"])["principal"], principal);
-        wait_stored(&rig, &queued["task_id"], "blocked", BEHIND);
+        wait_stored(&rig, &queued["task_id"], "delivered", BEHIND);
         let covered = rig.part(&principal).unwrap();
         let (at, revoke) = append_id(
             &rig,
@@ -3569,18 +3444,18 @@ fn kill_during_the_sync_and_repeat() {
                 interrupt_running: false,
             },
         );
-        (launch, running, v1, queued, covered, at, revoke)
-    };
-    let waits = |rig: &Rig, t: &Value, prompt: &str, when: &str| {
-        assert_eq!(stored(rig, &t["task_id"])["state"], "blocked", "{when}");
-        never_ran(rig, &t["task_id"], prompt);
+        (launch, running, queued, covered, at, revoke)
     };
     // Nothing of the revoke's page: what a death before its commit leaves.
     let nothing_of_the_page = |rig: &Rig, when: &str| {
         assert_eq!(stored_cursor(rig), Some(at - 1), "{when}");
         assert_eq!(rig.part(&principal), Some(covered.clone()), "{when}");
-        waits(rig, &queued, "SYNC_KILLED_QUEUED", when);
-        waits(rig, &v1, "SYNC_KILLED_V1", when);
+        assert_eq!(
+            stored(rig, &queued["task_id"])["status"],
+            "delivered",
+            "{when}"
+        );
+        never_ran(rig, &queued["task_id"], "SYNC_KILLED_QUEUED");
         assert!(all_intents(rig).is_empty(), "{when}");
         assert!(ack_row(rig, &revoke).is_none(), "{when}");
         assert!(
@@ -3627,10 +3502,11 @@ fn kill_during_the_sync_and_repeat() {
     assert_ne!(revoked, covered);
     let status = stored(&rig, &queued["task_id"]);
     assert_eq!(
-        (&status["state"], &status["detail"]),
+        (&status["status"], &status["reason"]),
         (&json!("cancelled"), &json!(REVOKED))
     );
-    waits(&rig, &v1, "SYNC_KILLED_V1", "after the commit");
+    let (control, generation) = control_state(&rig, &principal).expect("its control state");
+    assert!(control, "the fence lost with the run");
     assert_eq!(
         ack_row(&rig, &revoke),
         Some((
@@ -3639,8 +3515,7 @@ fn kill_during_the_sync_and_repeat() {
         ))
     );
     assert!(counted(&rig).is_empty(), "{:?}", counted(&rig));
-    // 4. Started with that control state damaged: the service is busy, and
-    // its v1 task isn't dispatched when the turn ends.
+    // 4. Started with that control state damaged: the service is busy.
     rig.set_part(&principal, "{damaged");
     rig.start_again();
     rig.status_feeds(DAMAGED);
@@ -3656,7 +3531,6 @@ fn kill_during_the_sync_and_repeat() {
     }
     complete_turn(&rig, &running["task_id"]);
     rig.two_passes();
-    waits(&rig, &v1, "SYNC_KILLED_V1", "damaged");
     assert!(counted(&rig).is_empty());
     // 5. Repaired: the result goes once; the service stays refused.
     rig.kill();
@@ -3676,11 +3550,11 @@ fn kill_during_the_sync_and_repeat() {
         refused_hello(&mut r, IDS, &rig.log, SVC, true),
         ("unauthorized".to_string(), Some("revoked".to_string()))
     );
-    // The v1 task ends as without the crash (§11.1: the revoke's fence ends
-    // it), the fence written at the load (its followup was lost with the
-    // run), and holds its session no more: a later task runs.
-    wait_stored(&rig, &v1["task_id"], "failed", "sender's authority changed");
-    never_ran(&rig, &v1["task_id"], "SYNC_KILLED_V1");
+    // The fence was written at the load, its followup lost with the run.
+    assert_eq!(
+        control_state(&rig, &principal),
+        Some((false, generation + 1))
+    );
     let mut phone = Dev::new(&mut r, IDS, &rig.log, PHONE, false);
     let later = task(IDS, &launch, "AFTER_THE_FENCE", HOUR);
     enqueue(&mut phone, &mut r, &later);
@@ -3688,7 +3562,6 @@ fn kill_during_the_sync_and_repeat() {
     complete_turn(&rig, &later["task_id"]);
     assert_eq!(input(&rig).matches("SYNC_KILLED_RUNNING").count(), 1);
     never_ran(&rig, &queued["task_id"], "SYNC_KILLED_QUEUED");
-    never_ran(&rig, &v1["task_id"], "SYNC_KILLED_V1");
     assert_eq!(acks_naming(&rig, &revoke), 1);
     assert!(rig.station().ack_refusals().is_empty());
 }
@@ -3951,12 +3824,12 @@ fn stored_tasks_none(rig: &Rig) -> bool {
 /// VII.A test 10, part 2 (design I.5.2, I.5.8; §11.4 "Only the announced
 /// feed"; Task 36 review notes 7 and 8): the host's relay changes to
 /// another Station, B (the selection changed and the runtime restarted).
-/// Station A had held the covered service, whose task waits paused, and
+/// Station A had held the covered service, whose task waits, and
 /// revoked another (that own revoke's result kept for resending). B's feed
 /// is the account's at B: its snapshot covers and holds the service anew,
 /// and covers 70 other services. Until B's feed is read from 0 to its head
 /// the gate stays closed and the held task waits; no stop is lost: once
-/// read it is still paused, and it runs only when B releases it. A's
+/// read it is still held, and it runs only when B releases it. A's
 /// results never go to B: B's acks name B's records only, and A's rows
 /// leave the book. After a restart, B gets every result the book holds
 /// again in acks of at most 64 results naming one cursor, all taken by its
@@ -3994,7 +3867,7 @@ fn relay_switch_waits_for_the_new_feed() {
             rig.cursor() == Some(at) && acks_naming(rig, &other_revoke) >= 1
         });
         resume_host_work(&rig);
-        wait_stored(&rig, &held["task_id"], "blocked", PAUSED);
+        wait_stored(&rig, &held["task_id"], "delivered", ON_HOLD);
         let a_ids: Vec<String> = (1..=at).map(|seq| record_id_at(&rig, seq)).collect();
         (held, a_ids, other_revoke)
     };
@@ -4027,7 +3900,7 @@ fn relay_switch_waits_for_the_new_feed() {
     rig.until_station("the link to B", |s| s["link"]["origin"] == other.as_str());
     rig.two_passes();
     assert!(!rig.gate_open());
-    assert_eq!(stored(&rig, &held["task_id"])["state"], "blocked");
+    assert_eq!(stored(&rig, &held["task_id"])["status"], "delivered");
     rig.status_feeds(GATE_CLOSED);
     // B's feed read from 0, the gate closed until its head.
     let link = rig.link();
@@ -4048,7 +3921,7 @@ fn relay_switch_waits_for_the_new_feed() {
     });
     // No stop lost.
     rig.two_passes();
-    wait_stored(&rig, &held["task_id"], "blocked", PAUSED);
+    wait_stored(&rig, &held["task_id"], "delivered", ON_HOLD);
     never_ran(&rig, &held["task_id"], "HELD_ACROSS_THE_SWITCH");
     // A's results never go to B, and leave the book.
     within("A's rows gone", || {
@@ -4060,9 +3933,7 @@ fn relay_switch_waits_for_the_new_feed() {
         for ack in rig.station().acks_sent() {
             assert_eq!(ack.origin, other);
             for result in &ack.results {
-                let AckResult::Record { record_id, .. } = result else {
-                    panic!("no entry results in step 4");
-                };
+                let record_id = &result.record_id;
                 assert!(b_ids.contains(record_id), "not B's: {record_id}");
                 assert!(!a_ids.contains(record_id), "A's sent to B: {record_id}");
             }
@@ -4085,10 +3956,7 @@ fn relay_switch_waits_for_the_new_feed() {
         let again: std::collections::BTreeSet<String> = acks[before..]
             .iter()
             .flat_map(|ack| ack.results.iter())
-            .filter_map(|r| match r {
-                AckResult::Record { record_id, .. } => Some(record_id.clone()),
-                _ => None,
-            })
+            .map(|r| r.record_id.clone())
             .collect();
         again.len() == b_ids.len()
     });
@@ -4190,7 +4058,7 @@ fn astation_saw(rig: &Rig, kind: &str) -> (u64, Value) {
     }
 }
 
-/// `atem pair verify` run in a terminal against the rig's runtime (its
+/// `atem pair` (a new verification) run in a terminal against the rig's runtime (its
 /// trust state unverified first, so the ceremony runs) on the runtime's
 /// live link. Before its `verifyCommit` the operation moves the pairing to
 /// the next host trust generation on that link (`OpCall::Rebind`); the
@@ -4201,9 +4069,7 @@ fn start_reverify(rig: &Rig) -> support::Frontend {
     use base64::Engine;
     let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
     support::astation::write_unverified_trust(&rig.sandbox.config());
-    let cli = rig
-        .sandbox
-        .spawn(&["pair", "verify"], &rig.sandbox.home, &[]);
+    let cli = rig.sandbox.spawn(&["pair"], &rig.sandbox.home, &[]);
     let (on, commit) = astation_saw(rig, "verifyCommit");
     assert_eq!(on, rig.link(), "on the live link");
     assert_eq!(commit["data"]["host_trust_gen"], 2, "{commit}");
@@ -4240,8 +4106,10 @@ fn end_reverify(rig: &Rig, mut cli: support::Frontend, link: u64) {
 fn finish_reverify(rig: &mut Rig) {
     let seed = secret("control feed host, verified again");
     rig.log.add_host(HOST, 2, &seed);
-    write_pin(&rig.sandbox.config(), &rig.log, HOST, 2, &seed);
-    support::astation::write_verified_trust(&rig.sandbox.config(), ACCOUNT, HOST);
+    let config = rig.sandbox.config();
+    support::r9::write_pin_live(&config, &rig.log, HOST, 2, &seed, || {
+        support::astation::write_verified_trust(&config, ACCOUNT, HOST);
+    });
     rig.station().set_log(&rig.log);
     let opened = format!(
         "device list: opened at seq {} for {HOST}",
@@ -4250,7 +4118,7 @@ fn finish_reverify(rig: &mut Rig) {
     rig.within("the re-pinned list", || rig.runtime_log().contains(&opened));
 }
 
-/// Astation's item 15 (#120): `atem pair verify` on a live relay link
+/// Astation's item 15 (#120): a new verification on a live relay link
 /// (Astation in the room; the link's route proof made at connect) while a
 /// `control_sync` and an ack are held. The ceremony moves the pairing to
 /// the next host trust generation on that link and pins the list grown
@@ -4310,7 +4178,7 @@ fn a_reverify_on_a_live_link_starts_a_fresh_authenticated_link_generation() {
     assert_eq!(sync_of(&held_call), rig.sync(2));
     let old_id = request_id(&held_call);
     let old_gen = rig.dump()["station"]["link"]["gen"].clone();
-    // `atem pair verify` on the live link.
+    // A new verification on the live link.
     let verify = start_reverify(&rig);
     finish_reverify(&mut rig);
     rig.until_feed("the old association ended", |f| f["identity_moves"] == 1);
@@ -4582,8 +4450,8 @@ fn a_relay_proof_whose_verdict_is_lost_recovers_on_a_fresh_challenge_and_the_gat
 // ── An identity change while Astation authenticates the link again ──
 
 /// Astation's item 15 (#120) across a re-authentication, on the relay
-/// (Astation in the room). `atem pair
-/// verify` on the live link moves the pairing to trust generation 2 before
+/// (Astation in the room). A new verification
+/// on the live link moves the pairing to trust generation 2 before
 /// its `verifyCommit` (`OpCall::Rebind`); the code is refused, so the
 /// ceremony ends with no new list or key, and nothing reads the host's
 /// identity again on the live link: it hasn't moved. Then Astation
@@ -4624,8 +4492,10 @@ fn a_trust_generation_moving_while_astation_reauthenticates_the_relay_link_recon
     rig.until_station("the Station link down", |s| s["link"].is_null());
     // The trust generation alone moves in the window.
     rig.log.add_host(HOST, 2, &seed);
-    write_pin(&rig.sandbox.config(), &rig.log, HOST, 2, &seed);
-    support::astation::write_verified_trust(&rig.sandbox.config(), ACCOUNT, HOST);
+    let config = rig.sandbox.config();
+    support::r9::write_pin_live(&config, &rig.log, HOST, 2, &seed, || {
+        support::astation::write_verified_trust(&config, ACCOUNT, HOST);
+    });
     rig.station().set_log(&rig.log);
     let opened = format!("device list: opened at seq {} for {HOST}", old_head + 1);
     rig.within("the re-pinned list", || rig.runtime_log().contains(&opened));

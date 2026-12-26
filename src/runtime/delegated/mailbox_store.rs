@@ -24,8 +24,9 @@
 //!   them after the restart.
 //! - **The decisions** (the shared core's [`open_envelope`], with this
 //!   host's own identity, keys, committed device list and the delegated
-//!   clock): an opened `request`, `cancel` or `complete` is an inbox row
-//!   (`mailbox_inbox`, the seam to admission, which consumes it); a refusal
+//!   clock): an opened `request` or `cancel` of a task is an inbox row
+//!   (`mailbox_inbox`, the seam to admission, which consumes it, as a
+//!   [`Mail`]; an item of another kind is refused); a refusal
 //!   is a refusal row (`mailbox_refused`) with its evidence (the
 //!   `object_hash`, or for bytes that don't parse the SHA-256 of the bytes
 //!   as fetched), those bytes and the reason, `report` set for a refusal
@@ -54,12 +55,14 @@
 //!   when the last of them expires); once room has freed since (an inbox
 //!   row or a kept result gone), or `D` passed that expiry (the Station has
 //!   dropped them), the cursor is rewound durably to just before it
-//!   ([`rewind_if_room_in`]) and it is read again. A request, cancel or
-//!   complete left there isn't committed: the gate's mailbox part stays
+//!   ([`rewind_if_room_in`]) and it is read again. A cancel
+//!   left there isn't committed: the gate's mailbox part stays
 //!   closed until a read after the rewind passes its position (the highest
 //!   such position this read left there, `skip_inbox_now`, folded at the
-//!   rewind into the highest awaiting the re-read, `skip_inbox`); a result
-//!   left there holds no gate (ruling R35: results start no work).
+//!   rewind into the highest awaiting the re-read, `skip_inbox`). Only a
+//!   stop left there holds the gate ([`Decision::Skipped`]): a request or a
+//!   result there stops nothing, and the requests wait for the very tasks
+//!   the gate would hold (designs/messages-and-tasks.md §13).
 //! - **Bounded** ([`Limits`], [`prune`]): refusals keep their bytes within
 //!   a budget (unauthenticated first, then unreported, the oldest first;
 //!   the evidence hash stays) and unauthenticated refusal rows within a
@@ -73,8 +76,8 @@
 //!   ([`rejudge_in`]); decided, it owes a done only at a position of
 //!   the mailbox read now: a reset detaches it from its old one. One that
 //!   decides to open with no room for it keeps waiting, marked (`no_room`:
-//!   it holds the gate's mailbox part, as a request, cancel or complete
-//!   left on the Station does; ruling R39: only one waiting for a newer
+//!   it holds the gate's mailbox part, as an envelope left on the
+//!   Station does; ruling R39: only one waiting for a newer
 //!   sender generation holds none), and is judged again once room frees
 //!   ([`freed_in`] moves).
 //! - **A reset** ([`mark_reset_in`], rule 7): marked durably before anything
@@ -97,6 +100,7 @@
 //! here that take a [`MailboxKind`] (`*_in`) run on either mailbox's
 //! tables, the bridge's; those of the same name without it are host
 //! senders' (the tests' shorthands).
+use super::admit::Mail;
 use super::mailbox::{MailboxKind, Observed};
 use super::sync::HostIdentity;
 use crate::runtime::host_work::Store;
@@ -148,8 +152,8 @@ pub struct Limits {
     /// Unauthenticated refusal rows kept, at most (the oldest go first:
     /// the same bytes again are refused again, unreported).
     pub unauthenticated: u64,
-    /// Opened requests, cancels and completes waiting for admission, per
-    /// sender host and in all.
+    /// Opened requests and cancels waiting for admission, per sender host
+    /// and in all.
     pub inbox_per_sender: u64,
     pub inbox: u64,
     /// Results kept for the sending host's own check, per (claimed) sender
@@ -261,10 +265,9 @@ pub(crate) trait Judge {
         mailbox_id: &str,
         seen_to: u64,
     ) -> Result<Option<Decision>>;
-    /// An object left on the Station for want of room: its expiry (none:
-    /// unknown), and whether it holds the gate's mailbox part (a request,
-    /// cancel or complete; a native's every object; never a result).
-    fn skipped(&self, entry: &MailboxEntry) -> (Option<u64>, bool);
+    /// When an object left on the Station for want of room expires (none:
+    /// unknown).
+    fn expires_at(&self, entry: &MailboxEntry) -> Option<u64>;
     /// A waiting object's bytes judged again at `position` of
     /// `mailbox_id`: none to keep it waiting (as it is); `Skipped` to keep
     /// it waiting for room.
@@ -277,9 +280,8 @@ pub(crate) trait Judge {
     ) -> Result<Option<Decision>>;
 }
 
-/// The mailbox's tables, made by [`prepare`]. Additive, as every host-work
-/// table. `mailbox_kept` is the refusals' kept bytes, kept by triggers.
-const TABLES: &str = "
+/// The mailbox's tables. `mailbox_kept` is the refusals' kept bytes, kept by triggers.
+pub(crate) const TABLES: &str = "
     CREATE TABLE IF NOT EXISTS mailbox_cursor (
         one INTEGER PRIMARY KEY CHECK (one = 1), identity TEXT NOT NULL,
         mailbox_id TEXT NOT NULL, cursor INTEGER NOT NULL, skip_at INTEGER,
@@ -296,7 +298,7 @@ const TABLES: &str = "
     CREATE TABLE IF NOT EXISTS mailbox_inbox (
         n INTEGER PRIMARY KEY, sender_host TEXT NOT NULL, object_id TEXT NOT NULL,
         kind TEXT NOT NULL, plain BLOB NOT NULL, object_hash TEXT NOT NULL,
-        at_ms INTEGER NOT NULL, expires_at INTEGER, signed_seq INTEGER,
+        at_ms INTEGER NOT NULL, created_at INTEGER, expires_at INTEGER, signed_seq INTEGER,
         held INTEGER NOT NULL DEFAULT 0);
     CREATE TABLE IF NOT EXISTS mailbox_refused (
         n INTEGER PRIMARY KEY, evidence TEXT NOT NULL UNIQUE, reason TEXT NOT NULL,
@@ -331,69 +333,11 @@ const TABLES: &str = "
     CREATE TABLE IF NOT EXISTS mailbox_results (
         object_hash TEXT PRIMARY KEY, sender_host TEXT NOT NULL, object_id TEXT NOT NULL,
         mailbox_id TEXT NOT NULL, position INTEGER NOT NULL, bytes BLOB NOT NULL,
-        keep_until INTEGER NOT NULL, at_ms INTEGER NOT NULL,
-        waiting INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
+        keep_until INTEGER NOT NULL, at_ms INTEGER NOT NULL) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS mailbox_results_sender ON mailbox_results(sender_host);
     CREATE TRIGGER IF NOT EXISTS mailbox_results_freed AFTER DELETE ON mailbox_results BEGIN
         UPDATE mailbox_cursor SET freed=freed+1 WHERE one=1;
     END;";
-
-/// The columns the mailbox's tables gained after their first shape
-/// (review P5: a store made by an earlier build of this mailbox gets them
-/// when its tables are made): `(table, column, kind)`. An inbox row's
-/// object's expiry and `signed_at_head.seq` are admission's (an early stop
-/// is kept until its expiry; the sender's standing is checked again at
-/// admission); a row written before them has neither, and admission refuses
-/// it (it can't tell when it was signed).
-const NEW_COLUMNS: [(&str, &str, &str); 13] = [
-    ("mailbox_cursor", "skip_at", "INTEGER"),
-    ("mailbox_cursor", "skip_freed", "INTEGER NOT NULL DEFAULT 0"),
-    ("mailbox_cursor", "freed", "INTEGER NOT NULL DEFAULT 0"),
-    ("mailbox_cursor", "skip_expires", "INTEGER"),
-    ("mailbox_cursor", "skip_inbox", "INTEGER"),
-    ("mailbox_cursor", "read_to", "INTEGER NOT NULL DEFAULT 0"),
-    ("mailbox_cursor", "skip_inbox_now", "INTEGER"),
-    ("mailbox_pending", "no_room", "INTEGER NOT NULL DEFAULT 0"),
-    ("mailbox_inbox", "expires_at", "INTEGER"),
-    ("mailbox_inbox", "signed_seq", "INTEGER"),
-    ("mailbox_inbox", "held", "INTEGER NOT NULL DEFAULT 0"),
-    ("mailbox_cursor", "seen_to", "INTEGER NOT NULL DEFAULT 0"),
-    ("mailbox_results", "waiting", "INTEGER NOT NULL DEFAULT 0"),
-];
-
-/// The mailbox's tables in `store`, made if missing (a table of an earlier
-/// shape gets its new columns first).
-pub fn prepare(store: &Store) -> Result<()> {
-    let tx = store.immediate()?;
-    for (table, column, kind) in NEW_COLUMNS {
-        let (made, present): (bool, bool) = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1),
-                EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
-            [table, column],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        if made && !present {
-            tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"))?;
-        }
-    }
-    tx.execute_batch(TABLES)?;
-    tx.commit()?;
-    Ok(())
-}
-
-/// Whether `store` has any of the mailbox's tables (only a host that ran
-/// `host.senders` does).
-#[cfg(test)]
-pub fn made_in(store: &Store) -> bool {
-    store
-        .db
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name GLOB 'mailbox_*')",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(false)
-}
 
 /// The identity a row belongs to, as stored.
 fn identity_text(identity: &HostIdentity) -> String {
@@ -449,7 +393,8 @@ pub fn read_in(store: &Store, kind: MailboxKind, identity: &HostIdentity) -> Res
     // room among its sender's early stops included, ruling R47) holds its
     // own sender's task starts only, never another sender's (final
     // readings item 6's proviso): its senders, read from the rows
-    // themselves, so a restart has them again.
+    // themselves, so a restart has them again. Anything held but a stop
+    // holds none: it may wait for those very starts.
     let inbox = store
         .db
         .query_row(&t.sql("SELECT count(*) FROM {p}inbox"), [], |r| r.get(0))?;
@@ -462,8 +407,11 @@ pub fn read_in(store: &Store, kind: MailboxKind, identity: &HostIdentity) -> Res
     // has no task here. Host senders' waiting objects wait for a newer
     // sender generation and name no task here (ruling R39): none.
     let undecided_sql = match kind {
-        MailboxKind::Host => "SELECT DISTINCT {s} FROM {p}inbox",
-        MailboxKind::Native => "SELECT {s} FROM {p}inbox UNION SELECT {s} FROM {p}pending",
+        MailboxKind::Host => "SELECT DISTINCT {s} FROM {p}inbox WHERE held=0 OR kind='cancel'",
+        MailboxKind::Native => {
+            "SELECT {s} FROM {p}inbox WHERE NOT (held=1 AND kind='task')
+            UNION SELECT {s} FROM {p}pending"
+        }
     };
     let undecided = {
         let mut q = store.db.prepare(&t.sql(undecided_sql))?;
@@ -604,7 +552,7 @@ pub fn rewind_if_room_in(
     let t = Tables::of(kind);
     let tx = store.immediate()?;
     own_cursor(&tx, t, identity)?;
-    // The requests, cancels and completes this read left there now await
+    // The envelopes this read left there now await
     // the re-read (review finding 1): folded into those awaiting it.
     let rewound = tx.execute(
         &t.sql(
@@ -739,8 +687,10 @@ pub enum Decision {
     /// An `atem-result`, kept for the sending host's own check.
     Result,
     /// No room for it (ruling R31): left on the Station, not done, no row
-    /// and no claim; read again once room frees.
-    Skipped,
+    /// and no claim; read again once room frees. A `stop` (a cancel or an
+    /// interrupt) holds the gate's mailbox part until then: the task it
+    /// names may be one waiting to start.
+    Skipped { stop: bool },
 }
 
 /// What objects are decided with: this host's committed device list, its
@@ -781,18 +731,9 @@ impl Judge for DecideCx<'_> {
         decide_entry(tx, entry, self, mailbox_id, seen_to)
     }
 
-    fn skipped(&self, entry: &MailboxEntry) -> (Option<u64>, bool) {
-        let mail = entry
-            .parse_object()
-            .ok()
-            .and_then(|o| MailBody::from_object(&o).ok());
-        // Only an envelope is ever skipped for want of inbox room; a
-        // result for want of the results' room (ruling R35: it holds no
-        // gate).
-        match mail {
-            Some((kind, body)) => (Some(body.expires_at), kind == MailKind::Envelope),
-            None => (None, false),
-        }
+    fn expires_at(&self, entry: &MailboxEntry) -> Option<u64> {
+        let object = entry.parse_object().ok()?;
+        Some(MailBody::from_object(&object).ok()?.1.expires_at)
     }
 
     fn rejudge(
@@ -891,8 +832,8 @@ pub(crate) fn commit_in(
     };
     let mut decided = Vec::new();
     // The lowest position left on the Station, and when the last of them
-    // expires; the highest of them that is a request, cancel or complete
-    // (ruling R35: only those hold the gate).
+    // expires; the highest of them that is a stop (only those hold the
+    // gate).
     let mut skipped: Option<(u64, u64)> = None;
     let mut skipped_inbox: Option<u64> = None;
     for entry in &page.objects {
@@ -904,16 +845,15 @@ pub(crate) fn commit_in(
         };
         match decision {
             Decision::Pending => {}
-            Decision::Skipped => {
+            Decision::Skipped { stop } => {
                 // Never past the longest life after now (as `keep_until`).
                 let longest = cx.book().now_ms.saturating_add(LONGEST_LIFE_MS);
-                let (expires, holds) = cx.skipped(entry);
-                let expires = expires.map_or(longest, |at| at.min(longest));
+                let expires = cx.expires_at(entry).map_or(longest, |at| at.min(longest));
                 skipped = Some(match skipped {
                     None => (entry.position, expires),
                     Some((at, until)) => (at.min(entry.position), until.max(expires)),
                 });
-                if holds {
+                if stop {
                     skipped_inbox = skipped_inbox.max(Some(entry.position));
                 }
             }
@@ -922,9 +862,8 @@ pub(crate) fn commit_in(
         decided.push(decision);
     }
     set_cursor(&tx, t, identity, &page.mailbox_id, page.through)?;
-    // Ruling R35: a request, cancel or complete left on the Station holds
-    // the gate until a read after a rewind covers its position again. Two
-    // kinds (review finding 1): those an earlier read left there, awaiting
+    // A stop left on the Station holds the gate until a read after a rewind
+    // covers its position again. Two kinds (review finding 1): those an earlier read left there, awaiting
     // this re-read (`skip_inbox`, the highest of them: a page covering it
     // re-read them all; a later page of the same read only moves on), and
     // those this read leaves there (`skip_inbox_now`), which only the next
@@ -1009,14 +948,13 @@ pub(crate) fn rejudge_in(
     for (hash, mailbox_id, position, bytes) in waiting {
         let decision = match judge.rejudge(&tx, &bytes, &mailbox_id, position)? {
             None => continue,
-            // No room for it: it keeps waiting (never done), and holds the
-            // gate's mailbox part as a request, cancel or complete left on
-            // the Station does (review finding 2, ruling R39; only waiting
-            // for a newer sender generation holds none).
-            Some(Decision::Skipped) => {
+            // No room for it: it keeps waiting (never done), and a stop
+            // holds the gate's mailbox part as one left on the Station does
+            // (review finding 2, ruling R39).
+            Some(Decision::Skipped { stop }) => {
                 tx.execute(
-                    &t.sql("UPDATE {p}pending SET no_room=1 WHERE object_hash=?1"),
-                    [&hash],
+                    &t.sql("UPDATE {p}pending SET no_room=?2 WHERE object_hash=?1"),
+                    params![hash, stop],
                 )?;
                 continue;
             }
@@ -1202,33 +1140,11 @@ fn keep_result(
         || of_sender >= cx.limits.results_per_sender
         || kept + bytes.len() as u64 > cx.limits.result_bytes
     {
-        return Ok(Decision::Skipped);
-    }
-    // Ruling R49: a result of this host's own sends that would wait for its
-    // status (it names a task no recorded resolution holds yet) is taken
-    // only while the results waiting so already hold less than half the
-    // sender's share, half the total and half the byte budget; else it is
-    // left on the Station (back-pressure), so the statuses they wait for
-    // keep room. Never dropped: read again once room frees.
-    let waits =
-        super::results_back::would_wait(tx, cx.list, cx.recipient, cx.provider, object, cx.now_ms)?;
-    if waits {
-        let (of_sender, all, bytes_waiting): (u64, u64, u64) = tx.query_row(
-            "SELECT count(CASE WHEN sender_host=?1 THEN 1 END), count(*),
-                coalesce(sum(length(bytes)), 0) FROM mailbox_results WHERE waiting=1",
-            [&body.sender.host_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
-        if of_sender >= (cx.limits.results_per_sender / 2).max(1)
-            || all >= (cx.limits.results / 2).max(1)
-            || bytes_waiting + bytes.len() as u64 > cx.limits.result_bytes / 2
-        {
-            return Ok(Decision::Skipped);
-        }
+        return Ok(Decision::Skipped { stop: false });
     }
     tx.execute(
         "INSERT INTO mailbox_results(object_hash, sender_host, object_id, mailbox_id, position,
-            bytes, keep_until, at_ms, waiting) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            bytes, keep_until, at_ms) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             hash,
             body.sender.host_id,
@@ -1237,8 +1153,7 @@ fn keep_result(
             position,
             bytes,
             cx.keep_until(Some(body.expires_at)),
-            now_ms(),
-            waits
+            now_ms()
         ],
     )?;
     Ok(Decision::Result)
@@ -1267,6 +1182,7 @@ fn record(
         id: &body.sender.host_id,
         object_id: &body.id,
         sealed_hash: &body.sealed_hash,
+        created_at: body.created_at,
         expires_at: body.expires_at,
     };
     Ok(Some(match verdict {
@@ -1288,33 +1204,38 @@ fn record(
             bytes,
         )?,
         EnvelopeVerdict::Open { plain, .. } => match claimed(tx, &book, &sender, &hash, bytes)? {
-            // The sender's resend of a request admission decided: its
-            // status goes again (ruling R45: the Station may have lost it),
+            // The sender puts it again: it may not have the item's receipt
+            // (ruling R45: the Station may have lost it), which goes again,
             // only for a new copy (review N4: a re-read after a rewind or a
             // reset under the same mailbox id owes nothing).
-            Some(Decision::Duplicate) if matches!(plain, EnvelopePlain::Request { .. }) => {
+            Some(Decision::Duplicate) => {
                 if new_copy {
-                    super::admit::resend_status(tx, &body.sender.host_id, &body.id)?;
+                    let item = match &plain {
+                        EnvelopePlain::Request(_) => &body.id,
+                        EnvelopePlain::Cancel { id }
+                        | EnvelopePlain::Resume { id }
+                        | EnvelopePlain::Done { id } => id,
+                    };
+                    super::admit::owe_again(tx, &body.sender.host_id, item)?;
                 }
                 Decision::Duplicate
             }
             Some(other) => other,
             // No room in its sender's share or in all: left on the Station,
             // unclaimed (ruling R31).
-            None if !inbox_room(tx, &book, sender.id)? => Decision::Skipped,
+            None if !inbox_room(tx, &book, sender.id)? => Decision::Skipped {
+                stop: matches!(plain, EnvelopePlain::Cancel { .. }),
+            },
             None => {
                 claim(tx, &book, &sender)?;
-                let kind = match &plain {
-                    EnvelopePlain::Request { .. } => "request",
-                    EnvelopePlain::Cancel { .. } => "cancel",
-                    EnvelopePlain::Complete { .. } => "complete",
-                };
+                let mail = Mail::of(plain, &body)
+                    .ok_or_else(|| anyhow::anyhow!("an opened envelope names no item"))?;
                 inbox_row(
                     tx,
                     &book,
                     &sender,
-                    kind,
-                    plain.to_bytes()?.as_slice(),
+                    mail.kind(),
+                    &serde_json::to_vec(&mail)?,
                     &hash,
                     body.signed_at_head.seq,
                 )?;
@@ -1344,11 +1265,12 @@ fn record(
 
 /// A sender's verified copy, as its claim and rows record it: the sender
 /// (a host sender's `host_id`, or a native's `device_id`), the object's
-/// `id`, its `sealed_hash` and expiry.
+/// `id`, its `sealed_hash`, its created time and its expiry.
 pub(super) struct Sender<'a> {
     pub(super) id: &'a str,
     pub(super) object_id: &'a str,
     pub(super) sealed_hash: &'a Hash32,
+    pub(super) created_at: u64,
     pub(super) expires_at: u64,
 }
 
@@ -1361,8 +1283,8 @@ pub(super) enum Claimed<'a> {
 }
 
 /// An inbox row waiting for admission: the sender's opened object (its
-/// `kind` and plaintext `plain`), its `object_hash`, expiry and
-/// `signed_at_head.seq`.
+/// `kind` and plaintext `plain`), its `object_hash`, created time, expiry
+/// and `signed_at_head.seq`.
 pub(super) fn inbox_row(
     tx: &Transaction,
     book: &Book,
@@ -1375,7 +1297,8 @@ pub(super) fn inbox_row(
     tx.execute(
         &book.sql(
             "INSERT INTO {p}inbox({s}, object_id, kind, plain, object_hash, at_ms,
-            expires_at, signed_seq) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            created_at, expires_at, signed_seq)
+            VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         ),
         params![
             sender.id,
@@ -1384,6 +1307,7 @@ pub(super) fn inbox_row(
             plain,
             hash.to_hex(),
             now_ms(),
+            sender.created_at,
             sender.expires_at,
             signed_seq
         ],

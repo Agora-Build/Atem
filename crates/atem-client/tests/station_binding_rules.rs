@@ -81,6 +81,7 @@ fn later(book: &Book, log: &Membership) -> Membership {
                 host_id: "host-b".into(),
                 host_trust_gen: 1,
                 host_key: book.public("host-b/host_key"),
+                machine: None,
             },
         },
         at,

@@ -126,6 +126,7 @@ impl RemoteLaunch {
             self.model.as_deref(),
         )?;
         request.workspace = Some(workspace);
+        request.project_id = self.named.clone();
         // Its status check and login may run in a private directory: a
         // relative credential location means the workspace's, as for the
         // agent.
@@ -149,7 +150,7 @@ impl RemoteLaunch {
             .then(|| agent_auth::bin(request.provider, &env.env))
             .flatten();
         // `credentials`, its settings check passed: the account's
-        // credential for its workspace's project, resolved now, before the
+        // credential looked up from its place, resolved now, before the
         // spawn; a refusal spawns nothing (e2e-encryption.md "The
         // `credentials` launch mode", "Before the spawn").
         let (decision, credential, refused) = match decision {
@@ -165,12 +166,11 @@ impl RemoteLaunch {
             }
             agent_auth::Decision::Spawn(_) if self.auth == agent_auth::AuthMode::Credentials => {
                 let mut rows = crate::creds::read::KeptRows::default();
-                let resolved =
-                    crate::runtime::cred_launch::project_of(self.workspace.project.as_deref())
-                        .and_then(|project| {
-                            self.creds
-                                .resolve(request.provider, Some(project), &mut rows)
-                        });
+                let resolved = self
+                    .place
+                    .as_ref()
+                    .map_err(|why| crate::runtime::cred_launch::no_place(why))
+                    .and_then(|place| self.creds.resolve(request.provider, place, &mut rows));
                 match resolved {
                     Ok(credential) => {
                         request.cred_rows = rows;
@@ -750,15 +750,12 @@ impl HostBridge {
     }
 
     /// Whether a `credentials` session launched with `profile` may still
-    /// hold a key (each refresh asks): hosting is on (`runtime.toml`
-    /// loads, `enabled`), the profile is still there listing
-    /// `credentials`, and a device list is pinned and opens. Its launcher's
+    /// hold a key (each refresh asks): a device list is pinned and opens,
+    /// and the profile is still there listing `credentials`. Its launcher's
     /// own later authority isn't asked (the design's refresh re-checks the
     /// account's Credentials and the cred agent, not who launched).
     pub fn credentials_allowed(&self, profile: Option<&str>) -> bool {
-        self.work.config.enabled
-            && self.work.config_problem.is_none()
-            && self.list_pinned()
+        self.list_pinned()
             && profile
                 .and_then(|id| self.work.config.profile(id))
                 .is_some_and(|p| {
@@ -814,11 +811,7 @@ impl HostBridge {
             .launch(request_id)
             .map_err(crate::runtime::store_busy::store_busy("launch"))?
             .ok_or("forbidden")?;
-        let ended_by_sign_in = record
-            .report
-            .as_ref()
-            .and_then(|r| r.refusal)
-            .is_some_and(by_sign_in);
+        let ended_by_sign_in = record.report.refusal.is_some_and(by_sign_in);
         if !self.work.sign_ins.holds(request_id) && !ended_by_sign_in {
             return Err("forbidden".into());
         }
@@ -1070,11 +1063,7 @@ impl HostBridge {
         found |= before != (sign_ins.queued.len(), sign_ins.held.len());
         if !found {
             // Canceled already (its reply lost): the report says so.
-            let canceled = record
-                .report
-                .as_ref()
-                .is_some_and(|r| r.refusal == Some(Refusal::SignInCanceled));
-            return if canceled {
+            return if record.report.refusal == Some(Refusal::SignInCanceled) {
                 Ok(())
             } else {
                 Err(invalid(NO_SIGN_IN))
@@ -1136,12 +1125,11 @@ impl HostBridge {
         // principal (I1), so the channel it came on closing meanwhile no
         // longer fences it; whatever else did still does. (A delegated
         // launch's channel never fenced it.)
-        let paused = self.work.config_problem.is_some();
         if let Some(p) = self.work.pending.get(&id)
             && p.delegated.is_none()
             && !p.permit.load(Ordering::SeqCst)
             && host_now().wall_ms < p.expires_at
-            && !matches!(self.sign_in_standing(&id, paused), Standing::Fenced(..))
+            && !matches!(self.sign_in_standing(&id), Standing::Fenced(..))
             && let Some(p) = self.work.pending.get(&id)
         {
             p.permit.store(true, Ordering::SeqCst);
@@ -1258,21 +1246,20 @@ impl HostBridge {
     /// for now (the control state unchecked) counts as none, as for a
     /// created workspace's launch. Else the channel it goes on, the one it
     /// came on first (none open: it waits for one, its expiry still
-    /// counting). While `runtime.toml` doesn't load, the approval is
-    /// compared once it does.
-    fn sign_in_standing(&mut self, request_id: &str, paused: bool) -> Standing {
+    /// counting).
+    fn sign_in_standing(&mut self, request_id: &str) -> Standing {
         let Some(p) = self.work.pending.get(request_id) else {
             return Standing::Fenced(Refusal::SignInCanceled, None);
         };
-        // A receipt database fault: hosting is off until a restart.
+        // A receipt database fault: nothing is hosted until a restart.
         if self.work.error {
             return Standing::Fenced(Refusal::SignInCanceled, None);
         }
         if p.delegated.is_some() {
-            if !p.permit.load(Ordering::SeqCst) || self.delegated_launch_fenced(paused) {
+            if !p.permit.load(Ordering::SeqCst) || self.delegated_launch_fenced() {
                 return Standing::Fenced(Refusal::SignInCanceled, None);
             }
-            return match self.delegated_verdict(request_id, paused) {
+            return match self.delegated_verdict(request_id) {
                 Some(delegated_launches::Handout::Fail(detail)) => delegated_fence(detail),
                 _ => Standing::Free,
             };
@@ -1282,8 +1269,8 @@ impl HostBridge {
         }
         let (principal, came_on, profile) =
             (p.principal.clone(), p.attachment.clone(), p.profile.clone());
-        let approved = paused
-            || self.hosting_enabled() && self.work.config.profile(&profile.id) == Some(&profile);
+        let approved =
+            self.hosting_enabled() && self.work.config.profile(&profile.id) == Some(&profile);
         if !approved {
             return Standing::Fenced(Refusal::SignInCanceled, None);
         }
@@ -1299,7 +1286,7 @@ impl HostBridge {
                 continue;
             }
             match self.sign_in_service_refused(&a) {
-                Ok(()) if paused || self.profile_allowed(&profile, &a, true) => {
+                Ok(()) if self.profile_allowed(&profile, &a, true) => {
                     return Standing::On(attachment);
                 }
                 // Busy for now (its control state unchecked): no channel
@@ -1327,7 +1314,7 @@ impl HostBridge {
     /// Fences a launch bound to its sign-in (`work_fence_launches`): on its
     /// principal, never the channel it came on (I1). Its permit is taken,
     /// or it is bound to the channel it would go on now.
-    pub(super) fn fence_sign_in_launch(&mut self, request_id: &str, paused: bool) {
+    pub(super) fn fence_sign_in_launch(&mut self, request_id: &str) {
         let expired = self
             .work
             .pending
@@ -1335,7 +1322,7 @@ impl HostBridge {
             .is_none_or(|p| host_now().wall_ms >= p.expires_at);
         let standing = match expired {
             true => Standing::Fenced(Refusal::SignInExpired, None),
-            false => self.sign_in_standing(request_id, paused),
+            false => self.sign_in_standing(request_id),
         };
         let Some(p) = self.work.pending.get_mut(request_id) else {
             return;
@@ -1386,7 +1373,6 @@ impl HostBridge {
         let mut through = Vec::new();
         // The delegated senders' launches waiting: what their check says
         // now, by the delegated launch rules (I4').
-        let paused = self.work.config_problem.is_some();
         let delegated: HashMap<String, Standing> = self
             .work
             .pending
@@ -1396,7 +1382,7 @@ impl HostBridge {
             .collect::<Vec<_>>()
             .into_iter()
             .map(|id| {
-                let standing = match self.delegated_verdict(&id, paused) {
+                let standing = match self.delegated_verdict(&id) {
                     Some(delegated_launches::Handout::Fail(detail)) => delegated_fence(detail),
                     _ => Standing::Free,
                 };
@@ -1508,11 +1494,10 @@ impl HostBridge {
     /// for one (until their expiry, `sign_in_expired`). One fenced on its
     /// principal meanwhile is `sign_in_canceled`.
     fn hand_on_signed_in(&mut self) {
-        let paused = self.work.config_problem.is_some();
         let held = std::mem::take(&mut self.work.sign_ins.held);
         for mut launch in held {
             let id = launch.request_id.clone();
-            let attachment = match self.sign_in_standing(&id, paused) {
+            let attachment = match self.sign_in_standing(&id) {
                 Standing::Away => {
                     self.work.sign_ins.held.push(launch);
                     continue;
@@ -1555,8 +1540,7 @@ impl HostBridge {
         self.launch_refused(request_id, detail);
     }
 
-    /// `f` on a pending launch's stored report (one from before reports
-    /// has none: left as it is).
+    /// `f` on a pending launch's stored report.
     fn update_report(&mut self, request_id: &str, f: impl FnOnce(&mut LaunchAuth)) {
         if !self.work.pending.contains_key(request_id) {
             return;
@@ -1568,10 +1552,7 @@ impl HostBridge {
             let mut record = store
                 .launch(request_id)?
                 .ok_or_else(|| anyhow::anyhow!("missing launch"))?;
-            let Some(report) = record.report.as_mut() else {
-                return Ok(());
-            };
-            f(report);
+            f(&mut record.report);
             store.save_launch(&record)
         })();
         if saved.is_err() {

@@ -220,7 +220,6 @@ pub enum OpenError {
 /// directory, so the rename survives a crash.
 pub fn promote_next(next: &Path, sealed: &Path) -> Result<()> {
     std::fs::rename(next, sealed)?;
-    #[cfg(unix)]
     if let Some(parent) = sealed
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -343,7 +342,6 @@ mod tests {
         promote_next(&next, &path).unwrap();
         assert!(!next.exists());
         assert_eq!(SealedDeviceKeys::load_from(&path).unwrap().unwrap(), file);
-        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(

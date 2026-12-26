@@ -11,7 +11,7 @@
 //! | `op` | direction | fields |
 //! |---|---|---|
 //! | `mailbox_put` | host → Station | `request_id`, `object` |
-//! | `mailbox_stored` | Station → host | `request_id`, `id` |
+//! | `mailbox_stored` | Station → host | `request_id`, `id`, `online` |
 //! | `mailbox_put_refused` | Station → host | `request_id`, `id`, `code` (`quota`, `id_reused`, `expired`, `forbidden`) |
 //! | `mailbox_sync` | host → Station | `request_id`, `mailbox_id`, `after` |
 //! | `mailbox_sync_result` | Station → host | `request_id`, `mailbox_id`, `after`, `head`, `through`, `objects:[{position, object}]` |
@@ -372,7 +372,7 @@ fn put_object_bytes(bytes: &[u8]) -> Result<Vec<u8>> {
     Ok(text.as_bytes().to_vec())
 }
 
-/// `mailbox_stored{request_id, id}` (Station → host): the put `request_id`
+/// `mailbox_stored{request_id, id, online}` (Station → host): the put `request_id`
 /// names is durably stored in its recipient's mailbox (also for a put of an
 /// object already stored there with the same `object_hash`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -380,10 +380,13 @@ pub struct MailboxStored {
     pub request_id: String,
     /// The put's object's body `id`.
     pub id: String,
+    /// Whether the target host has a link to Station then
+    /// (designs/messages-and-tasks.md §7).
+    pub online: bool,
 }
 
 impl MailboxStored {
-    const FIELDS: [&'static str; 4] = ["type", "op", "request_id", "id"];
+    const FIELDS: [&'static str; 5] = ["type", "op", "request_id", "id", "online"];
 
     fn check(&self) -> Result<()> {
         check_request_id(&self.request_id)?;
@@ -396,6 +399,7 @@ impl MailboxStored {
         let mut m = message(op::MAILBOX_STORED);
         m.insert("request_id".into(), json!(self.request_id));
         m.insert("id".into(), json!(self.id));
+        m.insert("online".into(), json!(self.online));
         finish(m)
     }
 
@@ -409,6 +413,7 @@ impl MailboxStored {
         let stored = MailboxStored {
             request_id: f.text("request_id")?.to_owned(),
             id: f.text("id")?.to_owned(),
+            online: f.flag("online")?,
         };
         stored.check()?;
         Ok(stored)
@@ -1160,9 +1165,7 @@ mod tests {
             &rig.sender,
             &rig.host_key,
             &rig.fields(),
-            &EnvelopePlain::Cancel {
-                task_id: TASK.into(),
-            },
+            &EnvelopePlain::Cancel { id: TASK.into() },
             &rig.enc_pub,
             &[5u8; 32],
         )
@@ -1219,6 +1222,7 @@ mod tests {
             MailboxStored {
                 request_id: REQUEST.into(),
                 id: ID.into(),
+                online: true,
             }
             .to_json()
             .unwrap(),
@@ -1284,6 +1288,7 @@ mod tests {
         let stored = MailboxStored {
             request_id: REQUEST.into(),
             id: body.fields.id.clone(),
+            online: true,
         };
         assert_eq!(stored.answers(&read), Ok(()));
         // A body that isn't one of the two kinds' is refused, as before.
@@ -1531,6 +1536,7 @@ mod tests {
         let mut stored = MailboxStored {
             request_id: REQUEST.into(),
             id: v5.into(),
+            online: true,
         };
         assert!(matches!(stored.to_json(), Err(RelayError::Malformed(_))));
         stored.id = ID.into();
@@ -2117,6 +2123,7 @@ mod tests {
         let stored = MailboxStored {
             request_id: REQUEST.into(),
             id: ID.into(),
+            online: true,
         };
         assert_eq!(stored.answers(&put()), Ok(()));
         let other_request = MailboxStored {

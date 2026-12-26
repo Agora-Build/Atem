@@ -1,17 +1,12 @@
 # Agent chat (chat-v1): Atem host side
 
-Status: design approved 2026-10-15; Atem host side built (Claude and Codex
-adapters) and released in Atem v0.8.0 (2026-10-31), where remote clients also reach it over
-atem-session r9 (end-to-end `atem-ch1` channels; chat-v1 runs unchanged
-inside them). atem-session r8 (2026-10-18, implemented) replaces the #75 paging
-(`open{before}`, `status.page`) with history pages in the sequenced stream,
-adds coverage, receipt results, chat Send that acquires the lease and
-lease-free approval answers; this document describes the r8 behaviour (the
-contract is the appendix "r8" of `protocol/atem-session-v1.md`).
-Astation side (browser page, later a mobile app) is the Astation agent's; its
-proposed contract is the starting point (atem memory `mem_b3ccce1f`, project
-github.com/agora-build/atem) and this document lists the changes Atem needs
-(see "Changes to the proposed contract").
+How the Atem host serves chat-v1: the Claude and Codex adapters, an agent's
+status, and approvals. Remote clients reach it over atem-session r9: chat-v1 runs
+inside an end-to-end `atem-ch1` channel. The wire contract is
+[protocol/atem-session-v1.md](protocol/atem-session-v1.md); its appendix "r8"
+defines the history pages, coverage, receipt results, chat Send that takes the
+lease, and approval answers without a lease. A guide for clients is
+[agent-chat-api.md](agent-chat-api.md).
 
 ## Goal
 
@@ -158,8 +153,8 @@ chat page is open.
    (or `~/.config/atem/run/chat-<id>/` without `XDG_RUNTIME_DIR`), mode 0700,
    holding:
    - `settings.json` (0600): hooks for `SessionStart`, `UserPromptSubmit`,
-     `PreToolUse`, `PostToolUse`, `Notification`, `Stop`, each running the
-     event-file command below, and the approval hook (`PermissionRequest`,
+     `PreToolUse`, `PostToolUse`, `Notification`, `Stop`, `StopFailure`, each
+     running the event-file command below, and the approval hook (`PermissionRequest`,
      plus a `PostToolUse` note) unless `[claude] approvals_hook = false`;
    - `events/` (0700): one file per hook event;
    - `pid` (0600): the Atem process id. The first chat an Atem process prepares
@@ -263,7 +258,7 @@ them as follows:
 |---|---|
 | `UserPromptSubmit`, `PreToolUse` | `working` |
 | `Notification` asking for permission | `waiting` (approve on the card or in the terminal) |
-| `Stop` | `ready` (and `complete`, below), unless read late (below) |
+| `Stop`, or `StopFailure` in its place when an API error ended the turn | `ready` (and `complete`, below), unless read late (below) |
 | `SessionStart` `startup`/`clear`, or a different transcript | `ready`; the draft mark is reset |
 | `SessionStart` `compact`/`resume` on the transcript being read (or any `SessionStart` on it while a turn is in progress) | unchanged: the turn, a prompt waiting for acceptance and the draft mark stay |
 | transcript: assistant entry with `stop_reason: "end_turn"`, or the interrupt marker after Esc | `ready` (and `complete`, outcome `interrupted` for an interrupt), even if `Stop` was missed; not while the next prompt's hook waits for its entry (below) |
@@ -450,7 +445,8 @@ Known limits, each failing closed (`working`, so no prompt goes in):
    command without a permission prompt; `#` is allowed);
 4. status is `ready` and no other prompt is waiting for acceptance;
 5. **nobody typed into the terminal since the last turn ended** (local or
-   Astation terminal input both count). Input typed while the agent is working
+   Astation terminal input both count; an Esc alone types nothing and doesn't,
+   as an interrupt's may arrive just after its turn ended). Input typed while the agent is working
    is treated as consumed when the turn ends; an unfinished draft typed during
    a turn is not detected (v1);
 6. no Astation viewer holds terminal control.
@@ -560,19 +556,13 @@ strings: "Yes, implement this plan" and "stay in Plan mode"; "Approaching
 rate limits", "Switch to another model now" and "Keep current model";
 from the binary, not a captured screen; Atem's reading, for Astation's
 agreement). The worker holds them at the write boundary
-(`PtyInput::hold_prompts`) and says so with `prompts_held`'s `all` flag
-(a flag, not a new `why`, so a broker that knows `prompts_held` but not
-`all` still reads the line; one from before force send logs it as an
-unknown message and keeps the session, as with any new worker message);
+(`PtyInput::hold_prompts`) and says so with `prompts_held`'s `all` flag;
 the broker refuses every prompt, chat-v1 text and `model` switch `busy` at
 admission with "the agent is asking a question in the terminal; answer
 it there, then send" (`prompt_block`, `SessionHost::set_prompt_block`),
 and host work waits ("waiting for the question in the terminal to be
 answered"), since a task prompt refused at admission would leave its
-outcome unknown. No `WORKER_PROTOCOL` bump: absent, `all` is off. A worker from a build before
-force send never says it (`prompts_announced`): a force send to its
-working agent is refused ("restart the agent to send while it works"), to
-its ready one is today's prompt. A task's turn refuses it as well ("a task
+outcome unknown. A task's turn refuses a force send as well ("a task
 is running; send when it ends"), while the task prompt's terminal pause
 holds (durable across a restart) or its prompt executes. Known limits,
 pending a capture: Esc in Claude's terminal with a force send queued, and
@@ -754,13 +744,9 @@ on the existing authenticated Astation connection.
 - Outgoing text and tool summaries pass Atem's credential detector
   (`src/memory/secrets.rs`); matches become `[redacted]`. Thinking, tool output
   and file contents are never sent.
-- Transport: on every host (r9, Atem v0.8.0; the only way since v0.9.0) chat-v1 runs
-  inside the end-to-end `atem-ch1` channel, so the relay can't read it. Since
-  v0.9.0 (#128) there is no r8 host: chat-v1 is served only inside
-  `atem-ch1` channels (see
-  [protocol/atem-session-v1.md](protocol/atem-session-v1.md), "No r8
-  admission"); before, an r8 host sent it over the TLS connection through the
-  relay, which could read chat content.
+- Transport: chat-v1 is served only inside end-to-end `atem-ch1` channels
+  ([protocol/atem-session-v1.md](protocol/atem-session-v1.md), "Channels
+  only"), so the relay can't read it.
 
 ## Failure handling
 

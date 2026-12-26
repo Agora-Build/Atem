@@ -6,16 +6,12 @@
 //! channels on the App's link (`R9Host`, one attachment per channel), plus
 //! the runtime's internal ones (`local`, `host-work`). The authenticated
 //! Astation link itself (direct or relay; the App holds one at a time)
-//! carries no session (session-v1 "No r8 admission"): every r8 `hello` on
-//! it is refused `unsupported_version`, `revision: 9`, naming why (a device
-//! list, or none pinned), and every other session-family message
-//! `unsupported_version`, each with one runtime.log line (`receive`). The
-//! link's verified pairing still names the host's identity
-//! (`sync_identity`): the verified account (`data_account`), this device's
-//! id from its verification, and the host trust generation from
-//! `pairing/trust_gen`; a new identity (a pairing verified after the broker
-//! started) restarts the host over the same journal with a new runtime
-//! generation and epoch. runtime.log says once at the start, and again when
+//! carries no session (session-v1 "Channels only"). The link's verified
+//! pairing names the host's identity (`sync_identity`): the verified account
+//! (`data_account`), this device's id from its verification, and the host
+//! trust generation from `pairing/trust_gen`; a new identity (a pairing
+//! verified after the broker started) restarts the host over the same journal
+//! with a new runtime generation and epoch. runtime.log says once at the start, and again when
 //! a pinned list goes away, that a host with no device list serves no
 //! remote session.
 //!
@@ -40,9 +36,7 @@
 //! host (whoever holds the lease); the host's effects become `approval_request`
 //! for attachments with `control`, a chat-v1 card in the session's
 //! conversations, and, on a host with a device list, R9.9's sealed push
-//! hints (the clear `push_approval`/`push_resolved` of r8 hosts no longer
-//! go out: the link carries no session to send them on). The
-//! host's hand-off goes to the worker as `approval_decision`, a release as
+//! hints. The host's hand-off goes to the worker as `approval_decision`, a release as
 //! `release_approval`; the worker's `approval_closed`/`approval_applied`
 //! finish them (`not_delivered` → the hand-off failed with no effect). An
 //! adopted worker is told the approvals this broker knows (none), so it
@@ -68,25 +62,23 @@ use super::delegated::station::{
     Call as StationCall, Inbound as StationInbound, LinkKind, Station,
 };
 use super::delegated::sync::Clocks;
-use super::project_scope::{AgentHasher, ProjectHasher, ProjectScopes};
-use super::refusal_log::{self, RefusalLog, Request};
 use super::session_model;
+use super::session_project::{LocalProjects, Projects, SessionRepos};
 use super::worker_approvals::Event as ApprovalEvent;
 use super::worker_protocol::{Activity as WorkerActivity, ApplyOutcome, HeldRule, RuleGrant};
 use crate::app::App;
-use crate::app::hosted::refusal;
 use crate::chat::adapter::{ApprovalCard, ApprovalCardState};
 use crate::chat::history::{self, Conversations, HistoryCall, HistoryKey, Opening, is_card};
 use crate::chat::session::{Out, State as ChatState, Submitted as ChatSubmitted};
 use crate::chat::wire::{self as chat_wire, ChatEnvelope, CloseReason, Inbound};
+use crate::runtime::session_project::Place;
 use crate::session::{Provider, SessionId};
 use crate::session_protocol::file_journal::FileJournal;
 use crate::session_protocol::host::{
     AdoptedChat, Attach, ChatReply, DETAIL_APPROVAL_WAITING, DETAIL_DELIVERED_WHILE_BUSY,
-    DETAIL_QUESTION_ON_SCREEN, DETAIL_RESTART_TO_FORCE_SEND, DETAIL_TASK_RUNNING, DETAIL_TURN_DONE,
-    DETAIL_TURN_INTERRUPTED, DispatchReport, Effect, HostConfig, HostContext, HostInterrupt,
-    LEASE_EPOCH_BLOCK, LEASE_MS, Origin, RECONCILE_MS, Reconciled, SessionHost, SessionSpec,
-    random_ids, reconcile_turn,
+    DETAIL_QUESTION_ON_SCREEN, DETAIL_TASK_RUNNING, DETAIL_TURN_DONE, DETAIL_TURN_INTERRUPTED,
+    DispatchReport, Effect, HostConfig, HostContext, HostInterrupt, LEASE_EPOCH_BLOCK, LEASE_MS,
+    Origin, RECONCILE_MS, Reconciled, SessionHost, SessionSpec, random_ids, reconcile_turn,
 };
 use crate::session_protocol::journal::TurnIds;
 use crate::session_protocol::membership::{
@@ -97,7 +89,7 @@ use crate::session_protocol::r9::{
     route::{RouteContact, RouteIdentity, RouteState},
 };
 use crate::session_protocol::wire::{
-    self, Activity, ApprovalCloseReason, ApprovalDecision, ApprovalRequest, ClientKind, Envelope,
+    self, Activity, ApprovalCloseReason, ApprovalDecision, ApprovalRequest, Envelope,
     FamilyMessage, Permission, ReceiptKind, ReceiptState, SessionState,
 };
 use crate::terminal_share::{FrameStream, Message as TerminalMessage};
@@ -112,7 +104,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[path = "host_work_bridge.rs"]
 mod host_work_bridge;
-pub use host_work_bridge::{OwnerDone, Prepared, Ready, RemoteLaunch, SignInWait};
+pub use host_work_bridge::{Prepared, Ready, RemoteLaunch, SignInWait};
 #[path = "last_message_bridge.rs"]
 mod last_message_bridge;
 #[path = "session_model_bridge.rs"]
@@ -150,14 +142,19 @@ const UNPAIRED: &str = "unpaired";
 const RUNTIME_EPOCH_FILE: &str = "runtime_epoch";
 /// How often the link's pairing capture is checked against the pairing.
 const CAPTURE_CHECK: Duration = Duration::from_secs(5);
+
+/// How often a session's worker record, not there yet or unreadable, is
+/// looked for again (its repo key and workspace).
+const RECORD_RETRY: Duration = Duration::from_secs(5);
 /// An r9 channel's terminal frames wait while this much is queued for it.
 const R9_FRAME_BACKLOG: usize = 512 * 1024;
 /// runtime.log's line for a paired host with no device list (session-v1
-/// "No r8 admission"): once at the runtime's start, and again when a pinned
+/// "Channels only"): once at the runtime's start, and again when a pinned
 /// list goes away while the host is still paired. An unpaired host says
-/// nothing: it has no remote session to explain, and `atem pair verify`
-/// would answer "Not paired".
-const NO_LIST_LINE: &str = "atem runtime: no device list pinned; remote sessions are served only over r9 (run atem pair verify)";
+/// nothing: it has no remote session to explain, and `atem pair` comes
+/// first anyway.
+const NO_LIST_LINE: &str =
+    "atem runtime: no device list pinned; remote sessions are served only over r9 (run atem pair)";
 
 /// The broker's monotonic clock in milliseconds (tests move it forward).
 #[derive(Clone, Debug)]
@@ -586,7 +583,7 @@ pub struct HostBridge {
     dir: std::path::PathBuf,
     clock: Clock,
     /// The link generation whose identity was last considered
-    /// (`sync_identity`); its session-family messages are answered.
+    /// (`sync_identity`).
     considered: Option<u64>,
     last_advance: u64,
     /// The device list is read again in the next pass, whatever its
@@ -667,13 +664,9 @@ pub struct HostBridge {
     approvals: HashMap<String, OpenApproval>,
     /// Rule revocations sent to a worker: request id → (session, rule id).
     revokes: HashMap<String, (String, String)>,
-    /// runtime.log lines for the link's refused requests, rate-limited per
-    /// link.
-    refusal_log: RefusalLog,
-    /// The detail the link's r8 `hello` is refused with (`R8_REFUSED`, or
-    /// `R8_REFUSED_NO_PIN` with no device list; `receive`), as
-    /// `sync_r8_refusal` last set it.
-    r8_refusal: &'static str,
+    /// The host has a device list, open or one that failed to open, as
+    /// `sync_listed` last read it.
+    listed: bool,
     /// The r9 device list (§R9.3; `session_protocol::membership`), when this
     /// host has one.
     membership: Option<MembershipHost>,
@@ -734,10 +727,13 @@ pub struct HostBridge {
     stale_envelopes: u64,
     /// The device-list files as last opened (a change reopens them).
     list_stamp: Vec<Option<(u64, u64, i64, i64)>>,
-    /// Service `projects` scopes: the sessions' launch projects and their
-    /// keyed hashes (§R9.6, `project_scope`).
-    projects: ProjectScopes,
-    /// Sessions whose worker record (and launch project) wasn't read yet.
+    /// The sessions' repo keys and named projects, as their worker records
+    /// say: with the projects' repos documents, what decides the project a
+    /// session belongs to (designs/projects.md §4).
+    repos: SessionRepos,
+    /// The repos documents of this host's projects (`project_documents`).
+    documents: super::project_documents::ProjectDocuments,
+    /// Sessions whose worker record (and repo key) wasn't read yet.
     project_unread: HashMap<String, Instant>,
     /// The `config.toml` `display_name` last logged as ignored (one
     /// runtime.log line per value, not one per reload).
@@ -755,6 +751,8 @@ pub struct HostBridge {
     /// counts as the cred agent last said, the `key_needed` hints'
     /// episodes and the migration (`keys/pass.rs`).
     pub(super) keys: crate::runtime::keys::Keys,
+    /// The host's lock state and what goes with it (`lock_pass.rs`).
+    locks: host_work_bridge::Locks,
 }
 
 /// Where effects go: the link's client and the broker's sessions.
@@ -848,18 +846,6 @@ impl HostBridge {
             &identity.atem_device_id,
         )));
         host.set_start_check(Box::new(DelegatedStart(start_view.clone())));
-        // The principals host-work tasks name keep their control states from
-        // the first control write on (the device list's start fences below
-        // may be one): a task compares its sender's control generation with
-        // the one it was accepted under. Each scheduling pass renews the set.
-        match crate::runtime::host_work::Store::named_principals_at(dir.parent().unwrap_or(dir)) {
-            Ok(named) => host.keep_principals(named),
-            // The store won't open for hosting either: nothing of it
-            // dispatches until it does.
-            Err(error) => eprintln!(
-                "atem runtime: agent hosting records can't be read ({error:#}); the principals their tasks name are kept once hosting runs"
-            ),
-        }
         // r9 §R9.3: the device list is opened before any remote admission
         // and before recovered work is resolved; its start fences go
         // through the host's §H fence now (only durable generations: no
@@ -947,11 +933,10 @@ impl HostBridge {
             // pending encryption key stamps its application first.
             m.set_commit_watch(host_work_bridge::commit_watch(&start_view));
         }
-        // The link's r8 `hello` is refused (session-v1 "No r8 admission"),
-        // naming a device list (even one that failed to open) or the missing
-        // pin; with none on a paired host, runtime.log says why once now.
-        let r8_refusal = r8_refusal_for(membership.is_some() || membership_error.is_some());
-        if r8_refusal == R8_REFUSED_NO_PIN && profile.is_some_and(paired) {
+        // A paired host with no device list serves no remote session:
+        // runtime.log says so once now.
+        let listed = membership.is_some() || membership_error.is_some();
+        if !listed && profile.is_some_and(paired) {
             say_no_list();
         }
         // §R9.5: the previous run's clean checkpoint names its epoch.
@@ -971,16 +956,6 @@ impl HostBridge {
             .as_ref()
             .map(membership::list_stamp)
             .unwrap_or_default();
-        let hasher: Arc<dyn ProjectHasher> = match profile {
-            #[cfg(debug_assertions)]
-            Some(_) if super::test_hooks::project_hashes().is_some() => {
-                Arc::new(super::project_scope::TableHasher {
-                    file: super::test_hooks::project_hashes().unwrap(),
-                })
-            }
-            Some(src) => Arc::new(AgentHasher { src: src.clone() }),
-            None => Arc::new(NoHasher),
-        };
         // The rotation driver's agent: the running one (never started for
         // it); none in unit tests unless one gives its own.
         #[cfg(not(test))]
@@ -992,7 +967,6 @@ impl HostBridge {
                 plain: profile
                     .map(|p| p.paths.cred.device_keys.clone())
                     .unwrap_or_default(),
-                cred: profile.map(|p| p.paths.cred.clone()),
                 origin: dir
                     .parent()
                     .unwrap_or(dir)
@@ -1012,14 +986,40 @@ impl HostBridge {
             _ => Arc::new(crate::runtime::keys::NoMigrator),
         };
         let keys = crate::runtime::keys::Keys::new(custody_agent.clone(), keys_migrator);
+        // The lock state: the same agent, and the Station's newest lock
+        // statement (neither in unit tests unless one gives its own).
+        #[cfg(not(test))]
+        let cred_reads = Arc::new(host_work_bridge::StationReads);
+        #[cfg(test)]
+        let cred_reads = Arc::new(host_work_bridge::NoReads);
+        let locks = host_work_bridge::Locks::new(
+            custody_agent.clone(),
+            cred_reads,
+            profile.map(|p| p.paths.cred.clone()),
+        );
+        // The projects' repos documents: the Station's, opened by the same
+        // agent (neither in unit tests unless one gives its own).
+        #[cfg(not(test))]
+        let station: Arc<dyn super::project_documents::DocumentSource> =
+            Arc::new(super::project_documents::StationDocuments);
+        #[cfg(test)]
+        let station: Arc<dyn super::project_documents::DocumentSource> =
+            Arc::new(super::project_documents::NoStation);
+        let documents = super::project_documents::ProjectDocuments::new(
+            dir.parent().unwrap_or(dir),
+            station,
+            custody_agent.clone(),
+        );
         let mut bridge = Self {
             custody: crate::runtime::custody::Custody::new(custody_agent),
             keys,
+            locks,
             local: None,
             host_work: None,
             start_view,
             work: host_work_bridge::State::open(dir, profile.is_some()),
-            projects: ProjectScopes::new(hasher),
+            repos: SessionRepos::default(),
+            documents,
             project_unread: HashMap::new(),
             display_name_ignored: None,
             unlock: crate::runtime::custody::carrier::Carrier::new(
@@ -1089,8 +1089,7 @@ impl HostBridge {
             drive_go: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             approvals: HashMap::new(),
             revokes: HashMap::new(),
-            refusal_log: RefusalLog::default(),
-            r8_refusal,
+            listed,
             membership,
             membership_error,
             #[cfg(test)]
@@ -1101,6 +1100,10 @@ impl HostBridge {
         if let Some(profile) = profile {
             bridge.set_display_name(&profile.config);
         }
+        // A request handled before the first pass is judged by the kept
+        // documents too: a launch that names a project, or an agent's
+        // `atem cred` that started this runtime.
+        bridge.documents_pass();
         Ok(bridge)
     }
 
@@ -1161,8 +1164,8 @@ impl HostBridge {
     }
 
     /// The r9 device list: none (not paired for r9), open (Task 7 admits
-    /// through it), or failed to open (Task 7 refuses r9 admission; r8 is
-    /// unaffected, so `host_error` doesn't report it).
+    /// through it), or failed to open (Task 7 refuses r9 admission;
+    /// `host_error` doesn't report it).
     #[cfg(test)]
     pub fn device_list(&self) -> membership::DeviceList {
         use membership::DeviceList;
@@ -1186,6 +1189,31 @@ impl HostBridge {
         self.exec(effects, cx);
         self.sync_all(cx);
         Some(result)
+    }
+
+    /// Applies the entries the Station answered to a `membership_fetch`, as
+    /// any carriage. Where it stopped at a deferred entry, if it did:
+    /// nothing past it applies before its wait ends.
+    fn carry_fetched(&mut self, entries: &[atem_client::SignedObject], cx: &mut Cx) -> Option<u64> {
+        // Every entry or none: a carriage is never shortened.
+        let carried: Result<Vec<StrictValue>, _> = entries
+            .iter()
+            .map(|e| StrictValue::parse(e.to_json().to_string().as_bytes(), usize::MAX))
+            .collect();
+        let Ok(carried) = carried else {
+            self.unconverted_fetches += 1;
+            if self.unconverted_fetches.is_power_of_two() {
+                eprintln!(
+                    "atem runtime: {} device-list fetch result(s) not carried (an entry didn't read back)",
+                    self.unconverted_fetches
+                );
+            }
+            return None;
+        };
+        let result = self.carry(&carried, cx)?;
+        let effects = self.r9_call(|r9, parts| r9.carried(&result, None, parts));
+        self.r9_exec(effects, cx);
+        result.deferred_at()
     }
 
     /// Every pass, in debug builds: a test carriage
@@ -1243,7 +1271,7 @@ impl HostBridge {
             self.host_key = None;
             self.host_pub = None;
             self.restart_channels(cx);
-            self.sync_r8_refusal();
+            self.sync_listed();
         }
         let Some(membership) = self.membership.as_mut() else {
             return;
@@ -1327,18 +1355,6 @@ impl HostBridge {
         Some(status)
     }
 
-    /// Paired during the account's recovery (#234 item 2) and still waiting
-    /// for it on an open list (or about to apply the entries held behind
-    /// it): the runtime stays up, so the wait's time is persisted while the
-    /// host runs and the host becomes usable when it ends, with no command
-    /// run. A frozen, faulted or held list holds nothing
-    /// (`MembershipHost::recovery_holds_runtime`).
-    pub fn recovery_holds_runtime(&self) -> bool {
-        self.membership
-            .as_ref()
-            .is_some_and(|m| m.recovery_holds_runtime(&host_now()))
-    }
-
     /// Whether the relay link answers a `host_challenge` now (§R9.7b): only
     /// with a pinned device list that can serve (not frozen, faulted or
     /// held; the journal not halted; the host channel key loaded) and that
@@ -1379,9 +1395,7 @@ impl HostBridge {
         // key no longer the list's after a restart, so before the key's
         // check): a proof would be refused (`unknown_host`), so none is
         // signed and nothing reconnects for one.
-        if crate::session_protocol::membership::host_removed_at(m.membership(), &m.pin_of().host_id)
-            .is_some()
-        {
+        if m.removed(&host_now()).is_some() {
             return RouteState::Off(crate::session_protocol::membership::HOST_REMOVED);
         }
         let Some(key) = &self.host_key else {
@@ -1401,6 +1415,7 @@ impl HostBridge {
         }
         let chain = cached.clone().expect("built above");
         RouteState::Ready {
+            held: m.needs_update().is_some(),
             id: RouteIdentity {
                 account_id: log.account_id().to_owned(),
                 genesis_hash: log.genesis_hash(),
@@ -1441,9 +1456,11 @@ impl HostBridge {
         out
     }
 
-    /// The start view's caught-up natives (design I.5.8, "Native
-    /// senders"): those holding an open channel whose `hello` carriage
-    /// brought the host up to their own head (`R9Host::native_caught_up`).
+    /// What the start view reads of the r9 engine: the caught-up natives
+    /// (design I.5.8, "Native senders"), those holding an open channel whose
+    /// `hello` carriage brought the host up to their own head
+    /// (`R9Host::native_caught_up`), and the revoked browser grants
+    /// (`R9Host::revoked_grants`).
     fn refresh_gates(&mut self) {
         let natives = self
             .r9
@@ -1451,7 +1468,10 @@ impl HostBridge {
             .into_iter()
             .map(|(principal, _)| principal)
             .collect();
-        self.start_view().gates.set_caught_up(natives);
+        let revoked = self.r9.revoked_grants();
+        let mut view = self.start_view();
+        view.gates.set_caught_up(natives);
+        view.revoked_grants = revoked;
     }
 
     /// The start view, locked (a poisoned lock is taken as it is: the view
@@ -1465,7 +1485,7 @@ impl HostBridge {
     /// The start view's device list follows `self.membership`: a list that
     /// opened tells it its state at every change (a new one is given the
     /// publisher here), and none (unpaired, failed, being reopened) leaves
-    /// it without one, so no delegated task starts.
+    /// it without one, so no task starts.
     fn sync_list_view(&mut self) {
         match self.membership.as_mut() {
             Some(m) if m.has_publisher() => {}
@@ -1499,53 +1519,129 @@ impl HostBridge {
     }
 
     /// A session the runtime just added (launched or adopted), before any
-    /// pass registered it: its launch project and its workspace are read
+    /// pass registered it: its repo key and its workspace are read
     /// now from its worker's record, written before the worker's `hello`,
-    /// so a message sent right after a launch resolves to it (routes match
-    /// on them); a pass would learn them only after requests handled in
-    /// between.
+    /// so a task sent right after a launch finds it by its project; a pass
+    /// would learn them only after requests handled in between.
     pub fn session_added(&mut self, sid: &SessionId) {
         if let Some(state) = self.dir.parent()
             && let Ok(record) =
                 super::worker::read_record(&super::worker::record_path(state, sid.as_str()))
         {
-            self.projects.session(sid.as_str(), record.project_key);
-            // And where its workspace is: routes match on it.
+            self.repos
+                .session(sid.as_str(), record.project_key, record.project_id);
             if let Some(id) = record.workspace_id {
-                self.note_workspace(&id);
+                self.workspace_used(&id);
             }
         }
     }
 
-    /// A session the runtime removed: its launch project goes with it when
-    /// the session host never got it (no pass registered it); one it has
-    /// keeps it until the pass sent its removal (`sync_sessions`), so the
-    /// removal reaches whoever saw it. Its workspace, if any, was used
+    /// A session the runtime removed: its repo key and project go with it
+    /// when the session host never got it (no pass registered it); one it
+    /// has keeps them until the pass sent its removal (`sync_sessions`), so
+    /// the removal reaches whoever saw it. Its workspace, if any, was used
     /// until now.
     pub fn session_removed(&mut self, sid: &SessionId, workspace: Option<&str>) {
         if !self.per.get(sid.as_str()).is_some_and(|p| p.registered) {
-            self.projects.forget(sid.as_str());
-            self.host.forget_projects(sid.as_str());
+            self.repos.forget(sid.as_str());
+            self.host.forget_project(sid.as_str());
         }
         if let Some(id) = workspace {
             self.workspace_used(id);
         }
     }
 
-    /// The keyed hashes of the sessions' launch projects (never waiting
-    /// for the cred agent): once a session's hashes change, the session
-    /// host is given them (its copy, which decides who its changes go to
-    /// and what r9 lets through), so attachments whose `projects` scope now
-    /// holds it get its descriptor and those whose scope lost it get a
-    /// `sessions` snapshot without it (§4, §R9.6; out-of-scope ones still
-    /// get nothing). Only sessions: the delegated tasks' project keys
-    /// (`KeptProjects`) aren't.
+    /// What this host judges a project by now: its committed list and the
+    /// repos documents it holds.
+    pub(super) fn projects(&self) -> Projects<'_> {
+        Projects {
+            list: self
+                .membership
+                .as_ref()
+                .filter(|m| !m.unpaired())
+                .map(|m| m.membership()),
+            repos: self.documents.held(),
+            host_id: &self.host.context().atem_device_id,
+        }
+    }
+
+    /// [`HostBridge::projects`] as they stand, for a terminal's launch.
+    pub fn local_projects(&self) -> LocalProjects {
+        let projects = self.projects();
+        LocalProjects {
+            list: projects.list.cloned(),
+            repos: self.documents.held().clone(),
+            host_id: projects.host_id.into(),
+        }
+    }
+
+    /// The project session `sid` belongs to now (its id).
+    pub(super) fn project_of(&self, sid: &str) -> Option<String> {
+        let repo_key = self.repos.key_of(sid).unwrap_or_default();
+        self.projects().of(repo_key, self.repos.named_of(sid))
+    }
+
+    /// Where the credentials of session `sid` are looked up from now, or
+    /// why that can't be told yet (its record or a project's repos not read).
+    pub fn credential_place(&self, sid: &str) -> Result<Place, String> {
+        let repo_key = self.repos.repo_of(sid).flatten();
+        self.place_in(sid, repo_key, self.repos.named_of(sid))
+    }
+
+    /// [`HostBridge::credential_place`] of session `sid` whose workspace has
+    /// `repo_key` (none: it couldn't be read), its launch naming `named`.
+    pub(super) fn place_in(
+        &self,
+        sid: &str,
+        repo_key: Option<&str>,
+        named: Option<&str>,
+    ) -> Result<Place, String> {
+        let repo_key = repo_key.ok_or("the repo of the session's workspace couldn't be read")?;
+        Ok(Place {
+            session: Some(sid.into()),
+            ..self.projects().place(repo_key, named)?
+        })
+    }
+
+    /// The projects' repos documents (`project_documents`): those held given
+    /// to the start check when they change.
+    fn documents_pass(&mut self) {
+        let membership = self.membership.as_ref().filter(|m| !m.unpaired());
+        // Held at an unknown action, a host makes no Station call but the
+        // device list's (designs/projects.md §8).
+        let may_fetch = membership.is_some_and(|m| m.needs_update().is_none());
+        let changed = self.documents.pass(
+            membership.map(|m| m.membership()),
+            &self.host.context().atem_device_id,
+            self.keys.held(),
+            may_fetch,
+            Instant::now(),
+        );
+        if changed {
+            self.start_view().repos = self.documents.held().clone();
+        }
+    }
+
+    /// `atem status`'s `Projects:` line, while a list is pinned.
+    pub fn projects_status(&self) -> Option<String> {
+        let projects = self.projects();
+        Some(self.documents.status(projects.list?, projects.host_id))
+    }
+
+    /// The project each session belongs to (designs/projects.md §4): once
+    /// a session's changes, the session host is given it (its copy, which
+    /// decides who the session's changes go to and what r9 lets through),
+    /// so attachments whose `projects` scope now holds the session get its
+    /// descriptor and those whose scope lost it get a `sessions` snapshot
+    /// without it (§4 "Scope gap", §R9.6; out-of-scope ones still get
+    /// nothing).
     fn project_pass(&mut self, cx: &mut Cx) {
+        self.documents_pass();
         if !self.project_unread.is_empty()
-            && let Some(state) = self.dir.parent()
+            && let Some(state) = self.dir.parent().map(Path::to_path_buf)
         {
             // A record not there yet (or unreadable) is looked for again
-            // every `RETRY`, not every pass.
+            // every `RECORD_RETRY`, not every pass.
             let now = Instant::now();
             let due: Vec<String> = self
                 .project_unread
@@ -1554,36 +1650,29 @@ impl HostBridge {
                 .map(|(sid, _)| sid.clone())
                 .collect();
             for sid in due {
-                let path = super::worker::record_path(state, &sid);
+                let path = super::worker::record_path(&state, &sid);
                 match super::worker::read_record(&path) {
                     Ok(record) => {
                         self.project_unread.remove(&sid);
-                        self.projects.session(&sid, record.project_key);
+                        self.repos
+                            .session(&sid, record.project_key, record.project_id);
                     }
                     Err(_) => {
-                        self.project_unread
-                            .insert(sid, now + super::project_scope::RETRY);
+                        self.project_unread.insert(sid, now + RECORD_RETRY);
                     }
                 }
             }
         }
-        let mut kids = self.r9.scope_project_kids();
-        if let Some(m) = &self.membership {
-            kids.extend(super::project_scope::project_kids_of(
-                m.membership(),
-                host_now().wall_ms,
-            ));
-        }
-        // Every session whose hashes changed, handed over at once: an
+        // Every session whose project changed, handed over at once: an
         // attachment that lost sight of any gets one snapshot.
-        let changes: Vec<(String, BTreeSet<String>)> = self
-            .projects
-            .pass(&kids, Instant::now())
-            .into_iter()
-            .filter(|sid| SessionId::parse(sid).is_some())
-            .map(|sid| {
-                let hashes = self.projects.hashes_of(&sid);
-                (sid, hashes)
+        let changes: Vec<(String, Option<String>)> = self
+            .per
+            .iter()
+            .filter(|(_, per)| per.registered)
+            .filter_map(|(sid, _)| {
+                let project = self.project_of(sid);
+                (self.host.session_project(sid) != project.as_deref())
+                    .then(|| (sid.clone(), project))
             })
             .collect();
         if !changes.is_empty() {
@@ -1836,33 +1925,7 @@ impl HostBridge {
                     self.publish_feed_gates();
                 }
                 StationInbound::Carry(entries) => {
-                    // Every entry or none: a carriage is never shortened.
-                    let carried: Result<Vec<StrictValue>, _> = entries
-                        .iter()
-                        .map(|e| StrictValue::parse(e.to_json().to_string().as_bytes(), usize::MAX))
-                        .collect();
-                    // Where the carriage stopped at a deferred entry, if it
-                    // did: nothing past it applies before its wait ends.
-                    let mut stopped_at = None;
-                    match carried {
-                        Ok(carried) => {
-                            if let Some(result) = self.carry(&carried, cx) {
-                                stopped_at = result.deferred_at();
-                                let effects =
-                                    self.r9_call(|r9, parts| r9.carried(&result, None, parts));
-                                self.r9_exec(effects, cx);
-                            }
-                        }
-                        Err(_) => {
-                            self.unconverted_fetches += 1;
-                            if self.unconverted_fetches.is_power_of_two() {
-                                eprintln!(
-                                    "atem runtime: {} device-list fetch result(s) not carried (an entry didn't read back)",
-                                    self.unconverted_fetches
-                                );
-                            }
-                        }
-                    }
+                    let stopped_at = self.carry_fetched(&entries, cx);
                     let after = self.membership.as_ref().map(MembershipHost::head);
                     if let (Some(before), Some(after), Some(station)) =
                         (applied, after, self.station.as_mut())
@@ -1900,6 +1963,12 @@ impl HostBridge {
             station.custody.tick(now.mono_ms);
         }
         self.custody_drive(now.mono_ms);
+        // Held at an action this build doesn't know (designs/projects.md
+        // §8): the device list's fetch is the host's only Station call.
+        let fetch_only = self
+            .membership
+            .as_ref()
+            .is_some_and(|m| m.needs_update().is_some());
         let Some(station) = self.station.as_mut() else {
             return;
         };
@@ -1936,9 +2005,10 @@ impl HostBridge {
         let mut custody_put = false;
         for call in calls {
             let sent = linked
+                && (!fetch_only || matches!(call, StationCall::Fetch(_)))
                 && call
                     .to_text()
-                    .is_some_and(|text| cx.client.try_send_wire(text, false).is_ok());
+                    .is_some_and(|text| cx.client.try_send_wire(text).is_ok());
             custody_put |= sent && matches!(call, StationCall::CustodyPut(_));
             if !sent {
                 match call {
@@ -1977,7 +2047,7 @@ impl HostBridge {
             let Some(text) = self.ack_text(&due) else {
                 continue;
             };
-            if linked && cx.client.try_send_wire(text, false).is_ok() {
+            if linked && !fetch_only && cx.client.try_send_wire(text).is_ok() {
                 acked.push(due);
             }
         }
@@ -1997,9 +2067,8 @@ impl HostBridge {
 
     /// The device list changed on disk while the runtime runs (a pairing
     /// pinned one, `atem unpair` removed it, a re-pin replaced it): it is
-    /// opened again, the session host takes the pin's identity, an r8
-    /// `hello` is refused naming the list as it now is, and every channel
-    /// starts over.
+    /// opened again, the session host takes the pin's identity, and every
+    /// channel starts over.
     fn reopen_list_if_changed(&mut self, cx: &mut Cx) {
         let Some(pairing) = self.pairing.clone() else {
             return;
@@ -2008,10 +2077,19 @@ impl HostBridge {
         if stamp == self.list_stamp {
             return;
         }
+        // A pin is written file by file, under the pairing's lock: while that
+        // is held the files are half of one, and the next pass looks again.
+        // (Never waited for: a pairing holds it over calls to the cred agent.
+        // One that can't be taken at all, the open below says.)
+        let whole = match crate::memory::trust::TrustStore::try_lock(&pairing.trust_gen) {
+            Ok(None) => return,
+            lock => lock,
+        };
         self.list_stamp = stamp;
         // Our own writes move the stamp too: only another pin matters.
         let pinned = membership::peek_pin_genesis(&pairing);
         let host_pub = membership::peek_host_pub(&pairing);
+        drop(whole);
         let same = match (&self.membership, &pinned) {
             (Some(m), Some((account, pin, genesis))) => {
                 !m.unpaired()
@@ -2021,10 +2099,9 @@ impl HostBridge {
                     && (self.host_key.is_none() || host_pub == self.host_pub)
                     // The host runs under the pin's identity (the opened
                     // pin is the one read, so the opened list's check is
-                    // this pin's): a pin read while it was still being
-                    // written (its key first, the list last) can open
-                    // finished after the older account, device or trust
-                    // generation was taken, and is taken again here.
+                    // this pin's): one written between the look here and the
+                    // open below opens after the older account, device or
+                    // trust generation was taken, and is taken again here.
                     && self.runs_under_pin()
             }
             (None, None) => {
@@ -2054,7 +2131,7 @@ impl HostBridge {
         self.restart_channels(cx);
         let pinned = pinned.map(|(account, pin, _)| (account, pin));
         self.membership = None;
-        // No delegated task starts while the list is reopened.
+        // No task starts while the list is reopened.
         self.sync_list_view();
         self.membership_error = None;
         self.host_key = None;
@@ -2133,22 +2210,18 @@ impl HostBridge {
         // The stamp stays the one read before opening: a pin still being
         // written (its key and applied head first, the list last) changes
         // it again, and the next pass opens the finished list.
-        self.sync_r8_refusal();
+        self.sync_listed();
     }
 
-    /// The link's r8 `hello` is refused (session-v1 "No r8 admission"),
-    /// naming the device list (open or failed) while one exists and the
-    /// missing pin otherwise; when a list goes away while the host is still
-    /// paired, runtime.log says why again.
-    fn sync_r8_refusal(&mut self) {
-        let refusal = r8_refusal_for(self.membership.is_some() || self.membership_error.is_some());
-        if refusal == self.r8_refusal {
-            return;
-        }
-        self.r8_refusal = refusal;
-        if refusal == R8_REFUSED_NO_PIN && self.profile.as_ref().is_some_and(paired) {
+    /// Reads whether the host has a device list; when it goes away while the
+    /// host is still paired, runtime.log says why remote sessions aren't
+    /// served.
+    fn sync_listed(&mut self) {
+        let listed = self.membership.is_some() || self.membership_error.is_some();
+        if self.listed && !listed && self.profile.as_ref().is_some_and(paired) {
             say_no_list();
         }
+        self.listed = listed;
     }
 
     /// An r9 channel is mid-admission (§R9.7b: the route reconnect waits).
@@ -2308,6 +2381,8 @@ impl HostBridge {
         // K rotation v2's carrier (`host.keys`): every welcome on a host
         // with a pinned list, hosting on or off.
         self.r9.set_keys_feature(self.custody_list());
+        // The lock state (`host.creds`), in every welcome to a native.
+        self.give_cred(&cx);
         // A notice for a link this pass just synced (installed or
         // authenticated again in the notice's tick): applied before the
         // pass reads the Station's messages on it. The order (the first call
@@ -2319,25 +2394,15 @@ impl HostBridge {
         // The services' r9 admission as the control state stands, before
         // any `hello` of this pass (ruling T35c).
         self.sync_services(&mut cx);
-        if !adopting
-            && app
-                .hosted
-                .as_ref()
-                .is_some_and(|h| !h.inbox.is_empty() || !h.channels.is_empty())
-        {
+        if !adopting && app.hosted.as_ref().is_some_and(|h| !h.channels.is_empty()) {
             // A pin made just now (by a pairing in this runtime) is seen by
-            // the very next request, never after it: the next channel finds
-            // the list, and an r8 hello's refusal names it.
+            // the very next channel, never after it.
             self.reopen_list_if_changed(&mut cx);
             // The control state a pin just made asks for, before any
             // service's `hello` under it.
             self.sync_services(&mut cx);
         }
         if !adopting && let Some(hosted) = app.hosted.as_mut() {
-            let inbox: Vec<(u64, String)> = hosted.inbox.drain(..).collect();
-            for (link_gen, text) in inbox {
-                self.receive(link_gen, &text, &mut cx);
-            }
             let channels: Vec<(u64, String)> = hosted.channels.drain(..).collect();
             hosted.channel_bytes = 0;
             let overflow = std::mem::take(&mut hosted.channel_overflow);
@@ -2376,7 +2441,6 @@ impl HostBridge {
         #[cfg(debug_assertions)]
         self.chat_paste_pass(&mut cx);
         self.worker_reports(&mut cx);
-        self.app_refusals(&mut app.hosted);
         let now = self.clock.now();
         let host = host_now();
         let host_moved = host.wall_ms >= self.last_host.0 + ADVANCE_EVERY
@@ -2413,6 +2477,15 @@ impl HostBridge {
         // §R9.9: the native tasks admitted or settled by now get their
         // `task_status` hints before this pass's relay flush.
         self.task_hint_pass();
+        // The lock state, once every session was adopted: who may be served
+        // is judged by which run. Before the unlocks it may end.
+        if !adopting {
+            // Its removal first, when the Station that refused it told it.
+            for page in std::mem::take(&mut app.removal) {
+                self.carry_fetched(&page, &mut cx);
+            }
+            self.lock_pass(app.connect_retry.unknown_host(), &mut cx);
+        }
         // Unlock custody's carrier (#234): its hints, expiry and the
         // custodians' ops, before this pass's relay flush.
         self.unlock_pass();
@@ -2438,7 +2511,7 @@ impl HostBridge {
         self.r9.flush(&mut |text| client.try_send_channel(text));
         if self.r9_link.is_some() {
             self.r9
-                .flush_relay(&mut |text| client.try_send_wire(text, false).is_ok());
+                .flush_relay(&mut |text| client.try_send_wire(text).is_ok());
         }
         self.r9.end_pass();
         // §R9.7b: the relay link answers challenges at this pass's state;
@@ -2618,7 +2691,7 @@ impl HostBridge {
     /// re-authentication over the open socket): its verified pairing names
     /// the host's identity (`adopt_identity`: a later trust generation,
     /// another account or device). The link itself gets no session
-    /// attachment (session-v1 "No r8 admission").
+    /// attachment.
     fn sync_identity(&mut self, want: Option<u64>, cx: &mut Cx) {
         if want == self.considered {
             return;
@@ -2812,25 +2885,23 @@ impl HostBridge {
         ))
     }
 
-    /// Unlock custody's plumbing runs (#234, the custody plan's row 7; in
-    /// every build since the cutover, row 13) on a host with a pinned
-    /// device list ([`HostBridge::custody_list`]), hosting on or off: the
-    /// Station link's device-list part and custody puts (`sync_station_link`)
-    /// and the delegated clock (`ensure_clock`); the host is paired, so it
-    /// connects only through the relay.
+    /// Unlock custody's plumbing runs (#234) on a host with a pinned device
+    /// list ([`HostBridge::custody_list`]), hosting on or off: the Station
+    /// link's device-list part and custody puts (`sync_station_link`) and the
+    /// delegated clock (`ensure_clock`); the host is paired, so it connects
+    /// only through the relay.
     pub(super) fn custody_runs(&self) -> bool {
         self.custody_list()
     }
 
     /// `local` still has the authority of a verified host: paired, a pinned
     /// device list (read from the list itself, `list_pinned`) that is neither
-    /// frozen nor faulted, a usable session journal.
-    /// Without it `sync_local` fences `local`. A new host identity, an
-    /// unpairing or a device list that went unusable is a real change of
-    /// authority; a plain session-journal halt fences `local` in memory
-    /// only, a pause for its tasks (`local_halted`: they wait, and the
-    /// restart that ends the halt brings back its durable control state).
-    /// The switches in `runtime.toml` are not part of it (`collab_paused`).
+    /// frozen nor faulted, a usable session journal. Without it `sync_local`
+    /// fences `local`. A new host identity, an unpairing or a device list that
+    /// went unusable is a real change of authority; a plain session-journal
+    /// halt fences `local` in memory only (the restart that ends the halt
+    /// brings back its durable control state). A failed receipt database is not
+    /// part of it (`collab_paused`).
     pub(super) fn local_authorized(&self) -> bool {
         self.host.context().account_id != UNPAIRED
             && self.list_pinned()
@@ -2842,9 +2913,8 @@ impl HostBridge {
                 .is_none_or(|m| !m.is_frozen() && m.faulted().is_none() && m.held().is_none())
     }
 
-    /// Local work may dispatch now: authorized, and not paused by
-    /// `runtime.toml` (not loading, hosting off) or a failed receipt
-    /// database. `[collab] send` only governs new sends (`collab_ready`).
+    /// Local work may dispatch now: authorized, and not paused by a failed
+    /// receipt database.
     pub(super) fn local_healthy(&self) -> bool {
         self.hosting_enabled() && self.local_authorized()
     }
@@ -2853,8 +2923,7 @@ impl HostBridge {
     /// control generation) alone, so queued local work and return grants
     /// resume as they were; a lost authority or a new host identity fences
     /// `local` and ends the attachment. A plain session-journal halt does
-    /// too, in memory only: `local`'s tasks take it as a pause
-    /// (`local_halted`) and wait for the restart.
+    /// too, in memory only, until the restart.
     fn sync_local(&mut self, cx: &mut Cx) {
         let context = self.host.context();
         let identity = Identity {
@@ -2883,7 +2952,6 @@ impl HostBridge {
             principal: "local".into(),
             attachment_gen: attachment.clone(),
             permissions: vec![Permission::View, Permission::Control],
-            client_kind: ClientKind::Native,
             authorization_ms: atem_client::canonical::MAX_SAFE_INTEGER
                 .saturating_sub(self.clock.now()),
         };
@@ -2900,16 +2968,15 @@ impl HostBridge {
         }
     }
 
-    /// Keeps the `host-work` principal's internal attachment (session-v1
-    /// R9.14 item 1): made through the
-    /// session host's connect and welcome path as `local`'s is, with `view`
-    /// and `control`, never over a link. It is new at every start (a new
-    /// bridge) and after the session host dropped it (a new identity
-    /// restarts the host). Unlike `local`'s it is never fenced: a frozen,
-    /// faulted or held device list, or a halted journal, stops delegated
+    /// Keeps the `host-work` principal's internal attachment (session-v1 R9.14
+    /// item 1): made through the session host's connect and welcome path as
+    /// `local`'s is, with `view` and `control`, never over a link. It is new at
+    /// every start (a new bridge) and after the session host dropped it (a new
+    /// identity restarts the host). Unlike `local`'s it is never fenced: a
+    /// frozen, faulted or held device list, or a halted journal, stops the
     /// tasks through the start check. A halted journal welcomes nobody, so a
-    /// missing one waits for the restart. None is made on a host with no
-    /// pinned device list: nothing is delegated there.
+    /// missing one waits for the restart. None is made on a host with no pinned
+    /// device list: no task runs there.
     fn sync_host_work(&mut self, cx: &mut Cx) {
         if self.host_work_attachment().is_some() || !self.list_pinned() {
             return;
@@ -2924,7 +2991,6 @@ impl HostBridge {
             principal: wire::HOST_WORK_PRINCIPAL.into(),
             attachment_gen: attachment.clone(),
             permissions: vec![Permission::View, Permission::Control],
-            client_kind: ClientKind::Native,
             authorization_ms: atem_client::canonical::MAX_SAFE_INTEGER
                 .saturating_sub(self.clock.now()),
         };
@@ -2984,73 +3050,12 @@ impl HostBridge {
 
     // ── Messages ──
 
-    /// A session-family message on the Astation link (`App::session_wire`).
-    /// The link carries no session on any host (session-v1 "No r8
-    /// admission"): a `hello` (any revision, or one that doesn't decode) is
-    /// answered `unsupported_version` naming revision 9 and why (a device
-    /// list, or none pinned), anything else `unsupported_version` alone
-    /// (its `re` when it has an id). Each refusal is one runtime.log line
-    /// (rate-limited per link), never with the request's content. Messages
-    /// of a link generation that isn't the current one are dropped.
-    fn receive(&mut self, link_gen: u64, text: &str, cx: &mut Cx) {
-        use crate::session_protocol::wire::{ErrorCode, Op, SessionMessage};
-        if self.considered != Some(link_gen) {
-            return;
-        }
-        let decoded = wire::decode(text.as_bytes());
-        let (re, hello) = match &decoded {
-            Ok(Envelope::Session(m)) => (Some(m.id.clone()), matches!(m.op, Op::Hello { .. })),
-            Ok(Envelope::Family(_)) => (None, false),
-            Err(e) => (e.id.clone(), e.hello),
-        };
-        let reply = Envelope::Session(SessionMessage {
-            id: uuid::Uuid::new_v4().to_string(),
-            re,
-            op: Op::Error {
-                code: ErrorCode::UnsupportedVersion,
-                detail: hello.then(|| self.r8_refusal.to_string()),
-                revision: hello.then_some(atem_client::session::r9::REVISION),
-                controller: None,
-            },
-        });
-        let answer = String::from_utf8(wire::encode(&reply)).expect("wire JSON is UTF-8");
-        let _ = cx.client.try_send_wire(answer, false);
-        let reason = match &decoded {
-            Err(e) => refusal_log::decode_reason(e),
-            Ok(_) if !hello => "no session on the link".into(),
-            Ok(_) if self.r8_refusal == R8_REFUSED_NO_PIN => "no device list pinned".into(),
-            Ok(_) => "r9 channels only".into(),
-        };
-        let request = Request::of(&decoded, text);
-        let line = refusal_log::line(&request, "unsupported_version", Some(&reason));
-        self.log_refusal(link_gen, line);
-    }
-
-    /// Writes `line` unless the link's refusal lines are suppressed.
-    fn log_refusal(&mut self, link_gen: u64, line: String) {
-        let now = self.clock.now();
-        refusal_log::write(self.refusal_log.record(link_gen, now, line));
-    }
-
-    /// Refusals the App answered itself (oversize, a full inbox).
-    fn app_refusals(&mut self, hosted: &mut Option<crate::app::hosted::Hosted>) {
-        let refused = hosted
-            .as_mut()
-            .map(|h| std::mem::take(&mut h.refused))
-            .unwrap_or_default();
-        for (link_gen, line) in refused {
-            self.log_refusal(link_gen, line);
-        }
-        let now = self.clock.now();
-        refusal_log::write(self.refusal_log.flush(now));
-    }
-
     /// `message` to `attachment`: into its r9 channel (the only remote
     /// attachments there are); nothing leaves for an internal one.
     fn send(&mut self, attachment: &str, message: &Envelope) {
         if self.r9.owns(attachment) {
             let host_id = self.host.context().atem_device_id.clone();
-            // Filtered with the session host's own copy of the launch
+            // Filtered with the session host's own copy of the sessions'
             // projects, the one its `session_changed` are decided with.
             self.r9.deliver(
                 attachment,
@@ -3089,7 +3094,7 @@ impl HostBridge {
             attachment,
             &sid,
             &text,
-            &self.projects,
+            &r9host::HostProjects(&self.host),
             &host_id,
             host_now().mono_ms,
         );
@@ -3376,6 +3381,14 @@ impl HostBridge {
             }
             refused => Interrupted::Refused(refused),
         }
+    }
+
+    /// Whether the worker still owes the answer to the write of the prompt
+    /// `request_id`: until then it may have written nothing.
+    pub(super) fn prompt_unanswered(&self, request_id: &str) -> bool {
+        self.pending
+            .values()
+            .any(|p| matches!(p, Pending::Prompt(id) if id == request_id))
     }
 
     /// Host-work's prompt `request_id`, `executing` at the start, still
@@ -3701,6 +3714,13 @@ impl HostBridge {
         payload: &Value,
         cx: &mut Cx,
     ) -> Option<DispatchReport> {
+        // The worker's input epoch first, as before every other write
+        // (`drain_remote`, a local write, a host interrupt). A request
+        // dispatched in the pass that moved the host's epoch (a lease
+        // released, then taken by the next queued task) would else go out
+        // under the old epoch, which the next pass raises: a paste the
+        // worker hadn't written by then was dropped as stale.
+        self.sync_epoch(sid, cx);
         let not_after = self.not_after(sid);
         let Some(session) = session_of(cx, sid).filter(|s| s.is_live()) else {
             return Some(DispatchReport::FailedNoEffect);
@@ -3832,13 +3852,6 @@ impl HostBridge {
         cx: &mut Cx,
     ) -> Option<DispatchReport> {
         let session = session_of(cx, sid)?;
-        // A worker from a build before force send can't hold one for a
-        // question: to a working agent, none goes.
-        if !session.prompts_announced && !session.chat.takes_prompt() {
-            return Some(DispatchReport::Refused {
-                detail: DETAIL_RESTART_TO_FORCE_SEND.into(),
-            });
-        }
         let generation = session.chat.generation().to_string();
         let input_count = session.draft_count();
         let submitted =
@@ -3917,13 +3930,13 @@ impl HostBridge {
             self.host_interrupts_unanswered(&sid);
             self.revokes.retain(|_, (s, _)| s != &sid);
             // Only now, after every effect of the removal (its descriptor,
-            // filtered by the session host's copy of its launch project, and
-            // its chat closes, by the runtime's): whoever saw it got them,
-            // and what each attachment was sent of it (filled in as the
-            // removal went out) goes with it.
+            // filtered by the session host's copy of its project, and its
+            // chat closes, by the runtime's): whoever saw it got them, and
+            // what each attachment was sent of it (filled in as the removal
+            // went out) goes with it.
             self.last_messages.forget_session(&sid);
-            self.projects.forget(&sid);
-            self.host.forget_projects(&sid);
+            self.repos.forget(&sid);
+            self.host.forget_project(&sid);
         }
         let ids: Vec<SessionId> = cx.sessions.keys().cloned().collect();
         for id in ids {
@@ -3934,16 +3947,13 @@ impl HostBridge {
             self.sync_state(&id, cx);
             self.sync_model(&sid, cx);
         }
-        // Where each session's workspace is, as recorded (routes match on
-        // it).
-        self.note_workspaces(cx.sessions);
     }
 
     fn register(&mut self, id: &SessionId, cx: &mut Cx) {
         let sid = id.to_string();
-        // Its launch project, as recorded at launch (§R9.6): the worker
-        // keeps it in its record (read when the session was added, and at
-        // the next passes until it is there).
+        // Its repo key, as recorded at launch: the worker keeps it in its
+        // record (read when the session was added, and at the next passes
+        // until it is there).
         self.project_unread.insert(sid.clone(), Instant::now());
         let session = &cx.sessions[id];
         let (rows, cols) = session.size();
@@ -3965,11 +3975,10 @@ impl HostBridge {
             models: session_model::switchable(&session.provider, &session.models),
             sign_in: session.sign_in,
         };
-        // Its launch project's hashes, if already known, before its first
-        // descriptor goes out.
-        let hashes = self.projects.hashes_of(&sid);
-        if !hashes.is_empty() {
-            self.host.registry_rescope(&sid, hashes);
+        // Its project, if already known, before its first descriptor goes
+        // out.
+        if let Some(project) = self.project_of(&sid) {
+            self.host.registry_rescope(&sid, Some(project));
         }
         let result = if self.restore.remove(&sid) {
             self.host.restore_session(spec)
@@ -3991,7 +4000,7 @@ impl HostBridge {
             }
             Err(error) => {
                 eprintln!("atem runtime: {sid} is not served to Astation: {error}");
-                self.host.forget_projects(&sid);
+                self.host.forget_project(&sid);
                 false
             }
         };
@@ -4204,7 +4213,7 @@ impl HostBridge {
             attachment,
             sid,
             &text,
-            &self.projects,
+            &r9host::HostProjects(&self.host),
             &host_id,
             host_now().mono_ms,
         );
@@ -4955,7 +4964,7 @@ impl HostBridge {
                         &key.0,
                         &key.1,
                         &text,
-                        &self.projects,
+                        &r9host::HostProjects(&self.host),
                         &host_id,
                         host_now().mono_ms,
                     );
@@ -4994,7 +5003,7 @@ impl HostBridge {
             attachment,
             sid,
             &text,
-            &self.projects,
+            &r9host::HostProjects(&self.host),
             &host_id,
             host_now().mono_ms,
         );
@@ -5433,27 +5442,8 @@ impl HostBridge {
     }
 }
 
-/// The link's r8 `hello` on a host with a device list (r9 "No
-/// compatibility").
-pub(crate) const R8_REFUSED: &str =
-    "this host has a device list: connect with atem-session revision 9";
-/// The link's r8 `hello` on a host with no device list (session-v1 "No r8
-/// admission"): no remote client is served until one is pinned.
-pub(crate) const R8_REFUSED_NO_PIN: &str =
-    "no device list pinned: Atem serves remote sessions only over r9 (run atem pair verify)";
-
-/// Why the link's r8 `hello` is refused: this host has a device list
-/// (`listed`: open, or one that failed to open), or none is pinned.
-fn r8_refusal_for(listed: bool) -> &'static str {
-    if listed {
-        R8_REFUSED
-    } else {
-        R8_REFUSED_NO_PIN
-    }
-}
-
-/// Whether `src` is paired: a pairing with its current binding, what `atem
-/// pair verify` needs (`NO_LIST_LINE` advises it only then).
+/// Whether `src` is paired: a pairing with its current binding, which
+/// `atem pair` verifies (`NO_LIST_LINE` is written only then).
 fn paired(src: &crate::profile::Sources) -> bool {
     crate::pairing::load(src).is_ok_and(|state| state.binding.is_some())
 }
@@ -5547,9 +5537,7 @@ pub(crate) fn device_list_status_of(
     // whatever followed from it (its key no longer the list's after a
     // restart: the key's error), once the list's own state (frozen, paused,
     // held) is said first.
-    let removed = m.filter(|_| wait.is_none()).and_then(|m| {
-        crate::session_protocol::membership::host_removed_at(m.membership(), &m.pin_of().host_id)
-    });
+    let removed = m.and_then(|m| m.removed(now));
     if let Some(error) = error.filter(|_| removed.is_none() && wait.is_none()) {
         return Some(DeviceListStatus {
             state: "failed".into(),
@@ -5599,6 +5587,14 @@ pub(crate) fn device_list_status_of(
             _ => "held (a device-list write fault was recorded); remote access waits until a managing device (Astation on your Mac or phone) connects to reconcile".to_string(),
         };
         ("held", text, Some("Remote held"))
+    } else if let Some(at) = m.needs_update() {
+        // Held at an action this build doesn't know (designs/projects.md
+        // §8).
+        (
+            "update",
+            crate::session_protocol::membership::needs_update_list_text(at),
+            Some("Update Atem"),
+        )
     } else if let Some(wait) = wait {
         let label = match wait.state() {
             "waiting" => "Remote waiting",
@@ -5635,20 +5631,16 @@ pub(crate) fn device_list_status_of(
         pending_recovery: pending,
         clients,
         verifier_version: Some(atem_client::membership::VERIFIER_VERSION),
-        authorization: wait
-            .filter(|wait| state == wait.state())
-            .map(|wait| wait.authorization_text(now.wall_ms)),
+        authorization: match m.needs_update() {
+            Some(at) if state == "update" => {
+                Some(crate::session_protocol::membership::needs_update_authorization_text(at))
+            }
+            _ => wait
+                .filter(|wait| state == wait.state())
+                .map(|wait| wait.authorization_text(now.wall_ms)),
+        },
         ..Default::default()
     })
-}
-
-/// No profile (tests without one): no project hash is ever known.
-struct NoHasher;
-
-impl ProjectHasher for NoHasher {
-    fn hash(&self, _: &[(String, String)]) -> anyhow::Result<Vec<String>> {
-        anyhow::bail!("no profile")
-    }
 }
 
 /// The link generation r9's relay traffic runs on (the Station link, the
@@ -5783,10 +5775,8 @@ fn reconciled(s: Option<&BrokerSession>, r: &Reconciling, expired: bool) -> Reco
 /// across a restart); an approval waits, or the agent's own dialog is on
 /// the screen; a question shown while the agent may read ready
 /// (`prompt_block`); while the agent works (a prompt to a ready one is
-/// today's, with today's holds), any other question on the screen, or a
-/// worker from a build before force send (it never said why it holds
-/// prompts, and can't hold a force send for a question). `None` while
-/// nothing would take the Enter.
+/// today's, with today's holds), any other question on the screen. `None`
+/// while nothing would take the Enter.
 fn force_send_block(session: &BrokerSession, task: bool) -> Option<&'static str> {
     use super::worker_protocol::Held;
     if task {
@@ -5800,7 +5790,6 @@ fn force_send_block(session: &BrokerSession, task: bool) -> Option<&'static str>
         Some(Held::Approval) => Some(DETAIL_APPROVAL_WAITING),
         Some(Held::Question) if busy || session.held_all => Some(DETAIL_QUESTION_ON_SCREEN),
         _ if session.chat.status().state == ChatState::Waiting => Some(DETAIL_APPROVAL_WAITING),
-        _ if busy && !session.prompts_announced => Some(DETAIL_RESTART_TO_FORCE_SEND),
         _ => None,
     }
 }
@@ -5938,23 +5927,6 @@ pub(super) fn rule_revoked_line(sid: &str, rule_id: &str, ok: bool) -> String {
         format!("atem runtime: {sid}: session rule {rule_id} revoked")
     } else {
         format!("atem runtime: {sid}: session rule {rule_id} not revoked (no longer active)")
-    }
-}
-
-/// Without a session host (its journal could not be opened), session-family
-/// messages are refused as the TUI refuses them.
-pub fn refuse_all(app: &mut App) {
-    let Some(hosted) = app.hosted.as_mut() else {
-        return;
-    };
-    let inbox: Vec<(u64, String)> = hosted.inbox.drain(..).collect();
-    for (_, text) in inbox {
-        let re = match wire::decode(text.as_bytes()) {
-            Ok(Envelope::Session(m)) => Some(m.id),
-            Ok(Envelope::Family(_)) => None,
-            Err(e) => e.id,
-        };
-        let _ = app.astation_client.try_send_wire(refusal(re), false);
     }
 }
 

@@ -25,7 +25,7 @@ use atem_client::host_mail::{
     seal_native_for,
 };
 use atem_client::membership::Membership;
-use atem_client::session::host_work::{ContextSnapshot, HostTarget, WorkTask};
+use atem_client::session::host_work::{HostTarget, WorkTask};
 use atem_client::{KeyId, KeyProvider, SignedObject, SoftwareKeys};
 use serde_json::Value;
 
@@ -91,17 +91,9 @@ impl Phone {
     }
 
     /// The task `task` (`work_enqueue`'s `task`, as the channel's request
-    /// carries it) to `host_id` through `route_id` at `route_revision`: the
-    /// envelope's deadline is the task's.
-    pub fn task(
-        &self,
-        list: &Membership,
-        host_id: &str,
-        route_id: &str,
-        route_revision: u64,
-        task: &Value,
-    ) -> SignedObject {
-        let plain = task_plain(list, host_id, route_id, route_revision, task);
+    /// carries it) to `host_id`: the envelope's deadline is the task's.
+    pub fn task(&self, list: &Membership, host_id: &str, task: &Value) -> SignedObject {
+        let plain = task_plain(list, host_id, task);
         let expires_at = task["expires_at"].as_u64().unwrap();
         self.seal(list, host_id, &plain, expires_at)
     }
@@ -128,21 +120,6 @@ impl Phone {
             rollback: rollback.map(|id| NativeRollback {
                 task_id: id.to_owned(),
             }),
-        };
-        self.seal(list, host_id, &plain, now_ms() + STOP_LIFE_MS)
-    }
-
-    /// A `complete` of `task_id` with `result`, alive an hour.
-    pub fn complete(
-        &self,
-        list: &Membership,
-        host_id: &str,
-        task_id: &str,
-        result: ContextSnapshot,
-    ) -> SignedObject {
-        let plain = NativePlain::Complete {
-            task_id: task_id.to_owned(),
-            result,
         };
         self.seal(list, host_id, &plain, now_ms() + STOP_LIFE_MS)
     }
@@ -272,16 +249,9 @@ impl Phone {
     }
 }
 
-/// `task` (`work_enqueue`'s `task`) to `host_id` through `route_id` at
-/// `route_revision`, as a native's `task` plaintext: its `host` the
-/// recipient `list` names (§1.5).
-pub fn task_plain(
-    list: &Membership,
-    host_id: &str,
-    route_id: &str,
-    route_revision: u64,
-    task: &Value,
-) -> NativePlain {
+/// `task` (`work_enqueue`'s `task`) to `host_id`, as a native's `task`
+/// plaintext: its `host` the recipient `list` names (§1.5).
+pub fn task_plain(list: &Membership, host_id: &str, task: &Value) -> NativePlain {
     let to = native_recipient(list, host_id).expect("a host the list can seal to");
     NativePlain::Task {
         host: HostTarget {
@@ -289,8 +259,6 @@ pub fn task_plain(
             atem_device_id: to.host.host_id.clone(),
             host_trust_gen: to.host.host_trust_gen,
         },
-        route_id: route_id.to_owned(),
-        route_revision,
         task: serde_json::from_value::<WorkTask>(task.clone()).expect("a work task"),
     }
 }

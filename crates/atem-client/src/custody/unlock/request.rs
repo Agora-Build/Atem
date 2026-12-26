@@ -29,11 +29,10 @@
 //! `boot_id` at most 128 bytes with no control, format (bidi, zero-width),
 //! line or paragraph separator character (a custodian shows it; empty
 //! where the host's OS has none: the display rule of the Station's service
-//! texts, blank allowed); `ticket` empty (step 2a: "Require `ticket` to be
-//! empty until build step 7", which defines auto-unlock tickets); `e_pub`
-//! 32 bytes and no low-order point (no seal can be made to one, so it is
-//! refused before any prompt); `nonce` 32 bytes; `time` 8 bytes (Unix
-//! seconds); `storage_kid` 8 lowercase hex.
+//! texts, blank allowed); `ticket` empty; `e_pub` 32 bytes and no low-order
+//! point (no seal can be made to one, so it is refused before any prompt);
+//! `nonce` 32 bytes; `time` 8 bytes (Unix seconds); `storage_kid` 8
+//! lowercase hex.
 use crate::custody::object::{MAX_ACCOUNT_ID_BYTES, kid_ok};
 use crate::domain::{self, SignLabel, SigningInput};
 use crate::encoding::{Hash32, dec, enc, u64_field};
@@ -83,7 +82,7 @@ pub struct UnlockRequest {
     pub device_id: String,
     /// `/proc/sys/kernel/random/boot_id`, empty where there is none.
     pub boot_id: String,
-    /// Empty until auto-unlock tickets (build step 7).
+    /// Always empty: nothing uses it.
     pub ticket: String,
     /// The single-use X25519 key the release is sealed to (`E`).
     pub e_pub: [u8; 32],
@@ -137,9 +136,7 @@ impl UnlockRequest {
             ));
         }
         if !self.ticket.is_empty() {
-            return Err(Error::Malformed(
-                "ticket isn't empty (auto-unlock tickets are build step 7's)",
-            ));
+            return Err(Error::Malformed("ticket isn't empty"));
         }
         if !kid_ok(&self.storage_kid) {
             return Err(Error::Malformed("storage_kid isn't 8 lowercase hex"));

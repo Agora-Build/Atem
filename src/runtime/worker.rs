@@ -158,7 +158,7 @@ pub fn private_dir(dir: &Path) -> std::io::Result<()> {
 
 /// Reads a small private JSON file: a regular file of this user, never
 /// through a symlink.
-fn read_private(path: &Path) -> std::io::Result<Vec<u8>> {
+pub(super) fn read_private(path: &Path) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -476,8 +476,6 @@ struct Conn {
     rx: mpsc::Receiver<Result<BrokerMsg, String>>,
     /// Output was skipped: send a fresh `screen` once the broker caught up.
     resync: bool,
-    /// The agent's exit was queued on this connection.
-    exit_sent: bool,
 }
 
 impl Conn {
@@ -518,7 +516,6 @@ impl Conn {
             pending,
             rx,
             resync: false,
-            exit_sent: false,
         }
     }
 
@@ -676,7 +673,7 @@ struct Worker {
     capabilities: Capabilities,
     /// Chat read and not yet sent (no broker connected).
     chat_backlog: super::worker_chat::ChatBacklog,
-    activity: (Activity, Option<String>),
+    activity: Activity,
     exited: Option<String>,
     exit_deadline: Option<Instant>,
     conn: Option<Conn>,
@@ -847,6 +844,7 @@ pub async fn serve(spec: WorkerSpec, listener: UnixListener, options: WorkerOpti
         agent_start_time: agent_pid.and_then(process_start_time),
         exited: None,
         project_key: spec.project_key.clone(),
+        project_id: spec.project_id.clone(),
         workspace_id: spec.workspace_id.clone(),
         model: spec.model.clone(),
         models: spec.models.clone(),
@@ -854,6 +852,9 @@ pub async fn serve(spec: WorkerSpec, listener: UnixListener, options: WorkerOpti
         credentials: spec.credentials,
         profile_id: spec.profile_id.clone(),
     };
+    while super::test_hooks::record_held() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     if let Err(error) = write_record(&options.state, &record) {
         let _ = pty.resize_handle.stop();
         drop(adapter);
@@ -893,7 +894,7 @@ pub async fn serve(spec: WorkerSpec, listener: UnixListener, options: WorkerOpti
         consume: None,
         chat: ChatSession::new(uuid::Uuid::new_v4().to_string(), now_ms()),
         chat_backlog: Default::default(),
-        activity: (Activity::Unknown, None),
+        activity: Activity::Unknown,
         exited: None,
         exit_deadline: None,
         conn: None,
@@ -953,7 +954,7 @@ async fn key_proxy_for(
                 Provider::Claude => Api::Anthropic,
                 Provider::Codex => Api::OpenAi,
             };
-            let limits = proxy_limits(api, &credential);
+            let limits = proxy_limits(api, &credential.upstream);
             let times = options.creds.times;
             let source = CredSource::keeping(credential, times.keep);
             let proxy = super::key_proxy::start(source.clone(), limits)
@@ -1050,7 +1051,7 @@ impl Worker {
             dropped: self.dropped,
             exited: self.exited.clone(),
             chat: self.has_chat,
-            build: Some(crate::memory::cred_agent::build_id().to_string()),
+            build: crate::memory::cred_agent::build_id().to_string(),
             model: self.record.model.clone(),
             models: self.record.models.clone(),
             sign_in: self.record.sign_in,
@@ -1063,8 +1064,7 @@ impl Worker {
     fn connected(&mut self, conn: Conn) {
         conn.send(&self.hello());
         conn.send(&WorkerMsg::Activity {
-            state: self.activity.0,
-            detail: self.activity.1.clone(),
+            state: self.activity,
         });
         self.held = self.holds_now();
         let (why, all) = self.held;
@@ -1099,9 +1099,6 @@ impl Worker {
         }
         if let Some(status) = self.exited.clone() {
             self.send(&WorkerMsg::Exited { status });
-            if let Some(conn) = &mut self.conn {
-                conn.exit_sent = true;
-            }
         }
     }
 
@@ -1146,10 +1143,7 @@ impl Worker {
                             if let Some(cred) = self.cred.as_mut() {
                                 cred.refreshes.disconnected();
                             }
-                            let heard = self.conn.take().is_some_and(|c| c.exit_sent);
-                            if heard {
-                                return true;
-                            }
+                            self.conn = None;
                         }
                     }
                 }
@@ -1206,7 +1200,8 @@ impl Worker {
                     if let Some(cred) = self.cred.as_mut() {
                         cred.refreshes.disconnected();
                     }
-                    return self.conn.take().is_some_and(|c| c.exit_sent);
+                    self.conn = None;
+                    return false;
                 }
             }
         }
@@ -1353,7 +1348,7 @@ impl Worker {
         // removes it.
         self.chat.on_process_exit(now_ms());
         self.adapter = None;
-        self.set_activity(Activity::Unknown, None);
+        self.set_activity(Activity::Unknown);
         if let Some(provider) = crate::session::Provider::from_alias(&self.spec.provider) {
             let notice = self.log.finish(
                 &self.options.logs,
@@ -1369,10 +1364,7 @@ impl Worker {
         if let Err(error) = write_record(&self.options.state, &self.record) {
             eprintln!("atem worker: could not record the exit: {error}");
         }
-        if let Some(conn) = &mut self.conn {
-            conn.send(&WorkerMsg::Exited { status });
-            conn.exit_sent = true;
-        }
+        self.send(&WorkerMsg::Exited { status });
     }
 
     /// Handles one broker message; true when the worker should end now.
@@ -1511,8 +1503,9 @@ impl Worker {
             }
             BrokerMsg::Stop => {
                 if self.exited.is_some() {
-                    // The broker heard the exit and releases the worker.
-                    return self.conn.as_ref().is_some_and(|c| c.exit_sent);
+                    // The broker heard the exit and releases the worker. One
+                    // that closed without this didn't: the next one hears it.
+                    return true;
                 }
                 let _ = self.handle.stop();
             }
@@ -1902,12 +1895,12 @@ impl Worker {
         self.send(&WorkerMsg::SignIn { needed });
     }
 
-    fn set_activity(&mut self, state: Activity, detail: Option<String>) {
-        if self.activity == (state, detail.clone()) {
+    fn set_activity(&mut self, state: Activity) {
+        if self.activity == state {
             return;
         }
-        self.activity = (state, detail.clone());
-        self.send(&WorkerMsg::Activity { state, detail });
+        self.activity = state;
+        self.send(&WorkerMsg::Activity { state });
     }
 
     /// Reads the chat adapter (in the App's order: events, the log, then turn
@@ -2014,19 +2007,17 @@ impl Worker {
         self.capabilities = capabilities;
         self.chat_backlog.push(events, log, input_count);
         self.flush_chat(changed);
-        let (state, detail) = if self.capabilities.chat_v1 {
-            let status = self.chat.status();
-            let state = match status.state {
+        let state = if self.capabilities.chat_v1 {
+            match self.chat.status().state {
                 State::Ready => Activity::Ready,
                 State::Working => Activity::Working,
                 State::Waiting => Activity::Waiting,
                 State::Unknown => Activity::Unknown,
-            };
-            (state, status.detail.clone())
+            }
         } else {
-            (Activity::Unknown, None)
+            Activity::Unknown
         };
-        self.set_activity(state, detail);
+        self.set_activity(state);
         // A dialog answered now lets prompts through again.
         self.hold_prompts();
     }
@@ -2239,7 +2230,7 @@ pub async fn run_worker(state: PathBuf, session_id: String) -> Result<()> {
         linger: crate::session::EXITED_KEEP,
         claude_approvals: approvals(Agent::Claude),
         approval_script: approvals(Agent::Codex).then(crate::chat::codex::script_path),
-        creds: super::worker_creds::WorkerCreds::host(),
+        creds: super::worker_creds::WorkerCreds::host(session_id.to_string()),
     };
     let served = serve(spec, listener, options).await;
     if std::fs::symlink_metadata(&socket).is_ok_and(|m| {
@@ -2358,6 +2349,7 @@ mod approval_settings_tests {
 
     fn spec(provider: &str) -> WorkerSpec {
         WorkerSpec {
+            project_id: None,
             session_id: SessionId::new().to_string(),
             process_gen: uuid::Uuid::new_v4().to_string(),
             provider: provider.into(),

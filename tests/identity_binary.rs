@@ -1,14 +1,15 @@
 //! This host's identity through the real CLI and runtime
 //! (designs/atem-identity.md; owner decision 2026-12-16): `atem config set
 //! display_name` (any script, refused naming why), `atem status`'s `Host:`
-//! and `atem --version`'s `host` lines, and a non-ASCII `atem_id` an older
-//! build made, replaced by a fresh ASCII one at the runtime's start with
-//! one runtime.log line (no migration); a hand-edited display_name that
-//! fails the rule, ignored with one runtime.log line. Temp profile only.
+//! and `atem --version`'s `host` lines, and a stored non-ASCII `atem_id`,
+//! replaced by a fresh ASCII one at the runtime's start; a hand-edited
+//! display_name that fails the rule, ignored with one runtime.log line. Temp
+//! profile only.
 #![cfg(target_os = "linux")]
 
 mod support;
 
+use std::io::{BufRead, BufReader, Write};
 use support::{Sandbox, within};
 
 const OLD_ID: &str = "私のパソコン端末-e29b-550e8400";
@@ -23,6 +24,23 @@ fn stored_atem_id(sandbox: &Sandbox) -> Option<String> {
         .get("atem_id")
         .and_then(|v| v.as_str())
         .map(str::to_owned)
+}
+
+/// Tells the sandbox's runtime to read its settings again, as a command
+/// that changed them does; back once it did.
+fn reload(sandbox: &Sandbox) {
+    let path = std::fs::read_to_string(sandbox.config().join("runtime.socket")).unwrap();
+    let mut socket = std::os::unix::net::UnixStream::connect(path).unwrap();
+    socket
+        .set_read_timeout(Some(std::time::Duration::from_secs(60)))
+        .unwrap();
+    socket
+        .write_all(b"{\"v\":1,\"op\":\"hello\",\"protocol\":1,\"build\":\"test\"}\n{\"v\":1,\"op\":\"reload\"}\n")
+        .unwrap();
+    let reloaded = BufReader::new(socket)
+        .lines()
+        .any(|line| line.unwrap().contains("\"Reloaded\""));
+    assert!(reloaded, "the runtime closed the connection");
 }
 
 #[test]
@@ -69,7 +87,7 @@ fn the_host_is_named_in_any_script_and_a_non_ascii_id_is_replaced() {
     );
     assert_eq!(stored_atem_id(&sandbox).as_deref(), Some(OLD_ID));
 
-    // The runtime's start replaces it: a fresh ASCII id, one log line.
+    // The runtime's start replaces it: a fresh ASCII id.
     let (out, err, ok) = sandbox.atem(&["agent", "list"]);
     assert!(ok, "{out}{err}");
     sandbox.track();
@@ -80,17 +98,6 @@ fn the_host_is_named_in_any_script_and_a_non_ascii_id_is_replaced() {
     let id = stored_atem_id(&sandbox).unwrap();
     assert!(atem_client::identity::atem_id_ok(&id), "{id}");
     assert!(id.ends_with("-550e8400"), "{id}");
-    within("the log line", || {
-        std::fs::read_to_string(&log)
-            .unwrap_or_default()
-            .contains("replaced by")
-    });
-    let logged = std::fs::read_to_string(&log).unwrap();
-    assert_eq!(
-        logged.matches(&format!("atem: this host's atem_id \"{OLD_ID}\" isn't ASCII letters, digits and - only; replaced by \"{id}\". Its relay room changed: pair again (atem unpair, then atem pair)")).count(),
-        1,
-        "{logged}"
-    );
     assert!(
         !config_text(&sandbox).contains(OLD_ID),
         "nothing of it kept"
@@ -139,8 +146,7 @@ fn the_host_is_named_in_any_script_and_a_non_ascii_id_is_replaced() {
     )
     .unwrap();
     for _ in 0..2 {
-        let (out, err, ok) = sandbox.atem(&["logout"]);
-        assert!(ok, "{out}{err}");
+        reload(&sandbox);
     }
     let ignored = "atem runtime: display_name in config.toml ignored (\"evil\\u{202e}gpj\": it has an invisible format character (U+202E)";
     within("the ignored line", || {

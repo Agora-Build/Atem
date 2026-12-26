@@ -6,7 +6,7 @@
 //! `HostClock` lives beside the host-work store (`host_work::Store`, table
 //! `clock`), held by the runtime's host bridge (`Option<HostClock>`). The
 //! bridge builds it once the store is open, on a host with a pinned device
-//! list or whose store holds an open delegated task.
+//! list or whose store holds an open task.
 //!
 //! - **Readings.** The pass observes one a second (`tick`), and a Station's
 //!   `station_time` is observed with one (`station`). In debug builds
@@ -29,16 +29,18 @@
 //! - **A damaged record** (one that isn't a clock state) is never taken for
 //!   a fresh one, which would lose the record and re-arm the lowering: it is
 //!   kept aside (`clock_aside`), one `runtime.log` line and the status say so,
-//!   delegated work waits (`damaged`), and nothing is written over it until
+//!   tasks wait (`damaged`), and nothing is written over it until
 //!   the first of (ruling T11a, as amended): a reading the OS reports
 //!   synchronized (the clock starts afresh from it, as a profile's first
 //!   synchronized reading would), or a Station's `station_time` within the
 //!   cap of the reading, `w` + 10 minutes (`H` stays the reading's own, since
 //!   `H` never includes `station_time` (§11.6); the floor is the Station
-//!   time, so `D` = `max(w, station_time)`; no lowering armed). Delegated work
-//!   comes only from senders a Station's feed covers, so a working delegated
-//!   host gets one; the cap bounds a forged one, as for any floor. One beyond
-//!   the cap keeps it waiting, with the origin's "Station clock ahead" alert.
+//!   time, so `D` = `max(w, station_time)`; no lowering armed). Until one of
+//!   them comes every task waits, this host's own (`local`) too: with the
+//!   Station unreachable and an OS clock never synchronized, nothing ends
+//!   that wait. The cap bounds a forged Station time, as for any floor. One
+//!   beyond the cap keeps it waiting, with the origin's "Station clock ahead"
+//!   alert.
 //!   A record that couldn't be read or kept aside says so in the status and
 //!   is tried again at every reading, and starts nothing afresh until kept.
 //! - **A new store without a record** (a crash between a retire for a new
@@ -78,9 +80,9 @@ pub const WENT_BACK: &str = "host clock went back";
 /// A damaged record not kept aside yet (the copy, the store's read or a
 /// carry into a new store failed): tried again at every reading.
 pub const DAMAGED_UNKEPT: &str =
-    "host clock record damaged and not kept aside yet; delegated work waits while Atem tries again";
-/// A damaged record: kept aside, delegated work waits.
-pub const DAMAGED: &str = "host clock record damaged and kept aside; delegated work waits for a synchronized clock or a Station time";
+    "host clock record damaged and not kept aside yet; tasks wait while Atem tries again";
+/// A damaged record: kept aside, tasks wait.
+pub const DAMAGED: &str = "host clock record damaged and kept aside; tasks wait for a synchronized clock or a Station time";
 
 /// The delegated clock now: `H` and `D` (§11.6), in ms since the epoch.
 // Read by the delegated deadline checks (step 4, Tasks 19–22, 26, 28, 36).
@@ -375,7 +377,7 @@ impl HostClock {
                     let kept = self.keep(store);
                     let source = from.as_deref().unwrap_or(&db);
                     log(format!(
-                        "its record in {} can't be read ({why}); {}, and delegated work waits for a synchronized clock or a Station time within the cap",
+                        "its record in {} can't be read ({why}); {}, and tasks wait for a synchronized clock or a Station time within the cap",
                         source.display(),
                         if kept {
                             "kept aside (table clock_aside)"
@@ -393,7 +395,7 @@ impl HostClock {
                         aside: false,
                     });
                     log(format!(
-                        "its record can't be read ({e:#}); read again at every reading, and delegated work waits (moving that file aside lets the clock start afresh)"
+                        "its record can't be read ({e:#}); read again at every reading, and tasks wait (moving that file aside lets the clock start afresh)"
                     ));
                 }
             }
@@ -627,7 +629,7 @@ impl HostClock {
     }
 
     /// The stored record was damaged and the clock hasn't started afresh:
-    /// delegated work waits.
+    /// tasks wait.
     pub fn damaged(&self) -> bool {
         self.damaged.is_some()
     }

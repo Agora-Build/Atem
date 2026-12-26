@@ -77,7 +77,7 @@ impl ClaudeAdapter {
             Some("PostToolUse" | "PostToolUseFailure") => {
                 self.questions.remove(&id);
             }
-            Some("Stop" | "SessionStart") => self.questions.clear(),
+            Some("Stop" | "StopFailure" | "SessionStart") => self.questions.clear(),
             _ => {}
         }
     }

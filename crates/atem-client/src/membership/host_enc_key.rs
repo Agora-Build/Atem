@@ -34,13 +34,13 @@
 //!   retired at once. How long a routine previous key still opens mail
 //!   (24 h) is counted on the receiving host's own clock from when it
 //!   applied the entry, by the host (step 4), never here.
-//! - **Voided** by a newer `add_host` of the host (`atem pair verify`, or a
+//! - **Voided** by a newer `add_host` of the host (a new verification, or a
 //!   re-add) and by its `remove_host`: no key until a new entry for the new
 //!   generation, and no previous key carries over.
 //!
 //! The key's id is R9.9's `enc_kid` ([`crate::keys::enc_kid`]). Atem never
-//! signs these entries. Astation signs them only once every strict verifier
-//! of the account knows them (the signing gate, II.2.2).
+//! signs these entries: a native manager does, at a host's pairing or with
+//! a project's batch (designs/projects.md §2, §9).
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::domain::{SignLabel, SigningInput};
@@ -360,6 +360,7 @@ mod tests {
             host_id: "host-a".into(),
             host_trust_gen: 2,
             host_key: provider.recovery_key(),
+            machine: None,
         };
         let genesis = Hash32([1; 32]);
         let enc = x(9);

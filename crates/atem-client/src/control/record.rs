@@ -15,18 +15,12 @@
 //!  "about":{"integration_id":"i-…","by":"owner"}}
 //! ```
 //!
-//! Two forms, by the principal:
-//!
-//! - **a service** (`service:<device_id>`): `origin` (the Station's exact
-//!   origin), `feed_id` (a UUID v4), `principal_key` (lowercase hex
-//!   SHA-256 of the principal's `auth_key` bytes) and
-//!   `about.integration_id` are required; `action` is `cover`, `revoke`,
-//!   `hold`, `release` or `interrupt_running`, and `interrupt_running` (a
-//!   boolean) is present exactly on `revoke`;
-//! - **a host sender** (`host:<host_id>`, II.3.1): `action` is
-//!   `interrupt_running` only, with the `revoke_seq` of the device-list
-//!   revoke it follows; no `origin`, `feed_id`, `principal_key`,
-//!   `interrupt_running` or `about.integration_id`.
+//! The principal is a service (`service:<device_id>`): `origin` (the
+//! Station's exact origin), `feed_id` (a UUID v4), `principal_key`
+//! (lowercase hex SHA-256 of the principal's `auth_key` bytes) and
+//! `about.integration_id` are required; `action` is `cover`, `revoke`,
+//! `hold`, `release` or `interrupt_running`, and `interrupt_running` (a
+//! boolean) is present exactly on `revoke`.
 //!
 //! `signer` is the principal itself or `member:<device_id>`, a native
 //! member. `about` is display and audit only: `by` is a bounded label
@@ -44,7 +38,6 @@ use crate::canonical::MAX_SAFE_INTEGER;
 use crate::domain::{SignLabel, SigningInput};
 use crate::encoding::Hash32;
 use crate::error::{Error, Result};
-use crate::host_principal::{host_principal, parse_host_principal};
 use crate::keys::PublicKey;
 use crate::membership::entry::{RECOVERY_SIGNER, id_ok};
 use crate::membership::service_key_fingerprint;
@@ -76,9 +69,8 @@ pub const MAX_BY_CHARS: usize = 32;
 /// `account_id`: 1 to this many bytes, as the device list's (§R9.2).
 const MAX_ACCOUNT_ID_BYTES: usize = 128;
 
-/// Exactly the body's fields; which of them a record carries depends on its
-/// principal and action.
-const BODY_FIELDS: [&str; 15] = [
+/// Exactly the body's fields; `interrupt_running` depends on the action.
+const BODY_FIELDS: [&str; 14] = [
     "type",
     "v",
     "account_id",
@@ -90,7 +82,6 @@ const BODY_FIELDS: [&str; 15] = [
     "signer",
     "action",
     "interrupt_running",
-    "revoke_seq",
     "record_id",
     "issued_at",
     "about",
@@ -111,15 +102,9 @@ pub enum ControlError {
     UnknownField,
     /// A required field missing, mistyped or out of its grammar; names it.
     Malformed(&'static str),
-    /// A known field this record's form doesn't take: `origin`, `feed_id`,
-    /// `principal_key` or `about.integration_id` on a host principal's
-    /// record, `interrupt_running` beside an action other than `revoke`,
-    /// `revoke_seq` on a service's record.
+    /// A known field this record doesn't take: `interrupt_running` beside
+    /// an action other than `revoke`.
     FieldNotAllowed(&'static str),
-    /// A host principal's record other than `interrupt_running` (its
-    /// revoke and readmit are device-list entries; it has no cover, hold or
-    /// release, II.3.1).
-    NotForHostPrincipal,
 }
 
 impl ControlError {
@@ -130,7 +115,6 @@ impl ControlError {
             ControlError::UnknownField => "unknown_field",
             ControlError::Malformed(_) => "malformed",
             ControlError::FieldNotAllowed(_) => "field_not_allowed",
-            ControlError::NotForHostPrincipal => "not_for_host_principal",
         }
     }
 }
@@ -159,53 +143,36 @@ impl From<ControlError> for Error {
             ControlError::Malformed(what) | ControlError::FieldNotAllowed(what) => {
                 Error::Malformed(what)
             }
-            ControlError::NotForHostPrincipal => {
-                Error::Malformed("a host principal's record is interrupt_running only")
-            }
         }
     }
 }
 
-/// Whom a record stops: its `principal`, by kind, with the id after the
-/// prefix.
+/// Whom a record stops: its `principal`, `service:<device_id>`, a service
+/// member of the device list.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ControlPrincipal {
-    /// `service:<device_id>`: a service member of the device list.
-    Service(String),
-    /// `host:<host_id>`: a host sender (II.2.1).
-    Host(String),
-}
+pub struct ControlPrincipal(String);
 
 impl ControlPrincipal {
+    /// The principal of the service member `device_id`; `None` for an id
+    /// outside the device id's grammar.
+    pub fn service(device_id: &str) -> Option<Self> {
+        device_id_ok(device_id).then(|| ControlPrincipal(device_id.to_owned()))
+    }
+
     /// `service:<id>` (a device id: `[A-Za-z0-9._:-]`, 1 to 128 bytes, never
-    /// `recovery`) or `host:<host_id>` (an opaque id of the same grammar,
-    /// read by [`parse_host_principal`], the one definition of a host
-    /// sender's principal).
+    /// `recovery`).
     pub fn parse(name: &str) -> Option<Self> {
-        if let Some(id) = name.strip_prefix("service:") {
-            device_id_ok(id).then(|| ControlPrincipal::Service(id.to_owned()))
-        } else {
-            parse_host_principal(name).map(|id| ControlPrincipal::Host(id.to_owned()))
-        }
+        name.strip_prefix("service:").and_then(Self::service)
     }
 
-    /// `service:<id>` or `host:<host_id>` ([`host_principal`]).
+    /// `service:<id>`.
     pub fn name(&self) -> String {
-        match self {
-            ControlPrincipal::Service(id) => format!("service:{id}"),
-            ControlPrincipal::Host(id) => host_principal(id),
-        }
+        format!("service:{}", self.0)
     }
 
-    /// The id after the prefix.
+    /// The service's device id.
     pub fn id(&self) -> &str {
-        match self {
-            ControlPrincipal::Service(id) | ControlPrincipal::Host(id) => id,
-        }
-    }
-
-    pub fn is_host(&self) -> bool {
-        matches!(self, ControlPrincipal::Host(_))
+        &self.0
     }
 }
 
@@ -252,9 +219,7 @@ pub enum ControlAction {
     /// `release`: resume.
     Release,
     /// `interrupt_running`: "also interrupt", chosen after the revocation.
-    /// `revoke_seq` is the device-list revoke a host principal's record
-    /// follows; `None` for a service.
-    InterruptRunning { revoke_seq: Option<u64> },
+    InterruptRunning,
 }
 
 impl ControlAction {
@@ -265,12 +230,12 @@ impl ControlAction {
             ControlAction::Revoke { .. } => "revoke",
             ControlAction::Hold => "hold",
             ControlAction::Release => "release",
-            ControlAction::InterruptRunning { .. } => "interrupt_running",
+            ControlAction::InterruptRunning => "interrupt_running",
         }
     }
 }
 
-/// A service record's feed: the Station's exact `origin` and its control
+/// A record's feed: the Station's exact `origin` and its control
 /// feed's `feed_id` (I.5.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ControlFeed {
@@ -281,9 +246,8 @@ pub struct ControlFeed {
 /// `about`: display and audit only, never authorization.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ControlAbout {
-    /// The integration (Auth's `i-…` client id); required on a service's
-    /// record, absent on a host principal's.
-    pub integration_id: Option<String>,
+    /// The integration (Auth's `i-…` client id).
+    pub integration_id: String,
     /// Who caused the record: a label of 1 to 32 characters of `[a-z_]`.
     pub by: String,
 }
@@ -302,13 +266,11 @@ impl ControlAbout {
 pub struct ControlBody {
     pub account_id: String,
     pub genesis_hash: Hash32,
-    /// A service's record: its feed. `None` for a host principal (bound to
-    /// no feed).
-    pub feed: Option<ControlFeed>,
+    /// Its feed.
+    pub feed: ControlFeed,
     pub principal: ControlPrincipal,
-    /// A service's record: the hex SHA-256 of the principal's `auth_key`
-    /// bytes (its `r9_svc`). `None` for a host principal.
-    pub principal_key: Option<Hash32>,
+    /// The hex SHA-256 of the principal's `auth_key` bytes (its `r9_svc`).
+    pub principal_key: Hash32,
     pub signer: ControlSigner,
     pub action: ControlAction,
     /// A UUID v4, the record's identity.
@@ -326,33 +288,19 @@ impl ControlBody {
         body.insert("v".into(), json!(1));
         body.insert("account_id".into(), json!(self.account_id));
         body.insert("genesis_hash".into(), json!(self.genesis_hash.to_hex()));
-        if let Some(feed) = &self.feed {
-            body.insert("origin".into(), json!(feed.origin));
-            body.insert("feed_id".into(), json!(feed.feed_id));
-        }
+        body.insert("origin".into(), json!(self.feed.origin));
+        body.insert("feed_id".into(), json!(self.feed.feed_id));
         body.insert("principal".into(), json!(self.principal.name()));
-        if let Some(key) = &self.principal_key {
-            body.insert("principal_key".into(), json!(key.to_hex()));
-        }
+        body.insert("principal_key".into(), json!(self.principal_key.to_hex()));
         body.insert("signer".into(), json!(self.signer.name(&self.principal)));
         body.insert("action".into(), json!(self.action.name()));
-        match self.action {
-            ControlAction::Revoke { interrupt_running } => {
-                body.insert("interrupt_running".into(), json!(interrupt_running));
-            }
-            ControlAction::InterruptRunning {
-                revoke_seq: Some(seq),
-            } => {
-                body.insert("revoke_seq".into(), json!(seq));
-            }
-            _ => {}
+        if let ControlAction::Revoke { interrupt_running } = self.action {
+            body.insert("interrupt_running".into(), json!(interrupt_running));
         }
         body.insert("record_id".into(), json!(self.record_id));
         body.insert("issued_at".into(), json!(self.issued_at));
         let mut about = Map::new();
-        if let Some(id) = &self.about.integration_id {
-            about.insert("integration_id".into(), json!(id));
-        }
+        about.insert("integration_id".into(), json!(self.about.integration_id));
         about.insert("by".into(), json!(self.about.by));
         body.insert("about".into(), Value::Object(about));
         Value::Object(body)
@@ -402,60 +350,29 @@ impl ControlBody {
             return Err(Malformed("action"));
         }
 
-        let (feed, principal_key, action) = match &principal {
-            ControlPrincipal::Service(_) => {
-                let origin = str_field(o, "origin")?;
-                if normalize_relay(origin).as_deref() != Ok(origin) {
-                    return Err(Malformed("origin"));
-                }
-                let feed_id = str_field(o, "feed_id")?;
-                if !is_uuid_v4(feed_id) {
-                    return Err(Malformed("feed_id"));
-                }
-                let principal_key = hash_field(o, "principal_key")?;
-                if o.contains_key("revoke_seq") {
-                    return Err(FieldNotAllowed("revoke_seq"));
-                }
-                let interrupt_running = o.get("interrupt_running");
-                let action = match (action, interrupt_running) {
-                    ("revoke", Some(value)) => ControlAction::Revoke {
-                        interrupt_running: value.as_bool().ok_or(Malformed("interrupt_running"))?,
-                    },
-                    ("revoke", None) => return Err(Malformed("interrupt_running")),
-                    (_, Some(_)) => return Err(FieldNotAllowed("interrupt_running")),
-                    ("cover", None) => ControlAction::Cover,
-                    ("hold", None) => ControlAction::Hold,
-                    ("release", None) => ControlAction::Release,
-                    (_, None) => ControlAction::InterruptRunning { revoke_seq: None },
-                };
-                let feed = ControlFeed {
-                    origin: origin.to_owned(),
-                    feed_id: feed_id.to_owned(),
-                };
-                (Some(feed), Some(principal_key), action)
-            }
-            ControlPrincipal::Host(_) => {
-                if action != "interrupt_running" {
-                    return Err(ControlError::NotForHostPrincipal);
-                }
-                for field in ["origin", "feed_id", "principal_key", "interrupt_running"] {
-                    if o.contains_key(field) {
-                        return Err(FieldNotAllowed(field));
-                    }
-                }
-                if about.contains_key("integration_id") {
-                    return Err(FieldNotAllowed("about.integration_id"));
-                }
-                let revoke_seq = o
-                    .get("revoke_seq")
-                    .and_then(Value::as_u64)
-                    .filter(|seq| (1..=MAX_SAFE_INTEGER).contains(seq))
-                    .ok_or(Malformed("revoke_seq"))?;
-                let action = ControlAction::InterruptRunning {
-                    revoke_seq: Some(revoke_seq),
-                };
-                (None, None, action)
-            }
+        let origin = str_field(o, "origin")?;
+        if normalize_relay(origin).as_deref() != Ok(origin) {
+            return Err(Malformed("origin"));
+        }
+        let feed_id = str_field(o, "feed_id")?;
+        if !is_uuid_v4(feed_id) {
+            return Err(Malformed("feed_id"));
+        }
+        let principal_key = hash_field(o, "principal_key")?;
+        let action = match (action, o.get("interrupt_running")) {
+            ("revoke", Some(value)) => ControlAction::Revoke {
+                interrupt_running: value.as_bool().ok_or(Malformed("interrupt_running"))?,
+            },
+            ("revoke", None) => return Err(Malformed("interrupt_running")),
+            (_, Some(_)) => return Err(FieldNotAllowed("interrupt_running")),
+            ("cover", None) => ControlAction::Cover,
+            ("hold", None) => ControlAction::Hold,
+            ("release", None) => ControlAction::Release,
+            (_, None) => ControlAction::InterruptRunning,
+        };
+        let feed = ControlFeed {
+            origin: origin.to_owned(),
+            feed_id: feed_id.to_owned(),
         };
 
         let record_id = str_field(o, "record_id")?;
@@ -473,19 +390,12 @@ impl ControlBody {
             .and_then(Value::as_str)
             .filter(|by| by_ok(by))
             .ok_or(Malformed("about.by"))?;
-        let integration_id = match (&principal, about.get("integration_id")) {
-            (ControlPrincipal::Service(_), Some(id)) => Some(
-                id.as_str()
-                    .filter(|id| id_ok(id))
-                    .ok_or(Malformed("about.integration_id"))?
-                    .to_owned(),
-            ),
-            (ControlPrincipal::Service(_), None) => {
-                return Err(Malformed("about.integration_id"));
-            }
-            // A host principal's was refused above.
-            (ControlPrincipal::Host(_), _) => None,
-        };
+        let integration_id = about
+            .get("integration_id")
+            .and_then(Value::as_str)
+            .filter(|id| id_ok(id))
+            .ok_or(Malformed("about.integration_id"))?
+            .to_owned();
 
         Ok(ControlBody {
             account_id: account_id.to_owned(),
@@ -519,8 +429,8 @@ impl ControlRecord {
         Self::from_signed(SignedObject::parse(bytes).map_err(ControlError::Object)?)
     }
 
-    /// From a signed object already parsed (e.g. one record of a
-    /// `control_records` message).
+    /// From a signed object already parsed (e.g. one record of a feed
+    /// page).
     pub fn from_signed(object: SignedObject) -> std::result::Result<Self, ControlError> {
         if object.label() != SignLabel::HostWorkControl {
             return Err(ControlError::WrongType);
@@ -549,22 +459,20 @@ impl ControlRecord {
         self.body.genesis_hash
     }
 
-    /// `(origin, feed_id)` of a service's record; `None` for a host
-    /// principal's, which is bound to no feed.
-    pub fn feed(&self) -> Option<(&str, &str)> {
-        self.body
-            .feed
-            .as_ref()
-            .map(|feed| (feed.origin.as_str(), feed.feed_id.as_str()))
+    /// Its feed: `(origin, feed_id)`.
+    pub fn feed(&self) -> (&str, &str) {
+        (
+            self.body.feed.origin.as_str(),
+            self.body.feed.feed_id.as_str(),
+        )
     }
 
     pub fn principal(&self) -> &ControlPrincipal {
         &self.body.principal
     }
 
-    /// A service's record: the hex SHA-256 of the principal's `auth_key`
-    /// bytes. `None` for a host principal's.
-    pub fn principal_key(&self) -> Option<Hash32> {
+    /// The hex SHA-256 of the principal's `auth_key` bytes.
+    pub fn principal_key(&self) -> Hash32 {
         self.body.principal_key
     }
 
@@ -667,7 +575,7 @@ impl KeyProvider for Given<'_> {
     }
 }
 
-/// A service record's `principal_key` for the principal's `auth_key`: the
+/// A record's `principal_key` for the principal's `auth_key`: the
 /// SHA-256 of the key's raw bytes, which is exactly the integration's
 /// `r9Svc` ([`service_key_fingerprint`], one definition), so a Station can
 /// cross-check a record against the Portal feed (decision 8). An X25519
@@ -730,38 +638,18 @@ mod tests {
         ControlBody {
             account_id: "acct-test-1".into(),
             genesis_hash: Hash32([0x11; 32]),
-            feed: Some(ControlFeed {
+            feed: ControlFeed {
                 origin: ORIGIN.into(),
                 feed_id: FEED.into(),
-            }),
-            principal: ControlPrincipal::Service("svc-1".into()),
-            principal_key: Some(Hash32([0x22; 32])),
+            },
+            principal: ControlPrincipal::service("svc-1").unwrap(),
+            principal_key: Hash32([0x22; 32]),
             signer: ControlSigner::Principal,
             action,
             record_id: RECORD.into(),
             issued_at: 1_793_620_800_000,
             about: ControlAbout {
-                integration_id: Some(INTEGRATION.into()),
-                by: "owner".into(),
-            },
-        }
-    }
-
-    fn host(revoke_seq: u64) -> ControlBody {
-        ControlBody {
-            account_id: "acct-test-1".into(),
-            genesis_hash: Hash32([0x11; 32]),
-            feed: None,
-            principal: ControlPrincipal::Host("host-a".into()),
-            principal_key: None,
-            signer: ControlSigner::Member("dev-mac".into()),
-            action: ControlAction::InterruptRunning {
-                revoke_seq: Some(revoke_seq),
-            },
-            record_id: RECORD.into(),
-            issued_at: 1_793_620_800_000,
-            about: ControlAbout {
-                integration_id: None,
+                integration_id: INTEGRATION.into(),
                 by: "owner".into(),
             },
         }
@@ -777,7 +665,7 @@ mod tests {
         },
         ControlAction::Hold,
         ControlAction::Release,
-        ControlAction::InterruptRunning { revoke_seq: None },
+        ControlAction::InterruptRunning,
     ];
 
     /// A service revoke's body as JSON, written out (the design's example).
@@ -791,18 +679,6 @@ mod tests {
             "action": "revoke", "interrupt_running": false,
             "record_id": RECORD, "issued_at": 1_793_620_800_000u64,
             "about": {"integration_id": INTEGRATION, "by": "owner"},
-        })
-    }
-
-    /// A host principal's `interrupt_running`, written out (II.3.1).
-    fn host_json() -> Value {
-        json!({
-            "type": "atem-host-work-control", "v": 1,
-            "account_id": "acct-test-1", "genesis_hash": "11".repeat(32),
-            "principal": "host:host-a", "signer": "member:dev-mac",
-            "action": "interrupt_running", "revoke_seq": 7,
-            "record_id": RECORD, "issued_at": 1_793_620_800_000u64,
-            "about": {"by": "owner"},
         })
     }
 
@@ -834,9 +710,14 @@ mod tests {
         let rec = parse(&revoke_json()).unwrap();
         assert_eq!(rec.account_id(), "acct-test-1");
         assert_eq!(rec.genesis_hash(), Hash32([0x11; 32]));
-        assert_eq!(rec.feed(), Some((ORIGIN, FEED)));
-        assert_eq!(rec.principal(), &ControlPrincipal::Service("svc-1".into()));
-        assert_eq!(rec.principal_key(), Some(Hash32([0x22; 32])));
+        assert_eq!(rec.feed(), (ORIGIN, FEED));
+        assert_eq!(
+            rec.principal(),
+            &ControlPrincipal::service("svc-1").unwrap()
+        );
+        assert_eq!(rec.principal().name(), "service:svc-1");
+        assert_eq!(rec.principal().id(), "svc-1");
+        assert_eq!(rec.principal_key(), Hash32([0x22; 32]));
         assert_eq!(rec.signer(), &ControlSigner::Principal);
         assert_eq!(
             rec.action(),
@@ -846,7 +727,7 @@ mod tests {
         );
         assert_eq!(rec.record_id(), RECORD);
         assert_eq!(rec.issued_at(), 1_793_620_800_000);
-        assert_eq!(rec.about().integration_id.as_deref(), Some(INTEGRATION));
+        assert_eq!(rec.about().integration_id, INTEGRATION);
         assert_eq!(rec.about().by, "owner");
         assert_eq!(rec.object().label(), SignLabel::HostWorkControl);
         assert_eq!(rec.body(), &service(rec.action()));
@@ -880,7 +761,7 @@ mod tests {
             "service:recovery",
             "service:a b",
             "svc-1",
-            "host:",
+            "host:host-a",
         ] {
             assert_eq!(
                 parse(&with(revoke_json(), "principal", json!(principal))),
@@ -965,90 +846,6 @@ mod tests {
     }
 
     #[test]
-    fn host_form_only_interrupt_with_revoke_seq() {
-        let rec = parse(&host_json()).unwrap();
-        assert_eq!(rec.principal(), &ControlPrincipal::Host("host-a".into()));
-        assert_eq!(
-            rec.action(),
-            ControlAction::InterruptRunning {
-                revoke_seq: Some(7)
-            }
-        );
-        assert_eq!(rec.feed(), None);
-        assert_eq!(rec.principal_key(), None);
-        assert_eq!(rec.signer(), &ControlSigner::Member("dev-mac".into()));
-        assert_eq!(rec.about().integration_id, None);
-        assert_eq!(rec.body(), &host(7));
-        // The host's own key signs nothing (I.5.4), but that is the
-        // verifier's refusal: the object names the host as its signer.
-        let self_signed = parse(&with(host_json(), "signer", json!("host:host-a"))).unwrap();
-        assert_eq!(self_signed.signer(), &ControlSigner::Principal);
-
-        // No cover, revoke, hold or release for a host principal.
-        for action in ["cover", "hold", "release"] {
-            assert_eq!(
-                parse(&with(host_json(), "action", json!(action))),
-                Err(ControlError::NotForHostPrincipal),
-                "{action}"
-            );
-        }
-        let revoke = with(host_json(), "action", json!("revoke"));
-        assert_eq!(
-            parse(&with(revoke, "interrupt_running", json!(true))),
-            Err(ControlError::NotForHostPrincipal)
-        );
-        // `revoke_seq`: required, a device-list seq (≥ 1).
-        assert_eq!(
-            parse(&without(host_json(), "revoke_seq")),
-            Err(ControlError::Malformed("revoke_seq"))
-        );
-        for value in [json!(0), json!(-7), json!("7"), json!(true)] {
-            assert_eq!(
-                parse(&with(host_json(), "revoke_seq", value.clone())),
-                Err(ControlError::Malformed("revoke_seq")),
-                "{value}"
-            );
-        }
-        // ... and only on a host principal's record.
-        let interrupt = with(
-            without(revoke_json(), "interrupt_running"),
-            "action",
-            json!("interrupt_running"),
-        );
-        assert!(parse(&interrupt).is_ok());
-        assert_eq!(
-            parse(&with(interrupt, "revoke_seq", json!(7))),
-            Err(ControlError::FieldNotAllowed("revoke_seq"))
-        );
-        assert_eq!(
-            parse(&with(revoke_json(), "revoke_seq", json!(7))),
-            Err(ControlError::FieldNotAllowed("revoke_seq"))
-        );
-    }
-
-    #[test]
-    fn host_form_refuses_feed_fields() {
-        for (key, value) in [
-            ("origin", json!(ORIGIN)),
-            ("feed_id", json!(FEED)),
-            ("principal_key", json!("22".repeat(32))),
-            ("interrupt_running", json!(false)),
-        ] {
-            assert_eq!(
-                parse(&with(host_json(), key, value)),
-                Err(ControlError::FieldNotAllowed(key)),
-                "{key}"
-            );
-        }
-        let mut about = host_json();
-        about["about"]["integration_id"] = json!(INTEGRATION);
-        assert_eq!(
-            parse(&about),
-            Err(ControlError::FieldNotAllowed("about.integration_id"))
-        );
-    }
-
-    #[test]
     fn unknown_field_null_oversize_wrong_v_refused() {
         // An unknown field in the body or in `about`.
         assert_eq!(
@@ -1058,12 +855,17 @@ mod tests {
         let mut about = revoke_json();
         about["about"]["admin"] = json!("someone");
         assert_eq!(parse(&about), Err(ControlError::UnknownField));
-        // `null` anywhere, even for a field the form leaves out.
+        // `null` anywhere, even for a field the action leaves out.
+        let hold = with(
+            without(revoke_json(), "interrupt_running"),
+            "action",
+            json!("hold"),
+        );
         assert_eq!(
-            parse(&with(revoke_json(), "revoke_seq", Value::Null)),
+            parse(&with(hold, "interrupt_running", Value::Null)),
             Err(ControlError::Object(Error::NullValue))
         );
-        let mut about = host_json();
+        let mut about = revoke_json();
         about["about"]["integration_id"] = Value::Null;
         assert_eq!(parse(&about), Err(ControlError::Object(Error::NullValue)));
         // A body whose jcs is over 4096 bytes.
@@ -1154,10 +956,6 @@ mod tests {
             parse(&without(revoke_json(), "record_id")),
             Err(ControlError::Malformed("record_id"))
         );
-        assert_eq!(
-            parse(&with(host_json(), "record_id", json!("r-1"))),
-            Err(ControlError::Malformed("record_id"))
-        );
     }
 
     #[test]
@@ -1235,7 +1033,7 @@ mod tests {
     }
 
     #[test]
-    fn service_record_needs_integration_id() {
+    fn a_record_needs_its_integration_id_feed_and_key() {
         let mut no_integration = revoke_json();
         no_integration["about"]
             .as_object_mut()
@@ -1303,11 +1101,11 @@ mod tests {
         for action in SERVICE_ACTIONS {
             bodies.push((service(action), "svc"));
             let mut ed = service(action);
-            ed.principal = ControlPrincipal::Service("svc-ed".into());
+            ed.principal = ControlPrincipal::service("svc-ed").unwrap();
             bodies.push((ed, "svc-ed"));
             if matches!(
                 action,
-                ControlAction::Revoke { .. } | ControlAction::InterruptRunning { .. }
+                ControlAction::Revoke { .. } | ControlAction::InterruptRunning
             ) {
                 let mut managed = service(action);
                 managed.signer = ControlSigner::Member("dev-mac".into());
@@ -1315,7 +1113,6 @@ mod tests {
                 bodies.push((managed, "mac"));
             }
         }
-        bodies.push((host(7), "mac"));
         for (body, key) in bodies {
             let object = build_control(&keys, &KeyId::new(key), &body).unwrap();
             assert_eq!(object.label(), SignLabel::HostWorkControl);
@@ -1331,8 +1128,8 @@ mod tests {
             assert_eq!(ControlRecord::from_signed(object.clone()).unwrap(), rec);
         }
         // Absent fields are omitted, never null.
-        let host_object = build_control(&keys, &KeyId::new("mac"), &host(7)).unwrap();
-        assert_eq!(host_object.body(), &host_json());
+        let hold = service(ControlAction::Hold).to_json();
+        assert!(hold.get("interrupt_running").is_none());
         let revoke = service(ControlAction::Revoke {
             interrupt_running: false,
         });
@@ -1344,23 +1141,6 @@ mod tests {
 
         // Nothing is signed for a body the parse would refuse.
         let refused = |body: ControlBody| build_control(&keys, &KeyId::new("mac"), &body);
-        let mut fed_host = host(7);
-        fed_host.feed = service(ControlAction::Cover).feed;
-        assert!(matches!(refused(fed_host), Err(Error::Malformed(_))));
-        let mut covering_host = host(7);
-        covering_host.action = ControlAction::Cover;
-        assert!(matches!(refused(covering_host), Err(Error::Malformed(_))));
-        let mut unbound_host = host(7);
-        unbound_host.action = ControlAction::InterruptRunning { revoke_seq: None };
-        assert!(matches!(refused(unbound_host), Err(Error::Malformed(_))));
-        let mut seq_service = service(ControlAction::Cover);
-        seq_service.action = ControlAction::InterruptRunning {
-            revoke_seq: Some(3),
-        };
-        assert!(matches!(refused(seq_service), Err(Error::Malformed(_))));
-        let mut keyless = service(ControlAction::Hold);
-        keyless.principal_key = None;
-        assert!(matches!(refused(keyless), Err(Error::Malformed(_))));
         let mut loud = service(ControlAction::Hold);
         loud.about.by = "OWNER".into();
         assert!(matches!(refused(loud), Err(Error::Malformed(_))));
@@ -1372,7 +1152,7 @@ mod tests {
         assert!(refused(unsafe_time).is_err());
         // An unknown key is the provider's error, after the body checks.
         assert_eq!(
-            build_control(&keys, &KeyId::new("none"), &host(7)),
+            build_control(&keys, &KeyId::new("none"), &service(ControlAction::Hold)),
             Err(Error::UnknownKey)
         );
     }
@@ -1387,7 +1167,7 @@ mod tests {
         for (body, key) in [
             (service(ControlAction::Hold), "svc-ed"),
             (service(ControlAction::Cover), "svc"),
-            (host(7), "mac"),
+            (service(ControlAction::InterruptRunning), "mac"),
         ] {
             let object = build_control(&keys, &KeyId::new(key), &body).unwrap();
             let input = control_signing_input(&body).unwrap();
@@ -1409,8 +1189,8 @@ mod tests {
             flipped[10] ^= 1;
             assert!(control_with_signature(&body, &public, &flipped).is_err());
         }
-        let mut refused = host(7);
-        refused.action = ControlAction::Hold;
+        let mut refused = service(ControlAction::Hold);
+        refused.record_id = "r-1".into();
         assert!(matches!(
             control_signing_input(&refused),
             Err(Error::Malformed(_))
@@ -1424,7 +1204,7 @@ mod tests {
         x25519.insert_x25519(KeyId::new("x"), &[4u8; 32]);
         let enc = x25519.public_key(&KeyId::new("x")).unwrap();
         assert_eq!(
-            control_with_signature(&host(7), &enc, &[0u8; 64]),
+            control_with_signature(&service(ControlAction::Hold), &enc, &[0u8; 64]),
             Err(Error::WrongAlg)
         );
     }
@@ -1433,14 +1213,12 @@ mod tests {
     /// with the same refusals.
     #[test]
     fn from_json_reads_as_the_parse() {
-        for json in [revoke_json(), host_json()] {
-            let parsed = parse(&json).unwrap();
-            assert_eq!(&ControlBody::from_json(&json).unwrap(), parsed.body());
-        }
+        let json = revoke_json();
+        let parsed = parse(&json).unwrap();
+        assert_eq!(&ControlBody::from_json(&json).unwrap(), parsed.body());
         let cases = [
             with(revoke_json(), "note", json!("x")),
-            with(revoke_json(), "revoke_seq", json!(3)),
-            with(host_json(), "action", json!("release")),
+            with(revoke_json(), "principal", json!("host:host-a")),
             with(revoke_json(), "v", json!(2)),
             with(revoke_json(), "origin", Value::Null),
             with(revoke_json(), "type", json!("atem-push-hint")),

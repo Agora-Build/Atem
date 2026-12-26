@@ -46,6 +46,12 @@ fn start_fake_runtime(sandbox: &Sandbox) {
     within("the fake build's runtime", || {
         sandbox.runtime_pid().is_some()
     });
+    // Its pid is in the lock before it listens, and a look (`atem status`)
+    // gives a runtime half a second to answer: ask until it does.
+    within("the fake build's runtime to answer a look", || {
+        let (out, _, _) = sandbox.atem(&["status"]);
+        !out.contains("the runtime didn't answer") && !out.contains("no runtime running")
+    });
     sandbox.track();
     // Reaped by its own thread; the sandbox kills it if a test fails.
     std::thread::spawn(move || {

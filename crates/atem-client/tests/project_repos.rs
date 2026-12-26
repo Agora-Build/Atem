@@ -6,7 +6,7 @@
 
 use atem_client::encoding::{Hash32, hex};
 use atem_client::field_seal::{field_kid, open_field, seal_field, seal_field_with_nonce};
-use atem_client::project::{is_repo_key, project_key_of_remote};
+use atem_client::repo::{is_repo_key, repo_key_of_remote};
 use atem_client::project_repos::{
     MAX_DOCUMENT_BYTES, REPOS_FIELD, ReposDocument, ReposRefusal, accept, open, repos_hash,
 };
@@ -148,7 +148,7 @@ fn the_builder_and_the_reader_refuse_what_the_vectors_refuse() {
 #[test]
 fn a_remotes_key_is_one_a_document_takes() {
     for c in list(&file()["remotes"]) {
-        let key = project_key_of_remote(s(&c["remote"]));
+        let key = repo_key_of_remote(s(&c["remote"]));
         assert_eq!(key.as_deref(), c["key"].as_str(), "{}", c["remote"]);
         assert!(key.is_none_or(|key| is_repo_key(&key)), "{}", c["remote"]);
     }

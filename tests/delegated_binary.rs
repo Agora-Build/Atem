@@ -12,6 +12,7 @@ mod support;
 use atem_client::connect::Identity;
 use atem_client::control::{ControlAction, MembershipFetch, RelayError, ToStation};
 use atem_client::membership::ServiceScope;
+use atem_client::project_repos::ReposDocument;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -19,13 +20,14 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use support::astation::{FakeAstation, write_verified_pairing};
 use support::delegated::{
-    Dev, HostIds, HostRig, WAIT, attempts, complete_turn, complete_turn_with, enqueue,
-    enqueue_data, escs, host_db, hosting_toml, in_turn, input, intents, never_ran, private, record,
-    refused_hello, replace, stored, task, task_until, uuid, wait_stored,
+    Dev, HostIds, HostRig, Intent, WAIT, attempts, complete_turn, complete_turn_with, ending,
+    enqueue, enqueue_data, escs, host_db, hosting_toml, in_turn, input, intents, never_ran,
+    private, record, refused_hello, replace, stored, task, task_until, uuid, wait_stored,
 };
 use support::host_clock::HostClock;
+use support::project_repos::{checkout, keep};
 use support::r9::{Router, write_pin};
-use support::r9log::{self, MAC, TestLog, auth, secret};
+use support::r9log::{self, MAC, TestLog, auth, project_id, secret};
 use support::station::{FakeStation, Pump};
 use support::{Sandbox, home_workspace, launch_answer, within};
 
@@ -33,22 +35,23 @@ const HOST: &str = "host-delegated";
 const ACCOUNT: &str = "acct-delegated";
 /// A native member holding `control`: a delegated sender.
 const PHONE: &str = "dev-phone";
-/// The service the tests launch sessions with (`svc-work`); delegated only
-/// while the fake Station's feed covers it.
+/// The service the tests launch sessions with (`svc-work`); its tasks start
+/// only while the fake Station's feed covers it.
 const SVC: &str = "svc-work";
 /// After a fetch whose carriage moved nothing, the host fetches nothing at
 /// a `heads` for this long (its monotonic clock).
 const STALL_PAUSE: u64 = 30_000;
-/// The browser grant the route lists (v1's lifecycle).
+/// The browser grant.
 const GRANT: &str = "5f0c8a52-2c1e-4b7a-9d3e-1a2b3c4d5e6f";
 const MIN: u64 = 60_000;
 const HOUR: u64 = 60 * MIN;
-/// What a delegated task waits with while its sender's gate is closed.
-const GATE_CLOSED: &str = "revocations not yet checked";
-const BEHIND: &str = "waiting for an earlier task on this session";
-/// What a held sender's task waits with (§11.6 "Details").
-const PAUSED: &str = "paused";
-const REVOKED: &str = "sender revoked";
+/// What a delegated task is Delivered with while its sender's gate is
+/// closed (designs/messages-and-tasks.md §6).
+const GATE_CLOSED: &str = "host not ready";
+const BEHIND: &str = "agent working";
+const ON_HOLD: &str = "sender on hold";
+/// What a removed sender's task is Cancelled with.
+const REMOVED: &str = "sender removed";
 /// The host the clients name.
 const IDS: HostIds = HostIds {
     account: ACCOUNT,
@@ -73,18 +76,15 @@ struct Rig {
     station: Option<Arc<Mutex<FakeStation>>>,
     /// The thread serving it while it is online ([`Rig::station_online`]).
     pump: Mutex<Option<Pump>>,
-    /// Context snapshots from `<sandbox>/context` (`ATEM_TEST_CONTEXT_DIR`).
-    context: bool,
 }
 
 impl Rig {
     /// A verified host with a pinned device list: the Mac, this host, the
     /// phone (`control`, `view`) and [`SVC`] (`launch`, `message`, `notify`,
     /// `prompt`, `view`, expiring `svc_expiry` ms from now); the profile
-    /// `backend` (the fake Claude) and its route of the same name, for the
-    /// Mac, the phone, [`SVC`] and the browser grant [`GRANT`]; with
-    /// `collab`, a route `peer` that lists `local` (`tag:peer`) and agents
-    /// may send. Not started: set the hooks, then `start`.
+    /// `backend` (the fake Claude); with `collab`, a project with messaging
+    /// whose repo the home is a checkout of, so agents may send
+    /// ([`address`]). Not started: set the hooks, then `start`.
     fn prepared(svc_expiry: u64, collab: bool) -> Rig {
         let sandbox = Sandbox::new();
         write_verified_pairing(&sandbox.config(), ACCOUNT, HOST, 1);
@@ -97,6 +97,12 @@ impl Rig {
             &ServiceScope::new([HOST]).ops(["launch", "message", "notify", "prompt", "view"]),
             r9log::host_now().wall_ms + svc_expiry,
         );
+        if collab {
+            let repo = checkout(&sandbox.home, "backend");
+            let document = ReposDocument::build(&project_id("dg"), &[&repo]).unwrap();
+            log.set_project_repos("dg", &[HOST], true, Some(document.repos_hash()));
+            keep(&sandbox.config(), &document);
+        }
         write_pin(&sandbox.config(), &log, HOST, 1, &host_seed);
         let fake = sandbox.dir.path().join("fake");
         std::fs::create_dir_all(&fake).unwrap();
@@ -107,19 +113,7 @@ impl Rig {
             &env_file,
             &json!({"CLAUDE_CLI_BIN": bin, "FAKE_DIR": fake}).to_string(),
         );
-        let principals = [
-            format!("member:{MAC}"),
-            format!("member:{PHONE}"),
-            format!("service:{SVC}"),
-            format!("browser:{GRANT}"),
-        ];
-        let mut toml = hosting_toml(&sandbox.home, &env_file, &principals);
-        if collab {
-            toml.push_str(
-                "[[routes]]\nid = \"peer\"\nrevision = 1\nprofile_id = \"backend\"\n\
-                 labels = [\"tag:peer\"]\nprincipals = [\"local\"]\n[collab]\nsend = true\n",
-            );
-        }
+        let toml = hosting_toml(&sandbox.home, &env_file);
         private(&sandbox.config().join("runtime.toml"), &toml);
         Rig {
             sandbox,
@@ -136,7 +130,6 @@ impl Rig {
             dump: false,
             station: None,
             pump: Mutex::new(None),
-            context: false,
         }
     }
 
@@ -238,11 +231,6 @@ impl Rig {
             .unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_atem"));
         command.env_clear();
-        if self.context {
-            let context = self.sandbox.dir.path().join("context");
-            std::fs::create_dir_all(&context).unwrap();
-            command.env("ATEM_TEST_CONTEXT_DIR", context);
-        }
         if let Some(clock) = &self.clock {
             command.env("ATEM_TEST_HOST_CLOCK", &clock.path);
         }
@@ -373,19 +361,21 @@ fn agent_run(fake: &Path, n: u32, args: &[&str]) -> Value {
     serde_json::from_slice(&std::fs::read(out).unwrap()).unwrap()
 }
 
-/// The rig's agent replies `text` in its turn (`atem message reply`).
-fn reply(rig: &Rig, n: u32, text: &str) {
-    let run = agent_run(&rig.fake, n, &["message", "reply", text]);
+/// The rig's agent replies `text` to its task `tid` in its turn (`atem
+/// message reply`).
+fn reply(rig: &Rig, n: u32, tid: &Value, text: &str) {
+    let args = ["message", "reply", tid.as_str().unwrap(), text];
+    let run = agent_run(&rig.fake, n, &args);
     assert_eq!(run["code"], 0, "{run}");
 }
 
 /// VII.A test 1 (design I.4.3: "The sender's channel and online status are
 /// not conditions"): the phone enqueues two tasks and goes while the first
 /// runs; the first ends and the second starts and ends with the phone
-/// offline. Each completes at its turn's end (designs/task-results.md
-/// §1.4): the first with its agent's reply, the second, whose agent made
-/// none, with its turn's last text. Later the phone reads both replies, each
-/// status's result naming its reply. Each ran once, on one attempt.
+/// offline. Each completes at its turn's end (designs/messages-and-tasks.md
+/// §8): the first with its agent's reply, the second, whose agent made
+/// none, with its turn's last text. Later the phone reads both answers.
+/// Each ran once, on one attempt.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -403,13 +393,13 @@ fn sender_disconnects_and_later_reads_both_replies() {
     let first = task(IDS, &launch, "OFFLINE_FIRST", HOUR);
     let second = task(IDS, &launch, "OFFLINE_SECOND", HOUR);
     for t in [&first, &second] {
-        assert_eq!(enqueue(&mut phone, &mut r, t)["state"], "queued");
+        assert_eq!(enqueue(&mut phone, &mut r, t)["status"], "delivered");
         assert!(delegated(&rig, &t["task_id"]), "a delegated task");
     }
     in_turn(&rig, &first["task_id"], "OFFLINE_FIRST");
     // The phone goes while the first task runs.
     phone.close(&mut r);
-    reply(&rig, 1, "ANSWER_FIRST");
+    reply(&rig, 1, &first["task_id"], "ANSWER_FIRST");
     complete_turn(&rig, &first["task_id"]);
     in_turn(&rig, &second["task_id"], "OFFLINE_SECOND");
     complete_turn_with(
@@ -419,29 +409,16 @@ fn sender_disconnects_and_later_reads_both_replies() {
     );
     // Later, the phone reads both.
     let mut phone = Dev::new(&mut r, IDS, &rig.log, PHONE, false);
-    for (t, answer, detail) in [
-        (
-            &first,
-            "ANSWER_FIRST",
-            "turn done; the agent's reply is the result",
-        ),
-        (
-            &second,
-            "ANSWER_SECOND",
-            "turn done; its final answer is the reply",
-        ),
-    ] {
-        let status = work(&mut phone, &mut r, &t["task_id"]);
-        let work = &status["result"]["work"];
-        assert_eq!(work["state"], "completed", "{status}");
-        assert_eq!(work["detail"], detail, "{status}");
+    for (t, answer) in [(&first, "ANSWER_FIRST"), (&second, "ANSWER_SECOND")] {
+        let answered = work(&mut phone, &mut r, &t["task_id"]);
+        assert_eq!(
+            answered["result"]["item"]["status"], "completed",
+            "{answered}"
+        );
         let read = reply_query(&mut phone, &mut r, &t["task_id"]);
         let reply = &read["result"]["reply"];
         assert_eq!(reply["text"], answer, "{read}");
         assert_eq!(reply["state"], "submitted", "{read}");
-        let named: Value = serde_json::from_str(work["result"]["text"].as_str().unwrap()).unwrap();
-        assert_eq!(named["digest"], reply["digest"], "{status}");
-        assert_eq!(named["task_id"], t["task_id"]);
     }
     let text = input(&rig);
     for t in [&first, &second] {
@@ -451,74 +428,37 @@ fn sender_disconnects_and_later_reads_both_replies() {
     }
 }
 
-/// The implied route `direct` (designs/task-results.md §2, agreed with
-/// Astation, #120 7689758065; owner decision 2026-12-13) with a
-/// `runtime.toml` that has no routes: the phone, a native holding
-/// `control`, lists `direct` with the session and names it in
-/// `work_enqueue` (another revision `forbidden`); its delegated task,
-/// admitted under `direct` revision 1, runs with the phone gone, on one
-/// attempt, and its turn's end leaves it awaiting its result. The service
-/// lists no route, and `direct` isn't its to name.
+/// Who may send a task (designs/messages-and-tasks.md §2): the phone, a
+/// native holding `control`, and the service, in its scope, enqueue tasks to
+/// the session; the phone's runs with the phone gone, on one attempt, then
+/// the service's.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
     ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
-fn a_natives_task_needs_no_route() {
+fn a_native_and_a_service_send_tasks_that_run_with_the_phone_gone() {
     let mut rig = Rig::prepared(4 * HOUR, false);
-    let path = rig.sandbox.config().join("runtime.toml");
-    let text = std::fs::read_to_string(&path).unwrap();
-    let (no_routes, _) = text.split_once("[[routes]]").unwrap();
-    private(&path, no_routes);
     rig.with_station();
     rig.start();
     let mut r = Router::new(&rig.astation);
-    rig.station_online(false);
+    rig.station_online(true);
     let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
     let launch = svc.session(&mut r, &rig);
     let mut phone = Dev::new(&mut r, IDS, &rig.log, PHONE, false);
-    let routes = json!({"op":"host_routes","host":host()});
-    let session = json!([{"session_id":launch["session_id"],"process_gen":launch["process_gen"]}]);
-    let direct = json!({"kind":"routes","routes":[{"id":"direct","revision":1,
-        "profile_id":"direct","label":"Any session","sessions":session}]});
-    let deadline = Instant::now() + WAIT;
-    loop {
-        let read = phone.request(&mut r, routes.clone());
-        if read["result"] == direct {
-            break;
-        }
-        assert!(Instant::now() < deadline, "never listed: {read}");
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    assert_eq!(
-        svc.request(&mut r, routes)["result"],
-        json!({"kind":"routes","routes":[]})
-    );
-    let t = task(IDS, &launch, "NO_ROUTE_TASK", HOUR);
-    let enqueue_direct = |revision: u64| {
-        json!({"op":"work_enqueue","host":host(),"route_id":"direct",
-            "route_revision":revision,"task":t})
-    };
-    let refused = svc.request(&mut r, enqueue_direct(1));
-    assert_eq!(refused["code"], "forbidden", "{refused}");
-    let refused = phone.request(&mut r, enqueue_direct(2));
-    assert_eq!(refused["code"], "forbidden", "{refused}");
-    let queued = phone.request(&mut r, enqueue_direct(1));
-    assert_eq!(queued["result"]["work"]["state"], "queued", "{queued}");
+    let t = task(IDS, &launch, "BY_THE_PHONE", HOUR);
+    assert_eq!(enqueue(&mut phone, &mut r, &t)["status"], "delivered");
     let admitted = record(&rig, &t["task_id"]);
-    assert_eq!(
-        (
-            &admitted["delegated"]["route_id"],
-            &admitted["delegated"]["route_revision"]
-        ),
-        (&json!("direct"), &json!(1)),
-        "{admitted}"
-    );
-    in_turn(&rig, &t["task_id"], "NO_ROUTE_TASK");
+    assert!(admitted["delegated"].is_object(), "{admitted}");
+    let by_svc = task(IDS, &launch, "BY_THE_SERVICE", HOUR);
+    assert_eq!(enqueue(&mut svc, &mut r, &by_svc)["status"], "delivered");
+    in_turn(&rig, &t["task_id"], "BY_THE_PHONE");
     phone.close(&mut r);
     complete_turn(&rig, &t["task_id"]);
     assert_eq!(ends(&rig, &t["task_id"]), [Some("started".to_string())]);
-    assert_eq!(input(&rig).matches("NO_ROUTE_TASK").count(), 1);
+    assert_eq!(input(&rig).matches("BY_THE_PHONE").count(), 1);
+    in_turn(&rig, &by_svc["task_id"], "BY_THE_SERVICE");
+    complete_turn(&rig, &by_svc["task_id"]);
 }
 
 /// VII.A test 2 (design I.2, I.3.3 "Grant or integration expires"): a
@@ -551,21 +491,16 @@ fn an_expired_grants_task_still_runs_and_nothing_runs_twice() {
             format!("service:{SVC}"),
             "{admission}"
         );
-        assert_eq!(
-            admission["feed"]["origin"],
-            rig.station_origin(),
-            "{admission}"
-        );
     }
     in_turn(&rig, &first["task_id"], "EXPIRY_FIRST");
-    wait_stored(&rig, &second["task_id"], "blocked", BEHIND);
-    reply(&rig, 1, "ANSWER_FIRST");
+    wait_stored(&rig, &second["task_id"], "delivered", BEHIND);
+    reply(&rig, 1, &first["task_id"], "ANSWER_FIRST");
     // The grant expires.
     svc.close(&mut r);
     rig.clock().set_wall((25 * MIN) as i64);
     complete_turn(&rig, &first["task_id"]);
     in_turn(&rig, &second["task_id"], "EXPIRY_SECOND");
-    reply(&rig, 2, "ANSWER_SECOND");
+    reply(&rig, 2, &second["task_id"], "ANSWER_SECOND");
     complete_turn(&rig, &second["task_id"]);
     // Until a renewal it can't ask: its channel isn't admitted.
     let Err(refused) = r.connect(&uuid(), &rig.log, HOST, &Identity::service(SVC, auth(SVC)))
@@ -583,10 +518,8 @@ fn an_expired_grants_task_still_runs_and_nothing_runs_twice() {
     mac.carry(&mut r, &[renewal]);
     let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
     for (t, answer) in [(&first, "ANSWER_FIRST"), (&second, "ANSWER_SECOND")] {
-        // Each completed at its turn's end, its reply the result
-        // (designs/task-results.md §1.4).
         let status = work(&mut svc, &mut r, &t["task_id"]);
-        assert_eq!(status["result"]["work"]["state"], "completed", "{status}");
+        assert_eq!(status["result"]["item"]["status"], "completed", "{status}");
         let read = reply_query(&mut svc, &mut r, &t["task_id"]);
         assert_eq!(read["result"]["reply"]["text"], answer, "{read}");
     }
@@ -598,19 +531,17 @@ fn an_expired_grants_task_still_runs_and_nothing_runs_twice() {
     }
 }
 
-/// VII.A test 11 (design I.1.3): a browser grant's task and a service no feed
-/// covers keep v1's lifecycle: no admission record, they wait for their
-/// sender's channel, and each fails at its sender's expiry (`sender's
-/// authorization expired`), never run.
+/// VII.A test 11 (design I.1.3, I.5.8): with their channels gone, a browser
+/// grant's task runs through the host's own Station's gate, and the task of
+/// a service no feed covers waits, `host not ready`, without holding the
+/// session, until its cover: it then runs.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_CLOCK hook"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
-fn browser_and_uncovered_service_keep_v1() {
-    const EXPIRED: &str = "sender's authorization expired";
-    let mut rig = Rig::prepared(20 * MIN, false);
-    rig.with_clock();
+fn a_browsers_task_runs_and_an_uncovered_services_waits_for_its_cover() {
+    let mut rig = Rig::prepared(4 * HOUR, false);
     rig.with_station();
     rig.start();
     let mut r = Router::new(&rig.astation);
@@ -619,21 +550,13 @@ fn browser_and_uncovered_service_keep_v1() {
     rig.station_online(false);
     let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
     let launch = svc.session(&mut r, &rig);
-    // The session is busy with a task of the service's.
-    let busy = task(IDS, &launch, "V1_BUSY", 2 * HOUR);
-    enqueue(&mut svc, &mut r, &busy);
-    in_turn(&rig, &busy["task_id"], "V1_BUSY");
-    let wall = rig.clock().wall();
-    let (grant, key) = rig.log.grant(
-        MAC,
-        GRANT,
-        HOST,
-        1,
-        None,
-        &["view", "notify", "prompt"],
-        wall,
-        wall + 30 * MIN,
-    );
+    let mut phone = Dev::new(&mut r, IDS, &rig.log, PHONE, false);
+    let busy = task(IDS, &launch, "ENGINE_BUSY", HOUR);
+    enqueue(&mut phone, &mut r, &busy);
+    in_turn(&rig, &busy["task_id"], "ENGINE_BUSY");
+    let wall = r9log::host_now().wall_ms;
+    let ops = ["view", "notify", "prompt"];
+    let (grant, key) = (rig.log).grant(MAC, GRANT, HOST, 1, None, &ops, wall, wall + 30 * MIN);
     let mut browser = Dev::admitted(
         &mut r,
         "relay",
@@ -641,39 +564,51 @@ fn browser_and_uncovered_service_keep_v1() {
         &rig.log,
         &Identity::browser(grant, key).unwrap(),
     );
-    let from_svc = task(IDS, &launch, "V1_SERVICE", 2 * HOUR);
-    let from_browser = task(IDS, &launch, "V1_BROWSER", 2 * HOUR);
+    let from_svc = task(IDS, &launch, "ENGINE_SERVICE", HOUR);
+    // A browser grant's task ends no later than the grant (contract §2).
+    let from_browser = task(IDS, &launch, "ENGINE_BROWSER", 28 * MIN);
     enqueue(&mut svc, &mut r, &from_svc);
     enqueue(&mut browser, &mut r, &from_browser);
-    for t in [&busy, &from_svc, &from_browser] {
-        assert!(!delegated(&rig, &t["task_id"]), "v1: no admission record");
-    }
     svc.close(&mut r);
     browser.close(&mut r);
-    complete_turn(&rig, &busy["task_id"]);
-    // They wait for their channel.
-    wait_stored(
-        &rig,
-        &from_svc["task_id"],
-        "blocked",
-        "waiting for the sender's authorized channel and current route",
-    );
-    // The service's grant expires (20 minutes), the browser's not yet (30).
-    rig.clock().set_wall((25 * MIN) as i64);
-    wait_stored(&rig, &from_svc["task_id"], "failed", EXPIRED);
-    wait_stored(
-        &rig,
-        &from_browser["task_id"],
-        "blocked",
-        "waiting for the sender's authorized channel and current route",
-    );
-    rig.clock().set_wall((35 * MIN) as i64);
-    wait_stored(&rig, &from_browser["task_id"], "failed", EXPIRED);
-    let text = input(&rig);
-    assert!(!text.contains("V1_SERVICE") && !text.contains("V1_BROWSER"));
     for t in [&from_svc, &from_browser] {
-        assert!(attempts(&rig, &t["task_id"]).is_empty());
+        wait_stored(&rig, &t["task_id"], "delivered", BEHIND);
     }
+    complete_turn(&rig, &busy["task_id"]);
+    in_turn(&rig, &from_browser["task_id"], "ENGINE_BROWSER");
+    complete_turn(&rig, &from_browser["task_id"]);
+    assert_eq!(
+        receipt_sender(&rig, &mut phone, &mut r, &launch, &from_browser["task_id"]),
+        format!("browser:{GRANT}")
+    );
+    wait_stored(&rig, &from_svc["task_id"], "delivered", GATE_CLOSED);
+    never_ran(&rig, &from_svc["task_id"], "ENGINE_SERVICE");
+    {
+        let mut station = rig.station();
+        let cover = station.record_for(SVC, ControlAction::Cover);
+        station.append(cover);
+    }
+    in_turn(&rig, &from_svc["task_id"], "ENGINE_SERVICE");
+    complete_turn(&rig, &from_svc["task_id"]);
+}
+
+/// The sender that the receipt of `task`'s attempt names, as `dev` reads it
+/// over its channel (`receipt_query`; session-v1 R9.14 item 2).
+fn receipt_sender(
+    rig: &Rig,
+    dev: &mut Dev,
+    r: &mut Router,
+    launch: &Value,
+    task: &Value,
+) -> String {
+    let sid = launch["session_id"].as_str().unwrap();
+    dev.list(r, sid);
+    let attempt = record(rig, task)["attempt_id"].clone();
+    let read = json!({"op": "receipt_query", "binding": dev.read(sid), "request_ids": [attempt]});
+    let answer = dev.request(r, read);
+    let receipt = &answer["receipts"][0];
+    assert_eq!(receipt["task_id"], *task, "{answer}");
+    receipt["sender"].as_str().unwrap().to_string()
 }
 
 /// A local session launched from this host's terminal, its agent the fake
@@ -720,11 +655,22 @@ fn local_session(rig: &Rig, name: &str) -> PathBuf {
     fake
 }
 
+/// The address of `launch`'s session in the project of
+/// [`Rig::prepared`]'s `collab`.
+fn address(launch: &Value) -> String {
+    format!("dg/{HOST}/{}", launch["session_id"].as_str().unwrap())
+}
+
+/// The agent at `fake` sends the task `text` to `launch`'s session.
+fn send_local(fake: &Path, launch: &Value, text: &str) {
+    let to = address(launch);
+    let sent = agent_run(fake, 1, &["message", "send", "--task", "--to", &to, text]);
+    assert_eq!(sent["code"], 0, "{sent}");
+}
+
 /// The local (stage 1) tasks in the store.
 fn local_tasks(rig: &Rig) -> Vec<Value> {
-    let db =
-        rusqlite::Connection::open(rig.sandbox.config().join("runtime/host-work.sqlite")).unwrap();
-    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    let db = support::open_store(&rig.sandbox.config().join("runtime/host-work.sqlite")).unwrap();
     let mut q = db
         .prepare("SELECT record FROM work WHERE json_extract(record,'$.principal')='local'")
         .unwrap();
@@ -735,11 +681,10 @@ fn local_tasks(rig: &Rig) -> Vec<Value> {
 }
 
 /// VII.A test 14 (design I.6.2 step 7, I.5.8; collaboration §10): a local
-/// task never waits for a gate. The phone's task waits `revocations not
-/// yet checked` (the phone gone, its Station silent: its gate closed) without
-/// holding its session, and a local agent's task to that session runs past
-/// it and keeps stage 1's lifecycle: no admission record, `awaiting_result`
-/// after its turn, completed by its sender. The phone's never runs.
+/// task never waits for a gate. The phone's task waits `host not ready`
+/// (the phone gone, its Station silent: its gate closed) without holding its
+/// session, and a local agent's task to that session runs past it,
+/// completed at its turn's end. The phone's never runs.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -776,36 +721,20 @@ fn local_tasks_never_wait_for_a_gate() {
         dumped(&rig)["channels"].as_u64() == Some(open - 1)
     });
     complete_turn(&rig, &busy["task_id"]);
-    wait_stored(&rig, &gated["task_id"], "blocked", GATE_CLOSED);
-    // A local agent sends to the session (`tag:peer`).
+    wait_stored(&rig, &gated["task_id"], "delivered", GATE_CLOSED);
+    // A local agent sends to the session.
     let other = local_session(&rig, "other");
-    let sent = agent_run(
-        &other,
-        1,
-        &["message", "send", "--to", "tag:peer", "GATE_LOCAL"],
-    );
-    assert_eq!(sent["code"], 0, "{sent}");
+    send_local(&other, &launch, "GATE_LOCAL");
     within("the local task's prompt", || {
         input(&rig).contains("GATE_LOCAL")
     });
     let local = local_tasks(&rig);
     assert_eq!(local.len(), 1, "{local:?}");
     let tid = local[0]["task"]["task_id"].clone();
-    assert!(
-        !delegated(&rig, &tid),
-        "stage 1's task: no admission record"
-    );
     complete_turn(&rig, &tid);
-    let done = agent_run(&other, 2, &["message", "complete", tid.as_str().unwrap()]);
-    assert_eq!(done["code"], 0, "{done}");
-    within("the local task completed", || {
-        stored(&rig, &tid)["state"] == "completed"
-    });
-    assert_eq!(
-        stored(&rig, &gated["task_id"])["detail"],
-        GATE_CLOSED,
-        "the phone's task still waits for its gate"
-    );
+    assert_eq!(stored(&rig, &tid)["status"], "completed");
+    // The phone's task still waits for its gate.
+    wait_stored(&rig, &gated["task_id"], "delivered", GATE_CLOSED);
     assert!(!input(&rig).contains("GATE_PHONE"));
     assert!(attempts(&rig, &gated["task_id"]).is_empty());
 }
@@ -825,6 +754,27 @@ fn two_passes(rig: &Rig) {
     let pass = |rig: &Rig| dumped(rig)["pass"].as_u64().unwrap_or(0);
     let now = pass(rig);
     within("two passes", || pass(rig) >= now + 2);
+}
+
+/// Waits until task `tid`'s one attempt is live and the session host has
+/// `accepted` it (its state dump): the attempt's id.
+#[track_caller]
+fn accepted_attempt(rig: &Rig, tid: &Value) -> String {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let all = attempts(rig, tid);
+        if let [(id, None)] = all.as_slice()
+            && receipt(rig, id)["state"] == "accepted"
+        {
+            return id.clone();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no attempt waits accepted: {all:?} {}",
+            stored(rig, tid)
+        );
+        std::thread::sleep(Duration::from_millis(40));
+    }
 }
 
 /// The session host's receipt of `rid`, as the state dump shows it.
@@ -860,16 +810,16 @@ fn receipt_becomes(rig: &Rig, rid: &str, field: &str, value: &str) {
 /// scheduling is then held (`hold_host_work`) and a conflicting entry (the
 /// runtime's own fetch carries it) freezes the device list. The Mac's turn
 /// ends; the session host asks the start check, which withdraws the attempt
-/// (`withdrawn by the host`) while host-work's store still shows the task
-/// `submitted` with its attempt live. Released, host-work settles it from
-/// the withdrawal: `failed`, `sender's authority changed`, one attempt
-/// `withdrawn`, its prompt never written.
+/// (`withdrawn by the host`) while host-work's store still shows the
+/// attempt live. Released, host-work reads the withdrawal: the task waits
+/// again, `host not ready`, that attempt not started, its prompt never
+/// written.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
     ignore = "needs the debug ATEM_TEST_PTY_FAULTS, ATEM_TEST_MEMBERSHIP_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
-fn a_freeze_at_the_start_fails_the_attempt() {
+fn a_freeze_at_the_start_withdraws_the_attempt() {
     let mut rig = Rig::prepared(4 * HOUR, false);
     rig.with_station();
     rig.faults = true;
@@ -889,7 +839,7 @@ fn a_freeze_at_the_start_fails_the_attempt() {
     private(&hold_dispatch, "");
     two_passes(&rig);
     let held = task(IDS, &launch, "FROZEN_AT_START", HOUR);
-    assert_eq!(enqueue(&mut phone, &mut r, &held)["state"], "queued");
+    assert_eq!(enqueue(&mut phone, &mut r, &held)["status"], "delivered");
     // The Mac's prompt is accepted first; the Mac gives the lease back.
     let accepted = mac.request(
         &mut r,
@@ -915,22 +865,7 @@ fn a_freeze_at_the_start_fails_the_attempt() {
     two_passes(&rig);
     std::fs::remove_file(&hold_host_work).unwrap();
     within("the Mac's turn", || input(&rig).contains("MAC_TURN"));
-    let deadline = Instant::now() + WAIT;
-    let attempt = loop {
-        let all = attempts(&rig, &held["task_id"]);
-        if let [(id, None)] = all.as_slice()
-            && receipt(&rig, id)["state"] == "accepted"
-            && stored(&rig, &held["task_id"])["state"] == "submitted"
-        {
-            break id.clone();
-        }
-        assert!(
-            Instant::now() < deadline,
-            "no attempt waits accepted: {all:?} {}",
-            stored(&rig, &held["task_id"])
-        );
-        std::thread::sleep(Duration::from_millis(40));
-    };
+    let attempt = accepted_attempt(&rig, &held["task_id"]);
     // Host-work's scheduling held; the freeze: an entry at the head's own
     // `seq` with another body.
     private(&hold_host_work, "");
@@ -949,19 +884,13 @@ fn a_freeze_at_the_start_fails_the_attempt() {
         rc["state"] == "rejected" && rc["detail"] == "withdrawn by the host"
     });
     // Before host-work processed the freeze.
-    assert_eq!(stored(&rig, &held["task_id"])["state"], "submitted");
     assert_eq!(ends(&rig, &held["task_id"]), [None]);
     assert!(!input(&rig).contains("FROZEN_AT_START"));
     std::fs::remove_file(&hold_host_work).unwrap();
-    wait_stored(
-        &rig,
-        &held["task_id"],
-        "failed",
-        "sender's authority changed",
-    );
+    wait_stored(&rig, &held["task_id"], "delivered", GATE_CLOSED);
     assert_eq!(
         attempts(&rig, &held["task_id"]),
-        [(attempt, Some("withdrawn".to_string()))]
+        [(attempt, Some("not_started".to_string()))]
     );
     assert!(!input(&rig).contains("FROZEN_AT_START"));
 }
@@ -979,7 +908,6 @@ fn a_freeze_at_the_start_fails_the_attempt() {
     ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn clock_set_back_never_runs_an_expired_task() {
-    const EXPIRED: &str = "expired before submission";
     let mut rig = Rig::prepared(4 * HOUR, false);
     rig.with_station();
     rig.with_clock();
@@ -998,12 +926,12 @@ fn clock_set_back_never_runs_an_expired_task() {
     }
     in_turn(&rig, &running["task_id"], "BACK_RUNNING");
     for t in [&soon, &later] {
-        wait_stored(&rig, &t["task_id"], "blocked", BEHIND);
+        wait_stored(&rig, &t["task_id"], "delivered", BEHIND);
     }
     // The wall clock an hour back; 11 minutes on the boot-time counter.
     rig.clock().set(-((HOUR) as i64), 11 * MIN);
-    wait_stored(&rig, &soon["task_id"], "expired", EXPIRED);
-    assert_eq!(stored(&rig, &later["task_id"])["state"], "blocked");
+    wait_stored(&rig, &soon["task_id"], "cancelled", "expired");
+    assert_eq!(stored(&rig, &later["task_id"])["status"], "delivered");
     // The runtime is killed; while it is down the counter passes the
     // later deadline, the wall clock still behind.
     drop((r, svc, phone));
@@ -1011,7 +939,7 @@ fn clock_set_back_never_runs_an_expired_task() {
     rig.clock().set(-((HOUR) as i64), 21 * MIN);
     rig.start();
     let mut r = Router::new(&rig.astation);
-    wait_stored(&rig, &later["task_id"], "expired", EXPIRED);
+    wait_stored(&rig, &later["task_id"], "cancelled", "expired");
     complete_turn(&rig, &running["task_id"]);
     let mut phone = Dev::new(&mut r, IDS, &rig.log, PHONE, false);
     let next = task_until(IDS, &launch, "BACK_NEXT", rig.clock().wall() + 3 * HOUR);
@@ -1022,20 +950,6 @@ fn clock_set_back_never_runs_an_expired_task() {
     for t in [&soon, &later] {
         assert!(attempts(&rig, &t["task_id"]).is_empty());
     }
-}
-
-/// Task `tid`'s attempts as stored: (id, end, counted), in order.
-fn attempt_rows(rig: &Rig, tid: &Value) -> Vec<(String, Option<String>, bool)> {
-    let db = host_db(rig);
-    let mut q = db
-        .prepare(r#"SELECT attempt_id,"end",counted FROM attempts WHERE task_id=?1 ORDER BY n"#)
-        .unwrap();
-    q.query_map([tid.as_str().unwrap()], |r| {
-        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-    })
-    .unwrap()
-    .map(Result::unwrap)
-    .collect()
 }
 
 /// `principal`'s stored control part (`control_principals`).
@@ -1072,22 +986,10 @@ fn ack_owed(rig: &Rig, record_id: &str) -> bool {
         .is_ok_and(|n| n > 0)
 }
 
-/// Task `tid` has an unresolved alert (`alerts`, its owner's).
-fn alerted(rig: &Rig, tid: &Value) -> bool {
-    host_db(rig)
-        .query_row(
-            "SELECT count(*) FROM alerts WHERE task_id=?1 AND ended_ms IS NULL",
-            [tid.as_str().unwrap()],
-            |r| r.get::<_, i64>(0),
-        )
-        .is_ok_and(|n| n == 1)
-}
-
 /// VII.A test 7 (design I.6.2 to I.6.4, I.5.5; session-v1 R9.14 item 6;
 /// Task 35 and 36 reviews, notes for Task 37): the runtime is killed
 /// (`SIGKILL`) at each crash point, and after each restart nothing runs
-/// twice, nothing revoked runs, and every `outcome_unknown` stays
-/// unresolved:
+/// twice and nothing revoked runs:
 /// 1. after an attempt's commit, before its submit
 ///    (`crash_after_attempt_commit`): the attempt is never admitted, and
 ///    the task runs once, on a new attempt;
@@ -1097,14 +999,14 @@ fn alerted(rig: &Rig, tid: &Value) -> bool {
 /// 3. after `executing`: right after its record is durable, before the
 ///    prompt is dispatched (`crash_after_executing`): the turn was never
 ///    written, and the task can't be shown to have run or not: it is
-///    `outcome_unknown` (`outcome could not be established`), alerted,
-///    never written, never dispatched again; and with the turn running
+///    Paused, `needs a decision`, never dispatched again; and with the turn
+///    running
 ///    (killed from outside): the turn goes on, adopted, and ends once;
 /// 4. between storing a record and acknowledging it
 ///    (`crash_after_page_commit`): a hold committed while the service's
 ///    attempt waits `accepted`, its withdrawal not yet made: the restart
-///    withdraws it at recovery, uncounted (the hold's mark), the task
-///    waits `paused`, and the hold's result goes;
+///    withdraws it at recovery, the task waits `sender on hold`, and the
+///    hold's result goes;
 /// 5. between handing a result to the link and writing its sent mark
 ///    (`crash_after_ack_handoff`, held until the Station read it): the
 ///    release's result goes again after the restart, and the ledger counts
@@ -1118,12 +1020,12 @@ fn alerted(rig: &Rig, tid: &Value) -> bool {
 /// 7. between a revoke's commit and its followups (`crash_after_page_commit`,
 ///    Task 37 review I2), on a host of its own: a revoke with
 ///    `interrupt_running` while the service's turn runs and its attempt on
-///    another session waits `accepted`: at the death its intent is stored
-///    and undelivered, no Esc, the attempt live, the result owed unsent;
-///    after the restart the attempt is withdrawn at recovery and its task
-///    `cancelled`, never written, the intent carried out exactly once (one
-///    Esc, `turn interrupted`), each effect counted once, the service's
-///    `hello` refused as revoked.
+///    another session waits `accepted`: at the death the turn's stop is
+///    stored and not carried out, no Esc, the attempt live, the result owed
+///    unsent; after the restart the attempt is withdrawn at recovery and its
+///    task Cancelled, never written, the stop carried out exactly once (one
+///    Esc, the task Cancelled, `sender removed`), each effect counted once,
+///    the service's `hello` refused as revoked.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -1142,7 +1044,7 @@ fn sigkill_at_each_crash_point() {
     let mut phone = Dev::new(&mut r, IDS, &rig.log, PHONE, false);
     let crash = |rig: &Rig, name: &str| private(&rig.faults().join(name), "");
     // What every restart keeps: each prompt written at most once, the
-    // revoked service's waiting task never, the unknown outcome unresolved.
+    // revoked service's waiting task never.
     let once = |rig: &Rig, prompts: &[&str]| {
         let text = input(rig);
         for prompt in prompts {
@@ -1161,7 +1063,7 @@ fn sigkill_at_each_crash_point() {
     let committed = attempts(&rig, &first["task_id"]);
     assert_eq!(committed.len(), 1, "{committed:?}");
     assert_eq!(committed[0].1, None, "live at the crash");
-    assert_eq!(stored(&rig, &first["task_id"])["state"], "submitting");
+    assert_eq!(stored(&rig, &first["task_id"])["status"], "delivered");
     assert!(!input(&rig).contains("KILLED_AT_COMMIT"));
     rig.start();
     let mut r = Router::new(&rig.astation);
@@ -1169,10 +1071,7 @@ fn sigkill_at_each_crash_point() {
     complete_turn(&rig, &first["task_id"]);
     assert_eq!(input(&rig).matches("KILLED_AT_COMMIT").count(), 1);
     let all = attempts(&rig, &first["task_id"]);
-    assert_eq!(
-        all[0],
-        (committed[0].0.clone(), Some("not_admitted".into()))
-    );
+    assert_eq!(all[0], (committed[0].0.clone(), Some("not_started".into())));
     assert_eq!(
         ends(&rig, &first["task_id"])[1..],
         [Some("started".to_string())]
@@ -1183,18 +1082,7 @@ fn sigkill_at_each_crash_point() {
     let mut phone = Dev::new(&mut r, IDS, &rig.log, PHONE, false);
     let second = task(IDS, &launch, "KILLED_AFTER_ACCEPTED", HOUR);
     enqueue(&mut phone, &mut r, &second);
-    let deadline = Instant::now() + WAIT;
-    while !(stored(&rig, &second["task_id"])["state"] == "submitted"
-        && ends(&rig, &second["task_id"]) == [None])
-    {
-        assert!(
-            Instant::now() < deadline,
-            "no attempt waits accepted: {}",
-            stored(&rig, &second["task_id"])
-        );
-        std::thread::sleep(Duration::from_millis(40));
-    }
-    let accepted = attempts(&rig, &second["task_id"])[0].0.clone();
+    let accepted = accepted_attempt(&rig, &second["task_id"]);
     drop((r, phone));
     rig.kill();
     std::fs::remove_file(rig.faults().join("hold_dispatch")).unwrap();
@@ -1207,11 +1095,10 @@ fn sigkill_at_each_crash_point() {
     assert_eq!(input(&rig).matches("KILLED_AFTER_ACCEPTED").count(), 1);
     let all = attempts(&rig, &second["task_id"]);
     assert_eq!(all.len(), 2, "{all:?}");
-    assert_eq!(all[0], (accepted, Some("withdrawn".into())));
+    assert_eq!(all[0], (accepted, Some("not_started".into())));
     assert_eq!(all[1].1.as_deref(), Some("started"));
 
-    // 3. After `executing`, before the dispatch (on the other session: an
-    // unknown outcome holds its session until its deadline).
+    // 3. After `executing`, before the dispatch (on the other session).
     crash(&rig, "crash_after_executing");
     let mut phone = Dev::new(&mut r, IDS, &rig.log, PHONE, false);
     let unknown = task(IDS, &other, "KILLED_AFTER_EXECUTING", HOUR);
@@ -1223,13 +1110,7 @@ fn sigkill_at_each_crash_point() {
     assert!(!input(&rig).contains("KILLED_AFTER_EXECUTING"));
     rig.start();
     let mut r = Router::new(&rig.astation);
-    wait_stored(
-        &rig,
-        &unknown["task_id"],
-        "outcome_unknown",
-        "outcome could not be established",
-    );
-    assert!(alerted(&rig, &unknown["task_id"]));
+    wait_stored(&rig, &unknown["task_id"], "paused", "needs a decision");
     work_passes(&rig, 3);
     assert_eq!(attempts(&rig, &unknown["task_id"]).len(), 1);
     assert!(!input(&rig).contains("KILLED_AFTER_EXECUTING"));
@@ -1255,11 +1136,7 @@ fn sigkill_at_each_crash_point() {
     let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
     let held = task(IDS, &launch, "KILLED_BEFORE_THE_WITHDRAWAL", HOUR);
     enqueue(&mut svc, &mut r, &held);
-    within("the service's attempt accepted", || {
-        stored(&rig, &held["task_id"])["state"] == "submitted"
-            && ends(&rig, &held["task_id"]) == [None]
-    });
-    let withdrawn = attempts(&rig, &held["task_id"])[0].0.clone();
+    let withdrawn = accepted_attempt(&rig, &held["task_id"]);
     crash(&rig, "crash_after_page_commit");
     let hold = {
         let mut station = rig.station();
@@ -1273,17 +1150,17 @@ fn sigkill_at_each_crash_point() {
     assert!(ack_owed(&rig, &hold), "the hold's result stored");
     assert!(results_of(&rig, &hold).is_empty(), "and never sent");
     assert_eq!(
-        attempt_rows(&rig, &held["task_id"]),
-        [(withdrawn.clone(), None, false)],
-        "live, its withdrawal marked uncounted"
+        attempts(&rig, &held["task_id"]),
+        [(withdrawn.clone(), None)],
+        "live"
     );
     std::fs::remove_file(rig.faults().join("hold_dispatch")).unwrap();
     rig.start();
     let r = Router::new(&rig.astation);
-    wait_stored(&rig, &held["task_id"], "blocked", PAUSED);
+    wait_stored(&rig, &held["task_id"], "delivered", ON_HOLD);
     assert_eq!(
-        attempt_rows(&rig, &held["task_id"]),
-        [(withdrawn.clone(), Some("withdrawn".into()), false)]
+        attempts(&rig, &held["task_id"]),
+        [(withdrawn.clone(), Some("not_started".into()))]
     );
     receipt_becomes(&rig, &withdrawn, "detail", "withdrawn at recovery");
     within("the hold's result sent", || {
@@ -1320,7 +1197,7 @@ fn sigkill_at_each_crash_point() {
     // It released the task: it runs, once, on a second attempt.
     in_turn(&rig, &held["task_id"], "KILLED_BEFORE_THE_WITHDRAWAL");
     complete_turn(&rig, &held["task_id"]);
-    let rows = attempt_rows(&rig, &held["task_id"]);
+    let rows = attempts(&rig, &held["task_id"]);
     assert_eq!(rows.len(), 2, "{rows:?}");
     assert_eq!(rows[1].1.as_deref(), Some("started"));
     // Sent, marked, then a restart: the release's (sent once) goes once
@@ -1351,7 +1228,7 @@ fn sigkill_at_each_crash_point() {
         enqueue(&mut svc, &mut r, t);
     }
     in_turn(&rig, &turn["task_id"], "REVOKED_MID_APPLICATION_TURN");
-    wait_stored(&rig, &waits["task_id"], "blocked", BEHIND);
+    wait_stored(&rig, &waits["task_id"], "delivered", BEHIND);
     let covered = part(&rig, &principal).unwrap();
     let cursor = stored_cursor(&rig);
     crash(&rig, "crash_during_record_application");
@@ -1371,21 +1248,19 @@ fn sigkill_at_each_crash_point() {
     rig.died();
     assert_eq!(stored_cursor(&rig), cursor, "no partial cursor");
     assert_eq!(part(&rig, &principal), Some(covered.clone()));
-    assert_eq!(stored(&rig, &waits["task_id"])["state"], "blocked");
+    assert_eq!(stored(&rig, &waits["task_id"])["status"], "delivered");
     assert!(intents(&rig, &turn["task_id"]).is_empty());
     assert!(!ack_owed(&rig, &revoke));
     assert_eq!(escs(&rig), 0);
     rig.start();
     let mut r = Router::new(&rig.astation);
-    wait_stored(&rig, &waits["task_id"], "cancelled", REVOKED);
-    within("the revoke's interrupt", || {
-        intents(&rig, &turn["task_id"])
-            .first()
-            .is_some_and(|i| i.delivered_turn.is_some())
+    wait_stored(&rig, &waits["task_id"], "cancelled", REMOVED);
+    within("the revoke's stop", || {
+        intents(&rig, &turn["task_id"]).len() == 1
     });
     within("the Esc", || escs(&rig) == 1);
     std::fs::write(rig.fake.join("interrupt"), "").unwrap();
-    wait_stored(&rig, &turn["task_id"], "failed", "turn interrupted");
+    wait_stored(&rig, &turn["task_id"], "cancelled", REMOVED);
     assert_ne!(part(&rig, &principal), Some(covered));
     assert_eq!(
         refused_hello(&mut r, IDS, &rig.log, SVC, true),
@@ -1399,8 +1274,8 @@ fn sigkill_at_each_crash_point() {
             == 2
     });
 
-    // Every restart: nothing ran twice, nothing revoked ran, the unknown
-    // outcome unresolved.
+    // Every restart: nothing ran twice, nothing revoked ran, and the task
+    // whose turn no one can tell of is still Paused.
     once(
         &rig,
         &[
@@ -1413,10 +1288,10 @@ fn sigkill_at_each_crash_point() {
     );
     never_ran(&rig, &waits["task_id"], "REVOKED_MID_APPLICATION_WAITS");
     assert!(!input(&rig).contains("KILLED_AFTER_EXECUTING"));
-    let status = stored(&rig, &unknown["task_id"]);
-    assert_eq!(status["state"], "outcome_unknown", "{status}");
-    assert!(status.get("resolved").is_none(), "{status}");
-    assert!(alerted(&rig, &unknown["task_id"]));
+    assert_eq!(
+        stored(&rig, &unknown["task_id"])["reason"],
+        "needs a decision"
+    );
     assert_eq!(escs(&rig), 1);
     assert!(rig.station().ack_refusals().is_empty());
     drop(r);
@@ -1441,12 +1316,7 @@ fn sigkill_at_each_crash_point() {
     two_passes(&rig);
     let held = task(IDS, &second, "REVOKED_AFTER_COMMIT_ACCEPTED", HOUR);
     enqueue(&mut svc, &mut r, &held);
-    within("its attempt accepted", || {
-        stored(&rig, &held["task_id"])["state"] == "submitted"
-            && ends(&rig, &held["task_id"]) == [None]
-    });
-    let accepted = attempts(&rig, &held["task_id"])[0].0.clone();
-    receipt_becomes(&rig, &accepted, "state", "accepted");
+    let accepted = accepted_attempt(&rig, &held["task_id"]);
     crash(&rig, "crash_after_page_commit");
     let revoke = {
         let mut station = rig.station();
@@ -1463,47 +1333,35 @@ fn sigkill_at_each_crash_point() {
     drop((r, svc));
     rig.died();
     // At the death: the record's effects stored, its followups not run.
-    let stored_intents = intents(&rig, &turn["task_id"]);
-    let [intent] = stored_intents.as_slice() else {
-        panic!("one intent for the turn: {stored_intents:?}");
-    };
-    assert_eq!(
-        (
-            intent.reason.as_str(),
-            intent.revocation.as_deref(),
-            intent.done
-        ),
-        ("revoke", Some(revoke.as_str()), false)
+    let stops = intents(&rig, &turn["task_id"]);
+    assert!(
+        matches!(stops.as_slice(), [stop] if !stop.done),
+        "{stops:?}"
     );
-    assert!(intent.delivered_turn.is_none(), "never delivered");
+    assert_eq!(ending(&rig, &turn["task_id"]), REMOVED);
     assert_eq!(escs(&rig), 0);
     assert_eq!(
-        attempt_rows(&rig, &held["task_id"]),
-        [(accepted.clone(), None, true)],
+        attempts(&rig, &held["task_id"]),
+        [(accepted.clone(), None)],
         "the accepted attempt live"
     );
     assert!(ack_owed(&rig, &revoke), "the result stored");
     assert!(results_of(&rig, &revoke).is_empty(), "and never sent");
     assert!(!input(&rig).contains("REVOKED_AFTER_COMMIT_ACCEPTED"));
     // The restart: the attempt withdrawn at recovery and its task cancelled;
-    // the intent carried out once.
+    // the turn's stop carried out once.
     std::fs::remove_file(rig.faults().join("hold_dispatch")).unwrap();
     rig.start();
     let mut r = Router::new(&rig.astation);
-    wait_stored(&rig, &held["task_id"], "cancelled", REVOKED);
+    wait_stored(&rig, &held["task_id"], "cancelled", REMOVED);
     receipt_becomes(&rig, &accepted, "detail", "withdrawn at recovery");
     assert_eq!(
         attempts(&rig, &held["task_id"]),
-        [(accepted, Some("withdrawn".into()))]
+        [(accepted, Some("not_started".into()))]
     );
-    within("the intent delivered", || {
-        intents(&rig, &turn["task_id"])
-            .first()
-            .is_some_and(|i| i.delivered_turn.is_some())
-    });
     within("the Esc", || escs(&rig) == 1);
     std::fs::write(rig.fake.join("interrupt"), "").unwrap();
-    wait_stored(&rig, &turn["task_id"], "failed", "turn interrupted");
+    wait_stored(&rig, &turn["task_id"], "cancelled", REMOVED);
     work_passes(&rig, 3);
     assert_eq!(escs(&rig), 1, "carried out once");
     assert_eq!(intents(&rig, &turn["task_id"]).len(), 1);
@@ -1612,8 +1470,8 @@ fn removal_by_the_pending(log: &TestLog) -> Value {
 /// Design I.4.3 ("Deferred entries"), I.5.8: the host's own fetch brings a
 /// pending `recovery_add` and an entry its subject signed, which the host
 /// defers. The fetch stops there (no fetch again from the new head), and
-/// every unstarted delegated remote task waits, `device list update
-/// pending`: the phone's too, though its own channel is caught up. The stop
+/// every unstarted delegated remote task waits, `host not ready`: the
+/// phone's too, though its own channel is caught up. The stop
 /// is the gate's device-list part ("fetched up to a deferred entry"), and
 /// while it holds the list isn't behind: the Station's next `heads`, naming
 /// the same head past the pacing, brings no fetch.
@@ -1622,7 +1480,7 @@ fn removal_by_the_pending(log: &TestLog) -> Value {
     not(debug_assertions),
     ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
-fn a_fetch_stopping_at_a_deferred_entry_marks_device_list_update_pending() {
+fn a_fetch_stopping_at_a_deferred_entry_holds_every_delegated_task() {
     let mut rig = Rig::prepared(4 * HOUR, false);
     rig.with_clock();
     rig.with_station();
@@ -1665,7 +1523,7 @@ fn a_fetch_stopping_at_a_deferred_entry_marks_device_list_update_pending() {
         rig.clock().wall() + HOUR,
     );
     enqueue(&mut phone, &mut r, &t);
-    wait_stored(&rig, &t["task_id"], "blocked", "device list update pending");
+    wait_stored(&rig, &t["task_id"], "delivered", GATE_CLOSED);
 
     // The same head announced again, past every pacing: not behind.
     let heads = s["heads"].as_u64().unwrap();
@@ -1677,7 +1535,7 @@ fn a_fetch_stopping_at_a_deferred_entry_marks_device_list_update_pending() {
     two_passes(&rig);
     rig.station().serve(link);
     assert_eq!(fetches(&rig.station()), 1, "{:?}", rig.station().sent());
-    wait_stored(&rig, &t["task_id"], "blocked", "device list update pending");
+    wait_stored(&rig, &t["task_id"], "delivered", GATE_CLOSED);
     assert!(attempts(&rig, &t["task_id"]).is_empty());
     assert!(!input(&rig).contains("DEFERRED_BY_THE_FETCH"));
 }
@@ -1685,13 +1543,13 @@ fn a_fetch_stopping_at_a_deferred_entry_marks_device_list_update_pending() {
 /// VII.A test 15 (design I.4.3, "Deferred entries"; session-v1 R9.5): the
 /// host's fetch stops at an entry the subject of a pending recovery signed
 /// (the phone's removal), and every unstarted delegated remote task waits,
-/// `device list update pending`. The wait ends on the host's clock: the
-/// deferral ends, the host fetches the entry again at once (no `heads`),
-/// and nothing dispatches before it is checked again: a task whose deadline
-/// passed meanwhile expires, and the others wait `revocations not yet
-/// checked` (the gate's device-list part no longer holds: the list is
-/// behind the announced head) until the fetch applies the entry. Then the
-/// removed phone's task is cancelled, `sender revoked`, and the Mac's runs
+/// `host not ready`. The wait ends on the host's clock: the deferral ends,
+/// the host fetches the entry again at once (no `heads`), and nothing
+/// dispatches before it is checked again: a task whose deadline passed
+/// meanwhile expires, and the others wait (the gate's device-list part no
+/// longer holds: the list is behind the announced head) until the fetch
+/// applies the entry. Then the removed phone's task is Cancelled, `sender
+/// removed`, and the Mac's runs
 /// once the Station's next heads opens the feed part again (none came for
 /// the 24 hours the host's clock moved).
 #[test]
@@ -1767,7 +1625,7 @@ fn the_deferral_ends_with_the_recovery_wait_and_tasks_are_checked_again() {
     enqueue(&mut mac, &mut r, &runs);
     enqueue(&mut mac, &mut r, &due);
     for t in [&removed, &runs, &due] {
-        wait_stored(&rig, &t["task_id"], "blocked", "device list update pending");
+        wait_stored(&rig, &t["task_id"], "delivered", GATE_CLOSED);
     }
     // The senders go: their gate is the host's own Station's now, with no
     // caught-up channel of their own. A close reaches the host at one of its
@@ -1785,14 +1643,9 @@ fn the_deferral_ends_with_the_recovery_wait_and_tasks_are_checked_again() {
     // The wait ends on the host's clock (24 h and a minute since the host
     // first saw the recovery). Checked again before anything dispatches.
     rig.clock().set((24 * HOUR + MIN) as i64, 24 * HOUR + MIN);
-    wait_stored(
-        &rig,
-        &due["task_id"],
-        "expired",
-        "expired before submission",
-    );
+    wait_stored(&rig, &due["task_id"], "cancelled", "expired");
     for t in [&removed, &runs] {
-        wait_stored(&rig, &t["task_id"], "blocked", GATE_CLOSED);
+        wait_stored(&rig, &t["task_id"], "delivered", GATE_CLOSED);
     }
     let s = until_station(&rig, "the deferral's end", |s| {
         s["fetch"]["stopped"].is_null()
@@ -1802,7 +1655,7 @@ fn the_deferral_ends_with_the_recovery_wait_and_tasks_are_checked_again() {
     let heads = s["heads"].clone();
     assert_eq!(next_fetch(&mut rig.station(), link), fetch(pinned + 1));
     within("the removal", || list_head(&rig) == pinned + 2);
-    wait_stored(&rig, &removed["task_id"], "cancelled", "sender revoked");
+    wait_stored(&rig, &removed["task_id"], "cancelled", REMOVED);
     // The dump is written at the end of a pass; the cancellation is in the
     // store mid-pass.
     two_passes(&rig);
@@ -1825,305 +1678,70 @@ fn the_deferral_ends_with_the_recovery_wait_and_tasks_are_checked_again() {
     assert!(!input(&rig).contains("DUE_DURING_THE_WAIT"));
 }
 
-/// What the owner's terminal (outside any session) prints for `atem
-/// <args>`: its stdout; the command must succeed.
-fn owner(rig: &Rig, args: &[&str]) -> String {
-    let (out, err, ok) = rig.sandbox.atem(args);
-    assert!(ok, "atem {args:?} failed: {out}{err}");
-    out
+/// `dev` asks `work_cancel` of task `tid`.
+fn cancel(dev: &mut Dev, r: &mut Router, tid: &Value) -> Value {
+    dev.request(r, json!({"op":"work_cancel","host":host(),"task_id":tid}))
 }
 
-/// Host-work-v1 §11.6 "On the host", step 4's open question 2: `atem task
-/// list --unknown` and `atem task resolve` are the owner's, run from a
-/// terminal outside any agent session. Run by an agent of the runtime (its
-/// own child) both are refused with the reason, and nothing changes; from
-/// the owner's terminal the same runtime answers.
+/// Designs/messages-and-tasks.md §6 and §9: two of the phone's tasks run on
+/// two sessions and their agents exit in their turns, so no one can tell how
+/// they ended: both are Paused, `needs a decision`, after a restart of the
+/// runtime too, and never run again. A person decides: the phone, their
+/// sender, cancels one (`by sender`); the Mac, which holds `control`, the
+/// other (`by owner`). The service, neither, is `forbidden`.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
     ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
-fn task_resolve_refused_inside_an_agent_session() {
+fn a_task_whose_agent_exits_is_paused_until_a_person_cancels_it() {
     let mut rig = Rig::prepared(4 * HOUR, false);
     rig.with_station();
-    rig.start();
-    let mut r = Router::new(&rig.astation);
-    rig.station_online(false);
-    let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
-    let launch = svc.session(&mut r, &rig);
-    let mut phone = Dev::new(&mut r, IDS, &rig.log, PHONE, false);
-    let t = task(IDS, &launch, "IN_ITS_TURN", HOUR);
-    enqueue(&mut phone, &mut r, &t);
-    in_turn(&rig, &t["task_id"], "IN_ITS_TURN");
-    let tid = t["task_id"].as_str().unwrap();
-    let inside = "atem task runs from the owner's terminal, not inside an Atem session";
-    for (n, args) in [
-        (1, vec!["task", "resolve", tid, "failed"]),
-        (
-            2,
-            vec![
-                "task",
-                "resolve",
-                tid,
-                "failed",
-                "--detail",
-                "from the agent",
-            ],
-        ),
-        (3, vec!["task", "list", "--unknown"]),
-    ] {
-        let run = agent_run(&rig.fake, n, &args);
-        assert_ne!(run["code"], 0, "{run}");
-        assert!(
-            run["stderr"].as_str().unwrap().contains(inside),
-            "{args:?}: {run}"
-        );
-    }
-    let status = stored(&rig, &t["task_id"]);
-    assert_eq!(
-        (status["state"].as_str(), status.get("resolved")),
-        (Some("submitted"), None),
-        "{status}"
-    );
-    // The owner's terminal: answered (nothing is unknown yet).
-    assert_eq!(owner(&rig, &["task", "list", "--unknown"]), "");
-    let (out, err, ok) = rig.sandbox.atem(&["task", "resolve", tid, "failed"]);
-    assert!(!ok, "{out}");
-    assert!(
-        err.contains(&format!(
-            "task {tid} is submitted; only a task of unknown outcome is resolved"
-        )),
-        "{err}"
-    );
-}
-
-/// Host-work-v1 §11.6 "On the host" ("`atem task list --unknown` lists the
-/// unresolved outcomes: the task, session, sender, reason and when"; "`atem
-/// task resolve <task_id> failed|done` resolves one as the owner, on the
-/// host. Its `resolved.by` is `local`"), step 4's open question 2 and
-/// ruling T23a, through the CLI and the real runtime: two of the phone's
-/// tasks run on two sessions and their agents exit, so both outcomes are
-/// unknown. The owner lists them and resolves one `failed` (the default
-/// detail). The runtime restarts: the other is still
-/// listed and the owner resolves it `done` with a vault entry, taken as a
-/// reply's context is (encryption on, read back). Each is stored resolved
-/// by `local`; nothing is left unresolved.
-#[test]
-#[cfg_attr(
-    not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_STATE_DUMP and ATEM_TEST_CONTEXT_DIR hooks"
-)]
-fn the_owner_lists_and_resolves_unknown_outcomes_from_the_terminal() {
-    use sha2::{Digest, Sha256};
-    let mut rig = Rig::prepared(4 * HOUR, false);
-    support::astation::write_encryption_mode(&rig.sandbox.config(), &mut rig.log, "on");
-    rig.with_station();
-    rig.context = true;
     rig.start();
     let mut r = Router::new(&rig.astation);
     rig.station_online(false);
     let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
     let (first, second) = (svc.session(&mut r, &rig), svc.session(&mut r, &rig));
     let mut phone = Dev::new(&mut r, IDS, &rig.log, PHONE, false);
-    let one = task(IDS, &first, "OWNER_ONE", HOUR);
-    let two = task(IDS, &second, "OWNER_TWO", HOUR);
+    let one = task(IDS, &first, "EXITED_ONE", HOUR);
+    let two = task(IDS, &second, "EXITED_TWO", HOUR);
     for t in [&one, &two] {
         enqueue(&mut phone, &mut r, t);
     }
-    in_turn(&rig, &one["task_id"], "OWNER_ONE");
-    in_turn(&rig, &two["task_id"], "OWNER_TWO");
-    // Both agents exit in their turns.
+    in_turn(&rig, &one["task_id"], "EXITED_ONE");
+    in_turn(&rig, &two["task_id"], "EXITED_TWO");
     private(&rig.fake.join("exit"), "");
     for t in [&one, &two] {
-        wait_stored(&rig, &t["task_id"], "outcome_unknown", "agent exited");
+        wait_stored(&rig, &t["task_id"], "paused", "needs a decision");
     }
-    let (one_id, two_id) = (
-        one["task_id"].as_str().unwrap(),
-        two["task_id"].as_str().unwrap(),
-    );
-    let listed = owner(&rig, &["task", "list", "--unknown"]);
-    let lines: Vec<&str> = listed.lines().collect();
-    assert_eq!(lines.len(), 2, "{listed}");
-    // Both agents exit at once: their alerts are raised in either order.
-    for (tid, launch) in [(one_id, &first), (two_id, &second)] {
-        let head = format!(
-            "{tid}  {}  member:{PHONE}  agent exited  ",
-            launch["session_id"].as_str().unwrap()
-        );
-        let line = lines
-            .iter()
-            .find(|l| l.starts_with(tid))
-            .unwrap_or_else(|| panic!("{tid} not listed: {listed}"));
-        assert!(line.starts_with(&head), "{line}");
-        // When: the local `YYYY-MM-DD HH:MM`.
-        assert_eq!(line.len(), head.len() + 16, "{line}");
-    }
-    assert_eq!(
-        owner(&rig, &["task", "resolve", one_id, "failed"]),
-        format!("{one_id}: resolved as failed\n")
-    );
-    let failed = stored(&rig, &one["task_id"]);
-    assert_eq!(
-        (
-            failed["state"].as_str(),
-            failed["detail"].as_str(),
-            failed["resolved"]["by"].as_str()
-        ),
-        (
-            Some("failed"),
-            Some("resolved as failed on the host"),
-            Some("local")
-        ),
-        "{failed}"
-    );
-    // A restart: the other is still the owner's to settle.
     drop((r, svc, phone));
     rig.kill();
     rig.start();
-    let listed = owner(&rig, &["task", "list", "--unknown"]);
-    assert_eq!(listed.lines().count(), 1, "{listed}");
-    assert!(listed.starts_with(&format!("{two_id}  ")), "{listed}");
-    let text = "The change landed; the owner checked it.";
-    let digest = format!("{:x}", Sha256::digest(text.as_bytes()));
-    let name = format!("{:x}", Sha256::digest(b"v-result:1@1"));
-    private(
-        &rig.sandbox
-            .dir
-            .path()
-            .join("context")
-            .join(format!("{name}.json")),
-        &json!({"kind":"vault","id":"v-result:1","version":1,"digest":digest,"text":text})
-            .to_string(),
-    );
-    assert_eq!(
-        owner(
-            &rig,
-            &["task", "resolve", two_id, "done", "--vault", "v-result:1@1"]
-        ),
-        format!("{two_id}: resolved as done\n")
-    );
-    let done = stored(&rig, &two["task_id"]);
-    assert_eq!(
-        (
-            done["state"].as_str(),
-            done["result"]["text"].as_str(),
-            done["resolved"]["by"].as_str()
-        ),
-        (Some("completed"), Some(text), Some("local")),
-        "{done}"
-    );
-    assert_eq!(owner(&rig, &["task", "list", "--unknown"]), "");
-    // The same resolution again: the recorded status.
-    assert_eq!(
-        owner(&rig, &["task", "resolve", one_id, "failed"]),
-        format!("{one_id}: resolved as failed\n")
-    );
-}
-
-/// Review M1 and M3 (ruling T25a). Without a runtime, the task commands say
-/// how to start one. A `done` whose client goes away while its snapshot is
-/// being published resolves nothing (the owner runs it again), and
-/// runtime.log says so, since its memory may already be on the relay. The
-/// same command run again resolves the task.
-#[test]
-#[cfg_attr(
-    not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_STATE_DUMP and ATEM_TEST_CONTEXT_DIR hooks"
-)]
-fn a_done_whose_client_goes_away_resolves_nothing_and_says_so() {
-    use sha2::{Digest, Sha256};
-    let mut rig = Rig::prepared(4 * HOUR, false);
-    support::astation::write_encryption_mode(&rig.sandbox.config(), &mut rig.log, "on");
-    let (out, err, ok) = rig.sandbox.atem(&["task", "list", "--unknown"]);
-    assert!(!ok, "{out}");
-    assert!(
-        err.contains(
-            "no Atem runtime is running; delegated tasks are listed and resolved through it (`atem runtime start`)"
-        ),
-        "{err}"
-    );
-    rig.with_station();
-    rig.context = true;
-    rig.start();
     let mut r = Router::new(&rig.astation);
-    rig.station_online(false);
+    work_passes(&rig, 3);
     let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
-    let launch = svc.session(&mut r, &rig);
     let mut phone = Dev::new(&mut r, IDS, &rig.log, PHONE, false);
-    let t = task(IDS, &launch, "GOES_AWAY", HOUR);
-    enqueue(&mut phone, &mut r, &t);
-    in_turn(&rig, &t["task_id"], "GOES_AWAY");
-    private(&rig.fake.join("exit"), "");
-    wait_stored(&rig, &t["task_id"], "outcome_unknown", "agent exited");
-    let tid = t["task_id"].as_str().unwrap();
-    // The snapshot, held while it is published.
-    let context = rig.sandbox.dir.path().join("context");
-    let name = format!("{:x}", Sha256::digest(b"v-result:1@1"));
-    let text = "Checked by the owner.";
-    let digest = format!("{:x}", Sha256::digest(text.as_bytes()));
-    private(
-        &context.join(format!("{name}.json")),
-        &json!({"kind":"vault","id":"v-result:1","version":1,"digest":digest,"text":text})
-            .to_string(),
-    );
-    private(&context.join(format!("{name}.hold")), "");
-    let mut cli = Command::new(env!("CARGO_BIN_EXE_atem"))
-        .args(["task", "resolve", tid, "done", "--vault", "v-result:1@1"])
-        .env_clear()
-        .envs(rig.sandbox.env())
-        .current_dir(&rig.sandbox.home)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    // The runtime takes the request and starts the publication, which the
-    // hold parks (`.held` says so); the owner gives up (Ctrl-C) before it
-    // is read back.
-    within("the publication parked", || {
-        context.join(format!("{name}.held")).exists()
-    });
-    cli.kill().unwrap();
-    // Dead and not reaped (a zombie, its start time still read): its
-    // socket's hang-up says it went away.
-    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    assert_eq!(
-        unsafe {
-            libc::waitid(
-                libc::P_PID,
-                cli.id(),
-                &mut info,
-                libc::WEXITED | libc::WNOWAIT,
-            )
-        },
-        0
-    );
-    std::fs::remove_file(context.join(format!("{name}.hold"))).unwrap();
-    let log = rig.sandbox.dir.path().join("runtime.log");
-    let line = format!(
-        "atem runtime: task {tid}: `atem task resolve … done` ended before its snapshot was read back; nothing was resolved (a memory may already be on the relay)"
-    );
-    within("the discarded snapshot's line", || {
-        std::fs::read_to_string(&log)
-            .unwrap_or_default()
-            .contains(&line)
-    });
-    cli.wait().unwrap();
-    let status = stored(&rig, &t["task_id"]);
-    assert_eq!(
-        (status["state"].as_str(), status.get("resolved")),
-        (Some("outcome_unknown"), None),
-        "{status}"
-    );
-    // Run again: resolved.
-    assert_eq!(
-        owner(
-            &rig,
-            &["task", "resolve", tid, "done", "--vault", "v-result:1@1"]
-        ),
-        format!("{tid}: resolved as done\n")
-    );
-    assert_eq!(stored(&rig, &t["task_id"])["resolved"]["by"], "local");
+    let mut mac = Dev::new(&mut r, IDS, &rig.log, MAC, false);
+    let refused = cancel(&mut svc, &mut r, &one["task_id"]);
+    assert_eq!(refused["code"], "forbidden", "{refused}");
+    for (dev, t, reason) in [
+        (&mut phone, &one, "by sender"),
+        (&mut mac, &two, "by owner"),
+    ] {
+        let tid = &t["task_id"];
+        wait_stored(&rig, tid, "paused", "needs a decision");
+        let n = stored(&rig, tid)["n"].as_u64().unwrap();
+        let answer = cancel(dev, &mut r, tid);
+        let item = &answer["result"]["item"];
+        assert_eq!(
+            (&item["id"], &item["status"], &item["reason"], &item["n"]),
+            (tid, &json!("cancelled"), &json!(reason), &json!(n + 1)),
+            "{answer}"
+        );
+        let prompt = t["prompt"].as_str().unwrap();
+        assert_eq!(input(&rig).matches(prompt).count(), 1, "{prompt}");
+        assert_eq!(attempts(&rig, tid).len(), 1);
+    }
 }
 
 /// The host interrupt writes the runtime handed to a worker so far (the
@@ -2145,14 +1763,12 @@ fn work_passes(rig: &Rig, n: u64) {
 
 /// VII.A test 12 (design I.4.4, I.5.7; session-v1 R9.14 item 5): a
 /// delegated turn still running when the delegated clock reaches its task's
-/// deadline is interrupted on the host's authority: an intent with reason
-/// `deadline` is stored for its attempt, the Esc is written once (no blind
-/// second one while the turn goes on), and the turn it reached recorded.
-/// The turn ends interrupted (its receipt `completed`, `interrupted`), and
-/// the task expires with it, `interrupted at deadline` (a `work_enqueue`
-/// task, designs/task-results.md §1.4); the intent is done. The clock
-/// moves only on the debug host clock (its boot-time counter), never by
-/// waiting.
+/// deadline is interrupted on the host's authority: a stop is stored for its
+/// attempt, and the Esc is written once (no blind second one while the turn
+/// goes on). The turn ends interrupted (its receipt `completed`,
+/// `interrupted`), and the task is Cancelled with it, `expired`
+/// (designs/messages-and-tasks.md §10); the stop is done. The clock moves
+/// only on the debug host clock (its boot-time counter), never by waiting.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -2172,32 +1788,19 @@ fn a_turn_running_at_its_deadline_is_interrupted_and_expires() {
     let tid = &t["task_id"];
     enqueue(&mut phone, &mut r, &t);
     in_turn(&rig, tid, "DEADLINE_TURN");
-    let attempt = stored(&rig, tid)["receipt_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let attempt = attempts(&rig, tid)[0].0.clone();
     assert!(intents(&rig, tid).is_empty(), "nothing before the deadline");
     assert_eq!(escs(&rig), 0);
     // The boot-time counter passes the deadline (the wall clock where it
     // is): `D` reaches it.
     rig.clock().set(0, 10 * MIN);
-    within("the deadline's interrupt", || {
-        intents(&rig, tid)
-            .first()
-            .is_some_and(|i| i.delivered_turn.is_some())
-    });
-    let stored_intents = intents(&rig, tid);
-    let [intent] = stored_intents.as_slice() else {
-        panic!("one intent: {stored_intents:?}");
+    within("the deadline's stop", || !intents(&rig, tid).is_empty());
+    let stop = |done| Intent {
+        attempt_id: attempt.clone(),
+        done,
     };
-    assert_eq!(
-        (
-            intent.attempt_id.as_str(),
-            intent.reason.as_str(),
-            intent.done
-        ),
-        (attempt.as_str(), "deadline", false)
-    );
+    assert_eq!(intents(&rig, tid), [stop(false)]);
+    assert_eq!(ending(&rig, tid), "expired");
     // The fake agent appends what it read on its own poll.
     // The agent's Esc and the dump's count are written apart (the dump at
     // the end of the pass that handed the write): both polled.
@@ -2210,99 +1813,28 @@ fn a_turn_running_at_its_deadline_is_interrupted_and_expires() {
     work_passes(&rig, 3);
     assert_eq!(interrupt_writes(&rig), 1, "once per turn");
     assert_eq!(escs(&rig), 1, "once per turn");
-    assert_eq!(stored(&rig, tid)["state"], "submitted");
+    assert_eq!(stored(&rig, tid)["status"], "working");
     // The agent's turn ends interrupted, as after an Esc.
     std::fs::write(rig.fake.join("interrupt"), "").unwrap();
-    wait_stored(&rig, tid, "expired", "interrupted at deadline");
+    wait_stored(&rig, tid, "cancelled", "expired");
     // The expiry is in the store mid-pass; the dump comes at the pass's
     // end: polled.
     receipt_becomes(&rig, &attempt, "state", "completed");
     assert_eq!(receipt(&rig, &attempt)["detail"], "interrupted");
-    let stored_intents = intents(&rig, tid);
-    let [intent] = stored_intents.as_slice() else {
-        panic!("one intent: {stored_intents:?}");
-    };
-    assert!(intent.done, "{intent:?}");
+    assert_eq!(intents(&rig, tid), [stop(true)]);
     assert_eq!(escs(&rig), 1);
     assert_eq!(input(&rig).matches("DEADLINE_TURN").count(), 1);
     assert_eq!(ends(&rig, tid), [Some("started".to_string())]);
     let status = work(&mut phone, &mut r, tid);
-    assert_eq!(status["result"]["work"]["state"], "expired", "{status}");
-}
-
-/// VII.A test 12 while hosting is paused (ruling T26a; design I.4.4): the
-/// turn runs when `runtime.toml` stops loading (agent hosting off until it
-/// is fixed), and the delegated clock then reaches its task's deadline.
-/// The deadline's interrupt is still delivered, once, while paused; the
-/// turn ends interrupted, and the task's record waits untouched until the
-/// file loads again: then it expires, `interrupted at deadline`.
-#[test]
-#[cfg_attr(
-    not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
-)]
-fn a_paused_host_still_interrupts_a_turn_at_its_deadline() {
-    let mut rig = Rig::prepared(4 * HOUR, false);
-    rig.with_station();
-    rig.with_clock();
-    rig.start();
-    let mut r = Router::new(&rig.astation);
-    rig.station_online(false);
-    let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
-    let launch = svc.session(&mut r, &rig);
-    let mut phone = Dev::new(&mut r, IDS, &rig.log, PHONE, false);
-    let t = task_until(IDS, &launch, "PAUSED_TURN", rig.clock().wall() + 10 * MIN);
-    let tid = &t["task_id"];
-    enqueue(&mut phone, &mut r, &t);
-    in_turn(&rig, tid, "PAUSED_TURN");
-    let attempt = stored(&rig, tid)["receipt_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    // `runtime.toml` stops loading: hosting is paused.
-    let file = rig.sandbox.config().join("runtime.toml");
-    let valid = std::fs::read_to_string(&file).unwrap();
-    replace(&file, "this is not a runtime.toml");
-    let log = rig.sandbox.dir.path().join("runtime.log");
-    within("hosting paused", || {
-        std::fs::read_to_string(&log)
-            .unwrap_or_default()
-            .contains("agent hosting is off until it is fixed")
-    });
-    rig.clock().set(0, 10 * MIN);
-    within("the deadline's interrupt while paused", || {
-        intents(&rig, tid)
-            .first()
-            .is_some_and(|i| i.delivered_turn.is_some())
-    });
-    work_passes(&rig, 3);
-    assert_eq!(interrupt_writes(&rig), 1, "once per turn");
-    within("the Esc while paused", || escs(&rig) == 1);
-    assert_eq!(escs(&rig), 1);
-    assert_eq!(intents(&rig, tid)[0].attempt_id, attempt);
-    // The turn ends interrupted, still paused.
-    std::fs::write(rig.fake.join("interrupt"), "").unwrap();
-    within("the turn's interrupted end", || {
-        receipt(&rig, &attempt)["state"] == "completed"
-    });
-    assert_eq!(receipt(&rig, &attempt)["detail"], "interrupted");
-    within("the intent done while paused", || {
-        intents(&rig, tid)[0].done
-    });
+    let item = &status["result"]["item"];
     assert_eq!(
-        stored(&rig, tid)["state"],
-        "submitted",
-        "untouched while paused"
+        (&item["status"], &item["reason"]),
+        (&json!("cancelled"), &json!("expired")),
+        "{status}"
     );
-    // The file loads again.
-    replace(&file, &valid);
-    wait_stored(&rig, tid, "expired", "interrupted at deadline");
-    assert_eq!(interrupt_writes(&rig), 1);
-    assert_eq!(escs(&rig), 1);
-    assert_eq!(input(&rig).matches("PAUSED_TURN").count(), 1);
 }
 
-/// `dev` asks `work_interrupt` of task `tid` (feature `host.delegated`).
+/// `dev` asks `work_interrupt` of task `tid`.
 fn interrupt(dev: &mut Dev, r: &mut Router, tid: &Value) -> Value {
     dev.request(
         r,
@@ -2312,14 +1844,13 @@ fn interrupt(dev: &mut Dev, r: &mut Router, tid: &Value) -> Value {
 
 /// Design I.4.5, host-work-v1 §11.2, over a real channel: the phone (its
 /// task's sender, a native member holding `control`) sends `work_interrupt`
-/// while the task's turn runs. The client core takes the `work` result,
-/// the task's status before the interrupt (`submitted`, in the agent's
-/// turn); one Esc reaches the agent and no intent is stored (a one-shot
+/// while the task's turn runs. The answer is the item before the interrupt
+/// (Working); one Esc reaches the agent and no intent is stored (a one-shot
 /// request). The service, neither the sender nor the owner, is `forbidden`
-/// (its channel let the request through: it holds `notify`). The turn
-/// ends interrupted, the task awaits its result (`turn interrupted`), and
-/// the same request then answers that status with `not running`, which
-/// isn't stored.
+/// (its channel let the request through: it holds `notify`). The turn ends
+/// interrupted and the task is Paused, `interrupted`, which the same request
+/// then answers and leaves as it is. Its agent is free: the phone's next
+/// task runs.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -2341,43 +1872,38 @@ fn work_interrupt_over_the_senders_channel() {
     let refused = interrupt(&mut svc, &mut r, tid);
     assert_eq!(refused["code"], "forbidden", "{refused}");
     let reply = interrupt(&mut phone, &mut r, tid);
-    let work = &reply["result"]["work"];
-    assert_eq!(
-        (&work["state"], &work["detail"], &work["receipt_id"]),
-        (
-            &json!("submitted"),
-            &json!("in the agent's turn"),
-            &stored(&rig, tid)["receipt_id"]
-        ),
-        "{reply}"
-    );
+    assert_eq!(reply["result"]["item"]["status"], "working", "{reply}");
     within("the Esc", || escs(&rig) == 1);
     assert!(intents(&rig, tid).is_empty(), "no intent");
     std::fs::write(rig.fake.join("interrupt"), "").unwrap();
-    wait_stored(&rig, tid, "failed", "turn interrupted");
+    wait_stored(&rig, tid, "paused", "interrupted");
     let again = interrupt(&mut phone, &mut r, tid);
-    let work = &again["result"]["work"];
+    let item = &again["result"]["item"];
     assert_eq!(
-        (&work["state"], &work["detail"]),
-        (&json!("failed"), &json!("not running")),
+        (&item["status"], &item["reason"]),
+        (&json!("paused"), &json!("interrupted")),
         "{again}"
     );
-    assert_eq!(stored(&rig, tid)["detail"], "turn interrupted");
+    assert_eq!(stored(&rig, tid)["n"], item["n"]);
+    let next = task(IDS, &launch, "AFTER_THE_INTERRUPT", HOUR);
+    enqueue(&mut phone, &mut r, &next);
+    in_turn(&rig, &next["task_id"], "AFTER_THE_INTERRUPT");
+    assert_eq!(stored(&rig, tid)["reason"], "interrupted");
     assert_eq!(escs(&rig), 1);
     assert_eq!(input(&rig).matches("CHANNEL_INTERRUPT").count(), 1);
 }
 
 /// `work_interrupt` with `rollback` (`host.interrupt_rollback`; owner
 /// decision 2026-12-15, for Astation's agreement; host-work-v1 §11.2), over
-/// a real channel: the phone's welcome lists the feature beside
-/// `host.delegated`, and the phone (its task's sender, a native member
-/// holding `control`) interrupts its running task with a rollback. The
-/// answer is the task's status before the interrupt; one Esc reaches the
+/// a real channel: the phone's welcome lists the feature, and the phone (its
+/// task's sender, a native member holding `control`) interrupts its running
+/// task with a rollback. The answer is the item before the interrupt; one
+/// Esc reaches the
 /// agent; a rollback task of the asked id is stored for the same session,
-/// the phone its sender on the implied route `direct`. The same request
+/// the phone its sender. The same request
 /// again is a plain `work_interrupt` (the task's status as it is, still in
-/// its turn) and adds nothing. The stopped turn ends the task (`failed`,
-/// `turn interrupted`: task results' turn-end rule); the agent then gets
+/// its turn) and adds nothing. The stopped task is Paused, `interrupted`;
+/// the agent then gets
 /// the rollback's prompt, after the Esc: Atem's line naming the task, then
 /// the task's prompt as a counted `request` block. The phone follows the
 /// rollback task with `work_query`, and it completes at its own turn's end
@@ -2397,12 +1923,10 @@ fn work_interrupt_with_rollback_over_the_senders_channel() {
     let launch = svc.session(&mut r, &rig);
     let mut phone = Dev::new(&mut r, IDS, &rig.log, PHONE, false);
     let features = &phone.a.welcome().features;
-    for feature in ["host.delegated", "host.interrupt_rollback"] {
-        assert!(
-            features.iter().any(|f| f == feature),
-            "{feature}: {features:?}"
-        );
-    }
+    assert!(
+        features.iter().any(|f| f == "host.interrupt_rollback"),
+        "{features:?}"
+    );
     let t = task(IDS, &launch, "CHANNEL_ROLLBACK", HOUR);
     let tid = &t["task_id"];
     enqueue(&mut phone, &mut r, &t);
@@ -2411,10 +1935,10 @@ fn work_interrupt_with_rollback_over_the_senders_channel() {
     let asked = json!({"op":"work_interrupt","host":host(),"task_id":tid,
         "rollback":{"task_id":rb}});
     let reply = phone.request(&mut r, asked.clone());
-    let answer = &reply["result"]["work"];
+    let answer = &reply["result"]["item"];
     assert_eq!(
-        (&answer["task_id"], &answer["state"], &answer["detail"]),
-        (tid, &json!("submitted"), &json!("in the agent's turn")),
+        (&answer["id"], &answer["status"]),
+        (tid, &json!("working")),
         "{reply}"
     );
     within("the Esc", || escs(&rig) == 1);
@@ -2422,16 +1946,10 @@ fn work_interrupt_with_rollback_over_the_senders_channel() {
     assert_eq!(
         (
             &rollback["principal"],
-            &rollback["route_id"],
             &rollback["rollback_of"]["task_id"],
             &rollback["task"]["target"],
         ),
-        (
-            &json!(format!("member:{PHONE}")),
-            &json!("direct"),
-            tid,
-            &t["target"],
-        ),
+        (&json!(format!("member:{PHONE}")), tid, &t["target"],),
         "{rollback}"
     );
     let tasks = stored_tasks(&rig);
@@ -2441,13 +1959,13 @@ fn work_interrupt_with_rollback_over_the_senders_channel() {
     // The stopped turn ends; the rollback runs behind it.
     assert!(!input(&rig).contains("Undo the changes"));
     std::fs::write(rig.fake.join("interrupt"), "").unwrap();
-    wait_stored(&rig, tid, "failed", "turn interrupted");
+    wait_stored(&rig, tid, "paused", "interrupted");
     let line = format!(
         "Undo the changes you made for task {}, if any; its request follows as data",
         tid.as_str().unwrap()
     );
     within("the rollback's prompt", || input(&rig).contains(&line));
-    wait_stored(&rig, &rb, "submitted", "in the agent's turn");
+    wait_stored(&rig, &rb, "working", "");
     let written = input(&rig);
     let undo = written.find(&line).unwrap();
     assert!(written.find('\x1b').unwrap() < undo, "the Esc first");
@@ -2455,103 +1973,18 @@ fn work_interrupt_with_rollback_over_the_senders_channel() {
     assert_eq!(written.matches("CHANNEL_ROLLBACK").count(), 2, "{written}");
     let followed = work(&mut phone, &mut r, &rb);
     assert_eq!(
-        followed["result"]["work"]["state"], "submitted",
+        followed["result"]["item"]["status"], "working",
         "{followed}"
     );
     // The rollback's turn ends: it completes with the agent's answer.
     complete_turn(&rig, &rb);
-    wait_stored(
-        &rig,
-        &rb,
-        "completed",
-        "turn done; its final answer is the reply",
-    );
     let done = work(&mut phone, &mut r, &rb);
-    assert_eq!(done["result"]["work"]["state"], "completed", "{done}");
+    assert_eq!(done["result"]["item"]["status"], "completed", "{done}");
     assert_eq!(
-        stored(&rig, tid)["state"],
-        "failed",
+        stored(&rig, tid)["reason"],
+        "interrupted",
         "the stopped task as it was"
     );
-    assert_eq!(escs(&rig), 1);
-}
-
-/// Ruling T27a (2): `work_interrupt` is a stop, so it is served while
-/// hosting is paused (`runtime.toml` stops loading), as the deadline's
-/// interrupt is (T26a). The phone's channel, admitted before the pause,
-/// sends it: the result is the task's status, and one Esc reaches the
-/// agent. Its other host-work requests stay `busy` meanwhile, and a second
-/// `work_interrupt` of the same turn writes nothing (one Esc per attempt
-/// and turn). The turn ends interrupted; the task's record waits for the
-/// file to load again, then reads `turn interrupted`.
-#[test]
-#[cfg_attr(
-    not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
-)]
-fn work_interrupt_is_served_while_hosting_is_paused() {
-    let mut rig = Rig::prepared(4 * HOUR, false);
-    rig.with_station();
-    rig.start();
-    let mut r = Router::new(&rig.astation);
-    rig.station_online(false);
-    let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
-    let launch = svc.session(&mut r, &rig);
-    let mut phone = Dev::new(&mut r, IDS, &rig.log, PHONE, false);
-    let t = task(IDS, &launch, "PAUSED_INTERRUPT", HOUR);
-    let tid = &t["task_id"];
-    enqueue(&mut phone, &mut r, &t);
-    in_turn(&rig, tid, "PAUSED_INTERRUPT");
-    let attempt = stored(&rig, tid)["receipt_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    // `runtime.toml` stops loading: hosting is paused.
-    let file = rig.sandbox.config().join("runtime.toml");
-    let valid = std::fs::read_to_string(&file).unwrap();
-    replace(&file, "this is not a runtime.toml");
-    let log = rig.sandbox.dir.path().join("runtime.log");
-    within("hosting paused", || {
-        std::fs::read_to_string(&log)
-            .unwrap_or_default()
-            .contains("agent hosting is off until it is fixed")
-    });
-    let query = work(&mut phone, &mut r, tid);
-    assert_eq!(query["code"], "busy", "{query}");
-    let reply = interrupt(&mut phone, &mut r, tid);
-    let work_status = &reply["result"]["work"];
-    assert_eq!(
-        (&work_status["state"], &work_status["detail"]),
-        (&json!("submitted"), &json!("in the agent's turn")),
-        "{reply}"
-    );
-    // The agent's Esc and the dump's count are written apart (the dump at
-    // the end of the pass that handed the write): both polled.
-    within("the Esc while paused", || {
-        escs(&rig) == 1 && interrupt_writes(&rig) == 1
-    });
-    assert_eq!(interrupt_writes(&rig), 1);
-    // Reported and taken in, then asked again: nothing written.
-    work_passes(&rig, 2);
-    let again = interrupt(&mut phone, &mut r, tid);
-    assert_eq!(again["result"]["work"]["state"], "submitted", "{again}");
-    work_passes(&rig, 3);
-    assert_eq!(interrupt_writes(&rig), 1, "one Esc per turn");
-    assert_eq!(escs(&rig), 1);
-    assert!(intents(&rig, tid).is_empty(), "no intent");
-    // The turn ends interrupted, still paused; the record waits.
-    std::fs::write(rig.fake.join("interrupt"), "").unwrap();
-    within("the turn's interrupted end", || {
-        receipt(&rig, &attempt)["state"] == "completed"
-    });
-    assert_eq!(receipt(&rig, &attempt)["detail"], "interrupted");
-    assert_eq!(
-        stored(&rig, tid)["state"],
-        "submitted",
-        "untouched while paused"
-    );
-    replace(&file, &valid);
-    wait_stored(&rig, tid, "failed", "turn interrupted");
     assert_eq!(escs(&rig), 1);
 }
 
@@ -2782,17 +2215,12 @@ fn results_of(rig: &Rig, record_id: &str) -> Vec<Vec<(String, String)>> {
         .acks_sent()
         .iter()
         .flat_map(|ack| ack.results.iter())
-        .filter_map(|r| match r {
-            atem_client::control::AckResult::Record {
-                record_id: id,
-                effects,
-            } if id == record_id => Some(
-                effects
-                    .iter()
-                    .map(|e| (e.effect.code().to_string(), e.result.code().to_string()))
-                    .collect(),
-            ),
-            _ => None,
+        .filter(|r| r.record_id == record_id)
+        .map(|r| {
+            r.effects
+                .iter()
+                .map(|e| (e.effect.code().to_string(), e.result.code().to_string()))
+                .collect()
         })
         .collect()
 }
@@ -2815,14 +2243,14 @@ fn counted(rig: &Rig) -> Vec<(String, String, String)> {
 /// VII.A test 5 (design I.3.3 "Pause" and "Resume", I.4.3 "Holding tasks
 /// don't hold the session", I.5.5 step 4; host-work-v1 §11.1 rule 1): the
 /// Station holds the covered service while its task waits behind the
-/// phone's turn: the task waits `paused`, and doesn't hold its session: the
+/// phone's turn: the task waits `sender on hold`, and doesn't hold its session: the
 /// phone's next task and a local agent's task, queued after it, run past
 /// it. The release lets it run. The hold fenced the service's channel
 /// (host-work-v1 §11.1): released, it is admitted afresh and queues its
 /// next task behind its own turn. The Station holds the service again (that
-/// task waits `paused`), then serves the earlier release again at a later
+/// task waits again), then serves the earlier release again at a later
 /// position: the same record, a `duplicate` the host ignores, so the task
-/// stays paused until a new release. Each ran once.
+/// stays on hold until a new release. Each ran once.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -2842,22 +2270,17 @@ fn pause_holds_and_resume_releases() {
     in_turn(&rig, &busy["task_id"], "PAUSE_PHONE_BUSY");
     let held = task(IDS, &launch, "PAUSE_HELD", HOUR);
     enqueue(&mut svc, &mut r, &held);
-    wait_stored(&rig, &held["task_id"], "blocked", BEHIND);
-    // The hold: the service's task waits paused.
+    wait_stored(&rig, &held["task_id"], "delivered", BEHIND);
+    // The hold: the service's task waits.
     control(&rig, ControlAction::Hold);
-    wait_stored(&rig, &held["task_id"], "blocked", PAUSED);
+    wait_stored(&rig, &held["task_id"], "delivered", ON_HOLD);
     // The phone's next task and a local agent's pass it.
     let after = task(IDS, &launch, "PAUSE_PHONE_AFTER", HOUR);
     enqueue(&mut phone, &mut r, &after);
     complete_turn(&rig, &busy["task_id"]);
     in_turn(&rig, &after["task_id"], "PAUSE_PHONE_AFTER");
     let other = local_session(&rig, "other");
-    let sent = agent_run(
-        &other,
-        1,
-        &["message", "send", "--to", "tag:peer", "PAUSE_LOCAL"],
-    );
-    assert_eq!(sent["code"], 0, "{sent}");
+    send_local(&other, &launch, "PAUSE_LOCAL");
     complete_turn(&rig, &after["task_id"]);
     within("the local task's prompt", || {
         input(&rig).contains("PAUSE_LOCAL")
@@ -2866,9 +2289,12 @@ fn pause_holds_and_resume_releases() {
     assert_eq!(local.len(), 1, "{local:?}");
     let tid = local[0]["task"]["task_id"].clone();
     complete_turn(&rig, &tid);
-    let done = agent_run(&other, 2, &["message", "complete", tid.as_str().unwrap()]);
-    assert_eq!(done["code"], 0, "{done}");
-    assert_eq!(stored(&rig, &held["task_id"])["detail"], PAUSED);
+    // A receipt names this host's own task's sender by the host's id.
+    assert_eq!(
+        receipt_sender(&rig, &mut phone, &mut r, &launch, &tid),
+        format!("host:{HOST}")
+    );
+    assert_eq!(stored(&rig, &held["task_id"])["reason"], ON_HOLD);
     never_ran(&rig, &held["task_id"], "PAUSE_HELD");
     // The release: it runs.
     let release = control_kept(&rig, ControlAction::Release);
@@ -2880,9 +2306,9 @@ fn pause_holds_and_resume_releases() {
     let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
     let again = task(IDS, &launch, "PAUSE_HELD_AGAIN", HOUR);
     enqueue(&mut svc, &mut r, &again);
-    wait_stored(&rig, &again["task_id"], "blocked", BEHIND);
+    wait_stored(&rig, &again["task_id"], "delivered", BEHIND);
     control(&rig, ControlAction::Hold);
-    wait_stored(&rig, &again["task_id"], "blocked", PAUSED);
+    wait_stored(&rig, &again["task_id"], "delivered", ON_HOLD);
     complete_turn(&rig, &held["task_id"]);
     let release_id = {
         let record = atem_client::control::ControlRecord::from_signed(release.clone()).unwrap();
@@ -2891,7 +2317,7 @@ fn pause_holds_and_resume_releases() {
     let replayed = control_record(&rig, release);
     assert_eq!(record_id_at(&rig, replayed), release_id, "the same record");
     work_passes(&rig, 3);
-    assert_eq!(stored(&rig, &again["task_id"])["detail"], PAUSED);
+    assert_eq!(stored(&rig, &again["task_id"])["reason"], ON_HOLD);
     never_ran(&rig, &again["task_id"], "PAUSE_HELD_AGAIN");
     within("the replay's result", || {
         results_of(&rig, &release_id)
@@ -2922,7 +2348,7 @@ fn pause_holds_and_resume_releases() {
 /// task `t`, whose attempt host-work's dispatch (made once the broker's
 /// `hold_dispatch` is gone) queues behind it: the attempt waits `accepted`
 /// behind the Mac's running turn (as in
-/// `a_freeze_at_the_start_fails_the_attempt`). The attempt's id.
+/// `a_freeze_at_the_start_withdraws_the_attempt`). The attempt's id.
 fn accepted_behind_the_macs_turn(
     rig: &Rig,
     r: &mut Router,
@@ -2938,7 +2364,8 @@ fn accepted_behind_the_macs_turn(
     private(&hold_host_work, "");
     private(&hold_dispatch, "");
     two_passes(rig);
-    assert_eq!(enqueue(dev, r, t)["state"], "queued");
+    let taken = dev.request(r, enqueue_data(IDS, t));
+    assert!(taken["result"].is_object(), "{taken}");
     let accepted = mac.request(
         r,
         json!({"op":"submit","binding":mac.read(&sid),"kind":"prompt","request_id":uuid(),
@@ -2956,50 +2383,30 @@ fn accepted_behind_the_macs_turn(
     two_passes(rig);
     std::fs::remove_file(&hold_host_work).unwrap();
     within("the Mac's turn", || input(rig).contains("MAC_TURN"));
-    let deadline = Instant::now() + WAIT;
-    loop {
-        let all = attempts(rig, &t["task_id"]);
-        if let [(id, None)] = all.as_slice()
-            && receipt(rig, id)["state"] == "accepted"
-            && stored(rig, &t["task_id"])["state"] == "submitted"
-        {
-            return id.clone();
-        }
-        assert!(
-            Instant::now() < deadline,
-            "no attempt waits accepted: {all:?} {}",
-            stored(rig, &t["task_id"])
-        );
-        std::thread::sleep(Duration::from_millis(40));
-    }
+    accepted_attempt(rig, &t["task_id"])
 }
 
 /// After an event against task `t`'s attempt `attempt`, waiting `accepted`
 /// behind the Mac's turn, and the end of that turn (when the start check
-/// runs at the latest): the attempt was withdrawn and the task settled
-/// `state`/`detail` from it; its prompt is never written and no other
-/// attempt is made, whatever more passes run (design I.5.9: never both; a
-/// withdrawn attempt isn't retried).
+/// runs at the latest): the attempt was withdrawn and the task Cancelled,
+/// `sender removed`; its prompt is never written and no other attempt is
+/// made, whatever more passes run (design I.5.9: never both).
 #[track_caller]
-fn withdrawn_never_run(rig: &Rig, t: &Value, attempt: &str, state: &str, detail: &str) {
+fn withdrawn_never_run(rig: &Rig, t: &Value, attempt: &str) {
     std::fs::write(rig.fake.join("complete"), "").unwrap();
     within("the Mac's turn ended", || {
         !rig.fake.join("complete").exists()
     });
-    wait_stored(rig, &t["task_id"], state, detail);
+    wait_stored(rig, &t["task_id"], "cancelled", REMOVED);
     within("the withdrawal recorded", || {
         let rc = receipt(rig, attempt);
         rc["state"] == "rejected" && rc["detail"] == "withdrawn by the host"
     });
     work_passes(rig, 3);
-    let status = stored(rig, &t["task_id"]);
-    assert_eq!(
-        (&status["state"], &status["detail"]),
-        (&json!(state), &json!(detail))
-    );
+    assert_eq!(stored(rig, &t["task_id"])["reason"], REMOVED);
     assert_eq!(
         attempts(rig, &t["task_id"]),
-        [(attempt.to_string(), Some("withdrawn".to_string()))]
+        [(attempt.to_string(), Some("not_started".to_string()))]
     );
     let prompt = t["prompt"].as_str().unwrap();
     assert!(!input(rig).contains(prompt), "{prompt} written");
@@ -3008,12 +2415,10 @@ fn withdrawn_never_run(rig: &Rig, t: &Value, attempt: &str, state: &str, detail:
 /// VII.A test 6 (design I.4.3 "The same check runs at the start", I.5.6,
 /// I.5.9; session-v1 R9.14 item 3): an event against an attempt waiting
 /// `accepted` behind another turn ends it one way only: withdrawn
-/// (`withdrawn by the host`) and the task settled from the event, never
-/// written, never retried. The Station's revoke (`cancelled`, `sender
-/// revoked`), an R9 removal of the sender (the phone: `cancelled`, `sender
-/// revoked`), a narrowing that drops `prompt` (`failed`, `sender's
-/// authorization narrowed`) and a route change (`failed`, `route
-/// changed`), each on a host of its own. A revoke at the moment of dispatch
+/// (`withdrawn by the host`) and the task Cancelled, `sender removed`, never
+/// written, never retried: the Station's revoke, an R9 removal of the sender
+/// (the phone) and a narrowing that drops `prompt`, each on a host of its
+/// own. A revoke at the moment of dispatch
 /// (the queued task's dispatch held while the record commits) cancels the
 /// task before any attempt: none is ever made. (A revoke landing after the
 /// attempt reached `executing`, where the task runs, is
@@ -3029,14 +2434,8 @@ fn revoke_at_dispatch_and_while_accepted_never_both() {
         Revoke,
         Removal,
         Narrowing,
-        RouteChange,
     }
-    for event in [
-        Event::Revoke,
-        Event::Removal,
-        Event::Narrowing,
-        Event::RouteChange,
-    ] {
+    for event in [Event::Revoke, Event::Removal, Event::Narrowing] {
         let mut rig = Rig::prepared(4 * HOUR, false);
         rig.with_station();
         rig.faults = true;
@@ -3053,61 +2452,25 @@ fn revoke_at_dispatch_and_while_accepted_never_both() {
             _ => &mut svc,
         };
         let attempt = accepted_behind_the_macs_turn(&rig, &mut r, &mut mac, sender, &launch, &t);
-        let (state, detail) = match event {
-            Event::Revoke => {
-                control(
-                    &rig,
-                    ControlAction::Revoke {
-                        interrupt_running: false,
-                    },
-                );
-                ("cancelled", REVOKED)
-            }
+        match event {
+            Event::Revoke => control(
+                &rig,
+                ControlAction::Revoke {
+                    interrupt_running: false,
+                },
+            ),
             Event::Removal => {
                 let removal = rig.log.remove(PHONE);
                 mac.carry(&mut r, &[removal]);
-                ("cancelled", REVOKED)
             }
             Event::Narrowing => {
                 let narrower =
                     ServiceScope::new([HOST]).ops(["launch", "message", "notify", "view"]);
                 let narrowing = rig.log.narrow_service(SVC, &narrower, None);
                 mac.carry(&mut r, &[narrowing]);
-                ("failed", "sender's authorization narrowed")
             }
-            Event::RouteChange => {
-                let file = rig.sandbox.config().join("runtime.toml");
-                let toml = std::fs::read_to_string(&file).unwrap();
-                let route = "revision = 1\nprofile_id = \"backend\"";
-                assert_eq!(toml.matches(route).count(), 1, "{toml}");
-                replace(
-                    &file,
-                    &toml.replace(route, "revision = 2\nprofile_id = \"backend\""),
-                );
-                // A change is the runtime's once it loaded the file (at most
-                // a second on): a task naming the new revision is accepted
-                // then. (Its turn would otherwise end first, a start the
-                // change didn't precede: never both still, but not this
-                // case.)
-                let deadline = Instant::now() + WAIT;
-                loop {
-                    let probe = task(IDS, &launch, "ROUTE_PROBE", HOUR);
-                    let mut data = enqueue_data(IDS, &probe);
-                    data["route_revision"] = json!(2);
-                    let reply = phone.request(&mut r, data);
-                    if reply["result"]["work"].is_object() {
-                        break;
-                    }
-                    assert!(
-                        Instant::now() < deadline,
-                        "the new route never loaded: {reply}"
-                    );
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-                ("failed", "route changed")
-            }
-        };
-        withdrawn_never_run(&rig, &t, &attempt, state, detail);
+        }
+        withdrawn_never_run(&rig, &t, &attempt);
         drop((r, svc, mac, phone));
     }
 
@@ -3125,257 +2488,18 @@ fn revoke_at_dispatch_and_while_accepted_never_both() {
     private(&hold_host_work, "");
     two_passes(&rig);
     let t = task(IDS, &launch, "REVOKED_AT_DISPATCH", HOUR);
-    assert_eq!(enqueue(&mut svc, &mut r, &t)["state"], "queued");
+    assert_eq!(enqueue(&mut svc, &mut r, &t)["status"], "delivered");
     control(
         &rig,
         ControlAction::Revoke {
             interrupt_running: false,
         },
     );
-    wait_stored(&rig, &t["task_id"], "cancelled", REVOKED);
+    wait_stored(&rig, &t["task_id"], "cancelled", REMOVED);
     std::fs::remove_file(&hold_host_work).unwrap();
     work_passes(&rig, 3);
-    assert_eq!(stored(&rig, &t["task_id"])["state"], "cancelled");
+    assert_eq!(stored(&rig, &t["task_id"])["reason"], REMOVED);
     never_ran(&rig, &t["task_id"], "REVOKED_AT_DISPATCH");
-}
-
-/// `dev`'s `work_resolve` of task `tid`: the reply.
-fn resolve(dev: &mut Dev, r: &mut Router, tid: &Value, resolution: Value) -> Value {
-    dev.request(
-        r,
-        json!({"op":"work_resolve","host":host(),"task_id":tid,"resolution":resolution}),
-    )
-}
-
-/// The owner's `atem task list --unknown`: its lines.
-fn unknown_tasks(rig: &Rig) -> Vec<String> {
-    let listed = owner(rig, &["task", "list", "--unknown"]);
-    listed.lines().map(str::to_string).collect()
-}
-
-/// `n` unresolved outcomes of `sender` recorded in the host's store (their
-/// alerts: what the capacity limits count), on session `sid`. One
-/// transaction: the runtime writes this database at every pass, waiting at
-/// most SQLite's 5 s busy timeout for its lock; `n` commits back to back
-/// (each an fsync) can keep it out longer on a loaded machine, and the
-/// runtime then stops hosting (a receipt-database fault).
-fn unresolved_outcomes(rig: &Rig, sender: &str, sid: &str, n: u32) {
-    let mut db = host_db(rig);
-    // Immediate: the write lock first (waiting), never a read upgraded.
-    let db = db
-        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        .unwrap();
-    let base: i64 = db
-        .query_row("SELECT coalesce(max(seq),0) FROM alerts", [], |r| r.get(0))
-        .unwrap();
-    for k in 0..n {
-        db.execute(
-            "INSERT INTO alerts(alert_id,seq,task_id,session_id,sender,reason,created_ms)
-            VALUES(?1,?2,?3,?4,?5,'agent exited',?6)",
-            rusqlite::params![
-                uuid(),
-                base + 1_000_000 + i64::from(k),
-                uuid(),
-                sid,
-                sender,
-                r9log::host_now().wall_ms as i64
-            ],
-        )
-        .unwrap();
-    }
-    db.commit().unwrap();
-}
-
-/// A task of the phone's on a session of its own whose agent exits in its
-/// turn: `outcome_unknown`, `agent exited`. The session's launch.
-fn an_unknown_outcome(
-    rig: &Rig,
-    r: &mut Router,
-    svc: &mut Dev,
-    phone: &mut Dev,
-    prompt: &str,
-) -> (Value, Value) {
-    let launch = svc.session(r, rig);
-    let t = task(IDS, &launch, prompt, HOUR);
-    enqueue(phone, r, &t);
-    in_turn(rig, &t["task_id"], prompt);
-    private(&rig.fake.join("exit"), "");
-    wait_stored(rig, &t["task_id"], "outcome_unknown", "agent exited");
-    std::fs::remove_file(rig.fake.join("exit")).unwrap();
-    (t, launch)
-}
-
-/// VII.A test 13, Atem's side (design I.4.6; host-work-v1 §11.2, §11.3,
-/// §11.6 "Unknown outcomes" and "Capacity"): an unknown outcome raises an
-/// alert the owner lists (`atem task list --unknown`: the task, its sender
-/// and reason);
-/// "Mark failed" (the owner's `work_resolve`, `failed`) and "Mark done"
-/// (the sender's, `done` with a snapshot) resolve one each, ending its
-/// alert. With 64 unresolved from the phone (one real, the rest recorded in
-/// the store), the phone's requests that would make a task are refused
-/// `busy`, `too many unresolved outcomes`, storing nothing (`work_enqueue`,
-/// and `message_publish` to an agent), while the service's go on; with 256
-/// on the host every remote sender's are, and a local agent's message is
-/// still accepted. The owner resolving the real one lets both senders in.
-#[test]
-#[cfg_attr(
-    not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
-)]
-fn unresolved_limits_refuse_new_tasks() {
-    const TOO_MANY: &str = "too many unresolved outcomes";
-    let mut rig = Rig::prepared(4 * HOUR, true);
-    rig.with_station();
-    rig.start();
-    let mut r = Router::new(&rig.astation);
-    rig.station_online(false);
-    let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
-    let mut phone = Dev::new(&mut r, IDS, &rig.log, PHONE, false);
-    let mut mac = Dev::new(&mut r, IDS, &rig.log, MAC, false);
-    let phone_name = format!("member:{PHONE}");
-
-    // An unknown outcome: alerted; the owner marks it failed.
-    let (first, _) = an_unknown_outcome(&rig, &mut r, &mut svc, &mut phone, "UNKNOWN_FIRST");
-    let alerts = unknown_tasks(&rig);
-    assert_eq!(alerts.len(), 1, "{alerts:?}");
-    for text in [
-        first["task_id"].as_str().unwrap(),
-        phone_name.as_str(),
-        "agent exited",
-    ] {
-        assert!(alerts[0].contains(text), "{text}: {alerts:?}");
-    }
-    let failed = resolve(
-        &mut mac,
-        &mut r,
-        &first["task_id"],
-        json!({"kind":"failed","detail":"agent exited"}),
-    );
-    let work = &failed["result"]["work"];
-    assert_eq!(
-        (&work["state"], &work["resolved"]["by"]),
-        (&json!("failed"), &json!(format!("member:{MAC}"))),
-        "{failed}"
-    );
-    assert!(unknown_tasks(&rig).is_empty());
-    // Another: its sender marks it done.
-    let (second, _) = an_unknown_outcome(&rig, &mut r, &mut svc, &mut phone, "UNKNOWN_SECOND");
-    assert_eq!(unknown_tasks(&rig).len(), 1);
-    let text = "Checked by hand: it landed.";
-    let snapshot = json!({"kind":"vault","id":"v-done:1","version":1,"text":text,
-        "digest":atem_client::session::host_work::digest(text.as_bytes())});
-    let done = resolve(
-        &mut phone,
-        &mut r,
-        &second["task_id"],
-        json!({"kind":"done","result":snapshot}),
-    );
-    let work = &done["result"]["work"];
-    assert_eq!(
-        (&work["state"], &work["resolved"]["by"]),
-        (&json!("completed"), &json!(phone_name)),
-        "{done}"
-    );
-    assert!(unknown_tasks(&rig).is_empty());
-
-    // A third, left unresolved, and 63 more of the phone's: 64.
-    let (third, _) = an_unknown_outcome(&rig, &mut r, &mut svc, &mut phone, "UNKNOWN_THIRD");
-    let open = svc.session(&mut r, &rig);
-    let sid = open["session_id"].as_str().unwrap().to_string();
-    unresolved_outcomes(&rig, &phone_name, &sid, 63);
-    let stored_before = stored_tasks(&rig);
-    let refused = phone.request(
-        &mut r,
-        enqueue_data(IDS, &task(IDS, &open, "PHONE_OVER_ITS_LIMIT", HOUR)),
-    );
-    assert_eq!(
-        (&refused["code"], &refused["detail"]),
-        (&json!("busy"), &json!(TOO_MANY)),
-        "{refused}"
-    );
-    let mut target = IDS.json();
-    target["session_id"] = open["session_id"].clone();
-    target["process_gen"] = open["process_gen"].clone();
-    let now = r9log::host_now().wall_ms;
-    let message = json!({"message_id":uuid(),"workflow_id":uuid(),"sender":phone_name,
-        "created_at":now,"expires_at":now + HOUR,"text":"PHONE_MESSAGE_OVER_ITS_LIMIT",
-        "context":[],"recipients":[{"recipient_id":uuid(),"host":host(),
-            "destination":{"kind":"agent","route_id":"backend","route_revision":1,
-                "target":target}}]});
-    let refused = phone.request(
-        &mut r,
-        json!({"op":"message_publish","host":host(),"message":message}),
-    );
-    assert_eq!(
-        (&refused["code"], &refused["detail"]),
-        (&json!("busy"), &json!(TOO_MANY)),
-        "{refused}"
-    );
-    assert_eq!(stored_tasks(&rig), stored_before, "nothing stored");
-    // Another sender's go on.
-    let by_svc = task(IDS, &open, "SERVICE_UNDER_THE_LIMIT", HOUR);
-    enqueue(&mut svc, &mut r, &by_svc);
-    in_turn(&rig, &by_svc["task_id"], "SERVICE_UNDER_THE_LIMIT");
-    complete_turn(&rig, &by_svc["task_id"]);
-
-    // 256 on the host: every remote sender's refused; a local one isn't.
-    unresolved_outcomes(&rig, "service:svc-other", &sid, 256 - 64);
-    for (dev, prompt) in [
-        (&mut svc, "SERVICE_OVER_THE_HOSTS_LIMIT"),
-        (&mut phone, "PHONE_OVER_THE_HOSTS_LIMIT"),
-    ] {
-        let refused = dev.request(&mut r, enqueue_data(IDS, &task(IDS, &open, prompt, HOUR)));
-        assert_eq!(
-            (&refused["code"], &refused["detail"]),
-            (&json!("busy"), &json!(TOO_MANY)),
-            "{prompt}: {refused}"
-        );
-    }
-    let other = local_session(&rig, "other");
-    let sent = agent_run(
-        &other,
-        1,
-        &[
-            "message",
-            "send",
-            "--to",
-            "tag:peer",
-            "LOCAL_OVER_THE_HOSTS_LIMIT",
-        ],
-    );
-    assert_eq!(sent["code"], 0, "{sent}");
-    within("the local task's prompt", || {
-        input(&rig).contains("LOCAL_OVER_THE_HOSTS_LIMIT")
-    });
-
-    // The owner resolves the real one: 63 of the phone's, 255 on the host.
-    let failed = resolve(
-        &mut mac,
-        &mut r,
-        &third["task_id"],
-        json!({"kind":"failed","detail":"checked by the owner"}),
-    );
-    assert_eq!(failed["result"]["work"]["state"], "failed", "{failed}");
-    let local = local_tasks(&rig);
-    complete_turn(&rig, &local[0]["task"]["task_id"]);
-    for (dev, prompt) in [
-        (&mut phone, "PHONE_UNDER_ITS_LIMIT_AGAIN"),
-        (&mut svc, "SERVICE_UNDER_THE_HOSTS_LIMIT_AGAIN"),
-    ] {
-        let t = task(IDS, &open, prompt, HOUR);
-        assert_eq!(enqueue(dev, &mut r, &t)["state"], "queued");
-        in_turn(&rig, &t["task_id"], prompt);
-        complete_turn(&rig, &t["task_id"]);
-    }
-    let text = input(&rig);
-    for prompt in [
-        "PHONE_OVER_ITS_LIMIT",
-        "PHONE_MESSAGE_OVER_ITS_LIMIT",
-        "SERVICE_OVER_THE_HOSTS_LIMIT",
-        "PHONE_OVER_THE_HOSTS_LIMIT",
-    ] {
-        assert!(!text.contains(prompt), "{prompt} ran");
-    }
 }
 
 /// The tasks the host's store holds.
@@ -3434,8 +2558,8 @@ fn launch_then_hold(rig: &Rig, svc: &mut Dev, r: &mut Router) -> (String, String
 }
 
 /// The launch `rid` ended `failed` with `detail` (runtime.log), never
-/// `outcome_unknown`, nothing spawned, no alert raised (read from the
-/// store: its sender's channel may be fenced by then).
+/// `outcome_unknown`, nothing spawned (read from the store: its sender's
+/// channel may be fenced by then).
 #[track_caller]
 fn launch_failed(rig: &Rig, rid: &str, sid: &str, detail: &str) {
     within("the launch failed", || {
@@ -3452,12 +2576,6 @@ fn launch_failed(rig: &Rig, rid: &str, sid: &str, detail: &str) {
         rig,
         &format!("launch {rid} failed before its spawn: {detail}"),
     );
-    // No alert (design I.4.3, "Launches"; review M5): the host's alerts
-    // hold none.
-    let alerts: i64 = host_db(rig)
-        .query_row("SELECT count(*) FROM alerts", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(alerts, 0, "an alert for a failed launch");
 }
 
 /// VII.A test 19 (design I.4.3, "Launches"; host-work-v1 §11.6,
@@ -3471,7 +2589,7 @@ fn launch_failed(rig: &Rig, rid: &str, sid: &str, detail: &str) {
 /// can't clear ends it `failed` at once, never `outcome_unknown`, nothing
 /// spawned: the Station's revoke of a waiting launch (`sender revoked`),
 /// and, on another host, a frozen device list (`sender's authority
-/// changed`). (A receipt-database fault keeps v1's fence: see the report.)
+/// changed`). (A receipt-database fault fences it: hosting §5.)
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -3570,7 +2688,7 @@ fn launch_at_the_spawn_boundary_waits_for_hold_gap_and_deferral_and_fails_on_rev
             interrupt_running: false,
         },
     );
-    launch_failed(&rig, &rid, &sid, REVOKED);
+    launch_failed(&rig, &rid, &sid, "sender revoked");
     drop((r, svc, mac));
 
     // Another host: the device list frozen under a waiting launch.
@@ -3608,17 +2726,16 @@ fn carried_line(rig: &Rig) -> String {
 }
 
 /// VII.A test 21 (design I.5.5 "A task with a live attempt", I.5.6;
-/// host-work-v1 §11.1, "The effects on tasks, as built in step 4"): the
+/// host-work-v1 §11.1, "The effects on tasks"): the
 /// service's attempt waits `accepted` behind the Mac's turn; host-work's
 /// scheduling is held, and the Mac's turn ends, so the session host starts
 /// the attempt (its start check passes): `executing`, its turn running,
 /// before host-work saw it start. Then the Station's revoke lands: the
 /// record's transaction finds the attempt live and settles nothing; its
 /// withdrawal, asked after the commit, finds it started, so the task runs.
-/// Polled throughout, the task never shows `cancelled` while its turn
-/// runs: it ends `completed` from its turn's end (designs/task-results.md
-/// §1.4), on the one attempt, which started; its prompt written once, no
-/// interrupt.
+/// Polled throughout, the task never shows Cancelled while its turn runs: it
+/// is Completed at its turn's end, on the one attempt, which started; its
+/// prompt written once, no interrupt.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -3638,7 +2755,7 @@ fn a_record_against_a_live_attempt() {
     let t = task(IDS, &launch, "REVOKED_AS_IT_STARTS", HOUR);
     let tid = t["task_id"].clone();
     let attempt = accepted_behind_the_macs_turn(&rig, &mut r, &mut mac, &mut svc, &launch, &t);
-    // Every state the store shows from now on.
+    // Every status the store shows from now on.
     let seen = Arc::new(Mutex::new(Vec::<String>::new()));
     let stop = Arc::new(AtomicBool::new(false));
     let poll = {
@@ -3646,18 +2763,17 @@ fn a_record_against_a_live_attempt() {
         let db = rig.sandbox.config().join("runtime/host-work.sqlite");
         let id = tid.as_str().unwrap().to_string();
         std::thread::spawn(move || {
-            let db = rusqlite::Connection::open(db).unwrap();
-            db.busy_timeout(Duration::from_secs(5)).unwrap();
-            // One sample after the stop is seen, so the last state the
+            let db = support::open_store(&db).unwrap();
+            // One sample after the stop is seen, so the last status the
             // test waited for is always among them.
             loop {
                 let stopping = stop.load(Ordering::SeqCst);
-                let state: String = db
-                    .query_row("SELECT state FROM work WHERE id=?1", [&id], |r| r.get(0))
+                let status: String = db
+                    .query_row("SELECT status FROM work WHERE id=?1", [&id], |r| r.get(0))
                     .unwrap();
                 let mut seen = seen.lock().unwrap();
-                if seen.last() != Some(&state) {
-                    seen.push(state);
+                if seen.last() != Some(&status) {
+                    seen.push(status);
                 }
                 drop(seen);
                 if stopping {
@@ -3683,10 +2799,10 @@ fn a_record_against_a_live_attempt() {
         },
     );
     two_passes(&rig);
-    assert_eq!(stored(&rig, &tid)["state"], "submitted");
+    assert_eq!(stored(&rig, &tid)["status"], "delivered");
     assert_eq!(ends(&rig, &tid), [None]);
     std::fs::remove_file(&hold_host_work).unwrap();
-    wait_stored(&rig, &tid, "submitted", "in the agent's turn");
+    wait_stored(&rig, &tid, "working", "");
     complete_turn(&rig, &tid);
     stop.store(true, Ordering::SeqCst);
     poll.join().unwrap();
@@ -3897,19 +3013,18 @@ fn hint_id_of(rig: &Rig, tid: &Value) -> Option<String> {
         .unwrap()
 }
 
-/// What the phone opens of `hint`: the task, its state and detail.
+/// What the phone opens of `hint`: the task, its status and reason.
 fn opened(rig: &Rig, hint: &atem_client::push::TaskHint) -> atem_client::push::TaskPlain {
     hint.open(&rig.log.keys, &r9log::enc(PHONE), PHONE)
         .expect("the phone opens its hint")
 }
 
-/// Designs/offline-tasks.md §4.4 (row 9; `host.task_hints`, with
-/// `host.delegated`), in the real runtime: the welcome lists
-/// `host.task_hints`;
+/// Designs/messages-and-tasks.md §7 (`host.task_hints`), in the real
+/// runtime: the welcome lists `host.task_hints`;
 /// the phone's task gets a `hint_id` (never its task id), and the phone,
-/// its sender, alone gets a sealed `task_status` hint at the admission (its
-/// state not settled) and one at the settling (`completed`, a later
-/// `created_at`, the same `hint_id`), nothing of the task in clear. Each is
+/// its sender, alone gets a sealed `task_status` hint when it is Delivered
+/// and one when it is Completed (a later `created_at`, the same `hint_id`),
+/// nothing of the task in clear. Each is
 /// resent with the same bytes as the host clock passes 10 s, until the relay
 /// acknowledges it; then never again.
 #[test]
@@ -3918,7 +3033,7 @@ fn opened(rig: &Rig, hint: &atem_client::push::TaskHint) -> atem_client::push::T
     ignore = "needs the debug ATEM_TEST_HOST_CLOCK hook"
 )]
 fn a_natives_task_hints_its_sender_until_the_relay_acknowledges() {
-    use atem_client::session::host_work::{TASK_HINTS_FEATURE, WorkState};
+    use atem_client::session::{host_work::TASK_HINTS_FEATURE, items::Status};
     let mut rig = Rig::prepared(4 * HOUR, false);
     rig.with_station();
     rig.with_clock();
@@ -3937,7 +3052,7 @@ fn a_natives_task_hints_its_sender_until_the_relay_acknowledges() {
             .any(|f| f == TASK_HINTS_FEATURE)
     );
     let t = task(IDS, &launch, "TASK_HINTED", HOUR);
-    assert_eq!(enqueue(&mut phone, &mut r, &t)["state"], "queued");
+    assert_eq!(enqueue(&mut phone, &mut r, &t)["status"], "delivered");
     let hint_id = hint_id_of(&rig, &t["task_id"]).expect("its hint_id");
     assert_ne!(hint_id.as_str(), t["task_id"].as_str().unwrap());
     // The admission's hint.
@@ -3947,7 +3062,7 @@ fn a_natives_task_hints_its_sender_until_the_relay_acknowledges() {
     assert_eq!(admitted.key().hint_id, hint_id);
     let plain = opened(&rig, &admitted);
     assert_eq!(plain.task_id, t["task_id"].as_str().unwrap());
-    assert!(!plain.state.terminal(), "{plain:?}");
+    assert_eq!(plain.status, Status::Delivered);
     assert!(admitted.open(&rig.log.keys, &r9log::enc(MAC), MAC).is_err());
     // Not acknowledged: the same bytes again, 10 s on.
     rig.clock().advance(10_000);
@@ -3961,7 +3076,7 @@ fn a_natives_task_hints_its_sender_until_the_relay_acknowledges() {
         task_hints_within(&mut r, &rig, Duration::from_secs(2)).is_none(),
         "acknowledged: never again"
     );
-    // Its turn ends: the settling's hint.
+    // Its turn ends: its Completed's hint.
     in_turn(&rig, &t["task_id"], "TASK_HINTED");
     complete_turn(&rig, &t["task_id"]);
     let (bytes, settled) = next_task_hint(&mut r, &rig);
@@ -3969,8 +3084,7 @@ fn a_natives_task_hints_its_sender_until_the_relay_acknowledges() {
     assert_eq!(settled.key(), admitted.key());
     assert!(settled.created_at() > admitted.created_at());
     let plain = opened(&rig, &settled);
-    assert_eq!(plain.state, WorkState::Completed);
-    assert_eq!(plain.detail, stored(&rig, &t["task_id"])["detail"]);
+    assert_eq!((plain.status, plain.reason), (Status::Completed, None));
     rig.clock().advance(10_000);
     assert_eq!(within_bytes(&mut r, &rig, &bytes), bytes);
     r.send_raw(atem_client::push::push_ack(&[settled.identity()]).to_string());

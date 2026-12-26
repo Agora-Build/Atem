@@ -32,12 +32,12 @@ use atem_client::host_mail::reference::{
 };
 use atem_client::host_mail::reference::{MailboxKind, RESERVED_OBJECT_BYTES, native_mailbox_id};
 use atem_client::host_mail::{
-    EnvelopePlain, HostRef, MailFields, NativeFields, NativePlain, NativeSenders, ResultPlain,
+    EnvelopePlain, HostRef, MailFields, MailItem, NativeFields, NativePlain, NativeSenders,
     object_hash, seal_envelope_with_ikm, seal_native_envelope_with_ikm, seal_result_with_ikm,
 };
 use atem_client::keys::enc_kid;
 use atem_client::membership::Head;
-use atem_client::session::host_work::{ContextKind, ContextSnapshot, digest};
+use atem_client::session::items::{Kind, Reason, Receipt, Status};
 use atem_client::{KeyId, KeyProvider, SignedObject, SoftwareKeys};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -397,19 +397,22 @@ fn make(keys: &Keys, spec: &Spec) -> SignedObject {
         created_at: T0,
         expires_at: T0 + HOUR,
         signed_at_head: head(),
+        item: (spec.label != "r1").then(|| MailItem {
+            kind: Kind::Task,
+            project_id: uuid4("project"),
+        }),
     };
     (spec.edit)(&mut fields);
     let signer = KeyId::new(spec.from);
     let ikm = derived(&format!("seal {}", spec.seal));
     if spec.label == "r1" {
-        let plain = ResultPlain::Refusal {
-            object_id: uuid4("id o1"),
-            refused: "invalid_request".into(),
-        };
-        seal_result_with_ikm(&keys.provider, &signer, &fields, &plain, &enc_pub, &ikm)
+        let reason = Some(Reason::NotAccepted);
+        let receipt =
+            Receipt::new(&uuid4("id o1"), Status::Cancelled, reason, T0, 1, None).unwrap();
+        seal_result_with_ikm(&keys.provider, &signer, &fields, &receipt, &enc_pub, &ikm)
     } else {
         let plain = EnvelopePlain::Cancel {
-            task_id: uuid4(&format!("task {}", spec.seal)),
+            id: uuid4(&format!("task {}", spec.seal)),
         };
         seal_envelope_with_ikm(&keys.provider, &signer, &fields, &plain, &enc_pub, &ikm)
     }
@@ -487,17 +490,17 @@ impl Objects {
 
 // ------------------------------------------------- natives' objects
 
-/// A native's object to `to`: a complete whose snapshot is `text_len`
-/// bytes (a small one is a stop's size, at most 4 KiB as received; a large
-/// one a task's, over it), body id `uuid4("id " + id)`, sealed from
-/// `derived("seal " + seal)`, `edit` applied to its fields.
+/// A native's object to `to`: `len` bytes sealed (the Station reads the body
+/// only; a small one is a stop's size, at most 4 KiB as received), body id
+/// `uuid4("id " + id)`, sealed from `derived("seal " + seal)`, `edit`
+/// applied to its fields.
 fn native_object(
     keys: &Keys,
     from: &str,
     to: (&str, u64),
     id: &str,
     seal: &str,
-    text_len: usize,
+    len: usize,
     edit: impl FnOnce(&mut NativeFields),
 ) -> SignedObject {
     let enc_name = if to.0 == "host-a" {
@@ -521,55 +524,28 @@ fn native_object(
         signed_at_head: head(),
     };
     edit(&mut fields);
-    let text = "a".repeat(text_len);
-    let plain = NativePlain::Complete {
-        task_id: uuid4(&format!("task {seal}")),
-        result: ContextSnapshot {
-            kind: ContextKind::Memory,
-            id: "ctx".into(),
-            version: 1,
-            digest: digest(text.as_bytes()),
-            text,
-        },
-    };
-    let ikm = derived(&format!("seal {seal}"));
-    // The times no builder writes are sealed raw (the Station reads the
-    // body only).
-    let lifetime = fields.expires_at.saturating_sub(fields.created_at);
-    if fields.expires_at <= fields.created_at || lifetime > MAX_LIFETIME_MS {
-        let info = atem_client::host_mail::native_seal_info(&fields);
-        let sealed = atem_client::hpke::seal_with_ikm(
-            enc_pub.as_32().unwrap(),
-            &info,
-            b"",
-            &plain.to_bytes().unwrap(),
-            &ikm,
-        )
-        .unwrap();
-        let body = atem_client::host_mail::NativeBody {
-            fields,
-            sealed_hash: sealed.hash(),
-        };
-        return SignedObject::sign(&keys.provider, &KeyId::new(from), body.to_value())
-            .unwrap()
-            .with_sealed(atem_client::signed::SealedPart {
-                enc: sealed.enc.to_vec(),
-                ct: sealed.ct,
-            });
-    }
-    seal_native_envelope_with_ikm(
-        &keys.provider,
-        &KeyId::new(from),
-        &fields,
-        &plain,
-        &enc_pub,
-        &ikm,
+    let sealed = atem_client::hpke::seal_with_ikm(
+        enc_pub.as_32().unwrap(),
+        &atem_client::host_mail::native_seal_info(&fields),
+        b"",
+        "a".repeat(len).as_bytes(),
+        &derived(&format!("seal {seal}")),
     )
-    .unwrap()
+    .unwrap();
+    let body = atem_client::host_mail::NativeBody {
+        fields,
+        sealed_hash: sealed.hash(),
+    };
+    SignedObject::sign(&keys.provider, &KeyId::new(from), body.to_value())
+        .unwrap()
+        .with_sealed(atem_client::signed::SealedPart {
+            enc: sealed.enc.to_vec(),
+            ct: sealed.ct,
+        })
 }
 
-/// A small stop's snapshot.
-const SMALL_TEXT: usize = 10;
+/// What a small object seals.
+const SMALL_TEXT: usize = 80;
 /// How many tasks to each host the reserve scenarios use.
 const LARGE_TO_B: usize = 16;
 const LARGE_TO_A: usize = 8;
@@ -579,7 +555,7 @@ const LARGE_TO_A: usize = 8;
 /// object, as a put carries it, is over 4 KiB (review of row 2).
 fn native_task(keys: &Keys, from: &str, to: (&str, u64), id: &str, seal: &str) -> SignedObject {
     use atem_client::session::host_work::WorkTask;
-    use atem_client::session::wire::Target;
+    use atem_client::session::items::{Aim, Target};
     let enc_name = if to.0 == "host-a" {
         "host-a-enc-1"
     } else {
@@ -605,21 +581,21 @@ fn native_task(keys: &Keys, from: &str, to: (&str, u64), id: &str, seal: &str) -
         task: WorkTask {
             task_id: uuid4(&format!("task {seal}")),
             workflow_id: uuid4(&format!("workflow {seal}")),
-            target: Target {
-                account_id: host.account_id.clone(),
-                atem_device_id: host.atem_device_id.clone(),
-                host_trust_gen: host.host_trust_gen,
-                session_id: "ses-ab23cd45ef67".into(),
-                process_gen: uuid4("process"),
-            },
+            target: Target::new(
+                host.clone(),
+                Aim::Session {
+                    session_id: "ses-ab23cd45ef67".into(),
+                    process_gen: uuid4("process"),
+                },
+            )
+            .unwrap(),
             expires_at: fields.expires_at,
             prompt: "Fix the failing test".into(),
             context: vec![],
             attachments: vec![],
+            mark: None,
         },
         host,
-        route_id: "direct".into(),
-        route_revision: 1,
     };
     seal_native_envelope_with_ikm(
         &keys.provider,
@@ -632,8 +608,8 @@ fn native_task(keys: &Keys, from: &str, to: (&str, u64), id: &str, seal: &str) -
     .unwrap()
 }
 
-/// A stop (a complete) from dev-phone to host-b of exactly `bytes` as a put
-/// carries it: its snapshot's length and the head it names (the Station
+/// A small object from dev-phone to host-b of exactly `bytes` as a put
+/// carries it: its plaintext's length and the head it names (the Station
 /// reads neither) chosen by the size's arithmetic, then sealed once.
 fn stop_of(keys: &Keys, label: &str, bytes: u64) -> SignedObject {
     let b64 = |n: u64| (4 * n).div_ceil(3);
@@ -777,13 +753,13 @@ fn native_objects(keys: &Keys) -> Vec<(String, String, SignedObject, String)> {
     }
     add(
         "stop_4096",
-        "a stop (a complete) from dev-phone to host-b of exactly 4,096 bytes as received: at most 4 KiB",
+        "an object from dev-phone to host-b of exactly 4,096 bytes as received: at most 4 KiB",
         stop_of(keys, "stop 4096", RESERVED_OBJECT_BYTES),
         "dev-phone",
     );
     add(
         "stop_4097",
-        "a stop (a complete) from dev-phone to host-b of exactly 4,097 bytes as received: one byte over the line, large whatever it carries",
+        "an object from dev-phone to host-b of exactly 4,097 bytes as received: one byte over the line, large whatever it carries",
         stop_of(keys, "stop 4097", RESERVED_OBJECT_BYTES + 1),
         "dev-phone",
     );
@@ -862,17 +838,31 @@ fn calls(objects: &Objects) -> Vec<Value> {
             put.to_json().unwrap(),
         ));
     }
-    let stored = MailboxStored {
-        request_id: R1.into(),
-        id: id("o1"),
-    };
-    out.push(call_case(
-        "mailbox_stored",
-        "to_host",
-        "the put is durably stored in host-b's mailbox (also the answer to a put of the same object, already stored)",
-        json!({"request_id": R1, "id": id("o1")}),
-        stored.to_json().unwrap(),
-    ));
+    for (name, online, note) in [
+        (
+            "mailbox_stored",
+            true,
+            "the put is durably stored in host-b's mailbox (also the answer to a put of the same object, already stored); host-b has a link to the Station now",
+        ),
+        (
+            "mailbox_stored_recipient_offline",
+            false,
+            "the same while host-b has none: the sender shows it Relayed, `host-b is offline`",
+        ),
+    ] {
+        let stored = MailboxStored {
+            request_id: R1.into(),
+            id: id("o1"),
+            online,
+        };
+        out.push(call_case(
+            name,
+            "to_host",
+            note,
+            json!({"request_id": R1, "id": id("o1"), "online": online}),
+            stored.to_json().unwrap(),
+        ));
+    }
     for code in PutRefusal::ALL {
         let refused = MailboxPutRefused {
             request_id: R1.into(),
@@ -1010,6 +1000,7 @@ fn build(op: &str, f: &Value) -> Value {
         "mailbox_stored" => MailboxStored {
             request_id: s(f, "request_id").into(),
             id: s(f, "id").into(),
+            online: f["online"].as_bool().unwrap(),
         }
         .to_json(),
         "mailbox_put_refused" => MailboxPutRefused {
@@ -1082,7 +1073,9 @@ fn describe_to_station(m: &MailboxToStation) -> Value {
 
 fn describe_to_host(m: &MailboxToHost) -> Value {
     match m {
-        MailboxToHost::Stored(a) => json!({"request_id": a.request_id, "id": a.id}),
+        MailboxToHost::Stored(a) => {
+            json!({"request_id": a.request_id, "id": a.id, "online": a.online})
+        }
         MailboxToHost::PutRefused(a) => {
             json!({"request_id": a.request_id, "id": a.id, "code": a.code.code()})
         }
@@ -1435,6 +1428,22 @@ fn invalid(objects: &Objects, calls: &[Value]) -> Vec<Value> {
         ho,
         "malformed",
         changed(stored, &|w| w["id"] = json!(v5)),
+    );
+    add(
+        "stored_online_missing",
+        stored,
+        ho,
+        "malformed",
+        changed(stored, &|w| {
+            w.as_object_mut().unwrap().remove("online");
+        }),
+    );
+    add(
+        "stored_online_not_a_bool",
+        stored,
+        ho,
+        "malformed",
+        changed(stored, &|w| w["online"] = json!(1)),
     );
     add(
         "stored_read_by_the_station",
@@ -2394,6 +2403,11 @@ impl<'a> Scenario<'a> {
         self.push(event, note);
     }
 
+    fn links(&mut self, online: &[&str], note: &str) {
+        self.m = self.m.links_moved(online.iter().map(|h| (*h).to_owned()));
+        self.push(json!({"event": "links", "online": online}), note);
+    }
+
     fn tick(&mut self, at: u64, note: &str) {
         self.m = self.m.tick(at);
         self.push(json!({"event": "tick", "at": at}), note);
@@ -2570,7 +2584,12 @@ fn scenarios(objects: &Objects) -> Vec<Value> {
         Quotas::default(),
     );
     sc.heads(at(1), B, true, Some(0), "host-b's heads mints its mailbox");
+    sc.links(
+        &["host-a", "host-b"],
+        "host-b has a link: its puts are answered online",
+    );
     sc.put(at(1), A, "o1", stored(1), "");
+    sc.links(&["host-a"], "host-b's link is gone");
     sc.put(
         at(2),
         A,
@@ -3101,6 +3120,7 @@ fn scenarios(objects: &Objects) -> Vec<Value> {
     let answer = MailboxStored {
         request_id: sc.request_id(),
         id: uuid4("id o1"),
+        online: true,
     }
     .to_json()
     .unwrap();
@@ -4005,7 +4025,7 @@ fn put_checks(objects: &Objects) -> Vec<Value> {
 
 // ----------------------------------------------------------------- file
 
-const NOTE: &str = "The mailbox calls of host-work-v1 §11.5 (rules 1 to 11, agreed with Astation 2026-11-16) as the shared core's builders write them and its readers read them, and scenarios run against the Station's reference mailbox (atem_client::host_mail::reference::ReferenceMailbox). `objects`: the mailbox objects the calls carry ({label, note, object, object_hash, bytes}; `bytes` is the object's compact JSON, what a page carries, and what a put that carries it compact is charged), atem-envelope and atem-result objects sealed and signed by host-a, host-b and host-evil with their r9-vectors-keys host keys (the Station reads the body only and never verifies or opens). `object_hash`: known answers of SHA-256(enc([jcs(body), sig, enc, ct])), sig, enc and ct as decoded bytes, over `object_text` (a copy serialized again is the same object). `calls`: every valid message {name, op, direction, note, fields, wire}: `wire` is the exact text (compact, keys in RFC 8785 order, the builders' order), `direction` the reader that reads it (to_station: a host's call; to_host: a Station's answer; the other refuses it as wrong_message), `fields` what it reads as (a page's object as a value). `invalid`: texts a reader refuses {name, op, reader, code, wire}, one fault each, with the code the reader gives: too_large (over `max_message_bytes`, before any parse), not_strict, wrong_message, unknown_field or malformed. `bounds`: texts at and over the bounds (the message's, and an object's `max_served_object_bytes`) as `wire_fill` recipes ({prefix, fill, count, suffix, bytes}: prefix, count times fill, suffix), `accepts` or a `code`. `heads`: the calling host's mailbox head in heads (rule 6), read with the mailbox (`reader: mailbox`, a host whose welcome lists host.senders) or strictly (`reader: strict`, every other host): `accepts.mailbox` (absent: none announced) or a `code`; heads keeps its 256 KiB bound (`max_heads_bytes`). `scenarios`: event sequences against a fresh reference mailbox of the device list (`link.account_id`, `link.genesis_hash`) with the scenario's `quotas` and current `hosts`, seeded with `seed_hex`: each mailbox_id is the first 16 bytes of SHA-256(enc([\"atem-reference-mailbox-id-v1\", seed, account_id, genesis_hash (32 bytes), host_id, u64(host_trust_gen), u64(n)])) as a lowercase UUID v4 (version 4, variant 10), n counting the mailboxes minted for that receiving host from 0 (a Station mints a random one; the seed makes the vectors reproducible). A Station that mints random ids compares them up to a one-to-one renaming, learned from the heads, the answers and the states: every call names an id announced before it, but one that names an id no mailbox ever had (`only_the_mailboxs_own_host_syncs_and_marks_done`), which stays unknown under any renaming. Events: `call` (the bytes `call`, or the `call_fill` recipe, received at `at` ms on the link of `caller`, of `link`'s account, genesis and connection), `heads` (`heads_base` sent to `caller` at `at`, with `host_senders`), `reset` (of a receiving host's mailbox: `new_mailbox`, or `head_back` to a head under the same id), `hosts` (the Station's copy of the device list moved to these current hosts) and `tick` (the clock at `at`). Each call or heads gives `expect` (the outcome: stored or already_stored at a position, put_refused with a code, dropped with why: the reader's code, page with its through, position and reset, done with removed, refused with the refusal's op, heads with the mailbox announced) and `answer` (the exact text sent back; none when dropped). Every event gives `state` after it: dropped calls, and each mailbox minted (receiving host, mailbox_id, head, stored objects: position, sender, id, object_hash, bytes, expires_at). The model's rules (where §11.5 leaves a choice, its \"reference mailbox's readings\", Atem's, for Astation's agreement): every transition first removes each object whose expires_at is at or before its time; a call the reader refuses is dropped and counted, and the shared put reader refuses (too_large) a put whose object, as received, is over `max_served_object_bytes` (524,013 bytes: 512 KiB less a page's own fields with every number at its largest, so that a page carries the object at every position; a page at position 1 could carry up to 524,073 bytes, but the bound is deliberately position-independent: Atem's reading, for Astation's agreement); a put is forbidden unless the caller is a current host at its link's generation, the body's sender host, of the link's account and genesis, and the recipient a current host at the generation it names; expired at or past its expires_at, with expires_at not after created_at, or more than `max_lifetime_ms` after it; then the key (calling host, body id) in the recipient's mailbox: the same object_hash is already_stored (charged nothing), another id_reused; then the quotas per sending host (its objects in every mailbox), receiving host (its mailbox) and account (every mailbox), in objects and in bytes as received (the object's exact text in the put, not the call's own fields; design II.4.3, \"the encoded wire bytes it received\"); then stored at head + 1, which mints the recipient's mailbox if it has none: a refused put mints none, and a page serves the object compact. A sync or done from a caller that isn't a current host at its link's generation (as for a put), or naming anything but the caller's own mailbox, is refused; a page lists the first stored object after `after` and its through is the position before the next stored object, or the head; with `after` past the head it is the reset page; a done removes what is at its position, if anything. A heads with host_senders mints the caller's mailbox if it has none; heads is the Station's announcement, and checks no current host. A reset to a new mailbox mints the next id and loses everything the old one held; head_back loses what was stored after that head and stores the next object after it. Natives' mailboxes (designs/offline-tasks.md §2, agreed with Astation, #120 7689760742, items 1 and 4): `native_objects` are atem-native-envelope objects ({label, note, signed_with, object, object_hash, bytes}) signed by r9-vectors-keys device keys (dev-phone P-256, dev-desk Ed25519, dev-evil, dev-newmac, and svc-discord, a service) and sealed to host-a-enc-1 or host-b-enc-1; small ones are stops (a complete) of at most 4 KiB as received, the big ones tasks as the builder seals them, padded with the fewest spaces that put the object over 4 KiB (review of row 2: the Station tells a task from a stop by size only, so every task's object is over 4 KiB and the reserve stays free for a cancel or an interrupt, and a complete whose result is small (a complete with a large result is over 4 KiB and gets no reserve); Atem's proposal, for Astation's agreement), and stop_4096 and stop_4097 stops of exactly 4,096 and 4,097 bytes as received, either side of the line. Each receiving host has a second mailbox, its native mailbox, with its own ids (`native_mailbox_id_label` in place of the host mailbox's label), positions, quotas and announcement: objects are routed by type, a phone's put of a native's object (`native_put` events: the mailbox_put frame `call` its HTTPS carrier received at `at`, from a caller the Station admitted for this account) to its recipient's native mailbox, a host link's put of one forbidden, a phone's put of anything else forbidden; a put the reader refuses is dropped, no frame (too_large is HTTP 413 there). A phone's put is forbidden unless its object names this account and genesis, its sender is one of the Station's natives (`natives`: current native members holding control, each with its r9-vectors-keys auth key; `natives` events move them) and its signature verifies with that key over enc([\"atem-native-envelope-v1\", jcs(body)]) with its sealed_hash naming enc and ct, and its recipient is a current host at the generation it names; then expired as a host's, or when its created_at is more than 60 s after the Station's clock (no far-future object holds a quota; review of row 2, L2); then the key (device_id, id) in the native mailbox (the same object_hash already_stored, another id_reused); then natives' quotas (a scenario's `native_quotas`, else `native_quotas`: per sending native in every native mailbox, per native mailbox, per account's native mailboxes, apart from host senders'), each keeping a reserve within the limit (`native_reserve`): objects // 16 objects and that many x 4 KiB of bytes that only an object of at most 4 KiB as received may take, so a larger object may use the limit less the reserve and a small one the whole limit (Astation's reserve as its Station computes it, offline-tasks.md §2.3; the arithmetic is Atem's reading, for Astation's confirmation); then stored at head + 1, minting the native mailbox. `heads` events with `native_mail` add the caller's own native mailbox head (`native_mailbox`), minted then, as `host_senders` adds `mailbox`; sync and done name either of the caller's own two mailboxes; `reset` events with `kind: native` reset a native mailbox alone. A state lists `native_mailboxes` once there is one. `heads` cases read with `native_mail` (a host that announced host.native_mail) or `both` take `native_mailbox`; every other reader refuses it. `put_checks`: native_put_check(list, put text, now), the Station's own check on its copy of the device list (log L followed by `chain`, labels of r9-vectors-native-envelope's entries, verified at T0): `expect` passed (device_id, id, recipient), refused with its code, or unread with the reader's code. A `mailbox_sync_refused` or `mailbox_done_refused` may echo the refused call's `mailbox_id` (optional, a lowercase UUID v4, never null: Atem's proposal 1, agreed by Astation, #120 7808168877, sent only toward a host that announced host.native_mail; `calls` has each with and without it); the reference mailbox never echoes it.";
+const NOTE: &str = "The mailbox calls of host-work-v1 §11.5 (rules 1 to 11, agreed with Astation 2026-11-16) as the shared core's builders write them and its readers read them, and scenarios run against the Station's reference mailbox (atem_client::host_mail::reference::ReferenceMailbox). `objects`: the mailbox objects the calls carry ({label, note, object, object_hash, bytes}; `bytes` is the object's compact JSON, what a page carries, and what a put that carries it compact is charged), atem-envelope and atem-result objects sealed and signed by host-a, host-b and host-evil with their r9-vectors-keys host keys (the Station reads the body only and never verifies or opens). `object_hash`: known answers of SHA-256(enc([jcs(body), sig, enc, ct])), sig, enc and ct as decoded bytes, over `object_text` (a copy serialized again is the same object). `calls`: every valid message {name, op, direction, note, fields, wire}: `wire` is the exact text (compact, keys in RFC 8785 order, the builders' order), `direction` the reader that reads it (to_station: a host's call; to_host: a Station's answer; the other refuses it as wrong_message), `fields` what it reads as (a page's object as a value). `invalid`: texts a reader refuses {name, op, reader, code, wire}, one fault each, with the code the reader gives: too_large (over `max_message_bytes`, before any parse), not_strict, wrong_message, unknown_field or malformed. `bounds`: texts at and over the bounds (the message's, and an object's `max_served_object_bytes`) as `wire_fill` recipes ({prefix, fill, count, suffix, bytes}: prefix, count times fill, suffix), `accepts` or a `code`. `heads`: the calling host's mailbox head in heads (rule 6), read with the mailbox (`reader: mailbox`, a host whose welcome lists host.senders) or strictly (`reader: strict`, every other host): `accepts.mailbox` (absent: none announced) or a `code`; heads keeps its 256 KiB bound (`max_heads_bytes`). `scenarios`: event sequences against a fresh reference mailbox of the device list (`link.account_id`, `link.genesis_hash`) with the scenario's `quotas` and current `hosts`, seeded with `seed_hex`: each mailbox_id is the first 16 bytes of SHA-256(enc([\"atem-reference-mailbox-id-v1\", seed, account_id, genesis_hash (32 bytes), host_id, u64(host_trust_gen), u64(n)])) as a lowercase UUID v4 (version 4, variant 10), n counting the mailboxes minted for that receiving host from 0 (a Station mints a random one; the seed makes the vectors reproducible). A Station that mints random ids compares them up to a one-to-one renaming, learned from the heads, the answers and the states: every call names an id announced before it, but one that names an id no mailbox ever had (`only_the_mailboxs_own_host_syncs_and_marks_done`), which stays unknown under any renaming. Events: `call` (the bytes `call`, or the `call_fill` recipe, received at `at` ms on the link of `caller`, of `link`'s account, genesis and connection), `heads` (`heads_base` sent to `caller` at `at`, with `host_senders`), `reset` (of a receiving host's mailbox: `new_mailbox`, or `head_back` to a head under the same id), `hosts` (the Station's copy of the device list moved to these current hosts), `links` (the hosts with a link to the Station now, none at first: a mailbox_stored's `online` says whether its put's recipient is one) and `tick` (the clock at `at`). Each call or heads gives `expect` (the outcome: stored or already_stored at a position, put_refused with a code, dropped with why: the reader's code, page with its through, position and reset, done with removed, refused with the refusal's op, heads with the mailbox announced) and `answer` (the exact text sent back; none when dropped). Every event gives `state` after it: dropped calls, and each mailbox minted (receiving host, mailbox_id, head, stored objects: position, sender, id, object_hash, bytes, expires_at). The model's rules (where §11.5 leaves a choice, its \"reference mailbox's readings\", Atem's, for Astation's agreement): every transition first removes each object whose expires_at is at or before its time; a call the reader refuses is dropped and counted, and the shared put reader refuses (too_large) a put whose object, as received, is over `max_served_object_bytes` (524,013 bytes: 512 KiB less a page's own fields with every number at its largest, so that a page carries the object at every position; a page at position 1 could carry up to 524,073 bytes, but the bound is deliberately position-independent: Atem's reading, for Astation's agreement); a put is forbidden unless the caller is a current host at its link's generation, the body's sender host, of the link's account and genesis, and the recipient a current host at the generation it names; expired at or past its expires_at, with expires_at not after created_at, or more than `max_lifetime_ms` after it; then the key (calling host, body id) in the recipient's mailbox: the same object_hash is already_stored (charged nothing), another id_reused; then the quotas per sending host (its objects in every mailbox), receiving host (its mailbox) and account (every mailbox), in objects and in bytes as received (the object's exact text in the put, not the call's own fields; design II.4.3, \"the encoded wire bytes it received\"); then stored at head + 1, which mints the recipient's mailbox if it has none: a refused put mints none, and a page serves the object compact. A sync or done from a caller that isn't a current host at its link's generation (as for a put), or naming anything but the caller's own mailbox, is refused; a page lists the first stored object after `after` and its through is the position before the next stored object, or the head; with `after` past the head it is the reset page; a done removes what is at its position, if anything. A heads with host_senders mints the caller's mailbox if it has none; heads is the Station's announcement, and checks no current host. A reset to a new mailbox mints the next id and loses everything the old one held; head_back loses what was stored after that head and stores the next object after it. Natives' mailboxes (designs/offline-tasks.md §2, agreed with Astation, #120 7689760742, items 1 and 4): `native_objects` are atem-native-envelope objects ({label, note, signed_with, object, object_hash, bytes}) signed by r9-vectors-keys device keys (dev-phone P-256, dev-desk Ed25519, dev-evil, dev-newmac, and svc-discord, a service) and sealed to host-a-enc-1 or host-b-enc-1; small ones are a stop's size, at most 4 KiB as received, the big ones tasks as the builder seals them, padded with the fewest spaces that put the object over 4 KiB (review of row 2: the Station tells a task from a stop by size only, so every task's object is over 4 KiB and the reserve stays free for a cancel or an interrupt), and stop_4096 and stop_4097 objects of exactly 4,096 and 4,097 bytes as received, either side of the line. Each receiving host has a second mailbox, its native mailbox, with its own ids (`native_mailbox_id_label` in place of the host mailbox's label), positions, quotas and announcement: objects are routed by type, a phone's put of a native's object (`native_put` events: the mailbox_put frame `call` its HTTPS carrier received at `at`, from a caller the Station admitted for this account) to its recipient's native mailbox, a host link's put of one forbidden, a phone's put of anything else forbidden; a put the reader refuses is dropped, no frame (too_large is HTTP 413 there). A phone's put is forbidden unless its object names this account and genesis, its sender is one of the Station's natives (`natives`: current native members holding control, each with its r9-vectors-keys auth key; `natives` events move them) and its signature verifies with that key over enc([\"atem-native-envelope-v1\", jcs(body)]) with its sealed_hash naming enc and ct, and its recipient is a current host at the generation it names; then expired as a host's, or when its created_at is more than 60 s after the Station's clock (no far-future object holds a quota; review of row 2, L2); then the key (device_id, id) in the native mailbox (the same object_hash already_stored, another id_reused); then natives' quotas (a scenario's `native_quotas`, else `native_quotas`: per sending native in every native mailbox, per native mailbox, per account's native mailboxes, apart from host senders'), each keeping a reserve within the limit (`native_reserve`): objects // 16 objects and that many x 4 KiB of bytes that only an object of at most 4 KiB as received may take, so a larger object may use the limit less the reserve and a small one the whole limit (Astation's reserve as its Station computes it, offline-tasks.md §2.3; the arithmetic is Atem's reading, for Astation's confirmation); then stored at head + 1, minting the native mailbox. `heads` events with `native_mail` add the caller's own native mailbox head (`native_mailbox`), minted then, as `host_senders` adds `mailbox`; sync and done name either of the caller's own two mailboxes; `reset` events with `kind: native` reset a native mailbox alone. A state lists `native_mailboxes` once there is one. `heads` cases read with `native_mail` (a host that announced host.native_mail) or `both` take `native_mailbox`; every other reader refuses it. `put_checks`: native_put_check(list, put text, now), the Station's own check on its copy of the device list (log L followed by `chain`, labels of r9-vectors-native-envelope's entries, verified at T0): `expect` passed (device_id, id, recipient), refused with its code, or unread with the reader's code. A `mailbox_sync_refused` or `mailbox_done_refused` may echo the refused call's `mailbox_id` (optional, a lowercase UUID v4, never null: Atem's proposal 1, agreed by Astation, #120 7808168877, sent only toward a host that announced host.native_mail; `calls` has each with and without it); the reference mailbox never echoes it.";
 
 fn mailbox_call_vectors() -> Value {
     let objects = Objects::make();
@@ -4342,6 +4362,9 @@ fn mailbox_scenarios_against_the_reference_mailbox() {
                         .unwrap();
                 }
                 "hosts" => m = m.list_moved(hosts_of(&e["hosts"])),
+                "links" => {
+                    m = m.links_moved(strs(&e["online"]).into_iter().map(str::to_owned));
+                }
                 "tick" => m = m.tick(u(e, "at")),
                 other => panic!("{what}: no event {other}"),
             }
@@ -4404,6 +4427,7 @@ fn mailbox_scenarios_cover_every_outcome() {
                 "heads",
                 "reset",
                 "hosts",
+                "links",
                 "tick",
                 "native_put",
                 "natives"

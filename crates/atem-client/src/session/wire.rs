@@ -14,12 +14,9 @@
 //! representation); `DecodeError::id` carries the request id when it could be
 //! read, so the host can still answer with `re`.
 //!
-//! Contract r6 §0 has no legacy paths: the removed families (`agentInput`,
-//! `agentPrompt`, `voiceCommand`, `voiceToggle`, `userCommand`), terminal-v1
-//! `control`/`controller`/`list`/`sessions` and any terminal-v1 or chat-v1 request without its
-//! `binding` or with a `lease_id` fail with `DecodeError::removed` set, so the
-//! host answers `unsupported_version` and does nothing. terminal-v1 requests
-//! decode into `TerminalRequest` (terminal ids are session ids).
+//! terminal-v1 requests decode into `TerminalRequest` (terminal ids are
+//! session ids); a terminal-v1 or chat-v1 request without its `binding`
+//! doesn't decode.
 
 use crate::canonical::{self, MAX_SAFE_INTEGER, Numbers};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -43,8 +40,6 @@ pub const MAX_APPROVAL_MESSAGE_BYTES: usize = 512;
 pub const MAX_SESSION_RULES: usize = 32;
 /// In-flight requests per attachment (enforced by the host; excess → `busy`).
 pub const MAX_IN_FLIGHT: usize = 64;
-/// Names in `welcome.features` (r8).
-pub const MAX_FEATURES: usize = 64;
 /// The host-local principal that submits delegated tasks' prompts
 /// (delegated host-work design I.4.2, session-v1 R9.14): a bare word like
 /// `local`, so no principal a channel admits (`member:`, `service:`,
@@ -59,7 +54,7 @@ pub fn is_uuid_v4(s: &str) -> bool {
     is_uuid(s, b'4')
 }
 
-/// Local selector resolutions use deterministic UUID v5 task ids.
+/// Lowercase canonical UUID v5: a reply's `result_id` is one.
 pub fn is_uuid_v5(s: &str) -> bool {
     is_uuid(s, b'5')
 }
@@ -149,13 +144,6 @@ pub enum ErrorCode {
     Paused,
     /// r8: a well-formed message of a known op whose fields break its rules.
     InvalidRequest,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ClientKind {
-    Native,
-    Browser,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -338,7 +326,9 @@ pub struct Controller {
 /// descriptor fields. A reader takes any value of them it doesn't know (an
 /// unknown `sign_in`, a name that isn't a model name, a `last_message` the
 /// writer wouldn't build, `null`) as absent and never refuses the
-/// descriptor for it: a later host may give them more values.
+/// descriptor for it: a later host may give them more values. `project_id`
+/// is optional too, and refused as the required fields are when it isn't a
+/// UUID v4 (`null` included).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Descriptor {
     pub session_id: String,
@@ -381,6 +371,14 @@ pub struct Descriptor {
         skip_serializing_if = "Option::is_none"
     )]
     pub last_message: Option<LastMessage>,
+    /// The id of the project the session belongs to (designs/projects.md
+    /// §4); absent when it belongs to none.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub project_id: Option<String>,
 }
 
 /// The one `sign_in` value a descriptor carries.
@@ -532,8 +530,8 @@ pub struct Receipt {
         skip_serializing_if = "Option::is_none"
     )]
     pub task_id: Option<String>,
-    /// …and the sender that asked: `member:<id>`, `service:<id>` or
-    /// `host:<host_id>`. Both or neither, and only on a `prompt` receipt.
+    /// …and the sender that asked ([`is_delegated_sender`]). Both or
+    /// neither, and only on a `prompt` receipt.
     #[serde(
         default,
         deserialize_with = "present",
@@ -542,25 +540,14 @@ pub struct Receipt {
     pub sender: Option<String>,
 }
 
-/// A delegated sender as a receipt names it (R9.14): a native member, a
-/// service or a host sender, an id of 1–128 bytes of `[A-Za-z0-9._:-]`.
-/// Never `local`, a browser or the host-work principal: none of them is
-/// delegated (design I.1.3).
+/// A task's sender as a receipt names it (R9.14): a native member, a
+/// service, a browser grant or a host, an id of 1–128 bytes of
+/// `[A-Za-z0-9._:-]`. The host's own tasks are from `host:<its own id>`;
+/// `local` and the host-work principal never are a sender here.
 pub fn is_delegated_sender(sender: &str) -> bool {
-    ["member:", "service:", "host:"]
+    ["member:", "service:", "browser:", "host:"]
         .iter()
         .any(|prefix| sender.strip_prefix(prefix).is_some_and(is_opaque_id))
-}
-
-/// A delegated task's id as a receipt's provenance and an owner's alert
-/// name it (R9.14 item 2, host-work-v1 §11.3) for its `sender`: a UUID v4,
-/// or for a host sender (`host:<host_id>`) the UUID v5 of a `select`
-/// recipient's fixed resolution, the id its tasks get on the receiving host
-/// (host-work-v1 §11.5, "The selector task id"). Atem's reading of the two
-/// agreed texts together, for Astation's agreement: R9.14 named a UUID v4
-/// before host senders' `select` existed.
-pub fn is_delegated_task_id(task_id: &str, sender: &str) -> bool {
-    is_uuid_v4(task_id) || is_uuid_v5(task_id) && sender.starts_with("host:")
 }
 
 /// At most this many reply ids in a receipt's `result` (r8 §D).
@@ -733,64 +720,11 @@ impl ApprovalRequest {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Resume {
-    pub controller_session: String,
-}
-
 // ── Ops (§3–§7) ───────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Op {
-    Hello {
-        /// r8: required, the JSON integer 8 (`revision::REVISION`). Decoded
-        /// optional so the host can refuse a `hello` without it explicitly.
-        #[serde(
-            default,
-            deserialize_with = "present",
-            skip_serializing_if = "Option::is_none"
-        )]
-        revision: Option<u64>,
-        #[serde(
-            default,
-            deserialize_with = "present",
-            skip_serializing_if = "Option::is_none"
-        )]
-        resume: Option<Resume>,
-    },
-    Challenge {
-        nonce: String,
-    },
-    ResumeProof {
-        proof: String,
-    },
-    Welcome {
-        account_id: String,
-        atem_device_id: String,
-        host_trust_gen: u64,
-        runtime_gen: String,
-        controller_session: String,
-        attachment_gen: String,
-        client_kind: ClientKind,
-        permissions: Vec<Permission>,
-        authorization_ms_left: u64,
-        server_time: u64,
-        /// r8: the host's revision and features. Decoded optional so a
-        /// client can refuse an older host's welcome explicitly.
-        #[serde(
-            default,
-            deserialize_with = "present",
-            skip_serializing_if = "Option::is_none"
-        )]
-        revision: Option<u64>,
-        #[serde(
-            default,
-            deserialize_with = "present",
-            skip_serializing_if = "Option::is_none"
-        )]
-        features: Option<Vec<String>>,
-    },
     List {},
     Sessions {
         runtime_gen: String,
@@ -895,14 +829,6 @@ pub enum Op {
             skip_serializing_if = "Option::is_none"
         )]
         detail: Option<String>,
-        /// r8: the host's revision, on the refusal of a `hello` that didn't
-        /// name it.
-        #[serde(
-            default,
-            deserialize_with = "present",
-            skip_serializing_if = "Option::is_none"
-        )]
-        revision: Option<u64>,
         /// r8 §F: every `lease_held` names the current holder.
         #[serde(
             default,
@@ -921,13 +847,13 @@ pub struct SessionMessage {
     pub op: Op,
 }
 
-/// A message of another family (`terminal`, `agentChat`, `agentInput`, …).
+/// A message of another family (`terminal`, `agentChat`, …).
 /// `data` is kept as received minus `binding`, which is parsed and validated
 /// when present (§2: terminal-v1 and chat-v1 carry it as `data.binding`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct FamilyMessage {
     pub family: String,
-    /// `None` for messages without `data` (e.g. `{"type":"projectListRequest"}`).
+    /// `None` for messages without `data`.
     pub data: Option<Value>,
     pub binding: Option<Binding>,
     /// A terminal-v1 request, typed (`None` for every other message).
@@ -947,32 +873,10 @@ pub struct DecodeError {
     pub id: Option<String>,
     /// Internal reason, for logs only; never sent to a peer.
     pub reason: String,
-    /// Set when the message is a form the contract removed (r6 §0).
-    pub removed: Option<RemovedOp>,
-    /// The message was a session-v1 `hello` (an undecodable one is still
-    /// answered with the host's revision, r8 §A).
-    pub hello: bool,
 }
-
-/// A message type (and op) removed by contract r6 §0.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RemovedOp {
-    pub family: String,
-    pub op: Option<String>,
-}
-
-/// Families removed outright (r6 §0): every remote mutation is session-v1.
-pub const REMOVED_FAMILIES: &[&str] = &[
-    "agentInput",
-    "agentPrompt",
-    "voiceCommand",
-    "voiceToggle",
-    "userCommand",
-];
 
 /// terminal-v1 requests from a client (§2). Each carries `data.binding`
-/// (read for subscribe/unsubscribe/ack, mutation for input/resize/stop);
-/// there is no `lease_id`.
+/// (read for subscribe/unsubscribe/ack, mutation for input/resize/stop).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum TerminalRequest {
@@ -1117,6 +1021,9 @@ impl Descriptor {
         use super::agent_options::{is_model_name, models_valid};
         check(is_session_id(&self.session_id), "session_id")?;
         uuid(&self.process_gen, "process_gen")?;
+        if let Some(id) = &self.project_id {
+            uuid(id, "project_id")?;
+        }
         safe(self.activity_since, "activity_since")?;
         safe(self.created_at, "created_at")?;
         check(self.model.as_deref().is_none_or(is_model_name), "model")?;
@@ -1158,7 +1065,7 @@ impl Receipt {
                     self.kind == ReceiptKind::Prompt,
                     "provenance on a receipt other than a prompt",
                 )?;
-                check(is_delegated_task_id(task_id, sender), "task_id")?;
+                check(is_uuid_v4(task_id), "task_id")?;
                 check(is_delegated_sender(sender), "sender")?;
             }
             _ => return Err("invalid provenance: task_id and sender go together".into()),
@@ -1272,42 +1179,6 @@ impl Op {
     fn validate(&self) -> Result<(), String> {
         use BindingUse::{Mutation, Read};
         match self {
-            Op::Hello { resume, .. } => resume.as_ref().map_or(Ok(()), |r| {
-                uuid(&r.controller_session, "controller_session")
-            }),
-            Op::Challenge { nonce } => {
-                use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-                let len = URL_SAFE_NO_PAD.decode(nonce).map(|b| b.len());
-                check(len == Ok(32), "nonce")
-            }
-            Op::ResumeProof { proof } => check(!proof.is_empty(), "proof"),
-            Op::Welcome {
-                account_id,
-                atem_device_id,
-                host_trust_gen,
-                runtime_gen,
-                controller_session,
-                attachment_gen,
-                authorization_ms_left,
-                server_time,
-                revision,
-                features,
-                ..
-            } => {
-                revision.map_or(Ok(()), |r| safe(r, "revision"))?;
-                if let Some(features) = features {
-                    check(features.len() <= MAX_FEATURES, "features count")?;
-                    check(features.iter().all(|f| is_opaque_id(f)), "feature")?;
-                }
-                check(is_opaque_id(account_id), "account_id")?;
-                check(is_opaque_id(atem_device_id), "atem_device_id")?;
-                safe(*host_trust_gen, "host_trust_gen")?;
-                uuid(runtime_gen, "runtime_gen")?;
-                uuid(controller_session, "controller_session")?;
-                uuid(attachment_gen, "attachment_gen")?;
-                safe(*authorization_ms_left, "authorization_ms_left")?;
-                safe(*server_time, "server_time")
-            }
             Op::List {} | Op::LeaseReleased {} => Ok(()),
             Op::Sessions {
                 runtime_gen,
@@ -1401,11 +1272,9 @@ impl Op {
             }
             Op::Error {
                 detail: d,
-                revision,
                 controller,
                 ..
             } => {
-                revision.map_or(Ok(()), |r| safe(r, "revision"))?;
                 controller.as_ref().map_or(Ok(()), Controller::validate)?;
                 detail(d)
             }
@@ -1441,18 +1310,6 @@ fn fail(id: Option<String>, reason: impl Into<String>) -> DecodeError {
         code: ErrorCode::UnsupportedVersion,
         id,
         reason: reason.into(),
-        removed: None,
-        hello: false,
-    }
-}
-
-fn removed(family: &str, op: Option<&str>) -> DecodeError {
-    DecodeError {
-        removed: Some(RemovedOp {
-            family: family.to_string(),
-            op: op.map(str::to_string),
-        }),
-        ..fail(None, "removed by contract r6")
     }
 }
 
@@ -1487,36 +1344,27 @@ fn decode_session(data: Map<String, Value>) -> Result<SessionMessage, DecodeErro
     if data.get("v").and_then(Value::as_u64) != Some(VERSION) {
         return Err(fail(id, "unsupported v"));
     }
-    let op_name = data.get("op").and_then(Value::as_str).map(str::to_string);
-    let with_op = |mut e: DecodeError| {
-        e.hello = op_name.as_deref() == Some("hello");
-        e
-    };
     let Some(id) = id else {
-        return Err(with_op(fail(None, "missing or invalid id")));
+        return Err(fail(None, "missing or invalid id"));
     };
     let re = match data.get("re") {
         None => None,
         Some(Value::String(s)) if is_uuid_v4(s) => Some(s.clone()),
-        Some(_) => return Err(with_op(fail(Some(id), "invalid re"))),
+        Some(_) => return Err(fail(Some(id), "invalid re")),
     };
-    if op_name.as_deref() == Some("submit")
+    if data.get("op").and_then(Value::as_str) == Some("submit")
         && data.get("kind").and_then(Value::as_str) == Some("approval")
         && SEND_ACQUIRE_FIELDS.iter().any(|f| data.contains_key(*f))
     {
-        return Err(with_op(fail(Some(id), REMOVED_IN_R8)));
+        return Err(fail(Some(id), REMOVED_IN_R8));
     }
     let op: Op = serde_json::from_value(Value::Object(data))
-        .map_err(|e| with_op(fail(Some(id.clone()), e.to_string())))?;
-    op.validate()
-        .map_err(|e| with_op(fail(Some(id.clone()), e)))?;
+        .map_err(|e| fail(Some(id.clone()), e.to_string()))?;
+    op.validate().map_err(|e| fail(Some(id.clone()), e))?;
     Ok(SessionMessage { id, re, op })
 }
 
 fn decode_family(family: String, mut data: Option<Value>) -> Result<FamilyMessage, DecodeError> {
-    if REMOVED_FAMILIES.contains(&family.as_str()) {
-        return Err(removed(&family, None));
-    }
     let binding = match data.as_mut() {
         Some(Value::Object(m)) => m
             .remove("binding")
@@ -1557,32 +1405,22 @@ fn family_head(data: Option<&Value>) -> Result<(&Map<String, Value>, &str), Deco
     }
 }
 
-/// The binding a terminal-v1/chat-v1 request must carry: absent is the
-/// removed unbound form; present, it must fit how the op uses it.
-fn require_binding(
-    family: &str,
-    op: &str,
-    binding: Option<&Binding>,
-    use_: BindingUse,
-) -> Result<(), DecodeError> {
-    let b = binding.ok_or_else(|| removed(family, Some(op)))?;
+/// The binding a terminal-v1/chat-v1 request must carry, fitting how the op
+/// uses it.
+fn require_binding(binding: Option<&Binding>, use_: BindingUse) -> Result<(), DecodeError> {
+    let b = binding.ok_or_else(|| fail(None, "missing binding"))?;
     b.validate(use_)
         .map_err(|e| fail(None, format!("binding: {e}")))
 }
 
 /// terminal-v1. Requests decode into `TerminalRequest` with their binding;
-/// host messages must decode with `terminal_share` types and carry none.
-/// terminal-v1 `list`/`sessions` are removed: session-v1 `list` is the only
-/// registry (r6 §0).
+/// host messages must decode as `terminal::Envelope` and carry none.
 fn check_terminal(
     data: Option<&Value>,
     binding: Option<&Binding>,
 ) -> Result<Option<TerminalRequest>, DecodeError> {
     let (m, op) = family_head(data)?;
     let use_ = match op {
-        "control" | "controller" | "list" | "sessions" => {
-            return Err(removed("terminal", Some(op)));
-        }
         "subscribe" | "unsubscribe" | "ack" => BindingUse::Read,
         "input" | "resize" | "stop" => BindingUse::Mutation,
         _ => {
@@ -1594,10 +1432,7 @@ fn check_terminal(
             return Ok(None);
         }
     };
-    if m.contains_key("lease_id") {
-        return Err(removed("terminal", Some(op)));
-    }
-    require_binding("terminal", op, binding, use_)?;
+    require_binding(binding, use_)?;
     let req: TerminalRequest = serde_json::from_value(Value::Object(m.clone()))
         .map_err(|e| fail(None, format!("terminal: {e}")))?;
     req.validate()
@@ -1645,7 +1480,7 @@ fn check_chat(data: Option<&Value>, binding: Option<&Binding>) -> Result<(), Dec
         }
         _ => return Ok(()),
     };
-    require_binding("agentChat", op, binding, use_)?;
+    require_binding(binding, use_)?;
     let bad = |e: String| fail(None, format!("agentChat: {e}"));
     if op == "history" {
         return check(is_session_id(&env.agent_id), "agentId").map_err(bad);

@@ -182,8 +182,8 @@ mod tests {
         let _scope = use_dir(temp.path());
         assert_eq!(crate::config::AtemConfig::config_dir(), temp.path());
         assert_eq!(
-            crate::paths::ProfilePaths::default_paths().login,
-            crate::paths::ProfilePaths::in_dir(temp.path()).login
+            crate::paths::ProfilePaths::default_paths().config,
+            crate::paths::ProfilePaths::in_dir(temp.path()).config
         );
     }
 

@@ -1,6 +1,6 @@
 // A host identity change on the live link in the bridge (host-work-v1
-// §11.4, "An identity change"; Astation's item 15 on #120): `atem pair
-// verify` rebinding the host to its next trust generation while its Station
+// §11.4, "An identity change"; Astation's item 15 on #120): a new
+// verification rebinding the host to its next trust generation while its Station
 // link is up. The old association is never relabelled the new identity's:
 // its call is retired and its late page drained, nothing more is asked or
 // acknowledged on that socket, and the App reconnects it once, so the next
@@ -95,14 +95,14 @@ fn rv_covered(
     start: u64,
 ) -> (Senders, ControlRecord) {
     let s = with_bot(rig, root, os, start + 3 * HOUR);
-    rig.bridge.work.controls = None;
+    rig.bridge.work.controls_stood_in = false;
     rig.bridge.start_view().standings.clear();
     let cover = bot_record(&s.log, ControlAction::Cover, 1);
     feed(rig, &s.log, &[&cover]);
     (s, cover)
 }
 
-/// Item 15 (#120): `atem pair verify` on the live link while a
+/// Item 15 (#120): a new verification on the live link while a
 /// `control_sync` is in flight. The host's identity moves to its next trust
 /// generation on the same link generation and socket: the call is retired
 /// and its page, coming late, drained (nothing applies into the fresh
@@ -114,7 +114,6 @@ fn rv_covered(
 /// again under it; the old store's owed results went aside with it.
 #[test]
 fn a_reverify_on_the_live_link_retires_its_call_and_reconnects_for_the_new_identity() {
-    use atem_client::control::AckResult;
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
@@ -130,7 +129,7 @@ fn a_reverify_on_the_live_link_retires_its_call_and_reconnects_for_the_new_ident
         let before = sent.texts();
         assert_eq!(rv_syncs(&before).len(), 1);
         assert!(acks_in(&before).iter().all(|ack| ack.host_trust_gen == 1));
-        // `atem pair verify` ends on the live link: the next trust
+        // A new verification ends on the live link: the next trust
         // generation, pinned, the session host rebound to it.
         reverify(&mut rig, root, &mut s);
         passes(&mut rig, 1);
@@ -200,10 +199,7 @@ fn a_reverify_on_the_live_link_retires_its_call_and_reconnects_for_the_new_ident
         let acked: Vec<&str> = acks
             .iter()
             .flat_map(|ack| &ack.results)
-            .filter_map(|r| match r {
-                AckResult::Record { record_id, .. } => Some(record_id.as_str()),
-                AckResult::Entry { .. } => None,
-            })
+            .map(|r| r.record_id.as_str())
             .collect();
         assert!(acked.contains(&cover.record_id()), "{acked:?}");
         assert!(acked.contains(&hold.record_id()), "{acked:?}");
@@ -216,7 +212,6 @@ fn a_reverify_on_the_live_link_retires_its_call_and_reconnects_for_the_new_ident
 /// the new link sends only what the new identity's store applied itself.
 #[test]
 fn an_ack_owed_under_the_old_identity_never_goes_under_the_new_one() {
-    use atem_client::control::AckResult;
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
@@ -255,10 +250,11 @@ fn an_ack_owed_under_the_old_identity_never_goes_under_the_new_one() {
         let acks = acks_in(&sent.texts());
         assert_eq!(acks.len(), 1, "{acks:?}");
         assert_eq!(acks[0].host_trust_gen, 2);
-        let AckResult::Record { record_id, .. } = &acks[0].results[0] else {
-            panic!("a record's result");
-        };
-        assert_eq!(record_id, cover.record_id(), "applied again under gen 2");
+        assert_eq!(
+            acks[0].results[0].record_id,
+            cover.record_id(),
+            "applied again under gen 2"
+        );
     });
 }
 
@@ -416,12 +412,14 @@ fn a_relay_route_retired_by_another_identity_reconnects_its_socket() {
     use crate::session_protocol::r9::route::{self, RouteIdentity, RouteState};
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
+        rig.unpin();
         assert!(rig.bridge.station.is_none(), "no Station link");
         rig.app.astation_connected = true;
         rig.app.astation_client.socket_id_for_test(41);
         let mut log = TestLog::genesis("acct-rv", &secret("rv astation"));
         log.add_host("host-rv", 1, &secret("rv host 1"));
         let state = |log: &TestLog, seed: &str| RouteState::Ready {
+            held: false,
             id: RouteIdentity {
                 account_id: "acct-rv".into(),
                 genesis_hash: log.log.genesis_hash(),
@@ -515,7 +513,7 @@ fn rv_reauth_starts(rig: &mut LocalRig) {
 /// The host's trust generation moves on to `host_trust_gen` alone (the
 /// same account, device, device list and key): what the pass's
 /// `HostBridge::sync_identity` takes from a new link generation whose pairing
-/// `atem pair verify` rebound to its next trust generation (`OpCall::Rebind`).
+/// a new verification rebound to its next trust generation (`OpCall::Rebind`).
 fn rv_trust_gen(rig: &mut LocalRig, host_trust_gen: u64) {
     let identity = crate::runtime::host_bridge::Identity {
         account_id: "acct".into(),
@@ -545,7 +543,6 @@ fn rv_trust_gen(rig: &mut LocalRig, host_trust_gen: u64) {
 #[test]
 fn a_trust_generation_moving_while_astation_reauthenticates_reconnects_the_socket() {
     use crate::runtime::delegated::sync::Closed;
-    use atem_client::control::AckResult;
     /// Where the move lands.
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Landing {
@@ -669,10 +666,7 @@ fn a_trust_generation_moving_while_astation_reauthenticates_reconnects_the_socke
             let acked: Vec<&str> = acks
                 .iter()
                 .flat_map(|ack| &ack.results)
-                .filter_map(|r| match r {
-                    AckResult::Record { record_id, .. } => Some(record_id.as_str()),
-                    AckResult::Entry { .. } => None,
-                })
+                .map(|r| r.record_id.as_str())
                 .collect();
             assert!(acked.contains(&cover.record_id()), "{case}: {acked:?}");
         });

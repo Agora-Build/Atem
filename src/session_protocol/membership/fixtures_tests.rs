@@ -25,7 +25,6 @@
 use super::store::{DlFile, Injected, Step};
 use super::tests::{Rig, Vectors, clock, fixtures_dir, pinned, vectors};
 use super::*;
-use crate::runtime::project_scope::{CredAgentHasher, ProjectScopes, TableAgent};
 use crate::session_protocol::fake_runtime::FakeRuntime;
 use crate::session_protocol::file_journal::FileJournal;
 use crate::session_protocol::fixtures::{HostEvent, HostUnderTest, HostWorkAttempt};
@@ -34,7 +33,6 @@ use crate::session_protocol::r9::envelope::{self, Event as EnvEvent, Transport};
 use crate::session_protocol::r9::{
     DeviceList as R9List, HostKey, Limits, Now as R9Now, Parts as R9Parts, R9Host,
 };
-use crate::session_protocol::wire::Permission;
 use atem_client::channel::wire::{self as chwire, Frame};
 use atem_client::channel::{Channel, Initiator, Principal};
 use atem_client::encoding::b64u;
@@ -42,60 +40,9 @@ use atem_client::membership::PairingRefusal;
 use atem_client::{KeyId, SignedObject, SoftwareKeys};
 use base64::Engine as _;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::Arc;
 
 const CRATE: &str = "atem-client runners (keys, the client side, exact vector bytes)";
 const CHAIN_ONLY: &str = "the fixture's note: this host is outside the vectors (chain handling only; no atem-ch1 client can reach a host missing from its log)";
-const AUTH_MS: u64 = 24 * 60 * 60 * 1000;
-
-/// The service `projects` scopes (§R9.6) on the runtime's own path
-/// (`ProjectScopes`: the launch project recorded per session, its keyed
-/// hash per scope kid asked of a cred agent in `Crypt` requests, cached).
-/// The cred agent is a table agent answering with the fixture's recorded
-/// launch project hash (the fixtures name no `K`), unlocked.
-fn fixture_projects(projects: &BTreeMap<String, String>) -> ProjectScopes {
-    let agent = TableAgent::new(true);
-    let mut scopes = ProjectScopes::new(Arc::new(CredAgentHasher {
-        agent: agent.clone(),
-        astation_id: "astation-fixture".into(),
-    }));
-    let mut table = agent.table.lock().unwrap();
-    for (sid, hash) in projects {
-        let key = format!("fixture-project:{sid}");
-        if let Some(kid) = hash.strip_prefix("h1.").and_then(|r| r.split_once('.')) {
-            table.insert((key.clone(), kid.0.to_string()), hash.clone());
-        }
-        scopes.session(sid, Some(key));
-    }
-    drop(table);
-    scopes
-}
-
-/// Runs the project scopes' hash jobs until nothing is pending.
-fn settle_projects(host: &mut HostRt) {
-    let mut kids = host.engine.scope_project_kids();
-    if let Some(m) = &host.m {
-        kids.extend(crate::runtime::project_scope::project_kids_of(
-            m.membership(),
-            host.now.wall_ms,
-        ));
-    }
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        let fresh = host.projects.pass(&kids, std::time::Instant::now());
-        for sid in fresh {
-            let hashes = host.projects.hashes_of(&sid);
-            host.rt.host.registry_rescope(&sid, hashes);
-            let effects = host.rt.host.take_effects();
-            host.rt.apply(effects);
-            host.route();
-        }
-        if host.projects.idle(&kids) || std::time::Instant::now() > deadline {
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-}
 
 /// A client's channel on one host.
 struct Chan {
@@ -127,12 +74,9 @@ struct HostRt {
     key: HostKey,
     link: u64,
     host_id: String,
-    projects: ProjectScopes,
     /// Client → its newest channel.
     chans: BTreeMap<String, Chan>,
     handles: u64,
-    /// The r8 attachment of the link itself (`plain_frame`).
-    link_attached: bool,
     /// Clients admitted on the device list only (a host outside the
     /// vectors: no channel can reach it).
     chain_only: BTreeSet<String>,
@@ -531,15 +475,6 @@ impl Runner {
             .iter()
             .map(|s| s["session_id"].as_str().unwrap().to_owned())
             .collect();
-        let projects: BTreeMap<String, String> = sessions
-            .iter()
-            .filter_map(|s| {
-                Some((
-                    s["session_id"].as_str()?.to_owned(),
-                    s.get("project")?.as_str()?.to_owned(),
-                ))
-            })
-            .collect();
         for (name, spec) in specs {
             let now = clock(spec["wall_clock_ms"].as_u64().unwrap(), 1_000, "boot-1");
             let rig = Rig::new();
@@ -594,15 +529,12 @@ impl Runner {
                 key: HostKey::new(&seed),
                 link: 1,
                 host_id,
-                projects: fixture_projects(&projects),
                 chans: BTreeMap::new(),
                 handles: 0,
-                link_attached: false,
                 chain_only: BTreeSet::new(),
                 relay: VecDeque::new(),
             };
             host.call(|e, p| ((), e.link_up(1, p)));
-            settle_projects(&mut host);
             self.hosts.insert(name, host);
         }
         let connected: Vec<String> = setup.get("connected").map(labels).unwrap_or_default();
@@ -969,6 +901,10 @@ impl Runner {
             Hello::RecoveryWait(wait) => {
                 json!({"op": "error", "code": "busy", "detail": wait.detail()})
             }
+            Hello::NeedsUpdate(at) => {
+                let e = atem_client::session::r9::SessionError::host_needs_update(at.clone());
+                serde_json::from_slice::<Value>(&e.to_bytes()).unwrap()["data"].clone()
+            }
             Hello::Reconcile(_) => unreachable!("`hello` reconciles or refuses"),
         };
         self.deliver(client, reply);
@@ -1113,7 +1049,6 @@ impl Runner {
         host.engine = host_engine(&host.rig.pairing, &host.rig.journal);
         host.chans.clear();
         host.link += 1;
-        host.link_attached = false;
         let link = host.link;
         host.call(|e, p| ((), e.link_up(link, p)));
         self.inbox.clear();
@@ -1350,8 +1285,6 @@ impl Runner {
             "expect_none",
             "expect_record",
             "expect_closed",
-            "expect_plain",
-            "plain_frame",
             "send_record",
             "replay",
             "advance_ms",
@@ -1481,38 +1414,6 @@ impl Runner {
                 self.pass();
             }
             "replay" => self.replay(step),
-            "plain_frame" => {
-                let host = self.host();
-                if !host.link_attached {
-                    host.rt.connect_only(
-                        "link",
-                        "abcdef00-0000-4000-8000-0000000000ff",
-                        vec![Permission::View, Permission::Control],
-                        AUTH_MS,
-                    );
-                    host.link_attached = true;
-                }
-                host.rt.send("link", &step["json"]);
-                self.pass();
-            }
-            "expect_plain" => {
-                let want = step["match"].clone();
-                let host = self.host();
-                let got: Vec<Value> = host
-                    .rt
-                    .take("link")
-                    .into_iter()
-                    .map(|m| m["data"].clone())
-                    .collect();
-                let found = got.iter().any(|m| {
-                    want.as_object()
-                        .unwrap()
-                        .iter()
-                        .all(|(k, w)| get_path(m, k).as_ref() == Some(w))
-                });
-                assert!(found, "{}: expect_plain {want} in {got:?}", self.name);
-                self.pass();
-            }
             "advance_ms" => {
                 self.advance(step["advance_ms"].as_u64().unwrap(), false);
                 self.pass();
@@ -1937,13 +1838,14 @@ impl Runner {
                 pid: 0,
                 astation: true,
                 host_error: None,
-                worker_protocol: None,
+                worker_protocol: 1,
                 device_list: None,
             },
-            status: Some(crate::runtime::protocol::RuntimeStatus {
+            status: crate::runtime::protocol::RuntimeStatus {
                 device_list: Some(status.clone()),
                 ..Default::default()
-            }),
+            },
+            caller: None,
         };
         let line = crate::status::device_list_line(&look, |ms| format!("@{ms}"))
             .unwrap()

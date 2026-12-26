@@ -30,6 +30,7 @@ fn stored(put: &MailboxPut) -> MailboxStored {
     MailboxStored {
         request_id: put.request_id.clone(),
         id: put.mail().unwrap().1.id,
+        online: true,
     }
 }
 

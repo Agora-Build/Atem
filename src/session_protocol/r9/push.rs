@@ -42,39 +42,16 @@
 //!   refuses forever); at most [`MAX_RELAY_OUT_BYTES`] waiting for the
 //!   link (the rest go at the next resend).
 //!
-//! **`unlock_requested` hints** (§R9.9's third kind; unlock custody,
-//! e2e-encryption.md "Unlock custody (#234)", "Unlock requests: the
-//! carrier"; sent while the host lists `host.unlock`, on every host with a
-//! pinned list since the cutover): for each unlock the runtime asks ([`HostPush::unlock_opened`],
-//! its first hints within 120 s of the unlock's `created_at`, which the
-//! runtime makes sure of by handing it over only while the link can carry
-//! them), one hint per unlock custodian at the head (a native member in
-//! effect holding `manage` with a P-256 `auth_key`, `custody::custodians`),
-//! the request's hash sealed to each one's `enc_key`, signed through the
-//! core's `HostUnlock` (each custodian hinted once). A custodian promoted
-//! while the unlock is open gets its own hint at the next pass
-//! ([`HostPush::unlock_custodians`]: signed then, with the unlock's
-//! `expires_at`); one no longer a custodian is never sent its hint again
-//! ([`HostPush::sync_recipients`]). When the unlock ends the runtime
-//! resolves it ([`HostPush::unlock_closed`]: its own expiry, or the end of
-//! its run for both of a retry's `unlock_id`s, `close_unlocks`): the
-//! resolved hint replaces its opens still waiting and goes until the relay
-//! acknowledges it. Kept apart from the approvals (by
-//! `unlock_id`): at most [`MAX_UNLOCKS`], a published one never forgotten
-//! for room; the same suppression (an unlock asked while push is
-//! suppressed gets no hint, and suppression drops every tracked one), the
-//! same message bounds, and no guard on Atem's side (its window is the
-//! relay's to judge). [`HostPush::unlock_delivered`] tells the runtime
-//! which unlocks had an open hint acknowledged (`atem cred unlock`'s
-//! "no hint delivered").
+//! **The episodes** (`unlock_requested`, `key_needed`, `cred_requested`):
+//! [`episodes`].
 //!
-//! **`task_status` hints** (§R9.9's fourth kind; designs/offline-tasks.md
-//! §4.4, feature `host.task_hints`, listed wherever `host.delegated` is): for
-//! a delegated native task the runtime hands over once its record is
+//! **`task_status` hints** (§R9.9; designs/offline-tasks.md
+//! §4.4, feature `host.task_hints`, listed while the host takes work): for
+//! a native's task the runtime hands over once its record is
 //! committed, at its admission and at each settling
-//! ([`HostPush::task_status`], with [`TaskStatusFact`]), one hint to the
+//! ([`HostPush::task_status`], with [`HintFact`]), one hint to the
 //! task's sender device alone (while it is a native member holding `control`
-//! at the head), the task, its state and its detail sealed to its `enc_key`,
+//! at the head), the task, its status and its reason sealed to its `enc_key`,
 //! its window [`TASK_HINT_LIFETIME_MS`]. A task's later hint replaces what its
 //! earlier one still had to send (a resend queued for the link taken back
 //! too), and its `created_at` is after the earlier one's (bumped by 1 ms when
@@ -112,30 +89,27 @@
 //! The same suppression and message bounds; a broker restart ends them (a
 //! task's next hint is then signed afresh).
 //!
-//! **`key_needed` hints** (§R9.9's fifth kind; K rotation v2,
-//! e2e-encryption.md "K rotation v2 (#234)", "The `key_needed` push hint";
-//! sent while the host lists `host.keys`): for each episode of a need the
-//! runtime opens ([`HostPush::key_need_opened`], its first hints within
-//! 120 s of the episode's `created_at`), one hint per custodian at the head,
-//! the current kid and what the host needs sealed to its `enc_key`, signed
-//! through the core's `HostKeyNeed` (each custodian hinted once, a custodian
-//! promoted while the episode is open at the next pass,
-//! [`HostPush::key_need_custodians`]). An episode's window ends unresolved
-//! (the runtime starts the next back to back while the need lasts); a need
-//! that ends is resolved ([`HostPush::key_need_closed`]: `applied` or
-//! `ended`), its resolved hint replacing its opens still waiting. Kept as
-//! the unlocks are (by `need_id`): at most [`MAX_KEY_NEEDS`], a published
-//! one never forgotten for room; the same suppression and bounds.
+//! **`astation_message` hints** (designs/messages-and-tasks.md §4.3): for a
+//! message to the people in Astation, one hint to each native member holding
+//! `manage` at the head, all of the same `hint_id`, the message's id, its
+//! sending session and the start of its text sealed to each. They are carried
+//! as `task_status` hints are, by the same code and within the same bounds,
+//! each device's as a task's only hint ([`HintFact::slot`]).
 use super::HostKey;
 use atem_client::PublicKey;
+use atem_client::credentials::CredRequest;
 use atem_client::membership::Membership;
 use atem_client::push::{
-    self, ApprovalKey, GUARD_MARGIN_MS, Hint, HintPlain, HostApproval, HostKeyNeed, HostUnlock,
-    Identity, KeyHint, KeyNeedKey, KeyPlain, KeyReason, Outbox, SeenOutcome, TaskHint, TaskHintKey,
-    TaskPlain, UnlockHint, UnlockKey, UnlockPlain, UnlockReason, Verifier,
+    self, ApprovalKey, AstationMessageHint, AstationMessagePlain, EndReason as _, Episode,
+    EpisodeKey, GUARD_MARGIN_MS, Hint, HintPlain, HostApproval, Identity, KeyPlain, Outbox,
+    SeenOutcome, TaskHint, TaskHintKey, TaskPlain, UnlockPlain, Verifier,
 };
-use atem_client::session::host_work::WorkState;
 use std::collections::{BTreeMap, VecDeque};
+
+pub mod episodes;
+
+use episodes::Episodes;
+pub use episodes::HostKind;
 
 /// Approvals whose hints are tracked at most (see the module docs for
 /// what makes room).
@@ -150,15 +124,8 @@ pub const MAX_MESSAGE_BYTES: usize = 256 << 10;
 pub const NO_LIST: &str = "no device list";
 /// How long after `expires_at` the outbox still resends (§R9.9).
 const RESEND_AFTER_EXPIRY_MS: u64 = push::CLIENT_SKEW_MS;
-/// Unlocks whose `unlock_requested` hints are tracked at most (a run
-/// holds two; an ended one waits for its resolved hint's ack).
-pub const MAX_UNLOCKS: usize = 16;
-/// Key needs whose `key_needed` hints are tracked at most: an episode open
-/// and the ended ones whose resolved hints wait for their acks (K rotation
-/// v2).
-pub const MAX_KEY_NEEDS: usize = 4;
 /// Tasks whose `task_status` hints are tracked at most, apart from the
-/// approvals and the unlocks (see the module docs for what makes room).
+/// approvals and the episodes (see the module docs for what makes room).
 pub const MAX_TASKS: usize = 64;
 /// A task hint's window (`expires_at − created_at`): the longest a hint may
 /// have (designs/offline-tasks.md §4.4: "a window of 900 s").
@@ -170,17 +137,61 @@ pub const MAX_PENDING_TASKS: usize = 1024;
 /// whose window ends first dropped).
 pub const MAX_TASK_FLOORS: usize = 4096;
 
-/// What a `task_status` hint tells, as the runtime hands it over
-/// (designs/offline-tasks.md §4.4): a delegated native task's `hint_id`
-/// (drawn at its admission, kept on its record), its sender device, and its
-/// committed state and detail.
+/// What a hint tells: sealed to its device.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TaskStatusFact {
+pub enum Told {
+    /// `task_status` (designs/offline-tasks.md §4.4): a native's task's
+    /// committed status and reason, to its sender device.
+    Task(TaskPlain),
+    /// `astation_message`: a message to the people in Astation, to a device
+    /// holding `manage`.
+    Message(AstationMessagePlain),
+}
+
+impl From<TaskPlain> for Told {
+    fn from(plain: TaskPlain) -> Self {
+        Told::Task(plain)
+    }
+}
+
+impl Told {
+    /// The one hint line of `hint_id` to `device_id` that this belongs to: a
+    /// task's hints all go to its sender, a message's one to each device.
+    fn slot(&self, hint_id: &str, device_id: &str) -> String {
+        match self {
+            Told::Task(_) => hint_id.to_owned(),
+            Told::Message(_) => message_slot(hint_id, device_id),
+        }
+    }
+
+    /// What runtime.log calls it.
+    fn what(&self) -> &'static str {
+        match self {
+            Told::Task(plain) => plain.status.as_str(),
+            Told::Message(_) => "message",
+        }
+    }
+}
+
+fn message_slot(hint_id: &str, device_id: &str) -> String {
+    format!("{hint_id} {device_id}")
+}
+
+/// A hint as the runtime hands it over: its `hint_id` (a native's task's,
+/// drawn at its admission and kept on its record; a message's, drawn for its
+/// hints), its device, and what it tells.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HintFact {
     pub hint_id: String,
     pub device_id: String,
-    pub task_id: String,
-    pub state: WorkState,
-    pub detail: String,
+    pub told: Told,
+}
+
+impl HintFact {
+    /// [`Told::slot`].
+    pub fn slot(&self) -> String {
+        self.told.slot(&self.hint_id, &self.device_id)
+    }
 }
 
 fn log(line: &str) {
@@ -214,49 +225,15 @@ impl Tracked {
     }
 }
 
-/// One unlock's `unlock_requested` hints on the host.
-struct TrackedUnlock {
-    unlock: HostUnlock,
-    plain: UnlockPlain,
-    /// Each unacknowledged hint and when it was first queued.
-    unacked: BTreeMap<Identity, u64>,
-    /// Its hints were handed to the link (or acknowledged): the relay may
-    /// hold them, so its lifecycle is kept to the end.
-    published: bool,
-    /// An open hint of it was acknowledged.
-    delivered: bool,
-}
-
-/// One key need's episode's `key_needed` hints on the host (by its
-/// `need_id`).
-struct TrackedKeyNeed {
-    need: HostKeyNeed,
-    plain: KeyPlain,
-    /// Each unacknowledged hint and when it was first queued.
-    unacked: BTreeMap<Identity, u64>,
-    /// Its hints were handed to the link (or acknowledged): the relay may
-    /// hold them, so its lifecycle is kept to the end.
-    published: bool,
-}
-
-impl TrackedKeyNeed {
-    fn opens(&self) -> Vec<Identity> {
-        self.unacked
-            .keys()
-            .filter(|id| matches!(id, Identity::KeyOpen { .. }))
-            .cloned()
-            .collect()
-    }
-}
-
-/// One task's `task_status` hints on the host (by its `hint_id`).
+/// One task's `task_status` hints on the host, or a message's hint to one
+/// device ([`HintFact::slot`]).
 struct TrackedTask {
     key: TaskHintKey,
-    /// The task's sender, the hints' one recipient.
+    /// The hints' one recipient: the task's sender.
     device_id: String,
     /// The latest hint's facts (the same again sign nothing) and times (a
     /// later hint's `created_at` comes after it).
-    plain: TaskPlain,
+    told: Told,
     created_at: u64,
     expires_at: u64,
     /// Each unacknowledged hint and when it was first queued.
@@ -266,13 +243,28 @@ struct TrackedTask {
     published: bool,
 }
 
-impl TrackedUnlock {
-    fn opens(&self) -> Vec<Identity> {
-        self.unacked
-            .keys()
-            .filter(|id| matches!(id, Identity::UnlockOpen { .. }))
-            .cloned()
-            .collect()
+/// A hint that passed its own check, of either kind.
+enum Verified {
+    Task(TaskHint),
+    Message(AstationMessageHint),
+}
+
+impl Verified {
+    fn identity(&self) -> Identity {
+        match self {
+            Verified::Task(hint) => hint.identity(),
+            Verified::Message(hint) => hint.identity(),
+        }
+    }
+
+    /// Queued in `outbox`, resent until acknowledged: the message to send now.
+    fn send(&self, outbox: &mut Outbox, now: u64) -> serde_json::Value {
+        match self {
+            Verified::Task(hint) => outbox.send_task_hints(std::slice::from_ref(hint), now),
+            Verified::Message(hint) => {
+                outbox.send_astation_message_hints(std::slice::from_ref(hint), now)
+            }
+        }
     }
 }
 
@@ -300,20 +292,18 @@ pub struct HostPush {
     /// New approvals that got no hint because every tracked one holds a
     /// published lifecycle.
     unhinted: u64,
-    /// The unlocks' `unlock_requested` hints, by `unlock_id`.
-    unlocks: BTreeMap<String, TrackedUnlock>,
-    unlock_order: VecDeque<String>,
-    /// The key needs' `key_needed` hints, by `need_id`.
-    key_needs: BTreeMap<String, TrackedKeyNeed>,
-    key_need_order: VecDeque<String>,
-    /// The tasks' `task_status` hints, by `hint_id`.
+    unlocks: Episodes<UnlockPlain>,
+    key_needs: Episodes<KeyPlain>,
+    cred_requests: Episodes<CredRequest>,
+    /// The tasks' `task_status` hints and the messages' `astation_message`
+    /// hints, by slot ([`HintFact::slot`]).
     tasks: BTreeMap<String, TrackedTask>,
     task_order: VecDeque<String>,
     /// New tasks that got no hint because every tracked one still had a
     /// hint to finish.
     unhinted_tasks: u64,
     /// The last `created_at` and `expires_at` of tasks forgotten for room
-    /// once their hints were all acknowledged, by `hint_id`, until that
+    /// once their hints were all acknowledged, by slot, until that
     /// window passes: a later hint of the task still comes after it.
     task_floor: BTreeMap<String, (u64, u64)>,
     /// The tasks' latest facts waiting: handed over while the link was
@@ -321,7 +311,7 @@ pub struct HostPush {
     /// a hint signed long before the link came back would be refused `skew`
     /// by the relay), or a new task's finding no room, signed as room
     /// frees. In the order each task first waited.
-    task_pending: VecDeque<TaskStatusFact>,
+    task_pending: VecDeque<HintFact>,
 }
 
 /// What signing needs: the verified log, the host's key.
@@ -547,402 +537,7 @@ impl HostPush {
         self.queue(message);
     }
 
-    /// An unlock asked at `created_at` (the runtime's request, on the host
-    /// clock; `now` the host clock): its open hints, one per custodian at
-    /// the head (`plain` its request's hash, sealed to each), queued and
-    /// sent while the link is up. Gives the custodians hinted (none when
-    /// the head has no custodian; nothing new for an unlock already
-    /// tracked), or why no hint goes: suppressed, its first hints more than
-    /// 120 s from `created_at` (the relay would refuse them, `skew`), no
-    /// room, or a hint that couldn't be signed.
-    pub fn unlock_opened(
-        &mut self,
-        key: UnlockKey,
-        created_at: u64,
-        plain: &UnlockPlain,
-        signer: Option<Signer<'_>>,
-        now: u64,
-    ) -> Result<Vec<String>, String> {
-        let unlock_id = key.unlock_id.clone();
-        if self.unlocks.contains_key(&unlock_id) {
-            return Ok(Vec::new());
-        }
-        let Some(signer) = self.usable(signer) else {
-            let why = self.suppressed.unwrap_or(NO_LIST).to_string();
-            log(&format!("unlock {unlock_id}: no hint ({why})"));
-            return Err(why);
-        };
-        if now.abs_diff(created_at) > push::RELAY_SKEW_MS {
-            let why = format!(
-                "its first hints would be signed more than {} s from its request",
-                push::RELAY_SKEW_MS / 1000
-            );
-            log(&format!("unlock {unlock_id}: no hint ({why})"));
-            return Err(why);
-        }
-        let mut unlock = HostUnlock::new(key, created_at).map_err(|e| {
-            log(&format!("unlock {unlock_id}: no hint ({e})"));
-            e.to_string()
-        })?;
-        if self.unlocks.len() >= MAX_UNLOCKS && !self.make_unlock_room() {
-            let why = format!("{MAX_UNLOCKS} published unlocks resolving");
-            log(&format!("unlock {unlock_id}: no hint ({why})"));
-            return Err(why);
-        }
-        let objects = unlock
-            .open_hints(&signer.key.keys, &signer.key.id, signer.log, plain, now)
-            .map_err(|e| {
-                log(&format!("unlock {unlock_id}: no hint ({e})"));
-                e.to_string()
-            })?;
-        let hints = verified_unlock_hints(&unlock_id, &objects, signer.log, now);
-        let tracked = TrackedUnlock {
-            unlock,
-            plain: plain.clone(),
-            unacked: hints.iter().map(|h| (h.identity(), now)).collect(),
-            published: self.link && !hints.is_empty(),
-            delivered: false,
-        };
-        let custodians = recipients_of(&hints);
-        if hints.is_empty() {
-            log(&format!("unlock {unlock_id}: no custodian at the head"));
-        } else {
-            let message = self.outbox.send_unlock_hints(&hints, now);
-            self.queue(message);
-            log(&format!(
-                "unlock {unlock_id}: {} sealed hint(s)",
-                hints.len()
-            ));
-        }
-        self.unlock_order.push_back(unlock_id.clone());
-        self.unlocks.insert(unlock_id, tracked);
-        Ok(custodians)
-    }
-
-    /// The pass: each unlock still open gets a hint for every custodian at
-    /// the head that has none yet (one promoted while it is open: "the host
-    /// resends the hints when its custodian set changes"), signed now with
-    /// the unlock's `expires_at`. Gives, per unlock, the custodians hinted
-    /// now.
-    pub fn unlock_custodians(
-        &mut self,
-        signer: Option<Signer<'_>>,
-        now: u64,
-    ) -> Vec<(String, Vec<String>)> {
-        let Some(signer) = self.usable(signer) else {
-            return Vec::new();
-        };
-        let mut hinted = Vec::new();
-        let mut messages = Vec::new();
-        for (unlock_id, t) in self.unlocks.iter_mut() {
-            if t.unlock.is_closed() || now >= t.unlock.expires_at {
-                continue;
-            }
-            let objects = match t.unlock.open_hints(
-                &signer.key.keys,
-                &signer.key.id,
-                signer.log,
-                &t.plain,
-                now,
-            ) {
-                Ok(objects) => objects,
-                Err(e) => {
-                    log(&format!("unlock {unlock_id}: no hint ({e})"));
-                    continue;
-                }
-            };
-            if objects.is_empty() {
-                continue;
-            }
-            let hints = verified_unlock_hints(unlock_id, &objects, signer.log, now);
-            if hints.is_empty() {
-                continue;
-            }
-            for h in &hints {
-                t.unacked.insert(h.identity(), now);
-            }
-            t.published |= self.link;
-            let custodians = recipients_of(&hints);
-            log(&format!(
-                "unlock {unlock_id}: sealed hint(s) for {}, a custodian since it was asked",
-                custodians.join(", ")
-            ));
-            messages.push(self.outbox.send_unlock_hints(&hints, now));
-            hinted.push((unlock_id.clone(), custodians));
-        }
-        for message in messages {
-            self.queue(message);
-        }
-        hinted
-    }
-
-    /// These unlocks ended (`reason`: an unlock's own expiry, or the end of
-    /// its run, `close_unlocks`): each one's resolved hint, once, replaces
-    /// its opens still waiting and is sent until acknowledged. An unlock
-    /// not tracked (never hinted) has nothing to resolve.
-    pub fn unlock_closed(
-        &mut self,
-        unlock_ids: &[String],
-        reason: UnlockReason,
-        signer: Option<Signer<'_>>,
-        now: u64,
-    ) {
-        let Some(signer) = self.usable(signer) else {
-            for unlock_id in unlock_ids {
-                self.forget_unlock(unlock_id);
-            }
-            return;
-        };
-        for unlock_id in unlock_ids {
-            let Some(t) = self.unlocks.get_mut(unlock_id) else {
-                continue;
-            };
-            let object = match t
-                .unlock
-                .close(&signer.key.keys, &signer.key.id, reason, now)
-            {
-                Ok(Some(object)) => object,
-                Ok(None) => continue,
-                Err(e) => {
-                    log(&format!("unlock {unlock_id}: no resolved hint ({e})"));
-                    self.forget_unlock(unlock_id);
-                    continue;
-                }
-            };
-            let hint = match UnlockHint::verify(&object, signer.log, now, Verifier::Client) {
-                Ok(hint) => hint,
-                Err(r) => {
-                    // Stale (past `expires_at + 300 s`): nothing to close.
-                    log(&format!(
-                        "unlock {unlock_id}: no resolved hint ({})",
-                        r.code()
-                    ));
-                    self.forget_unlock(unlock_id);
-                    continue;
-                }
-            };
-            let t = self.unlocks.get_mut(unlock_id).expect("tracked");
-            let opens = t.opens();
-            for id in &opens {
-                t.unacked.remove(id);
-            }
-            t.unacked.insert(hint.identity(), now);
-            if !t.published {
-                // No open of it ever went out: no prompt to close.
-                self.outbox.on_ack(&opens);
-                self.forget_unlock(unlock_id);
-                continue;
-            }
-            self.outbox.on_ack(&opens);
-            log(&format!(
-                "unlock {unlock_id}: resolved ({})",
-                reason.as_str()
-            ));
-            let message = self.outbox.send_unlock_hints(&[hint], now);
-            self.queue(message);
-        }
-    }
-
-    /// The unlocks one of whose open hints the relay acknowledged.
-    pub fn unlock_delivered(&self) -> Vec<String> {
-        self.unlocks
-            .iter()
-            .filter(|(_, t)| t.delivered)
-            .map(|(id, _)| id.clone())
-            .collect()
-    }
-
-    /// A key need's episode opened at `created_at` (the runtime's, on the
-    /// host clock; `now` the host clock): its open hints, one per custodian
-    /// at the head (`plain` the current kid and the need, sealed to each),
-    /// queued and sent while the link is up. Gives the custodians hinted
-    /// (none when the head has no custodian; nothing new for an episode
-    /// already tracked), or why no hint goes: suppressed, its first hints
-    /// more than 120 s from `created_at` (the relay would refuse them,
-    /// `skew`), no room, or a hint that couldn't be signed.
-    pub fn key_need_opened(
-        &mut self,
-        key: KeyNeedKey,
-        created_at: u64,
-        plain: &KeyPlain,
-        signer: Option<Signer<'_>>,
-        now: u64,
-    ) -> Result<Vec<String>, String> {
-        let need_id = key.need_id.clone();
-        if self.key_needs.contains_key(&need_id) {
-            return Ok(Vec::new());
-        }
-        let Some(signer) = self.usable(signer) else {
-            let why = self.suppressed.unwrap_or(NO_LIST).to_string();
-            log(&format!("key need {need_id}: no hint ({why})"));
-            return Err(why);
-        };
-        if now.abs_diff(created_at) > push::RELAY_SKEW_MS {
-            let why = format!(
-                "its first hints would be signed more than {} s from its episode's start",
-                push::RELAY_SKEW_MS / 1000
-            );
-            log(&format!("key need {need_id}: no hint ({why})"));
-            return Err(why);
-        }
-        let mut need = HostKeyNeed::new(key, created_at).map_err(|e| {
-            log(&format!("key need {need_id}: no hint ({e})"));
-            e.to_string()
-        })?;
-        if self.key_needs.len() >= MAX_KEY_NEEDS && !self.make_key_need_room() {
-            let why = format!("{MAX_KEY_NEEDS} published key needs resolving");
-            log(&format!("key need {need_id}: no hint ({why})"));
-            return Err(why);
-        }
-        let objects = need
-            .open_hints(&signer.key.keys, &signer.key.id, signer.log, plain, now)
-            .map_err(|e| {
-                log(&format!("key need {need_id}: no hint ({e})"));
-                e.to_string()
-            })?;
-        let hints = verified_key_hints(&need_id, &objects, signer.log, now);
-        let tracked = TrackedKeyNeed {
-            need,
-            plain: plain.clone(),
-            unacked: hints.iter().map(|h| (h.identity(), now)).collect(),
-            published: self.link && !hints.is_empty(),
-        };
-        let custodians = key_recipients_of(&hints);
-        if hints.is_empty() {
-            log(&format!("key need {need_id}: no custodian at the head"));
-        } else {
-            let message = self.outbox.send_key_hints(&hints, now);
-            self.queue(message);
-            log(&format!(
-                "key need {need_id}: {} sealed hint(s) ({} for {})",
-                hints.len(),
-                plain.need.as_str(),
-                plain.kid
-            ));
-        }
-        self.key_need_order.push_back(need_id.clone());
-        self.key_needs.insert(need_id, tracked);
-        Ok(custodians)
-    }
-
-    /// The pass: each key need's episode still open gets a hint for every
-    /// custodian at the head that has none yet (one promoted meanwhile),
-    /// signed now with the episode's `expires_at`. Gives, per episode, the
-    /// custodians hinted now.
-    pub fn key_need_custodians(
-        &mut self,
-        signer: Option<Signer<'_>>,
-        now: u64,
-    ) -> Vec<(String, Vec<String>)> {
-        let Some(signer) = self.usable(signer) else {
-            return Vec::new();
-        };
-        let mut hinted = Vec::new();
-        let mut messages = Vec::new();
-        for (need_id, t) in self.key_needs.iter_mut() {
-            if t.need.is_closed() || now >= t.need.expires_at {
-                continue;
-            }
-            let objects =
-                match t
-                    .need
-                    .open_hints(&signer.key.keys, &signer.key.id, signer.log, &t.plain, now)
-                {
-                    Ok(objects) => objects,
-                    Err(e) => {
-                        log(&format!("key need {need_id}: no hint ({e})"));
-                        continue;
-                    }
-                };
-            if objects.is_empty() {
-                continue;
-            }
-            let hints = verified_key_hints(need_id, &objects, signer.log, now);
-            if hints.is_empty() {
-                continue;
-            }
-            for h in &hints {
-                t.unacked.insert(h.identity(), now);
-            }
-            t.published |= self.link;
-            let custodians = key_recipients_of(&hints);
-            log(&format!(
-                "key need {need_id}: sealed hint(s) for {}, a custodian since it opened",
-                custodians.join(", ")
-            ));
-            messages.push(self.outbox.send_key_hints(&hints, now));
-            hinted.push((need_id.clone(), custodians));
-        }
-        for message in messages {
-            self.queue(message);
-        }
-        hinted
-    }
-
-    /// These key needs ended (`reason`: what they asked for arrived, or
-    /// the need changed): each one's resolved hint, once, replaces its opens
-    /// still waiting and is sent until acknowledged. One not tracked has
-    /// nothing to resolve.
-    pub fn key_need_closed(
-        &mut self,
-        need_ids: &[String],
-        reason: KeyReason,
-        signer: Option<Signer<'_>>,
-        now: u64,
-    ) {
-        let Some(signer) = self.usable(signer) else {
-            for need_id in need_ids {
-                self.forget_key_need(need_id);
-            }
-            return;
-        };
-        for need_id in need_ids {
-            let Some(t) = self.key_needs.get_mut(need_id) else {
-                continue;
-            };
-            let object = match t.need.close(&signer.key.keys, &signer.key.id, reason, now) {
-                Ok(Some(object)) => object,
-                Ok(None) => continue,
-                Err(e) => {
-                    log(&format!("key need {need_id}: no resolved hint ({e})"));
-                    self.forget_key_need(need_id);
-                    continue;
-                }
-            };
-            let hint = match KeyHint::verify(&object, signer.log, now, Verifier::Client) {
-                Ok(hint) => hint,
-                Err(r) => {
-                    // Stale (past `expires_at + 300 s`): nothing to close.
-                    log(&format!(
-                        "key need {need_id}: no resolved hint ({})",
-                        r.code()
-                    ));
-                    self.forget_key_need(need_id);
-                    continue;
-                }
-            };
-            let t = self.key_needs.get_mut(need_id).expect("tracked");
-            let opens = t.opens();
-            for id in &opens {
-                t.unacked.remove(id);
-            }
-            t.unacked.insert(hint.identity(), now);
-            self.outbox.on_ack(&opens);
-            if !t.published {
-                // No open of it ever went out: no prompt to close.
-                self.forget_key_need(need_id);
-                continue;
-            }
-            log(&format!(
-                "key need {need_id}: resolved ({})",
-                reason.as_str()
-            ));
-            let message = self.outbox.send_key_hints(&[hint], now);
-            self.queue(message);
-        }
-    }
-
-    /// A delegated native task was admitted or settled (its record
+    /// A native's task was admitted or settled (its record
     /// committed; designs/offline-tasks.md §4.4): one `task_status` hint to
     /// its sender `device_id` (the caller checked it is a recipient at the
     /// head and gives its `enc_key`), `plain` sealed to it, queued and sent
@@ -950,17 +545,18 @@ impl HostPush {
     /// `created_at`, after the task's earlier hint's if it had one, which
     /// the new one replaces (its resends end; a resend queued for the link
     /// is taken back). The same facts as the task's latest hint sign
-    /// nothing.
+    /// nothing. A message's hint to one device goes the same way.
     pub fn task_status(
         &mut self,
         key: TaskHintKey,
         device_id: &str,
         enc_key: &PublicKey,
-        plain: TaskPlain,
+        told: impl Into<Told>,
         signer: Option<Signer<'_>>,
         now: u64,
     ) {
-        let hint_id = key.hint_id.clone();
+        let told = told.into();
+        let hint_id = told.slot(&key.hint_id, device_id);
         let Some(signer) = self.usable(signer) else {
             log(&format!(
                 "task hint {hint_id}: no hint ({})",
@@ -969,7 +565,7 @@ impl HostPush {
             return;
         };
         let previous = self.tasks.get(&hint_id);
-        if previous.is_some_and(|t| t.plain == plain && t.device_id == device_id && t.key == key) {
+        if previous.is_some_and(|t| t.told == told && t.device_id == device_id && t.key == key) {
             return;
         }
         // After the task's previous hint: the one tracked, else the floor a
@@ -993,23 +589,32 @@ impl HostPush {
             }
             return;
         }
-        let object = match push::task_hint(
-            &signer.key.keys,
-            &signer.key.id,
-            &key,
-            created_at,
-            expires_at,
-            device_id,
-            enc_key,
-            &plain,
-        ) {
+        let (keys, id) = (&signer.key.keys, &signer.key.id);
+        let (window, to) = ((created_at, expires_at), (device_id, enc_key));
+        let signed = match &told {
+            Told::Task(plain) => {
+                push::task_hint(keys, id, &key, window.0, window.1, to.0, to.1, plain)
+            }
+            Told::Message(plain) => {
+                push::astation_message_hint(keys, id, &key, window.0, window.1, to.0, to.1, plain)
+            }
+        };
+        let object = match signed {
             Ok(object) => object,
             Err(e) => {
                 log(&format!("task hint {hint_id}: no hint ({e})"));
                 return;
             }
         };
-        let hint = match TaskHint::verify(&object, signer.log, created_at, Verifier::Client) {
+        let (log_of, client) = (signer.log, Verifier::Client);
+        let verified = match &told {
+            Told::Task(_) => {
+                TaskHint::verify(&object, log_of, created_at, client).map(Verified::Task)
+            }
+            Told::Message(_) => AstationMessageHint::verify(&object, log_of, created_at, client)
+                .map(Verified::Message),
+        };
+        let hint = match verified {
             Ok(hint) => hint,
             Err(r) => {
                 log(&format!(
@@ -1028,31 +633,26 @@ impl HostPush {
         } else {
             self.task_order.push_back(hint_id.clone());
         }
-        let state = serde_json::to_value(plain.state)
-            .ok()
-            .and_then(|v| v.as_str().map(str::to_owned))
-            .unwrap_or_default();
+        let what = told.what();
         let tracked = TrackedTask {
             key,
             device_id: device_id.to_owned(),
-            plain,
+            told,
             created_at,
             expires_at,
             unacked: BTreeMap::from([(hint.identity(), now)]),
             published: self.link || was_published,
         };
-        let message = self
-            .outbox
-            .send_task_hints(std::slice::from_ref(&hint), now);
+        let message = hint.send(&mut self.outbox, now);
         self.queue(message);
-        log(&format!("task hint {hint_id}: a sealed hint ({state})"));
+        log(&format!("task hint {hint_id}: a sealed hint ({what})"));
         self.task_floor.remove(&hint_id);
         // A fact of it still waiting is older than this one: done.
-        self.task_pending.retain(|f| f.hint_id != hint_id);
+        self.task_pending.retain(|f| f.slot() != hint_id);
         self.tasks.insert(hint_id, tracked);
     }
 
-    /// Whether a fact of the task `hint_id` can be signed now: the link is
+    /// Whether a fact of the slot `hint_id` can be signed now: the link is
     /// up, and the task is tracked (its later hint replaces its earlier
     /// one), or it is new, no other fact waits ahead of it, and there is
     /// room ([`HostPush::task_room`]). Otherwise it waits
@@ -1080,7 +680,7 @@ impl HostPush {
     /// its hint's `created_at` is when it can go. Nothing is kept while
     /// push is suppressed. At most [`MAX_PENDING_TASKS`] (the oldest
     /// dropped, counted).
-    pub fn defer_task(&mut self, fact: TaskStatusFact) {
+    pub fn defer_task(&mut self, fact: HintFact) {
         if let Some(why) = self.suppressed {
             log(&format!("task hint {}: no hint ({why})", fact.hint_id));
             return;
@@ -1088,7 +688,7 @@ impl HostPush {
         if let Some(kept) = self
             .task_pending
             .iter_mut()
-            .find(|f| f.hint_id == fact.hint_id)
+            .find(|f| f.slot() == fact.slot())
         {
             *kept = fact;
             return;
@@ -1110,14 +710,14 @@ impl HostPush {
     /// oldest waiting while there is room ([`HostPush::task_room`]); `None`
     /// when none can. The caller signs each it takes (`R9Host`, which reads
     /// the rules again, the recipient among them).
-    pub fn next_pending_task(&mut self) -> Option<TaskStatusFact> {
+    pub fn next_pending_task(&mut self) -> Option<HintFact> {
         if !self.link || self.task_pending.is_empty() {
             return None;
         }
         let tracked = self
             .task_pending
             .iter()
-            .position(|f| self.tasks.contains_key(&f.hint_id));
+            .position(|f| self.tasks.contains_key(&f.slot()));
         match tracked {
             Some(at) => self.task_pending.remove(at),
             None if self.task_room() => self.task_pending.pop_front(),
@@ -1133,16 +733,16 @@ impl HostPush {
         for fact in std::mem::take(&mut self.task_pending) {
             self.unhinted_tasks += 1;
             log(&format!(
-                "task hint {}: no hint (hosting is off or task hints are not listed)",
+                "task hint {}: no hint (host work isn't running or task hints are not listed)",
                 fact.hint_id
             ));
         }
     }
 
-    /// Drops the task `hint_id`'s waiting fact (its sender is no recipient
+    /// Drops the waiting fact of `fact`'s slot (its device is no recipient
     /// any more: a newer fact of it found so).
-    pub fn drop_pending_task(&mut self, hint_id: &str) {
-        self.task_pending.retain(|f| f.hint_id != hint_id);
+    pub fn drop_pending_task(&mut self, fact: &HintFact) {
+        self.task_pending.retain(|f| f.slot() != fact.slot());
     }
 
     /// The relay's `push_ack` (any other relay message is ignored): each
@@ -1170,62 +770,19 @@ impl HostPush {
         for id in ended {
             self.forget(&id);
         }
-        let mut resolved = Vec::new();
-        for ack in &acks {
-            match ack {
-                Identity::UnlockOpen { key, .. } => {
-                    if let Some(t) = self.unlocks.get_mut(&key.unlock_id)
-                        && t.unlock.key == *key
-                        && t.unacked.remove(ack).is_some()
-                    {
-                        matched += 1;
-                        t.published = true;
-                        t.delivered = true;
-                    }
-                }
-                Identity::UnlockResolved { key } => {
-                    if let Some(t) = self.unlocks.get(&key.unlock_id)
-                        && t.unlock.key == *key
-                    {
-                        matched += usize::from(t.unacked.contains_key(ack));
-                        resolved.push(key.unlock_id.clone());
-                    }
-                }
-                _ => {}
-            }
-        }
-        for id in resolved {
-            self.forget_unlock(&id);
-        }
-        let mut resolved = Vec::new();
-        for ack in &acks {
-            match ack {
-                Identity::KeyOpen { key, .. } => {
-                    if let Some(t) = self.key_needs.get_mut(&key.need_id)
-                        && t.need.key == *key
-                        && t.unacked.remove(ack).is_some()
-                    {
-                        matched += 1;
-                        t.published = true;
-                    }
-                }
-                Identity::KeyResolved { key } => {
-                    if let Some(t) = self.key_needs.get(&key.need_id)
-                        && t.need.key == *key
-                    {
-                        matched += usize::from(t.unacked.contains_key(ack));
-                        resolved.push(key.need_id.clone());
-                    }
-                }
-                _ => {}
-            }
-        }
-        for id in resolved {
-            self.forget_key_need(&id);
+        let (kinds, outbox) = self.kinds_mut();
+        for episodes in kinds {
+            matched += episodes.ack(&acks, outbox);
         }
         for ack in &acks {
-            if let Identity::Task { key, .. } = ack
-                && let Some(t) = self.tasks.get_mut(&key.hint_id)
+            let (key, slot) = match ack {
+                Identity::Task { key, .. } => (key, key.hint_id.clone()),
+                Identity::AstationMessage { key, device_id, .. } => {
+                    (key, message_slot(&key.hint_id, device_id))
+                }
+                _ => continue,
+            };
+            if let Some(t) = self.tasks.get_mut(&slot)
                 && t.key == *key
                 && t.unacked.remove(ack).is_some()
             {
@@ -1269,57 +826,36 @@ impl HostPush {
                 gone.push(i);
             }
         }
-        // An unlock's hints go to its custodians: one no longer a custodian
+        // An episode's hints go to the custodians: one no longer a custodian
         // at the head (removed, demoted) is never sent its hint again (read
-        // only while an unlock is tracked: never while custody doesn't run).
-        let custodians: std::collections::BTreeSet<String> =
-            if self.unlocks.is_empty() && self.key_needs.is_empty() {
-                Default::default()
-            } else {
-                atem_client::custody::custodians(membership)
+        // only while an episode is tracked).
+        if self.kinds().iter().any(|episodes| episodes.len() > 0) {
+            let custodians = atem_client::custody::custodians(membership)
+                .into_iter()
+                .map(|c| c.device_id)
+                .collect();
+            for episodes in self.kinds_mut().0 {
+                gone.extend(episodes.sync(&custodians));
+            }
+        }
+        // A task's hints go to its sender while it is a recipient, a
+        // message's to a manager while it is one: a device removed or demoted
+        // is never sent its hint again, and its facts still waiting are
+        // dropped (read only while there is one).
+        let managers: std::collections::BTreeSet<String> =
+            match self.tasks.is_empty() && self.task_pending.is_empty() {
+                true => Default::default(),
+                false => push::astation_message_recipients(membership)
                     .into_iter()
-                    .map(|c| c.device_id)
-                    .collect()
+                    .map(|(device, _)| device)
+                    .collect(),
             };
-        for (id, t) in self.unlocks.iter_mut() {
-            let stale: Vec<Identity> = t
-                .unacked
-                .keys()
-                .filter(|i| matches!(i, Identity::UnlockOpen { device_id, .. } if !custodians.contains(device_id)))
-                .cloned()
-                .collect();
-            for i in stale {
-                if let Identity::UnlockOpen { device_id, .. } = &i {
-                    log(&format!(
-                        "unlock {id}: {device_id} is no longer a custodian; its hint is not sent again"
-                    ));
-                }
-                t.unacked.remove(&i);
-                gone.push(i);
-            }
-        }
-        for (id, t) in self.key_needs.iter_mut() {
-            let stale: Vec<Identity> = t
-                .unacked
-                .keys()
-                .filter(|i| matches!(i, Identity::KeyOpen { device_id, .. } if !custodians.contains(device_id)))
-                .cloned()
-                .collect();
-            for i in stale {
-                if let Identity::KeyOpen { device_id, .. } = &i {
-                    log(&format!(
-                        "key need {id}: {device_id} is no longer a custodian; its hint is not sent again"
-                    ));
-                }
-                t.unacked.remove(&i);
-                gone.push(i);
-            }
-        }
-        // A task's hints go to its sender while it is a recipient: one
-        // removed or demoted is never sent its hint again, and its tasks'
-        // facts still waiting are dropped.
+        let takes = |told: &Told, device: &str| match told {
+            Told::Task(_) => current.contains(device),
+            Told::Message(_) => managers.contains(device),
+        };
         self.task_pending.retain(|f| {
-            let keep = current.contains(&f.device_id);
+            let keep = takes(&f.told, &f.device_id);
             if !keep {
                 log(&format!(
                     "task hint {}: {} is no longer a recipient; its waiting fact is dropped",
@@ -1329,13 +865,10 @@ impl HostPush {
             keep
         });
         for (id, t) in self.tasks.iter_mut() {
-            let stale: Vec<Identity> = t
-                .unacked
-                .keys()
-                .filter(|i| matches!(i, Identity::Task { device_id, .. } if !current.contains(device_id)))
-                .cloned()
-                .collect();
-            for i in stale {
+            if takes(&t.told, &t.device_id) {
+                continue;
+            }
+            for i in t.unacked.keys().cloned().collect::<Vec<_>>() {
                 log(&format!(
                     "task hint {id}: {} is no longer a recipient; its hint is not sent again",
                     t.device_id
@@ -1390,15 +923,8 @@ impl HostPush {
                 t.published = true;
             }
         }
-        for t in self.unlocks.values_mut() {
-            if !t.unacked.is_empty() {
-                t.published = true;
-            }
-        }
-        for t in self.key_needs.values_mut() {
-            if !t.unacked.is_empty() {
-                t.published = true;
-            }
+        for episodes in self.kinds_mut().0 {
+            episodes.went_out();
         }
         for t in self.tasks.values_mut() {
             if !t.unacked.is_empty() {
@@ -1420,29 +946,22 @@ impl HostPush {
     /// The device list was pinned again or removed: every approval's
     /// hints belong to the old identity and are dropped.
     pub fn reset(&mut self) {
-        if !self.approvals.is_empty()
-            || !self.unlocks.is_empty()
-            || !self.key_needs.is_empty()
-            || !self.tasks.is_empty()
-        {
-            let unlocks = if self.unlocks.is_empty() {
-                String::new()
-            } else {
-                format!(" and {} unlock(s)", self.unlocks.len())
-            };
-            let tasks = if self.tasks.is_empty() {
-                String::new()
-            } else {
-                format!(" and {} task hint(s)", self.tasks.len())
-            };
-            let keys = if self.key_needs.is_empty() {
-                String::new()
-            } else {
-                format!(" and {} key need(s)", self.key_needs.len())
-            };
+        let kinds = self
+            .kinds()
+            .map(|episodes| (episodes.len(), episodes.what()));
+        let dropped: Vec<String> = [
+            (self.approvals.len(), "approval"),
+            (self.tasks.len(), "task hint"),
+        ]
+        .into_iter()
+        .chain(kinds)
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, what)| format!("{n} {what}(s)"))
+        .collect();
+        if !dropped.is_empty() {
             log(&format!(
-                "{} approval(s){unlocks}{tasks}{keys} dropped (the device list changed)",
-                self.approvals.len()
+                "{} dropped (the device list changed)",
+                dropped.join(" and ")
             ));
         }
         let link = self.link;
@@ -1468,11 +987,10 @@ impl HostPush {
             .approvals
             .values()
             .flat_map(|t| t.unacked.values())
-            .chain(self.unlocks.values().flat_map(|t| t.unacked.values()))
-            .chain(self.key_needs.values().flat_map(|t| t.unacked.values()))
             .chain(self.tasks.values().flat_map(|t| t.unacked.values()))
-            .min()
-            .copied();
+            .copied()
+            .chain(self.kinds().iter().filter_map(|episodes| episodes.oldest()))
+            .min();
         PushStatus {
             pending: self.outbox.len(),
             oldest_ms: oldest.map(|at| now.saturating_sub(at)),
@@ -1593,23 +1111,9 @@ impl HostPush {
         for id in gone {
             self.forget(&id);
         }
-        let ended: Vec<String> = self
-            .unlocks
-            .iter()
-            .filter(|(_, t)| now >= t.unlock.expires_at.saturating_add(RESEND_AFTER_EXPIRY_MS))
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in ended {
-            self.forget_unlock(&id);
-        }
-        let done: Vec<String> = self
-            .key_needs
-            .iter()
-            .filter(|(_, t)| now >= t.need.expires_at.saturating_add(RESEND_AFTER_EXPIRY_MS))
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in done {
-            self.forget_key_need(&id);
+        let (kinds, outbox) = self.kinds_mut();
+        for episodes in kinds {
+            episodes.prune(outbox, now);
         }
         let over: Vec<String> = self
             .tasks
@@ -1685,70 +1189,6 @@ impl HostPush {
         self.unqueue_hints(&|h: &serde_json::Value| {
             h["body"]["kind"] == push::TASK_KIND && h["body"]["hint_id"] == hint_id
         });
-    }
-
-    /// Forgets one tracked unlock to make room, never a published one: the
-    /// oldest with nothing left to send, else one whose hints never went
-    /// out. False when there is none.
-    fn make_unlock_room(&mut self) -> bool {
-        let pick = |want: &dyn Fn(&TrackedUnlock) -> bool| {
-            self.unlock_order
-                .iter()
-                .find(|id| self.unlocks.get(*id).is_some_and(want))
-                .cloned()
-        };
-        let Some(victim) = pick(&|t: &TrackedUnlock| t.unacked.is_empty())
-            .or_else(|| pick(&|t: &TrackedUnlock| !t.published))
-        else {
-            return false;
-        };
-        log(&format!(
-            "unlock {victim}: forgotten to make room (nothing published left to finish)"
-        ));
-        self.forget_unlock(&victim);
-        true
-    }
-
-    /// Forgets one tracked key need to make room, never a published one:
-    /// the oldest with nothing left to send, else one whose hints never
-    /// went out. False when there is none.
-    fn make_key_need_room(&mut self) -> bool {
-        let pick = |want: &dyn Fn(&TrackedKeyNeed) -> bool| {
-            self.key_need_order
-                .iter()
-                .find(|id| self.key_needs.get(*id).is_some_and(want))
-                .cloned()
-        };
-        let Some(victim) = pick(&|t: &TrackedKeyNeed| t.unacked.is_empty())
-            .or_else(|| pick(&|t: &TrackedKeyNeed| !t.published))
-        else {
-            return false;
-        };
-        log(&format!(
-            "key need {victim}: forgotten to make room (nothing published left to finish)"
-        ));
-        self.forget_key_need(&victim);
-        true
-    }
-
-    /// Drops a key need's hints and everything of them still waiting.
-    fn forget_key_need(&mut self, need_id: &str) {
-        if let Some(t) = self.key_needs.remove(need_id) {
-            // An acknowledged resolved ends every pending entry of its key.
-            self.outbox
-                .on_ack(&[Identity::KeyResolved { key: t.need.key }]);
-        }
-        self.key_need_order.retain(|u| u != need_id);
-    }
-
-    /// Drops an unlock's hints and everything of them still waiting.
-    fn forget_unlock(&mut self, unlock_id: &str) {
-        if let Some(t) = self.unlocks.remove(unlock_id) {
-            // An acknowledged resolved ends every pending entry of its key.
-            self.outbox
-                .on_ack(&[Identity::UnlockResolved { key: t.unlock.key }]);
-        }
-        self.unlock_order.retain(|u| u != unlock_id);
     }
 
     /// Takes the hints `named` names out of what waits for the link,
@@ -1834,78 +1274,6 @@ impl HostPush {
             self.out.push_back(text);
         }
     }
-}
-
-/// An unlock's hints as signed, each verified as a custodian's app does
-/// (one that fails its own check is logged and dropped).
-fn verified_unlock_hints(
-    unlock_id: &str,
-    objects: &[atem_client::SignedObject],
-    log_of: &Membership,
-    now: u64,
-) -> Vec<UnlockHint> {
-    objects
-        .iter()
-        .filter_map(
-            |o| match UnlockHint::verify(o, log_of, now, Verifier::Client) {
-                Ok(h) => Some(h),
-                Err(r) => {
-                    log(&format!(
-                        "unlock {unlock_id}: a hint failed its own check ({})",
-                        r.code()
-                    ));
-                    None
-                }
-            },
-        )
-        .collect()
-}
-
-/// A key need's hints as signed, each verified as a custodian's app does
-/// (one that fails its own check is logged and dropped).
-fn verified_key_hints(
-    need_id: &str,
-    objects: &[atem_client::SignedObject],
-    log_of: &Membership,
-    now: u64,
-) -> Vec<KeyHint> {
-    objects
-        .iter()
-        .filter_map(
-            |o| match KeyHint::verify(o, log_of, now, Verifier::Client) {
-                Ok(h) => Some(h),
-                Err(r) => {
-                    log(&format!(
-                        "key need {need_id}: a hint failed its own check ({})",
-                        r.code()
-                    ));
-                    None
-                }
-            },
-        )
-        .collect()
-}
-
-/// The custodians open key hints go to, by device id.
-fn key_recipients_of(hints: &[KeyHint]) -> Vec<String> {
-    hints
-        .iter()
-        .filter_map(|h| match h.identity() {
-            Identity::KeyOpen { device_id, .. } => Some(device_id),
-            _ => None,
-        })
-        .collect()
-}
-
-/// The custodians open unlock hints go to, by device id.
-fn recipients_of(hints: &[UnlockHint]) -> Vec<String> {
-    hints
-        .iter()
-        .filter_map(|h| match h.identity() {
-            Identity::UnlockOpen { device_id, .. } => Some(device_id),
-            _ => None,
-        })
-        .collect()
 }
 
 /// A `push_hint` whose hints don't fit [`MAX_MESSAGE_BYTES`] as several,

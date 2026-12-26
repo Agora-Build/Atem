@@ -121,6 +121,7 @@ fn host_b(book: &mut SoftwareKeys) -> Action {
             host_id: "host-b".into(),
             host_trust_gen: 1,
             host_key: key,
+            machine: None,
         },
     }
 }

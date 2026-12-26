@@ -81,6 +81,11 @@ pub struct ChatMessage {
     pub request_id: Option<String>,
     pub created_at_ms: i64,
     pub parts: Vec<Part>,
+    /// The agent's word for an error that ended its turn (Claude Code's
+    /// `isApiErrorMessage`), not its answer (`history::turn_answer`). Host
+    /// only: chat-v1 doesn't carry it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub error: bool,
     /// The user message of a task's prompt: its task (`chat.task_turns`,
     /// designs/task-results.md §3.1). Set by the session host only (the
     /// worker's own history never carries it), so the worker protocol
@@ -682,6 +687,7 @@ fn user_message(
         created_at_ms,
         parts,
         task: None,
+        error: false,
     }
 }
 
@@ -1854,9 +1860,10 @@ impl ChatSession {
                 part,
                 turn_id,
                 created_at_ms,
+                error,
             } => {
                 let part = redact_part(part);
-                self.assistant_part(message_id, part, turn_id, created_at_ms, &mut out);
+                self.assistant_part(message_id, part, turn_id, created_at_ms, error, &mut out);
             }
             LogItem::TurnStarted { .. } => {
                 self.held_past_turn = false;
@@ -1926,6 +1933,7 @@ impl ChatSession {
         mut part: Part,
         turn_id: String,
         created_at_ms: i64,
+        error: bool,
         out: &mut Vec<Out>,
     ) {
         let existing = self
@@ -1986,6 +1994,7 @@ impl ChatSession {
                     self.version = next_version();
                     self.history[i].parts.push(p);
                 }
+                self.history[i].error |= error;
                 let message = self.history[i].clone();
                 self.trim_history();
                 out.push(Out::Message(message));
@@ -2004,6 +2013,7 @@ impl ChatSession {
                     created_at_ms,
                     parts: new_parts,
                     task: None,
+                    error,
                 };
                 self.push_message(message.clone());
                 out.push(Out::Message(message));
@@ -2038,6 +2048,7 @@ impl ChatSession {
             created_at_ms,
             parts: vec![Part::Approval(card)],
             task: None,
+            error: false,
         };
         self.push_message(message.clone());
         Out::Message(message)
@@ -2396,11 +2407,19 @@ impl ChatSession {
                 part,
                 turn_id,
                 created_at_ms,
+                error,
             } => {
                 let part = redact_part(part);
                 // Old turns carry no request id: pass a turn that is never current.
                 let current = self.current_turn.take();
-                self.assistant_part(message_id, part, turn_id, created_at_ms, &mut ignored);
+                self.assistant_part(
+                    message_id,
+                    part,
+                    turn_id,
+                    created_at_ms,
+                    error,
+                    &mut ignored,
+                );
                 self.current_turn = current;
             }
             LogItem::Backfill(item) => self.on_backfill(*item),
@@ -2564,6 +2583,7 @@ mod tests {
             part,
             turn_id: turn.into(),
             created_at_ms: 6,
+            error: false,
         }
     }
     fn end(turn: &str, outcome: Outcome) -> LogItem {
@@ -4630,7 +4650,7 @@ mod tests {
         let dump = format!("{:?}", s.history(None, 10, usize::MAX));
         assert!(!dump.contains("abcdef1234567890"), "{dump}");
         assert!(dump.contains("[redacted]"));
-        assert_eq!(redact("vault get dialf/openai"), "vault get dialf/openai");
+        assert_eq!(redact("cred get OpenAI:dialf"), "cred get OpenAI:dialf");
     }
 
     fn restart(source: &str, same_log: bool) -> AgentEvent {
@@ -4871,6 +4891,7 @@ mod tests {
                 markdown: id.into(),
             }],
             task: None,
+            error: false,
         }
     }
 

@@ -135,6 +135,10 @@ pub enum LogItem {
         part: Part,
         turn_id: String,
         created_at_ms: i64,
+        /// The agent's word for an error that ended its turn, not its answer
+        /// ([`super::session::ChatMessage::error`]).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        error: bool,
     },
     /// A turn started according to the log (Codex's `task_started`): the
     /// agent is working, also on a turn without a prompt (compaction).

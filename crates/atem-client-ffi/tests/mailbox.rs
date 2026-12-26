@@ -19,6 +19,7 @@ mod support;
 use std::collections::BTreeSet;
 
 use atem_client_ffi::AtemError;
+use atem_client_ffi::items::ItemKind;
 use atem_client_ffi::mailbox::{
     MailBodyData, MailObjectType, NativeBodyData, RelayMailboxToHost, RelayMailboxToStation,
     RelayMailboxVerdict, RelayPutRefusal, mailbox_object_hash, relay_mailbox_answers,
@@ -71,7 +72,7 @@ fn wire_of(case: &Value) -> String {
 /// The body as the wire writes it, from the record: every field of the
 /// record compared with the object's own.
 fn body_json(b: &MailBodyData) -> Value {
-    json!({
+    let mut body = json!({
         "type": match b.kind {
             MailObjectType::AtemEnvelope => "atem-envelope",
             MailObjectType::AtemResult => "atem-result",
@@ -90,7 +91,15 @@ fn body_json(b: &MailBodyData) -> Value {
         "expires_at": b.expires_at,
         "signed_at_head": {"seq": b.signed_at_head.seq, "hash": b.signed_at_head.hash},
         "sealed_hash": b.sealed_hash,
-    })
+    });
+    if let Some(item) = &b.item {
+        body["kind"] = match item.kind {
+            ItemKind::Message => json!("message"),
+            ItemKind::Task => json!("task"),
+        };
+        body["project_id"] = json!(item.project_id);
+    }
+    body
 }
 
 /// A native's body as the wire writes it, from the record.
@@ -175,9 +184,11 @@ fn put_refusal(code: RelayPutRefusal) -> &'static str {
 /// object is its exact text in `wire`.
 fn to_host(wire: &str) -> Result<Value, AtemError> {
     Ok(match relay_mailbox_decode_to_host(wire.to_owned())? {
-        RelayMailboxToHost::MailboxStored { request_id, id } => {
-            json!({"request_id": request_id, "id": id})
-        }
+        RelayMailboxToHost::MailboxStored {
+            request_id,
+            id,
+            online,
+        } => json!({"request_id": request_id, "id": id, "online": online}),
         RelayMailboxToHost::MailboxPutRefused {
             request_id,
             id,

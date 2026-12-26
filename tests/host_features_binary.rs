@@ -11,10 +11,9 @@
 //! the host on a link Astation authenticated; then the real runtime on the
 //! relay with Astation in the room and on a routed relay link (its debug
 //! state dump read, so debug builds only), and in every build: what a
-//! paired host runs from its start (the welcome's features,
-//! `host_senders_status`, the control feed and the native mailbox read, the
-//! host encryption key), across a restart and with hosting paused, and a
-//! native member's tasks run with its channel closed.
+//! paired host runs from its start (the welcome's features, the control feed
+//! and the native mailbox read, the host encryption key), across a restart,
+//! and a native member's tasks run with its channel closed.
 #![cfg(target_os = "linux")]
 mod support;
 
@@ -461,7 +460,7 @@ impl Rig {
         );
         private(
             &sandbox.config().join("runtime.toml"),
-            &hosting_toml(&sandbox.home, &env_file, &[format!("member:{MAC}")]),
+            &hosting_toml(&sandbox.home, &env_file),
         );
         let astation_in_the_room = via == Via::Relay;
         let (astation, relay_events) = FakeAstation::start_relay(move |_| Reply::Station {
@@ -534,15 +533,7 @@ impl Rig {
 
     /// The host-work store, read as it is (`runtime/host-work.sqlite`).
     fn db(&self) -> rusqlite::Connection {
-        let db = rusqlite::Connection::open(
-            self.sandbox
-                .config()
-                .join("runtime")
-                .join("host-work.sqlite"),
-        )
-        .unwrap();
-        db.busy_timeout(Duration::from_secs(5)).unwrap();
-        db
+        support::open_store(&self.sandbox.config().join("runtime/host-work.sqlite")).unwrap()
     }
 
     /// The host's Station calls on its link so far (§11.4's; the mailbox
@@ -673,38 +664,20 @@ impl Rig {
             .map(str::to_owned)
     }
 
-    /// A round trip on the host's link that a release build observes too:
-    /// a session `hello` the host must answer (an r9 host with a pinned
-    /// list refuses it, `unsupported_version`), or on a routed link, which
-    /// carries no session message (r9 channels only, §R9.7b), a channel
-    /// `frame` for a handle the host doesn't hold, answered `close`
-    /// `unknown_channel` (§R9.7a); sent again each second, a new id or
-    /// handle each time, until its answer comes back. The link is one
-    /// ordered socket: what the host sent before that answer (a
-    /// `host_features` after a verdict) reached the fake Station's tap
-    /// first.
+    /// A round trip on the host's link that a release build observes too: a
+    /// channel `frame` for a handle the host doesn't hold, answered `close`
+    /// `unknown_channel` (§R9.7a), sent again each second (a new handle each
+    /// time) until its answer comes back. The link is one ordered socket:
+    /// what the host sent before that answer (a `host_features` after a
+    /// verdict) reached the fake Station's tap first.
     #[track_caller]
     fn round_trip(&self) {
         let deadline = Instant::now() + WAIT;
         loop {
-            let id = uuid::Uuid::new_v4().to_string();
-            let ask = if self.via == Via::Routed {
-                json!({"type": "channel", "event": "frame",
-                    "channel": format!("rt-{id}"), "frame": {}})
-            } else {
-                json!({"type": "session",
-                    "data": {"v": 1, "op": "hello", "id": id, "revision": 8}})
-            };
-            let answers = |reply: &Value| {
-                if self.via == Via::Routed {
-                    reply["type"] == "channel"
-                        && reply["event"] == "close"
-                        && reply["channel"] == format!("rt-{id}").as_str()
-                } else {
-                    reply["type"] == "session" && reply["data"]["re"] == id.as_str()
-                }
-            };
-            self.astation.send(self.link, ask.to_string());
+            let handle = format!("rt-{}", uuid::Uuid::new_v4());
+            let frame =
+                json!({"type": "channel", "event": "frame", "channel": handle, "frame": {}});
+            self.astation.send(self.link, frame.to_string());
             let answered = Instant::now() + Duration::from_secs(1);
             while let Ok(event) = self
                 .astation
@@ -713,8 +686,9 @@ impl Rig {
             {
                 if let Event::Message(link, reply) = event
                     && link == self.link
-                    && answers(&reply)
+                    && reply["channel"] == handle.as_str()
                 {
+                    assert_eq!(reply["reason"], "unknown_channel", "{reply}");
                     return;
                 }
             }
@@ -740,20 +714,16 @@ fn never_read(rig: &Rig) -> Option<bool> {
 /// Every build, no setting: a paired host reads its Station's control feed
 /// in full (a `control_sync`) and its native mailbox once it announced both
 /// names (once, the exact bytes) after its verified proof. Its welcome lists
-/// `host.delegated`, `host.senders`, `host.native_mail` and
-/// `host.task_hints`, and `host_senders_status` answers `enabled`. The host
-/// encryption key, made at its start (pinned before the key existed), goes
-/// to a manager asking for it (its `enc_sig` verified with the host's
+/// what every paired host does (designs/messages-and-tasks.md §4.2) and no
+/// feature a task's older states had. The host encryption key, made at its
+/// start (pinned before the key existed), goes to a manager asking for it (its `enc_sig` verified with the host's
 /// `host_key`), and `atem status` shows it as `Host key:`. A restart keeps
-/// all of it, the key too. Started with hosting paused, the host still
-/// announces both, `host_senders_status` answers `paused` and the welcome
-/// lists no host work.
+/// all of it, the key too.
 #[test]
 fn a_paired_host_runs_delegated_work_and_host_messaging() {
     use atem_client::connect::{Event as ClientEvent, Identity};
     use atem_client::control::ToStation;
     use atem_client::host_mail::mailbox::MailboxToStation;
-    use atem_client::session::host_senders_status::{FEATURE, State};
     let mut rig = Rig::start(Via::Relay);
     rig.require();
     serve_until_verified(&rig.station, rig.link, &[HOST_SENDERS, HOST_NATIVE_MAIL]);
@@ -784,7 +754,7 @@ fn a_paired_host_runs_delegated_work_and_host_messaging() {
     let key_file = rig.sandbox.config().join("pairing/host_enc_key");
     let made = std::fs::read(&key_file).expect("made at start");
     let mut last_runtime = String::new();
-    let mut runs = |rig: &Rig, hosting: bool| {
+    let mut runs = |rig: &Rig| {
         rig.round_trip();
         {
             let station = rig.station();
@@ -805,57 +775,54 @@ fn a_paired_host_runs_delegated_work_and_host_messaging() {
         assert_ne!(last_runtime, welcome.runtime_gen);
         last_runtime = welcome.runtime_gen.clone();
         let features = welcome.features.clone();
-        assert!(features.iter().any(|f| f == FEATURE), "{features:?}");
         for feature in [
             "host.work",
-            "host.delegated",
-            "host.senders",
+            "host.reply",
+            "host.messages",
+            "host.activity",
+            "host.attachments",
+            "host.interrupt_rollback",
             "host.native_mail",
             "host.task_hints",
+            "host.senders",
         ] {
-            assert_eq!(
+            assert!(
                 features.iter().any(|f| f == feature),
-                hosting,
                 "{feature}: {features:?}"
             );
         }
-        let (id, frame) = manager.host_senders_status(client_ms()).unwrap();
-        let events = router.round("status", &mut manager, &frame).unwrap();
-        let state = match hosting {
-            true => State::Enabled,
-            false => State::Paused,
-        };
-        assert!(matches!(
-            &events[..],
-            [ClientEvent::HostSendersStatus(result)] if result.re == id && result.state == state
-        ));
-        if hosting {
-            let (id, frame) = manager.send_host_enc_key_get(client_ms()).unwrap();
-            let events = router.round("status", &mut manager, &frame).unwrap();
-            let [ClientEvent::Family(family)] = &events[..] else {
-                panic!("one answer: {events:?}");
-            };
-            let answer =
-                atem_client::session::r9::HostEncKey::from_data(family.data.as_ref().unwrap())
-                    .unwrap();
-            assert!(answer.answers(&id, HOST, 1));
-            let host_key = rig.log.log.host(HOST).unwrap().host_key.clone();
-            atem_client::membership::verify_host_enc_sig(
-                &host_key,
-                ACCOUNT,
-                &rig.log.log.genesis_hash(),
-                HOST,
-                1,
-                answer.enc_key.as_32().unwrap(),
-                &answer.enc_sig,
-            )
-            .expect("enc_sig verifies");
-            let file: Value = serde_json::from_slice(&std::fs::read(&key_file).unwrap()).unwrap();
-            assert_eq!(
-                file["current"]["pub"],
-                atem_client::encoding::b64u(answer.enc_key.as_bytes())
-            );
+        for gone in [
+            "host.delegated",
+            "host.turn_results",
+            "host.alerts",
+            "host.senders.status",
+        ] {
+            assert!(!features.iter().any(|f| f == gone), "{gone}: {features:?}");
         }
+        let (id, frame) = manager.send_host_enc_key_get(client_ms()).unwrap();
+        let events = router.round("status", &mut manager, &frame).unwrap();
+        let [ClientEvent::Family(family)] = &events[..] else {
+            panic!("one answer: {events:?}");
+        };
+        let answer =
+            atem_client::session::r9::HostEncKey::from_data(family.data.as_ref().unwrap()).unwrap();
+        assert!(answer.answers(&id, HOST, 1));
+        let host_key = rig.log.log.host(HOST).unwrap().host_key.clone();
+        atem_client::membership::verify_host_enc_sig(
+            &host_key,
+            ACCOUNT,
+            &rig.log.log.genesis_hash(),
+            HOST,
+            1,
+            answer.enc_key.as_32().unwrap(),
+            &answer.enc_sig,
+        )
+        .expect("enc_sig verifies");
+        let file: Value = serde_json::from_slice(&std::fs::read(&key_file).unwrap()).unwrap();
+        assert_eq!(
+            file["current"]["pub"],
+            atem_client::encoding::b64u(answer.enc_key.as_bytes())
+        );
         router.close("status");
         let (status, _, _) = rig.sandbox.atem(&["status"]);
         assert!(
@@ -864,18 +831,10 @@ fn a_paired_host_runs_delegated_work_and_host_messaging() {
         );
         assert_eq!(std::fs::read(&key_file).unwrap(), made, "the same key");
     };
-    runs(&rig, true);
+    runs(&rig);
     rig.restart();
     serve_until_verified(&rig.station, rig.link, &[HOST_SENDERS, HOST_NATIVE_MAIL]);
-    runs(&rig, true);
-    let config = rig.sandbox.config().join("runtime.toml");
-    let text = std::fs::read_to_string(&config).unwrap();
-    let paused = text.replacen("enabled = true", "enabled = false", 1);
-    assert_ne!(text, paused);
-    support::delegated::replace(&config, &paused);
-    rig.restart();
-    serve_until_verified(&rig.station, rig.link, &[HOST_SENDERS, HOST_NATIVE_MAIL]);
-    runs(&rig, false);
+    runs(&rig);
 }
 
 /// Every build: a native member's tasks are delegated and run while its
@@ -884,7 +843,7 @@ fn a_paired_host_runs_delegated_work_and_host_messaging() {
 /// others start and end with no channel of the Mac open, the Station online
 /// opening the gate, the runtime restarted while the third runs. Each ran
 /// once, on one attempt, and completed at its turn's end
-/// (designs/task-results.md §1.4).
+/// (designs/messages-and-tasks.md §8).
 #[test]
 fn a_native_members_tasks_run_with_its_channel_closed() {
     let mut rig = Rig::start(Via::Relay);
@@ -904,7 +863,7 @@ fn a_native_members_tasks_run_with_its_channel_closed() {
     ]
     .map(|prompt| (prompt, task(IDS, &launch, prompt, 3_600_000)));
     for (_, t) in &tasks {
-        assert_eq!(enqueue(&mut mac, &mut router, t)["state"], "queued");
+        assert_eq!(enqueue(&mut mac, &mut router, t)["status"], "delivered");
         assert!(
             record(&rig, &t["task_id"])["delegated"].is_object(),
             "a delegated task"
@@ -928,7 +887,7 @@ fn a_native_members_tasks_run_with_its_channel_closed() {
             .map(|(_, end)| end)
             .collect();
         assert_eq!(ends, [Some("started".to_string())]);
-        assert_eq!(stored(&rig, &t["task_id"])["state"], "completed");
+        assert_eq!(stored(&rig, &t["task_id"])["status"], "completed");
     }
 }
 

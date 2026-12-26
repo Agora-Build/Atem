@@ -299,7 +299,7 @@ fn the_gate_part_follows_the_read() {
 /// the gate's mailbox part, so other host senders aren't blocked. What
 /// nobody can say whose it is yet still closes the part for every host
 /// sender, rows or not: the mailbox not read to its head, a reset, a
-/// request, cancel or complete left on the Station or waiting for room
+/// request or cancel left on the Station or waiting for room
 /// (not committed), a store that isn't loaded.
 #[test]
 fn an_inbox_row_holds_only_its_own_senders_starts() {
@@ -318,7 +318,7 @@ fn an_inbox_row_holds_only_its_own_senders_starts() {
     assert_eq!(c.closed().as_deref(), Some("reading the mailbox (3 of 4)"));
     c.on_heads(head(MAILBOX, 3));
     assert!(c.open());
-    // A request, cancel or complete left on the Station for want of room,
+    // A request or cancel left on the Station for want of room,
     // or waiting here with no room: not committed.
     c.observe(Some(Observed {
         skipped: true,
@@ -682,7 +682,7 @@ fn mailbox_faults_and_refusals_are_hourly_alerts() {
     );
 }
 
-/// Ruling R31: a request, cancel or complete left on the Station for want
+/// Ruling R31: a request or cancel left on the Station for want
 /// of room keeps the gate's mailbox part closed (not yet committed); once
 /// the store rewinds its cursor to just before it, the live call is retired
 /// and the re-read asked at once from there.
@@ -731,13 +731,13 @@ fn many_owed_dones_hold_the_sync() {
 }
 
 /// Ruling R35: an object left on the Station for want of room holds the
-/// gate's mailbox part only when it is a request, cancel or complete (a
+/// gate's mailbox part only when it is a request or cancel (a
 /// result starts no work). The rewind's re-read keeps the mailbox read to
 /// the furthest position read (`read_to`), so it closes nothing on its
 /// own; a page whose head is below that position is a reset (the mailbox
 /// went back), and so is such a `heads`.
 #[test]
-fn only_a_skipped_request_cancel_or_complete_holds_the_gate() {
+fn only_a_skipped_request_or_cancel_holds_the_gate() {
     let mut c = client(10 * SEC, Some((MAILBOX, 6)));
     c.on_heads(head(MAILBOX, 6));
     c.observe(Some(Observed {

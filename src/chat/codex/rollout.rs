@@ -342,6 +342,7 @@ impl RolloutReader {
                         },
                         turn_id: turn_id.clone(),
                         created_at_ms: ts,
+                        error: false,
                     });
                 }
             }
@@ -359,6 +360,7 @@ impl RolloutReader {
                     },
                     turn_id,
                     created_at_ms: ts,
+                    error: false,
                 });
             }
         }

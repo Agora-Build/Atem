@@ -154,7 +154,7 @@ impl StartupReport {
 
     /// The URLs `print_urls` prints after Local and LAN (public tunnels,
     /// each with the access code, then the custom hostnames), for the
-    /// server registry (`atem serv info`).
+    /// server registry (`atem serv list <id>`).
     pub fn links(
         &self,
         access: &AccessCode,
@@ -262,6 +262,7 @@ async fn start(provider: Provider, binary: &Path, port: u16) -> Result<Tunnel> {
         .args(provider.args(port))
         .env_remove(REPORT_ENV)
         .env_remove(super::access::ENV)
+        .env_remove(crate::creds::cmd::CALLER_ENV)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

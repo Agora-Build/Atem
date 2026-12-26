@@ -195,7 +195,7 @@ pub(super) fn scan_limited(
                     (project.clone(), project)
                 }
                 None if in_git => (None, enclosing.clone()),
-                None => (None, Some(atem_client::project::local_project_key(&name))),
+                None => (None, Some(atem_client::repo::local_folder_key(&name))),
             };
             Some(Subdir {
                 project,

@@ -1,0 +1,5 @@
+# macOS 11 is the oldest Atem runs on, on Intel too (Rust's default there is
+# 10.12, where a program with src/machine_proof/enclave.swift in it doesn't
+# start). A value the environment already has wins.
+[env]
+MACOSX_DEPLOYMENT_TARGET = "11.0"

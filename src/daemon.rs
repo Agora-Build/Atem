@@ -241,6 +241,26 @@ pub fn lock_exclusive_with_pid(path: &Path) -> io::Result<Option<HeldLock>> {
     Ok(Some(HeldLock { file }))
 }
 
+/// Waits for an exclusive lock on `path` (created 0600, never through a
+/// symlink), held until the returned file is closed.
+pub fn lock_waiting(path: &Path) -> io::Result<std::fs::File> {
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    // SAFETY: flock on a descriptor this function owns.
+    while unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+    Ok(file)
+}
+
 /// Whether some process holds the lock on `path` (`None` when that can't be
 /// told). A shared, non-blocking try: it never waits.
 pub fn lock_is_held(path: &Path) -> Option<bool> {

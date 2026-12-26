@@ -21,11 +21,11 @@
 //!   ([`connection::ClientConnection`]); the app owns the socket and the
 //!   clock;
 //! - [`service`]: service member builders (`add`/`set_roles` action JSON,
-//!   renewal, narrowing) and the `projects` scope hash (§R9.6);
-//! - [`host_actions`]: the five device-list actions of delegated host work
-//!   (`project_set`, `project_remove`, `host_sender_revoke`,
-//!   `host_sender_readmit`, `host_enc_key`): their builders, the host's
-//!   `enc_sig` check and the log's queries over the state they derive;
+//!   renewal, narrowing) and the repo key with its `h1.` keyed hash;
+//! - [`host_actions`]: projects (designs/projects.md: `project_set`,
+//!   `project_remove`, the address made from a name) and a host's
+//!   encryption key (`host_enc_key`): their builders, the host's `enc_sig`
+//!   check and the log's queries over the state they derive;
 //! - [`control`]: control records of delegated host work (build, parse,
 //!   verify) and the reference control state with its per-effect results,
 //!   production exports for Station builders;
@@ -62,15 +62,34 @@
 //!   the base-URL and key rules, and the immutable `CredStatementRequest`
 //!   with its synchronous signer (purpose `Credentials`, a fresh
 //!   confirmation every time);
+//! - [`host_lock`]: the host lock statement (designs/credentials.md
+//!   "Unlock", "Lock by hand, and the off switch"): a manager's
+//!   `HostLockRequest` (the counter set, the confirmation the statement
+//!   asks decided by the core: purpose `HostLockRoutine`, no confirmation,
+//!   or `HostLock`, a fresh one; the host's previous statement passed as
+//!   a Station gave it and checked by the core) with its synchronous
+//!   signer, the strict reader, and the three verifiers (a Station's, a
+//!   custodian's and the host's own);
 //! - [`custody`]: unlock custody (e2e-encryption.md "Unlock custody
 //!   (#234)"): the custody object for a custodian (the strict read, the
 //!   seal's `info`, `key_check`, a read in two phases around the app's own
 //!   HPKE open, the bridge), the Station's put check and deletions, a
 //!   custodian's checks of an unlock request, its release log and its grant
 //!   (`UnlockGrantRequest`, purpose `UnlockGrant`, a fresh confirmation
-//!   every time, finished at the list and clock after the prompt), the
+//!   every time, or `UnlockGrantRoutine` for an automatic unlock, finished
+//!   at the list and clock after the prompt), the
 //!   host's check of a grant, and the `host.unlock` ops' messages; the
 //!   `unlock_requested` hint is [`push`]'s;
+//! - [`auto_unlock`]: what an unlock says of itself (`ask`, its machine
+//!   proof) and automatic unlock (designs/credentials.md "Unlock"):
+//!   `unlock_check_request_auto` decides whether a custodian's app grants a
+//!   request with no confirmation, or which condition sends it to a person;
+//! - [`cred_requests`]: credential requests and a host's lock state
+//!   (designs/credentials.md "Requests", "Lock states"): the access request
+//!   and its `cred_requested` hint, the answers to the `host.creds` ops
+//!   (`ClientConnection::send_cred_requests`, `send_cred_answer`,
+//!   `send_host_lock` and `send_unlock_begin` send them), and `CredState`,
+//!   a welcome's `cred` and a `cred_changed`'s;
 //! - [`account_key`]: K rotation v2 (e2e-encryption.md "K rotation v2
 //!   (#234)"): the current kid at a log's head, a manager's state and grant
 //!   (`KeyStatementRequest`, purpose `KeyState` or `KeyGrant`, both
@@ -83,9 +102,24 @@
 //! - [`project_repos`]: a project's repos document (designs/projects.md
 //!   §3): built, read, hashed, sealed under the account key, opened, and
 //!   accepted for a signed project entry;
+//! - [`rows`]: the memory, skill and vault rows
+//!   (designs/memory-and-vault-scopes.md): their scope fields, a fact, a
+//!   skill version, a vault and the directory of repo names, and a stored
+//!   row sealed again when the account key changes;
 //! - [`host_work`]: a task's `result_id` (host-work-v1 §11.5), the
 //!   derivation the connection checks a `reply_query`'s reply against, and
 //!   the request reader and result correlation the connection applies;
+//! - [`items`]: items of v0.20.0 (designs/messages-and-tasks.md): a
+//!   message's or a task's status and its reason, the
+//!   status shape a request is answered with, the activity list's entries
+//!   and pages, an address and a channel request's target, and the checks
+//!   the connection applies to `work_resume`, `work_done`,
+//!   `message_publish`, `work_cancel`, `work_query`, `message_query`,
+//!   `work_interrupt` and `activity_list` (`ClientConnection::send_json` sends
+//!   a `message_publish`; `send_work_resume`, `send_work_done`,
+//!   `send_work_cancel`, `send_work_query`, `send_message_query`,
+//!   `send_work_interrupt` and `send_activity_list` the others); the
+//!   `astation_message` hint is [`push`]'s;
 //! - [`encoding`]: canonical JSON, `enc`, signing inputs and hashes;
 //! - [`framing`]: the prompt framing's escaping and marker check, the
 //!   Unicode version pinned for them and a task's preflight size check
@@ -110,8 +144,10 @@ uniffi::setup_scaffolding!();
 mod macros;
 
 pub mod account_key;
+pub mod auto_unlock;
 pub mod connection;
 pub mod control;
+pub mod cred_requests;
 pub mod credentials;
 pub mod custody;
 pub mod encoding;
@@ -119,10 +155,12 @@ pub mod error;
 pub mod field_seal;
 pub mod framing;
 pub mod host_actions;
+pub mod host_lock;
 #[cfg(feature = "host")]
 pub mod host_mail;
 pub mod host_work;
 pub mod identity;
+pub mod items;
 pub mod kit;
 pub mod log;
 pub mod mailbox;
@@ -132,7 +170,9 @@ pub mod project_repos;
 pub mod provider;
 pub mod publish;
 pub mod push;
+pub mod rows;
 pub mod service;
+pub mod session_project;
 pub mod station;
 pub mod station_binding;
 pub mod station_route;

@@ -1,100 +1,107 @@
-//! The five device-list actions of delegated host work (design II.2.2,
-//! II.3.1, II.4.1) and what they derive, through the bindings:
+//! Projects (designs/projects.md §2, §6) and a host's encryption key
+//! (delegated host-work II.4.1) in the device list, through the bindings:
 //!
 //! - **Builders** (`project_set_action`, `project_remove_action`,
-//!   `host_sender_revoke_action`, `host_sender_readmit_action`,
 //!   `host_enc_key_action`) return the action JSON `MembershipLog::
 //!   check_change` and `draft_entry` take, already checked by the
 //!   verifier's own structural parse (as `service_add_action` does): a shape
 //!   the verifier refuses on its own is its refusal here (`Membership`
 //!   `bad_project`, `malformed`, `wrong_alg`). Whether the entry is valid
-//!   on a chain (hosts current, a project in effect, a host's state, its
-//!   key binding) is the verifier's, after signing; `check_change` advises
-//!   on a redundant revoke or readmit.
+//!   on a chain (a project's id not removed, its hosts current, its address
+//!   free, a host's key binding) is the verifier's, after signing;
+//!   `check_change` says first when the list already holds 64 projects.
+//! - **`project_address_from_name`** and `MembershipLog::project_address`:
+//!   the one way an app makes a project's address from its name.
 //! - **`verify_host_enc_sig`**: a host's `enc_sig` over its `enc_key`,
 //!   checked with its `host_key` as the manager receives the pair from the
 //!   host, before it signs `host_enc_key_action`.
-//! - **Queries** on the verified log: a host's sending state and membership
-//!   epoch, the projects in effect, and a host's encryption keys.
+//! - **Queries** on the verified log: the live projects, a host's projects,
+//!   under which projects two hosts may message each other, a host's
+//!   membership epoch and its encryption keys.
 //!
 //! The host signs its own `enc_sig` in Rust (it has no binding label); a
 //! manager's signature over the entry asks its key store under the
-//! purposes `Project`, `HostSender` and `HostEncKey` (a fresh confirmation
-//! of the exact body, R9.6 rule 4). Atem itself never signs these entries;
-//! Astation signs them only once every strict verifier of the account knows
-//! the actions (the signing gate, II.2.2).
+//! purposes `Project` and `HostEncKey` (a fresh confirmation of the exact
+//! body, R9.6 rule 4). Atem itself never signs these entries; an app signs
+//! a project entry only once every verifier of the account passed the
+//! device check (designs/projects.md §9, `membership_required_version`).
 use atem_client::encoding::b64u_decode;
-use atem_client::membership::{
-    self, HostEncKeys, HostSenderState, Invalid, Project, ProjectOp, verify_host_enc_sig as verify,
-};
+use atem_client::membership::{self, HostEncKeys, Project, verify_host_enc_sig as verify};
 
 use crate::encoding::{hash_of, safe_int};
 use crate::error::{AtemError, Result};
 use crate::log::MembershipLog;
 use crate::service::action_json;
 use crate::types::{
-    HostEncKeyInfo, HostEncKeysInfo, HostSenderStateInfo, PreviousHostEncKeyInfo, ProjectInfo,
-    PublicKeyData,
+    HostEncKeyInfo, HostEncKeysInfo, PreviousHostEncKeyInfo, ProjectInfo, PublicKeyData,
 };
 
-/// A `project_set` (the project's whole new state: every listed host a
-/// member, replacing any earlier state of that name). `name` is 1 to 32
-/// characters of `[a-z0-9-]`, `hosts` 2 to 64 host ids and `ops` from
-/// `launch`, `message`, `notify`, `prompt` (`notify` needs `message` and
-/// `prompt` with it); both lists in any order, duplicates dropped. Returns
-/// the action JSON `{"action":"project_set","project":{…}}`; a shape the
-/// verifier refuses is `Membership` `bad_project`. That each host is
-/// current is checked against the chain.
+/// The core's project of `info`. A `repos_hash` that isn't 64 lowercase
+/// hex characters is `Membership` `bad_project`, as the verifier refuses
+/// it; every other field goes to the verifier's own parse as given.
+pub(crate) fn project_of(info: ProjectInfo) -> Result<Project> {
+    let repos_hash = info
+        .repos_hash
+        .map(|hex| {
+            atem_client::encoding::Hash32::from_hex(&hex)
+                .map_err(|_| AtemError::membership(&membership::Invalid::BadProject, None))
+        })
+        .transpose()?;
+    Ok(Project {
+        id: info.id,
+        name: info.name,
+        address: info.address,
+        hosts: info.hosts,
+        messaging: info.messaging,
+        repos_hash,
+    })
+}
+
+pub(crate) fn project_info(project: &Project) -> ProjectInfo {
+    ProjectInfo {
+        id: project.id.clone(),
+        name: project.name.clone(),
+        address: project.address.clone(),
+        hosts: project.hosts.clone(),
+        messaging: project.messaging,
+        repos_hash: project.repos_hash.as_ref().map(|hash| hash.to_hex()),
+    }
+}
+
+/// A `project_set` of `project`: its whole new state, replacing any
+/// earlier state of that id (designs/projects.md §2). `hosts` in any
+/// order, duplicates dropped; an empty `hosts` is a project no host is in.
+/// Returns the action JSON `{"action":"project_set","project":{…}}`; a
+/// shape the verifier refuses is `Membership` `bad_project`. That the id
+/// wasn't removed (`project_removed`), each host is current
+/// (`not_a_host`), the address is free (`address_taken`) and the list has
+/// room (`too_many_projects`) is checked against the chain.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
-pub fn project_set_action(
-    name: String,
-    hosts: Vec<String>,
-    ops: Vec<String>,
-    signed_at: u64,
-) -> Result<String> {
-    let ops = ops
-        .iter()
-        .map(|op| ProjectOp::parse(op).ok_or(Invalid::BadProject))
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    let action = membership::project_set(&name, hosts, ops, safe_int(signed_at, "signed_at")?)?;
+pub fn project_set_action(project: ProjectInfo, signed_at: u64) -> Result<String> {
+    let action = membership::project_set(project_of(project)?, safe_int(signed_at, "signed_at")?)?;
     action_json(&action)
 }
 
-/// A `project_remove` of the project `name` (it must be in effect: the
-/// verifier refuses another with `not_a_project`).
+/// A `project_remove` of the project `project_id` (it must be live: the
+/// verifier refuses another with `not_a_project`). The id never returns.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
-pub fn project_remove_action(name: String, signed_at: u64) -> Result<String> {
+pub fn project_remove_action(project_id: String, signed_at: u64) -> Result<String> {
     action_json(&membership::project_remove(
-        &name,
+        &project_id,
         safe_int(signed_at, "signed_at")?,
     )?)
 }
 
-/// A `host_sender_revoke` of `host_id` (a host an `add_host` named, current
-/// or removed, and authorized: `unknown_host` / `already_revoked` are the
-/// verifier's). `interrupt_running` asks each receiving host for an
-/// interrupt intent for the tasks it already started from that host.
+/// The address an app gives a project named `name`: its ASCII letters and
+/// digits kept as written, every other run of characters one `-`, none at
+/// either end, cut to 32 characters, `project` when nothing is left; when
+/// that is one of `taken` (compared ignoring ASCII case) or is `astation`,
+/// the first free of `<address>-2`, `<address>-3`, …, the address cut so
+/// each stays within 32 characters. `taken` is the addresses of the list's
+/// live projects (`MembershipLog::project_address` passes them itself).
 #[cfg_attr(feature = "uniffi", uniffi::export)]
-pub fn host_sender_revoke_action(
-    host_id: String,
-    interrupt_running: bool,
-    signed_at: u64,
-) -> Result<String> {
-    action_json(&membership::host_sender_revoke(
-        &host_id,
-        interrupt_running,
-        safe_int(signed_at, "signed_at")?,
-    )?)
-}
-
-/// A `host_sender_readmit` of `host_id` (it must be revoked: the verifier
-/// refuses another with `not_revoked`).
-#[cfg_attr(feature = "uniffi", uniffi::export)]
-pub fn host_sender_readmit_action(host_id: String, signed_at: u64) -> Result<String> {
-    action_json(&membership::host_sender_readmit(
-        &host_id,
-        safe_int(signed_at, "signed_at")?,
-    )?)
+pub fn project_address_from_name(name: String, taken: Vec<String>) -> String {
+    membership::address_from_name(&name, taken.iter().map(String::as_str))
 }
 
 /// A `host_enc_key` for `host_id` at its `host_trust_gen`: `enc_key` is
@@ -163,19 +170,6 @@ pub fn verify_host_enc_sig(
     check().is_ok()
 }
 
-fn project_info(project: &Project, members: Vec<&str>) -> ProjectInfo {
-    ProjectInfo {
-        name: project.name.clone(),
-        hosts: project.hosts.clone(),
-        members: members.into_iter().map(str::to_owned).collect(),
-        ops: project
-            .ops
-            .iter()
-            .map(|op| op.as_str().to_owned())
-            .collect(),
-    }
-}
-
 fn enc_key_info(key: &membership::EncKey) -> HostEncKeyInfo {
     HostEncKeyInfo {
         enc_kid: key.kid.iter().map(|b| format!("{b:02x}")).collect(),
@@ -198,21 +192,6 @@ fn enc_keys_info(keys: &HostEncKeys) -> HostEncKeysInfo {
 
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 impl MembershipLog {
-    /// `host_id`'s sending authorization (II.3.1): `None` for a host no
-    /// `add_host` ever named. A removed host keeps its state (it can't send
-    /// while it isn't a current host, `host`); a re-verification, a removal
-    /// and a re-add never change it, only a revoke or readmit does.
-    pub fn host_sender_state(&self, host_id: String) -> Option<HostSenderStateInfo> {
-        self.lock()
-            .host_sender_state(&host_id)
-            .map(|state| match state {
-                HostSenderState::Authorized { generation } => {
-                    HostSenderStateInfo::Authorized { generation }
-                }
-                HostSenderState::Revoked { seq } => HostSenderStateInfo::Revoked { seq },
-            })
-    }
-
     /// `host_id`'s membership epoch: the `seq` of its first `add_host` after
     /// its last `remove_host`; `None` for a host never added, or removed and
     /// not added again.
@@ -220,35 +199,60 @@ impl MembershipLog {
         self.lock().host_membership_epoch(&host_id)
     }
 
-    /// The projects in effect (set and not removed), by name. A project
-    /// whose hosts were all removed stays (with no `members`) until a
-    /// `project_remove`.
+    /// The live projects (set and not removed), by id, each as it stands:
+    /// its newest `project_set`'s state, without the hosts a `remove_host`
+    /// took out since.
     pub fn projects(&self) -> Vec<ProjectInfo> {
-        let log = self.lock();
-        log.projects()
-            .map(|project| project_info(project, log.project_hosts(&project.name)))
-            .collect()
+        self.lock().projects().map(project_info).collect()
     }
 
-    /// The names of the projects `host_id`'s membership of is in effect, in
-    /// order.
-    pub fn host_projects(&self, host_id: String) -> Vec<String> {
+    /// The live project `project_id`.
+    pub fn project(&self, project_id: String) -> Option<ProjectInfo> {
+        self.lock().project(&project_id).map(project_info)
+    }
+
+    /// The live project with `address`, ignoring ASCII case.
+    pub fn project_by_address(&self, address: String) -> Option<ProjectInfo> {
+        self.lock().project_by_address(&address).map(project_info)
+    }
+
+    /// Whether a `project_remove` ended `project_id` (its id is never set
+    /// again).
+    pub fn project_removed(&self, project_id: String) -> bool {
+        self.lock().project_removed(&project_id)
+    }
+
+    /// The live projects `host_id` is in, by id.
+    pub fn host_projects(&self, host_id: String) -> Vec<ProjectInfo> {
         self.lock()
             .host_projects(&host_id)
             .into_iter()
-            .map(str::to_owned)
+            .map(project_info)
             .collect()
     }
 
-    /// What `a` and `b` may send each other: the union of the ops of every
-    /// project in effect that both are members of, sorted. Empty when `a`
-    /// is `b` (a project lets a host reach the other hosts it lists).
-    pub fn project_ops_between(&self, a: String, b: String) -> Vec<String> {
+    /// The projects under which `a` and `b` may send each other messages
+    /// and tasks (designs/projects.md §6): the live ones whose `messaging`
+    /// is true and that hold both, by id. Empty when they may not, and
+    /// when `a` is `b`.
+    pub fn messaging_projects(&self, a: String, b: String) -> Vec<ProjectInfo> {
         self.lock()
-            .project_ops_between(&a, &b)
+            .messaging_projects(&a, &b)
             .into_iter()
-            .map(|op| op.as_str().to_owned())
+            .map(project_info)
             .collect()
+    }
+
+    /// Whether `a` and `b` may message each other: `messaging_projects`
+    /// isn't empty.
+    pub fn may_message(&self, a: String, b: String) -> bool {
+        self.lock().may_message(&a, &b)
+    }
+
+    /// An address for a project named `name` that no live project of this
+    /// list has (`project_address_from_name` against this list).
+    pub fn project_address(&self, name: String) -> String {
+        self.lock().project_address(&name)
     }
 
     /// `host_id`'s encryption keys for its current trust generation (II.4.1),

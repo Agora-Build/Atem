@@ -119,7 +119,7 @@ impl Store {
     pub fn attachment_paths(
         &self,
         owner: &str,
-        attachments: &[Attachment],
+        attachments: &[&Attachment],
     ) -> anyhow::Result<Vec<PathBuf>> {
         let mut paths = Vec::new();
         if attachments.is_empty() {
@@ -141,7 +141,7 @@ impl Store {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
             anyhow::ensure!(
-                serde_json::from_str::<Attachment>(&descriptor)? == *attachment
+                serde_json::from_str::<Attachment>(&descriptor)? == **attachment
                     && bytes.len() as u64 == attachment.size
                     && digest(&bytes) == attachment.digest
                     && valid_png(&bytes),
@@ -206,11 +206,7 @@ mod tests {
             store.put_attachment(&owner, &changed, 32, &bytes[32..]),
             Err("request_id_reused")
         );
-        assert!(
-            store
-                .attachment_paths(&owner, std::slice::from_ref(&a))
-                .is_err()
-        );
+        assert!(store.attachment_paths(&owner, &[&a]).is_err());
         drop(store);
         let store = Store::open(dir.path()).unwrap();
         assert!(
@@ -227,16 +223,14 @@ mod tests {
         );
         assert!(
             store
-                .attachment_paths(&digest(b"other key"), std::slice::from_ref(&a))
+                .attachment_paths(&digest(b"other key"), &[&a])
                 .is_err()
         );
-        let paths = store
-            .attachment_paths(&owner, std::slice::from_ref(&a))
-            .unwrap();
+        let paths = store.attachment_paths(&owner, &[&a]).unwrap();
         assert_eq!(std::fs::read(&paths[0]).unwrap(), bytes);
         // An agent's edits to a cache file cannot change a later prompt's artifact.
         std::fs::write(&paths[0], b"edited").unwrap();
-        store.attachment_paths(&owner, &[a]).unwrap();
+        store.attachment_paths(&owner, &[&a]).unwrap();
         assert_eq!(std::fs::read(&paths[0]).unwrap(), bytes);
     }
 
@@ -273,7 +267,7 @@ mod tests {
         store.put_attachment(&owner, &a, 0, &bytes).unwrap();
         let elsewhere = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink(elsewhere.path(), dir.path().join("attachments")).unwrap();
-        assert!(store.attachment_paths(&owner, &[a]).is_err());
+        assert!(store.attachment_paths(&owner, &[&a]).is_err());
         assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
     }
 }

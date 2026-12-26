@@ -5,6 +5,7 @@
 //! the shared run its r9 path moves (the bridge's carrier, played here
 //! through [`Unlocks`] as `runtime::custody::carrier` moves it).
 use anyhow::Result;
+use atem_client::custody::unlock::AskedBy;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -15,7 +16,8 @@ use crate::memory::custody_unlock::{
     Custodians, Granted, LinkPath, LinkSlot, custodians_of, unlock,
 };
 use crate::memory::fake_astation::{
-    ASTATION_ID, CustodianAnswer, FakeCustodian, FakeKeyServer, custodian_list, sealed_device,
+    ASTATION_ID, CustodianAnswer, DEVICE_ID, FakeCustodian, FakeKeyServer, commit_list,
+    custodian_list, sealed_device,
 };
 use crate::memory::statements::{FakeAstation, SignedWire};
 use crate::memory::storage_key::{SealedDeviceKeys, UnlockGrantWire};
@@ -30,7 +32,7 @@ use std::sync::Mutex;
 const KID: &str = "0a1b2c3d";
 const WAIT: Duration = Duration::from_secs(5);
 /// A request's life when a test waits for its expiry.
-const SHORT: Duration = Duration::from_millis(300);
+const SHORT: Duration = Duration::from_secs(1);
 
 /// Messages a script makes from the request it answers.
 type Before = Box<dyn Fn(&FakeCustodian, &SignedWire) -> Vec<AstationMessage> + Send>;
@@ -63,6 +65,8 @@ struct CustodianLink {
     inbox: VecDeque<AstationMessage>,
     /// Every request seen, with its `unlock_id`.
     requests: Vec<(SignedWire, String)>,
+    /// The `ask` of each.
+    asks: Vec<Value>,
     /// Everything else sent.
     other: Vec<AstationMessage>,
     /// With nothing queued, `recv` ends (the connection closed) instead of
@@ -81,6 +85,7 @@ impl CustodianLink {
             script: script.into_iter().collect(),
             inbox: VecDeque::new(),
             requests: Vec::new(),
+            asks: Vec::new(),
             other: Vec::new(),
             closes: false,
             on_request: None,
@@ -98,6 +103,7 @@ impl AstationLink for CustodianLink {
             request,
             signature,
             unlock_id,
+            ask,
         } = message
         else {
             self.other.push(message);
@@ -108,12 +114,15 @@ impl AstationLink for CustodianLink {
             signature,
         };
         self.requests.push((request.clone(), unlock_id.clone()));
+        self.asks.push(ask);
         if let Some(run) = self.on_request.take() {
             run();
         }
         // Unrelated traffic arrives before every answer, as on the socket.
-        self.inbox
-            .push_back(AstationMessage::CredentialProjectListRequest);
+        self.inbox.push_back(AstationMessage::StatusUpdate {
+            status: "noise".into(),
+            data: Default::default(),
+        });
         let answer = |custodian: &FakeCustodian| custodian.answer(&request).message();
         match self.script.pop_front().unwrap_or(Script::Answer) {
             Script::Answer => self.inbox.push_back(answer(&self.custodian)),
@@ -270,6 +279,7 @@ impl Rig {
                 &self.unlocks,
                 &self.agent,
                 &self.paths,
+                &AskedBy::Person,
                 &mut path,
                 &say,
                 ttl,
@@ -346,6 +356,42 @@ async fn a_custodians_grant_on_the_link_unlocks() {
     assert!(out.printed.is_empty(), "{:?}", out.printed);
 }
 
+/// A request's `ask` has the proof of the machine this host's newest
+/// `add_host` names, which the core's check takes; a host whose list names
+/// none asks without one, and the unlock goes on.
+#[tokio::test]
+async fn a_request_has_the_proof_of_the_listed_machine() {
+    use atem_client::custody::unlock::{MachineProof, request_hash, verify_machine_proof};
+    use base64::Engine;
+    let rig = Rig::new();
+    let asks = async || {
+        let link = CustodianLink::new(rig.custodian(), [denial("owner_denied")]);
+        let mut link = rig.unlock(link).await.link.expect("the link");
+        (link.requests.remove(0).0, link.asks.remove(0))
+    };
+    let (_, ask) = asks().await;
+    assert_eq!(ask, json!({"by": "person"}), "no machine in the list");
+
+    // Paired again: the machine it registers, in its new add_host.
+    let pairing = crate::paths::ProfilePaths::in_dir(rig.paths.profile_dir()).pairing;
+    let mut log = custodian_list(&rig.paths, &rig.server.astation);
+    let mut host = log.log.host(DEVICE_ID).unwrap().clone();
+    host.host_trust_gen = 2;
+    host.machine = Some(crate::machine_proof::register(&pairing).machine);
+    log.add_host_as("dev-mac", host);
+    commit_list(&rig.paths, &log.log, DEVICE_ID);
+    let (request, ask) = asks().await;
+    let proof = MachineProof::from_json(&ask["machine"]).unwrap();
+    let statement = base64::engine::general_purpose::STANDARD
+        .decode(&request.statement)
+        .unwrap();
+    let hash = request_hash(&statement);
+    assert_eq!(
+        verify_machine_proof(&log.log, DEVICE_ID, &hash, &proof),
+        Ok(())
+    );
+}
+
 /// A request of this host for another single-use key: what a stale or
 /// replayed grant answers.
 fn another_request(rig: &Rig) -> SignedWire {
@@ -383,7 +429,7 @@ async fn grants_that_dont_unlock_are_skipped_and_the_wait_goes_on() {
     );
     let v1 = AstationMessage::UnlockGrant {
         grant: SignedWire {
-            // v1's `atem-unlock-grant-v1` (retired at the cutover).
+            // Another statement than a custodian's grant.
             statement: b64(&crate::memory::encoding::enc(&[
                 b"atem-unlock-grant-v1",
                 crate::memory::fake_astation::ACCOUNT.as_bytes(),
@@ -545,7 +591,7 @@ async fn automatic_refusals_are_recorded_and_unknown_codes_end_nothing() {
         let out = rig.unlock_for(link, SHORT).await;
         assert!(
             out.error()
-                .contains("no custodian released the key within 0 s"),
+                .contains("no custodian released the key within 1 s"),
             "{}",
             out.error()
         );
@@ -640,7 +686,7 @@ async fn an_unanswered_unlock_expires_and_a_closed_link_ends_only_its_path() {
     let link = CustodianLink::new(rig.custodian(), [Script::Silent]);
     let error = rig.unlock_for(link, SHORT).await.error();
     assert!(
-        error.contains("no custodian released the key within 0 s"),
+        error.contains("no custodian released the key within 1 s"),
         "{error}"
     );
 
@@ -656,7 +702,7 @@ async fn an_unanswered_unlock_expires_and_a_closed_link_ends_only_its_path() {
     );
     assert!(
         out.error()
-            .contains("no custodian released the key within 0 s"),
+            .contains("no custodian released the key within 1 s"),
         "{}",
         out.error()
     );
@@ -680,7 +726,7 @@ async fn a_failed_send_ends_only_the_links_path() {
     );
     assert!(
         out.error()
-            .contains("no custodian released the key within 0 s"),
+            .contains("no custodian released the key within 1 s"),
         "{}",
         out.error()
     );
@@ -688,8 +734,7 @@ async fn a_failed_send_ends_only_the_links_path() {
 
 /// The custodians at the committed head, and the paired Astation among
 /// them only when its pinned key is a custodian's `auth_key` there. No
-/// list, or no custodian, gives the reset steps (no home's branch, owner
-/// decision 2026-12-16).
+/// list, or no custodian, gives the reset steps.
 #[test]
 fn the_custodians_and_the_link_path() {
     let rig = Rig::new();
@@ -904,7 +949,7 @@ async fn a_host_fault_says_to_unlock_again() {
         }))],
     );
     let out = rig.unlock_for(link, SHORT).await;
-    assert!(out.error().contains("within 0 s"), "{}", out.error());
+    assert!(out.error().contains("within 1 s"), "{}", out.error());
     assert!(
         out.printed[0].contains("couldn't be taken")
             && out.printed[0].contains("run `atem cred unlock` again"),
@@ -1012,7 +1057,7 @@ async fn no_link_and_no_hint_delivered_says_so() {
     let rig = Rig::new();
     let out = rig.run(None, SHORT).await;
     assert!(
-        out.error().contains("no custodian was reached within 0 s: no notice to a custodian was delivered, and no Astation link carried the request"),
+        out.error().contains("no custodian was reached within 1 s: no notice to a custodian was delivered, and no Astation link carried the request"),
         "{}",
         out.error()
     );
@@ -1025,7 +1070,7 @@ async fn no_link_and_no_hint_delivered_says_so() {
     let (out, ()) = tokio::join!(run, deliver);
     assert!(
         out.error()
-            .contains("no custodian released the key within 0 s"),
+            .contains("no custodian released the key within 1 s"),
         "{}",
         out.error()
     );
@@ -1315,7 +1360,7 @@ async fn a_link_grant_being_judged_holds_an_r9_denial() {
 /// (`Cancelled`) and resolves its unlocks, never held forever.
 #[tokio::test]
 async fn a_command_gone_mid_judgement_releases_its_grant() {
-    use crate::runtime::custody::unlock::{Order, Outcome};
+    use crate::runtime::custody::unlock::Order;
     let rig = Rig::new();
     rig.hold.store(true, std::sync::atomic::Ordering::SeqCst);
     // The agent goes on whatever happens here, so a failure fails the test
@@ -1345,7 +1390,7 @@ async fn a_command_gone_mid_judgement_releases_its_grant() {
     }
     // The command's future is gone; the agent's judgement is still held.
     assert_eq!(rig.unlocks.out(1), 0, "the count released with it");
-    assert_eq!(rig.unlocks.outcome(1), Some(Outcome::Cancelled));
+    assert_eq!(rig.unlocks.open_runs(), 0, "cancelled");
     assert!(
         rig.unlocks
             .take_orders()

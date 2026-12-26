@@ -6,8 +6,7 @@
 //! without one. The delegated clock (host-work-v1 §11.6) reads the same
 //! file; `set_delegated` adds its optional fields (boot-time counter, sync
 //! report, machine, namespace offset), else it takes their defaults, and
-//! `set_boot_ms` moves its boot-time counter alone. `set_boot_id` changes
-//! the boot (a reboot, for both clocks).
+//! `set_boot_ms` moves its boot-time counter alone.
 //!
 //! (The tests wrote the clocks themselves, every 20 ms from a thread, and a
 //! move only stored the new offsets: a write landing late under load let
@@ -179,13 +178,6 @@ impl HostClock {
                 ..fields
             });
         });
-        std::thread::sleep(PASS);
-    }
-
-    /// Sets the boot id (a reboot, as both clocks read one), then waits one
-    /// host pass.
-    pub fn set_boot_id(&self, id: &str) {
-        self.apply(|o| o.boot = id.to_string());
         std::thread::sleep(PASS);
     }
 

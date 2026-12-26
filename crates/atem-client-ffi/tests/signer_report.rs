@@ -570,7 +570,7 @@ fn the_synchronous_helper_signs_through_the_apps_provider() {
         .unwrap()
         .iter()
         .filter(|r| {
-            ["phone_revoke", "phone_interrupt", "phone_host_interrupt"]
+            ["phone_revoke", "phone_interrupt", "phone_plain_revoke"]
                 .contains(&r["label"].as_str().unwrap())
         })
         .map(|r| atem_client::canonical::jcs(&r["record"]).unwrap())

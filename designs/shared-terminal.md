@@ -1,30 +1,19 @@
-# Shared terminal: first Atem build
+# Shared terminal
 
-> **Status note (2026-10-16):** superseded for remote control by
-> [atem-session v1 r6](protocol/atem-session-v1.md) and the runtime host
-> (`src/runtime/host_bridge.rs`, [agent-runtime.md](agent-runtime.md)):
-> only `atem runtime` serves sessions remotely; terminal-v1 and chat-v1 are
-> bound to session-v1 targets and leases (`control`, `list`, `lease_id`,
-> provider ids and the agent list are removed), and sessions outlive the
-> frontend in `atem worker`s. Bare `atem` opens no Astation connection, so it
-> never sees remote session messages.
+How an agent's terminal is shown in this machine's terminal and in Astation at the
+same time, and the terminal-v1 contract: frames, credit and keys. A remote viewer
+reaches it inside an r9 channel, and types under a session-v1 lease
+([protocol/atem-session-v1.md](protocol/atem-session-v1.md) §2 and §5). The
+runtime that owns the sessions is [agent-runtime.md](agent-runtime.md). The
+terminal view in the apps is Astation's.
 
-Updated: 2026-10-13. Status: implemented in Atem, released in Atem v0.8.0 (2026-10-31) (remote control
-since r6 through session-v1 leases; r8 rules inside r9 channels; r9 only since v0.9.0 (#128), see
-[protocol/atem-session-v1.md](protocol/atem-session-v1.md), "No r8 admission").
-The Astation terminal UI and its acceptance tests are the Astation owner's
-work and are not tracked here. This document is the terminal-v1 contract
-(frames, credit, keys); the parts the status note names as removed in r6
-are kept below for history.
-
-## What can be used now
+## On the host
 
 ```sh
-cargo build --offline
-./target/debug/atem agent launch codex
-./target/debug/atem agent launch codex --profile oss
-./target/debug/atem agent launch claude
-./target/debug/atem agent launch claude --model sonnet
+atem agent launch codex
+atem agent launch codex --profile oss
+atem agent launch claude
+atem agent launch claude --model sonnet
 ```
 
 `claude-code` is also accepted. The existing `CODEX_CLI_BIN`, `CODEX_CLI_ARGS`,
@@ -77,61 +66,20 @@ stream, or additional network listener.
 - Paste uses bracketed mode when requested by the CLI. Arrow/function-key
   modifiers and application cursor mode are encoded as xterm input.
 
-## Frontend and runtime direction
+## Regression coverage
 
-The compact terminal frontend remains the first supported interface for tmux,
-other multiplexers and SSH. **Not implemented:** a GPUI desktop frontend,
-deferred until a desktop product is needed; it is not a dependency or part of
-this implementation.
-
-Every frontend attaches to one Atem-owned session runtime (built:
-`atem runtime`, [agent-runtime.md](agent-runtime.md)). That
-runtime would own the original PTY process, session/generation identity,
-canonical terminal state, control leases and the Astation connection. Frontends
-would render state and request launch, attach, input, resize and stop operations.
-Opening another frontend must not silently launch another Codex/Claude process
-or replace its conversation and unfinished input.
-
-The runtime, its workers and the private local attach protocol were built
-(Atem v0.8.0): sessions outlive frontends and the runtime. GPUI would
-need a terminal component as well as the graphical framework. Existing Astation
-pairing and remote control authorization remain the remote trust boundary.
-
-Regression coverage now includes actual Crossterm ANSI repainting (stale cells,
+The tests cover actual Crossterm ANSI repainting (stale cells,
 wide characters, duplicate helper rows, native cursor and long notices), local
 history isolation, prefix aliases, and a full-binary PTY test for initial size,
 ordinary control keys, multiline paste, resize and explicit clipboard requests.
-These checks complement the provider conversation tests; finding reply text
-alone does not establish rendering or clipboard correctness.
 An anonymized Codex 0.162.1 capture also replays 300 actual incremental repaint
 frames through Crossterm and checks every visible cell against the canonical
 terminal grid, including removal of its large Braille startup animation while
 preserving the CLI's live status spinner.
 
-Validation on Genie (Linux), 2026-10-13:
-
-- `cargo test --offline`: 1,311 unit tests and six integration tests passed.
-  The two opt-in provider tests are excluded from that default run.
-- Both opt-in WebSocket conversation tests passed separately with installed
-  Codex 0.162.1 and Claude 2.1.296. Each received `ATEM_READY`, then `LANTERN`
-  in the same process, acknowledged input writes and stopped the test session.
-- Fresh full-binary sessions for both providers passed in private tmux servers:
-  bracketed paste plus Enter, two replies, resize, one Atem status row and
-  copying agent-only text into the tmux buffer. Codex's large startup animation
-  cleared; its native status spinner remained valid output.
-- A remote release, unsubscribe or disconnect returns size ownership to the
-  local frontend on its next resize sync, even when its cached dimensions have
-  not changed. The release regression covers both Codex and Claude.
-- Build, formatting checks and `git diff --check` passed. Clippy completed with
-  warnings. System clipboard delivery, other multiplexers and cross-platform
-  desktop/mobile interaction still need acceptance testing.
-
-The WebSocket tests use a loopback Astation stand-in and inherited provider
-configuration; they do not validate the pending Astation application UI.
-
 ## Rendering decision
 
-The first build sends **canonical visible-screen ANSI snapshots and diffs**.
+The host sends **canonical visible-screen ANSI snapshots and diffs**.
 `vt100` in Atem is the canonical emulator. Only Atem receives the original
 PTY byte stream and answers terminal queries. A remote xterm instance applies
 the generated screen updates. Original application escape sequences, hidden
@@ -163,58 +111,37 @@ exhaustive Rust check. Retest the proposed xterm Unicode API before upgrading.
 
 ## Wire envelope and routing
 
-Since atem-session r6, `list`, `sessions`, `control`/`controller`, `lease_id`
-and the `codex`/`claude` terminal ids below are removed: the terminal id is the
-session id, and `subscribe`, `input`, `resize` and `stop` carry a session-v1
-binding (and the lease for the last three). The rest of this section is the
-first build's form.
-
-All messages use the existing authenticated WebSocket as JSON text:
+A message is a JSON object:
 
 ```json
-{"type":"terminal","data":{"v":1,"op":"list"}}
+{"type":"terminal","data":{"v":1,"op":"subscribe","terminal_id":"ses-aaaaaaaaaaaa","generation":"process-uuid","binding":{…}}}
 ```
 
-`src/terminal_share.rs` contains the authoritative serde types. On the relay,
-Astation must wrap this payload with both the selected `atem_id` and its
-current `connection_id`, using the existing generation-checked routing:
+`atem_client::session::terminal` has the authoritative types. `terminal_id` is the
+session id and `generation` the agent's process generation. Every request carries
+the session-v1 `binding`, inside `data`; for `input`, `resize` and `stop` it names
+the lease (`lease_epoch`). A message with `v != 1` must not be interpreted using
+this contract. Session-v1 `list` is the only list of sessions.
 
-```json
-{"atem_id":"selected-host","connection_id":"current-connection","payload":{"type":"terminal","data":{"v":1,"op":"list"}}}
-```
-
-Never broadcast a terminal request or reuse a previous connection's routing
-generation. No relay binary-frame upgrade is needed. Old Astations have no
-terminal view; the new Astation client can probe with `list` and show an
-unsupported-host state if no terminal response arrives. A response with
-`v != 1` must not be interpreted using this contract.
-
-The list response is `op: "sessions"`, with `sessions` containing objects like:
-
-```json
-{"terminal_id":"codex","generation":"process-uuid","provider":"codex","rows":40,"cols":120,"exit_status":null,"rendering":"vt100-screen-diff","width_profile":"atem-unicode-width-0.1.14"}
-```
-
-`terminal_id` is `codex` or `claude`, scoped to the selected Atem instance.
-`generation` changes on every new process. Terminal focus does not affect
-routing. Exited processes remain available as a final read-only screen until
-a new process of that provider replaces them.
-
-| Client operation | Fields after `v`, `op` | Result |
+| Client operation | Fields after `v`, `op`, `binding` | Result |
 | --- | --- | --- |
-| `list` | none | `sessions` |
-| `subscribe` | `terminal_id`, `generation` | `attached {session, stream_id}`; always view only |
-| `unsubscribe` | terminal/process IDs, `stream_id` | revoke control and stop updates |
+| `subscribe` | `terminal_id`, `generation` | `attached {session, stream_id}`, then frames |
+| `unsubscribe` | terminal/process IDs, `stream_id` | stop updates |
 | `ack` | terminal/process IDs, `stream_id`, `offset` | cumulative decoded-byte acknowledgement |
-| `control` | terminal/process IDs, `stream_id`, `take` | `controller` with nullable `lease_id` |
-| `input` | terminal/process IDs, `stream_id`, `lease_id`, `sequence`, `bytes` | `written` after the PTY writer completes, or error |
-| `resize` | terminal/process IDs, `stream_id`, `lease_id`, `rows`, `cols` | canonical PTY resize, followed by a reset frame |
-| `stop` | terminal/process IDs, `stream_id`, `lease_id` | signal the PTY process; final screen, then `exited` |
+| `input` | terminal/process IDs, `stream_id`, `sequence`, `bytes` | `written` after the PTY writer completes, or error |
+| `resize` | terminal/process IDs, `stream_id`, `rows`, `cols` | canonical PTY resize, followed by a reset frame |
+| `stop` | terminal/process IDs, `stream_id` | signal the PTY process; final screen, then `exited` |
 
-For example, after attaching and taking control:
+`attached`'s `session`:
 
 ```json
-{"type":"terminal","data":{"v":1,"op":"input","terminal_id":"codex","generation":"process-uuid","stream_id":"stream-uuid","lease_id":"lease-uuid","sequence":0,"bytes":"aGVsbG8N"}}
+{"terminal_id":"ses-aaaaaaaaaaaa","generation":"process-uuid","provider":"codex","rows":40,"cols":120,"exit_status":null,"rendering":"vt100-screen-diff","width_profile":"atem-unicode-width-0.1.14"}
+```
+
+For example, while holding the lease:
+
+```json
+{"type":"terminal","data":{"v":1,"op":"input","terminal_id":"ses-aaaaaaaaaaaa","generation":"process-uuid","stream_id":"stream-uuid","sequence":0,"bytes":"aGVsbG8N","binding":{…}}}
 ```
 
 Here `bytes` is standard padded base64 for `hello` followed by CR. Input is
@@ -228,7 +155,7 @@ do not silently split a paste across ownership changes.
 A frame has these fields in `data`, in addition to `v: 1` and `op: "frame"`:
 
 ```json
-{"terminal_id":"codex","generation":"process-uuid","stream_id":"stream-uuid","offset":0,"bytes":"...base64 ANSI...","reset":true,"complete":true,"rows":40,"cols":120}
+{"terminal_id":"ses-aaaaaaaaaaaa","generation":"process-uuid","stream_id":"stream-uuid","offset":0,"bytes":"...base64 ANSI...","reset":true,"complete":true,"rows":40,"cols":120}
 ```
 
 1. Reject messages from any other host connection, process generation or
@@ -264,23 +191,18 @@ against the latest host screen. If a highly styled screen exceeds the restore
 limit, the host reports an error and revokes that subscription; use a smaller
 canonical terminal size before reattaching.
 
-The WebSocket terminal queue is separately bounded at 32 messages; the TUI's
-pending response/frame queue is bounded at 128. Overflow revokes subscriptions
-and asks the peer to resubscribe. It never replays input. PTY input and output
-queues have 64 slots each, and local diagnostic ANSI logs retain at most 1 MiB
-per provider. Sustained host overload applies bounded PTY backpressure.
+A channel's terminal frames wait while more than 512 KiB is queued for it.
+PTY input and output queues have 64 slots each, and local diagnostic
+ANSI logs retain at most 1 MiB per provider. Sustained host overload applies
+bounded PTY backpressure.
 
 ## Control and lifetime
 
-Since r6 control is a session-v1 lease (`acquire`/`renew`/`release`); the
-`control` op below is the first build's form.
-`control {take:true}` grants a fresh lease without an unattended local prompt.
-The local status row then says remote; local typing is refused until
-the Atem prefix followed by `g` reclaims it. Repeating Take Control while
-holding a lease is idempotent.
-`take:false`, local reclaim, unsubscribe, process exit and disconnect revoke
-it. Reconnecting always requires a new subscribe and deliberate Take Control.
-Taking control preserves the CLI's unfinished input.
+Control is a session-v1 lease (`acquire`, `renew`, `release`). While a remote
+viewer holds it, the local status row says remote. Local typing takes control back,
+and so does the Atem prefix followed by `g`, without typing. A takeover, a
+release, expiry and the end of the process end the lease too. Taking control
+preserves the CLI's unfinished input.
 
 Input sequence numbers start at zero for each new stream and increase by one.
 Duplicates and gaps are rejected. A sequence at the expected position is
@@ -301,14 +223,11 @@ redraws cannot fight it. The Atem prefix followed by `g` restores local size
 ownership. A local viewer
 smaller than the remote viewport currently clips the larger screen.
 
-Old `agentInput`, agent prompts, voice/control and user-command routes are
-removed (r6) and answered `unsupported_version`, so they cannot bypass the
-lease. Automatic mark-task dispatch pauses while the Claude terminal is under
-remote control. After process exit, the host sends its final screen before
+After process exit, the host sends its final screen before
 `exited {terminal_id, generation, status}`, waiting for that screen's credit.
 No terminal update claims semantic agent turn completion.
 
-## Verification and remaining work
+## Verification
 
 The Rust tests exercise real PTYs plus a WebSocket Astation stand-in, byte-split
 Unicode and queries, stale process/stream/lease rejection, duplicate input,
@@ -317,51 +236,3 @@ credit, final-screen ordering and connected Claude rendering. Synthetic
 screen fixtures were also compared cell-by-cell against `@xterm/headless`
 6.0.0 with the supplied width provider, including wide characters, combining
 marks, recent emoji, colors, cursor, alternate-buffer return and resizing.
-
-Live checks used Codex 0.160.0 and Claude Code 2.1.296: interactive startup,
-an unsubmitted draft, hide/reopen, and explicit Stop. No coding task or native
-approval was submitted in these checks.
-
-### Live provider conversation tests
-
-Opt-in tests (removed with terminal-v1 `control`, atem-session r6) launched the installed original
-CLI using the same session-start methods as `atem agent launch`. A loopback
-WebSocket peer subscribes to the hidden terminal, takes control, sends a paste
-and Enter as separate inputs, renders and acknowledges ANSI frames, and stops
-the same process remotely. It verifies a first reply of `ATEM_READY` and a
-second reply of `LANTERN`, proving conversation continuity. Neither expected
-reply occurs literally in the submitted prompts, so input echo cannot pass.
-
-```sh
-cargo test --offline live_claude_websocket_conversation -- --ignored --nocapture
-
-# Use the profile and CLI arguments that work on the serving machine.
-CODEX_CLI_ARGS='--no-daemon --profile oss' \
-  cargo test --offline live_codex_websocket_conversation -- --ignored --nocapture
-```
-
-Both tests passed on October 13, 2026 with Codex 0.162.1 and Claude Code
-2.1.296. Claude inherited the exported custom endpoint and authentication
-environment; Codex used this machine's existing `oss` profile. Its default
-provider returned HTTP 401, and its shared background server required
-`--no-daemon` for the current configuration. These settings are specific to
-this machine, not Atem requirements.
-
-The live tests are ignored during ordinary `cargo test`: they use existing
-credentials and make two real provider requests each. They require the CLI
-to reach its actual input field and reject a startup update dialog. They do
-not approve provider tools or edit project files. The peer injects the
-authenticated connection state; authentication is verified separately by
-the WebSocket tests. This validates the Atem host and terminal protocol,
-not the Astation UI or cross-machine LAN/relay operation.
-
-An already running session is controlled over its connected Astation link,
-or locally with `atem agent attach <ses-…>` through the runtime's same-user
-socket; these opt-in tests launched and owned their test processes.
-
-At this first build, the Astation owner still needed to implement the typed
-envelope, targeted routing, terminal chooser, bundled WKWebView/xterm view, View/Take Control/
-Release/Stop states, renderer credit and input-result handling. Then validate
-real provider approvals, macOS IME/selection/copy/paste, LAN and relay reconnect,
-latency under load, and scrollback/history before calling the complete remote
-experience ready. Linux-host tests do not validate the macOS UI or mobile UX.

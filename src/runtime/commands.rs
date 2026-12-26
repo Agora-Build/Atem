@@ -4,8 +4,11 @@
 
 use super::client::RuntimeClient;
 use super::collab::results::ReplyState;
+use super::delegated::decisions::Decision;
 use super::protocol::{ClientMsg, LaunchEnv, RuntimeMsg, SessionSummary};
+use super::session_project::Caller;
 use anyhow::{Context, Result, anyhow, bail};
+use atem_client::session::items::{Entry, EntryTo, Kind, Reason};
 use std::io::IsTerminal;
 use std::time::Duration;
 
@@ -16,19 +19,9 @@ const REPLY_WAIT: Duration = Duration::from_secs(10);
 async fn reply<T>(
     client: &mut RuntimeClient,
     op: &str,
-    pick: impl FnMut(RuntimeMsg) -> Option<T>,
-) -> Result<T> {
-    reply_within(client, op, REPLY_WAIT, pick).await
-}
-
-/// [`reply`], waiting at most `wait`.
-async fn reply_within<T>(
-    client: &mut RuntimeClient,
-    op: &str,
-    wait: Duration,
     mut pick: impl FnMut(RuntimeMsg) -> Option<T>,
 ) -> Result<T> {
-    tokio::time::timeout(wait, async {
+    tokio::time::timeout(REPLY_WAIT, async {
         loop {
             match client.recv().await? {
                 None => bail!("the atem runtime closed the connection"),
@@ -57,12 +50,40 @@ pub async fn sessions(client: &mut RuntimeClient) -> Result<Vec<SessionSummary>>
     .await
 }
 
+/// Which of the runtime's sessions this process runs in, and where that is.
+pub async fn caller(client: &mut RuntimeClient) -> Result<Caller> {
+    client.send(&ClientMsg::Caller).await?;
+    reply(client, "caller", |m| match m {
+        RuntimeMsg::Caller(caller) => Some(caller),
+        _ => None,
+    })
+    .await
+}
+
+/// Asks the managers for access to `reference`: the open request's id, none
+/// when the owner denied this session one.
+pub async fn cred_request(
+    client: &mut RuntimeClient,
+    reference: String,
+    why: String,
+) -> Result<Option<String>> {
+    let request = ClientMsg::CredRequest { reference, why };
+    client.send(&request).await?;
+    reply(client, request.op(), |m| match m {
+        RuntimeMsg::CredRequested { request_id } => Some(request_id),
+        _ => None,
+    })
+    .await
+}
+
 pub async fn message(command: crate::cli::MessageCommands) -> Result<()> {
     use crate::cli::MessageCommands;
     crate::auth::require_pairing("agent collaboration")?;
     let mut client = RuntimeClient::connect_existing().await?;
+    let decide = |id, decision| ClientMsg::MessageDecide { id, decision };
     let request = match command {
         MessageCommands::Send {
+            task,
             to,
             text,
             memory,
@@ -70,6 +91,7 @@ pub async fn message(command: crate::cli::MessageCommands) -> Result<()> {
             expires,
         } => ClientMsg::MessageSend {
             request: super::collab::SendRequest {
+                kind: if task { Kind::Task } else { Kind::Message },
                 to,
                 text,
                 memory,
@@ -79,46 +101,44 @@ pub async fn message(command: crate::cli::MessageCommands) -> Result<()> {
             },
         },
         MessageCommands::Reply {
-            task,
+            id,
             text,
             memory,
             vault,
         } => ClientMsg::MessageReply {
             request: super::collab::ReplyRequest {
-                task_id: task,
+                id,
                 text,
                 memory,
                 vault,
             },
         },
-        MessageCommands::Complete { task_id } => ClientMsg::MessageComplete { task_id },
-        MessageCommands::Status { id } => ClientMsg::MessageStatus { message_id: id },
-        MessageCommands::Cancel { task_id } => ClientMsg::MessageCancel { task_id },
-        MessageCommands::Directory { selector } => ClientMsg::MessageDirectory { selector },
+        MessageCommands::List => return message_list(&mut client).await,
+        MessageCommands::Status { id } => ClientMsg::MessageStatus { id },
+        MessageCommands::Cancel { id } => decide(id, Decision::Cancel),
+        MessageCommands::Resume { id } => decide(id, Decision::Resume),
+        MessageCommands::Done { id } => decide(id, Decision::Done),
+        MessageCommands::Directory => ClientMsg::MessageDirectory,
     };
     let op = request.op();
     client.send(&request).await?;
     let response = reply(&mut client, op, |m| match m {
         RuntimeMsg::MessageSent { .. }
         | RuntimeMsg::MessageReplied { .. }
-        | RuntimeMsg::MessageCompleted { .. }
         | RuntimeMsg::MessageStatus { .. }
-        | RuntimeMsg::MessageCancelled { .. }
+        | RuntimeMsg::MessageDecided { .. }
         | RuntimeMsg::MessageDirectory { .. } => Some(m),
         _ => None,
     })
     .await?;
     match response {
-        RuntimeMsg::MessageSent {
-            message_id,
-            skipped,
-        } => {
-            println!("{message_id}");
-            // The hosts a `project:` fan-out skipped: on stderr, so the
-            // output stays the message id.
-            for host in skipped {
-                eprintln!("not sent to host {host}");
+        RuntimeMsg::MessageSent { id, left_out } => {
+            for host in left_out {
+                eprintln!(
+                    "not sent to host {host}: it has no encryption key in the device list yet"
+                );
             }
+            println!("{id}");
         }
         RuntimeMsg::MessageReplied {
             task_id,
@@ -134,28 +154,20 @@ pub async fn message(command: crate::cli::MessageCommands) -> Result<()> {
                 "{task_id}: reply refused: {detail}; send a corrected reply (result {result_id})"
             ),
         },
-        RuntimeMsg::MessageCompleted { task_id, remote } => match remote {
-            None => println!("{task_id}: completed"),
-            Some(stop) => println!("{task_id}: {}", stop_said("complete", &stop)),
-        },
-        RuntimeMsg::MessageCancelled { task_id, remote } => match remote {
-            None => println!("{task_id}: cancelled"),
-            Some(stop) => println!("{task_id}: {}", stop_said("cancel", &stop)),
-        },
-        RuntimeMsg::MessageDirectory { rows } => {
-            for row in rows {
-                println!(
-                    "atem:{}/{}  {}  {}  local={}",
-                    row.atem_id,
-                    row.route_id,
-                    row.session_id.as_deref().unwrap_or("(no live agent)"),
-                    row.labels.join(", "),
-                    row.local_consent
-                );
+        RuntimeMsg::MessageDecided { item } => {
+            if let ClientMsg::MessageDecide { decision, .. } = request {
+                for line in decision_said(decision, &item) {
+                    println!("{line}");
+                }
             }
         }
-        RuntimeMsg::MessageStatus { messages } => {
-            for line in status_lines(messages)? {
+        RuntimeMsg::MessageDirectory { directory } => {
+            for line in directory_lines(directory) {
+                println!("{line}");
+            }
+        }
+        RuntimeMsg::MessageStatus { item } => {
+            for line in status_lines(item) {
                 println!("{line}");
             }
         }
@@ -164,199 +176,181 @@ pub async fn message(command: crate::cli::MessageCommands) -> Result<()> {
     Ok(())
 }
 
-/// How long `atem task resolve` waits: a `done` publishes its snapshot and
-/// reads it back first (at most 10 s, as a reply's).
-const RESOLVE_WAIT: Duration = Duration::from_secs(30);
-
-/// `atem task list --unknown` and `atem task resolve` (host-work-v1 §11.6
-/// "On the host"): the owner's, from a terminal outside any agent session.
-/// Like `atem message …` they only connect to a running runtime: never
-/// started, never replaced.
-pub async fn task(command: crate::cli::TaskCommands) -> Result<()> {
-    use super::protocol::LocalResolution;
-    use crate::cli::{ResolveCommands, TaskCommands};
-    crate::auth::require_pairing("delegated tasks")?;
-    let mut client = RuntimeClient::connect_existing_with(NO_RUNTIME_FOR_TASKS).await?;
-    match command {
-        TaskCommands::List { unknown } => {
-            client.send(&ClientMsg::TaskList { unknown }).await?;
-            let tasks = reply(&mut client, "task_list", |m| match m {
-                RuntimeMsg::TaskList { tasks } => Some(tasks),
-                _ => None,
-            })
-            .await?;
-            for task in &tasks {
-                println!("{}", unknown_line(task, crate::status::local_datetime));
-            }
-        }
-        TaskCommands::Resolve {
-            task_id,
-            resolution,
-        } => {
-            let resolution = match resolution {
-                ResolveCommands::Failed { detail } => LocalResolution::Failed { detail },
-                ResolveCommands::Done { memory, vault } => LocalResolution::Done { memory, vault },
+/// `atem message list`: the host's activity list, page by page, the latest
+/// change last. An item that changed while it was read shows once, as it was
+/// read last.
+async fn message_list(client: &mut RuntimeClient) -> Result<()> {
+    let mut entries: std::collections::HashMap<(String, String), Entry> = Default::default();
+    let mut after = 0;
+    let (host_id, session) = loop {
+        let request = ClientMsg::MessageList { after };
+        client.send(&request).await?;
+        let (host_id, session, page) = reply(client, request.op(), |m| match m {
+            RuntimeMsg::MessageItems {
+                host_id,
+                session,
+                page,
+            } => Some((host_id, session, page)),
+            _ => None,
+        })
+        .await?;
+        for entry in page.entries() {
+            let to = match entry.to() {
+                EntryTo::Host { host_id, .. } => host_id.clone(),
+                EntryTo::Astation => String::new(),
             };
-            client
-                .send(&ClientMsg::TaskResolve {
-                    task_id,
-                    resolution,
-                })
-                .await?;
-            let (task_id, state, by) =
-                reply_within(&mut client, "task_resolve", RESOLVE_WAIT, |m| match m {
-                    RuntimeMsg::TaskResolved {
-                        task_id, state, by, ..
-                    } => Some((task_id, state, by)),
-                    _ => None,
-                })
-                .await?;
-            println!("{}", resolved_line(&task_id, &state, &by));
+            entries.insert((entry.id().to_owned(), to), entry.clone());
         }
+        if !page.more() {
+            break (host_id, session);
+        }
+        after = page.next();
+    };
+    let mut entries: Vec<Entry> = entries.into_values().collect();
+    entries.sort_by_key(Entry::seq);
+    for line in entries
+        .iter()
+        .flat_map(|entry| entry_lines(entry, &host_id, session.as_deref()))
+    {
+        println!("{line}");
     }
     Ok(())
 }
 
-/// Why `atem task` found nothing to talk to.
-const NO_RUNTIME_FOR_TASKS: &str = "no Atem runtime is running; delegated tasks are listed and resolved through it (`atem runtime start`)";
-
-/// One line of `atem task list --unknown`: the task, its session, its
-/// sender, the reason and when (`when` formats the host's Unix ms).
-pub fn unknown_line(task: &super::protocol::UnknownTask, when: impl Fn(u64) -> String) -> String {
-    format!(
-        "{}  {}  {}  {}  {}",
-        task.task_id,
-        task.session_id,
-        task.sender,
-        task.reason,
-        when(task.at_ms)
-    )
+/// What `atem message list` prints for `entry` of the host `me`'s list: inside
+/// a session (`caller`), whether that session sent it or received it.
+fn entry_lines(entry: &Entry, me: &str, caller: Option<&str>) -> Vec<String> {
+    let from = entry.from();
+    let sent = from.sender == atem_client::host_principal::host_principal(me)
+        && (caller.is_none() || from.session.as_deref() == caller);
+    let (host_id, sessions) = match entry.to() {
+        EntryTo::Host { host_id, sessions } => (Some(host_id.clone()), sessions.clone()),
+        EntryTo::Astation => (None, vec![]),
+    };
+    let host = super::collab::HostView {
+        host_id,
+        sessions,
+        status: entry.status().as_str().to_owned(),
+        reason: entry.reason().map(Reason::as_text),
+    };
+    let mut lines = vec![item_line(entry.id(), entry.kind(), sent)];
+    lines.extend(host_lines(&host));
+    lines
 }
 
-/// What `atem task resolve` prints: `<task>: resolved as failed|done`, and
-/// who resolved it when the same resolution came first from someone else.
-pub fn resolved_line(task_id: &str, state: &str, by: &str) -> String {
-    let how = if state == "completed" { "done" } else { state };
-    if by == "local" {
-        format!("{task_id}: resolved as {how}")
-    } else {
-        format!("{task_id}: resolved as {how} (by {by})")
-    }
+/// The line that names an item.
+fn item_line(id: &str, kind: Kind, sent: bool) -> String {
+    let way = if sent { "sent" } else { "received" };
+    format!("{id}  {} {way}", kind.as_str())
 }
 
-/// What `atem message status` prints for `messages`: each message, its
-/// tasks here with their replies, and its rows to other hosts with what
-/// came back.
-fn status_lines(messages: Vec<super::collab::MessageView>) -> Result<Vec<String>> {
+/// An item's status and reason on one host, and the sessions it reached
+/// there.
+fn host_lines(host: &super::collab::HostView) -> Vec<String> {
+    let place = match &host.host_id {
+        Some(id) => format!("host {id}"),
+        None => "astation".into(),
+    };
+    let mut lines = vec![format!("  {place}: {}", host.state())];
+    lines.extend(host.sessions.iter().map(|s| format!("    {s}")));
+    lines
+}
+
+/// What `atem message directory` prints: each project with its hosts and
+/// repos, then the agents on this host.
+fn directory_lines(directory: super::collab::Directory) -> Vec<String> {
     let mut lines = Vec::new();
-    for m in messages {
+    for project in directory.projects {
+        let messaging = if project.messaging { "on" } else { "off" };
         lines.push(format!(
-            "{}  {}  {}  workflow {}",
-            m.message_id, m.delivery, m.detail, m.workflow_id
+            "project {}  messaging {messaging}",
+            project.address
         ));
-        for task in m.tasks {
-            lines.push(format!(
-                "  {}  {}  {}",
-                task.task_id,
-                serde_json::to_value(task.state)?.as_str().unwrap(),
-                task.detail
-            ));
-            if let Some(result) = task.result {
-                lines.push(format!(
-                    "    reply {} ({}): {}",
-                    result.result_id,
-                    serde_json::to_value(result.state)?.as_str().unwrap(),
-                    reply_text(&result)
-                ));
-                if !result.detail.is_empty() {
-                    lines.push(format!("    {}", result.detail));
-                }
-                for reference in result.context {
-                    lines.push(format!(
-                        "    {:?}:{}@{} sha256 {}",
-                        reference.kind, reference.id, reference.version, reference.digest
-                    ));
-                }
-            }
-        }
-        // What another host sent reaches the terminal with its controls
-        // escaped (review L6).
-        for host in m.remote {
-            let state = match &host.code {
-                Some(code) => format!("{} ({})", host.state, escaped(code)),
-                None => host.state,
+        for host in project.hosts {
+            let own = if host == directory.host_id {
+                " (this host)"
+            } else {
+                ""
             };
-            lines.push(format!("  host {}  {state}  {}", host.host_id, host.detail));
-            if host.status_pending {
-                lines.push("    status pending".into());
-            }
-            for task in host.tasks {
-                if task.task_id.is_empty() {
-                    lines.push(format!(
-                        "    recipient {}  {}",
-                        task.recipient_id,
-                        escaped(&task.state)
-                    ));
-                    continue;
-                }
-                lines.push(format!(
-                    "    {}  {}  {}",
-                    task.task_id,
-                    escaped(&task.state),
-                    escaped(&task.detail)
-                ));
-                if let Some(reply) = task.reply {
-                    let text = if reply.dropped {
-                        "(text no longer kept)".to_string()
-                    } else {
-                        escaped(&reply.text)
-                    };
-                    lines.push(format!("      reply {}: {text}", reply.result_id));
-                    for reference in reply.context {
-                        lines.push(format!(
-                            "      {:?}:{}@{} sha256 {}",
-                            reference.kind, reference.id, reference.version, reference.digest
-                        ));
-                    }
-                    lines.push(format!("      {}", reply.delivery));
-                }
-                for stop in task.stops {
-                    let state = match &stop.code {
-                        Some(code) => format!("{} ({})", stop.state, escaped(code)),
-                        None => stop.state,
-                    };
-                    lines.push(format!("      {}  {state}  {}", stop.kind, stop.detail));
-                }
-            }
+            lines.push(format!("  host {host}{own}"));
+        }
+        match project.repos {
+            Some(repos) => lines.extend(repos.iter().map(|key| format!("  repo {key}"))),
+            None => lines.push("  repos not read yet; see `atem status`".into()),
         }
     }
-    Ok(lines)
+    for agent in directory.agents {
+        lines.push(format!(
+            "agent {}  {}  {}",
+            agent.session_id,
+            agent.project.as_deref().unwrap_or("(no project)"),
+            agent.repo.as_deref().unwrap_or("(no repo)")
+        ));
+    }
+    lines
 }
 
-/// What `atem message cancel` or `complete` (`kind`) of a task on another
-/// host says became of it: never "sent" when nothing was.
-fn stop_said(kind: &str, stop: &super::protocol::RemoteStop) -> String {
-    use super::protocol::StopOutcome;
-    let host = &stop.host;
-    match stop.outcome {
-        StopOutcome::Sent => {
-            format!("{kind} sent to host {host}; `atem message status` shows its effect")
+/// What `atem message status` prints for `item`: its status and reason on
+/// each host, with the sessions it reached here, and its answer with its
+/// context's references. An answer another host sent reaches the terminal
+/// with its controls escaped (review L6).
+fn status_lines(item: super::collab::ItemView) -> Vec<String> {
+    let mut lines = vec![
+        item_line(&item.id, item.kind, item.sent),
+        format!("  workflow {}", item.workflow_id),
+    ];
+    if let Some(message) = &item.reply_to {
+        lines.push(format!("  reply to {message}"));
+    }
+    lines.extend(item.hosts.iter().flat_map(host_lines));
+    if let Some(reply) = item.reply {
+        let text = if reply.dropped {
+            "(text no longer kept)".to_string()
+        } else {
+            escaped(&reply.text)
+        };
+        lines.push(format!(
+            "  reply {} ({}): {text}",
+            reply.result_id,
+            reply.state.as_str()
+        ));
+        if !reply.detail.is_empty() {
+            lines.push(format!("    {}", reply.detail));
         }
-        StopOutcome::Queued => {
-            format!("{kind} queued: it goes to host {host} once the task awaits its result there")
-        }
-        StopOutcome::Pending => {
-            format!("an earlier {kind} for it is still on its way to host {host}; nothing new sent")
-        }
-        StopOutcome::Done => {
-            let done = if kind == "cancel" {
-                "cancelled"
-            } else {
-                "completed"
-            };
-            format!("already {done} on host {host}; nothing sent")
+        for reference in reply.context {
+            lines.push(format!(
+                "    {:?}:{}@{} sha256 {}",
+                reference.kind, reference.id, reference.version, reference.digest
+            ));
         }
     }
+    lines
+}
+
+/// What `atem message cancel`, `resume` and `done` print for `item`, as the
+/// `decision` left it on each host: a running task stays what it is until its
+/// turn has stopped, and an item on another host until that host says so.
+fn decision_said(decision: Decision, item: &super::collab::ItemView) -> Vec<String> {
+    let said = |host: &super::collab::HostView| {
+        let state = host.state();
+        let of = match &host.host_id {
+            Some(host) if item.hosts.len() > 1 => format!("{} on host {host}", item.id),
+            _ => item.id.clone(),
+        };
+        let decided = match (decision, host.status.as_str()) {
+            (Decision::Resume, status) => status != "paused",
+            (_, "cancelled" | "completed") => true,
+            (_, status) => status == "consumed" && item.kind == Kind::Message,
+        };
+        match decided {
+            true => format!("{of}: {state}"),
+            false => format!(
+                "{of}: {} asked; {state} until it takes effect",
+                decision.as_str()
+            ),
+        }
+    };
+    item.hosts.iter().map(said).collect()
 }
 
 /// `text` another host sent, its control characters (C0 other than
@@ -372,15 +366,6 @@ fn escaped(text: &str) -> String {
             }
         })
         .collect()
-}
-
-/// A reply's text as `atem message status` shows it.
-fn reply_text(result: &super::collab::ResultView) -> &str {
-    if result.dropped {
-        "(text no longer kept)"
-    } else {
-        &result.text
-    }
 }
 
 /// A provider name `atem agent launch` accepts.
@@ -403,6 +388,7 @@ pub async fn launch_session(
     client: &mut RuntimeClient,
     agent: &str,
     args: Vec<String>,
+    project: Option<String>,
     size: (u16, u16),
 ) -> Result<SessionSummary> {
     let cwd = std::env::current_dir().context("no current directory")?;
@@ -414,6 +400,7 @@ pub async fn launch_session(
             env: LaunchEnv::current(),
             rows: size.0,
             cols: size.1,
+            project,
         })
         .await?;
     reply(client, "launch", |m| match m {
@@ -435,8 +422,8 @@ fn terminal_size() -> (u16, u16) {
         .unwrap_or((24, 80))
 }
 
-/// `atem agent launch <provider> [args…]`.
-pub async fn launch(agent: &str, args: Vec<String>) -> Result<()> {
+/// `atem agent launch [--project <address>] <provider> [args…]`.
+pub async fn launch(agent: &str, args: Vec<String>, project: Option<String>) -> Result<()> {
     check_provider(agent)?;
     require_terminal("launch")?;
     if agent == "codex" {
@@ -445,7 +432,7 @@ pub async fn launch(agent: &str, args: Vec<String>) -> Result<()> {
         crate::chat::codex::setup_on_launch();
     }
     let mut client = RuntimeClient::connect_or_start().await?;
-    let session = launch_session(&mut client, agent, args, terminal_size()).await?;
+    let session = launch_session(&mut client, agent, args, project, terminal_size()).await?;
     crate::tui::frontend::run_frontend(client, &session.id).await?;
     Ok(())
 }
@@ -548,247 +535,273 @@ pub async fn stop(sid: &str) -> Result<()> {
 mod tests {
     use super::*;
 
-    /// `atem message status` across hosts: each row to another host (its
-    /// state, a refusal's code, why; a row waiting for the Station's
-    /// announcement says so), "status pending" before any status, then the
-    /// host's resolution: each task with its state and detail, its reply
-    /// and whether it was delivered, and a recipient with no task.
-    #[test]
-    fn status_shows_rows_to_other_hosts_and_what_came_back() {
-        use super::super::collab::{
-            MessageView, RemoteReplyView, RemoteStopView, RemoteTaskView, RemoteView, TaskView,
-        };
-        use atem_client::session::host_work::WorkState;
-        let task = |id: &str, state: &str, detail: &str, reply| RemoteTaskView {
-            recipient_id: "r-1".into(),
-            task_id: id.into(),
-            state: state.into(),
-            detail: detail.into(),
-            reply,
-            stops: vec![],
-        };
-        let view = MessageView {
-            message_id: "m-1".into(),
+    use super::super::collab::HostView;
+
+    /// An item on `host`.
+    fn there(host: Option<&str>, status: &str, reason: Option<&str>) -> HostView {
+        HostView {
+            host_id: host.map(Into::into),
+            sessions: vec![],
+            status: status.into(),
+            reason: reason.map(Into::into),
+        }
+    }
+
+    /// A task to `host-b`, as `atem message status` gets it.
+    fn item(status: &str, reason: Option<&str>) -> super::super::collab::ItemView {
+        super::super::collab::ItemView {
+            id: "t-1".into(),
+            kind: Kind::Task,
+            sent: true,
             workflow_id: "w-1".into(),
-            delivery: "accepted".into(),
-            detail: "to other hosts only".into(),
-            tasks: vec![TaskView {
-                task_id: "t-local".into(),
-                receipt_id: "rc".into(),
-                session_id: "ses-aaaaaaaaaaaa".into(),
-                route_id: "r".into(),
-                state: WorkState::Queued,
-                detail: "waiting for a ready agent".into(),
-                result: None,
-            }],
-            remote: vec![
-                RemoteView {
-                    host_id: "host-b".into(),
-                    state: "ready".into(),
-                    code: None,
-                    detail: "waiting for the Station to announce this host's mailbox".into(),
-                    status_pending: true,
-                    tasks: vec![],
-                },
-                RemoteView {
-                    host_id: "host-c".into(),
-                    state: "accepted".into(),
-                    code: None,
-                    detail: "accepted by the host".into(),
-                    status_pending: false,
-                    tasks: vec![
-                        task(
-                            "t-1",
-                            "awaiting_result",
-                            "reply submitted",
-                            Some(RemoteReplyView {
-                                result_id: "res-1".into(),
-                                text: "done there".into(),
-                                dropped: false,
-                                context: vec![],
-                                delivered: true,
-                                delivery: "delivered".into(),
-                            }),
-                        ),
-                        task(
-                            "t-2",
-                            "awaiting_result",
-                            "reply submitted",
-                            Some(RemoteReplyView {
-                                result_id: "res-2".into(),
-                                text: String::new(),
-                                dropped: true,
-                                context: vec![],
-                                delivered: false,
-                                delivery: "result not delivered: sender revoked".into(),
-                            }),
-                        ),
-                        // The stops this host sent for a task there.
-                        RemoteTaskView {
-                            stops: vec![
-                                RemoteStopView {
-                                    kind: "cancel".into(),
-                                    state: "refused".into(),
-                                    code: Some("busy".into()),
-                                    detail: "refused by the host (busy)".into(),
-                                },
-                                RemoteStopView {
-                                    kind: "complete".into(),
-                                    state: "sent".into(),
-                                    code: None,
-                                    detail: "stored in the host's mailbox".into(),
-                                },
-                            ],
-                            ..task("t-3", "awaiting_result", "turn ended", None)
-                        },
-                    ],
-                },
-                RemoteView {
-                    host_id: "host-d".into(),
-                    state: "accepted".into(),
-                    code: None,
-                    detail: "accepted by the host".into(),
-                    status_pending: false,
-                    tasks: vec![task("", "no_match", "", None)],
-                },
-                RemoteView {
-                    host_id: "host-e".into(),
-                    state: "refused".into(),
-                    code: Some("forbidden".into()),
-                    detail: "refused by the host (forbidden)".into(),
-                    status_pending: false,
-                    tasks: vec![],
-                },
-            ],
+            reply_to: None,
+            hosts: vec![there(Some("host-b"), status, reason)],
+            reply: None,
+        }
+    }
+
+    /// `atem message list`: each item with its status on the host its entry is
+    /// for, and the sessions it reached there.
+    #[test]
+    fn the_list_shows_each_entry_with_its_host() {
+        use atem_client::session::items::{EntryFrom, Status};
+        let id = "0a1b2c3d-0000-4000-8000-000000000001";
+        let lines = |sender: &str, to: EntryTo, status, reason, n| {
+            let from = EntryFrom {
+                sender: sender.into(),
+                session: None,
+            };
+            let kind = Kind::Message;
+            let entry = Entry::new(1, id, kind, None, from, to, status, reason, n, 1, 2);
+            entry_lines(&entry.unwrap(), "host-a", None)
         };
+        let to = |host: &str, sessions: &[&str]| EntryTo::Host {
+            host_id: host.into(),
+            sessions: sessions.iter().map(|s| s.to_string()).collect(),
+        };
+        let offline = Reason::HostOffline {
+            host: "host-b".into(),
+        };
+        let taken = Reason::TakenBy { k: 1, n: 2 };
+        let agents = ["ses-aaaaaaaaaaaa", "ses-bbbbbbbbbbbb"];
         assert_eq!(
-            status_lines(vec![view]).unwrap(),
+            lines(
+                "host:host-a",
+                to("host-b", &[]),
+                Status::Relayed,
+                Some(offline),
+                0
+            ),
             [
-                "m-1  accepted  to other hosts only  workflow w-1",
-                "  t-local  queued  waiting for a ready agent",
-                "  host host-b  ready  waiting for the Station to announce this host's mailbox",
-                "    status pending",
-                "  host host-c  accepted  accepted by the host",
-                "    t-1  awaiting_result  reply submitted",
-                "      reply res-1: done there",
-                "      delivered",
-                "    t-2  awaiting_result  reply submitted",
-                "      reply res-2: (text no longer kept)",
-                "      result not delivered: sender revoked",
-                "    t-3  awaiting_result  turn ended",
-                "      cancel  refused (busy)  refused by the host (busy)",
-                "      complete  sent  stored in the host's mailbox",
-                "  host host-d  accepted  accepted by the host",
-                "    recipient r-1  no_match",
-                "  host host-e  refused (forbidden)  refused by the host (forbidden)",
+                format!("{id}  message sent"),
+                "  host host-b: relayed (host-b is offline)".into(),
+            ]
+        );
+        assert_eq!(
+            lines("host:host-a", EntryTo::Astation, Status::Consumed, None, 1),
+            [format!("{id}  message sent"), "  astation: consumed".into()]
+        );
+        assert_eq!(
+            lines(
+                "member:phone",
+                to("host-a", &agents),
+                Status::Delivered,
+                Some(taken),
+                3
+            ),
+            [
+                format!("{id}  message received"),
+                "  host host-a: delivered (taken by 1 of 2 agents)".into(),
+                "    ses-aaaaaaaaaaaa".into(),
+                "    ses-bbbbbbbbbbbb".into(),
             ]
         );
     }
 
-    /// Review L4: `atem message cancel` and `complete` of a task on another
-    /// host say what became of the stop, never "sent" when nothing was.
+    /// `atem message status`: the item with its status and reason on its
+    /// host (and its session once one is known) and its answer (a dropped text
+    /// says so), with why it isn't submitted.
     #[test]
-    fn a_stop_of_a_task_on_another_host_says_what_became_of_it() {
-        use super::super::protocol::{RemoteStop, StopOutcome};
-        let said = |kind, outcome| {
-            stop_said(
-                kind,
-                &RemoteStop {
-                    host: "host-b".into(),
-                    outcome,
-                },
-            )
-        };
+    fn status_shows_an_item_and_its_answer() {
+        use super::super::collab::ReplyView;
+        let mut view = item("relayed", Some("host-b is offline"));
         assert_eq!(
-            said("complete", StopOutcome::Sent),
-            "complete sent to host host-b; `atem message status` shows its effect"
+            status_lines(view.clone()),
+            [
+                "t-1  task sent",
+                "  workflow w-1",
+                "  host host-b: relayed (host-b is offline)",
+            ]
         );
+        view.sent = false;
+        view.hosts = vec![there(Some("host-b"), "completed", None)];
+        view.hosts[0].sessions = vec!["ses-aaaaaaaaaaaa".into()];
+        view.reply = Some(ReplyView {
+            result_id: "res-1".into(),
+            state: ReplyState::Refused,
+            detail: "context changed".into(),
+            text: "done there".into(),
+            context: vec![],
+            dropped: false,
+        });
         assert_eq!(
-            said("complete", StopOutcome::Queued),
-            "complete queued: it goes to host host-b once the task awaits its result there"
+            status_lines(view.clone()),
+            [
+                "t-1  task received",
+                "  workflow w-1",
+                "  host host-b: completed",
+                "    ses-aaaaaaaaaaaa",
+                "  reply res-1 (refused): done there",
+                "    context changed",
+            ]
         );
+        let reply = view.reply.as_mut().unwrap();
+        reply.state = ReplyState::Submitted;
+        reply.text.clear();
+        reply.dropped = true;
         assert_eq!(
-            said("cancel", StopOutcome::Pending),
-            "an earlier cancel for it is still on its way to host host-b; nothing new sent"
-        );
-        assert_eq!(
-            said("complete", StopOutcome::Done),
-            "already completed on host host-b; nothing sent"
-        );
-        assert_eq!(
-            said("cancel", StopOutcome::Done),
-            "already cancelled on host host-b; nothing sent"
+            status_lines(view)[4],
+            "  reply res-1 (submitted): (text no longer kept)"
         );
     }
 
-    /// Review L6: text another host sent (its status's detail, its reply)
+    /// A message has one status on each host, or the one of the people in
+    /// Astation, and names the message it answers; a cancel says what became
+    /// of it on each.
+    #[test]
+    fn a_message_shows_its_status_on_each_host() {
+        let mut view = item("", None);
+        view.kind = Kind::Message;
+        view.reply_to = Some("m-1".into());
+        let some = Some("taken by 1 of 2 agents");
+        view.hosts = vec![
+            there(Some("host-b"), "delivered", some),
+            there(Some("host-c"), "consumed", None),
+        ];
+        assert_eq!(
+            decision_said(Decision::Cancel, &view),
+            [
+                "t-1 on host host-b: cancel asked; delivered (taken by 1 of 2 agents) until it takes effect",
+                "t-1 on host host-c: consumed",
+            ]
+        );
+        assert_eq!(
+            status_lines(view.clone()),
+            [
+                "t-1  message sent",
+                "  workflow w-1",
+                "  reply to m-1",
+                "  host host-b: delivered (taken by 1 of 2 agents)",
+                "  host host-c: consumed",
+            ]
+        );
+        view.hosts = vec![there(None, "sent", None)];
+        assert_eq!(status_lines(view)[3], "  astation: sent");
+    }
+
+    /// `atem message directory`: each project with its hosts (this one
+    /// marked) and its repos, then the agents on this host.
+    #[test]
+    fn the_directory_shows_projects_and_this_hosts_agents() {
+        use super::super::collab::{Directory, DirectoryAgent, DirectoryProject};
+        let project = |address: &str, messaging, repos| DirectoryProject {
+            address: address.into(),
+            messaging,
+            hosts: vec!["host-a".into(), "host-b".into()],
+            repos,
+        };
+        let agent = |id: &str, project: Option<&str>, repo: Option<&str>| DirectoryAgent {
+            session_id: id.into(),
+            project: project.map(str::to_string),
+            repo: repo.map(str::to_string),
+        };
+        let lines = directory_lines(Directory {
+            host_id: "host-a".into(),
+            projects: vec![
+                project("build", true, Some(vec!["example.com/a/app".into()])),
+                project("docs", false, None),
+            ],
+            agents: vec![
+                agent("ses-aaaaaaaaaaaa", Some("build"), Some("example.com/a/app")),
+                agent("ses-bbbbbbbbbbbb", None, None),
+            ],
+        });
+        assert_eq!(
+            lines,
+            [
+                "project build  messaging on",
+                "  host host-a (this host)",
+                "  host host-b",
+                "  repo example.com/a/app",
+                "project docs  messaging off",
+                "  host host-a (this host)",
+                "  host host-b",
+                "  repos not read yet; see `atem status`",
+                "agent ses-aaaaaaaaaaaa  build  example.com/a/app",
+                "agent ses-bbbbbbbbbbbb  (no project)  (no repo)",
+            ]
+        );
+    }
+
+    /// A decision prints the item as it left it: one that doesn't show yet
+    /// takes effect later (its turn's end, its host's receipt).
+    #[test]
+    fn a_decision_says_what_became_of_the_item() {
+        let cancel_said = |item: &_| decision_said(Decision::Cancel, item);
+        let cancelled = item("cancelled", Some("by sender"));
+        assert_eq!(cancel_said(&cancelled), ["t-1: cancelled (by sender)"]);
+        assert_eq!(
+            cancel_said(&item("working", None)),
+            ["t-1: cancel asked; working until it takes effect"]
+        );
+        assert_eq!(
+            cancel_said(&item("relayed", Some("host-b is offline"))),
+            ["t-1: cancel asked; relayed (host-b is offline) until it takes effect"]
+        );
+        let paused = item("paused", Some("interrupted"));
+        for (decision, item, said) in [
+            (Decision::Resume, item("delivered", None), "delivered"),
+            (
+                Decision::Resume,
+                paused.clone(),
+                "resume asked; paused (interrupted) until it takes effect",
+            ),
+            (Decision::Done, item("completed", None), "completed"),
+            (
+                Decision::Done,
+                paused,
+                "done asked; paused (interrupted) until it takes effect",
+            ),
+        ] {
+            assert_eq!(decision_said(decision, &item), [format!("t-1: {said}")]);
+        }
+    }
+
+    /// Review L6: text another host sent (its answer)
     /// reaches the owner's terminal with its control characters escaped
     /// (C0, DEL and C1), never as terminal sequences; newlines and tabs in
     /// a reply stay.
     #[test]
     fn another_hosts_text_is_printed_with_its_controls_escaped() {
-        use super::super::collab::{MessageView, RemoteReplyView, RemoteTaskView, RemoteView};
-        let view = MessageView {
-            message_id: "m-1".into(),
-            workflow_id: "w-1".into(),
-            delivery: "accepted".into(),
-            detail: "to other hosts only".into(),
-            tasks: vec![],
-            remote: vec![RemoteView {
-                host_id: "host-b".into(),
-                state: "accepted".into(),
-                code: None,
-                detail: "accepted by the host".into(),
-                status_pending: false,
-                tasks: vec![RemoteTaskView {
-                    stops: vec![],
-                    recipient_id: "r-1".into(),
-                    task_id: "t-1".into(),
-                    state: "awaiting_result".into(),
-                    detail: "on B \u{1b}[2J\u{7f}\u{9b}31m".into(),
-                    reply: Some(RemoteReplyView {
-                        result_id: "res-1".into(),
-                        text: "line one\n\tline \u{1b}]0;title\u{7}two".into(),
-                        dropped: false,
-                        context: vec![],
-                        delivered: false,
-                        delivery: "delivery pending".into(),
-                    }),
-                }],
-            }],
-        };
-        let lines = status_lines(vec![view]).unwrap();
-        assert_eq!(
-            lines[2],
-            "    t-1  awaiting_result  on B \\u{1b}[2J\\u{7f}\\u{9b}31m"
-        );
+        let mut view = item("completed", None);
+        view.reply = Some(super::super::collab::ReplyView {
+            result_id: "res-1".into(),
+            state: ReplyState::Submitted,
+            detail: String::new(),
+            text: "line one\n\tline \u{1b}]0;title\u{7}two".into(),
+            context: vec![],
+            dropped: false,
+        });
+        let lines = status_lines(view);
         assert_eq!(
             lines[3],
-            "      reply res-1: line one\n\tline \\u{1b}]0;title\\u{7}two"
+            "  reply res-1 (submitted): line one\n\tline \\u{1b}]0;title\\u{7}two"
         );
         assert!(
             lines
                 .iter()
                 .all(|l| !l.chars().any(|c| c.is_control() && c != '\n' && c != '\t'))
         );
-    }
-
-    /// A reply whose text the runtime dropped (a day after its task
-    /// settled past its deadline) says so rather than show nothing.
-    #[test]
-    fn a_dropped_reply_says_its_text_is_no_longer_kept() {
-        let mut result = super::super::collab::ResultView {
-            result_id: uuid::Uuid::new_v4().to_string(),
-            state: ReplyState::Submitted,
-            detail: String::new(),
-            text: "done".into(),
-            context: vec![],
-            dropped: false,
-        };
-        assert_eq!(reply_text(&result), "done");
-        result.text.clear();
-        result.dropped = true;
-        assert_eq!(reply_text(&result), "(text no longer kept)");
     }
 
     fn summary(id: &str, state: &str, exited: Option<&str>) -> SessionSummary {
@@ -820,7 +833,7 @@ mod tests {
             pid: 42,
             astation: true,
             host_error: None,
-            worker_protocol: None,
+            worker_protocol: 1,
             device_list: Some(DeviceListStatus {
                 state: "failed".into(),
                 text: "failed (x is damaged; re-pair this host (atem unpair, then atem pair)); remote access is off".into(),
@@ -865,7 +878,7 @@ mod tests {
             pid: 42,
             astation: false,
             host_error: None,
-            worker_protocol: None,
+            worker_protocol: 1,
             device_list: None,
         };
         let text = format_list(&welcome, &[]);

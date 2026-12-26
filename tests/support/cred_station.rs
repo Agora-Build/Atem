@@ -1,12 +1,13 @@
-//! Account Credentials for the binary tests: the Station's answers for the
-//! vectors' reads (`scenario`, the crate's own `src/creds/scenario.rs`,
-//! made with the shared core's builders), served to `atem cred get|list`
+//! Account Credentials for the binary tests: the Station's answers
+//! (`scenario`, the crate's own `src/creds/scenario.rs`, made with the
+//! shared core's builders), served to `atem cred`
 //! through the debug builds' stand-in (`ATEM_TEST_CRED_STATION`, whose
 //! requests are appended to `<file>.fetches`) or over HTTP by a fake
 //! Station (`station_over_http`, on the crate's own fake HTTP server,
 //! `src/creds/fake_http.rs`), and a host profile set up for them: paired,
 //! verified as the vectors' device `dev-1`, the vectors' device list
-//! pinned, and a real `atem cred-agent` unlocked with `dev-1`'s keys.
+//! pinned, a real `atem cred-agent` unlocked with `dev-1`'s keys, and a real
+//! `atem runtime` listening (`atem cred` would start its own otherwise).
 #![allow(dead_code)]
 
 #[path = "../../src/creds/scenario.rs"]
@@ -48,7 +49,7 @@ pub fn write_trust(config: &Path, floor: Option<&Value>) {
     ));
     let entry = json!({
         "device_id": "dev-1", "data_account": "acct-1", "sign_gen": 1,
-        "astation_sign_pub": "", "astation_enc_pub": "", "recovery_sign_pub": "",
+        "astation_sign_pub": "", "recovery_sign_pub": "",
         "device_pub": device_pub, "device_sign_pub": "", "unlock_auth_pub": "",
         "safety_code": "",
     });
@@ -88,15 +89,18 @@ pub fn kept_floor(config: &Path) -> Value {
 /// `host_key`, the Ed25519 key of 32 × 5c), the journal's applied head and
 /// the revoked grants' files, so a runtime opens it too.
 pub fn write_list(config: &Path) {
-    let list = scenario::device_list();
+    pin_list(config, &scenario::device_list());
+}
+
+/// The same of `list`, whose host `dev-1` has [`HOST_SEED`]'s key.
+fn pin_list(config: &Path, list: &atem_client::membership::Membership) {
     let pairing = super::profile::ProfilePaths::in_dir(config).pairing;
-    let seed = [0x5cu8; 32];
-    let host_pub = ed25519_dalek::SigningKey::from_bytes(&seed)
+    let host_pub = ed25519_dalek::SigningKey::from_bytes(&HOST_SEED)
         .verifying_key()
         .to_bytes();
     private_file(
         &pairing.host_channel_key,
-        &json!({"v": 1, "seed": atem_client::encoding::b64u(&seed),
+        &json!({"v": 1, "seed": atem_client::encoding::b64u(&HOST_SEED),
                 "pub": atem_client::encoding::b64u(&host_pub)})
         .to_string(),
     );
@@ -114,14 +118,74 @@ pub fn write_list(config: &Path) {
     super::r9::seed_revoked(&journal);
     private_file(
         &pairing.membership,
-        &scenario::membership_json(&list).to_string(),
+        &scenario::membership_json(list).to_string(),
     );
 }
 
-/// A real `atem cred-agent` of the sandbox, killed when dropped.
-pub struct Agent(Child);
+/// The vectors' `dev-1`'s `host_key`.
+const HOST_SEED: [u8; 32] = [0x5c; 32];
 
-impl Drop for Agent {
+/// The project of [`project_host`], and the folder in the home that is a
+/// checkout of its repo.
+pub const PROJECT: &str = "dialf";
+pub const CHECKOUT: &str = "dialf";
+
+/// A host profile as [`ready_host`]'s whose device list has a project on it,
+/// [`PROJECT`], that holds the repo of the home's [`CHECKOUT`], its repos
+/// read by the host or not (`read`); and the books its manager writes
+/// credentials in.
+pub fn project_host(sandbox: &Sandbox, read: bool) -> ([Process; 2], scenario::Books) {
+    use super::r9log::{MAC, TestLog, project_id, secret};
+    let repo = super::project_repos::checkout(&sandbox.home.join(CHECKOUT), "dialf");
+    let document =
+        atem_client::project_repos::ReposDocument::build(&project_id(PROJECT), &[&repo]).unwrap();
+    let mac = secret("credentials astation");
+    let mut log = TestLog::genesis("acct-1", &mac);
+    log.add_host("dev-1", 1, &HOST_SEED);
+    log.set_project_repos(PROJECT, &["dev-1"], false, Some(document.repos_hash()));
+    if read {
+        super::project_repos::keep(&sandbox.config(), &document);
+    }
+    let host = host_with(sandbox, &log.log);
+    let device = scenario::device();
+    let account = scenario::Account::for_list(log.log.clone(), "acct-1", MAC, &mac, device);
+    (host, scenario::Books::new(account))
+}
+
+/// The Station's answers for the global named value `OPENAI_API_KEY` =
+/// `sk-o`, in the list of names, by the vectors' manager; and the
+/// directory's counter.
+pub fn openai_doc() -> (Value, u64) {
+    let global = atem_client::credentials::Scope::Global;
+    let mut books = scenario::Books::new(scenario::Account::new());
+    books.commit(vec![scenario::put_value(&global, "OPENAI_API_KEY", "sk-o")]);
+    (books.doc(), books.counter())
+}
+
+/// An `atem` process of the sandbox, killed when dropped.
+pub struct Process(Child);
+
+impl Process {
+    fn start(sandbox: &Sandbox, command: &str) -> Self {
+        Self::start_with(sandbox, command, &[])
+    }
+
+    fn start_with(sandbox: &Sandbox, command: &str, envs: &[(&str, &Path)]) -> Self {
+        let child = Command::new(super::atem_bin())
+            .arg(command)
+            .env_clear()
+            .envs(sandbox.env())
+            .envs(envs.iter().copied())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        Self(child)
+    }
+}
+
+impl Drop for Process {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
@@ -141,17 +205,8 @@ fn ask(socket: &Path, line: &str) -> Option<Value> {
 }
 
 /// Starts the sandbox's cred agent (locked).
-pub fn start_agent(sandbox: &Sandbox) -> Agent {
-    let child = Command::new(super::atem_bin())
-        .arg("cred-agent")
-        .env_clear()
-        .envs(sandbox.env())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let agent = Agent(child);
+pub fn start_agent(sandbox: &Sandbox) -> Process {
+    let agent = Process::start(sandbox, "cred-agent");
     let socket = super::profile::agent_sock(&sandbox.run);
     super::within("the cred agent to answer", || {
         ask(&socket, r#"{"op":"status","v":2}"#).is_some()
@@ -160,8 +215,24 @@ pub fn start_agent(sandbox: &Sandbox) -> Agent {
     agent
 }
 
+/// Starts the sandbox's runtime, once its profile is written: `atem cred`
+/// finds it listening and starts none.
+pub fn start_runtime(sandbox: &Sandbox) -> Process {
+    start_runtime_with(sandbox, &[])
+}
+
+/// [`start_runtime`] with `envs` in its environment (debug hooks).
+pub fn start_runtime_with(sandbox: &Sandbox, envs: &[(&str, &Path)]) -> Process {
+    let runtime = Process::start_with(sandbox, "runtime", envs);
+    let socket = sandbox.config().join("runtime.socket");
+    super::within("the runtime to listen", || socket.exists());
+    sandbox.track();
+    runtime
+}
+
 /// Unlocks the sandbox's agent with the vectors' device key (`dev-1`), as
-/// a verification hands keys over (`load_unlocked`).
+/// a pairing hands keys over: no earlier lock any more, then
+/// `load_unlocked`.
 pub fn unlock_agent(sandbox: &Sandbox) {
     unlock_agent_as(sandbox, "dev-1");
 }
@@ -169,6 +240,7 @@ pub fn unlock_agent(sandbox: &Sandbox) {
 /// [`unlock_agent`] as the device `device_id` (the vectors' device key all
 /// the same).
 pub fn unlock_agent_as(sandbox: &Sandbox, device_id: &str) {
+    let _ = std::fs::remove_file(sandbox.config().join("cred/host_lock.json"));
     let request = json!({
         "op": "load_unlocked", "v": 2, "device_id": device_id,
         "device": STANDARD.encode(scenario::device_secret()),
@@ -196,14 +268,18 @@ pub fn agent_status(sandbox: &Sandbox) -> Value {
 }
 
 /// A host profile ready to read: paired, verified, the list pinned, the
-/// agent unlocked.
-pub fn ready_host(sandbox: &Sandbox) -> Agent {
+/// agent unlocked, the runtime listening.
+pub fn ready_host(sandbox: &Sandbox) -> [Process; 2] {
+    host_with(sandbox, &scenario::device_list())
+}
+
+fn host_with(sandbox: &Sandbox, list: &atem_client::membership::Membership) -> [Process; 2] {
     super::profile::write_pairing(&sandbox.config(), ASTATION, 1);
     write_trust(&sandbox.config(), None);
-    write_list(&sandbox.config());
+    pin_list(&sandbox.config(), list);
     let agent = start_agent(sandbox);
     unlock_agent(sandbox);
-    agent
+    [agent, start_runtime(sandbox)]
 }
 
 /// What one `atem cred …` gave: its exit code, stdout and stderr.

@@ -196,7 +196,6 @@ pub struct BrokerSession {
     /// never carries the marks).
     pub task_marks_due: bool,
     pub activity: Activity,
-    pub activity_detail: Option<String>,
     /// The worker's approval reports, not taken by the session host yet.
     approval_events: Vec<ApprovalEvent>,
     /// Older history from `chat_history_part`s, until the `chat_snapshot`
@@ -227,11 +226,6 @@ pub struct BrokerSession {
     /// ready agent too (`prompts_held`'s `all`: Codex's plan and rate-limit
     /// prompts): each is refused `busy` meanwhile.
     pub held_all: bool,
-    /// The worker said why it holds prompts (`prompts_held`) since it was
-    /// attached: one of a build from before force send never does, nor
-    /// holds a force send for a question, so none goes to it while the
-    /// agent works.
-    pub prompts_announced: bool,
     /// `model` switches sent and not answered yet: seq → model.
     model_writes: std::collections::BTreeMap<u64, String>,
     /// An interrupted session's worker and agent as last known, until both
@@ -323,7 +317,6 @@ impl BrokerSession {
             chat_unavailable: Vec::new(),
             task_marks_due: false,
             activity: Activity::Unknown,
-            activity_detail: None,
             approval_events: Vec::new(),
             history_parts: Vec::new(),
             history_requested: false,
@@ -338,7 +331,6 @@ impl BrokerSession {
             sign_in: false,
             held: None,
             held_all: false,
-            prompts_announced: false,
             model_writes: Default::default(),
         }
     }
@@ -366,7 +358,6 @@ impl BrokerSession {
         if request.credentials {
             session.cred = Some(super::cred_launch::CredSession::with_rows(
                 request.provider,
-                request.workspace.as_ref().and_then(|w| w.project.clone()),
                 request.profile_id.clone(),
                 request.cred_rows.clone(),
             ));
@@ -380,19 +371,6 @@ impl BrokerSession {
             .as_ref()
             .filter(|_| self.state == SessionState::Running)
             .map(WorkerHandle::sender)
-    }
-
-    /// What `runtime.log` says once of a live worker adopted at start that
-    /// runs in no workspace (one a build before workspaces started, or a
-    /// local launch outside every root): no route reaches it
-    /// (designs/agent-workspaces.md §5, §6) until it is launched again in
-    /// one.
-    pub fn unplaced_adoption_line(sid: &str) -> String {
-        format!(
-            "atem runtime: adopted worker {sid} runs in no workspace (started by a build before \
-             workspaces, or outside every workspace root): no route reaches it until it is \
-             launched again in a workspace"
-        )
     }
 
     /// A session found at start: an adopted worker, or a record without one.
@@ -417,26 +395,17 @@ impl BrokerSession {
             session
         };
         Some(match adoption {
-            Adoption::Adopted(mut handle, record) => {
+            Adoption::Adopted(handle, record) => {
                 let mut session = from_record(&record);
-                // A worker of an older build says no agent start time in its
-                // `hello`: its record's, for the same agent.
-                if handle.info.agent_start_time.is_none()
-                    && handle.info.agent_pid.is_some()
-                    && handle.info.agent_pid == record.agent_pid
-                {
-                    handle.info.agent_start_time = record.agent_start_time;
-                }
                 // A `credentials` session's worker holds its key proxy:
-                // this broker refreshes it for the launch's project, with
-                // its agent's provider's key (a record naming no provider
-                // this build knows: none, its refreshes refused).
+                // this broker refreshes it with its agent's provider's key
+                // (a record naming no provider this build knows: none, its
+                // refreshes refused).
                 if handle.info.credentials
                     && let Some(provider) = crate::session::Provider::from_alias(&record.provider)
                 {
                     session.cred = Some(super::cred_launch::CredSession::new(
                         provider,
-                        record.project_key.clone(),
                         record.profile_id.clone(),
                     ));
                 }
@@ -496,10 +465,9 @@ impl BrokerSession {
         self.model = handle.info.model.clone();
         self.models = handle.info.models.clone();
         self.sign_in = handle.info.sign_in;
-        // A worker says on connecting (an older one never does).
+        // A worker says on connecting.
         self.held = None;
         self.held_all = false;
-        self.prompts_announced = false;
         let exited = handle.info.exited.clone();
         self.worker = Some(handle);
         if !synced {
@@ -544,7 +512,6 @@ impl BrokerSession {
         let outs = self.chat.on_process_exit(now_ms());
         self.chat_out.extend(outs);
         self.activity = Activity::Unknown;
-        self.activity_detail = None;
     }
 
     /// Records the agent's exit (once), then releases the worker.
@@ -560,16 +527,20 @@ impl BrokerSession {
         }
     }
 
-    /// Whether an interrupted session's worker or its agent may still run
-    /// (a removal of its workspace must not run under it): until each is
-    /// confirmed gone by the check adoption uses (its pid no longer running
-    /// with its recorded start time, `adopt::same_process`), then never
-    /// asked again; with neither known, it may. False in every other state.
-    /// Blocking (a look at each process: `/proc` on Linux).
+    /// Whether the session's agent may still run (a removal of its workspace
+    /// must not run under it, and a task's turn may go on): not once it
+    /// exited. An interrupted session's may until its worker and its agent
+    /// are each confirmed gone by the check adoption uses (its pid no longer
+    /// running with its recorded start time, `adopt::same_process`), then
+    /// never asked again; with neither known, it may. Blocking then (a look
+    /// at each process: `/proc` on Linux).
     pub fn may_still_run(&self) -> bool {
         use std::sync::atomic::Ordering;
-        if self.state != SessionState::Interrupted || self.gone.load(Ordering::Relaxed) {
-            return false;
+        match self.state {
+            SessionState::Running | SessionState::RecoveryRequired => return true,
+            SessionState::Exited => return false,
+            SessionState::Interrupted if self.gone.load(Ordering::Relaxed) => return false,
+            SessionState::Interrupted => {}
         }
         let runs = self.processes.is_none_or(|p| {
             adopt::same_process(Some(p.worker_pid), Some(p.worker_start))
@@ -619,9 +590,9 @@ impl BrokerSession {
             .then_some((info.agent_pid?, info.agent_start_time?))
     }
 
-    /// The live agent's pid when its start time isn't known (a worker of an
-    /// older build said none, nor did its record): a process under it can't
-    /// be told apart from one under another process with the same pid.
+    /// The live agent's pid when its start time isn't known (its worker
+    /// couldn't read it): a process under it can't be told apart from one
+    /// under another process with the same pid.
     pub fn unverified_agent_pid(&self) -> Option<u32> {
         let info = &self.worker.as_ref()?.info;
         (self.is_live() && info.agent_start_time.is_none())
@@ -811,7 +782,9 @@ impl BrokerSession {
         worker.write_until(seq, bytes, self.input_epoch, not_after, release)?;
         // Chat batches can lag behind terminal writes (or contain no new
         // events). Protect the draft as soon as input is handed to the worker.
-        self.input_count = self.input_count.saturating_add(1);
+        if crate::pty_session::may_leave_a_draft(bytes) {
+            self.input_count = self.input_count.saturating_add(1);
+        }
         self.next_seq += 1;
         self.in_flight.insert(seq, (bytes.len(), tag));
         self.last_used = Instant::now();
@@ -907,6 +880,16 @@ impl BrokerSession {
         Ok(epoch)
     }
 
+    /// Tests: the worker's input epoch goes far ahead of this broker's, as
+    /// when a change of control overtakes a write: the worker drops what the
+    /// broker writes, until [`BrokerSession::raise_input_epoch_to`] this.
+    #[cfg(test)]
+    pub fn outrun_input_epoch(&mut self) -> u64 {
+        let ahead = self.input_epoch + 1_000_000;
+        self.worker.as_ref().unwrap().set_epoch(ahead).unwrap();
+        ahead + 1
+    }
+
     /// Resizes the agent's terminal and the mirror (a live session, a new size).
     pub fn resize(&mut self, rows: u16, cols: u16) -> anyhow::Result<()> {
         let (rows, cols) = (rows.min(200), cols.min(400));
@@ -979,7 +962,7 @@ impl BrokerSession {
             rows,
             cols,
             generation: self.process_gen.clone(),
-            worker_build: self.worker.as_ref().and_then(|w| w.info.build.clone()),
+            worker_build: self.worker.as_ref().map(|w| w.info.build.clone()),
         }
     }
 
@@ -1184,10 +1167,9 @@ impl BrokerSession {
                 let outs = self.chat.catch_up(&snapshot);
                 self.chat_out.extend(outs);
             }
-            WorkerMsg::Activity { state, detail } => {
+            WorkerMsg::Activity { state } => {
                 if self.state == SessionState::Running {
                     self.activity = state;
-                    self.activity_detail = detail;
                 }
             }
             WorkerMsg::Exited { status } => {
@@ -1262,7 +1244,6 @@ impl BrokerSession {
             WorkerMsg::PromptsHeld { why, all } => {
                 self.held = why;
                 self.held_all = all && why == Some(super::worker_protocol::Held::Question);
-                self.prompts_announced = true;
             }
             // For the session host (`take_approvals`).
             WorkerMsg::ApprovalRequest {

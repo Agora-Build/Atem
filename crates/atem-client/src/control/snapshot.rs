@@ -28,7 +28,7 @@
 //!    ([`verify_control`] on the list given; `reason` is its pending or
 //!    refusal code). A removed manager's original is `removed_manager`: a
 //!    current manager signs it again, a new `record_id` (I.5.4).
-//! 2. `wrong_origin`: a service's record naming another Station's origin.
+//! 2. `wrong_origin`: a record naming another Station's origin.
 //! 3. `not_signed_anew`: a cover, hold or release whose signed object is a
 //!    retained record's: those are always signed anew.
 //! 4. `not_candidate_feed`: a record signed anew with the service's own
@@ -70,17 +70,15 @@
 //!    snapshot drops what it could carry), `stop_not_resigned` when it is
 //!    refused `removed_manager` (`reason`): a genuine stop, its signature
 //!    verified under the former manager's key, which a current manager
-//!    signs again (I.5.4). A retained service's interrupt is due once its
+//!    signs again (I.5.4). A retained interrupt is due once its
 //!    principal is revoked, by a retained revoke or after the snapshot,
 //!    and must then be in force. One not yet due (a retained
 //!    `interrupt_running` of a principal nothing revokes) waits, pending,
 //!    on a host that read the old feed, which interrupts at a later
 //!    revoke: the snapshot must then hold an `interrupt_running` of that
 //!    principal (the retained one carried unchanged, or a current
-//!    manager's copy) so a new host holds it pending too. A host
-//!    principal's interrupt is in force when its device-list revoke itself
-//!    carried `interrupt_running`. Holds and releases aren't
-//!    compared: the Portal's current state decides those.
+//!    manager's copy) so a new host holds it pending too. Holds and
+//!    releases aren't compared: the Portal's current state decides those.
 //!    `stop_not_resigned` is effect-only: any valid snapshot stop that
 //!    keeps the original's effects passes it. Whether a stop is a
 //!    conforming copy of the original is
@@ -102,15 +100,15 @@
 //! snapshot is signed anew.
 //!
 //! **The snapshot alone** is applied at the verifying head, as a host
-//! applies a feed ([`ControlState::apply`], `host_applied_seq` the head's
-//! `seq`), each record at its position in the candidate feed (`feed_seq`
-//! from 1), a record left pending applied once more after the rest, as a
-//! host applies its pending records again after a revocation.
+//! applies a feed ([`ControlState::apply`]), each record at its position
+//! in the candidate feed (`feed_seq` from 1), a record left pending applied
+//! once more after the rest, as a host applies its pending records again
+//! after a revocation.
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::canonical::MAX_SAFE_INTEGER;
 use crate::error::{Error, Result};
-use crate::membership::{Action, MemberStatus, Membership};
+use crate::membership::{MemberStatus, Membership};
 use crate::session::wire::is_uuid_v4;
 use crate::station_route::normalize_relay;
 
@@ -170,7 +168,7 @@ pub struct SnapshotInconsistency {
     /// `stop_lost` and `stop_not_resigned`, the retained record's; `None`
     /// for a covered principal with no cover.
     pub record_id: Option<String>,
-    /// The principal it is about (`service:<id>`, `host:<host_id>`).
+    /// The principal it is about (`service:<id>`).
     pub principal: String,
     pub code: InconsistencyCode,
     /// `invalid_retained`, `invalid_record` and `stop_not_resigned`
@@ -181,9 +179,6 @@ pub struct SnapshotInconsistency {
     /// doesn't keep, [`EffectKind::Revocation`] or
     /// [`EffectKind::Interrupt`].
     pub effect: Option<EffectKind>,
-    /// `stop_lost` or `stop_not_resigned` of a host principal's interrupt:
-    /// its `revoke_seq`.
-    pub revoke_seq: Option<u64>,
 }
 
 /// Why a snapshot is inconsistent (the module docs give each check).
@@ -261,7 +256,6 @@ pub fn check_snapshot_consistency(input: &SnapshotInput<'_>) -> Result<SnapshotC
                 code,
                 reason: reason.map(str::to_owned),
                 effect: None,
-                revoke_seq: None,
             }))
         };
     use InconsistencyCode as Code;
@@ -302,22 +296,21 @@ pub fn check_snapshot_consistency(input: &SnapshotInput<'_>) -> Result<SnapshotC
         let action = rec.action();
         let stop = matches!(
             action,
-            ControlAction::Revoke { .. } | ControlAction::InterruptRunning { .. }
+            ControlAction::Revoke { .. } | ControlAction::InterruptRunning
         );
         let retained = input.retained.iter().any(|r| r.object() == rec.object());
         // A retained stop carried as it is is no record signed anew,
         // whoever signed it.
         let signed_anew = own_key && !(stop && retained);
-        if let Some((origin, feed_id)) = rec.feed() {
-            if origin != input.origin {
-                return at(Code::WrongOrigin, None);
-            }
-            if retained && !stop {
-                return at(Code::NotSignedAnew, None);
-            }
-            if signed_anew && feed_id != input.candidate_feed_id {
-                return at(Code::NotCandidateFeed, None);
-            }
+        let (origin, feed_id) = rec.feed();
+        if origin != input.origin {
+            return at(Code::WrongOrigin, None);
+        }
+        if retained && !stop {
+            return at(Code::NotSignedAnew, None);
+        }
+        if signed_anew && feed_id != input.candidate_feed_id {
+            return at(Code::NotCandidateFeed, None);
         }
         let first = seen.insert(principal.clone());
         let cover = action == ControlAction::Cover;
@@ -403,7 +396,7 @@ fn coverage_dropped(input: &SnapshotInput<'_>, principal: &str) -> bool {
 
 /// `service:<id>`, exactly as [`ControlPrincipal::name`] writes it.
 fn is_service(name: &str) -> bool {
-    ControlPrincipal::parse(name).is_some_and(|p| !p.is_host() && p.name() == name)
+    ControlPrincipal::parse(name).is_some_and(|p| p.name() == name)
 }
 
 /// The first effect of a retained stop, in the retained order (a
@@ -424,7 +417,7 @@ fn stop_lost(input: &SnapshotInput<'_>, end: usize) -> Option<SnapshotInconsiste
     for rec in input.retained {
         let (revokes, interrupts) = match rec.action() {
             ControlAction::Revoke { interrupt_running } => (true, interrupt_running),
-            ControlAction::InterruptRunning { .. } => (false, true),
+            ControlAction::InterruptRunning => (false, true),
             _ => continue,
         };
         let principal = rec.principal().name();
@@ -437,58 +430,32 @@ fn stop_lost(input: &SnapshotInput<'_>, end: usize) -> Option<SnapshotInconsiste
             ),
             _ => (InconsistencyCode::StopLost, None),
         };
-        let lost = |effect, revoke_seq| SnapshotInconsistency {
+        let lost = |effect| SnapshotInconsistency {
             index: end,
             record_id: Some(rec.record_id().to_owned()),
             principal: principal.clone(),
             code,
             reason: reason.map(str::to_owned),
             effect: Some(effect),
-            revoke_seq,
         };
-        match (rec.principal(), rec.action()) {
-            (
-                ControlPrincipal::Host(host_id),
-                ControlAction::InterruptRunning {
-                    revoke_seq: Some(seq),
-                },
-            ) => {
-                // In force through a record, or through its device-list
-                // revoke itself.
-                let by_entry = matches!(
-                    list.entry(seq).map(|entry| &entry.action),
-                    Some(Action::HostSenderRevoke { host_id: h, interrupt_running: true })
-                        if h == host_id
-                );
-                if !by_entry && !has.interrupted.contains(&seq.to_string()) {
-                    return Some(lost(EffectKind::Interrupt, Some(seq)));
-                }
-            }
-            _ => {
-                if revokes && has.revoked.is_none() {
-                    return Some(lost(EffectKind::Revocation, None));
-                }
-                // An interrupt is due once its principal is revoked: then it
-                // is in force. Until then it waits on a host that read the
-                // old feed, so the snapshot holds an `interrupt_running` of
-                // that principal for a new host to hold pending too (every
-                // snapshot record verified at the head already).
-                let due = revokes || revoked.contains(&principal) || has.revoked.is_some();
-                let pending_too = || {
-                    input.snapshot.iter().any(|r| {
-                        r.principal().name() == principal
-                            && matches!(r.action(), ControlAction::InterruptRunning { .. })
-                    })
-                };
-                let kept = if due {
-                    !has.interrupted.is_empty()
-                } else {
-                    pending_too()
-                };
-                if interrupts && !kept {
-                    return Some(lost(EffectKind::Interrupt, None));
-                }
-            }
+        if revokes && has.revoked.is_none() {
+            return Some(lost(EffectKind::Revocation));
+        }
+        // An interrupt is due once its principal is revoked: then it is in
+        // force. Until then it waits on a host that read the old feed, so
+        // the snapshot holds an `interrupt_running` of that principal for a
+        // new host to hold pending too (every snapshot record verified at
+        // the head already).
+        let due = revokes || revoked.contains(&principal) || has.revoked.is_some();
+        let pending_too = || {
+            input.snapshot.iter().any(|r| {
+                r.principal().name() == principal
+                    && matches!(r.action(), ControlAction::InterruptRunning)
+            })
+        };
+        let kept = if due { has.interrupted } else { pending_too() };
+        if interrupts && !kept {
+            return Some(lost(EffectKind::Interrupt));
         }
     }
     None
@@ -497,17 +464,15 @@ fn stop_lost(input: &SnapshotInput<'_>, end: usize) -> Option<SnapshotInconsiste
 /// The state `records` leave on a fresh state of `list`, applied in order
 /// at its head, each at its position in `feed` (`feed_seq` from 1); a
 /// record left pending is applied once more after the rest, as a
-/// host applies its pending records again after a revocation (only a
-/// service's interrupt waits on a later record here: a verdict doesn't
-/// change on one list, and a host principal's interrupt verified at the
-/// head never waits for `host_applied_seq`, which is the head's).
+/// host applies its pending records again after a revocation (only an
+/// interrupt waits on a later record here: a verdict doesn't change on one
+/// list).
 fn in_force(
     list: &Membership,
     records: &[ControlRecord],
     origin: &str,
     feed_id: &str,
 ) -> ControlState {
-    let head = list.head().seq;
     let pos = |i: usize| {
         Some(FeedPos {
             origin: origin.to_owned(),
@@ -518,14 +483,14 @@ fn in_force(
     let mut state = ControlState::new(list);
     let mut waiting = Vec::new();
     for (i, rec) in records.iter().enumerate() {
-        let t = state.apply(rec, list, pos(i), head);
+        let t = state.apply(rec, list, pos(i));
         if t.applied.record_result == ApplicationResult::Pending {
             waiting.push(i);
         }
         state = t.next;
     }
     for i in waiting {
-        state = state.apply(&records[i], list, pos(i), head).next;
+        state = state.apply(&records[i], list, pos(i)).next;
     }
     state
 }

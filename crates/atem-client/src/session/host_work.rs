@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use super::agent_options::{
     self, AgentOption, AuthMode, LaunchReport, SignInAction, SignInCode, SignInKind,
 };
-use super::alerts::{self, Alert};
+use super::items;
 use super::wire::{Target, is_digest, is_opaque_id, is_session_id, is_uuid_v4, is_uuid_v5};
 use super::workspace::{
     self, BrowseEntry, RepoBound, WORKSPACES_FEATURE, WorkspaceInfo, WorkspaceSpec,
@@ -17,55 +17,17 @@ pub const LAUNCH_FEATURE: &str = "host.launch";
 pub const WORK_FEATURE: &str = "host.work";
 /// `reply_query`: the reply the agent working on a task submitted.
 pub const REPLY_FEATURE: &str = "host.reply";
-/// `host_routes`: the task routes a caller may use now, for a task
-/// composer (agreed with Astation, #120 comment 7370905131). A host lists it
-/// whenever hosting is on; a client asks only when it is listed.
-pub const ROUTES_FEATURE: &str = "host.routes";
 /// Agent sign-in modes and models (designs/agent-auth.md §3):
 /// `host_agent_options`, `host_launch_report`, `host_launch_sign_in`, and
 /// `host_launch`'s optional `auth` and `model`. A host lists it whenever
 /// hosting is on; a client asks only when it is listed.
 pub const AGENT_OPTIONS_FEATURE: &str = "host.agent_options";
-/// The host completes `work_enqueue` tasks at their turn's end, with the
-/// turn's final answer as the task's reply and a `completed` status whose
-/// `result` names it ([`ContextSnapshot::naming_reply`]; designs/task-results.md
-/// §1.2, agreed with Astation, #120 7689758065). It names no op: a client
-/// seeing it offers no "Complete" for tasks; one not seeing it (an older
-/// host) knows tasks wait for `work_complete`. Planned: no host lists it
-/// yet. A reader takes the naming result whatever the welcome lists
-/// ([`WorkStatus::valid`]).
-pub const TURN_RESULTS_FEATURE: &str = "host.turn_results";
-/// The implied route of a native member holding `control`
-/// (designs/task-results.md §2.2): a reserved route id, listed by
-/// `host_routes` at [`DIRECT_ROUTE_REVISION`] with [`DIRECT_ROUTE_PROFILE_ID`]
-/// and [`DIRECT_ROUTE_LABEL`], matching every live session, and named by
-/// `work_enqueue` as any route is. A route as every reader already takes it
-/// ([`RouteInfo::valid`]). Planned: no host lists it yet.
-pub const DIRECT_ROUTE: &str = "direct";
-/// The `direct` route's one revision: `work_enqueue` naming another is
-/// `forbidden`.
-pub const DIRECT_ROUTE_REVISION: u64 = 1;
-/// The `direct` route's `profile_id` in a `routes` result: it names no
-/// profile of `runtime.toml`.
-pub const DIRECT_ROUTE_PROFILE_ID: &str = "direct";
-/// The `direct` route's `label` in a `routes` result.
-pub const DIRECT_ROUTE_LABEL: &str = "Any session";
-
-/// Whether a client may ask `host_routes` for its workspace form
-/// (`include_workspace: true`, a `workspace_routes` reply; Astation's
-/// choice, #120 comment 7476817767): only when the host's welcome lists
-/// both `host.routes` and `host.workspaces`. A welcome alone never makes a
-/// client receive that form: only a request that asks for it gets it.
-pub fn workspace_routes_allowed<S: AsRef<str>>(features: &[S]) -> bool {
-    let listed = |name: &str| features.iter().any(|f| f.as_ref() == name);
-    listed(ROUTES_FEATURE) && listed(WORKSPACES_FEATURE)
-}
 /// Whether a client may send a `work_interrupt` carrying `rollback`: only
-/// when the host's welcome lists both `host.delegated` (the op's own
-/// feature) and `host.interrupt_rollback`.
+/// when the host's welcome lists both `host.work` (the op's own feature)
+/// and `host.interrupt_rollback`.
 pub fn interrupt_rollback_allowed<S: AsRef<str>>(features: &[S]) -> bool {
     let listed = |name: &str| features.iter().any(|f| f.as_ref() == name);
-    listed(DELEGATED_FEATURE) && listed(INTERRUPT_ROLLBACK_FEATURE)
+    listed(WORK_FEATURE) && listed(INTERRUPT_ROLLBACK_FEATURE)
 }
 /// Whether a client may send a `host_launch` carrying `auth` or `model`:
 /// only when the host's welcome lists both `host.workspaces` (the launch's
@@ -74,33 +36,20 @@ pub fn launch_options_allowed<S: AsRef<str>>(features: &[S]) -> bool {
     let listed = |name: &str| features.iter().any(|f| f.as_ref() == name);
     listed(WORKSPACES_FEATURE) && listed(AGENT_OPTIONS_FEATURE)
 }
-/// The most routes one `routes` result carries (a `runtime.toml` holds at
-/// most 64).
-pub const MAX_ROUTES: usize = 64;
-/// The most sessions one route of a `routes` result lists (**Atem's
-/// reading**: a bound for the reader; a host runs at most 16 live
-/// sessions).
-pub const MAX_ROUTE_SESSIONS: usize = 64;
-/// Delegated host work (`work_interrupt`, `work_resolve`, and each
-/// attempt's own `receipt_id`; delegated host-work design I.4.5, I.6.4,
-/// plan decision 4). Planned: no host advertises it yet, so a client never
-/// sends either op and a host refuses them.
-pub const DELEGATED_FEATURE: &str = "host.delegated";
 /// `work_interrupt`'s optional `rollback` ([`Rollback`]; owner decision
 /// 2026-12-15, for Astation's agreement): the interrupted task's session
 /// gets a rollback task, queued behind the stopped turn, whose prompt asks
-/// the agent to undo what it did for the task. A host lists it wherever it
-/// lists [`DELEGATED_FEATURE`] (it serves `work_interrupt`); a client sends
-/// `rollback` only when both are listed ([`interrupt_rollback_allowed`]).
+/// the agent to undo what it did for the task. A client sends `rollback`
+/// only to a host listing it ([`interrupt_rollback_allowed`]).
 /// The agent does any rollback: the host touches no file.
 pub const INTERRUPT_ROLLBACK_FEATURE: &str = "host.interrupt_rollback";
 /// What starts the `detail` of every refusal of a `work_interrupt` with
 /// `rollback` that is its rollback part's (contract texts, agreed with
 /// Astation, #120 7808168877): the stop's own checks passed, so the same
 /// stop without `rollback` would be served ([`rollback_refused`]). Then
-/// why: [`ROLLBACK_OF_A_ROLLBACK`], [`ALREADY_ROLLED_BACK`],
-/// [`ROLLBACK_HOSTING_PAUSED`], or the rollback task's own check's detail
-/// (else its code), as a `work_enqueue` of it would be refused.
+/// why: [`ROLLBACK_OF_A_ROLLBACK`], [`ALREADY_ROLLED_BACK`], or the rollback
+/// task's own check's detail (else its code), as a `work_enqueue` of it
+/// would be refused.
 pub const ROLLBACK_REFUSED_PREFIX: &str = "rollback task refused: ";
 /// Why, after [`ROLLBACK_REFUSED_PREFIX`] (`forbidden`): the task is itself
 /// a rollback task, which would stay ahead of its session's queue.
@@ -108,9 +57,6 @@ pub const ROLLBACK_OF_A_ROLLBACK: &str = "a rollback task can't be rolled back";
 /// Why, after [`ROLLBACK_REFUSED_PREFIX`] (`forbidden`): the task already
 /// has a rollback task of another id (one per task).
 pub const ALREADY_ROLLED_BACK: &str = "the task already has a rollback task";
-/// Why, after [`ROLLBACK_REFUSED_PREFIX`] (`busy`): hosting is paused, when
-/// a stop alone is served and a rollback task, a new task, isn't.
-pub const ROLLBACK_HOSTING_PAUSED: &str = "hosting is paused";
 
 /// Whether `detail`, a `work_interrupt` refusal's, refuses only its
 /// `rollback` ([`ROLLBACK_REFUSED_PREFIX`]): the same stop alone would be
@@ -125,31 +71,36 @@ pub fn rollback_refused(detail: &str) -> bool {
 pub fn rollback_refusal(why: &str) -> String {
     format!("{ROLLBACK_REFUSED_PREFIX}{why}")
 }
-/// `alert_list`: the host's alerts. Planned: no host advertises it yet.
-pub const ALERTS_FEATURE: &str = "host.alerts";
-/// Host senders (`control_records`, the op that exists only for them; and
-/// `host_enc_key_get` and `host_enc_key_new`, which [`NATIVE_MAIL_FEATURE`]
-/// serves too). A client sends none of them to a host that doesn't list it
-/// (or, for the key ops, `host.native_mail`), and such a host refuses them
-/// ([`crate::session::r9::control_records_op`]).
+/// The `detail` of a `host_launch` refused `forbidden` (contract text,
+/// designs/projects.md §4): several projects match the workspace and the
+/// launch names none.
+pub const NAME_A_PROJECT: &str = "the workspace is in several projects; name one";
+/// The `detail` of a `host_launch` refused `forbidden` (contract text,
+/// designs/projects.md §4): the project it names doesn't match the
+/// workspace.
+pub const NOT_IN_THAT_PROJECT: &str = "the workspace isn't in that project";
+
+/// Host senders (with `host_enc_key_get` and `host_enc_key_new`, which
+/// [`NATIVE_MAIL_FEATURE`] serves too). A client sends neither key op to a
+/// host that lists neither feature, and such a host refuses them.
 pub const SENDERS_FEATURE: &str = "host.senders";
 /// The host reads natives' sealed objects from its native mailbox
-/// (designs/offline-tasks.md §3.1, §7.1): listed in the welcome beside
-/// `host.delegated`, so a phone may seal to it while it is offline. It
+/// (designs/offline-tasks.md §3.1, §7.1): a phone may seal to it while it
+/// is offline. It
 /// brings the host encryption key: `host_enc_key_get` and
 /// `host_enc_key_new` go to a host listing it
 /// ([`crate::session::r9::host_enc_key_allowed`]).
 pub const NATIVE_MAIL_FEATURE: &str = crate::host_features::HOST_NATIVE_MAIL;
 /// The host signs `task_status` push hints (session-v1 R9.9;
-/// designs/offline-tasks.md §4.4, §7.1): one to a native task's sender
-/// device at its admission and at each settling. Listed in every build
-/// beside `host.delegated` (hosting on).
+/// designs/offline-tasks.md §4.4, §7.1) to a native task's sender device.
 pub const TASK_HINTS_FEATURE: &str = "host.task_hints";
 pub const MAX_LIFETIME_MS: u64 = 24 * 60 * 60 * 1000;
 pub const MAX_CONTEXT_BYTES: usize = 128 * 1024;
 pub const MAX_REQUEST_BYTES: usize = 256 * 1024;
 /// The longest reply text an agent can submit.
 pub const MAX_REPLY_TEXT_BYTES: usize = 16 * 1024;
+/// The longest request of a task (designs/messages-and-tasks.md §1).
+pub const MAX_TASK_TEXT_BYTES: usize = 17 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -200,57 +151,8 @@ pub fn digest(bytes: &[u8]) -> String {
 
 impl ContextSnapshot {
     pub fn valid(&self) -> bool {
-        self.kind != ContextKind::Result && self.valid_local()
-    }
-
-    /// The `result` snapshot naming task `task_id`'s own reply
-    /// (host-work-v1 §11.5): id `result:<result_id>`, version 1, its text
-    /// exactly `jcs({"digest", "result_id", "task_id"})` with the reply's
-    /// digest, or without `digest` when it names no reply (completed
-    /// without one).
-    pub fn naming_reply(task_id: &str, reply_digest: Option<&str>) -> ContextSnapshot {
-        let result_id = result_id(task_id);
-        let mut named = json!({"result_id": result_id, "task_id": task_id});
-        if let Some(reply) = reply_digest {
-            named["digest"] = json!(reply);
-        }
-        let text = crate::canonical::jcs(&named).expect("strings only");
-        ContextSnapshot {
-            kind: ContextKind::Result,
-            id: format!("result:{result_id}"),
-            version: 1,
-            digest: digest(text.as_bytes()),
-            text,
-        }
-    }
-
-    /// A `result`-kind snapshot that names task `task_id`'s own reply: its
-    /// id `result:<result_id(task_id)>`, otherwise valid as a local one. A
-    /// host sender's `complete` may carry one in place of a `memory` or
-    /// `vault` snapshot, to complete the task with the reply it got back
-    /// (host-work-v1 §11.5; Atem's reading, for Astation). No other
-    /// `result` snapshot leaves its host.
-    ///
-    /// Exactly the contract's naming ([`ContextSnapshot::naming_reply`]):
-    /// a copy of the reply, another version, or a text that isn't the
-    /// canonical naming is no such snapshot.
-    pub fn names_reply_of(&self, task_id: &str) -> bool {
-        if self.kind != ContextKind::Result || self.version != 1 {
-            return false;
-        }
-        let Ok(named) = serde_json::from_str::<Value>(&self.text) else {
-            return false;
-        };
-        let reply = match named.get("digest") {
-            None => None,
-            Some(Value::String(d)) if is_digest(d) => Some(d.as_str()),
-            Some(_) => return false,
-        };
-        *self == ContextSnapshot::naming_reply(task_id, reply)
-    }
-
-    pub fn valid_local(&self) -> bool {
-        is_opaque_id(&self.id)
+        self.kind != ContextKind::Result
+            && is_opaque_id(&self.id)
             && self.version > 0
             && self.version <= MAX_SAFE_INTEGER
             && is_digest(&self.digest)
@@ -260,107 +162,82 @@ impl ContextSnapshot {
     }
 }
 
+/// A task (host-work-v1 §4 "Task"; designs/messages-and-tasks.md §4.2): what
+/// `work_enqueue` and the native envelope's `task` carry, and what a host
+/// keeps of every task, a host sender's envelope included.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkTask {
     pub task_id: String,
     pub workflow_id: String,
-    pub target: Target,
+    /// One session named directly, or an address the host resolves.
+    pub target: items::Target,
     pub expires_at: u64,
     pub prompt: String,
     pub context: Vec<ContextSnapshot>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<super::attachments::Attachment>,
+    /// The Chisel mark it asks changes for (§6 "Mark"), its screenshot
+    /// among the task's ([`WorkTask::screenshots`]). The prompt may then be
+    /// blank.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub mark: Option<super::mark::MarkTask>,
 }
 
 impl WorkTask {
-    /// A task its sender enqueued (`work_enqueue`): its prompt isn't blank.
+    /// A task a host may take: its request isn't blank (a mark's may be),
+    /// its target is on `host`, and it renders within
+    /// [`WorkTask::prompt_bound`].
     pub fn valid(&self, host: &HostTarget) -> bool {
-        !self.prompt.trim().is_empty() && self.valid_for(host, false, || self.checked_len(None))
-    }
-
-    /// A task of the runtime's own `local` sender: a local message's text
-    /// or a reply, which may be blank when context comes with it. Its ids
-    /// may be the deterministic UUIDv5 of a selector's fixed resolution.
-    /// Every bound (prompt and context size, characters, snapshots) is the
-    /// remote one.
-    pub fn valid_local(&self, host: &HostTarget) -> bool {
-        (!self.prompt.trim().is_empty() || !self.context.is_empty())
-            && self.valid_for(host, true, || self.checked_len(None))
-    }
-
-    /// The task a message's agent recipient becomes (`Message::task`): its
-    /// prompt is the message's text, which may be blank when the message
-    /// carries context or a mark; the mark is measured with it.
-    pub fn valid_message(&self, host: &HostTarget, mark: Option<&super::mark::MarkTask>) -> bool {
-        self.valid_message_with(host, mark, || self.checked_len(mark))
-    }
-
-    /// [`WorkTask::valid_message`] with the framed size from `checked_len`,
-    /// called only once every other check passed: a message's recipients
-    /// share its text, mark and context, so `Message::valid` folds them once
-    /// for all of them.
-    pub fn valid_message_with(
-        &self,
-        host: &HostTarget,
-        mark: Option<&super::mark::MarkTask>,
-        checked_len: impl FnOnce() -> usize,
-    ) -> bool {
-        (!self.prompt.trim().is_empty() || !self.context.is_empty() || mark.is_some())
-            && self.valid_for(host, false, checked_len)
-    }
-
-    fn valid_for(
-        &self,
-        host: &HostTarget,
-        local: bool,
-        checked_len: impl FnOnce() -> usize,
-    ) -> bool {
         let clean = |text: &str| {
             !text
                 .chars()
                 .any(|c| c.is_control() && c != '\n' && c != '\t')
         };
-        (is_uuid_v4(&self.task_id) || local && is_uuid_v5(&self.task_id))
+        (!self.prompt.trim().is_empty() || self.mark.is_some())
+            && is_uuid_v4(&self.task_id)
             && is_uuid_v4(&self.workflow_id)
-            && host.contains(&self.target)
-            && is_session_id(&self.target.session_id)
-            && is_uuid_v4(&self.target.process_gen)
+            && self.target.host() == host
             && self.expires_at <= MAX_SAFE_INTEGER
-            && self.prompt.len() <= 17 * 1024
-            && !self.prompt.contains('\0')
+            && self.prompt.len() <= MAX_TASK_TEXT_BYTES
             && clean(&self.prompt)
             && self.context.len() <= 8
+            && self.context.iter().all(|c| c.valid() && clean(&c.text))
+            && self.mark.as_ref().is_none_or(super::mark::MarkTask::valid)
+            && self.screenshots().len() <= 4
+            && self.screenshots().iter().all(|a| a.valid())
             && self
-                .context
-                .iter()
-                .all(|c| (if local { c.valid_local() } else { c.valid() }) && clean(&c.text))
-            && self.attachments.len() <= 4
-            && self
-                .attachments
-                .iter()
-                .all(super::attachments::Attachment::valid)
-            && self
-                .attachments
+                .screenshots()
                 .iter()
                 .map(|a| &a.attachment_id)
                 .collect::<std::collections::BTreeSet<_>>()
                 .len()
-                == self.attachments.len()
-            && checked_len() <= self.prompt_bound()
+                == self.screenshots().len()
+            && self.checked_len() <= self.prompt_bound()
+    }
+
+    /// The screenshots it names, at most 4, each once: its attachments, then
+    /// its mark's.
+    pub fn screenshots(&self) -> Vec<&super::attachments::Attachment> {
+        let marked = self.mark.as_ref().map(|m| &m.screenshot);
+        self.attachments.iter().chain(marked).collect()
     }
 
     /// The size its prompt is checked at (`framing::checked_len`): the
     /// exact size of its framed text, mark and context, with the longest
-    /// first and last lines any sender, route or message gets.
-    pub fn checked_len(&self, mark: Option<&super::mark::MarkTask>) -> usize {
-        super::framing::checked_len(&self.prompt, mark, &self.context)
+    /// first and last lines any sender gets.
+    pub fn checked_len(&self) -> usize {
+        super::framing::checked_len(&self.prompt, self.mark.as_ref(), &self.context)
     }
 
-    /// The bound on its rendered prompt: 32,768 bytes, 28,672 with
-    /// attachments (room for the screenshot lines added at dispatch).
+    /// The bound on its rendered prompt: 32,768 bytes, 28,672 with a
+    /// screenshot (room for the screenshot lines added at dispatch).
     pub fn prompt_bound(&self) -> usize {
-        if self.attachments.is_empty() {
+        if self.screenshots().is_empty() {
             super::wire::MAX_PROMPT_BYTES
         } else {
             super::wire::MAX_PROMPT_BYTES - super::framing::ATTACHMENT_RESERVE
@@ -382,38 +259,13 @@ pub enum Request {
     },
     #[serde(rename = "host_profiles")]
     Profiles { v: u8, id: String, host: HostTarget },
-    /// The task routes whose consent admits the caller now, each with its
-    /// current revision and the live sessions it matches in the caller's
-    /// scope (`host.routes`; agreed with Astation, #120 comment
-    /// 7370905131). A read under the `notify` op: it reserves and grants
-    /// nothing, and `work_enqueue` still names `route_id` and
-    /// `route_revision`. `session_id` and `process_gen` come together or
-    /// not at all: with them, only the routes that session matches at that
-    /// process generation (one the caller can't use is `forbidden`).
-    /// `include_workspace` is `true` or absent: `true` asks for the
-    /// workspace form (`workspace_routes`, each session with its
-    /// `workspace_id`), only of a host listing `host.workspaces` too
-    /// ([`workspace_routes_allowed`]; Astation's choice, #120 comment
-    /// 7476817767); `false` is refused, as `workspace_delete`'s `discard:
-    /// false` is, and absent leaves the request's bytes as they were.
-    #[serde(rename = "host_routes")]
-    HostRoutes {
-        v: u8,
-        id: String,
-        host: HostTarget,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        session_id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        process_gen: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        include_workspace: Option<bool>,
-    },
     /// Launches an approved profile in a workspace (`host.workspaces`,
     /// designs/agent-workspaces.md §4): a recorded one, an existing
     /// directory under a root, or one to create. `workspace` is required.
     /// `auth` and `model` (designs/agent-auth.md §3) are omitted when
     /// absent; a launch carrying either also needs `host.agent_options`
-    /// ([`launch_options_allowed`]).
+    /// ([`launch_options_allowed`]). `project_id` names the session's
+    /// project (designs/projects.md §4), omitted when absent.
     #[serde(rename = "host_launch")]
     Launch {
         v: u8,
@@ -428,6 +280,8 @@ pub enum Request {
         auth: Option<AuthMode>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<String>,
     },
     /// Each launchable profile's modes and models (`host.agent_options`). A
     /// read under the `launch` op.
@@ -509,16 +363,7 @@ pub enum Request {
         v: u8,
         id: String,
         host: HostTarget,
-        route_id: String,
-        route_revision: u64,
         task: WorkTask,
-    },
-    #[serde(rename = "work_query")]
-    WorkQuery {
-        v: u8,
-        id: String,
-        host: HostTarget,
-        task_id: String,
     },
     #[serde(rename = "reply_query")]
     ReplyQuery {
@@ -527,72 +372,11 @@ pub enum Request {
         host: HostTarget,
         task_id: String,
     },
-    #[serde(rename = "work_cancel")]
-    Cancel {
-        v: u8,
-        id: String,
-        host: HostTarget,
-        task_id: String,
-    },
-    #[serde(rename = "work_complete")]
-    Complete {
-        v: u8,
-        id: String,
-        host: HostTarget,
-        task_id: String,
-        result: ContextSnapshot,
-    },
-    /// Interrupts the task's turn if it is the session's current turn
-    /// (`host.delegated`, I.4.5). With `rollback` (`host.interrupt_rollback`
-    /// too: [`interrupt_rollback_allowed`]), a task that started also gets
-    /// a rollback task of that id queued to its session behind the stopped
-    /// turn, whether or not the turn still ran; one that never started gets
-    /// none (host-work-v1 §11.2). Omitted when absent: the request is then
-    /// today's, byte for byte.
-    #[serde(rename = "work_interrupt")]
-    WorkInterrupt {
-        v: u8,
-        id: String,
-        host: HostTarget,
-        task_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        rollback: Option<Rollback>,
-    },
-    /// Resolves an `outcome_unknown` task (`host.delegated`, I.4.6).
-    #[serde(rename = "work_resolve")]
-    WorkResolve {
-        v: u8,
-        id: String,
-        host: HostTarget,
-        task_id: String,
-        resolution: Resolution,
-    },
-    /// The host's alerts (`host.alerts`, I.4.6): an unresolved
-    /// `outcome_unknown` task each, oldest first, [`alerts::MAX_PAGE`] at a
-    /// time. `after` is the `alert_id` of the last alert the caller has;
-    /// omitted for the first page.
-    #[serde(rename = "alert_list")]
-    AlertList {
-        v: u8,
-        id: String,
-        host: HostTarget,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        after: Option<String>,
-    },
-    #[serde(rename = "message_publish")]
-    Publish {
-        v: u8,
-        id: String,
-        host: HostTarget,
-        message: super::messages::Message,
-    },
-    #[serde(rename = "message_query")]
-    MessageQuery {
-        v: u8,
-        id: String,
-        host: HostTarget,
-        message_id: String,
-    },
+    /// `work_query`, `work_cancel`, `work_interrupt` and the other requests
+    /// answered with an item's status or the activity list: each of them is
+    /// [`items::Request`]'s, read and written by it.
+    #[serde(untagged, skip_deserializing)]
+    Item(items::Request),
 }
 
 /// `work_interrupt`'s `rollback` (owner decision 2026-12-15, for Astation's
@@ -619,21 +403,11 @@ impl Rollback {
     }
 }
 
-/// How `work_resolve` settles an `outcome_unknown` task: `failed`, with the
-/// detail the task then shows, or `done`, which makes it `completed` with
-/// the result snapshot (`host.delegated`, I.4.6).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum Resolution {
-    Failed { detail: String },
-    Done { result: ContextSnapshot },
-}
-
-/// The longest `detail` of a status or a `failed` resolution.
+/// The longest `detail` of a failed launch.
 pub const MAX_DETAIL_BYTES: usize = 1024;
 
-/// A `failed` resolution's detail, and a failed launch's: shown to people
-/// as it is (a client never compares it), but never blank, at most
+/// A failed launch's detail: shown to people as it is (a client never
+/// compares it), but never blank, at most
 /// [`MAX_DETAIL_BYTES`], and no control or Cf character.
 pub fn failure_detail_ok(detail: &str) -> bool {
     !detail.trim().is_empty()
@@ -641,31 +415,6 @@ pub fn failure_detail_ok(detail: &str) -> bool {
         && !detail
             .chars()
             .any(|c| c.is_control() || super::framing::is_format(c))
-}
-
-impl Resolution {
-    pub fn valid(&self) -> bool {
-        match self {
-            // Kept exactly as given (the host shows it as the task's
-            // detail).
-            Self::Failed { detail } => failure_detail_ok(detail),
-            Self::Done { result } => result.valid(),
-        }
-    }
-}
-
-/// The task id `work_query`, `reply_query`, `work_interrupt` and
-/// `work_resolve` name, and a `work` status carries (host-work-v1 §11.2): a
-/// UUID v4, or a UUID v5, the selector task id a host sender's `select`
-/// resolved to on the host (§11.5, "The selector task id"), so that the
-/// owner manages those tasks, and reads their replies, from a channel.
-/// Lowercase with hyphens, the version and RFC 9562's variant checked. It
-/// grants nothing: whose task a v5 id may name, and who may name it, is the
-/// host's (only the owner, and only a host sender's selector task: anything
-/// else is answered as a missing task). `work_cancel` and `work_complete`
-/// keep a UUID v4.
-pub fn is_owner_task_id(task_id: &str) -> bool {
-    is_uuid_v4(task_id) || is_uuid_v5(task_id)
 }
 
 impl Request {
@@ -681,7 +430,6 @@ impl Request {
     pub fn id(&self) -> &str {
         match self {
             Self::Profiles { id, .. }
-            | Self::HostRoutes { id, .. }
             | Self::AttachmentPut { id, .. }
             | Self::Launch { id, .. }
             | Self::AgentOptions { id, .. }
@@ -692,22 +440,14 @@ impl Request {
             | Self::WorkspaceDelete { id, .. }
             | Self::LaunchQuery { id, .. }
             | Self::Enqueue { id, .. }
-            | Self::WorkQuery { id, .. }
-            | Self::ReplyQuery { id, .. }
-            | Self::Cancel { id, .. }
-            | Self::Complete { id, .. }
-            | Self::WorkInterrupt { id, .. }
-            | Self::WorkResolve { id, .. }
-            | Self::AlertList { id, .. }
-            | Self::Publish { id, .. }
-            | Self::MessageQuery { id, .. } => id,
+            | Self::ReplyQuery { id, .. } => id,
+            Self::Item(request) => request.id(),
         }
     }
 
     pub fn host(&self) -> &HostTarget {
         match self {
             Self::Profiles { host, .. }
-            | Self::HostRoutes { host, .. }
             | Self::AttachmentPut { host, .. }
             | Self::Launch { host, .. }
             | Self::AgentOptions { host, .. }
@@ -718,39 +458,9 @@ impl Request {
             | Self::WorkspaceDelete { host, .. }
             | Self::LaunchQuery { host, .. }
             | Self::Enqueue { host, .. }
-            | Self::WorkQuery { host, .. }
-            | Self::ReplyQuery { host, .. }
-            | Self::Cancel { host, .. }
-            | Self::Complete { host, .. }
-            | Self::WorkInterrupt { host, .. }
-            | Self::WorkResolve { host, .. }
-            | Self::AlertList { host, .. }
-            | Self::Publish { host, .. }
-            | Self::MessageQuery { host, .. } => host,
+            | Self::ReplyQuery { host, .. } => host,
+            Self::Item(request) => request.host(),
         }
-    }
-
-    /// Whether it is a `host_routes` asking for the workspace form
-    /// (`include_workspace: true`).
-    pub fn asks_workspace_routes(&self) -> bool {
-        matches!(
-            self,
-            Self::HostRoutes {
-                include_workspace: Some(true),
-                ..
-            }
-        )
-    }
-
-    /// Whether it is a `work_interrupt` carrying `rollback`.
-    pub fn asks_interrupt_rollback(&self) -> bool {
-        matches!(
-            self,
-            Self::WorkInterrupt {
-                rollback: Some(_),
-                ..
-            }
-        )
     }
 
     /// Whether it is a `host_launch` carrying `auth` or `model`.
@@ -759,17 +469,33 @@ impl Request {
     }
 
     /// Whether a host listing `features` takes it: its [`Request::feature`]
-    /// listed, for the workspace form of `host_routes`
-    /// [`workspace_routes_allowed`] too, for a `host_launch` with `auth` or
-    /// `model` [`launch_options_allowed`], and for a `work_interrupt` with
-    /// `rollback` [`interrupt_rollback_allowed`]. The one check a client
-    /// makes before it seals a request.
+    /// listed, for a `host_launch` with `auth` or `model`
+    /// [`launch_options_allowed`] too, and an item's request as it says
+    /// ([`items::Request::available_in`]). The one check a client makes
+    /// before it seals a request.
     pub fn available_in<S: AsRef<str>>(&self, features: &[S]) -> bool {
+        if let Self::Item(request) = self {
+            return request.available_in(features);
+        }
         let feature = self.feature();
         features.iter().any(|f| f.as_ref() == feature)
-            && (!self.asks_workspace_routes() || workspace_routes_allowed(features))
             && (!self.asks_launch_options() || launch_options_allowed(features))
-            && (!self.asks_interrupt_rollback() || interrupt_rollback_allowed(features))
+    }
+
+    /// What a `host_launch` asks for, whatever message carries it: the hex
+    /// SHA-256 of `jcs` of its data without `v`, `op`, `id` and
+    /// `request_id`. A host answers a `request_id` it knows only for the
+    /// same digest. `None` for another request.
+    pub fn launch_digest(&self) -> Option<String> {
+        if !matches!(self, Self::Launch { .. }) {
+            return None;
+        }
+        let mut data = serde_json::to_value(self).ok()?;
+        let fields = data.as_object_mut()?;
+        for field in ["v", "op", "id", "request_id"] {
+            fields.remove(field);
+        }
+        crate::canonical::payload_digest(&data).ok()
     }
 
     pub fn is_launch(&self) -> bool {
@@ -802,16 +528,10 @@ impl Request {
             WORKSPACES_FEATURE
         } else if self.is_launch() {
             LAUNCH_FEATURE
-        } else if matches!(self, Self::Publish { .. } | Self::MessageQuery { .. }) {
-            super::messages::FEATURE
         } else if matches!(self, Self::ReplyQuery { .. }) {
             REPLY_FEATURE
-        } else if matches!(self, Self::HostRoutes { .. }) {
-            ROUTES_FEATURE
-        } else if matches!(self, Self::WorkInterrupt { .. } | Self::WorkResolve { .. }) {
-            DELEGATED_FEATURE
-        } else if matches!(self, Self::AlertList { .. }) {
-            ALERTS_FEATURE
+        } else if let Self::Item(request) = self {
+            request.feature()
         } else {
             WORK_FEATURE
         }
@@ -822,6 +542,9 @@ impl Request {
             || serde_json::to_vec(value).map_or(true, |b| b.len() > MAX_REQUEST_BYTES)
         {
             return Err("invalid_request");
+        }
+        if let Some(request) = items::Request::read(value) {
+            return request.map(Self::Item).map_err(|_| "invalid_request");
         }
         let request: Self = serde_json::from_value(value.clone()).map_err(|_| "invalid_request")?;
         if serde_json::to_value(&request).map_err(|_| "invalid_request")? != *value {
@@ -857,9 +580,11 @@ impl Request {
                     expires_at,
                     workspace,
                     model,
+                    project_id,
                     ..
                 } => {
                     is_uuid_v4(request_id)
+                        && project_id.as_deref().is_none_or(is_uuid_v4)
                         && is_opaque_id(profile_id)
                         && *profile_revision > 0
                         && *profile_revision <= MAX_SAFE_INTEGER
@@ -897,63 +622,10 @@ impl Request {
                         && *discard != Some(false)
                 }
                 Self::LaunchQuery { request_id, .. } => is_uuid_v4(request_id),
-                Self::Enqueue {
-                    route_id,
-                    route_revision,
-                    task,
-                    host,
-                    ..
-                } => {
-                    is_opaque_id(route_id)
-                        && *route_revision > 0
-                        && *route_revision <= MAX_SAFE_INTEGER
-                        && task.valid(host)
-                }
-                // The owner's ops also name a host sender's selector task
-                // (§11.2, §11.5); the others a UUID v4 only.
-                Self::WorkQuery { task_id, .. } | Self::ReplyQuery { task_id, .. } => {
-                    is_owner_task_id(task_id)
-                }
-                // A rollback task's id is a fresh UUID v4, never the
-                // interrupted task's.
-                Self::WorkInterrupt {
-                    task_id, rollback, ..
-                } => {
-                    is_owner_task_id(task_id)
-                        && rollback.as_ref().is_none_or(|r| r.valid_for(task_id))
-                }
-                Self::Cancel { task_id, .. } => is_uuid_v4(task_id),
-                Self::WorkResolve {
-                    task_id,
-                    resolution,
-                    ..
-                } => is_owner_task_id(task_id) && resolution.valid(),
-                Self::Complete {
-                    task_id, result, ..
-                } => is_uuid_v4(task_id) && result.valid(),
+                Self::Enqueue { task, host, .. } => task.valid(host),
+                Self::ReplyQuery { task_id, .. } => is_uuid_v4(task_id),
                 Self::Profiles { .. } => true,
-                // A session named by both of its ids, or none; the
-                // workspace form asked with `true` only.
-                Self::HostRoutes {
-                    session_id,
-                    process_gen,
-                    include_workspace,
-                    ..
-                } => {
-                    *include_workspace != Some(false)
-                        && match (session_id, process_gen) {
-                            (None, None) => true,
-                            (Some(session_id), Some(process_gen)) => {
-                                is_session_id(session_id) && is_uuid_v4(process_gen)
-                            }
-                            _ => false,
-                        }
-                }
-                Self::AlertList { after, .. } => after.as_deref().is_none_or(is_uuid_v4),
-                Self::Publish { host, message, .. } => {
-                    message.valid() && message.recipients.iter().any(|r| &r.host == host)
-                }
-                Self::MessageQuery { message_id, .. } => is_uuid_v4(message_id),
+                Self::Item(request) => request.valid(),
             };
         if valid {
             Ok(request)
@@ -978,243 +650,11 @@ pub struct ProfileInfo {
 
 /// A label shown to people, as `runtime.toml` approves a profile's: 1-128
 /// bytes, no control character (Cc; a format character such as U+200B is
-/// no control character). The one rule for a `profiles` or `routes`
+/// no control character). The one rule for a `profiles`
 /// result's `label` and for the host's `runtime.toml`, so what a host
 /// approves is what a reader takes.
 pub fn is_label(label: &str) -> bool {
     !label.is_empty() && label.len() <= 128 && !label.chars().any(char::is_control)
-}
-
-/// A live session a route matches, as the registry names it.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RouteSession {
-    pub session_id: String,
-    pub process_gen: String,
-}
-
-/// One route of a `routes` result (`host_routes`): its id and current
-/// revision (what `work_enqueue` names), its profile, the profile's label
-/// (a route has no display label of its own; its `labels` in
-/// `runtime.toml` are selectors for agents and are never sent), and the
-/// live sessions it matches in the caller's scope. Never its `principals`.
-/// **Atem's reading, for Astation's confirmation:** the sessions are
-/// sorted by `session_id`, each once (one process generation), at most
-/// [`MAX_ROUTE_SESSIONS`]; and a result for a `host_routes` naming a
-/// session answers it only when every route lists that session at the
-/// process generation asked ([`Response::answers`]).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RouteInfo {
-    pub id: String,
-    pub revision: u64,
-    pub profile_id: String,
-    pub label: String,
-    pub sessions: Vec<RouteSession>,
-}
-
-/// A session entry of either form of a `host_routes` reply ([`RouteSession`],
-/// [`WorkspaceRouteSession`]): the one set of checks both forms share.
-trait ListedSession {
-    fn session_id(&self) -> &str;
-    fn process_gen(&self) -> &str;
-    /// Its own fields' forms.
-    fn valid(&self) -> bool;
-}
-
-impl ListedSession for RouteSession {
-    fn session_id(&self) -> &str {
-        &self.session_id
-    }
-    fn process_gen(&self) -> &str {
-        &self.process_gen
-    }
-    fn valid(&self) -> bool {
-        is_session_id(&self.session_id) && is_uuid_v4(&self.process_gen)
-    }
-}
-
-/// A route of either form as a reader takes it: an opaque `id` and
-/// `profile_id`, a revision from 1 (a safe integer), its profile's label
-/// ([`is_label`]), at most [`MAX_ROUTE_SESSIONS`] sessions, each valid,
-/// sorted by `session_id` and each once (one process generation).
-fn route_valid<S: ListedSession>(
-    id: &str,
-    revision: u64,
-    profile_id: &str,
-    label: &str,
-    sessions: &[S],
-) -> bool {
-    is_opaque_id(id)
-        && (1..=MAX_SAFE_INTEGER).contains(&revision)
-        && is_opaque_id(profile_id)
-        && is_label(label)
-        && sessions.len() <= MAX_ROUTE_SESSIONS
-        && sessions.iter().all(S::valid)
-        && sessions
-            .windows(2)
-            .all(|pair| pair[0].session_id() < pair[1].session_id())
-}
-
-/// Whether `sessions` lists `session_id` at `process_gen`.
-fn lists_session<S: ListedSession>(sessions: &[S], session_id: &str, process_gen: &str) -> bool {
-    sessions
-        .iter()
-        .any(|s| s.session_id() == session_id && s.process_gen() == process_gen)
-}
-
-/// Whether a reply's routes (each route's sessions, either form) answer a
-/// `host_routes` as to the session it named: none named, or every route
-/// lists that session at the process generation asked (no route answers
-/// too).
-fn routes_list_asked<'a, S: ListedSession + 'a>(
-    routes: impl IntoIterator<Item = &'a [S]>,
-    session_id: &Option<String>,
-    process_gen: &Option<String>,
-) -> bool {
-    match (session_id, process_gen) {
-        (Some(session_id), Some(process_gen)) => routes
-            .into_iter()
-            .all(|sessions| lists_session(sessions, session_id, process_gen)),
-        _ => true,
-    }
-}
-
-impl RouteInfo {
-    pub fn valid(&self) -> bool {
-        route_valid(
-            &self.id,
-            self.revision,
-            &self.profile_id,
-            &self.label,
-            &self.sessions,
-        )
-    }
-
-    /// Whether it lists `session_id` at `process_gen`.
-    pub fn lists(&self, session_id: &str, process_gen: &str) -> bool {
-        lists_session(&self.sessions, session_id, process_gen)
-    }
-}
-
-/// A `routes` result as a reader takes it: at most [`MAX_ROUTES`] routes,
-/// sorted by `id` (by bytes), each once, each valid.
-pub fn routes_valid(routes: &[RouteInfo]) -> bool {
-    routes.len() <= MAX_ROUTES
-        && routes.iter().all(RouteInfo::valid)
-        && routes.windows(2).all(|pair| pair[0].id < pair[1].id)
-}
-
-/// The host's `routes` result from the routes it found: sorted by `id`,
-/// each route's sessions by `session_id`. `Err` when a reader would refuse
-/// it (more than [`MAX_ROUTES`] routes, a route twice, a session twice in
-/// a route, a field out of its form), so a host never sends one.
-pub fn routes_result(mut routes: Vec<RouteInfo>) -> Result<ResultBody, &'static str> {
-    routes.sort_by(|a, b| a.id.cmp(&b.id));
-    for route in &mut routes {
-        route.sessions.sort();
-    }
-    if routes_valid(&routes) {
-        Ok(ResultBody::Routes { routes })
-    } else {
-        Err("invalid host work result")
-    }
-}
-
-/// A live session a route matches, in the workspace form of
-/// `host_routes` (`workspace_routes`): the registry's ids and the
-/// workspace the session runs in (Astation's choice, #120 comment
-/// 7476817767). `workspace_id` is required.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WorkspaceRouteSession {
-    pub session_id: String,
-    pub process_gen: String,
-    pub workspace_id: String,
-}
-
-/// One route of a `workspace_routes` result: a [`RouteInfo`]'s fields,
-/// exactly, its sessions each with its `workspace_id`
-/// ([`WorkspaceRouteSession`]). The same bounds and order as a `routes`
-/// result's.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WorkspaceRouteInfo {
-    pub id: String,
-    pub revision: u64,
-    pub profile_id: String,
-    pub label: String,
-    pub sessions: Vec<WorkspaceRouteSession>,
-}
-
-impl ListedSession for WorkspaceRouteSession {
-    fn session_id(&self) -> &str {
-        &self.session_id
-    }
-    fn process_gen(&self) -> &str {
-        &self.process_gen
-    }
-    fn valid(&self) -> bool {
-        is_session_id(&self.session_id)
-            && is_uuid_v4(&self.process_gen)
-            && workspace::is_workspace_id(&self.workspace_id)
-    }
-}
-
-impl WorkspaceRouteInfo {
-    /// As [`RouteInfo::valid`] (the same shared checks), each session's
-    /// `workspace_id` of its form ([`workspace::is_workspace_id`]).
-    pub fn valid(&self) -> bool {
-        route_valid(
-            &self.id,
-            self.revision,
-            &self.profile_id,
-            &self.label,
-            &self.sessions,
-        )
-    }
-
-    /// Whether it lists `session_id` at `process_gen` (in any workspace).
-    pub fn lists(&self, session_id: &str, process_gen: &str) -> bool {
-        lists_session(&self.sessions, session_id, process_gen)
-    }
-}
-
-/// A `workspace_routes` result as a reader takes it: at most
-/// [`MAX_ROUTES`] routes, sorted by `id` (by bytes), each once, each valid;
-/// and one session in one workspace: a session (its `session_id` at its
-/// `process_gen`) listed under several routes names the same `workspace_id`
-/// under each, else the whole list is refused (**Atem's reading, for
-/// Astation**).
-pub fn workspace_routes_valid(routes: &[WorkspaceRouteInfo]) -> bool {
-    let mut workspace_of = std::collections::BTreeMap::new();
-    routes.len() <= MAX_ROUTES
-        && routes.iter().all(WorkspaceRouteInfo::valid)
-        && routes.windows(2).all(|pair| pair[0].id < pair[1].id)
-        && routes.iter().flat_map(|r| &r.sessions).all(|s| {
-            *workspace_of
-                .entry((s.session_id.as_str(), s.process_gen.as_str()))
-                .or_insert(s.workspace_id.as_str())
-                == s.workspace_id
-        })
-}
-
-/// The host's `workspace_routes` result (the answer to a `host_routes`
-/// with `include_workspace: true`) from the routes it found: sorted by
-/// `id`, each route's sessions by `session_id`. `Err` when a reader would
-/// refuse it, so a host never sends one.
-pub fn workspace_routes_result(
-    mut routes: Vec<WorkspaceRouteInfo>,
-) -> Result<ResultBody, &'static str> {
-    routes.sort_by(|a, b| a.id.cmp(&b.id));
-    for route in &mut routes {
-        route.sessions.sort();
-    }
-    if workspace_routes_valid(&routes) {
-        Ok(ResultBody::WorkspaceRoutes { routes })
-    } else {
-        Err("invalid host work result")
-    }
 }
 
 /// The host's `workspaces` result from its bounds and the workspaces it
@@ -1319,86 +759,6 @@ impl LaunchStatus {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WorkState {
-    Queued,
-    Blocked,
-    Submitting,
-    Submitted,
-    AwaitingResult,
-    Completed,
-    Failed,
-    Cancelled,
-    Expired,
-    OutcomeUnknown,
-}
-
-impl WorkState {
-    pub fn terminal(self) -> bool {
-        matches!(
-            self,
-            Self::Completed | Self::Failed | Self::Cancelled | Self::Expired | Self::OutcomeUnknown
-        )
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WorkStatus {
-    pub task_id: String,
-    /// The session-v1 `request_id` of the prompt: the current attempt's own
-    /// id behind `host.delegated` (each dispatch is an attempt, I.6.4),
-    /// the one id fixed at enqueue otherwise. Opaque to a client, which
-    /// compares it with nothing.
-    pub receipt_id: String,
-    pub state: WorkState,
-    pub detail: String,
-    /// Exactly when `completed`: a `memory` or `vault` snapshot (the
-    /// sender's own, from `work_complete` or a resolution), or the `result`
-    /// snapshot naming the task's own reply ([`ContextSnapshot::naming_reply`]):
-    /// a task completed at its turn's end with its final answer
-    /// (`host.turn_results`, designs/task-results.md §1.2), or a host
-    /// sender's task completed with the reply its host got back
-    /// (host-work-v1 §11.5). It names the reply, never copies it:
-    /// `reply_query` reads the reply.
-    pub result: Option<ContextSnapshot>,
-    /// Who resolved the task and when, once `work_resolve` (or the host's
-    /// own `atem task resolve`) has; omitted until then, never `null`
-    /// (`host.delegated`).
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "present"
-    )]
-    pub resolved: Option<Resolved>,
-}
-
-impl WorkStatus {
-    /// Its task a UUID v4, or a host sender's selector task (its UUID v5,
-    /// which only the owner's ops name, [`is_owner_task_id`]): which task
-    /// a status is, the request it answers decides ([`Response::answers`]).
-    /// Its `result` a `memory` or `vault` snapshot, or the one naming this
-    /// task's own reply ([`ContextSnapshot::names_reply_of`]; the reader
-    /// change of designs/task-results.md §1.2, agreed with Astation, #120
-    /// 7689758065), and only on a `completed` status.
-    pub fn valid(&self) -> bool {
-        is_owner_task_id(&self.task_id)
-            && is_uuid_v4(&self.receipt_id)
-            && self.detail.len() <= MAX_DETAIL_BYTES
-            && self
-                .result
-                .as_ref()
-                .is_none_or(|result| result.valid() || result.names_reply_of(&self.task_id))
-            && (self.state == WorkState::Completed) == self.result.is_some()
-            // A resolution settles the task for good: `failed`, or
-            // `completed` with the resolver's result.
-            && self.resolved.as_ref().is_none_or(|resolved| {
-                resolved.valid() && matches!(self.state, WorkState::Completed | WorkState::Failed)
-            })
-    }
-}
-
 /// An optional field that is omitted when absent: `null` is no value
 /// (strict I-JSON, "absent fields are omitted").
 fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
@@ -1407,29 +767,6 @@ where
     T: Deserialize<'de>,
 {
     T::deserialize(deserializer).map(Some)
-}
-
-/// `resolved{by, at}`: the principal that resolved a task and the host's
-/// wall clock then, Unix ms. `by` is `member:<id>` or `service:<id>` (an id
-/// of 1-128 bytes, as a message's sender is): the task's delegated sender or
-/// the owner, or `local` for the host's own command. Only a delegated task
-/// is resolved, so a browser grant, whose tasks keep v1, never
-/// is one; a host sender (`host:`) has no `work_resolve` (design I.4.5).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Resolved {
-    pub by: String,
-    pub at: u64,
-}
-
-impl Resolved {
-    pub fn valid(&self) -> bool {
-        (self.by == "local"
-            || ["member:", "service:"]
-                .iter()
-                .any(|prefix| self.by.strip_prefix(prefix).is_some_and(is_opaque_id)))
-            && self.at <= MAX_SAFE_INTEGER
-    }
 }
 
 /// Where a task's reply stands. `publishing`: the agent's reply is recorded
@@ -1466,8 +803,7 @@ impl ReplyState {
 /// A task's one `result_id`, the same for every reply to it, a corrected
 /// one included: `UUIDv5(NAMESPACE_OID, "result:" + task_id)`, the UTF-8
 /// bytes of `result:` and the task id as written (lowercase, with
-/// hyphens; a UUID v4, or a selector's UUID v5), with RFC 9562's
-/// `NAMESPACE_OID`, written lowercase with hyphens (host-work-v1 §11.5,
+/// hyphens), with RFC 9562's `NAMESPACE_OID`, written lowercase with hyphens (host-work-v1 §11.5,
 /// "`result_id`"). The host derives every reply's with it, and a client
 /// checks a reply against the task it asked about with it
 /// ([`Response::answers`]): the one definition.
@@ -1527,15 +863,6 @@ pub enum ResultBody {
     Profiles {
         profiles: Vec<ProfileInfo>,
     },
-    /// `host_routes`: the routes the caller may use now ([`routes_result`]).
-    Routes {
-        routes: Vec<RouteInfo>,
-    },
-    /// `host_routes` with `include_workspace: true`: the same routes, each
-    /// session with its `workspace_id` ([`workspace_routes_result`]).
-    WorkspaceRoutes {
-        routes: Vec<WorkspaceRouteInfo>,
-    },
     /// `workspace_list`: the host's bounds and the workspaces it knows
     /// that the caller may use ([`workspaces_result`]): at most
     /// [`workspace::MAX_LIST`], the ones it used most recently, sorted by
@@ -1574,22 +901,16 @@ pub enum ResultBody {
     LaunchReport {
         report: LaunchReport,
     },
-    Work {
-        work: WorkStatus,
+    /// `work_enqueue`, and every request of [`items::Request`] about one
+    /// item: that item's status (designs/messages-and-tasks.md §4.2).
+    Item {
+        item: items::Item,
     },
+    /// `activity_list`: a page of the host's activity list (§12).
+    Activity(items::Activity),
     /// The task's reply, or none yet.
     Reply {
         reply: Option<ResultReply>,
-    },
-    Message {
-        message: super::messages::MessageReceipt,
-    },
-    /// The host's alerts, oldest first (`host.alerts`, I.4.6): at most
-    /// [`alerts::MAX_PAGE`]; `more` when others follow (and then the page
-    /// isn't empty, so its last alert is the next request's `after`).
-    Alerts {
-        alerts: Vec<Alert>,
-        more: bool,
     },
 }
 
@@ -1632,8 +953,6 @@ impl Response {
                             && matches!(p.provider.as_str(), "claude" | "codex")
                     })
             }
-            ResultBody::Routes { routes } => routes_valid(routes),
-            ResultBody::WorkspaceRoutes { routes } => workspace_routes_valid(routes),
             ResultBody::Workspaces {
                 roots,
                 repos,
@@ -1657,19 +976,9 @@ impl Response {
             ResultBody::Launch { launch } => launch.valid(),
             ResultBody::AgentOptions { options } => agent_options::options_valid(options),
             ResultBody::LaunchReport { report } => report.valid(),
-            ResultBody::Work { work } => work.valid(),
+            // Read by its own reader, every field within its rule.
+            ResultBody::Item { .. } | ResultBody::Activity(_) => true,
             ResultBody::Reply { reply } => reply.as_ref().is_none_or(ResultReply::valid),
-            ResultBody::Message { message } => message.valid(),
-            // Every alert is this host's own, in the host's order; a page
-            // that goes on has a last alert to go on from.
-            ResultBody::Alerts { alerts, more } => {
-                alerts.len() <= alerts::MAX_PAGE
-                    && alerts
-                        .iter()
-                        .all(|a| a.valid() && a.host_id == r.host.atem_device_id)
-                    && alerts::in_order(alerts)
-                    && (!*more || !alerts.is_empty())
-            }
         };
         if !valid {
             return Err("invalid host work result");
@@ -1697,44 +1006,7 @@ impl Response {
                         .decode(data)
                         .is_ok_and(|b| upload.received >= offset + b.len() as u64)
             }
-            (ResultBody::Message { message: receipt }, Request::Publish { message, host, .. }) => {
-                receipt.answers(message, host)
-            }
-            (ResultBody::Message { message }, Request::MessageQuery { message_id, .. }) => {
-                &message.message_id == message_id
-            }
             (ResultBody::Profiles { .. }, Request::Profiles { .. }) => true,
-            // Asked for one session: every route listed is one that session
-            // matches, so each lists it, at the process generation asked.
-            // Each form answers only the request that asks for it: `routes`
-            // one without `include_workspace`, `workspace_routes` one with
-            // it.
-            (
-                ResultBody::Routes { routes },
-                Request::HostRoutes {
-                    session_id,
-                    process_gen,
-                    include_workspace: None,
-                    ..
-                },
-            ) => routes_list_asked(
-                routes.iter().map(|r| r.sessions.as_slice()),
-                session_id,
-                process_gen,
-            ),
-            (
-                ResultBody::WorkspaceRoutes { routes },
-                Request::HostRoutes {
-                    session_id,
-                    process_gen,
-                    include_workspace: Some(true),
-                    ..
-                },
-            ) => routes_list_asked(
-                routes.iter().map(|r| r.sessions.as_slice()),
-                session_id,
-                process_gen,
-            ),
             (
                 ResultBody::Launch { launch },
                 Request::Launch { request_id, .. } | Request::LaunchQuery { request_id, .. },
@@ -1748,7 +1020,7 @@ impl Response {
             ) => &report.request_id == request_id,
             // `workspace_list`: asked for one root or project, every
             // workspace listed is under that root or of that project
-            // (**Atem's reading**, as `host_routes` asked for one session).
+            // (**Atem's reading**).
             (
                 ResultBody::Workspaces { workspaces, .. },
                 Request::WorkspaceList { root, project, .. },
@@ -1782,48 +1054,10 @@ impl Response {
             (ResultBody::Reply { reply }, Request::ReplyQuery { task_id, .. }) => reply
                 .as_ref()
                 .is_none_or(|reply| reply.result_id == result_id(task_id)),
-            (ResultBody::Work { work }, Request::Enqueue { task, .. }) => {
-                work.task_id == task.task_id
+            (ResultBody::Item { item }, Request::Enqueue { task, .. }) => {
+                item.id() == task.task_id && item.kind() == items::Kind::Task
             }
-            (
-                ResultBody::Work { work },
-                Request::WorkQuery { task_id, .. } | Request::Cancel { task_id, .. },
-            ) => &work.task_id == task_id,
-            (
-                ResultBody::Work { work },
-                Request::Complete {
-                    task_id, result, ..
-                },
-            ) => &work.task_id == task_id && work.result.as_ref() == Some(result),
-            // `work_interrupt`: the task's status as it is, `not running`
-            // and unchanged included; with `rollback` too (the rollback
-            // task's own status answers nothing: its client queries it).
-            (ResultBody::Work { work }, Request::WorkInterrupt { task_id, .. }) => {
-                &work.task_id == task_id
-            }
-            // `work_resolve`: the task as resolved, settled the way it asked.
-            (
-                ResultBody::Work { work },
-                Request::WorkResolve {
-                    task_id,
-                    resolution,
-                    ..
-                },
-            ) => {
-                &work.task_id == task_id
-                    && work.resolved.is_some()
-                    && match resolution {
-                        Resolution::Failed { .. } => work.state == WorkState::Failed,
-                        Resolution::Done { result } => {
-                            work.state == WorkState::Completed
-                                && work.result.as_ref() == Some(result)
-                        }
-                    }
-            }
-            // `alert_list`: a page that never repeats the cursor it follows.
-            (ResultBody::Alerts { alerts, .. }, Request::AlertList { after, .. }) => after
-                .as_ref()
-                .is_none_or(|after| alerts.iter().all(|a| &a.alert_id != after)),
+            (ResultBody::Item { item }, Request::Item(request)) => item.answers(request),
             _ => false,
         }
     }
@@ -1874,52 +1108,43 @@ mod tests {
             "../../../../designs/protocol/fixtures/host-work/requests-v1.json"
         ))
         .unwrap();
-        // The delegated ops' vectors are among them (valid and invalid).
         let cases = fixtures["cases"].as_array().unwrap();
-        for (op, kind) in [
-            ("work_interrupt", None),
-            ("work_resolve", Some("failed")),
-            ("work_resolve", Some("done")),
-        ] {
-            for valid in [true, false] {
-                assert!(
-                    cases.iter().any(|c| {
-                        let data = &c["message"]["data"];
-                        c["valid"] == valid
-                            && data["op"] == op
-                            && kind.is_none_or(|k| data["resolution"]["kind"] == k || !valid)
-                    }),
-                    "{op} {kind:?} valid={valid}"
-                );
-            }
-        }
-        // The owner's ops name a host sender's selector task (its UUID v5,
-        // §11.2, §11.5), read as strictly as a UUID v4; the other task ops
-        // keep a UUID v4.
+        // The task ops name a task by its id, a UUID v4 only.
         for (name, valid) in [
-            ("work_query_selector_task", true),
-            ("work_query_selector_task_upper_case", false),
+            ("work_query_task_id_version_5", false),
+            ("work_query_task_id_upper_case", false),
             ("work_query_task_id_version_3", false),
             ("work_query_task_id_variant", false),
-            ("reply_query_selector_task", true),
-            ("reply_query_selector_task_upper_case", false),
+            ("reply_query_task_id_version_5", false),
+            ("reply_query_task_id_upper_case", false),
             ("reply_query_task_id_version_3", false),
             ("reply_query_task_id_variant", false),
-            ("work_interrupt_selector_task", true),
-            ("work_interrupt_selector_task_upper_case", false),
+            ("work_interrupt_task_id_version_5", false),
+            ("work_interrupt_task_id_upper_case", false),
             ("work_interrupt_task_id_version_1", false),
             ("work_interrupt_task_id_variant", false),
-            ("work_resolve_selector_task", true),
-            ("work_resolve_selector_task_upper_case", false),
-            ("work_resolve_task_id_version_3", false),
-            ("work_resolve_task_id_variant", false),
             ("work_cancel_task_id_must_be_uuid_v4", false),
-            ("work_complete_task_id_must_be_uuid_v4", false),
-            // Requests don't change with results at the turn's end
-            // (designs/task-results.md §1.2): a request's result is still a
-            // `memory` or `vault` snapshot, never the one naming a reply.
-            ("work_complete_result_naming_its_reply", false),
-            ("work_resolve_done_naming_its_reply", false),
+        ] {
+            assert!(
+                cases
+                    .iter()
+                    .any(|c| c["name"] == name && c["valid"] == valid),
+                "{name}"
+            );
+        }
+        // A task's target (designs/messages-and-tasks.md §4.2): one session,
+        // or a project with an optional repo and session; and its mark.
+        for (name, valid) in [
+            ("enqueue_to_a_project", true),
+            ("enqueue_to_a_project_repo_and_session", true),
+            ("enqueue_to_a_session_and_a_project", false),
+            ("enqueue_to_neither", false),
+            ("enqueue_to_a_repo_without_its_project", false),
+            ("enqueue_with_a_blank_prompt", false),
+            ("enqueue_with_a_mark", true),
+            ("enqueue_with_a_mark_null", false),
+            ("enqueue_with_a_mark_and_three_more_screenshots", true),
+            ("enqueue_with_a_mark_and_four_more_screenshots", false),
         ] {
             assert!(
                 cases
@@ -1933,7 +1158,6 @@ mod tests {
         // `{task_id}`, a lowercase UUID v4 other than the interrupted task's.
         for (name, valid) in [
             ("work_interrupt_with_rollback", true),
-            ("work_interrupt_selector_task_with_rollback", true),
             ("work_interrupt_rollback_of_itself", false),
             ("work_interrupt_rollback_task_id_must_be_uuid_v4", false),
             ("work_interrupt_rollback_task_id_upper_case", false),
@@ -1944,67 +1168,6 @@ mod tests {
             ("work_interrupt_rollback_true", false),
             ("work_interrupt_rollback_null", false),
             ("work_interrupt_rollback_task_id_twice", false),
-        ] {
-            assert!(
-                cases
-                    .iter()
-                    .any(|c| c["name"] == name && c["valid"] == valid),
-                "{name}"
-            );
-        }
-        // `alert_list` (`host.alerts`, I.4.6): the first page and a page after
-        // a cursor, and what a host refuses.
-        // A failed resolution's detail: kept as given, never blank, no Cf.
-        for (name, valid) in [
-            ("work_resolve_failed_detail_not_blank", false),
-            ("work_resolve_failed_detail_without_cf", false),
-            ("work_resolve_failed_detail_kept_as_given", true),
-        ] {
-            assert!(
-                cases
-                    .iter()
-                    .any(|c| c["name"] == name && c["valid"] == valid),
-                "{name}"
-            );
-        }
-        // A channel Message never carries `select` (host-work-v1 §11.5): the
-        // decoder refuses it, alone or beside another recipient, as it does
-        // the other local-only fields.
-        for (name, valid) in [
-            ("message_select_is_local_only", false),
-            ("message_select_beside_a_host_is_refused_whole", false),
-            ("message_from_session_is_local_only", false),
-        ] {
-            assert!(
-                cases
-                    .iter()
-                    .any(|c| c["name"] == name && c["valid"] == valid),
-                "{name}"
-            );
-        }
-        // `host_routes` (`host.routes`, agreed with Astation, #120 comment
-        // 7370905131): a session named by both of its ids or by none.
-        for (name, valid) in [
-            ("list_routes", true),
-            ("list_routes_of_a_session", true),
-            ("host_routes_session_id_needs_its_process_gen", false),
-            ("host_routes_process_gen_needs_its_session_id", false),
-            ("host_routes_ids_null", false),
-            ("host_routes_session_id_form", false),
-            ("host_routes_process_gen_must_be_uuid_v4", false),
-            ("host_routes_names_no_route", false),
-            ("host_routes_names_no_principals", false),
-            ("host_routes_process_gen_null", false),
-            ("host_routes_session_id_not_a_string", false),
-            ("host_routes_process_gen_upper_case", false),
-            // The workspace form (Astation's choice, #120 comment
-            // 7476817767): `include_workspace: true` only.
-            ("list_workspace_routes", true),
-            ("list_workspace_routes_of_a_session", true),
-            ("host_routes_include_workspace_false", false),
-            ("host_routes_include_workspace_null", false),
-            ("host_routes_include_workspace_string", false),
-            ("host_routes_include_workspace_number", false),
         ] {
             assert!(
                 cases
@@ -2091,6 +1254,10 @@ mod tests {
             ("launch_auth_null", false),
             ("launch_auth_native", false),
             ("launch_auth_default", false),
+            ("launch_naming_a_project", true),
+            ("launch_naming_a_project_with_auth_and_model", true),
+            ("launch_project_id_null", false),
+            ("launch_project_id_version_5", false),
             ("launch_model_null", false),
             ("launch_model_empty", false),
             ("launch_model_bad_character", false),
@@ -2101,20 +1268,6 @@ mod tests {
             ("launch_sign_in_code_with_a_control_character", false),
             ("launch_sign_in_code_4097_bytes", false),
             ("launch_sign_in_cancel_with_a_kind", false),
-        ] {
-            assert!(
-                cases
-                    .iter()
-                    .any(|c| c["name"] == name && c["valid"] == valid),
-                "{name}"
-            );
-        }
-        for (name, valid) in [
-            ("alert_list_first_page", true),
-            ("alert_list_after", true),
-            ("alert_list_after_must_be_uuid_v4", false),
-            ("alert_list_after_null", false),
-            ("alert_list_unknown_field", false),
         ] {
             assert!(
                 cases
@@ -2136,11 +1289,9 @@ mod tests {
                 case["name"]
             );
             if let Some(expected) = case["digest"].as_str() {
-                let Request::Publish { message, .. } = Request::decode(raw.as_bytes()).unwrap()
-                else {
-                    panic!("message digest fixture")
-                };
-                assert_eq!(message.digest(), expected, "{}", case["name"]);
+                let request = Request::decode(raw.as_bytes()).unwrap();
+                let digest = request.launch_digest().expect("a digest fixture");
+                assert_eq!(digest, expected, "{}", case["name"]);
             }
         }
     }
@@ -2158,59 +1309,12 @@ mod tests {
                 .iter()
                 .any(|c| c["result"]["result"]["reply"]["dropped"] == true)
         );
-        // A `resolved` that is `null` is refused, as the resolvers that
-        // aren't principals.
-        for name in [
-            "work_resolved_null",
-            "work_resolved_by_a_bare_id",
-            "work_resolved_not_by_a_browser_grant",
-        ] {
-            assert!(
-                cases
-                    .iter()
-                    .any(|c| c["name"] == name && c["valid"] == false),
-                "{name}"
-            );
-        }
-        // Alerts results (`alert_list`): a page, the senders an alert may
-        // name, and every strictness rule.
+        // A reply in each state it has, and what a reply may not carry.
         for (name, valid) in [
-            ("alerts_empty", true),
-            ("alerts_page", true),
-            ("alerts_senders", true),
-            ("alerts_more_needs_an_alert", false),
-            ("alert_kind_is_outcome_unknown", false),
-            ("alerts_in_order", false),
-            ("alert_is_this_hosts", false),
-            // Only a delegated sender's UUID v4 task.
-            ("alert_sender_not_local", false),
-            ("alert_sender_not_a_browser_grant", false),
-            ("alert_task_id_is_uuid_v4", false),
-            // The host's order, by its sequence number.
-            ("alerts_by_seq_not_time", true),
-            ("alerts_by_seq_even_when_time_ascends", false),
-            ("alert_seq_from_one", false),
-            ("alert_needs_a_seq", false),
-            // No Cf character in a reason, and not a reason of white space
-            // only (ASCII, or Unicode's: no-break, em, ideographic).
-            ("alert_reason_without_cf", false),
-            ("alert_reason_all_blank", false),
-            ("alert_reason_all_unicode_space", false),
-        ] {
-            assert!(
-                cases
-                    .iter()
-                    .any(|c| c["name"] == name && c["valid"] == valid),
-                "{name}"
-            );
-        }
-        // A reply in each state it has (a host sender's selector task's,
-        // its `result_id` the selector's), and what a reply may not carry.
-        for (name, valid) in [
-            ("reply_selector_task_publishing", true),
-            ("reply_selector_task_submitted", true),
-            ("reply_selector_task_refused", true),
-            ("reply_selector_task_dropped", true),
+            ("reply_publishing", true),
+            ("reply_submitted", true),
+            ("reply_refused", true),
+            ("reply_dropped", true),
             ("reply_publishing_has_no_submitted_at", false),
             ("reply_publishing_keeps_no_context", false),
             ("reply_refused_keeps_no_context", false),
@@ -2225,109 +1329,15 @@ mod tests {
                 "{name}"
             );
         }
-        // A host sender's selector task's status (its UUID v5), as strict.
-        // And a `completed` status whose `result` names its task's own
-        // reply, with the reply's digest or without one (designs/task-results.md
-        // §1.2, agreed with Astation, #120 7689758065); any other `result`
-        // snapshot refused, the naming one on another state too.
+        // An item's status: its shape's own vectors are `items-v1.json`.
         for (name, valid) in [
-            ("work_status_selector_task", true),
-            ("work_resolved_selector_task_by_the_owner", true),
-            ("work_status_selector_task_upper_case", false),
-            ("work_status_task_id_version_3", false),
-            ("work_status_task_id_variant", false),
-            ("work_completed_naming_its_reply", true),
-            ("work_completed_naming_its_reply_cut", true),
-            ("work_completed_naming_no_reply", true),
-            ("work_completed_naming_no_reply_unreadable", true),
-            ("work_completed_selector_task_naming_its_reply", true),
-            ("work_completed_naming_another_tasks_reply", false),
-            (
-                "work_completed_naming_another_tasks_reply_under_its_id",
-                false,
-            ),
-            ("work_completed_naming_another_result_id", false),
-            ("work_completed_result_copies_the_reply", false),
-            ("work_completed_naming_another_version", false),
-            ("work_completed_naming_not_canonical", false),
-            ("work_completed_naming_with_spaces", false),
-            ("work_completed_naming_an_extra_member", false),
-            ("work_completed_naming_digest_upper_case", false),
-            ("work_completed_naming_digest_null", false),
-            ("work_completed_naming_id_is_the_task_id", false),
-            ("work_completed_naming_digest_mismatch", false),
-            ("work_completed_naming_unknown_field", false),
-            ("work_completed_result_kind_under_another_id", false),
-            ("work_awaiting_result_with_the_naming_result", false),
-            ("work_failed_with_the_naming_result", false),
-            ("work_completed_without_a_result", false),
-        ] {
-            assert!(
-                cases
-                    .iter()
-                    .any(|c| c["name"] == name && c["valid"] == valid),
-                "{name}"
-            );
-        }
-        // Routes results (`host_routes`): sorted, bounded, the reply's exact
-        // fields, never a route's principals.
-        for (name, valid) in [
-            ("routes_empty", true),
-            ("routes_sorted_by_id", true),
-            ("routes_64", true),
-            ("route_sessions_64", true),
-            ("route_label_128_bytes", true),
-            ("routes_at_most_64", false),
-            ("routes_out_of_order", false),
-            ("routes_each_once", false),
-            ("route_revision_from_one", false),
-            ("route_revision_is_a_safe_integer", false),
-            ("route_label_null", false),
-            ("route_never_names_principals", false),
-            ("route_sessions_at_most_64", false),
-            ("route_sessions_in_order", false),
-            ("route_session_once_at_one_generation", false),
-            ("route_revision_string", false),
-            ("route_revision_negative", false),
-            ("route_revision_boolean", false),
-            ("route_label_c1_control", false),
-            ("route_label_delete", false),
-            ("route_label_format_character", true),
-            // The workspace form: the same rules, each session with its
-            // `workspace_id`; an ordinary session entry in it refused, and
-            // the reverse.
-            ("workspace_routes_empty", true),
-            ("workspace_routes_sorted_by_id", true),
-            ("workspace_routes_64", true),
-            ("workspace_route_sessions_64", true),
-            ("workspace_route_sessions_share_a_workspace", true),
-            ("workspace_routes_at_most_64", false),
-            ("workspace_route_sessions_at_most_64", false),
-            ("workspace_route_session_needs_its_workspace_id", false),
-            ("routes_with_a_workspace_session", false),
-            ("workspace_route_session_workspace_id_null", false),
-            ("workspace_route_session_workspace_id_form", false),
-            ("workspace_route_session_extra_field", false),
-            ("workspace_route_session_listed_twice", false),
-            ("workspace_route_session_twice_in_two_workspaces", false),
-            ("workspace_route_needs_its_sessions", false),
-            ("workspace_route_session_id_form", false),
-            ("workspace_route_process_gen_is_uuid_v4", false),
-            ("workspace_route_id_is_an_opaque_id", false),
-            ("workspace_route_profile_id_is_an_opaque_id", false),
-            ("workspace_route_label_null", false),
-            ("workspace_route_revision_string", false),
-            ("workspace_route_revision_negative", false),
-            ("workspace_route_revision_boolean", false),
-            ("workspace_routes_unknown_result_field", false),
-            ("workspace_routes_null", false),
-            // One session, one workspace, across routes (Atem's reading).
-            (
-                "workspace_routes_one_session_in_two_routes_one_workspace",
-                true,
-            ),
-            ("workspace_routes_one_session_in_two_workspaces", false),
-            ("workspace_routes_named_session_in_two_workspaces", false),
+            ("item_delivered", true),
+            ("item_with_a_reason_the_reader_does_not_know", true),
+            ("item_id_version_5", false),
+            ("item_status_unknown", false),
+            ("item_cancelled_without_a_reason", false),
+            ("item_reason_null", false),
+            ("item_unknown_field", false),
         ] {
             assert!(
                 cases
@@ -2446,12 +1456,6 @@ mod tests {
                 "{name}"
             );
         }
-        // Work results too: a task's current attempt and a resolved task.
-        assert!(
-            cases.iter().any(
-                |c| c["valid"] == true && c["result"]["result"]["work"]["resolved"].is_object()
-            )
-        );
         for case in cases {
             assert_eq!(
                 Response::from_data(&case["result"]).is_ok(),
@@ -2466,9 +1470,7 @@ mod tests {
     /// known answers (host-work-v1 §11.5, "`result_id`"), and each `answers`
     /// case is a request and a result that decodes, with whether the result
     /// answers it: a reply answers its `reply_query` only with the asked
-    /// task's `result_id`, and no reply yet always does; a `routes` result
-    /// answers its `host_routes`, asked for one session only when every
-    /// route lists that session at the process generation asked.
+    /// task's `result_id`, and no reply yet always does.
     #[test]
     fn shared_host_work_fixture_answers() {
         let fixtures: Value = serde_json::from_str(include_str!(
@@ -2479,7 +1481,7 @@ mod tests {
         assert!(known.len() >= 2);
         for case in known {
             let task = case["task_id"].as_str().unwrap();
-            assert!(is_uuid_v4(task) || is_uuid_v5(task), "{}", case["name"]);
+            assert!(is_uuid_v4(task), "{}", case["name"]);
             assert_eq!(
                 result_id(task),
                 case["result_id"].as_str().unwrap(),
@@ -2492,52 +1494,16 @@ mod tests {
             ("reply_answers_its_task", true),
             ("reply_for_another_task_does_not_answer", false),
             ("null_reply_answers", true),
-            ("work_status_answers_its_selector_task", true),
-            ("another_tasks_status_does_not_answer", false),
-            // The owner's `reply_query` of a selector task (§11.2): no reply
-            // yet, and a reply in each state with the selector's
-            // `result_id`; another task's reply, a reply to a `work_query`
-            // and a status to a `reply_query` answer nothing.
-            ("null_reply_answers_its_selector_task", true),
-            ("reply_publishing_answers_its_selector_task", true),
-            ("reply_submitted_answers_its_selector_task", true),
-            ("reply_refused_answers_its_selector_task", true),
-            ("reply_dropped_answers_its_selector_task", true),
-            ("another_tasks_reply_does_not_answer_a_selector_task", false),
+            ("item_answers_its_task", true),
+            ("another_tasks_item_does_not_answer", false),
+            // A reply in each state with its task's `result_id`; a reply to
+            // a `work_query` and an item to a `reply_query` answer nothing.
+            ("reply_publishing_answers_its_task", true),
+            ("reply_submitted_answers_its_task", true),
+            ("reply_refused_answers_its_task", true),
+            ("reply_dropped_answers_its_task", true),
             ("a_reply_does_not_answer_a_work_query", false),
-            ("a_work_status_does_not_answer_a_reply_query", false),
-            // `host_routes`: asked for one session, every route lists it at
-            // the process generation asked; no route answers too.
-            ("routes_answer_host_routes", true),
-            ("routes_of_a_session_list_it", true),
-            ("no_route_answers_a_session", true),
-            ("a_route_without_the_session_does_not_answer", false),
-            (
-                "a_route_with_the_session_at_another_generation_does_not_answer",
-                false,
-            ),
-            ("routes_do_not_answer_host_profiles", false),
-            ("profiles_do_not_answer_host_routes", false),
-            ("routes_with_another_re_do_not_answer", false),
-            ("routes_for_another_host_do_not_answer", false),
-            // The workspace form answers only the request that asks for it,
-            // and the ordinary form only one that doesn't.
-            ("workspace_routes_answer_their_request", true),
-            ("workspace_routes_of_a_session_list_it", true),
-            (
-                "a_workspace_route_without_the_session_does_not_answer",
-                false,
-            ),
-            ("workspace_routes_do_not_answer_ordinary_host_routes", false),
-            (
-                "empty_workspace_routes_do_not_answer_ordinary_host_routes",
-                false,
-            ),
-            ("ordinary_routes_do_not_answer_a_workspace_request", false),
-            (
-                "empty_ordinary_routes_do_not_answer_a_workspace_request",
-                false,
-            ),
+            ("an_item_does_not_answer_a_reply_query", false),
             // Agent workspaces: a list asked for a root or a project lists
             // only those; a browse result its directory; a deletion its
             // request and workspace; a launch into a workspace by its
@@ -2577,36 +1543,21 @@ mod tests {
             // A failed launch's status, its detail with it (Stage 2).
             ("a_failed_launch_with_its_detail_answers_its_query", true),
             ("another_launchs_failure_does_not_answer", false),
-            // A status naming its task's own reply answers that task's
-            // `work_query`, the owner's of a selector task too; never a
-            // `work_complete`, whose answer carries the asked result
-            // (designs/task-results.md §1.2, §1.5).
-            ("a_status_naming_its_reply_answers_its_work_query", true),
-            ("a_status_naming_no_reply_answers_its_work_query", true),
-            (
-                "a_selector_tasks_status_naming_its_reply_answers_the_owners_work_query",
-                true,
-            ),
-            (
-                "a_status_naming_its_reply_does_not_answer_a_work_complete",
-                false,
-            ),
             // A `work_interrupt` with `rollback` is answered by the
-            // interrupted task's status, as without it (`not running`
-            // included); the rollback task's own status answers nothing
-            // (its client asks `work_query` for it).
+            // interrupted task's status, as without it (a finished task's
+            // included); the rollback task's own answers nothing (its
+            // client asks `work_query` for it).
             (
-                "the_interrupted_tasks_status_answers_an_interrupt_with_rollback",
+                "the_interrupted_tasks_item_answers_an_interrupt_with_rollback",
                 true,
             ),
-            ("not_running_answers_an_interrupt_with_rollback", true),
             (
-                "the_rollback_tasks_status_does_not_answer_its_interrupt",
+                "a_finished_tasks_item_answers_an_interrupt_with_rollback",
+                true,
+            ),
+            (
+                "the_rollback_tasks_item_does_not_answer_its_interrupt",
                 false,
-            ),
-            (
-                "a_selector_tasks_status_answers_the_owners_interrupt_with_rollback",
-                true,
             ),
         ] {
             assert!(
@@ -2634,8 +1585,7 @@ mod tests {
     /// `features` takes a request (`Request::available_in`, `Attached::send`'s
     /// check before it seals one): its op's feature, and each gated form's
     /// own (`work_interrupt` with `rollback` needs `host.interrupt_rollback`
-    /// beside `host.delegated`; the workspace form of `host_routes`, and a
-    /// launch with `auth` or `model`, theirs).
+    /// beside `host.work`; a launch with `auth` or `model`, its own).
     #[test]
     fn shared_host_work_fixture_gates() {
         let fixtures: Value = serde_json::from_str(include_str!(
@@ -2645,11 +1595,10 @@ mod tests {
         let cases = fixtures["cases"].as_array().unwrap();
         let gates = fixtures["gates"].as_array().unwrap();
         for (name, available) in [
-            ("an_interrupt_needs_host_delegated", false),
-            ("an_interrupt_with_host_delegated", true),
-            ("an_interrupt_without_rollback_needs_no_more", true),
+            ("an_interrupt_needs_host_work", false),
+            ("an_interrupt_with_host_work", true),
             ("a_rollback_needs_host_interrupt_rollback", false),
-            ("a_rollback_needs_host_delegated_too", false),
+            ("a_rollback_needs_host_work_too", false),
             ("a_rollback_with_both", true),
         ] {
             assert!(
@@ -2838,7 +1787,7 @@ mod tests {
     }
 
     #[test]
-    fn result_correlation_distinguishes_task_and_message_identities() {
+    fn a_result_answers_only_its_own_request() {
         let request = Request::LaunchQuery {
             v: 1,
             id: super::super::new_id(),
@@ -2949,11 +1898,10 @@ mod tests {
             Request::decode(request.to_json().to_string().as_bytes()),
             Ok(request)
         );
-        // A task id: a UUID v4, or a selector's UUID v5 (the owner's,
-        // `the_owners_reply_query_reads_a_selector_tasks_reply`), no more.
+        // A task id: a UUID v4, no more.
         for (field, value) in [
-            ("task_id", json!("6ba7b810-9dad-31d1-80b4-00c04fd430c8")),
-            ("task_id", json!("6BA7B810-9DAD-51D1-80B4-00C04FD430C8")),
+            ("task_id", json!("6ba7b810-9dad-51d1-80b4-00c04fd430c8")),
+            ("task_id", json!("6BA7B810-9DAD-41D1-80B4-00C04FD430C8")),
             ("task_id", json!("not a uuid")),
             ("extra", json!(1)),
             ("result_id", json!("6ba7b810-9dad-51d1-80b4-00c04fd430c8")),
@@ -3010,12 +1958,7 @@ mod tests {
             assert!(reply_answer(&request, Some(reply.clone())).answers(&request));
         }
         // Only a reply query is answered by a reply, and only its own.
-        assert!(!submitted.answers(&Request::WorkQuery {
-            v: 1,
-            id: request.id().into(),
-            host: reply_host(),
-            task_id: super::super::new_id(),
-        }));
+        assert!(!submitted.answers(&work_query(&request, &super::super::new_id())));
         let other = reply_query();
         assert!(!submitted.answers(&other));
     }
@@ -3092,6 +2035,15 @@ mod tests {
         assert!(build(&|r| r.text = "x".repeat(MAX_REPLY_TEXT_BYTES)).is_ok());
     }
 
+    /// `work_query` of `task_id` under `request`'s id and host.
+    fn work_query(request: &Request, task_id: &str) -> Request {
+        Request::Item(items::Request::work_query(
+            request.id(),
+            request.host(),
+            task_id,
+        ))
+    }
+
     fn reply_task(request: &Request) -> &str {
         match request {
             Request::ReplyQuery { task_id, .. } => task_id,
@@ -3144,29 +2096,16 @@ mod tests {
         assert!(none.answers(&request));
         // Only its own query.
         assert!(!none.answers(&reply_query()));
-        let Request::ReplyQuery { v, id, host, .. } = request.clone() else {
-            unreachable!()
-        };
-        assert!(!none.answers(&Request::WorkQuery {
-            v,
-            id,
-            host,
-            task_id: reply_task(&request).into(),
-        }));
+        assert!(!none.answers(&work_query(&request, reply_task(&request))));
     }
 
     /// The derivation, `UUIDv5(NAMESPACE_OID, "result:" + task_id)`, with
-    /// host-work-v1 §11.5's known answers: a UUID v4 task and a selector's
-    /// UUID v5 task.
+    /// host-work-v1 §11.5's known answer.
     #[test]
     fn result_id_is_the_uuid_v5_of_the_task() {
         assert_eq!(
             result_id("22222222-2222-4222-8222-222222222222"),
             "005c9723-949b-57f6-bfb1-db9b896dcfed"
-        );
-        assert_eq!(
-            result_id("80160896-4fcd-5e6e-adac-98bac5497321"),
-            "996a448a-cf99-5e86-aa67-7f9a582a7eaa"
         );
         let task = super::super::new_id();
         assert!(is_uuid_v5(&result_id(&task)));
@@ -3193,6 +2132,7 @@ mod tests {
             },
             auth: None,
             model: None,
+            project_id: None,
         };
         let mut data = request.to_json()["data"].clone();
         assert_eq!(Request::from_data(&data), Ok(request));
@@ -3230,35 +2170,39 @@ mod tests {
         assert!(!snapshot.valid());
     }
 
-    /// The runtime's own `local` sender makes deterministic UUIDv5 task ids;
-    /// every other rule is the remote one.
+    /// A task's bounds, and that its target names the host asked.
     #[test]
-    fn a_local_task_may_carry_a_derived_id_but_obeys_every_other_bound() {
-        let host = HostTarget {
-            account_id: "account".into(),
-            atem_device_id: "host".into(),
-            host_trust_gen: 1,
-        };
+    fn a_task_obeys_its_bounds() {
+        let host = reply_host();
         let task = |prompt: &str| WorkTask {
-            task_id: "6ba7b810-9dad-51d1-80b4-00c04fd430c8".into(),
+            task_id: super::super::new_id(),
             workflow_id: super::super::new_id(),
-            target: Target {
-                account_id: "account".into(),
-                atem_device_id: "host".into(),
-                host_trust_gen: 1,
-                session_id: "ses-aaaaaaaaaaaa".into(),
-                process_gen: super::super::new_id(),
-            },
+            target: items::Target::new(
+                host.clone(),
+                items::Aim::Project {
+                    project_id: super::super::new_id(),
+                    repo: None,
+                    session: None,
+                },
+            )
+            .unwrap(),
             expires_at: 1,
             prompt: prompt.into(),
             context: vec![],
             attachments: vec![],
+            mark: None,
         };
-        let derived = task("work");
-        assert!(!derived.valid(&host), "a remote task id is a UUIDv4");
-        assert!(derived.valid_local(&host));
-        assert!(!task("bell \u{7}").valid_local(&host));
-        assert!(!task(&"x".repeat(33_000)).valid_local(&host));
+        assert!(task("work").valid(&host));
+        let mut derived = task("work");
+        derived.task_id = "6ba7b810-9dad-51d1-80b4-00c04fd430c8".into();
+        assert!(!derived.valid(&host), "a task id is a UUID v4");
+        let other = HostTarget {
+            host_trust_gen: 2,
+            ..host.clone()
+        };
+        assert!(!task("work").valid(&other), "another host's");
+        assert!(!task("bell \u{7}").valid(&host));
+        assert!(!task(&"x".repeat(33_000)).valid(&host));
         let mut context = task("work");
         let text = "y".repeat(40_000);
         context.context = vec![ContextSnapshot {
@@ -3269,1773 +2213,100 @@ mod tests {
             text,
         }];
         assert!(
-            !context.valid_local(&host),
+            !context.valid(&host),
             "prompt and context share the 32 KiB bound"
         );
     }
 
-    // ── `work_interrupt` and `work_resolve` (`host.delegated`, I.4.5) ──
+    // ── an item's requests and its status (designs/messages-and-tasks.md §4.2) ──
 
-    fn work_interrupt() -> Request {
-        Request::WorkInterrupt {
-            v: 1,
-            id: super::super::new_id(),
-            host: reply_host(),
-            task_id: super::super::new_id(),
-            rollback: None,
-        }
-    }
-
-    /// `work_interrupt` with `rollback` (`host.interrupt_rollback`; owner
-    /// decision 2026-12-15, for Astation's agreement): the field is exactly
-    /// `{task_id}`, the rollback task's fresh UUID v4, never the interrupted
-    /// task's; it is sent only to a host listing both `host.delegated` and
-    /// `host.interrupt_rollback`; its answer is the interrupted task's
-    /// status, as without it, never the rollback task's.
-    #[test]
-    fn work_interrupt_with_rollback() {
-        assert_eq!(INTERRUPT_ROLLBACK_FEATURE, "host.interrupt_rollback");
-        let plain = work_interrupt();
-        let Request::WorkInterrupt { task_id, .. } = &plain else {
-            unreachable!()
-        };
-        let rollback_id = super::super::new_id();
-        let asked = Request::WorkInterrupt {
-            v: 1,
-            id: plain.id().into(),
-            host: reply_host(),
-            task_id: task_id.clone(),
-            rollback: Some(Rollback {
-                task_id: rollback_id.clone(),
-            }),
-        };
-        let data = asked.to_json()["data"].clone();
-        assert_eq!(
-            data,
-            json!({
-                "v": 1, "id": plain.id(), "host": reply_host(), "op": "work_interrupt",
-                "task_id": task_id, "rollback": {"task_id": rollback_id},
-            })
-        );
-        assert_eq!(Request::from_data(&data), Ok(asked.clone()));
-        // Absent, the request is today's, byte for byte.
-        assert!(plain.to_json()["data"].get("rollback").is_none());
-        assert!(!plain.asks_interrupt_rollback() && asked.asks_interrupt_rollback());
-        // Its own feature, beside `host.delegated`'s.
-        assert_eq!(asked.feature(), DELEGATED_FEATURE);
-        let both = [DELEGATED_FEATURE, INTERRUPT_ROLLBACK_FEATURE];
-        assert!(interrupt_rollback_allowed(&both));
-        assert!(!interrupt_rollback_allowed(&[DELEGATED_FEATURE]));
-        assert!(!interrupt_rollback_allowed(&[INTERRUPT_ROLLBACK_FEATURE]));
-        assert!(asked.available_in(&both));
-        assert!(!asked.available_in(&[DELEGATED_FEATURE]));
-        assert!(!asked.available_in(&[INTERRUPT_ROLLBACK_FEATURE]));
-        assert!(plain.available_in(&[DELEGATED_FEATURE]));
-        assert!(plain.available_in(&both));
-        // Never the interrupted task's own id; a UUID v4 only.
-        let mut itself = data.clone();
-        itself["rollback"]["task_id"] = json!(task_id);
-        assert_eq!(Request::from_data(&itself), Err("invalid_request"));
-        let mut v5 = data.clone();
-        v5["rollback"]["task_id"] = json!(SELECTOR_TASK);
-        assert_eq!(Request::from_data(&v5), Err("invalid_request"));
-        // Answered by the interrupted task's status only.
-        let answer = work_answer(&asked, work_status(task_id, WorkState::Submitted)).unwrap();
-        assert!(answer.answers(&asked));
-        let other = work_answer(&asked, work_status(&rollback_id, WorkState::Queued)).unwrap();
-        assert!(!other.answers(&asked));
-    }
-
-    fn work_resolve(resolution: Resolution) -> Request {
-        Request::WorkResolve {
-            v: 1,
-            id: super::super::new_id(),
-            host: reply_host(),
-            task_id: super::super::new_id(),
-            resolution,
-        }
-    }
-
-    fn done_snapshot() -> ContextSnapshot {
-        ContextSnapshot {
-            kind: ContextKind::Vault,
-            id: "v-notes:entry".into(),
-            version: 3,
-            digest: digest(b"the notes"),
-            text: "the notes".into(),
-        }
-    }
-
-    fn failed(detail: &str) -> Resolution {
-        Resolution::Failed {
-            detail: detail.into(),
-        }
-    }
-
-    fn work_status(task_id: &str, state: WorkState) -> WorkStatus {
-        WorkStatus {
-            task_id: task_id.into(),
-            receipt_id: super::super::new_id(),
-            state,
-            detail: "d".into(),
-            result: None,
-            resolved: None,
-        }
-    }
-
-    fn work_answer(request: &Request, work: WorkStatus) -> Result<Response, &'static str> {
+    fn item_answer(request: &Request, id: &str, kind: items::Kind) -> Response {
+        let item = items::Item::new(id, kind, items::Status::Delivered, None, 1, 1).unwrap();
         let json = result(
             &super::super::new_id(),
             request.id(),
             request.host(),
             &super::super::new_id(),
             "channel",
-            ResultBody::Work { work },
+            ResultBody::Item { item },
         );
-        Response::from_data(&json["data"])
+        Response::from_data(&json["data"]).unwrap()
     }
 
-    fn task_of(request: &Request) -> String {
-        match request {
-            Request::WorkInterrupt { task_id, .. } | Request::WorkResolve { task_id, .. } => {
-                task_id.clone()
-            }
-            _ => panic!("not a delegated op"),
-        }
-    }
-
-    /// Both ops are `host.delegated`'s, whatever else a request is.
+    /// `work_query`, `work_cancel` and `work_interrupt` are the items
+    /// module's, read with the other host-work requests and sent as they
+    /// are; `work_enqueue` and each of them is answered by the named task's
+    /// status, and by nothing else.
     #[test]
-    fn feature_is_host_delegated() {
-        assert_eq!(DELEGATED_FEATURE, "host.delegated");
-        for request in [work_interrupt(), work_resolve(failed("agent exited"))] {
-            assert_eq!(request.feature(), DELEGATED_FEATURE);
-            assert!(!request.is_launch());
-        }
-        // The feature of every older op is as it was.
-        let host = reply_host();
-        let task_id = super::super::new_id();
-        let id = super::super::new_id();
-        let work = |op: &str| {
-            Request::from_data(&json!({
-                "v": 1, "id": id, "host": host, "op": op, "task_id": task_id,
-            }))
-            .unwrap()
-        };
-        assert_eq!(work("work_query").feature(), WORK_FEATURE);
-        assert_eq!(work("work_cancel").feature(), WORK_FEATURE);
-        assert_eq!(work("reply_query").feature(), REPLY_FEATURE);
-    }
-
-    /// The two requests have exactly the fields below, and a result that
-    /// answers them is the task's status, `resolved` once it is resolved.
-    #[test]
-    fn work_interrupt_and_resolve_round_trip() {
-        let interrupt = work_interrupt();
-        let data = interrupt.to_json()["data"].clone();
-        assert_eq!(data["op"], "work_interrupt");
-        assert_eq!(
-            data,
-            json!({
-                "v": 1, "id": interrupt.id(), "host": reply_host(),
-                "op": "work_interrupt", "task_id": task_of(&interrupt),
-            })
-        );
-        assert_eq!(Request::from_data(&data), Ok(interrupt.clone()));
-        assert_eq!(
-            Request::decode(interrupt.to_json().to_string().as_bytes()),
-            Ok(interrupt.clone())
-        );
-
-        let resolutions = [
-            (
-                failed("agent exited"),
-                json!({"kind":"failed","detail":"agent exited"}),
-            ),
-            (
-                Resolution::Done {
-                    result: done_snapshot(),
-                },
-                json!({"kind":"done","result":done_snapshot()}),
-            ),
-        ];
-        for (resolution, wire) in resolutions {
-            let resolve = work_resolve(resolution.clone());
-            let data = resolve.to_json()["data"].clone();
-            assert_eq!(data["op"], "work_resolve");
-            assert_eq!(data["resolution"], wire);
-            assert_eq!(Request::from_data(&data), Ok(resolve.clone()));
+    fn a_tasks_requests_are_answered_by_its_item() {
+        let (host, id) = (reply_host(), super::super::new_id());
+        let task = super::super::new_id();
+        let rollback = super::super::new_id();
+        for request in [
+            items::Request::work_query(&id, &host, &task),
+            items::Request::work_cancel(&id, &host, &task),
+            items::Request::work_interrupt(&id, &host, &task, None),
+            items::Request::work_interrupt(&id, &host, &task, Some(&rollback)),
+        ] {
+            let asked = Request::Item(request.clone());
+            assert_eq!(asked.to_json(), request.to_json());
             assert_eq!(
-                Request::decode(resolve.to_json().to_string().as_bytes()),
-                Ok(resolve)
+                Request::from_data(&asked.to_json()["data"]),
+                Ok(asked.clone())
             );
+            assert_eq!(asked.feature(), WORK_FEATURE);
+            let rolls_back = matches!(
+                request,
+                items::Request::WorkInterrupt {
+                    rollback: Some(_),
+                    ..
+                }
+            );
+            assert_eq!(asked.available_in(&[WORK_FEATURE]), !rolls_back);
+            assert!(asked.available_in(&[WORK_FEATURE, INTERRUPT_ROLLBACK_FEATURE]));
+            assert!(!asked.available_in(&[INTERRUPT_ROLLBACK_FEATURE]));
+            assert!(item_answer(&asked, &task, items::Kind::Task).answers(&asked));
+            assert!(!item_answer(&asked, &rollback, items::Kind::Task).answers(&asked));
+            assert!(!reply_answer(&asked, None).answers(&asked));
         }
+        // An item op this reader takes is refused when a field isn't right.
+        let mut data = items::Request::work_query(&id, &host, &task).to_json()["data"].clone();
+        data["extra"] = json!(1);
+        assert_eq!(Request::from_data(&data), Err("invalid_request"));
+    }
 
-        // `work_interrupt` is answered by the task's status, whatever it is
-        // (`not running` leaves it unchanged), and by no other task's.
-        let task = task_of(&interrupt);
-        for state in [
-            WorkState::Submitted,
-            WorkState::AwaitingResult,
-            WorkState::Queued,
-        ] {
-            let answer = work_answer(&interrupt, work_status(&task, state)).unwrap();
-            assert!(answer.answers(&interrupt), "{state:?}");
-            // It is the same wire as a query's (no `resolved` unless resolved).
-            let wire = serde_json::to_value(&answer.result).unwrap();
-            assert!(wire["work"].get("resolved").is_none(), "{wire}");
-        }
-        let other = work_answer(
-            &interrupt,
-            work_status(&super::super::new_id(), WorkState::Submitted),
-        )
-        .unwrap();
-        assert!(!other.answers(&interrupt));
-
-        // `work_resolve{done}`: the task is `completed` with that result,
-        // and the resolver and the time are recorded.
-        let resolve = work_resolve(Resolution::Done {
-            result: done_snapshot(),
-        });
-        let task = task_of(&resolve);
-        let resolved = |by: &str| {
-            Some(Resolved {
-                by: by.into(),
-                at: 1_793_620_800_000,
+    /// `work_interrupt`'s `rollback`: the rollback task's fresh UUID v4,
+    /// never the interrupted task's; it is sent only to a host listing both
+    /// `host.work` and `host.interrupt_rollback`.
+    #[test]
+    fn work_interrupt_with_rollback() {
+        assert_eq!(INTERRUPT_ROLLBACK_FEATURE, "host.interrupt_rollback");
+        assert!(interrupt_rollback_allowed(&[
+            WORK_FEATURE,
+            INTERRUPT_ROLLBACK_FEATURE
+        ]));
+        assert!(!interrupt_rollback_allowed(&[WORK_FEATURE]));
+        assert!(!interrupt_rollback_allowed(&[INTERRUPT_ROLLBACK_FEATURE]));
+        let (host, id) = (reply_host(), super::super::new_id());
+        let task = super::super::new_id();
+        let data = |rollback: &str| {
+            json!({
+                "v": 1, "id": id, "host": host, "op": "work_interrupt",
+                "task_id": task, "rollback": {"task_id": rollback},
             })
         };
-        let mut done = work_status(&task, WorkState::Completed);
-        done.result = Some(done_snapshot());
-        done.resolved = resolved("member:dev-phone");
-        let answer = work_answer(&resolve, done.clone()).unwrap();
-        assert!(answer.answers(&resolve));
-        let wire = serde_json::to_value(&answer.result).unwrap();
+        assert!(Request::from_data(&data(&super::super::new_id())).is_ok());
+        assert_eq!(Request::from_data(&data(&task)), Err("invalid_request"));
         assert_eq!(
-            wire["work"]["resolved"],
-            json!({"by": "member:dev-phone", "at": 1_793_620_800_000u64})
+            Request::from_data(&data(&result_id(&task))),
+            Err("invalid_request"),
+            "a UUID v5"
         );
-        assert_eq!(
-            serde_json::from_value::<ResultBody>(wire).unwrap(),
-            answer.result
-        );
-        // Not the result it asked for, not resolved, or another task's.
-        let mut other_result = done.clone();
-        other_result.result.as_mut().unwrap().version = 4;
-        assert!(
-            !work_answer(&resolve, other_result)
-                .unwrap()
-                .answers(&resolve)
-        );
-        let mut unresolved = done.clone();
-        unresolved.resolved = None;
-        assert!(!work_answer(&resolve, unresolved).unwrap().answers(&resolve));
-        let mut failed_status = work_status(&task, WorkState::Failed);
-        failed_status.resolved = resolved("local");
-        assert!(
-            !work_answer(&resolve, failed_status)
-                .unwrap()
-                .answers(&resolve)
-        );
-        let mut elsewhere = done;
-        elsewhere.task_id = super::super::new_id();
-        assert!(!work_answer(&resolve, elsewhere).unwrap().answers(&resolve));
-
-        // `work_resolve{failed}`: the task is `failed`, resolved.
-        let resolve = work_resolve(failed("agent exited"));
-        let task = task_of(&resolve);
-        let mut status = work_status(&task, WorkState::Failed);
-        status.detail = "agent exited".into();
-        status.resolved = resolved("service:svc-bot");
-        assert!(
-            work_answer(&resolve, status.clone())
-                .unwrap()
-                .answers(&resolve)
-        );
-        status.state = WorkState::Completed;
-        status.result = Some(done_snapshot());
-        assert!(!work_answer(&resolve, status).unwrap().answers(&resolve));
-        // Neither op is answered by a reply, a launch or a message.
-        let reply = reply_answer(&resolve, None);
-        assert!(!reply.answers(&resolve));
-        assert!(!reply.answers(&interrupt));
-    }
-
-    /// Host-work-v1 §11.2 (Astation's asks, #120 comments 7028723996 and
-    /// 7082465179): the owner's four ops name a host sender's selector task,
-    /// the UUID v5 its `select` resolved to on the host (§11.5), as well as
-    /// a UUID v4. Strict otherwise: lowercase with hyphens, version 4 or 5,
-    /// RFC 9562's variant. `work_cancel` and `work_complete` keep a UUID v4
-    /// only. A `work` result naming the v5 task answers the request that
-    /// named it, and no other task's.
-    #[test]
-    fn the_owners_ops_name_a_selector_task() {
-        const SELECTOR: &str = "80160896-4fcd-5e6e-adac-98bac5497321";
-        const V4: &str = "22222222-2222-4222-8222-222222222222";
-        let refused = [
-            "80160896-4FCD-5E6E-ADAC-98BAC5497321",
-            "80160896-4fcd-3e6e-adac-98bac5497321",
-            "80160896-4fcd-1e6e-adac-98bac5497321",
-            "80160896-4fcd-5e6e-cdac-98bac5497321",
-            "80160896-4fcd-5e6e-7dac-98bac5497321",
-            "801608964fcd5e6eadac98bac5497321",
-            "{80160896-4fcd-5e6e-adac-98bac5497321}",
-        ];
-        let data = |op: &str, task_id: &str| {
-            let mut data = json!({
-                "v": 1, "id": super::super::new_id(), "host": reply_host(),
-                "op": op, "task_id": task_id,
-            });
-            match op {
-                "work_resolve" => {
-                    data["resolution"] = json!({"kind":"failed","detail":"agent exited"})
-                }
-                "work_complete" => data["result"] = json!(done_snapshot()),
-                _ => {}
-            }
-            data
-        };
-        for op in [
-            "work_query",
-            "reply_query",
-            "work_interrupt",
-            "work_resolve",
-        ] {
-            for task_id in [SELECTOR, V4] {
-                let request = Request::from_data(&data(op, task_id))
-                    .unwrap_or_else(|e| panic!("{op} {task_id}: {e}"));
-                assert_eq!(
-                    Request::decode(request.to_json().to_string().as_bytes()),
-                    Ok(request.clone()),
-                    "{op} {task_id}"
-                );
-            }
-            for task_id in refused {
-                assert!(
-                    Request::from_data(&data(op, task_id)).is_err(),
-                    "{op} {task_id}"
-                );
-            }
-        }
-        for op in ["work_cancel", "work_complete"] {
-            assert!(Request::from_data(&data(op, V4)).is_ok(), "{op}");
-            assert!(Request::from_data(&data(op, SELECTOR)).is_err(), "{op}");
-        }
-        assert!(is_owner_task_id(SELECTOR) && is_owner_task_id(V4));
-        assert!(refused.iter().all(|id| !is_owner_task_id(id)));
-
-        // The task's status, its id the selector's, answers what named it.
-        let query = Request::from_data(&data("work_query", SELECTOR)).unwrap();
-        let interrupt = Request::from_data(&data("work_interrupt", SELECTOR)).unwrap();
-        let resolve = Request::from_data(&data("work_resolve", SELECTOR)).unwrap();
-        let status = work_status(SELECTOR, WorkState::OutcomeUnknown);
-        for request in [&query, &interrupt] {
-            let answer = work_answer(request, status.clone()).expect("read");
-            assert!(answer.answers(request));
-        }
-        let mut failed_status = work_status(SELECTOR, WorkState::Failed);
-        failed_status.detail = "agent exited".into();
-        failed_status.resolved = Some(Resolved {
-            by: "member:dev-mac".into(),
-            at: 1_793_620_800_000,
-        });
-        assert!(
-            work_answer(&resolve, failed_status)
-                .unwrap()
-                .answers(&resolve)
-        );
-        // Another task's status, the v4 one's included, answers nothing.
-        let v4_query = Request::from_data(&data("work_query", V4)).unwrap();
-        assert!(
-            !work_answer(&v4_query, status.clone())
-                .unwrap()
-                .answers(&v4_query)
-        );
-        assert!(
-            !work_answer(&query, work_status(V4, WorkState::Queued))
-                .unwrap()
-                .answers(&query)
-        );
-        // A status's task id is read as strictly as the request's.
-        for task_id in refused {
-            assert!(
-                work_answer(&query, work_status(task_id, WorkState::Queued)).is_err(),
-                "{task_id}"
-            );
-        }
-    }
-
-    /// Host-work-v1 §11.2 (Astation's ask, #120 comment 7082465179): the
-    /// owner's `reply_query` names a host sender's selector task (its UUID
-    /// v5), read as strictly as the other owner's ops, and its result is
-    /// correlated as any reply's: `null` (no reply yet) answers it, and a
-    /// reply only with the selector task's own `result_id`
-    /// (`UUIDv5(NAMESPACE_OID, "result:" + task_id)`), in every state a
-    /// reply has (`publishing`, `submitted`, `refused`, and `submitted` once
-    /// dropped). A reply naming another task's `result_id` answers nothing,
-    /// a reply never answers a `work_query`, and a `work` status never
-    /// answers a `reply_query`.
-    #[test]
-    fn the_owners_reply_query_reads_a_selector_tasks_reply() {
-        const SELECTOR: &str = "80160896-4fcd-5e6e-adac-98bac5497321";
-        const V4: &str = "22222222-2222-4222-8222-222222222222";
-        let query = |task_id: &str| {
-            Request::from_data(&json!({
-                "v": 1, "id": super::super::new_id(), "host": reply_host(),
-                "op": "reply_query", "task_id": task_id,
-            }))
-        };
-        let request = query(SELECTOR).expect("the owner's reply_query of a selector task");
-        assert_eq!(
-            Request::decode(request.to_json().to_string().as_bytes()),
-            Ok(request.clone())
-        );
-        assert_eq!(request.feature(), REPLY_FEATURE);
-        for task_id in [
-            "80160896-4FCD-5E6E-ADAC-98BAC5497321",
-            "80160896-4fcd-3e6e-adac-98bac5497321",
-            "80160896-4fcd-1e6e-adac-98bac5497321",
-            "80160896-4fcd-5e6e-cdac-98bac5497321",
-            "80160896-4fcd-5e6e-7dac-98bac5497321",
-            "801608964fcd5e6eadac98bac5497321",
-            "{80160896-4fcd-5e6e-adac-98bac5497321}",
-        ] {
-            assert_eq!(query(task_id), Err("invalid_request"), "{task_id}");
-        }
-        // The selector task's one result_id, §11.5's known answer.
-        assert_eq!(result_id(SELECTOR), "996a448a-cf99-5e86-aa67-7f9a582a7eaa");
-        assert!(reply_answer(&request, None).answers(&request));
-        let submitted = reply_for(&request);
-        assert_eq!(submitted.result_id, result_id(SELECTOR));
-        let mut publishing = submitted.clone();
-        publishing.state = ReplyState::Publishing;
-        publishing.context.clear();
-        publishing.submitted_at = None;
-        let mut refused = publishing.clone();
-        refused.state = ReplyState::Refused;
-        let mut dropped = submitted.clone();
-        dropped.text.clear();
-        dropped.context.clear();
-        dropped.dropped = true;
-        for (state, reply) in [
-            ("submitted", &submitted),
-            ("publishing", &publishing),
-            ("refused", &refused),
-            ("dropped", &dropped),
-        ] {
-            assert!(
-                reply_answer(&request, Some(reply.clone())).answers(&request),
-                "{state}"
-            );
-            // Another task's result_id (the v4 task's) answers nothing.
-            let mut wrong = reply.clone();
-            wrong.result_id = result_id(V4);
-            assert!(
-                !reply_answer(&request, Some(wrong)).answers(&request),
-                "{state}: another task's"
-            );
-            // Nor does the selector task's reply answer the v4 task's query.
-            let v4 = query(V4).unwrap();
-            assert!(
-                !reply_answer(&v4, Some(reply.clone())).answers(&v4),
-                "{state}: the v4 task's query"
-            );
-        }
-        // A reply answers no `work_query` of the same task; a status no
-        // `reply_query`.
-        let Request::ReplyQuery { v, id, host, .. } = request.clone() else {
-            unreachable!()
-        };
-        let work_query = Request::WorkQuery {
-            v,
-            id,
-            host,
-            task_id: SELECTOR.into(),
-        };
-        assert!(!reply_answer(&request, Some(submitted.clone())).answers(&work_query));
-        assert!(!reply_answer(&request, None).answers(&work_query));
-        let status = work_answer(&request, work_status(SELECTOR, WorkState::Submitted)).unwrap();
-        assert!(status.answers(&work_query));
-        assert!(!status.answers(&request));
-    }
-
-    /// `receipt_id` is the current attempt's id (I.6.4): two statuses of one
-    /// task with other ids are both valid, and each answers the same query.
-    #[test]
-    fn receipt_id_may_change_between_attempts() {
-        let query = Request::from_data(&json!({
-            "v": 1, "id": super::super::new_id(), "host": reply_host(),
-            "op": "work_query", "task_id": "22222222-2222-4222-8222-222222222222",
-        }))
-        .unwrap();
-        let first = work_status("22222222-2222-4222-8222-222222222222", WorkState::Queued);
-        let mut second = first.clone();
-        second.receipt_id = super::super::new_id();
-        assert_ne!(first.receipt_id, second.receipt_id);
-        for work in [first, second] {
-            assert!(work_answer(&query, work).unwrap().answers(&query));
-        }
-        let mut bad = work_status("22222222-2222-4222-8222-222222222222", WorkState::Queued);
-        bad.receipt_id = "not-a-uuid".into();
-        assert!(work_answer(&query, bad).is_err());
-    }
-
-    /// A resolution is `failed{detail}` or `done{result}`, nothing else, and
-    /// every bound of the fields it carries holds.
-    #[test]
-    fn resolution_forms_strict() {
-        let resolve = work_resolve(failed("agent exited"));
-        let base = resolve.to_json()["data"].clone();
-        let with = |resolution: Value| {
-            let mut data = base.clone();
-            data["resolution"] = resolution;
-            Request::from_data(&data)
-        };
-        let snapshot = json!(done_snapshot());
-        // The two valid forms, at their bounds.
-        assert!(with(json!({"kind":"failed","detail":"x"})).is_ok());
-        assert!(with(json!({"kind":"failed","detail":"x".repeat(1024)})).is_ok());
-        assert!(with(json!({"kind":"done","result":snapshot})).is_ok());
-        let mut tabs = snapshot.clone();
-        tabs["text"] = json!("a\tb\nc");
-        tabs["digest"] = json!(digest(b"a\tb\nc"));
-        assert!(with(json!({"kind":"done","result":tabs})).is_ok());
-
-        let mut bad_digest = snapshot.clone();
-        bad_digest["digest"] = json!(digest(b"other"));
-        let mut version_zero = snapshot.clone();
-        version_zero["version"] = json!(0);
-        let mut local_kind = snapshot.clone();
-        local_kind["kind"] = json!("result");
-        let mut extra_field = snapshot.clone();
-        extra_field["extra"] = json!(1);
-        // As `work_complete`'s result: a NUL is refused, nothing else of the
-        // text is (a snapshot's text is the publisher's).
-        let mut nul = snapshot.clone();
-        nul["text"] = json!("a\0b");
-        nul["digest"] = json!(digest("a\0b".as_bytes()));
-        let invalid: Vec<(&str, Value)> = vec![
-            ("no kind", json!({"detail":"x"})),
-            ("unknown kind", json!({"kind":"unknown","detail":"x"})),
-            (
-                "another kind",
-                json!({"kind":"completed","result":snapshot}),
-            ),
-            ("kind is a case off", json!({"kind":"Failed","detail":"x"})),
-            ("failed without detail", json!({"kind":"failed"})),
-            (
-                "failed with a null detail",
-                json!({"kind":"failed","detail":null}),
-            ),
-            (
-                "failed with an empty detail",
-                json!({"kind":"failed","detail":""}),
-            ),
-            (
-                "failed detail too long",
-                json!({"kind":"failed","detail":"x".repeat(1025)}),
-            ),
-            (
-                "failed detail with a control character",
-                json!({"kind":"failed","detail":"bell \u{7}"}),
-            ),
-            (
-                "failed detail with a NUL",
-                json!({"kind":"failed","detail":"a\0b"}),
-            ),
-            (
-                "failed detail is a number",
-                json!({"kind":"failed","detail":1}),
-            ),
-            (
-                "failed with a result",
-                json!({"kind":"failed","detail":"x","result":snapshot}),
-            ),
-            (
-                "failed with an unknown field",
-                json!({"kind":"failed","detail":"x","by":"owner"}),
-            ),
-            ("done without a result", json!({"kind":"done"})),
-            (
-                "done with a null result",
-                json!({"kind":"done","result":null}),
-            ),
-            (
-                "done with a detail",
-                json!({"kind":"done","result":snapshot,"detail":"x"}),
-            ),
-            (
-                "done with an unknown field",
-                json!({"kind":"done","result":snapshot,"extra":1}),
-            ),
-            (
-                "done digest mismatch",
-                json!({"kind":"done","result":bad_digest}),
-            ),
-            (
-                "done version zero",
-                json!({"kind":"done","result":version_zero}),
-            ),
-            (
-                "done with a local-only kind",
-                json!({"kind":"done","result":local_kind}),
-            ),
-            (
-                "done snapshot with an unknown field",
-                json!({"kind":"done","result":extra_field}),
-            ),
-            (
-                "done snapshot with a NUL",
-                json!({"kind":"done","result":nul}),
-            ),
-            ("a string", json!("failed")),
-            ("an array", json!([{"kind":"failed","detail":"x"}])),
-            ("null", Value::Null),
-            ("an empty object", json!({})),
-        ];
-        for (name, resolution) in invalid {
-            assert!(with(resolution).is_err(), "{name}");
-        }
-        // The request's own fields: a resolution, a task id (a UUID v4, or
-        // a selector's UUID v5: `the_owners_ops_name_a_selector_task`), no
-        // more.
-        let mut missing = base.clone();
-        missing.as_object_mut().unwrap().remove("resolution");
-        assert!(Request::from_data(&missing).is_err());
-        let mut no_task = base.clone();
-        no_task.as_object_mut().unwrap().remove("task_id");
-        assert!(Request::from_data(&no_task).is_err());
-        for task_id in [
-            "6ba7b810-9dad-31d1-80b4-00c04fd430c8",
-            "6BA7B810-9DAD-51D1-80B4-00C04FD430C8",
-            "not a uuid",
-        ] {
-            let mut bad = base.clone();
-            bad["task_id"] = json!(task_id);
-            assert!(Request::from_data(&bad).is_err(), "{task_id}");
-        }
-        let mut extra = base.clone();
-        extra["extra"] = json!(1);
-        assert!(Request::from_data(&extra).is_err());
-        // The interrupt has no resolution and no other field.
-        let mut interrupt = work_interrupt().to_json()["data"].clone();
-        assert!(Request::from_data(&interrupt).is_ok());
-        interrupt["resolution"] = json!({"kind":"failed","detail":"x"});
-        assert!(Request::from_data(&interrupt).is_err());
-    }
-
-    /// A `failed` resolution's `detail` is kept exactly as given (the client
-    /// doesn't compare it), but it says something: one that is blank after
-    /// trimming white space, or that carries a Cf character (bidi controls,
-    /// zero-width characters: the framing module's rule), is refused.
-    #[test]
-    fn failed_detail_is_not_blank_and_has_no_cf_character() {
-        let data = |detail: &str| {
-            let mut data = work_resolve(failed("x")).to_json()["data"].clone();
-            data["resolution"]["detail"] = json!(detail);
-            data
-        };
-        for good in [
-            "agent exited",
-            "  agent exited ",
-            "the owner checked: nothing ran",
-            "é ü 中文",
-        ] {
-            assert!(Request::from_data(&data(good)).is_ok(), "{good:?}");
-        }
-        for bad in [
-            "",
-            " ",
-            "   ",
-            "\u{3000}",
-            "a\u{200B}b",
-            "\u{202E}detail",
-            "x\u{2066}y",
-            "\u{FEFF}x",
-            "a\nb",
-        ] {
-            assert!(Request::from_data(&data(bad)).is_err(), "{bad:?}");
-        }
-    }
-
-    /// `resolved{by, at}` is the resolver and the time, on a settled task
-    /// only; a status without it is as it was.
-    #[test]
-    fn resolved_is_the_resolver_and_the_time_of_a_settled_task() {
-        let task = super::super::new_id();
-        let query = Request::WorkQuery {
-            v: 1,
-            id: super::super::new_id(),
-            host: reply_host(),
-            task_id: task.clone(),
-        };
-        let build = |state: WorkState, resolved: Option<Resolved>| {
-            let mut work = work_status(&task, state);
-            if state == WorkState::Completed {
-                work.result = Some(done_snapshot());
-            }
-            work.resolved = resolved;
-            work_answer(&query, work)
-        };
-        let by = |by: &str, at: u64| Some(Resolved { by: by.into(), at });
-        // The resolver is the task's delegated sender or the owner
-        // (`member:` or `service:` and an id of 1-128 bytes), or the host's
-        // own `local` command. Only a delegated task is resolved, so a
-        // browser grant never is one.
-        let long_id = "x".repeat(128);
-        for who in [
-            "member:dev-phone",
-            "service:svc-bot",
-            "local",
-            "member:x",
-            &format!("member:{long_id}"),
-            &format!("service:{long_id}"),
-            "member:a.b_c:d-e",
-        ] {
-            assert!(build(WorkState::Failed, by(who, 1)).is_ok(), "{who}");
-        }
-        assert!(
-            build(
-                WorkState::Completed,
-                by("member:dev-phone", MAX_SAFE_INTEGER)
-            )
-            .is_ok()
-        );
-        for (why, state, resolved) in [
-            ("no resolver", WorkState::Failed, by("", 1)),
-            (
-                "a resolver with a space",
-                WorkState::Failed,
-                by("member: x", 1),
-            ),
-            ("a bare id", WorkState::Failed, by("x", 1)),
-            ("a prefix and no id", WorkState::Failed, by("member:", 1)),
-            ("an unknown prefix", WorkState::Failed, by("whatever:y", 1)),
-            (
-                "a host sender (it has no work_resolve)",
-                WorkState::Failed,
-                by("host:host-a", 1),
-            ),
-            (
-                "a browser grant (its tasks keep v1 and are never resolved)",
-                WorkState::Failed,
-                by("browser:grant-1", 1),
-            ),
-            (
-                "a prefix of another case",
-                WorkState::Failed,
-                by("Member:x", 1),
-            ),
-            ("local with an id", WorkState::Failed, by("local:x", 1)),
-            (
-                "a prefix with a space",
-                WorkState::Failed,
-                by("service:a b", 1),
-            ),
-            (
-                "an id over 128 bytes",
-                WorkState::Failed,
-                by(&format!("member:{}", "x".repeat(129)), 1),
-            ),
-            (
-                "a resolver over 128 bytes, no prefix",
-                WorkState::Failed,
-                by(&"x".repeat(129), 1),
-            ),
-            (
-                "an unsafe time",
-                WorkState::Failed,
-                by("local", MAX_SAFE_INTEGER + 1),
-            ),
-            ("a queued task", WorkState::Queued, by("local", 1)),
-            ("a running task", WorkState::Submitted, by("local", 1)),
-            (
-                "an unknown outcome",
-                WorkState::OutcomeUnknown,
-                by("local", 1),
-            ),
-            ("an expired task", WorkState::Expired, by("local", 1)),
-        ] {
-            assert!(build(state, resolved).is_err(), "{why}");
-        }
-        // Unknown fields of `resolved`, or one of another type.
-        let good = serde_json::to_value(ResultBody::Work {
-            work: {
-                let mut work = work_status(&task, WorkState::Failed);
-                work.resolved = by("local", 1);
-                work
-            },
-        })
-        .unwrap();
-        for edit in [
-            |v: &mut Value| v["work"]["resolved"]["extra"] = json!(1),
-            |v: &mut Value| v["work"]["resolved"]["at"] = json!("1"),
-            |v: &mut Value| v["work"]["resolved"]["by"] = json!(null),
-            |v: &mut Value| v["work"]["resolved"] = json!("local"),
-            // Absent fields are omitted, never `null`.
-            |v: &mut Value| v["work"]["resolved"] = json!(null),
-        ] {
-            let mut bad = good.clone();
-            edit(&mut bad);
-            assert!(serde_json::from_value::<ResultBody>(bad).is_err());
-        }
-        // Omitted, the status is as before; present, it reads back.
-        let mut omitted = good.clone();
-        omitted["work"].as_object_mut().unwrap().remove("resolved");
-        let ResultBody::Work { work } = serde_json::from_value(omitted).unwrap() else {
-            panic!("work")
-        };
-        assert_eq!(work.resolved, None);
-        assert!(matches!(
-            serde_json::from_value::<ResultBody>(good).unwrap(),
-            ResultBody::Work { work } if work.resolved == by("local", 1)
-        ));
-    }
-
-    /// A status that says `"resolved": null` is no `work` result: the
-    /// host never writes it, and a reader that took it would let an SDK
-    /// drift from "omitted, never null".
-    #[test]
-    fn resolved_null_is_refused() {
-        let task = super::super::new_id();
-        let query = Request::WorkQuery {
-            v: 1,
-            id: super::super::new_id(),
-            host: reply_host(),
-            task_id: task.clone(),
-        };
-        let mut wire = result(
-            &super::super::new_id(),
-            query.id(),
-            query.host(),
-            &super::super::new_id(),
-            "channel",
-            ResultBody::Work {
-                work: work_status(&task, WorkState::Failed),
-            },
-        );
-        assert!(Response::from_data(&wire["data"]).is_ok());
-        wire["data"]["result"]["work"]["resolved"] = json!(null);
-        assert!(Response::from_data(&wire["data"]).is_err());
     }
 
     const SES_A: &str = "ses-aaaaaaaaaaaa";
     const SES_B: &str = "ses-bbbbbbbbbbbb";
     const GEN_A: &str = "22222222-2222-4222-8222-222222222222";
-    const GEN_B: &str = "33333333-3333-4333-8333-333333333333";
-
-    fn host_routes(session: Option<(&str, &str)>) -> Request {
-        Request::HostRoutes {
-            v: 1,
-            id: super::super::new_id(),
-            host: reply_host(),
-            session_id: session.map(|(s, _)| s.to_owned()),
-            process_gen: session.map(|(_, g)| g.to_owned()),
-            include_workspace: None,
-        }
-    }
-
-    fn session(session_id: &str, process_gen: &str) -> RouteSession {
-        RouteSession {
-            session_id: session_id.into(),
-            process_gen: process_gen.into(),
-        }
-    }
-
-    fn route(id: &str, sessions: Vec<RouteSession>) -> RouteInfo {
-        RouteInfo {
-            id: id.into(),
-            revision: 1,
-            profile_id: "backend".into(),
-            label: "Backend Claude".into(),
-            sessions,
-        }
-    }
-
-    /// The `host_work_result` for `request` carrying `routes` as they are,
-    /// read back (`Err` when the reader refuses it).
-    fn routes_answer(request: &Request, routes: Vec<RouteInfo>) -> Result<Response, &'static str> {
-        let json = result(
-            &super::super::new_id(),
-            request.id(),
-            request.host(),
-            &super::super::new_id(),
-            "channel",
-            ResultBody::Routes { routes },
-        );
-        Response::from_data(&json["data"])
-    }
-
-    /// `host_routes` is a `host.routes` request with exactly the fields of
-    /// `host_profiles`, and a session named by both of its ids or by none
-    /// (agreed with Astation, #120 comment 7370905131).
-    #[test]
-    fn host_routes_names_a_session_by_both_ids_or_none() {
-        assert_eq!(ROUTES_FEATURE, "host.routes");
-        for request in [host_routes(None), host_routes(Some((SES_A, GEN_A)))] {
-            assert_eq!(request.feature(), ROUTES_FEATURE);
-            assert!(!request.is_launch());
-            let data = request.to_json()["data"].clone();
-            assert_eq!(data["op"], "host_routes");
-            assert_eq!(Request::from_data(&data), Ok(request.clone()));
-            assert_eq!(
-                Request::decode(request.to_json().to_string().as_bytes()),
-                Ok(request)
-            );
-        }
-        let all = host_routes(None);
-        assert_eq!(
-            all.to_json()["data"],
-            json!({"v": 1, "id": all.id(), "host": reply_host(), "op": "host_routes"})
-        );
-        let one = host_routes(Some((SES_A, GEN_A)));
-        let data = one.to_json()["data"].clone();
-        assert_eq!(data["session_id"], SES_A);
-        assert_eq!(data["process_gen"], GEN_A);
-        for (what, edit) in [
-            (
-                "no process_gen",
-                (|d: &mut Value| {
-                    d.as_object_mut().unwrap().remove("process_gen");
-                }) as fn(&mut Value),
-            ),
-            ("no session_id", |d| {
-                d.as_object_mut().unwrap().remove("session_id");
-            }),
-            ("null ids", |d| {
-                d["session_id"] = Value::Null;
-                d["process_gen"] = Value::Null;
-            }),
-            ("a null process_gen", |d| d["process_gen"] = Value::Null),
-            ("an uppercase session id", |d| {
-                d["session_id"] = json!("ses-AAAAAAAAAAAA")
-            }),
-            ("a short session id", |d| {
-                d["session_id"] = json!("ses-aaaa")
-            }),
-            ("a session id that is no string", |d| {
-                d["session_id"] = json!(1)
-            }),
-            ("a UUID v5 process_gen", |d| {
-                d["process_gen"] = json!("80160896-4fcd-5e6e-adac-98bac5497321")
-            }),
-            ("an uppercase process_gen", |d| {
-                d["process_gen"] = json!("AAAAAAAA-0000-4000-8000-0000000000AB")
-            }),
-            ("a route", |d| d["route_id"] = json!("backend")),
-            ("principals", |d| {
-                d["principals"] = json!(["member:dev-phone"])
-            }),
-            ("v 2", |d| d["v"] = json!(2)),
-            ("no host", |d| {
-                d.as_object_mut().unwrap().remove("host");
-            }),
-            ("an id that is no UUID v4", |d| d["id"] = json!("routes-1")),
-        ] {
-            let mut bad = data.clone();
-            edit(&mut bad);
-            assert!(Request::from_data(&bad).is_err(), "{what}: {bad}");
-        }
-    }
-
-    /// A `routes` result reads only as the reply's shape: at most 64 routes,
-    /// sorted by `id` and each once; each route's revision a safe positive
-    /// integer, its profile's label as `host_profiles` has it, its sessions
-    /// sorted by `session_id` and each once (at most 64); nothing else (never
-    /// a route's `principals`).
-    #[test]
-    fn a_routes_result_is_sorted_bounded_and_strict() {
-        let request = host_routes(None);
-        let good = vec![
-            route(
-                "backend",
-                vec![session(SES_A, GEN_A), session(SES_B, GEN_B)],
-            ),
-            route("frontend", vec![]),
-        ];
-        let answer = routes_answer(&request, good.clone()).unwrap();
-        assert!(answer.answers(&request));
-        let wire = serde_json::to_value(&answer.result).unwrap();
-        assert_eq!(
-            wire,
-            json!({"kind": "routes", "routes": [
-                {"id": "backend", "revision": 1, "profile_id": "backend",
-                 "label": "Backend Claude", "sessions": [
-                    {"session_id": SES_A, "process_gen": GEN_A},
-                    {"session_id": SES_B, "process_gen": GEN_B}]},
-                {"id": "frontend", "revision": 1, "profile_id": "backend",
-                 "label": "Backend Claude", "sessions": []}]})
-        );
-        assert!(routes_answer(&request, vec![]).unwrap().answers(&request));
-        // 64 routes read; 65 don't.
-        let many = |n: usize| -> Vec<RouteInfo> {
-            (0..n).map(|i| route(&format!("r{i:03}"), vec![])).collect()
-        };
-        assert!(routes_answer(&request, many(MAX_ROUTES)).is_ok());
-        assert!(routes_answer(&request, many(MAX_ROUTES + 1)).is_err());
-        // 64 sessions in a route read; 65 don't.
-        let sessions = |n: usize| -> Vec<RouteSession> {
-            (0..n)
-                .map(|i| {
-                    let (high, low) = (
-                        (b'a' + (i / 26) as u8) as char,
-                        (b'a' + (i % 26) as u8) as char,
-                    );
-                    session(&format!("ses-aaaaaaaaaa{high}{low}"), GEN_A)
-                })
-                .collect()
-        };
-        assert!(routes_answer(&request, vec![route("a", sessions(MAX_ROUTE_SESSIONS))]).is_ok());
-        assert!(
-            routes_answer(&request, vec![route("a", sessions(MAX_ROUTE_SESSIONS + 1))]).is_err()
-        );
-        for (what, edit) in [
-            (
-                "routes out of order",
-                (|r: &mut Vec<RouteInfo>| r.swap(0, 1)) as fn(&mut Vec<RouteInfo>),
-            ),
-            ("a route twice", |r| r[1].id = r[0].id.clone()),
-            ("revision 0", |r| r[0].revision = 0),
-            ("an unsafe revision", |r| {
-                r[0].revision = MAX_SAFE_INTEGER + 1
-            }),
-            ("an id out of its form", |r| r[0].id = "back end".into()),
-            ("an empty id", |r| r[0].id = String::new()),
-            ("a profile id out of its form", |r| {
-                r[0].profile_id = "back end".into()
-            }),
-            ("an empty label", |r| r[0].label = String::new()),
-            ("a label over 128 bytes", |r| r[0].label = "x".repeat(129)),
-            ("a control character in a label", |r| {
-                r[0].label = "Back\nend".into()
-            }),
-            ("sessions out of order", |r| r[0].sessions.swap(0, 1)),
-            ("a session twice", |r| {
-                let first = r[0].sessions[0].clone();
-                r[0].sessions[1] = first;
-            }),
-            ("a session twice, at two generations", |r| {
-                r[0].sessions[1].session_id = SES_A.into();
-            }),
-            ("a session id out of its form", |r| {
-                r[0].sessions[0].session_id = "ses-A".into()
-            }),
-            ("a process_gen that is no UUID v4", |r| {
-                r[0].sessions[0].process_gen = "80160896-4fcd-5e6e-adac-98bac5497321".into()
-            }),
-        ] {
-            let mut bad = good.clone();
-            edit(&mut bad);
-            assert!(routes_answer(&request, bad.clone()).is_err(), "{what}");
-            assert!(!routes_valid(&bad), "{what}");
-        }
-        // A label of 128 bytes, any script, reads.
-        let mut long = good.clone();
-        long[0].label = "é".repeat(64);
-        assert!(routes_answer(&request, long).is_ok());
-        // Exact fields: nothing more, nothing less, never `null`.
-        let wire = result(
-            &super::super::new_id(),
-            request.id(),
-            request.host(),
-            &super::super::new_id(),
-            "channel",
-            ResultBody::Routes { routes: good },
-        );
-        assert!(Response::from_data(&wire["data"]).is_ok());
-        for (what, edit) in [
-            (
-                "a route's principals",
-                (|r: &mut Value| r["routes"][0]["principals"] = json!(["member:dev-phone"]))
-                    as fn(&mut Value),
-            ),
-            ("a route's provider", |r| {
-                r["routes"][0]["provider"] = json!("claude")
-            }),
-            ("no label", |r| {
-                r["routes"][0].as_object_mut().unwrap().remove("label");
-            }),
-            ("a null label", |r| r["routes"][0]["label"] = Value::Null),
-            ("no sessions", |r| {
-                r["routes"][0].as_object_mut().unwrap().remove("sessions");
-            }),
-            ("null sessions", |r| {
-                r["routes"][0]["sessions"] = Value::Null
-            }),
-            ("no revision", |r| {
-                r["routes"][0].as_object_mut().unwrap().remove("revision");
-            }),
-            ("a revision as text", |r| {
-                r["routes"][0]["revision"] = json!("1")
-            }),
-            // Floats aren't in the shared vectors (strict I-JSON, integers
-            // only; a binding suite's own JSON writer may print 1.0 as 1):
-            // here, as a reader gets them.
-            ("a revision as a float", |r| {
-                r["routes"][0]["revision"] = json!(1.0)
-            }),
-            ("a revision with a fraction", |r| {
-                r["routes"][0]["revision"] = json!(1.5)
-            }),
-            ("a negative revision", |r| {
-                r["routes"][0]["revision"] = json!(-1)
-            }),
-            ("a revision as a boolean", |r| {
-                r["routes"][0]["revision"] = json!(true)
-            }),
-            ("no profile_id", |r| {
-                r["routes"][0].as_object_mut().unwrap().remove("profile_id");
-            }),
-            ("a session's extra field", |r| {
-                r["routes"][0]["sessions"][0]["state"] = json!("ready")
-            }),
-            ("a session without its process_gen", |r| {
-                r["routes"][0]["sessions"][0]
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("process_gen");
-            }),
-            ("a session as its id", |r| {
-                r["routes"][0]["sessions"][0] = json!(SES_A)
-            }),
-            ("no routes", |r| {
-                r.as_object_mut().unwrap().remove("routes");
-            }),
-            ("null routes", |r| r["routes"] = Value::Null),
-            ("a field beside the routes", |r| r["more"] = json!(false)),
-        ] {
-            let mut bad = wire.clone();
-            edit(&mut bad["data"]["result"]);
-            assert!(Response::from_data(&bad["data"]).is_err(), "{what}");
-        }
-    }
-
-    /// The host's builder sorts what it found (routes by `id`, each route's
-    /// sessions by `session_id`) and refuses what no reader takes.
-    #[test]
-    fn the_routes_builder_sorts_and_refuses_what_no_reader_takes() {
-        let built = routes_result(vec![
-            route("frontend", vec![]),
-            route(
-                "backend",
-                vec![session(SES_B, GEN_B), session(SES_A, GEN_A)],
-            ),
-        ])
-        .unwrap();
-        let ResultBody::Routes { routes } = &built else {
-            panic!("routes")
-        };
-        assert_eq!(
-            routes.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
-            ["backend", "frontend"]
-        );
-        assert_eq!(
-            routes[0].sessions,
-            [session(SES_A, GEN_A), session(SES_B, GEN_B)]
-        );
-        let request = host_routes(None);
-        let ResultBody::Routes { routes } = built else {
-            unreachable!()
-        };
-        assert!(routes_answer(&request, routes).is_ok());
-        assert_eq!(
-            routes_result(vec![]),
-            Ok(ResultBody::Routes { routes: vec![] })
-        );
-        for bad in [
-            vec![route("a", vec![]), route("a", vec![])],
-            vec![route(
-                "a",
-                vec![session(SES_A, GEN_A), session(SES_A, GEN_B)],
-            )],
-            (0..=MAX_ROUTES)
-                .map(|i| route(&format!("r{i:03}"), vec![]))
-                .collect(),
-            vec![RouteInfo {
-                label: String::new(),
-                ..route("a", vec![])
-            }],
-            vec![RouteInfo {
-                revision: 0,
-                ..route("a", vec![])
-            }],
-        ] {
-            assert_eq!(routes_result(bad), Err("invalid host work result"));
-        }
-    }
-
-    /// A `routes` result answers its `host_routes` (its `re`, its host);
-    /// asked for one session, only when every route lists that session at
-    /// the process generation asked (no route is an answer too: the session
-    /// matches none). It answers no other request, and no other result
-    /// answers a `host_routes`.
-    #[test]
-    fn routes_answer_their_request_and_list_the_session_asked() {
-        let all = host_routes(None);
-        let both = vec![
-            route(
-                "backend",
-                vec![session(SES_A, GEN_A), session(SES_B, GEN_B)],
-            ),
-            route("frontend", vec![session(SES_B, GEN_B)]),
-        ];
-        assert!(routes_answer(&all, both.clone()).unwrap().answers(&all));
-        let one = host_routes(Some((SES_B, GEN_B)));
-        assert!(routes_answer(&one, both.clone()).unwrap().answers(&one));
-        assert!(routes_answer(&one, vec![]).unwrap().answers(&one));
-        let a = host_routes(Some((SES_A, GEN_A)));
-        assert!(!routes_answer(&a, both.clone()).unwrap().answers(&a));
-        assert!(
-            routes_answer(&a, vec![both[0].clone()])
-                .unwrap()
-                .answers(&a)
-        );
-        let other_gen = host_routes(Some((SES_B, GEN_A)));
-        assert!(
-            !routes_answer(&other_gen, both.clone())
-                .unwrap()
-                .answers(&other_gen)
-        );
-        // Another request's id or host: no answer.
-        let mut answer = routes_answer(&all, both.clone()).unwrap();
-        answer.re = super::super::new_id();
-        assert!(!answer.answers(&all));
-        let mut answer = routes_answer(&all, both.clone()).unwrap();
-        answer.host.host_trust_gen += 1;
-        assert!(!answer.answers(&all));
-        // A `routes` result answers no `host_profiles`, and a `profiles`
-        // result no `host_routes`.
-        let profiles = Request::Profiles {
-            v: 1,
-            id: all.id().to_owned(),
-            host: reply_host(),
-        };
-        assert!(!routes_answer(&all, both).unwrap().answers(&profiles));
-        let json = result(
-            &super::super::new_id(),
-            all.id(),
-            all.host(),
-            &super::super::new_id(),
-            "channel",
-            ResultBody::Profiles { profiles: vec![] },
-        );
-        let listed = Response::from_data(&json["data"]).unwrap();
-        assert!(listed.answers(&profiles));
-        assert!(!listed.answers(&all));
-    }
-
-    // ------------------------------------- host_routes' workspace form
-
-    const WS_ONE: &str = "ws-aaaaaaaaaaaa";
-    const WS_TWO: &str = "ws-bbbbbbbbbbbb";
-
-    fn workspace_host_routes(session: Option<(&str, &str)>) -> Request {
-        let Request::HostRoutes {
-            v,
-            id,
-            host,
-            session_id,
-            process_gen,
-            ..
-        } = host_routes(session)
-        else {
-            unreachable!()
-        };
-        Request::HostRoutes {
-            v,
-            id,
-            host,
-            session_id,
-            process_gen,
-            include_workspace: Some(true),
-        }
-    }
-
-    fn workspace_session(
-        session_id: &str,
-        process_gen: &str,
-        workspace_id: &str,
-    ) -> WorkspaceRouteSession {
-        WorkspaceRouteSession {
-            session_id: session_id.into(),
-            process_gen: process_gen.into(),
-            workspace_id: workspace_id.into(),
-        }
-    }
-
-    fn workspace_route(id: &str, sessions: Vec<WorkspaceRouteSession>) -> WorkspaceRouteInfo {
-        WorkspaceRouteInfo {
-            id: id.into(),
-            revision: 1,
-            profile_id: "backend".into(),
-            label: "Backend Claude".into(),
-            sessions,
-        }
-    }
-
-    fn workspace_routes_answer(
-        request: &Request,
-        routes: Vec<WorkspaceRouteInfo>,
-    ) -> Result<Response, &'static str> {
-        let json = result(
-            &super::super::new_id(),
-            request.id(),
-            request.host(),
-            &super::super::new_id(),
-            "channel",
-            ResultBody::WorkspaceRoutes { routes },
-        );
-        Response::from_data(&json["data"])
-    }
-
-    /// The opt-in (Astation's choice, #120 comment 7476817767): `host_routes`
-    /// with `include_workspace: true`, still a `host.routes` request; `false`,
-    /// `null` or another type refused, as `discard: false` is; absent, the
-    /// request's bytes as before. A client sends it only to a host listing
-    /// both `host.routes` and `host.workspaces`.
-    #[test]
-    fn host_routes_asks_for_the_workspace_form_with_true_only() {
-        for request in [
-            workspace_host_routes(None),
-            workspace_host_routes(Some((SES_A, GEN_A))),
-        ] {
-            assert_eq!(request.feature(), ROUTES_FEATURE);
-            assert!(request.asks_workspace_routes());
-            let data = request.to_json()["data"].clone();
-            assert_eq!(data["include_workspace"], true);
-            assert_eq!(Request::from_data(&data), Ok(request.clone()));
-            assert_eq!(
-                Request::decode(request.to_json().to_string().as_bytes()),
-                Ok(request)
-            );
-        }
-        let plain = host_routes(None);
-        assert!(!plain.asks_workspace_routes());
-        assert!(
-            !plain.to_json()["data"]
-                .as_object()
-                .unwrap()
-                .contains_key("include_workspace")
-        );
-        let data = workspace_host_routes(None).to_json()["data"].clone();
-        for value in [
-            json!(false),
-            Value::Null,
-            json!("true"),
-            json!(1),
-            json!([true]),
-            json!({}),
-        ] {
-            let mut bad = data.clone();
-            bad["include_workspace"] = value;
-            assert!(Request::from_data(&bad).is_err(), "{bad}");
-        }
-        // Still a session by both of its ids, or none.
-        let mut half = data.clone();
-        half["session_id"] = json!(SES_A);
-        assert!(Request::from_data(&half).is_err());
-
-        // The gate: both features listed.
-        let both = [ROUTES_FEATURE, WORKSPACES_FEATURE];
-        assert!(workspace_routes_allowed(&both));
-        assert!(workspace_routes_allowed(&[
-            "host.work".to_string(),
-            WORKSPACES_FEATURE.to_string(),
-            ROUTES_FEATURE.to_string(),
-        ]));
-        for features in [
-            &[ROUTES_FEATURE][..],
-            &[WORKSPACES_FEATURE][..],
-            &[][..],
-            &["host.routes.v2", "host.workspaces"][..],
-        ] {
-            assert!(!workspace_routes_allowed(features), "{features:?}");
-        }
-        assert!(plain.available_in(&[ROUTES_FEATURE]));
-        assert!(!workspace_host_routes(None).available_in(&[ROUTES_FEATURE]));
-        assert!(workspace_host_routes(None).available_in(&both));
-        assert!(!workspace_host_routes(None).available_in(&[WORKSPACES_FEATURE]));
-    }
-
-    /// A `workspace_routes` result reads only as its shape: a `routes`
-    /// result's, each session with a `workspace_id` of its form; an
-    /// ordinary session entry in it is no result, nor a workspace session
-    /// in a `routes` result; the same bounds.
-    #[test]
-    fn a_workspace_routes_result_is_strict_and_bounded() {
-        let request = workspace_host_routes(None);
-        let good = vec![
-            workspace_route(
-                "backend",
-                vec![
-                    workspace_session(SES_A, GEN_A, WS_ONE),
-                    workspace_session(SES_B, GEN_B, WS_TWO),
-                ],
-            ),
-            workspace_route("frontend", vec![workspace_session(SES_B, GEN_B, WS_TWO)]),
-        ];
-        let answer = workspace_routes_answer(&request, good.clone()).unwrap();
-        assert!(answer.answers(&request));
-        assert_eq!(
-            serde_json::to_value(&answer.result).unwrap(),
-            json!({"kind": "workspace_routes", "routes": [
-                {"id": "backend", "revision": 1, "profile_id": "backend",
-                 "label": "Backend Claude", "sessions": [
-                    {"session_id": SES_A, "process_gen": GEN_A, "workspace_id": WS_ONE},
-                    {"session_id": SES_B, "process_gen": GEN_B, "workspace_id": WS_TWO}]},
-                {"id": "frontend", "revision": 1, "profile_id": "backend",
-                 "label": "Backend Claude", "sessions": [
-                    {"session_id": SES_B, "process_gen": GEN_B, "workspace_id": WS_TWO}]}]})
-        );
-        assert!(workspace_routes_answer(&request, vec![]).is_ok());
-        let many = |n: usize| -> Vec<WorkspaceRouteInfo> {
-            (0..n)
-                .map(|i| workspace_route(&format!("r{i:03}"), vec![]))
-                .collect()
-        };
-        assert!(workspace_routes_answer(&request, many(MAX_ROUTES)).is_ok());
-        assert!(workspace_routes_answer(&request, many(MAX_ROUTES + 1)).is_err());
-        let sessions = |n: usize| -> Vec<WorkspaceRouteSession> {
-            (0..n)
-                .map(|i| {
-                    let (high, low) = (
-                        (b'a' + (i / 26) as u8) as char,
-                        (b'a' + (i % 26) as u8) as char,
-                    );
-                    workspace_session(&format!("ses-aaaaaaaaaa{high}{low}"), GEN_A, WS_ONE)
-                })
-                .collect()
-        };
-        assert!(
-            workspace_routes_answer(
-                &request,
-                vec![workspace_route("a", sessions(MAX_ROUTE_SESSIONS))]
-            )
-            .is_ok()
-        );
-        assert!(
-            workspace_routes_answer(
-                &request,
-                vec![workspace_route("a", sessions(MAX_ROUTE_SESSIONS + 1))]
-            )
-            .is_err()
-        );
-        type Edit = fn(&mut Vec<WorkspaceRouteInfo>);
-        let cases: [(&str, Edit); 9] = [
-            ("routes out of order", |r| r.swap(0, 1)),
-            ("a route twice", |r| r[1].id = r[0].id.clone()),
-            ("sessions out of order", |r| r[0].sessions.swap(0, 1)),
-            ("a session twice", |r| {
-                let first = r[0].sessions[0].clone();
-                r[0].sessions[1] = first;
-            }),
-            ("a session id as the workspace", |r| {
-                r[0].sessions[0].workspace_id = SES_A.into()
-            }),
-            ("an uppercase workspace id", |r| {
-                r[0].sessions[0].workspace_id = "ws-AAAAAAAAAAAA".into()
-            }),
-            ("an empty workspace id", |r| {
-                r[0].sessions[0].workspace_id = String::new()
-            }),
-            // One session, one workspace, across routes.
-            ("a session in two workspaces across routes", |r| {
-                r[1].sessions[0].workspace_id = WS_ONE.into()
-            }),
-            ("a session twice in a route, in two workspaces", |r| {
-                let mut twin = r[0].sessions[1].clone();
-                twin.workspace_id = WS_ONE.into();
-                r[0].sessions.push(twin);
-            }),
-        ];
-        for (what, edit) in cases {
-            let mut bad = good.clone();
-            edit(&mut bad);
-            assert!(
-                workspace_routes_answer(&request, bad.clone()).is_err(),
-                "{what}"
-            );
-            assert!(!workspace_routes_valid(&bad), "{what}");
-        }
-        let wire = result(
-            &super::super::new_id(),
-            request.id(),
-            request.host(),
-            &super::super::new_id(),
-            "channel",
-            ResultBody::WorkspaceRoutes { routes: good },
-        );
-        for (what, edit) in [
-            (
-                "an ordinary session entry",
-                (|r: &mut Value| {
-                    r["routes"][0]["sessions"][0]
-                        .as_object_mut()
-                        .unwrap()
-                        .remove("workspace_id");
-                }) as fn(&mut Value),
-            ),
-            ("a null workspace id", |r| {
-                r["routes"][0]["sessions"][0]["workspace_id"] = Value::Null
-            }),
-            ("a workspace id that is no string", |r| {
-                r["routes"][0]["sessions"][0]["workspace_id"] = json!(1)
-            }),
-            ("a session's extra field", |r| {
-                r["routes"][0]["sessions"][0]["workspace_path"] = json!("atem")
-            }),
-            ("a route's principals", |r| {
-                r["routes"][0]["principals"] = json!(["member:dev-phone"])
-            }),
-            ("the ordinary kind", |r| r["kind"] = json!("routes")),
-        ] {
-            let mut bad = wire.clone();
-            edit(&mut bad["data"]["result"]);
-            assert!(Response::from_data(&bad["data"]).is_err(), "{what}");
-        }
-        // And the reverse: a workspace session in an ordinary result.
-        let ordinary = host_routes(None);
-        let mut bad = result(
-            &super::super::new_id(),
-            ordinary.id(),
-            ordinary.host(),
-            &super::super::new_id(),
-            "channel",
-            ResultBody::Routes {
-                routes: vec![route("backend", vec![session(SES_A, GEN_A)])],
-            },
-        );
-        bad["data"]["result"]["routes"][0]["sessions"][0]["workspace_id"] = json!(WS_ONE);
-        assert!(Response::from_data(&bad["data"]).is_err());
-    }
-
-    /// Each form answers only the request that asks for it: `routes` a
-    /// `host_routes` without `include_workspace`, `workspace_routes` one
-    /// with it; asked for one session, every route listing it at the
-    /// process generation asked, as before.
-    #[test]
-    fn each_routes_form_answers_only_its_own_request() {
-        let plain = host_routes(None);
-        let opted = workspace_host_routes(None);
-        let ordinary = vec![route("backend", vec![session(SES_A, GEN_A)])];
-        let with_workspace = vec![workspace_route(
-            "backend",
-            vec![workspace_session(SES_A, GEN_A, WS_ONE)],
-        )];
-        assert!(
-            routes_answer(&plain, ordinary.clone())
-                .unwrap()
-                .answers(&plain)
-        );
-        assert!(
-            workspace_routes_answer(&opted, with_workspace.clone())
-                .unwrap()
-                .answers(&opted)
-        );
-        // Cross-paired, with the other request's id and host: no answer.
-        let mut cross = routes_answer(&plain, ordinary.clone()).unwrap();
-        cross.re = opted.id().into();
-        assert!(!cross.answers(&opted));
-        let mut cross = workspace_routes_answer(&opted, with_workspace.clone()).unwrap();
-        cross.re = plain.id().into();
-        assert!(!cross.answers(&plain));
-        // Empty lists too.
-        let mut cross = routes_answer(&plain, vec![]).unwrap();
-        cross.re = opted.id().into();
-        assert!(!cross.answers(&opted));
-        let mut cross = workspace_routes_answer(&opted, vec![]).unwrap();
-        cross.re = plain.id().into();
-        assert!(!cross.answers(&plain));
-        // One session in two workspaces across routes: no result, whatever
-        // was asked.
-        let split = vec![
-            workspace_route("backend", vec![workspace_session(SES_A, GEN_A, WS_ONE)]),
-            workspace_route("frontend", vec![workspace_session(SES_A, GEN_A, WS_TWO)]),
-        ];
-        let named = workspace_host_routes(Some((SES_A, GEN_A)));
-        assert!(workspace_routes_answer(&opted, split.clone()).is_err());
-        assert!(workspace_routes_answer(&named, split.clone()).is_err());
-        // In the same workspace under both: it reads and answers.
-        let mut same = split;
-        same[1].sessions[0].workspace_id = WS_ONE.into();
-        assert!(
-            workspace_routes_answer(&named, same.clone())
-                .unwrap()
-                .answers(&named)
-        );
-        assert!(
-            workspace_routes_answer(&opted, same)
-                .unwrap()
-                .answers(&opted)
-        );
-        // One session: listed at the asked process generation, or no answer.
-        let one = workspace_host_routes(Some((SES_A, GEN_A)));
-        assert!(
-            workspace_routes_answer(&one, with_workspace.clone())
-                .unwrap()
-                .answers(&one)
-        );
-        assert!(workspace_routes_answer(&one, vec![]).unwrap().answers(&one));
-        let other = workspace_host_routes(Some((SES_A, GEN_B)));
-        assert!(
-            !workspace_routes_answer(&other, with_workspace.clone())
-                .unwrap()
-                .answers(&other)
-        );
-        let b = workspace_host_routes(Some((SES_B, GEN_B)));
-        assert!(
-            !workspace_routes_answer(&b, with_workspace.clone())
-                .unwrap()
-                .answers(&b)
-        );
-        // No other request is answered by it.
-        let profiles = Request::Profiles {
-            v: 1,
-            id: opted.id().to_owned(),
-            host: reply_host(),
-        };
-        assert!(
-            !workspace_routes_answer(&opted, with_workspace)
-                .unwrap()
-                .answers(&profiles)
-        );
-    }
-
-    /// The host's builder sorts the routes and their sessions and refuses
-    /// what no reader takes.
-    #[test]
-    fn the_workspace_routes_builder_sorts_and_refuses_what_no_reader_takes() {
-        let built = workspace_routes_result(vec![
-            workspace_route("frontend", vec![]),
-            workspace_route(
-                "backend",
-                vec![
-                    workspace_session(SES_B, GEN_B, WS_TWO),
-                    workspace_session(SES_A, GEN_A, WS_ONE),
-                ],
-            ),
-        ])
-        .unwrap();
-        let ResultBody::WorkspaceRoutes { routes } = &built else {
-            panic!("workspace_routes")
-        };
-        assert_eq!(routes[0].id, "backend");
-        assert_eq!(
-            routes[0].sessions,
-            [
-                workspace_session(SES_A, GEN_A, WS_ONE),
-                workspace_session(SES_B, GEN_B, WS_TWO)
-            ]
-        );
-        let request = workspace_host_routes(None);
-        let ResultBody::WorkspaceRoutes { routes } = built else {
-            unreachable!()
-        };
-        assert!(
-            workspace_routes_answer(&request, routes)
-                .unwrap()
-                .answers(&request)
-        );
-        for bad in [
-            vec![workspace_route("a", vec![]), workspace_route("a", vec![])],
-            vec![workspace_route(
-                "a",
-                vec![
-                    workspace_session(SES_A, GEN_A, WS_ONE),
-                    workspace_session(SES_A, GEN_B, WS_ONE),
-                ],
-            )],
-            vec![workspace_route(
-                "a",
-                vec![workspace_session(SES_A, GEN_A, "ws-1")],
-            )],
-            (0..=MAX_ROUTES)
-                .map(|i| workspace_route(&format!("r{i:03}"), vec![]))
-                .collect(),
-        ] {
-            assert_eq!(
-                workspace_routes_result(bad),
-                Err("invalid host work result")
-            );
-        }
-    }
-
-    /// The ordinary form is unchanged: byte-exact requests and results of
-    /// the published reader's vectors (`atem-client-sdk-23faea080378`,
-    /// `requests-v1.json` at 23faea08) read and serialize back to the same
-    /// bytes (the requests in their canonical JSON, the results as
-    /// written), and no `workspace_routes` result answers those requests.
-    #[test]
-    fn the_ordinary_routes_form_keeps_its_published_bytes() {
-        const REQUESTS: [&str; 2] = [
-            r#"{"data":{"host":{"account_id":"account","atem_device_id":"host","host_trust_gen":1},"id":"11111111-1111-4111-8111-111111111111","op":"host_routes","v":1},"type":"session"}"#,
-            r#"{"data":{"host":{"account_id":"account","atem_device_id":"host","host_trust_gen":1},"id":"11111111-1111-4111-8111-111111111111","op":"host_routes","process_gen":"66666666-6666-4666-8666-666666666666","session_id":"ses-aaaaaaaaaaaa","v":1},"type":"session"}"#,
-        ];
-        const RESULTS: [&str; 3] = [
-            r#"{"v":1,"op":"host_work_result","id":"33333333-3333-4333-8333-333333333333","re":"11111111-1111-4111-8111-111111111111","host":{"account_id":"account","atem_device_id":"host","host_trust_gen":1},"attachment_gen":"44444444-4444-4444-8444-444444444444","channel_id":"channel-1","result":{"kind":"routes","routes":[]}}"#,
-            r#"{"v":1,"op":"host_work_result","id":"33333333-3333-4333-8333-333333333333","re":"11111111-1111-4111-8111-111111111111","host":{"account_id":"account","atem_device_id":"host","host_trust_gen":1},"attachment_gen":"44444444-4444-4444-8444-444444444444","channel_id":"channel-1","result":{"kind":"routes","routes":[{"id":"backend","revision":1,"profile_id":"backend","label":"Backend Claude","sessions":[{"session_id":"ses-aaaaaaaaaaaa","process_gen":"66666666-6666-4666-8666-666666666666"},{"session_id":"ses-bbbbbbbbbbbb","process_gen":"77777777-7777-4777-8777-777777777777"}]},{"id":"frontend","revision":1,"profile_id":"backend","label":"Backend Claude","sessions":[]}]}}"#,
-            "{\"v\":1,\"op\":\"host_work_result\",\"id\":\"33333333-3333-4333-8333-333333333333\",\"re\":\"11111111-1111-4111-8111-111111111111\",\"host\":{\"account_id\":\"account\",\"atem_device_id\":\"host\",\"host_trust_gen\":1},\"attachment_gen\":\"44444444-4444-4444-8444-444444444444\",\"channel_id\":\"channel-1\",\"result\":{\"kind\":\"routes\",\"routes\":[{\"id\":\"backend\",\"revision\":1,\"profile_id\":\"backend\",\"label\":\"Back\u{200b}end\",\"sessions\":[]}]}}",
-        ];
-        let requests: Vec<Request> = REQUESTS
-            .iter()
-            .map(|text| {
-                let request = Request::decode(text.as_bytes()).unwrap();
-                assert!(!request.asks_workspace_routes());
-                assert_eq!(
-                    crate::canonical::jcs(&request.to_json()).unwrap(),
-                    *text,
-                    "the request's bytes"
-                );
-                request
-            })
-            .collect();
-        for text in RESULTS {
-            let value: Value = serde_json::from_str(text).unwrap();
-            let response = Response::from_data(&value).unwrap();
-            assert_eq!(serde_json::to_string(&response).unwrap(), text);
-            assert!(response.answers(&requests[0]), "{text}");
-            // The workspace form of the same request isn't answered by it.
-            let Request::HostRoutes { v, id, host, .. } = requests[0].clone() else {
-                unreachable!()
-            };
-            let opted = Request::HostRoutes {
-                v,
-                id,
-                host,
-                session_id: None,
-                process_gen: None,
-                include_workspace: Some(true),
-            };
-            assert!(!response.answers(&opted), "{text}");
-        }
-        // No `workspace_routes` result answers the published requests.
-        for request in &requests {
-            let ResultBody::Routes { routes } =
-                Response::from_data(&serde_json::from_str(RESULTS[1]).unwrap())
-                    .unwrap()
-                    .result
-            else {
-                unreachable!()
-            };
-            let with_workspace: Vec<WorkspaceRouteInfo> = routes
-                .into_iter()
-                .map(|r| WorkspaceRouteInfo {
-                    id: r.id,
-                    revision: r.revision,
-                    profile_id: r.profile_id,
-                    label: r.label,
-                    sessions: r
-                        .sessions
-                        .into_iter()
-                        .map(|s| workspace_session(&s.session_id, &s.process_gen, WS_ONE))
-                        .collect(),
-                })
-                .collect();
-            let response = workspace_routes_answer(request, with_workspace).unwrap();
-            assert!(!response.answers(request));
-            let response = workspace_routes_answer(request, vec![]).unwrap();
-            assert!(!response.answers(request));
-        }
-    }
 
     // ---------------------------------------------------- agent workspaces
 
@@ -5055,6 +2326,7 @@ mod tests {
             workspace,
             auth: None,
             model: None,
+            project_id: None,
         }
     }
 
@@ -5650,98 +2922,6 @@ mod tests {
         }
     }
 
-    // ── Results at the turn's end (`host.turn_results`, designs/task-results.md
-    // §1.2; agreed with Astation, #120 7689758065) ──
-
-    const TASK: &str = "22222222-2222-4222-8222-222222222222";
-    const SELECTOR_TASK: &str = "80160896-4fcd-5e6e-adac-98bac5497321";
-
-    fn work_query(task_id: &str) -> Request {
-        Request::from_data(&json!({
-            "v": 1, "id": super::super::new_id(), "host": reply_host(),
-            "op": "work_query", "task_id": task_id,
-        }))
-        .unwrap()
-    }
-
-    fn completed(task_id: &str, result: ContextSnapshot) -> WorkStatus {
-        WorkStatus {
-            result: Some(result),
-            ..work_status(task_id, WorkState::Completed)
-        }
-    }
-
-    /// A `result` snapshot with exactly `text`, its own digest, version 1
-    /// and the task's own id: what [`ContextSnapshot::naming_reply`] makes
-    /// when `text` is its canonical naming, else some other snapshot.
-    fn result_snapshot(task_id: &str, text: &str) -> ContextSnapshot {
-        ContextSnapshot {
-            kind: ContextKind::Result,
-            id: format!("result:{}", result_id(task_id)),
-            version: 1,
-            digest: digest(text.as_bytes()),
-            text: text.into(),
-        }
-    }
-
-    #[test]
-    fn the_turn_results_constants() {
-        assert_eq!(TURN_RESULTS_FEATURE, "host.turn_results");
-        assert_eq!(DIRECT_ROUTE, "direct");
-        assert_eq!(DIRECT_ROUTE_REVISION, 1);
-        assert_eq!(DIRECT_ROUTE_PROFILE_ID, "direct");
-        assert_eq!(DIRECT_ROUTE_LABEL, "Any session");
-        // A feature of no op: no request is gated on it.
-        let host = reply_host();
-        for op in ["work_query", "work_cancel", "reply_query"] {
-            let request = Request::from_data(&json!({
-                "v": 1, "id": super::super::new_id(), "host": host,
-                "op": op, "task_id": TASK,
-            }))
-            .unwrap();
-            assert_ne!(request.feature(), TURN_RESULTS_FEATURE, "{op}");
-        }
-    }
-
-    /// The contract texts of a task's status as its turn ends
-    /// (`requests-v1.json`'s `turn_end_details`, designs/task-results.md
-    /// §1.4, §1.12): each is a status this reader takes in its state and
-    /// answers its task's `work_query` with (a `completed` one carrying the
-    /// result naming its task's own reply, without the reply's digest where
-    /// `reply_query` answers `null`), within a detail's bound.
-    #[test]
-    fn the_turn_end_details_read_as_statuses() {
-        let fixtures: Value = serde_json::from_str(include_str!(
-            "../../../../designs/protocol/fixtures/host-work/requests-v1.json"
-        ))
-        .unwrap();
-        let cases = fixtures["turn_end_details"].as_array().unwrap();
-        assert_eq!(cases.len(), 6);
-        let reply = digest(b"the reply");
-        for case in cases {
-            let state: WorkState = serde_json::from_value(case["state"].clone()).unwrap();
-            let detail = case["detail"].as_str().unwrap();
-            let null_reply = case.get("reply").is_some_and(Value::is_null);
-            assert!(detail.len() <= MAX_DETAIL_BYTES, "{case}");
-            let mut status = WorkStatus {
-                detail: detail.into(),
-                ..work_status(TASK, state)
-            };
-            if state == WorkState::Completed {
-                let named = (!null_reply).then_some(reply.as_str());
-                status.result = Some(ContextSnapshot::naming_reply(TASK, named));
-            } else {
-                assert!(!null_reply, "{case}");
-            }
-            assert!(status.valid(), "{case}");
-            let query = work_query(TASK);
-            assert!(
-                work_answer(&query, status).unwrap().answers(&query),
-                "{case}"
-            );
-        }
-    }
-
     /// The contract texts of a `work_interrupt` refused for its `rollback`
     /// part (`requests-v1.json`'s `rollback_refusals`, host-work-v1 §11.2;
     /// agreed with Astation, #120 7808168877): each case's verdict is
@@ -5756,13 +2936,12 @@ mod tests {
             "a rollback task can't be rolled back"
         );
         assert_eq!(ALREADY_ROLLED_BACK, "the task already has a rollback task");
-        assert_eq!(ROLLBACK_HOSTING_PAUSED, "hosting is paused");
         let fixtures: Value = serde_json::from_str(include_str!(
             "../../../../designs/protocol/fixtures/host-work/requests-v1.json"
         ))
         .unwrap();
         let cases = fixtures["rollback_refusals"].as_array().unwrap();
-        assert_eq!(cases.len(), 11);
+        assert_eq!(cases.len(), 9);
         let detail_of = |name: &str| {
             cases.iter().find(|c| c["name"] == name).unwrap()["detail"]
                 .as_str()
@@ -5776,10 +2955,6 @@ mod tests {
         assert_eq!(
             detail_of("already_rolled_back"),
             rollback_refusal(ALREADY_ROLLED_BACK)
-        );
-        assert_eq!(
-            detail_of("hosting_paused"),
-            rollback_refusal(ROLLBACK_HOSTING_PAUSED)
         );
         for case in cases {
             let detail = case["detail"].as_str().unwrap();
@@ -5799,259 +2974,9 @@ mod tests {
             assert!(!detail.chars().any(char::is_control), "{case}");
         }
         // Every reason the host gives reads as a rollback refusal.
-        for why in [
-            ROLLBACK_OF_A_ROLLBACK,
-            ALREADY_ROLLED_BACK,
-            ROLLBACK_HOSTING_PAUSED,
-            "forbidden",
-        ] {
+        for why in [ROLLBACK_OF_A_ROLLBACK, ALREADY_ROLLED_BACK, "forbidden"] {
             assert!(rollback_refused(&rollback_refusal(why)), "{why}");
             assert!(!rollback_refused(why), "{why}");
         }
-    }
-
-    /// The contract texts of a delegated task's wait at the host's start
-    /// check (`requests-v1.json`'s `wait_details`, designs/offline-tasks.md
-    /// §3.7, §7.3: `waiting for the Station's mailbox` and the
-    /// `revocations not yet checked` it gives way to): each is a `blocked`
-    /// status this reader takes and answers its task's `work_query` with,
-    /// within a detail's bound.
-    #[test]
-    fn the_wait_details_read_as_statuses() {
-        let fixtures: Value = serde_json::from_str(include_str!(
-            "../../../../designs/protocol/fixtures/host-work/requests-v1.json"
-        ))
-        .unwrap();
-        let cases = fixtures["wait_details"].as_array().unwrap();
-        assert_eq!(cases.len(), 5);
-        for case in cases {
-            let state: WorkState = serde_json::from_value(case["state"].clone()).unwrap();
-            assert_eq!(state, WorkState::Blocked, "{case}");
-            let detail = case["detail"].as_str().unwrap();
-            assert!(detail.len() <= MAX_DETAIL_BYTES, "{case}");
-            let status = WorkStatus {
-                detail: detail.into(),
-                ..work_status(TASK, state)
-            };
-            assert!(status.valid(), "{case}");
-            let query = work_query(TASK);
-            assert!(
-                work_answer(&query, status).unwrap().answers(&query),
-                "{case}"
-            );
-        }
-    }
-
-    /// The implied route (task-results §2.2) is a route as any reader
-    /// already takes it: `host_routes` lists it in a `routes` result, which
-    /// answers the request, the one session asked included.
-    #[test]
-    fn the_direct_route_reads_as_any_route() {
-        let direct = RouteInfo {
-            id: DIRECT_ROUTE.into(),
-            revision: DIRECT_ROUTE_REVISION,
-            profile_id: DIRECT_ROUTE_PROFILE_ID.into(),
-            label: DIRECT_ROUTE_LABEL.into(),
-            sessions: vec![session(SES_A, GEN_A), session(SES_B, GEN_B)],
-        };
-        assert!(direct.valid());
-        let built = routes_result(vec![direct.clone()]).unwrap();
-        assert_eq!(
-            serde_json::to_value(&built).unwrap()["routes"][0],
-            json!({"id": "direct", "revision": 1, "profile_id": "direct",
-                "label": "Any session", "sessions": [
-                    {"session_id": SES_A, "process_gen": GEN_A},
-                    {"session_id": SES_B, "process_gen": GEN_B}]})
-        );
-        for request in [host_routes(None), host_routes(Some((SES_A, GEN_A)))] {
-            let answer = routes_answer(&request, vec![direct.clone()]).unwrap();
-            assert!(answer.answers(&request));
-        }
-    }
-
-    /// A `completed` status's `result` may be the snapshot naming the
-    /// task's own reply, with the reply's digest or without one (completed
-    /// without an answer), for a task the request named: a UUID v4, or a
-    /// host sender's selector task (its UUID v5) the owner asks about. It
-    /// answers the `work_query` of its task. A `memory` or `vault` result
-    /// still reads.
-    #[test]
-    fn a_completed_status_takes_the_snapshot_naming_its_own_reply() {
-        let reply = digest(b"Done: /v2/orders is live");
-        for task in [TASK, SELECTOR_TASK] {
-            for named in [Some(reply.as_str()), None] {
-                let result = ContextSnapshot::naming_reply(task, named);
-                let status = completed(task, result.clone());
-                assert!(status.valid(), "{task} {named:?}");
-                let query = work_query(task);
-                let answer = work_answer(&query, status.clone()).unwrap();
-                assert!(answer.answers(&query), "{task} {named:?}");
-                // It reads as written, and goes on as written.
-                let ResultBody::Work { work } = &answer.result else {
-                    panic!("a work result")
-                };
-                assert_eq!(work.result.as_ref(), Some(&result));
-                assert_eq!(
-                    serde_json::to_value(work).unwrap()["result"]["kind"],
-                    "result"
-                );
-                // Another task's query isn't answered by it.
-                assert!(!answer.answers(&work_query(&super::super::new_id())));
-            }
-        }
-        assert_eq!(
-            ContextSnapshot::naming_reply(TASK, Some(&reply)).text,
-            format!(
-                r#"{{"digest":"{reply}","result_id":"{}","task_id":"{TASK}"}}"#,
-                result_id(TASK)
-            )
-        );
-        assert!(completed(TASK, done_snapshot()).valid());
-    }
-
-    /// Any other `result` snapshot stays refused, as does the naming one
-    /// anywhere but on a `completed` status.
-    #[test]
-    fn a_completed_status_refuses_any_other_result_snapshot() {
-        let other = "33333333-3333-4333-8333-333333333333";
-        let reply = digest(b"Done: /v2/orders is live");
-        let rid = result_id(TASK);
-        let naming = ContextSnapshot::naming_reply(TASK, Some(&reply));
-        let refused: Vec<(&str, ContextSnapshot)> = vec![
-            (
-                "another task's reply named",
-                ContextSnapshot::naming_reply(other, Some(&reply)),
-            ),
-            (
-                "another task's naming under this task's id",
-                ContextSnapshot {
-                    id: naming.id.clone(),
-                    ..ContextSnapshot::naming_reply(other, Some(&reply))
-                },
-            ),
-            (
-                "a copy of the reply",
-                result_snapshot(TASK, "Done: /v2/orders is live"),
-            ),
-            (
-                "not canonical",
-                result_snapshot(
-                    TASK,
-                    &format!(r#"{{"task_id":"{TASK}","result_id":"{rid}","digest":"{reply}"}}"#),
-                ),
-            ),
-            (
-                "an extra member",
-                result_snapshot(
-                    TASK,
-                    &format!(
-                        r#"{{"digest":"{reply}","result_id":"{rid}","state":"submitted","task_id":"{TASK}"}}"#
-                    ),
-                ),
-            ),
-            (
-                "a digest not lowercase hex",
-                result_snapshot(
-                    TASK,
-                    &format!(
-                        r#"{{"digest":"{}","result_id":"{rid}","task_id":"{TASK}"}}"#,
-                        reply.to_uppercase()
-                    ),
-                ),
-            ),
-            (
-                "a null digest",
-                result_snapshot(
-                    TASK,
-                    &format!(r#"{{"digest":null,"result_id":"{rid}","task_id":"{TASK}"}}"#),
-                ),
-            ),
-            (
-                "another result_id",
-                result_snapshot(
-                    TASK,
-                    &format!(
-                        r#"{{"digest":"{reply}","result_id":"{}","task_id":"{TASK}"}}"#,
-                        result_id(other)
-                    ),
-                ),
-            ),
-            (
-                "the task id as the snapshot's id",
-                ContextSnapshot {
-                    id: format!("result:{TASK}"),
-                    ..naming.clone()
-                },
-            ),
-            (
-                "another version",
-                ContextSnapshot {
-                    version: 2,
-                    ..naming.clone()
-                },
-            ),
-            (
-                "a digest that isn't the text's",
-                ContextSnapshot {
-                    digest: reply.clone(),
-                    ..naming.clone()
-                },
-            ),
-            (
-                "a result-kind snapshot with the naming text under another id",
-                ContextSnapshot {
-                    id: "v-notes:entry".into(),
-                    ..naming.clone()
-                },
-            ),
-        ];
-        for (what, result) in refused {
-            assert!(!result.names_reply_of(TASK), "{what}");
-            let status = completed(TASK, result);
-            assert!(!status.valid(), "{what}");
-            assert!(work_answer(&work_query(TASK), status).is_err(), "{what}");
-        }
-        // The naming snapshot only on a `completed` status; a `completed`
-        // status only with a result.
-        for state in [
-            WorkState::Submitted,
-            WorkState::AwaitingResult,
-            WorkState::Failed,
-            WorkState::Expired,
-        ] {
-            let status = WorkStatus {
-                result: Some(naming.clone()),
-                ..work_status(TASK, state)
-            };
-            assert!(!status.valid(), "{state:?}");
-        }
-        assert!(!work_status(TASK, WorkState::Completed).valid());
-    }
-
-    /// Requests don't change: `work_complete` and `work_resolve{done}`
-    /// still carry a `memory` or `vault` snapshot only, so a status naming
-    /// the task's reply never answers a `work_complete` (the host answers
-    /// one of a task completed at its turn's end `request_id_reused`).
-    #[test]
-    fn a_work_complete_is_answered_only_by_its_own_result() {
-        let naming = ContextSnapshot::naming_reply(TASK, Some(&digest(b"reply")));
-        let complete = |result: &ContextSnapshot| {
-            Request::from_data(&json!({
-                "v": 1, "id": super::super::new_id(), "host": reply_host(),
-                "op": "work_complete", "task_id": TASK, "result": result,
-            }))
-        };
-        assert!(complete(&naming).is_err());
-        let resolve = Request::from_data(&json!({
-            "v": 1, "id": super::super::new_id(), "host": reply_host(),
-            "op": "work_resolve", "task_id": TASK,
-            "resolution": {"kind": "done", "result": naming},
-        }));
-        assert!(resolve.is_err());
-        let request = complete(&done_snapshot()).unwrap();
-        let answer = work_answer(&request, completed(TASK, naming)).unwrap();
-        assert!(!answer.answers(&request));
-        let answer = work_answer(&request, completed(TASK, done_snapshot())).unwrap();
-        assert!(answer.answers(&request));
     }
 }

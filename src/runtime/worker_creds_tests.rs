@@ -471,19 +471,11 @@ fn codex_gets_the_token_and_no_key_or_endpoint() {
 #[test]
 fn an_http_upstream_is_allowed_only_for_a_loopback_fake() {
     use crate::runtime::key_proxy::Api;
-    assert!(
-        proxy_limits(
-            Api::Anthropic,
-            &WireCredential {
-                upstream: "http://127.0.0.1:9".into(),
-                ..credential(KEY)
-            }
-        )
-        .allow_http_loopback
-    );
-    assert!(!proxy_limits(Api::Anthropic, &credential(KEY)).allow_http_loopback);
+    let own = credential(KEY).upstream;
+    assert!(proxy_limits(Api::Anthropic, "http://127.0.0.1:9").allow_http_loopback);
+    assert!(!proxy_limits(Api::Anthropic, &own).allow_http_loopback);
     // Codex's proxy: OpenAI's paths.
-    let codex = proxy_limits(Api::OpenAi, &credential(KEY));
+    let codex = proxy_limits(Api::OpenAi, &own);
     assert_eq!(codex.api, Api::OpenAi);
     assert_eq!(
         codex.allowed_paths,
@@ -498,7 +490,10 @@ async fn the_proxy_answers_a_dropped_credential_with_its_code() {
     let source = CredSource::new(credential(KEY));
     let proxy = crate::runtime::key_proxy::start(
         source.clone(),
-        proxy_limits(crate::runtime::key_proxy::Api::Anthropic, &credential(KEY)),
+        proxy_limits(
+            crate::runtime::key_proxy::Api::Anthropic,
+            &credential(KEY).upstream,
+        ),
     )
     .await
     .unwrap();
@@ -543,7 +538,7 @@ async fn codex_s_proxy_answers_a_dropped_credential_in_openai_s_shape() {
     let source = CredSource::new(openai.clone());
     let proxy = crate::runtime::key_proxy::start(
         source.clone(),
-        proxy_limits(crate::runtime::key_proxy::Api::OpenAi, &openai),
+        proxy_limits(crate::runtime::key_proxy::Api::OpenAi, &openai.upstream),
     )
     .await
     .unwrap();

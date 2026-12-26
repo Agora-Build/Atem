@@ -11,13 +11,14 @@ use crate::runtime::delegated::mailbox_store::{
     pending_expiry_in, prune_in, read_in, rejudge_in, rewind_if_room_in,
 };
 use crate::runtime::delegated::sync::HostIdentity;
+use crate::runtime::host_work::Store;
 use crate::session_protocol::membership::r9log::{TestLog, auth, secret};
 use atem_client::host_mail::mailbox::MailboxSyncResult;
 use atem_client::host_mail::native::reason;
 use atem_client::host_mail::{NativeFields, NativePlain, native_seal_info, seal_native_envelope};
 use atem_client::membership::Head;
 use atem_client::session::host_work::{HostTarget, WorkTask};
-use atem_client::session::wire::Target;
+use atem_client::session::items::{Aim, Target};
 use atem_client::{KeyId, KeyProvider, PublicKey, SignedObject, SoftwareKeys};
 
 const MAILBOX: &str = "4c1b8a2e-7d3f-4e6a-9b5c-1d2e3f4a5b6c";
@@ -137,21 +138,21 @@ impl Phone {
             task: WorkTask {
                 task_id: uuid(),
                 workflow_id: uuid(),
-                target: Target {
-                    account_id: host.account_id.clone(),
-                    atem_device_id: host.atem_device_id.clone(),
-                    host_trust_gen: host.host_trust_gen,
-                    session_id: "ses-ab23cd45ef67".into(),
-                    process_gen: "1c2d3e4f-5a6b-4c7d-8e9f-0a1b2c3d4e5f".into(),
-                },
+                target: Target::new(
+                    host.clone(),
+                    Aim::Session {
+                        session_id: "ses-ab23cd45ef67".into(),
+                        process_gen: "1c2d3e4f-5a6b-4c7d-8e9f-0a1b2c3d4e5f".into(),
+                    },
+                )
+                .unwrap(),
                 expires_at: fields.expires_at,
                 prompt: prompt.into(),
                 context: vec![],
                 attachments: vec![],
+                mark: None,
             },
             host,
-            route_id: "direct".into(),
-            route_revision: 1,
         }
     }
 
@@ -201,8 +202,6 @@ impl Box {
     fn new() -> Box {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
-        prepare(&store).unwrap();
-        mailbox_store::prepare(&store).unwrap();
         Box {
             _dir: dir,
             store,
@@ -263,20 +262,14 @@ fn decided(commit: Commit) -> Decision {
     }
 }
 
-/// §3.2: the native mailbox's tables are its own: made only by its
-/// `prepare` (`native_mailbox_*`, never host senders' `mailbox_*`), its
+/// §3.2: the native mailbox's tables are its own (`native_mailbox_*`,
+/// never host senders' `mailbox_*`), its
 /// cursor bound to the host's identity and moved only from its own cursor
 /// (rule 4), apart from host senders' cursor in the same store.
 #[test]
 fn the_native_mailbox_has_tables_of_its_own() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).unwrap();
-    assert!(!made_in(&store));
-    prepare(&store).unwrap();
-    assert!(made_in(&store));
-    assert!(!mailbox_store::made_in(&store), "no host senders' table");
-    prepare(&store).unwrap();
-    mailbox_store::prepare(&store).unwrap();
     let phone = Phone::new();
     let identity = phone.identity();
     let page = |after, through| MailboxSyncResult {
@@ -441,12 +434,16 @@ fn each_native_verdict_has_its_row() {
         created_at: now_ms() - 1_000,
         expires_at: now_ms() + HOUR,
         signed_at_head: phone.log.log.head(),
+        item: Some(atem_client::host_mail::MailItem {
+            kind: atem_client::session::items::Kind::Task,
+            project_id: uuid(),
+        }),
     };
     let envelope = atem_client::host_mail::seal_envelope(
         &host,
         &KeyId::new("host"),
         &mail,
-        &atem_client::host_mail::EnvelopePlain::Cancel { task_id: uuid() },
+        &atem_client::host_mail::EnvelopePlain::Cancel { id: uuid() },
         &phone.enc_pub,
     )
     .unwrap();
@@ -652,7 +649,7 @@ fn a_full_native_inbox_leaves_the_object_on_the_station_until_room_frees() {
     let third = phone.cancel();
     assert_eq!(
         decided(b.put_with(&phone, &cx, &third.to_json())),
-        Decision::Skipped
+        Decision::Skipped { stop: true }
     );
     let observed = read_in(&b.store, NATIVE, &phone.identity()).unwrap();
     assert!(observed.skipped && observed.skipped_inbox);
@@ -724,7 +721,7 @@ fn native_resets_dones_and_pruning() {
 
 /// §3.4 with a full inbox (review M5): a refused task a closed record is
 /// made of needs its inbox row, so with no room it is left on the Station
-/// (no row, no claim, no refusal, no done) and holds the native part; once
+/// (no row, no claim, no refusal, no done), holding no gate; once
 /// room frees the re-read keeps it as a `closed` row, claimed.
 #[test]
 fn a_refused_task_with_no_room_is_left_on_the_station() {
@@ -742,13 +739,13 @@ fn a_refused_task_with_no_room_is_left_on_the_station() {
     let raw = phone.seal_raw(&fields, &phone.task_plain(&fields, "").to_bytes().unwrap());
     assert_eq!(
         decided(b.put_with(&phone, &cx, &raw.to_json())),
-        Decision::Skipped
+        Decision::Skipped { stop: false }
     );
     assert_eq!(b.count("native_mailbox_claims"), 1, "unclaimed");
     assert_eq!(b.count("native_mailbox_refused"), 0);
     assert_eq!(b.owed(&phone), [1]);
     let observed = read_in(&b.store, NATIVE, &phone.identity()).unwrap();
-    assert!(observed.skipped && observed.skipped_inbox);
+    assert!(observed.skipped && !observed.skipped_inbox);
     // Admission takes the cancel: the rewind, then the re-read.
     b.store
         .db
@@ -949,7 +946,6 @@ fn admissions_rows_and_early_stops() {
     use rusqlite::params;
     let b = Box::new();
     let db = &b.store.db;
-    assert!(stops_made(db).unwrap());
     let insert = |kind: &str, plain: &[u8]| {
         db.execute(
             "INSERT INTO native_mailbox_inbox(device_id, object_id, kind, plain, object_hash,

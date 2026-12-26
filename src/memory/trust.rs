@@ -20,7 +20,6 @@ pub struct AstationTrust {
     pub data_account: String,
     pub sign_gen: u64,
     pub astation_sign_pub: String,
-    pub astation_enc_pub: String,
     pub recovery_sign_pub: String,
     pub device_pub: String,
     pub device_sign_pub: String,
@@ -38,9 +37,8 @@ pub struct TrustStore {
     version: u8,
     /// The home Astation: the one this device's current keys were verified
     /// with (every pairing's verification draws fresh keys and makes the
-    /// Astation it pairs with the home: the custody plan's row 12). Kept at
-    /// unlock custody's cutover (plan ruling O13): `atem cred unlock` and
-    /// the plain-file seal name it.
+    /// Astation it pairs with the home). `atem cred unlock` and the
+    /// plain-file seal name it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     home_astation: Option<String>,
     /// The paired Astation answered an unlock with "denied and revoked":
@@ -51,7 +49,7 @@ pub struct TrustStore {
     /// The accounts the verifications `forget_retired_keys` forgot named
     /// (unlock custody's fresh keys, plan row 12): until the new
     /// verification is saved, a re-pair of one of them keeps its remembered
-    /// project names (row 12's re-review, M6), across a crash too.
+    /// repo names (row 12's re-review, M6), across a crash too.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     retired_accounts: BTreeSet<String>,
     #[serde(default)]
@@ -93,8 +91,17 @@ pub struct RevokedBy {
 
 /// Holds `cred/state.lock` (see `TrustStore::lock`) until dropped.
 pub struct TrustLock {
-    #[cfg(unix)]
-    _file: std::fs::File,
+    file: std::fs::File,
+}
+
+/// Let go at once: a process this one is starting has a copy of the file until
+/// its exec, and closing ours alone would leave it locked till then, for
+/// [`TrustStore::try_lock`] to find.
+impl Drop for TrustLock {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+        unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+    }
 }
 
 fn store_version() -> u8 {
@@ -133,43 +140,50 @@ impl TrustStore {
     /// changes. Never call the cred agent while holding it (the agent takes it
     /// too).
     pub fn lock(path: &Path) -> Result<TrustLock> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            use std::os::unix::io::AsRawFd;
-            let lock_path = Self::lock_path(path);
-            if let Some(dir) = lock_path.parent() {
-                crate::paths::create_private_dir(dir)?;
+        let lock = Self::take_lock(path, true)?;
+        Ok(lock.expect("waited for"))
+    }
+
+    /// [`TrustStore::lock`] without waiting: none while another holds it.
+    pub fn try_lock(path: &Path) -> Result<Option<TrustLock>> {
+        Self::take_lock(path, false)
+    }
+
+    fn take_lock(path: &Path, wait: bool) -> Result<Option<TrustLock>> {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+        let lock_path = Self::lock_path(path);
+        if let Some(dir) = lock_path.parent() {
+            crate::paths::create_private_dir(dir)?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&lock_path)
+            .with_context(|| {
+                format!(
+                    "could not open {} (a symlink there is refused)",
+                    lock_path.display()
+                )
+            })?;
+        let op = if wait { 0 } else { libc::LOCK_NB };
+        loop {
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | op) } == 0 {
+                return Ok(Some(TrustLock { file }));
             }
-            let file = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(&lock_path)
-                .with_context(|| {
-                    format!(
-                        "could not open {} (a symlink there is refused)",
-                        lock_path.display()
-                    )
-                })?;
-            loop {
-                if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
-                    return Ok(TrustLock { _file: file });
-                }
-                let error = std::io::Error::last_os_error();
-                if error.kind() != std::io::ErrorKind::Interrupted {
+            let error = std::io::Error::last_os_error();
+            match error.kind() {
+                std::io::ErrorKind::Interrupted => {}
+                std::io::ErrorKind::WouldBlock => return Ok(None),
+                _ => {
                     return Err(
                         anyhow!(error).context(format!("could not lock {}", lock_path.display()))
                     );
                 }
             }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = path;
-            Ok(TrustLock {})
         }
     }
 
@@ -247,12 +261,6 @@ impl TrustStore {
         self.keys = None;
     }
 
-    /// No custody state (tests: a host paired before the cutover).
-    #[cfg(test)]
-    pub(crate) fn clear_custody_for_test(&mut self) {
-        self.custody = None;
-    }
-
     /// A new storage key id from `next` that is neither `current` nor one
     /// of `avoid` (the kids custody's records name, `custody::recorded_kids`,
     /// and the sealed files' on disk), drawing at most [`MAX_KID_DRAWS`]
@@ -314,17 +322,6 @@ impl TrustStore {
         self.retired_accounts.clear();
     }
 
-    /// The home Astation, or, for a step-1 store whose home was never set,
-    /// the first verified Astation by id (used once, to migrate a plain
-    /// `device_keys`). A home that is set but no longer verified gives
-    /// `None`: fail closed rather than seal under another Astation's pins.
-    pub fn home_or_first_verified(&self) -> Option<String> {
-        match &self.home_astation {
-            Some(_) => self.home().map(str::to_string),
-            None => self.astations.keys().min().cloned(),
-        }
-    }
-
     pub fn set_pending(
         &mut self,
         astation_id: &str,
@@ -341,7 +338,6 @@ impl TrustStore {
                 data_account: String::new(),
                 sign_gen: 0,
                 astation_sign_pub: STANDARD.encode(&astation.sign_pub),
-                astation_enc_pub: STANDARD.encode(astation.enc_pub),
                 recovery_sign_pub: STANDARD.encode(astation.recovery_sign_pub),
                 device_pub: STANDARD.encode(keys.device_pub()),
                 device_sign_pub: STANDARD.encode(keys.device_sign_pub()),
@@ -399,12 +395,12 @@ impl TrustStore {
             return format!(
                 "Verified: revoked by Astation {} ({}); run 'atem unpair', then 'atem pair', to set this device up again",
                 revoked.astation_id,
-                crate::config::format_unix_timestamp_hhmm_pub(revoked.at)
+                crate::config::format_unix_timestamp_hhmm(revoked.at)
             );
         }
         match self.verified(astation_id) {
             Some(trust) => format!("Verified: yes  (safety code {})", trust.safety_code),
-            None => "Verified: no  (run 'atem pair verify' to verify this device)".to_string(),
+            None => "Verified: no  (run 'atem pair' to verify this device)".to_string(),
         }
     }
 }
@@ -412,6 +408,20 @@ impl TrustStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whether the lock is held is asked without waiting, and one let go is
+    /// free at once, a copy of its file still open (a process being started
+    /// has one).
+    #[test]
+    fn a_lock_let_go_is_free_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = crate::paths::CredPaths::in_dir(dir.path()).trust;
+        let lock = TrustStore::lock(&path).unwrap();
+        assert!(TrustStore::try_lock(&path).unwrap().is_none(), "held");
+        let _copy = lock.file.try_clone().unwrap();
+        drop(lock);
+        assert!(TrustStore::try_lock(&path).unwrap().is_some(), "let go");
+    }
 
     /// A field this build doesn't know survives its rewrite of
     /// cred/state.json (a later build's ticket or list), at the top
@@ -480,7 +490,6 @@ mod tests {
         assert!(!std::fs::read_to_string(&empty).unwrap().contains("custody"));
     }
 
-    #[cfg(unix)]
     #[test]
     fn concurrent_updates_lose_nothing() {
         use std::os::unix::fs::PermissionsExt;
@@ -568,20 +577,10 @@ mod tests {
     }
 
     #[test]
-    fn an_unset_home_falls_back_to_the_smallest_verified_id() {
-        let store = two_verified();
-        assert_eq!(store.home(), None);
-        assert_eq!(
-            store.home_or_first_verified().as_deref(),
-            Some("astation-0")
-        );
-    }
-
-    #[test]
     fn a_set_but_unverified_home_gives_none() {
         let mut store = two_verified();
         store.set_home("astation-gone");
-        assert_eq!(store.home_or_first_verified(), None);
+        assert_eq!(store.home(), None);
     }
 
     #[test]
@@ -590,7 +589,6 @@ mod tests {
         store.set_home(ASTATION);
         store.set_home("astation-0");
         assert_eq!(store.home(), Some(ASTATION));
-        assert_eq!(store.home_or_first_verified().as_deref(), Some(ASTATION));
     }
 
     #[test]
@@ -728,7 +726,7 @@ mod tests {
         );
         assert_eq!(
             loaded.verification_line("other"),
-            "Verified: no  (run 'atem pair verify' to verify this device)"
+            "Verified: no  (run 'atem pair' to verify this device)"
         );
         // A revocation wins over the pin.
         let mut revoked = loaded;
@@ -757,23 +755,5 @@ mod tests {
         let path = crate::paths::CredPaths::in_dir(dir.path()).trust;
         store.save_to(&path).unwrap();
         assert_eq!(TrustStore::load_from(&path).unwrap().home(), Some(ASTATION));
-    }
-
-    #[test]
-    fn a_step_one_store_falls_back_to_its_first_verified_astation() {
-        let fake = FakeAstation::new();
-        let (mut store, keys) = pending(&fake);
-        assert_eq!(store.home_or_first_verified(), None);
-        store
-            .confirm(ASTATION, &fake.sign(&certificate(&keys, 5).encode()))
-            .unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let path = crate::paths::CredPaths::in_dir(dir.path()).trust;
-        store.save_to(&path).unwrap();
-        let raw = std::fs::read_to_string(&path).unwrap();
-        assert!(!raw.contains("home_astation"), "no home is not written");
-        let loaded = TrustStore::load_from(&path).unwrap();
-        assert_eq!(loaded.home(), None);
-        assert_eq!(loaded.home_or_first_verified().as_deref(), Some(ASTATION));
     }
 }

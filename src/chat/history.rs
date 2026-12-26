@@ -325,6 +325,9 @@ pub enum Answer {
     /// the last text retained, or no text in a turn retained only in part
     /// or not at all.
     Unreadable,
+    /// The turn ended in an error: its last text is the agent's word for it
+    /// ([`ChatMessage::error`]).
+    Failed,
 }
 
 /// The bound of an answer's text: a reply's (host-work-v1 §4 "Reply").
@@ -335,7 +338,7 @@ pub const MAX_ANSWER_BYTES: usize = atem_client::session::host_work::MAX_REPLY_T
 ///
 /// 1. the turn's assistant messages newest first, approval cards left out:
 ///    the first with text is the candidate, its text parts joined with
-///    `\n` (the silent-turn report's rule);
+///    `\n`;
 /// 2. a hole after the candidate within the turn (its `after` the
 ///    candidate or a later message of the turn), or at the live edge
 ///    (`before` none) after it: [`Answer::Unreadable`], the answer may be
@@ -344,7 +347,8 @@ pub const MAX_ANSWER_BYTES: usize = atem_client::session::host_work::MAX_REPLY_T
 ///    complete (its user message retained too, as [`turn_replies`] counts
 ///    it), else [`Answer::Unreadable`] (eviction goes oldest first, so a
 ///    turn retained in part may have lost its last text);
-/// 4. else the candidate, cleaned as a reply carries it (§1.7): redacted
+/// 4. the candidate an error that ended the turn: [`Answer::Failed`];
+/// 5. else the candidate, cleaned as a reply carries it (§1.7): redacted
 ///    again (idempotent on what the chat redacted at ingestion), control
 ///    characters other than newline and tab dropped (the reply's reader
 ///    refuses them), cut to [`MAX_ANSWER_BYTES`] at a character boundary;
@@ -381,6 +385,9 @@ pub fn turn_answer(chat: &ChatSession, turn_id: &str, user_message_id: &str) -> 
     });
     if after_candidate {
         return Answer::Unreadable;
+    }
+    if retained[at].error {
+        return Answer::Failed;
     }
     let cleaned: String = super::session::redact(&text)
         .chars()

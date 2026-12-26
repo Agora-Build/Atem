@@ -17,7 +17,7 @@ use atem_client::SignedObject;
 use atem_client::channel::record::Direction;
 use atem_client::channel::responder::HostContext;
 use atem_client::channel::transcript::{Schedule, th3, th4};
-use atem_client::channel::wire::{self, Frame, Parsed};
+use atem_client::channel::wire::{self, Frame};
 use atem_client::channel::{
     Carriage, Channel, ChannelError, ClearCode, ClientProof, Failure, HeadRelation, HostAccept,
     Initiator, Principal, Responder,
@@ -543,8 +543,6 @@ impl<'a> Fixture<'a> {
             "assert",
             "expect",
             "connect",
-            "plain_frame",
-            "expect_plain",
         ]
         .into_iter()
         .find(|k| object.contains_key(*k))
@@ -797,18 +795,6 @@ impl<'a> Fixture<'a> {
                         .report
                         .pending(format!("expect {want}: a session reply in the channel"), T7),
                 }
-            }
-            "plain_frame" => {
-                keys(&step, &["plain_frame", "json"]);
-                let bytes = step["json"].to_string().into_bytes();
-                // Outside any channel: never a channel frame, never opened.
-                assert!(matches!(wire::parse(&bytes), Ok(Parsed::Plain(_))));
-                assert!(Responder::on_init(&self.ctx(), &bytes, 0).is_err());
-                self.report.pass();
-            }
-            "expect_plain" => {
-                self.report
-                    .pending("expect_plain: the host's plain session error", T7);
             }
             _ => unreachable!(),
         }

@@ -113,6 +113,7 @@ impl World {
                     host_id: "host-a".into(),
                     host_trust_gen: 2,
                     host_key: new_key.clone(),
+                    machine: None,
                 },
             },
         );

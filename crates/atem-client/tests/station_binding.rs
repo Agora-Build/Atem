@@ -224,6 +224,7 @@ impl Gen {
                     host_id: "host-b".into(),
                     host_trust_gen: 1,
                     host_key: made.public("host-b/host_key"),
+                    machine: None,
                 },
             },
         );

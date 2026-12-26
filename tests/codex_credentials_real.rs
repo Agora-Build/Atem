@@ -276,7 +276,6 @@ id = "{name}"
 revision = 1
 label = "Real {name}"
 provider = "codex"
-principals = ["member:{MAC}"]
 args = ["Reply with the single word OK."]
 env_names = ["CODEX_CLI_BIN", "CODEX_HOME", "PATH"]
 env_file = {env_file:?}
@@ -291,8 +290,8 @@ auth = ["credentials"]
     private(
         &config.join("runtime.toml"),
         &format!(
-            "version = 2\nenabled = true\n{workspaces}\n{profiles}",
-            workspaces = support::workspaces_toml(&home)
+            "{folders}\n{profiles}",
+            folders = support::folders_toml(&home)
         ),
     );
 

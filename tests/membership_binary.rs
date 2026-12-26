@@ -585,11 +585,11 @@ fn losing_one_fault_record_keeps_the_runtime_held() {
     }
 }
 
-/// Astation's 6a (the custody cutover's follow-up): a carriage commits
-/// `remove_host` of this host (Astation's "Deny and revoke"). `atem status`
-/// asks the running runtime: its `Device list:` line says the host was
-/// removed, with the entry and how to re-pair, and `Authorization:` that
-/// it isn't authorized; with no runtime the files say the same.
+/// Astation's 6a: a carriage commits `remove_host` of this host (Astation's
+/// "Deny and revoke"). `atem status` asks the running runtime: its `Device
+/// list:` line says the host was removed, with the entry and how to
+/// re-pair, and `Authorization:` that it isn't authorized; with no runtime
+/// the files say the same.
 #[test]
 #[cfg_attr(not(debug_assertions), ignore = "debug-only test hooks")]
 fn a_committed_removal_of_this_host_is_what_atem_status_says() {

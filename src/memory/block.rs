@@ -1,7 +1,7 @@
 //! The atem-managed block inside CLAUDE.md / AGENTS.md / CLAUDE.local.md.
 //! Text outside the markers is never touched; broken markers are refused.
 use anyhow::{anyhow, Result};
-use crate::memory::model::{confidence_rank, short_id, Memory};
+use crate::memory::model::{confidence_rank, short_id, Memory, Scope};
 use crate::memory::secrets::find_secrets;
 
 pub const BEGIN_PREFIX: &str = "<!-- atem:memory:begin";
@@ -13,6 +13,8 @@ pub const MAX_ENTRIES: usize = 50;
 pub const MAX_BYTES: usize = 4096;
 
 pub const CREDENTIAL_INSTRUCTION: &str = "Credentials are never stored in memory. Save a credential's name, never its value, and never paste a credential value into memory, skills, or instruction files.";
+pub const CRED_RUN_INSTRUCTION: &str = "To use a credential, run the command with it: `atem cred run NAME -- COMMAND` sets it for that command only (`--env-file FILE` fills in the file's `VAR=credential:NAME` lines). `atem cred list` shows the names.";
+pub const CRED_REQUEST_INSTRUCTION: &str = "To ask the owner for access to a listed credential, run `atem cred request NAME --why \"<reason>\"`.\nThe answer comes into this session by itself; don't wait or ask again.";
 pub const CODEX_CAPTURE_INSTRUCTION: &str = "To save a durable fact for future sessions, run `atem memory add --agent codex \"<fact>\"`.";
 pub const CODEX_REPLACE_INSTRUCTION: &str = "If a saved fact is outdated, run `atem memory replace <id> \"<new fact>\"`.";
 
@@ -65,8 +67,9 @@ pub fn one_line(content: &str) -> String {
 /// and MAX_BYTES. An entry that doesn't fit is skipped (and counted in
 /// `omitted`), so one huge memory can't crowd out the rest. Pulled content
 /// that could forge markers or carries a credential is never written (and
-/// not counted). `with_ids` prefixes each entry with `[<short id>] `.
-pub fn select_entries(mems: &[Memory], with_ids: bool) -> Selection {
+/// not counted). Each entry begins with its scope (`label`) in parentheses,
+/// after its `[<short id>]` when `with_ids`.
+pub fn select_entries(mems: &[Memory], label: impl Fn(&Scope) -> String, with_ids: bool) -> Selection {
     let mut sorted: Vec<&Memory> = mems.iter()
         .filter(|m| m.is_valid() && !contains_reserved(&m.content) && find_secrets(&m.content).is_empty())
         .collect();
@@ -82,7 +85,7 @@ pub fn select_entries(mems: &[Memory], with_ids: bool) -> Selection {
         if out.len() >= MAX_ENTRIES {
             break;
         }
-        let text = one_line(&m.content);
+        let text = format!("({}) {}", label(&m.scope), one_line(&m.content));
         let line = if with_ids { format!("[{}] {}", short_id(&m.id), text) } else { text };
         let cost = line.len() + 3; // "- " + "\n"
         if bytes + cost > MAX_BYTES {
@@ -138,16 +141,35 @@ pub fn splice(doc: &str, block: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::memory::model::{content_hash, Scope};
+    use crate::memory::model::content_hash;
 
     fn mem(content: &str, conf: &str, created: i64) -> Memory {
         Memory {
             id: format!("mem_{}", created), scope: Scope::Global,
-            project: String::new(), machine: String::new(),
             content: content.into(), content_hash: content_hash(content),
             confidence: conf.into(), source_agent: "cli".into(), source_machine: "m".into(),
             created_at: created, seq: 0, ..Default::default()
         }
+    }
+
+    /// `select_entries` of global facts, their label left out of the texts.
+    fn select(mems: &[Memory], with_ids: bool) -> Selection {
+        let mut sel = select_entries(mems, |scope| scope.name().into(), with_ids);
+        for entry in &mut sel.entries {
+            assert!(entry.contains("(global) "), "{entry}");
+            *entry = entry.replacen("(global) ", "", 1);
+        }
+        sel
+    }
+
+    #[test]
+    fn each_fact_is_labelled_with_its_scope() {
+        let mut fact = mem("DialF uses TCP 8765", "high", 1);
+        fact.id = "mem_1a2b3c4d5e6f".into();
+        fact.scope = Scope::Project("p1".into());
+        let label = |scope: &Scope| format!("{} {}", scope.name(), scope.id());
+        assert_eq!(select_entries(&[fact.clone()], label, false).entries, vec!["(project p1) DialF uses TCP 8765"]);
+        assert_eq!(select_entries(&[fact], label, true).entries, vec!["[1a2b3c4d] (project p1) DialF uses TCP 8765"]);
     }
 
     fn sel(entries: &[&str]) -> Selection {
@@ -201,18 +223,18 @@ mod tests {
     #[test]
     fn select_orders_by_confidence_then_newest() {
         let ms = vec![mem("low old", "low", 1), mem("high old", "high", 2), mem("high new", "high", 3), mem("medium", "medium", 4)];
-        assert_eq!(select_entries(&ms, false).entries, vec!["high new", "high old", "medium", "low old"]);
+        assert_eq!(select(&ms, false).entries, vec!["high new", "high old", "medium", "low old"]);
     }
 
     #[test]
     fn select_caps_count_and_bytes_and_skips_deleted() {
         let many: Vec<Memory> = (0..60).map(|i| mem(&format!("fact {}", i), "medium", i)).collect();
-        assert_eq!(select_entries(&many, false).entries.len(), MAX_ENTRIES);
+        assert_eq!(select(&many, false).entries.len(), MAX_ENTRIES);
         let big = "x".repeat(MAX_BYTES);
-        assert_eq!(select_entries(&[mem(&big, "high", 1), mem("small", "low", 2)], false).entries, vec!["small"]);
+        assert_eq!(select(&[mem(&big, "high", 1), mem("small", "low", 2)], false).entries, vec!["small"]);
         let mut d = mem("gone", "high", 5);
         d.deleted_at = Some(5);
-        assert!(select_entries(&[d], false).entries.is_empty());
+        assert!(select(&[d], false).entries.is_empty());
     }
 
     #[test]
@@ -224,34 +246,34 @@ mod tests {
             // Built at runtime so the fixture isn't a literal webhook URL (GitHub push protection).
             mem(&format!("hook https://hooks.slack.com/services/{}/{}/{}", "T00000000", "B00000000", "X".repeat(24)), "high", 4),
         ];
-        assert_eq!(select_entries(&ms, false).entries, vec!["ok fact"]);
+        assert_eq!(select(&ms, false).entries, vec!["ok fact"]);
     }
 
     #[test]
     fn multi_line_content_is_flattened() {
-        assert_eq!(select_entries(&[mem("a\n\nb  c", "high", 1)], false).entries, vec!["a b c"]);
+        assert_eq!(select(&[mem("a\n\nb  c", "high", 1)], false).entries, vec!["a b c"]);
     }
 
     #[test]
     fn left_out_facts_are_counted_in_the_last_line() {
         let many: Vec<Memory> = (0..53).map(|i| mem(&format!("fact {}", i), "medium", i)).collect();
-        let s = select_entries(&many, false);
+        let s = select(&many, false);
         assert_eq!((s.entries.len(), s.omitted), (MAX_ENTRIES, 3));
         let b = render_block(&s, &[CREDENTIAL_INSTRUCTION]);
         let last = b.lines().rev().nth(1).unwrap(); // the line before END
         assert_eq!(last, "3 more facts are not shown here. To find them, run `atem memory search \"<query>\"`.");
         assert_eq!(omitted_line(1), "1 more fact is not shown here. To find it, run `atem memory search \"<query>\"`.");
-        assert!(!render_block(&select_entries(&many[..2], false), &[]).contains("more fact"));
+        assert!(!render_block(&select(&many[..2], false), &[]).contains("more fact"));
         // Skipped for the byte cap counts too.
         let big = "x".repeat(MAX_BYTES);
-        assert_eq!(select_entries(&[mem(&big, "high", 1), mem("small", "low", 2)], false).omitted, 1);
+        assert_eq!(select(&[mem(&big, "high", 1), mem("small", "low", 2)], false).omitted, 1);
     }
 
     #[test]
     fn invalid_facts_are_not_selected_or_counted() {
         let mut old = mem("old port", "high", 1);
         old.invalid_at = Some(2);
-        let s = select_entries(&[old, mem("new port", "high", 3)], false);
+        let s = select(&[old, mem("new port", "high", 3)], false);
         assert_eq!((s.entries, s.omitted), (vec!["new port".to_string()], 0));
     }
 
@@ -259,8 +281,8 @@ mod tests {
     fn ids_are_shown_when_asked() {
         let mut m = mem("DialF uses TCP 8765", "high", 1);
         m.id = "mem_1a2b3c4d5e6f".into();
-        assert_eq!(select_entries(&[m.clone()], true).entries, vec!["[1a2b3c4d] DialF uses TCP 8765"]);
-        assert_eq!(select_entries(&[m], false).entries, vec!["DialF uses TCP 8765"]);
+        assert_eq!(select(&[m.clone()], true).entries, vec!["[1a2b3c4d] DialF uses TCP 8765"]);
+        assert_eq!(select(&[m], false).entries, vec!["DialF uses TCP 8765"]);
     }
 
     #[test]

@@ -65,9 +65,7 @@
 //! worker), `chat_turn` of a remote prompt (the real adapter's status events
 //! around the turn are sequenced too), and approval closes other
 //! than `answered_terminal`/`interrupted` or `approval_applied` with `ok:
-//! false`. An `r8-*` scenario runs once the host work it needs is
-//! implemented (`src/session_protocol/revision.rs`, shared with the core
-//! runner), else it is reported as not run with what it still needs.
+//! false`.
 //! The shared client authenticates the r9 welcome against the pinned list.
 //! The runner checks the advertised features before sending fixture operations.
 //!
@@ -104,14 +102,8 @@ mod support;
 /// The r9 host scenarios against the real runtime.
 mod r9_runner;
 
-/// r8 revision and features, and which `r8-*` fixtures can run: the same
-/// list the core runner gates on.
-#[allow(dead_code)]
-#[path = "../crates/atem-client/src/session/revision.rs"]
-mod revision;
-
 use atem_client::connect::{Attached, Event as ChannelEvent, Identity};
-use atem_client::session::{r9, wire};
+use atem_client::session::{r9, revision, wire};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, VecDeque};
@@ -278,6 +270,7 @@ impl Sandbox {
             std::fs::create_dir_all(d).unwrap();
         }
         std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
+        support::profile::mark(&home.join(".config").join("atem"));
         let agent = dir.path().join("fake-agent");
         std::fs::write(&agent, FAKE_AGENT).unwrap();
         std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -464,6 +457,9 @@ struct Host<'a> {
     /// Terminal input sent, in order: (real session id, local, bytes).
     chunks: Vec<(String, bool, Vec<u8>)>,
     dropped_acks: u64,
+    /// A write waits at the PTY hold (`hold_pty_writes`): later writes
+    /// queue behind it and never reach the hold themselves.
+    at_hold: bool,
     asks: Vec<Ask>,
     /// Approval ids the link opened, and how each closed.
     approvals_opened: Vec<String>,
@@ -751,17 +747,6 @@ fn uuid() -> String {
 
 /// Why a scenario can't run against the real runtime, if it can't.
 fn unsupported(scenario: &Value) -> Option<String> {
-    match scenario["name"].as_str() {
-        Some("r8-hello-without-revision-8-is-refused-before-any-attachment") => {
-            return Some("r8 link admission; r9 revision is checked in r9-hello-needs-revision-9-inside-the-channel".into());
-        }
-        Some("second-hello-replaces-the-attachment") => {
-            return Some(
-                "r8 replaces an attachment with a second hello; r9 opens a new channel".into(),
-            );
-        }
-        _ => {}
-    }
     let clients = scenario["setup"]["clients"].as_array().map_or(0, Vec::len);
     if clients != 1 {
         return Some(format!(
@@ -934,6 +919,7 @@ impl<'a> Host<'a> {
             vars: HashMap::new(),
             chunks: Vec::new(),
             dropped_acks: 0,
+            at_hold: false,
             asks: Vec::new(),
             approvals_opened: Vec::new(),
             approvals_closed: HashMap::new(),
@@ -1022,15 +1008,32 @@ impl<'a> Host<'a> {
             )
             .map_err(|e| format!("r9 handshake: {e:?}"))?;
         let welcome = channel.welcome();
+        use atem_client::session::host_work as hw;
         let features = revision::FEATURES
             .iter()
             .chain(r9::R9_FEATURES)
             .copied()
-            .chain([atem_client::session::host_senders_status::FEATURE])
-            // Unlock custody's carrier: every pinned host since its cutover.
+            // Host work's: every pinned host hosts.
+            .chain([
+                hw::LAUNCH_FEATURE,
+                hw::WORK_FEATURE,
+                hw::REPLY_FEATURE,
+                atem_client::session::items::MESSAGES_FEATURE,
+                atem_client::session::items::ACTIVITY_FEATURE,
+                atem_client::session::attachments::FEATURE,
+                atem_client::session::workspace::WORKSPACES_FEATURE,
+                hw::AGENT_OPTIONS_FEATURE,
+                hw::NATIVE_MAIL_FEATURE,
+                hw::INTERRUPT_ROLLBACK_FEATURE,
+                hw::TASK_HINTS_FEATURE,
+                hw::SENDERS_FEATURE,
+            ])
+            // Unlock custody's carrier: every pinned host.
             .chain([atem_client::session::unlock::UNLOCK_FEATURE])
             // K rotation v2's carrier: every pinned host (#234).
-            .chain([atem_client::session::keys::KEYS_FEATURE]);
+            .chain([atem_client::session::keys::KEYS_FEATURE])
+            // The host's lock state: every pinned host, to a native.
+            .chain([atem_client::session::creds::CREDS_FEATURE]);
         if welcome.revision != r9::REVISION
             || !welcome.features.iter().map(String::as_str).eq(features)
         {
@@ -1380,6 +1383,42 @@ impl<'a> Host<'a> {
         }
     }
 
+    /// The writes that reached the PTY hold so far: the worker's hook
+    /// leaves one `held_write` line each (`test_hooks::hold_writes`).
+    fn held_writes(&self) -> usize {
+        std::fs::read_to_string(self.sandbox.faults.join("used"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| *line == "held_write")
+            .count()
+    }
+
+    /// For a terminal `input` sent while PTY writes are held and none
+    /// waits at the hold yet: the count of held writes before it.
+    fn input_for_the_hold(&self, json: &Value) -> Option<usize> {
+        (json["type"] == "terminal"
+            && json["data"]["op"] == "input"
+            && !self.at_hold
+            && self.sandbox.faults.join("hold").exists())
+        .then(|| self.held_writes())
+    }
+
+    /// Waits until the input just sent reached the PTY hold, so the steps
+    /// after it (the clock, a local input) find it admitted, however slow
+    /// the host is. An answer from the host instead (a refusal) ends the
+    /// wait too.
+    fn until_at_hold(&mut self, before: usize) {
+        let queued = self.queue.len();
+        let deadline = Instant::now() + SETTLE_COUNTERS;
+        while self.held_writes() == before
+            && self.queue.len() == queued
+            && Instant::now() < deadline
+        {
+            self.pump(Duration::from_millis(20));
+        }
+        self.at_hold = self.held_writes() > before;
+    }
+
     fn advance(&mut self, ms: u64) {
         self.clock += ms;
         let temp = self.sandbox.clock.with_extension("tmp");
@@ -1460,8 +1499,14 @@ impl<'a> Host<'a> {
                 self.router.astation.close(self.router.link);
                 self.attach(attachment)?;
             }
-            "hold_pty_writes" => self.marker("hold", true),
-            "flush_pty_writes" => self.marker("hold", false),
+            "hold_pty_writes" => {
+                self.at_hold = false;
+                self.marker("hold", true);
+            }
+            "flush_pty_writes" => {
+                self.at_hold = false;
+                self.marker("hold", false);
+            }
             "fail_next_pty_enqueue" => self.marker("fail_next_enqueue", true),
             "fail_next_pty_write_after_partial" => self.marker("fail_next_partial", true),
             "turn_complete" => {
@@ -2122,8 +2167,12 @@ impl<'a> Host<'a> {
         match action {
             "send" => {
                 client_ok(arg)?;
+                let held = self.input_for_the_hold(&step["json"]);
                 self.send(&step["json"]);
                 self.pump(Duration::from_millis(50));
+                if let Some(before) = held {
+                    self.until_at_hold(before);
+                }
             }
             "expect" | "expect_all" => {
                 let (ty, matches) = if action == "expect" {
@@ -2343,7 +2392,7 @@ fn scenarios() -> Vec<Value> {
         .map(|p| serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap())
         .filter(|v: &Value| v.get("side").is_none_or(|s| s == "host"))
         // The r9 ones run in `r9_fixtures_run_against_the_real_runtime`.
-        .filter(|v: &Value| !revision::is_r9_fixture(v["name"].as_str().unwrap()))
+        .filter(|v: &Value| !v["name"].as_str().unwrap().starts_with("r9-"))
         .collect()
 }
 
@@ -2402,8 +2451,10 @@ fn r9_fixtures_run_against_the_real_runtime() {
     // host's native mailbox, designs/offline-tasks.md §1); 112 with
     // `r9-vectors-held-tail` (a pairing's list held behind a pending
     // recovery, #234 item 2); 104 without the eight `r9-host-policy-*`
-    // (the host policy, session-v1 §R9.8a, is removed).
-    assert_eq!(files.len(), 104, "the r9 fixture files");
+    // (the host policy, session-v1 §R9.8a, is removed); 102 without the two
+    // chain conflicts over a host sender entry (the device list has none,
+    // designs/projects.md §1).
+    assert_eq!(files.len(), 102, "the r9 fixture files");
     let only = std::env::var("ATEM_FIXTURE").ok();
     let mut not_expressible = Vec::new();
     let mut runnable = Vec::new();
@@ -2476,27 +2527,14 @@ fn r9_fixtures_run_against_the_real_runtime() {
     assert!(failed.is_empty(), "{}", failed.join("\n\n"));
 }
 
-/// Why a scenario waits for host work (an `r8-*` one whose work isn't
-/// implemented).
-fn waiting(scenario: &Value) -> Option<String> {
-    let name = scenario["name"].as_str().unwrap();
-    if name.starts_with("r8-") {
-        revision::r8_fixture_runnable(name).err()
-    } else {
-        None
-    }
-}
-
 /// The host scenarios that can't be honoured against real processes (the
 /// reason is printed); every other scenario runs.
 const NOT_RUN: &[&str] = &[
-    "r8-hello-without-revision-8-is-refused-before-any-attachment",
-    "second-hello-replaces-the-attachment",
     "approval-needs-control-and-the-lease",
     "approval-rule-revoke-needs-control-not-the-lease",
     "closed-session-refuses-work-before-the-lease-check",
     "receipt-query-is-scoped-to-the-exact-target",
-    "removed-ops-have-no-effect",
+    "malformed-requests-have-no-effect",
     "takeover-moves-control-and-the-old-holder-becomes-a-viewer",
     // r8 scenarios with two or three attachments (core harness only).
     "r8-approval-answer-by-a-non-holder-leaves-the-lease",
@@ -2549,12 +2587,9 @@ fn run_named(scenarios: &[Value], only: Option<&str>) -> Vec<(String, Result<(),
             .filter(|s| only.is_none_or(|o| s["name"] == o))
             .map(|s| {
                 let name = s["name"].as_str().unwrap().to_string();
-                let handle = scope.spawn(move || match waiting(s) {
+                let handle = scope.spawn(move || match unsupported(s) {
                     Some(why) => Err(format!("not run: {why}")),
-                    None => match unsupported(s) {
-                        Some(why) => Err(format!("not run: {why}")),
-                        None => run(s),
-                    },
+                    None => run(s),
                 });
                 (name, handle)
             })
@@ -2576,15 +2611,10 @@ fn shared_host_fixtures_run_against_the_real_runtime() {
     assert!(scenarios.len() >= 13, "host fixtures missing");
     let only = std::env::var("ATEM_FIXTURE").ok();
     let results = run_named(&scenarios, only.as_deref());
-    let draft: Vec<&str> = scenarios
-        .iter()
-        .filter(|s| waiting(s).is_some())
-        .map(|s| s["name"].as_str().unwrap())
-        .collect();
     let mut failed = Vec::new();
     for (name, result) in &results {
         let known = KNOWN_DEVIATIONS.iter().find(|(n, _)| n == name);
-        let not_run = NOT_RUN.contains(&name.as_str()) || draft.contains(&name.as_str());
+        let not_run = NOT_RUN.contains(&name.as_str());
         match (result, known) {
             (Err(e), _) if e.starts_with("not run:") && not_run => {
                 eprintln!("NOT RUN  {name} ({})", &e["not run: ".len()..])
@@ -2717,14 +2747,14 @@ fn one_attachment(scenario: &Value, into: &str, from: &str) -> Value {
     s
 }
 
-/// removed-ops-have-no-effect needs two clients; one attachment can still
-/// express it: the lease holder itself sends every removed op, with and
-/// without the lease, and local input still works.
+/// malformed-requests-have-no-effect needs two clients; one attachment can
+/// still express it: the lease holder itself sends every malformed request,
+/// with and without the lease, and local input still works.
 #[test]
-fn removed_ops_have_no_effect_on_one_attachment() {
+fn malformed_requests_have_no_effect_on_one_attachment() {
     let scenario = scenarios()
         .into_iter()
-        .find(|s| s["name"] == "removed-ops-have-no-effect")
+        .find(|s| s["name"] == "malformed-requests-have-no-effect")
         .unwrap();
     let single = one_attachment(&scenario, "up", "other");
     if let Err(e) = run(&single) {

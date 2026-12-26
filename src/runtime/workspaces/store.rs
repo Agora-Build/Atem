@@ -88,7 +88,7 @@ pub struct WorkspaceRow {
     /// The commit a created Git workspace's worktree started from (its ref
     /// as fetched then). For one made from a tag, what it reaches counts as
     /// pushed while that tag still names it (`TagStart`). None for one with
-    /// no repo, or recorded before it was kept.
+    /// no repo.
     pub start: Option<String>,
 }
 
@@ -160,9 +160,8 @@ pub fn repos_dir(state: &Path) -> PathBuf {
 /// a retry is answered from; written with the record's `deleted`).
 /// `bare_clones`: when each of Atem's bare clones was first found with no
 /// worktree in its registry (`lifecycle::prune_bare`), until it has one
-/// again or is pruned. A `workspaces` table made before `start` was kept
-/// gains it ([`prepare`]), its rows none.
-const TABLES: &str = "
+/// again or is pruned.
+pub(super) const TABLES: &str = "
 CREATE TABLE IF NOT EXISTS workspaces (
     id TEXT PRIMARY KEY,
     root TEXT NOT NULL,
@@ -210,23 +209,6 @@ CREATE TABLE IF NOT EXISTS bare_clones (
 );
 ";
 
-/// The workspaces table in `db`, made if missing (one made before `start`
-/// was kept gains that column), in one IMMEDIATE transaction: two
-/// connections opening the file at once never both add it.
-pub fn prepare(db: &Connection) -> rusqlite::Result<()> {
-    let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
-    tx.execute_batch(TABLES)?;
-    let has_start: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('workspaces') WHERE name='start')",
-        [],
-        |r| r.get(0),
-    )?;
-    if !has_start {
-        tx.execute_batch("ALTER TABLE workspaces ADD COLUMN start TEXT")?;
-    }
-    tx.commit()
-}
-
 /// `runtime/workspaces.sqlite`: its own file, kept whatever happens to
 /// the host-work store (a new host identity retires that one, never this).
 pub struct WorkspaceDb {
@@ -256,7 +238,11 @@ impl WorkspaceDb {
         let db = Connection::open(&path)?;
         db.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;")?;
         db.busy_timeout(Duration::from_secs(5))?;
-        prepare(&db)?;
+        // In one commit: a job that opens the new file meanwhile waits for
+        // one, not for one per table.
+        let tx = Transaction::new_unchecked(&db, TransactionBehavior::Immediate)?;
+        tx.execute_batch(TABLES)?;
+        tx.commit()?;
         std::fs::File::open(state)?.sync_all()?;
         Ok(WorkspaceDb {
             db,

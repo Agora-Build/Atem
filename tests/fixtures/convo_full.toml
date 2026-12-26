@@ -1,4 +1,5 @@
 [atem]
+app_id = "0123456789abcdef0123456789abcdef"
 channel = "demo"
 rtc_user_id = "42"
 

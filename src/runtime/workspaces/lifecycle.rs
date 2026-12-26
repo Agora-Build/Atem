@@ -1122,7 +1122,7 @@ pub fn described(row: &WorkspaceRow) -> String {
     )
 }
 
-/// A workspace for `runtime.log` (designs/agent-workspaces.md §7, "Who did
+/// A workspace for `runtime.log` (designs/agent-workspaces.md §6, "Who did
 /// what"): its id, its place (its root as configured and its path), and
 /// its repo and ref (and the branch the create named), or none.
 pub fn describe(

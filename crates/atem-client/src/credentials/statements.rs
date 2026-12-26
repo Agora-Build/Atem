@@ -256,7 +256,7 @@ impl Statement {
 }
 
 /// `enc([label, f1, …])` as a [`SigningInput`]: the statement's own bytes.
-fn signing_input(label: SignLabel, statement: &[u8]) -> SigningInput {
+pub(super) fn signing_input(label: SignLabel, statement: &[u8]) -> SigningInput {
     let fields = dec(statement).expect("an encoded statement is enc");
     SigningInput::fields(label, &fields[1..])
 }
@@ -283,7 +283,7 @@ pub fn kid_ok(kid: &str) -> bool {
 pub const MAX_STATEMENT_BYTES: usize = 256 * 1024;
 
 /// A statement's fields, its size bounded before anything is decoded.
-fn statement_fields(statement: &[u8]) -> CredResult<Vec<&[u8]>> {
+pub(super) fn statement_fields(statement: &[u8]) -> CredResult<Vec<&[u8]>> {
     if statement.len() > MAX_STATEMENT_BYTES {
         return Err(Refusal::malformed("a statement is at most 256 KiB"));
     }
@@ -294,14 +294,14 @@ fn fields(bytes: &[u8]) -> CredResult<Vec<&[u8]>> {
     dec(bytes).map_err(|_| Refusal::malformed("truncated"))
 }
 
-fn label(fields: &[&[u8]], label: SignLabel) -> CredResult<()> {
+pub(super) fn label(fields: &[&[u8]], label: SignLabel) -> CredResult<()> {
     if fields.first().copied() != Some(label.as_str().as_bytes()) {
         return Err(Refusal::malformed("unexpected label"));
     }
     Ok(())
 }
 
-fn text(field: &[u8], what: &str) -> CredResult<String> {
+pub(super) fn text(field: &[u8], what: &str) -> CredResult<String> {
     let text = std::str::from_utf8(field)
         .map_err(|_| Refusal::malformed(format!("{what} is not UTF-8")))?;
     if text.is_empty() {
@@ -310,7 +310,7 @@ fn text(field: &[u8], what: &str) -> CredResult<String> {
     Ok(text.to_owned())
 }
 
-fn id(field: &[u8], what: &str) -> CredResult<String> {
+pub(super) fn id(field: &[u8], what: &str) -> CredResult<String> {
     let id = text(field, what)?;
     if !id_ok(&id) {
         return Err(Refusal::malformed(format!("{what} is outside the id rule")));
@@ -329,7 +329,7 @@ fn kid(field: &[u8], what: &str) -> CredResult<String> {
 }
 
 /// A `u64` of at least 1; a counter (`capped`) also at most 2^62.
-fn number(field: &[u8], what: &str, capped: bool) -> CredResult<u64> {
+pub(super) fn number(field: &[u8], what: &str, capped: bool) -> CredResult<u64> {
     let bytes: [u8; 8] = field
         .try_into()
         .map_err(|_| Refusal::malformed(format!("{what} isn't 8 bytes")))?;

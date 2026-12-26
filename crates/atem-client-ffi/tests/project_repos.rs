@@ -7,7 +7,7 @@
 use atem_client_ffi::AtemError;
 use atem_client_ffi::field_seal::*;
 use atem_client_ffi::project_repos::*;
-use atem_client_ffi::service::project_key_of_remote;
+use atem_client_ffi::service::repo_key_of_remote;
 use serde_json::Value;
 
 fn file() -> Value {
@@ -210,7 +210,7 @@ fn documents_are_refused_and_accepted_as_the_vectors_say() {
         }
     }
     for c in list(&file["remotes"]) {
-        let key = project_key_of_remote(s(&c["remote"]));
+        let key = repo_key_of_remote(s(&c["remote"]));
         assert_eq!(key.as_deref(), c["key"].as_str(), "{}", c["remote"]);
         if let Some(key) = key {
             let id = s(&file["documents"][0]["project_id"]);

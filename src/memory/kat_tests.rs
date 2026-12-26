@@ -169,17 +169,11 @@ fn statement_vectors() {
 }
 
 // Build step 2a. Extra inputs: X25519 secret `E` = 32 × aa, unlock nonce =
-// 32 × bb, boot_id "boot-1", ticket "", time 1760000000, old storage_kid
-// "0a1b2c3d", new storage_kid "4e5f6a7b", unlock-grant sealed_hash = 32 × cc,
-// rotation sealed_hash = 32 × dd, storage key = 32 × ee.
+// 32 × bb, boot_id "boot-1", ticket "", time 1760000000, storage_kid
+// "0a1b2c3d", storage key = 32 × ee.
 //
-// Unlock custody (#234; plan row 10): the request's vectors stay (unlock
-// custody keeps `atem-unlock-request-v1` and `atem-unlock-info-v1`). The
-// grant's (`atem-unlock-grant-v1`: UNLOCK_GRANT, SEALED_UNLOCK_GRANT and
-// their test) and the storage-key statements' are the home Astation's v1
-// flow, retired with it at the cutover (plan row 13): behind the custody
-// gate the host accepts only custodians' `atem-unlock-grant-v2`, whose
-// known answers are the custody vectors' `grants` and `grant_checks`
+// The host accepts only custodians' `atem-unlock-grant-v2`, whose known
+// answers are the custody vectors' `grants` and `grant_checks`
 // (custody_grant_tests.rs runs them through the cred agent).
 const OLD_STORAGE_KID: &str = "0a1b2c3d";
 const E_SECRET: [u8; 32] = [0xaa; 32];
@@ -281,9 +275,8 @@ fn device_keys_aad_vector() {
 }
 
 /// The storage key sealed to a request's `E` (seeded, StdRng seed 8): the
-/// seal a custodian's `atem-unlock-grant-v2` carries (`unlock_info` is
-/// unchanged in v2), and what the cred agent opens with `E`. v1's grant
-/// and storage-key vectors are retired at unlock custody's cutover.
+/// seal a custodian's `atem-unlock-grant-v2` carries, and what the cred
+/// agent opens with `E`.
 #[test]
 fn the_seeded_unlock_seal_is_fixed_and_opens_with_e() {
     let (encapped, ciphertext) = seeded_seal(&unhex(E_PUB), &unhex(UNLOCK_INFO), 8);
@@ -363,7 +356,7 @@ impl VectorHost {
             crate::memory::fake_astation::ASTATION_ID,
             &astation,
             &keys,
-            false,
+            true,
             account,
             host["device_id"].as_str().unwrap(),
         );
@@ -421,17 +414,14 @@ fn the_key_vectors_through_the_agents_key_put() {
     assert_eq!(done.state.unwrap().outcome, ItemOutcome::Applied);
     assert_eq!(done.grants[0].outcome, ItemOutcome::Applied);
     assert_eq!(done.report.status.held, ["b982533d"]);
-    let hashed = agent
-        .crypt(
-            crate::memory::fake_astation::ASTATION_ID,
-            vec![crate::memory::account_keys::CryptOp::keyed_hash(
-                b"github.com/a/b",
-            )],
-        )
-        .unwrap()
-        .remove(0)
-        .into_text()
-        .unwrap();
+    let hashed = crate::memory::test_rows::text_of(
+        agent
+            .crypt(
+                crate::memory::fake_astation::ASTATION_ID,
+                vec![crate::memory::test_rows::repo_op("github.com/a/b", None)],
+            )
+            .unwrap(),
+    );
     let mut mac = <Hmac<sha2::Sha256> as Mac>::new_from_slice(&host.k("b982533d")).unwrap();
     mac.update(b"github.com/a/b");
     assert_eq!(

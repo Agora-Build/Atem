@@ -1,4 +1,5 @@
 mod clipboard;
+pub mod credentials;
 pub mod draw;
 pub mod frontend;
 pub mod terminal_view;
@@ -17,7 +18,6 @@ use std::io::{self, Stdout};
 use std::time::Instant;
 use tokio::time::Duration;
 
-use crate::agora_api::format_projects;
 use crate::app::{App, AppMode, MenuAction};
 use crate::runtime::client::RuntimeClient;
 use crate::runtime::protocol::SessionSummary;
@@ -158,9 +158,15 @@ async fn open_session(
             (_, Some(sid)) => sid,
             (Some(provider), None) => {
                 let size = frontend::viewport_size(terminal.size()?);
-                crate::runtime::commands::launch_session(&mut client, provider, Vec::new(), size)
-                    .await?
-                    .id
+                crate::runtime::commands::launch_session(
+                    &mut client,
+                    provider,
+                    Vec::new(),
+                    None,
+                    size,
+                )
+                .await?
+                .id
             }
             (None, None) => anyhow::bail!("Nothing to open"),
         };
@@ -187,6 +193,7 @@ async fn run_tui_loop(
             app.status_message = Some(message);
         }
         looks.poll(app);
+        app.credentials.poll();
 
         if app.force_terminal_redraw {
             terminal.clear()?;
@@ -200,13 +207,19 @@ async fn run_tui_loop(
             if let Event::Resize(_, _) = &event {
                 app.force_terminal_redraw = true;
             }
-            if let Event::Paste(text) = &event
-                && matches!(app.mode, AppMode::CommandExecution)
-            {
-                app.input_text.push_str(text);
+            if let Event::Paste(text) = &event {
+                match app.mode {
+                    AppMode::CommandExecution => app.input_text.push_str(text),
+                    AppMode::Credentials => app.credentials.paste(text),
+                    _ => {}
+                }
             }
             if let Event::Key(key) = event {
                 if key.kind != KeyEventKind::Release {
+                    // Before `q` and `b`: a reason being typed may have them.
+                    if matches!(app.mode, AppMode::Credentials) && app.credentials.key(&key) {
+                        continue;
+                    }
                     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
 
                     match key.code {
@@ -259,6 +272,7 @@ async fn run_tui_loop(
                                     }
                                     _ => {}
                                 },
+                                AppMode::Credentials => {}
                                 AppMode::MainMenu => match key.code {
                                     KeyCode::Down | KeyCode::Char('j') => app.next_item(),
                                     KeyCode::Up | KeyCode::Char('k') => app.previous_item(),
@@ -300,19 +314,6 @@ async fn run_tui_loop(
                                     }
                                     _ => {}
                                 },
-                                AppMode::TokenGeneration => match key.code {
-                                    KeyCode::Char('s') | KeyCode::Char('S') if !ctrl => {
-                                        if !app.cached_projects.is_empty() {
-                                            app.show_certificates = !app.show_certificates;
-                                            let info = format_projects(
-                                                &app.cached_projects,
-                                                app.show_certificates,
-                                            );
-                                            app.output_text = format!("Agora Projects\n\n{}", info);
-                                        }
-                                    }
-                                    _ => {}
-                                },
                             }
                         }
                     }
@@ -342,7 +343,6 @@ mod tests {
             log: dir.path().join("log"),
             lock: dir.path().join("runtime.lock"),
             replaced: dir.path().join("runtime.replaced"),
-            config: dir.path().to_path_buf(),
         };
         let started = Instant::now();
         let look = look_at(locator, Duration::from_millis(300)).await;
@@ -363,7 +363,6 @@ mod tests {
             log: dir.path().join("log"),
             lock: dir.path().join("runtime.lock"),
             replaced: dir.path().join("runtime.replaced"),
-            config: dir.path().to_path_buf(),
         };
         let look = look_at(locator, Duration::from_secs(2)).await;
         assert_eq!(look, Ok(None));

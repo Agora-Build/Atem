@@ -19,28 +19,50 @@ mod support;
 
 use std::collections::BTreeSet;
 
-use atem_client::credentials::floor::Floor;
-use atem_client::credentials::grant::{GrantFor, open_grant_with_secret, seal_grant_with_ikm};
-use atem_client::credentials::read::{ReadInput, Signed, check_read};
-use atem_client::credentials::statements::{
-    Directory, DirectoryPin, Grant, GrantType, Manifest, ManifestEntry, Row, StatementKind,
+use atem_client::credentials::commit::{
+    Change, Commit, CommitInput, Confirmation, CredKey, DeletedRow, KeyToGrant, MAX_COMMIT_SIZE,
+    ScopeState, StoredRow, build_commit, build_commit_with_nonces, grant_request,
+    grant_request_with_ikm,
 };
-use atem_client::credentials::value::{CredText, TextBinding, open, seal_with_nonce};
+use atem_client::credentials::floor::Floor;
+use atem_client::credentials::grant::{
+    GrantFor, SealedGrant, open_grant_with_secret, seal_grant_with_ikm,
+};
+use atem_client::credentials::holders::{
+    HostKeys, KeyChanges, ListView, LiveProject, change_calls_for, keys_called_for,
+};
+use atem_client::credentials::list::{DefaultFor, Entry as ListEntry, NamesList};
+use atem_client::credentials::names::Reference;
+use atem_client::credentials::read::{
+    ManifestPin, ReadInput, Signed, VerifiedDirectory, check_directory, check_manifest, check_read,
+    check_row,
+};
+use atem_client::credentials::sealed::{Content, Secret, open_value, seal_value_with_nonce};
+use atem_client::credentials::sign::CredStatementRequest;
+use atem_client::credentials::statements::{
+    Directory, DirectoryPin, Grant, GrantType, Manifest, ManifestEntry, Row, Statement,
+    StatementKind,
+};
+use atem_client::credentials::value::{
+    CredText, TextBinding, open_name, seal_name, seal_name_with_nonce,
+};
 use atem_client::credentials::verify::{
     Context, Device, verify_grant, verify_grant_any_device, verify_statement,
 };
 use atem_client::credentials::{
-    IndexKeys, RefusalClass, Scope, base_url, cred_statement_request, ct_hash, grant_info, names,
-    sign_cred_statement,
+    COUNTER_MAX, CredResult, IndexKeys, RefusalClass, Scope, base_url, cred_statement_request,
+    ct_hash, grant_info, names, sign_cred_statement,
 };
 use atem_client::encoding::{Hash32, hex};
 use atem_client::hpke;
 use atem_client::membership::{
-    Action, Entry, HostNow, HostRecord, Member, MemberKind, Membership, Role, ServiceScope,
-    draft_on, service_add, sign_entry,
+    Action, Entry, HostNow, HostRecord, Member, MemberKind, Membership, Project, Role,
+    ServiceScope, draft_on, project_set, service_add, sign_entry,
 };
-use atem_client::project::{project_key_of_remote, remote_label};
+use atem_client::repo::{remote_label, repo_key_of_remote};
 use atem_client::{KeyId, KeyProvider, SoftwareKeys};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
 use sha2::Sha256;
@@ -210,6 +232,7 @@ fn device_list_entries(v: &Value) -> (Hash32, Vec<Value>, Value) {
             host_id: id.into(),
             host_trust_gen: 1,
             host_key: keys.public_key(&KeyId::new(key)).unwrap(),
+            machine: None,
         };
         append(&mut list, Action::AddHost { host });
     }
@@ -318,10 +341,23 @@ fn index_keys(v: &Value) -> IndexKeys {
     IndexKeys::derive(&unhex32(s(&v["inputs"]["index_key"])))
 }
 
+/// The scope a vector names by its kind: the inputs' id for it.
+fn scope_of(v: &Value, kind: &str) -> Scope {
+    let id = match kind {
+        "global" => None,
+        "host" => Some(s(&v["inputs"]["host_id"])),
+        "project" => Some(s(&v["inputs"]["project_id"])),
+        "repo" => Some(s(&v["inputs"]["repo_key"])),
+        other => panic!("no such scope: {other}"),
+    };
+    Scope::of(kind, id).unwrap()
+}
+
+/// `(global, repo)`: the two scopes the vectors' rows are in.
 fn scope_hmacs(v: &Value) -> (Hash32, Hash32) {
     (
         h(&v["derived"]["scope_hmac_global"]),
-        h(&v["derived"]["scope_hmac_project"]),
+        h(&v["derived"]["scope_hmac_repo"]),
     )
 }
 
@@ -341,17 +377,20 @@ fn derived_values() {
     let idx = index_keys(&v);
     assert_eq!(hex(idx.i_name()), s(&d["i_name"]));
     assert_eq!(hex(idx.i_scope()), s(&d["i_scope"]));
-    let project = Scope::project(s(&v["inputs"]["project_key"])).unwrap();
-    assert_eq!(hex(&Scope::Global.input()), s(&d["scope_input_global"]));
-    assert_eq!(hex(&project.input()), s(&d["scope_input_project"]));
-    assert_eq!(
-        idx.scope_hmac(&Scope::Global).to_hex(),
-        s(&d["scope_hmac_global"])
-    );
-    assert_eq!(
-        idx.scope_hmac(&project).to_hex(),
-        s(&d["scope_hmac_project"])
-    );
+    for kind in ["global", "host", "project", "repo"] {
+        let scope = scope_of(&v, kind);
+        assert_eq!(scope.kind(), kind);
+        assert_eq!(
+            hex(&scope.input()),
+            s(&d[format!("scope_input_{kind}")]),
+            "{kind}"
+        );
+        assert_eq!(
+            idx.scope_hmac(&scope).to_hex(),
+            s(&d[format!("scope_hmac_{kind}")]),
+            "{kind}"
+        );
+    }
     assert_eq!(
         u(&json!(
             s(&v["inputs"]["counter_max"]).parse::<u64>().unwrap()
@@ -372,29 +411,115 @@ fn remotes_normalize_to_one_scope_and_a_label_is_never_the_key() {
             Some(s(&c["label"])),
             "{remote}"
         );
-        let key = project_key_of_remote(remote).unwrap();
-        assert_eq!(key, s(&c["project_key"]));
+        let key = repo_key_of_remote(remote).unwrap();
+        assert_eq!(key, s(&c["repo_key"]));
         assert_eq!(
-            idx.scope_hmac(&Scope::project(&key).unwrap()).to_hex(),
+            idx.scope_hmac(&Scope::repo(&key).unwrap()).to_hex(),
             s(&c["scope_hmac"])
         );
     }
-    // The label isn't a project key: no scope is made over it, and its hmac
+    // The label isn't a repo key: no scope is made over it, and its hmac
     // (computed here by hand) is another one.
     let label = s(&r["label_is_never_hashed"]["label"]);
-    assert_eq!(Scope::project(label).unwrap_err().code(), "malformed");
+    assert_eq!(Scope::repo(label).unwrap_err().code(), "malformed");
     let mut mac = Hmac::<Sha256>::new_from_slice(idx.i_scope()).unwrap();
-    mac.update(&atem_client::encoding::enc(&[b"project", label.as_bytes()]));
+    mac.update(&atem_client::encoding::enc(&[b"repo", label.as_bytes()]));
     let by_hand = hex(&mac.finalize().into_bytes());
     assert_eq!(
         by_hand,
         s(&r["label_is_never_hashed"]["scope_hmac_if_hashed"])
     );
-    assert_ne!(by_hand, s(&v["derived"]["scope_hmac_project"]));
+    assert_ne!(by_hand, s(&v["derived"]["scope_hmac_repo"]));
     for key in r["no_scope"].as_array().unwrap() {
-        assert_eq!(Scope::project(s(key)).unwrap_err().code(), "malformed");
-        assert_eq!(Scope::read_order(Some(s(key))).unwrap(), [Scope::Global]);
+        assert_eq!(Scope::repo(s(key)).unwrap_err().code(), "malformed");
+        assert_eq!(
+            Scope::read_order(Some(s(key)), None, None).unwrap(),
+            [Scope::Global]
+        );
     }
+}
+
+fn scope_json(scope: &Scope) -> Value {
+    match scope.id() {
+        None => json!({"scope": scope.kind()}),
+        Some(id) => json!({"scope": scope.kind(), "id": id}),
+    }
+}
+
+#[test]
+fn scopes_take_their_own_ids_and_a_lookup_its_order() {
+    let v = vectors();
+    let invalid = v["scopes"]["invalid"].as_array().unwrap();
+    assert_eq!(invalid.len(), 21);
+    for c in invalid {
+        let r = Scope::of(s(&c["scope"]), c["id"].as_str()).unwrap_err();
+        assert_eq!(r.code(), "malformed", "{c}");
+    }
+    let orders = v["scopes"]["order"].as_array().unwrap();
+    assert_eq!(orders.len(), 6);
+    for c in orders {
+        let order = Scope::read_order(
+            c["repo"].as_str(),
+            c["project"].as_str(),
+            c["host"].as_str(),
+        )
+        .unwrap();
+        let got: Vec<Value> = order.iter().map(scope_json).collect();
+        assert_eq!(Value::Array(got), c["order"], "{c}");
+    }
+}
+
+#[test]
+fn references() {
+    let v = vectors();
+    let idx = index_keys(&v);
+    let (_, repo) = scope_hmacs(&v);
+    let r = &v["references"];
+    let valid = r["valid"].as_array().unwrap();
+    assert_eq!(valid.len(), 14);
+    for c in valid {
+        let reference = Reference::parse(s(&c["ref"])).unwrap();
+        assert_eq!(reference.kind().as_str(), s(&c["kind"]), "{c}");
+        assert_eq!(reference.as_str(), s(&c["ref"]));
+        assert_eq!(reference.key(), s(&c["lower"]), "{c}");
+        assert_eq!(reference.service(), c["service"].as_str(), "{c}");
+        assert_eq!(
+            idx.name_hmac(&repo, s(&c["ref"])).unwrap().to_hex(),
+            s(&c["name_hmac"]),
+            "{c}"
+        );
+    }
+    let invalid = r["invalid"].as_array().unwrap();
+    assert_eq!(invalid.len(), 17);
+    for c in invalid {
+        let refused = Reference::parse(s(&c["ref"])).unwrap_err();
+        assert_eq!(refused.code(), "malformed", "{c}");
+        assert_eq!(refused.reason, s(&c["reason"]), "{c}");
+        assert_eq!(
+            idx.name_hmac(&repo, s(&c["ref"])).unwrap_err().reason,
+            s(&c["reason"])
+        );
+    }
+    assert_eq!(s(&r["same_hmac"]["scope"]), "repo");
+    for spelling in r["same_hmac"]["spellings"].as_array().unwrap() {
+        assert_eq!(
+            idx.name_hmac(&repo, s(spelling)).unwrap().to_hex(),
+            s(&r["same_hmac"]["name_hmac"])
+        );
+    }
+    let other = &r["not_the_same"];
+    for (reference, hmac) in other["refs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(other["name_hmacs"].as_array().unwrap())
+    {
+        assert_eq!(
+            idx.name_hmac(&repo, s(reference)).unwrap().to_hex(),
+            s(hmac)
+        );
+    }
+    assert_ne!(other["name_hmacs"][0], other["name_hmacs"][1]);
 }
 
 #[test]
@@ -408,11 +533,11 @@ fn names() {
         assert!(!names::name_ok(s(name)), "{name}");
     }
     let idx = index_keys(&v);
-    let (global, project) = scope_hmacs(&v);
-    assert_eq!(s(&n["same_hmac"]["scope"]), "project");
+    let (global, repo) = scope_hmacs(&v);
+    assert_eq!(s(&n["same_hmac"]["scope"]), "repo");
     for spelling in n["same_hmac"]["spellings"].as_array().unwrap() {
         assert_eq!(
-            idx.name_hmac(&project, s(spelling)).unwrap().to_hex(),
+            idx.name_hmac(&repo, s(spelling)).unwrap().to_hex(),
             s(&n["same_hmac"]["name_hmac"])
         );
     }
@@ -422,8 +547,8 @@ fn names() {
         s(&n["per_scope"]["global"])
     );
     assert_eq!(
-        idx.name_hmac(&project, name).unwrap().to_hex(),
-        s(&n["per_scope"]["project"])
+        idx.name_hmac(&repo, name).unwrap().to_hex(),
+        s(&n["per_scope"]["repo"])
     );
 }
 
@@ -444,18 +569,326 @@ fn sign_as_mgr1(v: &Value, list: &Membership, kind: StatementKind, statement: &[
     sign_cred_statement(&signer_keys(v), &KeyId::new("mgr-1"), &request).unwrap()
 }
 
+fn scope_from(json: &Value) -> Scope {
+    Scope::of(s(&json["scope"]), json["id"].as_str()).unwrap()
+}
+
+fn strings(json: &Value) -> Vec<String> {
+    json.as_array()
+        .map(|a| a.iter().map(|x| s(x).to_owned()).collect())
+        .unwrap_or_default()
+}
+
+/// A names list as the vectors show one, through the core's constructors.
+fn list_from(json: &Value) -> CredResult<NamesList> {
+    let entries = json["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            ListEntry::new(
+                Reference::parse(s(&e["ref"]))?,
+                e["service"].as_str(),
+                s(&e["description"]),
+                e["scopes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(scope_from)
+                    .collect(),
+            )
+        })
+        .collect::<CredResult<Vec<_>>>()?;
+    let defaults = json["defaults"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| {
+            DefaultFor::new(
+                s(&d["service"]),
+                Reference::parse(s(&d["ref"]))?,
+                d["project_id"].as_str(),
+            )
+        })
+        .collect::<CredResult<Vec<_>>>()?;
+    NamesList::new(entries, defaults)
+}
+
+/// A content as the vectors show one, through the core's constructors.
+fn content_from(json: &Value) -> Content {
+    let content = match s(&json["kind"]) {
+        "value" => Content::value(Secret::copy_of(s(&json["value"]))).unwrap(),
+        "connection" => {
+            let public = json["public"]
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(n, v)| (n.clone(), s(v).to_owned()))
+                .collect();
+            let secret = json["secret"]
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(n, v)| (n.clone(), Secret::copy_of(s(v))))
+                .collect();
+            Content::connection(public, secret).unwrap()
+        }
+        "names" => Content::names(list_from(json).unwrap()),
+        other => panic!("no such kind: {other}"),
+    };
+    match json.get("sessions") {
+        Some(ids) => content.with_sessions(strings(ids)).unwrap(),
+        None => content,
+    }
+}
+
+#[test]
+fn sealed_values_are_written_and_read_strictly() {
+    let v = vectors();
+    let sealed = &v["sealed_values"];
+    let valid = sealed["valid"].as_array().unwrap();
+    assert_eq!(valid.len(), 12);
+    for c in valid {
+        let content = content_from(&c["content"]);
+        let reference = Reference::parse(s(&c["ref"])).unwrap();
+        assert_eq!(content.to_json().unwrap().as_str(), s(&c["json"]), "{c}");
+        assert_eq!(Content::parse(s(&c["json"])).unwrap(), content, "{c}");
+        content.check(&reference, &scope_from(&c["scope"])).unwrap();
+        assert_eq!(content.kind(), reference.kind());
+        assert_eq!(content.sessions(), strings(&c["content"]["sessions"]));
+    }
+    let reads_as = sealed["reads_as"].as_array().unwrap();
+    assert_eq!(reads_as.len(), 4);
+    for c in reads_as {
+        let content = Content::parse(s(&c["json"])).unwrap();
+        assert_eq!(content, content_from(&c["content"]), "{c}");
+        assert_eq!(content.to_json().unwrap().as_str(), s(&c["written"]));
+    }
+    let invalid = sealed["invalid"].as_array().unwrap();
+    assert_eq!(invalid.len(), 54);
+    let mut reasons = BTreeSet::new();
+    for c in invalid {
+        let refused = Content::parse(s(&c["json"])).unwrap_err();
+        assert_eq!(refused.code(), "malformed", "{c}");
+        assert_eq!(refused.reason, s(&c["reason"]), "{c}");
+        reasons.insert(refused.reason);
+    }
+    assert_eq!(reasons.len(), 14);
+    let refused_for = sealed["refused_for"].as_array().unwrap();
+    assert_eq!(refused_for.len(), 14);
+    for c in refused_for {
+        let content = Content::parse(s(&c["json"])).unwrap();
+        let refused = content
+            .check(
+                &Reference::parse(s(&c["ref"])).unwrap(),
+                &scope_from(&c["scope"]),
+            )
+            .unwrap_err();
+        assert_eq!(refused.code(), "malformed", "{c}");
+        assert_eq!(refused.reason, s(&c["reason"]), "{c}");
+    }
+    // The bound is on the JSON as written.
+    let bound = usize::try_from(u(&sealed["bound"]["bytes"])).unwrap();
+    let fits = usize::try_from(u(&sealed["bound"]["value_bytes_that_fit"])).unwrap();
+    let at = Content::value(Secret::copy_of(&"x".repeat(fits))).unwrap();
+    assert_eq!(at.to_json().unwrap().len(), bound);
+    let over = Content::value(Secret::copy_of(&"x".repeat(fits + 1))).unwrap();
+    assert_eq!(
+        over.to_json().unwrap_err().reason,
+        "a sealed value is at most 65,536 bytes"
+    );
+}
+
+#[test]
+fn sealed_rows_of_each_kind_reproduce_and_open() {
+    let v = vectors();
+    let idx = index_keys(&v);
+    let account = s(&v["inputs"]["account"]);
+    let rows = v["sealed_values"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    let binding_of = |r: &Value, scope: &Scope, reference: &str| {
+        let scope_hmac = idx.scope_hmac(scope);
+        let name_hmac = idx.name_hmac(&scope_hmac, reference).unwrap();
+        assert_eq!(name_hmac.to_hex(), s(&r["name_hmac"]));
+        TextBinding {
+            account: account.into(),
+            scope_hmac,
+            kid: s(&r["kid"]).into(),
+            name_hmac,
+            version: u(&r["version"]),
+        }
+    };
+    let mut kinds = BTreeSet::new();
+    for r in rows {
+        let scope = scope_from(&r["scope"]);
+        let reference = Reference::parse(s(&r["ref"])).unwrap();
+        let key = unhex32(s(&r["key"]));
+        assert_eq!(scope_key(&v, scope.kind()), (key, s(&r["kid"]).to_owned()));
+        let binding = binding_of(r, &scope, reference.as_str());
+        let content = content_from(&r["content"]);
+        assert_eq!(content.to_json().unwrap().as_str(), s(&r["json"]));
+        let value_c1 = seal_value_with_nonce(
+            &key,
+            &binding,
+            &reference,
+            &scope,
+            &content,
+            &unhex(s(&r["value_nonce"])).try_into().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(value_c1, s(&r["value_c1"]));
+        assert_eq!(
+            open_value(&key, &binding, &reference, &scope, &value_c1).unwrap(),
+            content
+        );
+        let name_c1 = seal_name_with_nonce(
+            &key,
+            &binding,
+            &reference,
+            &unhex(s(&r["name_nonce"])).try_into().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(name_c1, s(&r["name_c1"]));
+        assert_eq!(open_name(&key, &binding, &name_c1).unwrap(), reference);
+        kinds.insert(content.kind().as_str());
+    }
+    assert_eq!(
+        kinds.len(),
+        2,
+        "a connection twice (one for a session) and the list"
+    );
+    // A row whose value isn't a sealed value's JSON: an integrity failure.
+    let bare = &v["sealed_values"]["not_sealed_json"];
+    let scope = scope_from(&bare["scope"]);
+    let reference = Reference::parse(s(&bare["ref"])).unwrap();
+    let refused = open_value(
+        &unhex32(s(&bare["key"])),
+        &binding_of(bare, &scope, reference.as_str()),
+        &reference,
+        &scope,
+        s(&bare["value_c1"]),
+    )
+    .unwrap_err();
+    assert_eq!(refused.code(), s(&bare["class"]));
+    assert_eq!(refused.reason, s(&bare["reason"]));
+    assert_eq!(refused.exit(), 6);
+}
+
+#[test]
+fn the_names_list_follows_its_table() {
+    let v = vectors();
+    let names = &v["names_list"];
+    let valid = names["valid"].as_array().unwrap();
+    assert_eq!(valid.len(), 2);
+    for c in valid {
+        let content = content_from(&c["content"]);
+        assert_eq!(content.to_json().unwrap().as_str(), s(&c["json"]));
+        assert_eq!(Content::parse(s(&c["json"])).unwrap(), content);
+    }
+    let invalid = names["invalid"].as_array().unwrap();
+    assert_eq!(invalid.len(), 44);
+    let mut reasons = BTreeSet::new();
+    for c in invalid {
+        let refused = Content::parse(s(&c["json"])).unwrap_err();
+        assert_eq!(refused.code(), "malformed", "{c}");
+        assert_eq!(refused.reason, s(&c["reason"]), "{c}");
+        reasons.insert(refused.reason);
+    }
+    assert_eq!(reasons.len(), 15);
+    // The counts' bounds: each list by its rule, checked by its JSON's hash.
+    let entry = |i: usize| json!({"ref": format!("N{i:04}"), "description": "", "scopes": [{"scope": "global"}]});
+    let default = |i: usize| {
+        json!({"service": "Agora", "ref": "Agora:dev",
+               "project_id": format!("{i:08x}-0000-4000-8000-000000000000")})
+    };
+    let bounds = names["bounds"].as_array().unwrap();
+    assert_eq!(bounds.len(), 4);
+    for c in bounds {
+        let count = usize::try_from(u(&c["count"])).unwrap();
+        let shown = match s(&c["what"]) {
+            "entries" => json!({"entries": (0..count).map(entry).collect::<Vec<_>>(),
+                                "defaults": []}),
+            "defaults" => json!({
+                "entries": [{"ref": "Agora:dev", "description": "", "scopes": [{"scope": "global"}]}],
+                "defaults": (0..count).map(default).collect::<Vec<_>>()}),
+            other => panic!("no such bound: {other}"),
+        };
+        match c["reason"].as_str() {
+            None => {
+                let text = Content::names(list_from(&shown).unwrap())
+                    .to_json()
+                    .unwrap();
+                assert_eq!(u(&c["bytes"]), text.len() as u64);
+                assert_eq!(Hash32::of(text.as_bytes()).to_hex(), s(&c["sha256"]));
+                assert!(Content::parse(&text).is_ok());
+            }
+            Some(reason) => {
+                assert_eq!(list_from(&shown).unwrap_err().reason, reason);
+                // The same list as its JSON, written by hand.
+                let part = |items: &Value, write: &dyn Fn(&Value) -> String| {
+                    let items: Vec<String> = items.as_array().unwrap().iter().map(write).collect();
+                    items.join(",")
+                };
+                let text = format!(
+                    r#"{{"v":1,"kind":"names","entries":[{}],"defaults":[{}]}}"#,
+                    part(&shown["entries"], &|e| format!(
+                        r#"{{"ref":"{}","description":"","scopes":[{{"scope":"global"}}]}}"#,
+                        s(&e["ref"])
+                    )),
+                    part(&shown["defaults"], &|d| format!(
+                        r#"{{"service":"Agora","ref":"Agora:dev","project_id":"{}"}}"#,
+                        s(&d["project_id"])
+                    )),
+                );
+                assert_eq!(u(&c["bytes"]), text.len() as u64);
+                assert_eq!(Hash32::of(text.as_bytes()).to_hex(), s(&c["sha256"]));
+                assert_eq!(Content::parse(&text).unwrap_err().reason, reason);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_service_alone_is_the_lists_default_or_its_one_credential() {
+    let v = vectors();
+    let lookup = &v["names_list"]["lookup"];
+    let Content::Names(list) = Content::parse(s(&lookup["json"])).unwrap() else {
+        panic!("not a names list");
+    };
+    let shown = |reference: Option<&Reference>| match reference {
+        Some(reference) => json!(reference.as_str()),
+        None => Value::Null,
+    };
+    let cases = lookup["service_alone"].as_array().unwrap();
+    assert_eq!(cases.len(), 9);
+    for c in cases {
+        let alone = list.service_alone(s(&c["service"]), c["project_id"].as_str());
+        assert_eq!(shown(alone.project_default), c["project_default"], "{c}");
+        assert_eq!(shown(alone.default), c["default"], "{c}");
+        let credentials: Vec<&str> = alone.credentials.iter().map(|r| r.as_str()).collect();
+        assert_eq!(json!(credentials), c["credentials"], "{c}");
+        assert_eq!(shown(alone.only()), c["only"], "{c}");
+    }
+    let words = lookup["has_name"].as_array().unwrap();
+    assert_eq!(words.len(), 9);
+    for c in words {
+        assert_eq!(json!(list.has_name(s(&c["word"]))), c["named_value"], "{c}");
+    }
+    assert!(NamesList::empty().entries().is_empty());
+}
+
 #[test]
 fn rows_reproduce_byte_for_byte() {
     let v = vectors();
     let list = device_list();
     let idx = index_keys(&v);
-    let (global, project) = scope_hmacs(&v);
+    let (global, repo) = scope_hmacs(&v);
     let account = s(&v["inputs"]["account"]);
     let rows = v["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 4);
     for r in rows {
         let scope = s(&r["scope"]);
-        let scope_hmac = if scope == "global" { global } else { project };
+        let scope_hmac = if scope == "global" { global } else { repo };
         let (key, kid) = scope_key(&v, scope);
         let name_hmac = idx.name_hmac(&scope_hmac, s(&r["name"])).unwrap();
         assert_eq!(name_hmac.to_hex(), s(&r["name_hmac"]));
@@ -474,20 +907,24 @@ fn rows_reproduce_byte_for_byte() {
             hex(&binding.associated_data(CredText::DisplayName)),
             s(&r["name_aad"])
         );
-        let value_c1 = seal_with_nonce(
-            CredText::Value,
+        let reference = Reference::parse(s(&r["name"])).unwrap();
+        let row_scope = scope_of(&v, scope);
+        let content = Content::value(Secret::copy_of(s(&r["value"]))).unwrap();
+        assert_eq!(content.to_json().unwrap().as_str(), s(&r["sealed"]));
+        let value_c1 = seal_value_with_nonce(
             &key,
             &binding,
-            s(&r["value"]),
+            &reference,
+            &row_scope,
+            &content,
             &unhex(s(&r["value_nonce"])).try_into().unwrap(),
         )
         .unwrap();
         assert_eq!(value_c1, s(&r["value_c1"]));
-        let name_c1 = seal_with_nonce(
-            CredText::DisplayName,
+        let name_c1 = seal_name_with_nonce(
             &key,
             &binding,
-            s(&r["name"]),
+            &reference,
             &unhex(s(&r["name_nonce"])).try_into().unwrap(),
         )
         .unwrap();
@@ -495,13 +932,10 @@ fn rows_reproduce_byte_for_byte() {
         assert_eq!(ct_hash(&value_c1).to_hex(), s(&r["ct_hash"]));
         assert_eq!(ct_hash(&name_c1).to_hex(), s(&r["name_ct_hash"]));
         assert_eq!(
-            &*open(CredText::Value, &key, &binding, &value_c1).unwrap(),
-            s(&r["value"])
+            open_value(&key, &binding, &reference, &row_scope, &value_c1).unwrap(),
+            content
         );
-        assert_eq!(
-            &*open(CredText::DisplayName, &key, &binding, &name_c1).unwrap(),
-            s(&r["name"])
-        );
+        assert_eq!(open_name(&key, &binding, &name_c1).unwrap(), reference);
         let row = Row::new(Row {
             account: account.into(),
             signer: s(&v["inputs"]["signer"]).into(),
@@ -560,12 +994,12 @@ fn manifest_of(v: &Value, m: &Value, scope_hmac: Hash32) -> Manifest {
 fn manifests_and_the_directory_reproduce_byte_for_byte() {
     let v = vectors();
     let list = device_list();
-    let (global, project) = scope_hmacs(&v);
+    let (global, repo) = scope_hmacs(&v);
     for m in v["manifests"].as_array().unwrap() {
         let scope_hmac = if s(&m["scope"]) == "global" {
             global
         } else {
-            project
+            repo
         };
         let manifest = manifest_of(&v, m, scope_hmac);
         assert_eq!(hex(&manifest.encode()), s(&m["statement"]));
@@ -631,7 +1065,7 @@ fn manifests_and_the_directory_reproduce_byte_for_byte() {
         let scope_hmac = if s(&m["scope"]) == "global" {
             global
         } else {
-            project
+            repo
         };
         let pin = directory.pin(&scope_hmac).unwrap();
         assert_eq!(pin.manifest_counter, u(&m["counter"]));
@@ -648,7 +1082,7 @@ fn grants_reproduce_and_open() {
     let account = s(&v["inputs"]["account"]);
     let device_secret = unhex32(s(&v["inputs"]["device_x25519_secret"]));
     let grants = v["grants"].as_array().unwrap();
-    assert_eq!(grants.len(), 4);
+    assert_eq!(grants.len(), 8);
     for g in grants {
         let grant_type = GrantType::parse(s(&g["type"])).unwrap();
         let scope_hmac = (!s(&g["scope_hmac"]).is_empty()).then(|| h(&g["scope_hmac"]));
@@ -894,14 +1328,18 @@ fn floor_json(f: &Floor) -> Value {
     json!({"counter": f.counter(), "hash": f.hash().map(|x| x.to_hex())})
 }
 
+/// Each read's outcome and floor; what one that passes opens, with the
+/// device's secret alone: its grants give the index key, which gives the
+/// names, and the scope's key, which opens the value.
 #[test]
 fn whole_reads() {
     let v = vectors();
     let list = device_list();
     let dev = device(&v);
     let all_grants: Vec<Signed> = v["grants"].as_array().unwrap().iter().map(signed).collect();
+    let device_secret = unhex32(s(&v["inputs"]["device_x25519_secret"]));
     let reads = v["reads"].as_array().unwrap();
-    assert_eq!(reads.len(), 13);
+    assert_eq!(reads.len(), 15);
     for c in reads {
         let name = s(&c["case"]);
         let grants: Vec<Signed> = c["grant_refs"]
@@ -937,7 +1375,51 @@ fn whole_reads() {
             "{name}: {outcome:?}"
         );
         match &outcome.result {
-            Ok(_) => assert!(expect.get("class").is_none(), "{name}"),
+            Ok(row) => {
+                assert!(expect.get("class").is_none(), "{name}");
+                let open = |grant_type: GrantType, kid: &str| {
+                    let grant = c["grant_refs"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|i| &v["grants"][u(i) as usize])
+                        .find(|g| g["type"] == grant_type.as_str() && g["kid"] == kid)
+                        .unwrap();
+                    let record = signed(grant);
+                    let verified =
+                        verify_grant(&list, &dev, &record.statement, &record.signature).unwrap();
+                    let sealed = SealedGrant {
+                        encapped_key: unhex32(s(&grant["encapped_key"])),
+                        ciphertext: unhex(s(&grant["ciphertext"])),
+                    };
+                    open_grant_with_secret(&verified, &sealed, &device_secret).unwrap()
+                };
+                let pinned = refetch.as_ref().unwrap_or(&directory);
+                let pinned = Directory::parse(&pinned.statement).unwrap();
+                let index = IndexKeys::derive(&open(GrantType::Index, &pinned.index_kid));
+                let scope = scope_from(&c["scope"]);
+                let reference = Reference::parse(s(&c["name"])).unwrap();
+                assert_eq!(index.scope_hmac(&scope), row.scope_hmac, "{name}");
+                assert_eq!(
+                    index.name_hmac(&row.scope_hmac, reference.as_str()),
+                    Ok(row.name_hmac),
+                    "{name}"
+                );
+                let binding = TextBinding {
+                    account: s(&v["inputs"]["account"]).into(),
+                    scope_hmac: row.scope_hmac,
+                    kid: row.kid.clone(),
+                    name_hmac: row.name_hmac,
+                    version: row.version,
+                };
+                let key = open(GrantType::Scope, &row.kid);
+                let content =
+                    open_value(&key, &binding, &reference, &scope, s(&c["value_c1"])).unwrap();
+                let Content::Value(value) = &content else {
+                    panic!("{name}: a named value");
+                };
+                assert_eq!(value.value().expose(), s(&expect["value"]), "{name}");
+            }
             Err(r) => {
                 assert_eq!(r.code(), s(&expect["class"]), "{name}");
                 assert_eq!(r.reason, s(&expect["reason"]), "{name}");
@@ -1169,7 +1651,7 @@ fn reads_beyond_the_vectors() {
     );
 
     let other_scope =
-        index_keys(&v).scope_hmac(&Scope::project("github.com/agora-build/other").unwrap());
+        index_keys(&v).scope_hmac(&Scope::repo("github.com/agora-build/other").unwrap());
     let out = run(
         &fresh,
         None,
@@ -1183,7 +1665,7 @@ fn reads_beyond_the_vectors() {
         "the scope isn't in the directory"
     );
 
-    // The project's display name sealed under the global kid: its text
+    // The repo row's display name sealed under the global kid: its text
     // names another kid than the row's.
     let global_name_c1 = s(&v["rows"][0]["name_c1"]);
     let out = run(
@@ -1444,4 +1926,1540 @@ fn a_grant_needs_its_device() {
         other.reason,
         "the device key isn't the one the grant was verified for"
     );
+}
+
+// ------------------------------------------------------- the commits
+
+fn unhex24(text: &str) -> [u8; 24] {
+    unhex(text).try_into().unwrap()
+}
+
+/// A directory of the vectors, as a manager verified it.
+fn verified_directory(list: &Membership, json: &Value) -> VerifiedDirectory {
+    check_directory(list, Floor::START, &signed(json))
+        .1
+        .unwrap()
+}
+
+/// A scope's state as a commit case gives it: its manifest pinned by the
+/// case's directory, or by the earlier one the case names. A state given
+/// under another scope's name says whose manifest it is (`manifest_of`).
+fn scope_state(list: &Membership, index: &CredKey, case: &Value, json: &Value) -> ScopeState {
+    let scope = scope_from(&json["scope"]);
+    let pinned_by = json.get("pinned_by").unwrap_or(&case["directory"]);
+    let directory = verified_directory(list, pinned_by);
+    let manifest_of = json.get("manifest_of").map_or(scope.clone(), scope_from);
+    let scope_hmac = IndexKeys::derive(index.key()).scope_hmac(&manifest_of);
+    let ManifestPin::Pinned(manifest) =
+        check_manifest(list, &directory, &scope_hmac, &signed(&json["manifest"])).unwrap()
+    else {
+        panic!("a manifest above its pin: {json}");
+    };
+    ScopeState {
+        scope,
+        key: CredKey::new(s(&json["kid"]), &unhex32(s(&json["key"]))).unwrap(),
+        manifest,
+        rows: json["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| StoredRow {
+                row: signed(r),
+                value_c1: s(&r["value_c1"]).into(),
+                name_c1: s(&r["name_c1"]).into(),
+            })
+            .collect(),
+    }
+}
+
+fn change_from(json: &Value) -> Change {
+    let scope = || scope_from(&json["scope"]);
+    let reference = || Reference::parse(s(&json["ref"])).unwrap();
+    let key = || CredKey::new(s(&json["kid"]), &unhex32(s(&json["key"]))).unwrap();
+    match s(&json["change"]) {
+        "put" => Change::Put {
+            scope: scope(),
+            reference: reference(),
+            content: content_from(&json["content"]),
+        },
+        "delete" => Change::Delete {
+            scope: scope(),
+            reference: reference(),
+        },
+        "add_scope" => Change::AddScope {
+            scope: scope(),
+            key: key(),
+        },
+        "delete_scope" => Change::DeleteScope { scope: scope() },
+        "new_key" => Change::NewKey {
+            scope: scope(),
+            key: key(),
+        },
+        "new_index_key" => Change::NewIndexKey { key: key() },
+        "names" => Change::Names(list_from(&json["content"]).unwrap()),
+        "remove_sessions" => Change::RemoveSessions {
+            scope: scope(),
+            reference: reference(),
+            sessions: strings(&json["sessions"]),
+        },
+        other => panic!("no such change: {other}"),
+    }
+}
+
+/// A commit case built by the core, with the case's nonces.
+fn build_case(v: &Value, list: &Membership, case: &Value) -> CredResult<Commit> {
+    let index = commit_index(v);
+    let directory =
+        (!case["directory"].is_null()).then(|| verified_directory(list, &case["directory"]));
+    let scopes: Vec<ScopeState> = case["scopes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|json| scope_state(list, &index, case, json))
+        .collect();
+    let changes: Vec<Change> = case["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(change_from)
+        .collect();
+    let mut nonces = case["nonces"].as_array().unwrap().iter();
+    let input = CommitInput {
+        list,
+        signer: s(&case["signer"]),
+        index: &index,
+        directory: directory.as_ref(),
+        scopes: &scopes,
+    };
+    let commit = build_commit_with_nonces(&input, &changes, &mut || {
+        unhex24(s(nonces.next().expect("a nonce for every seal")))
+    })?;
+    if case.get("expect").is_some() {
+        assert_eq!(nonces.next(), None, "every nonce is used: {}", case["name"]);
+    }
+    Ok(commit)
+}
+
+fn commit_index(v: &Value) -> CredKey {
+    let index = &v["commits"]["index"];
+    CredKey::new(s(&index["kid"]), &unhex32(s(&index["key"]))).unwrap()
+}
+
+fn key_to_grant(json: &Value) -> KeyToGrant {
+    KeyToGrant {
+        grant_type: GrantType::parse(s(&json["type"])).unwrap(),
+        scope: (!json["scope"].is_null()).then(|| scope_from(&json["scope"])),
+        scope_hmac: json["scope_hmac"]
+            .as_str()
+            .map(|x| Hash32::from_hex(x).unwrap()),
+        kid: s(&json["kid"]).into(),
+        dir_counter: u(&json["dir_counter"]),
+    }
+}
+
+#[test]
+fn commits_reproduce_byte_for_byte_and_say_their_confirmation() {
+    let v = vectors();
+    let list = device_list();
+    let keys = signer_keys(&v);
+    let cases = v["commits"]["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 21);
+    let mut routine = Vec::new();
+    for case in cases {
+        let name = s(&case["name"]);
+        let expect = &case["expect"];
+        let commit = build_case(&v, &list, case).unwrap_or_else(|r| panic!("{name}: {r:?}"));
+        assert_eq!(
+            commit.confirmation.as_str(),
+            s(&expect["confirmation"]),
+            "{name}"
+        );
+        if commit.confirmation == Confirmation::Routine {
+            routine.push(name);
+        }
+        let sign = |request: &CredStatementRequest| {
+            sign_cred_statement(&keys, &KeyId::new("mgr-1"), request).unwrap()
+        };
+        // The rows.
+        let rows = expect["rows"].as_array().unwrap();
+        assert_eq!(commit.rows.len(), rows.len(), "{name}");
+        for (row, e) in commit.rows.iter().zip(rows) {
+            assert_eq!(row.scope, scope_from(&e["scope"]), "{name}");
+            assert_eq!(row.scope_hmac, h(&e["scope_hmac"]), "{name}");
+            assert_eq!(row.name_hmac, h(&e["name_hmac"]), "{name}");
+            assert_eq!(row.value_c1, s(&e["value_c1"]), "{name}");
+            assert_eq!(row.name_c1, s(&e["name_c1"]), "{name}");
+            assert_eq!(hex(row.request.bytes()), s(&e["statement"]), "{name}");
+            assert_eq!(hex(&sign(&row.request)), s(&e["signature"]), "{name}");
+            let Statement::Row(statement) = row.request.statement() else {
+                panic!("{name}: a row's request is a row");
+            };
+            assert_eq!(statement.version, u(&e["version"]), "{name}");
+        }
+        let deleted: Vec<DeletedRow> = expect["deleted_rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| DeletedRow {
+                scope_hmac: h(&e["scope_hmac"]),
+                name_hmac: h(&e["name_hmac"]),
+            })
+            .collect();
+        assert_eq!(commit.deleted_rows, deleted, "{name}");
+        // Each touched manifest once, and the directory.
+        let manifests = expect["manifests"].as_array().unwrap();
+        assert_eq!(commit.manifests.len(), manifests.len(), "{name}");
+        for (request, e) in commit.manifests.iter().zip(manifests) {
+            assert_eq!(hex(request.bytes()), s(&e["statement"]), "{name}");
+            assert_eq!(hex(&sign(request)), s(&e["signature"]), "{name}");
+        }
+        let deleted_scopes: Vec<Hash32> = expect["deleted_scopes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(h)
+            .collect();
+        assert_eq!(commit.deleted_scopes, deleted_scopes, "{name}");
+        assert_eq!(
+            hex(commit.directory.bytes()),
+            s(&expect["directory"]["statement"]),
+            "{name}"
+        );
+        assert_eq!(
+            hex(&sign(&commit.directory)),
+            s(&expect["directory"]["signature"]),
+            "{name}"
+        );
+        assert_eq!(
+            commit.requests().count(),
+            rows.len() + manifests.len() + 1,
+            "{name}"
+        );
+        let grants: Vec<KeyToGrant> = expect["grants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(key_to_grant)
+            .collect();
+        assert_eq!(commit.grants, grants, "{name}");
+        assert_eq!(commit.size() as u64, u(&expect["size"]), "{name}");
+
+        // A reader takes it: the directory above the one before, each
+        // manifest its pin, each row its manifest's entry.
+        let before = if case["directory"].is_null() {
+            Floor::START
+        } else {
+            check_directory(&list, Floor::START, &signed(&case["directory"])).0
+        };
+        let (floor, directory) = check_directory(&list, before, &signed(&expect["directory"]));
+        let directory = directory.unwrap();
+        assert_eq!(floor.counter(), before.counter() + 1, "{name}");
+        for (request, e) in commit.manifests.iter().zip(manifests) {
+            let Statement::Manifest(manifest) = request.statement() else {
+                panic!("{name}: a manifest's request is a manifest");
+            };
+            let pinned =
+                check_manifest(&list, &directory, &manifest.scope_hmac, &signed(e)).unwrap();
+            let ManifestPin::Pinned(pinned) = pinned else {
+                panic!("{name}: the manifest is its directory's pin");
+            };
+            for (row, e) in commit.rows.iter().zip(rows) {
+                if row.scope_hmac == manifest.scope_hmac {
+                    check_row(
+                        &list,
+                        &pinned,
+                        &row.name_hmac,
+                        &signed(e),
+                        &row.value_c1,
+                        &row.name_c1,
+                    )
+                    .unwrap();
+                }
+            }
+        }
+    }
+    assert_eq!(
+        routine,
+        [
+            "a_new_key_from_the_service",
+            "a_session_ended",
+            "a_new_key_with_its_sessions_row",
+            "the_last_session_ended",
+            "a_connection_ticked_as_a_whole",
+            "another_connection_ticked",
+            "only_the_secret_changed"
+        ]
+    );
+}
+
+#[test]
+fn the_builder_refuses_a_commit_that_breaks_a_rule() {
+    let v = vectors();
+    let list = device_list();
+    let refused = v["commits"]["refused"].as_array().unwrap();
+    assert_eq!(refused.len(), 42);
+    let mut reasons = BTreeSet::new();
+    for case in refused {
+        let refusal = build_case(&v, &list, case).expect_err(s(&case["name"]));
+        assert_eq!(refusal.code(), s(&case["class"]), "{}", case["name"]);
+        assert_eq!(refusal.reason, s(&case["reason"]), "{}", case["name"]);
+        reasons.insert(refusal.reason);
+    }
+    assert_eq!(reasons.len(), 39);
+}
+
+/// The first commit of an account, by the core, with fresh nonces.
+fn first_commit(list: &Membership, index: &CredKey, changes: &[Change]) -> CredResult<Commit> {
+    build_commit(
+        &CommitInput {
+            list,
+            signer: "mgr-1",
+            index,
+            directory: None,
+            scopes: &[],
+        },
+        changes,
+    )
+}
+
+#[test]
+fn a_commit_keeps_the_bounds_and_seals_with_fresh_nonces() {
+    let v = vectors();
+    let list = device_list();
+    let index = commit_index(&v);
+    let (key, kid) = scope_key(&v, "global");
+    let global = || Change::AddScope {
+        scope: Scope::Global,
+        key: CredKey::new(&kid, &key).unwrap(),
+    };
+    let entry = |name: &str| {
+        ListEntry::new(
+            Reference::parse(name).unwrap(),
+            None,
+            "",
+            vec![Scope::Global],
+        )
+        .unwrap()
+    };
+    let put = |name: &str, value: &str| Change::Put {
+        scope: Scope::Global,
+        reference: Reference::parse(name).unwrap(),
+        content: Content::value(Secret::copy_of(value)).unwrap(),
+    };
+    let names = |entries: Vec<ListEntry>| Change::Names(NamesList::new(entries, vec![]).unwrap());
+
+    // Two builds of one commit differ in every seal and open to the same.
+    let changes = [global(), names(vec![entry("NAME")]), put("NAME", "v-1")];
+    let a = first_commit(&list, &index, &changes).unwrap();
+    let b = first_commit(&list, &index, &changes).unwrap();
+    assert_eq!(a.confirmation, Confirmation::Fresh);
+    assert_eq!(a.rows.len(), 2);
+    let keys = IndexKeys::derive(index.key());
+    let scope_hmac = keys.scope_hmac(&Scope::Global);
+    for (x, y) in a.rows.iter().zip(&b.rows) {
+        assert_ne!(x.value_c1, y.value_c1);
+        assert_ne!(x.name_c1, y.name_c1);
+        let binding = TextBinding {
+            account: list.account_id().into(),
+            scope_hmac,
+            kid: kid.clone(),
+            name_hmac: x.name_hmac,
+            version: 1,
+        };
+        let reference = open_name(&key, &binding, &x.name_c1).unwrap();
+        assert_eq!(reference, open_name(&key, &binding, &y.name_c1).unwrap());
+        assert_eq!(
+            open_value(&key, &binding, &reference, &Scope::Global, &x.value_c1).unwrap(),
+            open_value(&key, &binding, &reference, &Scope::Global, &y.value_c1).unwrap()
+        );
+    }
+
+    // A sealed value over 65,536 bytes.
+    let big = "x".repeat(names::MAX_VALUE_BYTES);
+    let refusal = first_commit(
+        &list,
+        &index,
+        &[global(), names(vec![entry("BIG")]), put("BIG", &big)],
+    )
+    .unwrap_err();
+    assert_eq!(
+        (refusal.code(), refusal.reason.as_str()),
+        ("malformed", "a sealed value is at most 65,536 bytes")
+    );
+
+    // A manifest of more than 1,024 entries: 1,024 values and the list.
+    let all: Vec<String> = (0..1024).map(|i| format!("N{i:04}")).collect();
+    let mut changes = vec![
+        global(),
+        names(all.iter().map(|name| entry(name)).collect()),
+    ];
+    changes.extend(all.iter().map(|name| put(name, "v")));
+    let refusal = first_commit(&list, &index, &changes).unwrap_err();
+    assert_eq!(
+        (refusal.code(), refusal.reason.as_str()),
+        ("malformed", "more than 1,024 entries")
+    );
+    // One fewer fits.
+    changes.pop();
+    changes[1] = names(all[..1023].iter().map(|name| entry(name)).collect());
+    assert_eq!(
+        first_commit(&list, &index, &changes).unwrap().rows.len(),
+        1024
+    );
+
+    // A key never prints.
+    assert_eq!(format!("{index:?}"), format!("CredKey({})", index.kid()));
+    assert!(CredKey::new("1D2E3F40", &[0; 32]).is_err());
+}
+
+#[test]
+fn only_three_kinds_of_commit_are_routine() {
+    let v = vectors();
+    let list = device_list();
+    let case = |name: &str| {
+        v["commits"]["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == name)
+            .unwrap_or_else(|| panic!("no case {name}"))
+            .clone()
+    };
+    let confirmation = |case: &Value| build_case(&v, &list, case).map(|commit| commit.confirmation);
+    // The routine commit, as it is.
+    let routine = case("a_new_key_from_the_service");
+    assert_eq!(confirmation(&routine), Ok(Confirmation::Routine));
+    // A named value's new version in the same commit asks the owner.
+    let mut with_value = routine.clone();
+    with_value["changes"].as_array_mut().unwrap().push(json!({
+        "change": "put", "scope": {"scope": "global"}, "ref": "FISH_AUDIO_API_KEY",
+        "content": {"kind": "value", "value": "fa-key-2"},
+    }));
+    with_value["nonces"] = json!([
+        "00".repeat(24),
+        "01".repeat(24),
+        "02".repeat(24),
+        "03".repeat(24)
+    ]);
+    with_value.as_object_mut().unwrap().remove("expect");
+    assert_eq!(confirmation(&with_value), Ok(Confirmation::Fresh));
+    // So does the list rewritten as it is, with the connection's version.
+    let mut with_list = routine.clone();
+    let list_as_it_is = case("first")["changes"][2].clone();
+    assert_eq!(list_as_it_is["change"], "names");
+    with_list["changes"]
+        .as_array_mut()
+        .unwrap()
+        .push(list_as_it_is);
+    with_list["nonces"] = with_value["nonces"].clone();
+    with_list.as_object_mut().unwrap().remove("expect");
+    assert_eq!(confirmation(&with_list), Ok(Confirmation::Fresh));
+    // A public field changed with the secret asks the owner: the app the
+    // key belongs to is another.
+    let mut another_app = routine.clone();
+    another_app["changes"][0]["content"]["public"]["app_id"] = json!("f".repeat(32));
+    another_app.as_object_mut().unwrap().remove("expect");
+    assert_eq!(confirmation(&another_app), Ok(Confirmation::Fresh));
+    // So does a public field added, or one taken away.
+    let keyed = case("only_the_secret_changed");
+    assert_eq!(confirmation(&keyed), Ok(Confirmation::Routine));
+    let mut added = keyed.clone();
+    added["changes"][0]["content"]["public"]["region"] = json!("eu");
+    added.as_object_mut().unwrap().remove("expect");
+    assert_eq!(confirmation(&added), Ok(Confirmation::Fresh));
+    let mut taken = keyed.clone();
+    taken["changes"][0]["content"]["public"] = json!({});
+    taken.as_object_mut().unwrap().remove("expect");
+    assert_eq!(confirmation(&taken), Ok(Confirmation::Fresh));
+    // Without the committed row at hand the builder can't see that only
+    // the secret changes, so it asks: a row for every session,
+    let mut unseen = routine.clone();
+    let project = unseen["scopes"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|scope| scope["scope"]["scope"] == "project")
+        .unwrap();
+    assert_eq!(project["rows"].as_array().unwrap().len(), 1);
+    project["rows"] = json!([]);
+    unseen.as_object_mut().unwrap().remove("expect");
+    assert_eq!(confirmation(&unseen), Ok(Confirmation::Fresh));
+    // and a sessions row, whose sessions it can't see are the same.
+    let mut unseen = case("a_new_key_with_its_sessions_row");
+    assert_eq!(confirmation(&unseen), Ok(Confirmation::Routine));
+    let host = unseen["scopes"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|scope| scope["scope"]["scope"] == "host")
+        .unwrap();
+    host["rows"] = json!([]);
+    unseen.as_object_mut().unwrap().remove("expect");
+    assert_eq!(confirmation(&unseen), Ok(Confirmation::Fresh));
+    // Session removals beside a connection's new version stay routine.
+    let mut both = case("a_new_key_with_its_sessions_row");
+    let changes = both["changes"].as_array_mut().unwrap();
+    changes[1] = json!({
+        "change": "remove_sessions", "scope": changes[1]["scope"], "ref": changes[1]["ref"],
+        "sessions": ["ses-zyxwvutsrq76"],
+    });
+    both["nonces"] = json!(["04".repeat(24), "05".repeat(24)]);
+    both.as_object_mut().unwrap().remove("expect");
+    let commit = build_case(&v, &list, &both).unwrap();
+    assert_eq!(commit.confirmation, Confirmation::Routine);
+    assert_eq!((commit.rows.len(), commit.deleted_rows.len()), (1, 1));
+
+    // A connection ticked as a whole: the list with entries added, each a
+    // connection's with no scope, and nothing else changed.
+    let ticked = case("another_connection_ticked");
+    assert_eq!(confirmation(&ticked), Ok(Confirmation::Routine));
+    let relisted = |edit: &dyn Fn(&mut Value)| {
+        let mut other = ticked.clone();
+        edit(&mut other["changes"][0]["content"]);
+        other.as_object_mut().unwrap().remove("expect");
+        confirmation(&other)
+    };
+    let entries = |content: &mut Value| content["entries"].as_array_mut().unwrap().clone();
+    assert_eq!(
+        entries(&mut ticked.clone()["changes"][0]["content"]).len(),
+        3
+    );
+    for (what, edit) in [
+        (
+            "the entries it held in another order",
+            (&|content: &mut Value| {
+                let all = entries(content);
+                content["entries"] = json!([all[2], all[1], all[0]]);
+            }) as &dyn Fn(&mut Value),
+        ),
+        ("an entry it held dropped", &|content: &mut Value| {
+            let all = entries(content);
+            content["entries"] = json!([all[0], all[1]]);
+        }),
+        ("an entry it held changed", &|content: &mut Value| {
+            content["entries"][2]["description"] = json!("Another description");
+        }),
+        ("no entry added", &|content: &mut Value| {
+            let all = entries(content);
+            content["entries"] = json!([all[0], all[2]]);
+        }),
+        ("a default", &|content: &mut Value| {
+            content["defaults"] = json!([{"service": "ElevenLabs", "ref": "ElevenLabs:studio"}]);
+        }),
+    ] {
+        assert_eq!(relisted(edit), Ok(Confirmation::Fresh), "{what}");
+    }
+    // Two added at once, anywhere among those it held, is still routine.
+    assert_eq!(
+        relisted(&|content: &mut Value| {
+            let mut all = entries(content);
+            all.insert(
+                0,
+                json!({"ref": "Deepgram:lab", "description": "", "scopes": []}),
+            );
+            content["entries"] = json!(all);
+        }),
+        Ok(Confirmation::Routine)
+    );
+    // Beside any other change it isn't: the same list change with a
+    // connection's new version, itself routine, asks the owner.
+    let mut beside = case("a_new_key_with_its_sessions_row");
+    let mut list_change = case("first")["changes"][2].clone();
+    list_change["content"]["entries"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"ref": "OpenRouter:work", "description": "", "scopes": []}));
+    let alone = json!([list_change]);
+    beside["changes"].as_array_mut().unwrap().push(list_change);
+    beside["nonces"] = json!(
+        (6..12)
+            .map(|i| format!("{i:02x}").repeat(24))
+            .collect::<Vec<_>>()
+    );
+    beside.as_object_mut().unwrap().remove("expect");
+    assert_eq!(confirmation(&beside), Ok(Confirmation::Fresh));
+    beside["changes"] = alone;
+    beside["nonces"] = json!(["0c".repeat(24), "0d".repeat(24)]);
+    assert_eq!(confirmation(&beside), Ok(Confirmation::Routine));
+}
+
+#[test]
+fn a_commits_keys_are_granted_to_current_hosts() {
+    let v = vectors();
+    let list = device_list();
+    let keys = signer_keys(&v);
+    let dev = device(&v);
+    let device_secret = unhex32(s(&v["inputs"]["device_x25519_secret"]));
+    let grants = v["commits"]["grants"].as_array().unwrap();
+    assert_eq!(grants.len(), 4);
+    // The host scope's key, to that host.
+    assert_eq!(
+        key_to_grant(&grants[3]["grant"]).scope,
+        Some(Scope::host(&dev.device_id).unwrap())
+    );
+    for g in grants {
+        let grant = key_to_grant(&g["grant"]);
+        let key = CredKey::new(s(&g["kid"]), &unhex32(s(&g["key"]))).unwrap();
+        assert_eq!(s(&g["device_id"]), dev.device_id);
+        let (sealed, request) =
+            grant_request_with_ikm(&list, "mgr-1", &grant, &key, &dev, &unhex32(s(&g["ikm_e"])))
+                .unwrap();
+        assert_eq!(hex(&sealed.encapped_key), s(&g["encapped_key"]));
+        assert_eq!(hex(&sealed.ciphertext), s(&g["ciphertext"]));
+        assert_eq!(hex(request.bytes()), s(&g["statement"]));
+        let signature = sign_cred_statement(&keys, &KeyId::new("mgr-1"), &request).unwrap();
+        assert_eq!(hex(&signature), s(&g["signature"]));
+        // The host takes it and opens the key.
+        let verified = verify_grant(&list, &dev, request.bytes(), &signature).unwrap();
+        let opened = open_grant_with_secret(&verified, &sealed, &device_secret).unwrap();
+        assert_eq!(&*opened, key.key());
+        // With a fresh ephemeral the seal differs and opens to the same.
+        let (fresh, _) = grant_request(&list, "mgr-1", &grant, &key, &dev).unwrap();
+        assert_ne!(fresh.encapped_key, sealed.encapped_key);
+    }
+    let refused = v["commits"]["grants_refused"].as_array().unwrap();
+    assert_eq!(refused.len(), 4);
+    for g in refused {
+        let to = Device {
+            device_id: s(&g["device_id"]).into(),
+            device_pub: unhex32(s(&g["device_pub"])),
+        };
+        let key = CredKey::new(s(&g["kid"]), &unhex32(s(&g["key"]))).unwrap();
+        let refusal =
+            grant_request(&list, "mgr-1", &key_to_grant(&g["grant"]), &key, &to).unwrap_err();
+        assert_eq!(refusal.code(), s(&g["class"]), "{g}");
+        assert_eq!(refusal.reason, s(&g["reason"]), "{g}");
+    }
+    // A signer a reader refuses signs no grant.
+    let grant = key_to_grant(&grants[0]["grant"]);
+    let key = CredKey::new(s(&grants[0]["kid"]), &unhex32(s(&grants[0]["key"]))).unwrap();
+    let refusal = grant_request(&list, "viewer-1", &grant, &key, &dev).unwrap_err();
+    assert_eq!(refusal.class, RefusalClass::SignerNotManager);
+    // A host scope's key goes to that host only: the same grant naming
+    // another host's scope is refused for this device, with the vectors'
+    // ephemeral too, and a project's or the index key's isn't.
+    let host_key = CredKey::new(s(&grants[3]["kid"]), &unhex32(s(&grants[3]["key"]))).unwrap();
+    let mut another = key_to_grant(&grants[3]["grant"]);
+    another.scope = Some(Scope::host("dev-2").unwrap());
+    for refusal in [
+        grant_request(&list, "mgr-1", &another, &host_key, &dev).unwrap_err(),
+        grant_request_with_ikm(&list, "mgr-1", &another, &host_key, &dev, &[7; 32]).unwrap_err(),
+    ] {
+        assert_eq!(refusal.class, RefusalClass::Mismatch);
+        assert_eq!(
+            refusal.reason,
+            "a host scope's key is granted only to that host"
+        );
+    }
+
+    // The keys a committed directory pins.
+    let held = &v["commits"]["held"];
+    let directory = verified_directory(&list, &held["directory"]);
+    let index = commit_index(&v);
+    let keys = held["keys"].as_array().unwrap();
+    assert_eq!(keys.len(), 5);
+    for k in keys {
+        let got = if k["scope"].is_null() {
+            Ok(KeyToGrant::index(&directory))
+        } else {
+            KeyToGrant::scope(&directory, &index, &scope_from(&k["scope"]))
+        };
+        match k.get("expect") {
+            Some(expect) => assert_eq!(got.unwrap(), key_to_grant(expect), "{k}"),
+            None => {
+                let refusal = got.unwrap_err();
+                assert_eq!(refusal.code(), s(&k["class"]), "{k}");
+                assert_eq!(refusal.reason, s(&k["reason"]), "{k}");
+            }
+        }
+    }
+}
+
+// --------------------------------------------------- a new index key
+
+/// An account as its Station holds it, written by the core's own commits,
+/// each signed by `mgr-1` and read back as a manager reads it.
+#[derive(Clone)]
+struct Books {
+    index: CredKey,
+    directory: Option<VerifiedDirectory>,
+    /// Every scope, with every stored row.
+    scopes: Vec<ScopeState>,
+}
+
+impl Books {
+    fn build(&self, list: &Membership, changes: &[Change]) -> CredResult<Commit> {
+        build_commit(
+            &CommitInput {
+                list,
+                signer: "mgr-1",
+                index: &self.index,
+                directory: self.directory.as_ref(),
+                scopes: &self.scopes,
+            },
+            changes,
+        )
+    }
+
+    /// Commits `changes`: every pin, manifest and row passes a reader's
+    /// checks before it is kept.
+    fn commit(&mut self, list: &Membership, keys: &SoftwareKeys, changes: &[Change]) -> Commit {
+        let commit = self.build(list, changes).unwrap();
+        let sign = |request: &CredStatementRequest| Signed {
+            statement: request.bytes().to_vec(),
+            signature: sign_cred_statement(keys, &KeyId::new("mgr-1"), request).unwrap(),
+        };
+        let directory = check_directory(list, Floor::START, &sign(&commit.directory))
+            .1
+            .unwrap();
+        let mut scopes: Vec<(Scope, CredKey, Vec<StoredRow>)> = self
+            .scopes
+            .iter()
+            .map(|state| (state.scope.clone(), state.key.clone(), state.rows.clone()))
+            .collect();
+        for change in changes {
+            match change {
+                Change::AddScope { scope, key } => {
+                    scopes.push((scope.clone(), key.clone(), vec![]))
+                }
+                Change::DeleteScope { scope } => scopes.retain(|(held, ..)| held != scope),
+                Change::NewKey { scope, key } => {
+                    let state = scopes.iter_mut().find(|(held, ..)| held == scope).unwrap();
+                    state.1 = key.clone();
+                }
+                Change::NewIndexKey { key } => {
+                    self.index = key.clone();
+                    scopes.iter_mut().for_each(|state| state.2.clear());
+                }
+                _ => {}
+            }
+        }
+        let name_of = |row: &StoredRow| Row::parse(&row.row.statement).unwrap().name_hmac;
+        let hmacs = IndexKeys::derive(self.index.key());
+        self.scopes = scopes
+            .into_iter()
+            .map(|(scope, key, mut rows)| {
+                let scope_hmac = hmacs.scope_hmac(&scope);
+                for row in commit.rows.iter().filter(|row| row.scope == scope) {
+                    rows.retain(|held| name_of(held) != row.name_hmac);
+                    rows.push(StoredRow {
+                        row: sign(&row.request),
+                        value_c1: row.value_c1.clone(),
+                        name_c1: row.name_c1.clone(),
+                    });
+                }
+                let deleted = |row: &StoredRow| {
+                    commit.deleted_rows.contains(&DeletedRow {
+                        scope_hmac,
+                        name_hmac: name_of(row),
+                    })
+                };
+                rows.retain(|row| !deleted(row));
+                let written = commit.manifests.iter().find(|request| {
+                    matches!(request.statement(), Statement::Manifest(m) if m.scope_hmac == scope_hmac)
+                });
+                let manifest = match written {
+                    None => self.scopes.iter().find(|s| s.scope == scope).unwrap().manifest.clone(),
+                    Some(request) => {
+                        match check_manifest(list, &directory, &scope_hmac, &sign(request)).unwrap() {
+                            ManifestPin::Pinned(manifest) => manifest,
+                            ManifestPin::AbovePin(_) => panic!("a manifest above its pin"),
+                        }
+                    }
+                };
+                assert_eq!(rows.len(), manifest.entries.len());
+                for row in &rows {
+                    check_row(list, &manifest, &name_of(row), &row.row, &row.value_c1, &row.name_c1).unwrap();
+                }
+                ScopeState { scope, key, manifest, rows }
+            })
+            .collect();
+        assert_eq!(directory.entries.len(), self.scopes.len());
+        self.directory = Some(directory);
+        commit
+    }
+
+    fn counter(&self) -> u64 {
+        self.directory.as_ref().unwrap().counter
+    }
+
+    /// Every row opened: its scope, its reference, its version and content.
+    fn contents(&self, account: &str) -> Vec<(Scope, String, u64, Content)> {
+        let mut all = Vec::new();
+        for state in &self.scopes {
+            for row in &state.rows {
+                let statement = Row::parse(&row.row.statement).unwrap();
+                let binding = TextBinding {
+                    account: account.into(),
+                    scope_hmac: statement.scope_hmac,
+                    kid: statement.kid,
+                    name_hmac: statement.name_hmac,
+                    version: statement.version,
+                };
+                let key = state.key.key();
+                let reference = open_name(key, &binding, &row.name_c1).unwrap();
+                let content =
+                    open_value(key, &binding, &reference, &state.scope, &row.value_c1).unwrap();
+                let name = reference.as_str().to_owned();
+                all.push((state.scope.clone(), name, statement.version, content));
+            }
+        }
+        all.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        all
+    }
+}
+
+fn cred_key(kid: &str, byte: u8) -> CredKey {
+    CredKey::new(kid, &[byte; 32]).unwrap()
+}
+
+fn put_value(scope: &Scope, name: &str, value: &str) -> Change {
+    Change::Put {
+        scope: scope.clone(),
+        reference: Reference::parse(name).unwrap(),
+        content: Content::value(Secret::copy_of(value)).unwrap(),
+    }
+}
+
+/// A named value for one session of a host: a row the list doesn't name.
+fn put_for_session(scope: &Scope, name: &str, value: &str) -> Change {
+    Change::Put {
+        scope: scope.clone(),
+        reference: Reference::parse(name).unwrap(),
+        content: Content::value(Secret::copy_of(value))
+            .unwrap()
+            .with_sessions(vec!["ses-abcdefghij23".into()])
+            .unwrap(),
+    }
+}
+
+fn names_change(entries: &[(&str, &Scope)]) -> Change {
+    let entries = entries
+        .iter()
+        .map(|(name, scope)| {
+            let reference = Reference::parse(name).unwrap();
+            ListEntry::new(reference, None, "", vec![(*scope).clone()]).unwrap()
+        })
+        .collect();
+    Change::Names(NamesList::new(entries, vec![]).unwrap())
+}
+
+/// Five scopes: `global` (the list and a named value, at its second
+/// version), a project's and a repo's with one named value each, the host
+/// `dev-1`'s with one for a session, and the removed host `host-old`'s,
+/// with no row left.
+fn an_account(list: &Membership, keys: &SoftwareKeys) -> Books {
+    let project = Scope::project("3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3").unwrap();
+    let repo = Scope::repo("github.com/agora-build/dialf").unwrap();
+    let (host, old) = (
+        Scope::host("dev-1").unwrap(),
+        Scope::host("host-old").unwrap(),
+    );
+    let mut books = Books {
+        index: cred_key("1d2e3f40", 0x12),
+        directory: None,
+        scopes: vec![],
+    };
+    let add = |scope: &Scope, key: CredKey| Change::AddScope {
+        scope: scope.clone(),
+        key,
+    };
+    let global = Scope::Global;
+    books.commit(
+        list,
+        keys,
+        &[
+            add(&global, cred_key("2a3b4c5d", 0x13)),
+            add(&project, cred_key("6f708192", 0x17)),
+            names_change(&[("SHARED", &global), ("PROJECT_KEY", &project)]),
+            put_value(&global, "SHARED", "shared-1"),
+            put_value(&project, "PROJECT_KEY", "project-1"),
+        ],
+    );
+    books.commit(
+        list,
+        keys,
+        &[
+            add(&repo, cred_key("3c4d5e6f", 0x14)),
+            names_change(&[
+                ("SHARED", &global),
+                ("PROJECT_KEY", &project),
+                ("Repo_Key", &repo),
+            ]),
+            put_value(&repo, "Repo_Key", "repo-1"),
+            put_value(&global, "SHARED", "shared-2"),
+        ],
+    );
+    books.commit(
+        list,
+        keys,
+        &[
+            add(&host, cred_key("5e6f7081", 0x16)),
+            add(&old, cred_key("60718293", 0x19)),
+            put_for_session(&host, "FOR_ONE", "session-1"),
+            put_for_session(&old, "OLD", "old-1"),
+        ],
+    );
+    let ended = Change::RemoveSessions {
+        scope: old,
+        reference: Reference::parse("OLD").unwrap(),
+        sessions: vec!["ses-abcdefghij23".into()],
+    };
+    books.commit(list, keys, &[ended]);
+    books
+}
+
+#[test]
+fn a_new_index_key_renames_the_whole_account() {
+    let v = vectors();
+    let list = device_list();
+    let keys = signer_keys(&v);
+    let account = list.account_id();
+    let before = an_account(&list, &keys);
+    let held = before.contents(account);
+    assert_eq!((before.scopes.len(), held.len()), (5, 5));
+    let old_index = IndexKeys::derive(before.index.key());
+
+    let new_index = cred_key("0a1b2c3d", 0x2a);
+    let rotation = Change::NewIndexKey {
+        key: new_index.clone(),
+    };
+    let mut after = before.clone();
+    let commit = after.commit(&list, &keys, std::slice::from_ref(&rotation));
+    assert_eq!(commit.confirmation, Confirmation::Fresh);
+    // The same credentials at the same versions, under other names.
+    assert_eq!(after.contents(account), held);
+    let directory = after.directory.as_ref().unwrap();
+    assert_eq!(directory.index_kid, "0a1b2c3d");
+    assert_eq!(directory.counter, before.counter() + 1);
+    let index = IndexKeys::derive(new_index.key());
+    let mut dropped = Vec::new();
+    for state in &after.scopes {
+        let (was, is) = (
+            old_index.scope_hmac(&state.scope),
+            index.scope_hmac(&state.scope),
+        );
+        assert_eq!(directory.pin(&was), None);
+        // A scope_hmac that never appeared before: its manifest starts at
+        // the directory's counter, at the scope's own kid.
+        let pin = directory.pin(&is).unwrap();
+        assert_eq!(pin.manifest_counter, directory.counter);
+        assert_eq!(pin.kid, state.key.kid());
+        for entry in &state.manifest.entries {
+            let same = before
+                .scopes
+                .iter()
+                .any(|old| old.manifest.entry(&entry.name_hmac).is_some());
+            assert!(!same, "a name_hmac under the old index key");
+        }
+        dropped.push(was);
+    }
+    // Every scope and row of the old directory goes, and no row is deleted
+    // by itself.
+    dropped.sort_by_key(|hmac| hmac.0);
+    assert_eq!(commit.deleted_scopes, dropped);
+    assert_eq!(commit.deleted_rows, vec![]);
+    assert_eq!((commit.rows.len(), commit.manifests.len()), (5, 5));
+    // Every key again: the index key, then each scope's at its kid under
+    // its new scope_hmac.
+    assert_eq!(commit.grants[0], KeyToGrant::index(directory));
+    let mut granted: Vec<KeyToGrant> = after
+        .scopes
+        .iter()
+        .map(|state| KeyToGrant::scope(directory, &new_index, &state.scope).unwrap())
+        .collect();
+    granted.sort_by_key(|grant| grant.scope_hmac.unwrap().0);
+    assert_eq!(commit.grants[1..], granted);
+
+    // With the changes of a removal: the removed host's scope deleted, and
+    // the scope it held under a new key, sealed once.
+    let mut removed = before.clone();
+    let new_global = cred_key("71829304", 0x2b);
+    let commit = removed.commit(
+        &list,
+        &keys,
+        &[
+            Change::DeleteScope {
+                scope: Scope::host("host-old").unwrap(),
+            },
+            Change::NewKey {
+                scope: Scope::Global,
+                key: new_global.clone(),
+            },
+            rotation,
+        ],
+    );
+    assert_eq!(removed.contents(account), held);
+    assert_eq!((commit.rows.len(), commit.manifests.len()), (5, 4));
+    assert_eq!(commit.deleted_scopes, dropped);
+    assert_eq!(commit.grants.len(), 5);
+    for row in commit.rows.iter().filter(|row| row.scope == Scope::Global) {
+        assert!(row.value_c1.starts_with("c1.71829304."), "{}", row.value_c1);
+    }
+
+    // The next commit builds on it as on any other.
+    let repo = Scope::repo("github.com/agora-build/dialf").unwrap();
+    let commit = removed.commit(&list, &keys, &[put_value(&repo, "Repo_Key", "repo-2")]);
+    assert_eq!((commit.rows.len(), commit.manifests.len()), (1, 1));
+    assert_eq!(removed.counter(), before.counter() + 2);
+    let state = removed
+        .scopes
+        .iter()
+        .find(|state| state.scope == repo)
+        .unwrap();
+    assert_eq!(state.manifest.counter, before.counter() + 2);
+    assert!(
+        removed
+            .contents(account)
+            .iter()
+            .any(|(_, name, version, _)| name == "Repo_Key" && *version == 2)
+    );
+}
+
+/// `row` of `state` with the display name of `name`, signed again by
+/// `mgr-1`: its manifest's entry names the value's hash only, so a reader
+/// takes the row.
+fn renamed_row(
+    list: &Membership,
+    keys: &SoftwareKeys,
+    state: &ScopeState,
+    row: &StoredRow,
+    name: &str,
+) -> StoredRow {
+    let statement = Row::parse(&row.row.statement).unwrap();
+    let binding = TextBinding {
+        account: statement.account.clone(),
+        scope_hmac: statement.scope_hmac,
+        kid: statement.kid.clone(),
+        name_hmac: statement.name_hmac,
+        version: statement.version,
+    };
+    let reference = Reference::parse(name).unwrap();
+    let name_c1 = seal_name(state.key.key(), &binding, &reference).unwrap();
+    let statement = Row::new(Row {
+        name_ct_hash: ct_hash(&name_c1),
+        ..statement
+    })
+    .unwrap()
+    .encode();
+    let request = cred_statement_request(list, StatementKind::Row, &statement, "mgr-1").unwrap();
+    let signature = sign_cred_statement(keys, &KeyId::new("mgr-1"), &request).unwrap();
+    StoredRow {
+        row: Signed {
+            statement,
+            signature,
+        },
+        value_c1: row.value_c1.clone(),
+        name_c1,
+    }
+}
+
+/// Every adjacent pair of a new index key's refusals, and the refusals
+/// before and after them: a commit with both faults is refused for the
+/// first.
+#[test]
+fn a_new_index_keys_refusals_are_in_their_order() {
+    let v = vectors();
+    let list = device_list();
+    let keys = signer_keys(&v);
+    let account = an_account(&list, &keys);
+    let empty = Books {
+        index: account.index.clone(),
+        directory: None,
+        scopes: vec![],
+    };
+    let index_hmacs = IndexKeys::derive(account.index.key());
+    let rotate = |kid: &str| Change::NewIndexKey {
+        key: cred_key(kid, 0x2a),
+    };
+    let beside = put_value(&Scope::Global, "SHARED", "shared-3");
+    let edited = |edit: &dyn Fn(&mut Books)| {
+        let mut books = account.clone();
+        edit(&mut books);
+        books
+    };
+    let position = |scope: &Scope| {
+        account
+            .scopes
+            .iter()
+            .position(|s| s.scope == *scope)
+            .unwrap()
+    };
+    let (global, host) = (
+        position(&Scope::Global),
+        position(&Scope::host("dev-1").unwrap()),
+    );
+    let repo = Scope::repo("github.com/agora-build/dialf").unwrap();
+
+    let state_twice = ("malformed", "a scope's state is given once".to_owned());
+    let another_change = (
+        "malformed",
+        "beside a new index key a commit only deletes scopes and gives scopes new keys".to_owned(),
+    );
+    let no_directory = (
+        "mismatch",
+        "a new index key replaces a directory's: the account has no directory".to_owned(),
+    );
+    let used_kid = (
+        "mismatch",
+        "the new index key's kid was used before".to_owned(),
+    );
+    let no_scope = (
+        "mismatch",
+        format!(
+            "a new index key renames every scope: the commit lacks {}",
+            index_hmacs.scope_hmac(&repo).to_hex()
+        ),
+    );
+    let lost = Row::parse(&account.scopes[host].rows[0].row.statement).unwrap();
+    let no_row = (
+        "mismatch",
+        format!(
+            "a new index key renames every row: the commit lacks {} of the scope {}",
+            lost.name_hmac.to_hex(),
+            lost.scope_hmac.to_hex()
+        ),
+    );
+    let used_scope_kid = (
+        "malformed",
+        "a scope key's kid is used once in the account".to_owned(),
+    );
+    let without_repo = |books: &mut Books| books.scopes.retain(|state| state.scope != repo);
+    let without_row = |books: &mut Books| books.scopes[host].rows.clear();
+    let new_key_at_a_used_kid = Change::NewKey {
+        scope: Scope::Global,
+        key: cred_key("3c4d5e6f", 0x2c),
+    };
+    for (what, books, changes, refusal) in [
+        // The state, then what may stand beside a new index key.
+        (
+            "a state twice, a row put beside",
+            edited(&|books| books.scopes.push(books.scopes[global].clone())),
+            vec![rotate("0a1b2c3d"), beside.clone()],
+            &state_twice,
+        ),
+        (
+            "a row put beside",
+            account.clone(),
+            vec![rotate("0a1b2c3d"), beside.clone()],
+            &another_change,
+        ),
+        (
+            "a scope added beside, no directory",
+            empty.clone(),
+            vec![
+                rotate("0a1b2c3d"),
+                Change::AddScope {
+                    scope: Scope::Global,
+                    key: cred_key("2a3b4c5d", 0x13),
+                },
+            ],
+            &another_change,
+        ),
+        (
+            "two new index keys, one at a used kid",
+            account.clone(),
+            vec![rotate("0a1b2c3d"), rotate("1d2e3f40")],
+            &another_change,
+        ),
+        // Then the directory, then the kid.
+        (
+            "no directory, the first index key's own kid",
+            empty,
+            vec![rotate("1d2e3f40")],
+            &no_directory,
+        ),
+        (
+            "the directory's index_kid, a scope missing",
+            edited(&without_repo),
+            vec![rotate("1d2e3f40")],
+            &used_kid,
+        ),
+        (
+            "a scope key's kid, a scope missing",
+            edited(&without_repo),
+            vec![rotate("3c4d5e6f")],
+            &used_kid,
+        ),
+        // Then every scope, then every row.
+        (
+            "a scope missing, and another's row",
+            edited(&|books| {
+                without_row(books);
+                without_repo(books);
+            }),
+            vec![rotate("0a1b2c3d")],
+            &no_scope,
+        ),
+        (
+            "a scope missing that the commit deletes",
+            edited(&without_repo),
+            vec![
+                rotate("0a1b2c3d"),
+                Change::DeleteScope {
+                    scope: repo.clone(),
+                },
+            ],
+            &no_scope,
+        ),
+        (
+            "a row missing, a scope's new key at a used kid",
+            edited(&without_row),
+            vec![rotate("0a1b2c3d"), new_key_at_a_used_kid.clone()],
+            &no_row,
+        ),
+        // Then the other changes' own rules.
+        (
+            "a scope's new key at a used kid",
+            account.clone(),
+            vec![rotate("0a1b2c3d"), new_key_at_a_used_kid],
+            &used_scope_kid,
+        ),
+    ] {
+        let refused = books.build(&list, &changes).expect_err(what);
+        assert_eq!(
+            (refused.code(), &refused.reason),
+            (refusal.0, &refusal.1),
+            "{what}"
+        );
+    }
+
+    // Then the directory's counter, then each row's name: a row whose
+    // display name is another's can't be renamed by it.
+    let misnamed = edited(&|books| {
+        let state = &books.scopes[host];
+        books.scopes[host].rows = vec![renamed_row(&list, &keys, state, &state.rows[0], "OTHER")];
+    });
+    let mut at_the_cap = misnamed.clone();
+    let last = Directory {
+        counter: COUNTER_MAX,
+        ..misnamed.directory.as_ref().unwrap().directory().clone()
+    }
+    .encode();
+    let request = cred_statement_request(&list, StatementKind::Directory, &last, "mgr-1").unwrap();
+    let signature = sign_cred_statement(&keys, &KeyId::new("mgr-1"), &request).unwrap();
+    let last = Signed {
+        statement: last,
+        signature,
+    };
+    at_the_cap.directory = Some(check_directory(&list, Floor::START, &last).1.unwrap());
+    for (books, refusal) in [
+        (at_the_cap, ("counter_refused", "counter is above 2^62")),
+        (
+            misnamed,
+            ("mismatch", "a row's display name isn't its name"),
+        ),
+    ] {
+        let refused = books.build(&list, &[rotate("0a1b2c3d")]).unwrap_err();
+        assert_eq!((refused.code(), refused.reason.as_str()), refusal);
+    }
+}
+
+// ---------------------------------------------------- a commit's size
+
+/// The committed list with `actions` added, each signed one ms after the
+/// last.
+fn list_with(v: &Value, actions: Vec<Action>) -> Membership {
+    let keys = list_keys(v);
+    let mut list = device_list();
+    for (i, action) in actions.iter().enumerate() {
+        let draft = list.draft("mgr-1", T0 + 200 + i as u64, action);
+        let entry = sign_entry(&keys, &KeyId::new("mgr-1"), draft).unwrap();
+        let eval = list.evaluate_objects(&[entry.object().clone()], &list_now());
+        assert_eq!(eval.stop, None, "{action:?}");
+        list = eval.next;
+    }
+    list
+}
+
+fn add_host(v: &Value, host_id: &str) -> Action {
+    let host_key = list_keys(v).public_key(&KeyId::new("host-old/host"));
+    let host = HostRecord {
+        host_id: host_id.into(),
+        host_trust_gen: 1,
+        host_key: host_key.unwrap(),
+        machine: None,
+    };
+    Action::AddHost { host }
+}
+
+/// A commit's size is the length of every text its request carries, with
+/// each key's grant sealed, signed and written to every host it goes to:
+/// the constants of a grant (its statement for that host, a signature, the
+/// two sealed parts) are what one sealed here has.
+#[test]
+fn a_commits_size_is_the_text_its_request_carries() {
+    let v = vectors();
+    let keys = signer_keys(&v);
+    // A second host, whose id is longer, and a project on the first.
+    let project = Project {
+        id: "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3".into(),
+        name: "DialF".into(),
+        address: "dialf".into(),
+        hosts: vec!["dev-1".into()],
+        messaging: false,
+        repos_hash: None,
+    };
+    let list = list_with(
+        &v,
+        vec![
+            add_host(&v, "a-second-host-with-a-longer-id"),
+            project_set(project, T0 + 201).unwrap(),
+        ],
+    );
+    let account = an_account(&list, &keys);
+    let commit = account
+        .build(
+            &list,
+            &[
+                Change::DeleteScope {
+                    scope: Scope::host("host-old").unwrap(),
+                },
+                Change::NewIndexKey {
+                    key: cred_key("0a1b2c3d", 0x2a),
+                },
+            ],
+        )
+        .unwrap();
+    let text = |bytes: &[u8]| STANDARD.encode(bytes);
+    let signed = |request: &CredStatementRequest| {
+        let signature = sign_cred_statement(&keys, &KeyId::new("mgr-1"), request).unwrap();
+        text(request.bytes()) + &text(&signature)
+    };
+    let mut body: Vec<String> = commit.requests().map(signed).collect();
+    for row in &commit.rows {
+        body.push(row.value_c1.clone());
+        body.push(row.name_c1.clone());
+    }
+    let project = Scope::project("3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3").unwrap();
+    let repo = Scope::repo("github.com/agora-build/dialf").unwrap();
+    let mut grants = Vec::new();
+    for host in list.hosts() {
+        let device = Device {
+            device_id: host.host_id.clone(),
+            device_pub: device(&v).device_pub,
+        };
+        for grant in &commit.grants {
+            // A project's key goes to its hosts, a host's own to that host.
+            let first = host.host_id == "dev-1";
+            let own = Some(Scope::host("dev-1").unwrap());
+            if !first && (grant.scope == own || grant.scope.as_ref() == Some(&project)) {
+                continue;
+            }
+            let key = CredKey::new(&grant.kid, &[7; 32]).unwrap();
+            let (sealed, request) = grant_request(&list, "mgr-1", grant, &key, &device).unwrap();
+            let sealed = text(&sealed.encapped_key) + &text(&sealed.ciphertext);
+            assert_eq!(sealed.len(), 44 + 64);
+            grants.push((grant.scope.clone(), signed(&request) + &sealed));
+        }
+    }
+    // The index key, global's and the repo's to both, the others to one.
+    assert_eq!(grants.len(), 3 * 2 + 2);
+    assert_eq!(
+        grants
+            .iter()
+            .filter(|(scope, _)| scope.as_ref() == Some(&repo))
+            .count(),
+        2
+    );
+    body.extend(grants.into_iter().map(|(_, text)| text));
+    assert_eq!(commit.size(), body.iter().map(String::len).sum::<usize>());
+    // A host scope whose host isn't current is granted to no one, nor is a
+    // project's that the list doesn't hold.
+    let first = |scope: Scope| {
+        let add = Change::AddScope {
+            scope,
+            key: cred_key("2a3b4c5d", 0x13),
+        };
+        first_commit(&list, &account.index, &[add]).unwrap().size()
+    };
+    let nobody = first(Scope::host("host-old").unwrap());
+    assert_eq!(
+        first(Scope::project("9b2e4c10-5a6f-4d3e-8c7b-1f0a2b3c4d5e").unwrap()),
+        nobody
+    );
+    assert!(first(Scope::host("dev-1").unwrap()) > nobody);
+}
+
+/// The vectors' bound: a commit of rows with the largest value, at the
+/// bound and 4 characters over it.
+#[test]
+fn a_commit_at_its_size_is_taken_and_one_over_it_refused() {
+    let v = vectors();
+    let list = device_list();
+    let index = commit_index(&v);
+    let size = &v["commits"]["size"];
+    assert_eq!(u(&size["max"]), MAX_COMMIT_SIZE as u64);
+    let scope = scope_from(&size["scope"]);
+    let (rows, largest) = (u(&size["rows"]), u(&size["largest"]) as usize);
+    let put = |i: u64, value: &str| {
+        let content = Content::value(Secret::copy_of(value))
+            .and_then(|content| content.with_sessions(vec![s(&size["session"]).into()]));
+        content.map(|content| Change::Put {
+            scope: scope.clone(),
+            reference: Reference::parse(&format!("LARGE_{i:03}")).unwrap(),
+            content,
+        })
+    };
+    let cases = size["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 2);
+    for case in cases {
+        let mut changes = vec![Change::AddScope {
+            scope: scope.clone(),
+            key: CredKey::new(s(&size["kid"]), &unhex32(s(&size["key"]))).unwrap(),
+        }];
+        changes.extend((1..rows).map(|i| put(i - 1, &"x".repeat(largest)).unwrap()));
+        let last = "x".repeat(u(&case["last"]) as usize);
+        changes.push(put(rows - 1, &last).unwrap());
+        match first_commit(&list, &index, &changes) {
+            Ok(commit) => assert_eq!(commit.size() as u64, u(&case["size"])),
+            Err(refusal) => {
+                assert_eq!(refusal.code(), s(&case["class"]));
+                assert_eq!(refusal.reason, s(&case["reason"]));
+            }
+        }
+    }
+    // The largest value is the largest a row takes.
+    let one_more = put(0, &"x".repeat(largest + 1)).unwrap();
+    let add = Change::AddScope {
+        scope: scope.clone(),
+        key: cred_key("5e6f7081", 0x16),
+    };
+    let refusal = first_commit(&list, &index, &[add, one_more]).unwrap_err();
+    assert_eq!(refusal.reason, "a sealed value is at most 65,536 bytes");
+}
+
+/// The size is the last refusal: a commit over it that breaks another rule
+/// is refused for that rule. Here the grants make it: every repo's key may
+/// go to every one of 64 hosts. A new index key is refused so when the
+/// account grew past it in two commits. (The vectors' `size` has the bound
+/// itself, made of rows.)
+#[test]
+fn a_commit_over_its_size_is_refused_last() {
+    let v = vectors();
+    let keys = signer_keys(&v);
+    let hosts = (1..64).map(|n| add_host(&v, &format!("{n:0>128}")));
+    let list = list_with(&v, hosts.collect());
+    let repos = |numbers: std::ops::Range<usize>| -> Vec<Change> {
+        numbers
+            .map(|n| Change::AddScope {
+                scope: Scope::repo(&format!("example.com/repo/{n}")).unwrap(),
+                key: cred_key(&format!("{n:08x}"), 0x16),
+            })
+            .collect()
+    };
+    let mut account = Books {
+        index: commit_index(&v),
+        directory: None,
+        scopes: vec![],
+    };
+    let refused = |account: &Books, changes: &[Change]| {
+        let refusal = account.build(&list, changes).unwrap_err();
+        (refusal.code(), refusal.reason)
+    };
+    let malformed = |reason: &str| ("malformed", reason.to_owned());
+    let too_large = |(code, reason): (&str, String)| {
+        assert_eq!(code, "too_large");
+        let size = reason
+            .strip_prefix("a commit puts at most 15 MiB into its request, not ")
+            .and_then(|rest| rest.strip_suffix(" bytes"))
+            .unwrap_or_else(|| panic!("{reason}"));
+        assert!(size.parse::<usize>().unwrap() > MAX_COMMIT_SIZE);
+    };
+    too_large(refused(&account, &repos(0..1024)));
+    assert_eq!(
+        refused(&account, &repos(0..1025)),
+        malformed("more than 1,024 entries")
+    );
+
+    let mut changes = repos(0..200);
+    changes.push(Change::AddScope {
+        scope: Scope::host("dev-1").unwrap(),
+        key: cred_key("5e6f7081", 0x16),
+    });
+    changes.push(put_for_session(
+        &Scope::host("dev-1").unwrap(),
+        "FOR_ONE",
+        "session-1",
+    ));
+    account.commit(&list, &keys, &changes);
+    account.commit(&list, &keys, &repos(200..400));
+    let rotation = [Change::NewIndexKey {
+        key: cred_key("0a1b2c3d", 0x2a),
+    }];
+    too_large(refused(&account, &rotation));
+    let host = account
+        .scopes
+        .iter_mut()
+        .find(|state| !state.rows.is_empty());
+    let host = host.unwrap();
+    host.rows[0] = renamed_row(&list, &keys, host, &host.rows[0], "OTHER");
+    assert_eq!(
+        refused(&account, &rotation),
+        ("mismatch", "a row's display name isn't its name".to_owned())
+    );
+}
+
+// ------------------------------------------------ who holds which key
+
+fn view_from(json: &Value) -> CredResult<ListView> {
+    let projects: Vec<LiveProject> = json["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| LiveProject {
+            project_id: s(&p["project_id"]).into(),
+            hosts: strings(&p["hosts"]),
+            repos: strings(&p["repos"]),
+        })
+        .collect();
+    ListView::new(&strings(&json["hosts"]), &projects)
+}
+
+fn scopes_from(json: &Value) -> Vec<Scope> {
+    json.as_array().unwrap().iter().map(scope_from).collect()
+}
+
+#[test]
+fn a_list_says_who_holds_which_key_and_what_a_change_calls_for() {
+    let v = vectors();
+    let holders = &v["holders"];
+    let invalid = holders["invalid"].as_array().unwrap();
+    assert_eq!(invalid.len(), 10);
+    for case in invalid {
+        let refusal = view_from(case).unwrap_err();
+        assert_eq!(refusal.class, RefusalClass::Malformed, "{case}");
+        assert_eq!(refusal.reason, s(&case["reason"]), "{case}");
+    }
+    let called = holders["called_for"].as_array().unwrap();
+    assert_eq!(called.len(), 4);
+    for case in called {
+        let view = view_from(&case["view"]).unwrap();
+        let got = keys_called_for(&view, &scopes_from(&case["scopes"]));
+        let expect: Vec<HostKeys> = case["expect"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| HostKeys {
+                host_id: s(&e["host_id"]).into(),
+                scopes: scopes_from(&e["scopes"]),
+            })
+            .collect();
+        assert_eq!(got, expect, "{case}");
+    }
+    let changes = holders["changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 6);
+    for case in changes {
+        let got = change_calls_for(
+            &view_from(&case["before"]).unwrap(),
+            &view_from(&case["after"]).unwrap(),
+            &scopes_from(&case["scopes"]),
+        );
+        let expect = KeyChanges {
+            index_key: case["expect"]["index_key"].as_bool().unwrap(),
+            new_keys: scopes_from(&case["expect"]["new_keys"]),
+            deleted: scopes_from(&case["expect"]["deleted"]),
+        };
+        assert_eq!(got, expect, "{}", case["name"]);
+    }
 }

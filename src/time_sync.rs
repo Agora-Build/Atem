@@ -19,11 +19,6 @@ impl TimeSync {
 
     /// Fetch server time from Agora API Date header, compute drift offset.
     pub async fn sync(&mut self) -> Result<()> {
-        // Try to load credentials from config for the HEAD request
-        let config = crate::config::AtemConfig::load().unwrap_or_default();
-
-        let _ = config; // config no longer used for auth
-
         let client = reqwest::Client::new();
         let req = client.head("https://api.agora.io/dev/v1/projects");
 
