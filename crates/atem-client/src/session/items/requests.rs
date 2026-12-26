@@ -787,9 +787,9 @@ impl Activity {
             && project_id.is_none_or(|p| self.entries.iter().all(|e| e.project_id() == Some(p)))
     }
 
+    /// The page as a result's members but its `kind`.
     fn to_json(&self) -> Value {
         json!({
-            "kind": "activity",
             "entries": self.entries.iter().map(Entry::to_json).collect::<Vec<_>>(),
             "next": self.next,
             "more": self.more,
@@ -797,7 +797,7 @@ impl Activity {
     }
 
     fn read(value: &Value) -> Result<Activity, &'static str> {
-        let o = object(value, &["kind", "entries", "next", "more"], &[])?;
+        let o = object(value, &["entries", "next", "more"], &[])?;
         let entries = o["entries"]
             .as_array()
             .filter(|list| list.len() <= MAX_ACTIVITY_ENTRIES)
@@ -810,6 +810,19 @@ impl Activity {
             number(o, "next")?,
             o["more"].as_bool().ok_or("more")?,
         )
+    }
+}
+
+impl Serialize for Activity {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_json().serialize(serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Activity {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Activity, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        Activity::read(&value).map_err(serde::de::Error::custom)
     }
 }
 
@@ -826,7 +839,11 @@ impl ResultBody {
     pub fn to_json(&self) -> Value {
         match self {
             ResultBody::Item(item) => json!({"kind": "item", "item": item.to_json()}),
-            ResultBody::Activity(page) => page.to_json(),
+            ResultBody::Activity(page) => {
+                let mut page = page.to_json();
+                page["kind"] = json!("activity");
+                page
+            }
         }
     }
 
@@ -837,7 +854,11 @@ impl ResultBody {
                 let o = object(value, &["kind", "item"], &[])?;
                 Item::read(&o["item"]).map(ResultBody::Item)
             }
-            Some("activity") => Activity::read(value).map(ResultBody::Activity),
+            Some("activity") => {
+                let mut page = value.clone();
+                page.as_object_mut().map(|page| page.remove("kind"));
+                Activity::read(&page).map(ResultBody::Activity)
+            }
             _ => Err("kind"),
         }
     }

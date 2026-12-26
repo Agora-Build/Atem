@@ -162,10 +162,14 @@ impl HostBridge {
     }
 
     /// `r` runs on `agent`: its workspace's repo key and the project its
-    /// launch named are recorded with it.
+    /// launch named are recorded with it, and, sent to that session itself,
+    /// the project it belongs to now.
     pub(super) fn record_agent(&self, r: &mut WorkRecord, agent: wire::Target) {
         r.project = self.session_task_project(&agent.session_id);
         r.named = self.repos.named_of(&agent.session_id).map(str::to_string);
+        if r.project_id.is_none() {
+            r.project_id = self.project_of(&agent.session_id);
+        }
         r.agent = Some(agent);
     }
 }

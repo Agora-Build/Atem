@@ -131,7 +131,8 @@ pub struct HostCore {
     /// designs/messages-and-tasks.md §9, §12). The host's side is a later
     /// step, so a test gives the answers itself: from the request's `data`
     /// and the attachment's `attachment_gen` and `channel_id`, the `session`
-    /// messages to send, in order. None: refused as any op it doesn't know.
+    /// messages to send, in order (one given as a string goes as it is
+    /// written). None: refused as any op it doesn't know.
     pub items: Option<fn(&Value, &str, &str) -> Vec<Value>>,
 }
 
@@ -747,7 +748,8 @@ impl HostConn {
             let a = &core.attachments[&self.id];
             return serve(data, &a.attachment_gen, &a.channel_id)
                 .iter()
-                .map(|m| m.to_string().into_bytes())
+                .map(|m| m.as_str().map_or_else(|| m.to_string(), str::to_owned))
+                .map(String::into_bytes)
                 .collect();
         }
         let authority = core.attachments[&self.id].authority.clone();

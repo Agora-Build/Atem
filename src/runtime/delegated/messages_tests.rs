@@ -157,6 +157,17 @@ fn ms_hosts(rig: &mut LocalRig, id: &str) -> Vec<String> {
     item.hosts.iter().map(of).collect()
 }
 
+/// `atem message list` in the session `caller`, or on the owner's terminal:
+/// each entry's item, and whether that session sent it.
+fn ms_list(rig: &mut LocalRig, caller: Option<&SessionId>) -> Vec<(String, bool)> {
+    let (_, page) = rig.bridge.collab_list(caller, 0).unwrap();
+    let sent = |entry: &items::Entry| entry.from().session.as_deref() == caller.map(|s| s.as_str());
+    page.entries()
+        .iter()
+        .map(|entry| (entry.id().to_owned(), sent(entry)))
+        .collect()
+}
+
 /// `sp_host` with its mailbox read to its head on a link the passes keep:
 /// what host B sent may start.
 fn ms_mail_host(rig: &mut LocalRig, root: &Path, os: &ManualOs) -> MbHost {
@@ -553,13 +564,11 @@ fn a_reply_to_a_sessions_message_is_a_message_back() {
             (false, Some(&id), "consumed".into())
         );
         for (agent, sent) in [(a, [true, false]), (b, [false, true])] {
-            let items = rig.bridge.collab_list(Some(&agent.sid)).unwrap();
-            let listed: Vec<(&str, bool)> = items.iter().map(|i| (i.id.as_str(), i.sent)).collect();
-            assert_eq!(listed, [(id.as_str(), sent[0]), (back.as_str(), sent[1])]);
+            let listed = ms_list(&mut rig, Some(&agent.sid));
+            assert_eq!(listed, [(id.clone(), sent[0]), (back.clone(), sent[1])]);
         }
-        let stranger = SessionId::new();
-        assert!(rig.bridge.collab_list(Some(&stranger)).unwrap().is_empty());
-        assert_eq!(rig.bridge.collab_list(None).unwrap().len(), 2);
+        assert_eq!(ms_list(&mut rig, Some(&SessionId::new())), []);
+        assert_eq!(ms_list(&mut rig, None).len(), 2);
         // One from the owner's terminal has nobody to answer.
         let (told, _) = ms_send(&mut rig, None, "build/host", "MS_TERMINAL").unwrap();
         rig.until(|r| said(r, &told).starts_with("delivered ("))

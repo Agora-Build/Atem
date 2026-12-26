@@ -108,8 +108,12 @@ pub enum To {
         session: Option<String>,
     },
     /// The people in Astation (designs/messages-and-tasks.md §4.3): a
-    /// message, which stays on this host.
-    Astation,
+    /// message, which stays on this host. `project_id`: the project its
+    /// session belonged to when it sent it.
+    Astation {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<String>,
+    },
 }
 
 /// An item sent from this host, as the outbox keeps it.
@@ -149,7 +153,16 @@ impl Sent {
     pub fn project_id(&self) -> Option<&str> {
         match &self.to {
             To::Agents { project_id, .. } => Some(project_id),
-            To::Astation => None,
+            To::Astation { .. } => None,
+        }
+    }
+
+    /// The project the activity list has it under: the one it is sent under,
+    /// or, to the people in Astation, its session's.
+    pub fn entry_project(&self) -> Option<&str> {
+        match &self.to {
+            To::Agents { project_id, .. } => Some(project_id),
+            To::Astation { project_id } => project_id.as_deref(),
         }
     }
 
@@ -166,7 +179,7 @@ impl Sent {
                 repo: repo.clone(),
                 session: session.clone(),
             },
-            To::Astation => Aim::Project {
+            To::Astation { .. } => Aim::Project {
                 project_id: self.task_id.clone(),
                 repo: None,
                 session: None,
@@ -525,7 +538,7 @@ pub(super) fn task_problem(task: &WorkTask) -> Option<&'static str> {
     )
 }
 
-/// One item as `atem message status` and `atem message list` show it.
+/// One item as `atem message status` shows it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemView {
     pub id: String,
@@ -640,18 +653,19 @@ pub(super) fn record(
     }];
     let hosts = match sent.to {
         To::Agents { .. } => hosts,
-        To::Astation => &astation,
+        To::Astation { .. } => &astation,
     };
     for host in hosts {
         tx.execute(
-            "INSERT INTO outbox_hosts(id,host,host_gen,kind,status,at_ms)
-            VALUES(?1,?2,?3,?4,'sent',?5)",
+            "INSERT INTO outbox_hosts(id,host,host_gen,kind,status,at_ms,project_id)
+            VALUES(?1,?2,?3,?4,'sent',?5,?6)",
             params![
                 sent.task_id,
                 host.host_id,
                 host.host_trust_gen,
                 sent.kind.as_str(),
-                sent.created_at
+                sent.created_at,
+                sent.entry_project()
             ],
         )?;
     }
@@ -970,37 +984,6 @@ pub(super) fn view(
             .collect(),
         reply,
     }))
-}
-
-/// `atem message list`: the items `scope` sent and received, or this host's
-/// with none, whose content is still kept (`open_records`: until a day past
-/// their expiry): those sent from here first, then the others, each oldest
-/// first. No answer comes with them.
-pub(super) fn list(store: &Store, me: &str, scope: Option<&str>) -> Result<Vec<ItemView>> {
-    let mut items = Vec::new();
-    for ids in [
-        "SELECT x.id FROM open_records o JOIN outbox x ON x.id=o.id
-        WHERE o.kind='outbox' ORDER BY x.created_ms",
-        "SELECT w.id FROM open_records o JOIN work w ON w.id=o.id
-        WHERE o.kind='work' AND NOT EXISTS(SELECT 1 FROM outbox x WHERE x.id=w.id)
-        ORDER BY w.rowid",
-    ] {
-        let ids: Vec<String> = store
-            .db
-            .prepare(ids)?
-            .query_map([], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        for id in ids {
-            if store.delivers(&id)? {
-                continue;
-            }
-            items.extend(view(store, &id, me, scope)?.map(|item| ItemView {
-                reply: None,
-                ..item
-            }));
-        }
-    }
-    Ok(items)
 }
 
 #[cfg(test)]

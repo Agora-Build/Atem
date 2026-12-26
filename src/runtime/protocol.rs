@@ -120,8 +120,11 @@ pub enum ClientMsg {
     MessageSend {
         request: super::collab::SendRequest,
     },
-    /// → `message_items`
-    MessageList,
+    /// A page of this host's activity list after the number `after`, the
+    /// asking session's items alone from inside one → `message_items`
+    MessageList {
+        after: u64,
+    },
     MessageReply {
         request: super::collab::ReplyRequest,
     },
@@ -248,7 +251,7 @@ impl ClientMsg {
             ClientMsg::ApprovalsAnswered { .. } => "approvals_answered",
             ClientMsg::List => "list",
             ClientMsg::MessageSend { .. } => "message_send",
-            ClientMsg::MessageList => "message_list",
+            ClientMsg::MessageList { .. } => "message_list",
             ClientMsg::MessageReply { .. } => "message_reply",
             ClientMsg::MessageStatus { .. } => "message_status",
             ClientMsg::MessageDecide { .. } => "message_decide",
@@ -608,9 +611,10 @@ pub enum RuntimeMsg {
         id: String,
         left_out: Vec<String>,
     },
-    /// `message_list`'s answer.
+    /// `message_list`'s answer; `host_id` is this host's.
     MessageItems {
-        items: Vec<super::collab::ItemView>,
+        host_id: String,
+        page: atem_client::session::items::Activity,
     },
     /// The item's one reply as recorded: `publishing`, `submitted`, or
     /// `refused` (`detail` says why; a corrected reply replaces it).

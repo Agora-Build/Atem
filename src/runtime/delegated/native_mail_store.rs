@@ -102,7 +102,7 @@ pub(crate) const TABLES: &str = "
     CREATE TABLE IF NOT EXISTS native_mailbox_inbox (
         n INTEGER PRIMARY KEY, device_id TEXT NOT NULL, object_id TEXT NOT NULL,
         kind TEXT NOT NULL, plain BLOB NOT NULL, object_hash TEXT NOT NULL,
-        at_ms INTEGER NOT NULL, expires_at INTEGER, signed_seq INTEGER,
+        at_ms INTEGER NOT NULL, created_at INTEGER, expires_at INTEGER, signed_seq INTEGER,
         held INTEGER NOT NULL DEFAULT 0);
     CREATE INDEX IF NOT EXISTS native_mailbox_inbox_sender ON native_mailbox_inbox(device_id);
     CREATE TABLE IF NOT EXISTS native_mailbox_refused (
@@ -358,6 +358,7 @@ impl NativeCx<'_> {
             id: &f.device_id,
             object_id: &f.id,
             sealed_hash: &body.sealed_hash,
+            created_at: f.created_at,
             expires_at: f.expires_at,
         };
         Ok(Some(match verdict {
@@ -472,7 +473,9 @@ pub struct NativeRow {
     /// None when its bytes no longer read as its kind (a stricter reader
     /// than the one that wrote it).
     pub object: Option<RowObject>,
-    /// Its object's `expires_at` (the body's) and `signed_at_head.seq`.
+    /// Its object's `created_at` and `expires_at` (the body's) and
+    /// `signed_at_head.seq`.
+    pub created_at: u64,
     pub expires_at: u64,
     pub signed_seq: u64,
     /// Held: a stop waiting for room among its sender's early stops, or a
@@ -485,7 +488,7 @@ pub struct NativeRow {
 pub fn inbox(db: &Connection, limit: usize) -> Result<Vec<NativeRow>> {
     let mut q = db.prepare(
         "SELECT n, device_id, object_id, kind, plain, coalesce(expires_at, 0),
-            coalesce(signed_seq, 0), held, object_hash
+            coalesce(signed_seq, 0), held, object_hash, coalesce(created_at, 0)
         FROM native_mailbox_inbox ORDER BY n LIMIT ?1",
     )?;
     let rows = q.query_map([limit as i64], |r| {
@@ -500,6 +503,7 @@ pub fn inbox(db: &Connection, limit: usize) -> Result<Vec<NativeRow>> {
             signed_seq: r.get(6)?,
             held: r.get(7)?,
             object_hash: r.get(8)?,
+            created_at: r.get(9)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)

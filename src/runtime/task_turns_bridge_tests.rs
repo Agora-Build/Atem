@@ -473,6 +473,9 @@ fn a_result_delivery_carries_no_mark() {
             stored_record(&rig, &delivery).attempt_id.as_ref()
         );
         assert_eq!(delivered.task, None, "a reply as data");
+        let (_, list) = rig.bridge.collab_list(None, 0).unwrap();
+        let items: Vec<&str> = list.entries().iter().map(items::Entry::id).collect();
+        assert_eq!(items, [task.as_str()], "nor an item");
         rig.until(|r| {
             stored_record(r, &delivery).user_message_id.as_ref() == Some(&delivered.message_id)
         })

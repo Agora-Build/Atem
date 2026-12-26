@@ -63,6 +63,8 @@ mod cred_requests_pass;
 mod custody_pass;
 #[path = "custody/unlock_pass.rs"]
 mod custody_unlock_pass;
+#[path = "delegated/activity_pass.rs"]
+mod delegated_activity_pass;
 #[path = "delegated/admit_native.rs"]
 mod delegated_admit_native;
 #[path = "delegated/admit_pass.rs"]
@@ -454,6 +456,9 @@ pub(super) struct State {
     /// The control state this host keeps (ruling T35d, A), as the store's
     /// open found it (`read_kept`); none while there is no store.
     kept: Option<KeptControls>,
+    /// The channels that follow the activity list, by attachment
+    /// (`delegated_activity_pass`).
+    followers: HashMap<String, delegated_activity_pass::Follower>,
     /// The run's control-alert tally the feed stores count into (it
     /// outlives a store loaded again: ruling T33c, N3).
     alert_tally: crate::runtime::delegated::feeds::AlertTally,
@@ -480,6 +485,10 @@ pub(super) struct State {
     /// the r9 engine's (`work_authority`, `work_attachments`).
     #[cfg(test)]
     channels: Vec<(String, Authority)>,
+    /// Tests: each `activity_changed` with its attachment, as it was handed
+    /// to the r9 engine.
+    #[cfg(test)]
+    changes_sent: Vec<(String, items::Entry)>,
     /// Tests: each ack as it was handed to the link (its results' record
     /// ids) with the principals the r9 engine held attachments of then.
     #[cfg(test)]
@@ -584,6 +593,7 @@ impl State {
             ack_unbuilt: 0,
             answers_unsent: HashMap::new(),
             kept: None,
+            followers: HashMap::new(),
             alert_tally: Default::default(),
             intents: Default::default(),
             #[cfg(debug_assertions)]
@@ -596,6 +606,8 @@ impl State {
             failed_before_spawn: HashMap::new(),
             #[cfg(test)]
             channels: Vec::new(),
+            #[cfg(test)]
+            changes_sent: Vec::new(),
             #[cfg(test)]
             acks_handed: Vec::new(),
             #[cfg(test)]
@@ -1563,6 +1575,7 @@ impl HostBridge {
             // looked at their tasks: one it just took has its reason.
             self.mail_receipts();
         }
+        self.activity_pass();
     }
 
     /// The inputs of the checks of return grants (`WorkInputs`). Its cost
@@ -1626,6 +1639,8 @@ impl HostBridge {
         self.work.feeds = Feeds::Unloaded;
         self.work.reapplied.clear();
         self.work.followups.clear();
+        // Nor are its numbers the new list's.
+        self.work.followers.clear();
         self.r9.set_revoked_services(HashSet::new());
         if !self.controls_stood_in() {
             self.start_view().standings.clear();
@@ -1934,9 +1949,10 @@ impl HostBridge {
                     attachments: vec![],
                     mark: None,
                 };
-                let record = self
+                let mut record = self
                     .new_work_record(&a, self.admission(&a)?, digest, &content)
                     .of_kind(Kind::Message);
+                record.created_at = message.created_at;
                 // Its lifetime counts from its creation, which the sender's
                 // clock may put a minute ahead.
                 self.admit_new_task(&record, &a, cx.sessions, wall.max(message.created_at))?;
@@ -1991,8 +2007,9 @@ impl HostBridge {
             Request::Item(items::Request::WorkInterrupt {
                 task_id, rollback, ..
             }) => self.work_interrupt(&a, req.host(), task_id, rollback.as_ref(), wall, cx),
-            // Not served yet: the welcome lists none of their features.
-            Request::Item(_) => Err("busy".into()),
+            Request::Item(items::Request::ActivityList {
+                project_id, after, ..
+            }) => self.activity_list(attachment, &a, project_id.as_deref(), *after),
             // Agent workspaces (designs/agent-workspaces.md §4, `host.workspaces`):
             // reads under the `launch` op, nothing reserved or granted.
             Request::WorkspaceList { root, project, .. } => {
@@ -2049,8 +2066,9 @@ impl HostBridge {
     /// runtime.log line says how many), a task's reply, kept 30 days after
     /// its task settled, then goes (`Store::drop_kept_replies`;
     /// over the kept replies' budget the oldest go early, and one
-    /// runtime.log line says how many), and collaboration counters whose
-    /// windows passed.
+    /// runtime.log line says how many), the items finished 30 days ago leave
+    /// the activity list (`Store::unlist`), and collaboration counters whose
+    /// windows passed go.
     fn work_cleanup(&mut self) -> anyhow::Result<()> {
         if Instant::now() < self.work.cleanup {
             return Ok(());
@@ -2083,6 +2101,7 @@ impl HostBridge {
         if kept.early > 0 {
             eprintln!("atem runtime: host work: {}", kept_early_line(kept.early));
         }
+        store.unlist(now)?;
         crate::runtime::collab::prune_counters(&store.db, now)
     }
 
@@ -2526,6 +2545,18 @@ impl HostBridge {
         }
     }
 
+    /// Whether `a` is on a channel and `check` (`authority::owner` or
+    /// `authority::manager`) holds of it at the committed head.
+    fn holds(
+        &self,
+        a: &Sender,
+        check: fn(&str, &[u8], &atem_client::membership::Membership) -> bool,
+    ) -> bool {
+        a.remote()
+            .zip(self.open_list())
+            .is_some_and(|(a, list)| check(&a.name(), a.key.as_bytes(), list))
+    }
+
     /// `a`'s request about the item `id` (designs/messages-and-tasks.md §4.2,
     /// §9), which must be of `kind`, if one is named: `decision`, with the
     /// `request_id` it is asked under, or, with none, its status. One this
@@ -2574,22 +2605,17 @@ impl HostBridge {
             }
             return item(id, &r.state);
         }
-        let holds = |check: fn(&str, &[u8], &atem_client::membership::Membership) -> bool| {
-            a.remote()
-                .zip(self.open_list())
-                .is_some_and(|(a, list)| check(&a.name(), a.key.as_bytes(), list))
-        };
         let row = collab::sent(&store.db, id)
             .map_err(store_busy("sent"))?
             .filter(|row| asked(row.sent.kind))
             .ok_or("forbidden")?;
-        if row.sent.to == To::Astation && decision.is_none() {
-            return match holds(authority::manager) {
+        if matches!(row.sent.to, To::Astation { .. }) && decision.is_none() {
+            return match self.holds(a, authority::manager) {
                 true => self.astation_read(id),
                 false => Err("forbidden".into()),
             };
         }
-        if !holds(authority::owner) {
+        if !self.holds(a, authority::owner) {
             return Err("forbidden".into());
         }
         if let Some((decision, request_id)) = decision
@@ -2730,6 +2756,7 @@ mod local_tests {
         include!("delegated/remote_stops_tests.rs");
         include!("delegated/decisions_tests.rs");
         include!("delegated/messages_tests.rs");
+        include!("delegated/activity_pass_tests.rs");
         include!("delegated/needs_update_tests.rs");
         // Results at the turn's end (designs/task-results.md §1), on the
         // helpers above.

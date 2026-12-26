@@ -37,6 +37,7 @@ shapes and the host's side.
 | `host.work` | `work_enqueue`, `work_query`, `work_cancel`, `work_resume` and `work_done` (§4 "Paused"), and `work_interrupt` (§11.2), whose `rollback` needs `host.interrupt_rollback` too |
 | `host.reply` | `reply_query` |
 | `host.messages` | `message_publish`, `message_query` ([../messages-and-tasks.md](../messages-and-tasks.md) §4.2) |
+| `host.activity` | `activity_list`, and the host's `activity_changed` after it ([../messages-and-tasks.md](../messages-and-tasks.md) §12) |
 | `host.attachments` | `attachment_put` |
 | `host.workspaces` | `workspace_list`, `workspace_browse`, `workspace_delete`, and `host_launch`'s required `workspace` (§3, "Workspaces") |
 | `host.agent_options` | `host_agent_options`, `host_launch_report`, `host_launch_sign_in`, and `host_launch`'s optional `auth` and `model` (§3, "Sign-in modes and models") |
@@ -82,6 +83,8 @@ R9.6 gains three ops for service `scope.ops` and browser grant `ops`:
 A native member needs the `control` role for the `launch` and `notify`
 requests; the channel opens the `message` requests to every native member,
 and the host checks who may send or read a message ("Work", below).
+`activity_list` is under no op: only a member device holding `manage` asks
+it, which the host checks at its head.
 `workspace_delete` is under the existing `view` op (an owner decision,
 [../agent-workspaces.md](../agent-workspaces.md) §4). The channel
 checks the op before decoding (`forbidden`). Existing grants don't gain these
@@ -7282,8 +7285,10 @@ actual sync flags, suspend, reboot and repairs still need step 4 tests.
   turn over, each waiting for a decision (`1 paused task waits for a
   decision`). It also shows the clock state above when it holds expiries
   back.
-- `atem message list` shows the items a session sent and received, or this
-  host's, `atem message status <id>` one item's status, reason and answer, and
+- `atem message list` shows the activity list
+  ([../messages-and-tasks.md](../messages-and-tasks.md) §12): this host's, or,
+  inside a session, the items that session sent and received; `atem message
+  status <id>` shows one item's status, reason and answer, and
   `atem message cancel|resume|done <id>` decides about it
   ([../messages-and-tasks.md](../messages-and-tasks.md) §9, §14), from the
   session that sent it or the owner's terminal: refused inside another agent

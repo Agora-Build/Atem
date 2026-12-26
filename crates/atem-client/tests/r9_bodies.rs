@@ -77,8 +77,8 @@ fn a_grant_has_exactly_its_fields_and_a_p256_browser_key() {
     );
     assert!(!a.allows(Need::RevokeGrant), "a browser never revokes");
     assert!(
-        !a.allows(Need::HostEncKey),
-        "a browser never asks for the host's encryption key"
+        !a.allows(Need::Manage),
+        "a browser never asks for the host's encryption key, nor its activity"
     );
     let g = BrowserGrant::parse(resign(&book, "dev-mac/auth", control.clone())).unwrap();
     assert_eq!(
@@ -567,20 +567,25 @@ fn one_authority_check_per_request() {
     // host policy), so a native without `control` passes here too.
     assert_eq!(
         need("session", json!({"op": "host_enc_key_get"})),
-        Need::HostEncKey
+        Need::Manage
     );
     // So is `host_enc_key_new` (the routine rotation, agreed with Astation
     // on 2026-11-23): the same need, `manage` checked by the host.
     assert_eq!(
         need("session", json!({"op": "host_enc_key_new"})),
-        Need::HostEncKey
+        Need::Manage
+    );
+    // And `activity_list` (designs/messages-and-tasks.md §12).
+    assert_eq!(
+        need("session", json!({"op": "activity_list"})),
+        Need::Manage
     );
     assert_eq!(
-        bot.authorize(Need::HostEncKey, None),
+        bot.authorize(Need::Manage, None),
         Err(Denied::Forbidden),
         "a service is no native"
     );
-    assert_eq!(phone.authorize(Need::HostEncKey, None), Ok(()));
-    assert_eq!(viewer.authorize(Need::HostEncKey, None), Ok(()));
+    assert_eq!(phone.authorize(Need::Manage, None), Ok(()));
+    assert_eq!(viewer.authorize(Need::Manage, None), Ok(()));
     let _ = book;
 }

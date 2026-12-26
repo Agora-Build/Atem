@@ -8,7 +8,7 @@ use super::delegated::decisions::Decision;
 use super::protocol::{ClientMsg, LaunchEnv, RuntimeMsg, SessionSummary};
 use super::session_project::Caller;
 use anyhow::{Context, Result, anyhow, bail};
-use atem_client::session::items::Kind;
+use atem_client::session::items::{Entry, EntryTo, Kind, Reason};
 use std::io::IsTerminal;
 use std::time::Duration;
 
@@ -113,7 +113,7 @@ pub async fn message(command: crate::cli::MessageCommands) -> Result<()> {
                 vault,
             },
         },
-        MessageCommands::List => ClientMsg::MessageList,
+        MessageCommands::List => return message_list(&mut client).await,
         MessageCommands::Status { id } => ClientMsg::MessageStatus { id },
         MessageCommands::Cancel { id } => decide(id, Decision::Cancel),
         MessageCommands::Resume { id } => decide(id, Decision::Resume),
@@ -125,7 +125,6 @@ pub async fn message(command: crate::cli::MessageCommands) -> Result<()> {
     let response = reply(&mut client, op, |m| match m {
         RuntimeMsg::MessageSent { .. }
         | RuntimeMsg::MessageReplied { .. }
-        | RuntimeMsg::MessageItems { .. }
         | RuntimeMsg::MessageStatus { .. }
         | RuntimeMsg::MessageDecided { .. }
         | RuntimeMsg::MessageDirectory { .. } => Some(m),
@@ -167,11 +166,6 @@ pub async fn message(command: crate::cli::MessageCommands) -> Result<()> {
                 println!("{line}");
             }
         }
-        RuntimeMsg::MessageItems { items } => {
-            for line in items.into_iter().flat_map(status_lines) {
-                println!("{line}");
-            }
-        }
         RuntimeMsg::MessageStatus { item } => {
             for line in status_lines(item) {
                 println!("{line}");
@@ -180,6 +174,79 @@ pub async fn message(command: crate::cli::MessageCommands) -> Result<()> {
         _ => unreachable!(),
     }
     Ok(())
+}
+
+/// `atem message list`: the host's activity list, page by page, the latest
+/// change last. An item that changed while it was read shows once, as it was
+/// read last.
+async fn message_list(client: &mut RuntimeClient) -> Result<()> {
+    let mut entries: std::collections::HashMap<(String, String), Entry> = Default::default();
+    let mut after = 0;
+    let host_id = loop {
+        let request = ClientMsg::MessageList { after };
+        client.send(&request).await?;
+        let (host_id, page) = reply(client, request.op(), |m| match m {
+            RuntimeMsg::MessageItems { host_id, page } => Some((host_id, page)),
+            _ => None,
+        })
+        .await?;
+        for entry in page.entries() {
+            let to = match entry.to() {
+                EntryTo::Host { host_id, .. } => host_id.clone(),
+                EntryTo::Astation => String::new(),
+            };
+            entries.insert((entry.id().to_owned(), to), entry.clone());
+        }
+        if !page.more() {
+            break host_id;
+        }
+        after = page.next();
+    };
+    let mut entries: Vec<Entry> = entries.into_values().collect();
+    entries.sort_by_key(Entry::seq);
+    for line in entries
+        .iter()
+        .flat_map(|entry| entry_lines(entry, &host_id))
+    {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+/// What `atem message list` prints for `entry` of the host `me`'s list.
+fn entry_lines(entry: &Entry, me: &str) -> Vec<String> {
+    let sent = entry.from().sender == atem_client::host_principal::host_principal(me);
+    let (host_id, sessions) = match entry.to() {
+        EntryTo::Host { host_id, sessions } => (Some(host_id.clone()), sessions.clone()),
+        EntryTo::Astation => (None, vec![]),
+    };
+    let host = super::collab::HostView {
+        host_id,
+        sessions,
+        status: entry.status().as_str().to_owned(),
+        reason: entry.reason().map(Reason::as_text),
+    };
+    let mut lines = vec![item_line(entry.id(), entry.kind(), sent)];
+    lines.extend(host_lines(&host));
+    lines
+}
+
+/// The line that names an item.
+fn item_line(id: &str, kind: Kind, sent: bool) -> String {
+    let way = if sent { "sent" } else { "received" };
+    format!("{id}  {} {way}", kind.as_str())
+}
+
+/// An item's status and reason on one host, and the sessions it reached
+/// there.
+fn host_lines(host: &super::collab::HostView) -> Vec<String> {
+    let place = match &host.host_id {
+        Some(id) => format!("host {id}"),
+        None => "astation".into(),
+    };
+    let mut lines = vec![format!("  {place}: {}", host.state())];
+    lines.extend(host.sessions.iter().map(|s| format!("    {s}")));
+    lines
 }
 
 /// What `atem message directory` prints: each project with its hosts and
@@ -216,28 +283,19 @@ fn directory_lines(directory: super::collab::Directory) -> Vec<String> {
     lines
 }
 
-/// What `atem message status` prints for `item`, and `atem message list` for
-/// each of its items: its status and reason on each host, with the sessions
-/// it reached here, and its answer with its context's references. An answer
-/// another host sent reaches the terminal with its controls escaped (review
-/// L6).
+/// What `atem message status` prints for `item`: its status and reason on
+/// each host, with the sessions it reached here, and its answer with its
+/// context's references. An answer another host sent reaches the terminal
+/// with its controls escaped (review L6).
 fn status_lines(item: super::collab::ItemView) -> Vec<String> {
-    let way = if item.sent { "sent" } else { "received" };
     let mut lines = vec![
-        format!("{}  {} {way}", item.id, item.kind.as_str()),
+        item_line(&item.id, item.kind, item.sent),
         format!("  workflow {}", item.workflow_id),
     ];
     if let Some(message) = &item.reply_to {
         lines.push(format!("  reply to {message}"));
     }
-    for host in &item.hosts {
-        let place = match &host.host_id {
-            Some(id) => format!("host {id}"),
-            None => "astation".into(),
-        };
-        lines.push(format!("  {place}: {}", host.state()));
-        lines.extend(host.sessions.iter().map(|s| format!("    {s}")));
-    }
+    lines.extend(item.hosts.iter().flat_map(host_lines));
     if let Some(reply) = item.reply {
         let text = if reply.dropped {
             "(text no longer kept)".to_string()
@@ -493,6 +551,64 @@ mod tests {
             hosts: vec![there(Some("host-b"), status, reason)],
             reply: None,
         }
+    }
+
+    /// `atem message list`: each item with its status on the host its entry is
+    /// for, and the sessions it reached there.
+    #[test]
+    fn the_list_shows_each_entry_with_its_host() {
+        use atem_client::session::items::{EntryFrom, Status};
+        let id = "0a1b2c3d-0000-4000-8000-000000000001";
+        let lines = |sender: &str, to: EntryTo, status, reason, n| {
+            let from = EntryFrom {
+                sender: sender.into(),
+                session: None,
+            };
+            let kind = Kind::Message;
+            let entry = Entry::new(1, id, kind, None, from, to, status, reason, n, 1, 2);
+            entry_lines(&entry.unwrap(), "host-a")
+        };
+        let to = |host: &str, sessions: &[&str]| EntryTo::Host {
+            host_id: host.into(),
+            sessions: sessions.iter().map(|s| s.to_string()).collect(),
+        };
+        let offline = Reason::HostOffline {
+            host: "host-b".into(),
+        };
+        let taken = Reason::TakenBy { k: 1, n: 2 };
+        let agents = ["ses-aaaaaaaaaaaa", "ses-bbbbbbbbbbbb"];
+        assert_eq!(
+            lines(
+                "host:host-a",
+                to("host-b", &[]),
+                Status::Relayed,
+                Some(offline),
+                0
+            ),
+            [
+                format!("{id}  message sent"),
+                "  host host-b: relayed (host-b is offline)".into(),
+            ]
+        );
+        assert_eq!(
+            lines("host:host-a", EntryTo::Astation, Status::Consumed, None, 1),
+            [format!("{id}  message sent"), "  astation: consumed".into()]
+        );
+        assert_eq!(
+            lines(
+                "member:phone",
+                to("host-a", &agents),
+                Status::Delivered,
+                Some(taken),
+                3
+            ),
+            [
+                format!("{id}  message received"),
+                "  host host-a: delivered (taken by 1 of 2 agents)".into(),
+                "    ses-aaaaaaaaaaaa".into(),
+                "    ses-bbbbbbbbbbbb".into(),
+            ]
+        );
     }
 
     /// `atem message status`: the item with its status and reason on its

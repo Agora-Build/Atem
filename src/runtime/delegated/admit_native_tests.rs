@@ -370,7 +370,8 @@ fn an_admission_runs_on_the_pass_after_a_page_commits() {
         assert!(rig.bridge.work.admit_due, "admission due on the next pass");
         hold_host_work(&mut rig);
         rig.bridge.tick(&mut rig.app, &mut rig.sessions, false);
-        assert!(an_record(&rig, plain.task_id()).is_some(), "admitted");
+        let record = an_record(&rig, plain.task_id()).expect("admitted");
+        assert_eq!(record.created_at, start - 1_000);
         assert_eq!(an_inbox_rows(&rig), 0);
     });
 }

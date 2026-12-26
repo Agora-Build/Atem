@@ -556,6 +556,7 @@ fn a_result_is_delivered_once_as_data() {
         rig.until(|r| said(r, &delivery) == "completed").await;
         let item = rig.bridge.collab_status(None, &task).unwrap();
         assert_eq!(item.reply.unwrap().text, "RB_REPLY", "still read here");
+        assert_eq!(ms_list(&mut rig, None).len(), 1, "the task, no delivery");
     });
 }
 

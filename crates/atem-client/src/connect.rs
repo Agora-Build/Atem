@@ -1655,17 +1655,32 @@ impl Attached {
     /// work result is), or
     /// an `activity_changed` once an `activity_list` was answered here: a
     /// `session` [`Event::Family`] message. None for any other record,
-    /// which the machines below take. A record is parsed here only when one
-    /// of the two may come and its bytes hold that op's name as the host
-    /// writes it: a filter before the parse, which alone decides, so the
-    /// terminal and chat frames of a channel that listed its activity are
-    /// not parsed once more.
+    /// which the machines below take. Only a record whose `data.op` names one
+    /// of the two that may come is parsed here: its op is read first, the
+    /// rest skipped, so the terminal and chat frames of a channel that listed
+    /// its activity are not parsed once more.
     fn item_message(&mut self, plain: &[u8]) -> Result<Option<Event>, ConnectError> {
         use crate::session::items::{ActivityChanged, Request, Response};
-        let text = std::str::from_utf8(plain).unwrap_or_default();
-        let may_answer = !self.items.is_empty() && text.contains("\"host_work_result\"");
-        let may_change = self.activity && text.contains("\"activity_changed\"");
-        if !may_answer && !may_change {
+        #[derive(serde::Deserialize)]
+        struct Record {
+            data: Data,
+        }
+        #[derive(serde::Deserialize)]
+        struct Data {
+            op: String,
+        }
+        if self.items.is_empty() && !self.activity {
+            return Ok(None);
+        }
+        let may_come = match serde_json::from_slice(plain) {
+            Ok(Record { data }) => match data.op.as_str() {
+                "host_work_result" => !self.items.is_empty(),
+                "activity_changed" => self.activity,
+                _ => false,
+            },
+            Err(_) => false,
+        };
+        if !may_come {
             return Ok(None);
         }
         let Ok(root) = crate::canonical::parse_strict(

@@ -507,7 +507,7 @@ fn needs_sessions(incoming: &Incoming) -> bool {
                 | ClientMsg::Stop { .. }
                 | ClientMsg::MessageSend { .. }
                 | ClientMsg::MessageReply { .. }
-                | ClientMsg::MessageList
+                | ClientMsg::MessageList { .. }
                 | ClientMsg::MessageStatus { .. }
                 | ClientMsg::MessageDecide { .. }
                 | ClientMsg::MessageDirectory
@@ -1538,7 +1538,7 @@ impl Server {
                     Err(e) => self.error(id, e.to_string(), "message_reply"),
                 }
             }
-            ClientMsg::MessageList => {
+            ClientMsg::MessageList { after } => {
                 // Inside a session: what it sent and what was sent to it.
                 let Ok(caller) = self.session_or_owner(id, "message_list") else {
                     return;
@@ -1547,9 +1547,11 @@ impl Server {
                     .bridge
                     .as_mut()
                     .ok_or_else(|| anyhow::anyhow!("session host unavailable"))
-                    .and_then(|b| b.collab_list(caller.as_ref()));
+                    .and_then(|b| b.collab_list(caller.as_ref(), after));
                 match result {
-                    Ok(items) => self.send(id, &RuntimeMsg::MessageItems { items }),
+                    Ok((host_id, page)) => {
+                        self.send(id, &RuntimeMsg::MessageItems { host_id, page })
+                    }
                     Err(e) => self.error(id, e.to_string(), "message_list"),
                 }
             }

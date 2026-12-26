@@ -460,6 +460,8 @@ There it runs on the one agent whose session belongs to the project and matches
 the rest of the address: with none it waits until its expiry, with several it
 ends and says which.
 
+`atem message list` shows what this host sent and received (in a session, what
+that session did), a finished item for 30 days after its last change.
 `atem message status` shows where an item is on each host: Sent, Relayed,
 Delivered, Consumed (the end of a message: each agent took it), Working,
 Paused, Completed or Cancelled, and why it waits or ended. `atem message

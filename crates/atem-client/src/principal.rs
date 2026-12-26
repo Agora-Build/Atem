@@ -128,11 +128,12 @@ pub enum Need {
     RevokeGrant,
     /// `host_enc_key_get` and `host_enc_key_new` (delegated host work,
     /// II.4.1, and the routine rotation agreed with Astation on 2026-11-23,
-    /// feature `host.senders`): a `native` member; the host also checks
-    /// `manage` at its current head when it handles the request (roles
-    /// change under a live channel, and `manage` is no permission here; the
-    /// answer drafts a device-list entry only a manager signs).
-    HostEncKey,
+    /// feature `host.senders`), and `activity_list`
+    /// (designs/messages-and-tasks.md §12, feature `host.activity`): a
+    /// `native` member; the host also checks `manage` at its current head
+    /// when it handles the request (roles change under a live channel, and
+    /// `manage` is no permission here).
+    Manage,
     /// `unlock_get` and `unlock_answer` (unlock custody's carrier,
     /// e2e-encryption.md "Unlock custody (#234)", feature `host.unlock`),
     /// and `cred_requests`, `cred_answer`, `host_lock` and `unlock_begin`
@@ -179,7 +180,7 @@ impl Need {
             }),
             ("session", "approval_seen") => Need::Seen,
             ("session", "revoke_grant") => Need::RevokeGrant,
-            ("session", "host_enc_key_get" | "host_enc_key_new") => Need::HostEncKey,
+            ("session", "host_enc_key_get" | "host_enc_key_new" | "activity_list") => Need::Manage,
             (
                 "session",
                 "unlock_get" | "unlock_answer" | "cred_requests" | "cred_answer" | "host_lock"
@@ -804,9 +805,7 @@ impl Authority {
         match (&self.scope, need) {
             (_, Need::Control) => control,
             (_, Need::RevokeGrant) => self.client_kind != ClientKind::Browser && control,
-            (_, Need::HostEncKey | Need::Unlock | Need::Keys) => {
-                self.client_kind == ClientKind::Native
-            }
+            (_, Need::Manage | Need::Unlock | Need::Keys) => self.client_kind == ClientKind::Native,
             (None, Need::Seen) => control,
             (Some(scope), Need::Seen) => control && scope.ops.contains(&Op::Approval),
             (None, Need::Op(Op::View | Op::Message)) => true,

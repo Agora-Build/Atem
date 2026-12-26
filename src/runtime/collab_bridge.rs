@@ -15,7 +15,7 @@ use crate::runtime::collab_context::{self, ContextSpec, VaultRef};
 use crate::runtime::delegated::send_plan;
 use anyhow::{Result, anyhow, bail};
 use atem_client::host_mail::HostRef;
-use atem_client::session::items::{Address, Aim, MAX_MESSAGE_TEXT_BYTES};
+use atem_client::session::items::{Activity, Address, Aim, Entry, EntryTo, MAX_MESSAGE_TEXT_BYTES};
 
 /// A reply's text fits the task that carries it to its sender.
 const MAX_REPLY_TEXT: usize = atem_client::session::host_work::MAX_REPLY_TEXT_BYTES;
@@ -950,7 +950,10 @@ impl HostBridge {
             })
             .transpose()?;
         let (to, hosts, left_out) = match &address {
-            Address::Astation => (To::Astation, vec![], vec![]),
+            Address::Astation => {
+                let project_id = from.and_then(|from| self.project_of(from.as_str()));
+                (To::Astation { project_id }, vec![], vec![])
+            }
             Address::Project(address) => {
                 let list = self.send_list().ok_or_else(|| anyhow!(NO_LIST))?;
                 let me = send_plan::Me {
@@ -1064,7 +1067,7 @@ impl HostBridge {
         }
         collab::accepted(&tx, sent, store.work(&sent.task_id)?.is_some())?;
         tx.commit()?;
-        if sent.to == To::Astation {
+        if matches!(sent.to, To::Astation { .. }) {
             store.owe_astation_hint(&sent.task_id);
         }
         // Debug builds: the runtime is killed here, the item and its envelopes
@@ -1094,6 +1097,7 @@ impl HostBridge {
         )
         .of_kind(sent.kind);
         record.reply_to = sent.reply_to.clone();
+        record.created_at = sent.created_at;
         self.work.store.as_ref().unwrap().enqueue(&record)?;
         if let Some(origin) = sent.origin.as_ref().filter(|_| sent.kind == Kind::Task) {
             results::save_grant(
@@ -1233,16 +1237,36 @@ impl HostBridge {
             .ok_or_else(|| anyhow!("item {id} was neither sent by this session nor to it"))
     }
 
-    /// `atem message list`: inside a session (`caller`), the items it sent and
-    /// received; from outside any session, this host's.
-    pub fn collab_list(&mut self, caller: Option<&SessionId>) -> Result<Vec<ItemView>> {
+    /// A page of `atem message list` after `after`, and this host's id: the
+    /// host's activity list (`Store::activity`); inside a session (`caller`),
+    /// the page's entries of what it sent and what was sent to it.
+    pub fn collab_list(
+        &mut self,
+        caller: Option<&SessionId>,
+        after: u64,
+    ) -> Result<(String, Activity)> {
         self.work_config();
         let host = self.work_host();
         if !self.work_store_ready(&host) {
             bail!("collaboration receipt store unavailable");
         }
+        let me = host.atem_device_id;
         let store = self.work.store.as_ref().unwrap();
-        collab::list(store, &host.atem_device_id, caller.map(SessionId::as_str))
+        let page = store.activity(&me, None, after)?;
+        let Some(caller) = caller.map(SessionId::as_str) else {
+            return Ok((me, page));
+        };
+        let here = atem_client::host_principal::host_principal(&me);
+        let of_caller = |entry: &&Entry| {
+            let from = entry.from();
+            from.sender == here && from.session.as_deref() == Some(caller)
+                || matches!(entry.to(), EntryTo::Host { sessions, .. }
+                    if sessions.iter().any(|session| session == caller))
+        };
+        let entries = page.entries().iter().filter(of_caller).cloned().collect();
+        let page = Activity::new(entries, page.next(), page.more())
+            .map_err(|part| anyhow!("activity page: {part}"))?;
+        Ok((me, page))
     }
 
     /// `atem message cancel`, `resume` and `done` (designs/messages-and-
