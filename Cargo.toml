@@ -45,7 +45,6 @@ tempfile = "3"
 rcgen = "0.13"
 tokio-rustls = "0.26"
 rustls = "0.23"
-rustls-pemfile = "2"
 ctrlc = "3"
 rusqlite = { version = "0.32", features = ["bundled"] }
 atem-core = { path = "crates/atem-core" }

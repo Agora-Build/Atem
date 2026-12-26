@@ -4920,7 +4920,7 @@ fn delegated_vectors(book: &Book, file: &Value) -> Vec<Value> {
     g.push(
         "EK8_reverify_a",
         &ek7,
-        "add_host host-a at host_trust_gen 2 (atem pair verify, key \"host-a host_channel_key gen 2\") on EK7_set: voids host-a's encryption keys until an entry for generation 2",
+        "add_host host-a at host_trust_gen 2 (verified again, key \"host-a host_channel_key gen 2\") on EK7_set: voids host-a's encryption keys until an entry for generation 2",
         &g.add_host("host-a", 2),
         no_edit,
         Out::Expect(expect(serde_json::json!({"host-a": 2}), &[], &[], &[], none.clone())),
