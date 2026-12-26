@@ -2384,6 +2384,10 @@ impl HostBridge {
                 r.turn_over(Reason::AnswerNotRead);
                 return Ok(None);
             }
+            Answer::Failed => {
+                r.turn_over(Reason::Failed);
+                return Ok(None);
+            }
         };
         r.state.enter(Status::Completed);
         if r.turn_id.is_none() {

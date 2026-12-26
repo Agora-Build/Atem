@@ -158,8 +158,8 @@ chat page is open.
    (or `~/.config/atem/run/chat-<id>/` without `XDG_RUNTIME_DIR`), mode 0700,
    holding:
    - `settings.json` (0600): hooks for `SessionStart`, `UserPromptSubmit`,
-     `PreToolUse`, `PostToolUse`, `Notification`, `Stop`, each running the
-     event-file command below, and the approval hook (`PermissionRequest`,
+     `PreToolUse`, `PostToolUse`, `Notification`, `Stop`, `StopFailure`, each
+     running the event-file command below, and the approval hook (`PermissionRequest`,
      plus a `PostToolUse` note) unless `[claude] approvals_hook = false`;
    - `events/` (0700): one file per hook event;
    - `pid` (0600): the Atem process id. The first chat an Atem process prepares
@@ -263,7 +263,7 @@ them as follows:
 |---|---|
 | `UserPromptSubmit`, `PreToolUse` | `working` |
 | `Notification` asking for permission | `waiting` (approve on the card or in the terminal) |
-| `Stop` | `ready` (and `complete`, below), unless read late (below) |
+| `Stop`, or `StopFailure` in its place when an API error ended the turn | `ready` (and `complete`, below), unless read late (below) |
 | `SessionStart` `startup`/`clear`, or a different transcript | `ready`; the draft mark is reset |
 | `SessionStart` `compact`/`resume` on the transcript being read (or any `SessionStart` on it while a turn is in progress) | unchanged: the turn, a prompt waiting for acceptance and the draft mark stay |
 | transcript: assistant entry with `stop_reason: "end_turn"`, or the interrupt marker after Esc | `ready` (and `complete`, outcome `interrupted` for an interrupt), even if `Stop` was missed; not while the next prompt's hook waits for its entry (below) |

@@ -6,13 +6,15 @@ use serde_json::Value;
 
 use crate::chat::adapter::AgentEvent;
 
-pub const HOOK_EVENTS: [&str; 6] = [
+pub const HOOK_EVENTS: [&str; 7] = [
     "SessionStart",
     "UserPromptSubmit",
     "PreToolUse",
     "PostToolUse",
     "Notification",
     "Stop",
+    // In place of `Stop` when an API error ended the turn.
+    "StopFailure",
 ];
 
 /// `$XDG_RUNTIME_DIR/atem` when set and non-empty, else `~/.config/atem/run`.
@@ -242,7 +244,7 @@ pub fn map_hook(json: &Value) -> Option<AgentEvent> {
                 outlasts_turn: false,
             })
         }
-        "Stop" => Some(AgentEvent::TurnEnded { at_ms: None }),
+        "Stop" | "StopFailure" => Some(AgentEvent::TurnEnded { at_ms: None }),
         _ => None,
     }
 }
@@ -296,7 +298,7 @@ mod tests {
                 assert!(entry.get("matcher").is_none(), "{ev}");
             }
         }
-        assert_eq!(v["hooks"].as_object().unwrap().len(), 7);
+        assert_eq!(v["hooks"].as_object().unwrap().len(), 8);
         let post = &v["hooks"]["PostToolUse"][0]["hooks"][1];
         assert_eq!(
             post["command"],
@@ -408,7 +410,7 @@ mod tests {
         let dir = create_session_dir(root.path()).unwrap();
         let path = write_settings(&dir, false).unwrap();
         let v: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(v["hooks"].as_object().unwrap().len(), 6);
+        assert_eq!(v["hooks"].as_object().unwrap().len(), 7);
         assert!(v["hooks"].get("PermissionRequest").is_none());
         for ev in HOOK_EVENTS {
             let hooks = v["hooks"][ev][0]["hooks"].as_array().unwrap();
@@ -537,6 +539,13 @@ mod tests {
         );
         assert_eq!(
             map_hook(&fixture("05-stop.json")),
+            Some(AgentEvent::TurnEnded { at_ms: None })
+        );
+        // An API error ended the turn: this one, never a `Stop`.
+        let failure = serde_json::json!({"hook_event_name": "StopFailure", "session_id": "s",
+            "error": "server_error", "last_assistant_message": "API Error: 529 Overloaded"});
+        assert_eq!(
+            map_hook(&failure),
             Some(AgentEvent::TurnEnded { at_ms: None })
         );
         assert_eq!(

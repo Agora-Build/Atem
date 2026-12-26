@@ -1100,6 +1100,7 @@ impl<J: Journal> FakeRuntime<J> {
                         created_at_ms: 0,
                         parts: text("run the task".into()),
                         task: None,
+                        error: false,
                     },
                 );
                 let fill = if *control { "\u{1}" } else { "x" };
@@ -1115,6 +1116,7 @@ impl<J: Journal> FakeRuntime<J> {
                             created_at_ms: 0,
                             parts: text(fill.repeat(*text_bytes)),
                             task: None,
+                            error: false,
                         },
                     );
                 }
@@ -1155,6 +1157,7 @@ impl<J: Journal> FakeRuntime<J> {
                         created_at_ms: 0,
                         parts: text_part(&format!("recovered {id}")),
                         task: None,
+                        error: false,
                     })
                     .collect();
                 let c = self.chats.get_mut(session_id).unwrap();
@@ -1226,6 +1229,7 @@ impl<J: Journal> FakeRuntime<J> {
                 created_at_ms: 0,
                 parts: vec![Part::Approval(card)],
                 task: None,
+                error: false,
             },
         );
     }

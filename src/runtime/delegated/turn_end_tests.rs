@@ -156,6 +156,25 @@ fn an_interrupted_turn_pauses_its_task_and_frees_its_agent() {
     });
 }
 
+/// §6: a turn that ended in an error (Claude Code's own message, marked so
+/// in its transcript) leaves its task Paused, `failed`, its text no answer;
+/// its agent is free, and the next task's answer is its own.
+#[test]
+fn a_turn_that_ended_in_an_error_pauses_its_task() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let task = tr_task(&mut rig, "TR_ERROR").await;
+        tr_finish(&rig, json!("API Error: 529 Overloaded"));
+        tr_said(&mut rig, &task, "paused (failed)").await;
+        assert!(tr_reply(&rig, &task).is_none());
+        let next = tr_task(&mut rig, "TR_AFTER_ERROR").await;
+        tr_finish(&rig, tr_text("Fine."));
+        tr_said(&mut rig, &next, "completed").await;
+        assert_eq!(tr_reply(&rig, &next).unwrap().reply.text, "Fine.");
+        assert_eq!(said(&rig, &task), "paused (failed)");
+    });
+}
+
 /// §5: while its turn waits for a person its task is Paused, `waiting for
 /// approval` or `waiting for an answer`, and still holds its agent; Working
 /// again once that is over, and Completed when the turn ends.

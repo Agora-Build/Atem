@@ -58,13 +58,19 @@ user_message_id) -> Answer` (pure):
    coverage is `complete`; `Unreadable` when it is `partial` or
    `unavailable` (eviction goes oldest first, so a turn whose retained part
    has no text may have lost its last text with an evicted part).
-4. Else `Text(candidate)`.
+4. **The candidate is the agent's word for an error** that ended the turn:
+   `Failed`, no answer. Claude Code marks such a message in its transcript
+   (`isApiErrorMessage`: a refused login, a limit, a service that stays
+   down); the mark goes with the message in the worker's chat (host only,
+   chat-v1 doesn't carry it). Codex's rollout says nothing of the kind.
+5. Else `Text(candidate)`.
 
 | History | Answer |
 |---|---|
 | The turn retained whole | its last text, or none |
 | Oldest messages of the turn evicted, its last text retained | that text |
 | A hole after the last retained text, or at the live edge | unreadable |
+| Its last text an error the agent reported | failed |
 | Nothing of the turn retained (`unavailable`) | unreadable |
 | A history reload in flight for the session | the capture waits (below) |
 

@@ -936,6 +936,7 @@ offering no chat, one gone and one whose agent ended are never waited on.
 |---|---|
 | Receipt `completed`, outcome `done` | Completed: with its explicit reply once submitted, else with the answer, stored as its one reply (`submitted` at once, no context), or with none when the turn wrote nothing |
 | The same, the answer unreadable | Paused, `answer not read` |
+| The same, the turn ended in an error (Claude Code marks its message so; Codex says nothing of it) and no explicit reply | Paused, `failed`; the error's text is no answer |
 | Receipt `completed`, outcome `interrupted` (session-v1 `interrupt`, Esc, a denial at the agent's prompt, `work_interrupt`) | Paused, `interrupted`; no answer is stored, and an explicit reply stays readable |
 | Receipt `outcome_unknown`, or no receipt any more | Paused, `needs a decision` |
 | A turn that ended without an answer once a stop that ends the task was recorded (its cancel, its expiry, what ended its sender: §11.6, "Stops") | Cancelled, with that stop's reason |
