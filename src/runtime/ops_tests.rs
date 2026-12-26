@@ -1477,8 +1477,8 @@ fn a_reply_without_an_operation_is_dropped() {
 
 /// `atem cred unlock` on the runtime's link: the paired Astation, a
 /// custodian at the committed head, releases the key with its
-/// `atem-unlock-grant-v2`; no rotation or escrow follows on the link (the
-/// runtime's driver rotates to the custodians); the sessions stay attached.
+/// `atem-unlock-grant-v2`; no rotation follows on the link (the runtime's
+/// driver rotates to the custodians); the sessions stay attached.
 #[test]
 fn cred_unlock_runs_on_the_runtimes_link_while_sessions_stay_attached() {
     use crate::memory::fake_astation::sealed_device;
@@ -1634,8 +1634,8 @@ fn signed_request(request: &Value) -> SignedWire {
 
 /// Unlock custody: the runtime's `atem cred unlock` asks the
 /// paired Astation as a custodian (`unlockRequest` with `unlock_id`) and
-/// unlocks with its `atem-unlock-grant-v2`; no v1 rotation follows (the
-/// rotation to the custodians is the runtime's driver's).
+/// unlocks with its `atem-unlock-grant-v2`; no rotation follows on the link
+/// (the rotation to the custodians is the runtime's driver's).
 #[test]
 fn cred_unlock_takes_a_custodians_v2_grant() {
     local(async {
@@ -2299,10 +2299,9 @@ fn a_cancelled_re_pair_then_pair_draws_fresh_keys() {
     });
 }
 
-/// The first verification of an existing pairing behind the custody
-/// gate, on a device whose key files no Astation pins (a reset's
-/// leftovers): fresh keys, the old files retired at the pin, no escrow,
-/// `done` naming the pinned generation.
+/// The first verification of an existing pairing, on a device whose key
+/// files no Astation pins (a reset's leftovers): fresh keys, the old files
+/// retired at the pin, `done` naming the pinned generation.
 #[test]
 fn verifying_an_existing_pairing_draws_fresh_keys() {
     local(async {
@@ -3976,10 +3975,8 @@ fn the_plaintext_transport_policy_has_no_effect() {
     });
 }
 
-/// v1's storage-key escrow messages are gone since unlock custody's cutover
-/// (the custody plan's row 13; no compatibility, the owner's decision of
-/// 2026-12-19): each is an unknown message the reader drops, unanswered;
-/// nothing in cred/ changes, and the link stays.
+/// A `storageKey*` message is an unknown message, which the reader drops,
+/// unanswered: nothing in cred/ changes, and the link stays.
 #[test]
 fn the_storage_key_messages_have_no_effect() {
     local(async {
@@ -5059,8 +5056,8 @@ fn device_keys_of(pin: &crate::memory::trust::AstationTrust) -> [String; 3] {
 /// A host verified with `ASTATION` (as `acct-op`) before device lists were
 /// pinned: a first verification, then its device list's files gone (as a
 /// pin taken back leaves them), the runtime that ran it stopped. Its cred
-/// agent (unlocked; the first escrow refused, so the plain key file stays)
-/// and Astation's side, to verify again.
+/// agent (unlocked; the plain key file still there: no custody rotation
+/// completed) and Astation's side, to verify again.
 async fn verified_without_a_list(dir: &Rc<tempfile::TempDir>) -> (Arc<dyn CredAgentApi>, Verifier) {
     let profile = dir.path().join("profile");
     paired(&profile);
@@ -5095,12 +5092,10 @@ fn pair_start_of(profile: &Path) -> crate::status::PairStart {
 /// Owner decision 2026-11-08 (#128): a host verified before device lists
 /// were pinned has none, and `atem pair` runs the ceremony again in
 /// the next host trust generation, pinning the list the certificate
-/// carries. Like every verification since unlock custody's cutover (the
-/// custody plan's rows 12 and 13) it draws fresh device keys, with no note
-/// or question first. The same Astation's pin is updated (a new safety
-/// code) over the fresh keys, the pairing and its session stay, and the
-/// Mac is admitted through an r9 channel on the same link once the list is
-/// pinned.
+/// carries. Like every verification it draws fresh device keys, with no note
+/// or question first. The same Astation's pin is updated (a new safety code)
+/// over the fresh keys, the pairing and its session stay, and the Mac is
+/// admitted through an r9 channel on the same link once the list is pinned.
 #[test]
 fn a_verified_host_without_a_device_list_verifies_again_and_pins_one() {
     local(async {

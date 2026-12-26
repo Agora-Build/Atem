@@ -1,6 +1,6 @@
 //! The cred agent's part of account Credentials' read path
-//! (e2e-encryption.md "Reading", steps 3 and 7, and "Credentials: open
-//! questions (#236)", question 6, agreed with Astation, #236 7671136081).
+//! (e2e-encryption.md "Reading", steps 3 and 7, and "The cred agent's ops",
+//! agreed with Astation, #236 7671136081).
 //!
 //! Credential keys stay in their grants, sealed to this device's key: no
 //! change to `device_keys.sealed`. Each op names the grant it uses (the

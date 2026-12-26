@@ -1,6 +1,5 @@
-// Unlock custody's plumbing in the bridge (#234, the custody plan's row 7;
-// in every build since the cutover, row 13), on the local rig: what runs on
-// a host with a pinned device list, and what doesn't without one.
+// Unlock custody's plumbing in the bridge (#234), on the local rig: what
+// runs on a host with a pinned device list, and what doesn't without one.
 // Included into the host-work bridge's local tests (`include!`), beside
 // the rig. The transport is the binary test's
 // (`tests/custody_plumbing_binary.rs`).
@@ -51,11 +50,10 @@ fn custody_runs_with_a_pinned_list() {
     });
 }
 
-/// The custody plan's row 7(b) (e2e-encryption.md "A rotation", "Build
-/// change"): the delegated clock `D` is built whenever custody runs: on a
-/// host with a pinned device list the host-work store opens and the clock
-/// writes its row. With no list pinned, no store is made and no clock
-/// built.
+/// The delegated clock `D` is built whenever custody runs
+/// (e2e-encryption.md "A rotation"): on a host with a pinned device list the
+/// host-work store opens and the clock writes its row. With no list pinned,
+/// no store is made and no clock built.
 #[test]
 fn the_delegated_clock_is_built_whenever_custody_runs() {
     local_test(async |root| {
@@ -466,9 +464,9 @@ const OLD_KEY: [u8; 32] = [0x23; 32];
 
 /// The rig's host ("host" in "acct", `pin_phone_log`'s list: the Mac its
 /// one custodian) verified with this device's keys pinned and its custody
-/// state started (as every pairing since the cutover leaves it), its
-/// sealed file under `OLD_KID`, and an in-process cred agent unlocked with
-/// that file's key, given to the rotation driver.
+/// state started (as every pairing leaves it), its sealed file under
+/// `OLD_KID`, and an in-process cred agent unlocked with that file's key,
+/// given to the rotation driver.
 fn custody_agent(
     rig: &mut LocalRig,
     root: &Path,

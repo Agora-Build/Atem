@@ -4,14 +4,13 @@
 //! (the Mac a custodian), its keys pinned in `cred/state.json` and a sealed
 //! file under [`OLD_KID`], the real cred agent started on its profile and
 //! unlocked with that file's key (`load_unlocked`, as a verification
-//! does), and the real runtime (custody runs in every build since the
-//! cutover, the custody plan's row 13, on a host with a pinned list),
-//! reaching a fake Station
-//! (tests/support/station.rs, the shared core's reference custody store)
-//! through the relay identity room with Astation in it (the relay route
-//! proof required) or a routed relay link. The host's state is read from the debug state dump,
-//! the agent's from its own `custody_status`; the host clock is the debug
-//! one, moved by the tests, never waited for.
+//! does), and the real runtime (custody runs on a host with a pinned list),
+//! reaching a fake Station (tests/support/station.rs, the shared core's
+//! reference custody store) through the relay identity room with Astation
+//! in it (the relay route proof required) or a routed relay link. The
+//! host's state is read from the debug state dump, the agent's from its own
+//! `custody_status`; the host clock is the debug one, moved by the tests,
+//! never waited for.
 use super::Sandbox;
 use super::astation::{
     ASTATION, AuthReply, Ceremony, Event, FakeAstation, RelayEvent, Reply, write_verified_pairing,

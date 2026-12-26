@@ -596,9 +596,8 @@ async fn verify_pairing<U: OpUi>(
     src: &Sources,
     astation_id: String,
 ) -> Result<()> {
-    // Every verification draws fresh keys (unlock custody, the custody
-    // plan's rows 12 and 13): a device verified before device lists were
-    // pinned, or a re-pair's retry after its ceremony failed or was
+    // Every verification draws fresh keys: a device verified before device
+    // lists were pinned, or a re-pair's retry after its ceremony failed or was
     // cancelled (`atem unpair` keeps cred/state.json), verifies like any
     // other, so nothing of its key files is needed first.
     let agent = env.agent()?;
@@ -639,10 +638,9 @@ async fn verify_pairing<U: OpUi>(
 }
 
 /// How a verification's ceremony runs. Every verification draws fresh
-/// device keys (unlock custody, the custody plan's rows 12 and 13),
-/// retiring this device's key files at the pin, and escrows nothing: the
-/// runtime's first custody rotation seals the storage key to the
-/// custodians once the operation ended, which its CLI waits for.
+/// device keys, retiring this device's key files at the pin. The runtime's
+/// first custody rotation seals the storage key to the custodians once the
+/// operation ended, which its CLI waits for.
 #[derive(Clone, Copy)]
 pub(crate) struct Ceremony {
     /// How long Astation has to answer `verifyCommit`: none answering is a
@@ -699,9 +697,8 @@ pub(crate) async fn verify_device<U: OpUi>(
     // The device id is this atem's relay identity (`atem_id`): Astation checks it
     // equals the id the connection authenticated as.
     let device_id = client.device_atem_id();
-    // Every verification draws fresh device keys (unlock custody, the
-    // custody plan's rows 12 and 13: the ruling of 2026-12-17), whatever key
-    // files this device has: they are retired at the pin.
+    // Every verification draws fresh device keys, whatever key files this
+    // device has: they are retired at the pin.
     let handshake = Handshake::start(DeviceKeys::generate());
     // r9 (§R9.2): the binding's generation, captured with the commitment
     // for this attempt (the capture never changes; a new pairing voids it).
@@ -984,10 +981,9 @@ pub(crate) async fn verify_device<U: OpUi>(
     if let Some(retired) = &outcome.retired {
         ui.print(PrintLevel::Info, retired);
     }
-    // No escrow (the custody plan's rows 12 and 13): the runtime's first
-    // custody rotation seals the storage key to the custodians once this
-    // operation ended (its link never proves a route, ruling O7); the plain
-    // device_keys file stays until it completes (O15).
+    // The runtime's first custody rotation seals the storage key to the
+    // custodians once this operation ended (its link never proves a route,
+    // ruling O7); the plain device_keys file stays until it completes (O15).
     if let Some(line) = custody_alarm_cleared(&raw_agent, host_trust_gen).await {
         ui.print(PrintLevel::Info, &line);
     }
@@ -1328,15 +1324,14 @@ async fn cred_unlock<U: OpUi>(ui: &U, calls: &OpCalls, env: &OpEnv, by: &AskedBy
     cred_unlock_custody(ui, calls, env, by, &src).await
 }
 
-/// An unlock, for the whole host or for `by`'s session (unlock custody, plan rows 10, 11 and 13;
-/// e2e-encryption.md "Unlock custody (#234)", "`atem cred unlock`"): every
-/// custodian at the host's committed head is asked at once
-/// (`custody_unlock::unlock`): through the hints and r9 (the bridge's
-/// carrier, which joins this run through `OpEnv::unlocks`), and on the
-/// runtime's Astation link when the paired Astation is a custodian (asked
-/// for now, used once it is up while the unlock is open). Only a
-/// custodian's `atem-unlock-grant-v2` unlocks; no v1 rotation or escrow
-/// follows: rotating to the custodians is the runtime's driver's. `K` is
+/// An unlock, for the whole host or for `by`'s session (e2e-encryption.md
+/// "Unlock custody (#234)", "`atem cred unlock`"): every custodian at the
+/// host's committed head is asked at once (`custody_unlock::unlock`):
+/// through the hints and r9 (the bridge's carrier, which joins this run
+/// through `OpEnv::unlocks`), and on the runtime's Astation link when the
+/// paired Astation is a custodian (asked for now, used once it is up while
+/// the unlock is open). Only a custodian's `atem-unlock-grant-v2` unlocks;
+/// rotating to the custodians afterwards is the runtime's driver's. `K` is
 /// no longer asked for on the link (K rotation v2): the agent judges the
 /// grants it kept pending while locked, and a key the host still lacks it
 /// asks the managers for itself (`key_needed`).

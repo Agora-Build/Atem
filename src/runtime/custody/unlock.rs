@@ -1,8 +1,6 @@
 //! The host's open unlocks, each shared by its two paths (e2e-encryption.md
 //! "Unlock custody (#234)", "Unlock requests: the carrier", "`atem cred
-//! unlock`"; the custody plan's row 11, and its fixes "Row 11 (from row
-//! 4)" and "Row 11 (from row 10's report)"). In every build since the
-//! cutover (row 13), on a host with a pinned list.
+//! unlock`"), on a host with a pinned list.
 //!
 //! At most one is open for the whole host and one for each session
 //! (designs/credentials.md "Unlock"): a [`Run`] each, its requests with the
@@ -973,7 +971,7 @@ impl Unlocks {
 
     /// The run's cred agent and its requests' statements (standard base64,
     /// as `custody_unlock_end` takes them): what an end that isn't a grant
-    /// drops in the agent (the custody plan's row 13; row 11's review, I1).
+    /// drops in the agent.
     pub fn requests_of(&self, id: RunId) -> Option<(Arc<dyn CredAgentApi>, Vec<String>)> {
         use base64::{Engine, engine::general_purpose::STANDARD};
         self.state().run_mut(id).map(|run| {

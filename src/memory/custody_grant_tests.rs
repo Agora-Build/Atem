@@ -118,9 +118,9 @@ fn unlocked(storage_kid: &str, signer: &str, file: &str, via_prev: bool) -> Unlo
 // ------------------------------------------------------------ the grant
 
 /// A custodian's v2 grant for the newest file's kid unlocks; nothing else
-/// does: a v1 grant (the home Astation's step 2a statement), a signer the
-/// list doesn't hold, an Ed25519 manager or a demoted one. The first grant
-/// wins, and every `E` of the unlock goes with it.
+/// does: another statement (`atem-unlock-grant-v1`), a signer the list
+/// doesn't hold, an Ed25519 manager or a demoted one. The first grant wins,
+/// and every `E` of the unlock goes with it.
 #[test]
 fn a_custodians_v2_grant_unlocks_and_nothing_else_does() {
     let host = locked_host();
@@ -136,8 +136,7 @@ fn a_custodians_v2_grant_unlocks_and_nothing_else_does() {
     assert_eq!(kids, [OLD_KID]);
     let mac = custodian(&host, "dev-mac");
     let good = mac.grant(&request, OLD_KID, &OLD_KEY);
-    // v1's statement (`atem-unlock-grant-v1`, retired at the cutover) in
-    // the grant's place.
+    // Another statement (`atem-unlock-grant-v1`) in the grant's place.
     let v1 = UnlockGrantWire {
         grant: SignedWire {
             statement: base64(&v1_grant_statement(OLD_KID, [1; 32], [2; 32])),
@@ -178,14 +177,13 @@ fn a_custodians_v2_grant_unlocks_and_nothing_else_does() {
         code(host.agent.custody_unlock_begin(None, None)),
         "already_unlocked"
     );
-    // No escrow field is written for a custodian's grant.
+    // An unlock writes no `escrowed_storage_kid`.
     let written = std::fs::read_to_string(&host.cred.trust).unwrap();
     assert!(!written.contains("escrowed_storage_kid"), "{written}");
 }
 
-/// v1's `atem-unlock-grant-v1` statement (the home Astation's, retired at
-/// unlock custody's cutover): label, account, `sign_gen` 1, device, kid,
-/// request hash, sealed hash.
+/// An `atem-unlock-grant-v1` statement, which no host accepts: label,
+/// account, `sign_gen` 1, device, kid, request hash, sealed hash.
 fn v1_grant_statement(kid: &str, request_hash: [u8; 32], sealed: [u8; 32]) -> Vec<u8> {
     use crate::memory::encoding::{enc, u64_field};
     enc(&[
@@ -244,8 +242,7 @@ fn e_is_kept_until_a_grants_key_opens_the_file() {
 /// The custody vectors' `grant_checks` through the agent, with the vectors'
 /// `E` (32 × aa) in flight for their request and host-a's sealed file under
 /// epoch 2's kid: each outcome is the core's, and an accepted grant unlocks
-/// with the vectors' key. Every case is judged at a committed head: the
-/// home's branch and its cases are gone (owner decision 2026-12-16; no list
+/// with the vectors' key. Every case is judged at a committed head (no list
 /// pinned is `list_unavailable`,
 /// `grants_are_judged_at_the_committed_head_and_need_one`).
 #[test]
@@ -434,8 +431,8 @@ fn the_retry_is_one_beside_the_first_for_a_kid_a_file_carries() {
 
 /// The host judges grants at its committed head whatever its state ("When
 /// the list is frozen, held, …, the agent accepts grants by the last
-/// committed head"); with no list pinned there is nothing to judge by and
-/// no home's branch (owner decision 2026-12-16).
+/// committed head"); with no list pinned there is nothing to judge by, and
+/// no grant is accepted, the home Astation's neither.
 #[test]
 fn grants_are_judged_at_the_committed_head_and_need_one() {
     let host = locked_host();

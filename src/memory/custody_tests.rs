@@ -137,8 +137,7 @@ impl Host {
         let keys = DeviceKeys::from_secrets([0x11; 32], [0x12; 32], unhex32(s(seed)));
         let astation = FakeAstation::new();
         pin_device(&cred, ASTATION_ID, &astation, &keys, true, ACCOUNT, host_id);
-        // As a pairing since the cutover leaves it (the custody plan's row
-        // 13): its custody state started.
+        // As a pairing leaves it: its custody state started.
         start_custody(&cred);
         SealedDeviceKeys::seal(&keys, host_id, kid, &key)
             .unwrap()

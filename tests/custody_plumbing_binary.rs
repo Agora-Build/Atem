@@ -1,5 +1,4 @@
-//! Unlock custody's plumbing in the real runtime (#234, the custody plan's
-//! row 7; in every build since the cutover, row 13) on a verified host
+//! Unlock custody's plumbing in the real runtime (#234) on a verified host
 //! with a pinned device list: the relay link's route proof with Astation in
 //! the room (the fake Station requires it; a paired host connects only
 //! through the relay since the owner's decision of 2026-12-20), the

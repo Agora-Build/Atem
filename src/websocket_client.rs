@@ -367,7 +367,7 @@ pub enum AstationMessage {
 
     /// Astation → Atem: after Touch ID, the storage key sealed to the
     /// request's `e_pub`, with a custodian's signed `atem-unlock-grant-v2`
-    /// (a v1 grant is read as no grant at all: `custody_unlock`).
+    /// (any other statement is read as no grant at all: `custody_unlock`).
     #[serde(rename = "unlockGrant")]
     UnlockGrant { grant: crate::memory::statements::SignedWire, encapped_key: String, ciphertext: String },
 
@@ -4964,10 +4964,8 @@ mod tests {
         }
     }
 
-    /// v1's storage-key escrow is gone since unlock custody's cutover (#234;
-    /// the owner's decision of 2026-12-19: no compatibility): a
-    /// `storageKey*` message is an unknown message, read by no type, so the
-    /// reader drops it.
+    /// A `storageKey*` message is an unknown message, read by no type, so
+    /// the reader drops it.
     #[test]
     fn the_storage_key_messages_are_unknown() {
         for wire in [

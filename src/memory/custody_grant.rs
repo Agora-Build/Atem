@@ -3,11 +3,10 @@
 //! `atem-unlock-grant-v2`", "Files across a crash" and its file states;
 //! agreed with Astation, #120 7727695614; plan row 10). Only custodians'
 //! `atem-unlock-grant-v2` grants unlock through here, judged at the host's
-//! committed device list, which this agent reads itself: no home's branch
-//! (owner decision 2026-12-16, no legacy migration), no `v1` grant.
+//! committed device list, which this agent reads itself (the home Astation
+//! too must be a custodian there).
 //!
-//! Three requests, served by every build since the cutover (the custody
-//! plan's row 13), refused `already_unlocked` once the keys are open for
+//! Three requests, refused `already_unlocked` once the keys are open for
 //! whom the unlock is (but for the end). An unlock is for the whole host,
 //! or for one session (designs/credentials.md "For one session"); the agent
 //! keeps at most one of each:
@@ -40,11 +39,10 @@
 //!   file, leaves the unlock as it was for the next grant.
 //! - `custody_unlock_end{requests}`: the unlock those requests (the host's
 //!   own statements, base64) belong to ended otherwise (denied, expired,
-//!   cancelled): their `E`s are dropped before the end is reported (the
-//!   custody plan's row 11 review, I1; row 13), so the agent itself orders
-//!   "end" against "finish": a grant for one of them after it is
-//!   `no_unlock`. A request not in flight is no error (the end is said
-//!   again, or a grant won first).
+//!   cancelled): their `E`s are dropped before the end is reported, so the
+//!   agent itself orders "end" against "finish": a grant for one of them
+//!   after it is `no_unlock`. A request not in flight is no error (the end
+//!   is said again, or a grant won first).
 //!
 //! **The refusals** (each a `cred_keys::Coded`): a grant's own, by the
 //! core's codes (`malformed`, `signer_unknown`, `signer_not_p256`,
@@ -321,7 +319,7 @@ fn newest(paths: &CredPaths) -> Result<(SealedDeviceKeys, Vec<String>)> {
 /// The committed list's account and this device's pins in it, as custody
 /// reads them (`custody::read_list`: never the carriage or the intent, its
 /// account this device's verified one). No list to judge by is
-/// `list_unavailable`: the home's branch is gone.
+/// `list_unavailable`.
 fn account_of(paths: &CredPaths, device_id: &str) -> Result<custody::ListRead> {
     custody::read_list(paths, device_id).map_err(|error| match error.downcast_ref::<Coded>() {
         Some(coded) if coded.code == LIST_UNAVAILABLE => Coded::error(

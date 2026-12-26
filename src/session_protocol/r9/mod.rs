@@ -719,8 +719,8 @@ pub(crate) fn is_station_message(op: &str) -> bool {
 
 /// Unlock custody's message the Station sends a host (e2e-encryption.md
 /// "Unlock custody (#234)", "The Station"): the answer to its put, never
-/// the host's own `custody_put`. The Station link takes it in every build
-/// since the cutover ([`R9Host::relay_message_stamped`]).
+/// the host's own `custody_put`. The Station link takes it
+/// ([`R9Host::relay_message_stamped`]).
 pub(crate) fn is_custody_message_to_host(op: &str) -> bool {
     op == atem_client::control::relay::op::CUSTODY_PUT_RESULT
 }
@@ -3504,15 +3504,14 @@ impl R9Host {
     /// link judges it at its place on the socket (designs/offline-tasks.md
     /// §3.7; [`R9Host::take_station_stamped`]).
     pub fn relay_message_stamped(&mut self, text: &str, stamp: Option<route::RouteContact>) {
-        // The `op` alone is peeked with no whole-value parse (the host's
-        // Station link runs in every build since unlock custody's cutover,
-        // #234): a Station page that isn't strict JSON elsewhere (a lone
-        // surrogate) still reaches the Station link, whose strict reader
-        // refuses it as a Station fault (host-work-v1 §11.4; Task 30 review
-        // 5); one the peek can't read (a duplicate `op` key, a page cut
-        // short) by its top-level names, scanned (`peek`, Task 33 review
-        // m2). The Station's custody put answers among them (#234), and
-        // its mailbox messages to this host (host-work-v1 §11.5).
+        // The `op` alone is peeked with no whole-value parse: a Station
+        // page that isn't strict JSON elsewhere (a lone surrogate) still
+        // reaches the Station link, whose strict reader refuses it as a
+        // Station fault (host-work-v1 §11.4; Task 30 review 5); one the
+        // peek can't read (a duplicate `op` key, a page cut short) by its
+        // top-level names, scanned (`peek`, Task 33 review m2). The
+        // Station's custody put answers among them (#234), and its mailbox
+        // messages to this host (host-work-v1 §11.5).
         #[derive(serde::Deserialize)]
         struct Peek {
             op: Option<String>,

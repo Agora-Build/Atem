@@ -1086,9 +1086,8 @@ fn a_denied_or_foreign_re_check_ends_the_phones_channel_with_the_link() {
 /// Then the Mac's Astation re-checks the host: the link, authenticated
 /// again, names trust generation 2, so the phone's channel gets
 /// `close{closed}` on the same socket (session-v1 R9.7a item 6), with the
-/// link still up. Since unlock custody's cutover (the custody plan's row
-/// 13) every pinned host runs a Station link, so the socket, whose
-/// association is trust generation 1's, is then dropped and the link
+/// link still up. Every pinned host runs a Station link, so the socket,
+/// whose association is trust generation 1's, is then dropped and the link
 /// reconnects once (host-work-v1 §11.4 "An identity change", a trust
 /// generation alone included), on which the phone's old handle is unknown.
 #[test]

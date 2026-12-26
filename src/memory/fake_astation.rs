@@ -2,9 +2,7 @@
 //! (unlock custody, e2e-encryption.md "Unlock custody (#234)"): the pins a
 //! verification leaves, a device list whose genesis manager (Astation's
 //! P-256 key, `dev-mac`) is the host's custodian, the storage keys it
-//! holds and the `atem-unlock-grant-v2` it releases them with. v1's unlock
-//! through the home Astation and its storage-key escrow are retired at the
-//! cutover (owner decision 2026-12-16).
+//! holds and the `atem-unlock-grant-v2` it releases them with.
 use anyhow::{Context, Result, anyhow};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::collections::HashMap;
@@ -107,11 +105,11 @@ pub(crate) fn pin_device(
 /// whose `auth_key` is the pinned Astation's.
 pub(crate) const CUSTODIAN: &str = "dev-mac";
 
-/// A verified device in `dir`, as a pairing since unlock custody's cutover
-/// leaves it: home Astation pinned, its custody state started, a device
-/// list whose custodian is that Astation ([`custodian_list`]), keys sealed
-/// under a storage key with id `kid` that the custodian holds, unlock-auth
-/// key on disk.
+/// A verified device in `dir`, as a pairing leaves it once its first
+/// custody rotation is done: home Astation pinned, its custody state
+/// started, a device list whose custodian is that Astation
+/// ([`custodian_list`]), keys sealed under a storage key with id `kid` that
+/// the custodian holds, unlock-auth key on disk.
 pub(crate) fn sealed_device(dir: &Path, kid: &str) -> (CredPaths, FakeKeyServer, DeviceKeys) {
     let paths = CredPaths::in_dir(dir);
     let keys = DeviceKeys::generate();

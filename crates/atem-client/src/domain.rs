@@ -676,8 +676,8 @@ mod tests {
             MIGRATION_PROOF,
             // The signer report's retired v1 label: never reused.
             "atem-signer-report-v1",
-            // The labels unlock custody retires (e2e-encryption.md "The
-            // grant back"), the host's own until then: never reused.
+            // Labels nothing signs or seals under (e2e-encryption.md "Signed
+            // statements"): never reused.
             "atem-unlock-grant-v1",
             "atem-storage-rotate-v1",
             "atem-storage-ack-v1",

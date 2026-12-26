@@ -45,8 +45,7 @@ fn unlock_hints(
         .collect()
 }
 
-/// Custody runs on a host with a pinned list (in every build since the
-/// cutover, the custody plan's row 13): before a list is pinned the
+/// Custody runs on a host with a pinned list: before a list is pinned the
 /// welcome doesn't list `host.unlock` and a run gets no hint (the
 /// operation is told why); once one is, it does.
 #[test]

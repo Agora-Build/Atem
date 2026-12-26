@@ -609,8 +609,8 @@ fn the_real_agent_begins_a_custody_unlock_over_its_socket() {
         "op": "custody_unlock_begin", "v": 2, "retry_kid": "4e5f6a7b"
     }));
     assert_eq!(refused["code"], "no_file", "{refused}");
-    // The unlock ends otherwise (the custody plan's row 13): its `E` goes,
-    // and a grant for its request after that finds no unlock in flight.
+    // The unlock ends otherwise: its `E` goes, and a grant for its request
+    // after that finds no unlock in flight.
     let ended = ask(serde_json::json!({
         "op": "custody_unlock_end", "v": 2, "requests": [in_flight.clone()]
     }));

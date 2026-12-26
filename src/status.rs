@@ -116,13 +116,13 @@ pub struct StatusReport {
     /// runtime runs under a pinned device list and the file exists.
     pub host_key: Option<Line>,
     /// Unlock custody (`Custody:`, e2e-encryption.md "Unlock custody
-    /// (#234)"; the custody plan's row 9): what the running runtime's
-    /// rotation driver reports, only while custody runs there (a pinned
-    /// list; every build since the cutover, row 13), else what the cred
-    /// agent's `custody_status` says (`passive_custody_line`): `pending …` until
-    /// the first rotation completes (Astation's item 7), who holds the key,
-    /// a rotation under way or what one waits for, an alarm (let running
-    /// work finish, then `atem unpair`, then `atem pair`), no custodian.
+    /// (#234)"): what the running runtime's rotation driver reports, only
+    /// while custody runs there (on a host with a pinned list), else what
+    /// the cred agent's `custody_status` says (`passive_custody_line`):
+    /// `pending …` until the first rotation completes (Astation's item 7),
+    /// who holds the key, a rotation under way or what one waits for, an
+    /// alarm (let running work finish, then `atem unpair`, then `atem
+    /// pair`), no custodian.
     pub custody: Option<Line>,
     /// K rotation v2 (`Memory key:`, e2e-encryption.md "K rotation v2
     /// (#234)"): the account's current key on this host and what it waits
@@ -581,7 +581,7 @@ fn gather_report(
     };
     // With no line from the runtime (none runs, or custody doesn't run
     // there: no list pinned), what custody's own state says: custody pending
-    // shows with the runtime down (Astation's item 7; plan-fixes row 13).
+    // shows with the runtime down (Astation's item 7).
     let custody = custody.or_else(|| {
         let bound = paired.as_ref().is_some_and(|p| bound(src, &p.astation_id));
         bound
@@ -2924,11 +2924,11 @@ pub(crate) mod tests {
         );
     }
 
-    /// Astation's 6a (the cutover's follow-up): a host its device list
-    /// removed (`removed`: a committed `remove_host` of it) is never
-    /// authorized, whatever the link (a halted journal keeps its
-    /// precedence), and the Relay line keeps its connection and adds that
-    /// the link is Astation's only, never an r9 route.
+    /// Astation's 6a: a host its device list removed (`removed`: a
+    /// committed `remove_host` of it) is never authorized, whatever the
+    /// link (a halted journal keeps its precedence), and the Relay line
+    /// keeps its connection and adds that the link is Astation's only,
+    /// never an r9 route.
     #[test]
     fn a_removed_host_is_not_authorized_and_its_relay_is_astations_only() {
         use crate::runtime::protocol::DeviceListStatus;

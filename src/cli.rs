@@ -2738,9 +2738,8 @@ mod tests {
         assert_eq!(crate::status::pairing(&src), None);
     }
 
-    /// Whoever revoked this device (no home rule since unlock custody,
-    /// review M9): with no agent holding the keys, `atem unpair` sets them
-    /// aside.
+    /// Whoever revoked this device, the home Astation or another (review
+    /// M9): with no agent holding the keys, `atem unpair` sets them aside.
     #[test]
     fn unpair_sets_aside_the_keys_whoever_revoked_them() {
         let dir = tempfile::tempdir().unwrap();
