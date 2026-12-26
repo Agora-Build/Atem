@@ -475,8 +475,7 @@ fn one_authority_check_per_request() {
         Need::Op(Op::Prompt)
     );
     // Fails closed: anything the map doesn't name is refused, never
-    // skipped (ops the r8 decoder accepts from a client, like `hello`,
-    // host messages, unknown kinds and families).
+    // skipped (unknown ops, kinds and families, host messages).
     for (family, data) in [
         ("session", json!({"op": "hello"})),
         ("session", json!({"op": "welcome"})),

@@ -913,11 +913,11 @@ fn atem_pair_completes_its_first_rotation_in_every_build() {
     );
 }
 
-/// A previous release's cred agent, unlocked, on `run`'s agent socket: it
-/// answers `status` as released agents do (`escrowed`, another build) and
-/// a stopping lock with `done`, then goes (its socket removed); any other
-/// request as an unknown one. The ops it was asked, in order.
-fn previous_release_agent(run: &std::path::Path) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
+/// Another build's cred agent, unlocked, on `run`'s agent socket: it answers
+/// `status` with a field this build doesn't know and a stopping lock with
+/// `done`, then goes (its socket removed); any other request as an unknown
+/// one. The ops it was asked, in order.
+fn another_builds_agent(run: &std::path::Path) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
     use std::io::{BufRead, BufReader, Write};
     let socket = support::profile::agent_sock(run);
     std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
@@ -945,7 +945,7 @@ fn previous_release_agent(run: &std::path::Path) -> std::sync::Arc<std::sync::Mu
                     });
                     let reply = match op.as_str() {
                         "status" => {
-                            r#"{"v":2,"ok":true,"reply":{"kind":"status","unlocked":true,"storage_kid":"0a1b2c3d","escrowed":true,"build":"0.0.0+older"}}"#
+                            r#"{"v":2,"ok":true,"reply":{"kind":"status","unlocked":true,"storage_kid":"0a1b2c3d","a_field_of_that_build":true,"build":"0.0.0+other"}}"#
                         }
                         "lock" => r#"{"v":2,"ok":true,"reply":{"kind":"done"}}"#,
                         _ => {
@@ -964,17 +964,14 @@ fn previous_release_agent(run: &std::path::Path) -> std::sync::Arc<std::sync::Mu
     asked
 }
 
-/// Review R1 of the custody plan's row 13, in every build: at the cutover
-/// a host still runs its previous release's cred agent, unlocked, which
-/// answers `status` with `escrowed` (this build's `custodian_held`).
-/// `atem status` shows it as another build's (the other-build note, never
-/// `unknown`), and `atem pair` stops it as `atem cred lock` does (at the
-/// pin's forget) and succeeds: this build's agent takes the new keys, and
-/// the first rotation completes.
+/// A host runs another build's cred agent, unlocked. `atem status` shows it
+/// as another build's (never `unknown`), and `atem pair` stops it as
+/// `atem cred lock` does (at the pin's forget) and succeeds: this build's
+/// agent takes the new keys, and the first rotation completes.
 #[test]
-fn atem_pair_stops_a_previous_releases_agent_and_completes() {
+fn atem_pair_stops_another_builds_agent_and_completes() {
     let mut rig = Rig::start(Setup::pairing(1));
-    let asked = previous_release_agent(&rig.sandbox.run);
+    let asked = another_builds_agent(&rig.sandbox.run);
     let (out, err, _) = rig.sandbox.atem(&["status"]);
     let credentials = out
         .lines()

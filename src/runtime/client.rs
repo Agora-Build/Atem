@@ -873,10 +873,9 @@ pub fn look(locator: &Locator, timeout: Duration) -> Look {
         if left.is_zero() {
             return Err("it didn't answer in time".into());
         }
-        reader
-            .get_ref()
-            .set_read_timeout(Some(left))
-            .map_err(|e| e.to_string())?;
+        // macOS refuses this (EINVAL) once the runtime has closed the
+        // connection; the read below then returns at once.
+        let _ = reader.get_ref().set_read_timeout(Some(left));
         let mut line = String::new();
         match reader.read_line(&mut line) {
             Ok(0) => Ok(Read::Gone),

@@ -41,7 +41,7 @@
 //! unpair` (which removes the list first, under `trust_gen.lock`) or a new
 //! pin, the old host never writes again. A list that exists but can't be
 //! opened is [`DeviceList::Failed`], distinct from no list: r9 admission is
-//! refused on it (Task 7); r8 is unaffected.
+//! refused on it.
 //!
 //! **At start** ([`MembershipHost::open`], before any remote admission and
 //! before the session host resolves recovered work): `membership.json` and
@@ -384,8 +384,7 @@ pub enum DeviceList {
     None,
     Open,
     /// It exists but couldn't be opened (damaged, unsynced, an applied head
-    /// it doesn't hold): r9 admission must be refused (Task 7); r8 is
-    /// unaffected.
+    /// it doesn't hold): r9 admission must be refused.
     Failed,
 }
 

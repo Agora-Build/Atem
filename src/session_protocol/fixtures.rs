@@ -19,9 +19,7 @@
 //! scenario instead of being ignored.
 
 use super::client::{ChatClient, LeaseClient, LeaseRequest, RegistryClient};
-use super::wire::{
-    self, AlwaysRule, ApprovalCloseReason, ClientKind, DecodeError, Envelope, Op, Permission,
-};
+use super::wire::{self, AlwaysRule, ApprovalCloseReason, DecodeError, Envelope, Op, Permission};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -48,13 +46,21 @@ pub struct SessionSetup {
     pub chat: bool,
 }
 
+/// What a scenario names a client. The real runtime's runner compares it
+/// with the `welcome`; the core runner only reads it.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientKind {
+    Native,
+    Browser,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClientSetup {
     pub name: String,
     pub attachment_gen: String,
     pub permissions: Vec<Permission>,
-    /// Checked as the fixtures name it; the host keeps none.
     #[allow(dead_code)]
     pub client_kind: ClientKind,
     #[serde(default)]

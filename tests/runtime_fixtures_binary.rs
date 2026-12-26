@@ -65,9 +65,7 @@
 //! worker), `chat_turn` of a remote prompt (the real adapter's status events
 //! around the turn are sequenced too), and approval closes other
 //! than `answered_terminal`/`interrupted` or `approval_applied` with `ok:
-//! false`. An `r8-*` scenario runs once the host work it needs is
-//! implemented (`src/session_protocol/revision.rs`, shared with the core
-//! runner), else it is reported as not run with what it still needs.
+//! false`.
 //! The shared client authenticates the r9 welcome against the pinned list.
 //! The runner checks the advertised features before sending fixture operations.
 //!

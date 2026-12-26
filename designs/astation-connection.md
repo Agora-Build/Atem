@@ -165,7 +165,7 @@ Astation can pick the Station for this Atem. This is station-route v1. The wire 
 - A local link answers no challenge: one that comes there is ignored with one runtime.log line. The route proof Atem once gave a Station through Astation's `:8080` proxy, with its own proof kind (`atem-host-route-proxy`), is removed with that proxy (owner decision 2026-12-20, #234 7879564098).
 - Carrier (A), owner-present: the Mac is in the room and authenticates the link as above. Pairing, first verification and a held host's reconciliation use it.
 - Carrier (B), the proved route: the relay creates or holds the room without the Mac. A held or unpinned host only has (A).
-- A link the relay routed and no Astation authenticated is held routed (`App::astation_routed`). It carries r9 channels and push relay messages only: never r8, Astation operations, credentials or mark tasks.
+- A link the relay routed and no Astation authenticated is held routed (`App::astation_routed`). It carries r9 channels and push relay messages only: never Astation operations, credentials or mark tasks.
 - A routed link has no auth timeout and isn't retried while it lasts. One that drops within 10 s of being routed (or of a failed authentication) retries after 30 s, else at once.
 - The verdict counts in either order relative to Astation's `auth_required`.
 - Astation's later `auth_required` upgrades a routed link with the connect path's semantics (300 s). A denial keeps it routed. The upgrade keeps the link's channels (see [Re-authentication](#re-authentication)).
@@ -187,7 +187,7 @@ Astation can pick the Station for this Atem. This is station-route v1. The wire 
   - when the identity the link names isn't the one the host runs under (another account, device or trust generation): each live handle's `close{closed}` on the same socket, the socket kept. Genesis and `host_channel_key` change only at a re-pin, which ends the channels when the pin is read (in the window or not); with the control feeds on, the identity reconnect (host-work-v1 §11.4) then drops that socket once the re-authentication ended.
 - A routed link whose authentication fails for any reason (another `astation_id` included) stays routed with its channels.
 - Denial, expiry, another `astation_id`, or no answer within 15 s leaves a notice and closes the socket for the normal reconnect. It never pairs.
-- The link has no lifetime of its own (the 24 h r8 attachment authorization is gone); each r9 channel has its own.
+- The link has no lifetime of its own; each r9 channel has one.
 
 ## Switching Stations and pairings
 

@@ -25,7 +25,8 @@
 //!
 //! Refused terminal-v1 requests are answered with terminal-v1 `error`, and a
 //! chat-v1 `submit` hears about its request through chat-v1 ops
-//! (`Effect::Chat`); removed forms get a session `error` without `re`.
+//! (`Effect::Chat`); a message that doesn't decode gets a session `error`
+//! without `re`.
 //!
 //! Approvals (r7): the runtime opens an agent permission prompt with
 //! `open_approval_at`, whoever holds the lease (delivery is independent of
@@ -448,8 +449,7 @@ pub enum ChatReply {
         code: String,
         text: String,
         /// `false` for a request that never enters the conversation's
-        /// sequenced stream (r8 §A: a removed form or an op of an
-        /// unadvertised feature), so an open conversation's sequence is not
+        /// sequenced stream (§A: an op of an unadvertised feature), so an open conversation's sequence is not
         /// advanced by it.
         sequenced: bool,
         /// The holder a `lease_held` names (r8 §F).
@@ -4932,8 +4932,7 @@ impl<J: Journal> SessionHost<J> {
     }
 
     /// A refused terminal-v1 or chat-v1 request is answered in its own family
-    /// (removed forms never get here: they fail decoding and get a session
-    /// `error`). Nothing about other targets is disclosed.
+    /// (one that doesn't decode never gets here: it gets a session `error`). Nothing about other targets is disclosed.
     fn family_error(
         &mut self,
         att: &str,

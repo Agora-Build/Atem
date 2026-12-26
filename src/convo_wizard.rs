@@ -458,10 +458,13 @@ pub fn run_wizard(config_path: &Path, known: &[Entry]) -> Result<()> {
     println!("ConvoAI Agent Configuration Wizard");
     println!("Config: {}\n", config_path.display());
 
+    // A file that can't be read is the owner's to correct: going on would
+    // offer the defaults and save them over its values.
     let existing = if config_path.exists() {
-        crate::convo_config::ConvoConfig::from_file(config_path).ok()
-    } else { None };
-    let existing = existing.unwrap_or_default();
+        crate::convo_config::ConvoConfig::from_file(config_path)?
+    } else {
+        Default::default()
+    };
 
     let mut a = WizardAnswers::default();
     let existing_atem  = existing.atem.as_ref();
@@ -1370,6 +1373,19 @@ mod validate_tests {
         let res = run_validate(&p);
         assert!(res.is_ok(), "expected Ok, got: {:?}", res);
         let _ = std::fs::remove_file(&p);
+    }
+
+    /// The wizard asks nothing over a file it can't read: its answers would
+    /// be saved over the file's values.
+    #[test]
+    fn a_file_that_cant_be_read_is_refused_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("convo.toml");
+        let text = "[atem]\napp_id = \"0123456789abcdef0123456789abcdef\"\nhipaa = true\n";
+        std::fs::write(&path, text).unwrap();
+        let error = format!("{:#}", super::run_wizard(&path, &[]).unwrap_err());
+        assert!(error.contains("convo.toml") && error.contains("hipaa"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
     }
 
     #[test]

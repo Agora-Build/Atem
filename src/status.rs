@@ -43,8 +43,8 @@ pub const NO_RUNTIME: &str = "no runtime running";
 /// "Channels only").
 const NO_PIN_LINE: &str = "not authorized (no device list pinned; Atem serves remote sessions only over r9: run atem pair)";
 /// The Authorization line of a host whose device list failed to open: the
-/// `Device list:` line says why. No missing pin: the runtime's refusal names
-/// a device list, and `atem pair` never verifies over one.
+/// `Device list:` line says why. No missing pin: `atem pair` never verifies
+/// over a list that is there.
 const LIST_FAILED_LINE: &str = "not authorized (the device list failed to open; see Device list)";
 
 /// `atem pair` on a device the paired Astation revoked.
@@ -2828,9 +2828,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// A device list that failed to open is no missing pin: the runtime
-    /// refuses an r8 `hello` naming a device list, and `atem pair`
-    /// doesn't verify over one, so the line points to `Device list:`
+    /// A device list that failed to open is no missing pin (`atem pair`
+    /// doesn't verify over one), so the line points to `Device list:`
     /// instead (this build's reply: not pinned, the list `failed`). The
     /// earlier lines keep their precedence over it.
     #[test]

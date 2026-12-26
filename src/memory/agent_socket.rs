@@ -32,12 +32,12 @@ use zeroize::Zeroizing;
 use crate::daemon::{
     self, check_parent_dir, lock_is_held, peer_uid, prepare_socket_dir, recorded_socket,
 };
-use crate::memory::row_ops::CryptOut;
 use crate::memory::agent_frame::{self, Head};
 use crate::memory::cred_agent::{
     CredAgent, CredAgentApi, PROTOCOL_VERSION, Reply, Request, build_id,
 };
 use crate::memory::encoding::{SecretBytes, WipingBuf, wipe, wipe_uninit};
+use crate::memory::row_ops::CryptOut;
 use crate::paths::CredPaths;
 
 /// Bounds a misbehaving peer's line (a `Crypt` has its frame's bounds).
@@ -185,9 +185,7 @@ struct ReplyHead {
 
 /// A `status` reply read for its build only (review R1 of the custody
 /// plan's row 13): what the build check needs, `unlocked`, `build` and the
-/// frames offered, and nothing a field change of another build could break
-/// (a previous release's agent answers `escrowed` where this one answers
-/// `custodian_held`).
+/// frames offered, and nothing a field change of another build could break.
 #[derive(Deserialize)]
 struct BuildResponse {
     v: u64,
@@ -3347,9 +3345,11 @@ mod tests {
         let mut agreed = String::new();
         BufReader::new(&framed).read_line(&mut agreed).unwrap();
         assert!(agreed.contains("\"frames\":2"), "{agreed}");
-        let frame =
-            agent_frame::crypt_request("astation", &[crate::memory::test_rows::seal_op("r", &"x".repeat(1 << 20))])
-                .unwrap();
+        let frame = agent_frame::crypt_request(
+            "astation",
+            &[crate::memory::test_rows::seal_op("r", &"x".repeat(1 << 20))],
+        )
+        .unwrap();
         framed.write_all(&frame[..frame.len() / 2]).unwrap();
         // A line half sent.
         let mut line = UnixStream::connect(&socket).unwrap();

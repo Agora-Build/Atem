@@ -909,8 +909,8 @@ only make precise what the signed text leaves open.
 
 1. §H, a failed revocation write: the new link is **not closed**. As
    `r8-control-fence-holds-when-a-rejection-write-fails` step 12 requires,
-   it gets no `welcome` (its `hello` has no reply) and every request on it
-   is `busy` "journal halted; restart Atem" until the restart.
+   every request on it is `busy` "journal halted; restart Atem" until the
+   restart; an `init` is answered with that `error` and its channel closes.
 2. §B: the paragraph on today's code (#75 `open{before}` and `status.page`)
    described what r8 removed; it now names the r8 page builder.
 3. §B: the 8-a-second bound counts valid `history` requests only; each
@@ -1600,10 +1600,9 @@ authority it was accepted under only while that principal keeps `control`.
   principal's `accepted` requests not yet `executing` `rejected`,
   `detail:"control revoked"`, in memory, sent to any live attachment
   entitled to the receipt (today none: the principal's attachments were
-  just fenced). The journal halts (§I): every later session request but
-  `hello` is `busy`, a new link gets no `welcome` (its `hello` has no
-  reply and every request on it is `busy` "journal halted; restart Atem";
-  the link isn't closed), and
+  just fenced). The journal halts (§I): every later session request is
+  `busy` "journal halted; restart Atem", an `init` is answered with that
+  `error` and its channel closes (the link stays), and
   **nothing queued is dispatched after a journal halt**, of any principal
   (nor any remote terminal input admitted), until the restart. These
   in-memory rejections aren't persisted; the restart rejects the same
@@ -1733,8 +1732,8 @@ and every later append refused until the journal is reopened.
    write of an admission fails (the epoch reservation, §F step 9, or the
    `accepted` record, step 10): no lease change, no `lease_changed` or
    `session_changed`, no receipt, nothing scheduled. The journal halts:
-   until the runtime restarts and reopens it, every session request but
-   `hello` is `busy` (`detail:"journal halted; restart Atem"`) and nothing
+   until the runtime restarts and reopens it, every session request is
+   `busy` (`detail:"journal halted; restart Atem"`) and nothing
    becomes `executing`, which needs a durable write too. Before replying,
    the host records the refusal durably apart from the failed log: the
    request's immutable values (§6; no payload) go on the journal's refusal
@@ -2689,8 +2688,8 @@ worker drops its queued raw bytes at the write boundary), and its
 `accepted` work not yet `executing` rejected (`control revoked`). A
 freeze also takes effect in memory at once (R9.4). Membership is then
 **faulted** for the run (every later carriage is refused unread), the
-fault is **recorded** (below), and the journal halts (§I): every `init` gets a clear `busy`, every later
-session request but `hello` is `busy` "journal halted; restart Atem",
+fault is **recorded** (below), and the journal halts (§I): every `init`
+gets a clear `busy`, every later session request is `busy` "journal halted; restart Atem",
 nothing queued is dispatched, no remote terminal input is written and no
 new push hint is sent, until the restart. Local use goes on. Atem never
 retries the write in the same run.

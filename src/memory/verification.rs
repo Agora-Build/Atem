@@ -899,8 +899,7 @@ pub(crate) fn forget_old_keys_before_pin(
 ) -> Result<()> {
     let status = agent.status()?;
     if status.older_build {
-        // Another build's agent (a previous release's, at unlock custody's
-        // cutover; review R1): stopped as `atem cred lock` stops it, which
+        // Another build's agent: stopped as `atem cred lock` stops it, which
         // every build understands; the keys it holds are the ones this
         // pairing retires, and the next request starts this build's.
         agent.lock_and_stop()?;
@@ -2471,8 +2470,7 @@ mod ceremony_tests {
         }
     }
 
-    /// A cred agent of another build (a previous release's, still running
-    /// at unlock custody's cutover), unlocked: what it was asked.
+    /// A cred agent of another build, unlocked: what it was asked.
     struct OtherBuild {
         asked: std::sync::Mutex<Vec<String>>,
     }

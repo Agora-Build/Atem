@@ -366,9 +366,7 @@ Two equivalent forms; the chat form answers in chat ops.
   send` (while the agent works; at any time for Codex's plan and rate-limit
   prompts, which refuse every prompt, section 3.4), `a task is running;
   send when it ends` (Atem's readings, for Astation's agreement). A chat-v1
-  `submit` carrying `deliver` is refused `invalid_request`. A host from
-  before the feature reads `deliver` as a plain prompt (its decoder ignores
-  unknown fields).
+  `submit` carrying `deliver` is refused `invalid_request`.
 
 ### 3.3 Receipt states and their chat form
 
@@ -565,9 +563,8 @@ The final card carries the reason as `reason`.
 ### 5.4 Notifications
 
 The host sends the relay (not you) sealed `push_hint`/`push_seen` messages
-(appendix "r9", §R9.9); relays and apps use them for push notifications. The
-clear `push_approval` and `push_resolved` messages of r8 hosts were removed in
-v0.9.0 (#128). A hint's `expires_at` is when the agent gives up
+(appendix "r9", §R9.9); relays and apps use them for push notifications. A
+hint's `expires_at` is when the agent gives up
 (Claude 600 s, Codex 300 s). Best effort: approvals pending across a broker
 restart are released without a resolved hint, so a notification may linger and
 a tap returns `stale_target`.

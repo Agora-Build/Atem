@@ -504,7 +504,7 @@ impl Runtime {
     /// `start(true)` on a profile with a pinned device list (the Mac with
     /// `control, manage, view`, plus this host): `Peer::hello` opens an r9
     /// channel on it, so a test reaches the session host as a native
-    /// member does, and the runtime refuses r8 as every pinned host does.
+    /// member does.
     pub(in crate::runtime) async fn start_pinned() -> Self {
         Self::start_pinned_with(|_| {}).await
     }
