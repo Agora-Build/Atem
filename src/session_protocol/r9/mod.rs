@@ -492,6 +492,8 @@ pub struct R9Host {
     cred: Option<atem_client::session::creds::CredState>,
     /// The `host.creds` requests waiting for the runtime, oldest first.
     creds_calls: VecDeque<CredsCall>,
+    /// A custodian's channel was welcomed ([`R9Host::take_custodian_came`]).
+    custodian_came: bool,
     /// K rotation v2's carrier (`host.keys`, session-v1 R9.16): served on a
     /// host with a pinned list, hosting on or off, as the runtime says each
     /// pass ([`R9Host::set_keys_feature`]).
@@ -1122,6 +1124,7 @@ impl R9Host {
             unlock_hinted: Vec::new(),
             cred: None,
             creds_calls: VecDeque::new(),
+            custodian_came: false,
             keys: false,
             keys_calls: VecDeque::new(),
             key_hinted: Vec::new(),
@@ -2143,6 +2146,7 @@ impl R9Host {
             authority.client_kind.as_str(),
             transport.map_or("?", Transport::as_str)
         ));
+        self.custodian_came |= unlock_custodian(m.membership(), &authority).is_some();
         let chan = self.chans.get_mut(handle).expect("checked");
         let text = envelope::frame(handle, &frame);
         chan.queued += text.len();
@@ -2923,6 +2927,12 @@ impl R9Host {
     /// The `host.creds` requests waiting for the runtime, oldest first.
     pub fn take_creds_calls(&mut self) -> Vec<CredsCall> {
         self.creds_calls.drain(..).collect()
+    }
+
+    /// Whether an unlock custodian's channel was welcomed since the last
+    /// call.
+    pub fn take_custodian_came(&mut self) -> bool {
+        std::mem::take(&mut self.custodian_came)
     }
 
     /// The runtime's answer to a `host.creds` request that came on

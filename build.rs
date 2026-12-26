@@ -38,4 +38,65 @@ fn main() {
         build.file("native/src/atem_rtm.cpp");
         build.compile("atem_rtm_stub");
     }
+
+    println!("cargo:rerun-if-changed={ENCLAVE}");
+    if std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "macos") {
+        enclave();
+    }
+}
+
+/// The Secure Enclave's calls (src/machine_proof/enclave.rs).
+const ENCLAVE: &str = "src/machine_proof/enclave.swift";
+
+/// Compiles [`ENCLAVE`] for the target's architecture into a static library,
+/// and tells the linker where Swift's own libraries are.
+fn enclave() {
+    let out = std::path::PathBuf::from(std::env::var("OUT_DIR").expect("cargo sets OUT_DIR"));
+    let arch = match std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+        Ok("aarch64") => "arm64",
+        _ => "x86_64",
+    };
+    // The oldest macOS Atem runs on: .cargo/config.toml.
+    let target = format!("{arch}-apple-macosx11.0");
+    let library = out.join("libatem_enclave.a");
+    let library = library.to_str().expect("a UTF-8 OUT_DIR");
+    xcrun(&[
+        "swiftc",
+        "-O",
+        "-parse-as-library",
+        "-static",
+        "-emit-library",
+        "-module-name",
+        "atem_enclave",
+        "-target",
+        &target,
+        "-o",
+        library,
+        ENCLAVE,
+    ]);
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=static=atem_enclave");
+    println!(
+        "cargo:rustc-link-search=native={}/usr/lib/swift",
+        xcrun(&["--show-sdk-path"])
+    );
+    let compiler = std::path::PathBuf::from(xcrun(&["--find", "swiftc"]));
+    let toolchain = compiler.ancestors().nth(2).expect("swiftc is in usr/bin");
+    println!(
+        "cargo:rustc-link-search=native={}",
+        toolchain.join("lib/swift/macosx").display()
+    );
+}
+
+/// What `xcrun` for the macOS SDK prints for `args`.
+fn xcrun(args: &[&str]) -> String {
+    let output = std::process::Command::new("xcrun")
+        .args(["--sdk", "macosx"])
+        .args(args)
+        .stderr(std::process::Stdio::inherit())
+        .output()
+        .expect("xcrun (Xcode's command line tools) runs");
+    assert!(output.status.success(), "xcrun {args:?} failed");
+    let printed = String::from_utf8(output.stdout).expect("a UTF-8 path");
+    printed.trim().to_owned()
 }

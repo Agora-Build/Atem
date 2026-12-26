@@ -175,6 +175,9 @@ impl Sandbox {
         let runtime = config.join("runtime.toml");
         std::fs::write(&runtime, "folders = []\n").unwrap();
         std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o600)).unwrap();
+        // A debug build's machine proof is a fingerprint, whatever hardware
+        // this machine has (`src/runtime/test_hooks.rs`).
+        std::fs::write(config.join("test_fingerprint"), "").unwrap();
         Self {
             dir,
             home,

@@ -28,6 +28,7 @@ mod pairing;
 mod pairing_wire;
 mod station_route;
 mod machine_key;
+mod machine_proof;
 mod paths;
 mod profile;
 mod records;
@@ -58,10 +59,9 @@ mod webhook_server;
 mod log_time;
 
 use anyhow::Result;
-use clap::Parser;
 
 fn main() -> Result<()> {
-    let cli_args = cli::Cli::parse();
+    let cli_args = cli::Cli::read();
     // A detached runtime's or worker's log, and the cred agent's, get a UTC time on every line.
     #[cfg(unix)]
     if !cli_args.version

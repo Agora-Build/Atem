@@ -428,6 +428,9 @@ pub(crate) struct HostPinning<'a> {
     /// The host encryption key this ceremony made, recorded and revealed
     /// (host-work-v1 §11.5): kept as `pairing/host_enc_key` with the pin.
     pub enc_key: &'a crate::session_protocol::r9::host_enc::CeremonyKey,
+    /// What this ceremony revealed of this machine; its Secure Enclave key's
+    /// blob is kept as `pairing/enclave_key` with the pin.
+    pub machine: &'a crate::machine_proof::Registered,
 }
 
 /// Applies Astation's `deviceVerified` only while the pairing the
@@ -437,10 +440,11 @@ pub(crate) struct HostPinning<'a> {
 /// than `verifyKeys` did is refused (host-work-v1 §11.5). Then the device
 /// list it carries is verified (r9 §R9.2: the whole chain, this host's
 /// `add_host` signed by the verified Astation, a genesis never frozen here;
-/// ending at that `add_host` or at the revealed key's `host_enc_key` right
-/// after it) and pinned with the host channel key and the ceremony's
-/// encryption key; then `complete_verification`; if that fails, the pin is
-/// taken back. `agent` must not be a `BoundAgent` (the lock is already held).
+/// carrying the revealed `machine`, ending at that `add_host` or at the
+/// revealed key's `host_enc_key` right after it) and pinned with the host
+/// channel key and the ceremony's other keys; then `complete_verification`;
+/// if that fails, the pin is taken back. `agent` must not be a `BoundAgent`
+/// (the lock is already held).
 /// With the outcome, when the pinned list holds this host's own `add_host`
 /// behind the account's pending recovery (#234 item 2), when that recovery
 /// takes effect on this host's clock (wall ms, an estimate).
@@ -488,6 +492,7 @@ pub(crate) fn apply_device_verified(
             host_pub,
             enc_pub: *host.enc_key.enc_pub(),
             enc_sig: *host.enc_key.enc_sig(),
+            machine: &host.machine.machine,
         };
         let now = host_now();
         let log = pin::verify_pairing_log(reply.membership.as_ref(), &inputs, pairing, &now)
@@ -505,6 +510,7 @@ pub(crate) fn apply_device_verified(
             host_trust_gen,
             host.host_seed,
             host.enc_key,
+            host.machine.enclave_key.as_deref(),
         )
         .map_err(|e| anyhow!("couldn't pin the device list: {e}"))?;
         crate::memory::verification::crash_point(paths, "after_pin");
@@ -1057,6 +1063,7 @@ mod tests {
                 },
             )
             .unwrap();
+            let machine = crate::machine_proof::register(&src.paths.pairing);
             let before = crate::status::tests::snapshot(dir.path());
             let reply = DeviceVerifiedReply {
                 device_verified: wire(),
@@ -1078,6 +1085,7 @@ mod tests {
                 host_seed: &[9; 32],
                 account_id: "acct",
                 enc_key: &enc_key,
+                machine: &machine,
             };
             let error = apply_device_verified(
                 &capture,

@@ -11,7 +11,8 @@
 //! - **The message's status** follows from theirs ([`Store::follow_agents`]):
 //!   Consumed once each took it; until then Delivered, with how many took it,
 //!   or, while none did, what the first of them waits for. An agent whose
-//!   process ended before it took the message is no longer one of them.
+//!   process ended before it took the message is no longer one of them; with
+//!   none left and none that took it, the rows go and the set is open again.
 //! - **What ends a message** ends it on each agent that hasn't taken it
 //!   ([`Store::stop_task`]): those rows go once the message is finished.
 use super::effects::Followup;
@@ -87,7 +88,8 @@ impl Store {
         )
     }
 
-    /// Every open message's agents that took it (`open_records`).
+    /// The agents of every message whose content is still kept
+    /// (`open_records`), whether they took it or not.
     pub fn open_agents(&self) -> Result<Vec<WorkRecord>> {
         self.tasks(
             "SELECT w.id,w.record,w.kind,w.status,w.reason,w.n,w.at_ms
@@ -144,6 +146,9 @@ impl Store {
     ) -> Result<()> {
         let live = self.live_tasks()?;
         agents.retain(|a| a.state.finished() || live.contains(&a.task.task_id) || !gone(a));
+        if agents.is_empty() {
+            self.drop_agents(r)?;
+        }
         let before = r.state.clone();
         r.follow(&agents);
         match r.state == before {
@@ -172,8 +177,8 @@ impl Store {
         Ok(out)
     }
 
-    /// The finished message `r`'s agents that never took it go; nothing for
-    /// any other row.
+    /// The message `r`'s agents that haven't taken it go, once it is finished
+    /// or none of them is left; nothing for any other row.
     pub(in crate::runtime) fn drop_agents(&self, r: &WorkRecord) -> Result<()> {
         if r.state.kind == Kind::Message && r.message.is_none() {
             self.db.execute(

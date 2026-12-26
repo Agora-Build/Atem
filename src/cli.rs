@@ -1,5 +1,5 @@
 use anyhow::Result;
-use clap::{Parser, Subcommand};
+use clap::{Command, CommandFactory, FromArgMatches, Parser, Subcommand};
 
 use crate::creds::agora::Project;
 use crate::token::TokenSpec;
@@ -23,6 +23,42 @@ pub struct Cli {
     pub command: Option<Commands>,
 }
 
+/// The commands as `atem --help` lists them, under four headings.
+const HEADINGS: [(&str, &[&str]); 4] = [
+    ("This host", &["status", "pair", "unpair", "cred", "config", "runtime", "repl"]),
+    ("Agents and messages", &["agent", "message"]),
+    ("Shared knowledge", &["memory", "skill", "vault", "sync"]),
+    ("Agora tools", &["token", "serv"]),
+];
+
+impl Cli {
+    /// This process's command line; ends the process where it is wrong or
+    /// asks for help.
+    pub fn read() -> Cli {
+        let matches = with_headings(Cli::command()).get_matches();
+        Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit())
+    }
+}
+
+/// `cli` with its commands listed under [`HEADINGS`] in its help: clap has
+/// one heading for all of them.
+fn with_headings(cli: Command) -> Command {
+    let bold = *cli.get_styles().get_header();
+    let mut list = String::new();
+    for (heading, names) in HEADINGS {
+        list += &format!("{bold}{heading}:{bold:#}\n");
+        for name in names {
+            let about = cli.find_subcommand(name).and_then(Command::get_about);
+            let about = about.map(ToString::to_string).unwrap_or_default();
+            list += &format!("  {name:<8} {about}\n");
+        }
+        list.push('\n');
+    }
+    cli.help_template(format!(
+        "{{about-with-newline}}\n{{usage-heading}} {{usage}}\n\n{list}{bold}Options:{bold:#}\n{{options}}"
+    ))
+}
+
 #[derive(Subcommand)]
 pub enum Commands {
     /// Generate Agora RTC/RTM tokens
@@ -30,7 +66,7 @@ pub enum Commands {
         #[command(subcommand)]
         token_command: TokenCommands,
     },
-    /// Show resolved configuration
+    /// Show and set the configuration
     Config {
         #[command(subcommand)]
         config_command: ConfigCommands,
@@ -62,12 +98,12 @@ pub enum Commands {
         #[command(subcommand)]
         serv_command: ServCommands,
     },
-    /// Shared cross-agent context store (see designs/vault.md)
+    /// Shared cross-agent context store
     Vault {
         #[command(subcommand)]
         command: VaultCommands,
     },
-    /// Sync memory and skills across agents and machines (see designs/atem-memory.md)
+    /// Sync memory and skills across agents and machines
     Sync {
         /// Don't harvest Claude's saved memories this run
         #[arg(long)]
@@ -76,17 +112,17 @@ pub enum Commands {
         #[arg(long)]
         allow_tracked: bool,
     },
-    /// Shared memory for coding agents (see designs/atem-memory.md)
+    /// Shared memory for coding agents
     Memory {
         #[command(subcommand)]
         command: MemoryCommands,
     },
-    /// Shared skills for coding agents (see designs/atem-memory.md)
+    /// Shared skills for coding agents
     Skill {
         #[command(subcommand)]
         command: SkillCommands,
     },
-    /// This device's keys: unlock (approve on your Astation device), lock (status: `atem status`; see designs/e2e-encryption.md)
+    /// The account's credentials: list, use, ask for access; unlock and lock this device's keys
     Cred {
         #[command(subcommand)]
         command: CredCommands,
@@ -1513,6 +1549,27 @@ mod tests {
         ] {
             assert!(Cli::try_parse_from(args).is_err(), "{args:?}");
         }
+    }
+
+    /// Every command a person runs is under one heading of `atem --help`, and
+    /// a command's own help is clap's.
+    #[test]
+    fn help_lists_every_command_under_one_heading() {
+        let mut cli = with_headings(Cli::command());
+        let help = cli.render_help().to_string();
+        let headings: Vec<_> = help.lines().filter(|l| l.ends_with(':') && !l.starts_with(' ')).collect();
+        assert_eq!(
+            headings,
+            ["This host:", "Agents and messages:", "Shared knowledge:", "Agora tools:", "Options:"]
+        );
+        for command in Cli::command().get_subcommands().filter(|c| !c.is_hide_set()) {
+            let line = format!("  {:<8} {}", command.get_name(), command.get_about().unwrap());
+            assert_eq!(help.lines().filter(|l| *l == line).count(), 1, "{line}\n{help}");
+        }
+        let listed: usize = HEADINGS.iter().map(|(_, names)| names.len()).sum();
+        assert_eq!(listed, Cli::command().get_subcommands().filter(|c| !c.is_hide_set()).count());
+        let vault = cli.find_subcommand_mut("vault").unwrap().render_help().to_string();
+        assert!(vault.contains("Commands:") && !vault.contains("This host:"), "{vault}");
     }
 
     #[test]

@@ -5,7 +5,7 @@
 //! the shared run its r9 path moves (the bridge's carrier, played here
 //! through [`Unlocks`] as `runtime::custody::carrier` moves it).
 use anyhow::Result;
-use atem_client::custody::unlock::{Ask, AskedBy};
+use atem_client::custody::unlock::AskedBy;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -16,7 +16,8 @@ use crate::memory::custody_unlock::{
     Custodians, Granted, LinkPath, LinkSlot, custodians_of, unlock,
 };
 use crate::memory::fake_astation::{
-    ASTATION_ID, CustodianAnswer, FakeCustodian, FakeKeyServer, custodian_list, sealed_device,
+    ASTATION_ID, CustodianAnswer, DEVICE_ID, FakeCustodian, FakeKeyServer, commit_list,
+    custodian_list, sealed_device,
 };
 use crate::memory::statements::{FakeAstation, SignedWire};
 use crate::memory::storage_key::{SealedDeviceKeys, UnlockGrantWire};
@@ -27,15 +28,6 @@ use crate::runtime::custody::unlock::Unlocks;
 use crate::runtime::protocol::PrintLevel;
 use crate::websocket_client::AstationMessage;
 use std::sync::Mutex;
-
-/// A person at a terminal asks, for the whole host.
-fn person() -> Ask {
-    Ask {
-        by: AskedBy::Person,
-        why: None,
-        machine: None,
-    }
-}
 
 const KID: &str = "0a1b2c3d";
 const WAIT: Duration = Duration::from_secs(5);
@@ -73,6 +65,8 @@ struct CustodianLink {
     inbox: VecDeque<AstationMessage>,
     /// Every request seen, with its `unlock_id`.
     requests: Vec<(SignedWire, String)>,
+    /// The `ask` of each.
+    asks: Vec<Value>,
     /// Everything else sent.
     other: Vec<AstationMessage>,
     /// With nothing queued, `recv` ends (the connection closed) instead of
@@ -91,6 +85,7 @@ impl CustodianLink {
             script: script.into_iter().collect(),
             inbox: VecDeque::new(),
             requests: Vec::new(),
+            asks: Vec::new(),
             other: Vec::new(),
             closes: false,
             on_request: None,
@@ -108,7 +103,7 @@ impl AstationLink for CustodianLink {
             request,
             signature,
             unlock_id,
-            ask: _,
+            ask,
         } = message
         else {
             self.other.push(message);
@@ -119,6 +114,7 @@ impl AstationLink for CustodianLink {
             signature,
         };
         self.requests.push((request.clone(), unlock_id.clone()));
+        self.asks.push(ask);
         if let Some(run) = self.on_request.take() {
             run();
         }
@@ -280,7 +276,7 @@ impl Rig {
                 &self.unlocks,
                 &self.agent,
                 &self.paths,
-                &person(),
+                &AskedBy::Person,
                 &mut path,
                 &say,
                 ttl,
@@ -355,6 +351,42 @@ async fn a_custodians_grant_on_the_link_unlocks() {
     let status = rig.agent.status().unwrap();
     assert!(status.unlocked && status.custodian_held);
     assert!(out.printed.is_empty(), "{:?}", out.printed);
+}
+
+/// A request's `ask` has the proof of the machine this host's newest
+/// `add_host` names, which the core's check takes; a host whose list names
+/// none asks without one, and the unlock goes on.
+#[tokio::test]
+async fn a_request_has_the_proof_of_the_listed_machine() {
+    use atem_client::custody::unlock::{MachineProof, request_hash, verify_machine_proof};
+    use base64::Engine;
+    let rig = Rig::new();
+    let asks = async || {
+        let link = CustodianLink::new(rig.custodian(), [denial("owner_denied")]);
+        let mut link = rig.unlock(link).await.link.expect("the link");
+        (link.requests.remove(0).0, link.asks.remove(0))
+    };
+    let (_, ask) = asks().await;
+    assert_eq!(ask, json!({"by": "person"}), "no machine in the list");
+
+    // Paired again: the machine it registers, in its new add_host.
+    let pairing = crate::paths::ProfilePaths::in_dir(rig.paths.profile_dir()).pairing;
+    let mut log = custodian_list(&rig.paths, &rig.server.astation);
+    let mut host = log.log.host(DEVICE_ID).unwrap().clone();
+    host.host_trust_gen = 2;
+    host.machine = Some(crate::machine_proof::register(&pairing).machine);
+    log.add_host_as("dev-mac", host);
+    commit_list(&rig.paths, &log.log, DEVICE_ID);
+    let (request, ask) = asks().await;
+    let proof = MachineProof::from_json(&ask["machine"]).unwrap();
+    let statement = base64::engine::general_purpose::STANDARD
+        .decode(&request.statement)
+        .unwrap();
+    let hash = request_hash(&statement);
+    assert_eq!(
+        verify_machine_proof(&log.log, DEVICE_ID, &hash, &proof),
+        Ok(())
+    );
 }
 
 /// A request of this host for another single-use key: what a stale or

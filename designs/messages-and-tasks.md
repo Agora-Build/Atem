@@ -74,8 +74,9 @@ addresses the people in Astation (section 4.3).
   session. The target host fixes the set the first time it isn't empty.
   - A **message** goes to each of them, at most 32 on a host. One whose
     process ends before it took the message is no longer one of them: the
-    message is Consumed once each of the others took it; with none left it
-    stays Delivered, `no agent running`, until its expiry.
+    message is Consumed once each of the others took it. With none left and
+    none that took it, the set is open again: the message waits, `no agent
+    running`, and an agent that comes gets it, as when there was none at first.
   - A **task** runs on exactly one agent. At send, its address must come down
     to one host, else the send fails with the hosts listed. On the target
     host, when several agents match, the task is Cancelled, `several agents
@@ -219,8 +220,9 @@ own with its own rules ([credentials.md](credentials.md), "Requests").
 | 7 | **Completed** | Task only: the turn ended. The answer comes with it (section 8) | The target's Atem |
 | | **Cancelled** | Either kind: ended without finishing, with a reason (section 10) | Whoever saw it last |
 
-- A status moves forward only, except that Working and Paused alternate.
-  Completed and Cancelled are final. There is no Failed status.
+- A status moves forward only, except that Working and Paused alternate, and
+  a Resume makes a Paused task Delivered again (section 9). Completed and
+  Cancelled are final. There is no Failed status.
 - An item is **finished** when it is Completed or Cancelled, or, for a
   message, Consumed.
 - Waiting isn't a status: an item that waits keeps its status and carries
@@ -256,7 +258,7 @@ it and refuses nothing.
 | Paused, turn over | `needs a decision` | The host can't tell how the turn ended: the agent exited, or the host restarted, during it |
 | Paused, turn over | `answer not read` | The turn ended and the host couldn't read what the agent wrote |
 | Cancelled | `by sender` | The sender cancelled it |
-| Cancelled | `by owner` | A member device that isn't its sender, or the owner's terminal on the target host, cancelled it |
+| Cancelled | `by owner` | A member device that isn't its sender, or the owner's terminal, cancelled it on the host that has it: the target, or the sender's own while it is still there |
 | Cancelled | `expired` | It reached its expiry (section 10) |
 | Cancelled | `no decision` | It stayed Paused with its turn over for 7 days |
 | Cancelled | `several agents match: <session ids>` | A task whose target matches several agents; the ids ascending, `, ` between them, as many as fit |
@@ -317,6 +319,15 @@ A receipt tells the sender an item's status on one target host.
   member device or a service reads a reply to its message with
   `reply_query`: the first one an agent made, the message's one reply. A
   message from an owner's terminal takes none.
+- **A task takes one reply in each turn.** One that was refused (its context
+  can't be published) is replaced by the next; a Resume (section 9) removes
+  an earlier turn's.
+- **An agent replies once to a message.** A reply that was refused or
+  cancelled never arrived, and the agent may make another. A message that is
+  itself a reply takes none. Anything further is a new message (`atem message
+  send`), which counts (section 13).
+- A message's expiry ends its delivery only: an agent that took it may reply
+  after it.
 - An item's prompt is rendered as host-work-v1 §4 "Rendering" says. Its
   first line names no route: `Atem task <id> / workflow <workflow_id> from
   <sender>`, or `Atem message <id> / workflow <workflow_id> from <sender>`.
@@ -382,8 +393,9 @@ and a `hold` keeps them Delivered (`sender on hold`).
 - Tasks for the same agent run in the order they arrived, one turn at a
   time; a rollback task runs next (`task-delete.md`). Tasks for different
   agents don't wait for each other.
-- A message goes ahead of every queued task. It waits for a running turn to
-  end (Delivered, `agent working`) and never enters a task's turn.
+- A message goes ahead of every queued task but a rollback task. It waits for
+  a running turn to end (Delivered, `agent working`) and never enters a task's
+  turn.
 - A task that is Paused with its turn over holds nothing behind it.
 - An item waits, Delivered with its reason, while the agent isn't ready, a
   person is typing in its terminal, or an approval is open there.

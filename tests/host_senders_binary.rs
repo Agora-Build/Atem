@@ -554,7 +554,7 @@ fn a_paused_task_on_another_host_is_resumed_or_completed_as_it_stands() {
     support::delegated::in_turn(&pair.b, &task, "HS_STOPPED");
     pause(&task);
     pair.a
-        .message_status(&id, &[format!("{tid}  paused (interrupted)")]);
+        .message_status(&id, &[format!("  host {B}: paused (interrupted)")]);
     let (out, err, ok) = pair.a.sandbox.atem(&["message", "resume", &tid]);
     assert!(ok, "{out}{err}");
     assert_eq!(
@@ -581,11 +581,12 @@ fn a_paused_task_on_another_host_is_resumed_or_completed_as_it_stands() {
     support::delegated::in_turn(&pair.b, &task, "HS_LEFT");
     pause(&task);
     pair.a
-        .message_status(&id, &[format!("{tid}  paused (interrupted)")]);
+        .message_status(&id, &[format!("  host {B}: paused (interrupted)")]);
     let (out, err, ok) = pair.a.sandbox.atem(&["message", "done", &tid]);
     assert!(ok, "{out}{err}");
     support::delegated::wait_stored(&pair.b, &task, "completed", "");
-    pair.a.message_status(&id, &[format!("{tid}  completed")]);
+    pair.a
+        .message_status(&id, &[format!("  host {B}: completed")]);
 }
 
 /// A lost `mailbox_stored` on either side: A's envelope and B's receipt are

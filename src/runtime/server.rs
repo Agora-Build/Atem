@@ -16,7 +16,7 @@ use super::protocol::{
 use super::workspaces::lifecycle::{self, InFlight, LiveSession};
 use crate::app::App;
 use crate::session::{EXITED_KEEP, Provider, SessionId};
-use atem_client::custody::unlock::{Ask, AskedBy};
+use atem_client::custody::unlock::AskedBy;
 use futures_util::FutureExt;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -269,12 +269,25 @@ struct ActiveOp {
     id: OpId,
     op: Op,
     waiters: Waiters,
-    /// An app asked for the unlock too (`unlock_begin`): it goes on with no
-    /// command waiting.
-    kept: bool,
+    /// A manager's app asked for the unlock too (`unlock_begin`).
+    by_app: bool,
     answers: mpsc::UnboundedSender<(u64, super::protocol::AnswerValue)>,
     /// Set when the client went away.
     gone: tokio::sync::watch::Sender<bool>,
+}
+
+impl ActiveOp {
+    /// The unlock this host asked for by itself, and neither a command nor an
+    /// app waits for: it is in no person's way.
+    fn by_itself(&self) -> bool {
+        self.op == Op::Unlock(AskedBy::Auto) && !self.by_app && self.waiters.is_empty()
+    }
+
+    /// It goes on with no command waiting: an app or this host itself asked
+    /// for it.
+    fn kept(&self) -> bool {
+        self.by_app || self.op == Op::Unlock(AskedBy::Auto)
+    }
 }
 
 /// Serves frontends on `listener` with `app` as the host until `shutdown`
@@ -667,7 +680,7 @@ impl Server {
         // An operation nobody else waits for ends as a failure (verification
         // tells Astation).
         for op in &self.ops {
-            if op.waiters.leave(id) && !op.kept {
+            if op.waiters.leave(id) && !op.kept() {
                 let _ = op.gone.send(true);
             }
         }
@@ -1810,13 +1823,13 @@ impl Server {
 
     /// `restart`: the runtime exits after this pass so the client can start
     /// its own build (the workers keep running; the next runtime adopts
-    /// them). Never while an Astation operation runs (its link would go) or
-    /// a session is starting (its launch would be cut off; a workspace a
-    /// launch creates included, whose Git would outlive the runtime). The
-    /// other frontends get `restarting` too: they reattach to the next
-    /// runtime.
+    /// them). Never while an Astation operation runs (its link would go; the
+    /// host's own unlock is in no one's way) or a session is starting (its
+    /// launch would be cut off; a workspace a launch creates included, whose
+    /// Git would outlive the runtime). The other frontends get `restarting`
+    /// too: they reattach to the next runtime.
     fn restart_for(&mut self, id: u64) {
-        let busy = if !self.ops.is_empty() {
+        let busy = if !self.ops.iter().all(ActiveOp::by_itself) {
             Some("an Astation operation is running")
         } else if self.launching > 0
             || self
@@ -1864,15 +1877,11 @@ impl Server {
         };
         let op = match kind {
             super::protocol::OpKind::Pair => Op::Pair,
-            super::protocol::OpKind::CredUnlock => Op::Unlock(Ask {
-                by: match &session {
-                    Some(sid) => AskedBy::Session {
-                        session_id: sid.to_string(),
-                    },
-                    None => AskedBy::Person,
+            super::protocol::OpKind::CredUnlock => Op::Unlock(match &session {
+                Some(sid) => AskedBy::Session {
+                    session_id: sid.to_string(),
                 },
-                why: None,
-                machine: None,
+                None => AskedBy::Person,
             }),
         };
         // After a denial a session opens no other.
@@ -1899,6 +1908,16 @@ impl Server {
         let Some(client) = self.clients.get(&id) else {
             return;
         };
+        // Only the host's own unlock can run now. It ends for the pairing,
+        // and is due again after one that made no new pairing.
+        if op == Op::Pair
+            && let Some(own) = self.ops.first()
+        {
+            let _ = own.gone.send(true);
+            if let Some(bridge) = self.bridge.as_mut() {
+                bridge.unlock_due();
+            }
+        }
         let tx = client.tx.clone();
         let out = std::sync::Arc::new(move |message: RuntimeMsg| {
             let _ = tx.send(Outgoing::Line {
@@ -1916,8 +1935,9 @@ impl Server {
     }
 
     /// What the pass left of the lock state to the server: the reads whose
-    /// lock statement was judged, and the whole host's unlock a custodian
-    /// asked for, which goes on whoever waits for it.
+    /// lock statement was judged, and the whole host's unlock that a
+    /// custodian or this host itself asked for, which goes on whoever waits
+    /// for it.
     fn lock_requests(&mut self) {
         let Some(bridge) = self.bridge.as_mut() else {
             return;
@@ -1934,21 +1954,26 @@ impl Server {
                 Err(why) => self.error(client, why, "host_lock"),
             }
         }
-        if !wanted {
+        let Some(by) = wanted else {
             return;
-        }
-        let op = Op::Unlock(Ask {
-            by: AskedBy::Person,
-            why: None,
-            machine: None,
-        });
-        if let Some(running) = self.ops.iter_mut().find(|running| running.op.serves(&op)) {
-            running.kept = true;
-        } else if self.op_blocked(&op) {
-            self.unlock_not_open();
+        };
+        let auto = by == AskedBy::Auto;
+        let op = Op::Unlock(by);
+        if self.op_blocked(&op) {
+            match self.bridge.as_mut() {
+                Some(bridge) if auto => bridge.unlock_due(),
+                _ => self.unlock_not_open(),
+            }
+        } else if let Some(running) = self.ops.iter_mut().find(|running| running.op.serves(&op)) {
+            running.by_app |= !auto;
         } else {
-            eprintln!("atem runtime: atem cred unlock for a manager's app");
-            self.run_op(op, true);
+            let asks = if auto {
+                "this host, by itself"
+            } else {
+                "a manager's app"
+            };
+            eprintln!("atem runtime: atem cred unlock for {asks}");
+            self.run_op(op, !auto);
         }
     }
 
@@ -1960,15 +1985,16 @@ impl Server {
     }
 
     /// Whether `op` can't run beside the running ones: a pairing runs alone.
+    /// The host's own unlock ends for it.
     fn op_blocked(&self, op: &Op) -> bool {
         self.ops
             .iter()
-            .any(|running| *op == Op::Pair || running.op == Op::Pair)
+            .any(|running| (*op == Op::Pair && !running.by_itself()) || running.op == Op::Pair)
     }
 
-    /// Starts `op`; `kept`: an app asked for it. The commands waiting for it
-    /// (none yet).
-    fn run_op(&mut self, op: Op, kept: bool) -> Waiters {
+    /// Starts `op`; `by_app`: a manager's app asked for it. The commands
+    /// waiting for it (none yet).
+    fn run_op(&mut self, op: Op, by_app: bool) -> Waiters {
         let waiters = Waiters::default();
         let (answers, answered) = mpsc::unbounded_channel();
         let (gone, gone_rx) = tokio::sync::watch::channel(false);
@@ -1978,7 +2004,7 @@ impl Server {
             id,
             op: op.clone(),
             waiters: waiters.clone(),
-            kept,
+            by_app,
             answers,
             gone,
         });
@@ -2035,7 +2061,12 @@ impl Server {
                     self.app.op_left();
                     let kind = ended.op.kind();
                     match (&ended.op, ended.op.session()) {
-                        (Op::Unlock(_), None) => self.unlock_not_open(),
+                        (Op::Unlock(_), None) => {
+                            self.unlock_not_open();
+                            if let Some(bridge) = self.bridge.as_mut().filter(|_| denied) {
+                                bridge.unlock_denied();
+                            }
+                        }
                         (_, Some(sid)) if denied => {
                             self.denied_unlocks.insert(sid.to_string());
                         }

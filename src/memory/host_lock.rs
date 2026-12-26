@@ -84,6 +84,14 @@ impl KeptLock {
             .or_else(|| self.by_manager())
     }
 
+    /// Whether a host that starts may ask for its unlock by itself: `atem
+    /// cred lock` didn't lock it, and the newest statement has `locked`
+    /// clear and `auto` set, or there is none.
+    pub fn auto(&self) -> bool {
+        let allows = |lock: &HostLock| lock.auto && !lock.locked;
+        self.command_since.is_none() && self.applied.as_ref().is_none_or(|a| allows(&a.statement))
+    }
+
     fn parse(raw: &[u8]) -> Result<KeptLock> {
         let file: File = serde_json::from_slice(raw)?;
         let applied = match (&file.lock, file.applied_at) {
