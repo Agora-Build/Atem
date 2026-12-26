@@ -2,8 +2,8 @@
 // with the cred agent of `custody/bridge_tests.rs`: included after it. The
 // requests of `host.creds` end to end are `tests/custody_unlock_binary.rs`'s.
 
-use crate::memory::may_hold::test_store::{names, open, put};
-use crate::runtime::host_bridge::host_work_bridge::lock_pass::{LockSource, Locks};
+use crate::memory::may_hold::test_store::{names, open as store_of, put};
+use crate::runtime::host_bridge::host_work_bridge::lock_pass::{CredReads, Locks};
 use atem_client::account_key::SignedStatement;
 use atem_client::session::creds::{CredCause, CredState, LockState};
 
@@ -14,6 +14,8 @@ struct KeepsLock {
     lock: std::sync::Mutex<Option<SignedStatement>>,
     down: std::sync::atomic::AtomicBool,
     asked: std::sync::atomic::AtomicUsize,
+    /// What was read again, after an approval.
+    read: std::sync::Mutex<Vec<String>>,
 }
 
 impl KeepsLock {
@@ -22,13 +24,19 @@ impl KeepsLock {
     }
 }
 
-impl LockSource for KeepsLock {
-    fn newest(&self) -> Result<Option<SignedStatement>, String> {
+impl CredReads for KeepsLock {
+    fn newest_lock(&self) -> Result<Option<SignedStatement>, String> {
         self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if self.down.load(std::sync::atomic::Ordering::SeqCst) {
             return Err("HTTP 503".into());
         }
         Ok(self.lock.lock().unwrap().clone())
+    }
+
+    fn read_again(&self, request: &atem_client::credentials::CredRequest) -> Result<(), String> {
+        let reference = request.reference.clone();
+        self.read.lock().unwrap().push(reference);
+        Ok(())
     }
 }
 
@@ -74,7 +82,7 @@ fn stored(root: &Path, projects: &[&str]) -> crate::memory::store::Store {
     use crate::memory::model::Scope;
     use crate::memory::place::Here;
     use crate::session_protocol::membership::r9log::project_id;
-    let store = open(&crate::paths::CredPaths::in_dir(&root.join("profile")));
+    let store = store_of(&crate::paths::CredPaths::in_dir(&root.join("profile")));
     for project in projects {
         put(&store, &Scope::Project(project_id(project)), project);
     }
@@ -382,7 +390,7 @@ fn a_comparison_that_failed_is_tried_again() {
         pass_until(&mut rig, "the comparison", |rig| {
             rig.bridge.locks.compare_failed.is_none()
         });
-        let store = open(&crate::paths::CredPaths::in_dir(&root.join("profile")));
+        let store = store_of(&crate::paths::CredPaths::in_dir(&root.join("profile")));
         assert_eq!(names(&store), ["global", "own"]);
     });
 }

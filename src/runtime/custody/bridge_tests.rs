@@ -213,7 +213,8 @@ fn a_local_link_carries_no_station_link() {
 /// passes; once the host runs under the pin, the link comes up under the
 /// pin's identity, no identity reconnect is due (the old association's end
 /// would have read as the host's identity changing on its link), and one
-/// line says it is no longer withheld.
+/// line says it is no longer withheld. An access request of the earlier
+/// identity is offered to none of the new list's custodians.
 #[test]
 fn a_pin_opened_before_its_identity_withholds_the_station_link() {
     use crate::runtime::host_bridge::{BEFORE_OPEN, PIN_WITHHELD_SAID};
@@ -247,6 +248,8 @@ fn a_pin_opened_before_its_identity_withholds_the_station_link() {
             &seed,
         )
         .unwrap();
+        rig.fresh_store();
+        kept::add(db(&rig), &made_at(host_now().wall_ms)).unwrap();
         let aside = root.join("membership.json.aside");
         std::fs::rename(&pairing.membership, &aside).unwrap();
         // The list lands after the reopen read the pin, before the open.
@@ -274,7 +277,13 @@ fn a_pin_opened_before_its_identity_withholds_the_station_link() {
             let station = rig.bridge.station.as_ref().expect("custody runs");
             assert!(station.link().is_none(), "withheld for the pin");
             assert_eq!(rig.app.identity_reconnect, None);
+            assert_eq!(rig.bridge.r9.episodes_delivered::<CredRequest>(), []);
         }
+        let id = uuid::Uuid::new_v4().to_string();
+        let answer = custodian(&mut rig, CredsRequest::Requests { id });
+        assert_eq!(answer["data"]["code"], "busy", "{answer}");
+        let asked = rig.bridge.cred_request(None, FISH.into(), WHY.into());
+        assert!(asked.is_err(), "it would go with the earlier store");
         let said = PIN_WITHHELD_SAID.with(|said| said.borrow().clone());
         assert_eq!(said.len(), 1, "once: {said:?}");
         assert!(
@@ -294,6 +303,7 @@ fn a_pin_opened_before_its_identity_withholds_the_station_link() {
             assert_eq!(link.map(|l| (l.link_gen, l.socket)), Some((7, 41)));
             assert_eq!(rig.app.identity_reconnect, None, "no identity move");
         }
+        assert!(open(&mut rig).is_empty(), "a store of its own");
         assert!(!rig.app.identity_reconnect_due(false, false));
         let said = PIN_WITHHELD_SAID.with(|said| said.borrow().clone());
         assert_eq!(said.len(), 2, "{said:?}");

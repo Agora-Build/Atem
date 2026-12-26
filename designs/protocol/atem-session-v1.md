@@ -2232,7 +2232,7 @@ What it does now:
 | `atem-membership-entry` | `atem-membership-entry-v1` | a manager at `seq-1`, or the current recovery key (R9.5) |
 | (`kit_sig` beside a `set_recovery_key` entry with `kit: "current"`) | `atem-recovery-cosign-v1` over the same `jcs(body)` | the current recovery key (R9.5) |
 | `atem-browser-grant` | `atem-browser-grant-v1` | a native member with `control` (R9.6) |
-| `atem-push-hint` | `atem-push-hint-v1` | the host's `host_channel_key` (R9.9; the open and resolved approval hints, and the planned `outcome_unknown` kind, which has the same label and seal domain `atem-push-seal-v1`; and, agreed for Atem #234 (#120 7727695614), the `unlock_requested` kind, open and resolved: e2e-encryption.md "Unlock custody (#234)"; built in the shared core, `atem_client::push`, R9.9; sent by every host with a pinned list since the cutover, R9.15; and the `task_status` kind, designs/offline-tasks.md §4.4, sent by every host listing `host.task_hints`, wherever `host.delegated` is, R9.9; and, agreed for Atem #234 (K rotation v2), the `key_needed` kind, open and resolved: e2e-encryption.md "K rotation v2 (#234)"; built in the shared core, `atem_client::push`, R9.9; not yet sent by a host, R9.16; and the `cred_requested` kind, open and resolved: designs/credentials.md "Requests"; built in the shared core, `atem_client::push`, R9.9; not yet sent by a host, R9.17) |
+| `atem-push-hint` | `atem-push-hint-v1` | the host's `host_channel_key` (R9.9; the open and resolved approval hints, and the planned `outcome_unknown` kind, which has the same label and seal domain `atem-push-seal-v1`; and, agreed for Atem #234 (#120 7727695614), the `unlock_requested` kind, open and resolved: e2e-encryption.md "Unlock custody (#234)"; built in the shared core, `atem_client::push`, R9.9; sent by every host with a pinned list since the cutover, R9.15; and the `task_status` kind, designs/offline-tasks.md §4.4, sent by every host listing `host.task_hints`, wherever `host.delegated` is, R9.9; and, agreed for Atem #234 (K rotation v2), the `key_needed` kind, open and resolved: e2e-encryption.md "K rotation v2 (#234)"; built in the shared core, `atem_client::push`, R9.9; not yet sent by a host, R9.16; and the `cred_requested` kind, open and resolved: designs/credentials.md "Requests"; built in the shared core, `atem_client::push`, R9.9; sent by every host with a pinned list, R9.17) |
 | `atem-seen` | `atem-seen-v1` | the host's `host_channel_key` (R9.9) |
 | `atem-host-route` | `atem-host-route-v1` | the host's `host_channel_key` (R9.7b) |
 | (retired) `atem-host-route-proxy` | `atem-host-route-proxy-v1` | none: the local route proof through Astation's `:8080` proxy is removed (owner decision 2026-12-20, R9.7b); the label is never used again |
@@ -4747,8 +4747,8 @@ with a `state`:
   (`RelayLedger`). Under the owner's desktop-first rule the Station may
   hold a phone's push up to 60 s while a desktop custodian is active, the
   mobile stage's own 60 s. No seen.
-- **The host** (built, row 11 of the custody build; `r9/push.rs`'s
-  `HostPush::unlock_opened`, `unlock_custodians`, `unlock_closed`): an
+- **The host** (built, row 11 of the custody build; `r9/push/episodes.rs`,
+  one form for every hint sent to the custodians): an
   unlock's first hints are signed only while Atem's link carries relay
   messages, within 120 s of the request's `created_at` (later, the relay
   would refuse them `skew`: that unlock gets none, and `atem cred unlock`
@@ -4970,7 +4970,7 @@ with a `state`:
 **`cred_requested` hint** (designs/credentials.md "Requests"; built in the
 shared core, `atem_client::push`, exported by the bindings as
 `verify_cred_request_hint`, `CredRequestHint` and
-`PushHintBook::offer_cred_request`; not yet sent by a host, R9.17). A host
+`PushHintBook::offer_cred_request`; the host's side: R9.17). A host
 asks every custodian at its committed head for access to a credential an agent
 or a person named. Another body of the same `type` and label, told apart by
 `kind`, with a `state`: the `unlock_requested` hint in everything (its fields,
@@ -6507,8 +6507,34 @@ requests, lock states and automatic unlock").
   can't be written to disk locks all the same and is `busy`, so the app sends
   it again.
 - `cred.lock` and `host_lock_result.counter` carry at most 2^53-1.
-- **Not implemented:** `atem cred request`. Until then `cred_requests` answers
-  an empty list and `cred_answer` `ended`: this host has no request.
+- An access request (`runtime/cred_requests.rs`, `cred_requests_pass.rs`) is
+  kept in the runtime's store while it is open, so it outlives a restart of
+  Atem's runtime, with the custodians whose hint the relay acknowledged: none
+  of them gets a second one. The oldest 64 are hinted and listed. The log has
+  a request's id, and neither what it names nor why. One that ended
+  while the runtime was stopped gets no resolved hint, and a kept one that
+  doesn't read is dropped.
+- Requests and denials go with the pairing: once the device list says the host
+  was removed, or none is pinned. While the store can't be read, no command in
+  a session is told where it looks from (exit 1), as what the owner denied it
+  isn't known.
+- `atem cred request` asks for the credential its word means there, as `atem
+  cred get` reads it: always a reference, never a service alone (one with
+  several credentials and no default is exit 1 with the choices). An App ID is
+  asked for as its connection's reference when this host can read which has
+  it, in any scope it has the key of. When it can't, it is asked for as the App
+  ID, and only then can a session ask for one credential under two names, and
+  again after the other was denied.
+- A `cred_answer` is `recorded` once the store holds the denial and Atem's
+  line for the session, queued as a task's answer is and dropped after 24
+  hours undelivered. While the store or the session's queue can't take them
+  the answer is `busy` and nothing is recorded, so the app sends it again. The
+  read after an approval is made once, and its failure is only logged: the
+  agent's next command reads again.
+- A denial is kept as long as its session, and refuses a lookup of that
+  reference by any word that means it there. When the word itself was denied,
+  nothing is read and no unlock is asked for. A request from a terminal has no session: nobody is told its
+  answer, and it can be made again.
 
 Vectors: `credentials/cred-requests-v1.json` (written by
 `scripts/gen-cred-request-vectors.py`): the access requests, every message

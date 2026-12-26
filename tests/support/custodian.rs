@@ -21,12 +21,18 @@ use atem_client::account_key::{
     key_state_request, sign_key_statement,
 };
 use atem_client::connect::{Attached, Event as CEvent, Identity};
+use atem_client::credentials::CredRequest;
 use atem_client::custody::read_copy;
 use atem_client::custody::unlock::{
     Confirmation, Mode, UnlockGrantRequest, check_request, sign_unlock_grant,
 };
-use atem_client::push::{UnlockHint, UnlockHintState, UnlockPlain, UnlockReason, Verifier};
-use atem_client::session::creds::{CredState, HostLockResult};
+use atem_client::push::{
+    CredRequestHint, Episode, EpisodeHint, UnlockHint, UnlockHintState, UnlockPlain, UnlockReason,
+    Verifier,
+};
+use atem_client::session::creds::{
+    CredAnswer, CredAnswerOutcome, CredAnswerResult, CredRequestsResult, CredState, HostLockResult,
+};
 use atem_client::session::keys::{KeyInfo, KeyPutResult};
 use atem_client::session::unlock::{AnswerBody, Denied, DeniedCode, UnlockPending, UnlockResult};
 use base64::Engine;
@@ -60,10 +66,15 @@ impl Custodian {
         }
     }
 
-    /// The unlock hints of a relay message (`push_hint`) the host sent,
-    /// each verified as a custodian's app does at `now`; none for any other
-    /// message (an approval's hints are refused by the unlock verifier).
+    /// The unlock hints of a relay message ([`Custodian::hints`]).
     pub fn unlock_hints(message: &Value, log: &TestLog, now: u64) -> Vec<UnlockHint> {
+        Self::hints(message, log, now)
+    }
+
+    /// The hints of the kind `P` in a relay message (`push_hint`) the host
+    /// sent, each verified as a custodian's app does at `now`; none for any
+    /// other message (another kind's hints are refused by its verifier).
+    fn hints<P: Episode>(message: &Value, log: &TestLog, now: u64) -> Vec<EpisodeHint<P>> {
         if message["type"] != "relay" || message["op"] != "push_hint" {
             return Vec::new();
         }
@@ -73,7 +84,7 @@ impl Custodian {
             .flatten()
             .filter_map(|h| {
                 let object = SignedObject::parse(h.to_string().as_bytes()).ok()?;
-                UnlockHint::verify(&object, &log.log, now, Verifier::Client).ok()
+                EpisodeHint::verify(&object, &log.log, now, Verifier::Client).ok()
             })
             .collect()
     }
@@ -265,11 +276,13 @@ impl Drop for Cli {
 }
 
 /// What the host sent on its link besides channel frames, as the
-/// custodians and the paired Astation see it: the `unlock_requested`
-/// hints (each verified as an app does) and the link's `unlockRequest`s.
+/// custodians and the paired Astation see it: the `unlock_requested` and
+/// the `cred_requested` hints (each verified as an app does) and the link's
+/// `unlockRequest`s.
 #[derive(Default)]
 pub struct Link {
     pub hints: Vec<UnlockHint>,
+    pub cred_requests: Vec<CredRequestHint>,
     pub requests: Vec<Value>,
 }
 
@@ -285,6 +298,8 @@ impl Link {
             }
             self.hints
                 .extend(Custodian::unlock_hints(&message, &rig.log, wall_ms()));
+            self.cred_requests
+                .extend(Custodian::hints(&message, &rig.log, wall_ms()));
         }
     }
 
@@ -457,6 +472,31 @@ impl Channel {
         HostLockResult::from_data(&reply)
             .unwrap_or_else(|e| panic!("{e}: {reply}"))
             .counter
+    }
+
+    /// `cred_requests`: the access requests open on the host.
+    pub fn cred_requests(&mut self, router: &mut Router) -> Vec<CredRequest> {
+        let (_, frame) = self.attached.send_cred_requests(client_ms()).unwrap();
+        let reply = self.reply(router, &frame);
+        CredRequestsResult::from_data(&reply)
+            .unwrap_or_else(|e| panic!("{e}: {reply}"))
+            .requests
+    }
+
+    /// `cred_answer` to the access request `request_id`: its outcome.
+    pub fn cred_answer(
+        &mut self,
+        router: &mut Router,
+        request_id: &str,
+        answer: CredAnswer,
+    ) -> CredAnswerOutcome {
+        let sent = self
+            .attached
+            .send_cred_answer(request_id, answer, client_ms());
+        let reply = self.reply(router, &sent.unwrap().1);
+        CredAnswerResult::from_data(&reply)
+            .unwrap_or_else(|e| panic!("{e}: {reply}"))
+            .outcome
     }
 
     /// `unlock_get` for the unlock its hint named.

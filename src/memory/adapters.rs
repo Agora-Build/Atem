@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use atem_client::rows::scope::RowScope;
-use crate::memory::block::{self, CODEX_CAPTURE_INSTRUCTION, CODEX_REPLACE_INSTRUCTION, CRED_RUN_INSTRUCTION, CREDENTIAL_INSTRUCTION};
+use crate::memory::block::{self, CODEX_CAPTURE_INSTRUCTION, CODEX_REPLACE_INSTRUCTION, CRED_REQUEST_INSTRUCTION, CRED_RUN_INSTRUCTION, CREDENTIAL_INSTRUCTION};
 use crate::memory::gitguard;
 use crate::memory::model::{Memory, Scope, Skill};
 use crate::memory::repo::{repo_name, RepoInfo};
@@ -164,12 +164,13 @@ impl Agent {
 
     pub fn instructions(&self) -> Vec<&'static str> {
         match self {
-            Agent::Claude => vec![CREDENTIAL_INSTRUCTION, CRED_RUN_INSTRUCTION],
+            Agent::Claude => vec![CREDENTIAL_INSTRUCTION, CRED_RUN_INSTRUCTION, CRED_REQUEST_INSTRUCTION],
             Agent::Codex => vec![
                 CODEX_CAPTURE_INSTRUCTION,
                 CODEX_REPLACE_INSTRUCTION,
                 CREDENTIAL_INSTRUCTION,
                 CRED_RUN_INSTRUCTION,
+                CRED_REQUEST_INSTRUCTION,
             ],
         }
     }
@@ -587,6 +588,7 @@ mod tests {
         assert!(claude.contains(CREDENTIAL_INSTRUCTION) && !claude.contains(CODEX_CAPTURE_INSTRUCTION));
         assert!(codex.contains(CREDENTIAL_INSTRUCTION) && codex.contains(CODEX_CAPTURE_INSTRUCTION));
         assert!(claude.contains(CRED_RUN_INSTRUCTION) && codex.contains(CRED_RUN_INSTRUCTION));
+        assert!(claude.contains(CRED_REQUEST_INSTRUCTION) && codex.contains(CRED_REQUEST_INSTRUCTION));
     }
 
     #[test]

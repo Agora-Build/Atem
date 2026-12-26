@@ -527,6 +527,14 @@ pub enum CredCommands {
         #[command(flatten)]
         scopes: CredScopes,
     },
+    /// Ask the managers for access to a listed credential; prints the request's id. In an agent's session the answer comes into it by itself; exit 3 once the owner denied it there
+    Request {
+        /// A name, `Service:name`, a service or an Agora App ID
+        name: String,
+        /// Why, as the owner reads it (it is sealed to the managers)
+        #[arg(long)]
+        why: String,
+    },
     /// Set what a service alone means: for the session, else the project here, else this host
     Default {
         /// `Service:name` sets it; `Service` alone shows the choices
