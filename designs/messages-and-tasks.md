@@ -256,7 +256,7 @@ it and refuses nothing.
 | Paused, turn over | `needs a decision` | The host can't tell how the turn ended: the agent exited, or the host restarted, during it |
 | Paused, turn over | `answer not read` | The turn ended and the host couldn't read what the agent wrote |
 | Cancelled | `by sender` | The sender cancelled it |
-| Cancelled | `by owner` | A member device that isn't its sender, or the owner's terminal on the target host, cancelled it |
+| Cancelled | `by owner` | A member device that isn't its sender, or the owner's terminal, cancelled it on the host that has it: the target, or the sender's own while it is still there |
 | Cancelled | `expired` | It reached its expiry (section 10) |
 | Cancelled | `no decision` | It stayed Paused with its turn over for 7 days |
 | Cancelled | `several agents match: <session ids>` | A task whose target matches several agents; the ids ascending, `, ` between them, as many as fit |
