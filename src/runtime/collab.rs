@@ -827,6 +827,24 @@ pub(super) fn sent(db: &rusqlite::Connection, id: &str) -> Result<Option<SentRow
     }))
 }
 
+/// The message back that a session sent in reply to a message
+/// ([`message_back_of`]), through the index on `reply_to`.
+pub(super) const MESSAGE_BACK_OF: &str = "SELECT id FROM outbox
+    WHERE json_extract(record,'$.reply_to')=?1
+    AND json_extract(record,'$.origin.target.session_id')=?2";
+
+/// The id of the message back that `session` sent in reply to the message
+/// `to`, if it did.
+pub(super) fn message_back_of(
+    db: &rusqlite::Connection,
+    to: &str,
+    session: &str,
+) -> Result<Option<String>> {
+    Ok(db
+        .query_row(MESSAGE_BACK_OF, [to, session], |r| r.get(0))
+        .optional()?)
+}
+
 /// A member device reads the message `id` to the people in Astation at `now`
 /// (designs/messages-and-tasks.md §4.3): Consumed, `n` 1, the first time, when
 /// it isn't expired. The message as it is then.
@@ -906,10 +924,12 @@ pub(super) fn view(
 ) -> Result<Option<ItemView>> {
     let row = sent(&store.db, id)?;
     let work = store.work(id)?;
-    let sessions: Vec<String> = store
-        .agents_of(id)?
+    // A message a device sent to one session names it in its own row too.
+    let agents = store.agents_of(id)?;
+    let own = work.iter().filter(|_| agents.is_empty());
+    let sessions: Vec<String> = agents
         .iter()
-        .chain(&work)
+        .chain(own)
         .filter_map(|r| Some(r.agent.as_ref()?.session_id.clone()))
         .collect();
     let sent = match scope {

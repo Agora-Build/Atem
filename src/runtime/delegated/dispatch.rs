@@ -3,7 +3,8 @@
 //! principal, never on the sender's channel.
 //!
 //! In each scheduling pass, a task, and a message on each of its agents
-//! (`message_agents.rs`, `target.rs`: it is ahead of every queued task):
+//! (`message_agents.rs`, `target.rs`: ahead of every queued task but a
+//! rollback task):
 //!
 //! - **with a live attempt** is settled from the session host's receipt of
 //!   it (`attempt_receipt`: only host-work's request for that task): still

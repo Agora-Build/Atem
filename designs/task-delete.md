@@ -58,9 +58,9 @@ otherwise (`host feature not available`) before anything is sealed.
 
 - **A task that started and is still running:** the Esc. The
   rollback task goes to the **same session** and runs **next**: right
-  after the stopped turn, ahead of the tasks already waiting there
-  (**owner decision 2026-12-15, agreed with Astation, #120 7808168877**; the one
-  exception to the order of arrival, host-work-v1 §4 "Dispatch"). A durable
+  after the stopped turn, ahead of the messages and tasks already waiting there
+  (**owner decision 2026-12-15, agreed with Astation, #120 7808168877**; the
+  order on a session is host-work-v1 §4 "Dispatch"). A durable
   interrupt intent is stored with the rollback task (host-work-v1 §11.6,
   "Stops"), so the stop also lands when the turn isn't shown running yet (its
   prompt just pasted) or is being rebound after a restart: once per turn, and
@@ -86,7 +86,7 @@ counts as started: the instruction says "if any".
 | Expiry | The longest a `work_enqueue` may ask for, 24 hours after acceptance on the host's wall clock, so its own expiry never cuts a rollback off half done (**Atem's choice, agreed with Astation, #120 7808168877**: the request names none). A browser grant's ends with the grant when that is sooner |
 | Context, attachments | None |
 | Its record | `rollback_of`: the interrupted task's id. Its stored prompt is only Atem's instruction, untagged (for the chat's task mark, and for a build that doesn't know `rollback_of`), never a copy rendered with a tag |
-| Order | Next on its session: after the turn it follows, ahead of the tasks waiting there |
+| Order | Next on its session: after the turn it follows, ahead of the messages and tasks waiting there |
 
 It is queryable with `work_query`, and follows the task lifecycle of
 task-results.md: it completes at its turn's end, its final answer the

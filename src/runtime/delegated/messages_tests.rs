@@ -116,6 +116,60 @@ fn ms_query(rig: &mut LocalRig, who: &Authority, id: &str) -> Result<ResultBody,
     ask_req(rig, who, &req)
 }
 
+/// `message` to `agent` alone.
+fn ms_to(rig: &LocalRig, agent: &MsAgent, message: &mut items::Message) {
+    let aim = Aim::Project {
+        project_id: mb_item().project_id,
+        repo: None,
+        session: Some(agent.sid.to_string()),
+    };
+    message.target = Target::new(rig.bridge.work_host(), aim).unwrap();
+}
+
+/// The rows of the message `id`'s agents.
+fn ms_rows(rig: &LocalRig, id: &str) -> Vec<WorkRecord> {
+    let store = rig.bridge.work.store.as_ref().unwrap();
+    store.agents_of(id).unwrap()
+}
+
+/// Two agents, the rig's own running a turn, and a message of `who`'s for 10
+/// minutes, `MS_HALF`, that the other one took: the agents, that turn's task
+/// and the message's id.
+async fn ms_half_taken(
+    rig: &mut LocalRig,
+    root: &Path,
+    who: &Authority,
+) -> (Vec<MsAgent>, String, String) {
+    let agents = ms_agents(rig, root, 1).await;
+    let busy = ms_queue(rig, &agents[0], "MS_BUSY");
+    turn_journaled(rig, &busy, "MS_BUSY").await;
+    let mut message = ms_message(rig, who, "MS_HALF");
+    message.expires_at = message.created_at + 10 * MIN;
+    ms_publish(rig, who, &message).unwrap();
+    waits(rig, &message.message_id, "taken by 1 of 2 agents").await;
+    rig.until(|_| agents[1].input().contains("MS_HALF")).await;
+    (agents, busy, message.message_id)
+}
+
+/// `busy`, the turn the rig's own agent runs, ends, and that agent gets a new
+/// task: `MS_HALF` never reached it.
+async fn ms_never_gets_it(rig: &mut LocalRig, agent: &MsAgent, busy: &str) {
+    complete(rig, busy).await;
+    ms_queue(rig, agent, "MS_NEXT_TASK");
+    rig.until(|_| agent.input().contains("MS_NEXT_TASK")).await;
+    assert!(!agent.input().contains("MS_HALF"), "{}", agent.input());
+}
+
+/// A crash and a restart (`restart`), the agents in the project again and the
+/// host's gate open, which the recovery closed.
+async fn ms_restart(rig: &mut LocalRig, root: &Path, os: &ManualOs, agents: &[MsAgent]) {
+    restart(rig, root, os, false, false);
+    for agent in agents {
+        rig.joins(&agent.sid).await;
+    }
+    rig.bridge.start_view().gates.open_own_station(ORIGIN);
+}
+
 /// `atem message reply` by `agent`.
 fn ms_reply(rig: &mut LocalRig, agent: &MsAgent, id: &str, text: &str) -> Result<Replied, String> {
     let request = ReplyRequest {
@@ -285,6 +339,37 @@ fn a_message_goes_ahead_of_the_queued_tasks() {
     });
 }
 
+/// §11: a rollback task runs right after the turn it undoes, ahead of a
+/// message that waits there too.
+#[test]
+fn a_rollback_task_goes_ahead_of_a_message() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let s = host_senders_host(&mut rig, root, &os);
+        ms_agents(&mut rig, root, 0).await;
+        let task = phone_task(&mut rig, &s.phone, "MS_UNDONE", start + HOUR);
+        turn_journaled(&mut rig, &task, "MS_UNDONE").await;
+        let message = ms_message(&rig, &s.phone, "MS_BEHIND");
+        ms_publish(&mut rig, &s.phone, &message).unwrap();
+        waits(&mut rig, &message.message_id, "agent working").await;
+        let undo = rollback_id();
+        ask(&mut rig, &s.phone, Q::InterruptRollback(&task, &undo)).unwrap();
+        settle(&mut rig).await;
+        rig.until(|r| escs(r) == 1).await;
+        turn_interrupted(&mut rig, &task).await;
+        let line = atem_client::session::framing::rollback_line(&task, true);
+        turn_journaled(&mut rig, &undo, &line).await;
+        passes(&mut rig, 3);
+        assert!(!input(&rig).contains("MS_BEHIND"));
+        complete(&mut rig, &undo).await;
+        rig.until(|r| said(r, &message.message_id) == "consumed")
+            .await;
+        rig.until(|r| input(r).contains("MS_BEHIND")).await;
+    });
+}
+
 /// §10: a message ends until it is Consumed: by its sender's `work_cancel`,
 /// and at its expiry. An agent that hasn't taken it never gets it; one that
 /// has keeps its turn. A request about a message names it as one.
@@ -352,8 +437,8 @@ fn a_cancelled_or_expired_message_reaches_no_further_agent() {
 
 /// §3, §5: the agents are fixed the first time there is one. One whose
 /// process ended before it took the message is no longer one of them: with
-/// the others' taken it is Consumed; with none left it waits, `no agent
-/// running`, until its expiry, whoever joins.
+/// the others' taken it is Consumed; with none left and none that took it, it
+/// waits, `no agent running`, for the next agent there, until its expiry.
 #[test]
 fn an_agent_that_exits_leaves_a_message() {
     local_test(async |root| {
@@ -379,24 +464,194 @@ fn an_agent_that_exits_leaves_a_message() {
         ms_publish(&mut rig, &s.phone, &shared).unwrap();
         waits(&mut rig, &shared.message_id, "taken by 1 of 2 agents").await;
         let mut alone = ms_message(&rig, &s.phone, "MS_ALONE");
-        let Aim::Project { project_id, .. } = alone.target.aim().clone() else {
-            unreachable!()
-        };
-        let aim = Aim::Project {
-            project_id,
-            repo: None,
-            session: Some(agents[1].sid.to_string()),
-        };
-        alone.target = Target::new(rig.bridge.work_host(), aim).unwrap();
+        ms_to(&rig, &agents[1], &mut alone);
         ms_publish(&mut rig, &s.phone, &alone).unwrap();
         waits(&mut rig, &alone.message_id, "agent working").await;
         rig.sessions[&agents[1].sid].stop().unwrap();
         rig.until(|r| said(r, &shared.message_id) == "consumed")
             .await;
         waits(&mut rig, &alone.message_id, "no agent running").await;
+        // The one agent left, in the turn of `MS_SHARED`, ends too: another
+        // that comes gets what it hadn't taken.
+        let again = ms_message(&rig, &s.phone, "MS_AGAIN");
+        ms_publish(&mut rig, &s.phone, &again).unwrap();
+        waits(&mut rig, &again.message_id, "agent working").await;
+        rig.sessions[&agents[0].sid].stop().unwrap();
+        waits(&mut rig, &again.message_id, "no agent running").await;
+        assert!(ms_rows(&rig, &again.message_id).is_empty());
+        let cwd = root.join("project");
+        let sid = start_agent(&mut rig, &cwd, &fake_agent(), "fake-new").await;
+        rig.joins(&sid).await;
+        rig.until(|r| said(r, &again.message_id) == "consumed")
+            .await;
+        let taken = ms_rows(&rig, &again.message_id);
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].session_id(), sid.as_str());
         os.pass(2 * HOUR);
         rig.until(|r| said(r, &alone.message_id) == "cancelled (expired)")
             .await;
+    });
+}
+
+/// §10, host-work-v1 §11.6: on a host whose device list stopped opening, a
+/// message past its expiry ends as it does with a list; one whose attempt waits
+/// behind its agent's turn ends once the list opens. Hosting goes on then, and
+/// the agent gets neither.
+#[test]
+fn a_message_expires_without_a_device_list() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let os = ManualOs::at(host_now().wall_ms);
+        let s = host_senders_host(&mut rig, root, &os);
+        let (agents, busy, id) = ms_half_taken(&mut rig, root, &s.phone).await;
+        let mut alone = ms_message(&rig, &s.phone, "MS_ALONE");
+        alone.expires_at = alone.created_at + 10 * MIN;
+        ms_to(&rig, &agents[0], &mut alone);
+        ms_publish(&mut rig, &s.phone, &alone).unwrap();
+        waits(&mut rig, &alone.message_id, "agent working").await;
+        let shown = rig.bridge.collab_status(None, &alone.message_id).unwrap();
+        assert_eq!(shown.hosts[0].sessions, [agents[0].sid.to_string()]);
+        let row = ms_rows(&rig, &alone.message_id).remove(0).task.task_id;
+        attempt_behind_the_turn(&mut rig, &row, "MS_ALONE");
+        rig.list_fails();
+        passes(&mut rig, 1);
+        assert_eq!(said(&rig, &id), "delivered (taken by 1 of 2 agents)");
+        os.pass(20 * MIN);
+        passes(&mut rig, 2);
+        assert_eq!(said(&rig, &id), "cancelled (expired)");
+        assert_eq!(said(&rig, &alone.message_id), "delivered (agent working)");
+        assert!(!rig.bridge.work.error);
+        assert!(stored(&rig, &busy).in_turn());
+        rig.list_opens();
+        rig.until(|r| said(r, &alone.message_id) == "cancelled (expired)")
+            .await;
+        ms_never_gets_it(&mut rig, &agents[0], &busy).await;
+        assert!(!agents[0].input().contains("MS_ALONE"));
+    });
+}
+
+/// §5, host-work-v1 §11.6 "Restart": after a crash the agent that took a
+/// message isn't given it again, and the one that waits gets it once, also
+/// when the crash came between its attempt's commit and its submit. The
+/// restart itself changes no status, so `n` stays.
+#[test]
+fn a_restart_gives_a_message_to_the_agent_that_waits() {
+    for committed in [false, true] {
+        local_test(async |root| {
+            let mut rig = LocalRig::new(root).await;
+            let os = ManualOs::at(host_now().wall_ms);
+            let s = host_senders_host(&mut rig, root, &os);
+            let (agents, busy, id) = ms_half_taken(&mut rig, root, &s.phone).await;
+            let rows = ms_rows(&rig, &id);
+            let waiting = rows.iter().find(|r| !r.state.finished()).unwrap();
+            let row = waiting.task.task_id.clone();
+            let lost = committed.then(|| committed_attempt(&mut rig, &row));
+            let before = stored(&rig, &id);
+            ms_restart(&mut rig, root, &os, &agents).await;
+            passes(&mut rig, 3);
+            assert_eq!(stored(&rig, &id), before);
+            complete(&mut rig, &busy).await;
+            rig.until(|r| said(r, &id) == "consumed").await;
+            rig.until(|_| agents[0].input().contains("MS_HALF")).await;
+            passes(&mut rig, 5);
+            assert_eq!(stored(&rig, &id).n, before.n + 1);
+            for agent in &agents {
+                assert_eq!(agent.input().matches("MS_HALF").count(), 1);
+            }
+            let made = attempts(&rig, &row);
+            assert_eq!(made.len(), 1 + usize::from(committed));
+            assert_eq!(made.last().unwrap().1.as_deref(), Some("started"));
+            if let Some(lost) = lost {
+                assert_eq!(made[0], (lost, Some("not_started".into())));
+            }
+        });
+    }
+}
+
+/// §10: a message whose expiry passes while the runtime is down is Cancelled
+/// at its start: the agent that waited never gets it.
+#[test]
+fn a_message_that_expired_while_the_runtime_was_down_ends_at_its_start() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let os = ManualOs::at(host_now().wall_ms);
+        let s = host_senders_host(&mut rig, root, &os);
+        let (agents, busy, id) = ms_half_taken(&mut rig, root, &s.phone).await;
+        os.pass(20 * MIN);
+        ms_restart(&mut rig, root, &os, &agents).await;
+        assert_eq!(said(&rig, &id), "cancelled (expired)");
+        ms_never_gets_it(&mut rig, &agents[0], &busy).await;
+    });
+}
+
+/// §10: the project's messaging turned off ends another host's message on the
+/// agent that waits, its agents set before; the one that took it keeps it.
+#[test]
+fn messaging_turned_off_ends_a_message_its_agents_wait_for() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let os = ManualOs::at(host_now().wall_ms);
+        let mut host = ms_mail_host(&mut rig, root, &os);
+        let agents = ms_agents(&mut rig, root, 1).await;
+        let busy = ms_busy(&mut rig, &agents[0], "MS_BUSY").await;
+        let id = ms_from_b(&mut rig, &mut host, "MS_HALF", None).task_id;
+        waits(&mut rig, &id, "taken by 1 of 2 agents").await;
+        rig.bridge.mail_receipts();
+        sign_and_carry(&mut rig, &mut host.s, hs_muted());
+        rig.until(|r| said(r, &id) == "cancelled (messaging off)")
+            .await;
+        rig.bridge.mail_receipts();
+        let told = ad_told(&rig, &id);
+        let last = told.last().unwrap();
+        assert!(last.starts_with("cancelled (messaging off) n "), "{last}");
+        let left = ms_rows(&rig, &id);
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].session_id(), agents[1].sid.as_str());
+        ms_never_gets_it(&mut rig, &agents[0], &busy).await;
+    });
+}
+
+/// §6, §10: a service's hold keeps its message from the agents that haven't
+/// taken it, `sender on hold`, until its release; its revoke ends the message,
+/// `sender removed`.
+#[test]
+fn a_services_message_waits_on_its_hold_and_ends_with_its_revoke() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let until = start + 3 * HOUR;
+        let mut s = delegated_host(&mut rig, root, &os, until, BotScope::Projects, &BOT_OPS);
+        let repos = Some(project_document().repos_hash());
+        s.log.set_project_repos("build", &["host"], true, repos);
+        let entry = s.log.entries.last().unwrap().object().to_json();
+        carry(&mut rig, &s.log, entry);
+        let control = |rig: &mut LocalRig, action: ControlAction, n: u64| {
+            feed(rig, &s.log, &[&bot_record(&s.log, action, n)]);
+        };
+        control(&mut rig, ControlAction::Cover, 1);
+        let (agents, busy, id) = ms_half_taken(&mut rig, root, &s.bot).await;
+        control(&mut rig, ControlAction::Hold, 2);
+        let waiting: Vec<String> = ms_rows(&rig, &id)
+            .iter()
+            .filter(|r| !r.state.finished())
+            .map(|r| r.state.to_string())
+            .collect();
+        assert_eq!(waiting, ["delivered (sender on hold)"]);
+        complete(&mut rig, &busy).await;
+        passes(&mut rig, 5);
+        assert!(!agents[0].input().contains("MS_HALF"));
+        control(&mut rig, ControlAction::Release, 3);
+        rig.until(|r| said(r, &id) == "consumed").await;
+        // Both agents are in the turn of `MS_HALF`.
+        let next = ms_message(&rig, &s.bot, "MS_REVOKED");
+        ms_publish(&mut rig, &s.bot, &next).unwrap();
+        waits(&mut rig, &next.message_id, "agent working").await;
+        control(&mut rig, ControlAction::Hold, 4);
+        waits(&mut rig, &next.message_id, "sender on hold").await;
+        control(&mut rig, revoke(false), 5);
+        assert_eq!(said(&rig, &next.message_id), "cancelled (sender removed)");
+        assert!(ms_rows(&rig, &next.message_id).is_empty());
     });
 }
 
@@ -512,11 +767,65 @@ fn a_device_reads_the_reply_to_its_message() {
     });
 }
 
+/// §8: a message's expiry ends its delivery only: an agent that took it
+/// replies after it, and the reply's context is published after it too. Once
+/// the message's own content went, its reply is kept as any other.
+#[test]
+fn an_agent_that_took_a_message_replies_after_its_expiry() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let os = ManualOs::at(host_now().wall_ms);
+        let s = host_senders_host(&mut rig, root, &os);
+        let agent = ms_agents(&mut rig, root, 0).await.remove(0);
+        let [late, later] = ["MS_LATE", "MS_LATER"].map(|text| {
+            let message = ms_message(&rig, &s.phone, text);
+            ms_publish(&mut rig, &s.phone, &message).unwrap();
+            message.message_id
+        });
+        rig.until(|r| r.sessions[&agent.sid].chat.current_turn_id().is_some())
+            .await;
+        agent.completes();
+        rig.until(|r| said(r, &later) == "consumed").await;
+        os.pass(2 * HOUR);
+        ms_reply(&mut rig, &agent, &late, "MS_ANSWER").unwrap();
+        // Its context, published at the next pass.
+        let (done, published) = tokio::sync::oneshot::channel();
+        done.send(Ok(vec![snapshot("the published context")]))
+            .unwrap();
+        let row = tr_reply(&rig, &late).unwrap();
+        let jobs = &mut rig.bridge.work.context_jobs;
+        jobs.insert(row.result_id, published);
+        tr_publishing(&rig, &late, true);
+        passes(&mut rig, 2);
+        let row = tr_reply(&rig, &late).unwrap();
+        assert_eq!(
+            (row.state, row.reply.context.len()),
+            (ReplyState::Submitted, 1)
+        );
+        let days = host_now().wall_ms + 3 * 24 * HOUR;
+        let drops = |rig: &LocalRig| {
+            let store = rig.bridge.work.store.as_ref().unwrap();
+            store.drop_payloads(days).unwrap();
+            store.db.query_row(
+                "SELECT count(*) FROM results WHERE kept_bytes IS NOT NULL",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+        };
+        assert_eq!(drops(&rig), Ok(1));
+        ms_reply(&mut rig, &agent, &later, "MS_LATER_ANSWER").unwrap();
+        assert_eq!(drops(&rig), Ok(2));
+        for (id, text) in [(&late, "MS_ANSWER"), (&later, "MS_LATER_ANSWER")] {
+            assert_eq!(reply_text(ask(&mut rig, &s.phone, Q::Reply(id))), text);
+        }
+    });
+}
+
 /// §3, §8, §13: a session's message to this host by its name goes to the
 /// other agents of the project here, never to it. A reply is a message back
 /// to that session, with `reply_to`, of the same workflow; it counts nothing,
-/// and its prompt asks for no answer. `atem message list` shows a session
-/// what it sent and received.
+/// its prompt asks for no answer and it takes none, and an agent makes one
+/// alone. `atem message list` shows a session what it sent and received.
 #[test]
 fn a_reply_to_a_sessions_message_is_a_message_back() {
     local_test(async |root| {
@@ -547,6 +856,24 @@ fn a_reply_to_a_sessions_message_is_a_message_back() {
         assert!(input.contains(&format!("Atem message {back} / workflow")));
         assert!(!input.contains("Answer with:"), "{input}");
         assert_eq!(counted(&rig, &format!("hour:{}", b.sid)), 0);
+        assert_eq!(
+            ms_reply(&mut rig, b, &id, "MS_BACK").unwrap_err(),
+            format!(
+                "message {id} has this session's reply already ({back}); `atem message send` sends a new message"
+            )
+        );
+        assert_eq!(
+            ms_reply(&mut rig, a, &back, "MS_ON_AND_ON").unwrap_err(),
+            format!(
+                "message {back} is itself a reply and takes none; `atem message send` sends a new message"
+            )
+        );
+        let db = &rig.bridge.work.store.as_ref().unwrap().db;
+        let (_, scans) = crate::runtime::host_work::kept_table_scans(
+            db,
+            crate::runtime::collab::MESSAGE_BACK_OF,
+        );
+        assert!(scans.is_empty(), "{scans:?}");
         let item = rig.bridge.collab_status(Some(&a.sid), &back).unwrap();
         assert_eq!(
             (item.sent, item.reply_to.as_ref(), item.hosts[0].state()),
@@ -572,14 +899,7 @@ fn a_reply_to_a_sessions_message_is_a_message_back() {
             "message {told} came from a host's terminal: no session or device reads a reply to it"
         );
         rig.until(|r| {
-            let rows = r
-                .bridge
-                .work
-                .store
-                .as_ref()
-                .unwrap()
-                .agents_of(&told)
-                .unwrap();
+            let rows = ms_rows(r, &told);
             let row = rows.iter().find(|row| row.session_id() == b.sid.as_str());
             row.is_some_and(|row| row.state.status == Status::Consumed)
         })
@@ -765,14 +1085,22 @@ fn a_message_to_astation_is_consumed_by_the_first_manager_to_read_it() {
         }
         assert_eq!(ms_hosts(&mut rig, &id), ["astation: consumed"]);
         assert!(rig.bridge.collab_cancel(Some(&sid), &id).is_err());
-        // Cancelled by its sender, and unread at its expiry: never read.
-        let (cancelled, _) = ms_send(&mut rig, Some(&sid), "astation", "MS_CANCELLED").unwrap();
+        // Cancelled by its sender, by the owner at the terminal and by a
+        // member device, and unread at its expiry: never read.
+        let [cancelled, at_home, away] = ["MS_CANCELLED", "MS_AT_HOME", "MS_AWAY"].map(|text| {
+            let (id, _) = ms_send(&mut rig, Some(&sid), "astation", text).unwrap();
+            id
+        });
         rig.bridge.collab_cancel(Some(&sid), &cancelled).unwrap();
+        rig.bridge.collab_cancel(None, &at_home).unwrap();
+        ask(&mut rig, &s.mac, Q::Cancel(&away)).unwrap();
         let (expired, _) = ms_send(&mut rig, None, "astation", "MS_EXPIRED").unwrap();
         let store = rig.bridge.work.store.as_ref().unwrap();
         crate::runtime::collab::expire_astation(&store.db, host_now().wall_ms + 2 * HOUR).unwrap();
         for (id, status) in [
             (&cancelled, "cancelled (by sender)"),
+            (&at_home, "cancelled (by owner)"),
+            (&away, "cancelled (by owner)"),
             (&expired, "cancelled (expired)"),
         ] {
             assert_eq!(ms_hosts(&mut rig, id), [format!("astation: {status}")]);

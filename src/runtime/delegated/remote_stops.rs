@@ -39,19 +39,19 @@ impl HostBridge {
         Ok(tx.commit()?)
     }
 
-    /// The cancel of `row`, an item this host sent: at once, `by sender`, while
-    /// its context is still published, or when it is for the people in
-    /// Astation; else on each other host where it isn't finished, one that
-    /// can't be sealed keeping none of the others back.
-    pub(super) fn cancel_sent(&self, row: &SentRow) -> Result<()> {
+    /// The cancel of `row`, an item this host sent: at once, for `reason` (who
+    /// asked), while its context is still published, or when it is for the
+    /// people in Astation; else on each other host where it isn't finished, one
+    /// that can't be sealed keeping none of the others back.
+    pub(super) fn cancel_sent(&self, row: &SentRow, reason: &Reason) -> Result<()> {
         let id = &row.sent.task_id;
         let store = self.work.store.as_ref().unwrap();
         if row.publishing || row.sent.to == To::Astation {
             let tx = store.immediate()?;
             if row.publishing {
-                collab::never_sent(&tx, id, &Reason::BySender)?;
+                collab::never_sent(&tx, id, reason)?;
             } else {
-                collab::cancelled(&tx, id, "", &Reason::BySender)?;
+                collab::cancelled(&tx, id, "", reason)?;
             }
             return Ok(tx.commit()?);
         }

@@ -1070,7 +1070,7 @@ fn log_once(cause: &str) {
 }
 
 /// The directory under `roots` a local path names (a local launch's
-/// directory, `atem message send --path`): found by identity
+/// directory): found by identity
 /// ([`Roots::locate`](super::workspaces::Roots::locate)); else, when the
 /// path reaches a root through a symlink (macOS's `/tmp`), through its
 /// canonical form, taken only when the path ends with the same components
