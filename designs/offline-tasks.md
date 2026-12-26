@@ -1,124 +1,20 @@
 # Phone tasks while the host is offline: sealed through the Station's mailbox
 
-Status: proposal, 2026-12-14; agreed with Astation, #120 7689760742, with
-its notes and one change (item 9), taken 2026-12-14 (Atem's answer, #120
-7699548079). **Changed by owner decision 2026-12-15:** the `delete` kind
-(`work_delete`) is replaced by an `interrupt` kind (`work_interrupt`), since
-rollback is now done by the agent (task-delete.md); replaces the `delete`
-kind agreed in #120 7689760742; agreed with Astation, #120 7808168877.
-**Owner decision 2026-12-15 (later):** `interrupt` gains an optional
-`rollback{task_id}`, stop and roll back (§1.5); agreed with Astation,
-#120 7808168877. **Astation's answers of #120 7808168877** (§9): rows 1
-to 3's four points and every reading of rows 4 to 8 agreed, with Astation's
-asks taken (the rollback refusal texts made contract, host-work-v1 §11.2);
-its answer to the owed dones at a re-verify, (b), is built on Atem's side (a
-retired store's owed dones sent on the new link, host-work-v1 §11.5), and so
-is the refusals' `mailbox_id` echo (the shared core's reader and builder,
-the host's routing by it); the Station's sign before a channel `open` is
-agreed and not built yet. Built: §8 rows 1 to 3, the object and the mailbox
-wire in the shared core (`native_put_check`, the reference mailbox's native
-mailbox and natives' quotas, `heads.native_mailbox`, `host.native_mail`)
-with their vectors and the independent checker (host-work-v1 §11.5, "Native
-envelopes"), and the bindings: the phone's builders
-(`native_mail_seal_task`, `native_mail_seal_stop` over the core's
-`seal_native_for`, `SigningPurpose::NativeMail` in R9.6 rule 3's routine
-class as §1.3 says), `native_mail_recipient`, `native_mail_standing`,
-`relay_mailbox_put` and the readers of a native's put and native heads, run
-by the Swift, Kotlin and JS conformance suites (atem-client-bindings.md, "A
-phone's native mail"; the SDK pin follows the merge); the security review's
-fixes of 2026-12-15 and the review of rows 1 and 2 (a task's `pad`, §1.5 and
-§2.3, Atem's proposal, agreed with Astation, #120 7808168877; the Station's
-far-ahead `expired`, §2.2, agreed too; a refusal's `NativeClosed`, §3.4);
-and §8 row 4, the host's feature (§3.1): `host.native_mail`
-in the welcome, one `host_features` listing it with
-`host.senders` (§2.4), a `heads.native_mailbox` read on such
-a link, and the host encryption key's machinery (the client core sends `host_enc_key_get` and
-`host_enc_key_new` to a host listing either, `host_enc_key_allowed`); and §8
-row 5, the native mailbox on the host (§3.2; host-work-v1 §11.5, "The native
-mailbox on the receiving host"): a second `MailboxClient` on the Station
-link, each Station message routed to its client (a refusal, which names
-neither, to the client whose call of its kind is live, to both when both or
-neither have one: Atem's reading, agreed with Astation, #120 7808168877,
-with its proposal that both refusals echo the call's `mailbox_id`, agreed as
-echoed only to a host that announced `host.native_mail` and built on Atem's
-side: a refusal echoing it goes to the client whose mailbox it names), its
-tables under `native_mailbox_`, each
-page committed in one transaction with each object's `open_native_envelope`
-verdict (a refused task carrying `NativeClosed` kept as a `closed` inbox row
-for admission's closed record, §3.4), back-pressure and pruning as host
-senders', the mailbox messages' 512 KiB bound and their routing to the
-Station link with either mailbox and `atem status`'s part; §8 row 6,
-admission (§3.3 to §3.5; host-work-v1 §11.5, "Admission of natives'
-objects"): each inbox row in its own transaction with its removal, in §3.3's
-order (dedup, the standing before any record, then the closed records of
-§3.4), the task
-with `Admission::for_native` and its mailbox provenance, the stops by their
-channel ops' rules (`interrupt` with `rollback` through #265's own path),
-early stops (also taken by a channel `work_enqueue`), settled after 8 tries
-and a minute; and §8 row 7, the gate (§3.7; host-work-v1 §11.5, "Natives'
-gate"): the native mailbox's part beside a native's Station's gate or
-caught-up channel, its own inbox rows holding only its starts, the caught-up
-channel alone only with no native mailbox to wait for (no Astation link at
-all, the channel layer down too; Astation's local link with no sign of a
-Station on its socket 35 s after it began; or the live link's `heads`, read
-after this host's announcement on its socket, carrying none; what isn't
-known yet counts as closed, Astation authenticating the link again included:
-Atem's reading, fail closed, agreed with Astation with its other readings
-there (#120 7808168877), among them that a native's launch doesn't wait for
-the part, and the 35 s grace, which a proposal Astation agreed in a stricter
-form removes once built), and `atem status`'s native part whenever it holds
-natives' tasks; and §8 row 8, the binary tests
-(`tests/native_mail_binary.rs`, the real runtime against the fake Station: a
-phone that seals with the shared core, `tests/support/phone.rs`, and the
-Station's natives' puts by `native_put_check`; a task put while the host is
-down, run at its start and completed with its answer; a cancel behind its
-task and an early one; a closed record; a removed and a demoted native; a
-replay and a reused id; one task across both transports; a Station mailbox
-refusal and reset holding a channel-sent task; an interrupt with rollback by
-mail; a plain interrupt put while the host is down stopping the running turn
-once at the restart; a re-verify retiring an unadmitted object; SIGKILL
-after a page's commit, after an admission's, and after a rollback's; the
-feature off and controls only; the gate on a LAN and with a native mailbox
-announced; forged, misrouted and unauthorized objects). Rows 4 to 8 are
-built. **Row 9 is built** (2026-12-20) and **on in every build**
-(2026-12-21; Astation's Station and apps take the hint,
-#120 7899896242): the `task_status` push hint (§4.4; session-v1 R9.9,
-host-work-v1 §11.5 "The task hint", whose readings are Atem's, for
-Astation's agreement: the identity carries the hint's `created_at`, a later
-hint dominates, the recipient rule),
-with its vectors, the independent checker, the bindings and the host; and
-**row 10**, the documents. The final review's round (2026-12-16): rule 8's
-budget shared by the host's two mailboxes (§2.4), a rollback task taking its
-native's early stops (§3.5), a native's waiting objects holding its starts
-(§3.7), and every reading of rows 4 to 8 marked for Astation's agreement
-where it is written (§9); Astation agreed them all (#120 7808168877), each
-marked agreed where it is written. Read on main `d5593d0c`; every
-`file:line` cites that tree, except `task-results.md` (PR #242,
-`origin/docs/task-results`, `9e712ebd`), the withdrawn `work_delete` design
-(PR #246, `origin/docs/task-delete`, `210925a0`), the host-work store's
-retirement in §5 and §6.1 (main `1eb1d016`), and Astation's files, named as
-Astation's (its main `821faca`, as 7689760742 cites them).
+A phone can give a task to a host that is offline. The task travels sealed: signed
+with the phone's device key, sealed to the host's encryption key, and kept by the
+Station in the host's native mailbox. The host admits it when it connects again,
+under the checks of `work_enqueue`. Tasks are never lost: a copy is on the phone or
+the Station until the host holds it.
 
-**The owner (2026-12-13):** tasks are never lost, with copies on the host
-and on the backend. Today a phone sends `work_enqueue` over a live r9
-channel, so the host must be online. Once admitted, a task survives the
-phone leaving (host-work-v1 §11.6).
+The wire is [protocol/atem-host-work-v1.md](protocol/atem-host-work-v1.md) §11.5
+("Native envelopes", "The native mailbox on the receiving host", "Admission of
+natives' objects", "Natives' gate", "The task hint"). Built here: the object and the
+mailbox wire in the shared core, the phone's builders in the bindings, and the
+host's side, on every paired host. The Station's side and the phones' are
+Astation's.
 
-**Astation's ask** (#120 7669966860, item 2): "A phone-sent task should travel
-the way a host-to-host message does: sealed through Station, then admitted by
-the host when it reconnects. As I read `mailbox.rs`, the host's mailbox is
-behind `host.senders` and is read for host senders. Can a manager device
-(`member:<id>`) publish into a host's mailbox? If not, please add that path,
-or tell us the intended one."
-
-**Atem's answer** (#120 7676079373, item 9): today the mailbox carries only
-host senders' sealed envelopes. Atem designs a native member's sealed task
-envelope: signed with the device key, sealed to the host's encryption key,
-carried by the Station, admitted when the host reconnects under the same
-checks as `work_enqueue`. This is that design.
-
-Related designs: protocol/atem-host-work-v1.md §11.5 (envelopes, the mailbox calls,
-admission); task-results.md (a task completes at its turn's end); task-delete.md (Delete composed from `work_cancel`, `work_interrupt` and `work_enqueue`).
+Related: [task-results.md](task-results.md) (a task completes at its turn's end) and
+[task-delete.md](task-delete.md) (Delete).
 
 ## 0. The choices in brief
 
@@ -386,8 +282,7 @@ everything again (§2.5).
   `relay-server/src/remote_api/host_mailbox.rs:169-191`); a host link
   putting an `atem-native-envelope` gets `forbidden`, and so does a phone
   putting anything else.
-- **Why a second mailbox.** A host on an older build never reads natives'
-  objects; each mailbox is read by the feature that understands it. Quotas and the gate stay apart: a host sender's flood
+- **Why a second mailbox.** Quotas and the gate stay apart: a host sender's flood
   can't hold or crowd out the owner's phone, nor the reverse. One mailbox
   read in part would break rule 4's promise that no object can appear at or
   below `through` later (host-work-v1:6463-6487).
@@ -1065,16 +960,6 @@ As Astation lists it (#120 7689760742):
 - **The independent checker** (`scripts/check-r9-vectors.py`): a native
   envelope checker (P-256 with Python `cryptography`) and the second mailbox
   in its model. Swift, Kotlin and JS conformance suites.
-
-### 7.4 Combinations
-
-| Phone / Station / host | Effect |
-|---|---|
-| New phone, host without `host.native_mail` | The phone doesn't offer offline sending |
-| New phone and host, Station before the native mailbox | The Station has no `…/native-mail` endpoint: the put fails and nothing is stored; Astation ships the Station first |
-| New Station, older host | No announcement, so no `native_mailbox` in `heads`; objects expire; the phone didn't send (no feature) |
-| Host on an older build | Never reads the native mailbox; host senders unaffected |
-| A downgrade of the host | An older build doesn't read the new tables: move `runtime/host-work.sqlite` aside, as for every downgrade |
 
 ## 8. Order of implementation (TDD)
 

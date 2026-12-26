@@ -1,31 +1,17 @@
 # Atem runtime: one owner for every agent session and the Astation connection
 
-Status: **current design, implemented and released in Atem v0.8.0
-(2026-10-31)**. The host served atem-session r8 on the Astation link, and r9
-on a host with a device list. Since v0.9.0 (#128) it is r9 only: no host
-welcomes an r8 `hello` on the link (see
-[protocol/atem-session-v1.md](protocol/atem-session-v1.md), "No r8
-admission"). "Product decisions" are the approved rules; "Implementation
-status" says what was built and where it differs from the design text after
-it. The wire contract is [protocol/atem-session-v1.md](protocol/atem-session-v1.md)
-(overview: [protocol/README.md](protocol/README.md)); see also
-[shared-terminal.md](shared-terminal.md), [agent-chat-host.md](agent-chat-host.md)
-and [account-trust.md](account-trust.md).
+`atem runtime` is the one background process per profile. It holds the link to
+Astation and every agent session, and all other `atem` commands are its clients.
+Each session runs in a worker process of its own, which outlives the runtime.
 
-Hosting is described separately in [agent-hosting.md](agent-hosting.md):
-remote session creation from a profile and directed-work notifications; see
-[the host-work extension](protocol/atem-host-work-v1.md). A host with a
-pinned device list hosts, and a paired host's runtime never exits when idle;
-the private `runtime.toml` only says where agents may start (`folders`, which
-`atem pair` asks for once) and changes the built-in profiles. On a machine
-that isn't paired the on-demand lifetime below is unchanged.
+The wire contract for remote clients is
+[protocol/atem-session-v1.md](protocol/atem-session-v1.md) (overview:
+[protocol/README.md](protocol/README.md)). See also
+[shared-terminal.md](shared-terminal.md), [agent-chat-host.md](agent-chat-host.md),
+[account-trust.md](account-trust.md), and [agent-hosting.md](agent-hosting.md) for
+launches and work from other devices.
 
-## Product decisions
-
-Approved by the user and Astation (2026-10-15); where the text below
-disagrees, this section and "Implementation status" win. Device trust
-(enrollment, freshness, browser grants, recovery, relay confidentiality) was
-decided later: [account-trust.md](account-trust.md) and the contract's r9 appendix.
+## The rules
 
 - **One runtime per profile** (OS user and config directory) owns the
   Astation link, the session registry and cred agent access; every other
@@ -77,81 +63,32 @@ decided later: [account-trust.md](account-trust.md) and the contract's r9 append
   `atem unpair` commits a new host trust generation and ends remote access,
   keeping account data, keys and running agents.
 
-## Implementation status (built 2026-10-16, released in v0.8.0)
-
-Built as "Product decisions" says, not as the older text below where they
-differ:
+## The broker and its workers
 
 - **Broker and workers.** `atem runtime` is the broker; every session runs in
-  its own `atem worker` (agent PTY, canonical screen, Claude chat adapter,
+  its own `atem worker` (agent PTY, canonical screen, chat adapter,
   session log) that survives the broker. A new broker adopts a surviving
   worker only after its `hello` matches the record's session id and process
   generation and the OS start time of its pid; otherwise the session is
-  `interrupted` or `recovery_required`. The "agents end with the runtime" and
-  "sessions do not survive a runtime restart" statements below no longer
-  hold.
+  `interrupted` or `recovery_required`.
 - **One writer authority.** The broker grants input epochs; the worker drops
   a write whose epoch is older than its current one at the PTY write
   boundary. Local input revokes any remote lease first. A remote write also
   carries its lease's deadline (`not_after`, on CLOCK_MONOTONIC), and the
   worker drops it there once that has passed.
-- **Session host.** The broker runs atem-session (r6.2 when built; r8's rules are the inner protocol of r9 channels,
-  which are the only way in; `designs/protocol/atem-session-v1.md`) over a
-  `FileJournal` in `<config>/runtime/journal/`; the runtime's Astation link
-  gets no attachment and no principal, and every host refuses an r8 `hello`
-  on it. Terminal-v1 and chat-v1 are bound to session-v1
-  (bindings and leases); `agentInput`, `agentPrompt`, voice, `userCommand`,
-  terminal-v1 `control`/`list`, provider-name terminal ids and the agent list
-  are removed with no compatibility. A host without a pinned device list
-  serves no remote client until `atem pair` pins one; `atem status` and
-  runtime.log say why (since v0.9.0, #128: no r8 admission).
+- **Session host.** The broker runs atem-session
+  ([protocol/atem-session-v1.md](protocol/atem-session-v1.md)) over a
+  `FileJournal` in `<config>/runtime/journal/`. Terminal-v1 and chat-v1 are bound
+  to it (bindings and leases). Clients reach it only through r9 channels: the
+  Astation link itself gets no attachment and no principal. Several devices may
+  view a session at once. A host without a pinned device list serves no remote
+  client until `atem pair` pins one; `atem status` and runtime.log say why.
 - **Operations.** `atem pair` (a first pairing, or the verification of an
   existing one) and `atem cred unlock` run in the broker on its link, as
   described below; `atem unpair` tells a running runtime, which drops the
   link of a changed pairing.
 - **Session logs** are written by the worker when an agent that printed
   something ends (`<config>/logs/<session_id>/session.ansi`, `summary.md`).
-
-Deviations from the text below:
-
-- Remote viewers and controllers are not limited to "one viewer per session"
-  by the runtime: r9 has one attachment per channel, several devices at
-  once.
-- The shared atem-session host fixtures run against the real runtime through
-  an r9 channel (`tests/runtime_fixtures_binary.rs`); [protocol/README.md](protocol/README.md)
-  says where each set runs.
-
-## Problem
-
-Every `atem` process opens its own Astation connection with the machine's one
-identity (`atem_id` in `config.toml`). The relay keeps one socket per
-`(room, atem_id)` and closes the older one; a long-lived Atem reconnects at
-once. Observed on Genie: an Atem hosting Claude reconnected 0.5 s after
-`atem pair` authenticated, the relay closed the pair connection, and Astation
-cancelled the pending Touch ID approval, which is bound to that connection
-("Astation connection closed during device verification"). Two
-`atem agent launch` processes evict each other the same way, so Astation sees
-only one of them at a time.
-
-## Requirements
-
-From the user and Astation:
-
-- Several agents run at once on one machine and profile (Codex, Claude, and
-  several sessions of the same provider); Astation shows and addresses all of
-  them at the same time.
-- Each session has its own ID and process generation; the provider kind is
-  not a session ID. Commands, replies, status, terminal control and chat stay
-  scoped to the addressed session.
-- Pairing, device verification and credential operations never interrupt or
-  displace a running session, and never lose its process, conversation or
-  unfinished input.
-- Trust stays per device/profile: one `atem_id`, one pairing, one set of
-  device keys. A new identity per launch is not acceptable.
-- Coordination through the owner's connection over local IPC, not retry
-  delays. Astation keeps its connection-generation checks and owner approval;
-  an approval is never redirected to another socket and a verification is
-  never replayed.
 
 ## Architecture
 
@@ -181,24 +118,22 @@ atem pair / cred / list  ─┘  (same user)    └─ one authenticated Astatio
   another protocol version may restart a runtime that has no live sessions;
   with live sessions it refuses with "stop your sessions (`atem agent list`)
   or use the atem that started them".
-- The runtime owns what `App` owns today for Astation and agents: the Astation
-  connection (local or relay, re-authentication, encryption messages), the session registry (session-v1), every session's PTY (in its worker), canonical
-  screen and terminal-v1 sharing, the chat-v1 adapters and sessions, mark
-  tasks, voice requests and `AgentInput`/`AgentPrompt` routing (removed in atem-session r6; see designs/protocol/atem-session-v1.md: voice requests, `AgentInput`/`AgentPrompt`). It uses the key
-  agent for keys exactly as `App` does now.
+- The runtime owns the Astation connection (relay or, for pairing, local;
+  re-authentication, encryption messages), the session registry (session-v1),
+  every session's canonical screen and terminal-v1 sharing, chat-v1, and the tasks
+  and messages. It asks the cred agent for everything that needs a key.
 - Without a pairing the runtime runs local-only (sessions and frontends, no
-  Astation), as `atem agent launch` works without Astation today.
+  Astation).
 - Each session's tasks and each client's handler run isolated: a panic ends
   that session or client (recorded in `runtime.log` with the cause), not the
   runtime. If the runtime itself exits or crashes, its workers and their
-  agents keep running and the next runtime adopts them (see "Implementation
-  status"); a reboot ends them.
+  agents keep running and the next runtime adopts them; a reboot ends them.
 
 ### Sessions
 
 - `session_id` = `ses-` + 12 lowercase base32 characters, random. It is the
   agent registry id, the terminal-v1 `terminal_id` and the chat-v1 `agentId`.
-- One process per session; `generation` (a UUID) is kept on the wire as today.
+- One process per session; `generation` (a UUID) names it on the wire.
   Restarting an agent is `stop` then `launch` (a new session).
 - Attributes: provider (`claude`, `codex`), working directory, created-at,
   status (from chat-v1 where an adapter exists, else `Unknown`), local
@@ -312,10 +247,10 @@ other. `runtime.toml` never keeps it: a mistake there costs the new runtime
 only the entry it is in. `atem runtime restart` does the same on request,
 without the 60 s guard.
 
-`atem agent tag` and `atem message …` are not such clients: agents run them
-inside the runtime, so they only connect to the one that is running
-(`RuntimeClient::connect_existing`). They never start a runtime, never replace
-one of another build and fail with a message when none runs or its protocol
+`atem message …` is not such a client: agents run it
+inside the runtime, so it only connects to the one that is running
+(`RuntimeClient::connect_existing`). It never starts a runtime, never replaces
+one of another build and fails with a message when none runs or its protocol
 differs, so an agent can't restart the runtime in the middle of its own task.
 `atem cred get|run|list|default`, and on a host in a project a memory, skill or
 vault command that needs the default scope, which agents run too, can't go on
@@ -367,11 +302,9 @@ unlock` become runtime clients (starting it if needed). If the runtime can't be 
 protocol version with live sessions, these commands fail with a clear message;
 they never fall back to their own socket.
 
-The CLI is only the user interface. The operation code (today in
-`cli.rs::run_pair`, `pair_verify.rs`, `memory/unlock.rs`) moves to the runtime
-and writes through a UI trait (`print`, `ask`) instead of `println!` and
-`/dev/tty`; the CLI renders `print`, reads `ask` answers from `/dev/tty`, and
-exits with `done`. `unlock.rs`'s `AstationLink` abstraction is the model.
+The CLI is only the user interface. The operation runs in the runtime
+(`src/runtime/ops.rs`) and prints and asks through the CLI, which renders `print`,
+reads `ask` answers from `/dev/tty`, and exits with `done`.
 
 - **What runs side by side.** A pairing runs alone: an operation asked
   while it runs, or a pairing asked while another runs, is refused ("another
@@ -417,26 +350,16 @@ exits with `done`. `unlock.rs`'s `AstationLink` abstraction is the model.
      `atem unpair`, which closed the old connection with its viewers and
      chats.
   3. Local Astation (loopback): same as 1/2 over the local connection.
-  To confirm with Astation: (a) `verifyCommit` is accepted on a connection
-  that authenticated before the re-pair; (b) re-pairing does not send
-  `auth_required` over that connection (which would start re-authentication
-  mid-ceremony; an unchanged one keeps the link's r9 channels and their
-  leases, session-v1 R9.7a item 6); (c) whether loopback connections
-  are also replaced by `atem_id`.
 
-HTTP-only commands (`atem sync`, `memory`, `skill`, `vault`) are unchanged.
+`atem sync`, `memory`, `skill` and `vault` call the Station over HTTP themselves.
 
 ### Astation-visible changes
 
 Everything Astation sees of sessions is atem-session: the contract is
 [protocol/atem-session-v1.md](protocol/atem-session-v1.md), and
-[protocol/README.md](protocol/README.md) gives the overview. Since v0.8.2,
-Chisel/mark tasks arrive as tasks (`work_enqueue`) with a mark and an
-uploaded screenshot
-([protocol/atem-host-work-v1.md](protocol/atem-host-work-v1.md#6-attachments-and-mark));
-an old `markTaskAssignment` fails with "Chisel/mark requires work_enqueue
-with a mark payload and uploaded screenshot; upgrade the Astation/Chisel
-sender".
+[protocol/README.md](protocol/README.md) gives the overview. Chisel's mark
+tasks arrive as tasks (`work_enqueue`) with a mark and an uploaded screenshot
+([protocol/atem-host-work-v1.md](protocol/atem-host-work-v1.md#6-attachments-and-mark)).
 
 ## Failure handling
 
@@ -446,17 +369,13 @@ sender".
 | Agent process exits | Session shows exited (final screen kept 10 min); Astation gets `exited`, chat gets `unknown` |
 | Session or client handler panics | That session or client ends; cause in `runtime.log`; others continue |
 | Runtime crashes | Workers and agents keep running; frontends report it; the next command starts a new runtime, which adopts them (receipts executing at the crash become `outcome_unknown`) |
-| Astation disconnects / re-authenticates | Sessions unaffected; the runtime reconnects as `App` does today. An unchanged re-authentication keeps the link's r9 channels (session-v1 R9.7a item 6, as amended) |
+| Astation disconnects / re-authenticates | Sessions unaffected; the runtime reconnects. An unchanged re-authentication keeps the link's r9 channels (session-v1 R9.7a item 6, as amended) |
 | Connection replaced by another process (an older Atem binary) | Close code 4001, or two closes without a reason within 5 s of authenticating: notice naming the cause and no reconnect for 60 s, then backoff up to 10 min |
 | Connection lost during an Astation operation | Operation fails, no replay; sessions reconnect |
 | CLI gone during an operation | Operation fails (`verifyAbort` for verification) |
 | Second Astation operation while one runs | Refused |
 | Two runtimes started at once | The `flock` loser exits; clients connect to the winner |
 | Runtime unreachable for pair/cred | The command fails; it never opens its own socket |
-
-Older Atem binaries on the same machine still open their own connections and
-can still displace the runtime's (or be displaced); the docs say to upgrade
-every atem on a machine together.
 
 ## Security
 

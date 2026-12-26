@@ -1,9 +1,11 @@
-# Atem Memory — shared memory and skills for AI coding agents
+# Atem Memory: shared memory and skills for coding agents
 
-Status: built. **Not implemented:** Phases 2–4 ("Phasing") and the two
-"Future" sections.
-Spans two repos: **Atem** (CLI, local store, adapters, sync client) and
-**Astation** (relay-server `/api/memory`, `/api/skills`).
+Facts and skills that one agent saves reach the other agents of the account, on this
+machine and on others. Atem has the commands, the local store, the files agents
+read and the sync; the Station keeps the encrypted rows (`/api/memory`,
+`/api/skills`).
+
+**Not implemented:** phases 2 to 4 of "Phasing", and the two "Future" sections.
 
 The scope of a fact and a skill, its fields on the wire, which hosts are sent
 it, where a host applies it and the flags that give it are the contract
@@ -29,13 +31,8 @@ Machines may be anywhere on the Internet. They need no public IP, no SSH or
 shared LAN, and no overlap in when they're online. They sync through the
 relay-server, and each keeps a local copy so it works offline.
 
-[Agent hosting](agent-hosting.md) adds directed work: an explicit work
-request, which the receiving runtime queues for an authorized agent. Ordinary memory
-adds, sync and managed-block updates do not start agent turns. Local offline
-memory must be published before another machine is notified to act on it.
-The receiving side (directed work) was released in Atem v0.8.2. **Not implemented:** an Atem-side sender and
-Station's publication and replay, so nothing in Atem Memory notifies another
-machine yet.
+Memory never starts an agent's turn: work for an agent is a message or a task
+([messages-and-tasks.md](messages-and-tasks.md)).
 
 ## Non-goals
 

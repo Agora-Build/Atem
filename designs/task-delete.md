@@ -1,25 +1,20 @@
 # Delete a task: stop, and a rollback task the agent runs
 
-Status: owner decisions 2026-12-15. The wire (`work_interrupt`'s
-`rollback`, feature `host.interrupt_rollback`) and the rollback wording are
-**owner decision 2026-12-15, agreed with Astation, #120 7808168877**
-(readings 1 to 5; reading 4's refusal texts made contract at Astation's
-ask, §3). Built on branch
-`feat/interrupt-rollback`. Replaces the design agreed in #120 7689759379
-(withdrawn, §6) and the two-call composition #263 first proposed.
-
-**The owner's decisions (2026-12-15):**
+What the app's Delete does to a task: it cancels one that hasn't started, or stops
+one that runs, and can then have the agent undo the work. The wire is
+`work_interrupt`'s optional `rollback`
+([protocol/atem-host-work-v1.md](protocol/atem-host-work-v1.md) §11.2, feature
+`host.interrupt_rollback`).
 
 - **The agent does any rollback; Atem never does.** Atem only delivers the
   stop and the rollback instruction to the agent. It takes no checkpoint and
   touches no file.
-- **A single request from the phone,** whose option the user chooses: stop,
-  or stop and roll back.
+- **It is one request,** whose option the user chooses: stop, or stop and roll
+  back.
 
-Related designs: task-results.md (a task completes at its turn's end,
-#257); offline-tasks.md (the same ops as envelopes while the host is
-offline: the `interrupt` envelope's `rollback` has this request's shape);
-protocol/atem-host-work-v1.md §11.2 (`work_interrupt`).
+Related: [task-results.md](task-results.md) (a task completes at its turn's end)
+and [offline-tasks.md](offline-tasks.md) (the same request by mail, while the host
+is offline).
 
 ## 1. What a client sends
 
@@ -168,7 +163,7 @@ nothing happens, no Esc either. The client core never sends it there.
   its sender holding `interrupt`, or the owner.
 - **Offline.** While the host is offline, the same request travels as an
   `interrupt` envelope with the same optional `rollback: {task_id}`
-  (offline-tasks.md §1.5, on its own branch).
+  (offline-tasks.md §1.5).
 
 ## 5. What Astation does
 
@@ -187,14 +182,3 @@ nothing happens, no Esc either. The client core never sends it there.
   unstarted task Delete (`work_cancel`). It asks `work_query` of the
   rollback id, since the answer doesn't say whether an undo was queued,
   and offers the stop alone on a `rollback task refused: ` detail (§3).
-
-## 6. Withdrawn
-
-- **The checkpoint and rollback design:** `work_delete`, the feature
-  `host.work_rollback`, the checkpoint store (a private store of workspace
-  snapshots taken before each task prompt), the refusal rules for other
-  changes, and its sections 1 to 10, as agreed with Astation in #120
-  7689759379. It stays in git history: PR #246, commit 13dcd14f.
-- **The two-call composition** (#263: `work_interrupt` then a client-written
-  rollback task with `work_enqueue`): replaced by the single request for
-  running and done tasks. `work_cancel` stays for tasks not started.

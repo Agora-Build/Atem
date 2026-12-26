@@ -1,15 +1,13 @@
 # Agent sign-in modes and models
 
-**Status: being implemented** (owner decision, Astation #327, 2026-12-12).
-The runtime serves §1 to §5, apart from §4's sign-in of a session that turns
-out signed out and its restart with `--resume` (not implemented). The
-`credentials` mode is built for Claude Code (#236 item 5) and for Codex
-(owner decision 2026-12-20, #236 7903606597; Atem's check report, #236
-7904065698); its contract and Atem's readings:
-[e2e-encryption.md](e2e-encryption.md) "The `credentials` launch mode".
-Extends [agent-hosting.md](agent-hosting.md) §2 and §5,
+How an agent signs in to its provider, and which model it runs. It extends
+[agent-hosting.md](agent-hosting.md) §2 and §5,
 [host-work v1](protocol/atem-host-work-v1.md) and
-[session v1](protocol/atem-session-v1.md).
+[session v1](protocol/atem-session-v1.md). The `credentials` mode's contract is
+in [e2e-encryption.md](e2e-encryption.md), "The `credentials` launch mode".
+
+**Not implemented:** the sign-in of a session that turns out signed out, and its
+restart with `--resume` (§4).
 
 A launched agent authenticates to its provider in exactly one way, which
 the person launching chooses from what the profile approves. Nothing falls
@@ -19,7 +17,7 @@ per profile, a list a launch may pick from, and a switch after launch.
 
 | Mode | Where authentication comes from |
 |---|---|
-| `env` | The profile's environment: `env_file`, then the runtime's own environment, as before this design |
+| `env` | The profile's environment: `env_file`, then the runtime's own environment |
 | `oauth` | The provider CLI's own browser sign-in on the host: for Claude a Claude subscription, an Anthropic Console account or SSO; for Codex a ChatGPT sign-in. If it is signed out, the sign-in link goes to Astation |
 | `none` | Atem doesn't handle sign-in. The agent runs Claude or Codex exactly as the host has it set up: an existing login, Bedrock, Vertex AI, Microsoft Foundry, or a key in the CLI's own settings. The person running the host takes care of it |
 | `credentials` | The account's provider key from Atem Credentials (the session's scopes in order: its repo, its project, this host, then `global`): Claude Code's Anthropic credential, Codex's OpenAI key (`OPENAI_API_KEY`). It goes through a per-session key proxy on the host: the agent never holds it |
@@ -28,7 +26,7 @@ per profile, a list a launch may pick from, and a switch after launch.
 
 | Field | Rule |
 |---|---|
-| `auth` | Optional list of 1–4 distinct modes from `env`, `oauth`, `none` and `credentials`. The first is the default. A `codex` profile listing `credentials` whose `args` pass an argument that mode refuses (§2, `codex_args`) is skipped, the problem naming it. Absent: the same as `["none"]`, which is the behavior from before this design |
+| `auth` | Optional list of 1–4 distinct modes from `env`, `oauth`, `none` and `credentials`. The first is the default. A `codex` profile listing `credentials` whose `args` pass an argument that mode refuses (§2, `codex_args`) is skipped, the problem naming it. Absent: the same as `["none"]` |
 | `model` | Optional model name, the default at launch. Must be in `models` when `models` is set |
 | `models` | Optional list of 1–32 distinct model names a launch may pick and a session may switch to. With `model` set and `models` absent, the list is `[model]` |
 
@@ -37,8 +35,7 @@ With `model` or `models` set, `args` may not choose a model itself:
 `--model`, `--model=…`, and for Codex `-m` and `-m…`, are refused, and so
 are they in the arguments the agent gets first from its environment
 (`CLAUDE_CLI_ARGS`, `CODEX_CLI_ARGS`, when the profile approves them: the
-environment is refused when it is built, at a launch and by `atem runtime
-check`, naming the variable). Other arguments can still choose a model, and
+environment is refused when it is built, at a launch, naming the variable). Other arguments can still choose a model, and
 Atem doesn't look inside them: Codex's `-c model=…` (or a `model` in its
 `config.toml`). The descriptor's `model` is then what Atem asked for, not
 what runs.
