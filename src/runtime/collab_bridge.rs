@@ -267,6 +267,8 @@ impl HostBridge {
             }
         };
         tx.commit()?;
+        // What an earlier turn's reply still published isn't this one's.
+        self.work.context_jobs.remove(&row.result_id);
         Ok(row)
     }
 
@@ -416,9 +418,9 @@ impl HostBridge {
     }
 
     /// The one delivery a return grant permits: the submitted reply, queued
-    /// as data into the originating session (spec section 10). Deliveries
-    /// count against no limit; no room among the unfinished tasks only delays
-    /// one. A reply that can't be carried (checked when it was submitted and
+    /// as data into the originating session (spec section 10), for 24 h of its
+    /// own. Deliveries count against no limit; no room among the unfinished
+    /// tasks only delays one. A reply that can't be carried (checked when it was submitted and
     /// published, so this shouldn't happen) uses up the grant, with a
     /// runtime.log line. Whether it used up the grant.
     fn collab_deliver(&self, grant: &ReturnGrant, row: &ResultRow) -> Result<bool> {
@@ -426,7 +428,7 @@ impl HostBridge {
         let task = results::delivery_task(
             &grant.workflow_id,
             &grant.origin.target,
-            grant.expires_at,
+            host_now().wall_ms.saturating_add(hw::MAX_LIFETIME_MS),
             &row.reply.text,
             row.reply.context.clone(),
         )?;
@@ -530,7 +532,7 @@ impl HostBridge {
     }
 
     /// The return grants (spec section 10) due for a look (`grant_dues`: a
-    /// write to their task, a new grant, a deadline),
+    /// write to their task, a new grant, a delivery there was no room for),
     /// through an index, at most `GRANTS_PER_PASS` a pass: a pass where
     /// nothing happened reads none. With `full` (what a grant's liveness
     /// depends on changed: `work_inputs`), every open grant is due at once
@@ -585,10 +587,10 @@ impl HostBridge {
     /// One grant's look (`collab_result_pass`); when it is next due (none:
     /// only a write to its task makes it due again). An open grant permits
     /// the one delivery of its task's answer, once the task is Completed
-    /// (designs/messages-and-tasks.md §8). It ends without one when it ran
-    /// out, when its task finished with none, and when the session that sent
-    /// the task is gone: the task goes on, and its answer is kept, readable
-    /// with `atem message status`.
+    /// (designs/messages-and-tasks.md §8), however long a person took to
+    /// decide it. It ends without one when its task finished with none, and
+    /// when the session that sent the task is gone: the task goes on, and its
+    /// answer is kept, readable with `atem message status`.
     fn collab_grant_step(
         &self,
         task_id: &str,
@@ -600,9 +602,9 @@ impl HostBridge {
         else {
             return Ok(None);
         };
-        if now < grant.expires_at && self.collab_origin_live(&grant.origin, sessions) {
+        if self.collab_origin_live(&grant.origin, sessions) {
             if !task.state.finished() {
-                return Ok(Some(grant.expires_at));
+                return Ok(None);
             }
             let answer = results::load(&store.db, task_id)?.filter(|row| {
                 task.state.status == Status::Completed
@@ -922,7 +924,6 @@ impl HostBridge {
                         task_id: sent.task_id.clone(),
                         workflow_id: sent.workflow_id.clone(),
                         origin: origin.clone(),
-                        expires_at: sent.expires_at,
                     },
                 )?;
             }
@@ -1060,14 +1061,20 @@ impl HostBridge {
         collab::view(store, &id, &host.atem_device_id, scope)
     }
 
-    /// `atem message cancel` (designs/messages-and-tasks.md §9, §10): inside a
-    /// session (`caller`), an item it sent; from the owner's terminal, any
-    /// item this host sent or runs. Under the host's current authority with
-    /// the store readable, as a reply (`collab_store_ready`). A task here is
-    /// stopped ([`HostBridge::stop_task`]), `by owner` when the terminal
-    /// didn't send it; one on another host gets a sealed cancel
-    /// ([`HostBridge::cancel_sent`]). The item as it is then.
-    pub fn collab_cancel(&mut self, caller: Option<&SessionId>, id: &str) -> Result<ItemView> {
+    /// `atem message cancel`, `resume` and `done` (designs/messages-and-
+    /// tasks.md §9, §10): inside a session (`caller`), an item it sent; from
+    /// the owner's terminal, any item this host sent or runs. Under the host's
+    /// current authority with the store readable, as a reply
+    /// (`collab_store_ready`). A task here is decided at once
+    /// ([`HostBridge::decide_task`]), a cancel `by owner` when the terminal
+    /// didn't send it; for one on another host the decision is sent
+    /// ([`HostBridge::decide_sent`]). The item as it is then.
+    pub fn collab_decide(
+        &mut self,
+        caller: Option<&SessionId>,
+        id: &str,
+        decision: Decision,
+    ) -> Result<ItemView> {
         self.collab_store_ready()?;
         let caller = caller.map(SessionId::as_str);
         let store = self.work.store.as_ref().unwrap();
@@ -1078,7 +1085,7 @@ impl HostBridge {
             .is_some_and(|row| row.sent.sender_session() == caller);
         if caller.is_some() && !sender {
             bail!(
-                "item {id} wasn't sent by this session; only the session that sent it (or the owner, outside any session) cancels it"
+                "item {id} wasn't sent by this session; only the session that sent it (or the owner, outside any session) decides it"
             );
         }
         let task = store.work(&id)?;
@@ -1087,23 +1094,39 @@ impl HostBridge {
             (None, Some(row)) => row.state.as_ref(),
             (None, None) => None,
         };
-        match state {
+        let state = match state {
             Some(state) if state.finished() => bail!("item {id} is {state}"),
-            Some(_) => {}
+            Some(state) => state.to_string(),
             None => bail!("not found: {id}"),
-        }
-        if let Some(mut task) = task {
-            let reason = match sender {
+        };
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let decided = if let Some(mut task) = task {
+            let by = match sender {
                 true => Reason::BySender,
                 false => Reason::ByOwner,
             };
-            if let Err(error) = self.stop_task(&mut task, reason) {
-                // As a pass's failed write: hosting stops until a restart.
-                self.work_fail();
-                return Err(error);
+            match self.decide_task(&mut task, decision, by, &request_id) {
+                Ok(decided) => decided,
+                Err(error) => {
+                    // As a pass's failed write: hosting stops until a restart.
+                    self.work_fail();
+                    return Err(error);
+                }
             }
-        } else if let Some(row) = &row {
-            self.cancel_sent(row)?;
+        } else {
+            match row {
+                Some(row) if !self.decide_sent(&row, decision, &request_id)? => Decided::NotPaused,
+                _ => Decided::Taken(None),
+            }
+        };
+        match decided {
+            Decided::Taken(_) => {}
+            Decided::NotPaused => bail!(
+                "item {id} is {state}; only a task that is Paused with its turn over is resumed or done"
+            ),
+            Decided::NotYet => bail!(
+                "item {id} can't be decided yet (its reply is being published, or this host's task queue is full); retry in a moment"
+            ),
         }
         let me = self.work_host().atem_device_id;
         collab::view(self.work.store.as_ref().unwrap(), &id, &me, caller)

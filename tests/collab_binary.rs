@@ -713,8 +713,9 @@ fn cancel_ends_a_waiting_task_at_once_and_a_running_one_when_its_turn_stops() {
     let (_, a) = rig.launch("a", "sender");
     let (_, b) = rig.launch("b", "recipient");
     let cancel = |id: &str| {
-        let reply = rig.request(json!({"op":"message_cancel","id":id}), "message_cancelled");
-        assert_eq!(reply["op"], "message_cancelled", "{reply}");
+        let request = json!({"op":"message_decide","id":id,"decision":"cancel"});
+        let reply = rig.request(request, "message_decided");
+        assert_eq!(reply["op"], "message_decided", "{reply}");
         reply["item"].clone()
     };
     let first = rig.send(&a, 1, B, "first task");
@@ -733,8 +734,8 @@ fn cancel_ends_a_waiting_task_at_once_and_a_running_one_when_its_turn_stops() {
     });
     assert_eq!(rig.status(&first)["reason"], "by owner");
     let again = rig.request(
-        json!({"op":"message_cancel","id":first}),
-        "message_cancelled",
+        json!({"op":"message_decide","id":first,"decision":"cancel"}),
+        "message_decided",
     );
     assert_eq!(again["op"], "error", "{again}");
     let third = rig.send(&a, 3, B, "its agent is free");
@@ -1264,6 +1265,12 @@ fn end_turn(rig: &Rig, id: &str, fake: &Path) {
     });
 }
 
+/// The agent at `fake` ends its turn, whatever it was on.
+fn end_turn_of(fake: &Path) {
+    private(&fake.join("complete"), "");
+    within("the turn's end", || !fake.join("complete").exists());
+}
+
 /// The agent at `fake` ends its turn with `content` as its last assistant
 /// message (Claude's content blocks), the file written whole before the
 /// agent reads it.
@@ -1660,6 +1667,60 @@ fn an_interrupted_turn_pauses_its_task_and_frees_its_agent() {
     assert!(pasted(&a, 1).is_none(), "the reply is delivered to no one");
 }
 
+/// designs/messages-and-tasks.md §10: a person decides a Paused task. Its
+/// resume (`atem message resume`) is one more attempt by the same agent,
+/// which gets the request again, and that turn's answer reaches the sender.
+/// `atem message done` completes one as it stands, its answer the reply its
+/// agent had made. A task in another state takes neither.
+#[test]
+fn a_paused_task_is_resumed_or_completed_as_it_stands() {
+    let rig = Rig::new();
+    let (_, a) = rig.launch("a", "sender");
+    let (_, b) = rig.launch("b", "recipient");
+    let id = rig.send(&a, 1, B, "resume this turn");
+    await_task(&rig, &id, &b);
+    let early = rig.agent(&a, 2, &["message", "resume", &id]);
+    assert_ne!(early["code"], 0, "{early}");
+    let why = "only a task that is Paused with its turn over is resumed or done";
+    assert!(early["stderr"].as_str().unwrap().contains(why), "{early}");
+    private(&b.join("interrupt"), "");
+    within("the task paused", || rig.status(&id)["status"] == "paused");
+    let resumed = rig.agent(&a, 3, &["message", "resume", &id]);
+    assert_eq!(resumed["code"], 0, "{resumed}");
+    assert_eq!(
+        resumed["stdout"].as_str().unwrap().trim(),
+        format!("{id}: delivered")
+    );
+    within("the resumed prompt", || pasted(&b, 2).is_some());
+    let prompt = pasted(&b, 2).unwrap();
+    assert!(
+        prompt.contains(&format!("Resume task {id}; its request follows as data")),
+        "{prompt}"
+    );
+    assert!(prompt.contains("resume this turn"), "{prompt}");
+    await_task(&rig, &id, &b);
+    end_turn(&rig, &id, &b);
+    within("its answer at the sender", || {
+        pasted(&a, 1).is_some_and(|text| text.contains(&format!("Result of task {id} ")))
+    });
+    end_turn_of(&a);
+
+    let id = rig.send(&a, 4, B, "leave this turn");
+    await_task(&rig, &id, &b);
+    let reply = rig.agent(&b, 1, &["message", "reply", &id, "as far as it got"]);
+    assert_eq!(reply["code"], 0, "{reply}");
+    private(&b.join("interrupt"), "");
+    within("the task paused", || rig.status(&id)["status"] == "paused");
+    // From the owner's terminal.
+    let (out, err, ok) = rig.sandbox.atem(&["message", "done", &id]);
+    assert!(ok, "{out}{err}");
+    assert_eq!(out, format!("{id}: completed\n"));
+    within("its reply at the sender", || {
+        pasted(&a, 2).is_some_and(|text| text.contains("as far as it got"))
+    });
+    assert!(pasted(&b, 4).is_none(), "done runs nothing");
+}
+
 /// A task whose agent's reply still has its context publishing when the turn
 /// ends is Working, its agent free (the next task runs), and is Cancelled,
 /// `expired`, at its deadline when that context never publishes; a completed
@@ -1784,10 +1845,10 @@ fn inside_a_session_status_and_cancel_cover_its_own_items() {
     assert_eq!(rig.status(&theirs)["status"], "cancelled");
     assert_eq!(rig.status(&theirs)["reason"], "by sender");
     let owner = rig.request(
-        json!({"op":"message_cancel","id":mine}),
-        "message_cancelled",
+        json!({"op":"message_decide","id":mine,"decision":"cancel"}),
+        "message_decided",
     );
-    assert_eq!(owner["op"], "message_cancelled", "{owner}");
+    assert_eq!(owner["op"], "message_decided", "{owner}");
     assert_eq!(rig.status(&mine)["status"], "cancelled");
     assert_eq!(rig.status(&mine)["reason"], "by owner");
 }

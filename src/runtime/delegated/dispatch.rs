@@ -207,8 +207,7 @@ impl HostBridge {
             return self.give(r, Reason::NotAccepted);
         };
         // One `BEGIN IMMEDIATE` transaction: the task still waits, and its
-        // attempt (no earlier one live, none started); committed before the
-        // submit.
+        // attempt (no earlier one live); committed before the submit.
         let attempt = {
             let store = self.work.store.as_ref().unwrap();
             let tx = store.immediate()?;
@@ -218,7 +217,7 @@ impl HostBridge {
             let made = store.new_attempt(&tx, &mut fresh);
             let attempt = match made {
                 Ok(attempt) => attempt,
-                // Refused (it started, one is live, it ended): nothing made.
+                // Refused (one is live, it no longer waits): nothing made.
                 Err(e) if e.is::<crate::runtime::delegated::attempts::AttemptRefused>() => {
                     *r = fresh;
                     return Ok(());

@@ -3775,7 +3775,7 @@ final class ConformanceTests: XCTestCase {
         check("framing: rendered prompts byte for byte, tags from their bits (vectors only)") {
             let tag = s(framing["tag"])
             let bits = tagBitsOf(tag)
-            try eq(framingPrompts.count, 9)
+            try eq(framingPrompts.count, 10)
             for p in framingPrompts {
                 let name = s(p["name"])
                 let rendered = try framingRenderForVectors(inputJson: js(p["input"]!), tagBits: bits)
@@ -4182,7 +4182,7 @@ final class ConformanceTests: XCTestCase {
         // hostWorkRollbackRefusalTexts' after its prefix.
         check("host work: rollback refusals") {
             let refusals = a(requests["rollback_refusals"]).map(o)
-            try eq(refusals.count, 10)
+            try eq(refusals.count, 9)
             for c in refusals {
                 try eq(hostWorkRollbackRefused(detail: s(c["detail"])), c["rollback_refused"] as! Bool, s(c["name"]))
             }
@@ -4192,7 +4192,6 @@ final class ConformanceTests: XCTestCase {
             }
             try eq(detail("rollback_of_a_rollback"), texts.prefix + texts.rollbackOfARollback, "rollback_of_a_rollback")
             try eq(detail("already_rolled_back"), texts.prefix + texts.alreadyRolledBack, "already_rolled_back")
-            try eq(detail("hosting_paused"), texts.prefix + texts.hostingPaused, "hosting_paused")
         }
 
         // Items of v0.20.0 (designs/messages-and-tasks.md) over

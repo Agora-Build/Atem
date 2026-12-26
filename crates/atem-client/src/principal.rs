@@ -126,8 +126,6 @@ pub enum Need {
     /// (§R9.6, services included; a browser never revokes: it holds a
     /// grant, it isn't a member).
     RevokeGrant,
-    /// Read the host-sender setting as a native manager at the current head.
-    HostSendersStatus,
     /// `host_enc_key_get` and `host_enc_key_new` (delegated host work,
     /// II.4.1, and the routine rotation agreed with Astation on 2026-11-23,
     /// feature `host.senders`): a `native` member; the host also checks
@@ -181,7 +179,6 @@ impl Need {
             }),
             ("session", "approval_seen") => Need::Seen,
             ("session", "revoke_grant") => Need::RevokeGrant,
-            ("session", crate::session::host_senders_status::REQUEST) => Need::HostSendersStatus,
             ("session", "host_enc_key_get" | "host_enc_key_new") => Need::HostEncKey,
             (
                 "session",
@@ -212,7 +209,8 @@ impl Need {
             // checks `interrupt` for `work_interrupt`.
             (
                 "session",
-                "work_enqueue" | "work_query" | "reply_query" | "work_cancel" | "work_interrupt",
+                "work_enqueue" | "work_query" | "reply_query" | "work_cancel" | "work_interrupt"
+                | "work_resume" | "work_done",
             ) => Need::Op(Op::Notify),
             ("session", "message_publish" | "message_query" | "attachment_put") => {
                 Need::Op(Op::Message)
@@ -806,7 +804,7 @@ impl Authority {
         match (&self.scope, need) {
             (_, Need::Control) => control,
             (_, Need::RevokeGrant) => self.client_kind != ClientKind::Browser && control,
-            (_, Need::HostEncKey | Need::HostSendersStatus | Need::Unlock | Need::Keys) => {
+            (_, Need::HostEncKey | Need::Unlock | Need::Keys) => {
                 self.client_kind == ClientKind::Native
             }
             (None, Need::Seen) => control,

@@ -118,7 +118,7 @@ fn a_send_to_another_host_commits_its_sealed_envelope_before_any_put() {
             .db
             .query_row(
                 "SELECT i.status, o.bytes FROM outbox i JOIN item_envelopes e ON e.task_id=i.id
-                JOIN mail_outbox o ON o.n=e.outbox_n WHERE i.id=?1 AND NOT e.cancel",
+                JOIN mail_outbox o ON o.n=e.outbox_n WHERE i.id=?1 AND e.decision IS NULL",
                 [&id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )

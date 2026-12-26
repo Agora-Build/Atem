@@ -17,10 +17,13 @@
 //!   dispatch finds (`target.rs`); not taken, a Cancelled one with the
 //!   reason. With no room among the unfinished tasks (§13) it waits in the
 //!   inbox, holding no start.
-//! - **A cancel** (§9): stops its sender's own task admitted in its current
-//!   membership epoch (`Store::stop_task`); one whose task isn't here yet is
-//!   kept as an early stop (ruling R38); any other changes nothing. It has
-//!   no receipt of its own: its item's goes again.
+//! - **A decision** (§9; [`decisions`]): a cancel, a Resume or a Done of its
+//!   sender's own task admitted in its current membership epoch
+//!   (`Store::decide`, under the envelope's own id). A cancel whose task isn't
+//!   here yet is kept as an early stop (ruling R38); a Resume or a Done that
+//!   can't hold yet waits in the inbox, holding no start, until its envelope
+//!   expires; any other changes nothing. None has a receipt of its own: its
+//!   item's goes again.
 //! - **Receipts** (§7): the write of a host sender's task's status owes one
 //!   ([`admit`]). Each pass, once the dispatch has looked at the tasks, the
 //!   status as it is then is sealed to the sender's current `host_enc_key`
@@ -31,6 +34,7 @@
 //!   under its own id.
 use super::*;
 use crate::runtime::delegated::admit::{self, InboxRow, Mail};
+use crate::runtime::delegated::decisions::{Decided, Decision};
 use crate::runtime::delegated::effects::Followup;
 use crate::runtime::delegated::host_senders::{host_sender_permits, host_standing};
 use crate::runtime::delegated::outbox::{self, Policy};
@@ -357,7 +361,7 @@ impl HostBridge {
             let tx = store.immediate()?;
             match failure {
                 Failed::Row(row, _) => {
-                    if !matches!(row.mail, Some(Mail::Cancel { .. })) {
+                    if !matches!(row.mail, Some(Mail::Decision { .. })) {
                         let (sender, id) = (&row.sender_host, &row.object_id);
                         signing.cancelled(&tx, sender, id, Reason::NotAccepted)?;
                     }
@@ -399,8 +403,9 @@ impl HostBridge {
             Some(Mail::Request { task, from_session }) => {
                 self.admit_request(&tx, store, signing, row, task, from_session.as_deref())?
             }
-            Some(Mail::Cancel { id }) => {
-                self.admit_cancel(&tx, store, signing, row, id, &mut followups)?
+            Some(Mail::Decision { decision, id }) => {
+                let row = (row, *decision, id.as_str());
+                admit_decision(&tx, store, signing, row, &mut followups)?
             }
             // Its bytes no longer read: refused and reported (review L2).
             None => {
@@ -577,38 +582,40 @@ impl HostBridge {
         store.enqueue(&record)?;
         Ok(true)
     }
+}
 
-    /// A host sender's cancel of `task_id` (the module docs), decided in
-    /// `tx`; false while it waits in the inbox (its sender's early stops
-    /// full, ruling R38).
-    fn admit_cancel(
-        &self,
-        tx: &Transaction,
-        store: &Store,
-        signing: &Signing,
-        row: &InboxRow,
-        task_id: &str,
-        followups: &mut Vec<Followup>,
-    ) -> anyhow::Result<bool> {
-        let sender = row.sender_host.as_str();
-        // Its sender's membership epoch now, when it may still cancel: a
-        // current host that signed in it.
-        let epoch =
-            host_standing(&signing.list, sender, None).filter(|epoch| row.signed_seq >= *epoch);
-        let Some(mut task) = store.work(task_id)? else {
-            let live = row.expires_at > signing.now_d || signing.anchored;
-            return match epoch.filter(|_| live) {
-                Some(epoch) => admit::keep_stop(tx, row, task_id, epoch),
-                None => Ok(true),
-            };
+/// A host sender's `decision` about the task `task_id` (the module docs), in
+/// the inbox row `row`, decided in `tx`; false while it waits in the inbox.
+fn admit_decision(
+    tx: &Transaction,
+    store: &Store,
+    signing: &Signing,
+    (row, decision, task_id): (&InboxRow, Decision, &str),
+    followups: &mut Vec<Followup>,
+) -> anyhow::Result<bool> {
+    let sender = row.sender_host.as_str();
+    // Its sender's membership epoch now, when it may still decide: a current
+    // host that signed in it.
+    let epoch = host_standing(&signing.list, sender, None).filter(|epoch| row.signed_seq >= *epoch);
+    let live = row.expires_at > signing.now_d || signing.anchored;
+    let Some(mut task) = store.work(task_id)? else {
+        return match epoch.filter(|_| live && decision == Decision::Cancel) {
+            Some(epoch) => admit::keep_stop(tx, row, task_id, epoch),
+            None => Ok(true),
         };
-        if let Some((host_id, admitted)) = task.delegated.host_admitted()
-            && host_id == sender
-            && epoch == Some(admitted)
-        {
-            followups.extend(store.stop_task(tx, &mut task, Reason::BySender)?);
+    };
+    if let Some((host_id, admitted)) = task.delegated.host_admitted()
+        && host_id == sender
+        && epoch == Some(admitted)
+        && (live || decision == Decision::Cancel)
+    {
+        let (by, now) = (Reason::BySender, signing.now_d);
+        match store.decide(tx, &mut task, decision, by, &row.object_id, now)? {
+            Decided::Taken(followup) => followups.extend(followup),
+            Decided::NotPaused => {}
+            Decided::NotYet => return Ok(false),
         }
-        admit::owe_again(tx, sender, task_id)?;
-        Ok(true)
     }
+    admit::owe_again(tx, sender, task_id)?;
+    Ok(true)
 }

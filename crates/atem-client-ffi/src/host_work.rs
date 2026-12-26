@@ -114,7 +114,7 @@ pub fn host_work_request_available(message_json: String, features: Vec<String>) 
 record! {
     /// The contract texts of a `work_interrupt` refused for its `rollback`
     /// part (host-work-v1 §11.2; agreed with Astation, #120 7808168877):
-    /// every such refusal's `detail` is `prefix` then why, one of the three
+    /// every such refusal's `detail` is `prefix` then why, one of the two
     /// reasons below or the rollback task's own check's detail (else its
     /// code: `rollback task refused: forbidden`).
     pub struct RollbackRefusalTexts {
@@ -124,8 +124,6 @@ record! {
         pub rollback_of_a_rollback: String,
         /// `the task already has a rollback task` (`forbidden`).
         pub already_rolled_back: String,
-        /// `hosting is paused` (`busy`).
-        pub hosting_paused: String,
     }
 }
 
@@ -138,7 +136,6 @@ pub fn host_work_rollback_refusal_texts() -> RollbackRefusalTexts {
         prefix: hw::ROLLBACK_REFUSED_PREFIX.into(),
         rollback_of_a_rollback: hw::ROLLBACK_OF_A_ROLLBACK.into(),
         already_rolled_back: hw::ALREADY_ROLLED_BACK.into(),
-        hosting_paused: hw::ROLLBACK_HOSTING_PAUSED.into(),
     }
 }
 

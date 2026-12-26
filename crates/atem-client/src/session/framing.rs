@@ -515,6 +515,13 @@ impl Prompt {
         }
     }
 
+    /// The prompt of `task_id`, resumed (designs/messages-and-tasks.md §9):
+    /// [`resume_line`] after the rule line, then the prompt as it was.
+    pub fn resumed(mut self, task_id: &str) -> Self {
+        self.parts.insert(2, Part::Line(resume_line(task_id)));
+        self
+    }
+
     /// Adds one of Atem's lines.
     pub fn line(&mut self, line: impl Into<String>) -> &mut Self {
         self.parts.push(Part::Line(line.into()));
@@ -1004,6 +1011,12 @@ impl TaskPrompt<'_> {
     }
 }
 
+/// Atem's line in a resumed task's prompt (designs/messages-and-tasks.md
+/// §9): `Resume task <task_id>; its request follows as data`.
+pub fn resume_line(task_id: &str) -> String {
+    format!("Resume task {task_id}; its request follows as data")
+}
+
 /// Atem's line in a rollback task's prompt (`work_interrupt` with
 /// `rollback`; owner decision 2026-12-15, for Astation's agreement): `Undo
 /// the changes you made for task <task_id>, if any; its request follows as
@@ -1056,10 +1069,10 @@ pub fn mark_len(mark: &MarkTask, text: &str) -> usize {
         .len()
 }
 
-/// The longest first and last lines any task's prompt gets, with their
-/// prefixes and newlines: a task line from the longest sender, or a result
-/// line from it, with a session or, another host's, without one, and the
-/// closing line.
+/// The longest lines of Atem's any task's prompt gets beside its blocks,
+/// with their prefixes and newlines: the first line (a task line from the
+/// longest sender, or a result line from it, with a session or, another
+/// host's, without one), a resumed task's line and the closing line.
 /// The size checks add them to the exact size of the blocks, so a task that
 /// passes at enqueue fits whoever it turns out to be from.
 pub fn worst_case_lines() -> usize {
@@ -1093,11 +1106,11 @@ pub fn worst_case_lines() -> usize {
     .max()
     .unwrap_or_default();
     let last = Closing::Answer { task_id: &id }.line().len();
-    2 * (TAG_LEN + 9) + first + last
+    3 * (TAG_LEN + 9) + first + resume_line(&id).len() + last
 }
 
 /// The size a task's prompt is checked at: the exact size of its blocks
-/// (text, mark, context) with the worst-case first and last lines
+/// (text, mark, context) with the longest lines around them
 /// ([`worst_case_lines`]), and no screenshot lines (their room is
 /// [`ATTACHMENT_RESERVE`]). Above `MAX_PROMPT_BYTES` it is only a lower bound:
 /// nothing is escaped once the raw text alone is over it.
@@ -1120,7 +1133,7 @@ pub fn checked_len(text: &str, mark: Option<&MarkTask>, context: &[ContextSnapsh
     );
     // The empty first line stands for the worst case's first line, which
     // `worst_case_lines` counts with its prefix and newline, as it does the
-    // last line.
+    // others.
     prompt.len() - (TAG_LEN + 9) + worst_case_lines()
 }
 

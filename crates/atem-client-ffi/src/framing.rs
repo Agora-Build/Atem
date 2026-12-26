@@ -72,7 +72,7 @@ pub fn framing_folds_to_marker(line: String) -> bool {
 
 /// A task's rendered size, for a sender's preflight before it enqueues
 /// (`work_enqueue`): the exact size of the framed `text`, `mark` and
-/// `context` blocks with the longest first and last lines any sender gets,
+/// `context` blocks with the longest lines of Atem's any sender gets,
 /// and no screenshot lines. It calls the shared `framing::checked_len`, the
 /// calculation the host makes.
 ///
@@ -143,7 +143,7 @@ mod vectors {
 
     /// Renders one prompt of the vectors' `prompts[].input` shape
     /// (`header`, `text`, `mark`?, `context`, `snapshots`, `screenshots`?,
-    /// `closing`?) with the tag of `tag_bits` (its low 60 bits, most
+    /// `closing`?, `resume`?: a resumed task's id) with the tag of `tag_bits` (its low 60 bits, most
     /// significant first, as 12 Crockford base32 characters): the exact
     /// bytes the host would render, for the conformance suites. Never in a
     /// shipped package: a client never renders a prompt itself (III.2).
@@ -234,6 +234,10 @@ mod vectors {
             closing,
         }
         .prompt()?;
+        let prompt = match optional(&input, "resume")? {
+            Some(task_id) => prompt.resumed(task_id),
+            None => prompt,
+        };
         Ok(prompt.render(&Tag::from_bits(tag_bits))?)
     }
 }

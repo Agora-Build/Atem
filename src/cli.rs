@@ -264,6 +264,10 @@ pub enum MessageCommands {
     },
     /// Cancel an item; a task its agent is on is stopped first
     Cancel { id: String },
+    /// Resume a task that is paused with its turn over: one more attempt by the same agent, which gets the request again
+    Resume { id: String },
+    /// Complete a task that is paused with its turn over as it stands, with the agent's reply if it made one
+    Done { id: String },
     /// Show this host's projects with their hosts and repos, and the agents on this host
     Directory,
 }

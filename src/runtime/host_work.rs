@@ -28,6 +28,9 @@ pub const MAX_RECORDS: usize = 4096;
 pub const MAX_QUEUED: usize = 256;
 const UNFINISHED: &str =
     "SELECT count(*) FROM work WHERE status IN ('delivered','consumed','working')";
+/// The tasks Paused with their turn over ([`State::undecided`]).
+pub(super) const UNDECIDED: &str =
+    "status='paused' AND reason NOT IN ('waiting for approval','waiting for an answer')";
 /// The tasks that hold, or wait for, their agent (`Store::active_tasks`):
 /// not finished, and not Paused with the turn over ([`Reason::turn_over`]).
 const ACTIVE: &str = "SELECT id,record,status,reason,n,at_ms FROM work
@@ -1196,6 +1199,11 @@ pub struct WorkRecord {
     /// check refuses a task that has it. None on every other task.
     #[serde(default, skip_serializing_if = "Option::is_none", with = "ending")]
     pub ending: Option<Reason>,
+    /// The `request_id` of the last Resume or Done a person gave it
+    /// (`delegated::decisions`). A task that isn't finished has one once it
+    /// was resumed: its prompt then says so ([`WorkRecord::resumed`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided: Option<String>,
     /// A rollback task (`work_interrupt` with `rollback`, feature
     /// `host.interrupt_rollback`; owner decision 2026-12-15, for Astation's
     /// agreement): the interrupted task it undoes. The same request again
@@ -1281,6 +1289,7 @@ impl WorkRecord {
             user_message_id: None,
             delegated: admission,
             ending: None,
+            decided: None,
             rollback_of: None,
             atem_line: false,
         }
@@ -1320,6 +1329,12 @@ impl WorkRecord {
         self.agent
             .clone()
             .ok_or_else(|| anyhow::anyhow!("task {} has no agent", self.task.task_id))
+    }
+
+    /// Whether a person resumed it: Done finishes a task, so a decision on
+    /// one that isn't finished was a Resume.
+    pub fn resumed(&self) -> bool {
+        self.decided.is_some()
     }
 
     /// Its turn is over without the task being finished: Cancelled for what
@@ -2017,7 +2032,11 @@ impl Store {
     /// The tasks `sql` reads (columns `id`, `record`, `status`, `reason`,
     /// `n` and `at_ms`; `params`), in its order. One whose record can't be
     /// read is left out (`fail_unreadable`).
-    fn tasks(&self, sql: &str, params: impl rusqlite::Params) -> Result<Vec<WorkRecord>> {
+    pub(super) fn tasks(
+        &self,
+        sql: &str,
+        params: impl rusqlite::Params,
+    ) -> Result<Vec<WorkRecord>> {
         let rows: Vec<(String, String, State)> = {
             let mut q = self.db.prepare(sql)?;
             q.query_map(params, |r| {
@@ -2151,9 +2170,11 @@ impl Store {
     /// records' capacity and the unfinished tasks' bound. `Err` only when
     /// the store can't be read.
     pub fn work_room(&self) -> Result<bool> {
-        if open_records(&self.db, "work")? >= MAX_RECORDS {
-            return Ok(false);
-        }
+        Ok(open_records(&self.db, "work")? < MAX_RECORDS && self.queue_room()?)
+    }
+
+    /// Whether one more task may be unfinished now.
+    pub fn queue_room(&self) -> Result<bool> {
         let active: usize = self.db.query_row(UNFINISHED, [], |r| r.get(0))?;
         Ok(active < MAX_QUEUED)
     }
@@ -2245,8 +2266,7 @@ impl Store {
     /// each waits for a decision.
     pub fn undecided_tasks(&self) -> Result<u32> {
         Ok(self.db.query_row(
-            "SELECT count(*) FROM work
-            WHERE status='paused' AND reason NOT IN ('waiting for approval','waiting for an answer')",
+            &format!("SELECT count(*) FROM work WHERE {UNDECIDED}"),
             [],
             |r| r.get(0),
         )?)
@@ -2280,8 +2300,7 @@ impl Store {
     /// one is never read again): finished tasks whose reply is no longer
     /// publishing and whose reply's carrier (the task delivering it to its
     /// local sender) finished too;
-    /// items sent from here; launches no longer starting. A reply's carrier
-    /// has its task's deadline.
+    /// items sent from here; launches no longer starting.
     fn payloads_due(&self, cutoff: u64) -> Result<Due> {
         let ids = |sql: &str| -> Result<Vec<String>> {
             let mut q = self.db.prepare(sql)?;

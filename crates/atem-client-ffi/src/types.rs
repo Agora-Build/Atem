@@ -1536,8 +1536,6 @@ data_enum! {
         MembershipHead { re: Option<String>, head: LogHead, pending_recovery: Vec<PendingRecoveryInfo> },
         GrantRevoked { re: String },
         Seen { re: String },
-        /// The effective host-sender state: disabled, paused, or enabled.
-        HostSendersStatus { re: String, state: String },
         /// The host's lock state changed: it replaces the welcome's `cred`.
         CredChanged { cred: crate::cred_requests::CredState },
         /// A session error.

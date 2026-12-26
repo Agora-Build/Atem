@@ -2112,7 +2112,7 @@ pub fn host_work_rollback_refused(detail: String) -> bool {
 }
 
 /// The contract texts of a `work_interrupt` refused for its `rollback`
-/// part: `{prefix, rollbackOfARollback, alreadyRolledBack, hostingPaused}`.
+/// part: `{prefix, rollbackOfARollback, alreadyRolledBack}`.
 #[wasm_bindgen(js_name = hostWorkRollbackRefusalTexts)]
 pub fn host_work_rollback_refusal_texts() -> JsResult<JsValue> {
     to_js(&crate::host_work::host_work_rollback_refusal_texts())
@@ -4736,10 +4736,6 @@ impl ClientConnection {
     #[wasm_bindgen(js_name = revokeGrant)]
     pub fn revoke_grant(&self, grant_id: String, now_ms: f64) -> JsResult<JsValue> {
         ok(self.0.revoke_grant(grant_id, ms(now_ms)?))
-    }
-    #[wasm_bindgen(js_name = hostSendersStatus)]
-    pub fn host_senders_status(&self, now_ms: f64) -> JsResult<JsValue> {
-        ok(self.0.host_senders_status(ms(now_ms)?))
     }
     #[wasm_bindgen(js_name = sendHostEncKeyNew)]
     pub fn send_host_enc_key_new(&self, request_id: String, now_ms: f64) -> JsResult<JsValue> {

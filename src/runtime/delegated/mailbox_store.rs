@@ -396,8 +396,8 @@ pub fn read_in(store: &Store, kind: MailboxKind, identity: &HostIdentity) -> Res
     // room among its sender's early stops included, ruling R47) holds its
     // own sender's task starts only, never another sender's (final
     // readings item 6's proviso): its senders, read from the rows
-    // themselves, so a restart has them again. A task held for room among
-    // the unfinished ones holds none: it waits for those very starts.
+    // themselves, so a restart has them again. Anything held but a stop
+    // holds none: it may wait for those very starts.
     let inbox = store
         .db
         .query_row(&t.sql("SELECT count(*) FROM {p}inbox"), [], |r| r.get(0))?;
@@ -410,9 +410,7 @@ pub fn read_in(store: &Store, kind: MailboxKind, identity: &HostIdentity) -> Res
     // has no task here. Host senders' waiting objects wait for a newer
     // sender generation and name no task here (ruling R39): none.
     let undecided_sql = match kind {
-        MailboxKind::Host => {
-            "SELECT DISTINCT {s} FROM {p}inbox WHERE NOT (held=1 AND kind='request')"
-        }
+        MailboxKind::Host => "SELECT DISTINCT {s} FROM {p}inbox WHERE held=0 OR kind='cancel'",
         MailboxKind::Native => {
             "SELECT {s} FROM {p}inbox WHERE NOT (held=1 AND kind='task')
             UNION SELECT {s} FROM {p}pending"
@@ -1229,7 +1227,9 @@ fn record(
                 if new_copy {
                     let item = match &plain {
                         EnvelopePlain::Request(_) => &body.id,
-                        EnvelopePlain::Cancel { id } => id,
+                        EnvelopePlain::Cancel { id }
+                        | EnvelopePlain::Resume { id }
+                        | EnvelopePlain::Done { id } => id,
                     };
                     super::admit::owe_again(tx, &body.sender.host_id, item)?;
                 }

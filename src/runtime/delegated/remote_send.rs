@@ -5,12 +5,12 @@
 //!   current `enc_key` in this host's committed device list, signed with this
 //!   host's `host_channel_key`, `signed_at_head` the committed head; its exact
 //!   bytes enqueued ([`outbox::enqueue`], [`Policy::Repeat`]) in the
-//!   transaction that accepts the item. A cancel (`atem message cancel`, a
-//!   member device's `work_cancel`; `remote_stops.rs`) is an envelope of its
-//!   own.
+//!   transaction that accepts the item. A person's decision about it
+//!   (`remote_stops.rs`) is an envelope of its own.
 //! - **Until** a receipt of the item comes ([`settle`]); a cancel until one
 //!   shows it finished; or its expiry. The item's status is its outbox row's
 //!   (`collab.rs`): [`item_of`] tells which one a put is about.
+use super::decisions::Decision;
 use super::outbox::{self, Policy};
 use super::send_plan::{Me, signs};
 use crate::runtime::collab::{ForGood, Sent};
@@ -21,10 +21,11 @@ use atem_client::membership::Membership;
 use atem_client::session::items::{Kind, Reason};
 use rusqlite::{OptionalExtension, Transaction, params};
 
-/// Which item each envelope of the put engine is about.
+/// Which item each envelope of the put engine is about, and the decision
+/// about it that it carries (null: its request).
 pub(crate) const TABLES: &str = "
     CREATE TABLE IF NOT EXISTS item_envelopes (
-        outbox_n INTEGER PRIMARY KEY, task_id TEXT NOT NULL, cancel INTEGER NOT NULL);
+        outbox_n INTEGER PRIMARY KEY, task_id TEXT NOT NULL, decision TEXT);
     CREATE INDEX IF NOT EXISTS item_envelopes_task ON item_envelopes(task_id);";
 
 /// What signs and seals: this host's committed device list, this host,
@@ -44,22 +45,22 @@ pub fn commit_request(tx: &Transaction, sealer: &Sealer, sent: &Sent) -> Result<
     let lives = (sent.created_at, sent.expires_at);
     let bytes =
         seal(sealer, sent, id, lives, &plain).map_err(|why| ForGood(why, Reason::NotAccepted))?;
-    enqueue(tx, id, &bytes, &sent.to(), false)
+    enqueue(tx, id, &bytes, &sent.to(), None)
 }
 
 /// The sealed envelope `bytes` about the item `task_id`, to `to`, for the put
-/// engine, in `tx`; `cancel`: a cancel of it.
+/// engine, in `tx`: its request, or a `decision` about it.
 pub fn enqueue(
     tx: &Transaction,
     task_id: &str,
     bytes: &[u8],
     to: &HostRef,
-    cancel: bool,
+    decision: Option<Decision>,
 ) -> Result<()> {
     let n = outbox::enqueue(tx, bytes, to, Policy::Repeat)?;
     tx.execute(
-        "INSERT INTO item_envelopes(outbox_n, task_id, cancel) VALUES(?1, ?2, ?3)",
-        params![n, task_id, cancel],
+        "INSERT INTO item_envelopes(outbox_n, task_id, decision) VALUES(?1, ?2, ?3)",
+        params![n, task_id, decision.map(Decision::as_str)],
     )?;
     Ok(())
 }
@@ -118,44 +119,50 @@ pub fn seal(
     Ok(object.to_json().to_string().into_bytes())
 }
 
-/// The item whose request the engine's row `n` is; none for a cancel, and for
-/// a receipt of this host's.
+/// The item whose request the engine's row `n` is; none for a decision, and
+/// for a receipt of this host's.
 pub fn item_of(tx: &Transaction, n: i64) -> Result<Option<String>> {
     Ok(tx
         .query_row(
-            "SELECT task_id FROM item_envelopes WHERE outbox_n=?1 AND NOT cancel",
+            "SELECT task_id FROM item_envelopes WHERE outbox_n=?1 AND decision IS NULL",
             [n],
             |r| r.get(0),
         )
         .optional()?)
 }
 
-/// The envelopes of the item `task_id` still to be put.
-fn standing(db: &rusqlite::Connection, task_id: &str, cancels: bool) -> Result<Vec<i64>> {
-    let mut q = db.prepare(
-        "SELECT e.outbox_n FROM item_envelopes e JOIN mail_outbox o ON o.n=e.outbox_n
-        WHERE e.task_id=?1 AND e.cancel=?2 AND o.state IN ('queued', 'stored')",
-    )?;
-    let rows = q.query_map(params![task_id, cancels], |r| r.get(0))?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
-}
-
-/// The request of `task_id` is put no more, nor, once it is `finished`, its
-/// cancels.
+/// A receipt of `task_id` newer than the one held came, `finished` or not:
+/// its envelopes are put no more, but a cancel of one that isn't finished.
 pub fn settle(tx: &Transaction, task_id: &str, finished: bool) -> Result<()> {
-    let mut rows = standing(tx, task_id, false)?;
-    if finished {
-        rows.extend(standing(tx, task_id, true)?);
-    }
+    let mut q = tx.prepare(
+        "SELECT e.outbox_n FROM item_envelopes e JOIN mail_outbox o ON o.n=e.outbox_n
+        WHERE e.task_id=?1 AND (?2 OR e.decision IS NOT 'cancel')
+        AND o.state IN ('queued', 'stored')",
+    )?;
+    let rows = q
+        .query_map(params![task_id, finished], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<i64>>>()?;
     for n in rows {
         outbox::settle(tx, n)?;
     }
     Ok(())
 }
 
-/// Whether a cancel of `task_id` is on its way: another would add nothing.
-pub fn cancelling(db: &rusqlite::Connection, task_id: &str) -> Result<bool> {
-    Ok(!standing(db, task_id, true)?.is_empty())
+/// Whether `decision` about `task_id` is on its way (another would add
+/// nothing), or was sent under `request_id`, its envelope's id, before.
+pub fn decided(
+    db: &rusqlite::Connection,
+    task_id: &str,
+    decision: Decision,
+    request_id: &str,
+) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM item_envelopes e JOIN mail_outbox o ON o.n=e.outbox_n
+        WHERE e.task_id=?1 AND e.decision=?2
+        AND (o.object_id=?3 OR o.state IN ('queued', 'stored')))",
+        params![task_id, decision.as_str(), request_id],
+        |r| r.get(0),
+    )?)
 }
 
 #[cfg(test)]

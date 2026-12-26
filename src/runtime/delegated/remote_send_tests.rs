@@ -71,6 +71,18 @@ fn engine_bytes(store: &Store, sent: &Sent) -> (i64, Vec<u8>) {
         .unwrap()
 }
 
+/// The rows of the item's request.
+fn requests(store: &Store, id: &str) -> Vec<i64> {
+    let mut q = store
+        .db
+        .prepare("SELECT outbox_n FROM item_envelopes WHERE task_id=?1 AND decision IS NULL")
+        .unwrap();
+    q.query_map([id], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
 fn commit(store: &Store, log: &TestLog, me: Me, sent: &Sent) -> Result<()> {
     let key = HostKey::new(&secret("a"));
     let sealer = Sealer {
@@ -140,11 +152,7 @@ fn an_item_that_cant_be_sealed_is_refused_with_why() {
         let sent = item(vec![]);
         let why = commit(&store, log, me, &sent).unwrap_err();
         assert!(why.downcast_ref::<ForGood>().is_some(), "{why}");
-        assert!(
-            standing(&store.db, &sent.task_id, false)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(requests(&store, &sent.task_id).is_empty());
         why.to_string()
     };
     let stale = Me {
@@ -165,11 +173,13 @@ fn an_item_that_cant_be_sealed_is_refused_with_why() {
     );
 }
 
-/// A receipt ends its item's envelope's puts ([`settle`]), whose cancels go
-/// on until one shows it finished. Only a request's row names its item: what
-/// the Station says of a cancel says nothing of the item.
+/// A receipt ends the puts of its item's envelopes ([`settle`]), but its
+/// cancels', which go on until one shows it finished. Only a request's row
+/// names its item: what the Station says of a decision says nothing of the
+/// item. A decision is sent once while it is on its way, and once for its
+/// `request_id` ([`decided`]).
 #[test]
-fn a_receipt_settles_the_request_and_a_finished_item_its_cancels() {
+fn a_receipt_settles_all_but_a_cancel_and_a_finished_item_its_cancels_too() {
     let (_dir, store) = store();
     let log = list();
     let sent = item(vec![]);
@@ -182,27 +192,38 @@ fn a_receipt_settles_the_request_and_a_finished_item_its_cancels() {
         account: "acct",
         key: &key,
     };
-    let (id, plain) = (
-        uuid::Uuid::new_v4().to_string(),
-        EnvelopePlain::Cancel {
-            id: sent.task_id.clone(),
-        },
-    );
-    let bytes = seal(&sealer, &sent, &id, (T0, T0 + 1_000), &plain).unwrap();
-    assert!(!cancelling(&store.db, &sent.task_id).unwrap());
     let tx = store.db.unchecked_transaction().unwrap();
-    enqueue(&tx, &sent.task_id, &bytes, &sent.to(), true).unwrap();
-    assert!(cancelling(&tx, &sent.task_id).unwrap());
-    let cancel = standing(&tx, &sent.task_id, true).unwrap()[0];
+    let sends = |decision: Decision| {
+        let id = uuid::Uuid::new_v4().to_string();
+        let plain = decision.plain(sent.task_id.clone());
+        let bytes = seal(&sealer, &sent, &id, (T0, T0 + 1_000), &plain).unwrap();
+        let on_its_way = |request_id: &str| decided(&tx, &sent.task_id, decision, request_id);
+        assert!(!on_its_way(&id).unwrap(), "{decision:?}");
+        enqueue(&tx, &sent.task_id, &bytes, &sent.to(), Some(decision)).unwrap();
+        assert!(on_its_way("another").unwrap(), "{decision:?}");
+        let n = tx
+            .query_row("SELECT n FROM mail_outbox WHERE object_id=?1", [&id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        (id, n)
+    };
+    let (cancel_id, cancel) = sends(Decision::Cancel);
+    let (resume_id, resume) = sends(Decision::Resume);
     assert_eq!(item_of(&tx, request).unwrap().as_ref(), Some(&sent.task_id));
     assert_eq!(item_of(&tx, cancel).unwrap(), None);
+    assert_eq!(item_of(&tx, resume).unwrap(), None);
     let state = |n| outbox::row_state(&tx, n).unwrap().unwrap().state;
-    settle(&tx, &sent.task_id, false).unwrap();
-    assert_eq!(
-        (state(request), state(cancel)),
-        ("done".into(), "queued".into())
-    );
-    settle(&tx, &sent.task_id, true).unwrap();
-    assert_eq!(state(cancel), "done");
-    assert!(!cancelling(&tx, &sent.task_id).unwrap());
+    let settled = |finished| {
+        settle(&tx, &sent.task_id, finished).unwrap();
+        [request, resume, cancel].map(state)
+    };
+    assert_eq!(settled(false), ["done", "done", "queued"]);
+    assert_eq!(settled(true), ["done"; 3]);
+    let decided = |decision, id: &str| decided(&tx, &sent.task_id, decision, id).unwrap();
+    assert!(!decided(Decision::Cancel, "another"));
+    assert!(!decided(Decision::Resume, "another"));
+    assert!(decided(Decision::Cancel, &cancel_id));
+    assert!(decided(Decision::Resume, &resume_id));
+    assert!(!decided(Decision::Done, &resume_id));
 }

@@ -743,7 +743,7 @@ fn a_crash_after_the_deliverys_commit_dispatches_it_once() {
 /// `atem message status` of an item sent to another host (from the owner's
 /// terminal and inside the session that sent it, never from another
 /// session): its status here, then the one its host told, and its answer.
-/// The answer's text is dropped a day past the item's expiry, by the
+/// The answer's text is dropped a day past its delivery's expiry, by the
 /// mailbox's minute prune on `D`.
 #[test]
 fn message_status_shows_an_item_at_another_host_and_its_answer() {

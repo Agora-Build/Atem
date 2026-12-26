@@ -306,7 +306,7 @@
     "longest_host_result_lines": 284,
     "max_host_principal_bytes": 133,
     "what": "the longest host-result first and last lines with their prefixes and newlines (a 36-byte task id, a 128-byte host id; no closing line, so the last line is a block's end line), and the worst case the size checks count, prompt-framing-v1.json's `worst_case_lines`: the host-result header doesn't move the bound",
-    "worst_case_lines": 377
+    "worst_case_lines": 477
   },
   "tag": "7QK2-M9XD-4TPA",
   "unicode_version": "18.0.0",

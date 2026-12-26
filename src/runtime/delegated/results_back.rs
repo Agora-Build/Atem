@@ -73,8 +73,9 @@ pub fn judged(tx: &Transaction, object_hash: &str) -> Result<()> {
     Ok(())
 }
 
-/// The answer to the item `expected` names, which expires at `expires_at`,
-/// recorded once: `due` for delivery, or with `kept` never delivered.
+/// The answer to the item `expected` names, recorded once: `due` for delivery
+/// until `expires_at` (the item's own expiry may be long past: a person may
+/// have resumed it at its host, §9), or with `kept` never delivered.
 /// `sender`: the `add_host` generation and the membership epoch its sender
 /// held when it was accepted (review M1: it is delivered only while its
 /// sender still holds both).
@@ -121,6 +122,7 @@ pub fn answer(db: &Connection, task_id: &str) -> Result<Option<ResultReply>> {
 pub struct Delivering {
     pub task_id: String,
     pub host_id: String,
+    /// When its delivery expires.
     pub expires_at: u64,
     /// The delivery task, once queued.
     pub work_id: Option<String>,
@@ -191,11 +193,11 @@ pub fn delivery_of(db: &Connection, work_id: &str) -> Result<Option<(String, Str
         .optional()?)
 }
 
-/// How long past its item's expiry another host's answer keeps its text
+/// How long past its delivery's expiry another host's answer keeps its text
 /// and context here (as a finished task's payload, a day).
 const KEEP_REPLY_MS: u64 = 24 * 60 * 60 * 1000;
 
-/// Answers whose item expired [`KEEP_REPLY_MS`] or more before `now_ms`
+/// Answers whose delivery expired [`KEEP_REPLY_MS`] or more before `now_ms`
 /// (the delegated clock's `D`) dropped to their ids and digest (the
 /// mailbox's minute prune, never under a clock anchor); their rows stay.
 pub fn prune_replies(db: &Connection, now_ms: u64) -> Result<usize> {

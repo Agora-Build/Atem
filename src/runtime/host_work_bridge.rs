@@ -1,6 +1,7 @@
 //! Host operations. Work reaches agents only through session-v1 receipts.
 use super::*;
 use crate::runtime::delegated::authority::Caller;
+use crate::runtime::delegated::decisions::{Decided, Decision};
 use crate::runtime::delegated::feeds::{FeedStore, Feeds, StandingsPublisher};
 use crate::runtime::delegated::start::{StartTask, StartView};
 use crate::runtime::delegated::{Admission, details};
@@ -1919,11 +1920,22 @@ impl HostBridge {
                 })
             }
             Request::Item(items::Request::WorkQuery { task_id, .. }) => {
-                self.item_request(&a, task_id, false, cx)
+                self.item_request(&a, task_id, None, cx)
             }
             Request::Item(items::Request::WorkCancel { task_id, .. }) => {
-                self.item_request(&a, task_id, true, cx)
+                let request_id = uuid::Uuid::new_v4().to_string();
+                self.item_request(&a, task_id, Some((Decision::Cancel, &request_id)), cx)
             }
+            Request::Item(items::Request::WorkResume {
+                task_id,
+                request_id,
+                ..
+            }) => self.item_request(&a, task_id, Some((Decision::Resume, request_id)), cx),
+            Request::Item(items::Request::WorkDone {
+                task_id,
+                request_id,
+                ..
+            }) => self.item_request(&a, task_id, Some((Decision::Done, request_id)), cx),
             Request::Item(items::Request::WorkInterrupt {
                 task_id, rollback, ..
             }) => self.work_interrupt(&a, req.host(), task_id, rollback.as_ref(), wall, cx),
@@ -1967,8 +1979,9 @@ impl HostBridge {
         }
     }
 
-    /// About once a minute, after a scheduling pass: the payloads of
-    /// host-work records settled a day past their deadline go, remote and
+    /// About once a minute, after a scheduling pass: the tasks no one decided
+    /// are Cancelled (`Store::never_decided`, on the delegated clock's `D`);
+    /// the payloads of host-work records settled a day past their deadline go, remote and
     /// local alike (`Store::drop_payloads`; every record stays, one
     /// runtime.log line says how many), a task's reply, kept 30 days after
     /// its task settled, then goes (`Store::drop_kept_replies`;
@@ -1980,6 +1993,12 @@ impl HostBridge {
             return Ok(());
         }
         self.work.cleanup = Instant::now() + CLEANUP_EVERY;
+        if let Some(now_d) = self.take_reading() {
+            let store = self.work.store.as_ref().unwrap();
+            for mut r in store.never_decided(now_d)? {
+                self.stop_task(&mut r, Reason::NoDecision)?;
+            }
+        }
         let store = self.work.store.as_ref().unwrap();
         let now = host_now().wall_ms;
         let dropped = store.drop_payloads(now)?;
@@ -2081,12 +2100,13 @@ impl HostBridge {
             None => None,
         };
         let tag = framing::Tag::random();
+        let unrendered = |e| format!("the prompt could not be rendered: {e}");
         let paths: Option<Vec<String>> = paths
             .iter()
             .map(|p| p.to_str().map(str::to_string))
             .collect();
-        let prompt: Result<String, String> = match (&paths, rollback) {
-            (None, _) => Err("a screenshot path is not UTF-8".into()),
+        let prompt = match (&paths, rollback) {
+            (None, _) => Err("a screenshot path is not UTF-8".to_string()),
             // Atem's instruction, then the request as data (owner decision
             // 2026-12-15): its own first line names the rollback task and
             // its requester, as any task's.
@@ -2100,11 +2120,8 @@ impl HostBridge {
                 of,
                 &request,
             )
-            .and_then(|p| p.render(&tag))
-            .map_err(|e| format!("the prompt could not be rendered: {e}")),
-            (Some(_), None) if r.atem_line => framing::Prompt::new(&r.task.prompt)
-                .render(&tag)
-                .map_err(|e| format!("the prompt could not be rendered: {e}")),
+            .map_err(unrendered),
+            (Some(_), None) if r.atem_line => Ok(framing::Prompt::new(&r.task.prompt)),
             (Some(paths), None) => {
                 let screenshots: Vec<framing::Screenshot> = r
                     .task
@@ -2115,11 +2132,17 @@ impl HostBridge {
                     .collect();
                 crate::runtime::collab::task_prompt(r, delivered.as_ref(), &screenshots)
                     .prompt()
-                    .and_then(|p| p.render(&tag))
-                    .map_err(|e| format!("the prompt could not be rendered: {e}"))
+                    .map_err(unrendered)
             }
         };
-        let checked = prompt.and_then(|prompt| {
+        let rendered = prompt.and_then(|prompt| {
+            let prompt = match r.resumed() {
+                true => prompt.resumed(&r.task.task_id),
+                false => prompt,
+            };
+            prompt.render(&tag).map_err(unrendered)
+        });
+        let checked = rendered.and_then(|prompt| {
             if prompt.len() > wire::MAX_PROMPT_BYTES {
                 Err(if r.task.screenshots().is_empty() {
                     "the prompt is over 32 KiB once framed".into()
@@ -2429,15 +2452,17 @@ impl HostBridge {
         }
     }
 
-    /// `a`'s `work_query` of the item `id`, or its `work_cancel`: a task here,
-    /// or one this host sent to another host, which a member device holding
-    /// `control` may ask the sending host about (designs/messages-and-tasks.md
-    /// §9). Its status as it is then, `n` 0 until its target's first receipt.
+    /// `a`'s `work_query` of the item `id`, or its `decision` about it with
+    /// the `request_id` it is asked under: a task here, or one this host sent
+    /// to another host, which a member device holding `control` may ask the
+    /// sending host about (designs/messages-and-tasks.md §9). Its status as it
+    /// is then, `n` 0 until its target's first receipt; `busy` for a decision
+    /// that can't hold now.
     fn item_request(
         &mut self,
         a: &Sender,
         id: &str,
-        cancel: bool,
+        decision: Option<(Decision, &str)>,
         cx: &mut Cx,
     ) -> Result<ResultBody, HostWorkError> {
         use crate::runtime::store_busy::store_busy;
@@ -2447,14 +2472,18 @@ impl HostBridge {
             let caller = self
                 .delegated_caller(a, &r)
                 .map_err(|refused| refused.code())?;
-            if cancel {
-                let reason = match caller {
+            if let Some((decision, request_id)) = decision {
+                let by = match caller {
                     Caller::Sender => Reason::BySender,
                     Caller::Owner => Reason::ByOwner,
                 };
-                self.stop_task(&mut r, reason)
-                    .map_err(store_busy("cancel"))?;
-                self.carry_out_intents(cx).map_err(store_busy("cancel"))?;
+                let decided = self
+                    .decide_task(&mut r, decision, by, request_id)
+                    .map_err(store_busy("decision"))?;
+                if !matches!(decided, Decided::Taken(_)) {
+                    return Err("busy".into());
+                }
+                self.carry_out_intents(cx).map_err(store_busy("decision"))?;
                 let store = self.work.store.as_ref().ok_or("busy")?;
                 r = store
                     .work(id)
@@ -2468,8 +2497,12 @@ impl HostBridge {
             crate::runtime::delegated::authority::owner(&a.name(), a.key.as_bytes(), list)
         });
         let row = row.filter(|_| owner).ok_or("forbidden")?;
-        if cancel {
-            self.cancel_sent(&row).map_err(store_busy("cancel"))?;
+        if let Some((decision, request_id)) = decision
+            && !self
+                .decide_sent(&row, decision, request_id)
+                .map_err(store_busy("decision"))?
+        {
+            return Err("busy".into());
         }
         let store = self.work.store.as_ref().ok_or("busy")?;
         let state = crate::runtime::collab::sent(&store.db, id)
@@ -2576,6 +2609,7 @@ mod local_tests {
         include!("delegated/admit_tests.rs");
         include!("delegated/results_tests.rs");
         include!("delegated/remote_stops_tests.rs");
+        include!("delegated/decisions_tests.rs");
         include!("delegated/needs_update_tests.rs");
         // Results at the turn's end (designs/task-results.md §1), on the
         // helpers above.
@@ -3342,7 +3376,6 @@ provider = "claude"
                 task_id: sent.task_id.clone(),
                 workflow_id: sent.workflow_id.clone(),
                 origin,
-                expires_at: sent.expires_at,
             },
         )
         .unwrap();
@@ -4809,7 +4842,6 @@ provider = "claude"
                     task_id: record.task.task_id,
                     workflow_id: record.task.workflow_id,
                     origin: origin.clone(),
-                    expires_at: record.task.expires_at,
                 },
             )
             .unwrap();
@@ -5056,6 +5088,18 @@ provider = "claude"
             .unwrap()
     }
 
+    /// `atem message cancel id`, from the session `caller` or the owner's
+    /// terminal.
+    fn collab_cancel(
+        rig: &mut LocalRig,
+        caller: Option<&SessionId>,
+        id: &str,
+    ) -> Result<crate::runtime::collab::ItemView, String> {
+        rig.bridge
+            .collab_decide(caller, id, Decision::Cancel)
+            .map_err(|e| e.to_string())
+    }
+
     fn grant_state(rig: &LocalRig, id: &str) -> String {
         rig.bridge
             .work
@@ -5080,7 +5124,7 @@ provider = "claude"
         local_test(async |root| {
             let mut rig = LocalRig::new(root).await;
             let id = queued_with_grant(&rig);
-            rig.bridge.collab_cancel(None, &id).unwrap();
+            collab_cancel(&mut rig, None, &id).unwrap();
             let task = stored_record(&rig, &id);
             // The terminal didn't send it.
             assert_eq!(task.state.to_string(), "cancelled (by owner)");
@@ -5088,7 +5132,7 @@ provider = "claude"
 
             let id = queued_with_grant(&rig);
             rig.bridge.work.error = true;
-            let refused = rig.bridge.collab_cancel(None, &id).unwrap_err().to_string();
+            let refused = collab_cancel(&mut rig, None, &id).unwrap_err();
             assert!(
                 refused.contains("agent hosting records are unavailable"),
                 "{refused}"
@@ -5108,7 +5152,7 @@ provider = "claude"
                     BEGIN SELECT RAISE(FAIL,'injected write failure'); END;",
                 )
                 .unwrap();
-            assert!(rig.bridge.collab_cancel(None, &id).is_err());
+            assert!(collab_cancel(&mut rig, None, &id).is_err());
             assert!(rig.bridge.work.error, "hosting stopped");
             assert_eq!(grant_state(&rig, &id), "open", "nothing half-written");
         });

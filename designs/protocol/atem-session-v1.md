@@ -3531,7 +3531,7 @@ substitute chain `SUB1`–`SUB3`) and the kits in `r9-vectors-keys`
 
 | kind | proof | principal | permissions |
 |---|---|---|---|
-| `native` | member of kind `native` at Atem's head; `sig_c` by its `auth_key` | `member:<device_id>` | `view`; `control` if in its roles (`manage` gives the host nothing but the `host_senders_status` read, host-work-v1 §11.5, and `host_enc_key_get`, R9.14, served only by a host that lists `host.senders` or `host.native_mail`; and, to a manager in effect whose `auth_key` is P-256, an unlock custodian at the host's committed head, `unlock_get` and `unlock_answer`, R9.15, and, the same custodian, `key_get` and `key_put`, R9.16, and the four requests of `host.creds`, R9.17) |
+| `native` | member of kind `native` at Atem's head; `sig_c` by its `auth_key` | `member:<device_id>` | `view`; `control` if in its roles (`manage` gives the host nothing but `host_enc_key_get`, R9.14, served only by a host that lists `host.senders` or `host.native_mail`; and, to a manager in effect whose `auth_key` is P-256, an unlock custodian at the host's committed head, `unlock_get` and `unlock_answer`, R9.15, and, the same custodian, `key_get` and `key_put`, R9.16, and the four requests of `host.creds`, R9.17) |
 | `service` | member of kind `service`, not expired, host in `scope.hosts`; `sig_c` by its `auth_key` | `service:<device_id>` | `view`; `control` if `scope.ops` has any of `prompt`, `interrupt`, `stop`, `terminal`, `approval`, `rule_revoke`; each op checked separately |
 | `browser` | grant (below) whose issuer is a native member with `control` at Atem's head; `sig_c` by the grant's `browser_key` | `browser:<grant_id>` (issuer recorded) | `view`; `control` if the grant's `ops` have a control op; never more than the issuer |
 | `host` | newest `add_host` of `host_id`; `sig_h` | — (never a client). Delegated host work: `host:<host_id>`, a sender in envelopes only | — |
@@ -4487,8 +4487,6 @@ readers of its own.
 | `approval_seen` | C→H | `binding` (read form: target + `attachment_gen`), `approval_id` → `seen{re}` (R9.9) |
 | `host_enc_key_get` | C→H | `id` → `host_enc_key{re}` (feature `host.senders`, listed only with hosting on; native members holding `manage`, checked by the host on every request; R9.14) |
 | `host_enc_key` | H→C | `re`, `host_id`, `host_trust_gen`, `enc_key{alg:"x25519",pub}`, `enc_sig`: the host's encryption key and its binding, what a manager drafts the `host_enc_key` entry from (R9.14) |
-| `host_senders_status` | C→H | `id` → `host_senders_status_result{re}` (feature `host.senders.status`, listed in every r9 welcome, hosting on or off; strict JSON of at most 512 bytes; native members holding `manage` at the head, checked by the host on every request, any other caller `forbidden`; a held list `busy`; host-work-v1 §11.5 "Host sender status") |
-| `host_senders_status_result` | H→C | `re`, `state`: `paused` (the host can't offer host work now) or `enabled`; no paired host answers `disabled` (host-work-v1 §11.5) |
 | `unlock_get` | C→H | `id`, `unlock_id` → `unlock_pending{re}` (feature `host.unlock`; an unlock custodian at the host's committed head; R9.15) |
 | `unlock_pending` | H→C | `re`, `unlock_id`, `request` (the `atem-unlock-request-v1` statement's bytes, 1 byte to 1 KiB), `signature` (its 64-byte unlock-auth signature), each standard base64, `ask` (who asks for the unlock, and the machine proof) (R9.15) |
 | `unlock_answer` | C→H | `id`, `unlock_id`, and exactly one of `grant` (today's `unlockGrant` shape) and `denied{code, reason, revoked?, held?}` → `unlock_result{re}` (feature `host.unlock`; an unlock custodian; R9.15) |
@@ -4513,10 +4511,9 @@ readers of its own.
   isn't r9's.
 - `features`: the nine r8 features, `session.model`,
   `session.last_message`, `chat.force_send` and `chat.task_turns`, plus
-  `membership.carry`, `push.sealed`, `approval.seen`, `grant.revoke`,
-  `recovery.wait`, and `host.senders.status` (every r9
-  welcome, hosting on or off; host-work-v1 §11.5 "Host sender status");
-  with hosting on, host-work-v1's features too (host-work-v1 §11).
+  `membership.carry`, `push.sealed`, `approval.seen`, `grant.revoke` and
+  `recovery.wait`; with hosting on, host-work-v1's features too
+  (host-work-v1 §11).
 - An r9 session op of a feature the host doesn't advertise is refused
   `unsupported_version` with no effect (as §A refuses an op of a feature
   it doesn't list; **Atem's choice of code, agreed with Astation (2026-11-11,
@@ -5130,9 +5127,8 @@ the crate's own dependencies and cross-checked independently):
 `r9-vectors-host-route` (with the Station's `service_suspended`: its
 route refusal among `relay_replies`, and the open link's notice,
 `service_suspended`; R9.7b), `r9-vectors-delegated-wire` (R9.14's
-shapes, `host_enc_key_get`, `host_enc_key`, receipts with and without
-provenance, `host_senders_status` and its result; and the r9 welcome's
-`verifier`, R9.2 and R9.8, with this release's own inventory), `r9-vectors-host-work-control`
+shapes, `host_enc_key_get`, `host_enc_key` and receipts with and without
+provenance; and the r9 welcome's `verifier`, R9.2 and R9.8, with this release's own inventory), `r9-vectors-host-work-control`
 (control records, host-work-v1 §11.1: service records for each action,
 native managers' records, a record signed by a
 manager removed before the host received it, every verification reason

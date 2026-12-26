@@ -197,8 +197,16 @@ fn ad_inbox_request(rig: &LocalRig, item: &WorkTask) {
 
 /// B's `cancel` of `task_id`, written into the inbox: its object id.
 fn ad_inbox_cancel(rig: &LocalRig, task_id: &str, expires_at: u64) -> String {
+    ad_inbox_decision(rig, task_id, Decision::Cancel, expires_at)
+}
+
+/// B's `decision` about `task_id`, written into the inbox: its object id.
+fn ad_inbox_decision(rig: &LocalRig, task_id: &str, decision: Decision, expires_at: u64) -> String {
     let id = uuid::Uuid::new_v4().to_string();
-    let mail = admit::Mail::Cancel { id: task_id.into() };
+    let mail = admit::Mail::Decision {
+        decision,
+        id: task_id.into(),
+    };
     ad_inbox(rig, &id, expires_at, None, &mail);
     id
 }
@@ -672,7 +680,8 @@ fn a_cancel_reaches_only_the_senders_current_tasks() {
         let item = admitted(&mut rig);
         let told = ad_receipts(&rig).len();
         let other = uuid::Uuid::new_v4().to_string();
-        let mail = admit::Mail::Cancel {
+        let mail = admit::Mail::Decision {
+            decision: Decision::Cancel,
             id: item.task_id.clone(),
         };
         ad_inbox_from(&rig, "host-c", &other, expires, None, &mail);

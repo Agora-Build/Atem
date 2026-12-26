@@ -508,7 +508,7 @@ fn needs_sessions(incoming: &Incoming) -> bool {
                 | ClientMsg::MessageSend { .. }
                 | ClientMsg::MessageReply { .. }
                 | ClientMsg::MessageStatus { .. }
-                | ClientMsg::MessageCancel { .. }
+                | ClientMsg::MessageDecide { .. }
                 | ClientMsg::MessageDirectory
                 | ClientMsg::Caller
                 | ClientMsg::CredRequest { .. }
@@ -1126,7 +1126,7 @@ impl Server {
                 ClientMsg::Launch { .. }
                 | ClientMsg::MessageSend { .. }
                 | ClientMsg::MessageReply { .. }
-                | ClientMsg::MessageCancel { .. }
+                | ClientMsg::MessageDecide { .. }
                 | ClientMsg::CredRequest { .. }
                 | ClientMsg::AstationOp { .. }
                 | ClientMsg::Attach { .. }
@@ -1546,19 +1546,19 @@ impl Server {
                     Err(e) => self.error(id, e.to_string(), "message_status"),
                 }
             }
-            ClientMsg::MessageCancel { id: item } => {
+            ClientMsg::MessageDecide { id: item, decision } => {
                 // Inside a session: what it sent only.
-                let Ok(caller) = self.session_or_owner(id, "message_cancel") else {
+                let Ok(caller) = self.session_or_owner(id, "message_decide") else {
                     return;
                 };
                 let result = self
                     .bridge
                     .as_mut()
                     .ok_or_else(|| anyhow::anyhow!("session host unavailable"))
-                    .and_then(|b| b.collab_cancel(caller.as_ref(), &item));
+                    .and_then(|b| b.collab_decide(caller.as_ref(), &item, decision));
                 match result {
-                    Ok(item) => self.send(id, &RuntimeMsg::MessageCancelled { item }),
-                    Err(e) => self.error(id, e.to_string(), "message_cancel"),
+                    Ok(item) => self.send(id, &RuntimeMsg::MessageDecided { item }),
+                    Err(e) => self.error(id, e.to_string(), "message_decide"),
                 }
             }
             ClientMsg::MessageDirectory => {

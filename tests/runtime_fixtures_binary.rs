@@ -1031,7 +1031,6 @@ impl<'a> Host<'a> {
             .iter()
             .chain(r9::R9_FEATURES)
             .copied()
-            .chain([atem_client::session::host_senders_status::FEATURE])
             // Host work's: every pinned host hosts.
             .chain([
                 hw::LAUNCH_FEATURE,

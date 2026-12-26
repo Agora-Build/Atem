@@ -263,10 +263,6 @@ fn event_info(event: Event) -> ClientEvent {
         },
         Event::GrantRevoked { re } => ClientEvent::GrantRevoked { re },
         Event::Seen { re } => ClientEvent::Seen { re },
-        Event::HostSendersStatus(status) => ClientEvent::HostSendersStatus {
-            re: status.re,
-            state: status.state.as_str().into(),
-        },
         Event::CredChanged(cred) => ClientEvent::CredChanged {
             cred: crate::cred_requests::state_info(&cred),
         },
@@ -892,11 +888,6 @@ impl ClientConnection {
     /// `revoke_grant` (a browser grant's issuer, or a member with control).
     pub fn revoke_grant(&self, grant_id: String, now_ms: u64) -> Result<Outgoing> {
         self.request(|a| a.revoke_grant(&grant_id, now_ms))
-    }
-
-    /// Query after an authenticated welcome advertises `host.senders.status`.
-    pub fn host_senders_status(&self, now_ms: u64) -> Result<Outgoing> {
-        self.request(|a| a.host_senders_status(now_ms))
     }
 
     /// `host_enc_key_new` (feature `host.senders` or `host.native_mail`,

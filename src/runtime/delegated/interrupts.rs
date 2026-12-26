@@ -75,6 +75,7 @@
 use super::*;
 use crate::runtime::delegated::attempts::AttemptEnd;
 use crate::runtime::delegated::authority::interrupter;
+use crate::runtime::delegated::decisions::{self, Decided};
 use crate::runtime::delegated::effects::Followup;
 use crate::runtime::delegated::intents::{AttemptNow, Decision, Intent, decide};
 use crate::session_protocol::host::HostInterrupt;
@@ -219,14 +220,30 @@ impl HostBridge {
     /// turn has stopped, which the session host's start check knows from
     /// here on and the next [`HostBridge::carry_out_intents`] carries out.
     pub(super) fn stop_task(&self, r: &mut WorkRecord, reason: Reason) -> anyhow::Result<()> {
+        self.decide_task(r, decisions::Decision::Cancel, reason, "")?;
+        Ok(())
+    }
+
+    /// `decision` about the task `r` of this host, asked under `request_id`,
+    /// in its own `BEGIN IMMEDIATE` transaction (`Store::decide`); a cancel is
+    /// followed up as [`HostBridge::stop_task`] says.
+    pub(super) fn decide_task(
+        &self,
+        r: &mut WorkRecord,
+        decision: decisions::Decision,
+        by: Reason,
+        request_id: &str,
+    ) -> anyhow::Result<Decided> {
+        let now_d = self.start_view().now_d_ms.unwrap_or(0);
+        let now = host_now().wall_ms.max(now_d);
         let store = self.work.store.as_ref().unwrap();
         let tx = store.immediate()?;
-        let stopping = store.stop_task(&tx, r, reason)?;
+        let decided = store.decide(&tx, r, decision, by, request_id, now)?;
         tx.commit()?;
-        if let Some(Followup::Stop { attempt_id, reason }) = stopping {
-            self.start_view().stop(&attempt_id, reason);
+        if let Decided::Taken(Some(Followup::Stop { attempt_id, reason })) = &decided {
+            self.start_view().stop(attempt_id, reason.clone());
         }
-        Ok(())
+        Ok(decided)
     }
 
     /// One pass of the pending interrupt intents (see the module doc): the

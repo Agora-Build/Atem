@@ -4,6 +4,7 @@
 
 use super::client::RuntimeClient;
 use super::collab::results::ReplyState;
+use super::delegated::decisions::Decision;
 use super::protocol::{ClientMsg, LaunchEnv, RuntimeMsg, SessionSummary};
 use super::session_project::Caller;
 use anyhow::{Context, Result, anyhow, bail};
@@ -78,6 +79,7 @@ pub async fn message(command: crate::cli::MessageCommands) -> Result<()> {
     use crate::cli::MessageCommands;
     crate::auth::require_pairing("agent collaboration")?;
     let mut client = RuntimeClient::connect_existing().await?;
+    let decide = |id, decision| ClientMsg::MessageDecide { id, decision };
     let request = match command {
         MessageCommands::Send {
             task: _,
@@ -110,7 +112,9 @@ pub async fn message(command: crate::cli::MessageCommands) -> Result<()> {
             },
         },
         MessageCommands::Status { id } => ClientMsg::MessageStatus { id },
-        MessageCommands::Cancel { id } => ClientMsg::MessageCancel { id },
+        MessageCommands::Cancel { id } => decide(id, Decision::Cancel),
+        MessageCommands::Resume { id } => decide(id, Decision::Resume),
+        MessageCommands::Done { id } => decide(id, Decision::Done),
         MessageCommands::Directory => ClientMsg::MessageDirectory,
     };
     let op = request.op();
@@ -119,7 +123,7 @@ pub async fn message(command: crate::cli::MessageCommands) -> Result<()> {
         RuntimeMsg::MessageSent { .. }
         | RuntimeMsg::MessageReplied { .. }
         | RuntimeMsg::MessageStatus { .. }
-        | RuntimeMsg::MessageCancelled { .. }
+        | RuntimeMsg::MessageDecided { .. }
         | RuntimeMsg::MessageDirectory { .. } => Some(m),
         _ => None,
     })
@@ -140,7 +144,11 @@ pub async fn message(command: crate::cli::MessageCommands) -> Result<()> {
                 "{task_id}: reply refused: {detail}; send a corrected reply (result {result_id})"
             ),
         },
-        RuntimeMsg::MessageCancelled { item } => println!("{}", cancel_said(&item)),
+        RuntimeMsg::MessageDecided { item } => {
+            if let ClientMsg::MessageDecide { decision, .. } = request {
+                println!("{}", decision_said(decision, &item));
+            }
+        }
         RuntimeMsg::MessageDirectory { directory } => {
             for line in directory_lines(directory) {
                 println!("{line}");
@@ -226,14 +234,21 @@ fn status_lines(item: super::collab::ItemView) -> Vec<String> {
     lines
 }
 
-/// What `atem message cancel` prints for `item`, as the cancel left it: a
-/// running task stays what it is until its turn has stopped, and one on
-/// another host until that host says so.
-fn cancel_said(item: &super::collab::ItemView) -> String {
+/// What `atem message cancel`, `resume` and `done` print for `item`, as the
+/// `decision` left it: a running task stays what it is until its turn has
+/// stopped, and one on another host until that host says so.
+fn decision_said(decision: Decision, item: &super::collab::ItemView) -> String {
     let (id, state) = (&item.task_id, item.state());
-    match item.status.as_str() {
-        "cancelled" | "completed" => format!("{id}: {state}"),
-        _ => format!("{id}: cancel asked; {state} until it takes effect"),
+    let decided = match decision {
+        Decision::Resume => item.status != "paused",
+        _ => matches!(item.status.as_str(), "cancelled" | "completed"),
+    };
+    match decided {
+        true => format!("{id}: {state}"),
+        false => format!(
+            "{id}: {} asked; {state} until it takes effect",
+            decision.as_str()
+        ),
     }
 }
 
@@ -521,11 +536,11 @@ mod tests {
         );
     }
 
-    /// `atem message cancel` prints the item as the cancel left it: one that
-    /// isn't finished yet takes effect later (its turn's end, its host's
-    /// receipt).
+    /// A decision prints the item as it left it: one that doesn't show yet
+    /// takes effect later (its turn's end, its host's receipt).
     #[test]
-    fn a_cancel_says_what_became_of_the_item() {
+    fn a_decision_says_what_became_of_the_item() {
+        let cancel_said = |item: &_| decision_said(Decision::Cancel, item);
         let cancelled = item("cancelled", Some("by sender"));
         assert_eq!(cancel_said(&cancelled), "t-1: cancelled (by sender)");
         assert_eq!(
@@ -536,6 +551,23 @@ mod tests {
             cancel_said(&item("relayed", Some("host-b is offline"))),
             "t-1: cancel asked; relayed (host-b is offline) until it takes effect"
         );
+        let paused = item("paused", Some("interrupted"));
+        for (decision, item, said) in [
+            (Decision::Resume, item("delivered", None), "delivered"),
+            (
+                Decision::Resume,
+                paused.clone(),
+                "resume asked; paused (interrupted) until it takes effect",
+            ),
+            (Decision::Done, item("completed", None), "completed"),
+            (
+                Decision::Done,
+                paused,
+                "done asked; paused (interrupted) until it takes effect",
+            ),
+        ] {
+            assert_eq!(decision_said(decision, &item), format!("t-1: {said}"));
+        }
     }
 
     /// Review L6: text another host sent (its answer)

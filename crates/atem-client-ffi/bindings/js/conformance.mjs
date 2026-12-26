@@ -2719,7 +2719,7 @@ check("framing: Unicode version, escape cases, marker check (III.2)", () => {
 });
 check("framing: rendered prompts byte for byte, tags from their bits (vectors only)", () => {
   const bits = tagBitsOf(framing.tag);
-  eq(framing.prompts.length, 9);
+  eq(framing.prompts.length, 10);
   for (const p of framing.prompts) {
     const rendered = m.framingRenderForVectors(str(p.input), bits);
     eq(rendered, p.rendered, p.name);
@@ -3022,7 +3022,7 @@ check("host work: the gates, work_interrupt's rollback among them", () => {
 // verdict is hostWorkRollbackRefused's (the stop alone would be served), and
 // the host's own reasons are hostWorkRollbackRefusalTexts' after its prefix.
 check("host work: rollback refusals", () => {
-  eq(requests.rollback_refusals.length, 10);
+  eq(requests.rollback_refusals.length, 9);
   for (const c of requests.rollback_refusals) {
     eq(m.hostWorkRollbackRefused(c.detail), c.rollback_refused, c.name);
   }
@@ -3030,7 +3030,6 @@ check("host work: rollback refusals", () => {
   const detail = (name) => requests.rollback_refusals.find((c) => c.name === name).detail;
   eq(detail("rollback_of_a_rollback"), texts.prefix + texts.rollbackOfARollback, "rollback_of_a_rollback");
   eq(detail("already_rolled_back"), texts.prefix + texts.alreadyRolledBack, "already_rolled_back");
-  eq(detail("hosting_paused"), texts.prefix + texts.hostingPaused, "hosting_paused");
 });
 
 // ------------------------------------------------------------------- items

@@ -61,8 +61,6 @@ mod host_enc_rotation_tests;
 #[cfg(test)]
 mod host_enc_tests;
 #[cfg(test)]
-mod host_senders_status_tests;
-#[cfg(test)]
 mod keys_tests;
 #[cfg(test)]
 mod needs_update_tests;
@@ -927,15 +925,13 @@ impl R9Host {
 
     /// The features a welcome lists: the one source of what this host takes
     /// (an op of a feature not listed here is `unsupported_version`,
-    /// session-v1 §A). `host.senders.status` is listed whether or not host
-    /// work runs.
+    /// session-v1 §A).
     pub(crate) fn advertised_features(&self) -> Vec<String> {
         let mut features: Vec<String> = crate::session_protocol::revision::FEATURES
             .iter()
             .map(|f| f.to_string())
             .collect();
         features.extend(R9_FEATURES.iter().map(|f| f.to_string()));
-        features.push(atem_client::session::host_senders_status::FEATURE.to_owned());
         if self.host_work_enabled {
             features.extend([
                 atem_client::session::host_work::LAUNCH_FEATURE.to_owned(),
@@ -2536,6 +2532,8 @@ impl R9Host {
                         | "reply_query"
                         | "work_cancel"
                         | "work_interrupt"
+                        | "work_resume"
+                        | "work_done"
                         | "attachment_put"
                         | "workspace_list"
                         | "workspace_browse"
@@ -2587,38 +2585,6 @@ impl R9Host {
                 }
                 Some("approval_seen") => {
                     self.approval_seen(att, authority, &data, re.as_deref(), parts);
-                    return Vec::new();
-                }
-                Some(atem_client::session::host_senders_status::REQUEST) => {
-                    use atem_client::session::host_senders_status::{State, Status, read_request};
-                    let DeviceList::Open { m, .. } = &parts.list else {
-                        refuse(self, code::BUSY, Some(DETAIL_UNPAIRED));
-                        return Vec::new();
-                    };
-                    if m.held().is_some() {
-                        refuse(self, code::BUSY, Some(DETAIL_NOT_RECONCILED));
-                        return Vec::new();
-                    }
-                    if !holds_manage(m, authority) {
-                        refuse(self, code::FORBIDDEN, None);
-                        return Vec::new();
-                    }
-                    match read_request(plain) {
-                        Ok(re) => {
-                            let state = if self.host_work_enabled {
-                                State::Enabled
-                            } else {
-                                State::Paused
-                            };
-                            let status = Status {
-                                id: new_id(),
-                                re,
-                                state,
-                            };
-                            self.seal_to(att, status.to_json().to_string().as_bytes(), mono);
-                        }
-                        Err(_) => refuse(self, code::INVALID_REQUEST, None),
-                    }
                     return Vec::new();
                 }
                 // Only with either feature listed (refused above otherwise).

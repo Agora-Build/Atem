@@ -127,8 +127,11 @@ pub enum ClientMsg {
     MessageStatus {
         id: String,
     },
-    MessageCancel {
+    /// A person's decision about an item (`atem message cancel`, `resume`,
+    /// `done`).
+    MessageDecide {
         id: String,
+        decision: super::delegated::decisions::Decision,
     },
     MessageDirectory,
     Stop {
@@ -245,7 +248,7 @@ impl ClientMsg {
             ClientMsg::MessageSend { .. } => "message_send",
             ClientMsg::MessageReply { .. } => "message_reply",
             ClientMsg::MessageStatus { .. } => "message_status",
-            ClientMsg::MessageCancel { .. } => "message_cancel",
+            ClientMsg::MessageDecide { .. } => "message_decide",
             ClientMsg::MessageDirectory => "message_directory",
             ClientMsg::Stop { .. } => "stop",
             ClientMsg::Reload => "reload",
@@ -610,9 +613,9 @@ pub enum RuntimeMsg {
     MessageStatus {
         item: super::collab::ItemView,
     },
-    /// The item as the cancel left it: Cancelled, or still what it was
-    /// until its turn, or its host, has stopped it.
-    MessageCancelled {
+    /// The item as the decision left it: decided, or still what it was until
+    /// its turn has stopped, or its host says so.
+    MessageDecided {
         item: super::collab::ItemView,
     },
     MessageDirectory {

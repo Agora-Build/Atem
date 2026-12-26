@@ -536,6 +536,58 @@ fn a_queued_task_on_another_host_is_cancelled() {
     support::delegated::never_ran(&pair.b, &t2, "HS_SECOND");
 }
 
+/// A person on A decides a task whose turn a person on B stopped: the
+/// decision reaches B as an envelope of its own. A resume (`atem message
+/// resume`) runs it once more on B's agent, which gets its request again,
+/// and that turn's answer comes back; `atem message done` completes one as
+/// it stands (designs/messages-and-tasks.md §10).
+#[test]
+fn a_paused_task_on_another_host_is_resumed_or_completed_as_it_stands() {
+    let pair = Pair::start();
+    let pause = |task: &Value| {
+        std::fs::write(pair.b.fake_dir().join("interrupt"), "").unwrap();
+        support::delegated::wait_stored(&pair.b, task, "paused", "interrupted");
+    };
+    let id = pair.send(1, TO_B, "HS_STOPPED");
+    let task = pair.b.task_of(&id);
+    let tid = task.as_str().unwrap().to_owned();
+    support::delegated::in_turn(&pair.b, &task, "HS_STOPPED");
+    pause(&task);
+    let paused = format!("{tid}  paused (interrupted)");
+    pair.a.message_status(&id, &[paused.clone()]);
+    let (out, err, ok) = pair.a.sandbox.atem(&["message", "resume", &tid]);
+    assert!(ok, "{out}{err}");
+    assert_eq!(
+        out,
+        format!("{tid}: resume asked; paused (interrupted) until it takes effect\n")
+    );
+    let line = format!("Resume task {tid}; its request follows as data");
+    support::delegated::in_turn(&pair.b, &task, &line);
+    let input = support::delegated::input(&pair.b);
+    assert_eq!(input.matches("HS_STOPPED").count(), 2, "{input}");
+    support::delegated::complete_turn_with(
+        &pair.b,
+        &task,
+        &json!([{"type": "text", "text": "HS_RESUMED"}]),
+    );
+    pair.a.within("the resumed turn's answer in A's agent", || {
+        support::delegated::input(&pair.a).contains("HS_RESUMED")
+    });
+    std::fs::write(pair.a.fake_dir().join("complete"), "").unwrap();
+
+    let id = pair.send(2, TO_B, "HS_LEFT");
+    let task = pair.b.task_of(&id);
+    let tid = task.as_str().unwrap().to_owned();
+    support::delegated::in_turn(&pair.b, &task, "HS_LEFT");
+    pause(&task);
+    pair.a
+        .message_status(&id, &[format!("{tid}  paused (interrupted)")]);
+    let (out, err, ok) = pair.a.sandbox.atem(&["message", "done", &tid]);
+    assert!(ok, "{out}{err}");
+    support::delegated::wait_stored(&pair.b, &task, "completed", "");
+    pair.a.message_status(&id, &[format!("{tid}  completed")]);
+}
+
 /// A lost `mailbox_stored` on either side: A's envelope and B's receipt are
 /// each put again 35 s later (the same object, a fresh call), and B admits
 /// the item once. No agent matches its address: the one receipt it has says

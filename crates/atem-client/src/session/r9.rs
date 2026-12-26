@@ -963,7 +963,6 @@ pub enum Incoming {
         re: String,
     },
     HostWorkResult(Box<crate::session::host_work::Response>),
-    HostSendersStatus(crate::session::host_senders_status::Status),
     /// A `host_enc_key` (H→C), the answer to `host_enc_key_get` or
     /// `host_enc_key_new`.
     HostEncKey(Box<HostEncKey>),
@@ -1025,9 +1024,6 @@ impl Incoming {
             "host_work_result" => Incoming::HostWorkResult(Box::new(
                 crate::session::host_work::Response::from_data(data)?,
             )),
-            crate::session::host_senders_status::RESULT => Incoming::HostSendersStatus(
-                crate::session::host_senders_status::Status::from_message(&root)?,
-            ),
             "host_enc_key" => Incoming::HostEncKey(Box::new(HostEncKey::from_data(data)?)),
             "unlock_pending" => Incoming::UnlockPending(Box::new(
                 crate::session::unlock::UnlockPending::from_data(data)?,

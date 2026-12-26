@@ -441,6 +441,7 @@ atem message directory
 atem message send --task --to build/laptop/api "Review the API contract"
 atem message status ID
 atem message cancel ID
+atem message resume ID   # or: done ID, for a task paused with its turn over
 # From the receiving agent, using the task ID in its prompt:
 atem message reply ID "Contract verified"
 ```
@@ -454,8 +455,10 @@ expiry, with several it ends and says which.
 `atem message status` shows where a task is: Sent, Relayed, Delivered, Consumed,
 Working, Paused, Completed or Cancelled, and why it waits or ended. `atem
 message cancel` ends one that isn't Completed, its running turn interrupted. A
-task Paused because its turn was interrupted or failed waits for your decision;
-`atem status` counts those.
+task Paused because its turn was interrupted or failed waits for your decision:
+`atem message resume` gives the same agent the request again, for 24 hours
+more, `atem message done` completes it as it stands, and with neither it is
+Cancelled after 7 days. `atem status` counts those that wait.
 
 Tasks use the normal per-session queue and wait for readiness, drafts,
 approvals and control leases. A task completes when its agent's turn ends:

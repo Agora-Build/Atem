@@ -24,6 +24,7 @@
 //!   row of the receipt sent last. A newer one supersedes it while the
 //!   Station hasn't stored it (the engine settles it: never put again):
 //!   each is its own object with its own id.
+use super::decisions::Decision;
 use super::outbox;
 use crate::runtime::host_work::{Store, WorkRecord};
 use anyhow::Result;
@@ -48,7 +49,7 @@ pub(crate) const TABLES: &str = "
     CREATE INDEX IF NOT EXISTS mailbox_refused_report ON mailbox_refused(n) WHERE report=1;";
 
 /// What an inbox row holds of an opened envelope: the task its item is, or
-/// the id of the item it cancels.
+/// its sender's decision about the item `id`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Mail {
@@ -56,7 +57,8 @@ pub enum Mail {
         task: Box<WorkTask>,
         from_session: Option<String>,
     },
-    Cancel {
+    Decision {
+        decision: Decision,
         id: String,
     },
 }
@@ -64,20 +66,25 @@ pub enum Mail {
 impl Mail {
     /// What `plain`, opened under `body`, asks; none when it names no task.
     pub fn of(plain: EnvelopePlain, body: &MailBody) -> Option<Mail> {
-        Some(match plain {
-            EnvelopePlain::Request(request) => Mail::Request {
-                task: Box::new(request.task(body)?),
-                from_session: request.from_session,
-            },
-            EnvelopePlain::Cancel { id } => Mail::Cancel { id },
-        })
+        let (decision, id) = match plain {
+            EnvelopePlain::Request(request) => {
+                return Some(Mail::Request {
+                    task: Box::new(request.task(body)?),
+                    from_session: request.from_session,
+                });
+            }
+            EnvelopePlain::Cancel { id } => (Decision::Cancel, id),
+            EnvelopePlain::Resume { id } => (Decision::Resume, id),
+            EnvelopePlain::Done { id } => (Decision::Done, id),
+        };
+        Some(Mail::Decision { decision, id })
     }
 
     /// Its row's `kind`.
     pub fn kind(&self) -> &'static str {
         match self {
             Mail::Request { .. } => "request",
-            Mail::Cancel { .. } => "cancel",
+            Mail::Decision { decision, .. } => decision.as_str(),
         }
     }
 }
@@ -97,8 +104,9 @@ pub struct InboxRow {
     /// Its object's expiry and `signed_at_head.seq`.
     pub expires_at: u64,
     pub signed_seq: u64,
-    /// Held (ruling R47): a stop waiting for room among its sender's early
-    /// stops.
+    /// Held (ruling R47): one that couldn't be decided yet (a stop waits for
+    /// room among its sender's early stops; a request, a Resume or a Done,
+    /// for what [`Decided::NotYet`](super::decisions::Decided) says).
     pub held: bool,
 }
 
@@ -150,8 +158,8 @@ pub fn refuse_unreadable(tx: &Transaction, row: &InboxRow, now_ms: u64) -> Resul
     Ok(())
 }
 
-/// Inbox row `n` held (ruling R47): a stop waiting for room, holding its
-/// own sender's task starts only, as every inbox row does.
+/// Inbox row `n` held (ruling R47): it waits. A stop holds its own sender's
+/// task starts, as every row not looked at yet does; anything else, none.
 pub fn hold_row(tx: &Transaction, n: i64) -> Result<()> {
     tx.execute("UPDATE mailbox_inbox SET held=1 WHERE n=?1", [n])?;
     Ok(())

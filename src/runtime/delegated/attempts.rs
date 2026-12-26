@@ -8,7 +8,8 @@
 //! - A new attempt is made only once the previous one is proven
 //!   side-effect-free ([`AttemptEnd::NotStarted`]): never admitted,
 //!   withdrawn, or `rejected`, its prompt never written included. One that
-//!   started ends the task's attempts for good.
+//!   started is written with the task leaving Delivered, so none follows it
+//!   until a person resumes the task ([`super::decisions`]).
 //! - An ended attempt is never submitted again under its id
 //!   ([`Store::may_submit`]): its end is durable, so this holds after a
 //!   restart; a new host identity moves the whole store aside.
@@ -29,7 +30,7 @@ pub struct Attempt {
 /// How an attempt ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttemptEnd {
-    /// Its prompt went to the agent: the task's attempts are over.
+    /// Its prompt went to the agent: only a person's Resume brings another.
     Started,
     /// Proof that it had no side effect: the task may get a new attempt.
     NotStarted,
@@ -64,8 +65,6 @@ pub enum AttemptRefused {
     NotWaiting,
     /// Its current attempt has no end yet.
     Live,
-    /// An attempt started: the task's attempts are over for good.
-    Started,
 }
 
 impl std::fmt::Display for AttemptRefused {
@@ -73,7 +72,6 @@ impl std::fmt::Display for AttemptRefused {
         f.write_str(match self {
             AttemptRefused::NotWaiting => "the task doesn't wait to run",
             AttemptRefused::Live => "the task's current attempt hasn't ended",
-            AttemptRefused::Started => "an attempt of the task started",
         })
     }
 }
@@ -94,13 +92,10 @@ impl Store {
     /// A new attempt of the task `r`, in `tx` (the store's own `BEGIN
     /// IMMEDIATE` transaction: [`Store::immediate`]); its record names it
     /// (`WorkRecord::attempt_id`). It is durable once `tx` commits, before
-    /// its submit. Refused ([`AttemptRefused`]): an attempt that started, one
-    /// still live, or a task that doesn't wait to run.
+    /// its submit. Refused ([`AttemptRefused`]): an attempt still live, or a
+    /// task that doesn't wait to run.
     pub fn new_attempt(&self, tx: &Transaction, r: &mut WorkRecord) -> Result<Attempt> {
         let task_id = r.task.task_id.clone();
-        if self.attempt_started(&task_id)? {
-            bail!(AttemptRefused::Started);
-        }
         if self.live_attempt(&task_id)?.is_some() {
             bail!(AttemptRefused::Live);
         }
@@ -205,6 +200,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::delegated::decisions::Decision;
     use crate::runtime::delegated::{Admission, DelegatedSender};
     use atem_client::session::host_work::HostTarget;
     use atem_client::session::items::Reason;
@@ -364,9 +360,9 @@ mod tests {
     }
 
     /// A new attempt only once the previous one is proven side-effect-free
-    /// (`NotStarted`), each with a fresh id; one
-    /// that started ends the task's attempts for good. Only a task that
-    /// waits to run has attempts.
+    /// (`NotStarted`), each with a fresh id; after one that started, only
+    /// once a person resumed the task. Only a task that waits to run has
+    /// attempts.
     #[test]
     fn a_new_attempt_only_after_proof_of_no_effect() {
         let (_dir, store) = store();
@@ -378,10 +374,20 @@ mod tests {
             end(&store, &task, &a, AttemptEnd::NotStarted);
         }
         let started = new(&store, &task).unwrap();
+        let mut r = read(&store, &task);
+        r.state.enter(Status::Consumed);
+        store.save_work(&mut r).unwrap();
         end(&store, &task, &started, AttemptEnd::Started);
-        for _ in 0..2 {
-            assert_eq!(refused(new(&store, &task)), AttemptRefused::Started);
-        }
+        assert_eq!(refused(new(&store, &task)), AttemptRefused::NotWaiting);
+        r.state.set(Reason::Interrupted);
+        store.save_work(&mut r).unwrap();
+        assert_eq!(refused(new(&store, &task)), AttemptRefused::NotWaiting);
+        let tx = store.immediate().unwrap();
+        store
+            .decide(&tx, &mut r, Decision::Resume, Reason::BySender, &uuid(), 1)
+            .unwrap();
+        tx.commit().unwrap();
+        assert!(ids.insert(new(&store, &task).unwrap().attempt_id));
         // One that doesn't wait to run has no new attempt.
         let done = self::task(&store);
         let mut r = store.work(&done).unwrap().unwrap();

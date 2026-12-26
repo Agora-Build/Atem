@@ -3209,7 +3209,7 @@ fun main(args: Array<String>) {
         val tag = framing["tag"].s()
         val bits = tagBitsOf(tag)
         val prompts = framing["prompts"].arr()
-        eq(prompts.size, 9)
+        eq(prompts.size, 10)
         for (p in prompts) {
             val name = p["name"].s()
             val rendered = framingRenderForVectors(Json.write(p["input"]), bits)
@@ -3554,7 +3554,7 @@ fun main(args: Array<String>) {
     // prefix.
     check("host work: rollback refusals") {
         val refusals = requests["rollback_refusals"].arr()
-        eq(refusals.size, 10)
+        eq(refusals.size, 9)
         for (c in refusals) {
             eq(hostWorkRollbackRefused(c["detail"].s()), c["rollback_refused"] as Boolean, c["name"].s())
         }
@@ -3562,7 +3562,6 @@ fun main(args: Array<String>) {
         fun detail(name: String) = refusals.first { it["name"] == name }["detail"].s()
         eq(detail("rollback_of_a_rollback"), texts.prefix + texts.rollbackOfARollback, "rollback_of_a_rollback")
         eq(detail("already_rolled_back"), texts.prefix + texts.alreadyRolledBack, "already_rolled_back")
-        eq(detail("hosting_paused"), texts.prefix + texts.hostingPaused, "hosting_paused")
     }
 
     // ----------------------------------------------------------------- items

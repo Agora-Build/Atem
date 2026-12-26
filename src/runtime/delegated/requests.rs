@@ -4,7 +4,7 @@
 //! while its control standing decides. The requests of this host's own
 //! agents and terminal (`local`) don't come here: the bridge answers them for
 //! the task's own session or the owner's terminal (`collab_reply`,
-//! `collab_cancel`).
+//! `collab_decide`).
 use super::*;
 use crate::runtime::delegated::authority::{Caller, Grounds, Refused, interaction};
 use crate::runtime::delegated::start::StartTask;

@@ -222,8 +222,6 @@ opened and then can't be recovered, or whose write failed, stops host work
 until `atem runtime restart`. Restore a damaged one from a backup; moving it
 aside instead loses its records and the evidence they hold. A store a crash
 left mid-write is rolled back and read as usual.
-An authenticated native manager can read the running host's state
-([status wire contract](protocol/atem-host-work-v1.md#host-sender-status)).
 
 **Environment.** A remote request never carries paths, commands, arguments or
 environment values. The agent gets `HOME`, `PATH`, `USER`, `LOGNAME`, `SHELL`,

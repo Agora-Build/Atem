@@ -16,9 +16,10 @@
 //! - **The delivery** ([`HostBridge::remote_answers`]): an answer `due` is
 //!   delivered once, as data, into the session that sent the item (a local
 //!   task carrying it, its prompt framed as another host's result), only
-//!   while that session runs (the same process), the item is unexpired and
-//!   its sender is still a host this one takes work from (not removed, a live
-//!   project with `messaging` holding both: designs/projects.md §6).
+//!   while that session runs (the same process), within 24 h of its receipt,
+//!   and while its sender is still a host this one takes work from (not
+//!   removed, a live project with `messaging` holding both:
+//!   designs/projects.md §6).
 //!   Otherwise it is kept as data, for `atem message status`. A delivery
 //!   that still waits is looked at again each pass: one whose sender no
 //!   longer qualifies is cancelled and its answer kept.
@@ -188,14 +189,14 @@ impl HostBridge {
         if collab::received(&tx, &receipt)? {
             let finished = receipt.status().finished(Kind::Task);
             remote_send::settle(&tx, id, finished)?;
-            if let (Some(reply), Some(row)) = (receipt.answer(), collab::sent(&tx, id)?) {
+            if let Some(reply) = receipt.answer() {
                 // The sender's `add_host` generation (the row's, which the
                 // check held it to) and membership epoch now (review M1).
                 let sender = &c.recipient;
                 let epoch = list.membership.host_membership_epoch(&sender.host_id);
                 let standing = (sender.host_trust_gen, epoch.unwrap_or(0));
-                let expires_at = row.sent.expires_at;
-                results_back::record(&tx, c, expires_at, reply, kept, body.created_at, standing)?;
+                let until = now_d.saturating_add(hw::MAX_LIFETIME_MS);
+                results_back::record(&tx, c, until, reply, kept, body.created_at, standing)?;
             }
         }
         results_back::judged(&tx, hash)?;

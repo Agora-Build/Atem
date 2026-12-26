@@ -7,7 +7,8 @@
 //! record it gets ([`Admission`], I.4.1), its attempts ([`attempts`], I.6.4),
 //! the start check and the gates ([`start`], [`gate`], I.4.3, I.5.8) and the
 //! same check of a launch at the spawn boundary ([`start::launch_check`], I.4.3
-//! "Launches"), who may query, cancel or complete it ([`authority`], I.4.5),
+//! "Launches"), who may query, cancel or decide it ([`authority`], I.4.5),
+//! what a person decides about it ([`decisions`]),
 //! the interrupt intents that stop its attempt at its deadline ([`intents`],
 //! I.4.4, I.5.7), which `work_interrupt` shares (§11.2; the bridge serves it),
 //! a launch's detail texts ([`details`]), the host's Station link with its own device-list
@@ -31,6 +32,7 @@ pub mod acks;
 pub mod admit;
 pub mod attempts;
 pub mod authority;
+pub mod decisions;
 pub mod details;
 pub mod effects;
 pub mod feeds;
