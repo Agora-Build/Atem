@@ -2670,7 +2670,7 @@ The Station makes one atomic step per slot. Types: `atem_client::control::relay`
 `keeps`, `ReferenceStore`, `read_answer`); vectors in
 [fixtures/r9-vectors-station-calls.json](fixtures/r9-vectors-station-calls.json)'s
 `custody`. A host with a pinned device list runs the Station link for custody
-with hosting off or paused too: then only its device-list part (`heads`, then
+with hosting paused too: then only its device-list part (`heads`, then
 `membership_fetch`, as above: "The host's head") and the custody puts, and
 nothing else of this section (no `control_sync`, no `control_ack`, no mailbox
 call; a feed's message it never asked for is ignored). Its puts go on the relay
@@ -4662,10 +4662,14 @@ moves to 11, and position 12 comes with the next call, `after: 11`.
      other is refused `forbidden`.
    - `mailbox_sync` and `mailbox_done` come only from the receiving host's
      own link and name only its own mailbox: the one of the link's
-     `(account_id, genesis_hash, host_id, host_trust_gen)`. A call naming
-     any other `mailbox_id` (another host's, or the host's own from before
-     a reset) is refused `forbidden`; nothing of another mailbox is served
-     or removed. A native token alone never reads or marks another host's
+     `(account_id, genesis_hash, host_id, host_trust_gen)`. One exception:
+     the Station accepts a `mailbox_done` (never a `mailbox_sync`) for the
+     same host's mailbox at an earlier `host_trust_gen`, in the same account
+     and recovery generation, and serves it as any done (a re-verified host's
+     owed dones, "A retired store's owed dones"); that mailbox keeps its rows
+     until they expire. A call naming any other `mailbox_id` (another host's,
+     or the host's own from before a reset) is refused `forbidden`; nothing of
+     another mailbox is served or removed. A native token alone never reads or marks another host's
      mail (§11.4).
 2. **Mailboxes and positions.** One mailbox per receiving `(account_id,
    genesis_hash, host_id, host_trust_gen)`, with its `mailbox_id`: a
@@ -4719,8 +4723,8 @@ moves to 11, and position 12 comes with the next call, `after: 11`.
      them to know which object to put again or give up.
    - **Reserved capacity** for small control objects (decisions, receipts)
      and acknowledgments (design II.4.3) is the Station's to apply from what
-     it sees: the body's `type` and the object's size, never the kind, which
-     is sealed.
+     it sees: the body's `type` and the object's size, never the plaintext's
+     kind, which is sealed.
 4. **Pages.** `mailbox_sync` names the mailbox the last `heads` announced
    (the host learns a `mailbox_id` only there; there is no discovery call)
    and the host's cursor, `after`. The result answers on that mailbox only,
@@ -6004,8 +6008,7 @@ the Station's time.
 - **Boot time.** Atem measures elapsed time on a raw counter that keeps
   counting while the machine sleeps, and that nothing slews or steps:
   - **macOS:** `mach_continuous_time`.
-  - **Linux:** `CLOCK_MONOTONIC_RAW + (CLOCK_BOOTTIME − CLOCK_MONOTONIC)`
-:
+  - **Linux:** `CLOCK_MONOTONIC_RAW + (CLOCK_BOOTTIME − CLOCK_MONOTONIC)`:
     - `CLOCK_BOOTTIME` counts suspend, but the kernel slews it with the
       wall clock;
     - `CLOCK_MONOTONIC_RAW` is never slewed, but stops in suspend;

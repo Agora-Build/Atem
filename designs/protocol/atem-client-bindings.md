@@ -1996,10 +1996,10 @@ calls return an `AckTransition`), `report_answer` and
 for consistency, never completeness, with what a restored Station
 retained): a Station's side of its hosts' feed calls and acknowledgments,
 its reports to the Portal and its recovery from a rollback. Production exports
-for Station builders: §9. An app (Astation) uses the `control_sync` reader,
-`relay_decode_to_host` and `relay_control_sync_answers` for a feed it reads over
-HTTPS during a recovery (correlation, §9 "Station calls"), and none of the
-others.
+for Station builders: §9. An app (Astation) uses `relay_control_sync`,
+`relay_decode_to_station`, `relay_decode_to_host` and
+`relay_control_sync_answers` for a feed it reads over HTTPS during a recovery
+(correlation, §9 "Station calls"), and none of the others.
 
 ### Host senders' mailbox calls (delegated host work)
 
@@ -3035,7 +3035,7 @@ gate.
 | `verify_removed_host_route(log, proof_json, nonce, room, atem_id)` (WASM `verifyRemovedHostRoute`) | a route proof (`{"body","sig"}`, the `proof` of a `host_route` message as received) checked as a **removed** host's, against your own list, your challenge (`nonce`, its 32 bytes: Swift `Data`, Kotlin `ByteArray`, JS `Uint8Array`; `room`) and the connection's `atem_id`: `RemovedHostRoute{host_id, host_trust_gen, removed_at_seq}` (JS `{hostId, hostTrustGen, removedAtSeq}`), the host, the trust generation of its newest `add_host` before the removal, whose key signed, and the `seq` of the `remove_host` that removed it. For the Station that refused the route `unknown_host` and still answers that host's `membership_fetch` for 60 seconds, up to and including that entry (`designs/projects.md` §10); it gives no route. Every check of the route proof (session-v1 R9.7b) in its order with its codes, as `Invalid{code}`: `malformed`, `frozen`, `wrong_account`, `unknown_host` (no removed host at your head: a current host, one added again, or one never added), `bad_signature`, `stale_log`, `fork`, `nonce_mismatch`, `room_mismatch`, `atem_id_mismatch`; a `nonce` that isn't 32 bytes is `Invalid{malformed}` before the proof is read. Vectors: `r9-vectors-host-route`'s `removed` |
 | `relay_control_sync(request_id, origin, feed_id, after)`, `relay_control_ack(ack)`, `relay_membership_fetch(after)`, `relay_decode_to_host(message)` | the host's side, for tests and other hosts (`request_id`: the caller's, a fresh lowercase UUID v4 for every call; `relay_decode_to_host` reads a page as `ControlSyncResult{request_id, origin, feed_id, after, head, station_time, records}`) |
 | `relay_decode_to_host_with(message, accept)` | `relay_decode_to_host` with the fields `RelayAccept{mailbox}` turns on: `RelayToHostWithMailbox{message, mailbox}`, `message` as `relay_decode_to_host` reads it and, beside a `heads` read with `mailbox: true` on a connection whose host announced `host.senders` (`host_features`), the host's own `RelayMailboxHead{mailbox_id, head}` when the Station announces one (`None` otherwise; host-work-v1 §11.5 rule 6, the core's `Heads::decode_with`). With `mailbox: false` it is `relay_decode_to_host` exactly (a `heads` carrying `mailbox` is `Invalid{unknown_field}`). The mailbox calls are `relay_mailbox_decode_to_host`'s (below) |
-| `relay_host_features(features)`, `relay_decode_host_features(message)` | a host's `host_features{features}`, sent once after each verified route proof on its connection (`host.senders`, the one defined name): the builder (each name 1 to 64 bytes of `[a-z0-9._-]`, at most 8, distinct) and the Station's strict reader (at most 1 KiB, exactly its four keys), which gives the listed names this build defines and ignores the others; `Invalid{code}` (`too_large`, `not_strict_json`, `malformed`) for anything else, which a Station ignores and logs. Accept it only on a link whose latest route proof verified, and keep it only for that connection: a new proof, a refusal, a suspension or the connection's end retires it |
+| `relay_host_features(features)`, `relay_decode_host_features(message)` | a host's `host_features{features}`, sent once after each verified route proof on its connection (`host.senders` and `host.native_mail` are the defined names): the builder (each name 1 to 64 bytes of `[a-z0-9._-]`, at most 8, distinct) and the Station's strict reader (at most 1 KiB, exactly its four keys), which gives the listed names this build defines and ignores the others; `Invalid{code}` (`too_large`, `not_strict_json`, `malformed`) for anything else, which a Station ignores and logs. Accept it only on a link whose latest route proof verified, and keep it only for that connection: a new proof, a refusal, a suspension or the connection's end retires it |
 
 **Known answers.** `fixtures/r9-vectors-station-calls.json` holds every
 message of the six calls and the three refusals as the exact text these
@@ -3330,7 +3330,6 @@ reads at most 64 MiB.
 
 **A replacement feed after a rollback** (host-work-v1 §11.1, "A
 replacement feed after a rollback" and "The snapshot checker"; why: Astation
-
 #114). Start the replacement feed's ledger empty, with no carried settlement
 (`AckLedgerHandle::new`, never the restored state), and admit only acks naming
 the candidate feed, on sockets opened after the recovery: the ledger checks the

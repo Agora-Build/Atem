@@ -1729,7 +1729,6 @@ Its link is for pairing, `cred unlock`, the envelopes and relay messages.
 Astation link itself isn't end to end through the relay, and Atem doesn't
 authenticate Astation on it, so it carries no session message: a client's
 session comes through its own `atem-ch1` channel, which authenticates both ends.
-channel, which authenticates both ends.
 
 - **The link has no session authority**: no attachment, no principal of its
   own and no 24 h authorization. Text on it of a type Atem doesn't read, a
@@ -1823,8 +1822,8 @@ request's `e_pub`); and K rotation v2's `atem-grant-info-v2` (HPKE `info`),
 `atem-host-route-proxy-v1`, `atem-signer-report-v1`, `atem-unlock-grant-v1`,
 `atem-account-state-v1`, `atem-grant-v1`, `atem-grant-info-v1`,
 `atem-migration-complete-v1`, `atem-storage-rotate-v1`, `atem-storage-ack-v1`,
-`atem-storage-confirm-v1`, `atem-storage-abandon-v1` and
-`atem-storage-key-info-v1`. Vectors: `r9-vectors-encoding`, `r9-vectors-keys`;
+`atem-storage-confirm-v1`, `atem-storage-abandon-v1`,
+`atem-storage-key-info-v1`, `atem-recovery-seal-v1` and `atem-k-backup-v1`. Vectors: `r9-vectors-encoding`, `r9-vectors-keys`;
 control records: `r9-vectors-host-work-control`; the envelopes and results,
 `r9-vectors-host-envelope`; account Credentials:
 `designs/protocol/fixtures/credentials/credentials-v1.json`; credential requests
@@ -2481,7 +2480,9 @@ The host then removes the fault record (directory fsync; if that
 fails, it stays held for the run), leaves held (logged) and admits that
 `hello` normally. A manager
 whose log is behind the host's head gets `busy` "device list not
-reconciled", fetches from the relay and reconnects.
+reconciled", fetches from the relay and reconnects. Astation's clients should
+reconnect a manager promptly when a host reports held; services and view-only
+devices wait.
 
 Why this is safe: everything the host evaluated was durable before it
 was evaluated and is replayed, so no conflict or removal it saw can be

@@ -520,7 +520,7 @@ pub fn relay_control_ack(ack: ControlAckInfo) -> Result<String> {
 
 /// `host_features{features}` (host → Station): what this connection
 /// supports, sent once after each verified route proof on that connection
-/// (`host.senders` is the one defined name; #120 7428460136). Each name is
+/// (`host.senders` and `host.native_mail` are the defined names). Each name is
 /// 1 to 64 bytes of `[a-z0-9._-]`, at most 8, distinct (`Invalid` otherwise).
 /// Unsigned: the proof already authenticated the connection.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
