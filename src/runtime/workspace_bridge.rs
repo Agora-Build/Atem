@@ -311,9 +311,6 @@ impl HostBridge {
                         .by_id(id)
                         .map_err(|_| busy(RECORDS_UNAVAILABLE))?
                         .ok_or(forbidden(NO_SUCH_WORKSPACE))?;
-                    if row.path.is_empty() {
-                        return Err(forbidden(ROOT_ITSELF));
-                    }
                     launchable(&row)?;
                     store
                         .validated(&roots, &row)

@@ -2082,7 +2082,7 @@ impl CredAgent {
         // The whole migration reads and writes cred/state.json under its lock.
         let _trust_lock = TrustStore::lock(&self.paths.trust)?;
         let mut trust = TrustStore::load_from(&self.paths.trust)?;
-        let Some(home) = trust.home_or_first_verified() else {
+        let Some(home) = trust.home().map(str::to_string) else {
             if trust.home_is_set() {
                 eprintln!(
                     "cred agent: the home Astation is no longer verified; device_keys left as it is"
@@ -2095,7 +2095,7 @@ impl CredAgent {
         let entry = trust
             .verified(&home)
             .cloned()
-            .expect("home_or_first_verified names a verified Astation");
+            .expect("the home is a verified Astation");
         if entry.device_pub != STANDARD.encode(keys.device_pub())
             || entry.device_sign_pub != STANDARD.encode(keys.device_sign_pub())
             || entry.unlock_auth_pub != STANDARD.encode(keys.unlock_auth_pub())
@@ -3075,12 +3075,12 @@ mod tests {
     }
 
     #[test]
-    fn a_plain_step_one_file_is_sealed_when_the_agent_starts() {
+    fn a_plain_key_file_is_sealed_when_the_agent_starts() {
         let dir = tempfile::tempdir().unwrap();
         let paths = CredPaths::in_dir(dir.path());
         let keys = DeviceKeys::generate();
         keys.save_to(&paths.device_keys).unwrap();
-        pin(&paths, &FakeAstation::new(), &keys, false);
+        pin(&paths, &FakeAstation::new(), &keys, true);
         let agent = agent(&paths);
         let status = agent.status().unwrap();
         assert!(
@@ -3119,8 +3119,8 @@ mod tests {
         let paths = CredPaths::in_dir(dir.path());
         let keys = DeviceKeys::generate();
         keys.save_to(&paths.device_keys).unwrap();
-        pin(&paths, &FakeAstation::new(), &keys, false);
-        // A crashed earlier migration left a sealed file under another key.
+        pin(&paths, &FakeAstation::new(), &keys, true);
+        // A crashed earlier start left a sealed file under another key.
         SealedDeviceKeys::seal(&keys, DEVICE_ID, "deadbeef", &new_storage_key())
             .unwrap()
             .save_to(&paths.device_keys_sealed)
@@ -3264,55 +3264,6 @@ mod tests {
             .custody_unlock_finish(&first.statement, &grant(&server, &first))
             .unwrap();
         assert!(agent.status().unwrap().unlocked);
-    }
-
-    /// A host paired before custody (the custody plan's row 13: keys and a
-    /// verified Astation's pins, no custody state): the agent writes no
-    /// copy and asks no unlock for it (`before_custody`, with the text that
-    /// says to pair again), and its status says so; while unlocked (a plain
-    /// file's keys) it keeps working.
-    #[test]
-    fn a_host_paired_before_custody_is_refused_custody_and_says_so() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, _server, keys) = sealed_device(dir.path(), "0a1b2c3d");
-        // As a pairing before the cutover left it: no custody state.
-        TrustStore::update(&paths.trust, |trust| {
-            trust.clear_custody_for_test();
-            Ok(())
-        })
-        .unwrap();
-        assert!(custody::paired_before_custody(&paths));
-        let agent = agent(&paths);
-        let code = |error: anyhow::Error| {
-            error
-                .downcast_ref::<Coded>()
-                .map(|c| (c.code.clone(), c.text.clone()))
-        };
-        let refused = code(agent.custody_unlock_begin(None, None).unwrap_err()).unwrap();
-        assert_eq!(
-            refused,
-            (
-                custody::BEFORE_CUSTODY.into(),
-                custody::BEFORE_CUSTODY_TEXT.into()
-            )
-        );
-        let status = agent.custody_status().unwrap();
-        assert!(status.before_custody && status.pending, "{status:?}");
-        // Unlocked from a plain file (it keeps working): no rotation.
-        agent
-            .load_unlocked(DEVICE_ID, &keys, "0a1b2c3d", &[9; 32])
-            .unwrap();
-        let refused = code(agent.custody_begin(1, custody::Reason::Unlock).unwrap_err()).unwrap();
-        assert_eq!(refused.0, custody::BEFORE_CUSTODY);
-        assert!(agent.public_keys().is_ok());
-        // A pairing since the cutover starts the custody state: no longer.
-        TrustStore::update(&paths.trust, |trust| {
-            custody::start_state(trust);
-            Ok(())
-        })
-        .unwrap();
-        assert!(!custody::paired_before_custody(&paths));
-        assert!(!agent.custody_status().unwrap().before_custody);
     }
 
     /// Every request but `status` and `custody_status` that v1's unlock and

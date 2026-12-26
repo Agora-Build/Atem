@@ -82,8 +82,8 @@ Examples (instance id `550e8400-e29b-41d4-a716-446655440000`):
 Ids generated before 2026-10-01 have no separator, for example
 `Geniedc1649f-956631ec`. They are ASCII and stay as they are.
 
-**No migration.** A stored `atem_id` outside the rule (a non-ASCII one an
-older build made) reads as none (`AtemConfig::load`,
+**An id outside the rule.** A stored `atem_id` that breaks the rule
+(`config.toml` is edited by hand too) reads as none (`AtemConfig::load`,
 `AtemConfig::stored_atem_id`) and is replaced at its next load by a fresh
 ASCII id, built as above (`identity::atem_id`; the runtime resolves it at
 its start). One line goes to `runtime.log`:
@@ -93,36 +93,10 @@ atem: this host's atem_id "<old>" isn't ASCII letters, digits and - only; replac
 ```
 
 Nothing of the old id is kept (no display name made from it, no note, no
-`atem status` line). Atem and Astation are upgraded together (owner,
-2026-12-16): no compatibility path. What a host whose id was non-ASCII
-loses, for the release notes:
-
-- **Its pairing.** Its relay room changed, so Astation no longer reaches
-  it: pair again (`atem unpair`, then `atem pair`).
-- **Its device keys, if they are sealed under the old id** (a host verified
-  with its home Astation before device lists). Pairing again is all it
-  takes: since unlock custody's cutover every pairing draws fresh device
-  keys and sets the old key files aside as `<name>.retired-<stamp>` (keep
-  them a while: they hold older memory keys older data may need), and the
-  current memory key is granted again (moving `~/.config/atem/cred` aside
-  by hand, the reset this design first named, would also lose the
-  credentials floor, the custody floor and the repo names). The
-  runtime.log line names no reset. The old certificate's pins and the keys
-  sealed under the old id are lost.
-- **Its ownership of its Memory facts**, which Atem records by `atem_id`
-  (`source_machine`, the harvest's origins, `host` scope):
-  - facts harvested from Claude's memory files under the old id are no
-    longer this host's: editing such a file adds a new fact and leaves the
-    old one valid (both injected into every agent on every machine), and
-    deleting it no longer invalidates its fact;
-  - facts and skills of the `host` scope under the old id drop out of
-    `atem memory list` and are no longer applied here;
-  - Claude's own notes about a repo from this host are echoed into
-    `CLAUDE.local.md`, since they no longer read as this machine's.
-
-  Re-harvesting starts fresh under the new id. To clean up, review the
-  facts with `atem memory list --history` and retire the stale ones with
-  `atem memory invalidate <id>`.
+`atem status` line). The host's relay room changed, so Astation no longer
+reaches it until it pairs again, and memory facts recorded under the old id
+(`source_machine`, the harvest's origins, `host` scope) are no longer this
+host's.
 
 ### `display_name`: any script
 

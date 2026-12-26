@@ -5,8 +5,9 @@
 //! and `runtime::state_dir`.
 //!
 //! ```text
+//! ~/.config/atem.lock     held while an older Atem's profile is set aside
 //! ~/.config/atem/
-//!   pairing.json     legacy (until v0.7.1): read only, a trust generation floor
+//!   layout           the mark: this layout's number
 //!   pairing/         0700: the one pairing
 //!     pairing.enc    the pairing record, machine-bound
 //!     trust_gen      the host trust generation (+ trust_gen.lock)
@@ -16,30 +17,36 @@
 //! ```
 use std::path::{Path, PathBuf};
 
+/// This layout's number, the content of its mark ([`ProfilePaths::mark`]).
+/// A change that can't read this layout's files raises it.
+pub const LAYOUT: u32 = 1;
+
 /// The profile's layout.
 #[derive(Debug, Clone)]
 pub struct ProfilePaths {
+    /// `layout`: the mark, with [`LAYOUT`] in it. A profile without it is an
+    /// older Atem's: never read, set aside whole (`profile::ready`).
+    pub mark: PathBuf,
     /// `config.toml`.
     pub config: PathBuf,
-    /// `pairing.json`: before `pairing/` (until v0.7.1) the host trust
-    /// generation lived here; read only, as a witness the generation never
-    /// goes below (`pairing::load`), never written or removed.
-    pub legacy_pairing: PathBuf,
     pub pairing: PairingPaths,
     pub cred: CredPaths,
     /// `knowledge.db`: this host's memory and skills (`memory::store`).
     pub knowledge: PathBuf,
+    /// `servers/`: the `atem serv` servers that run, and their logs.
+    pub servers: PathBuf,
 }
 
 impl ProfilePaths {
     /// The layout under the profile directory `dir`.
     pub fn in_dir(dir: &Path) -> Self {
         Self {
+            mark: dir.join("layout"),
             config: dir.join("config.toml"),
-            legacy_pairing: dir.join("pairing.json"),
             pairing: PairingPaths::in_dir(dir),
             cred: CredPaths::in_dir(dir),
             knowledge: dir.join("knowledge.db"),
+            servers: dir.join("servers"),
         }
     }
 }
@@ -133,8 +140,8 @@ pub struct CredPaths {
     /// `state.lock`).
     pub trust: PathBuf,
     /// `cred_floors.json`: account Credentials' floor per data account
-    /// (`creds::floors`), under `state.lock`; a file older builds never
-    /// touch, so their rewrites of `state.json` can't drop it.
+    /// (`creds::floors`), under `state.lock`; a file of its own, so no
+    /// rewrite of `state.json` can drop it.
     pub cred_floors: PathBuf,
     /// `cred_names.json`: the last verified list of credentials' names, in
     /// the clear (`creds::names`), under `state.lock`; removed by `atem
@@ -234,11 +241,31 @@ impl CredPaths {
     }
 }
 
+/// `<path><suffix>`.
+fn beside(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
 /// The lock beside an agent socket: `<socket>.lock`.
 pub fn socket_lock(socket: &Path) -> PathBuf {
-    let mut name = socket.as_os_str().to_owned();
-    name.push(".lock");
-    PathBuf::from(name)
+    beside(socket, ".lock")
+}
+
+/// The lock beside the profile `dir`, not in it: `<dir>.lock`, held by the
+/// command that sets an older Atem's profile aside (`profile::ready`).
+pub fn profile_lock(dir: &Path) -> PathBuf {
+    beside(dir, ".lock")
+}
+
+/// Where an older Atem's profile at `dir` goes: `<dir>.before-0.20`, and
+/// from `n` = 2 on, for when that is taken, `<dir>.before-0.20-<n>`.
+pub fn older_profile(dir: &Path, n: u32) -> PathBuf {
+    match n {
+        0 | 1 => beside(dir, ".before-0.20"),
+        n => beside(dir, &format!(".before-0.20-{n}")),
+    }
 }
 
 /// Tests: writes `bytes` to `path`, creating its directory (the cred dir).
@@ -272,11 +299,16 @@ mod tests {
     fn the_profile_layout() {
         let profile = ProfilePaths::in_dir(Path::new("/home/u/.config/atem"));
         let dir = Path::new("/home/u/.config/atem");
+        assert_eq!(profile.mark, dir.join("layout"));
         assert_eq!(profile.config, dir.join("config.toml"));
-        assert_eq!(profile.legacy_pairing, dir.join("pairing.json"));
+        assert_eq!(profile.servers, dir.join("servers"));
         assert_eq!(profile.pairing.record, dir.join("pairing/pairing.enc"));
         assert_eq!(profile.pairing.trust_gen, dir.join("pairing/trust_gen"));
         assert_eq!(profile.cred.dir, dir.join("cred"));
+        assert_eq!(profile_lock(dir), Path::new("/home/u/.config/atem.lock"));
+        for (n, name) in [(1, "atem.before-0.20"), (2, "atem.before-0.20-2")] {
+            assert_eq!(older_profile(dir, n), dir.with_file_name(name));
+        }
     }
 
     #[test]

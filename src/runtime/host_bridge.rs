@@ -981,7 +981,6 @@ impl HostBridge {
                 plain: profile
                     .map(|p| p.paths.cred.device_keys.clone())
                     .unwrap_or_default(),
-                cred: profile.map(|p| p.paths.cred.clone()),
                 origin: dir
                     .parent()
                     .unwrap_or(dir)

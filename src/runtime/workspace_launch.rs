@@ -323,8 +323,7 @@ pub struct TagStart<'a> {
 
 impl<'a> TagStart<'a> {
     /// `row`'s: one created from a tag whose record keeps the commit it
-    /// started from (none for a branch's, or a record from before it was
-    /// kept).
+    /// started from (none for a branch's).
     pub fn of(row: &'a super::workspaces::WorkspaceRow) -> Option<Self> {
         match (&row.git_ref, &row.start) {
             (Some(atem_client::session::workspace::RefName::Tag(tag)), Some(commit)) => {
@@ -1106,7 +1105,7 @@ mod tests {
     /// only when every clone on the way down is of a listed repo that
     /// allows it, each told by its bare clone's name (`bare_name`: two
     /// repos sharing a last segment have clones of their own); a clone of
-    /// no listed repo, one named by the slug alone (an earlier build's) and
+    /// no listed repo, one named by the slug alone and
     /// another user's `.git` keep it out. A directory with no clone loads
     /// its own, as the owner's own directories do.
     #[test]

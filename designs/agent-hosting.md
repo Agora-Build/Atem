@@ -344,8 +344,8 @@ succeeds (a paired and verified host's `atem pair` installs a missing one),
 - `ATEM_SERVICE=off` installs, removes and calls nothing. Tests set it, and
   the module's commands run through a recorder in its unit tests: no test
   registers a real service or reboots the machine. A development build run
-  against the default profile sets it too (`scripts/run-local-dev-tests.sh`
-  does): its commands would otherwise move the unit to that build.
+  against the default profile sets it too: its commands would otherwise move
+  the unit to that build.
 
 ## 4. Who may launch and send work
 

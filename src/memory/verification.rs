@@ -343,9 +343,7 @@ pub fn complete_verification(
             bail!("another run made a different Astation this device's home");
         }
         current.set_home(astation_id);
-        // These keys are custody's (the custody plan's row 13): `atem
-        // status` tells a host paired before custody from one whose first
-        // rotation is still to come by this state.
+        // These keys are custody's.
         crate::memory::custody::start_state(&mut current);
         if first {
             // Repo names stored for this account before it was verified
@@ -1710,11 +1708,10 @@ mod ceremony_tests {
         assert_eq!(trust.home(), Some(ASTATION_ID));
         // No escrow: the plain file stays until the runtime's first custody
         // rotation completes (ruling O15), and the custody state is started
-        // at the pin, so this host isn't one paired before custody.
+        // at the pin.
         assert!(outcome.warning.is_none(), "{:?}", outcome.warning);
         assert!(paths.device_keys.exists());
         assert!(trust.custody().is_some());
-        assert!(!crate::memory::custody::paired_before_custody(&paths));
     }
 
     /// What a pairing's first custody rotation leaves of the plain
@@ -2804,8 +2801,7 @@ mod ceremony_tests {
     }
 
     /// Any sealed file (a rotation's `.next`, a `.prev`) or a plain file
-    /// means this device has keys (`atem status`, and a host paired before
-    /// custody: `custody::paired_before_custody`).
+    /// means this device has keys (`atem status`).
     #[test]
     fn any_sealed_file_means_this_device_has_keys() {
         let dir = tempfile::tempdir().unwrap();

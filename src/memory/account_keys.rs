@@ -160,9 +160,7 @@ impl AccountKeys {
     }
 
     /// The form stored inside the sealed payload of `device_keys.sealed`
-    /// (unchanged since build step 2b: each account's newest key as `kid`,
-    /// the others as `previous`), so a file written before K rotation v2
-    /// reads, and one written after reads in a build before it.
+    /// (each account's newest key as `kid`, the others as `previous`).
     pub fn to_wire(&self) -> AccountKeysWire {
         self.rings
             .iter()
@@ -311,8 +309,7 @@ mod tests {
         assert!(keys.is_empty());
     }
 
-    /// The sealed payload's wire is build step 2b's (`RingWire`): a file of
-    /// a build before K rotation v2 reads, every kid it names held.
+    /// The sealed payload's wire is `RingWire`.
     #[test]
     fn the_wire_form_round_trips_and_is_checked() {
         let mut keys = keys_with("0123abcd", 1);
@@ -325,14 +322,6 @@ mod tests {
         let back = AccountKeys::from_wire(serde_json::from_str(&json).unwrap()).unwrap();
         assert_eq!(back.kids("acct"), ["89abcdef", "0123abcd"]);
         assert_eq!(*back.key("acct", "0123abcd").unwrap().key, [1; 32]);
-        // An older build's file: current and previous.
-        let older = format!(
-            r#"{{"acct":{{"kid":"0123abcd","key":"{}","previous":[{{"kid":"4567cdef","key":"{}"}}]}}}}"#,
-            STANDARD.encode([5; 32]),
-            STANDARD.encode([6; 32])
-        );
-        let read = AccountKeys::from_wire(serde_json::from_str(&older).unwrap()).unwrap();
-        assert_eq!(read.kids("acct"), ["0123abcd", "4567cdef"]);
         let bad_kid =
             r#"{"acct":{"kid":"XYZ","key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}}"#;
         assert!(AccountKeys::from_wire(serde_json::from_str(bad_kid).unwrap()).is_err());

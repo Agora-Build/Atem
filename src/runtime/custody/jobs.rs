@@ -8,10 +8,9 @@
 //! never started for this, as project scopes' hashes ask it): with none
 //! running the host is locked, and a look says so ([`Seen::Absent`]). A
 //! look also stats the plain `device_keys` file (custody pending whatever
-//! the agent says, row 9's review I2), tells a host paired before custody
-//! (`custody::paired_before_custody`, row 13) and reads the Station origin
-//! the last complete rotation's copies went to, which the completion's job
-//! records (`runtime/custody_station`, [`super::ORIGIN_FILE`]).
+//! the agent says, row 9's review I2) and reads the Station origin the last
+//! complete rotation's copies went to, which the completion's job records
+//! (`runtime/custody_station`, [`super::ORIGIN_FILE`]).
 use super::driver::{AnswerJob, Done, Job, Look, Refused, Seen};
 use crate::memory::cred_agent::CredAgentApi;
 use crate::memory::cred_keys::Coded;
@@ -30,11 +29,6 @@ pub trait AgentSource: Send + Sync {
     fn plain_keys(&self) -> bool {
         false
     }
-    /// Whether the host was paired before custody
-    /// (`custody::paired_before_custody`; the custody plan's row 13).
-    fn before_custody(&self) -> bool {
-        false
-    }
     /// Where the Station origin of the last complete rotation's copies is
     /// recorded (none: not recorded).
     fn origin_file(&self) -> Option<PathBuf> {
@@ -49,8 +43,6 @@ pub struct RunningAgent {
     pub lock: PathBuf,
     /// `cred/device_keys`, the plain file.
     pub plain: PathBuf,
-    /// This profile's cred files (none: none to read).
-    pub cred: Option<crate::paths::CredPaths>,
     /// `runtime/custody_station`.
     pub origin: PathBuf,
 }
@@ -68,12 +60,6 @@ impl AgentSource for RunningAgent {
 
     fn plain_keys(&self) -> bool {
         self.plain.symlink_metadata().is_ok()
-    }
-
-    fn before_custody(&self) -> bool {
-        self.cred
-            .as_ref()
-            .is_some_and(crate::memory::custody::paired_before_custody)
     }
 
     fn origin_file(&self) -> Option<PathBuf> {
@@ -115,18 +101,6 @@ impl AgentSource for Given {
         self.1
             .as_ref()
             .is_some_and(|(plain, _)| plain.symlink_metadata().is_ok())
-    }
-
-    fn before_custody(&self) -> bool {
-        // The profile `cred/device_keys` is in.
-        self.1
-            .as_ref()
-            .and_then(|(plain, _)| plain.parent()?.parent())
-            .is_some_and(|profile| {
-                crate::memory::custody::paired_before_custody(&crate::paths::CredPaths::in_dir(
-                    profile,
-                ))
-            })
     }
 
     fn origin_file(&self) -> Option<PathBuf> {
@@ -193,7 +167,6 @@ fn all_refused(job: &Job, seen: Seen, refusal: impl Fn() -> Refused) -> Done {
         Job::Look { .. } => Done::Look(Look {
             seen,
             plain_keys: false,
-            before_custody: false,
             origin: None,
         }),
         Job::Begin { .. } => Done::Begin(Err(refusal())),
@@ -248,7 +221,6 @@ fn look(source: &dyn AgentSource, seen: Seen) -> Done {
     Done::Look(Look {
         seen,
         plain_keys: source.plain_keys(),
-        before_custody: source.before_custody(),
         origin: read_origin(source),
     })
 }

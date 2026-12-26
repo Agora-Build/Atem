@@ -69,8 +69,8 @@ impl AtemConfig {
             AtemConfig::default()
         };
 
-        // An `atem_id` outside the rule is no id (a non-ASCII one an older
-        // build made): `identity::atem_id` replaces it at its next load.
+        // An `atem_id` outside the rule is no id (one written into the file
+        // by hand): `identity::atem_id` replaces it at its next load.
         if config
             .atem_id
             .as_deref()
@@ -434,27 +434,13 @@ pub fn edit_config_file(
     path: &Path,
     edit: impl FnOnce(&str) -> Result<String>,
 ) -> Result<()> {
-    use std::os::fd::AsRawFd;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::PermissionsExt;
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
     let lock_path = PathBuf::from(format!("{}.lock", path.display()));
-    let lock = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&lock_path)
-        .with_context(|| format!("opening {}", lock_path.display()))?;
-    // SAFETY: flock on a descriptor this function owns; released on close.
-    while unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        let error = std::io::Error::last_os_error();
-        if error.kind() != std::io::ErrorKind::Interrupted {
-            return Err(anyhow::anyhow!(error).context(format!("locking {}", lock_path.display())));
-        }
-    }
+    let lock = crate::daemon::lock_waiting(&lock_path)
+        .with_context(|| format!("locking {}", lock_path.display()))?;
     // A symlink (e.g. into a dotfiles repo) is followed, never replaced; a
     // dangling one is an error.
     let target = if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {

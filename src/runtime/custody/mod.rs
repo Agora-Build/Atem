@@ -1,8 +1,7 @@
 //! Unlock custody on the host (e2e-encryption.md "Unlock custody (#234)";
 //! the custody build plan, plans/custody/plan.md). In every build since
 //! the cutover (row 13), on a host with a pinned device list
-//! (`HostBridge::custody_runs`); on a host paired before custody the
-//! driver begins nothing and says to pair again.
+//! (`HostBridge::custody_runs`).
 //!
 //! Row 7 (this host's plumbing): the custody puts on the Station link
 //! ([`puts`]; `HostBridge::sync_station_link`), beside its device-list part

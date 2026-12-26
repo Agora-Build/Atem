@@ -246,6 +246,39 @@ the journal opened, while workers are still adopted, ends the run in order.
 Its clean close resolves the start first (r8 §I), so it never vouches for work
 an unclean run left queued.
 
+### The first run on an older Atem's profile
+
+The profile has one mark, the file `layout` with this layout's number in it
+(`src/paths.rs`). Every command that reads or writes the profile first looks
+at it (`profile::ready`, called by `main`; so do the runtime, the workers and
+the cred agent as they start). A profile without the mark is an older Atem's.
+It is renamed as a whole to `~/.config/atem.before-0.20` (`-2`, `-3`, … when
+that name is taken), a new one is made with the mark, and two lines on stderr
+say where the old files are and to run `atem pair`. Nothing in the old profile
+is read, converted or removed. With no profile, or an empty directory, the
+new one is made and nothing is said.
+
+- **An older Atem still runs.** A held `runtime.lock`, `cred/agent.lock` or
+  `runtime/workers/<session>.lock` names it: the command fails, lists those
+  processes with their ids and the `kill` that stops them, and moves nothing.
+  `kill`, because the commands that stop them are refused too. A lock that
+  can't be opened refuses as well.
+- **Commands at once.** One holds `~/.config/atem.lock`, beside the profile;
+  the others, the service's `atem runtime` among them, wait for it and find
+  the new profile.
+- **A failure.** A rename that is refused (no permission, a mount point)
+  leaves the old profile where it was. When the new one can't be made, the
+  old one is moved back, or the error says where it is whole. A command
+  killed after the rename leaves the rest to the next one, which finishes the
+  new profile and says the two lines.
+- **A symlink** at `~/.config/atem` is renamed itself; the directory it leads
+  to stays where it is.
+- **Commands that leave the profile alone:** `--help`, `token … decode`,
+  `token … create` with App ID and certificate in the environment, `serv
+  convo --setup --validate --config FILE` and the hidden `log-prefix`
+  (`Cli::uses_profile`). `atem --version` prints its first line alone until
+  there is a profile of this layout.
+
 ### Replacing a runtime of another build
 
 A non-passive client (every command that uses the runtime; never `atem

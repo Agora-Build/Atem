@@ -23,6 +23,27 @@ pub struct Cli {
     pub command: Option<Commands>,
 }
 
+impl Cli {
+    /// Whether the command reads or writes the profile, so `profile::ready`
+    /// runs first. `--version` reads only one that is ready already.
+    pub fn uses_profile(&self) -> bool {
+        !self.version
+            && match &self.command {
+                Some(Commands::LogPrefix) => false,
+                Some(Commands::Token { token_command }) => match token_command {
+                    TokenCommands::Rtc { rtc_command: RtcCommands::Decode { .. } }
+                    | TokenCommands::Rtm { rtm_command: RtmCommands::Decode { .. } } => false,
+                    _ => !Project::in_environment(),
+                },
+                Some(Commands::Serv {
+                    serv_command:
+                        ServCommands::Convo { validate: true, config: Some(_), .. },
+                }) => false,
+                _ => true,
+            }
+    }
+}
+
 #[derive(Subcommand)]
 pub enum Commands {
     /// Generate Agora RTC/RTM tokens
@@ -935,8 +956,8 @@ pub async fn handle_cli_command(command: Commands) -> Result<()> {
         Commands::Unpair { yes } => {
             let src = crate::profile::Sources::current()?;
             if !crate::status::profile_paired(&src) && !revocation_recorded(&src) {
-                // r9: an unpair that stopped midway left device-list files,
-                // or an older build's unpair left a host encryption key.
+                // An unpair that stopped midway left device-list files, or a
+                // verification that was taken back a host encryption key.
                 use crate::pairing::LeftoversRemoved;
                 match crate::pairing::remove_device_list_leftovers(&src)? {
                     LeftoversRemoved::DeviceList => {
@@ -2086,6 +2107,36 @@ mod tests {
         let cli = Cli::try_parse_from(["atem", "pair"]).unwrap();
         assert!(matches!(cli.command, Some(Commands::Pair)));
         assert!(Cli::try_parse_from(["atem", "pair", "--save"]).is_err());
+    }
+
+    /// `--version` reads only a profile that is ready, and a token is
+    /// decoded from its text: neither makes nor sets aside a profile. What
+    /// the environment decides is in tests/fresh_profile_binary.rs.
+    #[test]
+    fn commands_that_use_no_profile() {
+        let uses = |line: &str| Cli::try_parse_from(line.split(' ')).unwrap().uses_profile();
+        for line in [
+            "atem --version",
+            "atem --version status",
+            "atem log-prefix",
+            "atem token rtc decode 007",
+            "atem token rtm decode 007",
+            "atem serv convo --setup --validate --config c.toml",
+        ] {
+            assert!(!uses(line), "{line}");
+        }
+        for line in [
+            "atem",
+            "atem status",
+            "atem runtime",
+            "atem cred-agent",
+            "atem config show",
+            "atem serv files .",
+            "atem serv convo --setup --validate",
+            "atem serv convo --setup --config c.toml",
+        ] {
+            assert!(uses(line), "{line}");
+        }
     }
 
     #[test]

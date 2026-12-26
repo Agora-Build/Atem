@@ -22,9 +22,6 @@
 //!   3): a new request beside the first, which stays open, for a kid a
 //!   custodian named as held (`storage_kid_not_current`) that a file of the
 //!   host carries and that wasn't asked yet.
-//!   On a host paired before custody (`custody::paired_before_custody`)
-//!   it is refused `before_custody`: nothing ever unlocks it, it pairs
-//!   again.
 //! - `custody_unlock_finish{request, grant}`: the grant for one of the
 //!   requests in flight (the host's own statement, read with the shared
 //!   core's one strict reader, `UnlockRequest::parse`: the host's `atem_id`
@@ -383,7 +380,6 @@ pub fn begin(
             "this device's keys are already unlocked",
         ));
     }
-    custody::refuse_before_custody(paths)?;
     if held_by_hand(paths) {
         return Err(anyhow!(
             "this host was locked before a custodian held its key, so none can unlock it; {}",

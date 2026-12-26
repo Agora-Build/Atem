@@ -18,6 +18,17 @@ pub fn agent_sock(run: &Path) -> PathBuf {
     CredPaths::in_dir(Path::new("/")).agent_sock(Some(run))
 }
 
+/// Makes `config` a profile of this layout, so what a test puts in it before
+/// the first `atem` is read, not set aside.
+pub fn mark(config: &Path) {
+    paths::create_private_dir(config).unwrap();
+    std::fs::write(
+        ProfilePaths::in_dir(config).mark,
+        format!("{}\n", paths::LAYOUT),
+    )
+    .unwrap();
+}
+
 /// Writes `config` as paired with `astation_id`, bound in generation
 /// `trust_gen`, with the session `session-1`/`token-1`.
 pub fn write_pairing(config: &Path, astation_id: &str, trust_gen: u64) {

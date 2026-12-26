@@ -1645,59 +1645,6 @@ impl Custody {
     }
 }
 
-/// The cutover (the custody plan's row 13): `atem cred unlock` on a host
-/// paired before custody (keys and pins, no custody state) fails with the
-/// text to pair again, before anything else: its keys locked or unlocked,
-/// its recorded home verified or not (never the reset text, review M8);
-/// nothing goes on the link.
-#[test]
-fn cred_unlock_on_a_host_paired_before_custody_says_to_pair_again() {
-    use crate::memory::trust::TrustStore;
-    for (unlocked, stale_home) in [(false, false), (true, false), (false, true)] {
-        local(async move {
-            let mut c = Custody::start_prepared(|keys, agent, server, device| {
-                TrustStore::update(&keys.trust, |trust| {
-                    trust.clear_custody_for_test();
-                    Ok(())
-                })
-                .unwrap();
-                if stale_home {
-                    let mut raw: Value =
-                        serde_json::from_slice(&std::fs::read(&keys.trust).unwrap()).unwrap();
-                    raw["home_astation"] = json!("astation-gone");
-                    crate::paths::write_test_file(&keys.trust, raw.to_string());
-                }
-                if unlocked {
-                    agent
-                        .load_unlocked(
-                            crate::memory::fake_astation::DEVICE_ID,
-                            device,
-                            "0a1b2c3d",
-                            &server.storage_keys["0a1b2c3d"],
-                        )
-                        .unwrap();
-                }
-                assert!(crate::memory::custody::paired_before_custody(keys));
-            })
-            .await;
-            let mut op = Op::start(c.rt.client().await, OpKind::CredUnlock).await;
-            let error = op.done().await.unwrap_err();
-            assert_eq!(
-                error,
-                crate::memory::custody::BEFORE_CUSTODY_TEXT,
-                "unlocked {unlocked}, stale home {stale_home}"
-            );
-            c.peer.drain(Duration::from_millis(200)).await;
-            assert!(
-                !c.peer.seen.iter().any(|m| m["type"] == "unlockRequest"),
-                "{:?}",
-                c.peer.seen
-            );
-            c.rt.shutdown().await;
-        });
-    }
-}
-
 /// The request the peer received, as a custodian reads it.
 fn signed_request(request: &Value) -> SignedWire {
     SignedWire {
@@ -1884,7 +1831,7 @@ fn pairing_frames_are_read_strictly_on_the_receive_path() {
     });
 }
 
-/// A record without a binding (left by v0.7.2's background reconnect) is
+/// A record without a binding (a pairing that stopped before it) is
 /// not a pairing: `atem pair` proceeds and replaces it.
 #[test]
 fn pair_replaces_a_record_without_a_binding() {
@@ -2229,82 +2176,6 @@ fn atem_pair_draws_fresh_keys_and_escrows_nothing() {
         );
         assert!(keys.device_keys.exists(), "the plain file stays");
         assert!(verified_as(&rt.keys(), "acct-new"));
-        rt.shutdown().await;
-    });
-}
-
-/// The cutover (the custody plan's row 13): a host paired before custody
-/// (verified pins and sealed keys, no custody state, no floor; `atem
-/// unpair` ran, as its `Custody:` line says) pairs again with `atem pair`:
-/// fresh device keys, the old files retired, the pairing's custody state
-/// started at the pin, so it is a host paired before custody no more, and
-/// custody is pending until the runtime's first rotation.
-#[test]
-fn a_host_paired_before_custody_pairs_again_with_fresh_keys() {
-    local(async {
-        use crate::memory::custody::paired_before_custody;
-        use crate::memory::fake_astation::sealed_device;
-        use crate::memory::trust::TrustStore;
-        let dir = Rc::new(short_dir());
-        let profile = dir.path().join("profile");
-        std::fs::create_dir_all(&profile).unwrap();
-        let (keys, _, old) = sealed_device(&profile, "0a1b2c3d");
-        // Paired before custody: no custody state; `atem unpair` removed
-        // the pairing and its device list.
-        TrustStore::update(&keys.trust, |trust| {
-            trust.clear_custody_for_test();
-            Ok(())
-        })
-        .unwrap();
-        std::fs::remove_file(
-            crate::paths::ProfilePaths::in_dir(&profile)
-                .pairing
-                .membership,
-        )
-        .unwrap();
-        assert!(paired_before_custody(&keys));
-        let (url, mut peer) = Peer::listen().await;
-        std::fs::write(
-            profile.join("config.toml"),
-            format!(
-                "astation_ws = \"{url}\"\nastation_relay_url = \"http://127.0.0.1:1\"\natem_id = \"{ATEM_ID}\"\n"
-            ),
-        )
-        .unwrap();
-        let agent: Arc<dyn CredAgentApi> = Arc::new(test_agent(&keys));
-        let before = agent.custody_status().unwrap();
-        assert!(before.before_custody, "{before:?}");
-        let rt = Runtime::start_full(dir, None, agent.clone(), |_| {}, |env| env).await;
-        let mut op = Op::start(rt.client().await, OpKind::Pair).await;
-        grant_a_local_pairing(&mut peer, &mut op).await;
-        let verifier = Verifier::keys(&mut peer, "acct-new").await;
-        let generation = trust_gen(&rt.profile);
-        let reveal = peer.next("verifyReveal").await;
-        assert_ne!(
-            reveal["data"]["device_sign_pub"],
-            STANDARD.encode(old.device_sign_pub()),
-            "fresh keys"
-        );
-        let certificate = verifier.certificate_with(&reveal, generation);
-        let (question, _, _) = op.ask().await;
-        op.answer(question, AnswerValue::Yes).await;
-        peer.send(&certificate);
-        op.done().await.unwrap();
-        assert_eq!(op.custody_gen, Some(generation), "{:?}", op.printed);
-        assert!(!named(&keys.dir, "device_keys.sealed.retired-").is_empty());
-        assert!(!paired_before_custody(&keys), "custody's state started");
-        assert!(
-            TrustStore::load_from(&keys.trust)
-                .unwrap()
-                .custody()
-                .is_some()
-        );
-        let after = agent.custody_status().unwrap();
-        assert!(!after.before_custody && after.pending, "{after:?}");
-        assert_eq!(
-            STANDARD.encode(agent.public_keys().unwrap().1),
-            reveal["data"]["device_sign_pub"].as_str().unwrap()
-        );
         rt.shutdown().await;
     });
 }

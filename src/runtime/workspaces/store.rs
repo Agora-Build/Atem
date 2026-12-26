@@ -162,7 +162,7 @@ pub fn repos_dir(state: &Path) -> PathBuf {
 /// worktree in its registry (`lifecycle::prune_bare`), until it has one
 /// again or is pruned. A `workspaces` table made before `start` was kept
 /// gains it ([`prepare`]), its rows none.
-const TABLES: &str = "
+pub(super) const TABLES: &str = "
 CREATE TABLE IF NOT EXISTS workspaces (
     id TEXT PRIMARY KEY,
     root TEXT NOT NULL,
@@ -210,23 +210,6 @@ CREATE TABLE IF NOT EXISTS bare_clones (
 );
 ";
 
-/// The workspaces table in `db`, made if missing (one made before `start`
-/// was kept gains that column), in one IMMEDIATE transaction: two
-/// connections opening the file at once never both add it.
-pub fn prepare(db: &Connection) -> rusqlite::Result<()> {
-    let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
-    tx.execute_batch(TABLES)?;
-    let has_start: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('workspaces') WHERE name='start')",
-        [],
-        |r| r.get(0),
-    )?;
-    if !has_start {
-        tx.execute_batch("ALTER TABLE workspaces ADD COLUMN start TEXT")?;
-    }
-    tx.commit()
-}
-
 /// `runtime/workspaces.sqlite`: its own file, kept whatever happens to
 /// the host-work store (a new host identity retires that one, never this).
 pub struct WorkspaceDb {
@@ -256,7 +239,7 @@ impl WorkspaceDb {
         let db = Connection::open(&path)?;
         db.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;")?;
         db.busy_timeout(Duration::from_secs(5))?;
-        prepare(&db)?;
+        db.execute_batch(TABLES)?;
         std::fs::File::open(state)?.sync_all()?;
         Ok(WorkspaceDb {
             db,

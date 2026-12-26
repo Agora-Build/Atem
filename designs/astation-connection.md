@@ -22,7 +22,7 @@ How Atem reaches Astation: the link, its order, authentication, pairing, the rel
 - `display_name`: what people call the host, any script; config.toml's, else the hostname. It travels beside `hostname` (below). See [atem-identity.md](atem-identity.md).
 - `astation_id`: names one Astation on every transport. It is a routing id, not a secret.
 - `pairing/pairing.enc` (machine-bound AES-256-GCM) is the one pairing: the Astation's id, the binding (host trust generation), and the saved session (`session_id`, `token`, `last_activity`). There is one pairing at a time.
-- The pairing holds no login. Agora tokens are signed with the Agora connection of the account's credentials ([credentials.md](credentials.md) "Connections on the host"). A pairing record an earlier build wrote with a shared login still loads, its retired fields ignored.
+- The pairing holds no login. Agora tokens are signed with the Agora connection of the account's credentials ([credentials.md](credentials.md) "Connections on the host").
 
 ```toml
 astation_ws = "ws://127.0.0.1:8080/ws"             # default: Astation on this Mac
@@ -155,7 +155,7 @@ Astation can pick the Station for this Atem. This is station-route v1, released 
 - On an authenticated Astation link the runtime asks for a selection every 30 s. Astation's offer is a Station origin, signed with an HMAC under the saved session token. The token is never sent. Atem checks the offer against its pairing, saves it and acknowledges it with a second HMAC.
 - Atem stores `pairing/station_route.json` (0600): the signed offer with its request context and revision. It is routing metadata only. It holds no token or other credential. `atem unpair` removes it. A selection saved under another binding, trust generation or session id is ignored.
 - For the runtime's WebSocket link the Station is chosen at each connect (`station_route::destination`): the saved selection first; with none, `ASTATION_RELAY_URL`, then `astation_relay_url` in config.toml, then `https://station.agora.build`. While a selection is saved, the env variable and config.toml do not move that link.
-- A selected Station that is down is retried every 30 s. There is no fallback to the production or configured Station. A damaged selection file stops the connect. A selection an older build saved (exactly its shape, with the removed host policy's `direct_blocked`) is no selection: the configured Station is used until Astation's next offer, and the runtime removes the file at its start, under the pairing lock, with one runtime.log line (a CLI reading it neither removes nor reports it): a host whose selected Station is neither its configured one nor the default needs `astation_relay_url` set to meet Astation again.
+- A selected Station that is down is retried every 30 s. There is no fallback to the production or configured Station. A damaged selection file stops the connect.
 - A changed selection reconnects a relay link to the new Station once any running pairing or unlock operation ends; a local link reaches no Station and stays (a paired host's is dropped by relay only, and its reconnect uses the selection). Workers, sessions and receipts keep going. Clients open fresh channels.
 - Vault, memory and skills HTTP calls and the first relay registration of `atem pair` do not follow the selection. They use `ASTATION_RELAY_URL`, `astation_relay_url` or the default.
 - **Not implemented:** following the selected Station for those HTTP calls. It needs its own authorization and token-audience contract.
@@ -167,7 +167,6 @@ Astation can pick the Station for this Atem. This is station-route v1, released 
 - A paired host (see [Connection order](#connection-order)) reaches Astation only through the relay. With the relay unreachable there is no local fallback: the 30 s retry.
 - A paired host's local link (`atem pair`'s own, once its ceremony pinned the list) is dropped once no Astation operation runs on it; no new channel or operation is handed it meanwhile. A local link that (re)authenticates on a paired host is dropped the same way. The reconnect goes through the relay.
 - First pairing (no record) still tries local first.
-- The host policy of earlier builds (session-v1 §R9.8a: a manager's `relay_only`, set inside an r9 channel) is removed (owner decision 2026-12-20): a paired host is relay only anyway. Its files (`pairing/host_policy.json`, `host_policy.pending`) are read by nothing; `atem unpair` tidies them away.
 
 ## Routed links (host route proof, §R9.7b)
 

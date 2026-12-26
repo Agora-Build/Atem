@@ -420,9 +420,8 @@ fn verified_before_lists(config: &std::path::Path, code: &str, keys: Option<&Key
 }
 
 /// Owner decision 2026-11-08 (#128), as unlock custody's cutover left it
-/// (the custody plan's rows 12 and 13): `atem pair` on a pairing
-/// verified before device lists were pinned (no device-list file; a host
-/// paired before custody too) runs the ceremony again in the next trust
+/// (the custody plan's rows 12 and 13): `atem pair` on a verified pairing
+/// with no device-list file runs the ceremony again in the next trust
 /// generation like any verification: no note or question first, and fresh
 /// device keys, never the ones Astation pinned. Refused at the code here,
 /// it keeps the earlier verification and pins nothing.

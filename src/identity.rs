@@ -6,10 +6,10 @@
 //! - **`atem_id`**: `<host>[-<filler>]-<suffix:8>`, built once from the
 //!   hostname's ASCII letters, digits and `-` (everything else dropped,
 //!   never transliterated) and the instance id, then frozen in
-//!   `config.toml`. A stored id that isn't one (a non-ASCII id an older
-//!   build made) is replaced at its next load by a fresh one, with one
-//!   runtime.log line: its relay room changed, so the host pairs again. No
-//!   migration: nothing of the old id is kept.
+//!   `config.toml`. A stored id that isn't one (`config.toml` is edited by
+//!   hand too) is replaced at its next load by a fresh one, with one
+//!   runtime.log line: its relay room changed, so the host pairs again.
+//!   Nothing of the old id is kept.
 //! - **`display_name`**: `config.toml`'s, set with `atem config set
 //!   display_name`; unset, the machine's hostname as the OS gives it, else
 //!   the `atem_id`'s host part. It travels in the pairing `auth`, the relay
@@ -109,8 +109,7 @@ fn note_replaced(old: &str, new: &str) {
 }
 
 /// The line itself. Pairing again is all it takes: every pairing draws
-/// fresh device keys and sets the old key files aside (unlock custody), so
-/// keys sealed under the old id need no reset.
+/// fresh device keys.
 pub(crate) fn replaced_line(old: &str, new: &str) -> String {
     format!(
         "atem: this host's atem_id \"{}\" isn't ASCII letters, digits and - only; replaced by \"{new}\". Its relay room changed: pair again (atem unpair, then atem pair)\n",
@@ -352,8 +351,7 @@ mod tests {
     }
 
     /// A stored id that isn't ASCII is replaced at its next load by a fresh
-    /// one, with one runtime.log line; nothing of it is kept (no
-    /// migration, owner's update of 2026-12-16).
+    /// one, with one runtime.log line; nothing of it is kept.
     #[test]
     fn a_non_ascii_stored_id_is_replaced_with_one_log_line() {
         let (_dir, _scope) = crate::test_profile::temp();
@@ -409,38 +407,6 @@ mod tests {
             let log = crate::runtime::client::Locator::default_paths().log;
             assert!(std::fs::read_to_string(&log).unwrap().contains(old));
         }
-    }
-
-    /// A host whose device keys are sealed under the old id pairs again
-    /// like any other: since unlock custody every pairing draws fresh
-    /// device keys and sets the old key files aside, so its line names no
-    /// reset (moving ~/.config/atem/cred aside would lose its floors and
-    /// repo names).
-    #[test]
-    fn a_host_with_keys_sealed_under_the_old_id_just_pairs_again() {
-        let (_dir, _scope) = crate::test_profile::temp();
-        crate::paths::write_test_file(
-            &AtemConfig::config_path(),
-            "instance_id = \"550e8400-e29b-41d4-a716-446655440000\"\n\
-             atem_id = \"私のパソコン端末-e29b-550e8400\"\n",
-        );
-        let paths = crate::paths::CredPaths::default_paths();
-        let keys = crate::memory::device_keys::DeviceKeys::generate();
-        crate::memory::storage_key::SealedDeviceKeys::seal(
-            &keys,
-            "私のパソコン端末-e29b-550e8400",
-            "0a1b2c3d",
-            &[7; 32],
-        )
-        .unwrap()
-        .save_to(&paths.device_keys_sealed)
-        .unwrap();
-        atem_id("私のパソコン端末");
-        let log = crate::runtime::client::Locator::default_paths().log;
-        assert_eq!(
-            std::fs::read_to_string(&log).unwrap(),
-            "atem: this host's atem_id \"私のパソコン端末-e29b-550e8400\" isn't ASCII letters, digits and - only; replaced by \"e29b41d4a716-550e8400\". Its relay room changed: pair again (atem unpair, then atem pair)\n"
-        );
     }
 
     #[test]

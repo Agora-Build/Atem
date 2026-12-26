@@ -117,9 +117,8 @@ const LEFTOVERS: [DlFile; 7] = [
 /// keys and keeps the record of the id its reveal handed out) that are no
 /// leftover: the host encryption key and its record (`r9::host_enc`), and a
 /// Mac's machine proof key (`machine_proof`), grant nothing without the
-/// list, so ones left behind (by a build that doesn't know them, or an
-/// aborted ceremony's record) don't fail the list's start closed and count
-/// as no device-list file.
+/// list, so ones left behind (an aborted ceremony's record) don't fail the
+/// list's start closed and count as no device-list file.
 pub(super) const DELETE_ONLY: [DlFile; 3] = [
     DlFile::HostEncKey,
     DlFile::HostEncGenerated,
@@ -3270,11 +3269,6 @@ pub fn forget_leftovers(pairing: &PairingPaths) -> Result<(), String> {
     }
     // Not a leftover (a stale one is dropped when a list opens): best effort.
     let _ = store.remove(DlFile::Deferred);
-    // An older build's host policy (session-v1 §R9.8a, removed): read by
-    // nothing now, so only tidied away, best effort.
-    for name in ["host_policy.json", "host_policy.pending"] {
-        let _ = std::fs::remove_file(pairing.dir().join(name));
-    }
     Ok(())
 }
 

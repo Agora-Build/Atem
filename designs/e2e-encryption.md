@@ -16,9 +16,8 @@ encryption is on for the account).
 Build step 2b is built on the atem side (2026-10-11): `K` and its previous
 keys live in the sealed payload of `device_keys.sealed`, only the cred agent
 uses them (batched `Crypt` requests), the mode and kid come from the signed
-account state alone, repo names live in `repo_names.json`, and
-`data_keys.enc` is moved in at the first unlock and deleted. 2b needs nothing
-new from Astation. Also built on the atem side since: migration with its signed
+account state alone, and repo names live in `repo_names.json`. 2b needs
+nothing new from Astation. Also built on the atem side since: migration with its signed
 completion ("Migration completion lifecycle"). Everything here is in Atem
 v0.8.0. Device-signed writes (3), the recovery
 secret (4) and credentials (5–6, 8): design approved for
@@ -852,9 +851,8 @@ macOS login keychain is locked in SSH sessions, and most atems run over SSH.
   (the current file then `.prev`, deleted after a removal or demotion; a
   plain `device_keys` deleted at the first completion). See "The cred agent
   reads the list itself".
-- Until build step 2b, the agent opened `K` grants and handed `K` back to
-  the caller for `data_keys.enc`; grants that arrive while it is locked are
-  ignored and requested again after `atem cred unlock`.
+- Grants that arrive while the agent is locked are ignored and requested
+  again after `atem cred unlock`.
 
 **How build step 2b builds it.**
 
@@ -902,8 +900,8 @@ macOS login keychain is locked in SSH sessions, and most atems run over SSH.
   site (a pull page, a push chunk, a migration chunk) into as few requests as
   a 2 MiB / 1024-op budget allows, always from a blocking thread
   (`cred_agent::blocking`); one op over 6 MiB fails with "… is too large to
-  encrypt". The sealed payload and the plaintext of
-  `data_keys.enc` are serialized into one exactly sized, wiped buffer, so
+  encrypt". The sealed payload is serialized into one exactly sized, wiped
+  buffer, so
   no unwiped reallocation copy of `K` or the device keys is left behind. A client that
   gets a hang-up from a running v1 agent (for example while writing a large
   first request) reports the stop-and-retry hint, and `atem status`
@@ -936,29 +934,6 @@ macOS login keychain is locked in SSH sessions, and most atems run over SSH.
   `cred/state.json` / trust lock first, then `repo_names.lock`, never the
   reverse. A corrupt file is renamed aside and reset (it holds no secrets); a
   version mismatch is an error.
-- **Migration from `data_keys.enc`.** At every unlock (and at the start of an
-  agent that starts unlocked from a plain `device_keys`, and at the first
-  confirmed escrow) the agent merges `data_keys.enc` (verified accounts only)
-  into the sealed payload and `repo_names.json`, then deletes it once the
-  home Astation is known to hold the storage key of that sealed file (and
-  the agent didn't unlock via `.prev`), and only when every entry of every
-  verified account parsed: a malformed entry keeps the file (logged at each
-  unlock), while the account's valid keys still move (with a malformed or
-  missing current entry, its valid previous keys too). A crash at any point
-  leaves `data_keys.enc`, and the next unlock repeats the merge. An
-  unreadable `data_keys.enc` is never deleted (its key may be recoverable):
-  it is renamed aside to `data_keys.enc.corrupt-<stamp>`. An unverified
-  device's is deleted when the agent starts, since it only holds what the
-  unauthenticated #36 path stored; an unreadable one is moved aside there
-  too. A device's first verification with an Astation purges what the #36
-  path stored for that Astation, except accounts another verified Astation
-  also names (this covers `data_keys.enc` and the forgetting of repo
-  names). That purge runs in the `atem pair` process: it decrypts
-  `data_keys.enc` and writes it back, so on a device upgraded from step 2a
-  the legacy `K` and its previous keys pass through the CLI's memory a
-  second time (besides the fresh-key verification below). Accepted: it
-  only happens while that legacy file still exists, the CLI runs as the
-  same user, and the buffers are wiped.
 - **Fresh-key verification.** The verification saves the pins and the
   device list, then hands `deviceVerified`'s key items to the agent
   (`KeyPut`, K rotation v2), which judges them at the list just pinned. A
@@ -968,10 +943,7 @@ macOS login keychain is locked in SSH sessions, and most atems run over SSH.
     `device_keys` under a new storage key and can't open the earlier sealed
     file, so a `K` installed after step 2b, and any previous keys, are lost
     and asked for again (K rotation v2: the runtime's `key_needed` hint; v1 sent `keyRequest`); older rotation history may not be
-    re-grantable. Pre-2b history comes back from `data_keys.enc` while that
-    file still exists.
-  - An unlock that opened the sealed file via `.prev` keeps `data_keys.enc`
-    until a later unlock proves the home Astation holds the current key.
+    re-grantable.
   - A `K` installed while the agent held keys opened from `.prev`, or one
     that reached only a `.next` later discarded, is lost when that file is
     replaced or deleted before the `K` reaches the current file. Only the current kid is
@@ -1908,17 +1880,6 @@ atem-unlock-grant-v2 = enc(label, account, signer, device_id, storage_kid,
     running at the cutover, is recognized and handled by the build rules,
     and `atem pair` and `atem unpair` stop it as `atem cred lock` does
     (review R1).
-  - **A host paired before custody** (verified pins and key files, but no
-    custody state and no `cred/custody_floor`): the cred agent refuses it
-    custody (`custody_begin`, `custody_unlock_begin`: `before_custody`) and
-    its `custody_status` says `before_custody`: no custody copy is ever
-    written for its keys (that would be the migration the owner dropped),
-    and nothing else keeps it running (the owner's decision of 2026-12-19).
-    `atem status` shows `Custody: not set up on this host (paired before
-    custody): let running work finish, then `atem unpair`, then `atem
-    pair``, the runtime's log says `custody: …` once at its start, and
-    `atem cred unlock` on it fails with that text. The re-pair draws fresh
-    keys (row 12).
 
 The host accepts a grant in this order:
 1. `malformed`: not the v2 label, not seven fields, an id outside the id
@@ -1972,8 +1933,7 @@ pinned by a test. **Atem's readings, for Astation's agreement:**
 
 Built in the cred agent (plan row 10, `src/memory/custody_grant.rs`;
 protocol v2, no bump; served in every build since the cutover, row 13;
-`already_unlocked` once unlocked: the first grant won; `before_custody` on
-a host paired before custody):
+`already_unlocked` once unlocked: the first grant won):
 - **`custody_unlock_begin{session?, retry_kid?}`.** A request's single-use `E` and
   nonce for the newest sealed file's kid (`.next` first, then the current
   file, then a lone `.prev`; a current file that doesn't read fails closed),
@@ -2044,9 +2004,7 @@ them and whose grants count. Its caller, the runtime, doesn't.
 Built in the cred agent (plan row 8, `src/memory/custody.rs`; protocol
 v2, no bump; `"custody": 1` in the agent's `status`, every build since the
 cutover, row 13, which removed `custody_off`; a locked agent refuses all
-but `custody_status`, `cred_locked`; a host paired before custody is
-refused `custody_begin` with `before_custody`, which its `custody_status`
-reports too):
+but `custody_status`, `cred_locked`):
 - **The list.** `membership::committed_head`: `membership.json`, its
   freeze marker and fault record (never the carriage or the intent), at the
   last committed head whatever its state, with why it isn't reconciled
@@ -2479,8 +2437,7 @@ owner's decisions of 2026-12-12):
 
 **Built in the runtime** (plan row 9 and its review; `src/runtime/custody/driver.rs`,
 `jobs.rs`, `pass.rs`; in every build since the cutover, row 13, on a host
-with a pinned list; never on a host paired before custody, whose
-`Custody:` line says to pair again). The rotation driver runs
+with a pinned list). The rotation driver runs
 in the bridge's Station step each pass and never waits there: its cred
 agent requests (`custody_status`, `custody_begin`, `custody_seal_for`,
 `custody_answer`, `custody_complete`) run one at a time on a thread of
@@ -5739,11 +5696,6 @@ Android; owner decision 2026-12-13):**
 - `unlock_auth_key`: unsealed Ed25519 key that can only ask for an unlock.
 - `repo_names.json`: the readable repo key of each `h1.` repo
   hash, per account. No secrets.
-- `data_keys.enc`: gone in step 2b. Steps 0-2a kept `K`, its previous keys
-  and the repo names there under the machine-bound key (derived from
-  `/etc/machine-id`, which a copied disk includes); the cred agent moves it
-  into `device_keys.sealed` and `repo_names.json` at the first unlock and
-  deletes it.
 - No grants cache (#236 asked for one in `state.json`; Atem's reading
   after the review's I4): the grant set of a read is exactly the verified
   grants that read's `GET device` returned, so a local copy could only be a
@@ -6319,9 +6271,6 @@ that they verify.
 - **`K` from the earlier flow** may have come from a relay that swapped the
   device key, so once verification ships Astation rotates `K` for every
   account that has it, granting the new `K` only to verified devices.
-- **`data_keys.enc`** (built, step 2b): the cred agent moves `K`, its previous
-  keys and the repo names into `device_keys.sealed` and
-  `repo_names.json` at the first unlock, then deletes the file.
 - **Recovery kit.** Turning on memory encryption or credentials creates `R`
   and asks you to save the new kit. The separate recovery key from the
   earlier version of this design is not built; `R` replaces it.
@@ -6804,7 +6753,7 @@ Suggested build order:
    certificate, signed account state, HPKE signed grants (`K` first).
 2. Sealed device keys, cred agent, signed unlock with storage-key rotation,
    Touch ID unlock. Split: 2a (built on atem) seals the device keys and
-   opens grants in the agent; 2b (built on atem) moves `K` and `data_keys.enc` behind the
+   opens grants in the agent; 2b (built on atem) moves `K` behind the
    agent. Since unlock custody's cutover (built, plan row 13) the storage
    key is held by the device list's custodians, not the home Astation, and
    v1's escrow is retired ("Unlock custody (#234)").
