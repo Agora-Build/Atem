@@ -316,6 +316,11 @@ impl HostBridge {
                 continue;
             };
             if self.reply_past_deadline(&task, now, &mut d) {
+                // Its task ends first, `expired`, in the scheduling pass: its
+                // turn's final answer would complete it once this is refused.
+                if task.state.in_turn() {
+                    continue;
+                }
                 self.work.context_jobs.remove(&row.result_id);
                 self.collab_reply_refused(&task_id, results::EXPIRED)?;
                 continue;

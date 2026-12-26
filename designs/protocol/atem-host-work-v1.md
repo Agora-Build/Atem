@@ -946,7 +946,8 @@ offering no chat, one gone and one whose agent ended are never waited on.
 
 The answer and Completed are written in one transaction. An explicit reply at
 the turn's end: `submitted`, it is the answer; `publishing`, the task stays
-Working, its agent free, and completes with it once published; `refused` (for
+Working, its agent free, and completes with it once published, or is
+Cancelled at its expiry, `expired`, the reply refused; `refused` (for
 good), the turn's final answer, read then, replaces it.
 
 ### Dispatch

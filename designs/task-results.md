@@ -143,7 +143,7 @@ the turn (`collab_reply`, `collab_bridge.rs`).
 | Explicit reply at the turn's end | Task |
 |---|---|
 | `submitted` | Completed with it |
-| `publishing` | Working, its agent free. Once published, Completed with it. Refused for good: the automatic answer replaces it (a refused row is replaceable), read from the history then |
+| `publishing` | Working, its agent free. Once published, Completed with it; at its expiry Cancelled, `expired`, and the reply refused. Refused for good: the automatic answer replaces it (a refused row is replaceable), read from the history then |
 | `refused` | The automatic answer replaces it; Completed |
 | None | The automatic answer, or none; Completed |
 

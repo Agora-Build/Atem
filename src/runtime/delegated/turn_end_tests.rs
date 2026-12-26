@@ -357,6 +357,50 @@ fn a_reply_refused_for_good_is_replaced_by_the_turns_answer() {
     });
 }
 
+/// A task takes no reply past its expiry, compared on the delegated clock
+/// (the wall clock is an hour short of it here): one still publishing its
+/// context then is refused, though its publication is done, and its task,
+/// whose turn is over, is Cancelled, `expired`, not Completed with it. A new
+/// one for a task whose turn still runs is refused too, before any pass ends
+/// that task, and nothing is stored.
+#[test]
+fn a_reply_past_its_tasks_expiry_is_refused() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let (phone, _) = delegated(&mut rig, root, &os, true);
+        let publishing = phone_task(&mut rig, &phone, "TR_LATE_PUBLISHED", start + HOUR);
+        run_awaiting(&mut rig, &publishing, "TR_LATE_PUBLISHED", "the reply").await;
+        let running = phone_task(&mut rig, &phone, "TR_LATE_REPLY", start + HOUR);
+        turn_journaled(&mut rig, &running, "TR_LATE_REPLY").await;
+        // Its publication is done, handed over at the next pass.
+        let row = tr_reply(&rig, &publishing).unwrap();
+        let (done, published) = tokio::sync::oneshot::channel();
+        done.send(Ok(vec![snapshot("the published context")]))
+            .unwrap();
+        rig.bridge
+            .work
+            .context_jobs
+            .insert(row.result_id, published);
+        tr_publishing(&rig, &publishing, true);
+        os.pass(HOUR);
+        assert_eq!(
+            reply(&mut rig, &running, "too late", &[]).unwrap_err(),
+            format!("task {running} expired")
+        );
+        assert!(tr_reply(&rig, &running).is_none());
+        passes(&mut rig, 3);
+        assert!(host_now().wall_ms < start + HOUR);
+        assert_eq!(said(&rig, &publishing), "cancelled (expired)");
+        let row = tr_reply(&rig, &publishing).unwrap();
+        assert_eq!(
+            (row.state, row.detail.as_str(), row.reply.text.as_str()),
+            (ReplyState::Refused, tr_results::EXPIRED, "the reply")
+        );
+    });
+}
+
 /// For a remote sender: the phone's task completes at its turn's end with
 /// its answer, `work_query` and `reply_query` read it, and its reply is kept
 /// 30 days from its settling.
