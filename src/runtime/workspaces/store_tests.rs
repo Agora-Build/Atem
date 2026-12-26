@@ -1,6 +1,6 @@
 //! What Atem created (content), and the records (bookkeeping), on disk.
 use super::created::clones_on;
-use super::store::{DIRECTORY_GONE, REPOS_DIR, TABLES, WorkspaceStore};
+use super::store::{DB_FILE, DIRECTORY_GONE, REPOS_DIR, TABLES, WorkspaceDb, WorkspaceStore};
 use super::tests::{Fx, atem_clone, checker, git, id_of, rp, uid};
 use super::*;
 use atem_client::session::workspace::{RefName, WorkspaceKind, WorkspaceState, is_workspace_id};
@@ -2049,4 +2049,15 @@ fn a_marker_inside_a_checkout_proves_nothing() {
         Validity::Gone,
         "its own marker under a .git: not proven"
     );
+}
+
+/// A new store is made in one commit (SQLite counts them in the file's
+/// header): each takes several disk syncs, and another job that opens the
+/// store meanwhile waits for them, up to its 5 s.
+#[test]
+fn a_new_store_is_made_in_one_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    WorkspaceDb::open(dir.path()).unwrap();
+    let file = std::fs::read(dir.path().join(DB_FILE)).unwrap();
+    assert_eq!(file[24..28], [0, 0, 0, 1]);
 }
