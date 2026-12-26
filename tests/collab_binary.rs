@@ -1905,11 +1905,15 @@ fn a_task_dispatched_as_the_one_before_it_ends_is_written_however_late() {
     // The first turn ends: the same pass releases `local`'s lease and
     // dispatches the second task.
     private(&b.join("complete"), "");
-    within("the second task's prompt handed to the worker", || {
-        rig.status(&second)["status"] == "consumed"
+    within("the second task's attempt", || {
+        let attempts = "SELECT count(*) FROM attempts WHERE task_id=?1";
+        store(&rig)
+            .query_row(attempts, [&second], |r| r.get(0))
+            .is_ok_and(|n: u32| n == 1)
     });
     // The runtime's next passes, with the paste still unwritten.
     std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(rig.status(&second)["status"], "delivered");
     std::fs::remove_file(faults.join("hold")).unwrap();
     within("the second task's prompt", || {
         let task = rig.status(&second);
