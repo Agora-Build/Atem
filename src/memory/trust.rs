@@ -94,7 +94,18 @@ pub struct RevokedBy {
 /// Holds `cred/state.lock` (see `TrustStore::lock`) until dropped.
 pub struct TrustLock {
     #[cfg(unix)]
-    _file: std::fs::File,
+    file: std::fs::File,
+}
+
+/// Let go at once: a process this one is starting has a copy of the file until
+/// its exec, and closing ours alone would leave it locked till then, for
+/// [`TrustStore::try_lock`] to find.
+#[cfg(unix)]
+impl Drop for TrustLock {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+        unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+    }
 }
 
 fn store_version() -> u8 {
@@ -167,7 +178,7 @@ impl TrustStore {
             let op = if wait { 0 } else { libc::LOCK_NB };
             loop {
                 if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | op) } == 0 {
-                    return Ok(Some(TrustLock { _file: file }));
+                    return Ok(Some(TrustLock { file }));
                 }
                 let error = std::io::Error::last_os_error();
                 match error.kind() {
@@ -426,6 +437,21 @@ impl TrustStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whether the lock is held is asked without waiting, and one let go is
+    /// free at once, a copy of its file still open (a process being started
+    /// has one).
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_let_go_is_free_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = crate::paths::CredPaths::in_dir(dir.path()).trust;
+        let lock = TrustStore::lock(&path).unwrap();
+        assert!(TrustStore::try_lock(&path).unwrap().is_none(), "held");
+        let _copy = lock.file.try_clone().unwrap();
+        drop(lock);
+        assert!(TrustStore::try_lock(&path).unwrap().is_some(), "let go");
+    }
 
     /// A field this build doesn't know survives its rewrite of
     /// cred/state.json (a later build's ticket or list), at the top
