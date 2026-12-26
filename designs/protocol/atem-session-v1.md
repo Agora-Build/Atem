@@ -1563,9 +1563,8 @@ authority it was accepted under only while that principal keeps `control`.
   device with a signed grant on the account is its own principal (its
   verified device id); Astation's native and API callers stay inside
   Astation's principal, and Astation arbitrates them (§F). `attachment_gen`
-  and `controller_session` are not principals: every connect,
-  re-authentication or replacement (r7.1) makes new ones for the same
-  principal.
+  and `controller_session` are not principals: every connect or
+  re-authentication makes new ones for the same principal.
 - **Control generation.** Per principal the host keeps, durably in the
   journal, whether it holds `control` and a `control_gen`: an integer from
   1 that never decreases and is never reset (kept like the lease-epoch
@@ -2802,7 +2801,7 @@ entry and the Station announces the same head, and it counts as fetched up
 to that entry for the revocation gate (delegated host-work I.4.3, I.5.8).
 
 **Bounds against rejected traffic:** ≤ 65 signature checks per carriage;
-r7.1's one `hello` per second per transport; `evidence` keeps a count
+one `init` a second per transport (R9.7a); `evidence` keeps a count
 and the 32 most recent records (`{seq, entry_hash, signer, reason,
 at}`), persisted at most once a minute and otherwise only counted in
 memory and `runtime.log`. Nothing a refused carrier sends grows storage

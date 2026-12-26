@@ -6,12 +6,12 @@
 //! channels on the App's link (`R9Host`, one attachment per channel), plus
 //! the runtime's internal ones (`local`, `host-work`). The authenticated
 //! Astation link itself (direct or relay; the App holds one at a time)
-//! carries no session (session-v1 "Channels only"). The link's verified pairing names the host's identity
-//! (`sync_identity`): the verified account (`data_account`), this device's
-//! id from its verification, and the host trust generation from
-//! `pairing/trust_gen`; a new identity (a pairing verified after the broker
-//! started) restarts the host over the same journal with a new runtime
-//! generation and epoch. runtime.log says once at the start, and again when
+//! carries no session (session-v1 "Channels only"). The link's verified
+//! pairing names the host's identity (`sync_identity`): the verified account
+//! (`data_account`), this device's id from its verification, and the host
+//! trust generation from `pairing/trust_gen`; a new identity (a pairing
+//! verified after the broker started) restarts the host over the same journal
+//! with a new runtime generation and epoch. runtime.log says once at the start, and again when
 //! a pinned list goes away, that a host with no device list serves no
 //! remote session.
 //!
