@@ -133,6 +133,16 @@ impl TrustStore {
     /// changes. Never call the cred agent while holding it (the agent takes it
     /// too).
     pub fn lock(path: &Path) -> Result<TrustLock> {
+        let lock = Self::take_lock(path, true)?;
+        Ok(lock.expect("waited for"))
+    }
+
+    /// [`TrustStore::lock`] without waiting: none while another holds it.
+    pub fn try_lock(path: &Path) -> Result<Option<TrustLock>> {
+        Self::take_lock(path, false)
+    }
+
+    fn take_lock(path: &Path, wait: bool) -> Result<Option<TrustLock>> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -154,22 +164,26 @@ impl TrustStore {
                         lock_path.display()
                     )
                 })?;
+            let op = if wait { 0 } else { libc::LOCK_NB };
             loop {
-                if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
-                    return Ok(TrustLock { _file: file });
+                if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | op) } == 0 {
+                    return Ok(Some(TrustLock { _file: file }));
                 }
                 let error = std::io::Error::last_os_error();
-                if error.kind() != std::io::ErrorKind::Interrupted {
-                    return Err(
-                        anyhow!(error).context(format!("could not lock {}", lock_path.display()))
-                    );
+                match error.kind() {
+                    std::io::ErrorKind::Interrupted => {}
+                    std::io::ErrorKind::WouldBlock => return Ok(None),
+                    _ => {
+                        return Err(anyhow!(error)
+                            .context(format!("could not lock {}", lock_path.display())));
+                    }
                 }
             }
         }
         #[cfg(not(unix))]
         {
-            let _ = path;
-            Ok(TrustLock {})
+            let _ = (path, wait);
+            Ok(Some(TrustLock {}))
         }
     }
 

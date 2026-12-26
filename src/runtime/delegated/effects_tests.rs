@@ -1447,6 +1447,55 @@ fn a_hosting_hosts_fresh_store_keeps_a_control_state_from_its_open() {
     });
 }
 
+/// A pairing under a running runtime writes its files one by one, holding
+/// their lock: half of a pin (the old list gone, its key still there) is
+/// never opened, and the host keeps its list. Once the lock is free the
+/// new pin is.
+#[test]
+fn a_pin_being_written_is_opened_once_it_is_whole() {
+    use crate::memory::trust::TrustStore;
+    use crate::session_protocol::membership::r9log::secret;
+    use crate::session_protocol::membership::{HostPin, MembershipHost};
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let os = ManualOs::at(host_now().wall_ms);
+        let (_, mut log) = delegated(&mut rig, root, &os, true);
+        let pairing = crate::profile::Sources::in_dir(&root.join("profile"))
+            .paths
+            .pairing;
+        let pinned = |rig: &LocalRig| {
+            let list = rig.bridge.membership.as_ref();
+            list.map(|m| m.pin_of().host_trust_gen)
+        };
+        let pass = |rig: &mut LocalRig| {
+            rig.bridge.membership_pass(&mut Cx {
+                client: &rig.app.astation_client,
+                sessions: &mut rig.sessions,
+            })
+        };
+        rig.bridge.pairing = Some(pairing.clone());
+        assert_eq!(pinned(&rig), Some(1));
+        {
+            let _writing = TrustStore::lock(&pairing.trust_gen).unwrap();
+            std::fs::remove_file(&pairing.membership).unwrap();
+            for _ in 0..3 {
+                pass(&mut rig);
+                assert_eq!(pinned(&rig), Some(1));
+                assert_eq!(rig.bridge.membership_error, None);
+            }
+        }
+        log.add_host("host", 2, &secret("delegated host"));
+        let pin = HostPin {
+            host_id: "host".into(),
+            host_trust_gen: 2,
+        };
+        let seed = secret("delegated host");
+        MembershipHost::pin(&pairing, &rig.bridge.dir, &pin, &log.log, &seed).unwrap();
+        pass(&mut rig);
+        assert_eq!(pinned(&rig), Some(2));
+    });
+}
+
 /// Ruling T35d, B: a re-verification (the next trust generation, the same
 /// device list) starts a new store, unread: the revoked bot is never
 /// admitted in between. Refused as revoked under the old store until it

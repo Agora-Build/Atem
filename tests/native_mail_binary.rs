@@ -1539,9 +1539,9 @@ fn start_reverify(rig: &Rig) -> support::Frontend {
 fn finish_reverify(rig: &mut Rig) {
     let seed = secret("native mail host, verified again");
     rig.log.add_host(HOST, 2, &seed);
-    rig.sandbox.paused(|| {
-        write_pin(&rig.sandbox.config(), &rig.log, HOST, 2, &seed);
-        support::astation::write_verified_trust(&rig.sandbox.config(), ACCOUNT, HOST);
+    let config = rig.sandbox.config();
+    support::r9::write_pin_live(&config, &rig.log, HOST, 2, &seed, || {
+        support::astation::write_verified_trust(&config, ACCOUNT, HOST);
     });
     rig.station().set_log(&rig.log);
     let opened = format!(

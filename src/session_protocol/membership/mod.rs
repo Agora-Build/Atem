@@ -1791,12 +1791,16 @@ impl MembershipHost {
         self.unpaired
     }
 
-    /// Whether the device list is still there; once it is gone (`atem
-    /// unpair`, which removes it under `trust_gen.lock`) this host never
-    /// writes again, so an unpaired list isn't brought back. Callers that
-    /// write hold the lock.
+    /// Whether the device list is there; once it is gone (`atem unpair`, which
+    /// removes it under `trust_gen.lock`) this host never writes again, so an
+    /// unpaired list isn't brought back. A pairing removes it too, and writes
+    /// the new one last: gone while that lock is held says nothing yet.
     fn still_paired(&mut self) -> bool {
-        if !self.unpaired && !store::present(&self.store.path(DlFile::State)) {
+        let gone = |store: &Store| !store::present(&store.path(DlFile::State));
+        if !self.unpaired && gone(&self.store) {
+            if self.store.locked() || !gone(&self.store) {
+                return false;
+            }
             log("the device list was removed (atem unpair); remote membership stops");
             self.unpaired = true;
             self.publish();

@@ -2744,7 +2744,9 @@ plain like `unlock_auth_key` (it only proves the host to clients, so it
 works while the cred agent is locked). `atem unpair` deletes both files
 (and the carriage record, intent and fault record of "Writing the
 device list" below), keeps `pairing/frozen_genesis` (≤ 16 hashes), and rotates the key at the
-next pairing. The journal gains `<journal>/membership_applied`
+next pairing. A pairing writes these files one after the other, holding the
+lock: a running runtime that finds them changed reads them once the lock is
+free, so never half a pin. The journal gains `<journal>/membership_applied`
 (`{seq, hash}`: the head whose fences are durable).
 
 **Carriage.** Atem's head is public and signed in `channel_accept`

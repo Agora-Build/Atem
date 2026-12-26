@@ -2094,10 +2094,19 @@ impl HostBridge {
         if stamp == self.list_stamp {
             return;
         }
+        // A pin is written file by file, under the pairing's lock: while that
+        // is held the files are half of one, and the next pass looks again.
+        // (Never waited for: a pairing holds it over calls to the cred agent.
+        // One that can't be taken at all, the open below says.)
+        let whole = match crate::memory::trust::TrustStore::try_lock(&pairing.trust_gen) {
+            Ok(None) => return,
+            lock => lock,
+        };
         self.list_stamp = stamp;
         // Our own writes move the stamp too: only another pin matters.
         let pinned = membership::peek_pin_genesis(&pairing);
         let host_pub = membership::peek_host_pub(&pairing);
+        drop(whole);
         let same = match (&self.membership, &pinned) {
             (Some(m), Some((account, pin, genesis))) => {
                 !m.unpaired()
@@ -2107,10 +2116,9 @@ impl HostBridge {
                     && (self.host_key.is_none() || host_pub == self.host_pub)
                     // The host runs under the pin's identity (the opened
                     // pin is the one read, so the opened list's check is
-                    // this pin's): a pin read while it was still being
-                    // written (its key first, the list last) can open
-                    // finished after the older account, device or trust
-                    // generation was taken, and is taken again here.
+                    // this pin's): one written between the look here and the
+                    // open below opens after the older account, device or
+                    // trust generation was taken, and is taken again here.
                     && self.runs_under_pin()
             }
             (None, None) => {

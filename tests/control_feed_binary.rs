@@ -4106,9 +4106,9 @@ fn end_reverify(rig: &Rig, mut cli: support::Frontend, link: u64) {
 fn finish_reverify(rig: &mut Rig) {
     let seed = secret("control feed host, verified again");
     rig.log.add_host(HOST, 2, &seed);
-    rig.sandbox.paused(|| {
-        write_pin(&rig.sandbox.config(), &rig.log, HOST, 2, &seed);
-        support::astation::write_verified_trust(&rig.sandbox.config(), ACCOUNT, HOST);
+    let config = rig.sandbox.config();
+    support::r9::write_pin_live(&config, &rig.log, HOST, 2, &seed, || {
+        support::astation::write_verified_trust(&config, ACCOUNT, HOST);
     });
     rig.station().set_log(&rig.log);
     let opened = format!(
@@ -4492,9 +4492,9 @@ fn a_trust_generation_moving_while_astation_reauthenticates_the_relay_link_recon
     rig.until_station("the Station link down", |s| s["link"].is_null());
     // The trust generation alone moves in the window.
     rig.log.add_host(HOST, 2, &seed);
-    rig.sandbox.paused(|| {
-        write_pin(&rig.sandbox.config(), &rig.log, HOST, 2, &seed);
-        support::astation::write_verified_trust(&rig.sandbox.config(), ACCOUNT, HOST);
+    let config = rig.sandbox.config();
+    support::r9::write_pin_live(&config, &rig.log, HOST, 2, &seed, || {
+        support::astation::write_verified_trust(&config, ACCOUNT, HOST);
     });
     rig.station().set_log(&rig.log);
     let opened = format!("device list: opened at seq {} for {HOST}", old_head + 1);
