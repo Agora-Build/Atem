@@ -1543,8 +1543,3 @@ pub fn target(core: &HostCore, session: &HostSession) -> Target {
         process_gen: session.process_gen.clone(),
     }
 }
-
-/// A plain (non-channel) frame's reply, for completeness.
-pub fn is_channel_frame(bytes: &[u8]) -> bool {
-    matches!(chwire::parse(bytes), Ok(Parsed::Channel(Frame::Init(_))))
-}

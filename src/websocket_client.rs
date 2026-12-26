@@ -2800,7 +2800,6 @@ mod tests {
     /// designs/projects.md §10: on the link a Station refused
     /// `unknown_host`, the entries after this host's head come with the
     /// refusal, page by page; none from a Station that closes it at once.
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_removed_host_reads_its_removal_on_the_refused_link() {
         use crate::session_protocol::membership::r9log::{MAC, TestLog, secret};
@@ -2857,7 +2856,6 @@ mod tests {
 
     /// The whole read has one bound, whatever each page takes: a host that
     /// is refused waits no longer for a slow Station than for a silent one.
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_slow_station_does_not_stretch_the_read_of_the_removal() {
         use crate::session_protocol::membership::r9log::{TestLog, secret};
@@ -2917,7 +2915,6 @@ mod tests {
     /// the Station's text and origin; a verifier code's refusal and a malformed
     /// suspension (a blank text included) are no suspension: the connect fails
     /// as for any unreadable reply, with no text recorded.
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_suspended_route_fails_the_relay_connect_with_its_text() {
         use atem_client::host_route::{HostRouteRefusal, RelayReply};
@@ -3019,7 +3016,6 @@ mod tests {
     /// relay verified (`host_route_ok`, the link routed) sends one
     /// `host_features` listing `host.senders` and `host.native_mail` on that
     /// socket; after a refusal or a `service_suspended` refusal nothing.
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_relay_link_announces_host_features_after_its_verified_proof() {
         use crate::session_protocol::membership::r9log::{TestLog, secret};
@@ -3087,7 +3083,6 @@ mod tests {
     /// it arrives, before (and without) any Astation authentication, with a
     /// proof the shared verifier accepts; with no device list, or on a link
     /// that isn't a relay identity link, nothing is sent.
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_relay_identity_link_answers_the_host_challenge_before_authentication() {
         use crate::session_protocol::membership::r9log::{TestLog, secret};
@@ -3175,7 +3170,6 @@ mod tests {
     /// with the route events it counts itself: a `heads` read after this
     /// host's announcement carries it, one read after a fresh challenge
     /// carries the retirement, whenever the App and the broker get to them.
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_relay_links_reader_stamps_each_station_message_with_its_routes_counts() {
         use crate::session_protocol::membership::r9log::{TestLog, secret};
@@ -3407,7 +3401,6 @@ mod tests {
     /// through the relay, owner decision 2026-12-20: the local link is for
     /// pairing, and Astation dropped its Station proxy, #234 7879564098):
     /// nothing is sent, and it never reaches the App.
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_local_link_ignores_the_stations_challenge() {
         let state = tempfile::tempdir().unwrap();
@@ -3472,7 +3465,6 @@ mod tests {
     /// Astation's relay room; the error carries no session advice. Nothing
     /// is answered on that socket: no `auth`, and no route proof. A
     /// background connect and a pairing one alike.
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_paired_hosts_local_step_refuses_another_astation() {
         for pairing in [false, true] {
@@ -3513,7 +3505,6 @@ mod tests {
     /// The paired Astation's loopback challenge is answered as before, and
     /// a profile with no binding (first pairing, an unfinished one) still
     /// takes any local Astation: `atem pair` needs it.
-    #[cfg(unix)]
     #[tokio::test]
     async fn the_local_step_takes_the_paired_astation_or_any_before_pairing() {
         let (state, mut client) = isolated_client("atem-test-local-paired");
@@ -3575,7 +3566,6 @@ mod tests {
     /// §R9.7b (N1): the upgrade of a routed link saves a granted session
     /// only while the saved one is still the one its proof used, as the
     /// connect path checks; otherwise nothing is saved and the upgrade fails.
-    #[cfg(unix)]
     #[test]
     fn a_routed_upgrade_saves_a_grant_only_over_the_session_its_proof_used() {
         let granted = |id: &str| AstationMessage::StatusUpdate {
@@ -3618,7 +3608,6 @@ mod tests {
     /// A delayed success for a connection whose pairing was replaced (atem
     /// unpair, then atem pair) while the proof was out is not adopted: no
     /// session refresh, no relay code, no connection.
-    #[cfg(unix)]
     #[tokio::test]
     async fn delayed_authentication_cannot_adopt_a_later_binding() {
         use std::os::unix::fs::PermissionsExt;
@@ -4005,7 +3994,6 @@ mod tests {
         (format!("ws://{address}"), server)
     }
 
-    #[cfg(unix)]
     fn with_bootstrap_token(state: &std::path::Path, client: &mut AstationClient) {
         use std::os::unix::fs::PermissionsExt;
         let token_path = state.join("local-bootstrap-token");
@@ -4018,7 +4006,6 @@ mod tests {
     /// background reconnect to the local Astation authenticates with the
     /// loopback proof; the session Astation grants stays in memory: no
     /// pairing record appears, and the profile stays not paired.
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_background_local_grant_never_creates_a_pairing() {
         for unpaired in [true, false] {
@@ -4048,7 +4035,6 @@ mod tests {
 
     /// The background reconnect of a pairing (bound) still keeps the session
     /// Astation grants on the loopback, in the existing record.
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_background_local_grant_updates_the_bound_pairings_session() {
         let (state, mut client) = isolated_client("atem-test-local-bound");
@@ -4072,7 +4058,6 @@ mod tests {
 
     /// A record without a binding (a pairing that stopped before it) is not
     /// updated by a background grant, and is not a pairing.
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_background_local_grant_leaves_a_record_without_a_binding_alone() {
         let (state, mut client) = isolated_client("atem-test-local-unbound");
@@ -4090,7 +4075,6 @@ mod tests {
 
     /// `atem pair`'s connections (local and relay) still start the record
     /// with the granted session; `bind_new` then binds it.
-    #[cfg(unix)]
     #[tokio::test]
     async fn pairing_connections_save_the_granted_session_and_bind() {
         for transport in ["loopback", "relay"] {
@@ -4125,7 +4109,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn reauth_over_loopback_answers_with_the_local_proof() {
         use std::os::unix::fs::PermissionsExt;
@@ -4264,7 +4247,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn local_bootstrap_token_requires_private_permissions() {
         use std::os::unix::fs::PermissionsExt;
@@ -4283,7 +4265,6 @@ mod tests {
         assert_eq!(read_local_bootstrap_token_from(&path), None);
     }
 
-    #[cfg(unix)]
     #[test]
     fn local_bootstrap_token_refuses_symlink() {
         use std::os::unix::fs::{PermissionsExt, symlink};
@@ -4383,7 +4364,6 @@ mod tests {
         server.await.unwrap();
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn practical_websocket_pairing_fails_when_session_cannot_be_persisted() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -4453,7 +4433,6 @@ mod tests {
         server.await.unwrap();
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn practical_websocket_reconnect_fails_closed_when_the_session_cant_be_rechecked() {
         use std::os::unix::fs::symlink;
