@@ -90,7 +90,7 @@ when `AGORA_APP_ID` and `AGORA_APP_CERTIFICATE` are set. See
 | Command | What it does |
 |---|---|
 | `atem` | Open the screen: credentials, agents, a shell command |
-| `atem status`, `atem --version` | Show this host's state. They change nothing and use no network |
+| `atem status`, `atem --version` | Show this host's state, without the network |
 | `atem pair`, `atem unpair` | Pair with Astation, or remove the pairing |
 | `atem cred` | Use the account's credentials, ask for access, unlock and lock this device's keys |
 | `atem config` | Show and set the configuration |
@@ -166,8 +166,9 @@ atem message list
 atem message status <id>
 ```
 
-An address is `PROJECT[/HOST[/REPO[/SESSION]]]`. `astation` is the people in
-Astation.
+An address is `PROJECT[/HOST[/REPO[/SESSION]]]`. Without a host, it means the
+project's other hosts: name this one to reach the agents here. `astation` is the
+people in Astation.
 
 | Command | What it does |
 |---|---|
@@ -187,8 +188,9 @@ stopped. More: [messages and tasks](designs/messages-and-tasks.md).
 
 You keep credentials in Astation: named values such as `NPM_TOKEN`, and
 connections to services such as Agora or OpenAI. A credential belongs to a repo,
-a project, a host or every host. A host lists the names of all of them, and can
-use those that belong where you run the command.
+a project, a host or every host. A host lists the names of all of them, but only
+the connections you ticked in Astation. It can use those that belong where you
+run the command.
 
 ```bash
 atem cred list                                      # names and where they are; never values

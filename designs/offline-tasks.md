@@ -38,21 +38,21 @@ Related: [task-results.md](task-results.md) (a task completes at its turn's end)
 
 §11.5's `atem-envelope` names a host sender, `sender{host_id,
 host_trust_gen}`, signed by its `host_channel_key`
-(protocol/atem-host-work-v1.md:5014-5047;
-`crates/atem-client/src/host_mail/body.rs:85`, `:179`). A sender union inside
+(protocol/atem-host-work-v1.md;
+`crates/atem-client/src/host_mail/body.rs`). A sender union inside
 it would change a strict body every consumer already reads: an older host
 with `host.senders` would refuse a native's object `malformed` at check 1 and
-mark it done, silently (host-work-v1:5128-5135). A new `type` keeps every
+mark it done, silently (host-work-v1). A new `type` keeps every
 existing reader and vector as it is, lets the Station route by `type` alone
 (§2), and keeps natives' and host senders' objects apart by label, as
 `atem-envelope` and `atem-result` are kept apart
-(`host_mail/mod.rs:31-35`). Agreed with Astation, #120 7689760742 (item 1;
+(`host_mail/mod.rs`). Agreed with Astation, #120 7689760742 (item 1;
 the Station's side in §2.1).
 
 What is reused unchanged: the signed-object rules (R9.1), the HPKE suite and
 empty AAD, `sealed_hash`, `object_hash`/`evidence_hash`
-(`host_mail/receive.rs:410-420`), the recipient's key rules
-(`Recipient`, `receive.rs:249-291`; host-work-v1:5327-5370), the times, the
+(`host_mail/receive.rs`), the recipient's key rules
+(`Recipient`, `receive.rs`; host-work-v1), the times, the
 claims, the pending rules and the mailbox wire.
 
 ### 1.2 The body
@@ -70,7 +70,7 @@ claims, the pending rules and the mailbox wire.
 |---|---|
 | `type`, `v` | `atem-native-envelope`; `1` |
 | `account_id`, `genesis_hash` | the receiver's pin |
-| `sender` | `{device_id}`: a native member, in the device list's id grammar. No generation: device ids are never reused and no entry changes a member's key (`crates/atem-client/src/membership/mod.rs:1116-1145`, `keys_ever`) |
+| `sender` | `{device_id}`: a native member, in the device list's id grammar. No generation: device ids are never reused and no entry changes a member's key (`crates/atem-client/src/membership/mod.rs`, `keys_ever`) |
 | `recipient` | `{host_id, host_trust_gen, enc_kid}` as in §11.5: the host's newest `add_host` generation and the `host_enc_key` the phone's own verified list holds for it |
 | `id` | UUID v4, fresh per object, never a task id (§1.6) |
 | `created_at`, `expires_at` | ms; the receiver's step 5 |
@@ -85,34 +85,34 @@ R9.1 applies as for §11.5 (strict I-JSON, exactly these fields, the body's
 - **Signature:** by the sender's `auth_key` over
   `enc(["atem-native-envelope-v1", jcs(body)])`. The key is the one the
   device list pins (`auth_key` is P-256 or Ed25519,
-  `membership/entry.rs:802`; Apple natives P-256 in the Secure Enclave). P-256
+  `membership/entry.rs`; Apple natives P-256 in the Secure Enclave). P-256
   is ECDSA over SHA-256, 64 raw bytes, low S, as every native signature
-  (`crates/atem-client/src/keys.rs:145-160`). The verifier takes the key from
+  (`crates/atem-client/src/keys.rs`). The verifier takes the key from
   its own list (`keys_ever`), never from the object, as control records do
-  for a native manager (`control/verify.rs:295-339`). Astation checked
+  for a native manager (`control/verify.rs`). Astation checked
   (#120 7689760742): every phone's `auth_key` is P-256, kept in the Secure
-  Enclave on iOS (Astation `RemoteAppleDeviceIdentity.swift:41-46`) and in
-  Keystore, secp256r1, on Android (`MobileDeviceIdentity.kt:120-129`), and
+  Enclave on iOS (Astation `RemoteAppleDeviceIdentity.swift`) and in
+  Keystore, secp256r1, on Android (`MobileDeviceIdentity.kt`), and
   signs raw, low S.
 - **The phone's confirmation:** R9.6 rule 3's routine class
-  (atem-session-v1.md:3403-3405): one owner confirmation reused for at most
+  (atem-session-v1.md): one owner confirmation reused for at most
   5 minutes, as the channel signature that carries a `work_enqueue` today.
   Not rule 4's fresh confirmation: a task over a channel needs none, and the
   app shows the task before it is sent. A resend never re-signs. A new
-  `SigningPurpose::NativeMail` (`crates/atem-client-ffi/src/types.rs:32-137`)
-  outside `needs_fresh_confirmation`'s fresh set (`types.rs:139-147`).
+  `SigningPurpose::NativeMail` (`crates/atem-client-ffi/src/types.rs`)
+  outside `needs_fresh_confirmation`'s fresh set (`types.rs`).
   Agreed with Astation, #120 7689760742 (item 3): its routine signers sign
   channel transcripts only today (Astation
-  `RemoteRoutineChannelSigner.swift:42-48`, `MobileDeviceCrypto.kt:102-103`)
+  `RemoteRoutineChannelSigner.swift`, `MobileDeviceCrypto.kt`)
   and will also accept `NativeMail`; the phone signs in the foreground, and
   resends don't sign.
 - **The recipient's key:** the host's current `host_enc_key` in the phone's
   verified list, at the host's newest `add_host` generation. A host the list
   holds no `host_enc_key` for can't take offline tasks; the phone says so.
   The receiver accepts only the keys its committed list holds
-  (host-work-v1:5327-5340, agreed 2026-11-23), unchanged for natives.
+  (host-work-v1, agreed 2026-11-23), unchanged for natives.
   Phones already read `host_enc_key` from their verified list (Astation
-  `RemotePhoneEnrollment.swift:968`, #120 7689760742), so sealing needs only
+  `RemotePhoneEnrollment.swift`, #120 7689760742), so sealing needs only
   the bindings.
 
 ### 1.4 The seal
@@ -128,15 +128,15 @@ info = enc(["atem-native-envelope-seal-v1", account_id, genesis_hash, sender.dev
 
 10 fields where §11.5's has 11, and another label: neither kind's sealed part
 opens as the other's. `genesis_hash` is its 32 raw bytes, `enc_kid` its 16
-hex characters, as §11.5 (host-work-v1:5048-5066).
+hex characters, as §11.5 (host-work-v1).
 
 ### 1.5 The plaintexts
 
-Strict I-JSON with no `null`, canonical, as §11.5's (host-work-v1:5067-5111).
+Strict I-JSON with no `null`, canonical, as §11.5's (host-work-v1).
 
 | Kind | Plaintext | Host-side meaning |
 |---|---|---|
-| `task` | `{"kind":"task","host":<HostTarget>,"task":<WorkTask>}` | `work_enqueue`'s fields (host-work-v1 §4 "Task", `:877-900`), read with the same readers. No `attachments` in this version |
+| `task` | `{"kind":"task","host":<HostTarget>,"task":<WorkTask>}` | `work_enqueue`'s fields (host-work-v1 §4 "Task"), read with the same readers. No `attachments` in this version |
 | `cancel` | `{"kind":"cancel","task_id":"<UUID v4>"}` | `work_cancel` |
 | `interrupt` | `{"kind":"interrupt","task_id":"<UUID v4>"}` | `work_interrupt` (host-work-v1 §11.2), the sender holding `interrupt`; by mail it reaches only the sender's own task (§3.5), never another's as a native holding `control` may over a channel (**Atem's reading, agreed with Astation, #120 7808168877**: the agreed row read "or the owner"; the owner's decision of 2026-12-18 keeps it, §9) |
 | `interrupt` | `{"kind":"interrupt","task_id":"<UUID v4>","rollback":{"task_id":"<UUID v4>"}}` | Stop and roll back (owner decision 2026-12-15, agreed with Astation, #120 7808168877): `work_interrupt {task_id, rollback}`; the host stops the turn, then queues a rollback task of that id to the same session, behind the stopped turn (the agent does the undo). `rollback` is exactly `{task_id}`, a fresh UUID v4 other than `task_id` |
@@ -167,7 +167,7 @@ Strict I-JSON with no `null`, canonical, as §11.5's (host-work-v1:5067-5111).
 
 **Why no attachments.** A screenshot is up to 8 MiB in 96 KiB chunks
 (host-work-v1 §6), far over the plaintext bound (§1.7), and §11.5 carries none
-either (owner decision 2026-11-07, choice 16; `receive.rs:479-488`). A task
+either (owner decision 2026-11-07, choice 16; `receive.rs`). A task
 with attachments waits on the phone for a channel.
 
 ### 1.6 Ids, dedup, expiry, the head signed at
@@ -182,38 +182,38 @@ with attachments waits on the phone for a channel.
   task ids or results"). A resend of the
   same object is the same bytes, so the same id. Agreed with Astation, #120
   7689760742 (item 2): `(sender, id)` with `object_hash` is already its
-  Station's key (Astation `migrations/0054_host_mailboxes.sql:24`,
-  `host_mailbox.rs:152-167`).
+  Station's key (Astation `migrations/0054_host_mailboxes.sql`,
+  `host_mailbox.rs`).
 - **One task, one identity, two transports.** The host dedups by `task_id`
   against its permanent records, as `work_enqueue` does: the same principal
   and the same digest over `(host, task)` is the
   same task, anything else `request_id_reused`
-  (`src/runtime/host_work_bridge.rs:2552-2591`). The plaintext carries
+  (`src/runtime/host_work_bridge.rs`). The plaintext carries
   exactly those two, so a mailbox copy and a channel `work_enqueue` of the
   same task are one task whichever arrives first (§3.8). `host` is the
   request's `HostTarget`, `account_id`, `atem_device_id` and
-  `host_trust_gen` (`crates/atem-client/src/session/host_work.rs:72-76`),
+  `host_trust_gen` (`crates/atem-client/src/session/host_work.rs`),
   so a copy sealed again for a newer generation has another digest (§5,
   the re-seal).
 - **Expiry:** at most 24 h after `created_at` (step 5), the task's expiry
-  with it (`MAX_LIFETIME_MS`, `crates/atem-client/src/session/host_work.rs:64`).
+  with it (`MAX_LIFETIME_MS`, `crates/atem-client/src/session/host_work.rs`).
   A stop lives at most 24 h too.
 - **`signed_at_head`:** the phone signs on a head it verified, so an honest
   phone's head is always one the Station has (publish before use, R9.4 rule
-  2, atem-session-v1.md:2899-2902): a host that fetched the device list to
+  2, atem-session-v1.md): a host that fetched the device list to
   the Station's announced head has it.
 
 ### 1.7 Bounds
 
-Every plaintext at most 240 KiB (`host_mail/mod.rs:95`), so every object fits
-a mailbox call (`:100`). A valid task never comes near it: `WorkTask::valid`
+Every plaintext at most 240 KiB (`host_mail/mod.rs`), so every object fits
+a mailbox call. A valid task never comes near it: `WorkTask::valid`
 holds the framed prompt, its text and its context snapshots together, to
 32,768 bytes (`framing::checked_len`; host-work-v1 §4), so a task's
 plaintext, JSON-escaped, stays well under 100 KiB.
 
 ### 1.8 The receiver's checks (`open_native_envelope`)
 
-§11.5's order (host-work-v1:5124-5180), with the sender's rules for a native:
+§11.5's order (host-work-v1), with the sender's rules for a native:
 
 1. **Strict parse and pin:** `wrong_kind`, `malformed`, `pin_mismatch`;
    unparsable bytes refused with evidence, marked done.
@@ -238,12 +238,12 @@ plaintext, JSON-escaped, stays well under 100 KiB.
 **Pending** (`Pending{device_id}`): beyond this host's head, unless settled at
 any head. Three settle at any head: `not_a_native` (a member's kind never
 changes), `removed_sender` (ids never return,
-`membership/mod.rs:1124-1127`) and a cancelled `recovery_add`'s
+`membership/mod.rs`) and a cancelled `recovery_add`'s
 `sender_not_active` (final, security review L3, 2026-12-15), after the
 body's times. **Verify before
 waiting:** when the list already holds the device, its one key verifies the
 copy first (`bad_signature`, `sealed_hash_mismatch`), as §11.5 does for a
-known `(host_id, host_trust_gen)` (host-work-v1:5226-5236). The limits are
+known `(host_id, host_trust_gen)` (host-work-v1). The limits are
 §11.5's: 64 per claimed device, 256 in all; an overflow is marked done with
 no verdict.
 
@@ -253,7 +253,7 @@ the list's history (§3.3). The core exposes it as one function
 
 ### 1.9 Claims and verdicts over time
 
-As §11.5 (host-work-v1:5249-5306): only a copy whose signature verified and
+As §11.5 (host-work-v1): only a copy whose signature verified and
 whose sealed part `sealed_hash` names claims `(device_id, id)`; the same
 `sealed_hash` again is a duplicate with the first verdict, another is
 `id_reused` evidence; every other refusal is recorded by evidence hash only. A
@@ -270,7 +270,7 @@ everything again (§2.5).
 ### 2.1 The native mailbox
 
 - **One more mailbox per receiving `(account_id, genesis_hash, host_id,
-  host_trust_gen)`**, beside host senders' (rule 2, host-work-v1:6403-6410):
+  host_trust_gen)`**, beside host senders' (rule 2, host-work-v1):
   its own `mailbox_id` (minted with it, never reused, a new one when the
   Station can't vouch for its positions), its own positions, the same
   removal at done or `expires_at`.
@@ -279,23 +279,23 @@ everything again (§2.5).
   mailbox. Neither is ever stored in the other. Agreed with Astation, #120
   7689760742 (item 1): its Station adds a mailbox `kind` and counts quotas
   per kind (today its account total counts every row, Astation
-  `relay-server/src/remote_api/host_mailbox.rs:169-191`); a host link
+  `relay-server/src/remote_api/host_mailbox.rs`); a host link
   putting an `atem-native-envelope` gets `forbidden`, and so does a phone
   putting anything else.
 - **Why a second mailbox.** Quotas and the gate stay apart: a host sender's flood
   can't hold or crowd out the owner's phone, nor the reverse. One mailbox
   read in part would break rule 4's promise that no object can appear at or
-  below `through` later (host-work-v1:6463-6487).
+  below `through` later (host-work-v1).
 
 ### 2.2 Who may put
 
 `mailbox_put` with an `atem-native-envelope`, answered `mailbox_stored` or
-`mailbox_put_refused` as rule 3 answers (host-work-v1:6411-6462). The
+`mailbox_put_refused` as rule 3 answers (host-work-v1). The
 transport is Astation's; the messages are the shared core's.
 
 **The carrier** (Astation's, #120 7689760742, item 4): HTTPS,
 `POST /api/remote/v1/logs/:genesis/native-mail` with the owner's
-`astation.remote` token (Astation `remote_api/recovery.rs:1494-1511`). The
+`astation.remote` token (Astation `remote_api/recovery.rs`). The
 body is the `mailbox_put` frame, and the answer is the shared frames. An
 HTTPS request can't be dropped unanswered, so two answers differ from a
 host's put on its relay link:
@@ -303,8 +303,8 @@ host's put on its relay link:
 - `too_large` is HTTP 413 with no frame.
 
 The put limit is 512 KiB, above the Station's 256 KiB `MAX_PAGE` (Astation
-`recovery.rs:29`) and equal to the mailbox calls' own bound
-(`MAX_MAILBOX_MESSAGE_BYTES`, `crates/atem-client/src/host_mail/mailbox.rs:81`).
+`recovery.rs`) and equal to the mailbox calls' own bound
+(`MAX_MAILBOX_MESSAGE_BYTES`, `crates/atem-client/src/host_mail/mailbox.rs`).
 Every object of §1.7 fits it.
 
 The Station stores it only when all hold, else `forbidden`:
@@ -316,14 +316,14 @@ The Station stores it only when all hold, else `forbidden`:
    in the Station's copy of the device list.
 3. **The signature verifies** with that member's `auth_key` over the label
    above (P-256 and Ed25519; the Station already verifies natives' entry
-   signatures as a convenience, atem-session-v1.md:2891-2892), and its
+   signatures as a convenience, atem-session-v1.md), and its
    `sealed_hash` names its sealed part. Without it, a stranger who learned a
    device id could charge that device's quota.
 4. **The recipient** is a current host at the named generation, as for host
    senders.
 5. Times and size as rule 3: `expired`, and `too_large` (HTTP 413 here,
    where a relay link drops it unanswered, the reference mailbox's
-   reading, host-work-v1:5675-5686). Also `expired`: a `created_at` more
+   reading, host-work-v1). Also `expired`: a `created_at` more
    than 60 s after the Station's clock, so no far-future object holds a
    quota (review of rows 1 and 2, L2, 2026-12-15; Atem's reading, agreed
    with Astation, #120 7808168877: with `expires_at` still well ahead, the
@@ -331,25 +331,25 @@ The Station stores it only when all hold, else `forbidden`:
 
 Checks 2 to 4 run on the Station's own copy of the list under its
 recovery-root lock, as its control-record publishing does (Astation
-`delegated.rs:962-965`, `:1030-1039`). These checks are the shared core's
+`delegated.rs`). These checks are the shared core's
 `native_put_check(list, bytes)`, in the `atem-client` crate itself: the
-Station links the crate (Astation `relay-server/Cargo.toml:38`), not the
+Station links the crate (Astation `relay-server/Cargo.toml`), not the
 bindings (§7.3).
 
 **Idempotency:** the key is `(body.sender.device_id, body.id)` within the
 native mailbox; the identity `object_hash`. While stored, the same bytes are
 `mailbox_stored` and charged nothing; other bytes under the key `id_reused`.
 After done or expiry the key is free and a resend is stored again (rule 3's
-refinement, host-work-v1:6433-6435). Positions, dedup, deletion at done and
+refinement, host-work-v1). Positions, dedup, deletion at done and
 expiry, and the wake across the Station's replicas are host senders' as
-they are (Astation `host_mailbox.rs:395-438`, `relay/host_mail.rs:205-218`).
+they are (Astation `host_mailbox.rs`, `relay/host_mail.rs`).
 Agreed with Astation, #120 7689760742 (item 4).
 
 ### 2.3 Quotas
 
 Configurable, applied to the encoded bytes before parsing (design II.4.3). The starting figures live in the
 reference mailbox, as natives' own set beside host senders'
-`Quotas::default()` (`crates/atem-client/src/host_mail/reference.rs:127-147`),
+`Quotas::default()` (`crates/atem-client/src/host_mail/reference.rs`),
 and the Station follows the reference mailbox (#120 7689760742, item 4):
 - per sending native: 64 objects or 16 MiB, in every native mailbox;
 - per native mailbox: 256 objects or 64 MiB;
@@ -374,14 +374,14 @@ and the Station follows the reference mailbox (#120 7689760742, item 4):
   With the figures above: 4 objects (16 KiB) of a sending native's share,
   16 (64 KiB) of a mailbox's, 32 (128 KiB) of the account's. The Station
   tells them by size only (the kind is sealed, rule 3's "Reserved
-  capacity", host-work-v1:6459-6462). This is Astation's reserve for host
-  senders, as its Station computes it (Astation `host_mailbox.rs:264-269`,
+  capacity", host-work-v1). This is Astation's reserve for host
+  senders, as its Station computes it (Astation `host_mailbox.rs`,
   `exceeds`; the reference mailbox's arithmetic confirmed against it,
-  `host_mailbox.rs:266-269` at `216a01c`), and it replaces this design's
+  `host_mailbox.rs` at `216a01c`), and it replaces this design's
   first figure, 16 objects beyond
   the sender's share only (agreed change, #120 7689760742, item 4; Atem's
   answer, 7699548079). The reference mailbox models it for natives
-  (`reference.rs:83` leaves host senders' reserve to the Station), so the
+  (`reference.rs` leaves host senders' reserve to the Station), so the
   Station's answers and the vectors' agree.
 
 `quota` is never stored or accepted; the phone keeps the object and puts it
@@ -392,12 +392,12 @@ still go (§3.8).
 
 - **`heads` gains `native_mailbox: {mailbox_id, head}`**, the calling host's
   own native mailbox, only on a connection whose host announced
-  `host.native_mail` in `host_features` (rule 6, host-work-v1:6505-6542): on
+  `host.native_mail` in `host_features` (rule 6, host-work-v1): on
   each (re)connection, every 30 s, and at once when an object is stored.
   Optional at the reader; refused by every reader that doesn't accept it, as
-  `mailbox` is (`crates/atem-client/src/control/relay.rs:785-791`).
+  `mailbox` is (`crates/atem-client/src/control/relay.rs`).
   Astation's Station keeps one announcement per link today, `host.senders`'s
-  (Astation `relay/host_mail.rs:87-136`), and adds a second,
+  (Astation `relay/host_mail.rs`), and adds a second,
   `host.native_mail`'s (#120 7689760742, item 4). Both come in the same
   `host_features` message (§3.1), and each is retired as that announcement
   is (a fresh proof, a refusal, a suspension or a disconnect).
@@ -410,7 +410,7 @@ still go (§3.8).
   host-work-v1 §11.5, "The native mailbox on the receiving host"; it keeps
   within rule 8 whether a Station counts it per link or per mailbox). The Station adds nothing about the putter to a page.
 - **`host_features`** defines `host.native_mail` beside `host.senders`
-  (`crates/atem-client/src/host_features.rs:32-40`; the Station already
+  (`crates/atem-client/src/host_features.rs`; the Station already
   accepts future names, Astation #312).
 
 ### 2.5 What Atem never takes from the Station
@@ -448,24 +448,23 @@ may ask again before it shows a task as refused.
   (`src/session_protocol/r9/route.rs`).
 - **It brings the host encryption key's machinery**, before it
   `host.senders`'s only (built, §8 row 4): the key made at a start that finds none
-  (`src/runtime/host_bridge.rs:882-893`), the commit watch's stamp
-  (`:821-823`, `:904-906`), the key file following the list
+  (`src/runtime/host_bridge.rs`), the commit watch's stamp, the key file following the list
   (`host_key_pass.rs`), `host_enc_key_get` and `host_enc_key_new` for
-  managers (`src/session_protocol/r9/mod.rs:653-668`), and `atem status`'s
+  managers (`src/session_protocol/r9/mod.rs`), and `atem status`'s
   `Host key:`.
 
 ### 3.2 Reading the native mailbox
 
 A second `MailboxClient` (`src/runtime/delegated/mailbox.rs`) on the same
 Station link, for the native mailbox: its own sync, cursor, dones, resets,
-pacing, rewinds and refusals, every rule of host-work-v1:5715-5842 as is,
+pacing, rewinds and refusals, every rule of host-work-v1 as is,
 within the link's rule 8 budget, which the two mailboxes share (§2.4). Its
 store is the host senders' store's shape, kept apart: today the cursor is one
-row (`mailbox_store.rs:173-178`, `CHECK (one = 1)`), so the native mailbox
+row (`mailbox_store.rs`, `CHECK (one = 1)`), so the native mailbox
 gets its own tables, the same schema under a `native_mailbox_` prefix.
 Back-pressure and bounded
 storage as for host senders: the inbox 32 per sending native, 128 in all
-(`mailbox_store.rs:153-166`); what doesn't fit stays on the Station, charged
+(`mailbox_store.rs`); what doesn't fit stays on the Station, charged
 to its sender's quota.
 
 Each page commits in one `BEGIN IMMEDIATE` transaction: each object's
@@ -480,9 +479,9 @@ While hosting runs, on the pass after a commit decided an object, else on
 host work's 100 ms cadence, gate open or not; each inbox row in its own
 `BEGIN IMMEDIATE` transaction with its removal, at most 128 a pass; a row
 that keeps failing is settled after 8 tries and a minute
-(`admit_pass.rs:58-61`), as host senders' rows.
+(`admit_pass.rs`), as host senders' rows.
 
-**A `task`**, in `work_enqueue`'s order (`host_work_bridge.rs:2541-2667`), at
+**A `task`**, in `work_enqueue`'s order (`host_work_bridge.rs`), at
 admission time:
 
 1. **Duplicate:** a record of this `task_id` with the same principal and
@@ -495,7 +494,7 @@ admission time:
    between them. Else refused: a refusal row naming the standing's own
    reason (`no_control`, `control_lapsed`, …: local evidence, reported to
    no one), no record (such a sender can't read one: `work_query` needs
-   `notify`, host-work-v1:89-97).
+   `notify`, host-work-v1).
    Atem's reading, agreed with Astation, #120 7689760742 (item 5): a
    regained authority doesn't revive work signed before it was lost.
    **Before any record** (security review M1, 2026-12-15): a native without
@@ -524,7 +523,7 @@ Admission never needs the phone: the attempts run under the host-local
 A task the host took from its mailbox, from a sender who may still read it,
 is never just dropped: it becomes a **closed record** with its task, so the
 sender's `work_query` finds it. A task's queries are the sender's with
-current authority (`src/runtime/delegated/authority.rs:5-14`), so such a
+current authority (`src/runtime/delegated/authority.rs`), so such a
 record answers: a Cancelled task, its reason one of the contract's:
 
 | Reason | When |
@@ -577,7 +576,7 @@ No answer goes anywhere: the task's own status says what the stop did.
 **An early stop** (its task not here yet: a free between pages, a task
 stored after its stop because its first put's answer was lost and it was
 put again, or a task still to come over a channel) is kept, bound to its
-sender, until its expiry, at most 32 per sender (`admit.rs:55`; a 33rd
+sender, until its expiry, at most 32 per sender (`admit.rs`; a 33rd
 stays in the inbox, holding its sender's starts). A stop of a task the
 Station never stored isn't put at all (§3.8). The task's admission applies
 it in its own transaction, and so does a channel `work_enqueue` of that
@@ -600,7 +599,7 @@ turn interrupted, as for a channel-sent task.
 
 Today a native's starts wait for the host's own Station's gate (its feed and
 its device list), or pass while the native holds a caught-up channel
-(`src/runtime/delegated/gate.rs:12-17`, `:147-157`). With `host.native_mail`:
+(`src/runtime/delegated/gate.rs`). With `host.native_mail`:
 
 - **The native mailbox part** joins a native's Station gate: the native
   mailbox read to its announced head, no refusal, fault or reset waiting,
@@ -608,7 +607,7 @@ its device list), or pass while the native holds a caught-up channel
   A stop waiting there may be for any of a native's tasks, the channel-sent
   ones included, so all of them wait (design II.5's reason).
 - **An inbox row** waiting for admission holds only its own sender's starts
-  (II.5's proviso, host-work-v1:5831-5841), read from the committed rows;
+  (II.5's proviso, host-work-v1), read from the committed rows;
   as built, so does a native's own waiting object (signed beyond the host's
   head, or for a key it made: a stop of a waiting task may be there;
   Atem's reading, agreed with Astation, #120 7808168877, host-work-v1
@@ -657,7 +656,7 @@ rules give the phone its own order:
   same ids and content. The host dedups the mailbox copies later (§1.6), and
   the gate (§3.7) keeps a task from starting before a stop still in the
   mailbox is read. A host at a newer generation answers a request naming
-  the old `host` `stale_target` (`host_work_bridge.rs:2310-2312`); a
+  the old `host` `stale_target` (`host_work_bridge.rs`); a
   `work_enqueue` rebuilt for the new `host` is a re-seal in §5's sense and
   follows its rule.
 
@@ -741,7 +740,7 @@ never waits.
 | The sealed object | The Station's native mailbox | `mailbox_stored` | The host's `mailbox_done` (sent only after its commit) or `expires_at`, at most 24 h | Delivery while host and phone are never online together |
 | The picked-up record `(device_id, id, done_at)` | The Station (Astation's, §2.6) | The host's `mailbox_done` | The object's `expires_at` | The picked-up notice: the phone stops resending, and re-seals nothing picked up |
 | The inbox row | The host's store | The page's commit | Admission's transaction | A crash between read and admission loses nothing; holds its sender's starts |
-| The claim | The host's store | The page's commit | 24 h past the object's expiry (host-work-v1:5810-5813) | Copies the Station or the phone sends again |
+| The claim | The host's store | The page's commit | 24 h past the object's expiry (host-work-v1) | Copies the Station or the phone sends again |
 | The task record | The host's store | Admission | Never deleted; payloads a day past the expiry; the reply 30 days after settling | Execution, the status, the reply |
 | An early stop | The host's store | The page's commit | The stop's expiry | A stop that came before its task |
 
@@ -751,7 +750,7 @@ retires (the re-seal, below).
 **The phone's resends** (Astation's; agreed, #120 7689760742, item 9:
 "resends as written"): the same bytes while unconfirmed and unexpired, at
 most every 10 minutes, when the app runs (as a sending host resends,
-host-work-v1:6142-6143); none after a status or the Station's picked-up
+host-work-v1); none after a status or the Station's picked-up
 notice (§2.6). A re-put after the host's done but before that notice is
 stored again and read as a duplicate: waste, bounded by the expiry.
 
@@ -770,9 +769,8 @@ rebuilt for the new `host` has the new digest as well.
 - **A re-verify retires the host-work store.** A newer generation means the
   host verified again, and a host whose identity changed moves its
   host-work store aside, kept and never read again
-  (`HostBridge::work_store_ready`, `src/runtime/host_work_bridge.rs:2128-2232`;
-  `Store::retire`, `src/runtime/host_work.rs:2231-2253`, or `Store::replace`,
-  `:2255-2307`, for a host that keeps a control state; main `1eb1d016`). The
+  (`HostBridge::work_store_ready`, `src/runtime/host_work_bridge.rs`;
+  `Store::retire`, `src/runtime/host_work.rs`, or `Store::replace`, for a host that keeps a control state; main `1eb1d016`). The
   host at the new
   generation therefore has no record of a copy taken under the old one. It
   admits a re-sealed copy as a new task, so a task that ran before the
@@ -835,7 +833,7 @@ rebuilt for the new `host` has the new digest as well.
 - **Sealed again for a new generation:** the one case the host can't
   deduplicate. Its digest covers `host` with `host_trust_gen`, and a
   re-verify retires the store that held the old generation's records
-  (`Store::retire`, `src/runtime/host_work.rs:2231-2253`, main `1eb1d016`;
+  (`Store::retire`, `src/runtime/host_work.rs`, main `1eb1d016`;
   §5). So the phone seals again only an object its Station never saw
   picked up (§2.6, §5; #120 7699548079), and reads `request_id_reused` on
   such a copy as "an earlier copy was taken", the task's status from
@@ -843,7 +841,7 @@ rebuilt for the new `host` has the new digest as well.
   the re-verify is retired with the store and never runs (§5, the
   residual).
 - **"Revoked":** natives have no revoke record (native managers sign revokes
-  of services only, `crates/atem-client-ffi/src/types.rs:69-74`;
+  of services only, `crates/atem-client-ffi/src/types.rs`;
   a native's stops are the device list's). Their stops
   are the device list's: removal (refused at any head; unstarted tasks
   stopped by the start check), demotion (refused at admission when `control`
@@ -935,7 +933,7 @@ As Astation lists it (#120 7689760742):
   `native_recipient(list, host_id)` (the generation and key to seal to, or
   why none); `native_put_check(list, bytes)` (§2.2's checks, for the
   Station, which links the crate, not the bindings: Astation
-  `relay-server/Cargo.toml:38`, #120 7689760742, item 4);
+  `relay-server/Cargo.toml`, #120 7689760742, item 4);
   `host_features::HOST_NATIVE_MAIL`; `control::relay::Accept` gains
   `native_mailbox`; the reference mailbox gains the mailbox kind, natives'
   puts and natives' quotas (their own set beside `Quotas::default()`, with

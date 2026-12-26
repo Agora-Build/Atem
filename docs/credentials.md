@@ -29,7 +29,8 @@ Approve the pairing in Astation, compare the safety code on both sides, and type
 
 Add, change and delete credentials in Astation's Credentials page. Atem can't do
 it. You choose where each one belongs, and you may give it a description. Every
-paired machine can read the names and descriptions, so put no secret in them.
+paired machine can read the names and descriptions, so put no secret in them. A
+connection reaches your machines only when you tick it there.
 
 ## 3. The agent finds and uses it
 
@@ -45,8 +46,9 @@ Prefer `cred run`: the agent doesn't see the value. If the command prints it, th
 session shows `[NPM_TOKEN hidden by Atem]`.
 
 Atem looks in the repo first, then the project, then this host, then every host,
-from the folder the command runs in. In a terminal, `--repo <remote>`,
-`--project <address>` or `--global` looks from somewhere else.
+from the folder the command runs in. In a terminal, `cred get` and `cred list`
+take `--repo <remote>`, `--project <address>` or `--global` to look from somewhere
+else.
 
 ### What the command gets
 
