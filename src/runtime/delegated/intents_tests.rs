@@ -539,6 +539,7 @@ fn an_intent_revokes_a_native_takeover_again() {
             assert!(rig.bridge.host.input_epoch(rig.sid.as_str()) > epoch);
         }
         settle(&mut rig).await;
+        escs_reach(&rig, 1).await;
         assert_eq!(escs(&rig), 1, "nothing written by a revocation");
         hold_host_work(&mut rig);
         turn_interrupted(&mut rig, &task).await;

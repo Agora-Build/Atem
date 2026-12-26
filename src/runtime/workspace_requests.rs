@@ -860,14 +860,11 @@ impl HostBridge {
         let mut rows = Vec::new();
         let mut more = false;
         for l in &snapshot.rows {
-            // A root is never a workspace: a record of a root itself (an
-            // earlier build of this one recorded some) is never listed.
-            if l.row.path.is_empty()
-                || read
-                    .key
-                    .root
-                    .as_ref()
-                    .is_some_and(|root| &l.row.root != root)
+            if read
+                .key
+                .root
+                .as_ref()
+                .is_some_and(|root| &l.row.root != root)
             {
                 continue;
             }

@@ -3,7 +3,8 @@
 //! each separately running part — the runtime, the cred agent and the
 //! sessions' workers — with its build, only while it runs. They are found by
 //! the same passive looks `atem status` uses (`runtime::client::look`,
-//! `cred_agent::look`): nothing is started, kept running or written.
+//! `cred_agent::look`): nothing is started, kept running or written. With
+//! no profile of this layout (`profile::ready`) it is the first line alone.
 
 use crate::memory::cred_agent::AgentLook;
 use crate::runtime::client::{Look, version_of};
@@ -117,10 +118,15 @@ pub fn render_with_host(
     out
 }
 
-/// `atem --version` (blocking: socket I/O).
+/// `atem --version` (blocking: socket I/O). Without a profile, or with an
+/// older Atem's (`profile::ready`), the first line alone: nothing else is
+/// read.
 pub fn text() -> String {
     use crate::runtime::client::{LOOK_TIMEOUT, Locator, look};
     let own = crate::memory::cred_agent::build_id();
+    if !crate::profile::is_ready() {
+        return format!("{}\n", first_line(own));
+    }
     let runtime = look(&Locator::default_paths(), LOOK_TIMEOUT);
     let paths = crate::paths::CredPaths::default_paths();
     let agent = crate::memory::cred_agent::look(&paths, LOOK_TIMEOUT);

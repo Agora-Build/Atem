@@ -239,7 +239,7 @@ impl LaunchOrder {
             status: self.status.clone(),
             workspace,
             project_id: self.named.clone(),
-            report: Some(LaunchAuth::pending(self.auth, self.model.clone())),
+            report: LaunchAuth::pending(self.auth, self.model.clone()),
         }
     }
 }

@@ -200,13 +200,8 @@ pub async fn handle_cred(command: crate::cli::CredCommands) -> Result<()> {
 }
 
 /// The home Astation `atem cred unlock` unlocks with: never pairs or
-/// verifies, so an unverified device stops here, offline. A host paired
-/// before unlock custody (the custody plan's row 13) is told to pair again
-/// first, whatever its home (review M8: never the reset text).
+/// verifies, so an unverified device stops here, offline.
 pub(crate) fn unlock_home(src: &crate::profile::Sources) -> Result<String> {
-    if crate::memory::custody::paired_before_custody(&src.paths.cred) {
-        bail!(crate::memory::custody::BEFORE_CUSTODY_TEXT);
-    }
     let trust = TrustStore::load_from(&src.paths.cred.trust)?;
     match (trust.home(), trust.recorded_home()) {
         (Some(home), _) => Ok(home.to_string()),

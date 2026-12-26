@@ -1115,9 +1115,9 @@ fn a_branch_deleted_upstream_unmerged_keeps_its_clone() {
 /// Final review M9: a workspace created at a tag on no branch, never
 /// moved, holds nothing unpushed (what its start commit reaches counts as
 /// pushed while the tag, fetched again, still names it): its delete needs
-/// no discard and discards nothing, and it expires. A record from before
-/// the start commit was kept keeps the rule without it, and so does one
-/// whose tag moved or was deleted upstream (its tag's commit unpushed).
+/// no discard and discards nothing, and it expires. One whose tag moved or
+/// was deleted upstream keeps the rule without it (its tag's commit
+/// unpushed).
 #[test]
 fn a_checkout_at_a_tag_on_no_branch_is_clean() {
     let rig = Rig::new();
@@ -1176,12 +1176,6 @@ fn a_checkout_at_a_tag_on_no_branch_is_clean() {
     };
     assert_eq!(expire(&plan).outcomes, vec![(id, Expired::Removed)]);
     assert!(!at.dir().exists());
-    // A record from before its start commit was kept.
-    let (id, _) = at_tag(&rig);
-    let db = rusqlite::Connection::open(rig.state.join("workspaces.sqlite")).unwrap();
-    db.execute("UPDATE workspaces SET start=NULL WHERE id=?1", [&id])
-        .unwrap();
-    assert_eq!(rig.delete(&id, false, &[]), busy("1 unpushed commit"));
     // The tag moved upstream (the delete fetches it again): its start no
     // longer counts as pushed.
     let (moved, _) = at_tag(&rig);

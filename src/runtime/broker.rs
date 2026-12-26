@@ -800,7 +800,9 @@ impl BrokerSession {
         worker.write_until(seq, bytes, self.input_epoch, not_after, release)?;
         // Chat batches can lag behind terminal writes (or contain no new
         // events). Protect the draft as soon as input is handed to the worker.
-        self.input_count = self.input_count.saturating_add(1);
+        if crate::pty_session::may_leave_a_draft(bytes) {
+            self.input_count = self.input_count.saturating_add(1);
+        }
         self.next_seq += 1;
         self.in_flight.insert(seq, (bytes.len(), tag));
         self.last_used = Instant::now();

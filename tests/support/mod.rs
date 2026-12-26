@@ -167,7 +167,7 @@ impl Sandbox {
         // Atem's Codex hooks answered "no" up front: `atem agent launch
         // codex` asks only in tests that remove this.
         let config = home.join(".config").join("atem");
-        std::fs::create_dir_all(&config).unwrap();
+        profile::mark(&config);
         std::fs::write(config.join("config.toml"), "[codex]\nhooks = false\n").unwrap();
         // Where agents may start, answered up front (no folder): `atem
         // pair` asks only in tests that remove this, and a test's own

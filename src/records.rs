@@ -22,11 +22,7 @@ pub struct BindingRecord {
     pub created_at: u64,
 }
 
-/// `pairing.enc`: the pairing. Unknown fields are ignored, so a record an
-/// earlier build wrote with the login Astation used to share (`shared`,
-/// `save_credentials`, `disconnected_at`; retired with `credentialSync`,
-/// owner decision 2026-12-12, #234 item 3) still loads; the next save
-/// leaves them out.
+/// `pairing.enc`: the pairing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairingRecord {
     pub astation_id: String,

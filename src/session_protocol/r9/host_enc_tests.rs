@@ -342,8 +342,7 @@ fn each_unpair_removal_takes_the_key_on_its_own() {
     }
 }
 
-/// What an older build's `atem unpair` leaves (it doesn't know the two
-/// files): a stray encryption key and record without the list grant
+/// A stray encryption key and record without the list grant
 /// nothing, so they are no device-list leftover. The list opens as none
 /// (r8 not refused for them), nothing counts them, `atem unpair` removes
 /// them and the next pin replaces them with its ceremony's.
@@ -357,7 +356,7 @@ fn stray_key_files_without_the_list_are_no_leftover_and_go_at_the_next_pin_or_un
             Vec::new()
         }
     }
-    let older_unpair = |p: &PairingPaths| {
+    let stray = |p: &PairingPaths| {
         pinned(p, 1);
         host_enc::ensure(p, &journal_of(p), 1);
         std::fs::remove_file(&p.membership).unwrap();
@@ -369,7 +368,7 @@ fn stray_key_files_without_the_list_are_no_leftover_and_go_at_the_next_pin_or_un
     let captured = crate::pairing::tests::bound_profile(dir.path(), ASTATION);
     let src = captured.sources().clone();
     let p = &src.paths.pairing;
-    older_unpair(p);
+    stray(p);
     let opened = MembershipHost::open(
         p,
         &journal_of(p),
@@ -383,11 +382,11 @@ fn stray_key_files_without_the_list_are_no_leftover_and_go_at_the_next_pin_or_un
     ));
     // `atem unpair` (this build) on this paired profile removes them; on an
     // unpaired one too (`pairing::tests::
-    // unpair_removes_a_host_encryption_key_an_older_unpair_left`).
+    // unpair_removes_a_host_encryption_key_without_a_device_list`).
     crate::pairing::unpair(&src).unwrap();
     assert!(!p.host_enc_key.exists() && !p.host_enc_generated.exists());
     // The next pin replaces them with its ceremony's key and record.
-    older_unpair(p);
+    stray(p);
     let log = log_at(2, "enc host 2");
     let key = pin_with_key(p, &log, 2, "enc host 2");
     assert_eq!(

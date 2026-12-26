@@ -9,7 +9,7 @@ use std::path::Path;
 
 use atem_client::credentials::{Change, Scope};
 
-use super::cmd::{self, Here, Local};
+use super::cmd::{self, Here, Listed, Local};
 use super::names::{self, HostDefault, Level, Target};
 use super::place::{self, Told};
 use super::read::{Failure, Found, KeyFamily, Listing, Reader, Take};
@@ -166,7 +166,7 @@ impl Rig {
     }
 
     /// What `atem cred list [word]` prints at `place`.
-    fn listed(&self, place: &Place, word: Option<&str>) -> Result<String, Failure> {
+    fn listed(&self, place: &Place, word: Option<&str>) -> Result<Listed, Failure> {
         let (order, listing) = (place.order(HOST).unwrap(), self.names(place));
         let here = Here {
             words: self.local.words(place),
@@ -302,7 +302,7 @@ fn a_scope_without_its_key_ends_the_lookup() {
     // `list` says so too: only the repo's is usable here.
     let listing = rig.names(&in_repo());
     assert_eq!(listing.usable.scopes, [repo()]);
-    let out = rig.listed(&in_repo(), None).unwrap();
+    let out = rig.listed(&in_repo(), None).unwrap().text;
     let there = format!("project {PROJECT}");
     assert_eq!(
         cells(&out)[1..],
@@ -360,7 +360,7 @@ fn a_row_kept_to_a_session_is_listed_as_usable_in_it() {
         (in_session(OTHER_SESSION), "no"),
         (in_repo(), "no"),
     ] {
-        let out = rig.listed(&place, None).unwrap();
+        let out = rig.listed(&place, None).unwrap().text;
         assert_eq!(cells(&out)[1..], [["ONCE", "-", "host dev-2", usable]]);
     }
     let rows = |place: &Place, kept: bool| {
@@ -400,7 +400,7 @@ fn what_was_denied_isnt_given() {
         (3, detail)
     };
     let usable = |rig: &Rig| -> Vec<String> {
-        let out = rig.listed(&at, None).unwrap();
+        let out = rig.listed(&at, None).unwrap().text;
         let rows = cells(&out);
         rows[1..].iter().map(|row| row[3].to_string()).collect()
     };
@@ -867,7 +867,7 @@ fn defaults_set_shown_and_cleared() {
     }
     assert_eq!(rig.defaults().len(), 3);
     // `list` shows each but another session's, then the list's.
-    let out = rig.listed(&folder, Some("Agora")).unwrap();
+    let out = rig.listed(&folder, Some("Agora")).unwrap().text;
     let lines: Vec<&str> = out.lines().skip(3).collect();
     assert_eq!(
         lines,
@@ -877,7 +877,7 @@ fn defaults_set_shown_and_cleared() {
             "Default for Agora: Agora:prod (every host, set in Astation)",
         ]
     );
-    let out = rig.listed(&session, None).unwrap();
+    let out = rig.listed(&session, None).unwrap().text;
     assert!(out.contains("Default for Agora: Agora:dev (this session)\n"));
 
     // Replaced, not added to; cleared by the service or by a credential of it.
@@ -937,11 +937,9 @@ fn defaults_set_shown_and_cleared() {
     assert!(!rig.local.cred.cred_names.exists() && !path.exists());
 }
 
-/// `atem cred list`: the reference, service, scopes, whether it can be used
-/// from here and the description; all of them, or a name's or a service's;
-/// from the copy kept, which scopes are granted isn't known.
-#[test]
-fn a_listing_says_where_each_can_be_used() {
+/// Credentials of every host, of a repo, of a project and another host, and
+/// of none.
+fn listing_rig() -> Rig {
     let mut rig = Rig::new();
     let there = Scope::host("dev-2").unwrap();
     rig.books.commit(vec![
@@ -956,13 +954,28 @@ fn a_listing_says_where_each_can_be_used() {
                 entry("Agora:prod", None, "Live", &[&there, &project()]),
                 entry("Slack:bot", None, "", &[]),
             ],
-            &[],
+            &[("Agora", "Agora:prod", None)],
         ),
     ]);
-    let out = rig.listed(&Place::default(), None).unwrap();
+    rig
+}
+
+/// What `atem cred list` prints of them outside any repo, for the `atem`
+/// screen's tests (`tui::credentials`).
+pub(crate) fn a_listing() -> Listed {
+    listing_rig().listed(&Place::default(), None).unwrap()
+}
+
+/// `atem cred list`: the reference, service, scopes, whether it can be used
+/// from here and the description; all of them, or a name's or a service's;
+/// from the copy kept, which scopes are granted isn't known.
+#[test]
+fn a_listing_says_where_each_can_be_used() {
+    let rig = listing_rig();
+    let listed = a_listing();
     let agora = format!("host dev-2, project {PROJECT}");
     assert_eq!(
-        cells(&out),
+        cells(&listed.text),
         [
             &["NAME", "SERVICE", "WHERE", "HERE", "DESCRIPTION"][..],
             &[
@@ -975,13 +988,27 @@ fn a_listing_says_where_each_can_be_used() {
             &["OPENAI_API_KEY", "OpenAI", "every host", "yes"],
             &["Agora:prod", "Agora", &agora, "no", "Live"],
             &["Slack:bot", "Slack", "no host yet", "no"],
+            &["Default for Agora: Agora:prod (every host, set in Astation)"],
         ]
     );
+    let usable = [
+        ("OPENAI_API_KEY", false),
+        ("OPENAI_API_KEY", true),
+        ("Agora:prod", false),
+        ("Slack:bot", false),
+    ];
+    assert_eq!(
+        listed.credentials,
+        usable.map(|(name, here)| (name.to_string(), here))
+    );
     let narrowed = |word: &str| -> Vec<String> {
-        let out = rig.listed(&in_repo(), Some(word)).unwrap();
-        let rows = out.lines().skip(1);
-        rows.map(|l| l.split_whitespace().next().unwrap().into())
-            .collect()
+        let listed = rig.listed(&in_repo(), Some(word)).unwrap();
+        let rows = listed.text.lines().skip(1).zip(listed.credentials);
+        rows.map(|(line, (name, _))| {
+            assert_eq!(line.split_whitespace().next(), Some(name.as_str()));
+            name
+        })
+        .collect()
     };
     assert_eq!(narrowed("openai"), ["OPENAI_API_KEY", "OPENAI_API_KEY"]);
     assert_eq!(
@@ -1001,7 +1028,9 @@ fn a_listing_says_where_each_can_be_used() {
         usable: None,
         denied: &[],
     };
-    let out = cmd::listed(&listing.list, &[], Some("Agora"), &here).unwrap();
+    let out = cmd::listed(&listing.list, &[], Some("Agora"), &here)
+        .unwrap()
+        .text;
     assert!(out.contains("  yes   Live"), "{out}");
 }
 

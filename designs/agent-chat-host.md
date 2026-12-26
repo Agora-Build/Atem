@@ -450,7 +450,8 @@ Known limits, each failing closed (`working`, so no prompt goes in):
    command without a permission prompt; `#` is allowed);
 4. status is `ready` and no other prompt is waiting for acceptance;
 5. **nobody typed into the terminal since the last turn ended** (local or
-   Astation terminal input both count). Input typed while the agent is working
+   Astation terminal input both count; an Esc alone types nothing and doesn't,
+   as an interrupt's may arrive just after its turn ended). Input typed while the agent is working
    is treated as consumed when the turn ends; an unfinished draft typed during
    a turn is not detected (v1);
 6. no Astation viewer holds terminal control.

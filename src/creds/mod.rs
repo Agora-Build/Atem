@@ -16,8 +16,8 @@
 //!   read`) in the agreed wire, over HTTP on the selected Station
 //!   (`HttpStation`); debug builds can read a stand-in instead
 //!   (`ATEM_TEST_CRED_STATION`);
-//! - [`cmd`]: one command's lookups, and `atem cred get`, `list` and
-//!   `default`, with the contract's exit codes ([`Exit`]);
+//! - [`cmd`]: one command's lookups, and `atem cred get`, `list`, `default`
+//!   and `request`, with the contract's exit codes ([`Exit`]);
 //! - [`agora`]: the Agora project `atem token` and `atem serv` sign for,
 //!   and what `convo.toml`'s references stand for;
 //! - [`run`]: `atem cred run`, a command with credentials in its
@@ -36,7 +36,7 @@ pub mod station;
 #[cfg(test)]
 pub(crate) mod fake_http;
 #[cfg(test)]
-mod lookup_tests;
+pub(crate) mod lookup_tests;
 #[cfg(test)]
 pub(crate) mod scenario;
 #[cfg(test)]

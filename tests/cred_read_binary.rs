@@ -245,7 +245,21 @@ Default for Agora: Agora:prod (every host, set in Astation)
     let (ran, fetched) = cred(&["list"], &checkout);
     assert_eq!(said(&ran), (0, kept.as_str()));
     let line = format!("atem cred: this host is locked; {last_read}");
-    assert_eq!((ran.stderr, fetched.len()), (line, 0));
+    assert_eq!((ran.stderr, fetched.len()), (line.clone(), 0));
+    // That is said too when the defaults can't be read.
+    let paths = support::profile::CredPaths::in_dir(&sandbox.config());
+    let defaults = std::fs::read(&paths.cred_defaults).unwrap();
+    std::fs::write(&paths.cred_defaults, "no defaults").unwrap();
+    for args in [&["list"][..], &["request", "ELSEWHERE", "--why", "Run it"]] {
+        let (ran, _) = cred(args, &checkout);
+        let after = ran.stderr.strip_prefix(&line).unwrap_or_default();
+        assert_eq!(ran.code, 1, "{ran:?}");
+        assert!(
+            after.starts_with("atem cred: this host's defaults: "),
+            "{ran:?}"
+        );
+    }
+    std::fs::write(&paths.cred_defaults, defaults).unwrap();
     let (ran, _) = cred(&["get", "KEY"], &checkout);
     assert_eq!(ran.code, 4, "{ran:?}");
     assert!(ran.stderr.starts_with("atem cred: Locked: "), "{ran:?}");
@@ -254,7 +268,6 @@ Default for Agora: Agora:prod (every host, set in Astation)
         default(&["Agora", "--clear"], &checkout),
         "Agora no longer means Agora:dev for project dialf on this host\n"
     );
-    let paths = support::profile::CredPaths::in_dir(&sandbox.config());
     assert!(paths.cred_names.exists() && paths.cred_defaults.exists());
     let (_, _, unpaired) = sandbox.atem(&["unpair", "--yes"]);
     assert!(unpaired);

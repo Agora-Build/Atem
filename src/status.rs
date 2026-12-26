@@ -1,10 +1,9 @@
-//! `atem status`: one read-only report of the pairing, this device's
-//! verification and its credentials, and — from an `atem runtime` that is
-//! already running, asked as a passive client within 500 ms — the Astation
-//! link, its session authorization, the local agents and the default Agora
-//! connection. It never
-//! connects to the network, never starts the cred agent or the runtime (it
-//! asks only ones already running) and never writes a file.
+//! `atem status`: one report of the pairing, this device's verification and
+//! its credentials, and — from an `atem runtime` that is already running,
+//! asked as a passive client within 500 ms — the Astation link, its session
+//! authorization, the local agents and the default Agora connection. It never
+//! connects to the network and never starts the cred agent or the runtime (it
+//! asks only ones already running).
 //!
 //! The same facts decide `atem pair` (the first pairing, the verification
 //! of an existing one, a no-op once paired and verified, never after a
@@ -325,12 +324,7 @@ fn credentials_line(
             return (Line::new(line), Vec::new());
         }
     };
-    // A host paired before custody (the custody plan's row 13) gets only
-    // its `Custody:` line's advice to pair again (review M7): another
-    // build's agent, or a reset, would end at the same refusal.
-    let before_custody = crate::memory::custody::paired_before_custody(keys);
     let older = match status.as_ref().is_some_and(|status| status.older_build) {
-        _ if before_custody => "",
         true if runtime_differs => OLDER_RUNTIME_NOTE,
         true => OLDER_BUILD_NOTE,
         false => "",
@@ -340,12 +334,7 @@ fn credentials_line(
         // it next; nothing for the owner to run.
         // Another build's custody isn't known: its status is read for its
         // build only (review R1).
-        Some(status)
-            if status.unlocked
-                && !status.custodian_held
-                && !status.older_build
-                && !before_custody =>
-        {
+        Some(status) if status.unlocked && !status.custodian_held && !status.older_build => {
             let open = open_text(status, when);
             format!("{open} (storage key not yet held by custodians)")
         }
@@ -360,11 +349,7 @@ fn credentials_line(
                 .and_then(|trust| crate::memory::unlock::key_file_problem(keys, &trust));
             if let Some(problem) = problem {
                 let line = format!("broken ({problem}){older}");
-                let notes = if before_custody {
-                    Vec::new()
-                } else {
-                    vec![crate::memory::cred_agent::RESET.to_string()]
-                };
+                let notes = vec![crate::memory::cred_agent::RESET.to_string()];
                 return (Line::new(line), notes);
             }
             if crate::memory::verification::has_device_keys(keys) {
@@ -617,8 +602,7 @@ fn gather_report(
     };
     // With no line from the runtime (none runs, or custody doesn't run
     // there: no list pinned), what custody's own state says: custody pending
-    // shows with the runtime down (Astation's item 7; plan-fixes row 13), and
-    // a host paired before custody is told to pair again.
+    // shows with the runtime down (Astation's item 7; plan-fixes row 13).
     let custody = custody.or_else(|| {
         let bound = paired.as_ref().is_some_and(|p| bound(src, &p.astation_id));
         bound
@@ -930,9 +914,8 @@ pub fn gather(src: &Sources) -> StatusReport {
 /// `atem status`'s `Custody:` value when the runtime gives none: the cred
 /// agent's own `custody_status` (`agent_custody`, when one runs), else the
 /// same status read from the files (`custody::status`, read only, as the
-/// agent reads them). A host paired before custody is told to pair again
-/// ([`crate::memory::custody::BEFORE_CUSTODY_LINE`]), and so is one its
-/// list no longer holds (a `remove_host` of it:
+/// agent reads them). A host its list no longer holds is told to pair again
+/// (a `remove_host` of it:
 /// [`crate::session_protocol::membership::HOST_REMOVED_CUSTODY`]); an alarm
 /// of this host's generation is said as the runtime says it; otherwise custody
 /// pending, or who holds the current key. Nothing for a device that isn't
@@ -947,9 +930,6 @@ fn passive_custody_line(
         Some(status) => status,
         None => crate::memory::custody::status(cred, None, None).ok()?,
     };
-    if status.before_custody {
-        return Some(Line::new(crate::memory::custody::BEFORE_CUSTODY_LINE));
-    }
     // Custody runs on a host with a pinned list.
     if matches!(status.list.state.as_str(), "not_verified" | "not_pinned") {
         return None;
@@ -1410,9 +1390,8 @@ pub(crate) mod tests {
     }
 
     /// Writes `cred/state.json`: verified with `verified` (if any), revoked
-    /// by `revoked` (if any), as a pairing since unlock custody's cutover
-    /// leaves it (its custody state started at the pin; a host paired
-    /// before custody: [`forget_custody`]).
+    /// by `revoked` (if any), as a pairing leaves it (its custody state
+    /// started at the pin).
     fn write_trust(dir: &Path, verified: Option<&str>, revoked: Option<&str>) {
         let mut astations = serde_json::Map::new();
         if let Some(id) = verified {
@@ -1434,16 +1413,6 @@ pub(crate) mod tests {
             &crate::paths::CredPaths::in_dir(dir).trust,
             store.to_string(),
         );
-    }
-
-    /// `cred/state.json` with no custody state: a host paired before unlock
-    /// custody (the custody plan's row 13).
-    fn forget_custody(dir: &Path) {
-        let path = crate::paths::CredPaths::in_dir(dir).trust;
-        let mut store: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        store.as_object_mut().unwrap().remove("custody");
-        crate::paths::write_test_file(&path, store.to_string());
     }
 
     /// Paired and bound with `astation_id` (generation 1).
@@ -1738,8 +1707,8 @@ pub(crate) mod tests {
             "私のパソコン 🚀 (atem_id Genie-dc1649f-956631ec)"
         );
         assert!(render(&report(dir.path())).starts_with("Host:           私のパソコン 🚀 ("));
-        // A stored id outside the rule (a non-ASCII one an older build
-        // made) reads as none: the next load replaces it.
+        // A stored id outside the rule reads as none: the next load
+        // replaces it.
         crate::paths::write_test_file(&config, "atem_id = \"私のパソコン端末-e29b-550e8400\"\n");
         let host = report(dir.path()).host.value;
         assert!(
@@ -2398,33 +2367,6 @@ pub(crate) mod tests {
         assert_eq!(pair_start(&src).unwrap(), PairStart::Pair);
     }
 
-    #[test]
-    fn a_binding_below_the_legacy_generation_is_an_unfinished_pairing() {
-        let dir = tempfile::tempdir().unwrap();
-        let src = Sources::in_dir(dir.path());
-        // Upgraded across the move to `pairing/`: the legacy file says 6, the
-        // new files restarted and were paired again at 3.
-        std::fs::write(
-            &src.paths.legacy_pairing,
-            br#"{"version":1,"host_trust_gen":6,"binding_id":"b","astation_id":"astation-1","created_at":1}"#,
-        )
-        .unwrap();
-        crate::pairing::tests::write_bound(dir.path(), ASTATION, 3, "binding-3", ("s", "t"));
-        let before = snapshot(dir.path());
-        assert_eq!(
-            report(dir.path()).pairing.value,
-            "not paired (unfinished pairing with astation-1; run `atem pair`)"
-        );
-        assert_eq!(snapshot(dir.path()), before, "status writes nothing");
-        assert_eq!(pair_start(&src).unwrap(), PairStart::Pair);
-        let before = crate::pairing::capture(&src).unwrap();
-        crate::pairing::bind_new(&src, &before, ASTATION).unwrap();
-        assert_eq!(
-            report(dir.path()).pairing.value,
-            "paired (astation-1, trust gen 7)"
-        );
-    }
-
     /// `atem pair`'s one decision, by the profile's state: no pairing (or a
     /// record without a current binding) pairs; a pairing this Astation
     /// didn't verify, or verified with no device list, verifies; a verified
@@ -2742,94 +2684,17 @@ pub(crate) mod tests {
         );
     }
 
-    /// A host paired before unlock custody (the custody plan's row 13:
-    /// keys on disk and a verified Astation's pins, no custody state) is
-    /// told to pair again on its `Custody:` line, with no runtime running,
-    /// a device list pinned or not, whatever the agent says; a pairing
-    /// since the cutover (its custody state started at the pin) is custody
-    /// pending until its first rotation; nothing for a device that isn't
-    /// verified, or a profile that isn't paired.
+    /// With no runtime running, a verified pairing is custody pending until
+    /// its first rotation; nothing for a device that isn't verified, or a
+    /// profile that isn't paired.
     #[test]
-    fn a_host_paired_before_custody_is_told_to_pair_again() {
-        let before = crate::memory::custody::BEFORE_CUSTODY_LINE;
-        assert_eq!(
-            before,
-            "not set up on this host (paired before custody): let running work finish, then `atem unpair`, then `atem pair`"
-        );
-        assert_eq!(
-            crate::memory::custody::BEFORE_CUSTODY_TEXT,
-            format!("custody: {before}")
-        );
+    fn a_pairing_is_custody_pending_until_its_first_rotation() {
         let dir = tempfile::tempdir().unwrap();
         write_paired(dir.path(), ASTATION);
         write_trust(dir.path(), Some(ASTATION), None);
-        forget_custody(dir.path());
         write_device_keys(dir.path());
         write_unlock_auth_key(dir.path());
-        let src = Sources::in_dir(dir.path());
-        for report in [
-            report(dir.path()),
-            gather_with(&src, Some(&StubAgent::new(false))),
-            gather_with(&src, Some(&StubAgent::new(true))),
-        ] {
-            assert_eq!(report.custody, Some(Line::new(before)));
-            let text = render(&report);
-            assert!(
-                text.contains(&format!("\nCustody:        {before}\n")),
-                "{text}"
-            );
-            assert!(
-                !report
-                    .notes
-                    .iter()
-                    .any(|n| n.contains("to pin a device list")),
-                "{:?}",
-                report.notes
-            );
-        }
         pin_list_for(dir.path(), "account", "device");
-        assert_eq!(report(dir.path()).custody, Some(Line::new(before)));
-        // Only the advice to pair again (review M7): no "atem cred lock,
-        // then atem cred unlock" for another build's agent, which would end
-        // at the same refusal, and no reset note for broken key files.
-        let older = StubAgent {
-            build: "other".into(),
-            ..StubAgent::new(true)
-        };
-        let report_older = gather_with(&src, Some(&older));
-        assert_eq!(report_older.custody, Some(Line::new(before)));
-        assert!(
-            !report_older.credentials.value.contains("atem cred"),
-            "{}",
-            report_older.credentials.value
-        );
-        assert!(
-            !report_older.notes.iter().any(|n| n.contains("atem cred")),
-            "{:?}",
-            report_older.notes
-        );
-        let cred = crate::paths::CredPaths::in_dir(dir.path());
-        std::fs::remove_file(&cred.device_keys).unwrap();
-        crate::paths::write_test_file(&cred.device_keys_sealed, b"{");
-        let broken = report(dir.path());
-        assert!(
-            broken.credentials.value.starts_with("broken ("),
-            "{}",
-            broken.credentials.value
-        );
-        assert!(
-            !broken
-                .notes
-                .iter()
-                .any(|n| n == crate::memory::cred_agent::RESET),
-            "{:?}",
-            broken.notes
-        );
-        std::fs::remove_file(&cred.device_keys_sealed).unwrap();
-        write_device_keys(dir.path());
-        // Since the cutover a pairing starts its custody state: custody
-        // pending until its first rotation (the plain keys on disk).
-        crate::memory::fake_astation::start_custody(&crate::paths::CredPaths::in_dir(dir.path()));
         assert_eq!(
             report(dir.path()).custody,
             Some(Line::new(crate::runtime::custody::driver::PENDING))

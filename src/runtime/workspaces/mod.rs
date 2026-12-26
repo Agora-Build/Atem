@@ -440,15 +440,8 @@ impl Checker {
 /// would go unseen.
 fn private_gid(uid: u32) -> Option<u32> {
     use std::ffi::CStr;
-    let mut buf = vec![0 as libc::c_char; 16 * 1024];
-    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
-    let mut found: *mut libc::passwd = std::ptr::null_mut();
-    let rc = unsafe { libc::getpwuid_r(uid, &mut pwd, buf.as_mut_ptr(), buf.len(), &mut found) };
-    if rc != 0 || found.is_null() || pwd.pw_name.is_null() {
-        return None;
-    }
-    let user = unsafe { CStr::from_ptr(pwd.pw_name) }.to_bytes().to_vec();
-    let gid = pwd.pw_gid;
+    let account = crate::pty_open::account(uid)?;
+    let gid = account.gid;
     // A group's entry lists its members: grow the buffer while it's short.
     let mut size = 16 * 1024;
     loop {
@@ -471,7 +464,7 @@ fn private_gid(uid: u32) -> Option<u32> {
             members.push(unsafe { CStr::from_ptr(*member) }.to_bytes());
             member = unsafe { member.add(1) };
         }
-        return is_private(name, &members, &user).then_some(gid);
+        return is_private(name, &members, account.name.as_bytes()).then_some(gid);
     }
 }
 

@@ -36,6 +36,10 @@ pub fn reference_to(reference: &str) -> String {
     format!("{REFERENCE}{reference}")
 }
 
+fn var(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|value| !value.is_empty())
+}
+
 /// An Agora project to sign tokens for.
 #[derive(Clone)]
 pub struct Project {
@@ -72,13 +76,18 @@ impl Project {
         Self::chosen(lookups, app_id, |given| given == app_id).await
     }
 
+    /// Whether the environment gives a project with its certificate, which
+    /// [`resolve`](Self::resolve) takes as it is: nothing else is read.
+    pub fn in_environment() -> bool {
+        var("AGORA_APP_ID").is_some() && var("AGORA_APP_CERTIFICATE").is_some()
+    }
+
     /// `named`'s project, unless the environment names one that `counts`.
     async fn chosen(
         lookups: &Arc<Lookups>,
         named: &str,
         counts: impl Fn(&str) -> bool,
     ) -> Result<Self, Failure> {
-        let var = |name| std::env::var(name).ok().filter(|v| !v.is_empty());
         let app_id = var("AGORA_APP_ID").filter(|app_id| counts(app_id));
         let (project, source) = match (app_id, var("AGORA_APP_CERTIFICATE")) {
             (Some(app_id), Some(certificate)) => {

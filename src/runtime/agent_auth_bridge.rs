@@ -811,11 +811,7 @@ impl HostBridge {
             .launch(request_id)
             .map_err(crate::runtime::store_busy::store_busy("launch"))?
             .ok_or("forbidden")?;
-        let ended_by_sign_in = record
-            .report
-            .as_ref()
-            .and_then(|r| r.refusal)
-            .is_some_and(by_sign_in);
+        let ended_by_sign_in = record.report.refusal.is_some_and(by_sign_in);
         if !self.work.sign_ins.holds(request_id) && !ended_by_sign_in {
             return Err("forbidden".into());
         }
@@ -1067,11 +1063,7 @@ impl HostBridge {
         found |= before != (sign_ins.queued.len(), sign_ins.held.len());
         if !found {
             // Canceled already (its reply lost): the report says so.
-            let canceled = record
-                .report
-                .as_ref()
-                .is_some_and(|r| r.refusal == Some(Refusal::SignInCanceled));
-            return if canceled {
+            return if record.report.refusal == Some(Refusal::SignInCanceled) {
                 Ok(())
             } else {
                 Err(invalid(NO_SIGN_IN))
@@ -1548,8 +1540,7 @@ impl HostBridge {
         self.launch_refused(request_id, detail);
     }
 
-    /// `f` on a pending launch's stored report (one from before reports
-    /// has none: left as it is).
+    /// `f` on a pending launch's stored report.
     fn update_report(&mut self, request_id: &str, f: impl FnOnce(&mut LaunchAuth)) {
         if !self.work.pending.contains_key(request_id) {
             return;
@@ -1561,10 +1552,7 @@ impl HostBridge {
             let mut record = store
                 .launch(request_id)?
                 .ok_or_else(|| anyhow::anyhow!("missing launch"))?;
-            let Some(report) = record.report.as_mut() else {
-                return Ok(());
-            };
-            f(report);
+            f(&mut record.report);
             store.save_launch(&record)
         })();
         if saved.is_err() {

@@ -11,11 +11,6 @@ pub(crate) struct Selection {
     pub offer: Offer,
 }
 
-/// The runtime.log line when a selection an older build saved is dropped.
-const OLDER_SELECTION_DROPPED: &str = "the selected Station an older build saved \
-     (with the removed relay-only fields) was dropped; the configured Station is used \
-     until Astation's next offer";
-
 impl Selection {
     pub fn revision(&self) -> u64 {
         self.offer.request.route_revision + 1
@@ -74,85 +69,9 @@ fn read(paths: &PairingPaths) -> Result<Option<Selection>> {
     if bytes.len() > 8192 {
         bail!("selected Station file too large");
     }
-    match serde_json::from_slice(&bytes) {
-        Ok(selection) => Ok(Some(selection)),
-        // An older build's selection (the host policy's fields): no
-        // selection, never read, so its proof is never checked. Only the
-        // runtime removes it ([`drop_older_selection`]). Every other file
-        // that doesn't read still fails closed.
-        Err(_) if older_shape(&bytes) => Ok(None),
-        Err(e) => Err(e).context("selected Station file unreadable"),
-    }
-}
-
-/// Whether `bytes` are exactly the selection an older build saved:
-/// `{offer, direct_blocked}`, `direct_blocked` a boolean, the offer
-/// `{request, relay_url, relay_only, proof}` with `relay_only` a boolean,
-/// and its request `{id, context, route_revision, policy_revision}`.
-fn older_shape(bytes: &[u8]) -> bool {
-    use serde_json::{Map, Value};
-    fn exactly(o: &Map<String, Value>, keys: &[&str]) -> bool {
-        o.len() == keys.len() && keys.iter().all(|k| o.contains_key(*k))
-    }
-    let Ok(Value::Object(top)) = serde_json::from_slice::<Value>(bytes) else {
-        return false;
-    };
-    let Some(Value::Object(offer)) = top.get("offer") else {
-        return false;
-    };
-    let Some(Value::Object(request)) = offer.get("request") else {
-        return false;
-    };
-    exactly(&top, &["offer", "direct_blocked"])
-        && top.get("direct_blocked").is_some_and(Value::is_boolean)
-        && exactly(offer, &["request", "relay_url", "relay_only", "proof"])
-        && offer.get("relay_url").is_some_and(Value::is_string)
-        && offer.get("relay_only").is_some_and(Value::is_boolean)
-        && offer.get("proof").is_some_and(Value::is_string)
-        && exactly(
-            request,
-            &["id", "context", "route_revision", "policy_revision"],
-        )
-        && request.get("policy_revision").is_some_and(Value::is_u64)
-}
-
-/// The runtime at its start: removes a selection an older build saved
-/// (`true` when it did), under the pairing lock (`trust_gen.lock`, as an
-/// offer's `apply` holds it), with one runtime.log line. Every other
-/// reader takes such a file for no selection and leaves it (a CLI never
-/// removes or reports it).
-pub(crate) fn drop_older_selection(paths: &PairingPaths) -> bool {
-    let path = &paths.station_route;
-    let older = |path: &std::path::Path| {
-        crate::session_protocol::membership::store::read_private(path)
-            .ok()
-            .flatten()
-            .is_some_and(|bytes| bytes.len() <= 8192 && older_shape(&bytes))
-    };
-    if !older(path) {
-        return false;
-    }
-    let _lock = match crate::pairing::lock_paths(paths) {
-        Ok(lock) => lock,
-        Err(e) => {
-            eprintln!("atem runtime: {OLDER_SELECTION_DROPPED}, but not now: {e:#}");
-            return false;
-        }
-    };
-    // Checked again under the lock: a new selection saved meanwhile stays.
-    if !older(path) {
-        return false;
-    }
-    match std::fs::remove_file(path) {
-        Ok(()) => {
-            eprintln!("atem runtime: {OLDER_SELECTION_DROPPED}");
-            true
-        }
-        Err(e) => {
-            eprintln!("atem runtime: {OLDER_SELECTION_DROPPED}, but it couldn't be removed: {e}");
-            false
-        }
-    }
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .context("selected Station file unreadable")
 }
 
 pub(crate) fn load(src: &Sources, context: &Context, token: &str) -> Result<Option<Selection>> {
@@ -341,11 +260,11 @@ mod tests {
         assert!(!path.exists());
     }
 
-    /// A selection in this build's shape that no longer verifies (its
-    /// proof altered, or another field added) fails closed: no
-    /// destination, the file kept. Only an older build's shape is dropped.
+    /// A selection that no longer verifies (its proof altered, or another
+    /// field added) or doesn't read fails closed: no
+    /// destination, the file kept.
     #[test]
-    fn a_damaged_selection_of_this_shape_still_fails_closed() {
+    fn a_damaged_selection_fails_closed() {
         let (_dir, _scope, src, context, request) = setup();
         let offer = Offer::sign(
             request.clone(),
@@ -360,106 +279,12 @@ mod tests {
         let mut forged = saved.clone();
         forged["offer"]["proof"] = serde_json::json!("A".repeat(43));
         let mut extra = saved.clone();
-        extra["offer"]["relay_only"] = serde_json::json!(true);
-        for damaged in [forged, extra] {
+        extra["offer"]["extra"] = serde_json::json!(true);
+        for damaged in [forged, extra, serde_json::json!([1, 2])] {
             let bytes = serde_json::to_vec(&damaged).unwrap();
             std::fs::write(&path, &bytes).unwrap();
             assert!(destination(&src, ATEM).is_err(), "{damaged}");
             assert_eq!(std::fs::read(&path).unwrap(), bytes, "kept");
-        }
-    }
-
-    /// An older build's selection (`{offer, direct_blocked}`, its offer
-    /// with `relay_only` and its request with `policy_revision`) is no
-    /// selection for every reader (the configured Station; a CLI neither
-    /// removes nor reports it); the runtime removes it at its start, once,
-    /// and Astation's next offer selects again.
-    #[test]
-    fn an_older_builds_selection_is_no_selection_and_the_runtime_drops_it() {
-        let (_dir, _scope, src, context, request) = setup();
-        let path = src.paths.pairing.dir().join("station_route.json");
-        let older = older_file(&request);
-        let bytes = serde_json::to_vec(&older).unwrap();
-        std::fs::write(&path, &bytes).unwrap();
-        assert_eq!(
-            destination(&src, ATEM).unwrap(),
-            src.config.astation_relay_url()
-        );
-        assert!(load(&src, &context, TOKEN).unwrap().is_none());
-        assert_eq!(std::fs::read(&path).unwrap(), bytes, "a reader keeps it");
-        assert!(drop_older_selection(&src.paths.pairing));
-        assert!(!path.exists(), "the runtime dropped it");
-        assert!(!drop_older_selection(&src.paths.pairing), "once");
-        // Astation's next offer selects again, and the runtime keeps it.
-        let offer = Offer::sign(
-            request.clone(),
-            "https://station-dev.agora.build",
-            TOKEN.as_bytes(),
-        )
-        .unwrap();
-        assert!(apply(&src, &context, TOKEN, &request, &offer).unwrap());
-        assert!(!drop_older_selection(&src.paths.pairing));
-        assert_eq!(
-            destination(&src, ATEM).unwrap(),
-            "https://station-dev.agora.build"
-        );
-    }
-
-    /// The selection file an older build saved for `request`.
-    fn older_file(request: &Request) -> serde_json::Value {
-        let mut old_request = serde_json::to_value(request).unwrap();
-        old_request["policy_revision"] = serde_json::json!(0);
-        serde_json::json!({
-            "offer": {
-                "request": old_request,
-                "relay_url": "https://station-dev.agora.build",
-                "relay_only": true,
-                "proof": "A".repeat(43),
-            },
-            "direct_blocked": true,
-        })
-    }
-
-    /// Only the older build's exact shape is no selection: any other file
-    /// that doesn't read, two keys and `offer` included, fails closed for
-    /// every reader (never a panic), and the runtime leaves it.
-    #[test]
-    fn a_damaged_file_never_reads_as_an_older_builds() {
-        let (_dir, _scope, src, _context, request) = setup();
-        let path = src.paths.pairing.dir().join("station_route.json");
-        let older = older_file(&request);
-        let mut no_relay_only = older.clone();
-        no_relay_only["offer"]
-            .as_object_mut()
-            .unwrap()
-            .remove("relay_only");
-        let mut no_policy_revision = older.clone();
-        no_policy_revision["offer"]["request"]
-            .as_object_mut()
-            .unwrap()
-            .remove("policy_revision");
-        let mut relay_only_text = older.clone();
-        relay_only_text["offer"]["relay_only"] = serde_json::json!("yes");
-        let mut extra_in_offer = older.clone();
-        extra_in_offer["offer"]["extra"] = serde_json::json!(1);
-        for damaged in [
-            serde_json::json!({"offer": {}, "proof": "x"}),
-            serde_json::json!({"offer": {}, "direct_blocked": true}),
-            serde_json::json!({"offer": older["offer"], "extra": 1}),
-            serde_json::json!({"offer": older["offer"], "direct_blocked": "yes"}),
-            serde_json::json!({"offer": older["offer"], "direct_blocked": true, "extra": 1}),
-            serde_json::json!({"offer": "x", "direct_blocked": true}),
-            serde_json::json!([1, 2]),
-            no_relay_only,
-            no_policy_revision,
-            relay_only_text,
-            extra_in_offer,
-        ] {
-            let bytes = serde_json::to_vec(&damaged).unwrap();
-            std::fs::write(&path, &bytes).unwrap();
-            assert!(destination(&src, ATEM).is_err(), "{damaged}");
-            assert!(!drop_older_selection(&src.paths.pairing), "{damaged}");
-            assert_eq!(std::fs::read(&path).unwrap(), bytes, "kept: {damaged}");
         }
     }
 

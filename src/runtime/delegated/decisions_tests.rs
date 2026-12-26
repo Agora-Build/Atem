@@ -1024,6 +1024,9 @@ fn a_messages_agents_are_never_undecided_nor_counted_as_tasks() {
         }
         rig.until(|r| said(r, &id) == "consumed").await;
         for agent in &agents {
+            // Consumed is said once it is written to the terminal, before the
+            // agent has read it.
+            rig.until(|_| agent.input().contains("PD_TAKEN")).await;
             let given = agent.input();
             assert_eq!(given.matches("PD_TAKEN").count(), 1, "{given}");
             assert!(!given.contains("Resume task"), "{given}");

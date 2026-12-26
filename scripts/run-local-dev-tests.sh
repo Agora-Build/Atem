@@ -7,16 +7,12 @@
 # Usage:
 #   ./scripts/run-local-dev-tests.sh                              # skips the checks that sign tokens
 #   APP_ID=... APP_CERT=... ./scripts/run-local-dev-tests.sh      # signs them with this Agora project
+# Dummy credentials do: APP_ID=0123456789abcdef0123456789abcdef APP_CERT=fedcba9876543210fedcba9876543210
 #
 # Requires: cargo build (uses ./target/debug/atem by default; override with ATEM=...)
 #
-# It runs against the profile of the HOME it is started in (~/.config/atem).
-# To keep your own profile out of it, give it a throwaway one (and the dummy
-# credentials the token and server checks need):
-#   T=$(mktemp -d); mkdir -p "$T/home" "$T/run"; chmod 700 "$T/run"
-#   env -u XDG_CONFIG_HOME HOME="$T/home" XDG_RUNTIME_DIR="$T/run" \
-#       APP_ID=0123456789abcdef0123456789abcdef APP_CERT=fedcba9876543210fedcba9876543210 \
-#       ./scripts/run-local-dev-tests.sh
+# It runs in a throwaway HOME and runtime directory: your own profile
+# (~/.config/atem) is neither read nor moved.
 #
 # The `atem serv` pages need the access code each server prints in its URLs
 # (`?t=<code>`; web_server/access.rs): the checks read it from the server's
@@ -28,10 +24,12 @@
 
 set -u
 
-# This build never touches the boot service (src/service.rs): run against
-# the default profile, it would otherwise point the installed unit at
-# ./target, a directory that is later deleted.
-export ATEM_SERVICE=off
+# A profile, runtime directory and home of its own, removed at the end, and
+# no boot service (src/service.rs).
+SANDBOX="$(mktemp -d /tmp/atem-smoke.XXXXXX)" || exit 1
+mkdir -p "$SANDBOX/home" "$SANDBOX/run" && chmod 700 "$SANDBOX/run" || exit 1
+export HOME="$SANDBOX/home" XDG_RUNTIME_DIR="$SANDBOX/run" ATEM_SERVICE=off
+unset XDG_CONFIG_HOME
 
 ATEM="${ATEM:-./target/debug/atem}"
 PASS=0
@@ -70,6 +68,7 @@ cleanup() {
     for f in ${SMOKE_TMP[@]+"${SMOKE_TMP[@]}"}; do
         rm -f "$f"
     done
+    rm -rf "$SANDBOX"
 }
 trap cleanup EXIT
 trap 'exit 129' HUP

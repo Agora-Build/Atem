@@ -1,4 +1,5 @@
 mod clipboard;
+pub mod credentials;
 pub mod draw;
 pub mod frontend;
 pub mod terminal_view;
@@ -192,6 +193,7 @@ async fn run_tui_loop(
             app.status_message = Some(message);
         }
         looks.poll(app);
+        app.credentials.poll();
 
         if app.force_terminal_redraw {
             terminal.clear()?;
@@ -205,13 +207,19 @@ async fn run_tui_loop(
             if let Event::Resize(_, _) = &event {
                 app.force_terminal_redraw = true;
             }
-            if let Event::Paste(text) = &event
-                && matches!(app.mode, AppMode::CommandExecution)
-            {
-                app.input_text.push_str(text);
+            if let Event::Paste(text) = &event {
+                match app.mode {
+                    AppMode::CommandExecution => app.input_text.push_str(text),
+                    AppMode::Credentials => app.credentials.paste(text),
+                    _ => {}
+                }
             }
             if let Event::Key(key) = event {
                 if key.kind != KeyEventKind::Release {
+                    // Before `q` and `b`: a reason being typed may have them.
+                    if matches!(app.mode, AppMode::Credentials) && app.credentials.key(&key) {
+                        continue;
+                    }
                     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
 
                     match key.code {
@@ -264,6 +272,7 @@ async fn run_tui_loop(
                                     }
                                     _ => {}
                                 },
+                                AppMode::Credentials => {}
                                 AppMode::MainMenu => match key.code {
                                     KeyCode::Down | KeyCode::Char('j') => app.next_item(),
                                     KeyCode::Up | KeyCode::Char('k') => app.previous_item(),

@@ -185,12 +185,8 @@ enum Disk {
         payload_digest: String,
         payload: Value,
         updated_at: u64,
-        /// r8 §H. A record from before r8 has neither: its principal is
-        /// unknown (empty) and it is resolved at the first r8 start, which
-        /// never follows a clean close.
-        #[serde(default)]
+        /// r8 §H.
         principal: String,
-        #[serde(default)]
         control_gen: u64,
         /// Session-v1 R9.14 item 2: only a `host-work` prompt's record has
         /// it, so every other record is written as before.

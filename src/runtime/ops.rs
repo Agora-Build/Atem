@@ -1324,8 +1324,7 @@ async fn introduction_from(client: &mut AstationClient) -> Result<(String, Strin
 
 async fn cred_unlock<U: OpUi>(ui: &U, calls: &OpCalls, env: &OpEnv, by: &AskedBy) -> Result<()> {
     let src = env.sources()?;
-    // A host paired before custody is told to pair again here, first
-    // (`unlock_home`).
+    // An unverified device stops here, first.
     {
         let src = src.clone();
         blocking(move || crate::memory::unlock::unlock_home(&src)).await?;

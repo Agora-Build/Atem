@@ -639,7 +639,9 @@ fn the_off_switch_and_other_profiles() {
         Some(Account {
             name: "ada".into(),
             home: dir.path().to_path_buf(),
+            shell: "/bin/sh".into(),
             uid: 501,
+            gid: 20,
         })
     };
     let find = |vars: &[(&str, &str)]| {
