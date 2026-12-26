@@ -6394,7 +6394,7 @@ pub fn relay_custody_put_result_answers(put: String, result: String) -> JsResult
 // ------------------------------------------------- `ask`, automatic unlock
 
 fn unlock_ask(v: JsValue) -> JsResult<crate::auto_unlock::UnlockAsk> {
-    io_js(v, &["by", "why", "machine"], "ask")
+    io_js(v, &["by", "machine"], "ask")
 }
 
 /// A custodian's check of a host's machine proof

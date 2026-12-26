@@ -3,9 +3,10 @@
 //! credentials read API", agreed with Astation, #236 7727695169):
 //! `GET /api/cred/v1/device` (the directory and this device's credential
 //! grants at current kids) and `POST /api/cred/v1/read` (manifests only, or
-//! one row with its value), with the host's pairing session (`Authorization: session <id>`) and, as `?id=`,
-//! the host's `atem_device_id`, percent-encoded (the Station compares it
-//! with the session's bound host).
+//! one row with its value), with the host's pairing session
+//! (`Authorization: session <id>`) and, as `?id=`, the host's
+//! `atem_device_id`, percent-encoded (the Station compares it with the
+//! session's bound host).
 //!
 //! [`wire`] is the agreed wire: its request and response bodies, its
 //! bounds, its URL and header, and the reader of an answer
@@ -216,8 +217,7 @@ pub mod wire {
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub struct RowWire {
         pub row: SignedWire,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub value: Option<String>,
+        pub value: String,
         pub name: String,
     }
 
@@ -279,8 +279,9 @@ pub mod wire {
 
     /// A `POST read` body as a Station reads it: strict JSON (the core's
     /// reader: a duplicate key refused), an object of exactly its form's
-    /// fields (`v`, `form`, then `scopes`, or `scope` and `name`), then [`ReadRequest::check`]; the reason for a 400
-    /// `invalid_request` otherwise.
+    /// fields (`v`, `form`, then `scopes`, or `scope` and `name`), then
+    /// [`ReadRequest::check`]; the reason for a 400 `invalid_request`
+    /// otherwise.
     pub fn parse_request(body: &[u8]) -> Result<ReadRequest, String> {
         // The core's strict reader, as the Station's: no duplicate key, no
         // lone surrogate, integers only.
@@ -511,19 +512,13 @@ fn manifests_of(scopes: &[Hash32], answer: &wire::ReadResponse) -> BTreeMap<[u8;
 }
 
 /// The row `answer` serves for `name` (a value form's answer), if any.
-fn row_of(name: &Hash32, answer: &wire::ReadResponse) -> Result<Option<RowView>, StationError> {
-    let Some(served) = answer.rows.get(&name.to_hex()) else {
-        return Ok(None);
-    };
-    let value = served
-        .value
-        .clone()
-        .ok_or_else(|| StationError::new("POST read: a value form's row without its value"))?;
-    Ok(Some(RowView {
+fn row_of(name: &Hash32, answer: &wire::ReadResponse) -> Option<RowView> {
+    let served = answer.rows.get(&name.to_hex())?;
+    Some(RowView {
         row: served.row.clone(),
-        value,
+        value: served.value.clone(),
         name: served.name.clone(),
-    }))
+    })
 }
 
 /// The Station's credentials API over HTTP: each call one request on the
@@ -700,7 +695,7 @@ impl CredStation for HttpStation {
     }
 
     fn row(&self, scope: &Hash32, name: &Hash32) -> Result<Option<RowView>, StationError> {
-        row_of(name, &self.read(value_form(scope, name))?)
+        Ok(row_of(name, &self.read(value_form(scope, name))?))
     }
 }
 
@@ -981,6 +976,6 @@ impl CredStation for FileStation {
     }
 
     fn row(&self, scope: &Hash32, name: &Hash32) -> Result<Option<RowView>, StationError> {
-        row_of(name, &self.read(value_form(scope, name))?)
+        Ok(row_of(name, &self.read(value_form(scope, name))?))
     }
 }

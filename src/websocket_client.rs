@@ -355,7 +355,7 @@ pub enum AstationMessage {
     /// custody (#234; Astation's answer on #234 7777373284, item 1):
     /// `unlock_id` (a UUID v4) names the unlock, so Astation shows one
     /// prompt for it and answers with `atem-unlock-grant-v2` as a custodian.
-    /// `ask` says who asks, for whom and why (the shared core's `Ask`), as
+    /// `ask` says who asks and for whom (the shared core's `Ask`), as
     /// `unlock_pending` does.
     #[serde(rename = "unlockRequest")]
     UnlockRequest {

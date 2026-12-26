@@ -1583,7 +1583,7 @@ The host's functions are feature `host`, never in an app build:
 `test-vectors`): `cred_state_read`, `sign_cred_request_hint_with_ikm`.
 
 Tests: `credentials/cred-requests-v1.json` (48 access requests, 42
-`host.creds` and `unlock_pending` messages, 26 `ask`s, 15 machine proofs, 35
+`host.creds` and `unlock_pending` messages, 24 `ask`s, 15 machine proofs, 35
 automatic unlocks and 40 lock states, taken and refused, over
 `credentials/device-list-v1.json` and its keys) runs in the core's
 `tests/cred_requests.rs`, the FFI's `tests/cred_requests.rs` and all three
@@ -2234,7 +2234,7 @@ errors: ProviderError.Cancelled{reason} | UnknownKey | OpenFailed | Failed{reaso
 
   | purpose | what is signed | confirmation (R9.6) |
   |---|---|---|
-  | `Channel` | `sig_c` over the transcript (`body_json` none) | may reuse one owner confirmation ≤ 5 min; cleared on lock and background |
+  | `Channel` | `sig_c` over the transcript (`body_json` none) | may reuse one owner confirmation ≤ 5 min; cleared on lock and background; none for the automatic unlock's channel (R9.6 rule 3) |
   | `NativeMail` | a native envelope (`atem-native-envelope`, §2 "A phone's native mail"): a task or a stop of one for a host's native mailbox; `body_json` the envelope's body (the plaintext is sealed: show what the app composed) | R9.6 rule 3's routine class, as `Channel` (sending a task through the mailbox is the same act as over a channel): one owner confirmation reused ≤ 5 min, cleared on lock and background; in the foreground only, never in a notification extension; a resend is the same bytes and never signs (offline-tasks.md §1.3) |
   | `Genesis` | the account's first entry | fresh, bound to `body_json` |
   | `Enroll` | `add` | fresh |
@@ -2594,7 +2594,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   `credentials/cred-requests-v1.json` over `credentials/device-list-v1.json`:
   the 48 access requests read, written again or refused; the 42 messages of
   `host.creds` and `unlock_pending`, each read or refused by its reader and
-  written again by the host's builder; the 26 `ask`s, each in an
+  written again by the host's builder; the 24 `ask`s, each in an
   `unlock_pending`; the 15 machine proofs, each accepted or refused with its
   code; the 35 automatic unlocks (all five conditions met, each failing alone,
   two failing with the first named, and a refusal of the request's checks

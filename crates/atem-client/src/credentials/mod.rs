@@ -168,7 +168,7 @@ pub enum RefusalClass {
     /// For a host lock statement ([`host_lock`]), its verifiers' too: a
     /// counter that isn't one above the one a Station holds, below the
     /// highest a custodian has seen, or not above the last one the host
-    /// applied; and its builder's, for a previous statement at 2^62.
+    /// applied; and its builder's, for a previous statement at 2^53-1.
     CounterRefused,
     /// A manager's builder only: a commit that puts more than 15 MiB into
     /// the Station's request ([`commit::MAX_COMMIT_SIZE`]).

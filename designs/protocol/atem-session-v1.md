@@ -3143,6 +3143,14 @@ observe them; the shared core exposes signing as an effect):
    in this class too: sending a task through the mailbox is the same act
    as over a channel (designs/offline-tasks.md §1.3); in the foreground only,
    and a resend is the same bytes, never signed again.
+   One exception, for the automatic unlock (designs/credentials.md, "Unlock"):
+   for an unlock that waits, a custodian's app may sign the handshake with no
+   confirmation, in the foreground on an unlocked device. That channel carries
+   `unlock_get` and `unlock_answer` only, and the app closes it when the unlock
+   has ended. It never counts as a confirmation: for anything else the app
+   opens another channel under this rule, and a grant that isn't the automatic
+   one still needs the person's fresh confirmation. The host can't tell such a
+   channel from another, so the app alone keeps this limit.
 4. Entry signing (`add`, `remove`, `set_roles`, `add_host`,
    `remove_host`, enrollment approval, `recovery_approve`,
    `recovery_veto`, `set_recovery_key` of either kind, `project_set`,

@@ -3595,17 +3595,15 @@ def unlock_denied_ok(d):
 
 
 def unlock_ask_ok(ask):
-    """An unlock's ask {by, session_id?, why?, machine?}
+    """An unlock's ask {by, session_id?, machine?}
     (designs/credentials.md "Unlock"): session_id exactly with `session`,
-    why a service text, machine {kind, sig} of 64 bytes in standard base64 or
+    machine {kind, sig} of 64 bytes in standard base64 or
     {kind: "fingerprint", value} of 64 lowercase hex."""
-    if not isinstance(ask, dict) or not set(ask) <= {"by", "session_id", "why", "machine"}:
+    if not isinstance(ask, dict) or not set(ask) <= {"by", "session_id", "machine"}:
         return False
     if ask.get("by") not in ("auto", "person", "session") or ("session_id" in ask) != (ask["by"] == "session"):
         return False
     if "session_id" in ask and not (isinstance(ask["session_id"], str) and re.fullmatch(ENTRY_SESSION, ask["session_id"])):
-        return False
-    if "why" in ask and not service_text_ok(ask["why"]):
         return False
     if "machine" in ask:
         m = ask["machine"]

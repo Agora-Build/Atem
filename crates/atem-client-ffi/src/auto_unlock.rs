@@ -3,7 +3,7 @@
 //! "Unlock").
 //!
 //! - **`ask`** (`UnlockPendingInfo.ask`): who asked for the unlock, for
-//!   which session, why, and the machine proof. It isn't signed: show it,
+//!   which session, and the machine proof. It isn't signed: show it,
 //!   and give it to `unlock_check_request_auto` as it came.
 //! - **Automatic unlock**: `unlock_check_request_auto` decides whether a
 //!   custodian's app grants a request with no confirmation. It runs

@@ -331,8 +331,7 @@ pub fn run(
 /// `manifests`, `rows`, `refuse`) served over HTTP as the stand-in serves
 /// it, in the agreed wire's bodies: the n-th `GET device` answers
 /// `device[n]` (the last again past the end); a `POST read` its form's
-/// manifests or rows held (a `names` read without values), what isn't held
-/// left out; `refuse` answers every request with its status and error; a
+/// manifests or row held, what isn't held left out; `refuse` answers every request with its status and error; a
 /// `POST read` whose `Content-Type` isn't JSON is 400 `invalid_request`.
 pub fn station_over_http(doc: Value) -> fake_http::FakeHttp {
     let devices = std::sync::atomic::AtomicUsize::new(0);
@@ -396,22 +395,10 @@ fn serve_doc(
                         answer["manifests"] = Value::Object(served);
                     }
                 }
-                Some(form @ ("names" | "value")) => {
-                    let scope = hex(&request["scope"]);
-                    let names: Vec<Value> = match form {
-                        "names" => request["names"].as_array().cloned().unwrap_or_default(),
-                        _ => vec![request["name"].clone()],
-                    };
-                    for name in names {
-                        if let Some(row) = doc["rows"].get(&scope).and_then(|r| r.get(hex(&name))) {
-                            let mut row = row.clone();
-                            if form == "names" {
-                                row.as_object_mut().unwrap().remove("value");
-                            }
-                            served.insert(hex(&name), row);
-                        }
-                    }
-                    if !served.is_empty() {
+                Some("value") => {
+                    let (scope, name) = (hex(&request["scope"]), hex(&request["name"]));
+                    if let Some(row) = doc["rows"].get(&scope).and_then(|r| r.get(&name)) {
+                        served.insert(name, row.clone());
                         answer["rows"] = Value::Object(served);
                     }
                 }
@@ -424,8 +411,7 @@ fn serve_doc(
 }
 
 /// The requests a fake HTTP Station got, as the stand-in records them
-/// (`device`, `manifests <hex>,…`, `row <scope> <name>`, `names <scope>
-/// <n>`).
+/// (`device`, `manifests <hex>,…`, `row <scope> <name>`).
 pub fn lines(asked: &[fake_http::Asked]) -> Vec<String> {
     asked
         .iter()
@@ -449,11 +435,6 @@ pub fn lines(asked: &[fake_http::Asked]) -> Vec<String> {
                 Some("value") => {
                     format!("row {} {}", hex(&request["scope"]), hex(&request["name"]))
                 }
-                Some("names") => format!(
-                    "names {} {}",
-                    hex(&request["scope"]),
-                    request["names"].as_array().unwrap().len()
-                ),
                 _ => "refused".to_string(),
             }
         })

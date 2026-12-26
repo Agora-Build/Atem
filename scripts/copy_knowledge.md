@@ -16,7 +16,7 @@ You need Python 3.9 or later and Git. Copy `copy_knowledge.py` to each host's ho
 3. **End all agent sessions on every host**: `atem agent list`, `atem agent stop <id>`, and any Claude Code or Codex you started yourself. Agents save on their own. From here until step 8, save nothing.
 4. **Export**, the chosen host last, with the two commands of step 2 and `~/atem-copy` as the folder. Check the counts:
    - Every host: the facts exported, named, and "left to the host with --shared" add up to the valid facts it prints.
-   - Chosen host: `atem vault list | grep -cE '^v-[A-Za-z0-9]{8}  '` is the vaults exported plus those named.
+   - Chosen host: `atem vault list | grep -cE '^v-[A-Za-z0-9]{8}  '` is the vaults exported plus those named. A vault named `atem.repos` is Atem's own: it is neither exported nor named.
    - Other hosts: every skill in `atem skill list` is also in the chosen host's list.
    - Every host named in "a machine fact of the host …" is one you exported on, or is gone.
 5. **Copy every host's `~/atem-copy` to an encrypted disk** and open one of the copied `export.json` files to see that it is whole. The vaults are nowhere else in readable form.
@@ -43,10 +43,13 @@ You need Python 3.9 or later and Git. Copy `copy_knowledge.py` to each host's ho
 | `no unedited copy of it is installed` | Keep your edit: `atem skill add <its folder> --scope global` (a project's skill: `--scope project` in its checkout). Keep the saved version: delete the edited folder, `atem sync`. Then export again |
 | `it doesn't open on this host` (a skill) | Take a host where it opens as the chosen one. If there is none, it is lost, or an earlier version has to do |
 | `its summary can't be told apart` | Give the named vaults a summary of one line: `atem vault set-summary --vault-id ID --text '...'`. Then export again |
+| `it changed while it was read` | Something still writes to that vault. End it, then export again |
+| `its entries can't be told apart` | By hand: `atem vault read --vault-id ID` shows them |
 | `the vaults: …` | One vault's summary doesn't open. If you know which, give it a new one with the command above and export again. If not, stop here and ask: without this no vault is copied |
 | `the date it became valid can't be read` | By hand |
 | Import: `looks like a credential` | Put the value into Credentials. It is never added here |
 | `Station didn't take it` | Run the `atem memory rm` it names, then the import again. If it is named again, by hand in other words |
 | `Station refused it, or one that differs only in case …` | Look with `atem memory list --all`. If it isn't there, by hand in other words |
+| `it holds a zero byte` | By hand, without it |
 | `too long for a command's argument` | A vault entry: write a shorter one over the stand-in with the command it names, then the import again. A fact: by hand, shorter |
 | `there is one of this name already` (a skill) | Compare with `atem skill history NAME`. It may be the copy's own, from a run that was cut off |
