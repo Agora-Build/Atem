@@ -1,7 +1,25 @@
 # atem-client bindings: the binding and effect contract
 
-Selected-Station addition (the binding helpers shipped in Atem v0.8.2; the
-native sender that calls them is Astation's):
+`atem-client` is the shared client core of atem-session r9: canonical encoding and
+signatures, the device-list verifier, the channel `atem-ch1`, the hello and welcome,
+the session-v1 client machines, push hints and seen, the Recovery Kit, K backups and
+the restore. `atem-client-ffi` (`crates/atem-client-ffi`) puts a small, safe surface
+over it for:
+
+| consumer | binding | artifact |
+|---|---|---|
+| Astation macOS / iOS | UniFFI 0.32.2 → Swift | SwiftPM package `AtemClient` + `atem_client_ffiFFI.xcframework` (static libs: macOS arm64+x86_64, iOS arm64, iOS simulator arm64+x86_64) |
+| Astation Android | UniFFI 0.32.2 → Kotlin (JNA) | `atem_client_ffi.kt` + `libatem_client_ffi.so` per ABI |
+| browser, Node bots, the relay | wasm-bindgen 0.2.101 (feature `wasm`) | `atem_client_ffi.js` + `atem_client_ffi_bg.wasm` (+ `.d.ts`) |
+| Rust bots | the `atem-client` crate itself | — |
+
+Everything is sans-I/O: the app owns sockets, storage, timers, UI,
+notifications and key storage. The binding takes bytes, times and key
+results in and gives bytes, decisions and effects out. The protocol is the r9
+appendix of [atem-session-v1.md](atem-session-v1.md); an overview is in
+[README.md](README.md).
+
+**Selected Station.**
 `stationRouteOffer(requestJson:relayUrl:sessionToken:)` uses the
 shared strict decoder, origin normalization and domain-separated HMAC for
 [Selected Station Handoff v1](station-route-v1.md). Native must validate and
@@ -101,14 +119,9 @@ exchange `id` and preserves the original request or envelope. A `started` launch
 does not mean chat is ready, and a `working` task isn't `completed`. The client tracks at most 64 outstanding host-work exchanges;
 reconnect and query after a lost response rather than filling that bound.
 
-Upgrade every participating strict membership verifier before signing grants
-with the new `launch`, `message` or `notify` ops. Existing grants do not acquire
-these permissions automatically. Native launch/work needs account control and
-local host consent; services additionally need the explicit scoped ops. The
-current Station marks path reuses the token's `agent.view`/`agent.prompt`
-scopes plus separately approved signed `message`/`notify` permissions. Service
-launch token scopes and HTTP adapters remain Station/Auth/Portal integration
-work; `agent.prompt` alone does not authorize creating a process.
+A service needs the scoped `launch`, `message` or `notify` ops signed in its grant;
+`agent.prompt` alone does not authorize creating a process. A native member needs
+`control`.
 
 Every production SDK artifact includes
 `atem-client-<version>-host-work-requests-v1.json`,
@@ -231,27 +244,6 @@ and in all three conformance suites: each case's requirement, or its
 refusal with the case's `reason`. `scripts/check-atem-client-packages.sh`
 also runs every case of the shipped copy (byte-identical to the source
 fixture and listed in the sums) through the packaged Node WASM build.
-
-Status: built and released in Atem v0.8.0 (2026-10-31);
-Astation integrates the bindings, and the joint live tests passed. Crate: `crates/atem-client-ffi`. Protocol: the r9 appendix of
-`atem-session-v1.md` (§R9.5–§R9.9). Overview of the protocols: [README.md](README.md).
-
-`atem-client` is the shared r9 client core: canonical encoding and
-signatures, the membership verifier, `atem-ch1`, the r9 hello/welcome, r8's
-session-v1 client machines, push hints and seen, the Recovery Kit, K
-backups and the restore. `atem-client-ffi` puts a small, safe surface over
-it for:
-
-| consumer | binding | artifact |
-|---|---|---|
-| Astation macOS / iOS | UniFFI 0.32.2 → Swift | SwiftPM package `AtemClient` + `atem_client_ffiFFI.xcframework` (static libs: macOS arm64+x86_64, iOS arm64, iOS simulator arm64+x86_64) |
-| Astation Android | UniFFI 0.32.2 → Kotlin (JNA) | `atem_client_ffi.kt` + `libatem_client_ffi.so` per ABI |
-| browser, Node bots, the relay | wasm-bindgen 0.2.101 (feature `wasm`) | `atem_client_ffi.js` + `atem_client_ffi_bg.wasm` (+ `.d.ts`) |
-| Rust bots | the `atem-client` crate itself | — |
-
-Everything is sans-I/O: the app owns sockets, storage, timers, UI,
-notifications and key storage. The binding takes bytes, times and key
-results in and gives bytes, decisions and effects out.
 
 ## 1. What stays in Rust, what the app does
 
@@ -402,8 +394,7 @@ judged against) would be lost.
   `verify`, `extend`, `evaluate`, `advance`, `pending_recovery` and the
   writers' replies all throw on it.
 - **Versions.** `from_stored` reads snapshot version 1 only and refuses a
-  missing `v` (`malformed`) or any other (`unsupported_version`, e.g. a
-  snapshot written by a newer binding after a downgrade). A later binding
+  missing `v` (`malformed`) or any other (`unsupported_version`). A later binding
   that changes the format bumps `v` and must keep reading every earlier
   version (migrating it), so an app update never strands a committed
   snapshot; within a version the snapshot must be exactly what that
@@ -1739,9 +1730,8 @@ session-v1 R9.9 and R9.16; agreed with Astation on #234, Atem 7891606941
 and Astation 7891927757, the readings marked there for Astation's
 confirmation). What a manager (the Mac and the phones: any native manager
 in effect with a P-256 `auth_key`, a custodian) signs to hand the account
-key `K` to a host, the hint that asks for it and the ops it travels by;
-the host's side isn't built yet (no welcome lists `host.keys` until it
-is). **`K` never leaves the app through the bindings**: a grant's seal
+key `K` to a host, the hint that asks for it and the ops it travels by.
+**`K` never leaves the app through the bindings**: a grant's seal
 is made inside the core by `key_grant_request`, from the 32 bytes the app
 passes (wiped once used). Kids are 8 lowercase hex, hashes 64, statements
 and seals bytes. Every refusal is `Keys{code, detail}` (§4). In JS the

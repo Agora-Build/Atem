@@ -1,106 +1,21 @@
-# atem-session v1: sessions, control leases, receipts and approvals (r8: revision admission, chat history pages, receipt results, chat Send acquire, lease-free approvals)
+# atem-session v1: sessions, control leases, receipts and approvals
 
-Status: **r8 and r9 are implemented in Atem and released in Atem v0.8.0 (2026-10-31)**; r9
-(the appendix "r9") is authoritative for remote clients. r8 (2026-10-18)
-is the inner protocol of `atem-ch1`: no host admits r8 on its Astation link
-since v0.9.0 (#128). The
-appendix "r8" at the end is the contract wherever it differs from the r7.3
-text above it: required `hello.revision: 8` and `welcome.features` (§A),
-history pages in the sequenced stream with bounded selectors and coverage
-(§B, §C), `receipt.result` (§D), removal of `open.before`/`status.page`,
-chat Send that acquires the lease with the prompt (`chat.send_acquire`, §F),
-lease-free approval answers (`approval.lease_free`, §G), the submitter
-principal and its durable control fence (§H) and one admission persistence
-rule (§I, which removes §6's double-I/O exception). No host speaks r8
-on the Astation link (removed in v0.9.0, #128; owner decision
-2026-11-08, Astation agreed the timing on #128, 2026-12-04): remote sessions
-are served only over r9 (appendix "r9", "No r8 admission"), and r8's rules
-are the inner protocol the channel carries.
-The shared fixtures and where they run: [README.md](README.md).
-**`chat.force_send` (2026-12-14):** a `prompt` submit may carry `deliver:
-"force_send"`: while the agent works it is written to its input instead of
-being refused, its receipt `completed` with `delivered while busy` once
-written; refused `busy` where its Enter would answer something on the
-agent's screen, or during a task's turn (appendix "r8", §J; the contract,
-#120 7669873033, confirmed by Astation, 7670129358 and 7670006426; the
-value named by the owner 2026-12-14).
-**r9 (signed off 2026-10-19; implemented by Atem 2026-10-20, PR #89, merged
-into `main` and released in v0.8.0 on 2026-10-31; joint live tests with
-Astation passed):** the appendix "r9" at the end specifies remote clients that
-reach Atem without the Mac (native members, scoped services, browser
-grants) over the end-to-end channel `atem-ch1`, authorized by a signed
-membership log pinned at pairing. Atem implements it in `atem-client`
-(with its Swift, Kotlin and WASM bindings) and the runtime host; its
-fixtures (`fixtures/r9-*.json`, `requires: "r9"`) run in atem-client's
-tests and against the real runtime ([README.md](README.md)).
-r9 note (2026-10-20), a clarification of signed-off r8 text, not a
-change: §3's replaced-attachment sentence read "its leases end (none is
-carried over)", which a reader could take to mean a dropped or
-re-authenticated attachment's lease ends at once too, against §5 (left to
-expire). It now says a replaced attachment's leases end at once while after
-a drop or re-authentication they expire (§5), which is what r8 Atem does;
-no wire, fixture or behavior changed. Agreed with Astation (PR #80,
-comment 6291951066).
-r8 (2026-10-18) changelog: implemented in Atem (`src/session_protocol/`,
-`src/chat/history.rs`, `src/runtime/host_bridge.rs`); welcome advertises all
-nine features. The implementation corrected the appendix where it was
-wrong or silent; each change is listed in the appendix's "Implementation
-notes" and was flagged to Astation. Fixtures: the five r7 approval fixtures
-that answered with `acquire` or expected `stale_lease` on an answer are
-deleted (superseded by §G),
-`r8-approval-card-carries-the-close-reason` is new, and
-`r8-hello-without-revision-8-is-refused-before-any-attachment` and
-`r8-approval-answer-keeps-the-holders-deadline` were corrected.
-r7.3 (2026-10-17) lets any attachment with `control` revoke an Atem
-session rule (§6a) with or without the lease: `approval_rule_revoke` needs
-only `control`, a running session and an active rule of that exact process
-(`stale_target` otherwise); its binding's `lease_epoch` is optional and never
-checked (a stale one is not refused), it never takes, renews or moves the
-lease, and an `acquire` field is refused (the payload is exactly
-`{rule_id}`). Found live: a user tapped Revoke in Astation without holding
-control, the revoke was refused `stale_lease` and the rule kept allowing.
-Revocation only narrows what runs unattended, so it isn't serialized with
-input. Journaling, receipts and duplicate/`request_id_reused` semantics are
-unchanged. The fixture
-`approval-rule-revoke-needs-the-lease-and-an-active-rule` is replaced by
-`approval-rule-revoke-needs-control-not-the-lease`.
-r7.2 (2026-10-17) adds Atem session rules (§6a): for an agent whose
-hook can't keep a persistent rule (Codex), its card offers "Always allow this
-command" with `scope: "session"`; Atem's worker keeps the rule for that agent
-process and answers a later byte-equal request itself (`auto_allowed`, no
-approval, no push, no lease). Attachments with `control` get the active rules
-(`approval_rules`) and revoke one with a `kind:"approval_rule_revoke"`
-submission. New fixture: `approval-rule-revoke-needs-the-lease-and-an-active-rule` (replaced in r7.3).
-Clarified the same day (no new field): a `completed` `prompt` receipt's
-`detail` is its turn's outcome, `"done"` or `"interrupted"` (§6, §7).
-r7.1 (2026-10-17) lets a second `hello` on a welcomed attachment
-replace it instead of refusing it `unauthorized` (§3):
-after a client reset (e.g. the Mac slept) the client says `hello` again on
-the same authenticated transport (the r8 link, gone since v0.9.0, #128; an
-r9 client opens a new channel instead, and a `hello` inside an open channel
-is refused `invalid_request`, R9.8) and gets a new attachment, with no lease
-carried over and the old `attachment_gen` `stale_target`; at most one
-replacement a second (`busy`). New fixture:
-`second-hello-replaces-the-attachment`.
-r7 (2026-10-16) adds approvals (§6a): any device with `control`
-gets the agent's own permission prompts (pushed through the relay, whoever
-holds the lease) and answers them — allow once, always allow (one of the
-rules the agent itself suggested) or deny — bound to the exact prompt,
-taking the lease with the answer (`acquire`), while the terminal can always
-answer instead. Needs Astation's review.
-r6 (2026-10-16) removes every legacy path from r5 at the user's
-direction (no backward compatibility; Atem and Astation update together) —
-needs Astation's review. r5 was accepted by Astation on 2026-10-15 as the
-compatibility-mode implementation contract ([r5 review](https://truck.netbird.cloud:58310/protocol/atem-session-v1-r5-review.md)).
-Final conformance needs the shared fixtures to pass in the Rust, Swift and
-browser implementations; §9 remains the security gate. History: r1 (`7a0c691`), r2 (`9383193`), r3
-(`1bf805c`, [r3 review](https://truck.netbird.cloud:58310/protocol/atem-session-v1-r3-review.md))
-and r4 (`fd907cc`, [r4 review](https://truck.netbird.cloud:58310/protocol/atem-session-v1-r4-review.md))
-were reviewed by Astation ([r1 review](https://truck.netbird.cloud:58310/protocol/atem-session-v1-review.md),
-[r2 review](https://truck.netbird.cloud:58310/protocol/atem-session-v1-r2-review.md)). r2
-answered r1 items 1–7 and 9; r3 answered r2 review items 1–5; r4 answered the three r3 corrections; r5 answers the three r4 findings. Item 8 (trust, freshness, end-to-end channel,
-QR grants) stays an implementation gate (§9). Not final until both sides
-accept it and the fixtures in `fixtures/` pass in Rust, Swift and the browser.
+How a client (Astation's apps, a service, a browser) sees and controls the agent
+sessions of an Atem host. This is the contract for everything remote.
+
+The document is one base text and two appendices, and the later part wins where they
+differ:
+
+| Part | What it has |
+|---|---|
+| §0 to §9 | The base (r7.3): identities, the session registry, control leases, submissions and receipts, approvals |
+| Appendix "r8" | Admission by revision, chat history pages, receipt results, chat Send that takes the lease, approval answers without a lease, force send, the control fence, the one persistence rule |
+| Appendix "r9" | The signed device list, principals and scopes, the end-to-end channel `atem-ch1`, the host route, recovery, push hints, and the ops that run only there |
+
+Remote sessions are served only over r9: r8's rules are the protocol inside the
+channel, and no host takes an r8 `hello` on its Astation link ("No r8 admission").
+Atem implements it in `atem-client` (with its Swift, Kotlin and WASM bindings) and in
+the runtime host. The shared fixtures and where they run: [README.md](README.md).
 
 ## 0. Layering and activation
 
@@ -117,12 +32,8 @@ accept it and the fixtures in `fixtures/` pass in Rust, Swift and the browser.
 
 - Direct and relay are thin transports; messages are identical on both and the
   host deduplicates across them.
-- **Compatibility mode** (removed in v0.9.0, #128): the messages
-  once ran inside the authenticated Astation socket for isolated tests and
-  for the one Astation already verified with this host, with no resume (§3),
-  no browser clients, no account-wide native access and no claim of relay
-  confidentiality. No host admits r8 on the link any more (appendix "r9",
-  "No r8 admission"); the messages run only inside an r9 `atem-ch1` channel.
+- The messages run only inside an r9 `atem-ch1` channel (appendix "r9", "No r8
+  admission").
 - **One session authority, no legacy paths** (r6). Atem and Astation are
   updated together; there is no backward compatibility. Every remote mutation
   of a session — terminal input/resize/stop, chat submit, interrupt — is a
@@ -1010,10 +921,7 @@ and generations, the `resume_proof` format, and QR grant binding.
 
 ## Appendix: r8 (implemented in Atem 2026-10-18; authoritative)
 
-Status: **implemented in Atem**, 2026-10-18 (drafted 2026-10-17, answering
-Astation's review of Atem's agent control API response r1,
-and Atem's response r2). This appendix replaces the affected r7.x
-text above. Every `r8-*` fixture (`fixtures/schema.md`, "r8 fixtures")
+This appendix replaces the affected r7.x text above. Every `r8-*` fixture (`fixtures/schema.md`, "r8 fixtures")
 passes in Atem's core runner, and the ones a single real link can express
 pass against the real runtime ([README.md](README.md)); Swift conformance
 is Astation's. No backward compatibility: an r8 host and an r8 client
@@ -2111,11 +2019,8 @@ Further known limits:
 
 ## Appendix: r9 (signed off 2026-10-19; implemented by Atem 2026-10-20)
 
-Status: **implemented by Atem and released in v0.8.0** (2026-10-31:
-`crates/atem-client`, its bindings and the runtime host; PR #89). No host
-admits r8 on the Astation link, and a host without a pinned list serves no
-remote client ("No r8 admission", below; built in v0.9.0, #128).
-r9 adds remote clients that reach Atem independently of the Mac: native
+No host admits r8 on the Astation link, and a host without a pinned list serves no
+remote client ("No r8 admission", below). r9 adds remote clients that reach Atem independently of the Mac: native
 members (Mac, iPhone, iPad, Android), scoped bots (`service`) and short
 browser grants, all over one end-to-end channel (`atem-ch1`) whose
 authority is a signed membership log pinned at pairing. It answers the
@@ -4864,7 +4769,7 @@ with a `state`:
   kind for it (no desktop, mobile or `replace` push, no timer: the
   reference `RelayLedger`) and there is no collapse id; it reaches a
   custodian's connected client as any relay message does.
-- **The host** (not yet built): signs an episode's first hints only while
+- **The host** signs an episode's first hints only while
   Atem's link carries relay messages, within 120 s of its `created_at`;
   the suppression and message bounds of the unlocks. The relay must accept
   the kind before a host sends it.
@@ -5782,14 +5687,6 @@ task's `task_status` push hints to its sender (R9.9) come with
      session's log there, as an invalid transition always has, instead of
      disabling remote sessions.
      This changes what any host does with such a corrupt journal.
-   - **Downgrades.** An older build can't read `turn_started`: it ends
-     that session's log at the record, losing the later records of every
-     principal on that session (a retry of one of those ids could run
-     again). It also can't read a refusal list whose entries carry a
-     `detail` or a `provenance`, so its start disables remote sessions
-     until a newer build's start clears the list. Before running an older
-     build on such a profile, move `runtime/journal/` aside.
-     There is no shim.
 
 7. **`request_id_reused` across submitters.** A `submit` whose
    `request_id` is recorded under another submitter, where the recorded
@@ -6229,7 +6126,7 @@ against a stand-in host that serves the ops in the order above; the host's
 `r9/unlock_tests.rs`, `runtime/custody/{unlock,carrier}_tests.rs`, and
 `tests/custody_unlock_binary.rs` end to end.
 
-### R9.16 K delivery (`host.keys`; built in the shared core, not yet on the host)
+### R9.16 K delivery (`host.keys`)
 
 K rotation v2 (e2e-encryption.md "K rotation v2 (#234)"; **agreed with
 Astation on #234**, Atem 7891606941, Astation 7891927757; owner decision
@@ -6242,9 +6139,7 @@ holds and needs, and puts what it signs. Built in the shared core
 (`atem_client::session::keys`, `connect::Attached::send_key_get` and
 `send_key_put`) and the bindings (`ClientConnection::send_key_get` and
 `send_key_put`, `key_info_read`, `key_put_result_read`; errors
-`AtemError.Keys{code, detail}`); the host's dispatch, the cred agent's
-judgement and its book are not built yet (until then no welcome lists
-`host.keys`). What is marked **[R-n]** is Atem's reading, for Astation's
+`AtemError.Keys{code, detail}`), and on the host. What is marked **[R-n]** is Atem's reading, for Astation's
 confirmation (e2e-encryption.md "Atem's readings and open questions").
 
 - **The feature** is `host.keys`, listed in every welcome on a host with a

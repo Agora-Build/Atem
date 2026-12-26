@@ -1,12 +1,8 @@
 # Atem protocols
 
-Status: current (Atem v0.8.3, 2026-11-04).
-
-This page lists the protocols Atem speaks, says how the remote protocol
-(atem-session) evolved, and where the shared fixtures run. It gives no wire
-details: follow the links. [atem-session-v1.md](atem-session-v1.md) is the
-contract for everything remote. [AGENTS.md](../../AGENTS.md) describes the
-current behavior in detail.
+The protocols Atem speaks, what their version numbers mean, and where the shared
+fixtures run. The wire details are in the linked contracts;
+[atem-session-v1.md](atem-session-v1.md) is the one for everything remote.
 
 ## The protocols
 
@@ -16,24 +12,22 @@ The local protocols run over same-user Unix sockets.
 
 | Protocol | Between | Version today | Specified in |
 |---|---|---|---|
-| atem-session (`session` messages) | Astation, phones, bots (services) and browsers ↔ the Atem host (`atem runtime`): session list, control leases, prompts, receipts, approvals | v1, revision **r9**; r8's rules are the inner protocol of `atem-ch1` (no host admits r8 on the Astation link since v0.9.0, #128) | [atem-session-v1.md](atem-session-v1.md) |
+| atem-session (`session` messages) | Astation, phones, bots (services) and browsers ↔ the Atem host (`atem runtime`): session list, control leases, prompts, receipts, approvals | v1, revision **r9**; r8's rules are the inner protocol of `atem-ch1` | [atem-session-v1.md](atem-session-v1.md) |
 | chat-v1 (`agentChat` messages) | the same clients ↔ an agent's chat; bound to atem-session sessions and leases | v1 | atem-session-v1.md, [../agent-chat-host.md](../agent-chat-host.md) |
 | terminal-v1 (`terminal` messages) | the same clients ↔ an agent's shared terminal: screen frames, input, resize | v1 | atem-session-v1.md, [../shared-terminal.md](../shared-terminal.md) |
 | atem-ch1 | one remote client ↔ the host: r9's end-to-end encrypted channel; atem-session runs inside it. The router (the relay or Astation's `:8080`) carries its frames in a `channel` envelope | 1 (in the name) | atem-session-v1.md §R9.7, §R9.7a; clients use atem-client ([atem-client-bindings.md](atem-client-bindings.md)) |
-| Host work (`host.launch`, `host.work`, `host.attachments`; stage 1, v0.8.5: `host.reply`) | the same clients ↔ the host, inside r9 channels: remote launch from approved profiles, directed work, PNG screenshots and Chisel/mark | features of r9 (v0.8.2) | [atem-host-work-v1.md](atem-host-work-v1.md); [../agent-hosting.md](../agent-hosting.md) |
-| Selected Station (`stationRoute` messages) | Astation ↔ Atem on the paired link: which Station (relay) Atem connects to | v1 (v0.8.2) | [station-route-v1.md](station-route-v1.md); [../astation-connection.md](../astation-connection.md#station-selection) |
+| Host work (`host.launch`, `host.work`, `host.reply`, `host.attachments`, `host.messages`, `host.workspaces`) | the same clients ↔ the host, inside r9 channels: launches from the host's profiles, messages and tasks, workspaces, PNG screenshots and Chisel/mark | features of r9 | [atem-host-work-v1.md](atem-host-work-v1.md); [../agent-hosting.md](../agent-hosting.md) |
+| Selected Station (`stationRoute` messages) | Astation ↔ Atem on the paired link: which Station (relay) Atem connects to | v1 | [station-route-v1.md](station-route-v1.md); [../astation-connection.md](../astation-connection.md#station-selection) |
 | Relay messages (`relay`) | the host ↔ the relay: host route proof (`host_challenge`, `host_route`), sealed push hints and seen (`push_hint`, `push_seen`, `push_ack`); the host ↔ its Station's calls (`heads`, the control feed, acknowledgments, the device-list fetch) and host senders' mailbox calls | part of r9 | atem-session-v1.md §R9.7b, §R9.9; [atem-host-work-v1.md](atem-host-work-v1.md) §11.4, §11.5 |
 | Pairing v1 (`pairing`) | Atem ↔ Astation during `atem pair`: the token-free pairing bootstrap (`hello`, `introduction`, `error`) | v1 | Astation's `designs/protocol/pairing-and-service-authorization.md`; Atem's strict reader is `src/pairing_wire.rs` |
 | Local protocol ("local v1") | `atem` commands and the terminal frontend ↔ the background `atem runtime` | v1 | [../agent-runtime.md](../agent-runtime.md) "Local protocol (v1)"; `src/runtime/protocol.rs` |
 | Worker protocol | the runtime (the broker) ↔ each `atem worker` (one per agent session) | v1 | `src/runtime/worker_protocol.rs`; ../agent-runtime.md |
 | Cred agent socket | `atem` commands ↔ `atem cred-agent`, which holds the unlocked keys | v2 | [../e2e-encryption.md](../e2e-encryption.md) "Keys on disk (atem)"; `src/memory/agent_socket.rs` |
 
-The clear `push_approval` and `push_resolved` relay messages an r8 host sent
-were removed in v0.9.0 (#128); a phone is told only by sealed hints.
-The other
-messages on the Astation link (authentication, device verification, key
-grants, unlock) carry no version number; they
-are listed in AGENTS.md ("WebSocket messages") and ../e2e-encryption.md.
+A phone is told of an approval only by sealed hints. The other messages on the
+Astation link (authentication, device verification, unlock) carry no version number;
+they are in [../astation-connection.md](../astation-connection.md) and
+[../e2e-encryption.md](../e2e-encryption.md).
 
 ## What "v1" means
 
@@ -45,8 +39,7 @@ are listed in AGENTS.md ("WebSocket messages") and ../e2e-encryption.md.
   r8 the client names the revision in `hello.revision`, and the host
   refuses any other.
 - **local v1** is the local protocol's own number. A client and the runtime
-  exchange it in `hello`/`welcome`. `atem agent list` shows it as
-  `protocol 1`, and `atem --version` showed it as `local v1`. A runtime
+  exchange it in `hello`/`welcome`. A runtime
   that speaks another local protocol and has no live sessions is restarted
   for the client.
 - The **worker protocol** has its own number too (`welcome.worker_protocol`).
@@ -56,77 +49,20 @@ are listed in AGENTS.md ("WebSocket messages") and ../e2e-encryption.md.
 - Pairing v1 and the cred agent's v2 are numbered separately again. Each of
   these numbers changes on its own; none follows the atem-session revision.
 
-## How atem-session evolved
+## Revisions of atem-session
 
-The contract is one document, revised in place. Its base text is r7.3;
-appendix "r8" and appendix "r9" replace it where they differ. Older texts
-are in git history.
+The contract is one document, revised in place. Its base text is r7.3; appendix
+"r8" and appendix "r9" replace it where they differ. r8's operations run unchanged
+inside r9's channel.
 
-- **r1 to r5 (to 2026-10-15).** The contract was drafted with Astation for
-  the session multiplexing design: identities and the binding of a message
-  to a session, the session registry, control leases, submissions with
-  durable receipts, terminal-v1 and chat-v1 bound to sessions, and the
-  shared fixtures. Astation reviewed each draft and accepted r5 on
-  2026-10-15. It ran in "compatibility mode" (removed in v0.9.0, #128): inside the
-  authenticated socket of the one paired Astation, with no resume, no browsers and no
-  end-to-end encryption (all left to the contract's §9 gate).
-- **r6 (2026-10-16).** One session authority, no legacy paths. Every
-  remote change to a session is an atem-session message with a binding and
-  the lease. The old ops (`agentInput`, `agentPrompt`, voice commands,
-  `userCommand`, terminal-v1 `control` and `list`) were removed; they are
-  answered `unsupported_version` with no effect. Atem's runtime (the
-  `atem runtime` broker, one `atem worker` per session, a durable journal)
-  became the host.
-- **r7 (2026-10-16 to 2026-10-17).** Approvals: an agent's permission
-  prompts reach devices with `control`, which answer them remotely, bound
-  to the exact prompt. r7.1: a second `hello` replaces the attachment (a
-  client reset after sleep). r7.2: Atem session rules, "always allow this
-  command" for Codex, kept by the worker. r7.3: revoking a rule needs
-  `control`, not the lease.
-- **r8 (drafted 2026-10-17, implemented 2026-10-18).** Revision admission
-  (`hello.revision: 8` and `welcome.features`; r7 peers are refused). Chat
-  history pages in the conversation's ordered stream, with coverage and
-  holes. `receipt.result` (a prompt's turn and reply ids). Chat Send that
-  takes the lease with the prompt. Lease-free approval answers (`control`
-  is enough; the first answer wins). Submitter principals with a durable
-  control fence. One persistence rule: a request is accepted only once its
-  record is durable. First released in v0.7.0 (2026-10-19).
-- **r9 (signed off 2026-10-19, implemented 2026-10-20, released in v0.8.0
-  on 2026-10-31).** Remote clients that reach Atem without the Mac: a
-  signed device list pinned at pairing (see
-  [../account-trust.md](../account-trust.md)); the end-to-end channel
-  `atem-ch1`, routed by the relay or Astation's `:8080`; native members
-  (Mac, iPhone, iPad, Android), scoped services (bots) and short browser
-  grants; sealed push hints and `seen`; recovery with a 24 h wait. Added
-  within r9: the host route proof (the relay holds a proved host's route
-  with no Mac online), "relay only" (feature `host.policy`, since removed:
-  a paired host is relay only anyway, the owner's decision of 2026-12-20)
-  and, in v0.8.2,
-  host work (features `host.launch`, `host.work`, `host.attachments`). r8's
-  operations run unchanged inside the channel. Atem and Astation passed joint
-  live tests before the release.
-- **v0.9.0 (2026-12-04, #128, PR #221).** No r8 admission: every host refuses
-  an r8 `hello` on the Astation link, so Atem serves remote sessions only over
-  r9; a host without a pinned device list serves none until `atem pair`
-  pins one. The clear `push_approval`/`push_resolved` relay messages
-  are gone. r8's wire rules stay as the inner protocol of the channel.
-
-Rules:
-
-- A new revision changes the wire contract. Atem, Astation and Astation's
-  apps update together.
-- No backward compatibility. A host answers a `hello` of any other
-  revision with `unsupported_version` and does nothing else. A client
+- A new revision changes the wire contract. Atem, Astation's apps and the Station
+  update together, with no backward compatibility: a host answers a `hello` of any
+  other revision with `unsupported_version` and does nothing else, and a client
   refuses a host whose `welcome` doesn't carry its revision.
-- An addition that changes nothing else is a feature, not a revision. The
-  host lists its features in `welcome.features` (r8's nine; r9 adds five). A
-  client uses only features the host offered, and a host offers one only
-  once its fixtures pass. `host.policy` was added to r9 this way, and
-  removed the same way (no compatibility: a host stops listing it, and its
-  ops are unknown ops).
-- From r8 on, Astation signs off each revision and its fixtures before
-  Atem implements it. A correction that changes no wire, fixture or
-  behavior is noted in the contract's header, without a new revision.
+- An addition that changes nothing else is a feature, not a revision. The host lists
+  its features in `welcome.features`, a client uses only those, and a host lists one
+  only once its fixtures pass.
+- Astation signs off a revision and its fixtures before Atem implements it.
 
 ## Shared fixtures and tests
 

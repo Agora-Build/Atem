@@ -1,14 +1,5 @@
 # Host work v1: launch, directed work and attachments
 
-The base host-work protocol was released in Atem v0.8.2. The delegated
-lifecycle (§11) and host senders (§11.5) run on every paired host, in every
-build.
-The host's side of the host encryption key in the verification ceremony is
-built in every build, since the reveal requires it (§11.5). A Station's side
-of the mailbox is Astation's, running on station-dev (Astation #309, #311
-and #312) for the physical two-host run (#120 comment 7433924199); its
-production activation is pending.
-
 This extension of atem-session r9 lets an admitted client create sessions
 through launch profiles the host owner approved, queue directed work and
 upload task screenshots. Configuration, scheduling behavior and
@@ -694,9 +685,7 @@ forms, not these behaviours.
   `forbidden` at the request and at the spawn (above).
 - **The launch `detail`.** `LaunchStatus.detail`, on `failed` only, at most
   1024 bytes, not blank, no Cc or Cf character, never `null`; the text
-  names no path or URL. A host that wrote one can't be read back by an
-  older build (move `runtime/host-work.sqlite` aside to downgrade), and an
-  older SDK refuses a launch carrying one ("Compatibility", above).
+  names no path or URL.
 - **A create's sender after a reconnect** (above): its launch goes on over
   the same principal's current channel, or waits for one until its
   expiry, while that principal's control generation is still the one it

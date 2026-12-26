@@ -1016,8 +1016,8 @@ use time with `atem cred run` or `atem cred get`
 
 ## Fact validity
 
-Status: built (phase 1.1). Borrowed from Graphiti's temporal model (see
-"Prior art"). It uses only the time fields, not the graph or the LLM.
+Borrowed from Graphiti's temporal model (see "Prior art"). It uses only the time
+fields, not the graph or the LLM.
 
 Facts go stale. "DialF listens on TCP 8765" was true until the port moved,
 and a stale fact misleads every agent it's injected into. Delete is the
@@ -1106,8 +1106,6 @@ LLM.
 
 ## Search
 
-Status: built (phase 1.1).
-
 Every paired machine already keeps every fact it is sent in
 `knowledge.db`, so search runs **locally**. It works offline, costs nothing,
 and sends nothing to the relay.
@@ -1146,8 +1144,6 @@ facts are dropped silently. With search:
   search as a `memory_search` tool.
 
 ## Skill history and restore
-
-Status: built (phase 1.1).
 
 When two machines push the same skill at once, the later push becomes the
 latest version. The other version is kept on the relay, but there's no way

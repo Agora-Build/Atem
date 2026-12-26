@@ -1,71 +1,18 @@
 # End-to-end encryption: memory, skills, vault and credentials
 
-Status: build steps 0–1 are built on the atem side (2026-10-09): signed
-account state and plain-text rejection (fixes to #36), and device
-verification (commit-then-reveal safety code, signed device certificate,
-signed account state, signed RFC 9180 HPKE grants for `K`). Build step 2a
-is built on the atem side (2026-10-10): `device_keys.sealed` under a
-storage key held by the home Astation (superseded since the cutover, plan
-row 13, by the device list's custodians: "Unlock custody (#234)"), the cred agent (`atem cred-agent`),
-Touch ID unlock through Astation, storage-key rotation at every unlock,
-and `atem cred unlock|lock` (the key state is now shown by `atem status`;
-there is no `atem cred status`). The Astation side of steps 0–2a was
-pending then (see "Astation work for steps 0–1" and "Astation work for step
-2a"); it has since landed (devices verify, unlock and escrow live, and
-encryption is on for the account).
-Build step 2b is built on the atem side (2026-10-11): `K` and its previous
-keys live in the sealed payload of `device_keys.sealed`, only the cred agent
-uses them (batched `Crypt` requests), the mode and kid come from the signed
-account state alone, and repo names live in `repo_names.json`. 2b needs
-nothing new from Astation. Also built on the atem side since: migration with its signed
-completion ("Migration completion lifecycle"). Everything here is in Atem
-v0.8.0. Device-signed writes (3), the recovery
-secret (4) and credentials (5–6, 8): design approved for
-planning (2026-10-09), hardened after an independent security review the
-same day (see "Review findings"). The recovery secret (4) was built as r9's
-Recovery Kit (`crates/atem-client`, Atem v0.8.0; "Recovery kit").
-**Not implemented:** build steps 3, 5, 7 and 8 on the atem side: device-signed
-memory writes and bound associated data, the revocation list, `atem cred
-add` and the host's part of automatic unlock (`atem cred unlock|lock` are
-built, and so is the host's credentials read path with its Station calls
-over HTTP: the cred agent's credential ops, the floor, `atem cred
-get|list|default`, `resolve_anthropic` and `resolve_openai`; "Reading"; and the `credentials`
-launch mode for Claude Code and Codex, "The `credentials` launch mode").
-**Agreed (2026-12-13, Atem #236; agreed with Astation, #236 7671136081):** the
-credential formats are pinned, with vectors, in "Credentials formats (build
-step 5)" and "Test vectors (build step 5)"; the `credentials` launch mode's
-contract, which agent-auth.md references, is in "The `credentials`
-launch mode"; Atem's answers to #236's seven questions are in "Credentials:
-open questions (#236)": two of them (who signs, and recovery) are owner
-decisions of 2026-12-13, the other five Atem's readings, agreed with
-Astation, #236 7671136081 (question 7's guard: none, owner decision
-2026-12-14).
-**Agreed with Astation (Atem #234; #120 7727695614); built on the Atem side
-(the cutover, plan row 13: in every build, v1's unlock and escrow retired,
-every host paired before it pairs again):** unlock custody follows the
-device list (owner decision 2026-12-12; agreed with Astation, #120
-7645289934). The custody object a host writes to the
-Station for each custodian at every rotation, the Station's order of
-copies, the `atem-unlock-grant-v2` a custodian signs back, the carrier of
-unlock requests over r9 and the host's lifecycle are in "Unlock custody
-(#234)", with vectors. Its time bound on old disk images: W = 7 days
-(owner decision, 2026-12-14). The owner accepts the residual: within 7 days
-of a disk image, through a custodian the Station kept stale, with the
-owner's approval. The bound's mechanism is agreed with Astation.
-**Agreed with Astation (Atem #234; Atem 7891606941, Astation 7891927757;
-owner decisions 2026-12-20); built in the shared core and its bindings,
-and on the host (#234 PR B):** K rotation v2. Any current manager signs `K`'s
-account state and grants (`atem-account-state-v2`, `atem-grant-v2`), the
-order comes from the device list's newest `k_backup`, and a host that
-lacks a key, a state or `on` asks the managers with a sealed `key_needed`
-hint and takes what they sign over its r9 channel (`host.keys`); v1's
-statements and link messages went with no compatibility path when the
-host's side landed ("K rotation v2 (#234)", vectors
-`protocol/fixtures/keys/keys-v1.json`).
-**Planned (owner decision 2026-11-08), not implemented:** encryption of memory, skills and
-vault notes stops being optional (see "Encryption becomes the only mode"), with
-performance requirements (see "Performance").
-Owner: Brent G
+How Atem keeps memory, skills, vaults and credentials unreadable to the relay and
+everyone who can see its data: which keys exist, who holds them, how a device gets
+them and how they are locked on disk.
+
+What a credential is and who may use it is [credentials.md](credentials.md)'s; which
+host gets a fact, a skill or a vault is
+[memory-and-vault-scopes.md](memory-and-vault-scopes.md)'s. This document has the
+formats and the checks under both.
+
+**Not implemented:** signed memory, skill and vault writes and the revocation list
+(build step 3), the check that a pulled row isn't older than what Atem holds
+("Anti-rollback check on pulled rows"), and `atem cred add`. "Build steps", at the
+end, says what each step number in this document means.
 
 ## Goal
 
@@ -82,30 +29,20 @@ forge, swap or silently roll back what atems use:
 Only devices you verified, with keys Astation granted them, can read
 content. Two kinds of data, one foundation:
 
-| Data | Key | Encryption | Who writes |
-|---|---|---|---|
-| Memory, skills, vault notes | account key `K` | **optional**, off by default, switched in Astation's settings (**Planned (owner decision 2026-11-08), not implemented:** the only mode, see "Encryption becomes the only mode") | any verified atem; each write signed by its device signing key (**Not implemented:** build step 3, writes are unsigned today) |
-| Credentials (`atem cred`) | one key per scope: `global`, a host, a project, a repo | **always on**, no plain-text mode | any current manager's Astation app (owner decision 2026-12-13: "Credentials: open questions (#236)", question 2), with the owner's biometric confirmation |
+| Data | Key | Who writes |
+|---|---|---|
+| Memory, skills, vault notes | account key `K` | any verified atem, and a manager's app |
+| Credentials (`atem cred`) | one key per scope: `global`, a host, a project, a repo | any current manager's Astation app, with the owner's confirmation |
 
 Both share the same trust root (Astation), device verification, sealed
 device key, unlock policy and recovery kit, described once below.
 
-**Current versus target.** Built: with the mode `on` the relay cannot read
-memory, skill or vault content and cannot inject plain text, and Atem refuses
-key swaps and unsigned mode changes. Not built: the relay is still able to
-forge, swap or roll back what atems use, because memory and skill writes are
-unsigned (build step 3) and pulled rows are not checked against what Atem
-already holds (see "Anti-rollback check on pulled rows"). The claims below that
-say otherwise describe the target; the rows that depend on step 3 or step 5 say
-so.
+Encryption is the only mode. A verified host never reads, applies or sends plain
+text, and a device that isn't verified syncs nothing ("Injection into agents").
 
-**Built on the host (K rotation v2, #234 PR B; owner, 2026-12-21):**
-encryption of memory, skills and vault notes is the only mode. A verified
-host never reads, applies or seals plain text from the relay, and a device
-that isn't verified syncs nothing ("This device isn't verified. Run `atem
-pair` first."); see "Injection into agents". Astation's and the
-relay's part (new accounts on, plain writes refused) stays planned
-([below](#encryption-becomes-the-only-mode-planned)).
+What the relay can still do, until signed writes and the anti-rollback check exist:
+serve an older copy of a memory, skill or vault row, or change a row's unencrypted
+fields. The threat model below has the details.
 
 ## Non-goals
 
@@ -118,10 +55,7 @@ relay's part (new accounts on, plain writes refused) stays planned
   can read everything it was granted and write memory as that device.
   Grants per scope and revocation limit the damage.
 - **Availability.** The relay can withhold data, including recent memory
-  writes and invalidations. It can't read it. Detecting forged, swapped or
-  reordered rows needs signed writes and the anti-rollback check, which are
-  **Planned (owner decision 2026-11-08), not implemented** (see "Threat model"
-  for what the relay can still do).
+  writes and invalidations. It can't read it.
 - Encrypting Astation's own relay traffic (pairing, voice, tasks). This
   covers stored data and the key exchanges below.
 
@@ -130,37 +64,36 @@ relay's part (new accounts on, plain writes refused) stays planned
 | Attacker | Result | Why |
 |---|---|---|
 | Relay database dump, stolen backup | protected | Rows hold only ciphertext, keys sealed to devices, signed grants and statements, and HMAC'd names. No key that decrypts anything is on the server. |
-| Relay operator or Cloudflare, actively malicious | partial (can deny service) | Built: key swaps fail the commit-then-reveal safety code; every key grant and mode change is signed; plain text is rejected while encryption is on, so the relay can't read content or inject plain text. **Not implemented:** signatures on memory and skill writes (step 3) and on credential rows and manifests (step 5), and the signed counters and directory floor that make older credential values fail (step 5). See the rows on replay and rollback. |
+| Relay operator or Cloudflare, actively malicious | partial (can deny service) | Key swaps fail the commit-then-reveal safety code; every key grant is signed; plain text is dropped; credential rows, manifests and the directory are signed, with counters and a floor on the host, so an older credential value fails. **Not implemented:** signatures on memory, skill and vault writes (step 3). See the rows on replay and rollback. |
 | Relay hides an invalidation or a recent memory write | partial | A device that never saw the newer write can be shown the older one. This is withholding, not forgery, and it stays partial. Built: a local invalidation is kept when a pulled row lacks it, and a skill's lower version is skipped. **Not implemented:** refusing an older state of other memory fields and of deletions (see "Anti-rollback check on pulled rows"). |
-| Relay serves an older ciphertext of a record again, or changes its unsigned metadata (scope, repo hash, validity), while encryption is on | exposed until signed writes (build step 3) and the anti-rollback check | The associated data binds a ciphertext to its record and field only (`atem_client::rows`: a fact's id; the name of a skill's scope with its own name and version; a vault's id); nothing signs the metadata or the version, and pulled memory rows overwrite local ones without a version check (`sync::apply_pulled_memories`; see "Anti-rollback check on pulled rows"). **Planned (owner decision 2026-11-08), not implemented:** both are required, since agents read injected memory and skills. |
-| Valid pairing session on an unverified device | protected | Astation seals keys only to verified device keys. **Not implemented:** other devices dropping writes without a certified device signature (step 3). Today an unverified device can't read and syncs nothing (no push, no pull, no vault). |
+| Relay serves an older ciphertext of a record again, or changes its unsigned metadata (scope, repo hash, validity) | exposed until signed writes (build step 3) and the anti-rollback check | The associated data binds a ciphertext to its record and field only (`atem_client::rows`: a fact's id; the name of a skill's scope with its own name and version; a vault's id); nothing signs the metadata or the version, and pulled memory rows overwrite local ones without a version check (`sync::apply_pulled_memories`; see "Anti-rollback check on pulled rows"). |
+| Valid pairing session on an unverified device | protected | Keys are sealed only to verified device keys, and an unverified device syncs nothing (no push, no pull, no vault). |
 | Another non-root user on the box | protected | Files are 0600. The cred agent socket is 0600 and checks the caller's UID (`SO_PEERCRED`). |
-| Copied disk, VM snapshot or backup of a box | protected but for the residual within W | The device keys are sealed (`device_keys.sealed`) by a storage key only Astation holds, and the storage key changes at every unlock, so copies older than the last unlock can't be opened. See "Unlock policy". **Superseded by unlock custody, built (the cutover, plan row 13)** ("Unlock custody (#234)", agreed with Astation, #120 7727695614): the storage key is held by every custodian through the Station, and a copy of the disk no older than the window W opens through a custodian the Station kept stale, with the owner's approval. Old copies can't be opened only beyond W. W = 7 days (owner decision, 2026-12-14). The owner accepts the residual: within 7 days of a disk image, through a custodian the Station kept stale, with the owner's approval. |
-| Revoked device | partial | Its pairing session is killed and `K` is rotated by Astation (the index key and scope keys belong to credentials, step 5, not implemented). **Not implemented:** its writes being rejected by every device (signed writes and the revocation list, step 3). It keeps what it already read. Every value in its scopes is listed for rotation at the provider. |
+| Copied disk, VM snapshot or backup of a box | protected but for the residual within W | The device keys are sealed (`device_keys.sealed`) by a storage key that only the host's custodians hold, each a copy kept at the Station and sealed to it ("Unlock custody (#234)"). The storage key changes at every unlock, and a custodian releases a copy older than W = 7 days only through a separate confirmation. The owner accepts the residual: within 7 days of a disk image, through a custodian the Station kept stale, with the owner's approval. What automatic unlock adds is in [credentials.md](credentials.md), "Unlock". |
+| Removed device | partial | A manager removes it from the device list: the Station then serves it nothing, and the managers rotate `K` and the credential keys it held. **Not implemented:** its earlier writes being rejected by every device (signed writes and the revocation list, step 3). It keeps what it already read. Every value in its scopes is listed for rotation at the provider. |
 | Root or malware on a granted device | exposed | Out of scope. Limited to what that device was granted. |
-| A compromised current manager (credentials; not implemented) | exposed until it is removed | Any current P-256 manager signs credential statements (owner decision 2026-12-13), so hosts accept what it signs: it can replace a scope's entries with values of its choosing and set a scope's `ANTHROPIC_BASE_URL` to its own server, which then receives the provider credential of every `credentials`-mode session that resolves to that scope. A host refuses its statements once the host's committed device-list head includes its removal or demotion. Then rotate every credential it could reach. This is the trust a manager already holds: it can add devices (account-trust.md §3.5). |
+| A compromised current manager | exposed until it is removed | Any current P-256 manager signs credential statements (owner decision 2026-12-13), so hosts accept what it signs: it can replace a scope's entries with values of its choosing and set a scope's `ANTHROPIC_BASE_URL` to its own server, which then receives the provider credential of every `credentials`-mode session that resolves to that scope. A host refuses its statements once the host's committed device-list head includes its removal or demotion. Then rotate every credential it could reach. This is the trust a manager already holds: it can add devices (account-trust.md §3.5). |
 | Stolen Mac | protected | Keys are in the Keychain and Secure Enclave behind Touch ID. Restore on a new Mac from the recovery kit. |
 | Stolen recovery kit + control of the relay | delayed and visible | A recovery enrollment takes effect only 24 hours after each host first sees it (on the host's clock), every host lists it in its `welcome` and shows it locally, and any manager device can veto it from any host. |
-| Plain text from before encryption was turned on | exposed in old backups | The relay purges it, but database backups taken earlier still contain it. |
 
 ## Decisions
 
 | Topic | Decision |
 |---|---|
-| Memory encryption | Optional, off by default, switched in Astation. Mode changes are signed by Astation; atem never moves toward plain text without one. Turning off goes through `disabling`. **Planned (owner decision 2026-11-08), not implemented:** the only mode: no `off`, no `disabling`; new accounts start on, accounts still off are migrated, the relay refuses plain text, Astation's switch becomes a status display. |
-| Injection into agents | **Planned (owner decision 2026-11-08), not implemented:** a transition measure until `off` is removed: relay-synced memory facts and skills reach agents (managed blocks, skill directories) only while the signed mode is `on`. Sync, search and list work in every mode. |
+| Memory encryption | Always on. The migration state of a key change is signed by a manager ("K rotation v2 (#234)"). |
+| Injection into agents | Only what the host opened under a key it holds, and its own facts, reach agents. |
 | Rollback and forgery of memory and skills | **Planned (owner decision 2026-11-08), not implemented:** signed writes (build step 3) and an anti-rollback check on pulled rows, together. |
-| Performance | Owner decision 2026-11-08: a requirement with budgets, set from measurements; a change that breaks one doesn't ship. Built: the fixes F1, F2, F3, F6, F7 and F8 (F8 released together with the Station's skill file transport, Astation PR #76); F4 and F5 are not approved. See "Performance". |
+| Performance | A requirement with budgets, set from measurements; a change that breaks one doesn't ship. See "Performance". |
 | Credentials encryption | Always on. |
 | Offline credential reads | Grants per device. A device decrypts on its own while Astation is offline; a read still needs the Station, which serves the statements and rows. |
 | Credential grant granularity | Per scope: `global`, a host, a project or a repo (`credentials.md` "Scopes and keys"). |
-| Who writes credentials | A manager's Astation app, with the owner's biometric confirmation for every create, update, delete, grant and revoke. Which manager signs (owner decision 2026-12-13, question 2 in "Credentials: open questions (#236)"): any current manager by the device list, whose P-256 `auth_key` holds `manage` at the host's committed head (#234's custodian rule). A single custodian per account is only an operating rule the Station enforces (Astation's proposal for v1). |
-| Who writes memory | Any verified device. Every write is signed by that device's signing key, certified by Astation. |
+| Who writes credentials | A manager's Astation app, with the owner's confirmation (credentials.md says which writes need none). Any current manager by the device list signs, whose P-256 `auth_key` holds `manage` at the host's committed head. |
+| Who writes memory | Any verified device. **Not implemented:** a signature by that device on every write. |
 | Signing key | Secure Enclave P-256 (or the platform keystore on phones). Each signature needs the owner's confirmation in Astation (Touch ID or Face ID, with the device password as fallback). Astation enforces it; the Secure Enclave key is bound to the device and can't be exported, but has no biometric flag of its own (Astation's wording, agreed on #236, comment 7671136081: adding the flag would mean new keys on every manager and a device-list change for each). |
-| Device verification | Required once per device, before any sync: commit-then-reveal safety code, confirmed on **both** sides (`atem pair` asks `codes match? [y/N]`, Astation asks for Touch ID). |
+| Device verification | Required once per device, before any sync: commit-then-reveal safety code, confirmed on **both** sides (`atem pair` asks for `y` or `n`, Astation asks for Touch ID). |
 | One rule for every key | No key of any kind (`K`, scope keys, index key, storage key) goes to an unverified device. Every grant is signed. |
-| Keys on disk (atem) | The device keys are sealed (`device_keys.sealed`) by a storage key held only by Astation, rotated at every unlock. No passphrase. (Superseded since the cutover, plan row 13: the storage key is held by the device list's custodians, "Unlock custody (#234)".) |
-| Unlock after reboot | Touch ID ("Unlock policy"). Unlock requests are signed by a per-device unlock-auth key. |
+| Keys on disk (atem) | The device keys are sealed (`device_keys.sealed`) by a storage key held by the device list's custodians, rotated at every unlock ("Unlock custody (#234)"). No passphrase. |
+| Unlock after reboot | A custodian releases the storage key: a person approves, or automatic unlock (credentials.md, "Unlock"). Unlock requests are signed by a per-device unlock-auth key. |
 | Device key | atem's own X25519 key, generated fresh at verification, never the system SSH keys. |
 | Credential names | `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`. Spelling kept for display; unique and looked up case-insensitively. |
 | Forked repos | A fork is a separate repo, with a repo scope of its own. |
@@ -168,17 +101,10 @@ relay's part (new accounts on, plain writes refused) stays planned
 | Recovery | One kit, one secret `R`, Astation's account recovery. A recovery enrollment waits **24 hours** on each host's clock unless a manager approves or vetoes it; the kit is replaceable (`set_recovery_key`). The kit holds `K` only: never storage keys (owner decision 2026-12-12) and, for v1, never credential scope or index keys (owner decision 2026-12-13, #236 question 3). See "Recovery kit". |
 | `atem cred add` | Optional, not required for v1. |
 
-**Not implemented:** the decisions on device-signed memory writes, on
-credentials (their encryption, offline reads, grants, writers, names, fetch
-log and `atem cred add`); see the status line.
-
 ## Keys
 
-Astation is the root of trust and holds every shared key. Astation never
-shows memories, skills or vault notes (**Planned (owner decision 2026-11-08), not implemented:** except the review list
-for held content, see "Quarantine of relay-sourced content at the migration");
-it stores keys and hands them to
-verified devices. Credentials get keys of their own, separate from `K`, so
+Astation is the root of trust: its managers' apps hold every shared key and hand
+them to verified devices. Credentials have keys of their own, separate from `K`, so
 holding `K` never opens a credential.
 
 | Key | Type | Purpose | Held by |
@@ -191,7 +117,7 @@ holding `K` never opens a credential.
 | Device key | X25519, generated on the device | Opens keys sealed to this device | The device only, inside `device_keys.sealed` |
 | Device signing key | Ed25519, generated on the device | Signs this device's memory, skill and vault writes and its storage-key rotations | The device only, inside `device_keys.sealed`; public half certified by Astation |
 | Unlock-auth key | Ed25519, generated on the device | Signs unlock requests while the device key is still locked | The device, **unsealed** on disk (0600); public half pinned by Astation |
-| Storage key | 256-bit random, one per device, replaced at every unlock | Seals `device_keys.sealed` on disk | Every custodian (a current P-256 manager), sealed to it through the Station ("Unlock custody (#234)"; the home Astation's Keychain only, until the cutover, plan row 13); agent memory while unlocked |
+| Storage key | 256-bit random, one per device, replaced at every unlock | Seals `device_keys.sealed` on disk | Every custodian (a current P-256 manager), sealed to it through the Station ("Unlock custody (#234)"); agent memory while unlocked |
 | Recovery secret `R` | 256-bit random | Root of recovery. See "Recovery kit" | The recovery kit only |
 
 Scope keys and the index key on Atem's side (credentials, build step 5):
@@ -199,13 +125,11 @@ their derivations, the grants that carry them and the statements are built
 in the shared core (`atem_client::credentials`); the cred agent opens them
 from the grants a read carries and keeps them in memory only
 (`src/memory/cred_keys.rs`, "Credentials: open questions (#236)", question
-6). **Not implemented:** the Station calls that bring the grants (the API's
-wire isn't agreed). The device signing key exists but signs storage-key rotations and migration
+6). The device signing key exists but signs storage-key rotations and migration
 completions only, not memory, skill or vault
 writes (build step 3).
 
-How `K` is used (as built; the subkey separation an earlier draft of
-this design described was never implemented):
+How `K` is used:
 
 ```
 e1. field = XChaCha20-Poly1305 under K itself            # memory, skills, vault
@@ -216,7 +140,7 @@ I_scope   = HKDF-SHA256(index_key, info = "atem-idx-scope-v1")   # (built in the
 ```
 
 `K` thus keys both an AEAD and an HMAC (different primitives, no known
-interaction; finding 13 below). Changing either to a derived subkey would
+interaction). Changing either to a derived subkey would
 change every stored `e1.` ciphertext and `h1.` hash (relay rows, repo
 names) and needs a migration. The one definition of the
 `h1.` repo hash is `atem_client::repo`
@@ -373,7 +297,7 @@ for two key sets that produce the same short code: it gets one guess with a
    `code = base32(SHA-256(enc("atem-safety-code-v2", device_pub, device_sign_pub, unlock_auth_pub, host_channel_pub, astation_sign_pub, astation_enc_pub, recovery_sign_pub, genesis_hash, nonce_a, nonce_s)))[:12]` (r9, §R9.2),
    shown as `7F3A-91C2-4D0B`.
 5. **Both sides confirm.** `atem pair` prints the code and asks
-   `codes match? [y/N]`. Astation's dialog shows the same code and the
+   `Does the code on your Astation device match? Type y or n:`. Astation's dialog shows the same code and the
    device name; you confirm with Touch ID. Either side answering no aborts
    and discards everything. (Which credential projects a host gets is
    ticked afterwards, in the custodian's Devices sheet, and its grants come
@@ -443,7 +367,7 @@ sequenceDiagram
   R->>S: reveal
   S->>S: check reveal matches C
   Note over A,S: both compute the code over the whole transcript
-  A-->>U: atem pair shows 7F3A-91C2-4D0B, asks codes match? [y/N]
+  A-->>U: atem pair shows 7F3A-91C2-4D0B, asks if the codes match (y or n)
   S-->>U: dialog shows 7F3A-91C2-4D0B
   U->>A: y
   U->>S: Touch ID
@@ -463,14 +387,7 @@ An unverified device syncs nothing ("This device isn't verified. Run `atem
 pair` first.").
 
 If a device key changes (reinstall, deleted files), Astation refuses grants
-until you verify again. Devices that received `K` under the earlier
-trust-on-first-use flow get nothing new until they verify, and their writes
-are dropped by verified devices because they have no certified signing key.
-`K` is rotated once verification ships (see "Migration").
-
-The #36 fingerprint (`SHA-256(device_pub)` cut to 8 bytes, covering only
-the device key, computed without commitments) has been replaced by the
-safety code.
+until you verify again.
 
 ### Sealing a key to a device
 
@@ -949,10 +866,6 @@ macOS login keychain is locked in SSH sessions, and most atems run over SSH.
     replaced or deleted before the `K` reaches the current file. Only the current kid is
     asked for again (K rotation v2: the runtime's `key_needed` hint; v1 sent `keyRequest`); previous keys held only there may not
     be re-grantable.
-  - A step-2a binary refuses a v2 `device_keys.sealed` (see above). To
-    downgrade after a `K` was installed, wait for a fresh grant. (Since
-    unlock custody's cutover there is no downgrade: Atem and Astation
-    update together.)
   - A cred agent left running across the upgrade speaks protocol v1; the
     new atem tells you to stop it. After the upgrade a verified device needs
     `atem cred unlock` once (protocol v2 agent starts locked) before sync
@@ -1003,8 +916,6 @@ Policy:
   saw, and when it last unlocked. An unexpected prompt is the alarm. The
   choices are Approve, Deny, and Deny and revoke.
 - **Automatic unlock** is [credentials.md](credentials.md)'s, "Unlock".
-  **Not implemented** on the host: it doesn't ask by itself yet, so a person
-  answers every unlock.
 - **The host's lock state** is [credentials.md](credentials.md)'s, "Lock
   states". The cred agent keeps for whom its keys are open and since when;
   `cred/host_lock.json` keeps what of a lock outlives a restart: the newest
@@ -3460,13 +3371,7 @@ them. Removed with the host's side (#234 PR B). With them went the
 seals (with no key or no counting state its sealed writes queue), and an
 unverified device syncs nothing. The v1 fields `epoch_floor`,
 `account_state` and `account_epoch` of `cred/state.json` are no longer
-read or written. **Downgrade** (review 1 of PR B, M5): every build before
-K rotation v2 requires `epoch_floor` and `account_epoch`, so once this build
-rewrote `cred/state.json` no earlier CLI, runtime or cred agent reads it
-(every trust read fails, custody's included), and an older unlocked agent
-left running after the upgrade fails closed until `atem cred lock`. There is
-no downgrade path: an earlier build needs `cred/` moved aside and the host
-paired again.
+read or written.
 
 ### Atem's readings and open questions
 
@@ -3605,54 +3510,6 @@ gone for good. That's the point of the design.
 
 ## Memory, skills and vault notes
 
-### The Astation setting
-
-Settings → **End-to-End Encryption** (off by default): **Turn On…**,
-**Turn Off…**, **Rotate Key…**, **Show Recovery Key…** and **Restore
-Encryption Key…**; the status line shows the mode and the key id (e.g. "On
-since … — key <kid>", or "Turning on — N plaintext, N encrypted…" while
-migrating).
-
-**Planned (owner decision 2026-11-08), not implemented:** the setting becomes a
-status display (mode, key id, migration progress, the Recovery Kit). There is
-no Turn On or Turn Off, and "Turning it off" below goes ("Encryption becomes
-the only mode").
-
-**Turning it on:**
-1. Astation creates `K` (if needed) and asks for Touch ID or the Mac
-   password.
-2. It requires saving the recovery kit (see above).
-3. It signs `atem-account-state-v1 { mode: enabling, kid, epoch+1 }` and
-   sends it to the relay (`relayEncryption`) and to every atem
-   (`encryptionMode` now carries the signed statement). The relay stores the
-   mode per account. (K rotation v2: a manager commits a `k_backup` and
-   signs `atem-account-state-v2` `enabling`; hosts take it over their
-   channels, "K rotation v2 (#234)".)
-4. A verified device without `K` sends `keyRequest` and receives a signed
-   `keyGrant`. After a verified device has migrated and verified all shared
-   stores, Astation durably accepts its signed completion and signs `on`.
-   Completion does not require every Atem process to be online. (K
-   rotation v2: the host hints `key_needed`, a manager's `key_put` brings
-   the grant, and the migration report in `key_info` replaces the signed
-   completion.)
-
-**While it's on**, atem refuses to upload plain text and **rejects any
-downloaded field that isn't encrypted** (`e1.`/`h1.`), so the relay can't
-inject plain-text memory into the managed blocks that agents read. The
-relay also refuses plain-text uploads, so an old atem gets a clear error
-("this account requires encryption; update atem").
-
-**Turning it off** (v1; K rotation v2 has no `disabling` and no `off`
-state, and a verified host never goes back to plain text; confirmation and
-Touch ID required; it warns that the data becomes readable on the server
-again):
-1. Astation signs `disabling` (the Secure Enclave signature needs Touch ID).
-   atem acts only on a signed statement with a higher epoch than the one it
-   holds; an unsigned or older mode message is ignored.
-2. Each atem holding `K` pulls, decrypts and re-uploads plain text. The
-   relay deletes the ciphertext rows.
-3. When no ciphertext remains, Astation signs `off`, and atems delete `K`.
-
 ### Injection into agents
 
 **One mode (K rotation v2, built, #234 PR B; owner, 2026-12-21).** What an
@@ -3733,17 +3590,6 @@ the host holds (threat model).
 - With no key yet, atem queues changes locally instead of sending plain
   text.
 
-### Moving existing data over
-
-On first sync with `enabling`, atem pushes encrypted copies (unsigned until
-build step 3) of every memory and skill it has (in chunks) and asks the relay to purge the
-plain-text versions, including skill history and old vault entry versions.
-This is the one place the append-only history rule bends. Database backups
-taken before the purge still hold the plain text; the purge can't reach
-them. **Planned (owner decision 2026-11-08), not implemented:** a device pushes only the rows it wrote
-itself; content it only pulled from the relay is held back from agents (see
-"Quarantine of relay-sourced content at the migration").
-
 ### Rotation
 
 K rotation v2 ("K rotation v2 (#234)"; built in the shared core and on
@@ -3800,9 +3646,7 @@ signed final state is useful delivery assurance, not an authorization rule.
    start pending modes, but cannot bypass completion to create final modes.
 2. **Migrate and verify.** An unlocked, verified Atem rewrites memories,
    skill versions, vault summaries and all vault entry versions, then reads
-   them back. **Planned (owner decision 2026-11-08), not implemented:** a device rewrites only the rows it
-   authored; held rows are counted apart, not as remaining ("Quarantine of
-   relay-sourced content at the migration"). Enabling/rotation requires every nonempty protected field to
+   them back. Enabling/rotation requires every nonempty protected field to
    use the approved kid and every ciphertext to authenticate under `K`.
    Disabling requires no encrypted/keyed protected fields to remain. A
    failed, incomplete or interrupted pass sends no completion. Writes and
@@ -3846,12 +3690,8 @@ signed final state is useful delivery assurance, not an authorization rule.
    A POST of rows prepared by an earlier request (a vault's calls after its
    first included) first confirms that the cred agent is still unlocked
    under the counting kid (a `status`, not a `Crypt` request), so a lock or
-   a new kid stops the migration within one POST. While disabling, the rows
-   prepared ahead are opened plain text: up to one group (about four
-   requests' worth, some 4,096 rows or 8 MiB) of rewrite bodies is held,
-   unwiped, ahead of its POSTs, against one 64-row POST before. They are
-   written to the relay as plain text anyway, and disabling goes away once
-   encryption is the only mode. The read-back checks each page while the
+   a new kid stops the migration within one POST.
+   The read-back checks each page while the
    next one is fetched, and the first failure ends the pass.
 3. **Authenticate before dispatch.** K rotation v2 replaced this step
    ("K rotation v2 (#234)", "The migration report"; built, #234 PR B): the
@@ -3930,123 +3770,7 @@ state. All failure paths retain enough durable state for safe recovery.
   search, a web view, server-side ranking. None exist today.
 - The relay operator can no longer debug content problems by looking at
   rows.
-- Every device must be verified before it syncs memory, even with
-  encryption off.
-
-## Encryption becomes the only mode (planned)
-
-**On the host, since K rotation v2 (#234 PR B; owner, 2026-12-21):** a
-verified host never reads plain text. There is no plaintext migration: a
-migration only moves rows from an older key to the current one, and the
-rows an account kept in plain text from before encryption are not read
-(skipped, never applied or sealed, [R-18]); step 2's forced migration of
-plain rows and its quarantine below are dropped for the host. A device
-that isn't verified syncs nothing ("Injection into agents"). What
-stays planned is Astation's and the relay's (new accounts on, plain writes
-refused).
-
-**Planned (owner decision 2026-11-08), not implemented:** encryption of memory, skills and
-vault notes stops being optional. Tracked in Atem issue #130. It needs
-Astation's agreement: Astation owns the encryption switch, the relay and
-onboarding.
-
-**Before K rotation v2.** Encryption was an account option, off by
-default, switched in Astation, and Atem handled four signed modes (v1).
-With `off` the relay stored memory facts, skills and vault notes as plain
-text, and memory and skills reached every paired machine's agents as
-instructions (`sync::apply_all`), so a relay operator could alter what
-agents were told. On the host that is closed now: plain text is never
-applied, and an unverified device syncs nothing ("Injection into
-agents").
-
-**Planned sequence** (every step needs Astation):
-
-1. **New accounts start with encryption on.** Onboarding creates `K` and
-   grants it at the first verification, and the Recovery Kit is hard to skip
-   (without it `K` cannot be restored).
-2. **Accounts still off get a notice, then a forced migration** to `on`: the
-   existing signed `enabling` migration with its verified completion
-   ("Migration completion lifecycle"), run for every such account. Each device
-   re-pushes only what it wrote itself, and content that only came from the
-   relay is held back from agents ("Quarantine of relay-sourced content at the
-   migration"). It is tested live, end to end, before it runs on any account.
-   The timeline is Astation's.
-3. **The relay refuses plain-text writes** for every account. Then `off` and
-   `disabling` are removed: from the signed account state (a state with either
-   mode is refused as invalid) and from this design ("Turning it off", the
-   `disabling` migration). `enabling`
-   stays only as the migration state of a key change (rotation). Astation's settings switch becomes a status display (mode, key id,
-   migration progress, the Recovery Kit) with no Turn Off.
-4. **Alongside:** signed writes (build step 3), which carry the per-row author
-   and ship before step 2's migration runs, and the anti-rollback check
-   ("Anti-rollback check on pulled rows"); together they close what `on` still
-   leaves to a hostile relay.
-5. **During the transition** the injection gate applies to accounts not yet
-   on. It goes with the `off` mode.
-
-Removed with it: the plain-text code paths, the migration kept for the off
-direction, the gate, and the text elsewhere that says encryption is optional.
-Performance is a requirement of this change ("Performance").
-
-### Quarantine of relay-sourced content at the migration (planned)
-
-**Dropped for the host (owner, 2026-12-21):** a verified host never reads
-plain text, so there is nothing to quarantine on it ([R-18]).
-
-**Planned (owner decision 2026-11-08), not implemented:** at the forced migration, content that only came
-from the relay is held back from agents.
-
-Today "Moving existing data over" re-pushes every memory and skill a device
-holds, encrypted. A row the relay planted while the account was off sits in
-`knowledge.db` like any other (the store records no author: `source_machine` is
-a string the writer or the relay supplies), so the migration would encrypt it,
-it would look genuine, and the injection rule would put it in front of agents.
-
-Planned:
-
-- **Each device re-pushes only what it wrote itself.** The migration rewrites,
-  signs and pushes only the rows whose recorded author is this device. A row
-  the device only ever pulled from the relay while the account was off is not
-  re-pushed.
-- **Such content is held back from agents.** A held row is never injected into
-  an instruction block or a skill directory, and never used as context for an
-  agent (message or task context).
-- **It stays held** until its author device republishes it, or the owner
-  approves it in an Astation review list. Republishing is a signed write by the
-  recorded author for the same record, from a verified, unrevoked device.
-  Approving is a statement Astation signs under its pinned key, naming the
-  row's id and state hash; a device releases a row only on a verifiable
-  approval, never on the relay's word.
-- **Held content stays visible to explicit reads** (`memory list`,
-  `memory search`, `skill list`), each item marked "held: from the relay before
-  encryption; approve in Astation or republish". `atem status` counts
-  them.
-- **Per-row author tracking comes first.** Every row carries its authoring
-  device's id (the verified `device_id`), written locally when the row is
-  created and carried encrypted and inside the signed write
-  (`atem-mem-write-v1`), so the relay can neither set nor change it. It is added
-  before the migration ships, which means signed writes (build step 3) ship
-  before the forced migration. A row with no recorded author is treated as
-  relay-sourced and held. That is every row written before author tracking
-  ships, and every plain-text row pulled while the account was off. For such a
-  row there is no author device to republish it, so only the Astation review
-  releases it.
-- **After the migration** no plain text exists: a pulled row is accepted only
-  with a verified signed author, and the injection rule is "not held". The
-  transition gate ends with `off`.
-
-To settle with Astation, as part of the same agreement:
-
-- The review list shows memory content to the owner for approval, which "Keys"
-  says Astation never does; Astation would decrypt it like a verified device.
-- At the first migration the list holds every row an account had, so it must
-  support bulk approval (all, per device, per project).
-- Once the relay's plain-text copies are purged, a held row exists only in the
-  local stores that pulled it. Those devices report their held rows to Astation
-  (encrypted to it and device-signed)
-  rather than re-pushing them.
-- The signed migration completion does not count held rows as "remaining": it
-  reports their number separately.
+- Every device must be verified before it syncs memory.
 
 ### Anti-rollback check on pulled rows (planned)
 
@@ -4094,8 +3818,7 @@ Planned:
 
 ## Performance
 
-**Owner decision 2026-11-08:** the owner requires good performance. Once
-encryption is the only mode, the encrypted path is the path every sync, vault
+The encrypted path is the path every sync, vault
 read and write, migration and cold command takes, and it must be fast enough
 that nobody has a reason to want plain text back. The budgets below were
 proposed from measurements of the encrypted path on `main` (b56dcd4); a budget
@@ -4316,7 +4039,7 @@ device, any process running as your user can read every scope that device was
 granted. To keep two projects apart, give them separate devices: another
 box, VM or OS user. Each OS user has its own device keys.
 
-### Names and values (not implemented)
+### Names and values
 
 A credential is one name → value pair in a scope. Values are opaque text,
 1 to 65,536 bytes of UTF-8 with no NUL, so PEM keys and JSON service-account
@@ -4328,7 +4051,7 @@ under the label `atem-cred-name-v1` ("Credentials formats (build step 5)";
 it replaces two texts here that disagreed, #236). Two names that differ only
 in case can't exist.
 
-### Writing (any current P-256 manager's app) (not implemented)
+### Writing (any current P-256 manager's app)
 
 ```mermaid
 sequenceDiagram
@@ -5449,7 +5172,7 @@ directory pin `(scope_hmac, manifest counter)` pairs instead?
   a re-signed, re-committed directory at every verification, and a fresh
   device with no manifest floor; (b) trust the first directory seen: a
   relay could serve a fresh device a stale one, hiding a scope made
-  since (the global fallback that review finding 6 closed); (c) Astation's
+  since; (c) Astation's
   pairs, with the first floor from the grants.
 - Answer: (c), with each pin exact (#236 review I2): the directory pins
   each scope's manifest by its counter, the SHA-256 of its statement and
@@ -6262,48 +5985,6 @@ that yields `ikm_e`. The signatures are RFC 6979, so the `p256` crate
 reproduces them byte for byte; CryptoKit's are randomized, so Swift checks
 that they verify.
 
-## Migration
-
-- **Device keys.** Verification generates a **fresh** device key, device
-  signing key and unlock-auth key. The old plain `device_key` is deleted,
-  but old backups still contain it, which is why it's never reused.
-- **`K` from the earlier flow** may have come from a relay that swapped the
-  device key, so once verification ships Astation rotates `K` for every
-  account that has it, granting the new `K` only to verified devices.
-- **Recovery kit.** Turning on memory encryption or credentials creates `R`
-  and asks you to save the new kit. The separate recovery key from the
-  earlier version of this design is not built; `R` replaces it.
-
-## Review findings (2026-10-09)
-
-An independent security review found these problems in the earlier draft
-and in the shipped #36 code; the design above includes every fix.
-
-| # | Severity | Problem | Fix (section) |
-|---|---|---|---|
-| 1 | critical | Unsigned `encryptionMode`: a relay could switch an account to `disabling`/`off` and get every atem to re-upload plain text; a new device assumed `off` | Signed account state with epochs; verification before any sync ("The Astation setting", "Verification") |
-| 2 | critical | 60-bit safety code over relay-supplied keys: about 2³⁰ work per side finds two key sets with the same code | Commit-then-reveal ("Verification") |
-| 3 | high | atem pinned keys before the user compared codes | `codes match? [y/N]` plus signed device certificate; pending pins fail closed |
-| 4 | high | `K`, index and storage-key handoffs unauthenticated; any party can seal to a public device key | Signed grants, RFC 9180 HPKE, Astation encryption key in the safety code ("Sealing a key to a device") |
-| 5 | high | Plain-text pass-through in `on` mode (`decrypt_memory`); associated data didn't bind project, validity or entry number | Reject plain text while on; bind metadata; device-signed writes ("What gets encrypted") |
-| 6 | high | Relay could force global fallback, pair an old row with a new manifest, or serve a stale first manifest | Signed scope directory, row-in-manifest check, epoch floor from the device certificate ("Reading"); refined for #236: the directory pins each manifest exactly (counter, hash, kid) and the first floor comes from the credential grants |
-| 7 | high | Relay could swap the unlock request's key and steal the storage key forever | Unlock-auth key, reply bound to the request, storage key rotated at every unlock ("Unlock policy") |
-| 8 | high | Migration sealed a device key already in old backups and kept a possibly relay-supplied `K` | Fresh device keys at verification, `K` rotation ("Migration") |
-| 9 | medium-high | Recovery rotation unbound and replayable; old kit valid forever | Labelled statement with chain checks, 72-hour delay with veto, new `R` per recovery; superseded by r9: a 24-hour host-clock wait with manager approve/veto and a replaceable kit ("Recovery kit") |
-| 10 | medium | Backup blob lacked pins and revocations and could be rolled back | Versioned blob with pins and revocations; atems report the highest version |
-| 11 | medium | Clone detected only at the real box's next reboot | An automatic unlock's conditions (credentials.md, "Unlock"); otherwise a person confirms the unlock ("Unlock policy") |
-| 12 | medium | Revocation left `K`, index key and pairing session | Revocation kills the session and rotates all three ("Revoking a device") |
-| 13 | low | Ambiguous concatenation, `K` reused for AEAD and HMAC, unauthenticated display names, unspecified signature encoding | Length-prefixed encoding, bound display name, low-S `r ‖ s` ("Formats"); HKDF subkeys for the index key and the migration proof only: `K` itself still keys both `e1.` and `h1.` (not changed: it would re-key every stored value) |
-| 14 | low | Pre-encryption plain text survives in old database backups | Stated in the threat model and "Moving existing data over" |
-
-Findings 1, 4 and 5 affect code already shipped in #36. At the review
-(2026-10-09) no account was encrypted in practice, because Astation's key
-manager wasn't built; they had to be fixed before it shipped (build step 0),
-and were, except finding 5's metadata binding and device-signed writes.
-**Not implemented:** the fixes that belong to later build steps: finding 5's
-metadata binding and device-signed writes (step 3), 6 (credentials, step 5)
-and 11 (automatic unlock, step 7).
-
 ## Wire messages (build steps 0–1)
 
 All are `{"type": …, "data": {…}}` on the existing Astation WebSocket;
@@ -6733,51 +6414,18 @@ encryption key (32 × `66`) and verifies the device signature.
 | `atem-storage-rotate-v1` | `000000166174656d2d73746f726167652d726f746174652d763100000006616363742d31000000056465762d3100000008306131623263336400000008346535663661376200000020db1a3c8e614277746e1e437077664041860372fbfbf80a0cb7ee930f98608e17` |
 | rotate signature (device signing key) | `35d7a8f51c36b1d70bc699360556c47293c47100fd3c3fd96e84fd128557ab505d26834de38235b194ddef76883b2cfc5b882b7e4e3b0b7872f7d5e2c998d800` |
 
-## Where the work lands
+## Build steps
 
-| Component | Work |
+This document and the code's comments name parts of the design by the step they were
+built in:
+
+| Step | What |
 |---|---|
-| atem | Signed account state and plain-text rejection (fixes to #36); cred agent (socket, `SO_PEERCRED`, `mlock`, `zeroize`); fresh device, device signing and unlock-auth keys; `device_keys.sealed` with storage-key rotation (built, step 2a); commit-then-reveal safety code and `[y/N]` in `atem pair`; HPKE grants with signature checks; device-signed memory writes and verification; `atem cred` commands; the shared core `atem_client::credentials` with UniFFI exports (encode, parse and verify the credential statements, `I_name`, `I_scope` and the hmacs, `c1.` seal and open; #236); scope directory, manifest and floor checks; the `credentials` launch mode's `resolve_anthropic`; `cred/state.json`; rotation delay and veto handling |
-| Astation | Secure Enclave signing key and encryption key; signed account state, device certificates, grants, directory, revocations; key manager for `K`; scope, index and storage keys; Credentials and Devices tabs; verification dialog; unlock prompts; recovery secret `R` in the kit, `atem-k-backup-v2` sealed to the kit's public key, recovery with a 24-hour host-clock wait and manager approve/veto, kit replacement |
-| Relay | Store and serve signed statements; per-account plain-text refusal; `credentials`, `cred_manifests`, `cred_directory`, `cred_grants`, `cred_devices`, `cred_fetch_log`; credential writes from a current P-256 manager only; grant-scoped reads (manifests only for scopes granted at their current kid; manifest-only and display-name-only reads, logged as no value fetch); device signatures on memory rows |
-
-At the time (2026-10-09) the Astation `feat/recovery-kit` branch had no e2e
-key handling (`keyGrant`, `encryptionMode`); it has since been built.
-
-Suggested build order:
-0. Fix #36 on atem before Astation's key manager ships: ignore unsigned
-   mode messages, reject plain text while on, stop treating a missing mode
-   as `off` for upload.
-1. Verification: fresh keys, commit-then-reveal safety code, signed device
-   certificate, signed account state, HPKE signed grants (`K` first).
-2. Sealed device keys, cred agent, signed unlock with storage-key rotation,
-   Touch ID unlock. Split: 2a (built on atem) seals the device keys and
-   opens grants in the agent; 2b (built on atem) moves `K` behind the
-   agent. Since unlock custody's cutover (built, plan row 13) the storage
-   key is held by the device list's custodians, not the home Astation, and
-   v1's escrow is retired ("Unlock custody (#234)").
-3. **Not implemented:** Device-signed memory writes, bound associated data,
-   revocation list, `K` subkeys. (Rotating `K` works: the agent keeps the
-   previous keys, see "Rotation".) **Planned (owner decision 2026-11-08), not implemented:** required, together with the
-   anti-rollback check on pulled rows ("Anti-rollback check on pulled rows").
-4. Recovery secret `R`, versioned backup blob, Secure Enclave signing key,
-   rotation with delay and veto. Built as r9's Recovery Kit (Atem v0.8.0):
-   `atem-k-backup-v2`, `recovery_add` with the 24-hour wait and approve/veto,
-   `set_recovery_key`; the signing-key rotation was withdrawn.
-5. Built: the formats and vectors of #236 ("Credentials formats (build
-   step 5)") in the shared core `atem_client::credentials`, with UniFFI and
-   WASM exports; the host's read path (`src/creds/`: the cred agent's ops,
-   the floor, `atem cred get/list` with their exit codes,
-   `resolve_anthropic`, `resolve_openai`), run against the vectors' reads,
-   `cred_get`, `resolve_anthropic` and `resolve_openai` cases; its Station
-   calls over HTTP; the `credentials` launch mode (#236 item 5), for Codex
-   too (owner decision 2026-12-20, #236 7903606597). **Not implemented:** relay
-   tables (Astation's).
-6. Astation Credentials and Devices tabs (Astation's; its Credentials editor
-   today is a local Keychain store, see `docs/credentials.md`).
-7. Automatic unlock ("Unlock policy"): the custodian's part is built in the shared core; **not implemented** on the host.
-8. **Not implemented:** `atem cred add` (optional).
-9. **Planned (owner decision 2026-11-08), not implemented:** encryption as the only mode (forced migration of
-   accounts still off, plain text refused by the relay, `off` and `disabling`
-   removed) and the performance budgets ("Encryption becomes the only mode",
-   "Performance").
+| 0, 1 | Verification: fresh keys, the safety code, the signed device certificate, signed grants |
+| 2a, 2b | Sealed device keys and the cred agent; `K` behind it |
+| 3 (not implemented) | Device-signed memory writes, bound associated data, the revocation list |
+| 4 | The Recovery Kit |
+| 5 | Credentials: the formats, the host's reads, the `credentials` launch mode |
+| 6 | Astation's Credentials and Devices pages (Astation's) |
+| 7 | Automatic unlock |
+| 8 (not implemented) | `atem cred add` |
