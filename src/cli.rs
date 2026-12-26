@@ -109,7 +109,7 @@ pub enum Commands {
         #[command(subcommand)]
         agent_command: AgentCommands,
     },
-    /// Send tasks to agents by address: <project>/<host>[/<repo>][/<session>]
+    /// Send messages and tasks to agents by address: PROJECT[/HOST[/REPO[/SESSION]]]
     Message {
         #[command(subcommand)]
         command: MessageCommands,
