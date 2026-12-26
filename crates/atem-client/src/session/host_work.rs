@@ -1058,12 +1058,6 @@ impl Response {
                 item.id() == task.task_id && item.kind() == items::Kind::Task
             }
             (ResultBody::Item { item }, Request::Item(request)) => item.answers(request),
-            (
-                ResultBody::Activity(page),
-                Request::Item(items::Request::ActivityList {
-                    project_id, after, ..
-                }),
-            ) => page.follows(*after, project_id.as_deref()),
             _ => false,
         }
     }

@@ -410,12 +410,14 @@ the whole picture of an item. Station keeps nothing.
   last entry read, 0 at first; `project_id` limits it to one project.
 - Answer: `{"kind":"activity","entries":[…],"next":<seq>,"more":true|false}`,
   at most 64 entries in ascending `seq`; `next` is the next page's cursor.
+  Until a page comes with `more` false, the cursor is the last page's `next`,
+  never the `seq` of an `activity_changed`, which passes the pages not read.
 
 | Entry field | Rule |
 |---|---|
 | `seq` | The host's own sequence, 1, 2, …: each change of any entry takes the next number, and an entry carries that of its latest change, so a changed item shows again after the cursor |
 | `id`, `kind` | The item's |
-| `project_id` | The project the item is sent under, or, for one sent to a session itself or to `astation`, the project of its session as the host takes it. Absent for an item with no project |
+| `project_id` | The project the item is sent under, or, for one sent to a session itself or to `astation`, the project of its session as the host takes it. Absent for an item with no project, and for one whose session's project can't be told then: it is in the host's whole list only |
 | `from` | `{sender, session?}`: the sender as a principal (`host:<host_id>`, `member:<device_id>`, `service:<id>`, `browser:<grant_id>`), and the sending session's id when a session sent it |
 | `to` | `{host_id, sessions?}`: the target host and, on that host, the agents the item reached; or `{"astation": true}` |
 | `status`, `reason`, `n` | The newest this host has; `n` is 0 before the target's first receipt (Sent, Relayed, or a Cancelled this host recorded itself) |

@@ -13,8 +13,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::{
-    Item, Kind, MAX_AGENTS, Message, Reason, Status, built, check_state, number, object,
-    read_state, text,
+    Item, Kind, MAX_AGENTS, Message, Reason, Status, check_state, number, object, read_state, text,
 };
 use crate::canonical::MAX_SAFE_INTEGER;
 use crate::identity::atem_id_ok;
@@ -503,7 +502,8 @@ impl Entry {
     /// host recorded itself; every other status has `n` from 1. A task
     /// reached at most one agent, a message at most 32; only a message goes
     /// to the people in Astation. The two times are never compared: an
-    /// item's `created_at` is its sender's clock.
+    /// item's `created_at` is its sender's clock. A reason outside the table
+    /// ([`Reason::Unknown`]) is shown as it came: the target's, on a receipt.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         seq: u64,
@@ -518,7 +518,6 @@ impl Entry {
         created_at: u64,
         changed_at: u64,
     ) -> Result<Entry, &'static str> {
-        built(&reason)?;
         let entry = Entry {
             seq,
             id: id.to_owned(),

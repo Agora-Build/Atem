@@ -84,9 +84,16 @@ fn send(store: &Store, sent: &Sent, hosts: &[&str]) {
 
 /// `host`'s receipt of the item `id`: whether it was newer.
 fn receipt(store: &Store, id: &str, host: &str, status: Status, n: u64) -> bool {
+    received(
+        store,
+        host,
+        &Receipt::new(id, status, None, 5, n, None).unwrap(),
+    )
+}
+
+fn received(store: &Store, host: &str, receipt: &Receipt) -> bool {
     let tx = store.immediate().unwrap();
-    let receipt = Receipt::new(id, status, None, 5, n, None).unwrap();
-    let newer = collab::received(&tx, host, &receipt).unwrap();
+    let newer = collab::received(&tx, host, receipt).unwrap();
     tx.commit().unwrap();
     newer
 }
@@ -309,7 +316,8 @@ fn a_messages_agents_are_part_of_its_entry() {
     message.agent = None;
     let id = message.task.task_id.clone();
     store.enqueue(&message).unwrap();
-    let agents: Vec<WorkRecord> = ["ses-aaaaaaaaaaaa", "ses-bbbbbbbbbbbb"]
+    let (a, b, c) = ("ses-aaaaaaaaaaaa", "ses-bbbbbbbbbbbb", "ses-cccccccccccc");
+    let agents: Vec<WorkRecord> = [a, b, c]
         .iter()
         .map(|session| {
             let mut row = message.for_agent();
@@ -321,32 +329,37 @@ fn a_messages_agents_are_part_of_its_entry() {
         .collect();
     let of_message = vec![at(&id, ME)];
     let found = change(&store, |store| store.set_agents(&agents).unwrap());
-    assert_eq!(found, (2, of_message.clone()));
+    assert_eq!(found, (3, of_message.clone()));
     let reached = || match all(&store, None)[0].to() {
         EntryTo::Host { sessions, .. } => sessions.clone(),
         EntryTo::Astation => unreachable!(),
     };
-    assert_eq!(reached(), ["ses-aaaaaaaaaaaa", "ses-bbbbbbbbbbbb"]);
+    assert_eq!(reached(), [a, b, c]);
     let mut taking = agents[0].clone();
     taking.state.enter(Status::Consumed);
     let took = change(&store, |store| store.save_work(&mut taking).unwrap());
     assert_eq!(took, NOTHING);
-    let mut follow = |gone: bool| {
+    // As the agents have it, the processes of the sessions in `gone` ended.
+    let mut follow = |gone: &[&str]| {
         change(&store, |store| {
             let agents = store.agents_of(&id).unwrap();
-            store.follow_agents(&mut message, agents, |_| gone).unwrap();
+            store
+                .follow_agents(&mut message, agents, |a| gone.contains(&a.session_id()))
+                .unwrap();
         })
     };
-    assert_eq!(follow(false), (1, of_message.clone()));
-    assert_eq!(follow(false), NOTHING);
-    assert_eq!(
-        all(&store, None)[0].reason(),
-        Some(&Reason::TakenBy { k: 1, n: 2 })
-    );
-    // Consumed, and the agent that never took it goes with that.
-    assert_eq!(follow(true), (2, of_message));
+    let taken_by = |n| Some(Reason::TakenBy { k: 1, n });
+    assert_eq!(follow(&[]), (1, of_message.clone()));
+    assert_eq!(follow(&[]), NOTHING);
+    assert_eq!(all(&store, None)[0].reason(), taken_by(3).as_ref());
+    // One gone before it took the message is no longer one of them; the one
+    // that took it stays, gone or not.
+    assert_eq!(follow(&[a, b]), (2, of_message.clone()));
+    assert_eq!(all(&store, None)[0].reason(), taken_by(2).as_ref());
+    assert_eq!(reached(), [a, c]);
+    assert_eq!(follow(&[a, b, c]), (2, of_message));
     assert_eq!(all(&store, None)[0].status(), Status::Consumed);
-    assert_eq!(reached(), ["ses-aaaaaaaaaaaa"]);
+    assert_eq!(reached(), [a]);
 }
 
 /// A message sent to one session names it once, when it was found there, and
@@ -354,7 +367,7 @@ fn a_messages_agents_are_part_of_its_entry() {
 #[test]
 fn a_message_to_one_session_names_it_once() {
     let (_dir, store) = store();
-    let message = from_phone(Kind::Message);
+    let mut message = from_phone(Kind::Message);
     store.enqueue(&message).unwrap();
     let sessions = || match all(&store, None)[0].to() {
         EntryTo::Host { sessions, .. } => sessions.clone(),
@@ -365,13 +378,20 @@ fn a_message_to_one_session_names_it_once() {
     row.agent = message.agent.clone();
     store.set_agents(&[row]).unwrap();
     assert_eq!(sessions(), ["ses-aaaaaaaaaaaa"]);
-    let gone = change(&store, |store| store.drop_agents(&message).unwrap());
-    assert_eq!(gone, (1, vec![at(&message.task.task_id, ME)]));
+    let id = message.task.task_id.clone();
+    let gone = change(&store, |store| {
+        let agents = store.agents_of(&id).unwrap();
+        store.follow_agents(&mut message, agents, |_| true).unwrap();
+    });
+    assert_eq!(gone, (2, vec![at(&id, ME)]));
     assert!(sessions().is_empty());
+    let entry = all(&store, None).remove(0);
+    assert_eq!(entry.reason(), Some(&Reason::NoAgentRunning));
 }
 
-/// What an entry says of its item, on either host; and an item of this
-/// host's own, sent and received, is one entry.
+/// What an entry says of its item, on either host, a target's reason outside
+/// the table as it came; and an item of this host's own, sent and received,
+/// is one entry.
 #[test]
 fn an_entry_is_its_items_own_row() {
     let (_dir, store) = store();
@@ -382,7 +402,11 @@ fn an_entry_is_its_items_own_row() {
     store.enqueue(&task).unwrap();
     let message = sent(Kind::Message, to_project(OTHER_PROJECT));
     send(&store, &message, &["b"]);
-    assert!(receipt(&store, &message.task_id, "b", Status::Delivered, 1));
+    let later = serde_json::json!({"kind": "receipt", "id": message.task_id,
+        "status": "delivered", "reason": "waiting for a new thing", "at": 5, "n": 1});
+    let later = atem_client::canonical::jcs(&later).unwrap();
+    let later = Receipt::parse(later.as_bytes()).unwrap();
+    assert!(received(&store, "b", &later));
     let people = sent(
         Kind::Message,
         To::Astation {
@@ -410,7 +434,8 @@ fn an_entry_is_its_items_own_row() {
             serde_json::json!({
                 "seq": 3, "id": message.task_id, "kind": "message",
                 "project_id": OTHER_PROJECT, "from": {"sender": "host:host"},
-                "to": {"host_id": "b"}, "status": "delivered", "n": 1, "created_at": T0,
+                "to": {"host_id": "b"}, "status": "delivered",
+                "reason": "waiting for a new thing", "n": 1, "created_at": T0,
             }),
             serde_json::json!({
                 "seq": 4, "id": people.task_id, "kind": "message", "project_id": PROJECT,
@@ -609,7 +634,7 @@ fn an_item_whose_record_cant_be_read_is_passed_over() {
         store
             .db
             .execute(
-                &format!("UPDATE {table} SET record='{{not json' WHERE id IN (?1,?2)"),
+                &format!("UPDATE {table} SET record='{{}}' WHERE id IN (?1,?2)"),
                 [&task.task.task_id, &item.task_id],
             )
             .unwrap();
@@ -632,14 +657,14 @@ fn steps(store: &Store, sql: &str, params: impl rusqlite::Params) -> i32 {
     q.get_status(StatementStatus::VmStep)
 }
 
-/// A page, a change, the sessions of an entry and a look for what left the
-/// list cost the same among a hundred items as among thousands: each reads
-/// an index from where it starts.
+/// A page, a change and the sessions of an entry cost the same among a
+/// hundred items as among thousands: each reads an index from where it
+/// starts. The look for what leaves the list reads the listed items' alone.
 #[test]
 fn a_page_and_a_change_cost_the_same_among_thousands_of_items() {
     let (_dir, store) = store();
     let unlisting: Vec<String> = LISTED.iter().map(|table| unlist(table)).collect();
-    for sql in [PAGE, PAGE_OF, REACHED]
+    for sql in [PAGE, REACHED]
         .into_iter()
         .chain(unlisting.iter().map(String::as_str))
     {
@@ -692,11 +717,10 @@ fn a_page_and_a_change_cost_the_same_among_thousands_of_items() {
             )
         };
         [
-            steps(&store, PAGE, params![0, 65]),
-            steps(&store, PAGE, params![half, 65]),
-            steps(&store, PAGE_OF, params![half, PROJECT, 65]),
+            steps(&store, PAGE, params![0, None::<&str>, 65]),
+            steps(&store, PAGE, params![half, None::<&str>, 65]),
+            steps(&store, PAGE, params![half, PROJECT, 65]),
             steps(&store, REACHED, [&template.task.task_id]),
-            steps(&store, &unlisting[1], [0]),
             receipt(),
             receipt(),
         ]

@@ -1639,8 +1639,6 @@ impl HostBridge {
         self.work.feeds = Feeds::Unloaded;
         self.work.reapplied.clear();
         self.work.followups.clear();
-        // Nor are its numbers the new list's.
-        self.work.followers.clear();
         self.r9.set_revoked_services(HashSet::new());
         if !self.controls_stood_in() {
             self.start_view().standings.clear();
