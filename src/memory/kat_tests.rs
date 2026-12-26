@@ -363,7 +363,7 @@ impl VectorHost {
             crate::memory::fake_astation::ASTATION_ID,
             &astation,
             &keys,
-            false,
+            true,
             account,
             host["device_id"].as_str().unwrap(),
         );

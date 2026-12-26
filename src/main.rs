@@ -74,6 +74,10 @@ fn main() -> Result<()> {
     {
         log_time::install_if_log_file();
     }
+    // An older Atem's profile is set aside before anything reads it.
+    if cli_args.uses_profile() {
+        profile::ready()?;
+    }
     // The cred agent runs on its own one-thread runtime, built after it has
     // locked its memory: no worker threads to lock (designs/e2e-encryption.md,
     // "Performance", F5).

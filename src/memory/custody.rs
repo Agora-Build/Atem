@@ -10,9 +10,7 @@
 //!
 //! The requests (`cred_agent::Request`), served by every build since the
 //! cutover (the custody plan's row 13), refused, but for `custody_status`,
-//! while locked (`cred_locked`), and on a host paired before custody
-//! ([`paired_before_custody`], `before_custody`: its keys were never
-//! custody's, and v1's home may hold its storage key; it pairs again):
+//! while locked (`cred_locked`):
 //! - `custody_begin{created_at, reason}`: a rotation. `created_at` is a
 //!   reading of the delegated clock `D` the runtime passes in, since it is
 //!   in the seal's `info` (plan ruling O2). Refused unless the list is
@@ -94,9 +92,6 @@ use crate::session_protocol::membership::committed_head;
 pub const CUSTODY_VERSION: u32 = 1;
 
 // The refusals' codes (`cred_keys::Coded`), stable for the runtime.
-/// This host was paired before custody ([`paired_before_custody`]): no
-/// copy is written and no unlock asked for; it pairs again.
-pub const BEFORE_CUSTODY: &str = "before_custody";
 /// The keys were opened from `.prev`: no rotation until an unlock opens the
 /// current file.
 pub const VIA_PREV: &str = "via_prev";
@@ -951,11 +946,6 @@ pub struct Status {
     /// any custodian. True from `atem pair` until its first rotation
     /// completes; `atem status` says so (the runtime's line, plan row 9).
     pub pending: bool,
-    /// This host was paired before custody ([`paired_before_custody`]: the
-    /// custody plan's row 13): no copy is ever written and no unlock asked
-    /// for; it pairs again (`atem status`: [`BEFORE_CUSTODY_LINE`]).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub before_custody: bool,
 }
 
 // ------------------------------------------------------------ crash points
@@ -1009,50 +999,13 @@ fn crash_point(point: &'static str) -> Result<()> {
 
 // ------------------------------------------------------------ the requests
 
-/// `atem status`'s `Custody:` value on a host paired before custody
-/// ([`paired_before_custody`]; the custody plan's row 13, owner decision
-/// 2026-12-16: no migration, every existing host pairs again with fresh
-/// device keys, and `K` is granted again).
-pub const BEFORE_CUSTODY_LINE: &str = "not set up on this host (paired before custody): let running work finish, then `atem unpair`, then `atem pair`";
-
-/// The same, said alone: the runtime's start line and a refused unlock.
-pub const BEFORE_CUSTODY_TEXT: &str = "custody: not set up on this host (paired before custody): let running work finish, then `atem unpair`, then `atem pair`";
-
 /// Starts this device's custody state, as every pairing's verification does
-/// at the pin since the cutover (an empty one; one already there, of an
-/// earlier generation, is kept): its keys are custody's from the first
-/// rotation on, and a host without it holding keys was paired before custody
-/// ([`paired_before_custody`]).
+/// at the pin (an empty one; one already there, of an earlier generation, is
+/// kept): its keys are custody's from the first rotation on.
 pub fn start_state(trust: &mut TrustStore) {
     if trust.custody().is_none() {
         trust.set_custody(CustodyState::new().to_value());
     }
-}
-
-/// Whether this host was paired before custody (the custody plan's row
-/// 13): it holds key files and a verified Astation's pins, and no custody
-/// state at all (none in `cred/state.json`, no `cred/custody_floor`), which
-/// every pairing since the cutover starts at its pin ([`start_state`]). Its
-/// keys were never sealed to custodians, and v1's home may hold its storage
-/// key: it must pair again (fresh device keys, `K` granted again). A store
-/// that doesn't read counts as not.
-pub fn paired_before_custody(paths: &CredPaths) -> bool {
-    TrustStore::load_from(&paths.trust).is_ok_and(|trust| before_custody(paths, &trust))
-}
-
-fn before_custody(paths: &CredPaths, trust: &TrustStore) -> bool {
-    trust.custody().is_none()
-        && paths.custody_floor.symlink_metadata().is_err()
-        && trust.verified_entries().next().is_some()
-        && crate::memory::verification::has_device_keys(paths)
-}
-
-/// [`BEFORE_CUSTODY`]'s refusal, when this host was paired before custody.
-pub(crate) fn refuse_before_custody(paths: &CredPaths) -> Result<()> {
-    if paired_before_custody(paths) {
-        return Err(Coded::error(BEFORE_CUSTODY, BEFORE_CUSTODY_TEXT));
-    }
-    Ok(())
 }
 
 fn locked<'a>(keys: Option<Keys<'a>>) -> Result<Keys<'a>> {
@@ -1326,7 +1279,6 @@ pub fn begin(
     supersede: bool,
 ) -> Result<Copies> {
     let keys = locked(keys)?;
-    refuse_before_custody(paths)?;
     if keys.via_prev {
         return Err(Coded::error(
             VIA_PREV,
@@ -2266,7 +2218,6 @@ pub fn status(paths: &CredPaths, keys: Option<Keys<'_>>, live: Option<&Live>) ->
         .collect();
     let plain_keys = paths.device_keys.exists();
     let pending = plain_keys || !current.is_some_and(|kid| custody_kids.contains(&kid));
-    let before_custody = before_custody(paths, &trust);
     Ok(Status {
         unlocked: keys.is_some(),
         via_prev: keys.as_ref().is_some_and(|k| k.via_prev),
@@ -2282,7 +2233,6 @@ pub fn status(paths: &CredPaths, keys: Option<Keys<'_>>, live: Option<&Live>) ->
         plain_keys,
         pending,
         unlock_owed: false,
-        before_custody,
     })
 }
 

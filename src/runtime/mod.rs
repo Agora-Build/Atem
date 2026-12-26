@@ -80,14 +80,6 @@ pub fn in_runtime() -> bool {
     IN_RUNTIME.load(std::sync::atomic::Ordering::SeqCst)
 }
 
-/// The runtime.log line a host paired before unlock custody gets at the
-/// runtime's start (`custody::paired_before_custody`; the custody plan's row
-/// 13): none for any other host.
-pub(crate) fn before_custody_line(cred: &crate::paths::CredPaths) -> Option<&'static str> {
-    crate::memory::custody::paired_before_custody(cred)
-        .then_some(crate::memory::custody::BEFORE_CUSTODY_TEXT)
-}
-
 /// An unpaired profile's idle exit: `ATEM_RUNTIME_IDLE_SECS` (for tests),
 /// else 10 minutes. A paired host's runtime never exits when idle
 /// (`server::Server::idle_expired`).
@@ -181,22 +173,12 @@ pub async fn run_runtime(config_dir: PathBuf) -> Result<()> {
         adopt::WorkerPaths::new(&state_dir(&config_dir), std::env::var_os("XDG_RUNTIME_DIR"))?;
     // Chat directories of workers that are gone (a live worker's names its pid).
     crate::chat::claude::hooks::sweep_stale(&crate::chat::claude::hooks::session_dir_root());
-    // This host's `atem_id` at its load: a stored one outside the rule (a
-    // non-ASCII id an older build made) is replaced now, with its
-    // runtime.log line (designs/atem-identity.md).
+    // This host's `atem_id` at its load: a stored one outside the rule is
+    // replaced now, with its runtime.log line (designs/atem-identity.md).
     crate::identity::atem_id(&crate::auth::get_hostname());
     // The identity the host starts under, read before the Astation connect
     // starts writing to the profile (`instance_id`, `atem_id`).
     let profile = crate::profile::Sources::current().ok();
-    // A host paired before unlock custody (the custody plan's row 13: its
-    // keys were never custody's) keeps working until it locks, then pairs
-    // again: said once, here.
-    if let Some(line) = profile
-        .as_ref()
-        .and_then(|p| before_custody_line(&p.paths.cred))
-    {
-        eprintln!("atem runtime: {line}");
-    }
     let mut app = crate::app::App::new();
     // With a pinned list the host is paired and connects only through the relay (the owner's decision of 2026-12-20), this
     // first connect too; a local link is for `atem pair` alone, which
@@ -214,9 +196,6 @@ pub async fn run_runtime(config_dir: PathBuf) -> Result<()> {
             pairing
         }
     };
-    // A selection an older build saved (the removed host policy's
-    // fields): dropped now, under the pairing lock, before any connect.
-    crate::station_route::drop_older_selection(&pairing);
     app.paired_host = crate::app::device_list_files_pair(&pairing);
     app.spawn_astation_connect();
     let options = server::Options {

@@ -949,17 +949,13 @@ impl FeedStore {
 
     /// The feed of `origin` the host reads, as committed: its `feed_id`
     /// and cursor (one feed per origin, Task 32 review m4). None when it has
-    /// read none, or holds more than one (a store from before m4): unknown,
-    /// so the feed is read from its start.
+    /// read none.
     pub fn current_feed(&self, origin: &str) -> Option<(String, u64)> {
-        let mut of = self
-            .mem
+        self.mem
             .cursors
             .iter()
-            .filter(|((o, _), _)| o == origin)
-            .map(|((_, feed_id), cursor)| (feed_id.clone(), *cursor));
-        let one = of.next()?;
-        of.next().is_none().then_some(one)
+            .find(|((o, _), _)| o == origin)
+            .map(|((_, feed_id), cursor)| (feed_id.clone(), *cursor))
     }
 
     /// Whether it was loaded for `list` (its account and genesis): the

@@ -1607,7 +1607,7 @@ impl<J: Journal> SessionHost<J> {
             }
         }
         for e in self.receipts.values() {
-            if e.stored.state == ReceiptState::Accepted && !e.stored.principal.is_empty() {
+            if e.stored.state == ReceiptState::Accepted {
                 all.insert(e.stored.principal.clone());
             }
         }

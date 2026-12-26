@@ -717,26 +717,12 @@ pub fn settle(state: &Path, roots: &Roots, git: &Git, holds: &Holds) {
         }
         let removed = match recorded {
             Ok(at) if at.id().same(&row.dir_id) => {
-                // The commit its worktree started from: as recorded, else
-                // as the clone holds its ref now (a record from before it
-                // was kept).
-                let start = match (&row.start, &row.repo, &row.git_ref) {
-                    (Some(start), _, _) => Some(start.clone()),
-                    (None, Some(repo), Some(r)) => {
-                        let bare = repos.join(bare_name(repo));
-                        git.is_bare(&bare)
-                            .unwrap_or(false)
-                            .then(|| git.commit_of(&bare, r).ok().flatten())
-                            .flatten()
-                    }
-                    _ => None,
-                };
                 let made = Made {
                     at: &at,
                     id: &row.id,
                     repo: row.repo.as_deref(),
                     branch: row.branch.as_deref(),
-                    start: start.as_deref(),
+                    start: row.start.as_deref(),
                     tag_start: TagStart::of(&row),
                 };
                 remove_made(git, &repos, &made, true)

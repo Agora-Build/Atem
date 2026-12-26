@@ -966,9 +966,8 @@ pub struct LaunchRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
     /// Its mode, model and latest check (designs/agent-auth.md §3,
-    /// `host_launch_report`); none in a record from before them.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub report: Option<LaunchAuth>,
+    /// `host_launch_report`).
+    pub report: LaunchAuth,
 }
 
 /// What a launch's report says, as stored. A sign-in in progress (its
@@ -1008,15 +1007,11 @@ impl LaunchAuth {
 
 impl LaunchRecord {
     /// `host_launch_report`'s report, with `sign_in` while it signs in. A
-    /// record from before reports is `none`. A launch no longer `starting`
-    /// whose check never ran (it failed or was adopted first) is
-    /// `not_checked`, never `pending`.
+    /// launch no longer `starting` whose check never ran (it failed or was
+    /// adopted first) is `not_checked`, never `pending`.
     pub fn report(&self, sign_in: Option<agent_options::SignIn>) -> agent_options::LaunchReport {
         use agent_options::AuthCheck;
-        let stored = self
-            .report
-            .clone()
-            .unwrap_or(LaunchAuth::pending(AuthMode::None, None));
+        let stored = self.report.clone();
         let starting = self.status.state == LaunchState::Starting;
         // A stored `signing_in` with no live sign-in at hand reads as `pending`.
         let (check, sign_in) = match (stored.check, sign_in) {
@@ -1912,14 +1907,6 @@ impl Store {
                     rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
                         | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
                 )?;
-                let has_table: bool = db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='clock')",
-                    [],
-                    |r| r.get(0),
-                )?;
-                if !has_table {
-                    return Ok(None);
-                }
                 Ok(db
                     .query_row("SELECT state FROM clock WHERE id=1", [], |r| r.get(0))
                     .optional()?)
@@ -2350,14 +2337,7 @@ impl Store {
         )?;
         Ok(db
             .query_row("SELECT state FROM clock WHERE id=1", [], |r| r.get(0))
-            .optional()
-            .or_else(|e| match e {
-                // A store made before the clock's table: no record.
-                rusqlite::Error::SqliteFailure(_, Some(m)) if m.contains("no such table") => {
-                    Ok(None)
-                }
-                e => Err(e),
-            })?)
+            .optional()?)
     }
 
     /// The open records due to close at `cutoff` (`open_records`; a closed
@@ -2702,12 +2682,8 @@ impl Store {
             }
             // Waiting for its sign-in, nothing started: that sign-in ended
             // with the runtime (designs/agent-auth.md §4).
-            if let Some(report) = record
-                .report
-                .as_mut()
-                .filter(|r| r.check == agent_options::AuthCheck::SigningIn)
-            {
-                report.refused(agent_options::Refusal::SignInFailed);
+            if record.report.check == agent_options::AuthCheck::SigningIn {
+                record.report.refused(agent_options::Refusal::SignInFailed);
                 record.status.state = LaunchState::Failed;
                 record.status.detail = Some(SIGN_IN_ENDED_AT_START.into());
                 self.save_launch(&record)?;
@@ -2793,7 +2769,7 @@ mod tests {
                 detail: None,
             },
             workspace: None,
-            report: None,
+            report: LaunchAuth::pending(AuthMode::None, None),
         }
     }
     /// What a payload drop counted: tasks, sent items and uploads.
@@ -3133,22 +3109,18 @@ mod tests {
         let store = Store::open(dir.path()).unwrap();
         store.bind(&host()).unwrap();
         let mut signing_in = launch();
-        signing_in.report = Some(LaunchAuth::pending(AuthMode::Oauth, Some("opus".into())));
+        signing_in.report = LaunchAuth::pending(AuthMode::Oauth, Some("opus".into()));
         assert!(store.reserve_launch(&signing_in).unwrap());
-        signing_in
-            .report
-            .as_mut()
-            .unwrap()
-            .checked(AuthCheck::SigningIn);
+        signing_in.report.checked(AuthCheck::SigningIn);
         store.save_launch(&signing_in).unwrap();
         let mut checked = launch();
-        checked.report = Some(LaunchAuth::pending(AuthMode::Env, None));
-        checked.report.as_mut().unwrap().checked(AuthCheck::Key);
+        checked.report = LaunchAuth::pending(AuthMode::Env, None);
+        checked.report.checked(AuthCheck::Key);
         assert!(store.reserve_launch(&checked).unwrap());
         drop(store);
         let store = Store::open(dir.path()).unwrap();
         let read = |id: &str| store.launch(id).unwrap().unwrap();
-        let report = read(&checked.status.request_id).report.unwrap();
+        let report = read(&checked.status.request_id).report;
         assert_eq!(
             (report.mode, report.model, report.check, report.refusal),
             (Wire::Env, None, AuthCheck::Key, None)
@@ -3157,7 +3129,7 @@ mod tests {
         let after = read(&signing_in.status.request_id);
         assert_eq!(after.status.state, LaunchState::Failed);
         assert_eq!(after.status.detail.as_deref(), Some(SIGN_IN_ENDED_AT_START));
-        let report = after.report.clone().unwrap();
+        let report = after.report.clone();
         assert_eq!(
             (
                 report.mode,
@@ -3180,28 +3152,24 @@ mod tests {
         );
     }
 
-    /// A launch recorded before reports reads as `none`, nothing checked
-    /// (`pending` while it starts); `signing_in` without a sign-in at hand
-    /// reads `pending`. The report is always one a reader takes.
+    /// A launch nothing was checked for reads `pending` while it starts, then
+    /// `not_checked`; `signing_in` without a sign-in at hand reads `pending`.
+    /// The report is always one a reader takes.
     #[test]
     fn a_report_from_a_record_reads_as_its_reader_needs() {
         use agent_options::{AuthCheck, AuthMode as Wire};
-        let mut old = launch();
-        let report = old.report(None);
+        let mut unchecked = launch();
+        let report = unchecked.report(None);
         assert!(report.valid());
         assert_eq!(
             (report.auth.mode, report.auth.check, report.model),
             (Wire::None, AuthCheck::Pending, None)
         );
-        old.status.state = LaunchState::Started;
-        assert_eq!(old.report(None).auth.check, AuthCheck::NotChecked);
+        unchecked.status.state = LaunchState::Started;
+        assert_eq!(unchecked.report(None).auth.check, AuthCheck::NotChecked);
         let mut record = launch();
-        record.report = Some(LaunchAuth::pending(AuthMode::Oauth, None));
-        record
-            .report
-            .as_mut()
-            .unwrap()
-            .checked(AuthCheck::SigningIn);
+        record.report = LaunchAuth::pending(AuthMode::Oauth, None);
+        record.report.checked(AuthCheck::SigningIn);
         let report = record.report(None);
         assert_eq!(
             (report.auth.check, report.sign_in),
@@ -3212,11 +3180,6 @@ mod tests {
             record.status.state = state;
             assert_eq!(record.report(None).auth.check, AuthCheck::NotChecked);
         }
-        // A JSON record from before reports reads, and writes back without one.
-        let text = serde_json::to_string(&launch()).unwrap();
-        assert!(!text.contains("report"));
-        let read: LaunchRecord = serde_json::from_str(&text).unwrap();
-        assert!(read.report.is_none());
     }
 
     #[test]

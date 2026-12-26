@@ -263,8 +263,7 @@ pub struct ClockState {
     last_change: Option<Change>,
     /// This record's own epoch, drawn by `HostClock` each time the clock
     /// starts afresh (no record, a record read as none, a damaged one started
-    /// afresh) and kept with the record ever after (none in a record an
-    /// older build wrote). A fresh start lowers `D` with no repair or
+    /// afresh) and kept with the record ever after. A fresh start lowers `D` with no repair or
     /// lowering recorded; the epoch tells it apart (host senders' key
     /// stamps, host-work-v1 §11.5, the routine rotation).
     #[serde(default, skip_serializing_if = "Option::is_none")]

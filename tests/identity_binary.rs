@@ -1,9 +1,9 @@
 //! This host's identity through the real CLI and runtime
 //! (designs/atem-identity.md; owner decision 2026-12-16): `atem config set
 //! display_name` (any script, refused naming why), `atem status`'s `Host:`
-//! and `atem --version`'s `host` lines, and a non-ASCII `atem_id` an older
-//! build made, replaced by a fresh ASCII one at the runtime's start with
-//! one runtime.log line (no migration); a hand-edited display_name that
+//! and `atem --version`'s `host` lines, and a stored non-ASCII `atem_id`,
+//! replaced by a fresh ASCII one at the runtime's start with one
+//! runtime.log line; a hand-edited display_name that
 //! fails the rule, ignored with one runtime.log line. Temp profile only.
 #![cfg(target_os = "linux")]
 

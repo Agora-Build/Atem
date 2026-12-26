@@ -1406,8 +1406,8 @@ mod tests {
         }
     }
 
-    /// Spec and record files from before the model fields still load, and
-    /// a session without them writes the bytes it wrote before.
+    /// A session with no model writes no model field, and its spec and
+    /// record files load.
     #[test]
     fn spec_and_record_files_without_model_fields_load() {
         let spec: WorkerSpec = serde_json::from_str(

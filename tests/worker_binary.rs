@@ -2,6 +2,10 @@
 //! it) on a temp HOME and runtime dir with a fake agent script. The test
 //! itself speaks the worker protocol as a broker would.
 #![cfg(target_os = "linux")]
+#[path = "support/profile.rs"]
+#[allow(dead_code)]
+mod profile;
+
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
@@ -71,7 +75,9 @@ impl Env {
         let (home, run) = (dir.path().join("home"), dir.path().join("run"));
         std::fs::create_dir_all(&home).unwrap();
         std::fs::DirBuilder::new().mode(0o700).create(&run).unwrap();
-        let state = home.join(".config").join("atem").join("runtime");
+        let config = home.join(".config").join("atem");
+        profile::mark(&config);
+        let state = config.join("runtime");
         let agent = dir.path().join("agent.sh");
         std::fs::write(
             &agent,

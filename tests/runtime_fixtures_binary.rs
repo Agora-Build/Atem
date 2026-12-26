@@ -278,6 +278,7 @@ impl Sandbox {
             std::fs::create_dir_all(d).unwrap();
         }
         std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
+        support::profile::mark(&home.join(".config").join("atem"));
         let agent = dir.path().join("fake-agent");
         std::fs::write(&agent, FAKE_AGENT).unwrap();
         std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o700)).unwrap();

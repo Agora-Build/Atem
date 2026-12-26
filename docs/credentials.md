@@ -46,24 +46,6 @@ running after the CLI has been updated; see the upgrade steps below.
 The status must say the device is verified. **Connected** or **Paired with
 Astation** alone confirms neither device verification nor cred-agent unlock.
 
-### Hosts paired before unlock custody
-
-Unlock custody replaced the home Astation that held each host's storage key,
-with no migration: a host paired before it must pair again. `atem status`
-says:
-
-```
-Custody:        not set up on this host (paired before custody): let running work finish, then `atem unpair`, then `atem pair`
-```
-
-`atem cred unlock` refuses with the same words. Let running work finish,
-then run `atem unpair`, then `atem pair`. The new
-pairing draws fresh device keys (the old key files are set aside as
-`<name>.retired-<stamp>`), Astation grants the account key again, so no
-memory, skill or vault data is lost, and the first custody rotation seals
-the new storage key to your custodians. It needs Astation builds with
-unlock custody on your Mac and phones.
-
 ## Unlock and upgrade the cred agent
 
 ```sh
@@ -103,9 +85,7 @@ too, for one that is offline as soon as it is back. `atem status` says since
 when it is locked and why. Unlock starts the current
 agent and requests a custodian's fresh approval. An older locked agent is replaced
 automatically; an older unlocked agent is retained until you perform these
-steps. A host paired before unlock custody doesn't do
-this: its unlock refuses, and `atem status` says only to pair again (see
-"Hosts paired before unlock custody" above).
+steps.
 
 ## Complete an encryption migration
 

@@ -4337,8 +4337,8 @@ mod tests {
         server.await.unwrap();
     }
 
-    /// A leftover record without a binding (from v0.7.2) is not updated by
-    /// a background grant, and is not a pairing.
+    /// A record without a binding (a pairing that stopped before it) is not
+    /// updated by a background grant, and is not a pairing.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_background_local_grant_leaves_a_record_without_a_binding_alone() {

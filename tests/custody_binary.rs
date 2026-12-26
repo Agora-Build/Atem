@@ -913,41 +913,6 @@ fn atem_pair_completes_its_first_rotation_in_every_build() {
     );
 }
 
-/// Review M4, the custody plan's row 13, in every build: a host paired
-/// before custody (keys and pins, no custody state) running the real
-/// runtime and cred agent. runtime.log says to pair again once, at the
-/// start; no rotation begins, its link proved and the Station's heads
-/// read; `atem status`'s `Custody:` line says to pair again; and `atem cred
-/// unlock` refuses with that text, its agent unlocked.
-#[test]
-fn a_host_paired_before_custody_is_told_to_pair_again() {
-    const TEXT: &str = "custody: not set up on this host (paired before custody): let running work finish, then `atem unpair`, then `atem pair`";
-    let rig = Rig::start(Setup {
-        before_custody: true,
-        ..Setup::custody(Via::Astation)
-    });
-    rig.serve_until("the start line", |rig| rig.runtime_log().contains(TEXT));
-    rig.prove(&[]);
-    rig.heads();
-    rig.serve_for(3_000);
-    assert_eq!(
-        rig.runtime_log()
-            .matches(&format!("atem runtime: {TEXT}"))
-            .count(),
-        1,
-        "{}",
-        rig.runtime_log()
-    );
-    assert!(rig.begun().is_empty(), "{:?}", rig.custody_lines());
-    assert_eq!(
-        rig.status_custody().as_deref(),
-        Some(&TEXT["custody: ".len()..])
-    );
-    let (out, err, ok) = rig.sandbox.atem(&["cred", "unlock"]);
-    assert!(!ok, "{out}{err}");
-    assert!(format!("{out}{err}").contains(TEXT), "{out}{err}");
-}
-
 /// A previous release's cred agent, unlocked, on `run`'s agent socket: it
 /// answers `status` as released agents do (`escrowed`, another build) and
 /// a stopping lock with `done`, then goes (its socket removed); any other

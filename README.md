@@ -50,6 +50,20 @@ cargo build --release
 # Binary at target/release/atem
 ```
 
+### Upgrading to 0.20
+
+Atem 0.20 starts with a new profile. The first `atem` command renames
+`~/.config/atem` to `~/.config/atem.before-0.20`, with everything in it, and
+says so. The host stays the same one: the new `config.toml` keeps the old
+one's `instance_id`, `atem_id` and `display_name`. Atem takes nothing else from
+there and removes nothing. Then pair this host again with `atem pair`, and set
+again what you had in `config.toml`, `runtime.toml`, `convo.toml` and
+`webhooks.toml`.
+
+If the older Atem still runs, the command moves nothing: it names the
+processes and, on Linux, the `kill` command that stops them. That ends the
+work of the agents in its sessions, so let it finish first.
+
 ## Commands
 
 ```bash
@@ -60,7 +74,7 @@ atem repl                               # Interactive REPL with AI command inter
 ### Pairing
 
 ```bash
-atem status                             # Default Agora connection, pairing, verification, credentials, Astation link, sessions, Memory (read-only)
+atem status                             # Default Agora connection, pairing, verification, credentials, Astation link, sessions, Memory
 atem pair                               # Pair with Astation and verify this device (shows the status when already paired and verified)
 atem unpair [--yes]                     # Remove the Astation pairing (asks first)
 ```
@@ -147,21 +161,7 @@ does, and the command says so). `atem cred get` and `atem cred run` on a locked
 host ask for one themselves; in an agent session an unlock, `atem cred
 unlock`'s too, is for that session alone. After upgrading atem, run `atem cred lock` then `atem cred
 unlock` to pick up the new agent (the unlock first updates Atem's runtime,
-which starts the agent, to the new build); not on a host paired before
-unlock custody, which pairs again instead (below): its unlock refuses.
-
-#### Upgrading to unlock custody: pair again
-
-Unlock custody replaces the home Astation that held each host's storage key,
-with no migration: every host paired before it must pair again. `atem
-status` says `Custody: not set up on this host (paired before custody): let
-running work finish, then `atem unpair`, then `atem pair``, the runtime's
-log says it at its start, and `atem cred unlock` refuses with the same
-words. Let running work finish, then run `atem unpair`, then `atem pair`: the new pairing draws fresh device keys
-(the old key files are set aside), Astation grants the memory key again, so
-no data is lost, and the first custody rotation seals the new storage key to
-your custodians. This needs Astation builds with unlock custody on your Mac
-and phones.
+which starts the agent, to the new build).
 
 ```sh
 atem cred list                          # The account's credentials and which work here, never values
@@ -807,10 +807,9 @@ Each atem install has two names for itself:
 - **`atem_id`** (for example `Genie-dc1649f-956631ec`): the id Astation,
   the relay and the device list use. Atem makes it once from the hostname's
   ASCII letters, digits and `-` and a part of the install's own id, and
-  never changes it. It is ASCII only. If your host had an id with other
-  characters (an older Atem kept non-ASCII host names), Atem replaces it
-  with a new ASCII one and writes a line to `~/.config/atem/runtime.log`
-  (see "If your host's id was replaced" below).
+  never changes it. It is ASCII only: one with other characters, written
+  into `config.toml` by hand, is replaced by a new one with a line in
+  `~/.config/atem/runtime.log`, and the host pairs again.
 - **`display_name`**: what you call the host, in any script, emoji
   included, up to 64 characters, proposed for Astation's apps to show
   beside the `atem_id`. Unset, it is the machine's hostname (or, if the
@@ -831,35 +830,13 @@ hand into `config.toml` that breaks these rules is ignored (the host goes
 by its default, as when unset), with a line in `runtime.log`. `atem status`
 shows both on its `Host:` line, and `atem --version` on its second line.
 
-#### If your host's id was replaced
-
-An older Atem kept non-ASCII host names in the `atem_id`; this one replaces
-such an id once, with a line in `runtime.log`, and keeps nothing of it:
-
-- **Pair again.** The host's relay room changed, so Astation no longer
-  reaches it: `atem unpair`, then `atem pair`.
-- **If its device keys were sealed under the old id** (a host verified
-  with its home Astation before device lists), nothing more: since unlock
-  custody `atem pair` draws fresh device keys, setting the old key files
-  aside as `<name>.retired-<stamp>` (keep them a while: they hold older
-  memory keys older data may need), and the current memory key is granted
-  again. Don't move `~/.config/atem/cred` aside by hand: it also holds the
-  credentials floor, the custody floor and the repo names.
-- **Memory facts recorded under the old id are no longer this host's.**
-  Editing a Claude memory file harvested under the old id adds a new fact
-  and leaves the old one in force (both reach every agent on every
-  machine); deleting it no longer retires its fact; facts and skills of the
-  old id's host scope stop applying here; Claude's own repo facts
-  from this host are copied into `CLAUDE.local.md`. Harvesting starts fresh
-  under the new id. Review with `atem memory list --history` and retire
-  stale facts with `atem memory invalidate <id>`.
-
 ### Storage
 
 Files in `~/.config/atem/`:
 
 | File | Contents | Encryption |
 |------|----------|------------|
+| `layout` | The mark of a profile of this version; without it Atem sets the profile aside | None |
 | `config.toml` | Non-sensitive settings (Astation/relay URLs, extra_hostnames), this atem's generated identity (`instance_id`, `atem_id`) and its optional `display_name` | None |
 | `runtime.toml` | The folders agents may start in and launch profiles | None (chmod 0600) |
 | `convo.toml` | ConvoAI agent config (provider params, API keys or the credentials that hold them) | None (chmod 0600) |

@@ -893,7 +893,7 @@ fn a_delegated_launch_over_a_channel_signs_in() {
         assert!(launch.after_sign_in);
         assert!(!rig.bridge.work.pending[&id].signing_in);
         let store = rig.bridge.work.store.as_ref().unwrap();
-        let stored = store.launch(&id).unwrap().unwrap().report.unwrap();
+        let stored = store.launch(&id).unwrap().unwrap().report;
         assert_eq!(stored.check, AuthCheck::Pending);
 
         // Another, revoked while it waits on its sign-in: failed at once.
@@ -914,10 +914,7 @@ fn a_delegated_launch_over_a_channel_signs_in() {
             record.status.detail.as_deref(),
             Some(details::SENDER_REVOKED)
         );
-        assert_eq!(
-            record.report.unwrap().refusal,
-            Some(Refusal::SignInCanceled)
-        );
+        assert_eq!(record.report.refusal, Some(Refusal::SignInCanceled));
     });
 }
 
@@ -962,7 +959,7 @@ fn a_delegated_launch_signing_in_expires_on_the_delegated_clock() {
         passes(&mut rig, 1);
         assert_eq!(launch_state(&rig, &id), LaunchState::Failed);
         let record = store_launch(&rig, &id);
-        assert_eq!(record.report.unwrap().refusal, Some(Refusal::SignInExpired));
+        assert_eq!(record.report.refusal, Some(Refusal::SignInExpired));
         assert_eq!(rig.sessions.len(), 1, "nothing spawned");
     });
 }

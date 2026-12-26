@@ -369,11 +369,12 @@ impl RealAgent {
         private_dir(&run);
         let config = home.join(".config").join("atem");
         let paths = CredPaths::in_dir(&config);
+        crate::profile::make(&config, "").unwrap();
         crate::paths::create_private_dir(&paths.dir).unwrap();
         let keys = DeviceKeys::generate();
         keys.save_to(&paths.device_keys).unwrap();
         let astation = FakeAstation::new();
-        pin(&paths, &astation, &keys, false);
+        pin(&paths, &astation, &keys, true);
         custodian_list(&paths, &astation);
         set_state(&paths, &astation, mode, Some(KID), 2);
         let start = Instant::now();

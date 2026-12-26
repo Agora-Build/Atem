@@ -508,13 +508,14 @@ fn the_real_agent_seals_opens_and_hashes_over_frames() {
     std::fs::create_dir_all(&home).unwrap();
     make_private(&run);
     let paths = CredPaths::in_dir(&home.join(".config").join("atem"));
+    crate::profile::make(paths.profile_dir(), "").unwrap();
     crate::paths::create_private_dir(&paths.dir).unwrap();
     // A fresh verified device: its agent starts unlocked from the plain
     // `device_keys` file.
     let keys = DeviceKeys::generate();
     keys.save_to(&paths.device_keys).unwrap();
     let astation = FakeAstation::new();
-    pin(&paths, &astation, &keys, false);
+    pin(&paths, &astation, &keys, true);
     crate::memory::fake_astation::custodian_list(&paths, &astation);
     set_state(&paths, &astation, EncryptionMode::On, Some(KID), 2);
     let _agent = real_agent_process(&home, &run, &dir.path().join("agent.log"));

@@ -92,9 +92,6 @@ pub struct Setup {
     /// The host trust generation the Station associates the host's links
     /// with.
     pub generation: u64,
-    /// A host paired before unlock custody (the custody plan's row 13): its
-    /// keys and pins with no custody state in `cred/state.json`.
-    pub before_custody: bool,
 }
 
 impl Setup {
@@ -108,7 +105,6 @@ impl Setup {
             managers: Vec::new(),
             pairing: false,
             generation: 1,
-            before_custody: false,
         }
     }
 
@@ -124,7 +120,6 @@ impl Setup {
             managers: Vec::new(),
             pairing: true,
             generation,
-            before_custody: false,
         }
     }
 }
@@ -172,7 +167,7 @@ impl Rig {
             if setup.pinned {
                 write_pin(&sandbox.config(), &log, HOST, 1, &host_seed());
             }
-            write_custody_keys(&sandbox, setup.before_custody);
+            write_custody_keys(&sandbox);
         }
         if setup.hosting {
             let fake = sandbox.dir.path().join("fake");
@@ -913,7 +908,7 @@ pub fn write_old_keys(sandbox: &Sandbox, trust_gen: u64, alarm: bool) -> Vec<(Pa
     std::fs::create_dir_all(dir).unwrap();
     std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
     std::fs::write(&pairing.trust_gen, format!("{trust_gen}\n")).unwrap();
-    write_custody_keys(sandbox, false);
+    write_custody_keys(sandbox);
     let cred = super::profile::CredPaths::in_dir(&sandbox.config());
     if alarm {
         let mut trust: Value =
@@ -939,7 +934,7 @@ pub fn write_old_keys(sandbox: &Sandbox, trust_gen: u64, alarm: bool) -> Vec<(Pa
 /// custody state started), and the current sealed file's header under
 /// [`OLD_KID`] (custody reads only its kid; the agent is unlocked with
 /// `load_unlocked`).
-fn write_custody_keys(sandbox: &Sandbox, before_custody: bool) {
+fn write_custody_keys(sandbox: &Sandbox) {
     let cred = super::profile::CredPaths::in_dir(&sandbox.config());
     std::fs::create_dir_all(&cred.dir).unwrap();
     std::fs::set_permissions(
@@ -954,7 +949,7 @@ fn write_custody_keys(sandbox: &Sandbox, before_custody: bool) {
             .verifying_key()
             .to_bytes()
     };
-    let mut trust = json!({
+    let trust = json!({
         "version": 1,
         "astations": {ASTATION: {
             "device_id": HOST, "data_account": ACCOUNT, "sign_gen": 1,
@@ -965,13 +960,9 @@ fn write_custody_keys(sandbox: &Sandbox, before_custody: bool) {
             "safety_code": "AAAA-BBBB-CCCC", "transcript": ""
         }},
         "pending": {},
-        // As every pairing since the cutover starts it (the custody plan's
-        // row 13): the keys are custody's.
+        // As every pairing starts it: the keys are custody's.
         "custody": {"v": 1}
     });
-    if before_custody {
-        trust.as_object_mut().unwrap().remove("custody");
-    }
     private(&cred.trust, &trust.to_string());
     private(
         &cred.device_keys_sealed,

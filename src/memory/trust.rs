@@ -272,12 +272,6 @@ impl TrustStore {
         self.keys = None;
     }
 
-    /// No custody state (tests: a host paired before the cutover).
-    #[cfg(test)]
-    pub(crate) fn clear_custody_for_test(&mut self) {
-        self.custody = None;
-    }
-
     /// A new storage key id from `next` that is neither `current` nor one
     /// of `avoid` (the kids custody's records name, `custody::recorded_kids`,
     /// and the sealed files' on disk), drawing at most [`MAX_KID_DRAWS`]
@@ -337,17 +331,6 @@ impl TrustStore {
     /// The new verification is saved: the retired accounts are done with.
     pub fn clear_retired_accounts(&mut self) {
         self.retired_accounts.clear();
-    }
-
-    /// The home Astation, or, for a step-1 store whose home was never set,
-    /// the first verified Astation by id (used once, to migrate a plain
-    /// `device_keys`). A home that is set but no longer verified gives
-    /// `None`: fail closed rather than seal under another Astation's pins.
-    pub fn home_or_first_verified(&self) -> Option<String> {
-        match &self.home_astation {
-            Some(_) => self.home().map(str::to_string),
-            None => self.astations.keys().min().cloned(),
-        }
     }
 
     pub fn set_pending(
@@ -608,20 +591,10 @@ mod tests {
     }
 
     #[test]
-    fn an_unset_home_falls_back_to_the_smallest_verified_id() {
-        let store = two_verified();
-        assert_eq!(store.home(), None);
-        assert_eq!(
-            store.home_or_first_verified().as_deref(),
-            Some("astation-0")
-        );
-    }
-
-    #[test]
     fn a_set_but_unverified_home_gives_none() {
         let mut store = two_verified();
         store.set_home("astation-gone");
-        assert_eq!(store.home_or_first_verified(), None);
+        assert_eq!(store.home(), None);
     }
 
     #[test]
@@ -630,7 +603,6 @@ mod tests {
         store.set_home(ASTATION);
         store.set_home("astation-0");
         assert_eq!(store.home(), Some(ASTATION));
-        assert_eq!(store.home_or_first_verified().as_deref(), Some(ASTATION));
     }
 
     #[test]
@@ -797,23 +769,5 @@ mod tests {
         let path = crate::paths::CredPaths::in_dir(dir.path()).trust;
         store.save_to(&path).unwrap();
         assert_eq!(TrustStore::load_from(&path).unwrap().home(), Some(ASTATION));
-    }
-
-    #[test]
-    fn a_step_one_store_falls_back_to_its_first_verified_astation() {
-        let fake = FakeAstation::new();
-        let (mut store, keys) = pending(&fake);
-        assert_eq!(store.home_or_first_verified(), None);
-        store
-            .confirm(ASTATION, &fake.sign(&certificate(&keys, 5).encode()))
-            .unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let path = crate::paths::CredPaths::in_dir(dir.path()).trust;
-        store.save_to(&path).unwrap();
-        let raw = std::fs::read_to_string(&path).unwrap();
-        assert!(!raw.contains("home_astation"), "no home is not written");
-        let loaded = TrustStore::load_from(&path).unwrap();
-        assert_eq!(loaded.home(), None);
-        assert_eq!(loaded.home_or_first_verified().as_deref(), Some(ASTATION));
     }
 }

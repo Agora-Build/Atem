@@ -419,61 +419,37 @@ fn unavailable_selected_relay_has_no_direct_or_default_fallback() {
     assert!(!log.contains("token-1"));
 }
 
-/// A selection an older build saved (`{offer, direct_blocked}`, the host
-/// policy's fields, removed) is dropped at the runtime's first connect,
-/// with one runtime.log line, and the host connects (here, locally, with
-/// no list pinned). A selection of this build's shape that doesn't read
-/// still fails closed: no connect at all.
+/// A selection that doesn't read fails closed: no connect at all.
 #[test]
-fn an_older_builds_selection_is_dropped_and_a_damaged_one_fails_closed() {
-    for older in [true, false] {
-        let sandbox = Sandbox::new();
-        support::profile::write_pairing(&sandbox.config(), ASTATION, 1);
-        let path = sandbox.config().join("pairing/station_route.json");
-        let offer = json!({
-            "request": {
-                "id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
-                "context": {"astation_id": ASTATION, "atem_id": "atem-test",
-                    "binding_id": "binding-1", "host_trust_gen": 1,
-                    "session_id": "session-1", "host_device_id": null,
-                    "account_id": null, "genesis_hash": null},
-                "route_revision": 0,
-            },
-            "relay_url": "https://station-dev.agora.build",
-            "proof": "A".repeat(43),
-        });
-        let file = if older {
-            let mut offer = offer;
-            offer["request"]["policy_revision"] = json!(0);
-            offer["relay_only"] = json!(true);
-            json!({"offer": offer, "direct_blocked": true})
-        } else {
-            // This build's shape, damaged: its proof lost.
-            let mut offer = offer;
-            offer.as_object_mut().unwrap().remove("proof");
-            json!({"offer": offer})
-        };
-        std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
-        let (source, fallback) = (FakeAstation::start(), FakeAstation::start());
-        let mut runtime = start(&sandbox, &source, &fallback);
-        let connected = within_secs(if older { 30 } else { 3 }, || {
-            source
-                .events
-                .try_iter()
-                .any(|e| matches!(e, Event::Authenticated(_)))
-        });
-        assert_eq!(connected, older, "older {older}");
-        assert!(runtime.0.try_wait().unwrap().is_none());
-        assert_eq!(path.exists(), !older, "older {older}");
-        assert!(fallback.events.try_recv().is_err(), "older {older}");
-        let log = std::fs::read_to_string(sandbox.dir.path().join("runtime.log")).unwrap();
-        assert_eq!(
-            log.matches("the selected Station an older build saved")
-                .count(),
-            usize::from(older),
-            "{log}"
-        );
-    }
+fn a_damaged_selection_fails_closed() {
+    let sandbox = Sandbox::new();
+    support::profile::write_pairing(&sandbox.config(), ASTATION, 1);
+    let path = sandbox.config().join("pairing/station_route.json");
+    // Its proof lost.
+    let file = json!({"offer": {
+        "request": {
+            "id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+            "context": {"astation_id": ASTATION, "atem_id": "atem-test",
+                "binding_id": "binding-1", "host_trust_gen": 1,
+                "session_id": "session-1", "host_device_id": null,
+                "account_id": null, "genesis_hash": null},
+            "route_revision": 0,
+        },
+        "relay_url": "https://station-dev.agora.build",
+    }});
+    std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+    let (source, fallback) = (FakeAstation::start(), FakeAstation::start());
+    let mut runtime = start(&sandbox, &source, &fallback);
+    let connected = within_secs(3, || {
+        source
+            .events
+            .try_iter()
+            .any(|e| matches!(e, Event::Authenticated(_)))
+    });
+    assert!(!connected);
+    assert!(runtime.0.try_wait().unwrap().is_none());
+    assert!(path.exists());
+    assert!(fallback.events.try_recv().is_err());
 }
 
 /// Whether `f` holds within `secs` (polled every 50 ms).
