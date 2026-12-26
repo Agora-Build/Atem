@@ -5,9 +5,10 @@
 //! rulings T15a, T15c).
 //!
 //! - **What ends a task** ([`HostBridge::stop_task`]): its sender's or its
-//!   owner's cancel, and its expiry on the delegated clock's `D` (I.4.4);
-//!   a control record's and a device-list entry's are written in those
-//!   records' own transactions (`effects`, `host_senders`).
+//!   owner's cancel, its expiry on the delegated clock's `D` (I.4.4), and 7
+//!   days Paused with no decision; a control record's and a device-list
+//!   entry's are written in those records' own transactions (`effects`,
+//!   `host_senders`).
 //! - **Each scheduling pass** (after the task loop, so the records it acts
 //!   on are fresh) and the start's recovery, step 3, carry out the pending
 //!   intents, after the session host's `advance` (a lease past its deadline
