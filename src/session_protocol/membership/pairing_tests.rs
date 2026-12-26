@@ -235,9 +235,11 @@ fn a_list_with_another_machine_is_refused() {
 }
 
 /// The blob of a Mac's Secure Enclave key (`machine_proof`) goes with the
-/// pin: private, replaced by the next one's, gone with a pin taken back.
+/// pin: private, read back as it was for the proof, replaced by the next
+/// one's, gone with a pin taken back and on a host that was removed.
 #[test]
 fn the_enclave_keys_blob_is_kept_with_the_pin() {
+    use crate::machine_proof::kept_blob;
     use std::os::unix::fs::PermissionsExt;
     let case = Case::new();
     let m = case.verify(Some(&case.membership()), |_| {}).unwrap();
@@ -246,7 +248,7 @@ fn the_enclave_keys_blob_is_kept_with_the_pin() {
     let pin = |enclave_key: Option<&[u8]>| {
         let (pairing, seed) = (&case.pairing, &case.host_seed);
         pin_at_pairing_locked(pairing, &m, None, HOST, 2, seed, &case.enc, enclave_key).unwrap();
-        std::fs::read(blob).ok()
+        kept_blob(pairing).ok()
     };
     assert_eq!(pin(Some(b"a blob")).as_deref(), Some(&b"a blob"[..]));
     let mode = std::fs::metadata(blob).unwrap().permissions().mode();
@@ -255,7 +257,10 @@ fn the_enclave_keys_blob_is_kept_with_the_pin() {
     assert_eq!(pin(None), None, "a pin without one keeps no earlier one");
     pin(Some(b"a blob"));
     unpin_locked(&case.pairing);
-    assert!(!blob.exists());
+    assert!(kept_blob(&case.pairing).is_err() && !blob.exists());
+    pin(Some(b"a blob"));
+    super::forget_host_key(&case.pairing).unwrap();
+    assert!(kept_blob(&case.pairing).is_err() && !blob.exists());
 }
 
 /// `pairing/host_enc_key`'s generation and current key's public half, if

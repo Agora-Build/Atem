@@ -88,9 +88,13 @@ pub fn prove(
 }
 
 fn by_enclave(pairing: &PairingPaths, input: &SigningInput) -> Result<[u8; 64], String> {
-    let blob = std::fs::read(&pairing.enclave_key)
-        .map_err(|error| format!("{}: {error}", pairing.enclave_key.display()))?;
-    enclave::sign(&blob, input.as_bytes())
+    enclave::sign(&kept_blob(pairing)?, input.as_bytes())
+}
+
+/// The Secure Enclave key's blob that this host's pin keeps.
+pub fn kept_blob(pairing: &PairingPaths) -> Result<Vec<u8>, String> {
+    std::fs::read(&pairing.enclave_key)
+        .map_err(|error| format!("{}: {error}", pairing.enclave_key.display()))
 }
 
 #[cfg(test)]
