@@ -2269,8 +2269,9 @@ errors: ProviderError.Cancelled{reason} | UnknownKey | OpenFailed | Failed{reaso
   the signer its body names, never from the key asked. A fresh confirmation covers exactly `body_json` (show the
   account, head and seq, applicant keys, roles, scope, expiry); a changed
   body needs a new one; never in the background or a notification
-  extension. Managers' keys always need owner authentication (biometrics
-  with the passcode fallback).
+  extension. Managers' keys need owner authentication (biometrics with the
+  passcode fallback), which the app asks for, not the key itself: a purpose
+  that needs no confirmation signs without a prompt (R9.6 rule 2).
 - **Cancel.** Return `ProviderError.Cancelled`: nothing is sent; the call
   fails with `Channel{code: signing_failed}` (handshake), `Report{code:
   signing_failed}` (a verifier or signer report) or `Publish{code: sign}` /

@@ -3135,7 +3135,10 @@ observe them; the shared core exposes signing as an effect):
    key it verifies with, `astation_sign_pub`); Astation supplies the
    fresh / 5-minute owner-auth adapter and clears reuse on lock and background.
 2. A manager's key requires owner authentication (biometrics, with the
-   OS passcode/password fallback where the platform offers one).
+   OS passcode/password fallback where the platform offers one). The app
+   asks for it, not the key itself: the routine purposes of the bindings'
+   `SigningPurpose` that need no confirmation, and the exception in rule 3,
+   sign without a prompt.
 3. Routine channel signing (`sig_c`) may reuse one owner confirmation for
    at most 5 minutes, cleared when the device locks or the app goes to
    the background. A native's sealed object for a host's native mailbox
@@ -3145,12 +3148,14 @@ observe them; the shared core exposes signing as an effect):
    and a resend is the same bytes, never signed again.
    One exception, for the automatic unlock (designs/credentials.md, "Unlock"):
    for an unlock that waits, a custodian's app may sign the handshake with no
-   confirmation, in the foreground on an unlocked device. That channel carries
-   `unlock_get` and `unlock_answer` only, and the app closes it when the unlock
-   has ended. It never counts as a confirmation: for anything else the app
-   opens another channel under this rule, and a grant that isn't the automatic
-   one still needs the person's fresh confirmation. The host can't tell such a
-   channel from another, so the app alone keeps this limit.
+   confirmation, where it may sign the automatic grant itself
+   (`UnlockGrantRoutine`): on an unlocked device, a phone in the foreground,
+   the Mac in the background too. On that channel the app sends only
+   `unlock_get` and `unlock_answer`, and closes it when the unlock has ended.
+   It never counts as a confirmation: for anything else the app opens another
+   channel under this rule, and a grant that isn't the automatic one still
+   needs the person's fresh confirmation. The host can't tell such a channel
+   from another, so the app alone keeps this limit.
 4. Entry signing (`add`, `remove`, `set_roles`, `add_host`,
    `remove_host`, enrollment approval, `recovery_approve`,
    `recovery_veto`, `set_recovery_key` of either kind, `project_set`,
