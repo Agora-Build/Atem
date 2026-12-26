@@ -211,23 +211,19 @@ fn refuse_another_users(dir: &Path) -> Result<()> {
 /// by its rule today (designs/atem-identity.md), and nothing else. "" when
 /// there is none, as on a new host.
 fn identity(dir: &Path) -> String {
-    let older = std::fs::read_to_string(ProfilePaths::in_dir(dir).config)
+    let mut config = std::fs::read_to_string(ProfilePaths::in_dir(dir).config)
         .ok()
         .and_then(|text| toml::from_str::<toml::Table>(&text).ok())
         .unwrap_or_default();
-    let rules: [(&str, fn(&str) -> bool); 3] = [
-        ("instance_id", |id| !id.is_empty()),
-        ("atem_id", atem_id_ok),
-        ("display_name", |name| DisplayName::new(name).is_ok()),
-    ];
-    let kept: toml::Table = rules
-        .into_iter()
-        .filter_map(|(key, valid)| {
-            let value = older.get(key)?;
-            valid(value.as_str()?).then(|| (key.to_string(), value.clone()))
+    config.retain(|key, value| {
+        value.as_str().is_some_and(|value| match key {
+            "instance_id" => !value.is_empty(),
+            "atem_id" => atem_id_ok(value),
+            "display_name" => DisplayName::new(value).is_ok(),
+            _ => false,
         })
-        .collect();
-    toml::to_string(&kept).unwrap_or_default()
+    });
+    toml::to_string(&config).unwrap_or_default()
 }
 
 /// A new profile at `dir`: its directory, a `config.toml` with the identity
