@@ -3149,8 +3149,9 @@ observe them; the shared core exposes signing as an effect):
    One exception, for the automatic unlock (designs/credentials.md, "Unlock"):
    for an unlock that waits, a custodian's app may sign the handshake with no
    confirmation, where it may sign the automatic grant itself
-   (`UnlockGrantRoutine`): on an unlocked device, a phone in the foreground,
-   the Mac in the background too. On that channel the app sends only
+   (`UnlockGrantRoutine`): an unlocked phone with Astation in the foreground,
+   or a Mac, in the background and with its screen locked too, once someone
+   has signed in to it since it started. On that channel the app sends only
    `unlock_get` and `unlock_answer`, and closes it when the unlock has ended.
    It never counts as a confirmation: for anything else the app opens another
    channel under this rule, and a grant that isn't the automatic one still
