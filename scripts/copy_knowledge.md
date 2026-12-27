@@ -6,18 +6,20 @@ You need Python 3.9 or later and Git. Copy `copy_knowledge.py` to each host's ho
 
 **While every host still runs v0.12.0**
 
-1. On each host: `atem --version` must say 0.12.0. Pick the host with the most Git checkouts as the *chosen host*.
+1. On each host: `atem --version` must say 0.12.0. The *chosen host* is the one that counts the most valid facts (`atem memory status`, the line `Memories:`).
 2. **Rehearse some days before.** It changes nothing but what `atem sync` changes. On every other host first, then on the chosen host:
    - other hosts: `python3 ~/copy_knowledge.py export ~/atem-rehearsal`
    - chosen host: `python3 ~/copy_knowledge.py export ~/atem-rehearsal --shared ~/Dev`
-     (`~/Dev` is the folder with the checkouts; more folders or Git remotes can follow it)
+     (`~/Dev` is the folder with the checkouts; more folders or Git remotes can follow it: name the remotes of the projects that only other hosts have checked out)
+
+   Never use `--shared` on two hosts: the second import would make every vault once more.
 
    Fix what it names (table below), then delete `~/atem-rehearsal`. If it says the keys are locked or a sync didn't finish: `atem cred unlock`, `atem sync`, then again.
 3. **End all agent sessions on every host**: `atem agent list`, `atem agent stop <id>`, and any Claude Code or Codex you started yourself. Agents save on their own. From here until step 8, save nothing.
 4. **Export**, the chosen host last, with the two commands of step 2 and `~/atem-copy` as the folder. Check the counts:
    - Every host: the facts exported, named, and "left to the host with --shared" add up to the valid facts it prints.
    - Chosen host: `atem vault list | grep -cE '^v-[A-Za-z0-9]{8}  '` is the vaults exported plus those named. A vault named `atem.repos` is Atem's own: it is neither exported nor named.
-   - Other hosts: every skill in `atem skill list` is also in the chosen host's list.
+   - Other hosts: every skill in `atem skill list` is also in the chosen host's list, and so is every fact: compare what `atem memory list --all --full | grep -oE '^mem_[0-9a-z]+$' | sort` prints on each. A fact that only another host has is in no export: add it by hand after the import.
    - Every host named in "a machine fact of the host …" is one you exported on, or is gone.
 5. **Copy every host's `~/atem-copy` to an encrypted disk** and open one of the copied `export.json` files to see that it is whole. The vaults are nowhere else in readable form.
 
