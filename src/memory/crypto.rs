@@ -1286,29 +1286,14 @@ impl EncryptionContext {
         }
     }
 
-    /// Names what it can of the pulled repo hashes `hashes`, learning
-    /// first: every repo key it knows and those of the directory of repo
-    /// names (`known`) hashed under each kid an unnamed hash names that
-    /// the agent holds (`learn_names`), and, when one under the current kid
-    /// still has no name, it hashes under that kid, and records in
-    /// repo_names.json, every repo key it knows only under another kid (after
-    /// a rotation) or by its label. Best effort: a locked agent leaves them
-    /// for a later sync.
+    /// Names what it can of the pulled repo hashes `hashes`, learning first
+    /// what this host's repos and the directory's (`known`) name
+    /// (`learn_names`). Best effort: a locked agent leaves them for a later
+    /// sync.
     pub fn learn_repos(&self, hashes: &[String], known: &[String]) -> Result<RepoNaming> {
-        let mut names = self.learn_names(hashes.iter().map(String::as_str), known)?;
+        let names = self.learn_names(hashes.iter().map(String::as_str), known)?;
         let account = self.data_account.as_str();
         let kid_of = atem_client::repo::kid_of_repo_key_hash;
-        if let Some(kid) = self.kid.as_deref()
-            && hashes.iter().any(|hash| names.name(account, hash).is_none() && kid_of(hash) == Some(kid))
-        {
-            let learn: Vec<Scope> = names.repos(account).into_iter()
-                .filter(|repo| atem_client::repo::is_repo_key(repo) && !names.hashed_under(account, kid, repo))
-                .map(|repo| Scope::Repo(repo.into()))
-                .collect();
-            if !learn.is_empty() && self.row_scopes(learn).is_ok() {
-                names = self.repo_names()?;
-            }
-        }
         let mut naming = RepoNaming::default();
         for hash in hashes {
             match names.name(account, hash) {

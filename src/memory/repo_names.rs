@@ -105,14 +105,6 @@ impl RepoNames {
             .unwrap_or_default()
     }
 
-    /// Whether `account` records a hash of `repo` under the key `kid`.
-    pub fn hashed_under(&self, account: &str, kid: &str, repo: &str) -> bool {
-        let prefix = format!("h1.{kid}.");
-        self.accounts.get(account).is_some_and(|names| {
-            names.iter().any(|(hash, name)| name == repo && hash.starts_with(&prefix))
-        })
-    }
-
     /// Every repo key `account` records, each once: those with a hash and
     /// those with a label.
     pub fn repos(&self, account: &str) -> BTreeSet<&str> {
@@ -128,15 +120,18 @@ impl RepoNames {
         self.repos(account).into_iter().map(label).collect()
     }
 
-    /// The recorded labels of `account` by repo key.
-    pub fn into_labels(mut self, account: &str) -> BTreeMap<String, String> {
-        self.labels.remove(account).unwrap_or_default()
-    }
 
     #[cfg(test)]
     pub fn len(&self, account: &str) -> usize {
         self.accounts.get(account).map_or(0, BTreeMap::len)
     }
+}
+
+/// The recorded labels of `account` by repo key: how its repos are shown.
+/// None from a file that can't be read, so each shows as its key.
+pub fn labels_of(path: &Path, account: &str) -> BTreeMap<String, String> {
+    let names = RepoNames::load_from(path).unwrap_or_default();
+    names.labels.get(account).cloned().unwrap_or_default()
 }
 
 /// Records `hash → name` pairs for `account`: a read-modify-write under an
@@ -281,7 +276,7 @@ mod tests {
         assert_eq!(names.labels("acct"), ["github.com/Agora/Atem", "github.com/Agora/DialF"]);
         assert_eq!(names.repos("acct"), BTreeSet::from([atem, dialf]));
         assert_eq!(names.name("acct", "h1.0123abcd.aa"), Some(atem), "a row's repo is its key");
-        assert_eq!(names.into_labels("acct")[dialf], "github.com/Agora/DialF");
+        assert_eq!(labels_of(&path, "acct")[dialf], "github.com/Agora/DialF");
         forget_account_at(&path, "acct").unwrap();
         assert!(labels().is_empty());
     }

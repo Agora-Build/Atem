@@ -9,7 +9,7 @@
 //! | [`fact`] | `content` (the fact's id, `content`) | `content_hash`, of the content |
 //! | [`skill`] | each path (`<scope>:<name>:<version>`, `path`), each file (the same record, `file:<the path's sealed text>`; an empty file is `""`) | `content_hash`, of the files' SHA-256 |
 //! | [`vault`] | the summary (the vault's id, `summary`), each entry (the vault's id, `content`) | |
-//! | [`directory`] | the vault [`directory::SUMMARY`]; each entry is one repo key | the hash a `repo` scope names it by |
+//! | [`directory`] | the vault [`directory::SUMMARY`]; each entry is one repo's label | the hash a `repo` scope names it by |
 //!
 //! [`scope::RowScope`] is the four scope fields every row carries.
 //! [`reseal`] seals a stored row again under a new key.

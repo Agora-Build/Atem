@@ -1989,7 +1989,6 @@ pub async fn run_sync(store: &Store, client: Option<&KnowledgeClient>, ctx: &Ctx
                 pull_all(store, c, ctx, list, began, &mut out).await?;
             }
             if let Some(repo) = &ctx.repo
-                && !out.offline
                 && let Err(e) = c.record_label(repo.label.clone()).await
             {
                 out.note(format!("this checkout's name wasn't recorded: {e:#}"));

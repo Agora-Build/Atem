@@ -419,7 +419,7 @@ mod tests {
     }
 
     /// The current key hasn't arrived yet: what an older one sealed still
-    /// opens. An entry that holds no repo key is counted as damaged.
+    /// opens. An entry that holds no label is counted as damaged.
     #[test]
     fn entries_open_under_an_older_key_before_the_current_one_is_here() {
         let dir = tempfile::tempdir().unwrap();

@@ -14,7 +14,7 @@ use crate::memory::adapters::Ctx;
 use crate::memory::harvest::NoteScopes;
 use crate::memory::model::Scope;
 use crate::memory::repo::{RepoInfo, detect_repo, repo_key_of};
-use crate::memory::repo_names::RepoNames;
+use crate::memory::repo_names::labels_of;
 use crate::paths::CredPaths;
 use crate::profile::Sources;
 use crate::runtime::client::RuntimeClient;
@@ -69,11 +69,10 @@ impl Here {
             .as_ref()
             .map(|list| kept_documents(&crate::runtime::state_dir(profile), list, &atem_id))
             .unwrap_or_default();
-        // Only shown: without them a repo shows as its key.
-        let labels = list.as_ref().and_then(|list| {
-            let names = RepoNames::load_from(&CredPaths::in_dir(profile).repo_names).ok()?;
-            Some(names.into_labels(list.account_id()))
-        });
+        let names = CredPaths::in_dir(profile).repo_names;
+        let labels = list
+            .as_ref()
+            .map(|list| labels_of(&names, list.account_id()));
         let mut here = Here {
             ctx: Ctx {
                 home,

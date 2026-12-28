@@ -1306,7 +1306,7 @@ async fn the_next_sync_in_a_checkout_corrects_a_name_in_lowercase() {
 
     let shown = |device: &UnlockedDevice| {
         let context = world.context(device);
-        context.repo_names().unwrap().into_labels(&context.data_account)
+        crate::memory::repo_names::labels_of(&device.paths.repo_names, &context.data_account)
     };
     world.sync_with_directory(&world.other, &Store::open_in_memory().unwrap(), "other-home", None).await;
     let theirs = shown(&world.other);
@@ -1639,8 +1639,9 @@ async fn the_directory_is_written_only_while_the_host_can_seal() {
 }
 
 /// A damaged entry of the directory is skipped (and logged): one that
-/// doesn't open (another vault's, or changed), one that isn't a repo key; one the relay wrote in plain text is never read. The rest
-/// still names its rows.
+/// doesn't open (another vault's, or changed), one that isn't a repo's name;
+/// one the relay wrote in plain text is never read. The rest still names its
+/// rows.
 #[tokio::test]
 async fn a_damaged_directory_entry_is_skipped() {
     use crate::memory::repo_directory::Directory;

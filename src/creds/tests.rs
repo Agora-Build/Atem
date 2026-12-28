@@ -878,7 +878,12 @@ fn the_messages_name_the_scope_and_the_reason() {
         repo: Some(REPO.into()),
         ..Place::default()
     };
-    let words = local.words(&place);
+    let mut words = local.words(&place);
+    let other = Scope::repo("github.com/agora-build/atem").unwrap();
+    assert_eq!(words.scope(&other), "repo github.com/agora-build/atem");
+    let label = "github.com/Agora-Build/Atem";
+    words.labels = [(label.to_ascii_lowercase(), label.to_string())].into();
+    assert_eq!(words.scope(&other), format!("repo {label}"));
     let f = Failure::new(
         3,
         "no_grant",

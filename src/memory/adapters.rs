@@ -75,13 +75,11 @@ impl Ctx {
         self.applied.contains(scope)
     }
 
-    /// The repo `key` names, as Git spells it: the checkout's own spelling,
-    /// a recorded label, else the key.
-    pub fn repo_label<'a>(&'a self, key: &'a str) -> &'a str {
-        match &self.repo {
-            Some(repo) if repo.key == key => &repo.label,
-            _ => self.labels.get(key).map_or(key, String::as_str),
-        }
+    /// The repo `key` names, as Git spells it: its recorded label, the
+    /// checkout's own before a sync recorded one, else the key.
+    fn repo_label<'a>(&'a self, key: &'a str) -> &'a str {
+        let own = self.repo.as_ref().filter(|repo| repo.key == key).map(|repo| &repo.label);
+        self.labels.get(key).or(own).map_or(key, String::as_str)
     }
 
     /// `scope` as it is shown: a project by its address, a repo by its name.
@@ -546,13 +544,14 @@ mod tests {
         std::fs::read_to_string(p).unwrap_or_default()
     }
 
-    /// A repo is shown as Git spells it: the checkout's own spelling, then a
-    /// recorded one, then its key.
+    /// A repo is shown as Git spells it: by its recorded label, by the
+    /// checkout's own before one is recorded, else by its key.
     #[test]
     fn a_repo_is_shown_as_git_spells_it() {
         let (_td, mut ctx) = setup();
-        ctx.repo.as_mut().unwrap().label = "github.com/Acme/DialF".into();
-        ctx.labels = [("github.com/acme/hal", "github.com/Acme/HAL"), ("github.com/acme/dialf", "github.com/ACME/dialf")]
+        ctx.repo.as_mut().unwrap().label = "github.com/acme/DialF".into();
+        assert_eq!(ctx.label(&dialf()), "repo DialF");
+        ctx.labels = [("github.com/acme/hal", "github.com/Acme/HAL"), ("github.com/acme/dialf", "github.com/Acme/Dialf")]
             .map(|(key, label)| (key.to_string(), label.to_string()))
             .into();
         let shown = |key: &str| {
@@ -560,7 +559,7 @@ mod tests {
             (ctx.label(&scope), ctx.flag(&scope).unwrap_or_default())
         };
         for (key, name, flag) in [
-            ("github.com/acme/dialf", "repo DialF", "--repo github.com/Acme/DialF"),
+            ("github.com/acme/dialf", "repo Dialf", "--repo github.com/Acme/Dialf"),
             ("github.com/acme/hal", "repo HAL", "--repo github.com/Acme/HAL"),
             ("github.com/acme/other", "repo other", "--repo github.com/acme/other"),
         ] {

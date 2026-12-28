@@ -60,6 +60,7 @@ use crate::memory::cred_keys::{
     OpenedContent, is_agora,
 };
 use crate::memory::grant::GrantWire;
+use crate::memory::repo_names::labels_of;
 use crate::memory::statements::SignedWire;
 use crate::paths::CredPaths;
 use crate::runtime::session_project::Place;
@@ -602,6 +603,7 @@ impl Reader<'_> {
             list: self.list,
             host_id: &self.device.device_id,
             place: self.place,
+            labels: labels_of(&self.cred.repo_names, self.list.account_id()),
         }
     }
 
