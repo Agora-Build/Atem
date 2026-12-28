@@ -1,5 +1,5 @@
 //! The channel envelope on Atem's link (atem-session-v1.md §R9.7a): the
-//! router (the relay, or Astation on :8080) wraps each client's `atem-ch1`
+//! router (the relay) wraps each client's `atem-ch1`
 //! frames with a routing handle, so several clients share Atem's one
 //! outbound link.
 //!

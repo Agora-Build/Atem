@@ -117,9 +117,6 @@ impl Rig {
         private(&sandbox.config().join("runtime.toml"), &toml);
         Rig {
             sandbox,
-            // A paired host connects only through the relay (the owner's
-            // decision of 2026-12-20): Astation's fake is its relay identity
-            // room too, the Station's challenge at connect.
             astation: FakeAstation::start_with_relay(),
             log,
             runtime: None,
@@ -149,7 +146,7 @@ impl Rig {
     /// relay identity room): the selected Station's origin, normalized, so
     /// the fake Station's ([`Rig::with_station`]): the host's own Station.
     fn station_origin(&self) -> String {
-        self.astation.relay_base()
+        self.astation.url.clone()
     }
 
     fn station(&self) -> MutexGuard<'_, FakeStation> {
@@ -259,7 +256,6 @@ impl Rig {
                 .env("ATEM_SERVICE", "off")
                 .env("XDG_RUNTIME_DIR", &self.sandbox.run)
                 .env("PATH", "/usr/bin:/bin")
-                .env("ASTATION_WS", &self.astation.url)
                 .env("ASTATION_RELAY_URL", self.station_origin())
                 .env("ATEM_RUNTIME_IDLE_SECS", "1")
                 .env("ATEM_TEST_NO_INIT_LIMIT", "1")

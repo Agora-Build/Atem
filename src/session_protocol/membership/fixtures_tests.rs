@@ -98,9 +98,6 @@ impl HostRt {
         self.rt.apply(effects);
         self.route();
         self.engine.end_pass();
-        // No local link here (the runtime's pass keeps refusing opens only
-        // while a paired host's local link waits to close).
-        self.engine.set_refuse_opens(false);
         out
     }
 

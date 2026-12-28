@@ -44,7 +44,7 @@ fn runtime(home: &Path, run: &Path) -> Child {
         .env("ATEM_SERVICE", "off")
         .env("XDG_RUNTIME_DIR", run)
         // Never reach a real Astation from a test.
-        .env("ASTATION_WS", "ws://127.0.0.1:1/ws")
+        .env("ASTATION_RELAY_URL", "http://127.0.0.1:1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -160,7 +160,7 @@ fn an_idle_runtime_exits_by_itself() {
         .env("HOME", &home)
         .env("ATEM_SERVICE", "off")
         .env("XDG_RUNTIME_DIR", &run)
-        .env("ASTATION_WS", "ws://127.0.0.1:1/ws")
+        .env("ASTATION_RELAY_URL", "http://127.0.0.1:1")
         .env("ATEM_RUNTIME_IDLE_SECS", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -295,18 +295,15 @@ fn accepted(listener: &std::net::TcpListener, secs: u64) -> bool {
     within(secs, || listener.accept().is_ok())
 }
 
-/// An unreadable pairing record is not "no pairing": the runtime never
-/// tries the local Astation endpoint, logs why, and a restarted runtime
-/// does the same. Device-list files that don't open beside a readable
-/// record keep it off the local endpoint too, across a restart: the host
-/// counts as paired (fail closed; a paired host is relay only, the owner's
-/// decision of 2026-12-20). Without a record it does try it (first
-/// pairing), with such files too: the local link is for pairing.
+/// The runtime connects only for a readable pairing record. An unreadable
+/// one is not "no pairing": it tries nothing and logs why, and a restarted
+/// runtime does the same. With none there is nothing to connect to, and
+/// nothing to log. (Device-list files that don't open keep no paired host
+/// off the relay, and are left as they are.)
 #[test]
-fn an_unreadable_pairing_record_never_tries_the_local_astation() {
-    for case in ["damaged", "list_unreadable", "list_without_record", "none"] {
-        let damaged = case == "damaged";
-        let local = matches!(case, "none" | "list_without_record");
+fn the_runtime_connects_only_for_a_readable_pairing_record() {
+    for case in ["damaged", "none", "list_unreadable"] {
+        let paired = case == "list_unreadable";
         let dir = tempfile::Builder::new()
             .prefix("atem-rb")
             .tempdir_in("/tmp")
@@ -320,17 +317,19 @@ fn an_unreadable_pairing_record_never_tries_the_local_astation() {
         std::fs::create_dir_all(&pairing).unwrap();
         std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::set_permissions(&pairing, std::fs::Permissions::from_mode(0o700)).unwrap();
-        if damaged {
-            std::fs::write(pairing.join("pairing.enc"), b"not a sealed record").unwrap();
-        }
-        if case == "list_unreadable" {
+        // The file the runtime must leave as it is.
+        let bad = pairing.join(match case {
+            "list_unreadable" => "membership.json",
+            _ => "pairing.enc",
+        });
+        if paired {
             profile::write_pairing(&config, "astation-1", 1);
         }
-        if matches!(case, "list_unreadable" | "list_without_record") {
-            std::fs::write(pairing.join("membership.json"), b"not a device list").unwrap();
+        if case != "none" {
+            std::fs::write(&bad, b"unreadable").unwrap();
         }
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+        let url = format!("http://{}", listener.local_addr().unwrap());
         let log = dir.path().join("stderr.log");
         for restart in 0..2 {
             let mut command = Command::new(env!("CARGO_BIN_EXE_atem"));
@@ -341,8 +340,7 @@ fn an_unreadable_pairing_record_never_tries_the_local_astation() {
                 .env("HOME", &home)
                 .env("ATEM_SERVICE", "off")
                 .env("XDG_RUNTIME_DIR", &run)
-                .env("ASTATION_WS", &url)
-                .env("ASTATION_RELAY_URL", "http://127.0.0.1:1")
+                .env("ASTATION_RELAY_URL", &url)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(std::fs::File::create(&log).unwrap());
@@ -352,35 +350,25 @@ fn an_unreadable_pairing_record_never_tries_the_local_astation() {
                 within(10, || hello(&socket).is_some()),
                 "the runtime didn't start listening"
             );
-            let tried = accepted(&listener, if local { 10 } else { 3 });
-            assert_eq!(tried, local, "{case}, restart {restart}");
+            let tried = accepted(&listener, if paired { 10 } else { 3 });
+            assert_eq!(tried, paired, "{case}, restart {restart}");
             assert!(
                 child.0.try_wait().unwrap().is_none(),
                 "the runtime keeps running"
             );
             unsafe { libc::kill(child.0.id() as libc::pid_t, libc::SIGTERM) };
             assert!(within(10, || child.0.try_wait().unwrap().is_some()));
-            if case == "list_unreadable" {
-                assert_eq!(
-                    std::fs::read(pairing.join("membership.json")).unwrap(),
-                    b"not a device list",
-                    "left as it was"
-                );
-                continue;
-            }
-            if !damaged {
-                break;
-            }
             let output = std::fs::read_to_string(&log).unwrap();
-            assert!(
-                output.contains("the pairing record can't be read; not connecting to Astation"),
-                "{output}"
-            );
             assert_eq!(
-                std::fs::read(pairing.join("pairing.enc")).unwrap(),
-                b"not a sealed record",
-                "left as it was"
+                output.contains("the pairing record can't be read; not connecting to Astation"),
+                case == "damaged",
+                "{case}: {output}"
             );
+            if case == "none" {
+                assert!(!bad.exists());
+            } else {
+                assert_eq!(std::fs::read(&bad).unwrap(), b"unreadable", "{case}");
+            }
         }
     }
 }

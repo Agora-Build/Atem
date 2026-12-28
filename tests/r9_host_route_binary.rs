@@ -1,11 +1,10 @@
 //! The host route proof (atem-session-v1.md §R9.7b) in the real `atem
 //! runtime` process, with no Astation anywhere: a temp profile paired with
-//! an Astation that is offline (its local URL refuses connections), a
-//! pinned device list, and a fake relay (`FakeAstation::start_relay`) that
-//! sends `host_challenge` the moment the runtime's relay identity link
-//! opens and answers the proof as each test plans. The relay's shared
-//! verifier (`atem_client::host_route`) checks every proof for the room and
-//! `atem_id` of the link's URL.
+//! an Astation that is offline, a pinned device list, and a fake relay
+//! (`FakeAstation::start_relay`) that sends `host_challenge` the moment the
+//! runtime's relay identity link opens and answers the proof as each test
+//! plans. The relay's shared verifier (`atem_client::host_route`) checks
+//! every proof for the room and `atem_id` of the link's URL.
 //!
 //! - `host_route_ok` holds the link with no Astation, well past the old
 //!   10 s authentication deadline, for r9 only: a phone is admitted over
@@ -29,16 +28,11 @@
 //!   reconciled by the Mac's channel over that link;
 //! - after a pin or that reconciliation, the relay link (no proof on it)
 //!   reconnects once, after any running Astation operation, proves its
-//!   route and stays routed with the Mac gone; a local link is dropped
-//!   instead and the host reconnects through the relay (a paired host
-//!   connects only through the relay: the owner's decision of 2026-12-20);
+//!   route and stays routed with the Mac gone;
 //! - a proof the relay never answers counts as unanswered after 35 s, and a
 //!   fresh challenge on the same socket 65 s after it is answered, even
 //!   with Astation authenticating the link meanwhile; its `ok` is taken,
 //!   with no reconnect.
-//! - a local Astation other than the paired one (its `loopback` challenge)
-//!   gets no proof, and the same connect attempt goes to the relay; with a
-//!   list pinned the host never tries the local Astation at all.
 #![cfg(target_os = "linux")]
 
 mod support;
@@ -146,8 +140,6 @@ impl Rig {
             .env("HOME", &sandbox.home)
             .env("ATEM_SERVICE", "off")
             .env("XDG_RUNTIME_DIR", &sandbox.run)
-            // No Astation anywhere: the local link is refused.
-            .env("ASTATION_WS", "ws://127.0.0.1:1/ws")
             .env("ASTATION_RELAY_URL", &relay.url)
             .stdin(Stdio::null())
             .stdout(output.try_clone().unwrap())
@@ -396,7 +388,7 @@ fn denied_after_auth_required_keeps_the_route(plan: fn(u64, Value) -> Reply) {
     *rig.relay.auth.lock().unwrap() = AuthReply::Authenticated;
     rig.relay.send(
         1,
-        auth_required("relay")
+        auth_required()
             .to_string()
             .replace(&"b".repeat(64), &"c".repeat(64)),
     );
@@ -562,7 +554,7 @@ fn a_routed_host_is_held_for_r9_only_until_astation_authenticates_it() {
         session_id: "session-2".into(),
         token: "token-2".into(),
     };
-    rig.relay.send(1, auth_required("relay").to_string());
+    rig.relay.send(1, auth_required().to_string());
     within("the granted session to be saved", || {
         support::profile::saved_session_id(&rig.sandbox.config()).as_deref() == Some("session-2")
     });
@@ -600,7 +592,7 @@ fn a_denied_astation_authentication_keeps_the_routed_link() {
         .connect("ph1", &rig.log, HOST, &phone)
         .unwrap_or_else(|e| panic!("{e:?}"));
     *rig.relay.auth.lock().unwrap() = AuthReply::Deny("session revoked".into());
-    rig.relay.send(1, auth_required("relay").to_string());
+    rig.relay.send(1, auth_required().to_string());
     // The line's last words: the runtime writes it in pieces.
     within("the denial to be logged", || {
         rig.runtime_log().contains("the link stays routed for r9")
@@ -627,7 +619,7 @@ fn a_denied_astation_authentication_keeps_the_routed_link() {
     *rig.relay.auth.lock().unwrap() = AuthReply::Authenticated;
     rig.relay.send(
         1,
-        auth_required("relay")
+        auth_required()
             .to_string()
             .replace(&"b".repeat(64), &"c".repeat(64)),
     );
@@ -1132,227 +1124,6 @@ fn a_running_astation_operation_delays_the_reconnect() {
     let _ = verify.kill();
     let _ = verify.wait();
     rig.reconnected_to_prove();
-}
-
-/// Task 12 (d), as the owner's decision of 2026-12-20 leaves it (a paired
-/// host connects only through the relay; Astation dropped its local Station
-/// proxy): a local (loopback) Astation link that connected before its host
-/// pinned a list is dropped once the list is pinned, and the host
-/// reconnects through the relay, once (no local reconnect for the route);
-/// once more only when its first relay link came up before the list
-/// opened and so proved no route.
-#[test]
-fn a_local_link_gives_way_to_the_relay_once_for_a_pin() {
-    let sandbox = Sandbox::new();
-    write_verified_pairing(&sandbox.config(), ACCOUNT, HOST, 1);
-    let host_seed = secret("route host seed");
-    let mut log = TestLog::genesis(ACCOUNT, &secret("route astation"));
-    log.add_host(HOST, 1, &host_seed);
-    log.add_native("dev-phone", &["control", "view"]);
-    let astation = FakeAstation::start_with_relay();
-    let output = std::fs::File::create(sandbox.dir.path().join("runtime.log")).unwrap();
-    let mut runtime = Command::new(env!("CARGO_BIN_EXE_atem"))
-        .arg("runtime")
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("HOME", &sandbox.home)
-        .env("ATEM_SERVICE", "off")
-        .env("XDG_RUNTIME_DIR", &sandbox.run)
-        .env("ASTATION_WS", &astation.url)
-        .env("ASTATION_RELAY_URL", astation.relay_base())
-        .stdin(Stdio::null())
-        .stdout(output.try_clone().unwrap())
-        .stderr(output)
-        .spawn()
-        .unwrap();
-    let runtime_log =
-        || std::fs::read_to_string(sandbox.dir.path().join("runtime.log")).unwrap_or_default();
-    let router = Router::new(&astation);
-    let local = router.link;
-    // The pin comes while the runtime runs: only once its bridge has
-    // opened with no list (it says so on a paired host), or a pin written
-    // before that open is opened silently at the start and the reopen this
-    // test waits for never comes.
-    within("the bridge to open with no list", || {
-        runtime_log().contains("no device list pinned")
-    });
-    write_pin(&sandbox.config(), &log, HOST, 1, &host_seed);
-    within("the list to be opened", || {
-        runtime_log().contains("device list: opened at seq")
-    });
-    let until = Instant::now() + Duration::from_secs(4);
-    let mut reconnected = Vec::new();
-    while let Ok(event) = astation
-        .events
-        .recv_timeout(until.saturating_duration_since(Instant::now()))
-    {
-        if let Event::Authenticated(n) = event {
-            reconnected.push(n);
-        }
-    }
-    within("the relay link", || {
-        let (out, err, _) = sandbox.atem(&["status"]);
-        format!("{out}{err}").contains("connected via relay (")
-    });
-    let text = runtime_log();
-    let _ = runtime.kill();
-    let _ = runtime.wait();
-    // A pass that read the pin while `write_pin` was still writing it (its
-    // key there, the list not yet) takes the host as paired with a list
-    // that doesn't open: the local link gives way at once, and the relay
-    // link that follows can't answer its challenge. Once the list opens,
-    // the runtime reconnects that relay link, once, to prove its route.
-    let unanswered = text.contains("r9: host_challenge not answered: device list failed");
-    let links = if unanswered { 2 } else { 1 };
-    assert_eq!(reconnected.len(), links, "once: {reconnected:?}\n{text}");
-    assert_eq!(
-        text.matches("r9: relay link reconnecting to prove its route")
-            .count(),
-        links - 1,
-        "{text}"
-    );
-    assert!(astation.sender().ended(local), "the local link dropped");
-}
-
-/// A local Astation that challenges every connection over `loopback` as
-/// `astation_id` (its bootstrap proof names no pairing), on its own thread;
-/// each frame Atem sends it is reported.
-fn loopback_astation(astation_id: &'static str) -> (String, mpsc::Receiver<Value>) {
-    use futures_util::{SinkExt, StreamExt};
-    use tokio_tungstenite::tungstenite::Message;
-    let (url_tx, url_rx) = mpsc::channel();
-    let (seen_tx, seen_rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        runtime.block_on(async move {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            url_tx
-                .send(format!("ws://{}/ws", listener.local_addr().unwrap()))
-                .unwrap();
-            loop {
-                let Ok((stream, _)) = listener.accept().await else {
-                    return;
-                };
-                let seen = seen_tx.clone();
-                tokio::spawn(async move {
-                    let Ok(mut socket) = tokio_tungstenite::accept_async(stream).await else {
-                        return;
-                    };
-                    let challenge = json!({"type": "statusUpdate", "data": {"status": "auth_required",
-                        "data": {"astation_id": astation_id, "challenge": "c".repeat(64),
-                                 "transport": "loopback", "protocol": "2"}}});
-                    if socket.send(Message::Text(challenge.to_string())).await.is_err() {
-                        return;
-                    }
-                    while let Some(Ok(frame)) = socket.next().await {
-                        if let Message::Text(text) = frame
-                            && let Ok(value) = serde_json::from_str::<Value>(&text)
-                        {
-                            let _ = seen.send(value);
-                        }
-                    }
-                });
-            }
-        });
-    });
-    let url = url_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    (url, seen_rx)
-}
-
-/// A host paired with another Astation than the local one (a phone's
-/// pairing, on a machine running the Mac app; found answering Astation,
-/// #120 7808168234), no device list pinned yet (it still tries the local
-/// link first): the local Astation's loopback challenge is refused before
-/// any proof, with one runtime.log line, and the same connect attempt goes
-/// on to the paired Astation's relay room, well before the 30 s retry; the
-/// local Astation never gets an `auth`.
-#[test]
-fn a_local_astation_other_than_the_paired_one_is_refused_for_the_relay() {
-    local_astation_other_than_the_paired_one(false);
-}
-
-/// [`a_local_astation_other_than_the_paired_one_is_refused_for_the_relay`]
-/// with the device list pinned: a paired host connects only through the
-/// relay (the owner's decision of 2026-12-20), so it never tries the local
-/// Astation at all: no frame, no refusal, the relay in the first attempt.
-#[test]
-fn a_paired_host_never_tries_the_local_astation() {
-    local_astation_other_than_the_paired_one(true);
-}
-
-fn local_astation_other_than_the_paired_one(pinned: bool) {
-    let sandbox = Sandbox::new();
-    write_verified_pairing(&sandbox.config(), ACCOUNT, HOST, 1);
-    let host_seed = secret("route host seed");
-    let mut log = TestLog::genesis(ACCOUNT, &secret("route astation"));
-    log.add_host(HOST, 1, &host_seed);
-    log.add_native("dev-phone", &["control", "view"]);
-    if pinned {
-        write_pin(&sandbox.config(), &log, HOST, 1, &host_seed);
-    }
-    let (local, local_seen) = loopback_astation("astation-mac");
-    let head = head_json(&log);
-    let (relay, _seen) = FakeAstation::start_relay(move |n| astation_only(n, head.clone()));
-    let output = std::fs::File::create(sandbox.dir.path().join("runtime.log")).unwrap();
-    let started = Instant::now();
-    let mut runtime = Command::new(env!("CARGO_BIN_EXE_atem"))
-        .arg("runtime")
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("HOME", &sandbox.home)
-        .env("ATEM_SERVICE", "off")
-        .env("XDG_RUNTIME_DIR", &sandbox.run)
-        .env("ASTATION_WS", &local)
-        .env("ASTATION_RELAY_URL", &relay.url)
-        .stdin(Stdio::null())
-        .stdout(output.try_clone().unwrap())
-        .stderr(output)
-        .spawn()
-        .unwrap();
-    let runtime_log =
-        || std::fs::read_to_string(sandbox.dir.path().join("runtime.log")).unwrap_or_default();
-    let authenticated = loop {
-        match relay.events.recv_timeout(Duration::from_secs(1)) {
-            Ok(Event::Authenticated(n)) => break Some(n),
-            Ok(_) => {}
-            Err(_) if started.elapsed() > RETRY - Duration::from_secs(5) => break None,
-            Err(_) => {}
-        }
-    };
-    let line =
-        format!("the local Astation is astation-mac, not the paired {ASTATION}: using the relay");
-    if !pinned {
-        within("the refusal's line", || runtime_log().contains(&line));
-    }
-    let status = || {
-        let (out, err, _) = sandbox.atem(&["status"]);
-        format!("{out}{err}")
-    };
-    within("the relay link", || {
-        status().contains("connected via relay (")
-    });
-    let text = runtime_log();
-    let _ = runtime.kill();
-    let _ = runtime.wait();
-    assert_eq!(
-        authenticated,
-        Some(1),
-        "the relay in the same attempt: {text}"
-    );
-    let frames: Vec<Value> = local_seen.try_iter().collect();
-    if pinned {
-        assert_eq!(text.matches(&line).count(), 0, "{text}");
-        assert!(frames.is_empty(), "never the local Astation: {frames:?}");
-    } else {
-        assert_eq!(text.matches(&line).count(), 1, "{text}");
-        assert!(
-            frames.iter().all(|f| f["data"]["status"] != "auth"),
-            "no proof to the local Astation: {frames:?}"
-        );
-    }
 }
 
 /// Fix round 1 (H1): the first enrollment through the real `atem pair`

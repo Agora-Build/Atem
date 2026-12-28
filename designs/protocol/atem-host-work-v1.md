@@ -2856,9 +2856,6 @@ calling"):
   R9.7b's `host_challenge{nonce, room}`, answered by `host_route{proof}` signed
   with the host's `host_channel_key` at its device list's head.
 
-A paired host connects only through the relay, so no call comes over a local
-link (Astation's `:8080`), which answers no challenge (session-v1 R9.7b).
-
 **A removed host can read its removal** ([../projects.md](../projects.md)
 §10; the Station's part). The Station refuses the route proof of a host
 that isn't current with `unknown_host` (session-v1 R9.7b). When that
@@ -2943,8 +2940,7 @@ call" below).
   connection again on the next ("Acknowledgments" below); it drops the socket
   itself if the Station hasn't within 10 s. The notice is matched to the link by
   its socket, whatever the link's generation, and every connection on that
-  socket counts as the suspended one. A local link carries no Station link, and
-  a notice read there is ignored. A notice whose socket closed before the host's
+  socket counts as the suspended one. A notice whose socket closed before the host's
   Station link took it still makes the acknowledgments sent on that socket go
   again on the next link. Nothing durable moves (no cursor, reset mark, control
   part, owed done or identity), and `atem status` names the Station's text:
@@ -3135,8 +3131,7 @@ gate are design I.5.2 and I.5.8's, as §11.1 ("Resets") states them:
       the new identity's read of the feed from 0 (its store has never
       read it) open the gate.
 
-    A local link (`:8080`) is reconnected the same way: its
-    authentication is the socket's too. As a defence besides, a
+    As a defence besides, a
     continuation's page applies only when its `after` is the committed
     cursor of the store it reaches, so a store replaced since (hosting
     swaps in the new identity's fresh store) never takes another

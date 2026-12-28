@@ -1759,21 +1759,14 @@ impl HostBridge {
             .service_suspension
             .as_ref()
             .map(|s| (s.origin.clone(), s.text.clone(), s.socket()));
-        // A local link (Astation's `:8080`, for pairing only) carries no
-        // Station link: Astation no longer proxies the Station's calls. Nor
-        // does any link while the host doesn't run under its list's pin yet
-        // (a pin read mid-write, taken at the next pass): the link's
-        // association is never taken under that passing identity, whose
-        // end would read as the host's identity changing on its link
-        // (§11.4) and reconnect it.
-        let local = matches!(
-            app.astation_client.via(),
-            Some(crate::websocket_client::LinkVia::Local)
-        );
-        // Withheld for the pin: said in runtime.log as it begins (with what
-        // differs: a mismatch that lasts, the trust store's verified entry
-        // against the list's pin, would otherwise leave custody and the
-        // feeds idle unexplained) and as it ends, never each pass.
+        // No link carries a Station link while the host doesn't run under its
+        // list's pin yet (a pin read mid-write, taken at the next pass): the
+        // link's association is never taken under that passing identity, whose
+        // end would read as the host's identity changing on its link (§11.4)
+        // and reconnect it. Withheld for the pin: said in runtime.log as it
+        // begins (with what differs: a mismatch that lasts, the trust store's
+        // verified entry against the list's pin, would otherwise leave custody
+        // and the feeds idle unexplained) and as it ends, never each pass.
         let mismatch = self.pin_mismatch();
         if mismatch.is_some() != self.pin_withheld {
             self.pin_withheld = mismatch.is_some();
@@ -1786,7 +1779,7 @@ impl HostBridge {
                 }
             });
         }
-        let link_gen = self.r9_link.filter(|_| !local && mismatch.is_none());
+        let link_gen = self.r9_link.filter(|_| mismatch.is_none());
         self.station.get_or_insert_with(Station::new);
         // The identity first: a new socket is authenticated under the
         // host's identity now (§11.4 "An identity change").
@@ -2000,7 +1993,7 @@ impl HostBridge {
                 .into_iter()
                 .map(StationCall::CustodyPut),
         );
-        // Only on the Station link (a relay link: a local one has none).
+        // Only on the Station link.
         let linked = station.link().is_some();
         let mut custody_put = false;
         for call in calls {
@@ -2519,23 +2512,6 @@ impl HostBridge {
         if crate::session_protocol::r9::route::set(&app.host_route, self.route_state()) {
             app.route_reconnect = Some(std::time::Instant::now());
         }
-        // Paired (a list pinned, or device-list files that don't open while a
-        // pairing record exists): relay only, so a
-        // local link up now is dropped (the owner's decision of
-        // 2026-12-20); the next connect reads it. With no profile, the
-        // default profile's files (`App::link_pairing`).
-        let device_list = match &self.pairing {
-            Some(pairing) => {
-                self.custody_list()
-                    || (self.membership_error.is_some()
-                        && membership::store::present(&pairing.record))
-            }
-            None => app
-                .link_pairing
-                .as_ref()
-                .is_some_and(crate::app::device_list_files_pair),
-        };
-        app.set_paired_host(device_list);
         // §11.4 "An identity change" (on a pinned host: the Station link is
         // there only then): the host's identity moved while its link was up (a re-verify on the live link, this pass's re-pin
         // included), or while Astation authenticated the link again (its
@@ -2563,7 +2539,6 @@ impl HostBridge {
         {
             app.identity_reconnect = Some((std::time::Instant::now(), socket));
         }
-        self.r9.set_refuse_opens(app.relay_only_drop_pending());
         #[cfg(debug_assertions)]
         self.dump_state(chats);
     }
@@ -2888,8 +2863,7 @@ impl HostBridge {
     /// Unlock custody's plumbing runs (#234) on a host with a pinned device
     /// list ([`HostBridge::custody_list`]), hosting on or off: the Station
     /// link's device-list part and custody puts (`sync_station_link`) and the
-    /// delegated clock (`ensure_clock`); the host is paired, so it connects
-    /// only through the relay.
+    /// delegated clock (`ensure_clock`).
     pub(super) fn custody_runs(&self) -> bool {
         self.custody_list()
     }

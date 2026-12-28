@@ -29,20 +29,14 @@ impl Drop for Runtime {
     }
 }
 
-fn start(sandbox: &Sandbox, source: &FakeAstation, fallback: &FakeAstation) -> Runtime {
-    start_urls(sandbox, &source.url, &fallback.url)
-}
-
-/// [`start`] with the local Astation endpoint and the configured relay by
-/// URL (either may be one nothing answers).
-fn start_urls(sandbox: &Sandbox, local: &str, relay: &str) -> Runtime {
+/// `atem runtime` with `relay` as its configured relay.
+fn start(sandbox: &Sandbox, relay: &FakeAstation) -> Runtime {
     let log = std::fs::File::create(sandbox.dir.path().join("runtime.log")).unwrap();
     let child = Command::new(env!("CARGO_BIN_EXE_atem"))
         .arg("runtime")
         .env_clear()
         .envs(sandbox.env())
-        .env("ASTATION_WS", local)
-        .env("ASTATION_RELAY_URL", relay)
+        .env("ASTATION_RELAY_URL", &relay.url)
         .stdin(Stdio::null())
         .stdout(log.try_clone().unwrap())
         .stderr(log)
@@ -53,36 +47,6 @@ fn start_urls(sandbox: &Sandbox, local: &str, relay: &str) -> Runtime {
     });
     sandbox.track();
     Runtime(child)
-}
-
-/// [`start`] for a paired host: `direct` its local Astation (never tried:
-/// a paired host connects only through the relay, the owner's decision of
-/// 2026-12-20), `relay` its configured relay.
-fn start_relay(sandbox: &Sandbox, direct: &FakeAstation, relay: &FakeAstation) -> Runtime {
-    let log = std::fs::File::create(sandbox.dir.path().join("runtime.log")).unwrap();
-    let child = Command::new(env!("CARGO_BIN_EXE_atem"))
-        .arg("runtime")
-        .env_clear()
-        .envs(sandbox.env())
-        .env("ASTATION_WS", &direct.url)
-        .env("ASTATION_RELAY_URL", origin(relay))
-        .stdin(Stdio::null())
-        .stdout(log.try_clone().unwrap())
-        .stderr(log)
-        .spawn()
-        .unwrap();
-    within("runtime socket", || {
-        sandbox.config().join("runtime.socket").exists()
-    });
-    sandbox.track();
-    Runtime(child)
-}
-
-fn origin(peer: &FakeAstation) -> String {
-    peer.url
-        .replace("ws://", "http://")
-        .trim_end_matches("/ws")
-        .to_string()
 }
 
 fn request(router: &mut Router<'_>) -> Request {
@@ -171,15 +135,10 @@ fn selected_relay_switch_preserves_worker_input_receipts_and_pairing() {
     let mut log = TestLog::genesis(ACCOUNT, &secret("selected relay native"));
     log.add_host(HOST, 1, &seed);
     write_pin(&sandbox.config(), &log, HOST, 1, &seed);
-    // A paired host connects only through the relay (the owner's decision
-    // of 2026-12-20): its link is the configured relay's (`source`, the
-    // fake Astation as the relay), never the local Astation (`direct`).
-    let (direct, source, selected) = (
-        FakeAstation::start(),
-        FakeAstation::start(),
-        FakeAstation::start(),
-    );
-    let mut runtime = start_relay(&sandbox, &direct, &source);
+    // Its link is the configured relay's (`source`) until Astation selects
+    // another.
+    let (source, selected) = (FakeAstation::start(), FakeAstation::start());
+    let mut runtime = start(&sandbox, &source);
     let runtime_pid = runtime.0.id();
     let mut router = Router::new(&source);
     let route_request = request(&mut router);
@@ -253,7 +212,7 @@ fn selected_relay_switch_preserves_worker_input_receipts_and_pairing() {
     let input_before = std::fs::read(fake.join("input")).unwrap();
     assert!(String::from_utf8_lossy(&input_before).contains("one prompt across a Station switch"));
 
-    let forged = Offer::sign(route_request.clone(), &origin(&direct), b"forged").unwrap();
+    let forged = Offer::sign(route_request.clone(), &selected.url, b"forged").unwrap();
     router.send_raw(
         Message::Offer {
             v: 1,
@@ -265,7 +224,7 @@ fn selected_relay_switch_preserves_worker_input_receipts_and_pairing() {
     assert!(!sandbox.config().join("pairing/station_route.json").exists());
     // The selected endpoint: the relay link switches to it once the
     // acceptance was written.
-    let offer = Offer::sign(route_request, &origin(&selected), b"token-1").unwrap();
+    let offer = Offer::sign(route_request, &selected.url, b"token-1").unwrap();
     let stale_offer = Message::Offer {
         v: 1,
         offer: offer.clone(),
@@ -312,10 +271,6 @@ fn selected_relay_switch_preserves_worker_input_receipts_and_pairing() {
         Some("session-1")
     );
     assert!(
-        direct.events.try_recv().is_err(),
-        "the local Astation never contacted"
-    );
-    assert!(
         source
             .events
             .try_iter()
@@ -325,7 +280,7 @@ fn selected_relay_switch_preserves_worker_input_receipts_and_pairing() {
 
     // A second selection replaces the first relay while the agent runs.
     let custom = FakeAstation::start();
-    let offer = Offer::sign(next_request, &origin(&custom), b"token-1").unwrap();
+    let offer = Offer::sign(next_request, &custom.url, b"token-1").unwrap();
     migrated.send_raw(
         Message::Offer {
             v: 1,
@@ -349,13 +304,8 @@ fn selected_relay_switch_preserves_worker_input_receipts_and_pairing() {
     assert_eq!(receipts["receipts"][0]["state"], "completed");
     assert_eq!(std::fs::read(fake.join("input")).unwrap(), input_before);
 
-    // A paired host never reopens the direct route: its link stays the
-    // selected relay's.
+    // Its link stays the selected relay's.
     std::thread::sleep(Duration::from_millis(1500));
-    assert!(
-        direct.events.try_recv().is_err(),
-        "the local Astation never contacted"
-    );
     assert_eq!(
         migrated.list("custom", &mut attached),
         std::slice::from_ref(&sid)
@@ -363,18 +313,16 @@ fn selected_relay_switch_preserves_worker_input_receipts_and_pairing() {
     assert_eq!(workers(&sandbox), before);
 }
 
-/// A host with no list pinned yet keeps its local link when Astation
-/// selects a Station (a local link reaches no Station); the selection is
-/// saved and acknowledged. Once the local Astation is gone, the relay is
-/// the selected one: an unavailable selected relay has no direct or
-/// default fallback.
+/// A host with no list pinned yet takes Astation's selection too: saved,
+/// acknowledged, and its link switched. An unavailable selected relay has
+/// no fallback to the configured one, nor has a restarted runtime.
 #[test]
-fn unavailable_selected_relay_has_no_direct_or_default_fallback() {
+fn unavailable_selected_relay_has_no_default_fallback() {
     let sandbox = Sandbox::new();
     support::profile::write_pairing(&sandbox.config(), ASTATION, 1);
-    let (source, fallback) = (FakeAstation::start(), FakeAstation::start());
-    let mut runtime = start(&sandbox, &source, &fallback);
-    let mut router = Router::new(&source);
+    let configured = FakeAstation::start();
+    let mut runtime = start(&sandbox, &configured);
+    let mut router = Router::new(&configured);
     let request = request(&mut router);
     assert!(
         request.context.account_id.is_none(),
@@ -395,25 +343,20 @@ fn unavailable_selected_relay_has_no_direct_or_default_fallback() {
     within("selected endpoint saved", || {
         sandbox.config().join("pairing/station_route.json").exists()
     });
+    let link = router.link;
+    within("the link switched", || configured.sender().ended(link));
     std::thread::sleep(Duration::from_millis(1500));
     assert!(runtime.0.try_wait().unwrap().is_none());
-    let links = source.sender();
-    let link = links.latest().expect("the local link");
-    assert!(!links.ended(link), "the local link stays");
     drop(runtime);
     let _ = std::fs::remove_file(sandbox.config().join("runtime.socket"));
 
-    // The local Astation gone: only the selected relay, never the
-    // configured one.
-    let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let local = format!("ws://{}/ws", gone.local_addr().unwrap());
-    drop(gone);
-    let mut runtime = start_urls(&sandbox, &local, &fallback.url);
+    let mut runtime = start(&sandbox, &configured);
     std::thread::sleep(Duration::from_millis(1500));
     assert!(runtime.0.try_wait().unwrap().is_none());
-    assert!(
-        fallback.events.try_recv().is_err(),
-        "no configured/default relay fallback"
+    assert_eq!(
+        configured.sender().latest(),
+        Some(link),
+        "no fallback to the configured relay"
     );
     let log = std::fs::read_to_string(sandbox.dir.path().join("runtime.log")).unwrap();
     assert!(!log.contains("token-1"));
@@ -438,18 +381,11 @@ fn a_damaged_selection_fails_closed() {
         "relay_url": "https://station-dev.agora.build",
     }});
     std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
-    let (source, fallback) = (FakeAstation::start(), FakeAstation::start());
-    let mut runtime = start(&sandbox, &source, &fallback);
-    let connected = within_secs(3, || {
-        source
-            .events
-            .try_iter()
-            .any(|e| matches!(e, Event::Authenticated(_)))
-    });
-    assert!(!connected);
+    let configured = FakeAstation::start();
+    let mut runtime = start(&sandbox, &configured);
+    assert!(!within_secs(3, || configured.sender().latest().is_some()));
     assert!(runtime.0.try_wait().unwrap().is_none());
     assert!(path.exists());
-    assert!(fallback.events.try_recv().is_err());
 }
 
 /// Whether `f` holds within `secs` (polled every 50 ms).
@@ -534,7 +470,7 @@ struct HostSide {
 
 impl HostSide {
     fn connect(astation: &FakeAstation) -> HostSide {
-        let (ws, _) = tungstenite::connect(astation.url.as_str()).unwrap();
+        let (ws, _) = tungstenite::connect(astation.url.replace("http://", "ws://")).unwrap();
         let MaybeTlsStream::Plain(stream) = ws.get_ref() else {
             unreachable!("ws://")
         };

@@ -6,8 +6,8 @@ fixtures run. The wire details are in the linked contracts;
 
 ## The protocols
 
-Everything remote travels on Atem's one outbound WebSocket link, either to
-Astation on the same machine (`:8080`) or to the relay. Atem opens no port.
+Everything remote travels on Atem's one outbound WebSocket link, to the relay
+(the Station). Atem opens no port.
 The local protocols run over same-user Unix sockets.
 
 | Protocol | Between | Version today | Specified in |
@@ -15,7 +15,7 @@ The local protocols run over same-user Unix sockets.
 | atem-session (`session` messages) | Astation, phones, bots (services) and browsers ↔ the Atem host (`atem runtime`): session list, control leases, prompts, receipts, approvals | v1, revision **r9**; r8's rules are the inner protocol of `atem-ch1` | [atem-session-v1.md](atem-session-v1.md) |
 | chat-v1 (`agentChat` messages) | the same clients ↔ an agent's chat; bound to atem-session sessions and leases | v1 | atem-session-v1.md, [../agent-chat-host.md](../agent-chat-host.md) |
 | terminal-v1 (`terminal` messages) | the same clients ↔ an agent's shared terminal: screen frames, input, resize | v1 | atem-session-v1.md, [../shared-terminal.md](../shared-terminal.md) |
-| atem-ch1 | one remote client ↔ the host: r9's end-to-end encrypted channel; atem-session runs inside it. The router (the relay or Astation's `:8080`) carries its frames in a `channel` envelope | 1 (in the name) | atem-session-v1.md §R9.7, §R9.7a; clients use atem-client ([atem-client-bindings.md](atem-client-bindings.md)) |
+| atem-ch1 | one remote client ↔ the host: r9's end-to-end encrypted channel; atem-session runs inside it. The relay carries its frames in a `channel` envelope | 1 (in the name) | atem-session-v1.md §R9.7, §R9.7a; clients use atem-client ([atem-client-bindings.md](atem-client-bindings.md)) |
 | Host work (`host.launch`, `host.work`, `host.reply`, `host.attachments`, `host.messages`, `host.workspaces`) | the same clients ↔ the host, inside r9 channels: launches from the host's profiles, messages and tasks, workspaces, PNG screenshots and Chisel/mark | features of r9 | [atem-host-work-v1.md](atem-host-work-v1.md); [../agent-hosting.md](../agent-hosting.md) |
 | Selected Station (`stationRoute` messages) | Astation ↔ Atem on the paired link: which Station (relay) Atem connects to | v1 | [station-route-v1.md](station-route-v1.md); [../astation-connection.md](../astation-connection.md#station-selection) |
 | Relay messages (`relay`) | the host ↔ the relay: host route proof (`host_challenge`, `host_route`), sealed push hints and seen (`push_hint`, `push_seen`, `push_ack`); the host ↔ its Station's calls (`heads`, the control feed, acknowledgments, the device-list fetch) and host senders' mailbox calls | part of r9 | atem-session-v1.md §R9.7b, §R9.9; [atem-host-work-v1.md](atem-host-work-v1.md) §11.4, §11.5 |

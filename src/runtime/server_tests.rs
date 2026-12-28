@@ -809,7 +809,7 @@ fn a_paired_hosts_runtime_never_exits_when_idle() {
 }
 
 /// With no profile (config.toml doesn't load) the default profile's
-/// pairing record counts the same way (`App::link_pairing`).
+/// pairing record counts the same way (`App::default_pairing`).
 #[test]
 fn a_pairing_record_keeps_a_runtime_with_no_profile_up_too() {
     local(async {
@@ -820,7 +820,7 @@ fn a_pairing_record_keeps_a_runtime_with_no_profile_up_too() {
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let (_stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let mut app = app(dir.path());
-        app.link_pairing = Some(pairing.clone());
+        app.default_pairing = Some(pairing.clone());
         let options = Options {
             idle: Duration::from_secs(1),
             uid: own_uid(),
@@ -1063,7 +1063,7 @@ fn the_runtime_environment_is_sanitized() {
         ("HOME", "/home/u"),
         ("XDG_RUNTIME_DIR", "/run/user/1"),
         ("ATEM_TERMINAL_PREFIX", "C-a"),
-        ("ASTATION_WS", "ws://x"),
+        ("ASTATION_RELAY_URL", "http://x"),
         ("RUST_LOG", "debug"),
         ("ANTHROPIC_API_KEY", "secret"),
         ("CLAUDE_CLI_BIN", "/x"),
@@ -1087,7 +1087,7 @@ fn the_runtime_environment_is_sanitized() {
             "HOME",
             "XDG_RUNTIME_DIR",
             "ATEM_TERMINAL_PREFIX",
-            "ASTATION_WS",
+            "ASTATION_RELAY_URL",
             "RUST_LOG"
         ]
     );

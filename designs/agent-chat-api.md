@@ -18,7 +18,7 @@ agent process (claude / codex, in an atem worker)
    └─ session  ses-xxxxxxxxxxxx      the original agent process and its conversation
         ├─ terminal-v1               canonical screen (not covered here)
         └─ chat-v1 conversations     up to 8 views of the same session
-Atem runtime (host) ── Atem's link ── relay or Astation :8080 ── your client
+Atem runtime (host) ── Atem's link ── relay ── your client
                        (your atem-ch1 channel, end to end, rides it)
 ```
 
@@ -39,8 +39,8 @@ Atem runtime (host) ── Atem's link ── relay or Astation :8080 ── you
 - Content comes from the agent's own session log (Claude transcript, Codex
   rollout), never from the screen. Atem never infers "done" from silence.
 - Chat rides your channel's session-v1 attachment. The channel is end to end
-  (`atem-ch1`, authorized by the account's device list); the relay or
-  Astation's :8080 only routes its envelopes over Atem's one outbound link.
+  (`atem-ch1`, authorized by the account's device list); the relay
+  only routes its envelopes over Atem's one outbound link.
 
 Envelopes:
 

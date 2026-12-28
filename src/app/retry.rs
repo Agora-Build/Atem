@@ -224,6 +224,17 @@ mod tests {
         assert_eq!(app.connect_retry.failed(Failure::UnknownHost), RETRY);
     }
 
+    /// With no pairing record (after `atem unpair`) nothing is tried, and
+    /// the last refusal is no longer shown.
+    #[test]
+    fn a_pass_without_a_pairing_clears_the_refusal() {
+        let _profile = crate::test_profile::temp();
+        let mut app = App::new();
+        poll(&mut app, refused("unknown_host"));
+        app.spawn_astation_connect();
+        assert!(!app.connect_retry.unknown_host());
+    }
+
     /// The connect loop after an HTTP 503 at the upgrade: 1–2 s once, then
     /// 30 s.
     #[test]

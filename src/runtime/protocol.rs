@@ -311,14 +311,6 @@ pub struct SessionSummary {
     pub worker_build: Option<String>,
 }
 
-/// How the Astation link reached Astation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Transport {
-    Local,
-    Relay,
-}
-
 /// The r9 device list of the runtime (atem-session-v1.md §R9.3, §R9.5), as
 /// `atem status`, `atem agent list` and the terminal's status row show it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -376,9 +368,7 @@ pub struct PendingRecoveryStatus {
 pub struct RuntimeStatus {
     /// The Astation link is authenticated.
     pub astation: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub transport: Option<Transport>,
-    /// Relay links: the relay host and this Atem's id in the room.
+    /// While the link is up: the relay's host and this Atem's id in the room.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay: Option<String>,
     /// Not connected: a connect is under way or scheduled.

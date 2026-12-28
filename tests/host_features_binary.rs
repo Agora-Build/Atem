@@ -100,7 +100,7 @@ struct RawHost {
 
 impl RawHost {
     fn connect(astation: &FakeAstation) -> RawHost {
-        let (ws, _) = tungstenite::connect(astation.url.as_str()).unwrap();
+        let (ws, _) = tungstenite::connect(astation.url.replace("http://", "ws://")).unwrap();
         let MaybeTlsStream::Plain(stream) = ws.get_ref() else {
             unreachable!("ws://")
         };
@@ -498,8 +498,6 @@ impl Rig {
             .unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_atem"));
         command.env_clear();
-        // A paired host never connects locally: no local Astation.
-        let local = "ws://127.0.0.1:1/ws";
         let faults = self.sandbox.dir.path().join("faults");
         std::fs::create_dir_all(&faults).unwrap();
         command
@@ -509,7 +507,6 @@ impl Rig {
             .env("HOME", &self.sandbox.home)
             .env("ATEM_SERVICE", "off")
             .env("XDG_RUNTIME_DIR", &self.sandbox.run)
-            .env("ASTATION_WS", local)
             .env("ASTATION_RELAY_URL", &self.relay_url)
             .env("ATEM_TEST_STATE_DUMP", self.dump_file())
             .env("ATEM_TEST_HOST_CLOCK", &self.clock.path)

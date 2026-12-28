@@ -19,10 +19,6 @@
 //!   closes its gates, `runtime/delegated/station.rs`). The Station closes the
 //!   socket; if it hasn't within [`DROP_AFTER`] the host drops it. Either way
 //!   the next attempt waits [`RETRY_AFTER`].
-//! - **Never on Astation's local link**: it carries no Station message
-//!   since Astation dropped its local Station proxy (the local link is for
-//!   pairing only, the owner's decision of 2026-12-20): a notice read there
-//!   is ignored.
 //! - **Never** a fence, revoke, unpair, re-pair, reset or identity change,
 //!   nor a route-proof reconnect: no R9 state moves.
 //!
@@ -30,9 +26,8 @@
 //! (service suspended: <text>; retrying)`; the text as sent when it begins
 //! `service suspended:`, else prefixed, [`shown`]), and its `Control feeds:`
 //! line too. The text clears at the next `host_route_ok` or Astation
-//! authentication on a relay link, and once the Station serves the host again
-//! (its feed gate open). While Astation's local link is up (pairing) the text
-//! is shown as the relay's last answer ([`Suspension::status_text`]).
+//! authentication, and once the Station serves the host again
+//! (its feed gate open).
 //! runtime.log gets one line per text an hour, at most four an hour in all.
 //!
 //! The next connect after a suspension waits 30 s, the normal connect
@@ -43,7 +38,7 @@
 //! proposal (#120 7207832274), agreed with Astation (#120 7212501350 and
 //! 7213560895)**.
 use super::App;
-use crate::websocket_client::{LinkVia, ServiceSuspendedError};
+use crate::websocket_client::ServiceSuspendedError;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -84,19 +79,6 @@ pub struct Suspension {
 }
 
 impl Suspension {
-    /// What `atem status` shows of it with the App's link up locally or
-    /// not (`local_link`): the text ([`shown`]); while Astation's local
-    /// link is up, as the relay's last answer (a local link says nothing of
-    /// the relay's service; review M3): `the relay last answered: service
-    /// suspended: <text>`.
-    pub fn status_text(&self, local_link: bool) -> String {
-        if local_link {
-            format!("the relay last answered: {}", self.shown())
-        } else {
-            self.shown()
-        }
-    }
-
     /// The socket it was read on (none at a connect).
     pub fn socket(&self) -> Option<u64> {
         match self.on {
@@ -211,16 +193,8 @@ impl App {
     /// The Station's `service_suspended` notice on the open relay or
     /// routed link: recorded with its link, for the broker's Station link;
     /// the link is dropped [`DROP_AFTER`] later if the
-    /// Station hasn't closed it, and reconnects after [`RETRY_AFTER`]. One
-    /// on Astation's local link, which carries no Station message, is
-    /// ignored.
+    /// Station hasn't closed it, and reconnects after [`RETRY_AFTER`].
     pub(super) fn service_suspended(&mut self, text: String) {
-        if matches!(self.astation_client.via(), Some(LinkVia::Local)) {
-            eprintln!(
-                "atem runtime: a service_suspended notice on Astation's local link was ignored (no Station message comes there)"
-            );
-            return;
-        }
         let socket = self.astation_client.socket_id();
         self.suspension_notices += 1;
         self.record_suspension(Suspension {
@@ -309,8 +283,7 @@ mod tests {
 
     /// The status rule (Atem's reading, agreed with Astation): the
     /// text as sent when it begins `service suspended:`, exactly; else
-    /// prefixed. A relay's record while the local link is up is shown as
-    /// the relay's last answer (review M3).
+    /// prefixed.
     #[test]
     fn the_text_is_shown_once_prefixed() {
         assert_eq!(
@@ -324,21 +297,6 @@ mod tests {
         for other in ["Service suspended: x", "service suspended (x)"] {
             assert_eq!(shown(other), format!("service suspended: {other}"));
         }
-        let record = |on| Suspension {
-            text: "service suspended: account disabled at Agora.Build".into(),
-            on,
-            origin: None,
-            notice: None,
-            link_gen: 1,
-        };
-        assert_eq!(
-            record(SuspendedOn::Connect).status_text(true),
-            "the relay last answered: service suspended: account disabled at Agora.Build"
-        );
-        assert_eq!(
-            record(SuspendedOn::Relay { socket: 1 }).status_text(false),
-            "service suspended: account disabled at Agora.Build"
-        );
     }
 
     fn logs(due: Due) -> bool {
@@ -413,15 +371,14 @@ mod tests {
 
     const TEXT: &str = "service suspended: account disabled at Agora.Build";
 
-    /// An App with an open link `via`, on socket `socket` (no real socket:
+    /// An App with an open link on socket `socket` (no real socket:
     /// a fresh client counts as open), whose relay messages the broker
     /// would take.
-    fn linked(via: LinkVia, socket: u64) -> App {
+    fn linked(socket: u64) -> App {
         let mut app = App::new();
         app.hosted = Some(Default::default());
         app.astation_connected = true;
         app.astation_client = crate::websocket_client::AstationClient::new();
-        app.astation_client.set_via_for_test(via);
         app.astation_client.socket_id_for_test(socket);
         app
     }
@@ -434,7 +391,7 @@ mod tests {
     #[tokio::test]
     async fn the_notice_on_an_open_relay_link_is_recorded_and_dropped_after_10_s() {
         let _profile = crate::test_profile::temp();
-        let mut app = linked(LinkVia::Relay { label: "r".into() }, 5);
+        let mut app = linked(5);
         app.astation_link_gen = 4;
         app.handle_astation_message(crate::websocket_client::AstationMessage::ServiceSuspended(
             TEXT.into(),
@@ -466,7 +423,7 @@ mod tests {
     #[tokio::test]
     async fn a_drop_for_another_socket_does_nothing() {
         let _profile = crate::test_profile::temp();
-        let mut app = linked(LinkVia::Relay { label: "r".into() }, 6);
+        let mut app = linked(6);
         app.suspension_drop = Some(SuspensionDrop {
             socket: 5,
             at: Instant::now(),
@@ -474,22 +431,6 @@ mod tests {
         app.check_suspension_drop();
         assert!(app.astation_connected);
         assert!(app.suspension_drop.is_none());
-    }
-
-    /// Astation's local link carries no Station message (the local link is
-    /// for pairing only, the owner's decision of 2026-12-20): a notice read
-    /// there is ignored, nothing recorded or dropped.
-    #[tokio::test]
-    async fn a_notice_on_the_local_link_is_ignored() {
-        let _profile = crate::test_profile::temp();
-        let mut app = linked(LinkVia::Local, 9);
-        app.handle_astation_message(crate::websocket_client::AstationMessage::ServiceSuspended(
-            TEXT.into(),
-        ))
-        .await;
-        assert!(app.service_suspension.is_none());
-        assert!(app.suspension_drop.is_none());
-        assert!(app.astation_connected, "the link stays");
     }
 
     /// B-1: a relay connect the Station refused with `service_suspended`
@@ -526,42 +467,17 @@ mod tests {
         );
     }
 
-    /// Review L10: a suspension that carries the local link's session
-    /// advice records the text and keeps the advice for a waiting
-    /// operation.
+    /// Astation's authentication of the next link lifts it.
     #[test]
-    fn a_refused_connect_keeps_the_local_links_session_advice() {
-        let _profile = crate::test_profile::temp();
-        let mut app = App::new();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        app.astation_connect_rx = Some(rx);
-        let error = anyhow::Error::new(ServiceSuspendedError {
-            text: TEXT.into(),
-            origin: None,
-        })
-        .context(crate::runtime::ops::SessionAdvice("the advice".into()));
-        tx.send(Err(error)).ok().unwrap();
-        app.poll_astation_connect();
-        assert!(app.service_suspension.is_some());
-        assert_eq!(app.astation_connect_error.as_deref(), Some("the advice"));
-    }
-
-    /// A relay's authentication or route lifts it; Astation's local link
-    /// connecting keeps it (a local link says nothing of the relay's
-    /// service).
-    #[test]
-    fn a_relay_authentication_or_route_lifts_it_and_a_local_link_keeps_it() {
+    fn an_authenticated_link_lifts_it() {
         let _profile = crate::test_profile::temp();
         let mut app = app_on(7);
         let (tx, rx) = tokio::sync::oneshot::channel();
         app.astation_connect_rx = Some(rx);
-        let mut local = crate::websocket_client::AstationClient::new();
-        local.set_via_for_test(LinkVia::Local);
-        tx.send(Ok((local, None))).ok().unwrap();
+        let client = crate::websocket_client::AstationClient::new();
+        tx.send(Ok(client)).ok().unwrap();
         app.poll_astation_connect();
         assert!(app.astation_connected);
-        assert!(app.service_suspension.is_some(), "a relay record stays");
-        app.suspension_lifted();
         assert!(app.service_suspension.is_none());
     }
 }

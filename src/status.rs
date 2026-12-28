@@ -978,7 +978,6 @@ fn list_stopped(state: &str) -> Option<&'static str> {
 /// The Authorization, Relay and Local agents lines from a passive look at
 /// the runtime.
 pub fn runtime_lines(look: &Look) -> (Line, Line, Line) {
-    use crate::runtime::protocol::Transport;
     let status = match look {
         Look::NotRunning => {
             return (
@@ -1080,8 +1079,13 @@ pub fn runtime_lines(look: &Look) -> (Line, Line, Line) {
             format!(" ({})", parts.join("; "))
         }
     };
-    let relay = match (status.astation || status.reauthenticating, status.transport) {
-        (false, Some(Transport::Relay)) if status.routed => format!(
+    let relay = if status.astation || status.reauthenticating {
+        format!(
+            "connected via relay{}",
+            note(&[status.relay.as_deref(), suspended, removed])
+        )
+    } else if status.routed {
+        format!(
             "routed via relay{}",
             note(&[
                 status.relay.as_deref(),
@@ -1089,22 +1093,13 @@ pub fn runtime_lines(look: &Look) -> (Line, Line, Line) {
                 suspended,
                 routed_nothing
             ])
-        ),
-        (true, Some(Transport::Relay)) => format!(
-            "connected via relay{}",
-            note(&[status.relay.as_deref(), suspended, removed])
-        ),
-        (true, Some(Transport::Local)) => {
-            format!("connected locally{}", note(&[suspended, removed]))
-        }
-        (true, None) => format!("connected{}", note(&[suspended, removed])),
-        (false, _) if status.retrying => {
-            format!(
-                "not connected{}",
-                note(&[suspended, removed, unknown, Some("retrying")])
-            )
-        }
-        (false, _) => format!("not connected{}", note(&[suspended, removed, unknown])),
+        )
+    } else {
+        let retrying = status.retrying.then_some("retrying");
+        format!(
+            "not connected{}",
+            note(&[suspended, removed, unknown, retrying])
+        )
     };
     (
         Line::new(authorization),
@@ -1565,7 +1560,7 @@ pub(crate) mod tests {
             authorization: Line::new(
                 "r9 only (each client's channel is authorized by the device list)",
             ),
-            relay: Line::new("connected locally"),
+            relay: Line::new("connected via relay (station.agora.build as Genie-dc1649f-956631ec)"),
             local_agents: Line::new("2 running (claude ready, codex ready)"),
             service: None,
             device_list: None,
@@ -1590,7 +1585,7 @@ pub(crate) mod tests {
              Verification:   verified (safety code MN3H-A74N-FJE4)\n\
              Credentials:    locked\n\
              Authorization:  r9 only (each client's channel is authorized by the device list)\n\
-             Relay:          connected locally\n\
+             Relay:          connected via relay (station.agora.build as Genie-dc1649f-956631ec)\n\
              Local agents:   2 running (claude ready, codex ready)\n\
              Folders:        none (nothing can be launched from outside: set `folders` in \
              runtime.toml)\n"
@@ -2714,7 +2709,7 @@ pub(crate) mod tests {
     // ── The runtime's lines ──
 
     use crate::runtime::client::{Locator, Welcome};
-    use crate::runtime::protocol::{RuntimeMsg, RuntimeStatus, SessionSummary, Transport};
+    use crate::runtime::protocol::{RuntimeMsg, RuntimeStatus, SessionSummary};
 
     fn welcome(build: &str) -> Welcome {
         Welcome {
@@ -2760,12 +2755,10 @@ pub(crate) mod tests {
         [a.value, r.value, l.value]
     }
 
-    fn connected(transport: Transport) -> RuntimeStatus {
+    fn connected() -> RuntimeStatus {
         RuntimeStatus {
             astation: true,
-            transport: Some(transport),
-            relay: (transport == Transport::Relay)
-                .then(|| "station.agora.build as Genie-dc1649f-956631ec".into()),
+            relay: Some("station.agora.build as Genie-dc1649f-956631ec".into()),
             ..Default::default()
         }
     }
@@ -2782,7 +2775,7 @@ pub(crate) mod tests {
                 session("codex", "running", "working"),
                 session("codex", "exited", "unknown"),
             ],
-            ..connected(Transport::Relay)
+            ..connected()
         };
         assert_eq!(
             lines(&running(status)),
@@ -2792,18 +2785,20 @@ pub(crate) mod tests {
                 "2 running (claude ready, codex working); 1 exited",
             ]
         );
-        assert_eq!(lines(&running(connected(Transport::Local)))[0], NO_PIN);
     }
 
     #[test]
     fn a_pinned_host_says_its_clients_are_authorized_by_the_list() {
         let status = RuntimeStatus {
             list_pinned: true,
-            ..connected(Transport::Local)
+            ..connected()
         };
         let [authorization, relay, agents] = lines(&running(status));
         assert_eq!(authorization, PINNED);
-        assert_eq!(relay, "connected locally");
+        assert_eq!(
+            relay,
+            "connected via relay (station.agora.build as Genie-dc1649f-956631ec)"
+        );
         assert_eq!(agents, "none running");
     }
 
@@ -2819,7 +2814,7 @@ pub(crate) mod tests {
                     state: state.into(),
                     ..Default::default()
                 }),
-                ..connected(Transport::Local)
+                ..connected()
             };
             assert_eq!(
                 lines(&running(status))[0],
@@ -2844,12 +2839,7 @@ pub(crate) mod tests {
             }),
             ..status
         };
-        for transport in [Transport::Local, Transport::Relay] {
-            assert_eq!(
-                lines(&running(failed(connected(transport))))[0],
-                LIST_FAILED
-            );
-        }
+        assert_eq!(lines(&running(failed(connected())))[0], LIST_FAILED);
         let offline = failed(RuntimeStatus::default());
         assert_eq!(
             lines(&running(offline))[0],
@@ -2857,7 +2847,7 @@ pub(crate) mod tests {
         );
         let halted = failed(RuntimeStatus {
             journal_halted: true,
-            ..connected(Transport::Local)
+            ..connected()
         });
         assert_eq!(
             lines(&running(halted))[0],
@@ -2874,7 +2864,7 @@ pub(crate) mod tests {
         };
         let halted = pinned(RuntimeStatus {
             journal_halted: true,
-            ..connected(Transport::Local)
+            ..connected()
         });
         assert_eq!(
             lines(&running(halted))[0],
@@ -2887,7 +2877,7 @@ pub(crate) mod tests {
         );
         let reauth = pinned(RuntimeStatus {
             reauthenticating: true,
-            ..connected(Transport::Local)
+            ..connected()
         });
         assert_eq!(
             lines(&running(reauth))[0],
@@ -2942,7 +2932,7 @@ pub(crate) mod tests {
             ..status
         };
         assert_eq!(
-            lines(&running(removed(connected(Transport::Relay))))[..2],
+            lines(&running(removed(connected())))[..2],
             [
                 REMOVED,
                 "connected via relay (station.agora.build as Genie-dc1649f-956631ec; Astation only; no r9 route: removed from the device list)"
@@ -2961,12 +2951,12 @@ pub(crate) mod tests {
         );
         let reauth = removed(RuntimeStatus {
             reauthenticating: true,
-            ..connected(Transport::Relay)
+            ..connected()
         });
         assert_eq!(lines(&running(reauth))[0], REMOVED);
         let halted = removed(RuntimeStatus {
             journal_halted: true,
-            ..connected(Transport::Relay)
+            ..connected()
         });
         assert_eq!(
             lines(&running(halted))[0],
@@ -3027,7 +3017,7 @@ pub(crate) mod tests {
                 state: "removed".into(),
                 ..Default::default()
             }),
-            ..connected(Transport::Relay)
+            ..connected()
         };
         let [authorization, relay, _] = lines(&running(routed));
         assert_eq!(
@@ -3058,7 +3048,7 @@ pub(crate) mod tests {
                     state: state.into(),
                     ..Default::default()
                 }),
-                ..connected(Transport::Relay)
+                ..connected()
             };
             let not_authorized =
                 format!("not authorized (the device list is {state}; see Device list)");
@@ -3090,7 +3080,7 @@ pub(crate) mod tests {
         let routed = RuntimeStatus {
             astation: false,
             routed: true,
-            ..connected(Transport::Relay)
+            ..connected()
         };
         assert_eq!(
             lines(&running(routed))[..2],
@@ -3128,19 +3118,10 @@ pub(crate) mod tests {
             lines(&running(idle))[1],
             "not connected (service suspended: account disabled at Agora.Build)"
         );
-        // Astation's local link, which the suspension keeps.
-        let local = RuntimeStatus {
-            suspended: Some(TEXT.into()),
-            ..connected(Transport::Local)
-        };
-        assert_eq!(
-            lines(&running(local))[1],
-            "connected locally (service suspended: account disabled at Agora.Build)"
-        );
         // A relay or routed link the Station hasn't closed yet.
         let relay = RuntimeStatus {
             suspended: Some(TEXT.into()),
-            ..connected(Transport::Relay)
+            ..connected()
         };
         assert_eq!(
             lines(&running(relay))[1],
@@ -3150,7 +3131,7 @@ pub(crate) mod tests {
             astation: false,
             routed: true,
             suspended: Some(TEXT.into()),
-            ..connected(Transport::Relay)
+            ..connected()
         };
         assert_eq!(
             lines(&running(routed))[1],
@@ -3177,7 +3158,7 @@ pub(crate) mod tests {
         );
         let halted = RuntimeStatus {
             journal_halted: true,
-            ..connected(Transport::Local)
+            ..connected()
         };
         assert_eq!(
             lines(&running(halted))[0],
@@ -3185,7 +3166,7 @@ pub(crate) mod tests {
         );
         let disabled = RuntimeStatus {
             host_error: Some("remote sessions disabled: x".into()),
-            ..connected(Transport::Local)
+            ..connected()
         };
         assert_eq!(
             lines(&running(disabled))[0],
@@ -3241,14 +3222,17 @@ pub(crate) mod tests {
         let locator = Locator::in_dir(dir.path());
         let status = RuntimeStatus {
             sessions: vec![session("claude", "running", "ready")],
-            ..connected(Transport::Local)
+            ..connected()
         };
         fake_runtime(&locator.socket, status);
         let mut src = Sources::in_dir(dir.path());
         src.runtime = Some(locator);
         let report = gather(&src);
         assert_eq!(report.authorization.value, NO_PIN);
-        assert_eq!(report.relay.value, "connected locally");
+        assert_eq!(
+            report.relay.value,
+            "connected via relay (station.agora.build as Genie-dc1649f-956631ec)"
+        );
         assert_eq!(report.local_agents.value, "1 running (claude ready)");
     }
 

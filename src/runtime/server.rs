@@ -838,13 +838,13 @@ impl Server {
     }
 
     /// A pairing record exists (`status::profile_paired`; with no profile,
-    /// the default profile's record, `App::link_pairing`).
+    /// the default profile's record, `App::default_pairing`).
     fn paired(&self) -> bool {
         match &self.options.profile {
             Some(profile) => crate::status::profile_paired(profile),
             None => self
                 .app
-                .link_pairing
+                .default_pairing
                 .as_ref()
                 .is_some_and(|pairing| pairing.record.exists()),
         }
@@ -1753,8 +1753,7 @@ impl Server {
     /// What `status` reports: the link, the device list pin, the journal, the
     /// sessions, the device list and the delegated clock.
     fn status(&self) -> super::protocol::RuntimeStatus {
-        use super::protocol::{RuntimeStatus, Transport};
-        use crate::websocket_client::LinkVia;
+        use super::protocol::RuntimeStatus;
         let app = &self.app;
         let connected = app.astation_connected && !app.astation_client.is_ws_closed();
         // Shown while Astation authenticates it too (§R9.7b).
@@ -1765,36 +1764,25 @@ impl Server {
         let reauth = app.astation_reauth.is_some()
             && !app.astation_routed
             && !app.astation_client.is_ws_closed();
-        let (transport, relay) = match app
+        let relay = app
             .astation_client
-            .via()
+            .relay_label()
             .filter(|_| connected || routed || reauth)
-        {
-            Some(LinkVia::Local) => (Some(Transport::Local), None),
-            Some(LinkVia::Relay { label }) => (Some(Transport::Relay), Some(label.clone())),
-            None => (None, None),
-        };
+            .map(str::to_string);
         let host_error = self
             .host_error
             .clone()
             .or_else(|| self.bridge.as_ref().and_then(HostBridge::host_error));
         RuntimeStatus {
             astation: connected && app.astation_reauth.is_none(),
-            transport,
             relay,
             retrying: !connected
                 && !reauth
                 && (app.astation_connect_rx.is_some() || app.astation_reconnect_at.is_some()),
             reauthenticating: reauth,
             routed,
-            // III.5: the Station's suspension of this host's service; the
-            // relay's, while the local link is up, as its last answer.
-            suspended: app.service_suspension.as_ref().map(|s| {
-                s.status_text(
-                    (connected || reauth)
-                        && matches!(app.astation_client.via(), Some(LinkVia::Local)),
-                )
-            }),
+            // III.5: the Station's suspension of this host's service.
+            suspended: app.service_suspension.as_ref().map(|s| s.shown()),
             unknown_host: app.connect_retry.unknown_host(),
             list_pinned: self.bridge.as_ref().is_some_and(HostBridge::list_pinned),
             journal_halted: self.bridge.as_ref().is_some_and(HostBridge::journal_halted),
@@ -2046,10 +2034,8 @@ impl Server {
             }
             OpCall::Install { client, reply } => {
                 self.app.install_astation_link(*client);
-                // The operation's handle on it in the same step: no pass
-                // runs between, so a paired host's relay-only drop (which
-                // the next pass schedules) waits for the operation
-                // (`App::op_on_link`) instead of taking the link from it.
+                // The operation's handle on it in the same step, so every
+                // reply on it reaches the operation.
                 if let Err(Some(_)) = reply.send(self.app.open_op_route()) {
                     self.app.op_left();
                 }
@@ -2077,11 +2063,10 @@ impl Server {
                         kind.as_str(),
                         if ok { "done" } else { "failed" }
                     );
-                    // A verification whose certificate came over the relay
-                    // holds that link's reconnect (`App::verify_hold`): ended
-                    // ok, the next pass reads the list it pinned first, so
-                    // the reconnect proves its route with the new
-                    // host_channel_key at the new head.
+                    // A verification whose certificate came holds the link's
+                    // reconnect (`App::verify_hold`): ended ok, the next pass
+                    // reads the list it pinned first, so the reconnect proves
+                    // its route with the new host_channel_key at the new head.
                     let verified = ok && kind == super::protocol::OpKind::Pair;
                     if self.app.verification_ended(verified)
                         && let Some(bridge) = self.bridge.as_mut()
@@ -2116,9 +2101,7 @@ impl Server {
             }
             return;
         }
-        // A link relay only is about to drop is no operation's: it waits
-        // for the next (relay) link.
-        if self.app.astation_connected && !self.app.relay_only_drop_pending() {
+        if self.app.astation_connected {
             for (_, reply) in std::mem::take(&mut self.op_waiting) {
                 if let Some(view) = self.app.open_op_route()
                     && reply.send(Ok(view)).is_err()

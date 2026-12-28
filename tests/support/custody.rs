@@ -61,10 +61,8 @@ pub fn host_seed() -> [u8; 32] {
 pub enum Via {
     /// Astation as a paired host meets it (one fake,
     /// `FakeAstation::start_with_relay`): the relay identity room with
-    /// Astation in it, the Station's challenge at connect (a paired host
-    /// connects only through the relay: the owner's decision of
-    /// 2026-12-20), and its local link, which only an unpaired host's
-    /// `atem pair` (or a host with no list pinned) uses.
+    /// Astation in it, the Station's challenge at connect; `atem pair`'s
+    /// too.
     Astation,
     /// The relay, routed on the host's route proof, no Astation (§R9.7b).
     Routed,
@@ -107,9 +105,8 @@ impl Setup {
         }
     }
 
-    /// An unpaired profile `atem pair` pairs in
-    /// `generation` through Astation's local link (`Setup::pairing`); the
-    /// paired host then connects through the relay.
+    /// An unpaired profile `atem pair` pairs in `generation`
+    /// (`Setup::pairing`).
     pub fn pairing(generation: u64) -> Setup {
         Setup {
             via: Via::Astation,
@@ -205,10 +202,7 @@ impl Rig {
                 (relay, Some(events))
             }
         };
-        let relay_url = match setup.via {
-            Via::Astation => astation.relay_base(),
-            Via::Routed => astation.url.clone(),
-        };
+        let relay_url = astation.url.clone();
         // Made before the runtime: it takes the host's calls from the
         // start; its `heads` only when a test says.
         let mut station = FakeStation::new(&astation, &relay_url, &log, HOST, setup.generation);
@@ -268,10 +262,6 @@ impl Rig {
             .unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_atem"));
         command.env_clear();
-        let local = match self.via {
-            Via::Astation => self.astation.url.clone(),
-            Via::Routed => "ws://127.0.0.1:1/ws".into(),
-        };
         let credentials = self.sandbox.config().join("station.json");
         if credentials.exists() {
             command.env("ATEM_TEST_CRED_STATION", credentials);
@@ -282,7 +272,6 @@ impl Rig {
             .env("HOME", &self.sandbox.home)
             .env("ATEM_SERVICE", "off")
             .env("XDG_RUNTIME_DIR", &self.sandbox.run)
-            .env("ASTATION_WS", local)
             .env("ASTATION_RELAY_URL", &self.relay_url)
             .env("ATEM_TEST_STATE_DUMP", self.dump_file())
             .env("ATEM_TEST_HOST_CLOCK", &self.clock.path)
@@ -516,15 +505,11 @@ impl Rig {
     /// The Station serves the host's relay link until its route proof
     /// verified (at most a minute): on the rig's link, or on a later one
     /// the runtime reconnected to by itself, the rig's link from then on.
-    /// For a link the runtime brought up itself after a pairing. A pass
-    /// that reads the pin while the pairing still writes it (its key there,
-    /// the list not yet) takes the host as paired with a list that doesn't
-    /// open: the local link gives way at once, and the relay link that
-    /// follows can't answer its challenge. Once the list opens, the runtime
-    /// reconnects that link, once, to prove its route (session-v1 R9.7b),
-    /// and says so in runtime.log ([`RECONNECTS`], with the identity
-    /// reconnect of host-work-v1 §11.4). A proof on a later link with no
-    /// such line fails, with the log.
+    /// For a link the runtime brought up itself after a pairing: it may
+    /// reconnect it once more, to prove its route (session-v1 R9.7b) or for
+    /// an identity change (host-work-v1 §11.4), and says so in runtime.log
+    /// ([`RECONNECTS`]). A proof on a later link with no such line fails,
+    /// with the log.
     #[track_caller]
     pub fn serve_until_proved(&mut self) {
         let deadline = Instant::now() + WAIT;
@@ -832,21 +817,17 @@ fn astation_saw(rig: &Rig, kind: &str, seen: &mut Vec<String>) -> (u64, Value) {
 }
 
 /// `atem pair` through the real binary on the rig's unpaired profile (the
-/// custody plan's row 12): the
-/// pairing-code link Astation grants, the ceremony on it (the account's
-/// list grown with this host's `add_host` and `host_enc_key`), the codes
-/// confirmed, the certificate sent; then the Station serves the account's
-/// list and requires the relay proof, and the runtime's next link that
-/// proves its route becomes the rig's: the operation's local link is
-/// dropped once it ended (a paired host connects only through the relay:
-/// the owner's decision of 2026-12-20), and the relay link proves its route
-/// at connect. Another link Astation authenticates may come in between
-/// under load (a local one, which never proves), so the rig's link is the
-/// first relay link after the pairing's that Astation authenticated; the
-/// runtime may still reconnect it once to prove its route, and
-/// [`Rig::serve_until_proved`] then moves the rig's link to the one that
-/// proves. The CLI, the reveal, and the types of what the runtime sent
-/// Astation meanwhile.
+/// custody plan's row 12): the pairing-code link Astation grants, the
+/// ceremony on it (the account's list grown with this host's `add_host` and
+/// `host_enc_key`), the codes confirmed, the certificate sent; then the
+/// Station serves the account's list and requires the relay proof, and the
+/// runtime's next link becomes the rig's: the operation's link proved no
+/// route, so it is dropped once the operation ended, for one that proves at
+/// connect (a list that waits for the account's recovery proves none yet,
+/// so there the operation's link stays). The runtime may still reconnect
+/// that one once, and [`Rig::serve_until_proved`] then moves the rig's link
+/// to the one that proves. The CLI, the reveal, and the types of what the
+/// runtime sent Astation meanwhile.
 pub fn pair(
     rig: &mut Rig,
     ceremony: &mut Ceremony,
@@ -867,27 +848,21 @@ pub fn pair(
     std::mem::swap(&mut rig.log, &mut ceremony.log);
     rig.station().set_log(&rig.log);
     rig.station().require_relay_proof(ASTATION, HOST);
+    if ceremony.recovers() {
+        rig.link = link;
+        return (cli, reveal, seen);
+    }
     let deadline = Instant::now() + Duration::from_secs(60);
-    let relay_links = rig.astation.relay_nonces();
     rig.link = loop {
         let left = deadline.saturating_duration_since(Instant::now());
         match rig.astation.events.recv_timeout(left) {
-            // A relay identity room's link: the Station's challenge went
-            // there at connect, its nonce kept until the Station judged a
-            // proof answering it.
-            Ok(Event::Authenticated(n))
-                if n > link
-                    && (relay_links.lock().unwrap().contains_key(&n)
-                        || rig.station().proofs().iter().any(|p| p.link == n)) =>
-            {
-                break n;
-            }
+            Ok(Event::Authenticated(n)) if n > link => break n,
             Ok(Event::Message(_, value)) => {
                 seen.push(value["type"].as_str().unwrap_or_default().to_owned())
             }
             Ok(_) => {}
             Err(_) => panic!(
-                "the runtime's relay link never came up after the pairing\n{}\n{}",
+                "the runtime's link never came up after the pairing\n{}\n{}",
                 cli.written(),
                 rig.runtime_log()
             ),

@@ -206,7 +206,7 @@ fn station_route_strict_shapes_and_origins() {
     assert!(Message::parse(accepted.to_string().as_bytes()).is_err());
 }
 
-/// The host policy's fields (session-v1 §R9.8a, removed) are gone from the
+/// The host policy's fields (removed) are gone from the
 /// wire: a request's `policy_revision`, an offer's `relay_only` and an
 /// acceptance's `direct_blocked` are unknown fields, refused like any
 /// other (no compatibility).

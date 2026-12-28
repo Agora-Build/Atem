@@ -1,7 +1,6 @@
 pub mod hosted;
 pub mod op_route;
 mod reauth;
-mod relay_only;
 pub(crate) mod retry;
 mod station_route;
 pub mod suspension;
@@ -28,7 +27,7 @@ use crate::runtime::protocol::SessionSummary;
 use crate::websocket_client::{AstationClient, AstationMessage};
 
 /// Why the connect loop tried nothing: the pairing record can't be read.
-pub const PAIRING_UNREADABLE: &str = "the pairing record can't be read; not connecting to Astation (neither locally nor through the relay). Restore it from a backup, or run `atem unpair`, then `atem pair`";
+pub const PAIRING_UNREADABLE: &str = "the pairing record can't be read; not connecting to Astation. Restore it from a backup, or run `atem unpair`, then `atem pair`";
 
 /// The close code ("try again later") the Station closes a just-verified
 /// host's socket with, so it reconnects and proves its route under the new
@@ -56,15 +55,30 @@ pub enum MenuAction {
     Exit,
 }
 
-/// Whether this profile's device-list files pair the host for the link
-/// rules before its list opens (the runtime's start), or where it can't
-/// open one (no profile: config.toml doesn't load): any device-list file
-/// while a pairing record exists. With no record they don't: the local link
-/// is for pairing (`atem pair`, whose ceremony replaces them, as a pin
-/// does), and nothing is paired to protect.
-pub fn device_list_files_pair(pairing: &crate::paths::PairingPaths) -> bool {
-    crate::session_protocol::membership::store::present(&pairing.record)
-        && crate::session_protocol::membership::has_device_list_files(pairing)
+/// One attempt at the identity room of the paired Astation `room`, on the
+/// selected Station. A saved session that is refused or missing is worth
+/// telling a pairing or unlock that waits for this link (`SessionAdvice`);
+/// the relay's own answers (a suspension, a refusal that paces the retries,
+/// `app/retry.rs`) stay typed.
+async fn join_room(
+    src: crate::profile::Sources,
+    room: String,
+    host_route: crate::session_protocol::r9::route::RouteHandle,
+) -> Result<AstationClient> {
+    use crate::runtime::ops::{SessionAdvice, session_advice};
+    let mut client = AstationClient::new()
+        .with_profile(src.clone())
+        .for_runtime()
+        .with_host_route(host_route);
+    let relay_url = crate::station_route::destination(&src, &client.device_atem_id())
+        .map_err(|_| {
+            SessionAdvice("selected Station state unreadable; no routing fallback".into())
+        })?;
+    client
+        .connect_relay_identity(&relay_url, &room)
+        .await
+        .map_err(session_advice)?;
+    Ok(client)
 }
 
 pub struct App {
@@ -112,21 +126,10 @@ pub struct App {
     /// The host route state the broker keeps current (§R9.7b): the relay
     /// link answers the relay's `host_challenge` from it.
     pub host_route: crate::session_protocol::r9::route::RouteHandle,
-    /// Inside `atem runtime`, the host is paired as the link rules read it
-    /// (a device list pinned, or device-list files that don't open while a
-    /// pairing record exists, which fail closed: [`device_list_files_pair`]):
-    /// it connects only through the relay (the owner's decision of 2026-12-20: Astation dropped its
-    /// local Station proxy): the connect loop skips the local step and a
-    /// local link up then is dropped (`app/relay_only.rs`). Read when a connect
-    /// starts; the broker sets it again at every pass, as a list is pinned
-    /// or unpinned (`HostBridge::tick`, `App::set_paired_host`).
-    pub paired_host: bool,
-    /// Inside `atem runtime` with no profile (config.toml doesn't load):
-    /// the default profile's pairing files
-    /// (`ProfilePaths::default_paths`), which the broker reads for
-    /// `paired_host` (`device_list_files_pair`), so a broken config.toml
-    /// never opens a paired host's local link.
-    pub link_pairing: Option<crate::paths::PairingPaths>,
+    /// Inside `atem runtime` with no profile (config.toml doesn't load): the
+    /// default profile's pairing files, so a paired host's runtime still
+    /// never exits when idle (`Broker::paired`).
+    pub default_pairing: Option<crate::paths::PairingPaths>,
     /// The host became able to answer the relay's challenge (a device list
     /// pinned, a held one reconciled) while its relay link may have answered
     /// none: the link reconnects once to prove its route (§R9.7b), when no
@@ -143,17 +146,15 @@ pub struct App {
     /// socket (`AstationClient::socket_id`).
     pub identity_reconnect: Option<(Instant, u64)>,
     /// A device verification's certificate (`deviceVerified`) went to its
-    /// operation over a relay link: if that link drops (the Station closes
-    /// it with 1013 so the host proves its route under the new device
-    /// list), the next connect attempt (the whole attempt, its local step
-    /// too) waits until the operation ended and, when it ended ok, until the
-    /// broker's next pass read the list it pinned, so the new link proves
-    /// its route with the new `host_channel_key` at the new head (§R9.7b);
-    /// at most `op_route::VERIFY_HOLD`.
+    /// operation: if the link drops (the Station closes it with 1013 so the
+    /// host proves its route under the new device list), the next connect
+    /// attempt waits until the operation ended and, when it ended ok, until
+    /// the broker's next pass read the list it pinned, so the new link proves
+    /// its route with the new `host_channel_key` at the new head (§R9.7b); at
+    /// most `op_route::VERIFY_HOLD`.
     pub verify_hold: Option<op_route::VerifyHold>,
     pub force_terminal_redraw: bool,
     pub config: AtemConfig,
-    pub pairing_code: Option<String>,
     /// The menu: the runtime's sessions as its last `list` gave them (the
     /// agent panel), or why it couldn't be asked.
     pub runtime_sessions: Vec<SessionSummary>,
@@ -163,9 +164,7 @@ pub struct App {
     /// The Credentials page.
     pub credentials: crate::tui::credentials::Page,
     /// Background Astation connection result channel (set up at startup).
-    pub astation_connect_rx: Option<tokio::sync::oneshot::Receiver<
-        Result<(crate::websocket_client::AstationClient, Option<String>)>
-    >>,
+    pub astation_connect_rx: Option<tokio::sync::oneshot::Receiver<Result<AstationClient>>>,
     /// When to next retry the Astation connection.
     /// Uses `Instant` (monotonic clock — pauses during system sleep on both Linux and macOS),
     /// so retries only fire when the device is actively awake. No battery drain while sleeping.
@@ -185,10 +184,6 @@ pub struct App {
     /// Why the last background connect failed, when the saved session was
     /// the problem (shown to a pairing or unlock waiting for the link).
     pub astation_connect_error: Option<String>,
-    /// The local link a paired host drops (relay only) once the Astation
-    /// operation running on it ends: its link generation
-    /// (`app/relay_only.rs`).
-    pub relay_only_drop: Option<u64>,
     station_routing: station_route::Routing,
     /// The runtime.log lines for stationRoute messages that don't read.
     station_route_log: station_route::ParseLog,
@@ -234,14 +229,12 @@ impl App {
             astation_reconnect: true,
             hosted: None,
             host_route: crate::session_protocol::r9::route::new_handle(),
-            paired_host: false,
-            link_pairing: None,
+            default_pairing: None,
             route_reconnect: None,
             identity_reconnect: None,
             verify_hold: None,
             force_terminal_redraw: false,
             config,
-            pairing_code: None,
             runtime_sessions: Vec::new(),
             runtime_note: None,
             agent_panel_selected: 0,
@@ -253,7 +246,6 @@ impl App {
             astation_reauth: None,
             op_route: None,
             astation_connect_error: None,
-            relay_only_drop: None,
             station_routing: station_route::Routing::default(),
             station_route_log: station_route::ParseLog::default(),
             pairing_unreadable: None,
@@ -467,146 +459,50 @@ impl App {
         self.process_astation_messages().await;
     }
 
-    /// Spawn a background task that connects to Astation without blocking.
-    /// Poll the result each loop tick with `poll_astation_connect()`.
+    /// Spawn a background task that joins the paired Astation's identity room
+    /// on the Station, without blocking. Poll the result each loop tick with
+    /// `poll_astation_connect()`. A profile with no pairing record has no
+    /// room: nothing is tried, and nothing is scheduled (a pairing installs
+    /// its own link).
     pub fn spawn_astation_connect(&mut self) {
         if self.astation_connected || self.astation_routed || self.astation_connect_rx.is_some() {
             return;
         }
-        // Pairing can learn the relay identity while the TUI is already running.
-        // Refresh before every attempt so the next reconnect can use it immediately.
+        // The config may have changed since the last attempt.
         let config = AtemConfig::load().unwrap_or_else(|_| self.config.clone());
         self.config = config.clone();
+        let paths = crate::paths::ProfilePaths::default_paths();
+        // An unreadable record is not "no pairing": its error is logged
+        // (`poll_astation_connect`), and it is read again after the usual
+        // retry. The record's place doesn't depend on config.toml.
+        let room = match crate::records::PairingRecord::load(&paths.pairing) {
+            Ok(None) => {
+                self.astation_connect_error = None;
+                self.pairing_unreadable = None;
+                self.connect_retry = retry::ConnectRetry::default();
+                return;
+            }
+            Ok(Some(record)) => Ok(record.astation_id),
+            Err(error) => Err(anyhow::Error::new(crate::runtime::ops::SessionAdvice(
+                format!("{PAIRING_UNREADABLE} ({error:#})"),
+            ))),
+        };
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.astation_connect_rx = Some(rx);
         let host_route = self.host_route.clone();
-        let paired_host = self.paired_host;
         let src = crate::profile::Sources {
-            config: config.clone(),
-            paths: crate::paths::ProfilePaths::default_paths(),
+            config,
+            paths,
             query_agent: false,
             runtime: None,
             service: None,
         };
         tokio::spawn(async move {
-            // Connection priority:
-            // 1. Local URL (from config or default ws://127.0.0.1:8080/ws)
-            //    - Works for: same machine, LAN IP, VPN IP (Netbird, Tailscale, etc.)
-            //    - Skipped by a paired host, which is relay only
-            // 2. Relay (wss://station.agora.build) - remote connection
-
-            let local_url = config.astation_ws();
-            let mut client = crate::websocket_client::AstationClient::new()
-                .with_profile(src.clone())
-                .for_runtime();
-
-            // A refused or missing saved session is worth telling a
-            // pairing or unlock that waits for this link.
-            let mut session_problem = None;
-            let mut note = |error: anyhow::Error| {
-                if error.downcast_ref::<crate::websocket_client::SessionError>().is_some() {
-                    session_problem = Some(error);
-                }
+            let connected = match room {
+                Ok(room) => join_room(src, room, host_route).await,
+                Err(error) => Err(error),
             };
-
-            // An unreadable record is not "no pairing": a damaged profile
-            // never gets a local link, and without its Astation id there is
-            // no relay room either. Fail closed: no attempt, the error
-            // (logged by `poll_astation_connect`), the 30 s retry. The
-            // record's place doesn't depend on config.toml.
-            let loaded = relay_only::stored_record();
-            let destination = crate::station_route::destination(&src, &client.device_atem_id());
-            let relay_url = match destination {
-                Ok(destination) => destination,
-                Err(_) => {
-                    let _ = tx.send(Err(anyhow::Error::new(crate::runtime::ops::SessionAdvice(
-                        "selected Station state unreadable; no routing fallback".into(),
-                    ))));
-                    return;
-                }
-            };
-            // A paired host connects only through the relay (the owner's
-            // decision of 2026-12-20: Astation dropped its local Station
-            // proxy): the local link is for pairing only.
-            let local_allowed = loaded.is_ok() && !paired_host;
-            let record = match loaded {
-                Ok(record) => record,
-                Err(error) => {
-                    let text = format!("{PAIRING_UNREADABLE} ({error:#})");
-                    let _ = tx.send(Err(anyhow::Error::new(crate::runtime::ops::SessionAdvice(text))));
-                    return;
-                }
-            };
-            // The paired Astation's identity room: the relay link's room.
-            let room = record.map(|record| record.astation_id);
-
-            // Local first: the pairing's saved session, else the loopback
-            // bootstrap proof (never pairing).
-            if local_allowed {
-                match client.connect_without_pairing(local_url).await {
-                    Ok(()) => {
-                        let _ = tx.send(Ok((client, Some("local".to_string()))));
-                        return;
-                    }
-                    Err(error) => note(error),
-                }
-            }
-
-            // Local unavailable or not allowed: the paired Astation's
-            // identity room on the relay (no pairing, no relay connection).
-            // The relay's own answer, typed: a suspension, or a refusal
-            // that paces the retries (`app/retry.rs`).
-            let mut suspended = None;
-            if let Some(relay_code) = room {
-                let mut relay_client = crate::websocket_client::AstationClient::new()
-                    .with_profile(src)
-                    .for_runtime()
-                    .with_host_route(host_route);
-                match relay_client
-                    .connect_relay_identity_without_pairing(&relay_url, &relay_code)
-                    .await
-                {
-                    Ok(()) => {
-                        let _ = tx.send(Ok((relay_client, Some(relay_code))));
-                        return;
-                    }
-                    // The Station suspended this host's service (III.5):
-                    // the App records its text (`app/suspension.rs`).
-                    Err(error)
-                        if error
-                            .downcast_ref::<crate::websocket_client::ServiceSuspendedError>()
-                            .is_some() =>
-                    {
-                        suspended = Some(error);
-                    }
-                    Err(error) if retry::Failure::of(&error) != retry::Failure::Other => {
-                        suspended = Some(error);
-                    }
-                    Err(error) => note(error),
-                }
-            }
-            // The relay's answer first, carrying the local link's session
-            // advice, if any, for a pairing or unlock waiting for the link
-            // (review L10).
-            if let Some(error) = suspended {
-                let error = match session_problem
-                    .map(crate::runtime::ops::session_advice)
-                    .and_then(|advice| {
-                        advice
-                            .downcast_ref::<crate::runtime::ops::SessionAdvice>()
-                            .map(|a| a.0.clone())
-                    }) {
-                    Some(advice) => error.context(crate::runtime::ops::SessionAdvice(advice)),
-                    None => error,
-                };
-                let _ = tx.send(Err(error));
-                return;
-            }
-
-            let _ = tx.send(Err(match session_problem {
-                Some(error) => crate::runtime::ops::session_advice(error),
-                None => anyhow::anyhow!("Astation not reachable"),
-            }));
+            let _ = tx.send(connected);
         });
     }
 
@@ -614,14 +510,14 @@ impl App {
     pub fn poll_astation_connect(&mut self) {
         if let Some(rx) = &mut self.astation_connect_rx {
             match rx.try_recv() {
-                Ok(Ok((client, _))) if crate::session_protocol::membership::store::present(
+                Ok(Ok(client)) if crate::session_protocol::membership::store::present(
                     &crate::paths::ProfilePaths::default_paths().pairing.station_route,
                 ) && !client.selected_destination_current() => {
                     self.astation_connect_rx = None;
                     self.astation_reconnect_at = Some(Instant::now());
                     self.status_message = Some("The selected Station changed while connecting; retrying".into());
                 }
-                Ok(Ok((client, code))) if client.routed() => {
+                Ok(Ok(client)) if client.routed() => {
                     // §R9.7b: the relay routed this host on its proof; no
                     // Astation authenticated the link (r9 traffic only).
                     self.astation_connect_rx = None;
@@ -637,7 +533,6 @@ impl App {
                     self.astation_connect_error = None;
                     // `host_route_ok` on a relay link (III.5).
                     self.suspension_lifted();
-                    self.pairing_code = code;
                     self.rebuild_menu();
                     eprintln!("atem runtime: r9: relay route held (no Astation)");
                     self.status_message = Some("Relay route held (no Astation)".to_string());
@@ -657,7 +552,7 @@ impl App {
                         None => {}
                     }
                 }
-                Ok(Ok((client, code))) => {
+                Ok(Ok(client)) => {
                     self.astation_connect_rx = None;
                     self.astation_reconnect_at = None; // Clear any pending retry
                     // Nothing of a replaced client's window outlives it.
@@ -670,20 +565,11 @@ impl App {
                     self.r9_channel_gen += 1;
                     self.astation_connect_error = None;
                     self.pairing_unreadable = None;
-                    // Astation authenticated a relay link: a suspension is
-                    // lifted; a local link (no Station on it) keeps a
-                    // relay's record (III.5).
-                    if !matches!(
-                        self.astation_client.via(),
-                        Some(crate::websocket_client::LinkVia::Local)
-                    ) {
-                        self.suspension_lifted();
-                    }
-                    self.pairing_code = code;
+                    // Astation authenticated the link: a suspension is
+                    // lifted (III.5).
+                    self.suspension_lifted();
                     self.rebuild_menu();
                     self.status_message = Some("Connected to Astation".to_string());
-                    // The host may have become paired meanwhile.
-                    self.drop_local_link_if_relay_only();
                 }
                 Ok(Err(error)) => {
                     // What a Station that no longer routes this host still
@@ -864,7 +750,6 @@ impl App {
         }
         self.check_suspension_drop();
         self.check_astation_reauth_deadline();
-        self.check_relay_only_drop();
         self.check_station_switch();
 
         // Detect WebSocket disconnect: only once everything the reader queued
@@ -951,7 +836,7 @@ impl App {
         let due = self
             .astation_reconnect_at
             .is_some_and(|reconnect_at| Instant::now() >= reconnect_at);
-        // A verification's relay link: after its operation and the list it
+        // A verification's link: after its operation and the list it
         // pinned (`verify_hold`), so the new link proves its route under it.
         if due && !self.reconnect_held() {
             self.astation_reconnect_at = None;
@@ -963,13 +848,6 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_pairing_code_default_is_none() {
-        let _profile = crate::test_profile::temp();
-        let app = App::new();
-        assert!(app.pairing_code.is_none());
-    }
 
     // ── Menu tests ──────────────────────────────────────────────────────
 

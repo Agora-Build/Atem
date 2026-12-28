@@ -8,16 +8,15 @@
 //! host reads, admits and runs them on the fake agent. A temp profile with
 //! a pinned device list (the Mac, this host and its `host_enc_key`, another
 //! host, the phone, a tablet and a viewer without `control`) and agent
-//! hosting on; the host's relay link with the fake Astation in the room (a
-//! paired host connects only through the relay since the owner's decision
-//! of 2026-12-20), the fake Station behind it requiring the host's route
-//! proof at connect (as a Station associates a link only after it: its
-//! `heads` carry the native mailbox once the host announced
-//! `host.native_mail` there). The host's state is read from the debug
-//! state dump, its store (`runtime/host-work.sqlite`) and the phone's own
-//! channel; its clocks are moved on the debug host clock, never by waiting.
-//! Every test of the runtime needs the debug hooks (release builds ignore
-//! them); the fake Station's own test runs in every build.
+//! hosting on; the host's relay link with the fake Astation in the room,
+//! the fake Station behind it requiring the host's route proof at connect
+//! (as a Station associates a link only after it: its `heads` carry the
+//! native mailbox once the host announced `host.native_mail` there). The
+//! host's state is read from the debug state dump, its store
+//! (`runtime/host-work.sqlite`) and the phone's own channel; its clocks are
+//! moved on the debug host clock, never by waiting. Every test of the
+//! runtime needs the debug hooks (release builds ignore them); the fake
+//! Station's own test runs in every build.
 #![cfg(target_os = "linux")]
 mod support;
 
@@ -153,12 +152,9 @@ impl Rig {
             &hosting_toml(&sandbox.home, &env_file),
         );
         std::fs::create_dir_all(sandbox.dir.path().join("faults")).unwrap();
-        // A paired host connects only through the relay (the owner's
-        // decision of 2026-12-20): Astation's fake is its relay identity
-        // room too, the Station's challenge at connect.
         let astation = FakeAstation::start_with_relay();
         // Made before the runtime: it takes the host's calls from the start.
-        let mut station = FakeStation::new(&astation, &astation.relay_base(), &log, HOST, 1);
+        let mut station = FakeStation::new(&astation, &astation.url, &log, HOST, 1);
         station.silence_heads(true);
         let clock = HostClock::start(sandbox.dir.path(), "host-clock");
         Rig {
@@ -188,7 +184,7 @@ impl Rig {
     /// relay identity room): the selected Station's origin, normalized, so
     /// the fake Station's: the host's own Station.
     fn origin(&self) -> String {
-        self.astation.relay_base()
+        self.astation.url.clone()
     }
 
     /// `atem runtime` with the rig's hooks, its output appended to
@@ -211,7 +207,6 @@ impl Rig {
             .env("HOME", &self.sandbox.home)
             .env("ATEM_SERVICE", "off")
             .env("XDG_RUNTIME_DIR", &self.sandbox.run)
-            .env("ASTATION_WS", &self.astation.url)
             .env("ASTATION_RELAY_URL", self.origin())
             .env("ATEM_TEST_STATE_DUMP", self.dump_file())
             .env("ATEM_TEST_HOST_CLOCK", &self.clock.path)

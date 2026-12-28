@@ -82,14 +82,8 @@ impl App {
                         eprintln!("atem: dropped a {what}: an Astation operation isn't reading");
                     }
                 }
-                if taken
-                    && certificate
-                    && matches!(
-                        self.astation_client.via(),
-                        Some(crate::websocket_client::LinkVia::Relay { .. })
-                    )
-                {
-                    // The operation pins the new device list next: a relay
+                if taken && certificate {
+                    // The operation pins the new device list next: a
                     // reconnect meanwhile would prove its route under the
                     // old one (`verify_hold`).
                     self.verify_hold = Some(VerifyHold {
@@ -112,7 +106,7 @@ impl App {
     /// A handle on the authenticated link for one operation, its replies
     /// routed to it from now on; `None` while the link is down.
     pub(crate) fn open_op_route(&mut self) -> Option<AstationClient> {
-        if !self.astation_connected || self.relay_only_drop_pending() {
+        if !self.astation_connected {
             return None;
         }
         let (view, tx) = self.astation_client.op_view();
@@ -192,8 +186,8 @@ impl App {
         self.op_route.as_ref().map(|route| route.link_gen)
     }
 
-    /// A new verification of the pairing: its link's pairing moves to a new binding in the
-    /// next trust generation (`pairing::rebind_for_verification`), and the
+    /// A new verification of the pairing: its link's pairing moves to a new
+    /// binding in the next trust generation (`pairing::rebind_for_verification`), and the
     /// link adopts it, so it stays current. Returns (before, after) for the
     /// operation's own handle.
     pub(crate) fn rebind_for_verification(
@@ -225,7 +219,6 @@ impl App {
         self.astation_routed = false;
         self.astation_link_gen += 1;
         self.r9_channel_gen += 1;
-        self.pairing_code = None;
         self.last_session_refresh = Some(Instant::now());
         self.rebuild_menu();
         self.status_message = Some("Connected to Astation".to_string());

@@ -1,5 +1,4 @@
 use anyhow::{Result, anyhow};
-use rand::Rng;
 
 // ===== The pairing gate =====
 //
@@ -100,13 +99,6 @@ pub fn require_pairing(feature: &str) -> Result<PairedSession> {
     })
 }
 
-/// Generate a random 8-digit OTP code.
-pub fn generate_otp() -> String {
-    let mut rng = rand::thread_rng();
-    let code: u32 = rng.gen_range(10_000_000..100_000_000);
-    code.to_string()
-}
-
 /// Get the local machine hostname.
 pub fn get_hostname() -> String {
     hostname::get()
@@ -153,20 +145,6 @@ mod tests {
             pairing_gate_message("Atem Memory"),
             "Atem Memory works only on machines paired with your Astation. Run `atem pair` (Astation approves this machine), then retry."
         );
-    }
-
-    #[test]
-    fn otp_is_8_digits() {
-        let otp = generate_otp();
-        assert_eq!(otp.len(), 8);
-        assert!(otp.chars().all(|c| c.is_ascii_digit()));
-    }
-
-    #[test]
-    fn otp_is_random() {
-        let a = generate_otp();
-        let b = generate_otp();
-        assert_ne!(a, b);
     }
 
     #[test]

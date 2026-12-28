@@ -996,11 +996,6 @@ copy's head is older than that removal, until the host rotates.
     `custody_superseded`, or a refusal below.
   - `stored` is the object the slot holds after the put, verbatim; it is
     absent when the slot is empty.
-  - **Relay only.** A paired host (a pinned list, device-list files that don't
-    open while a pairing record exists, or the control feeds on:
-    `app::paired_host_for`) connects only through the relay, and its custody
-    puts go on its relay or routed link: the local link is for pairing
-    (designs/astation-connection.md, "Connection order").
 - **Reading.** A custodian reads
   `GET /api/remote/v1/logs/{genesis}/hosts/{host_id}/custody/{device_id}`.
   - It is authorized per custodian device: the caller authenticates as

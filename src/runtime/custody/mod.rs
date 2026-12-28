@@ -5,7 +5,7 @@
 //! ([`puts`]; `HostBridge::sync_station_link`), beside its device-list part
 //! (the fetch, `delegated::fetch`); the delegated clock `D` built whenever
 //! custody runs (`HostBridge::ensure_clock`); the relay link's route proof is
-//! the puts' credential, and a paired host connects only through the relay.
+//! the puts' credential.
 //!
 //! Row 9 (the rotation driver): [`driver`] decides when a rotation begins,
 //! which copies to seal and put, what the Station's answers move, the

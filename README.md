@@ -313,7 +313,7 @@ These variables win over the files:
 | Variable | What it sets |
 |---|---|
 | `AGORA_APP_ID`, `AGORA_APP_CERTIFICATE` | The Agora project |
-| `ASTATION_WS`, `ASTATION_RELAY_URL` | The address to pair with Astation directly, and the relay's |
+| `ASTATION_RELAY_URL` | The address of the Station, the relay Atem and Astation meet on |
 | `ATEM_TERMINAL_PREFIX` | The key that opens a session's menu (Ctrl+] when unset) |
 | `ATEM_EXTRA_HOSTNAMES` | Extra host names for test servers |
 

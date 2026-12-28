@@ -1,6 +1,6 @@
 # Selected Station Handoff v1
 
-How Astation tells Atem which Station to use. This file is the wire contract and Atem's receiver rules. How the selection fits the connection order is in [astation-connection.md](../astation-connection.md#station-selection).
+How Astation tells Atem which Station to use. This file is the wire contract and Atem's receiver rules. How the selection fits the connection is in [astation-connection.md](../astation-connection.md#station-selection).
 
 Code:
 
@@ -123,7 +123,7 @@ It then writes `pairing/station_route.json` atomically and fsyncs it, before it 
 - A damaged file, or one that no longer verifies under the saved session token, fails closed: no connect, no fallback.
 - An expired legacy session cannot make new offers or give authorization. A retained selection still routes R9 host proofs.
 
-A selection moves only the relay link. A local link reaches no Station: it stays when an offer is saved (a paired host connects only through the relay anyway, its local link dropped once no Astation operation runs on it, and its reconnect uses the saved selection). The host policy's routing restriction is removed with the policy (session-v1 §R9.8a; the owner's decision of 2026-12-20): a request carries no `policy_revision`, an offer no `relay_only` and an acknowledgment no `direct_blocked`; a message that carries one is refused as any message with an unknown field.
+A request carries no `policy_revision`, an offer no `relay_only` and an acknowledgment no `direct_blocked`; a message that carries one is refused as any message with an unknown field.
 
 Relay to relay: native offers the new selection and verifies its acknowledgment.
 
@@ -132,11 +132,11 @@ Migration:
 - It waits for a running pairing or unlock operation, and for the queued `accepted` frame to flush (at most five seconds once the operation ends). Then it replaces only the transport.
 - The runtime, workers, agent PTYs, session ids, process generations and durable receipts continue. Old attachments and leases are fenced as on any disconnect. Clients open fresh encrypted channels and recover through receipt and history queries. Nobody replays a prompt.
 
-Reconnect uses the saved selection ahead of config and compiled defaults. A selected Station that is down never falls back to the production Station; the 30-second retry goes on. A link that closes within ten seconds of authenticating also waits 30 seconds, so a flapping Station does not loop. One close is exempt: the Station's 1013 right after a device verification's `deviceVerified` came over that relay link, which asks the host to reconnect and prove its route under the new device list. It reconnects at once, once the verification ended and its pinned list was read (see [astation-connection.md](../astation-connection.md#pairing)); each such close needs a new verification, so it can't loop. An established link retries at once after a later drop, and so does a deliberate migration.
+Reconnect uses the saved selection ahead of config and compiled defaults. A selected Station that is down never falls back to the production Station; the 30-second retry goes on. A link that closes within ten seconds of authenticating also waits 30 seconds, so a flapping Station does not loop. One close is exempt: the Station's 1013 right after a device verification's `deviceVerified`, which asks the host to reconnect and prove its route under the new device list. It reconnects at once, once the verification ended and its pinned list was read (see [astation-connection.md](../astation-connection.md#pairing)); each such close needs a new verification, so it can't loop. An established link retries at once after a later drop, and so does a deliberate migration.
 
 ## Scope
 
-This selects the runtime's WebSocket transport. Memory, skills and vault HTTP calls, and the first relay registration of `atem pair`, still use the Station from `ASTATION_RELAY_URL`, then `astation_relay_url`, then the compiled default.
+This selects the runtime's WebSocket transport. Memory, skills and vault HTTP calls, and the registration of `atem pair`, still use the Station from `ASTATION_RELAY_URL`, then `astation_relay_url`, then the compiled default.
 
 **Not implemented:** following the selected Station for those HTTP calls. It needs its own authorization and token-audience contract. Atem does not forward the existing credentials to the selected endpoint.
 
@@ -144,6 +144,6 @@ This selects the runtime's WebSocket transport. Memory, skills and vault HTTP ca
 
 - Vectors: `designs/protocol/fixtures/station-route/v1.json` (exact envelopes; offer and acknowledgment HMACs generated independently in Python with a synthetic key).
 - Shared and binding tests: `crates/atem-client/tests/station_route.rs`, `crates/atem-client-ffi/tests/station_route.rs`, and the Swift `StationRouteTests`. They check the vectors, altered sender, endpoint or context, acknowledgment tampering, stale pending offers, strict shapes, origin validation and the version requirement.
-- Host tests (`src/station_route.rs`, `src/app/station_route.rs`): nonce freshness, link, session and pairing replacement, compare and set and replay, durable selection, write failures, a damaged file failing closed, a local link that stays, session expiry.
-- Real runtime and worker (`tests/station_route_binary.rs`): isolated peers, an encrypted R9 prompt and receipt across a migration, an unavailable selected relay with no direct or default fallback, and a damaged selection failing closed.
+- Host tests (`src/station_route.rs`, `src/app/station_route.rs`): nonce freshness, link, session and pairing replacement, compare and set and replay, durable selection, write failures, a damaged file failing closed, session expiry.
+- Real runtime and worker (`tests/station_route_binary.rs`): isolated peers, an encrypted R9 prompt and receipt across a migration, an unavailable selected relay with no default fallback, and a damaged selection failing closed.
 - The prebuilt Apple package lists `atem-client-<version>-station-route-v1.json` in its SHA-256 manifest next to the SwiftPM zip, the C header and the source pin. On macOS, `EXPECT_COMMIT=<sha> scripts/check-atem-client-apple.sh <version> <dir>` verifies the download and runs the vectors through the shipped Swift helpers. CI runs it before the artifact is uploaded.

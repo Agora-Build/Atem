@@ -15,8 +15,8 @@
 //!   selected route's relay origin), or passes while it holds an authorized
 //!   channel whose `hello` carriage brought the host up to the native's own
 //!   head (I.5.8, "Native senders"; `R9Host::native_caught_up`), so a
-//!   host reached only on a local network, with no Station, still runs a
-//!   connected native's work (VII.A test 20).
+//!   host whose gate is behind still runs a connected native's work
+//!   (VII.A test 20).
 //! - **A browser grant** waits for its issuer's gate, a native's: the
 //!   device list says whether the issuer may still send. It never waits for
 //!   the native mailbox: a browser has none.

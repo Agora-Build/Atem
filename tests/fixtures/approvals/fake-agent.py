@@ -192,9 +192,21 @@ def end_hooks():
                     ask["proc"].send_signal(sig)
                 except Exception:
                     pass
+def worker_alive():
+    """Whether the worker runs. One that was killed closes the terminal as it
+    ends and stays the parent until it is gone: Linux marks it as ending
+    (PF_EXITING) before that."""
+    if os.getppid() != parent:
+        return False
+    try:
+        with open("/proc/%d/stat" % parent) as f:
+            flags = int(f.read().rpartition(")")[2].split()[6])
+    except FileNotFoundError:
+        return not os.path.exists("/proc/self")
+    return not flags & 0x4
 def ended(signum, frame):
     time.sleep(0.1)
-    events.write("signal %d worker_alive=%s\n" % (signum, os.getppid() == parent))
+    events.write("signal %d worker_alive=%s\n" % (signum, worker_alive()))
     end_hooks()
     os._exit(0)
 signal.signal(signal.SIGHUP, ended)
