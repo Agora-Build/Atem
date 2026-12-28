@@ -291,9 +291,10 @@ def stamp_now():
     return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(now)) + ".%03dZ" % (int(now * 1000) % 1000)
 def tagged(text):
     """A prompt as Claude Code 2.1.358 records it: a paste of several lines
-    stands between tags of its own."""
+    stands between tags of its own, and such a tag in it gets a backslash."""
     if "\n" not in text:
         return text
+    text = text.replace("<pasted_content", "<\\pasted_content").replace("</pasted_content", "<\\/pasted_content")
     return '\n\n<pasted_content id="9957">\n%s\n</pasted_content id="9957">\n' % text
 START, END = b"\x1b[200~", b"\x1b[201~\r"
 buf = b""

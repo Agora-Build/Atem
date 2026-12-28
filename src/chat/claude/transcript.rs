@@ -369,7 +369,8 @@ impl TranscriptReader {
 /// records around each paste of several lines: `<pasted_content id="9957">`
 /// on the line before it and `</pasted_content id="9957">` on the line after
 /// it, blank lines around both. A paste can stand between typed text or
-/// other pastes; what it holds stays as it is, tags included.
+/// other pastes. Such a tag in the paste itself is recorded with a backslash
+/// after its `<`, which goes too ([`without_tag_escape`]).
 pub(super) fn without_paste_tags(text: &str) -> String {
     const OPEN: &str = "<pasted_content id=\"";
     let mut out = String::new();
@@ -381,7 +382,7 @@ pub(super) fn without_paste_tags(text: &str) -> String {
         && let Some((paste, after)) = body.split_once(&format!("\n</pasted_content id=\"{id}\">"))
     {
         out.push_str(before);
-        out.push_str(paste);
+        out.push_str(&without_tag_escape(paste));
         rest = after;
     }
     if rest.len() == text.len() {
@@ -389,6 +390,15 @@ pub(super) fn without_paste_tags(text: &str) -> String {
     }
     out.push_str(rest);
     out.trim_matches('\n').to_string()
+}
+
+/// `text` without the backslash Claude Code puts after the `<` of a paste tag
+/// that stands in a paste. It adds none where there is one, so a text sent
+/// with that backslash reads without it too, and prompts are compared
+/// without it (`session.rs`, `squash`).
+pub(in crate::chat) fn without_tag_escape(text: &str) -> String {
+    text.replace("<\\pasted_content", "<pasted_content")
+        .replace("<\\/pasted_content", "</pasted_content")
 }
 
 fn created_at_ms(v: &Value) -> i64 {
@@ -532,9 +542,12 @@ mod tests {
             without_paste_tags(&format!("{}\n{}", tag("fc3a", "a\nb"), tag("0b1d", "c\nd"))),
             "a\nb\nc\nd"
         );
-        // Tags in the paste are part of it.
-        let quoted = format!("See\n{}", tag("fc3a", "a\nb"));
-        assert_eq!(without_paste_tags(&tag("9957", &quoted)), quoted);
+        // A tag in the paste is part of it; Claude puts a backslash in it.
+        let quoted = format!("See\n{}\n<pasted_content>", tag("fc3a", "a\nb"));
+        let recorded = quoted
+            .replace("<pasted", "<\\pasted")
+            .replace("</pasted", "<\\/pasted");
+        assert_eq!(without_paste_tags(&tag("9957", &recorded)), quoted);
         // No such pair: nothing is taken.
         for text in [
             "",
