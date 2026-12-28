@@ -807,12 +807,7 @@ fn a_task_reaches_an_agent_once_its_folder_question_is_answered() {
         await_task(&rig, &task, &fake);
         end_turn(&rig, &task, &fake);
 
-        let status = || {
-            let list = rig.request(json!({"op":"list"}), "sessions");
-            let sessions = list["sessions"].as_array().unwrap();
-            let own = sessions.iter().find(|s| s["id"] == session.as_str());
-            own.unwrap()["status"].as_str().unwrap().to_owned()
-        };
+        let status = || session_status(&rig, &session);
         within("the agent ready", || status() == "ready");
         let mut terminal = attach(&rig, &session);
         terminal.shows("READY");
@@ -825,38 +820,68 @@ fn a_task_reaches_an_agent_once_its_folder_question_is_answered() {
 }
 
 /// What a person types while their agent works and hasn't sent yet stays
-/// theirs when its turn ends: a task isn't pasted into it, and goes once it
-/// was sent and its turn is over. Scrolling is no draft.
+/// theirs when its turn ends, an Enter that answered the agent's question
+/// meanwhile or not: a task isn't pasted into it, and goes once it was sent
+/// and its turn is over, or once it was deleted.
 #[test]
 fn a_task_is_not_joined_to_what_a_person_typed_during_a_turn() {
     let rig = Rig::new();
     let (_, a) = rig.launch("a", "sender");
     let (session, fake) = rig.launch("b", "recipient");
     let input = || std::fs::read_to_string(fake.join("input")).unwrap_or_default();
+    let status = || session_status(&rig, &session);
     let first = rig.send(&a, 1, B, "the first");
     await_task(&rig, &first, &fake);
     let mut terminal = attach(&rig, &session);
     terminal.shows("READY");
-    for key in ["\x1b[5~", "i", "t", " ", "w", "o", "r"] {
+    for key in ["i", "t", " ", "w", "o", "r"] {
         terminal.send(key.as_bytes());
     }
     within("the draft", || input().ends_with("it wor"));
+    private(&fake.join("question-1"), "");
+    terminal.shows("Enter to select");
+    terminal.send(b"\r");
+    within("the answer", || input().ends_with("it wor\r"));
+    private(&fake.join("answer-1"), "");
+    within("the question gone", || {
+        !terminal.text().contains("Enter to select")
+    });
     let second = rig.send(&a, 2, B, "the second");
     end_turn(&rig, &first, &fake);
     waits(&rig, &second, "agent not ready");
     // It would have gone within a pass or two.
     std::thread::sleep(Duration::from_secs(2));
-    assert!(input().ends_with("it wor"), "{}", input());
+    assert!(input().ends_with("it wor\r"), "{}", input());
+    assert_eq!(status(), "unsent input");
 
     private(&fake.join("typed"), "");
     terminal.send(b"ks\r");
     within("their own turn", || !fake.join("typed").exists());
-    terminal.send(b"\x1b[5~");
     end_turn_of(&fake);
     await_task(&rig, &second, &fake);
-    assert!(input().contains("it works\r"), "{}", input());
     end_turn(&rig, &second, &fake);
+
+    within("the agent ready", || status() == "ready");
+    terminal.send(b"n");
+    terminal.send(b"o");
+    within("the next draft", || status() == "unsent input");
+    // Scrolling neither is one nor ends it.
+    terminal.send(b"\x1b[5~\x7f");
+    within("one letter left", || input().ends_with("\x7f"));
+    assert_eq!(status(), "unsent input");
+    terminal.send(b"\x7f");
+    within("nothing left", || status() == "ready");
+    let third = rig.send(&a, 3, B, "the third");
+    await_task(&rig, &third, &fake);
     terminal.detach();
+}
+
+/// The session's status as `atem agent list` shows it.
+fn session_status(rig: &Rig, session: &str) -> String {
+    let list = rig.request(json!({"op":"list"}), "sessions");
+    let sessions = list["sessions"].as_array().unwrap();
+    let own = sessions.iter().find(|s| s["id"] == session);
+    own.unwrap()["status"].as_str().unwrap().into()
 }
 
 fn attach(rig: &Rig, session: &str) -> support::Frontend {

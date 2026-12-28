@@ -1249,6 +1249,9 @@ impl BrokerSession {
                     }
                 }
             },
+            WorkerMsg::DraftDeleted { from, input_count } => {
+                self.chat.draft_deleted(from, input_count);
+            }
             WorkerMsg::PromptsHeld { why, all } => {
                 self.held = why;
                 self.held_all = all && why == Some(super::worker_protocol::Held::Question);

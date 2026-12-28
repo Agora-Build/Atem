@@ -427,6 +427,7 @@ pub async fn attach_in<B: Backend>(
             // The runtime restarted: the same session from the next one
             // (its worker kept running), restored on `attached`.
             None => {
+                mouse.set(false)?;
                 terminal.draw(|frame| view.draw(frame))?;
                 client = RuntimeClient::reconnect().await?;
                 view.astation = client.welcome.astation;
@@ -525,7 +526,8 @@ async fn handle_event(
             }
         }
         Event::Mouse(event) if view.agent_has_mouse() => {
-            if let Some(bytes) = crate::terminal_keys::mouse(event, view.parser.screen()) {
+            let screen = view.parser.screen();
+            if let Some(bytes) = crate::terminal_keys::mouse(event, screen, view.ui.viewport) {
                 send_bytes(view, writer, &bytes).await?;
             }
         }

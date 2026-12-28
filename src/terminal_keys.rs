@@ -71,10 +71,11 @@ pub fn encode(key: KeyEvent, application_cursor: bool) -> Option<String> {
     Some(plain)
 }
 
-/// A mouse event as the agent whose `screen` this is asked for it; `None`
-/// when it asked for none like it, and for one off its screen. A pointer
-/// that only moves isn't sent: nothing it changes is worth its many events.
-pub fn mouse(event: MouseEvent, screen: &vt100::Screen) -> Option<Vec<u8>> {
+/// A mouse event as the agent whose `screen` this is asked for it, with the
+/// `shown` rows and columns of it here; `None` when it asked for none like
+/// it, and for one elsewhere. A pointer that only moves isn't sent: nothing
+/// it changes is worth its many events.
+pub fn mouse(event: MouseEvent, screen: &vt100::Screen, shown: (u16, u16)) -> Option<Vec<u8>> {
     let mode = screen.mouse_protocol_mode();
     let button = |button| match button {
         MouseButton::Left => 0,
@@ -99,6 +100,7 @@ pub fn mouse(event: MouseEvent, screen: &vt100::Screen) -> Option<Vec<u8>> {
         _ => return None,
     };
     let (rows, cols) = screen.size();
+    let (rows, cols) = (rows.min(shown.0), cols.min(shown.1));
     let inside = event.row < rows && event.column < cols;
     // A drag may leave the agent's screen and end outside it.
     let dragged = matches!(event.kind, Mouse::Up(_) | Mouse::Drag(_));
@@ -180,7 +182,9 @@ mod tests {
         let sent = |modes: &str, event| {
             let mut parser = vt100::Parser::new(10, 200, 0);
             parser.process(modes.as_bytes());
-            mouse(event, parser.screen()).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            let shown = (10, 300);
+            mouse(event, parser.screen(), shown)
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
         };
         // Claude's modes.
         let all = "\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h";

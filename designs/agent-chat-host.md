@@ -260,7 +260,7 @@ them as follows:
 | `UserPromptSubmit`, `PreToolUse` | `working` |
 | `Notification` asking for permission | `waiting` (approve on the card or in the terminal) |
 | `Stop`, or `StopFailure` in its place when an API error ended the turn | `ready` (and `complete`, below), unless read late (below) |
-| `SessionStart` `startup`/`clear`, or a different transcript | `ready`; the draft mark is reset |
+| `SessionStart` `startup`/`clear`, or a different transcript | `ready`; the draft mark is reset, but for text typed and not sent |
 | `SessionStart` `compact`/`resume` on the transcript being read (or any `SessionStart` on it while a turn is in progress) | unchanged: the turn, a prompt waiting for acceptance and the draft mark stay |
 | transcript: assistant entry with `stop_reason: "end_turn"`, or the interrupt marker after Esc | `ready` (and `complete`, outcome `interrupted` for an interrupt), even if `Stop` was missed; not while the next prompt's hook waits for its entry (below) |
 | agent process exits | `unknown`; the generation is retired |
@@ -448,12 +448,13 @@ Known limits, each failing closed (`working`, so no prompt goes in):
 4. status is `ready` and no other prompt is waiting for acceptance;
 5. **the terminal's input holds no draft**: nobody typed since the last turn
    ended, and what was typed during it was sent (local or Astation terminal
-   input both count). Atem reads the keys, not the input itself
-   (`src/chat/typed.rs`): an Enter sends what was typed, unless an approval
-   waits, which it answers; a digit or a single letter is an answer too, and
-   what was deleted again is gone. Esc, Ctrl+C, the keys that scroll or only
-   change what is shown, and the mouse type nothing and never count. Before the
-   session starts, an Enter or a digit answers what the agent asks first, such
+   input both count). Atem reads the keys, not the input itself: the worker
+   (`src/runtime/typed.rs`) follows the text typed until an Enter sends it, or
+   until it is deleted (Backspace, Ctrl+U, Ctrl+C between turns), which lets
+   prompts in again at once. Keys that go to a dialog or a question on the
+   agent's screen are none of it. An earlier prompt recalled with Up during a
+   turn isn't noticed. Esc, Ctrl+C, the keys that scroll or only change what is
+   shown, and the mouse never count. Before the session starts, an Enter or a digit answers what the agent asks first, such
    as whether to trust the folder: up to it nothing counts, unless text was
    typed;
 6. no Astation viewer holds terminal control.

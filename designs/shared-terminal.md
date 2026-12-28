@@ -58,7 +58,7 @@ stream, or additional network listener.
   agent's bracketed-paste mode and is submitted as one input operation (up to
   1 MiB locally, as one `paste`).
 - While the agent asks for the mouse (Claude does, to scroll its own history),
-  its buttons, drags and wheel go to it, in the encoding it asked for; a pointer
+  clicks, drags and the wheel go to it, in the encoding it asked for; a pointer
   that only moves isn't sent. Dragging then selects in the agent, and Shift+drag
   (Option+drag in iTerm2) in the outer terminal. The outer terminal keeps its
   mouse when the agent doesn't ask, in Atem's history and help, and while a

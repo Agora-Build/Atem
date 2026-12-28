@@ -370,8 +370,8 @@ while True:
                 continue
             begin_turn(text)
         typed = os.path.join(ctl, "typed")
-        if START not in buf and b"\r" in buf and os.path.exists(typed):
-            line, buf = buf.split(b"\r", 1)
+        if buf.endswith(b"\r") and os.path.exists(typed):
+            line, buf = buf[:-1].rpartition(b"\r")[2], b""
             os.remove(typed)
             begin_turn(line.decode("utf-8", "replace"))
         while True:
