@@ -1286,29 +1286,14 @@ impl EncryptionContext {
         }
     }
 
-    /// Names what it can of the pulled repo hashes `hashes`, learning
-    /// first: every repo key it knows and those of the directory of repo
-    /// names (`known`) hashed under each kid an unnamed hash names that
-    /// the agent holds (`learn_names`), and, when one under the current kid
-    /// still has no name, it hashes under that kid, and records in
-    /// repo_names.json, `current` (the checkout a sync runs in) and every repo key it
-    /// knows only under another kid (after a rotation). Best effort: a
-    /// locked agent leaves them for a later sync.
-    pub fn learn_repos(&self, hashes: &[String], current: Option<&str>, known: &[String]) -> Result<RepoNaming> {
-        let mut names = self.learn_names(hashes.iter().map(String::as_str), known)?;
+    /// Names what it can of the pulled repo hashes `hashes`, learning first
+    /// what this host's repos and the directory's (`known`) name
+    /// (`learn_names`). Best effort: a locked agent leaves them for a later
+    /// sync.
+    pub fn learn_repos(&self, hashes: &[String], known: &[String]) -> Result<RepoNaming> {
+        let names = self.learn_names(hashes.iter().map(String::as_str), known)?;
         let account = self.data_account.as_str();
         let kid_of = atem_client::repo::kid_of_repo_key_hash;
-        if let Some(kid) = self.kid.as_deref()
-            && hashes.iter().any(|hash| names.name(account, hash).is_none() && kid_of(hash) == Some(kid))
-        {
-            let learn: std::collections::BTreeSet<String> = names.repos(account).into_iter()
-                .chain(current.map(str::to_string))
-                .filter(|repo| atem_client::repo::is_repo_key(repo) && !names.hashed_under(account, kid, repo))
-                .collect();
-            if !learn.is_empty() && self.row_scopes(learn.into_iter().map(Scope::Repo).collect()).is_ok() {
-                names = self.repo_names()?;
-            }
-        }
         let mut naming = RepoNaming::default();
         for hash in hashes {
             match names.name(account, hash) {
@@ -1368,6 +1353,7 @@ impl EncryptionContext {
         let repos: std::collections::BTreeSet<String> = names
             .repos(account)
             .into_iter()
+            .map(str::to_string)
             .chain(known.iter().cloned())
             .filter(|repo| atem_client::repo::is_repo_key(repo))
             .collect();
@@ -1413,12 +1399,12 @@ impl EncryptionContext {
                 .is_some_and(|kid| self.hashable.iter().any(|held| held == kid))
     }
 
-    /// The digest of the repo names repo_names.json records for this
-    /// account (`names`): what a later pass compares to tell whether it
-    /// could name more (`migration::PassInputs`).
+    /// The digest of the repos `names` (repo_names.json) records for this
+    /// account, by their labels: what a later pass compares to tell whether
+    /// it could name more (`migration::PassInputs`).
     pub fn names_digest(&self, names: &RepoNames) -> atem_client::encoding::Hash32 {
-        let repos = names.repos(&self.data_account);
-        crate::memory::migration::names_digest(repos.iter().map(String::as_str))
+        let labels = names.labels(&self.data_account);
+        crate::memory::migration::names_digest(labels.iter().map(String::as_str))
     }
 
     /// repo_names.json.
@@ -1426,13 +1412,19 @@ impl EncryptionContext {
         RepoNames::load_from(&self.paths.repo_names)
     }
 
-    /// The repo keys repo_names.json records for this account (never the
-    /// labels): what a sync adds to the directory of repo names.
-    pub fn recorded_repos(&self) -> Result<Vec<String>> {
-        Ok(self.repo_names()?.repos(&self.data_account))
+    /// The labels of the repos repo_names.json records for this account:
+    /// what a sync adds to the directory of repo names.
+    pub fn recorded_labels(&self) -> Result<Vec<String>> {
+        Ok(self.repo_names()?.labels(&self.data_account))
     }
 
-    /// The digest of those repo keys (`names_digest`): what a sync's
+    /// Records `labels` in repo_names.json, each unless the one there
+    /// spells its repo better.
+    pub fn record_labels(&self, labels: Vec<String>) -> Result<()> {
+        crate::memory::repo_names::record_labels(&self.paths.repo_names, &self.data_account, labels)
+    }
+
+    /// The digest of the recorded labels (`names_digest`): what a sync's
     /// mark of the directory compares.
     pub fn recorded_digest(&self) -> Result<atem_client::encoding::Hash32> {
         Ok(self.names_digest(&self.repo_names()?))
@@ -1520,7 +1512,7 @@ pub async fn migrate_account_in(
                 log(&key, &line);
             }
             let recorded = encryption
-                .blocking(|encryption| encryption.recorded_repos())
+                .blocking(|encryption| encryption.recorded_labels())
                 .await?;
             if let Err(error) = directory.add(&vault, recorded).await {
                 log(

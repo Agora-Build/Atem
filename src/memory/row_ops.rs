@@ -25,8 +25,8 @@ pub const UNAVAILABLE_KID: &str = "encrypted field uses an unavailable key id";
 pub enum VaultField {
     Summary,
     Entry,
-    /// An entry whose text must be a repo key to be sealed (the directory of
-    /// repo names'). It opens as any other entry.
+    /// An entry whose text must be a repo's label to be sealed (the directory
+    /// of repo names'). It opens as any other entry.
     RepoName,
 }
 

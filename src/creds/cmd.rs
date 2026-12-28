@@ -48,6 +48,7 @@ use super::read::{
 use super::station::{CredStation, DeviceView, HttpStation, RowView, StationError};
 use crate::memory::cred_agent::CredAgentApi;
 use crate::memory::cred_keys::{CRED_LOCKED, OpenedContent, is_agora};
+use crate::memory::repo_names::labels_of;
 use crate::memory::statements::SignedWire;
 use crate::memory::trust::TrustStore;
 use crate::runtime::client::{Look, RuntimeClient};
@@ -86,6 +87,7 @@ impl Local {
             list: &self.list,
             host_id: &self.device.device_id,
             place,
+            labels: labels_of(&self.cred.repo_names, self.list.account_id()),
         }
     }
 

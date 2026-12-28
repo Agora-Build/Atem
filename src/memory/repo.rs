@@ -20,20 +20,6 @@ impl RepoInfo {
     pub fn repo_key(&self) -> Option<&str> {
         atem_client::repo::is_repo_key(&self.key).then_some(self.key.as_str())
     }
-
-    /// Short display name for a repo key: this repo's own spelling when the
-    /// key is this repo, else the stored (lowercase) key's last segment.
-    pub fn name_for(&self, key: &str) -> String {
-        if key == self.key { display_name(&self.label) } else { display_name(key) }.to_string()
-    }
-}
-
-/// Short display name for `key`, using `repo`'s spelling when it is that repo.
-pub fn repo_name(key: &str, repo: Option<&RepoInfo>) -> String {
-    match repo {
-        Some(r) => r.name_for(key),
-        None => display_name(key).to_string(),
-    }
 }
 
 /// The remote as `<host>/<path>` with its own capitalization
@@ -181,18 +167,6 @@ mod tests {
         assert_eq!(info.key, "github.com/org/repo");
         assert_eq!(info.repo_key(), Some("github.com/org/repo"));
         assert_eq!(info.label, "github.com/org/repo");
-    }
-
-    #[test]
-    fn repo_name_uses_this_repos_spelling_only_for_this_repo() {
-        let repo = RepoInfo {
-            root: PathBuf::from("/r"),
-            key: "github.com/agora-build/atem".into(),
-            label: "github.com/Agora-Build/Atem".into(),
-        };
-        assert_eq!(repo_name("github.com/agora-build/atem", Some(&repo)), "Atem");
-        assert_eq!(repo_name("github.com/agora-build/astation", Some(&repo)), "astation");
-        assert_eq!(repo_name("github.com/agora-build/atem", None), "atem");
     }
 
     #[test]

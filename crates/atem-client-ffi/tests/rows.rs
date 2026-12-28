@@ -228,7 +228,7 @@ fn vaults_and_the_directory_are_sealed_and_opened() {
     let names = list(&c["read"]["names"]).iter();
     let names: HashMap<_, _> = names.map(|n| (s(&n["repo"]), s(&n["name"]))).collect();
     assert_eq!(read.names, names);
-    for text in list(&file["repo_keys_refused"]) {
+    for text in list(&file["labels_refused"]) {
         let got = repo_directory_entry_seal(kid.clone(), key.clone(), id.clone(), s(text));
         assert_refused(got, "bad_row", text);
     }

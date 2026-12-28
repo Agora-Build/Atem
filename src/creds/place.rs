@@ -10,6 +10,7 @@
 //! documents the runtime keeps. A place that can't be told yet is refused
 //! ([`UNTOLD`]), never guessed; so is every place when the runtime can't
 //! say whether the command is in a session.
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use atem_client::credentials::Scope;
@@ -145,6 +146,8 @@ pub struct Words<'a> {
     pub list: &'a Membership,
     pub host_id: &'a str,
     pub place: &'a Place,
+    /// How this host shows repos, by their keys.
+    pub labels: BTreeMap<String, String>,
 }
 
 impl Words<'_> {
@@ -155,7 +158,7 @@ impl Words<'_> {
             Scope::Host(id) => format!("host {id}"),
             Scope::Project(id) => self.project(id),
             Scope::Repo(key) if self.place.repo.as_ref() == Some(key) => "this repo".into(),
-            Scope::Repo(key) => format!("repo {key}"),
+            Scope::Repo(key) => format!("repo {}", self.labels.get(key).unwrap_or(key)),
         }
     }
 

@@ -170,9 +170,13 @@ A host's report covers only the rows it is sent. Rows of other hosts and other p
 
 ## The directory of repo names
 
-The reserved vault that lets hosts name repo hashes stays, with `global` scope. Its summary is `atem.repos`, and each entry is one repo key.
+The reserved vault that lets hosts name repo hashes stays, with `global` scope. Its summary is `atem.repos`. Each entry is one repo's **label**: `<host>/<path>` as Git spells it (`github.com/Agora-Build/Atem`). The label in ASCII lowercase is the repo key. Everything else on the wire, the hashes and the scopes included, uses the key, and repos are compared by it. Atem and the apps show the label.
 
-Whoever saves the first row for a repo adds the repo's key if the directory lacks it, a manager's app included. The apps read it to show repo names, and don't list it among the vaults.
+- An app that knows only the key adds the key: it is a label too.
+- Of two labels with one key, the lesser by bytes is shown. Capitals sort before lowercase letters, so Git's spelling wins over the key, and every device shows the same one.
+- Whoever saves the first row for a repo adds its label if the directory lacks the repo, a manager's app included. A host also adds the label of the checkout a sync runs in, when the directory lacks that repo or holds a label that loses to it.
+
+The apps read the directory to show repo names, and don't list it among the vaults.
 
 ## The fresh start
 

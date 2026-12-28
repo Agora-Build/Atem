@@ -3236,6 +3236,7 @@ fn a_plain_row_is_never_sealed_or_applied() {
             let ctx = crate::memory::adapters::Ctx {
                 home: dir.path().join("home"),
                 repo: None,
+                labels: Default::default(),
                 atem_id: "atem-1".into(),
                 allow_tracked: false,
                 projects: Default::default(),

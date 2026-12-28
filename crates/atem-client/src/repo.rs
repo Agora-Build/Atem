@@ -41,6 +41,20 @@ pub fn is_repo_key(key: &str) -> bool {
     repo_key_of_remote(&format!("https://{key}")).as_deref() == Some(key)
 }
 
+/// Whether `label` is a repo as its remote spells it: exactly what
+/// [`remote_label`] makes of some remote. Its repo key is the label with
+/// `A`-`Z` lowercased, and a repo key is a label too.
+pub fn is_repo_label(label: &str) -> bool {
+    is_repo_key(&label.to_ascii_lowercase())
+}
+
+/// Of two labels of one repo, whether `label` is the one to show and not
+/// `held`: the lesser by bytes. Capitals sort before lowercase letters, so a
+/// remote's spelling wins over the bare key, and every device picks the same.
+pub fn spells_better(label: &str, held: &str) -> bool {
+    label < held
+}
+
 /// The four characters no repo key holds (designs/projects.md §3). A
 /// remote whose normalized form would hold one has no repo key: nothing is
 /// stripped or guessed.
@@ -385,6 +399,28 @@ mod tests {
             assert!(!is_repo_key(&format!("host/a{c}b")), "{c:?} in the path");
             assert!(!is_repo_key(&format!("ho{c}st/a")), "{c:?} in the host");
         }
+    }
+
+    /// A label is a repo key with any of its ASCII letters in capitals.
+    #[test]
+    fn a_label_is_a_repo_key_as_its_remote_spells_it() {
+        for good in [
+            "github.com/Agora-Build/Atem",
+            "GitHub.com/agora-build/atem",
+            "github.com/agora-build/atem",
+            "host/\u{c9}",
+        ] {
+            assert!(is_repo_label(good), "{good}");
+            let remote = format!("https://{good}.git");
+            assert_eq!(remote_label(&remote).as_deref(), Some(good));
+        }
+        for bad in ["", "Atem", "github.com/Agora-Build/Atem.GIT", "LOCAL:Atem"] {
+            assert!(!is_repo_label(bad), "{bad:?}");
+        }
+        let key = "github.com/agora-build/atem";
+        assert!(spells_better("github.com/Agora-Build/Atem", key));
+        assert!(!spells_better(key, "github.com/Agora-Build/Atem"));
+        assert!(!spells_better(key, key));
     }
 
     /// No key the normalizer makes holds `@`, `:`, `?` or `#`: a remote

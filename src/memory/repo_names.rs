@@ -1,12 +1,16 @@
 //! `~/.config/atem/cred/repo_names.json`: the readable repo key each `h1.`
 //! repo hash on the relay stands for, per account. The relay sees only
 //! the hash (keyed by `K`, which never leaves the cred agent); atem keeps the
-//! names locally to show and filter by them. No secrets, still 0600 and
-//! written atomically. See designs/e2e-encryption.md "What each side stores".
+//! names locally to show and filter by them. Beside it, each repo's label:
+//! the key as Git spells it (`github.com/Agora-Build/Atem`), for display.
+//! No secrets, still 0600 and written atomically. See
+//! designs/e2e-encryption.md "What each side stores".
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+
+use atem_client::repo::{is_repo_label, spells_better};
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct RepoNames {
@@ -14,6 +18,10 @@ pub struct RepoNames {
     version: u8,
     #[serde(default)]
     accounts: BTreeMap<String, BTreeMap<String, String>>,
+    /// Per account, a repo's label by its key: of a checkout a sync ran in
+    /// here, or the directory's of a repo named here.
+    #[serde(default)]
+    labels: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 fn version_one() -> u8 {
@@ -97,22 +105,33 @@ impl RepoNames {
             .unwrap_or_default()
     }
 
-    /// Whether `account` records a hash of `repo` under the key `kid`.
-    pub fn hashed_under(&self, account: &str, kid: &str, repo: &str) -> bool {
-        let prefix = format!("h1.{kid}.");
-        self.accounts.get(account).is_some_and(|names| {
-            names.iter().any(|(hash, name)| name == repo && hash.starts_with(&prefix))
-        })
+    /// Every repo key `account` records, each once: those with a hash and
+    /// those with a label.
+    pub fn repos(&self, account: &str) -> BTreeSet<&str> {
+        let hashed = self.accounts.get(account).into_iter().flat_map(BTreeMap::values);
+        let labeled = self.labels.get(account).into_iter().flat_map(BTreeMap::keys);
+        hashed.chain(labeled).map(String::as_str).collect()
     }
 
-    pub fn repos(&self, account: &str) -> Vec<String> {
-        self.accounts.get(account).map(|names| names.values().cloned().collect()).unwrap_or_default()
+    /// The label of each of those repos: its key where none is recorded.
+    pub fn labels(&self, account: &str) -> Vec<String> {
+        let labels = self.labels.get(account);
+        let label = |key: &str| labels.and_then(|labels| labels.get(key)).map_or(key, String::as_str).to_string();
+        self.repos(account).into_iter().map(label).collect()
     }
+
 
     #[cfg(test)]
     pub fn len(&self, account: &str) -> usize {
         self.accounts.get(account).map_or(0, BTreeMap::len)
     }
+}
+
+/// The recorded labels of `account` by repo key: how its repos are shown.
+/// None from a file that can't be read, so each shows as its key.
+pub fn labels_of(path: &Path, account: &str) -> BTreeMap<String, String> {
+    let names = RepoNames::load_from(path).unwrap_or_default();
+    names.labels.get(account).cloned().unwrap_or_default()
 }
 
 /// Records `hash → name` pairs for `account`: a read-modify-write under an
@@ -128,17 +147,45 @@ pub fn remember(
     if pairs.is_empty() {
         return Ok(());
     }
+    update(path, |names| {
+        let entry = names.accounts.entry(account.into()).or_default();
+        let mut changed = false;
+        for (hash, name) in pairs {
+            if entry.get(&hash) != Some(&name) {
+                entry.insert(hash, name);
+                changed = true;
+            }
+        }
+        changed
+    })
+}
+
+/// Records each of `labels` as its repo's for `account`, unless the one
+/// recorded spells it better (`spells_better`). What is no label (a folder's
+/// `local:` key) is left out.
+pub fn record_labels(path: &Path, account: &str, labels: Vec<String>) -> Result<()> {
+    if labels.is_empty() {
+        return Ok(());
+    }
+    update(path, |names| {
+        let held = names.labels.entry(account.into()).or_default();
+        let mut changed = false;
+        for label in labels.into_iter().filter(|label| is_repo_label(label)) {
+            let key = label.to_ascii_lowercase();
+            if held.get(&key).is_none_or(|held| spells_better(&label, held)) {
+                held.insert(key, label);
+                changed = true;
+            }
+        }
+        changed
+    })
+}
+
+/// A read-modify-write under the lock; saved when `change` says so.
+fn update(path: &Path, change: impl FnOnce(&mut RepoNames) -> bool) -> Result<()> {
     let _lock = crate::memory::trust::TrustStore::lock(path)?;
     let mut names = RepoNames::load_for_write(path)?;
-    let entry = names.accounts.entry(account.into()).or_default();
-    let mut changed = false;
-    for (hash, name) in pairs {
-        if entry.get(&hash) != Some(&name) {
-            entry.insert(hash, name);
-            changed = true;
-        }
-    }
-    if changed {
+    if change(&mut names) {
         names.save_to(path)?;
     }
     Ok(())
@@ -154,7 +201,8 @@ pub fn forget_account_at(path: &Path, account: &str) -> Result<()> {
         Err(error) => return Err(error.into()),
     }
     let mut names = RepoNames::load_for_write(path)?;
-    if names.accounts.remove(account).is_some() {
+    let hashed = names.accounts.remove(account).is_some();
+    if names.labels.remove(account).is_some() || hashed {
         names.save_to(path)?;
     }
     Ok(())
@@ -206,6 +254,31 @@ mod tests {
         let names = RepoNames::load_from(&path).unwrap();
         assert_eq!(names.len("acct"), 0);
         assert_eq!(names.len("other"), 1);
+    }
+
+    /// A label counts as a recorded repo, the one with capitals stays, and
+    /// a forget drops an account's labels with its names.
+    #[test]
+    fn labels_are_kept_by_repo_key_and_the_better_spelling_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = crate::paths::CredPaths::in_dir(dir.path()).repo_names;
+        let record = |label: &str| record_labels(&path, "acct", vec![label.into()]).unwrap();
+        let labels = || RepoNames::load_from(&path).unwrap().labels("acct");
+        let (atem, dialf) = ("github.com/agora/atem", "github.com/agora/dialf");
+        remember(&path, "acct", [pair("h1.0123abcd.aa", atem), pair("h1.89abcdef.bb", atem)]).unwrap();
+        assert_eq!(labels(), [atem], "no label yet: the key");
+        record("github.com/Agora/DialF");
+        record("local:Scratch");
+        assert_eq!(labels(), [atem, "github.com/Agora/DialF"]);
+        record("github.com/Agora/Atem");
+        record(atem);
+        let names = RepoNames::load_from(&path).unwrap();
+        assert_eq!(names.labels("acct"), ["github.com/Agora/Atem", "github.com/Agora/DialF"]);
+        assert_eq!(names.repos("acct"), BTreeSet::from([atem, dialf]));
+        assert_eq!(names.name("acct", "h1.0123abcd.aa"), Some(atem), "a row's repo is its key");
+        assert_eq!(labels_of(&path, "acct")[dialf], "github.com/Agora/DialF");
+        forget_account_at(&path, "acct").unwrap();
+        assert!(labels().is_empty());
     }
 
     #[test]

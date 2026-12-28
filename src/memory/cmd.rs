@@ -1131,6 +1131,7 @@ mod tests {
         let ctx = Ctx {
             home,
             repo: Some(crate::memory::repo::RepoInfo { root, key: "github.com/acme/dialf".into(), label: "github.com/acme/dialf".into() }),
+            labels: Default::default(),
             atem_id: "nixps-0001".into(),
             allow_tracked: false,
             projects: Default::default(),
@@ -1374,7 +1375,7 @@ mod tests {
         use crate::memory::adapters::{Mark, ReportLine};
         let td = tempfile::tempdir().unwrap();
         let ctx = Ctx {
-            home: td.path().to_path_buf(), repo: None, atem_id: "m1".into(), allow_tracked: false,
+            home: td.path().to_path_buf(), repo: None, labels: Default::default(), atem_id: "m1".into(), allow_tracked: false,
             projects: Default::default(), applied: vec![Scope::Host("m1".into()), Scope::Global],
         };
         let l = |target: &str, detail: &str| ReportLine { mark: Mark::Clash, target: target.into(), detail: detail.into() };

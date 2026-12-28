@@ -8,6 +8,7 @@
 //! [`vault`], which open the row, seal it and give the body.
 use serde::Serialize;
 use serde_json::{Value, json};
+use zeroize::Zeroizing;
 
 use super::scope::RowScope;
 use super::skill::{FILES_ENCODING, SealedFiles};
@@ -111,13 +112,13 @@ fn hash_under(kid: &str, hash: &str) -> bool {
     hash.is_empty() || kid_of_repo_key_hash(hash) == Some(kid)
 }
 
-/// `scope` with a repo's hash made again under `key`, from the one of
-/// `repo_keys` that has the stored hash (`None`: none has it).
+/// `scope` with a repo's hash made again under `key`, from the one of `repos`
+/// (repo keys or labels) whose key has the stored hash (`None`: none has it).
 fn rescoped<'a>(
     key_of: impl Fn(&str) -> Option<&'a [u8; 32]>,
     kid: &str,
     key: &[u8; 32],
-    repo_keys: &[impl AsRef<str>],
+    repos: &[impl AsRef<str>],
     scope: &RowScope,
 ) -> Result<Option<RowScope>, RowRefusal> {
     let old = match kid_of_repo_key_hash(scope.repo()) {
@@ -125,12 +126,13 @@ fn rescoped<'a>(
         _ => return Ok(Some(scope.clone())),
     };
     let old_key = key_of(old).ok_or(FieldRefusal::UnavailableKid)?;
-    let named = |repo_key: &&str| {
-        keyed_hash(old, old_key, repo_key.as_bytes()).is_ok_and(|hash| hash == scope.repo())
-    };
-    let repo_key = repo_keys.iter().map(AsRef::as_ref).find(named);
-    repo_key
-        .map(|repo_key| RowScope::for_repo(kid, key, repo_key))
+    repos
+        .iter()
+        .map(|repo| Zeroizing::new(repo.as_ref().to_ascii_lowercase()))
+        .find(|repo_key| {
+            keyed_hash(old, old_key, repo_key.as_bytes()).is_ok_and(|hash| hash == scope.repo())
+        })
+        .map(|repo_key| RowScope::for_repo(kid, key, &repo_key))
         .transpose()
 }
 

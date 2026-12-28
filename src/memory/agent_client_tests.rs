@@ -293,6 +293,7 @@ async fn a_whole_sync_uses_one_agent_connection() {
     let ctx = Ctx {
         home,
         repo: None,
+        labels: Default::default(),
         atem_id: "atem-1".into(),
         allow_tracked: false,
         projects: Default::default(),

@@ -133,8 +133,8 @@ impl PairingPaths {
 pub struct CredPaths {
     /// `<profile>/cred`.
     pub dir: PathBuf,
-    /// `repo_names.json`: `h1.` repo hash → readable repo key
-    /// (its lock: `repo_names.lock`).
+    /// `repo_names.json`: `h1.` repo hash → readable repo key, and repo key →
+    /// label (its lock: `repo_names.lock`).
     pub repo_names: PathBuf,
     /// `state.json`: pinned Astations, the signed account state (its lock:
     /// `state.lock`).

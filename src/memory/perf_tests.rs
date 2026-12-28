@@ -1321,6 +1321,7 @@ async fn sync_run(
     let ctx = Ctx {
         home: agents_home(work),
         repo: None,
+        labels: Default::default(),
         atem_id: "atem-perf".into(),
         allow_tracked: false,
         projects: BTreeMap::new(),
@@ -1592,7 +1593,7 @@ async fn perf_2d_the_directory_of_repo_names() {
                 .unwrap();
             // Those, and the facts' own repo: at most `MAX_ADD`, so one
             // sync publishes them all.
-            let names = context.recorded_repos().unwrap().len();
+            let names = context.recorded_labels().unwrap().len();
             assert!(names <= crate::memory::repo_directory::MAX_ADD);
             let mut rows: BTreeMap<&str, Vec<DirectoryRun>> = BTreeMap::new();
             for rep in 0..reps {
@@ -1604,6 +1605,7 @@ async fn perf_2d_the_directory_of_repo_names() {
                 let ctx = Ctx {
                     home: agents_home(&scratch.path().join(format!("{latency}-{names}-{rep}"))),
                     repo: None,
+                    labels: Default::default(),
                     atem_id: "atem-perf".into(),
                     allow_tracked: false,
                     projects: BTreeMap::new(),

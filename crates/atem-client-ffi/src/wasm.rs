@@ -7437,24 +7437,24 @@ pub fn repo_directory_summary() -> String {
     crate::rows::repo_directory_summary()
 }
 
-/// Seals the directory's entry for one repo key.
+/// Seals the directory's entry for one repo, by its label.
 #[wasm_bindgen(js_name = repoDirectoryEntrySeal)]
 pub fn repo_directory_entry_seal(
     kid: String,
     account_key: Vec<u8>,
     id: String,
-    repo_key: String,
+    label: String,
 ) -> JsResult<String> {
     err(crate::rows::repo_directory_entry_seal(
         kid,
         account_key,
         id,
-        repo_key,
+        label,
     ))
 }
 
 /// Reads the directory's sealed `entries`: `{names, skipped}`, `names` each
-/// repo key by its hash.
+/// repo's label by the hash of its repo key.
 #[wasm_bindgen(js_name = repoDirectoryRead)]
 pub fn repo_directory_read(
     kid: String,

@@ -171,7 +171,7 @@ fn repo(project: &Project, repos: &ProjectRepos, part: &str) -> Result<(), Strin
             "no repo {part} in project {address}; {}",
             choices("its repos", keys.iter().map(String::as_str))
         )),
-        several if several.contains(&part) => Ok(()),
+        several if several.iter().any(|key| part.eq_ignore_ascii_case(key)) => Ok(()),
         several => Err(format!(
             "{part} names several repos of project {address}; use a full key: {}",
             several.join(", ")
@@ -182,7 +182,8 @@ fn repo(project: &Project, repos: &ProjectRepos, part: &str) -> Result<(), Strin
 /// Whether an address's repo part names the repo `key`: its full key, or its
 /// short name (the last part of its key).
 pub fn names_repo(part: &str, key: &str) -> bool {
-    part == key || key.rsplit('/').next() == Some(part)
+    let short = key.rsplit('/').next().unwrap_or(key);
+    part.eq_ignore_ascii_case(key) || part.eq_ignore_ascii_case(short)
 }
 
 fn choices<'a>(what: &str, of: impl Iterator<Item = &'a str>) -> String {
