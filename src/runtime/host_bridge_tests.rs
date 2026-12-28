@@ -5320,7 +5320,7 @@ fn host_work_renews_every_5s_while_its_turn_runs_and_releases_at_the_end() {
         ReceiptState::Executing
     );
     assert_eq!(bridge.host().lease_holder(sid), Some(att.as_str()));
-    assert_eq!(bridge.controller(sid), Some("task"));
+    assert_eq!(bridge.controller(sid), Some("Task"));
     let granted = bridge.host().lease_deadline(sid).unwrap();
 
     // Another controller's lease on another session.
@@ -6973,6 +6973,6 @@ fn the_host_enc_key_is_made_at_start_on_a_pinned_host() {
 #[test]
 fn the_status_row_says_what_kind_of_client_has_control() {
     assert_eq!(super::controller("member:phone-1"), "Astation");
-    assert_eq!(super::controller("service:ci-bot"), "integration");
-    assert_eq!(super::controller("browser:7c1e"), "browser");
+    assert_eq!(super::controller("service:ci-bot"), "Integration");
+    assert_eq!(super::controller("browser:7c1e"), "Browser");
 }

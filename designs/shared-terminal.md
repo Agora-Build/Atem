@@ -212,9 +212,9 @@ bounded PTY backpressure.
 ## Control and lifetime
 
 Control is a session-v1 lease (`acquire`, `renew`, `release`). While a remote
-viewer holds it, the local status row says who: `Remote: Astation` (one of its
-apps), `Remote: integration` or `Remote: browser`; and `Remote: task` while a task
-this host was sent runs. Otherwise it says `Local`. Local typing takes control back,
+viewer holds it, the local status row says who: `Astation` (one of its apps),
+`Integration` or `Browser`; and `Task` while a task this host was sent runs.
+Otherwise it says `Local`. Local typing takes control back,
 and so does the Atem prefix followed by `g`, without typing. A takeover, a
 release, expiry and the end of the process end the lease too. Taking control
 preserves the CLI's unfinished input.

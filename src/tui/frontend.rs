@@ -195,7 +195,7 @@ impl View {
             .map_or("Agent", |p| p.label())
     }
 
-    /// The status row (`Atem | Claude|Codex | Local|Remote: … | C12M43D10 |
+    /// The status row (`Atem | Claude|Codex | Local|Astation|… | C12M43D10 |
     /// Station ✓|✗ …`).
     pub fn status_line(&self) -> Line<'static> {
         let prefix = self.ui.prefix.label();
@@ -233,8 +233,8 @@ impl View {
         let control = self
             .summary
             .as_ref()
-            .and_then(|s| s.remote_control.as_ref())
-            .map_or("Local".into(), |who| format!("Remote: {who}"));
+            .and_then(|s| s.remote_control.as_deref())
+            .unwrap_or("Local");
         let link = if self.station { "✓" } else { "✗" };
         let list = self
             .device_list
@@ -838,7 +838,7 @@ mod tests {
         view.apply(RuntimeMsg::Session { session: remote });
         assert_eq!(
             view.status_line().to_string(),
-            "Atem | Codex | Remote: Astation | C--M--D-- | Station ✓ | Ctrl+] then ?:help"
+            "Atem | Codex | Astation | C--M--D-- | Station ✓ | Ctrl+] then ?:help"
         );
         view.apply(RuntimeMsg::Notice {
             text: "Hello".into(),

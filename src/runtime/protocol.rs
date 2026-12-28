@@ -295,7 +295,7 @@ pub struct SessionSummary {
     /// A local frontend is attached.
     pub attached: bool,
     /// Who holds the control lease, when it isn't this terminal: `Astation`
-    /// (one of its apps), `integration`, `browser`, or `task` (work this
+    /// (one of its apps), `Integration`, `Browser`, or `Task` (work this
     /// host was sent, while its turn runs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_control: Option<String>,

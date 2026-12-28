@@ -765,10 +765,10 @@ struct Cx<'a> {
 pub(super) fn controller(principal: &str) -> &'static str {
     match principal.split(':').next() {
         Some("member") => "Astation",
-        Some("service") => "integration",
-        Some("browser") => "browser",
-        Some(wire::HOST_WORK_PRINCIPAL) => "task",
-        _ => "other",
+        Some("service") => "Integration",
+        Some("browser") => "Browser",
+        Some(wire::HOST_WORK_PRINCIPAL) => "Task",
+        _ => "Remote",
     }
 }
 
