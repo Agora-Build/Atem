@@ -1,22 +1,22 @@
-//! The Station's two repos document calls (designs/projects.md §3) on the
-//! crate's own fake HTTP server: `PUT /api/project-repos/<repos_hash>` for a
+//! The Station's two repos document calls (designs/groups.md §3) on the
+//! crate's own fake HTTP server: `PUT /api/group-repos/<repos_hash>` for a
 //! test's app, `GET` for the host, one sealed copy per digest. A `GET`
 //! without a vault call's authentication (`?id=` and `Authorization:
 //! session …`) is refused.
 use super::cred_station::fake_http::{Answer, Asked, FakeHttp};
-use atem_client::project_repos::{MAX_SEALED_BYTES, ReposDocument};
+use atem_client::group_repos::{MAX_SEALED_BYTES, ReposDocument};
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-const PATH: &str = "/api/project-repos/";
+const PATH: &str = "/api/group-repos/";
 
-pub struct ProjectReposStation {
+pub struct GroupReposStation {
     pub http: FakeHttp,
 }
 
-impl ProjectReposStation {
+impl GroupReposStation {
     pub fn start() -> Self {
         let copies: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Default::default();
         let http = FakeHttp::start(move |asked| Some(answer(&copies, asked)));
@@ -73,7 +73,7 @@ fn answer(copies: &Mutex<BTreeMap<String, Vec<u8>>>, asked: &Asked) -> Answer {
 /// `document` kept on the host as one it accepted (its file named by the
 /// digest, under the runtime's state directory), before the runtime starts.
 pub fn keep(config: &Path, document: &ReposDocument) {
-    let dir = config.join("runtime").join("project-repos");
+    let dir = config.join("runtime").join("group-repos");
     std::fs::create_dir_all(&dir).unwrap();
     for dir in [&config.join("runtime"), &dir] {
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();

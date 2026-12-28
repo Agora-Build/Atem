@@ -26,7 +26,7 @@ use crate::memory::cred_keys::{CredRow, CredScope, Opened, OpenedContent};
 use crate::memory::grant::GrantWire;
 use crate::memory::statements::SignedWire;
 use crate::paths::ProfilePaths;
-use crate::runtime::session_project::Place;
+use crate::runtime::session_group::Place;
 
 fn s(v: &Value) -> &str {
     v.as_str().unwrap_or_else(|| panic!("not a string: {v}"))
@@ -41,11 +41,11 @@ pub(super) struct Host {
     pub agent: Arc<Mutex<CredAgent>>,
 }
 
-/// No session, no repo, no project.
+/// No session, no repo, no group.
 static NOWHERE: Place = Place {
     session: None,
     repo: None,
-    project: None,
+    group: None,
 };
 
 /// The named value found.
@@ -203,7 +203,7 @@ fn the_vectors_whole_reads_through_the_host() {
     }
 }
 
-/// The vectors' 11 `atem cred get` cases (no `--project`, no `--global`):
+/// The vectors' 11 `atem cred get` cases (no `--group`, no `--global`):
 /// the exit code and the scope, the value when found, and no value fetched
 /// but the one returned.
 #[test]

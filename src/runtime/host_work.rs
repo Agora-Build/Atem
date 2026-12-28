@@ -132,7 +132,7 @@ impl Default for WorkspacesConfig {
 /// into a new workspace, from `url`, at the refs `refs` allows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RepoConfig {
-    /// Its project key (the normalized `origin`, `github.com/org/repo`).
+    /// Its repo key (the normalized `origin`, `github.com/org/repo`).
     pub repo: String,
     /// How to clone it, with the host's own Git credentials.
     pub url: String,
@@ -412,7 +412,7 @@ fn read_repo(entry: &toml::Table) -> Result<RepoConfig, String> {
     };
     if !is_repo_key(&repo.repo) {
         return Err(
-            "repo must be a project key, `<host>/<path>` in lowercase with no scheme or user (as \
+            "repo must be a repo key, `<host>/<path>` in lowercase with no scheme or user (as \
              `github.com/your-org/repo`)"
                 .into(),
         );
@@ -769,22 +769,17 @@ impl Config {
 
 /// Whether `a`, a member device, a service or a browser grant, may send a
 /// task to session `session_id` of this host (`host_id`), a session of
-/// `project` (none: of no project), on the authority it has now
+/// `group` (none: of no group), on the authority it has now
 /// (designs/messages-and-tasks.md §2): it holds `notify` and `prompt`
 /// (every op for a member device holding `control`, none for one without;
 /// a service's and a grant's by their `ops`), and its scope covers the
 /// session (a member device's every one). The one rule for a task, at its
 /// admission and at each later look at its sender: a retry, a query, a
 /// cancel, before its turn starts.
-pub fn may_send_task(
-    a: &Authority,
-    host_id: &str,
-    session_id: &str,
-    project: Option<&str>,
-) -> bool {
+pub fn may_send_task(a: &Authority, host_id: &str, session_id: &str, group: Option<&str>) -> bool {
     a.allows(Need::Op(Op::Notify))
         && a.allows(Need::Op(Op::Prompt))
-        && a.session_in_scope(host_id, session_id, project)
+        && a.session_in_scope(host_id, session_id, group)
 }
 
 impl Profile {
@@ -928,7 +923,7 @@ impl Profile {
         let env = self.launch_env(mode)?;
         Ok((
             SpawnRequest {
-                project_id: None,
+                group_id: None,
                 session_id: crate::session::SessionId::parse(&session_id)
                     .ok_or_else(|| anyhow!("invalid reserved session id"))?,
                 process_gen,
@@ -962,9 +957,9 @@ pub struct LaunchRecord {
     /// The workspace it launches in, as resolved when it was reserved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<super::workspace_launch::LaunchedWorkspace>,
-    /// The project it names (`host_launch`'s `project_id`).
+    /// The group it names (`host_launch`'s `group_id`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub project_id: Option<String>,
+    pub group_id: Option<String>,
     /// Its mode, model and latest check (designs/agent-auth.md §3,
     /// `host_launch_report`).
     pub report: LaunchAuth,
@@ -1173,17 +1168,17 @@ pub struct WorkRecord {
     pub agent: Option<wire::Target>,
     /// The repo key of its session's workspace, fixed at that session's
     /// launch (`""`: none, or no agent yet).
-    pub project: String,
-    /// The project its session's launch named, by id (designs/projects.md
-    /// §4): with `project`, what the task's project is judged by at each
+    pub repo: String,
+    /// The group its session's launch named, by id (designs/groups.md
+    /// §4): with `repo`, what the task's group is judged by at each
     /// use, once the session is gone too. None for a result's delivery,
     /// `local`'s, which no scope bounds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub named: Option<String>,
-    /// The project the activity list has it under, by id, fixed as it is
+    /// The group the activity list has it under, by id, fixed as it is
     /// taken: its address's, else the one its session belongs to then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub project_id: Option<String>,
+    pub group_id: Option<String>,
     /// When its sender created it, by the sender's clock: as it says, or,
     /// for one asked on a channel without a time, when it came.
     pub created_at: u64,
@@ -1303,8 +1298,8 @@ impl WorkRecord {
         digest: String,
     ) -> Self {
         let state = State::default();
-        let project_id = match task.target.aim() {
-            Aim::Project { project_id, .. } => Some(project_id.clone()),
+        let group_id = match task.target.aim() {
+            Aim::Group { group_id, .. } => Some(group_id.clone()),
             Aim::Session { .. } => None,
         };
         Self {
@@ -1312,9 +1307,9 @@ impl WorkRecord {
             attachment_owner,
             from_session,
             agent: named_session(&task.target),
-            project: String::new(),
+            repo: String::new(),
             named: None,
-            project_id,
+            group_id,
             created_at: state.at,
             digest,
             message: None,
@@ -1356,7 +1351,7 @@ impl WorkRecord {
         };
         let digest = atem_client::session::host_work::digest(task.task_id.as_bytes());
         Self {
-            project: "local:project".into(),
+            repo: "local:repo".into(),
             ..Self::new(admission, String::new(), None, task, digest)
         }
     }
@@ -1404,11 +1399,11 @@ impl WorkRecord {
         self.agent.as_ref().map_or("", |a| &a.process_gen)
     }
 
-    /// The project its target names (an address): the one it was sent under.
+    /// The group its target names (an address): the one it was sent under.
     /// None for a task sent to a session.
-    pub fn target_project(&self) -> Option<&str> {
+    pub fn target_group(&self) -> Option<&str> {
         match self.task.target.aim() {
-            Aim::Project { project_id, .. } => Some(project_id),
+            Aim::Group { group_id, .. } => Some(group_id),
             Aim::Session { .. } => None,
         }
     }
@@ -1693,7 +1688,7 @@ const TABLES: &str = "
     CREATE TABLE IF NOT EXISTS launches (id TEXT PRIMARY KEY, record TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS work (id TEXT PRIMARY KEY, record TEXT NOT NULL,
         kind TEXT NOT NULL, status TEXT NOT NULL, reason TEXT, n INTEGER NOT NULL,
-        at_ms INTEGER NOT NULL, message TEXT, hint_id TEXT, session TEXT, project_id TEXT,
+        at_ms INTEGER NOT NULL, message TEXT, hint_id TEXT, session TEXT, group_id TEXT,
         seq INTEGER, changed_ms INTEGER);
     CREATE INDEX IF NOT EXISTS work_status ON work(kind, status, reason);
     CREATE INDEX IF NOT EXISTS work_message ON work(message) WHERE message IS NOT NULL;
@@ -1704,7 +1699,7 @@ const TABLES: &str = "
     CREATE TABLE IF NOT EXISTS outbox_hosts (
         id TEXT NOT NULL, host TEXT NOT NULL, host_gen INTEGER NOT NULL, kind TEXT NOT NULL,
         status TEXT NOT NULL, reason TEXT, n INTEGER NOT NULL DEFAULT 0, at_ms INTEGER NOT NULL,
-        project_id TEXT, seq INTEGER, changed_ms INTEGER, PRIMARY KEY(id, host)) WITHOUT ROWID;
+        group_id TEXT, seq INTEGER, changed_ms INTEGER, PRIMARY KEY(id, host)) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS outbox_hosts_status ON outbox_hosts(status);
     CREATE INDEX IF NOT EXISTS outbox_hosts_host ON outbox_hosts(host, host_gen);
     CREATE INDEX IF NOT EXISTS outbox_publishing ON outbox(publishing, created_ms);
@@ -2298,7 +2293,7 @@ impl Store {
         let item = record.message.is_none() && !record.atem_line && !self.delivers(id)?;
         self.db.execute(
             "INSERT INTO work(id,record,kind,status,reason,n,at_ms,message,hint_id,session,
-                project_id,seq)
+                group_id,seq)
             VALUES(?1,?2,?3,?4,?5,1,?6,?7,?8,?9,?10,?11)",
             params![
                 id,
@@ -2310,7 +2305,7 @@ impl Store {
                 record.message,
                 crate::runtime::delegated::task_hints::hint_id_for(record),
                 record.agent.as_ref().map(|agent| &agent.session_id),
-                record.project_id,
+                record.group_id,
                 item.then_some(0)
             ],
         )?;
@@ -2787,7 +2782,7 @@ mod tests {
     }
     fn launch() -> LaunchRecord {
         LaunchRecord {
-            project_id: None,
+            group_id: None,
             principal: "member:phone".into(),
             profile_id: "backend".into(),
             profile_revision: 1,
@@ -2851,7 +2846,7 @@ mod tests {
             mark: None,
         };
         WorkRecord {
-            project: "local:home".into(),
+            repo: "local:home".into(),
             ..WorkRecord::new(admission(), String::new(), None, task, digest(b"task"))
         }
     }
@@ -3839,7 +3834,7 @@ mod tests {
             task_id: uuid::Uuid::new_v4().to_string(),
             workflow_id: uuid::Uuid::new_v4().to_string(),
             to: collab::To::Agents {
-                project_id: "ab".repeat(16),
+                group_id: "ab".repeat(16),
                 repo: None,
                 session: None,
             },
@@ -4808,7 +4803,7 @@ provider = "codex"
 
     /// `folders`: each an absolute path or `~/…`, no `.` or `..`, listed
     /// once; one that isn't is skipped by its position. `[[repos]]`: a
-    /// project key, a URL, ref patterns of the wire's form; a repo with a
+    /// repo key, a URL, ref patterns of the wire's form; a repo with a
     /// bad `refs` is skipped whole, never read as allowing every ref.
     #[test]
     fn folders_and_repos_are_checked() {
@@ -4854,11 +4849,11 @@ provider = "codex"
         for (fields, why) in [
             (
                 format!("repo = \"github.com/Agora-Build/Atem\"\n{url}"),
-                "[[repos]] entry 1 skipped: repo must be a project key".to_string(),
+                "[[repos]] entry 1 skipped: repo must be a repo key".to_string(),
             ),
             (
                 format!("repo = \"https://github.com/agora-build/atem\"\n{url}"),
-                "[[repos]] entry 1 skipped: repo must be a project key".to_string(),
+                "[[repos]] entry 1 skipped: repo must be a repo key".to_string(),
             ),
             (
                 format!("{key}\nurl = \"\""),

@@ -1183,7 +1183,7 @@ impl EncryptionContext {
             .map(|row| match row {
                 PulledSkill::Row(skill) => Ok(skill),
                 PulledSkill::Held(held) => {
-                    let remove = held.scope.flag(|id| self.project_address(id)).map(|flag| {
+                    let remove = held.scope.flag(|id| self.group_address(id)).map(|flag| {
                         format!(
                             " Remove that version with `atem skill rm {} --purge --version {} {flag}`, then try again.",
                             held.name, held.version
@@ -1198,11 +1198,11 @@ impl EncryptionContext {
             .collect()
     }
 
-    /// The address of project `id` at the committed device list.
-    fn project_address(&self, id: &str) -> Option<String> {
+    /// The address of group `id` at the committed device list.
+    fn group_address(&self, id: &str) -> Option<String> {
         let pairing = crate::memory::custody::pairing_of(&self.paths);
         let (list, _) = crate::session_protocol::membership::committed_head(&pairing).ok()?;
-        list.project(id).map(|project| project.address.clone())
+        list.group(id).map(|group| group.address.clone())
     }
 
     /// One version (`atem skill restore`, `skill_version`). One this context
@@ -1717,8 +1717,8 @@ mod tests {
     fn rows_of_every_scope_open_as_they_were_sealed() {
         let dir = tempfile::tempdir().unwrap();
         let (_device, context) = device(dir.path(), EncryptionMode::On);
-        let project = Scope::Project("3f2b1c9e-8a4d-4f6b-9c1e-2d3a4b5c6d7e".into());
-        let scopes = [Scope::Global, Scope::Host("m1".into()), project, repo(REPO)];
+        let group = Scope::Group("3f2b1c9e-8a4d-4f6b-9c1e-2d3a4b5c6d7e".into());
+        let scopes = [Scope::Global, Scope::Host("m1".into()), group, repo(REPO)];
         let facts: Vec<Memory> = scopes.iter().enumerate()
             .map(|(i, scope)| memory(&format!("mem-{i}"), scope.clone(), ["use port 27183", ""][i % 2]))
             .collect();
@@ -1761,11 +1761,11 @@ mod tests {
     /// whole (a migration runs in no checkout), and there is none for a repo
     /// this host can't name.
     #[test]
-    fn a_version_that_does_not_open_is_removed_by_its_projects_address() {
+    fn a_version_that_does_not_open_is_removed_by_its_groups_address() {
         let dir = tempfile::tempdir().unwrap();
         let (device, _) = device(dir.path(), EncryptionMode::On);
         let mut list = manager_log(&device.paths, &device.server.astation);
-        let project = list.set_project("dialf", &[DEVICE_ID], false);
+        let group = list.set_group("dialf", &[DEVICE_ID], false);
         commit_list(&device.paths, &list.log, DEVICE_ID);
         let context = EncryptionContext::for_astation_with(ASTATION_ID, &device.paths, device.agent.clone()).unwrap();
         let error = |scope: Scope| {
@@ -1773,8 +1773,8 @@ mod tests {
             sealed[0].version = 2;
             context.open_every_skill(sealed, true).unwrap_err().to_string()
         };
-        let named = error(Scope::Project(project));
-        assert!(named.contains("`atem skill rm sample --purge --version 2 --project dialf`"), "{named}");
+        let named = error(Scope::Group(group));
+        assert!(named.contains("`atem skill rm sample --purge --version 2 --group dialf`"), "{named}");
         let unnamed = error(repo(&test_rows::repo_hash("github.com/acme/elsewhere")));
         assert!(unnamed.ends_with("so this can't finish."), "{unnamed}");
     }

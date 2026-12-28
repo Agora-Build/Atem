@@ -16,7 +16,7 @@
 //!   as host senders' rows are. A fault inside a reused rule is no verdict
 //!   either (row 6 review, M1): a store that can't be read, a caller rule
 //!   not decidable yet, a list not serving, a rollback task's session whose
-//!   project isn't read yet (`PlanRefused::transient`). A held row is
+//!   group isn't read yet (`PlanRefused::transient`). A held row is
 //!   decided again only when something it waits on changed or every
 //!   [`HELD_EVERY_MS`] (M4).
 //!   Without a pinned device list nothing is admitted: no list says who
@@ -34,7 +34,7 @@
 //!      record, before any record (security review M1).
 //!   3. **The deadline** (the envelope's `expires_at`) past on `D`, not
 //!      under a clock anchor: a closed record, `expired`.
-//!   4. **The target:** a session whose project is still being read, and the
+//!   4. **The target:** a session whose group is still being read, and the
 //!      row waits. An agent that is gone, or one its sender may not reach,
 //!      is the dispatch's to say (Delivered, `no agent running`), as for a
 //!      channel's.
@@ -137,7 +137,7 @@ struct NativeAt {
 #[allow(clippy::large_enum_variant)]
 enum Decision {
     /// Nothing written or counted: it waits in the inbox (its target's
-    /// project still being read).
+    /// group still being read).
     Waits,
     /// Removed, nothing more: a duplicate, or a stop that changes nothing.
     Nothing,
@@ -490,7 +490,7 @@ impl HostBridge {
         let mut record = self.new_work_record(&a, admission, digest, &task);
         record.created_at = row.created_at;
         // 4. The target.
-        if self.project_unread(&record, cx.sessions) {
+        if self.group_unread(&record, cx.sessions) {
             return Ok(Decision::Waits);
         }
         Ok(Decision::Task(record))
@@ -560,7 +560,7 @@ impl HostBridge {
         let admission = Admission::for_native(&at.list, &row.device_id, provenance(row))
             .ok_or_else(|| anyhow::anyhow!("no native member {}", row.device_id))?;
         let mut record = self.new_work_record(a, admission, digest, &task);
-        (record.agent, record.project, record.named) = (None, String::new(), None);
+        (record.agent, record.repo, record.named) = (None, String::new(), None);
         record.created_at = row.created_at;
         record.state.set(reason);
         Ok(record)
@@ -623,13 +623,13 @@ impl HostBridge {
                 // The reports of earlier Escs first, as its Esc takes them
                 // (M3).
                 self.take_interrupt_reports();
-                // Its rollback task's session's project not read yet (after a
+                // Its rollback task's session's group not read yet (after a
                 // restart): it can't be checked now but will be, so the row
                 // waits, uncounted, as a task's does at step 4, never
                 // settled for it before the stop's own expiry; settled, it
                 // would lose the stop's Esc too (final review M3).
                 if rollback.is_some()
-                    && self.project_unread(&task, cx.sessions)
+                    && self.group_unread(&task, cx.sessions)
                     && (at.anchored || row.expires_at > at.now_d)
                 {
                     return Ok(Decision::Waits);
@@ -681,7 +681,7 @@ impl HostBridge {
                         Decision::Interrupt(plan)
                     }
                     // Not decidable now (a store fault, the rule or the list
-                    // not decidable yet, the rollback's session's project
+                    // not decidable yet, the rollback's session's group
                     // not read yet): tried again (M1).
                     Err(refused) if refused.transient => anyhow::bail!(
                         "the interrupt can't be decided now ({})",

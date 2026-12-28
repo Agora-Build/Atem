@@ -6,12 +6,12 @@
 //! §R9.1), the fixed algorithm of every key inside it (`auth_key` P-256 or
 //! Ed25519, `enc_key` X25519, `host_key` and `recovery_key` Ed25519), id
 //! syntax, roles, scope and service expiry, a host's machine proof, a
-//! project's shape ([`super::projects`]), a host encryption key's shape
+//! group's shape ([`super::groups`]), a host encryption key's shape
 //! ([`super::host_enc_key`](mod@super::host_enc_key)), and who may sign
 //! which action.
 //! Rules that need the chain (signer authority, ids never reused, version
 //! floors) are [`super::Membership`]'s. An entry whose action this verifier
-//! doesn't know is read by [`UnknownEntry`] alone (designs/projects.md §8).
+//! doesn't know is read by [`UnknownEntry`] alone (designs/groups.md §8).
 use std::collections::BTreeSet;
 
 use serde_json::{Map, Value};
@@ -26,7 +26,7 @@ use crate::session::wire::is_uuid_v4;
 use crate::signed::{MAX_BODY_BYTES, SignedObject};
 
 use super::Invalid;
-use super::projects::{Project, project_id};
+use super::groups::{Group, group_id};
 
 /// The reserved signer of `recovery_add` (no device id may equal it).
 pub const RECOVERY_SIGNER: &str = "recovery";
@@ -34,7 +34,7 @@ pub const RECOVERY_SIGNER: &str = "recovery";
 pub const SERVICE_MAX_LIFETIME_MS: u64 = 7_776_000_000;
 /// `scope.hosts`: 1 to 16 hosts.
 pub const MAX_SCOPE_HOSTS: usize = 16;
-/// `scope.projects` and `scope.sessions`: at most 64 each.
+/// `scope.groups` and `scope.sessions`: at most 64 each.
 pub const MAX_SCOPE_ITEMS: usize = 64;
 
 /// The ops of a service scope or a grant (§R9.6). `view` is always required.
@@ -86,14 +86,14 @@ impl Role {
     }
 }
 
-/// A service's scope (§R9.6, designs/projects.md §7). Absent lists don't
+/// A service's scope (§R9.6, designs/groups.md §7). Absent lists don't
 /// restrict.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Scope {
     pub hosts: Vec<String>,
-    /// Project ids (UUID v4), a sorted set. Their form only: an id that
-    /// names no live project reaches no session.
-    pub projects: Option<Vec<String>>,
+    /// Group ids (UUID v4), a sorted set. Their form only: an id that
+    /// names no live group reaches no session.
+    pub groups: Option<Vec<String>>,
     pub sessions: Option<Vec<String>>,
     pub ops: Vec<String>,
 }
@@ -163,7 +163,7 @@ pub struct HostRecord {
     pub machine: Option<Machine>,
 }
 
-/// A host's machine proof (designs/projects.md §1): what the host revealed
+/// A host's machine proof (designs/groups.md §1): what the host revealed
 /// at pairing, copied into its `add_host`. The verifier checks its form
 /// only; what it is for and who checks it is designs/credentials.md's.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -257,13 +257,13 @@ pub enum Action {
         target: Hash32,
     },
     KBackup(KBackupRecord),
-    /// A project's whole new state (designs/projects.md §2).
-    ProjectSet {
-        project: Project,
+    /// A group's whole new state (designs/groups.md §2).
+    GroupSet {
+        group: Group,
     },
-    /// Ends the live project `project_id`.
-    ProjectRemove {
-        project_id: String,
+    /// Ends the live group `group_id`.
+    GroupRemove {
+        group_id: String,
     },
     /// The host's encryption key for its newest `add_host` (delegated
     /// host-work design II.4.1, option (b)): `enc_key` (X25519) with the
@@ -303,10 +303,10 @@ action_names! {
     Action::Add { .. } => "add",
     Action::AddHost { .. } => "add_host",
     Action::Genesis { .. } => "genesis",
+    Action::GroupRemove { .. } => "group_remove",
+    Action::GroupSet { .. } => "group_set",
     Action::HostEncKey { .. } => "host_enc_key",
     Action::KBackup(_) => "k_backup",
-    Action::ProjectRemove { .. } => "project_remove",
-    Action::ProjectSet { .. } => "project_set",
     Action::RecoveryAdd { .. } => "recovery_add",
     Action::RecoveryApprove { .. } => "recovery_approve",
     Action::RecoveryVeto { .. } => "recovery_veto",
@@ -318,7 +318,7 @@ action_names! {
 
 /// The version of this verifier's action set and rules (R9.2 "How a
 /// verifier reports itself"): 3, the fourteen actions of v0.20.0's device
-/// list (designs/projects.md §1). Every account's list begins at its own
+/// list (designs/groups.md §1). Every account's list begins at its own
 /// v0.20.0 genesis, so no verifier of a list reports less. A verifier never
 /// forgets an action: one a released version accepted stays known to every
 /// later version for the life of the list.
@@ -332,7 +332,7 @@ action_names! {
 /// the `r9-chain-*` fixtures) then pin the new rule. And
 /// [`required_version`](fn@super::required_version) must change with any
 /// verifier rule: it must name the first version that accepts the changed
-/// entries (designs/projects.md §9, the device check; its vectors are
+/// entries (designs/groups.md §9, the device check; its vectors are
 /// `r9-vectors-required-verifier`).
 /// `verifier_version_pins_its_action_set` pins the set, and
 /// `required_version` classifies each action by an exhaustive match and
@@ -346,7 +346,7 @@ pub const MAX_VERIFIER_ACTIONS: usize = 64;
 /// The actions this build's verifier knows, sorted by bytes, each once:
 /// every `action` [`Entry::parse`] reads. An entry of any other holds the
 /// verifier when it is a native manager's, validly signed, at its head
-/// ([`UnknownEntry`], designs/projects.md §8), and is `malformed` otherwise.
+/// ([`UnknownEntry`], designs/groups.md §8), and is `malformed` otherwise.
 pub fn known_actions() -> &'static [&'static str] {
     KNOWN_ACTIONS
 }
@@ -433,8 +433,8 @@ impl Entry {
             "set_recovery_key" => &["recovery_key", "kit"],
             "recovery_approve" | "recovery_veto" => &["target"],
             "k_backup" => &["k_backup"],
-            "project_set" => &["project"],
-            "project_remove" => &["project_id"],
+            "group_set" => &["group"],
+            "group_remove" => &["group_id"],
             _ => return Err(Invalid::Malformed("unknown action")),
         };
         const COMMON: [&str; 9] = [
@@ -587,11 +587,11 @@ impl Entry {
                     backup_hash: hash_value(field(record, "backup_hash")?, "backup_hash")?,
                 })
             }
-            "project_set" => Action::ProjectSet {
-                project: Project::parse(field(body, "project")?)?,
+            "group_set" => Action::GroupSet {
+                group: Group::parse(field(body, "group")?)?,
             },
-            "project_remove" => Action::ProjectRemove {
-                project_id: project_id(field(body, "project_id")?)?,
+            "group_remove" => Action::GroupRemove {
+                group_id: group_id(field(body, "group_id")?)?,
             },
             "host_enc_key" => {
                 let host_id = host_id(body)?;
@@ -675,7 +675,7 @@ impl Entry {
 }
 
 /// What a verifier reads of an entry whose action it doesn't know
-/// (designs/projects.md §8): the wire object's `body` and `sig`, and of the
+/// (designs/groups.md §8): the wire object's `body` and `sig`, and of the
 /// body R9.2's common fields. It reads no other field: not the action's own
 /// fields (so no array rule applies to them), nor anything beside `body`
 /// and `sig`. Whether the verifier holds at the entry needs its chain
@@ -903,7 +903,7 @@ fn service_expiry(signed_at: u64, expires_at: u64) -> Result<(), Invalid> {
 
 fn scope(value: &Value) -> Result<Scope, Invalid> {
     let object = value.as_object().ok_or(Invalid::BadScope)?;
-    only_fields(object, &["hosts", "projects", "sessions", "ops"])?;
+    only_fields(object, &["hosts", "groups", "sessions", "ops"])?;
     let list = |name: &'static str, max: usize, ok: &dyn Fn(&str) -> bool| {
         object
             .get(name)
@@ -917,7 +917,7 @@ fn scope(value: &Value) -> Result<Scope, Invalid> {
             .transpose()
     };
     let hosts = list("hosts", MAX_SCOPE_HOSTS, &id_ok)?.ok_or(Invalid::BadScope)?;
-    let projects = list("projects", MAX_SCOPE_ITEMS, &is_uuid_v4)?;
+    let groups = list("groups", MAX_SCOPE_ITEMS, &is_uuid_v4)?;
     let sessions = list("sessions", MAX_SCOPE_ITEMS, &session_id_ok)?;
     let ops = list("ops", OPS.len(), &|op| OPS.contains(&op))?.ok_or(Invalid::BadScope)?;
     if !ops.iter().any(|op| op == "view") {
@@ -925,7 +925,7 @@ fn scope(value: &Value) -> Result<Scope, Invalid> {
     }
     Ok(Scope {
         hosts,
-        projects,
+        groups,
         sessions,
         ops,
     })
@@ -1124,7 +1124,7 @@ mod tests {
             json!({"hosts": ["h"], "ops": ["prompt"]}),
             json!({"hosts": ["h"], "ops": ["fly", "view"]}),
             json!({"hosts": ["h"], "ops": ["view"], "sessions": ["ses-x"]}),
-            json!({"hosts": ["h"], "ops": ["view"], "projects": ["h1.k.zz"]}),
+            json!({"hosts": ["h"], "ops": ["view"], "groups": ["h1.k.zz"]}),
         ] {
             assert_eq!(
                 parse(body(json!({"action": "add", "member": service(bad, 1000)}))),
@@ -1185,7 +1185,7 @@ mod tests {
             "",
             "Add",
             "add-host",
-            "project_rename",
+            "group_rename",
             "host_sender_revoke",
             "host_sender_readmit",
         ] {
@@ -1208,8 +1208,8 @@ mod tests {
             },
             Action::RecoveryApprove { target: h },
             Action::RecoveryVeto { target: h },
-            Action::ProjectRemove {
-                project_id: "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3".into(),
+            Action::GroupRemove {
+                group_id: "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3".into(),
             },
         ] {
             assert!(known_actions().contains(&action.name()), "{action:?}");
@@ -1234,7 +1234,7 @@ mod tests {
     }
 
     /// A verifier's version names its action set and rules: version 3 is
-    /// the fourteen actions of designs/projects.md §2. A change to the set
+    /// the fourteen actions of designs/groups.md §2. A change to the set
     /// is a new version, pinned here.
     #[test]
     fn verifier_version_pins_its_action_set() {
@@ -1242,10 +1242,10 @@ mod tests {
             "add",
             "add_host",
             "genesis",
+            "group_remove",
+            "group_set",
             "host_enc_key",
             "k_backup",
-            "project_remove",
-            "project_set",
             "recovery_add",
             "recovery_approve",
             "recovery_veto",

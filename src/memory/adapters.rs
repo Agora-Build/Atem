@@ -53,8 +53,8 @@ pub struct Ctx {
     /// This host's `atem_id`.
     pub atem_id: String,
     pub allow_tracked: bool,
-    /// This host's projects at its committed device list: address by id.
-    pub projects: BTreeMap<String, String>,
+    /// This host's groups at its committed device list: address by id.
+    pub groups: BTreeMap<String, String>,
     /// The scopes that apply where it runs, the closest first
     /// (memory-and-vault-scopes.md "What a host applies").
     pub applied: Vec<Scope>,
@@ -62,11 +62,11 @@ pub struct Ctx {
 
 impl Ctx {
     /// Whether this host may keep a row in `scope`: never another host's, nor
-    /// one of a project it isn't in.
+    /// one of a group it isn't in.
     pub fn sent(&self, scope: &RowScope) -> bool {
         match scope.scope() {
             "host" => scope.host() == self.atem_id,
-            "project" => self.projects.contains_key(scope.project()),
+            "group" => self.groups.contains_key(scope.group()),
             _ => true,
         }
     }
@@ -82,20 +82,20 @@ impl Ctx {
         self.labels.get(key).or(own).map_or(key, String::as_str)
     }
 
-    /// `scope` as it is shown: a project by its address, a repo by its name.
+    /// `scope` as it is shown: a group by its address, a repo by its name.
     pub fn label(&self, scope: &Scope) -> String {
         match scope {
             Scope::Global => "global".into(),
             Scope::Host(id) if *id == self.atem_id => "host".into(),
             Scope::Host(id) => format!("host {id}"),
-            Scope::Project(id) => format!("project {}", self.projects.get(id).unwrap_or(id)),
+            Scope::Group(id) => format!("group {}", self.groups.get(id).unwrap_or(id)),
             Scope::Repo(repo) => format!("repo {}", display_name(self.repo_label(repo))),
         }
     }
 
     /// The options that name `scope` in a command shown here ([`Scope::flag`]).
     pub fn flag(&self, scope: &Scope) -> Option<String> {
-        let address = |id: &str| self.projects.get(id).cloned();
+        let address = |id: &str| self.groups.get(id).cloned();
         match scope {
             Scope::Repo(repo) => Scope::Repo(self.repo_label(repo).into()).flag(address),
             _ => scope.flag(address),
@@ -103,7 +103,7 @@ impl Ctx {
     }
 }
 
-/// Where a scope's facts and skills are written: a repo's and a project's in
+/// Where a scope's facts and skills are written: a repo's and a group's in
 /// the checkout, a host's and the global ones in the user's own files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Level {
@@ -114,7 +114,7 @@ enum Level {
 impl Level {
     fn of(scope: &Scope) -> Level {
         match scope {
-            Scope::Repo(_) | Scope::Project(_) => Level::Checkout,
+            Scope::Repo(_) | Scope::Group(_) => Level::Checkout,
             Scope::Host(_) | Scope::Global => Level::User,
         }
     }
@@ -213,7 +213,7 @@ pub fn valid_skill_name(n: &str) -> bool {
 fn distance(scope: &Scope) -> usize {
     match scope {
         Scope::Repo(_) => 0,
-        Scope::Project(_) => 1,
+        Scope::Group(_) => 1,
         Scope::Host(_) => 2,
         Scope::Global => 3,
     }
@@ -221,16 +221,16 @@ fn distance(scope: &Scope) -> usize {
 
 /// The skills installed at `level`, each with its directory's name: its own,
 /// or `<name>-<scope>` when a closer scope's skill has that name, or
-/// `<name>-<project address>` when another project's has it. The user's own
+/// `<name>-<group address>` when another group's has it. The user's own
 /// skills directory serves every checkout, so there a skill gives way to one
-/// of any repo this host can name and of any project it is in: an agent would
+/// of any repo this host can name and of any group it is in: an agent would
 /// take the user's own before a checkout's of the same name.
 fn installs<'a>(ctx: &Ctx, skills: &'a [Skill], level: Level) -> Vec<(String, &'a Skill)> {
     let here = |s: &&Skill| !s.deleted && ctx.applies(&s.scope);
     let on_host = |s: &&Skill| {
         !s.deleted && match &s.scope {
             Scope::Repo(_) => !s.scope.is_unnamed(),
-            Scope::Project(id) => ctx.projects.contains_key(id),
+            Scope::Group(id) => ctx.groups.contains_key(id),
             _ => ctx.applies(&s.scope),
         }
     };
@@ -243,8 +243,8 @@ fn installs<'a>(ctx: &Ctx, skills: &'a [Skill], level: Level) -> Vec<(String, &'
         .map(|s| {
             let mut same = rivals.iter().filter(|r| r.name == s.name && r.scope != s.scope);
             let name = match &s.scope {
-                Scope::Project(id) if same.clone().any(|r| matches!(r.scope, Scope::Project(_))) => {
-                    format!("{}-{}", s.name, ctx.projects.get(id).unwrap_or(id))
+                Scope::Group(id) if same.clone().any(|r| matches!(r.scope, Scope::Group(_))) => {
+                    format!("{}-{}", s.name, ctx.groups.get(id).unwrap_or(id))
                 }
                 scope if same.any(|r| distance(&r.scope) < distance(scope)) => format!("{}-{}", s.name, scope.name()),
                 _ => s.name.clone(),
@@ -499,27 +499,27 @@ mod tests {
             labels: Default::default(),
             atem_id: "nixps-0001".into(),
             allow_tracked: false,
-            projects: [(DIALF, "dialf"), (OPS, "ops"), (WEB, "web")]
+            groups: [(DIALF, "dialf"), (OPS, "ops"), (WEB, "web")]
                 .map(|(id, address)| (id.to_string(), address.to_string()))
                 .into(),
-            applied: vec![dialf(), project(DIALF), project(OPS), Scope::Host("nixps-0001".into()), Scope::Global],
+            applied: vec![dialf(), group(DIALF), group(OPS), Scope::Host("nixps-0001".into()), Scope::Global],
         };
         (td, ctx)
     }
 
-    /// This host's projects: the checkout's repo is in the first two.
+    /// This host's groups: the checkout's repo is in the first two.
     const DIALF: &str = "11111111-1111-4111-8111-111111111111";
     const OPS: &str = "22222222-2222-4222-8222-222222222222";
     const WEB: &str = "33333333-3333-4333-8333-333333333333";
-    /// A project it isn't in.
+    /// A group it isn't in.
     const OTHER: &str = "44444444-4444-4444-8444-444444444444";
 
     fn dialf() -> Scope {
         Scope::Repo("github.com/acme/dialf".into())
     }
 
-    fn project(id: &str) -> Scope {
-        Scope::Project(id.into())
+    fn group(id: &str) -> Scope {
+        Scope::Group(id.into())
     }
 
     fn m(scope: Scope, content: &str, agent: &str, src: &str) -> Memory {
@@ -578,10 +578,10 @@ mod tests {
             m(Scope::Host("hal-0002".into()), "HAL9000 has the GPU", "cli", "x"),
             m(dialf(), "DialF uses TCP 8765", "cli", "x"),
             m(Scope::Repo("github.com/acme/other".into()), "Other uses 9999", "cli", "x"),
-            // In two of the host's projects, both apply.
-            m(project(DIALF), "Release on Tuesdays", "cli", "x"),
-            m(project(OPS), "Page the ops channel", "cli", "x"),
-            m(project(WEB), "Web ships daily", "cli", "x"),
+            // In two of the host's groups, both apply.
+            m(group(DIALF), "Release on Tuesdays", "cli", "x"),
+            m(group(OPS), "Page the ops channel", "cli", "x"),
+            m(group(WEB), "Web ships daily", "cli", "x"),
         ];
         let entries = |path: PathBuf| -> Vec<String> {
             read(path).lines().filter_map(|l| l.strip_prefix("- ")).map(str::to_string).collect()
@@ -594,12 +594,12 @@ mod tests {
         let mut checkout = entries(root.join("CLAUDE.local.md"));
         checkout.sort();
         assert_eq!(checkout, [
-            "(project dialf) Release on Tuesdays",
-            "(project ops) Page the ops channel",
+            "(group dialf) Release on Tuesdays",
+            "(group ops) Page the ops channel",
             "(repo dialf) DialF uses TCP 8765",
         ]);
 
-        // A checkout outside the host's folders: no repo's or project's row.
+        // A checkout outside the host's folders: no repo's or group's row.
         ctx.applied.retain(|scope| matches!(scope, Scope::Host(_) | Scope::Global));
         apply_memory(Agent::Claude, &ctx, &mems);
         assert!(entries(root.join("CLAUDE.local.md")).is_empty());
@@ -607,13 +607,13 @@ mod tests {
     }
 
     #[test]
-    fn another_hosts_rows_and_those_of_a_project_it_isnt_in_are_not_kept() {
+    fn another_hosts_rows_and_those_of_a_group_it_isnt_in_are_not_kept() {
         let (_td, ctx) = setup();
         let hash = format!("h1.0123abcd.{}", "ab".repeat(32));
         let kept = |row: Result<RowScope, atem_client::rows::RowRefusal>| ctx.sent(&row.unwrap());
         assert!(ctx.sent(&RowScope::global()));
         assert!(kept(RowScope::for_host("nixps-0001")) && !kept(RowScope::for_host("hal-0002")));
-        assert!(kept(RowScope::for_project(WEB)) && !kept(RowScope::for_project(OTHER)));
+        assert!(kept(RowScope::for_group(WEB)) && !kept(RowScope::for_group(OTHER)));
         assert!(kept(RowScope::read("repo", "", "", &hash)));
     }
 
@@ -673,7 +673,7 @@ mod tests {
     }
 
     #[test]
-    fn tracked_project_file_is_skipped_unless_allowed() {
+    fn tracked_group_file_is_skipped_unless_allowed() {
         let (_td, mut ctx) = setup();
         let root = ctx.repo.as_ref().unwrap().root.clone();
         std::fs::write(root.join("AGENTS.md"), "team file\n").unwrap();
@@ -690,7 +690,7 @@ mod tests {
     }
 
     #[test]
-    fn created_project_file_is_excluded_locally() {
+    fn created_group_file_is_excluded_locally() {
         let (_td, ctx) = setup();
         apply_memory(Agent::Claude, &ctx, &[]);
         let root = &ctx.repo.as_ref().unwrap().root;
@@ -789,26 +789,26 @@ mod tests {
         let checkout = ctx.repo.as_ref().unwrap().root.join(".claude/skills");
         let mut skills = vec![
             sk(dialf(), "deploy", 1, "repo"),
-            sk(project(DIALF), "deploy", 1, "project"),
+            sk(group(DIALF), "deploy", 1, "group"),
             sk(host(), "deploy", 1, "host"),
             sk(Scope::Global, "deploy", 1, "global"),
             sk(host(), "lint", 1, "host"),
             sk(Scope::Global, "lint", 1, "global"),
         ];
         apply_skills(Agent::Claude, &ctx, &skills, false);
-        assert_eq!(installed(&checkout), named(&[("deploy", "repo"), ("deploy-project", "project")]));
+        assert_eq!(installed(&checkout), named(&[("deploy", "repo"), ("deploy-group", "group")]));
         assert_eq!(installed(&user), named(&[
             ("deploy-global", "global"), ("deploy-host", "host"), ("lint", "host"), ("lint-global", "global"),
         ]));
 
-        // Two projects' skills share it: each by its project's address.
-        skills.push(sk(project(OPS), "deploy", 1, "ops"));
+        // Two groups' skills share it: each by its group's address.
+        skills.push(sk(group(OPS), "deploy", 1, "ops"));
         apply_skills(Agent::Claude, &ctx, &skills, false);
-        assert_eq!(installed(&checkout), named(&[("deploy", "repo"), ("deploy-dialf", "project"), ("deploy-ops", "ops")]));
+        assert_eq!(installed(&checkout), named(&[("deploy", "repo"), ("deploy-dialf", "group"), ("deploy-ops", "ops")]));
 
         // The names go back once nothing else has them.
         skills.retain(|s| s.scope == Scope::Global);
-        for scope in [dialf(), project(DIALF), project(OPS), host()] {
+        for scope in [dialf(), group(DIALF), group(OPS), host()] {
             let mut gone = sk(scope, "deploy", 2, "");
             gone.deleted = true;
             skills.push(gone.clone());
@@ -838,15 +838,15 @@ mod tests {
     #[test]
     fn a_skill_that_no_longer_applies_is_removed_from_the_checkout() {
         let (_td, mut ctx) = setup();
-        let skills = [sk(dialf(), "run", 1, "# run"), sk(project(OPS), "page", 1, "# page")];
+        let skills = [sk(dialf(), "run", 1, "# run"), sk(group(OPS), "page", 1, "# page")];
         apply_skills(Agent::Claude, &ctx, &skills, false);
         let dir = ctx.repo.as_ref().unwrap().root.join(".claude/skills");
         assert_eq!(installed(&dir).len(), 2);
-        ctx.applied.retain(|scope| *scope != project(OPS));
+        ctx.applied.retain(|scope| *scope != group(OPS));
         apply_skills(Agent::Claude, &ctx, &skills, false);
         assert_eq!(installed(&dir), named(&[("run", "# run")]));
         // A directory of a skill this store doesn't have is left.
-        ctx.applied.push(project(OPS));
+        ctx.applied.push(group(OPS));
         apply_skills(Agent::Claude, &ctx, &skills, false);
         apply_skills(Agent::Claude, &ctx, &[], false);
         assert_eq!(installed(&dir).len(), 2);

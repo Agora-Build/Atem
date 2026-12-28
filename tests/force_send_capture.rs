@@ -424,7 +424,7 @@ fn launch_claude(rig: &mut Rig, cap: &mut Capture) -> (Frontend, String, String)
     claude_first_run(&rig.sb, &work);
     cap.model = std::env::var("ATEM_REAL_CLAUDE_MODEL").unwrap_or_else(|_| "haiku".into());
     cap.cli_version = cli_version(&which("claude"), false, &rig.sb.home);
-    cap.record_dir = rig.sb.home.join(".claude").join("projects");
+    cap.record_dir = rig.sb.home.join(".claude").join("groups");
     let env = claude_env();
     let extra: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
     // The slow tool needs no approval (one would hold the paste: an

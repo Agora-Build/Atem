@@ -186,8 +186,8 @@ pub struct SpawnRequest {
     /// The workspace `cwd` is (designs/agent-workspaces.md §5); none for a
     /// local launch outside every root.
     pub workspace: Option<SpawnWorkspace>,
-    /// The project the launch named (its id; designs/projects.md §4).
-    pub project_id: Option<String>,
+    /// The group the launch named (its id; designs/groups.md §4).
+    pub group_id: Option<String>,
     /// The repo's own agent configuration stays out (§5).
     pub no_repo_config: bool,
     /// The model it launches with (in `args` already) and the models its
@@ -208,15 +208,15 @@ pub struct SpawnRequest {
 }
 
 /// What a session's worker is told of its workspace: its record's id, the
-/// directory's project key as the launch read it, and the directory's
+/// directory's repo key as the launch read it, and the directory's
 /// identity, which the worker compares with its `cwd` before the agent
 /// starts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpawnWorkspace {
     pub id: String,
     /// None when the launch couldn't read it (ruling R10): the session has
-    /// no project key, so it is in no `projects` scope.
-    pub project: Option<String>,
+    /// no repo key, so it is in no `groups` scope.
+    pub repo: Option<String>,
     pub dir_id: super::workspaces::DirId,
 }
 
@@ -224,7 +224,7 @@ impl SpawnWorkspace {
     pub fn of(workspace: &super::workspace_launch::ResolvedWorkspace) -> Self {
         Self {
             id: workspace.id.clone(),
-            project: workspace.project.clone(),
+            repo: workspace.repo.clone(),
             dir_id: workspace.dir_id,
         }
     }
@@ -677,13 +677,13 @@ pub async fn spawn(
     spawn_guarded(paths, request, start, None, None).await
 }
 
-/// `request`'s launch project: its workspace's, as the launch read it from
+/// `request`'s launch repo: its workspace's, as the launch read it from
 /// the directory; outside every root, its directory's (Git runs here, off
 /// the runtime's pass).
-pub async fn launch_project(request: &SpawnRequest) -> Option<String> {
+pub async fn launch_repo(request: &SpawnRequest) -> Option<String> {
     if let Some(workspace) = &request.workspace {
         // Never the directory's own guess: none when it couldn't be read.
-        return workspace.project.clone();
+        return workspace.repo.clone();
     }
     let cwd = request.cwd.clone();
     tokio::task::spawn_blocking(move || crate::memory::repo::repo_key_for(&cwd))
@@ -758,7 +758,7 @@ pub async fn spawn_guarded(
         crate::session::check_env(&env.to_os()).map_err(|e| anyhow!(e))?;
     }
     let sid = request.session_id.as_str();
-    let project_key = launch_project(request).await;
+    let repo_key = launch_repo(request).await;
     // The spawn boundary: nothing is written or spawned before it.
     before_spawn(guard.as_ref(), check.as_ref())?;
     // A `credentials` launch's worker gets its credential in `start`, and
@@ -774,7 +774,7 @@ pub async fn spawn_guarded(
     let spec = WorkerSpec::of(
         request,
         paths.socket_dir.join(format!("{sid}.sock")),
-        project_key,
+        repo_key,
     );
     write_spec(&paths.state, &spec)?;
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));

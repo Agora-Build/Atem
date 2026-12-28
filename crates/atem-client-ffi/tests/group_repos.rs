@@ -1,18 +1,18 @@
-//! The account-key field seal and a project's repos document through the
-//! bindings (`atem_client_ffi::field_seal`, `atem_client_ffi::project_repos`),
-//! over `projects/project-repos-v1.json`: every refusal
+//! The account-key field seal and a group's repos document through the
+//! bindings (`atem_client_ffi::field_seal`, `atem_client_ffi::group_repos`),
+//! over `groups/group-repos-v1.json`: every refusal
 //! `AtemError::Field{code, detail}` or `AtemError::Repos{code, detail}`.
 #![cfg(feature = "uniffi")]
 
 use atem_client_ffi::AtemError;
 use atem_client_ffi::field_seal::*;
-use atem_client_ffi::project_repos::*;
+use atem_client_ffi::group_repos::*;
 use atem_client_ffi::service::repo_key_of_remote;
 use serde_json::Value;
 
 fn file() -> Value {
     serde_json::from_str(include_str!(
-        "../../../designs/protocol/fixtures/projects/project-repos-v1.json"
+        "../../../designs/protocol/fixtures/groups/group-repos-v1.json"
     ))
     .unwrap()
 }
@@ -121,14 +121,14 @@ fn fields_seal_open_and_refuse() {
 fn documents_are_built_read_sealed_and_opened() {
     let file = file();
     for c in list(&file["documents"]) {
-        let (id, document) = (s(&c["project_id"]), s(&c["document"]).into_bytes());
-        let read = project_repos_read(document.clone()).unwrap();
+        let (id, document) = (s(&c["group_id"]), s(&c["document"]).into_bytes());
+        let read = group_repos_read(document.clone()).unwrap();
         assert_eq!(read.document, document);
-        assert_eq!(read.project_id, id);
+        assert_eq!(read.group_id, id);
         assert_eq!(read.repos_hash, s(&c["repos_hash"]));
-        assert_eq!(project_repos_hash(document.clone()), read.repos_hash);
+        assert_eq!(group_repos_hash(document.clone()), read.repos_hash);
         // Every build draws its own salt.
-        let built = project_repos_build(id.clone(), read.labels.iter().rev().cloned().collect());
+        let built = group_repos_build(id.clone(), read.labels.iter().rev().cloned().collect());
         let built = built.unwrap();
         assert_eq!(built.labels, strings(&c["labels"]));
         assert_eq!(built.labels, read.labels);
@@ -137,22 +137,21 @@ fn documents_are_built_read_sealed_and_opened() {
         assert_ne!(built.repos_hash, read.repos_hash);
         #[cfg(feature = "test-vectors")]
         assert_eq!(
-            project_repos_build_with_salt(id.clone(), unhex(&c["salt"]), strings(&c["repos"]))
+            group_repos_build_with_salt(id.clone(), unhex(&c["salt"]), strings(&c["repos"]))
                 .unwrap(),
             read
         );
         for (kid, sealed) in c["sealed"].as_object().unwrap() {
             let key = k(&file, kid);
-            let fresh = project_repos_seal(kid.clone(), key.clone(), document.clone()).unwrap();
+            let fresh = group_repos_seal(kid.clone(), key.clone(), document.clone()).unwrap();
             for text in [s(&sealed["text"]), fresh] {
-                let opened =
-                    project_repos_open(kid.clone(), key.clone(), id.clone(), text).unwrap();
-                let taken = project_repos_accept(opened, read.repos_hash.clone(), id.clone());
+                let opened = group_repos_open(kid.clone(), key.clone(), id.clone(), text).unwrap();
+                let taken = group_repos_accept(opened, read.repos_hash.clone(), id.clone());
                 assert_eq!(taken.unwrap(), read);
             }
             #[cfg(feature = "test-vectors")]
             assert_eq!(
-                project_repos_seal_with_nonce(
+                group_repos_seal_with_nonce(
                     kid.clone(),
                     key.clone(),
                     document.clone(),
@@ -161,12 +160,12 @@ fn documents_are_built_read_sealed_and_opened() {
                 .unwrap(),
                 s(&sealed["text"])
             );
-            // Bound to its project.
+            // Bound to its group.
             let other = "00000000-0000-4000-8000-000000000000".to_owned();
-            let got = project_repos_open(kid.clone(), key, other, s(&sealed["text"]));
+            let got = group_repos_open(kid.clone(), key, other, s(&sealed["text"]));
             assert_eq!(field_code(got.unwrap_err()), "auth_failed");
             let long = "x".repeat(131_073);
-            let got = project_repos_open(kid.clone(), k(&file, kid), id.clone(), long);
+            let got = group_repos_open(kid.clone(), k(&file, kid), id.clone(), long);
             assert_eq!(field_code(got.unwrap_err()), "too_long");
         }
     }
@@ -177,33 +176,27 @@ fn documents_are_refused_and_accepted_as_the_vectors_say() {
     let file = file();
     #[cfg(feature = "test-vectors")]
     for c in list(&file["build_refused"]) {
-        let got = project_repos_build_with_salt(
-            s(&c["project_id"]),
-            unhex(&c["salt"]),
-            strings(&c["repos"]),
-        );
+        let got =
+            group_repos_build_with_salt(s(&c["group_id"]), unhex(&c["salt"]), strings(&c["repos"]));
         assert_repos(got.unwrap_err(), c);
     }
     for c in list(&file["read_refused"]) {
         let document = s(&c["document"]).into_bytes();
-        assert_repos(project_repos_read(document.clone()).unwrap_err(), c);
+        assert_repos(group_repos_read(document.clone()).unwrap_err(), c);
         // Nothing else is sealed.
         let kid = "b982533d";
-        let got = project_repos_seal(kid.into(), k(&file, kid), document);
+        let got = group_repos_seal(kid.into(), k(&file, kid), document);
         assert_repos(got.unwrap_err(), c);
     }
     for c in list(&file["read_refused_bytes"]) {
-        assert_repos(
-            project_repos_read(unhex(&c["document_hex"])).unwrap_err(),
-            c,
-        );
+        assert_repos(group_repos_read(unhex(&c["document_hex"])).unwrap_err(), c);
     }
     let padded = &file["padded"];
     for c in list(&padded["cases"]) {
         let mut bytes = s(&padded["document"]).into_bytes();
         bytes.resize(c["bytes"].as_u64().unwrap() as usize, b' ');
-        assert_eq!(project_repos_hash(bytes.clone()), s(&c["repos_hash"]));
-        match project_repos_read(bytes.clone()) {
+        assert_eq!(group_repos_hash(bytes.clone()), s(&c["repos_hash"]));
+        match group_repos_read(bytes.clone()) {
             Ok(got) => {
                 assert!(c["code"].is_null(), "{} bytes: read", c["bytes"]);
                 assert_eq!(got.document, bytes);
@@ -215,23 +208,23 @@ fn documents_are_refused_and_accepted_as_the_vectors_say() {
         let key = repo_key_of_remote(s(&c["remote"]));
         assert_eq!(key.as_deref(), c["key"].as_str(), "{}", c["remote"]);
         if let Some(key) = key {
-            let id = s(&file["documents"][0]["project_id"]);
+            let id = s(&file["documents"][0]["group_id"]);
             assert_eq!(
-                project_repos_build(id, vec![key.clone()]).unwrap().repos,
+                group_repos_build(id, vec![key.clone()]).unwrap().repos,
                 [key]
             );
         }
     }
     for c in list(&file["reads"]) {
         let document = s(&c["document"]).into_bytes();
-        let got = project_repos_read(document.clone()).unwrap();
+        let got = group_repos_read(document.clone()).unwrap();
         assert_eq!(got.document, document, "{}", c["name"]);
         assert_eq!(got.repos_hash, s(&c["repos_hash"]));
     }
     for c in list(&file["acceptance"]) {
         let document = s(&c["document"]).into_bytes();
         let entry = &c["entry"];
-        let got = project_repos_accept(document.clone(), s(&entry["repos_hash"]), s(&entry["id"]));
+        let got = group_repos_accept(document.clone(), s(&entry["repos_hash"]), s(&entry["id"]));
         match got {
             Ok(taken) => {
                 assert!(c["code"].is_null(), "{}: accepted", c["name"]);
@@ -240,6 +233,6 @@ fn documents_are_refused_and_accepted_as_the_vectors_say() {
             Err(e) => assert_repos(e, c),
         }
     }
-    let got = project_repos_accept(b"{}".to_vec(), "AB".into(), String::new());
+    let got = group_repos_accept(b"{}".to_vec(), "AB".into(), String::new());
     assert!(matches!(got, Err(AtemError::Invalid { .. })), "{got:?}");
 }

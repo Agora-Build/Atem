@@ -5,8 +5,8 @@ for v0.20.0: how an agent, a person or a service sends a message or a task
 to an agent on a host, and how its status and its answer come back.
 
 A **member device** is a native member of the device list (the Mac, a
-phone); a **session** is one agent on a host. The device list, projects, and
-which project a session belongs to are [projects.md](projects.md)'s.
+phone); a **session** is one agent on a host. The device list, groups, and
+which group a session belongs to are [groups.md](groups.md)'s.
 "host-work-v1 §…" is a section of
 [protocol/atem-host-work-v1.md](protocol/atem-host-work-v1.md), "session-v1
 R9.9" one of [protocol/atem-session-v1.md](protocol/atem-session-v1.md);
@@ -34,10 +34,10 @@ A task may also carry screenshots and a mark (host-work-v1 §6).
 
 | Sender | May reach |
 |---|---|
-| An agent on a host (`atem message send`) | Agents on other hosts of a live project that has `messaging: true` and holds both hosts; agents on its own host in the same project, only when it names its own host |
+| An agent on a host (`atem message send`) | Agents on other hosts of a live group that has `messaging: true` and holds both hosts; agents on its own host in the same group, only when it names its own host |
 | The owner in a terminal on a host | The same |
-| A member device holding `control` | Any session on any host it reaches, with no project needed |
-| A service | The sessions its signed scope covers (`projects.md`), with the op the request needs (host-work-v1 §2) |
+| A member device holding `control` | Any session on any host it reaches, with no group needed |
+| A service | The sessions its signed scope covers (`groups.md`), with the op the request needs (host-work-v1 §2) |
 | A browser grant | Tasks only, to the sessions its grant names, with an expiry no later than the grant's |
 
 - No host setting adds a check or turns any of this off.
@@ -48,29 +48,29 @@ A task may also carry screenshots and a mark (host-work-v1 §6).
 
 ## 3. Addressing
 
-An address is `project[/host[/repo[/session]]]`. The word `astation` alone
+An address is `group[/host[/repo[/session]]]`. The word `astation` alone
 addresses the people in Astation (section 4.3).
 
 | Part | Resolved by | Rule |
 |---|---|---|
-| project | The sender, from its device list | The project's address, ignoring ASCII case |
-| host | The sender, from its device list | A host id of the project, or any start of one that exactly one host of the project has. With no host part: every host of the project but the sender's own |
-| repo | The sender, against the project's repos document; the target host maps it to its sessions | A repo's short name (its last path part), or its full name when two repos of the project share a short name, ignoring ASCII case |
+| group | The sender, from its device list | The group's address, ignoring ASCII case |
+| host | The sender, from its device list | A host id of the group, or any start of one that exactly one host of the group has. With no host part: every host of the group but the sender's own |
+| repo | The sender, against the group's repos document; the target host maps it to its sessions | A repo's short name (its last path part), or its full name when two repos of the group share a short name, ignoring ASCII case |
 | session | The target host | A session id |
 
-- The address is split at `/`: first the project, then the host; a last part
+- The address is split at `/`: first the group, then the host; a last part
   in the form of a session id is the session; what lies between is the repo
   part, so a full repo name keeps its own `/`.
 - The repo part holds no control or format character and no white space, as
-  a repo's name doesn't (`projects.md` section 3).
-- A project, host or repo part that matches several things, or nothing,
+  a repo's name doesn't (`groups.md` section 3).
+- A group, host or repo part that matches several things, or nothing,
   fails the send with the choices listed. No item is made.
 - The sender's own host is a target only when named; such an item skips
   Station (Sent, then Delivered). A host with no current `host_enc_key`
   can't be sealed to: a send that names it fails, and a send to every host
   leaves it out and says so.
 - **Which agents get it:** the live sessions on the target host that belong
-  to that project, narrowed by the repo and session parts, never the sending
+  to that group, narrowed by the repo and session parts, never the sending
   session. The target host fixes the set the first time it isn't empty.
   - A **message** goes to each of them, at most 32 on a host. One whose
     process ends before it took the message is no longer one of them: the
@@ -93,14 +93,14 @@ One envelope goes to each target host, through that host's mailbox on
 Station. It is the `atem-envelope` object of host-work-v1 §11.5: its
 signature (the sending host's `host_channel_key`), its seal (to the target
 host's `host_enc_key`), its bounds and the mailbox calls are unchanged. Its
-body gains `kind` and `project_id`, under the signature only. The target is
+body gains `kind` and `group_id`, under the signature only. The target is
 in the sealed part.
 
 | Agreed name | Field | Rule |
 |---|---|---|
 | `id` | Body `id` | The item's id |
 | `kind` | Body `kind` | `message` or `task` |
-| `project_id` | Body `project_id` | The id of the project the sender sends under |
+| `group_id` | Body `group_id` | The id of the group the sender sends under |
 | `from_host`, `to_host` | Body `sender`, `recipient` | Unchanged |
 | `created`, `expires` | Body `created_at`, `expires_at` | Unchanged; the item's times |
 | `target` | Sealed `target` | `{repo?, session?}`: the address's repo part (at most 256 bytes) and session part; `{}` when it has neither |
@@ -111,15 +111,15 @@ The sealed part is the `jcs` of one of these, strict, with no `null`:
 | Plaintext | Meaning |
 |---|---|
 | `{"kind":"request","target","workflow_id","from_session"?,"text","context","reply_to"?}` | The item's target and content. `from_session` is the sending session's id, absent from the owner's terminal. `reply_to` is the id of the message this one answers (section 8) |
-| `{"kind":"cancel","id"}`, `{"kind":"resume","id"}`, `{"kind":"done","id"}` | A decision about an item this sender sent (sections 9, 10), in an envelope of its own: a fresh body `id`, the item's `kind` and `project_id` |
+| `{"kind":"cancel","id"}`, `{"kind":"resume","id"}`, `{"kind":"done","id"}` | A decision about an item this sender sent (sections 9, 10), in an envelope of its own: a fresh body `id`, the item's `kind` and `group_id` |
 
-- **Station sees** the body (ids, host ids, the project id, the kind, times)
-  and sizes. It reads `kind` and `project_id` and judges neither. It never
+- **Station sees** the body (ids, host ids, the group id, the kind, times)
+  and sizes. It reads `kind` and `group_id` and judges neither. It never
   sees the target (no repo, no session), the text, the context or the
   sending session.
 - **The target's checks** are the receiver's checks of host-work-v1 §11.5,
-  with the sender's revocation replaced by one rule: `project_id` names a
-  live project with `messaging: true` that holds both hosts. An envelope
+  with the sender's revocation replaced by one rule: `group_id` names a
+  live group with `messaging: true` that holds both hosts. An envelope
   that fails it, or has expired, gets a Cancelled receipt with the reason.
   One that isn't authentic gets none.
 - A decision has no receipt of its own: the item's next receipt shows its
@@ -141,12 +141,12 @@ by a `host_work_result` or an error (host-work-v1 §1, §7).
 | `work_cancel` | `task_id` | status | Section 10. The id of a task or of a message |
 | `work_interrupt` | `task_id`, `rollback`? | status | host-work-v1 §11.2; section 10 |
 | `work_resume`, `work_done` | `task_id`, `request_id` | status | Section 9 |
-| `activity_list` | `project_id`?, `after` | `activity` | Section 12 |
+| `activity_list` | `group_id`?, `after` | `activity` | Section 12 |
 
 - **`target`** in a task and in a message is the host triple with either
   `session_id` and `process_gen` (one session, named directly) or
-  `project_id` with optional `repo` and `session` (an address, resolved as
-  an envelope's `project_id` and `target` are).
+  `group_id` with optional `repo` and `session` (an address, resolved as
+  an envelope's `group_id` and `target` are).
 - **`message`** has exactly these fields (host-work-v1 §1's formats):
 
   | Field | Rule |
@@ -213,7 +213,7 @@ own with its own rules ([credentials.md](credentials.md), "Requests").
 |---|---|---|---|
 | 1 | **Sent** | The sender recorded the item. It has its id and can be cancelled | The sender's Atem; for a member device, its app |
 | 2 | **Relayed** | Station holds the envelope in the target host's mailbox | Station |
-| 3 | **Delivered** | The target host opened it and checked the sender and the project | The target's Atem |
+| 3 | **Delivered** | The target host opened it and checked the sender and the group | The target's Atem |
 | 4 | **Consumed** | An agent on the target host took it as its next prompt. A message ends here | The target's Atem |
 | 5 | **Working** | Task only: the agent's turn is running | The target's Atem |
 | 6 | **Paused** | Task only: the turn waits for a person, or it is over and the task didn't finish (section 9) | The target's Atem |
@@ -262,8 +262,8 @@ it and refuses nothing.
 | Cancelled | `expired` | It reached its expiry (section 10) |
 | Cancelled | `no decision` | It stayed Paused with its turn over for 7 days |
 | Cancelled | `several agents match: <session ids>` | A task whose target matches several agents; the ids ascending, `, ` between them, as many as fit |
-| Cancelled | `sender left the project` | The project doesn't hold both hosts |
-| Cancelled | `messaging off` | The project is removed or its `messaging` is `false` |
+| Cancelled | `sender left the group` | The group doesn't hold both hosts |
+| Cancelled | `messaging off` | The group is removed or its `messaging` is `false` |
 | Cancelled | `sender removed` | The sender isn't in the device list, or doesn't hold what its request needed (`control`, its scope, its grant) |
 | Cancelled | `not accepted` | The target host refused it: its content doesn't read, or a limit of section 13 is reached |
 
@@ -315,7 +315,7 @@ A receipt tells the sender an item's status on one target host.
   "The delivery", without its last line); when that session is gone, the
   answer is kept for `atem message status <id>`.
 - A **reply to a message** that a session on a host sent is a new message to
-  that session, linked by `reply_to`, of the same workflow and project. A
+  that session, linked by `reply_to`, of the same workflow and group. A
   member device or a service reads a reply to its message with
   `reply_query`: the first one an agent made, the message's one reply. A
   message from an owner's terminal takes none.
@@ -382,7 +382,7 @@ An item is Cancelled without its sender when:
 |---|---|---|
 | It reaches its expiry before it is Consumed | `expired` | The target host if it took the item, else the sender |
 | A task that is Consumed, Working or Paused with its turn alive reaches its expiry: the turn is interrupted | `expired` | The target host |
-| The target commits a device-list entry after which the sender may not send to it (section 2) | `sender left the project`, `messaging off` or `sender removed` | The target host, for every unfinished item of that sender; running turns are interrupted. The sending host records the same when it commits that entry |
+| The target commits a device-list entry after which the sender may not send to it (section 2) | `sender left the group`, `messaging off` or `sender removed` | The target host, for every unfinished item of that sender; running turns are interrupted. The sending host records the same when it commits that entry |
 
 Station's control records about a service (host-work-v1 §11.1) keep their
 rules: a `revoke` cancels the service's unstarted items (`sender removed`),
@@ -406,8 +406,8 @@ One paged read on a host's channel, for a member device holding `manage`.
 Each host lists its own items, sent and received; either host of a pair has
 the whole picture of an item. Station keeps nothing.
 
-- Request: `activity_list {project_id?, after}`: `after` is the `seq` of the
-  last entry read, 0 at first; `project_id` limits it to one project.
+- Request: `activity_list {group_id?, after}`: `after` is the `seq` of the
+  last entry read, 0 at first; `group_id` limits it to one group.
 - Answer: `{"kind":"activity","entries":[…],"next":<seq>,"more":true|false}`,
   at most 64 entries in ascending `seq`; `next` is the next page's cursor.
   Until a page comes with `more` false, the cursor is the last page's `next`,
@@ -417,7 +417,7 @@ the whole picture of an item. Station keeps nothing.
 |---|---|
 | `seq` | The host's own sequence, 1, 2, …: each change of any entry takes the next number, and an entry carries that of its latest change, so a changed item shows again after the cursor |
 | `id`, `kind` | The item's |
-| `project_id` | The project the item is sent under, or, for one sent to a session itself or to `astation`, the project of its session as the host takes it. Absent for an item with no project, and for one whose session's project can't be told then: it is in the host's whole list only |
+| `group_id` | The group the item is sent under, or, for one sent to a session itself or to `astation`, the group of its session as the host takes it. Absent for an item with no group, and for one whose session's group can't be told then: it is in the host's whole list only |
 | `from` | `{sender, session?}`: the sender as a principal (`host:<host_id>`, `member:<device_id>`, `service:<id>`, `browser:<grant_id>`), and the sending session's id when a session sent it |
 | `to` | `{host_id, sessions?}`: the target host and, on that host, the agents the item reached; or `{"astation": true}` |
 | `status`, `reason`, `n` | The newest this host has; `n` is 0 before the target's first receipt (Sent, Relayed, or a Cancelled this host recorded itself) |
@@ -428,7 +428,7 @@ the whole picture of an item. Station keeps nothing.
   have none of their own.
 - **While attached:** after an `activity_list`, the host sends that channel
   `activity_changed {entry}` for every later change the request's
-  `project_id` admits. It is a `session` message
+  `group_id` admits. It is a `session` message
   `{"v":1,"op":"activity_changed","id":<UUID v4>,"entry":{…}}`. The
   channel's latest answered `activity_list` decides which changes follow. An
   entry that changed several times in one pass of the host comes once, as it
@@ -466,7 +466,7 @@ member device, a service or a browser grant.
 | `atem message reply ID` | From the agent that got the item: a task's answer, or a message back |
 | `atem message cancel ID` | Cancels an item |
 | `atem message resume ID`, `atem message done ID` | Decide a task that is Paused with its turn over |
-| `atem message directory` | The hosts and repos of the sender's projects (from the device list and the repos documents, a repo as Git spells it) and the agents on this host; no other host's agents |
+| `atem message directory` | The hosts and repos of the sender's groups (from the device list and the repos documents, a repo as Git spells it) and the agents on this host; no other host's agents |
 
 `ID` is an item's id, or its first 8 or more characters when they match
 exactly one item this host knows. Several matches are listed; none is "not
@@ -483,7 +483,7 @@ found". A request on the wire always carries the whole id.
 
 **Changed**
 
-- `atem-envelope`: the body gains `kind` and `project_id`; its plaintexts are `request` (new fields, the `target` among them), `cancel` (names its item by `id`), `resume` and `done`.
+- `atem-envelope`: the body gains `kind` and `group_id`; its plaintexts are `request` (new fields, the `target` among them), `cancel` (names its item by `id`), `resume` and `done`.
 - `atem-result`: one plaintext, `receipt`. `mailbox_stored` gains `online`.
 - `work_enqueue` and the native envelope's `task`: no route; a task's `target` may be an address; `task.mark`.
 - `message_publish` and the Message: one `target` in place of `recipients`.
@@ -494,8 +494,8 @@ found". A request on the wire always carries the whole id.
 **Removed**
 
 - Routes: `route_id`, `route_revision`, `host_routes` with its `routes` and `workspace_routes` results, the `direct` route, feature `host.routes`.
-- Selectors: the `select` destination, `atem:` and `project:` terms, labels and tags, the `no_match` and `resolved` status forms, selector task ids (UUID v5) and the owner's requests on them. Launch on message.
-- The Message's `recipients`, `recipient_id` and its `host`, `project` and `agent` destinations; `message.mark`; the delivery states `stored`, `work` and `refused`.
+- Selectors: the `select` destination, its terms, labels and tags, the `no_match` and `resolved` status forms, selector task ids (UUID v5) and the owner's requests on them. Launch on message.
+- The Message's `recipients`, `recipient_id` and its destinations by host, by repo and by agent; `message.mark`; the delivery states `stored`, `work` and `refused`.
 - Completing from the sender: `work_complete`, `atem message complete`, the `complete` plaintext in host and native envelopes, a result that names a reply.
 - `work_resolve` and `resolved`; `alert_list`, feature `host.alerts` and the `outcome_unknown` hint; the limits on unresolved outcomes and on attempts; `atem task`.
 - The sender revoke and readmit rules: `host_sender_revoke`, `host_sender_readmit`, their acknowledgment to Station, the `revoked_sender` verdict, and `control_records` about a host.

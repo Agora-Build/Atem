@@ -71,7 +71,7 @@ pub fn create_vault_request(base: &str, client_id: &str, scope: &RowScope) -> Va
             "summary": "",
             "scope": scope.scope(),
             "host": scope.host(),
-            "project": scope.project(),
+            "group": scope.group(),
             "repo": scope.repo(),
         })),
     }
@@ -859,7 +859,7 @@ mod tests {
         let r = create_vault_request("https://relay.example/", "atem-1", &RowScope::for_host("atem-1").unwrap());
         assert_eq!(r.method, "POST");
         assert_eq!(r.url, "https://relay.example/api/vault?id=atem-1");
-        assert_eq!(r.body, Some(json!({"summary": "", "scope": "host", "host": "atem-1", "project": "", "repo": ""})));
+        assert_eq!(r.body, Some(json!({"summary": "", "scope": "host", "host": "atem-1", "group": "", "repo": ""})));
     }
 
     #[test]

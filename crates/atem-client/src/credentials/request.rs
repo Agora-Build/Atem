@@ -3,7 +3,7 @@
 //!
 //! ```json
 //! {"request_id":"<uuid v4>","ref":"FISH_AUDIO_DEMO_KEY","why":"Run the audio test",
-//!  "session_id":"ses-…","project_id":"<project id>","repo":"github.com/agora-build/atem",
+//!  "session_id":"ses-…","group_id":"<group id>","repo":"github.com/agora-build/atem",
 //!  "created_at":1793264007000,"expires_at":1793350407000}
 //! ```
 //!
@@ -20,7 +20,7 @@ use super::names::{RefKind, Reference, service_ok};
 use super::{CredResult, Refusal};
 use crate::canonical::MAX_SAFE_INTEGER;
 use crate::host_route::service_text_ok;
-use crate::membership::projects::project_id_ok;
+use crate::membership::groups::group_id_ok;
 use crate::repo::is_repo_key;
 use crate::session::wire::{is_session_id, is_uuid_v4};
 
@@ -29,7 +29,7 @@ use crate::session::wire::{is_session_id, is_uuid_v4};
 pub const REQUEST_LIFETIME_MS: u64 = 86_400_000;
 
 const REQUIRED: [&str; 5] = ["request_id", "ref", "why", "created_at", "expires_at"];
-const OPTIONAL: [&str; 3] = ["session_id", "project_id", "repo"];
+const OPTIONAL: [&str; 3] = ["session_id", "group_id", "repo"];
 
 /// The rule of a `why`, a request's and an unlock's `ask`'s
 /// ([`crate::custody::unlock::Ask`]): 1 to 256 bytes, not blank, with no
@@ -60,8 +60,8 @@ pub struct CredRequest {
     pub why: String,
     /// The asking session; none from a terminal.
     pub session_id: Option<String>,
-    /// The session's project, when it has one.
-    pub project_id: Option<String>,
+    /// The session's group, when it has one.
+    pub group_id: Option<String>,
     /// The session's repo key, when it has one.
     pub repo: Option<String>,
     pub created_at: u64,
@@ -97,8 +97,8 @@ impl CredRequest {
                 "a request's session_id isn't a session id",
             ),
             (
-                self.project_id.as_deref().is_none_or(project_id_ok),
-                "a request's project_id is a lowercase UUID v4",
+                self.group_id.as_deref().is_none_or(group_id_ok),
+                "a request's group_id is a lowercase UUID v4",
             ),
             (
                 self.repo.as_deref().is_none_or(is_repo_key),
@@ -140,7 +140,7 @@ impl CredRequest {
             reference: text("ref")?,
             why: text("why")?,
             session_id: optional("session_id")?,
-            project_id: optional("project_id")?,
+            group_id: optional("group_id")?,
             repo: optional("repo")?,
             created_at: time("created_at")?,
             expires_at: time("expires_at")?,
@@ -155,7 +155,7 @@ impl CredRequest {
         o.insert("why".into(), json!(self.why));
         for (k, v) in [
             ("session_id", &self.session_id),
-            ("project_id", &self.project_id),
+            ("group_id", &self.group_id),
             ("repo", &self.repo),
         ] {
             if let Some(v) = v {
@@ -180,7 +180,7 @@ mod tests {
             reference: "FISH_AUDIO_DEMO_KEY".into(),
             why: "Run the audio test".into(),
             session_id: Some("ses-abcdefgh2345".into()),
-            project_id: Some("9b2e4c10-5a6f-4d3e-8c7b-1f0a2b3c4d5e".into()),
+            group_id: Some("9b2e4c10-5a6f-4d3e-8c7b-1f0a2b3c4d5e".into()),
             repo: Some("github.com/agora-build/atem".into()),
             created_at: 1_793_264_007_000,
             expires_at: 1_793_350_407_000,
@@ -196,7 +196,7 @@ mod tests {
         assert_eq!(CredRequest::from_json(&json), Ok(full.clone()));
         let from_a_terminal = CredRequest {
             session_id: None,
-            project_id: None,
+            group_id: None,
             repo: None,
             ..full
         };
@@ -245,10 +245,7 @@ mod tests {
                 |r| r.session_id = Some("ses-x".into()),
                 "a request's session_id",
             ),
-            (
-                |r| r.project_id = Some("p1".into()),
-                "a request's project_id",
-            ),
+            (|r| r.group_id = Some("p1".into()), "a request's group_id"),
             (|r| r.repo = Some("local:atem".into()), "a request's repo"),
             (|r| r.expires_at += 1, "a request's expires_at"),
         ];

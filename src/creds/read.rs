@@ -15,7 +15,7 @@
 //! 3. For a command, the list of names (`atem.names` in `global`, read as
 //!    any row is), which says what a word means and whether a credential
 //!    exists at all ([`Reader::find`], [`Reader::names`]).
-//! 4. The scopes in order (`Place::order`: the repo's, the project's, this
+//! 4. The scopes in order (`Place::order`: the repo's, the group's, this
 //!    host's, then global), each decided from signed data only: a scope not
 //!    in the directory is passed over; one in it that this read's grants
 //!    don't hold at the pinned kid stops the read (exit 3, never a
@@ -63,7 +63,7 @@ use crate::memory::grant::GrantWire;
 use crate::memory::repo_names::labels_here;
 use crate::memory::statements::SignedWire;
 use crate::paths::CredPaths;
-use crate::runtime::session_project::Place;
+use crate::runtime::session_group::Place;
 use crate::token::TokenSpec;
 
 /// `cred_unavailable`: anything that can clear without a change to the
@@ -1144,7 +1144,7 @@ impl Reader<'_> {
                             }
                             return Ok(found);
                         }
-                        // Another project's, or one this host can't use.
+                        // Another group's, or one this host can't use.
                         Ok(_) | Err(Stop::Fail(Failure { exit: 3, .. })) => {}
                         Err(stop) => return Err(stop),
                     }

@@ -2450,7 +2450,7 @@ fn r9_fixtures_run_against_the_real_runtime() {
     // recovery, #234 item 2); 104 without the eight `r9-host-policy-*`
     // (the host policy is removed); 102 without the two
     // chain conflicts over a host sender entry (the device list has none,
-    // designs/projects.md §1).
+    // designs/groups.md §1).
     assert_eq!(files.len(), 102, "the r9 fixture files");
     let only = std::env::var("ATEM_FIXTURE").ok();
     let mut not_expressible = Vec::new();

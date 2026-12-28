@@ -28,7 +28,7 @@ use crate::signed::{SealedPart, SignedObject};
 /// u64(expires_at)])`, with the label of `kind`'s seal
 /// (`atem-envelope-seal-v1` or `atem-result-seal-v1`), `genesis_hash` as its
 /// 32 raw bytes and `enc_kid` as its 16 hex characters (as R9.9's `info`).
-/// `signed_at_head`, `kind` and `project_id` are under the signature alone.
+/// `signed_at_head`, `kind` and `group_id` are under the signature alone.
 pub fn seal_info(kind: MailKind, fields: &MailFields) -> Vec<u8> {
     enc(&[
         kind.seal_domain().as_bytes(),
@@ -443,7 +443,7 @@ mod tests {
                               "enc_kid": enc_kid(&r.enc_pub).unwrap()},
                 "id": ID, "created_at": CREATED_AT, "expires_at": EXPIRES_AT,
                 "signed_at_head": {"seq": 31, "hash": "22".repeat(32)},
-                "kind": "task", "project_id": PROJECT,
+                "kind": "task", "group_id": GROUP,
                 "sealed_hash": hex_of(&Sha256::digest(enc(&[&sealed.enc, &sealed.ct]))),
             })
         );
@@ -567,7 +567,7 @@ mod tests {
         for change in [
             (|f| f.signed_at_head.seq += 1) as fn(&mut MailFields),
             |f| f.item.as_mut().unwrap().kind = Kind::Message,
-            |f| f.item.as_mut().unwrap().project_id = ID.into(),
+            |f| f.item.as_mut().unwrap().group_id = ID.into(),
         ] {
             let mut moved = f.clone();
             change(&mut moved);
@@ -716,10 +716,10 @@ mod tests {
             let body = value["body"].as_object_mut().unwrap();
             if retyped == "atem-result" {
                 body.remove("kind");
-                body.remove("project_id");
+                body.remove("group_id");
             } else {
                 body.insert("kind".into(), json!("task"));
-                body.insert("project_id".into(), json!(PROJECT));
+                body.insert("group_id".into(), json!(GROUP));
             }
             let swapped = SignedObject::from_value(&value).unwrap();
             assert_eq!(

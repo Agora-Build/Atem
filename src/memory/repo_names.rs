@@ -14,7 +14,7 @@ use atem_client::membership::Membership;
 use atem_client::repo::{is_repo_label, spells_better};
 
 use crate::paths::CredPaths;
-use crate::runtime::project_documents::kept_documents;
+use crate::runtime::group_documents::kept_documents;
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct RepoNames {
@@ -139,11 +139,11 @@ pub fn labels_of(path: &Path, account: &str) -> BTreeMap<String, String> {
 }
 
 /// How host `host_id` of `list` shows a repo, by its key: as recorded here or
-/// as a repos document of its projects spells it, whichever spells better.
+/// as a repos document of its groups spells it, whichever spells better.
 pub fn labels_here(cred: &CredPaths, list: &Membership, host_id: &str) -> BTreeMap<String, String> {
     let mut labels = labels_of(&cred.repo_names, list.account_id());
     let documents = kept_documents(&crate::runtime::state_dir(cred.profile_dir()), list, host_id);
-    let documents = list.host_projects(host_id).into_iter().filter_map(|p| documents.of(p));
+    let documents = list.host_groups(host_id).into_iter().filter_map(|p| documents.of(p));
     for label in documents.flat_map(|document| document.labels()) {
         let shown = labels.entry(label.to_ascii_lowercase()).or_insert_with(|| label.clone());
         if spells_better(label, shown) {

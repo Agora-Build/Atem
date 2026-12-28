@@ -422,8 +422,8 @@ fn hello_refusals() -> Value {
     let r7 = parse(&log_entries()["R7"]).hash().to_hex();
     let waits = "this host waits for the account's recovery";
     let update = "this host needs an update";
-    let unknown = json!({"seq": 9, "action": "project_archive"});
-    let needs_update = json!({"type": "host_needs_update", "seq": 9, "action": "project_archive"});
+    let unknown = json!({"seq": 9, "action": "group_archive"});
+    let needs_update = json!({"type": "host_needs_update", "seq": 9, "action": "group_archive"});
     json!([
         {"case": "a host paired during the account's recovery waits for it: busy with the recovery's entry_hash and effective_at",
          "error": session_error("busy", json!({"detail": waits, "entry_hash": r7, "effective_at": EFFECTIVE_AT})),
@@ -474,16 +474,16 @@ fn hello_refusals() -> Value {
          "error": session_error("busy", json!({"detail": waits, "entry_hash": r7, "effective_at": "tomorrow"})),
          "next": null},
         {"case": "busy with an unknown_action that has no seq: the record isn't read",
-         "error": session_error("busy", json!({"detail": update, "unknown_action": {"action": "project_archive"}})),
+         "error": session_error("busy", json!({"detail": update, "unknown_action": {"action": "group_archive"}})),
          "next": null},
         {"case": "busy with an unknown_action at seq 0: the record isn't read",
-         "error": session_error("busy", json!({"detail": update, "unknown_action": {"seq": 0, "action": "project_archive"}})),
+         "error": session_error("busy", json!({"detail": update, "unknown_action": {"seq": 0, "action": "group_archive"}})),
          "next": null},
         {"case": "busy with an unknown_action whose action isn't an action's name: the record isn't read",
-         "error": session_error("busy", json!({"detail": update, "unknown_action": {"seq": 9, "action": "Project Archive"}})),
+         "error": session_error("busy", json!({"detail": update, "unknown_action": {"seq": 9, "action": "Group Archive"}})),
          "next": null},
         {"case": "busy with an unknown_action that isn't an object: the record isn't read",
-         "error": session_error("busy", json!({"detail": update, "unknown_action": "project_archive"})),
+         "error": session_error("busy", json!({"detail": update, "unknown_action": "group_archive"})),
          "next": null},
     ])
 }
@@ -502,7 +502,7 @@ fn file() -> Value {
         "name": NAME,
         "kind": "vectors",
         "requires": "r9",
-        "note": "A pairing's device list whose tail waits for a recovery_add pending on the host (session-v1 R9.5; designs/account-trust.md 3.6, owner decision 2026-12-20, #234 item 2, option B). Log L of r9-vectors-membership-log, R7 (the Recovery Kit's recovery_add of dev-newmac), A8 and K7_lost from there, N8 (dev-newmac's first entry), and this file's entries signed with r9-vectors-keys (signed_at fixed). chains: the whole chain verified from its genesis stops at entry stop.index, deferred on stop.on; the rest (from that index) is checked as a held tail: held, with its first decision of the recovery signed by a native manager in effect at the head (index within the tail, state; null when there is none) and the head of the preview, the list as it will stand once the recovery is in effect and every held entry applied; or refused with a code (not_a_recovery, deferred_again, invalid with its index and reason). refusals: a held tail checked directly against a base list (not_pending, not_deferred). carriages: a host pinned at R7 holding a tail behind R7 evaluates a carriage: the first decision of R7 by a native manager in effect there, valid where it stands once R7 is in effect and carried behind the held entries, applies at once (approved: the held entries apply and the approval itself is a valid entry with no effect; vetoed: R7 cancelled, its subject's entries invalid); a decision by R7's subject, by a manager the held entries add, by one they remove or demote, or a forged one decides nothing; anything else stops at the deferred entry as any carriage does. How such a decision applies is Atem's reading, for Astation's agreement: it departs from R9.5's \"decisions apply in chain order\" on a newly paired host waiting for the recovery (an existing host that first saw the recovery late still follows chain order); nothing changes on the wire. hello_refusals: a host's refusal of a hello (its session error as sent) and the next step a client takes (connect::NextStep::for_refusal, the bindings' refused_next_step): a busy carrying unknown_action {seq, action} is a host held at an entry whose action its Atem doesn't know (host_needs_update with that seq and action; designs/projects.md 8), whatever else it carries; a busy carrying both R7's entry_hash and effective_at is a host paired during the account's recovery waiting for it (host_waits_for_recovery, usable at effective_at on its clock or once a manager approves R7), a busy with either alone or neither retry_later, recovery_pending (this device R7's subject) wait_for_recovery or stop, membership_invalid with need_before and membership_incomplete reconnect, anything else stop; next null: a record the client doesn't read as a session error (malformed).",
+        "note": "A pairing's device list whose tail waits for a recovery_add pending on the host (session-v1 R9.5; designs/account-trust.md 3.6, owner decision 2026-12-20, #234 item 2, option B). Log L of r9-vectors-membership-log, R7 (the Recovery Kit's recovery_add of dev-newmac), A8 and K7_lost from there, N8 (dev-newmac's first entry), and this file's entries signed with r9-vectors-keys (signed_at fixed). chains: the whole chain verified from its genesis stops at entry stop.index, deferred on stop.on; the rest (from that index) is checked as a held tail: held, with its first decision of the recovery signed by a native manager in effect at the head (index within the tail, state; null when there is none) and the head of the preview, the list as it will stand once the recovery is in effect and every held entry applied; or refused with a code (not_a_recovery, deferred_again, invalid with its index and reason). refusals: a held tail checked directly against a base list (not_pending, not_deferred). carriages: a host pinned at R7 holding a tail behind R7 evaluates a carriage: the first decision of R7 by a native manager in effect there, valid where it stands once R7 is in effect and carried behind the held entries, applies at once (approved: the held entries apply and the approval itself is a valid entry with no effect; vetoed: R7 cancelled, its subject's entries invalid); a decision by R7's subject, by a manager the held entries add, by one they remove or demote, or a forged one decides nothing; anything else stops at the deferred entry as any carriage does. How such a decision applies is Atem's reading, for Astation's agreement: it departs from R9.5's \"decisions apply in chain order\" on a newly paired host waiting for the recovery (an existing host that first saw the recovery late still follows chain order); nothing changes on the wire. hello_refusals: a host's refusal of a hello (its session error as sent) and the next step a client takes (connect::NextStep::for_refusal, the bindings' refused_next_step): a busy carrying unknown_action {seq, action} is a host held at an entry whose action its Atem doesn't know (host_needs_update with that seq and action; designs/groups.md 8), whatever else it carries; a busy carrying both R7's entry_hash and effective_at is a host paired during the account's recovery waiting for it (host_waits_for_recovery, usable at effective_at on its clock or once a manager approves R7), a busy with either alone or neither retry_later, recovery_pending (this device R7's subject) wait_for_recovery or stop, membership_invalid with need_before and membership_incomplete reconnect, anything else stop; next null: a record the client doesn't read as a session error (malformed).",
         "entries": entries,
         "chains": [
             {"case": "the subject's add_host and host_enc_key wait behind R7: held",

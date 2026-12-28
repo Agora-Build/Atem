@@ -232,7 +232,7 @@ mod tests {
 
     /// Pairing again is the reset: every pairing draws fresh device keys
     /// and sets the old key files aside (unlock custody), so nothing in
-    /// cred/ is moved by hand (that would lose its floors and project
+    /// cred/ is moved by hand (that would lose its floors and group
     /// names).
     #[test]
     fn the_reset_is_pairing_again() {

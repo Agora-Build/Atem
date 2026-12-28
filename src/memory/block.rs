@@ -166,10 +166,10 @@ mod tests {
     fn each_fact_is_labelled_with_its_scope() {
         let mut fact = mem("DialF uses TCP 8765", "high", 1);
         fact.id = "mem_1a2b3c4d5e6f".into();
-        fact.scope = Scope::Project("p1".into());
+        fact.scope = Scope::Group("p1".into());
         let label = |scope: &Scope| format!("{} {}", scope.name(), scope.id());
-        assert_eq!(select_entries(&[fact.clone()], label, false).entries, vec!["(project p1) DialF uses TCP 8765"]);
-        assert_eq!(select_entries(&[fact], label, true).entries, vec!["[1a2b3c4d] (project p1) DialF uses TCP 8765"]);
+        assert_eq!(select_entries(&[fact.clone()], label, false).entries, vec!["(group p1) DialF uses TCP 8765"]);
+        assert_eq!(select_entries(&[fact], label, true).entries, vec!["[1a2b3c4d] (group p1) DialF uses TCP 8765"]);
     }
 
     fn sel(entries: &[&str]) -> Selection {

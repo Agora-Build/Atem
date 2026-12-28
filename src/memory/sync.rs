@@ -832,7 +832,7 @@ pub fn cursor_advances(page_max: i64, since: i64, page_len: usize) -> bool {
 
 /// A pull stopped at a page (`pull_pages`): the device list changed what this
 /// host may hold.
-const LIST_CHANGED_NOTE: &str = "the device list changed this host's projects during the sync; the next sync goes on with the rest";
+const LIST_CHANGED_NOTE: &str = "the device list changed this host's groups during the sync; the next sync goes on with the rest";
 const STUCK_CURSOR_NOTE: &str = "relay returned a page that doesn't advance the cursor; stopping pull";
 
 /// Returns the highest seq seen (the next cursor).
@@ -1509,15 +1509,15 @@ async fn push_all(store: &Store, client: &KnowledgeClient, ctx: &Ctx, out: &mut 
 }
 
 /// Pull cursors are per account (the paired Astation id); see
-/// `memory_cursor_key`. A kid, or a project of this host, the committed list
+/// `memory_cursor_key`. A kid, or a group of this host, the committed list
 /// names for the first time starts them over (`Store::cursors_for_listed`);
 /// a context that can't be read leaves them, and the pull's own reads report
 /// why.
 ///
 /// `began`: this host at the device list the sync compared its store with
 /// before it pushed (`may_hold::compare`), in a file of the bytes `list`. A
-/// page compares again once the file holds others. A `project` row of a
-/// project this host wasn't in then, or another host's `host` row, is dropped
+/// page compares again once the file holds others. A `group` row of a
+/// group this host wasn't in then, or another host's `host` row, is dropped
 /// unopened (`Ctx::sent`).
 async fn pull_all(store: &Store, client: &KnowledgeClient, ctx: &Ctx, list: Option<Vec<u8>>, began: Option<CommittedHost>, out: &mut SyncOutcome) -> Result<()> {
     let pairing = client.pairing();
@@ -1533,7 +1533,7 @@ async fn pull_all(store: &Store, client: &KnowledgeClient, ctx: &Ctx, list: Opti
     };
     let mut ctx = ctx.clone();
     if let Some(host) = &began {
-        ctx.projects = host.projects();
+        ctx.groups = host.groups();
     }
     let ctx = Arc::new(ctx);
     let memories = {
@@ -3033,7 +3033,7 @@ mod tests {
 
     pub(super) fn test_ctx() -> (tempfile::TempDir, Ctx) {
         let td = tempfile::tempdir().unwrap();
-        let ctx = Ctx { home: td.path().to_path_buf(), repo: None, labels: Default::default(), atem_id: "m1".into(), allow_tracked: false, projects: BTreeMap::new(), applied: vec![Scope::Host("m1".into()), Scope::Global] };
+        let ctx = Ctx { home: td.path().to_path_buf(), repo: None, labels: Default::default(), atem_id: "m1".into(), allow_tracked: false, groups: BTreeMap::new(), applied: vec![Scope::Host("m1".into()), Scope::Global] };
         (td, ctx)
     }
 
@@ -3382,9 +3382,9 @@ mod tests {
 
     #[test]
     fn concurrent_push_note_points_to_history() {
-        let project = "3f2b1c9e-8a4d-4f6b-9c1e-2d3a4b5c6d7e";
+        let group = "3f2b1c9e-8a4d-4f6b-9c1e-2d3a4b5c6d7e";
         let mut ctx = test_ctx().1;
-        ctx.projects.insert(project.into(), "dialf".into());
+        ctx.groups.insert(group.into(), "dialf".into());
         let note = |scope: Scope| {
             let files = BTreeMap::from([("SKILL.md".to_string(), b"# s".to_vec())]);
             let skill = Skill {
@@ -3396,10 +3396,10 @@ mod tests {
         assert_eq!(note(Scope::Global), "skill demo: another machine pushed an edit at the same time; both versions are kept and v3 is now the latest. See them with `atem skill history demo --scope global`.");
         let repo = note(Scope::Repo("github.com/a/b".into()));
         assert!(repo.ends_with("See them with `atem skill history demo --repo github.com/a/b`."), "{repo}");
-        // Run in another project's checkout, `--scope project` would name
+        // Run in another group's checkout, `--scope group` would name
         // that one's skill.
-        let project = note(Scope::Project(project.into()));
-        assert!(project.ends_with("See them with `atem skill history demo --project dialf`."), "{project}");
+        let group = note(Scope::Group(group.into()));
+        assert!(group.ends_with("See them with `atem skill history demo --group dialf`."), "{group}");
         let unnamed = note(Scope::Repo(format!("h1.0123abcd.{}", "a".repeat(64))));
         assert!(unnamed.ends_with("v3 is now the latest."), "{unnamed}");
     }
@@ -3475,7 +3475,7 @@ mod tests {
     /// `scope` with its repo's hash replaced (a migration's rewrite; `""` for
     /// any other scope).
     fn rewritten(scope: &RowScope, repo: &str) -> RowScope {
-        RowScope::read(scope.scope(), scope.host(), scope.project(), repo).unwrap()
+        RowScope::read(scope.scope(), scope.host(), scope.group(), repo).unwrap()
     }
 
     impl KeepingRelay {
@@ -3558,7 +3558,7 @@ mod tests {
             let key = |s: &WireSkill| (s.scope.clone(), s.name.clone());
             let named = |repo: &str| {
                 let text = |field: &str| op[field].as_str().unwrap();
-                (RowScope::read(text("scope"), text("host"), text("project"), text(repo)).unwrap(), text("name").to_string())
+                (RowScope::read(text("scope"), text("host"), text("group"), text(repo)).unwrap(), text("name").to_string())
             };
             match op["op"].as_str().unwrap() {
                 "push" => {}
@@ -3634,7 +3634,7 @@ mod tests {
                 ("GET", "/api/skills/version") => {
                     let text = |k: &str| query.split('&').find_map(|kv| kv.strip_prefix(k)?.strip_prefix('='))
                         .map(|v| urlencoding::decode(v).unwrap().into_owned()).unwrap_or_default();
-                    let scope = RowScope::read(&text("scope"), &text("host"), &text("project"), &text("repo")).unwrap();
+                    let scope = RowScope::read(&text("scope"), &text("host"), &text("group"), &text("repo")).unwrap();
                     let stored = r.skill_at(&scope, &text("name"), arg("version").unwrap_or(0));
                     let purged = stored.is_some_and(|s| r.purged.contains(&s.seq));
                     crate::memory::fake_station_skills::version_answer(stored, purged)
@@ -4161,7 +4161,7 @@ mod tests {
         {
             let mut r = relay.lock().unwrap();
             r.put_skill(skill_v1("beta", "# beta from m2", "m2"));
-            r.skill_op(&serde_json::json!({"op": "purge", "scope": "global", "host": "", "project": "", "repo": "", "name": "beta", "versions": [1]}));
+            r.skill_op(&serde_json::json!({"op": "purge", "scope": "global", "host": "", "group": "", "repo": "", "name": "beta", "versions": [1]}));
         }
         let s = Store::open_in_memory().unwrap();
         queue_skill(&s, "beta");
@@ -4261,9 +4261,9 @@ mod tests {
         };
         let s = Store::open_in_memory().unwrap();
         queue_skill(&s, "deploy");
-        let project = Skill { scope: Scope::Repo("github.com/acme/dialf".into()), ..skill_v1("lint", "# lint", "m1") };
-        s.put_skill(&project).unwrap();
-        s.enqueue(&PendingOp::PushSkill { skill: project, base_version: 0 }).unwrap();
+        let group = Skill { scope: Scope::Repo("github.com/acme/dialf".into()), ..skill_v1("lint", "# lint", "m1") };
+        s.put_skill(&group).unwrap();
+        s.enqueue(&PendingOp::PushSkill { skill: group, base_version: 0 }).unwrap();
         assert_eq!(
             refused(&s, &Scope::Global, "deploy"),
             "Skill deploy has an edit on this machine that hasn't synced yet, so its version numbers can still change (a concurrent edit moves it past another machine's version). Run `atem sync`, then check them before purging one. See `atem skill history deploy --scope global`. Nothing was purged; `--all-versions` purges every version now."

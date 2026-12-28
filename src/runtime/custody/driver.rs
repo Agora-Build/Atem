@@ -155,7 +155,7 @@ pub struct ListFacts {
 pub const DEFERRED_STOP: &str = "stopped at a deferred entry";
 
 /// [`ListFacts::unreconciled`] for a list held at an action this build
-/// doesn't know (designs/projects.md §8).
+/// doesn't know (designs/groups.md §8).
 pub const NEEDS_UPDATE: &str = "held at an action this build doesn't know (update Atem)";
 
 impl ListFacts {

@@ -869,7 +869,7 @@ fn locate_finds_a_root_through_another_spelling() {
     }
 }
 
-// --- ids and project keys ---
+// --- ids and repo keys ---
 
 #[test]
 fn workspace_ids_are_ws_and_twelve_base32() {
@@ -932,7 +932,7 @@ pub(super) fn atem_clone(fx: &Fx, repos: &Path, slug: &str, wt: &Path) {
 }
 
 #[test]
-fn project_keys_are_the_origin_or_the_folder() {
+fn repo_keys_are_the_origin_or_the_folder() {
     let fx = Fx::new();
     let roots = fx.roots(&["keys"]);
     let root = fx.root("keys");
@@ -941,7 +941,7 @@ fn project_keys_are_the_origin_or_the_folder() {
         roots.existing(&rp(&root, rel)).unwrap()
     };
     let plain = at("Plain");
-    assert_eq!(project_key(&plain), KeyRead::NoGit("local:Plain".into()));
+    assert_eq!(repo_key(&plain), KeyRead::NoGit("local:Plain".into()));
     let repo = at("repo");
     git(repo.dir(), &["init", "-q"]);
     git(
@@ -954,33 +954,33 @@ fn project_keys_are_the_origin_or_the_folder() {
         ],
     );
     assert_eq!(
-        project_key(&repo),
+        repo_key(&repo),
         KeyRead::Read("github.com/example/repo".into())
     );
     // Inside a repository: the repository's.
     let sub = at("repo/sub");
     assert_eq!(
-        project_key(&sub),
+        repo_key(&sub),
         KeyRead::Read("github.com/example/repo".into())
     );
     // No origin: the repository root's folder.
     let local = at("Local");
     git(local.dir(), &["init", "-q"]);
     let inner = at("Local/inner");
-    assert_eq!(project_key(&inner), KeyRead::Read("local:Local".into()));
+    assert_eq!(repo_key(&inner), KeyRead::Read("local:Local".into()));
     assert_eq!(
-        project_key(&repo).key(),
+        repo_key(&repo).key(),
         Some(crate::memory::repo::repo_key_for(repo.dir()).as_str())
     );
     assert_eq!(
-        project_key(&inner).key(),
+        repo_key(&inner).key(),
         Some(crate::memory::repo::repo_key_for(inner.dir()).as_str())
     );
     // A `.git` that Git can't read: no key, never the folder's.
     let broken = at("Broken");
     std::fs::write(broken.dir().join(".git"), "gitdir: /nowhere/at/all\n").unwrap();
-    assert_eq!(project_key(&broken), KeyRead::Unknown);
-    assert_eq!(project_key(&at("Broken/below")), KeyRead::Unknown);
+    assert_eq!(repo_key(&broken), KeyRead::Unknown);
+    assert_eq!(repo_key(&at("Broken/below")), KeyRead::Unknown);
 }
 
 /// Roots bound the search: a `.git` above the root (dotfiles in `~`) isn't
@@ -1004,7 +1004,7 @@ fn a_git_above_the_root_is_out_of_view() {
     let roots = fx.roots(&["home/Dev"]);
     fx.dir("home/Dev/Plain");
     let at = roots.existing(&rp(&fx.root("home/Dev"), "Plain")).unwrap();
-    assert_eq!(project_key(&at), KeyRead::NoGit("local:Plain".into()));
+    assert_eq!(repo_key(&at), KeyRead::NoGit("local:Plain".into()));
     assert!(!git_on_the_way(&at));
     let deadline = Instant::now() + Duration::from_secs(10);
     let work = crate::runtime::workspace_launch::GitWork::read(
@@ -1020,7 +1020,7 @@ fn a_git_above_the_root_is_out_of_view() {
 /// A Git that hangs: no key (ruling R10), never the folder's name, and
 /// never a wait past the call's bound.
 #[test]
-fn project_keys_never_wait_for_a_hanging_git() {
+fn repo_keys_never_wait_for_a_hanging_git() {
     let fx = Fx::new();
     let roots = fx.roots(&["hang"]);
     let stuck = fx.base.join("hang/Stuck");
@@ -1028,7 +1028,7 @@ fn project_keys_never_wait_for_a_hanging_git() {
     let at = roots.existing(&rp(&fx.root("hang"), "Stuck")).unwrap();
     let started = Instant::now();
     assert_eq!(
-        project_key_until(&at, Duration::from_millis(300), None, None),
+        repo_key_until(&at, Duration::from_millis(300), None, None),
         KeyRead::Unknown
     );
     assert!(
@@ -1039,14 +1039,14 @@ fn project_keys_never_wait_for_a_hanging_git() {
     // Cut short by a deadline, or for want of a slot: no key either.
     let past = Instant::now();
     assert_eq!(
-        project_key_until(&at, Duration::from_secs(5), Some(past), None),
+        repo_key_until(&at, Duration::from_secs(5), Some(past), None),
         KeyRead::Unknown
     );
     let slots = git::Slots::new(1);
     let _held = slots.take(Instant::now()).unwrap();
     let soon = Instant::now() + Duration::from_millis(100);
     assert_eq!(
-        project_key_until(&at, Duration::from_secs(5), Some(soon), Some(&slots)),
+        repo_key_until(&at, Duration::from_secs(5), Some(soon), Some(&slots)),
         KeyRead::Unknown
     );
 }
@@ -1156,7 +1156,7 @@ fn browse_lists_subdirectories_sorted_skipping_what_a_request_cannot_name() {
     let (entries, more) = browse(&roots, &rp(&root, ""), &known, &live).unwrap();
     assert_eq!(names(&entries), vec!["C", "a", "a b", "b", "x", "\u{e4}"]);
     assert!(!more);
-    assert!(entries.iter().all(|e| !e.git && e.project.is_none()));
+    assert!(entries.iter().all(|e| !e.git && e.repo.is_none()));
     assert!(browse_result(root.clone(), String::new(), entries, more).is_ok());
 
     let (entries, more) = browse(&roots, &rp(&root, "x"), &known, &live).unwrap();
@@ -1247,28 +1247,28 @@ fn browse_marks_git_checkouts_known_workspaces_and_live_ones() {
             BrowseEntry {
                 name: "busy".to_string(),
                 git: false,
-                project: None,
+                repo: None,
                 workspace_id: Some("ws-bbbbbbbbbbbb".to_string()),
                 in_use: true,
             },
             BrowseEntry {
                 name: "local".to_string(),
                 git: true,
-                project: Some("local:local".to_string()),
+                repo: Some("local:local".to_string()),
                 workspace_id: None,
                 in_use: false,
             },
             BrowseEntry {
                 name: "plain".to_string(),
                 git: false,
-                project: None,
+                repo: None,
                 workspace_id: None,
                 in_use: false,
             },
             BrowseEntry {
                 name: "repo".to_string(),
                 git: true,
-                project: Some("github.com/example/repo".to_string()),
+                repo: Some("github.com/example/repo".to_string()),
                 workspace_id: Some("ws-aaaaaaaaaaaa".to_string()),
                 in_use: false,
             },
@@ -1278,7 +1278,7 @@ fn browse_marks_git_checkouts_known_workspaces_and_live_ones() {
 }
 
 /// Checkouts whose Git ran out of time are left out of the answer (ruling
-/// R10: it names a checkout's project, and none is guessed): never shown
+/// R10: it names a checkout's repo, and none is guessed): never shown
 /// under their folder's name.
 #[test]
 fn browse_never_waits_for_git_past_its_deadline() {
@@ -1358,7 +1358,7 @@ fn only_a_missing_git_is_no_git() {
     assert_eq!(git_entry(&linked), Some(true));
     let at = roots.existing(&rp(&root, "linked")).unwrap();
     assert!(git_on_the_way(&at));
-    assert_eq!(project_key(&at), KeyRead::Unknown);
+    assert_eq!(repo_key(&at), KeyRead::Unknown);
     let (known, live) = none();
     let (entries, _) =
         browse_limited(&roots, &rp(&root, ""), &known, &live, browse::LIMITS).unwrap();
@@ -1387,7 +1387,7 @@ fn only_a_missing_remote_falls_back_to_the_repository_root() {
     let no_origin = fx.dir("m/no-origin");
     git(&no_origin, &["init", "-q"]);
     let at = roots.existing(&rp(&root, "no-origin")).unwrap();
-    assert_eq!(project_key(&at), KeyRead::Read("local:no-origin".into()));
+    assert_eq!(repo_key(&at), KeyRead::Read("local:no-origin".into()));
     std::fs::write(no_origin.join(".git/config"), "[remote\n").unwrap();
-    assert_eq!(project_key(&at), KeyRead::Unknown);
+    assert_eq!(repo_key(&at), KeyRead::Unknown);
 }

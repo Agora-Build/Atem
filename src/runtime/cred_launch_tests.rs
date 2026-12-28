@@ -112,7 +112,7 @@ fn place(sid: &SessionId) -> Place {
     Place {
         session: Some(sid.as_str().into()),
         repo: Some("github.com/agora-build/dialf".into()),
-        project: None,
+        group: None,
     }
 }
 
@@ -204,7 +204,7 @@ impl Rig {
             chat_root: dir.path().join("chat"),
         });
         let request = SpawnRequest {
-            project_id: None,
+            group_id: None,
             model: None,
             models: Vec::new(),
             session_id: SessionId::new(),
@@ -216,7 +216,7 @@ impl Rig {
             cols: 80,
             workspace: Some(SpawnWorkspace {
                 id: "ws-aaaaaaaaaaaa".into(),
-                project: Some("github.com/agora-build/dialf".into()),
+                repo: Some("github.com/agora-build/dialf".into()),
                 dir_id: crate::runtime::workspaces::DirId::of(&std::fs::metadata(&cwd).unwrap()),
             }),
             no_repo_config: false,
@@ -710,7 +710,7 @@ async fn a_credential_of_another_provider_starts_nothing() {
         chat_root: dir.path().join("chat"),
     });
     let request = SpawnRequest {
-        project_id: None,
+        group_id: None,
         model: None,
         models: Vec::new(),
         session_id: SessionId::new(),
@@ -830,7 +830,7 @@ async fn a_credential_goes_with_its_mode_only() {
         chat_root: dir.path().join("chat"),
     });
     let request = SpawnRequest {
-        project_id: None,
+        group_id: None,
         model: None,
         models: Vec::new(),
         session_id: SessionId::new(),
@@ -863,7 +863,7 @@ async fn a_credential_goes_with_its_mode_only() {
     let extra = launcher
         .spawn_guarded(
             SpawnRequest {
-                project_id: None,
+                group_id: None,
                 credentials: false,
                 ..request
             },

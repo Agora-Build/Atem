@@ -24,7 +24,7 @@
 //! A host the list removed gets no route: [`verify_host_route`] refuses its
 //! proof `unknown_host`. A Station that still answers such a host's
 //! `membership_fetch` for 60 seconds, up to the entry that removed it, so
-//! the host reads its removal (`designs/projects.md` §10), checks who is
+//! the host reads its removal (`designs/groups.md` §10), checks who is
 //! asking with [`verify_removed_host_route`]: the same proof, the same
 //! checks in the same order with the same codes, except that the host must
 //! be one the list removed, its key the one its newest `add_host` before

@@ -2,7 +2,7 @@
 #![cfg(target_os = "linux")]
 mod support;
 
-use atem_client::project_repos::ReposDocument;
+use atem_client::group_repos::ReposDocument;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::{fs::PermissionsExt, net::UnixStream};
@@ -10,15 +10,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 use support::astation::{FakeAstation, write_encryption_mode, write_verified_pairing};
-use support::project_repos::{checkout, keep};
+use support::group_repos::{checkout, keep};
 use support::r9::write_pin;
-use support::r9log::{TestLog, project_id, secret};
+use support::r9log::{TestLog, group_id, secret};
 use support::{Sandbox, within};
 
 const HOST: &str = "collab-host";
 const ACCOUNT: &str = "collab-account";
 
-/// The addresses of the rig's agents: project `collab`, this host, the
+/// The addresses of the rig's agents: group `collab`, this host, the
 /// repo of `home/<letter>`.
 const B: &str = "collab/collab-host/b";
 const C: &str = "collab/collab-host/c";
@@ -82,15 +82,15 @@ impl Rig {
         let sandbox = Sandbox::new();
         write_verified_pairing(&sandbox.config(), ACCOUNT, HOST, 1);
         // The agents run in `home/<letter>`, each a checkout of its own repo
-        // in project `collab`.
+        // in group `collab`.
         let repos = ["a", "b", "c", "d"].map(|repo| checkout(&sandbox.home.join(repo), repo));
         let log = pinned.then(|| {
             let mut log = TestLog::genesis(ACCOUNT, &secret("collab astation"));
             let seed = secret("collab host");
             log.add_host(HOST, 1, &seed);
             let repos: Vec<&String> = repos.iter().collect();
-            let document = ReposDocument::build(&project_id("collab"), &repos).unwrap();
-            log.set_project_repos("collab", &[HOST], true, Some(document.repos_hash()));
+            let document = ReposDocument::build(&group_id("collab"), &repos).unwrap();
+            log.set_group_repos("collab", &[HOST], true, Some(document.repos_hash()));
             keep(&sandbox.config(), &document);
             write_pin(&sandbox.config(), &log, HOST, 1, &seed);
             write_encryption_mode(&sandbox.config(), &mut log, "on");
@@ -300,7 +300,7 @@ fn a_task_runs_on_the_one_agent_its_address_leads_to() {
     let rig = Rig::new();
     let (_, a) = rig.launch("a", "sender");
     let (first, b1) = rig.launch("b", "first");
-    // The project's only other agent.
+    // The group's only other agent.
     let id = rig.send(&a, 1, "COLLAB/collab-h", "Review the API contract");
     await_task(&rig, &id, &b1);
     assert_eq!(rig.status(&id)["sessions"], json!([first]));
@@ -340,7 +340,7 @@ fn a_task_runs_on_the_one_agent_its_address_leads_to() {
     assert!(own.matches("Atem task ").count() == 0, "{own}");
     let directory = rig.request(json!({"op":"message_directory"}), "message_directory");
     let directory = &directory["directory"];
-    assert_eq!(directory["projects"][0]["address"], "collab", "{directory}");
+    assert_eq!(directory["groups"][0]["address"], "collab", "{directory}");
     assert_eq!(directory["agents"].as_array().unwrap().len(), 4);
 }
 
@@ -663,7 +663,7 @@ fn a_bad_address_reports_its_own_reason() {
 }
 
 /// A message sent to this host by its name (designs/messages-and-tasks.md
-/// §1, §3) reaches each other agent of the project here once, never the one
+/// §1, §3) reaches each other agent of the group here once, never the one
 /// that sent it, and is Consumed once each took it. An agent's reply is a
 /// message back to the sender's session. `atem message list` shows a session
 /// the items it sent and received; a consumed message can't be cancelled.

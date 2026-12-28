@@ -29,7 +29,7 @@ folders = ["~/Dev"]
 # (Claude Code starts with --setting-sources user --strict-mcp-config; Codex
 # is refused there).
 # [[repos]]
-# repo = "github.com/your-org/backend"        # the project key (normalized origin)
+# repo = "github.com/your-org/backend"        # the repo key (normalized origin)
 # url = "git@github.com:your-org/backend.git" # how to clone it
 # refs = ["main", "release/*"]                # branch and tag patterns; default ["*"]
 # agent_config = false                        # load the clone's own agent configuration?
@@ -42,7 +42,7 @@ folders = ["~/Dev"]
 # adds a profile. A profile names no directory and no principals: pairing is
 # the consent to launch, so whoever your device list lets launch may use any
 # profile, and each launch names its workspace under the folders above (the
-# session's project is that directory's: its normalized Git remote, else
+# session's repo is that directory's: its normalized Git remote, else
 # `local:<folder name>`). Remote callers select a profile and a workspace;
 # they cannot supply commands, arguments or environment values.
 # Increase revision when changing a profile.
@@ -79,7 +79,7 @@ folders = ["~/Dev"]
 #                              # "none" (also no auth) the CLI as this host set it up,
 #                              # unchecked (Bedrock, Vertex AI or Foundry use it);
 #                              # "credentials" the account's key from Atem Credentials
-#                              # (`atem cred`), the session's repo's, its project's,
+#                              # (`atem cred`), the session's repo's, its group's,
 #                              # this host's, then every host's, through a per-session
 #                              # proxy on 127.0.0.1: the agent never holds the key, and
 #                              # a locked cred agent refuses the launch

@@ -108,7 +108,7 @@ fn scope_kind(kind: &str) -> Option<CredScopeKind> {
     Some(match kind {
         "global" => CredScopeKind::Global,
         "host" => CredScopeKind::Host,
-        "project" => CredScopeKind::Project,
+        "group" => CredScopeKind::Group,
         "repo" => CredScopeKind::Repo,
         _ => return None,
     })
@@ -132,7 +132,7 @@ fn scope_named(v: &Value, kind: &str) -> CredScope {
     let id = match kind {
         "global" => None,
         "host" => Some(s(&v["inputs"]["host_id"])),
-        "project" => Some(s(&v["inputs"]["project_id"])),
+        "group" => Some(s(&v["inputs"]["group_id"])),
         "repo" => Some(s(&v["inputs"]["repo_key"])),
         other => panic!("no such scope: {other}"),
     };
@@ -176,7 +176,7 @@ fn list_from(json: &Value) -> CredNamesList {
             .map(|d| CredListDefault {
                 service: s(&d["service"]),
                 reference: s(&d["ref"]),
-                project_id: d["project_id"].as_str().map(str::to_owned),
+                group_id: d["group_id"].as_str().map(str::to_owned),
             })
             .collect(),
     }
@@ -318,7 +318,7 @@ fn derivations_and_names() {
     let v = file();
     let index_key = unhex(&s(&v["inputs"]["index_key"]));
     let d = &v["derived"];
-    for kind in ["global", "host", "project", "repo"] {
+    for kind in ["global", "host", "group", "repo"] {
         assert_eq!(
             cred_scope_hmac(index_key.clone(), scope_named(&v, kind)).unwrap(),
             s(&d[format!("scope_hmac_{kind}")]),
@@ -412,7 +412,7 @@ fn scopes_and_references() {
     for c in orders {
         let order = cred_read_order(
             c["repo"].as_str().map(str::to_owned),
-            c["project"].as_str().map(str::to_owned),
+            c["group"].as_str().map(str::to_owned),
             c["host"].as_str().map(str::to_owned),
         )
         .unwrap();
@@ -680,7 +680,7 @@ fn the_list_of_names() {
                     .map(|i| CredListDefault {
                         service: "Agora".into(),
                         reference: "Agora:dev".into(),
-                        project_id: Some(format!("{i:08x}-0000-4000-8000-000000000000")),
+                        group_id: Some(format!("{i:08x}-0000-4000-8000-000000000000")),
                     })
                     .collect(),
             },
@@ -708,9 +708,8 @@ fn the_list_of_names() {
     assert_eq!(cases.len(), 9);
     for c in cases {
         let alone =
-            cred_names_service_alone(list.clone(), s(&c["service"]), text(&c["project_id"]))
-                .unwrap();
-        assert_eq!(alone.project_default, text(&c["project_default"]), "{c}");
+            cred_names_service_alone(list.clone(), s(&c["service"]), text(&c["group_id"])).unwrap();
+        assert_eq!(alone.group_default, text(&c["group_default"]), "{c}");
         assert_eq!(alone.default_everywhere, text(&c["default"]), "{c}");
         assert_eq!(alone.credentials, strings(&c["credentials"]), "{c}");
         assert_eq!(alone.only, text(&c["only"]), "{c}");
@@ -2440,12 +2439,12 @@ fn a_commits_keys_are_granted_to_current_hosts() {
 fn view_from(json: &Value) -> CredListView {
     CredListView {
         hosts: strings(&json["hosts"]),
-        projects: json["projects"]
+        groups: json["groups"]
             .as_array()
             .unwrap()
             .iter()
-            .map(|p| CredLiveProject {
-                project_id: s(&p["project_id"]),
+            .map(|p| CredLiveGroup {
+                group_id: s(&p["group_id"]),
                 hosts: strings(&p["hosts"]),
                 repos: strings(&p["repos"]),
             })

@@ -41,9 +41,9 @@ pub const LEASE_MS: u64 = 15_000;
 pub struct HostSession {
     pub session_id: String,
     pub process_gen: String,
-    /// The project the session belongs to, by its id (designs/projects.md
+    /// The group the session belongs to, by its id (designs/groups.md
     /// §4), if any.
-    pub project: Option<String>,
+    pub group: Option<String>,
 }
 
 #[derive(Debug)]
@@ -353,11 +353,7 @@ impl HostCore {
     }
 
     fn in_scope(&self, authority: &Authority, session: &HostSession) -> bool {
-        authority.session_in_scope(
-            &self.host_id,
-            &session.session_id,
-            session.project.as_deref(),
-        )
+        authority.session_in_scope(&self.host_id, &session.session_id, session.group.as_deref())
     }
 
     fn descriptor(&self, s: &HostSession) -> Descriptor {
@@ -379,7 +375,7 @@ impl HostCore {
             models: vec![],
             sign_in: None,
             last_message: None,
-            project_id: None,
+            group_id: None,
         }
     }
 
@@ -773,7 +769,7 @@ impl HostConn {
                 let r = SessionRef {
                     host_id: &host_id,
                     session_id: &s.session_id,
-                    project_id: s.project.as_deref(),
+                    group_id: s.group.as_deref(),
                 };
                 authority.authorize(need, Some(Some(&r)))
             };
@@ -867,7 +863,7 @@ impl HostConn {
                             root: ROOTS[0].into(),
                             path: "atem".into(),
                             kind: WorkspaceKind::Existing,
-                            project: "github.com/agora-build/atem".into(),
+                            repo: "github.com/agora-build/atem".into(),
                             state: WorkspaceState::Ready,
                             git_ref: None,
                             branch: None,
@@ -882,7 +878,7 @@ impl HostConn {
                             root: ROOTS[1].into(),
                             path: "atem-ws-bbbbbbbbbbbb".into(),
                             kind: WorkspaceKind::Created,
-                            project: "github.com/agora-build/atem".into(),
+                            repo: "github.com/agora-build/atem".into(),
                             state: WorkspaceState::Ready,
                             git_ref: Some(RefName::Branch("main".into())),
                             branch: None,
@@ -903,24 +899,22 @@ impl HostConn {
                                 detail: None,
                             },
                         },
-                        Request::WorkspaceList { root, project, .. } => {
-                            host_work::workspaces_result(
-                                ROOTS.map(String::from).to_vec(),
-                                vec![RepoBound {
-                                    repo: "github.com/agora-build/atem".into(),
-                                    refs: vec!["main".into(), "release/*".into()],
-                                }],
-                                workspaces
-                                    .into_iter()
-                                    .filter(|w| {
-                                        root.as_ref().is_none_or(|r| &w.root == r)
-                                            && project.as_ref().is_none_or(|p| &w.project == p)
-                                    })
-                                    .collect(),
-                                false,
-                            )
-                            .unwrap()
-                        }
+                        Request::WorkspaceList { root, repo, .. } => host_work::workspaces_result(
+                            ROOTS.map(String::from).to_vec(),
+                            vec![RepoBound {
+                                repo: "github.com/agora-build/atem".into(),
+                                refs: vec!["main".into(), "release/*".into()],
+                            }],
+                            workspaces
+                                .into_iter()
+                                .filter(|w| {
+                                    root.as_ref().is_none_or(|r| &w.root == r)
+                                        && repo.as_ref().is_none_or(|p| &w.repo == p)
+                                })
+                                .collect(),
+                            false,
+                        )
+                        .unwrap(),
                         Request::WorkspaceBrowse { root, path, .. } => {
                             if !ROOTS.contains(&root.as_str()) {
                                 return vec![error(code::FORBIDDEN, None)];
@@ -930,14 +924,14 @@ impl HostConn {
                                     BrowseEntry {
                                         name: "atem".into(),
                                         git: true,
-                                        project: Some("github.com/agora-build/atem".into()),
+                                        repo: Some("github.com/agora-build/atem".into()),
                                         workspace_id: Some("ws-aaaaaaaaaaaa".into()),
                                         in_use: true,
                                     },
                                     BrowseEntry {
                                         name: "notes".into(),
                                         git: false,
-                                        project: None,
+                                        repo: None,
                                         workspace_id: None,
                                         in_use: false,
                                     },

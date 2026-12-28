@@ -39,9 +39,9 @@
 //! messages for an r9 attachment back here ([`R9Host::deliver`]) to be
 //! filtered by scope, sealed and queued.
 //!
-//! A `projects` scope (designs/projects.md §7) is compared with one copy
-//! of the project each session belongs to, the session host's
-//! ([`HostProjects`]): a request's authorization here, the filters of
+//! A `groups` scope (designs/groups.md §7) is compared with one copy
+//! of the group each session belongs to, the session host's
+//! ([`HostGroups`]): a request's authorization here, the filters of
 //! [`R9Host::deliver`] and [`R9Host::deliver_family`] (the runtime passes
 //! it) and the session host's own `session_changed` decisions.
 #[cfg(test)]
@@ -312,35 +312,35 @@ pub struct Now {
     pub host: HostNow,
 }
 
-/// The project each session belongs to (its id; designs/projects.md §4),
-/// which a service scope's `projects` are compared with (§7). `None` for a
+/// The group each session belongs to (its id; designs/groups.md §4),
+/// which a service scope's `groups` are compared with (§7). `None` for a
 /// session that belongs to none: it is out of such a scope.
-pub trait SessionProjects {
-    fn project(&self, session_id: &str) -> Option<&str>;
+pub trait SessionGroups {
+    fn group(&self, session_id: &str) -> Option<&str>;
 }
 
-/// The session host's own copy of the project each session belongs to
-/// (`SessionHost::session_project`): what [`R9Host::deliver`] filters the
+/// The session host's own copy of the group each session belongs to
+/// (`SessionHost::session_group`): what [`R9Host::deliver`] filters the
 /// registry and the rest of the session host's messages with, the copy the
 /// session host decides its `session_changed` with, so a session a
 /// snapshot lists is never one whose changes are held back, and a removal
 /// reaches whoever saw the session.
-pub struct HostProjects<'a, J: Journal>(pub &'a SessionHost<J>);
+pub struct HostGroups<'a, J: Journal>(pub &'a SessionHost<J>);
 
-impl<J: Journal> SessionProjects for HostProjects<'_, J> {
-    fn project(&self, session_id: &str) -> Option<&str> {
-        self.0.session_project(session_id)
+impl<J: Journal> SessionGroups for HostGroups<'_, J> {
+    fn group(&self, session_id: &str) -> Option<&str> {
+        self.0.session_group(session_id)
     }
 }
 
-/// No session belongs to a project: every `projects` scope leaves
+/// No session belongs to a group: every `groups` scope leaves
 /// sessions out. Tests.
 #[cfg(test)]
-pub struct NoProjects;
+pub struct NoGroups;
 
 #[cfg(test)]
-impl SessionProjects for NoProjects {
-    fn project(&self, _: &str) -> Option<&str> {
+impl SessionGroups for NoGroups {
+    fn group(&self, _: &str) -> Option<&str> {
         None
     }
 }
@@ -764,7 +764,7 @@ fn recovery_wait_error(
 }
 
 /// What a `hello` gets on a host whose device list is held at an action
-/// its build doesn't know (designs/projects.md §8): `busy`, naming the
+/// its build doesn't know (designs/groups.md §8): `busy`, naming the
 /// entry, so the client can say the host needs an update.
 fn needs_update_error(
     at: &atem_client::membership::UnknownAction,
@@ -1885,7 +1885,7 @@ impl R9Host {
                     // `add_host` waits behind the account's recovery.
                     MHello::RecoveryWait(wait) => Err(recovery_wait_error(wait, re.as_deref())),
                     // Held at an action this build doesn't know
-                    // (designs/projects.md §8): every `hello` refused, the
+                    // (designs/groups.md §8): every `hello` refused, the
                     // carriage it brought kept or left unread.
                     MHello::NeedsUpdate(at) => Err(needs_update_error(&at, re.as_deref())),
                     MHello::NotRecorded => {
@@ -2168,7 +2168,7 @@ impl R9Host {
         effects
     }
 
-    /// Held at an action this build doesn't know (designs/projects.md §8):
+    /// Held at an action this build doesn't know (designs/groups.md §8):
     /// every channel open when the hold begins closes with the refusal a
     /// `hello` gets. Nobody is fenced: an attachment ends as with its link
     /// lost, and a turn that runs runs on.
@@ -2495,14 +2495,14 @@ impl R9Host {
                 // Out of scope and nonexistent take the same path: the
                 // scope is evaluated either way, then existence decides.
                 let host_id = parts.host.context().atem_device_id.clone();
-                // The session host's copy of the session's project, the one
+                // The session host's copy of the session's group, the one
                 // its registry is listed and announced with.
                 let r = SessionRef {
                     host_id: &host_id,
                     session_id: sid,
-                    project_id: parts.host.session_project(sid),
+                    group_id: parts.host.session_group(sid),
                 };
-                let in_scope = authority.session_in_scope(r.host_id, r.session_id, r.project_id);
+                let in_scope = authority.session_in_scope(r.host_id, r.session_id, r.group_id);
                 let exists = parts.host.descriptor_of(sid).is_some();
                 if exists && in_scope {
                     authority.authorize(need, Some(Some(&r)))
@@ -3578,7 +3578,7 @@ impl R9Host {
         &mut self,
         att: &str,
         message: &R8Envelope,
-        projects: &dyn SessionProjects,
+        groups: &dyn SessionGroups,
         host_id: &str,
         now_mono: u64,
     ) {
@@ -3600,7 +3600,7 @@ impl R9Host {
         };
         let approvals = &self.approval_sessions;
         let session_of = |id: &str| approvals.get(id).cloned();
-        let Some(message) = scoped(&authority, message, projects, host_id, &session_of) else {
+        let Some(message) = scoped(&authority, message, groups, host_id, &session_of) else {
             return;
         };
         let bytes = r8::encode(&message);
@@ -3614,14 +3614,14 @@ impl R9Host {
         att: &str,
         sid: &str,
         text: &str,
-        projects: &dyn SessionProjects,
+        groups: &dyn SessionGroups,
         host_id: &str,
         now_mono: u64,
     ) {
         let Some(authority) = self.authority_of(att) else {
             return;
         };
-        if !authority.session_in_scope(host_id, sid, projects.project(sid)) {
+        if !authority.session_in_scope(host_id, sid, groups.group(sid)) {
             return;
         }
         self.seal_to(att, text.as_bytes(), now_mono);
@@ -4176,7 +4176,7 @@ fn push_suppressed<J: Journal>(parts: &Parts<'_, J>) -> Option<&'static str> {
         DeviceList::Open { m, .. } if m.is_frozen() => Some("device list frozen"),
         DeviceList::Open { m, .. } if m.faulted().is_some() => Some("device list faulted"),
         DeviceList::Open { m, .. } if m.held().is_some() => Some("device list held"),
-        // Held at an action this build doesn't know (designs/projects.md
+        // Held at an action this build doesn't know (designs/groups.md
         // §8): no push hint.
         DeviceList::Open { m, .. } if m.needs_update().is_some() => {
             Some(crate::session_protocol::membership::NEEDS_UPDATE_HELD)
@@ -4315,14 +4315,14 @@ fn invalid_of(
 fn scoped(
     authority: &Authority,
     message: &R8Envelope,
-    projects: &dyn SessionProjects,
+    groups: &dyn SessionGroups,
     host_id: &str,
     approval_session: &dyn Fn(&str) -> Option<String>,
 ) -> Option<R8Envelope> {
     let Some(scope) = &authority.scope else {
         return Some(message.clone());
     };
-    let in_scope = |sid: &str| authority.session_in_scope(host_id, sid, projects.project(sid));
+    let in_scope = |sid: &str| authority.session_in_scope(host_id, sid, groups.group(sid));
     let approvals = scope.ops.contains(&Op::Approval);
     let R8Envelope::Session(m) = message else {
         return Some(message.clone());

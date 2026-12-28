@@ -39,7 +39,7 @@ launch mode" and "Reading" give the resolution cases (`resolve_anthropic`,
 `resolve_openai`, `cred_get`); a model of the commit builder gives each
 commit of `commits` (the confirmation it asks, its rows, manifests,
 directory and keys to grant, byte for byte with the case's nonces, or why
-it is refused); and a model of the device list's projects gives `holders`
+it is refused); and a model of the device list's groups gives `holders`
 (which host is called for which key, and what a change to the list calls
 for). `remote_label` and `repo_key_of_remote` are written again from
 `atem_client::repo`.
@@ -357,7 +357,7 @@ def remote_label(url):
         return None
     label = f"{host}/{path}"
     hidden = any(c in WHITE_SPACE or unicodedata.category(c) in ("Cc", "Cf") for c in label)
-    # A repo key holds none of `@`, `:`, `?`, `#` (projects.md section 3):
+    # A repo key holds none of `@`, `:`, `?`, `#` (groups.md section 3):
     # a remote that would give one has no key.
     excluded = any(c in "@:?#" for c in label)
     return None if hidden or excluded or ascii_lower(label[:6]) == "local:" else label
@@ -393,7 +393,7 @@ def scope_ok(kind, ident=None):
         return False
     if kind == "host":
         return ID_RE.fullmatch(ident) is not None
-    if kind == "project":
+    if kind == "group":
         return UUID4_RE.fullmatch(ident) is not None
     if kind == "repo":
         return repo_key_ok(ident)
@@ -401,7 +401,7 @@ def scope_ok(kind, ident=None):
 
 
 def scope_input(kind, ident=None):
-    """`enc("global")`, `enc("host", host_id)`, `enc("project", project_id)`
+    """`enc("global")`, `enc("host", host_id)`, `enc("group", group_id)`
     or `enc("repo", repo_key)`."""
     assert scope_ok(kind, ident), (kind, ident)
     return enc([kind]) if ident is None else enc([kind, ident])
@@ -1016,7 +1016,7 @@ def resolve_openai(case):
 
 
 def cred_get(case):
-    """`atem cred get <name>` (no --project/--global): exit code and scope,
+    """`atem cred get <name>` (no --group/--global): exit code and scope,
     for a host that reads its repo's scope and global."""
     if not case.get("index_grant", True):
         return {"exit": 3}
@@ -1166,10 +1166,10 @@ def names_list(entries, defaults):
         out_entries.append(entry)
     out_defaults = []
     for d in defaults:
-        shape = "a default has service, ref and, for one project, project_id"
-        if not members(d, {"service", "ref"}, {"project_id"}):
+        shape = "a default has service, ref and, for one group, group_id"
+        if not members(d, {"service", "ref"}, {"group_id"}):
             refuse(shape)
-        if not (isinstance(d["service"], str) and isinstance(d["ref"], str) and isinstance(d.get("project_id", ""), str)):
+        if not (isinstance(d["service"], str) and isinstance(d["ref"], str) and isinstance(d.get("group_id", ""), str)):
             refuse(shape)
         try:
             reference(d["ref"])
@@ -1177,8 +1177,8 @@ def names_list(entries, defaults):
             refuse("a default's ref is an entry's of its service")
         if SERVICE_RE.fullmatch(d["service"]) is None:
             refuse("a default's service is outside the service rule")
-        if "project_id" in d and UUID4_RE.fullmatch(d["project_id"]) is None:
-            refuse("a default's project_id is a lowercase UUID v4")
+        if "group_id" in d and UUID4_RE.fullmatch(d["group_id"]) is None:
+            refuse("a default's group_id is a lowercase UUID v4")
         out_defaults.append(dict(d))
     places = [(ascii_lower(e["ref"]), sc) for e in out_entries for sc in e["scopes"]]
     if len(set(places)) != len(places):
@@ -1194,21 +1194,21 @@ def names_list(entries, defaults):
             for e in out_entries
         ):
             refuse("a default's ref is an entry's of its service")
-    targets = [(ascii_lower(d["service"]), d.get("project_id")) for d in out_defaults]
+    targets = [(ascii_lower(d["service"]), d.get("group_id")) for d in out_defaults]
     if len(set(targets)) != len(targets):
-        refuse("two defaults are for the same service and project")
+        refuse("two defaults are for the same service and group")
     return {"entries": out_entries, "defaults": out_defaults}
 
 
-def service_alone(names, service, project_id):
+def service_alone(names, service, group_id):
     """credentials.md "Lookup": the list's part of what a service alone
-    means. Order 3 (the default for this project), order 5 (the default
+    means. Order 3 (the default for this group), order 5 (the default
     everywhere), and the service's credentials, each reference once: with no
     default, exactly one means that one."""
 
-    def default(project):
+    def default(group):
         for d in names["defaults"]:
-            if ascii_lower(d["service"]) == ascii_lower(service) and d.get("project_id") == project:
+            if ascii_lower(d["service"]) == ascii_lower(service) and d.get("group_id") == group:
                 return d["ref"]
         return None
 
@@ -1219,7 +1219,7 @@ def service_alone(names, service, project_id):
             if not any(ascii_lower(c) == ascii_lower(e["ref"]) for c in credentials):
                 credentials.append(e["ref"])
     return {
-        "project_default": default(project_id) if project_id is not None else None,
+        "group_default": default(group_id) if group_id is not None else None,
         "default": default(None),
         "credentials": credentials,
         "only": credentials[0] if len(credentials) == 1 else None,
@@ -1364,8 +1364,8 @@ def sealed_json(content):
         defaults = []
         for d in content["defaults"]:
             fields = [("service", jstr(d["service"])), ("ref", jstr(d["ref"]))]
-            if "project_id" in d:
-                fields.append(("project_id", jstr(d["project_id"])))
+            if "group_id" in d:
+                fields.append(("group_id", jstr(d["group_id"])))
             defaults.append(obj(fields))
         pairs += [("entries", arr(entries)), ("defaults", arr(defaults))]
     if "sessions" in content:
@@ -1476,11 +1476,11 @@ MAX_COMMIT_SIZE = 15 * 1024 * 1024
 
 def granted_to(scope):
     """The current hosts a key may go to by the vectors' device list, which
-    names no project (None: the index key)."""
+    names no group (None: the index key)."""
     current = [h for h, state in HOSTS.items() if state == "current"]
     if scope is not None and scope[0] == "host":
         return [h for h in current if h == scope[1]]
-    if scope is not None and scope[0] == "project":
+    if scope is not None and scope[0] == "group":
         return []
     return current
 
@@ -1895,10 +1895,10 @@ def grant_model(members, account, signer, grant, key, kid, device_id, device_pub
 # --------------------------------------- who holds which key (the list)
 
 
-def list_view(hosts, projects):
+def list_view(hosts, groups):
     """credentials.md "Scopes and keys": the current hosts and the live
-    projects (id, hosts, repo keys) of a verified device list, read
-    strictly. Returns (hosts, {project id: (hosts, repos)})."""
+    groups (id, hosts, repo keys) of a verified device list, read
+    strictly. Returns (hosts, {group id: (hosts, repos)})."""
 
     def refuse(reason):
         raise Refused("malformed", reason)
@@ -1909,35 +1909,35 @@ def list_view(hosts, projects):
             refuse("a current host's id is by the id rule, there once")
         seen.add(h)
     out = {}
-    for p in projects:
+    for p in groups:
         if any(h not in seen for h in p["hosts"]) or len(set(p["hosts"])) != len(p["hosts"]):
-            refuse("a project's hosts are current hosts, each once")
+            refuse("a group's hosts are current hosts, each once")
         if any(not scope_ok("repo", r) for r in p["repos"]) or len(set(p["repos"])) != len(p["repos"]):
-            refuse("a project's repos are repo keys, each once")
-        if not scope_ok("project", p["project_id"]) or p["project_id"] in out:
-            refuse("a live project's id is a lowercase UUID v4, there once")
-        out[p["project_id"]] = (set(p["hosts"]), set(p["repos"]))
+            refuse("a group's repos are repo keys, each once")
+        if not scope_ok("group", p["group_id"]) or p["group_id"] in out:
+            refuse("a live group's id is a lowercase UUID v4, there once")
+        out[p["group_id"]] = (set(p["hosts"]), set(p["repos"]))
     return seen, out
 
 
-SCOPE_ORDER = {"global": 0, "host": 1, "project": 2, "repo": 3}
+SCOPE_ORDER = {"global": 0, "host": 1, "group": 2, "repo": 3}
 
 
 def scope_sort(scopes):
-    """Scopes in the core's order: by kind (global, host, project, repo),
+    """Scopes in the core's order: by kind (global, host, group, repo),
     then by id."""
     return sorted(scopes, key=lambda sc: (SCOPE_ORDER[sc[0]], sc[1] or ""))
 
 
 def reach(view, host):
     """The scopes whose key a host is granted."""
-    hosts, projects = view
+    hosts, groups = view
     if host not in hosts:
         return set()
     out = {("global", None), ("host", host)}
-    for pid, (members, repos) in projects.items():
+    for pid, (members, repos) in groups.items():
         if host in members:
-            out.add(("project", pid))
+            out.add(("group", pid))
             out |= {("repo", r) for r in repos}
     return out
 
@@ -1954,13 +1954,13 @@ def keys_called_for(view, scopes):
 def change_calls_for(before, after, scopes):
     """What a change of the list calls for among the directory's scopes: a
     new key where a host that held it no longer does, the scopes deleted (a
-    removed project's, a removed host's own), and a new index key when a
+    removed group's, a removed host's own), and a new index key when a
     host left the list."""
     held = set(scopes)
     deleted = {
         sc for sc in held
         if (sc[0] == "host" and sc[1] in before[0] and sc[1] not in after[0])
-        or (sc[0] == "project" and sc[1] in before[1] and sc[1] not in after[1])
+        or (sc[0] == "group" and sc[1] in before[1] and sc[1] not in after[1])
     }
     lost = set()
     for h in before[0]:
@@ -2000,14 +2000,14 @@ INDEX_KEY = b"\x12" * 32
 INDEX_KID = "1d2e3f40"
 REPO_KEY = "github.com/agora-build/dialf"
 HOST_ID = DEVICE_ID
-PROJECT_ID = "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3"
+GROUP_ID = "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3"
 # The four scopes of the vectors, by kind.
-SCOPE_IDS = {"global": None, "host": HOST_ID, "project": PROJECT_ID, "repo": REPO_KEY}
+SCOPE_IDS = {"global": None, "host": HOST_ID, "group": GROUP_ID, "repo": REPO_KEY}
 SCOPE_KEYS = {
     "global": (b"\x13" * 32, "2a3b4c5d"),
     "repo": (b"\x14" * 32, "3c4d5e6f"),
     "host": (b"\x16" * 32, "5e6f7081"),
-    "project": (b"\x17" * 32, "6f708192"),
+    "group": (b"\x17" * 32, "6f708192"),
 }
 # The repo's next scope key (a rotation's), granted in the reads' kid case.
 NEXT_REPO_KEY = (b"\x15" * 32, "4d5e6f70")
@@ -2243,7 +2243,7 @@ def build():
             "index_kid": INDEX_KID,
             "repo_key": REPO_KEY,
             "host_id": HOST_ID,
-            "project_id": PROJECT_ID,
+            "group_id": GROUP_ID,
             "scope_keys": {s: {"key": k.hex(), "kid": kid} for s, (k, kid) in SCOPE_KEYS.items()},
             "next_repo_scope_key": {"key": NEXT_REPO_KEY[0].hex(), "kid": NEXT_REPO_KEY[1]},
             "counter_max": str(COUNTER_MAX),
@@ -2322,10 +2322,10 @@ def build_scopes():
         ("host", ""),
         ("host", "has space"),
         ("host", "h" * 129),
-        ("project", None),
-        ("project", REPO_KEY),
-        ("project", PROJECT_ID.upper()),
-        ("project", PROJECT_ID.replace("-4b8a-", "-1b8a-")),
+        ("group", None),
+        ("group", REPO_KEY),
+        ("group", GROUP_ID.upper()),
+        ("group", GROUP_ID.replace("-4b8a-", "-1b8a-")),
         ("repo", None),
         ("repo", ""),
         ("repo", "local:scratch"),
@@ -2342,17 +2342,17 @@ def build_scopes():
     for kind, ident in invalid:
         assert not scope_ok(kind, ident), (kind, ident)
     orders = [
-        {"repo": REPO_KEY, "project": PROJECT_ID, "host": HOST_ID},
-        {"repo": REPO_KEY, "project": None, "host": HOST_ID},
-        {"repo": None, "project": PROJECT_ID, "host": HOST_ID},
-        {"repo": "local:scratch", "project": None, "host": HOST_ID},
-        {"repo": REPO_KEY, "project": None, "host": None},
-        {"repo": None, "project": None, "host": None},
+        {"repo": REPO_KEY, "group": GROUP_ID, "host": HOST_ID},
+        {"repo": REPO_KEY, "group": None, "host": HOST_ID},
+        {"repo": None, "group": GROUP_ID, "host": HOST_ID},
+        {"repo": "local:scratch", "group": None, "host": HOST_ID},
+        {"repo": REPO_KEY, "group": None, "host": None},
+        {"repo": None, "group": None, "host": None},
     ]
     for o in orders:
         o["order"] = [
             {"scope": kind, "id": o[kind]}
-            for kind in ("repo", "project", "host")
+            for kind in ("repo", "group", "host")
             if o[kind] is not None and not (kind == "repo" and o[kind].startswith("local:"))
         ] + [{"scope": "global"}]
     return {
@@ -2435,7 +2435,7 @@ def build_references(scopes):
 
 SESSION_A = "ses-abcdefghij23"
 SESSION_B = "ses-zyxwvutsrq76"
-OTHER_PROJECT_ID = "9b2e4c10-5a6f-4d3e-8c7b-1f0a2b3c4d5e"
+OTHER_GROUP_ID = "9b2e4c10-5a6f-4d3e-8c7b-1f0a2b3c4d5e"
 APP_ID = "0123456789abcdef0123456789abcdef"
 CERTIFICATE = "fedcba9876543210fedcba9876543210"
 
@@ -2458,8 +2458,8 @@ def build_sealed(scopes):
     valid_in = [
         ("ANTHROPIC_API_KEY", "global", named_value("sk-ant-test-global")),
         ("PEM", "repo", named_value("-----BEGIN KEY-----\nMIIB\"\\/\t\u00e9\U0001f600\x7f\x01\n-----END KEY-----\n")),
-        ("ONE_BYTE", "project", named_value("x")),
-        ("Agora:Astation dev", "project", agora),
+        ("ONE_BYTE", "group", named_value("x")),
+        ("Agora:Astation dev", "group", agora),
         ("agora:No certificate", "global", {"kind": "connection", "public": {"app_id": APP_ID}, "secret": {}}),
         ("OpenRouter:work", "repo", open_router),
         ("Fish Audio:Demo page", "global",
@@ -2568,7 +2568,7 @@ def build_sealed(scopes):
         ("NAME", "global", sealed_json({"kind": "names", "entries": [], "defaults": []})),
         ("Atem.Names", "global", sealed_json(open_router)),
         ("NAME", "global", for_session),
-        ("NAME", "project", for_session),
+        ("NAME", "group", for_session),
         ("NAME", "repo", for_session),
         ("atem.names", "host", sealed_json({"kind": "names", "entries": [], "defaults": []})),
         ("atem.names", "repo", sealed_json({"kind": "names", "entries": [], "defaults": []})),
@@ -2603,12 +2603,12 @@ def build_sealed(scopes):
 
     rows = []
     rows_in = [
-        ("project", "Agora:Astation dev", 2, agora),
+        ("group", "Agora:Astation dev", 2, agora),
         ("host", "OpenRouter:one session", 1, dict(open_router, sessions=[SESSION_A])),
         ("global", "atem.names", 4,
          {"kind": "names",
           "entries": [{"ref": "Agora:Astation dev", "description": "Test calls for Astation",
-                       "scopes": [("project", PROJECT_ID)]}],
+                       "scopes": [("group", GROUP_ID)]}],
           "defaults": [{"service": "Agora", "ref": "Agora:Astation dev"}]}),
     ]
     for i, (scope, ref, version, content) in enumerate(rows_in):
@@ -2663,16 +2663,16 @@ def build_sealed(scopes):
 
 def build_names_list():
     """credentials.md "The list of names" and the list's part of "Lookup"."""
-    project, other = ("project", PROJECT_ID), ("project", OTHER_PROJECT_ID)
+    group, other = ("group", GROUP_ID), ("group", OTHER_GROUP_ID)
     glob, host, repo = ("global", None), ("host", HOST_ID), ("repo", REPO_KEY)
     names = {
         "kind": "names",
         "entries": [
-            {"ref": "Agora:Astation dev", "description": "Test calls for Astation", "scopes": [project, glob]},
+            {"ref": "Agora:Astation dev", "description": "Test calls for Astation", "scopes": [group, glob]},
             {"ref": "Agora:Playground", "description": "", "scopes": [other]},
             {"ref": "FISH_AUDIO_API_KEY", "service": "Fish Audio", "description": "Voices for the demo page",
              "scopes": [glob]},
-            {"ref": "fish_audio_api_key", "service": "Fish Audio", "description": "The project's own", "scopes": [project]},
+            {"ref": "fish_audio_api_key", "service": "Fish Audio", "description": "The group's own", "scopes": [group]},
             {"ref": "OpenRouter:work", "description": "\u58f0\u7f51 \"quoted\"", "scopes": [repo, host]},
             {"ref": "DEPLOY_TOKEN", "description": "", "scopes": [host]},
             # Ticked as a whole: listed, with no row anywhere.
@@ -2680,8 +2680,8 @@ def build_names_list():
         ],
         "defaults": [
             {"service": "Agora", "ref": "Agora:Astation dev"},
-            {"service": "agora", "ref": "agora:playground", "project_id": OTHER_PROJECT_ID},
-            {"service": "Fish Audio", "ref": "FISH_AUDIO_API_KEY", "project_id": PROJECT_ID},
+            {"service": "agora", "ref": "agora:playground", "group_id": OTHER_GROUP_ID},
+            {"service": "Fish Audio", "ref": "FISH_AUDIO_API_KEY", "group_id": GROUP_ID},
         ],
     }
     text = sealed_json(names)
@@ -2700,7 +2700,7 @@ def build_names_list():
     def unscoped(ref):
         return {"ref": ref, "description": "", "scopes": []}
 
-    two = [{"scope": "global"}, {"scope": "project", "id": PROJECT_ID}]
+    two = [{"scope": "global"}, {"scope": "group", "id": GROUP_ID}]
     agora_entry = entry("Agora:dev", scopes=two)
     invalid = [
         '{"v":1,"kind":"names","entries":{},"defaults":[]}',
@@ -2716,8 +2716,8 @@ def build_names_list():
         listed([entry("Agora:")]),
         listed([entry(scopes=[{"scope": "global"}] * 65)]),
         listed([entry(scopes=[{"scope": "global", "id": "x"}])]),
-        listed([entry(scopes=[{"scope": "project"}])]),
-        listed([entry(scopes=[{"scope": "project", "id": REPO_KEY}])]),
+        listed([entry(scopes=[{"scope": "group"}])]),
+        listed([entry(scopes=[{"scope": "group", "id": REPO_KEY}])]),
         listed([entry(scopes=[{"scope": "repo", "id": "github.com/Agora-Build/DialF"}])]),
         listed([entry(scopes=[{"scope": "host", "id": 7}])]),
         listed([entry(scopes=[{"scope": "global", "kid": "2a3b4c5d"}])]),
@@ -2731,22 +2731,22 @@ def build_names_list():
         listed([entry("Agora:dev", scopes=[{"scope": "global"}, {"scope": "global"}])]),
         listed([entry(scopes=two)]),
         listed([entry("NAME"), entry("name")]),
-        listed([entry("Agora:dev", scopes=two), entry("agora:dev", scopes=[{"scope": "project", "id": PROJECT_ID}])]),
+        listed([entry("Agora:dev", scopes=two), entry("agora:dev", scopes=[{"scope": "group", "id": GROUP_ID}])]),
         listed([unscoped("Agora:dev"), entry("agora:dev")]),
         listed([entry("Agora:dev", scopes=two), entry("NAME"), unscoped("Agora:dev")]),
         listed([unscoped("Agora:dev"), unscoped("AGORA:dev")]),
         listed([agora_entry], ["Agora"]),
         listed([agora_entry], [{"service": "Agora"}]),
         listed([agora_entry], [{"service": "Agora", "ref": "Agora:dev", "scope": "global"}]),
-        listed([agora_entry], [{"service": "Agora", "ref": "Agora:dev", "project_id": 7}]),
+        listed([agora_entry], [{"service": "Agora", "ref": "Agora:dev", "group_id": 7}]),
         listed([agora_entry], [{"service": "Agora", "ref": "Agora:"}]),
         listed([agora_entry], [{"service": "Agora ", "ref": "Agora:dev"}]),
-        listed([agora_entry], [{"service": "Agora", "ref": "Agora:dev", "project_id": REPO_KEY}]),
+        listed([agora_entry], [{"service": "Agora", "ref": "Agora:dev", "group_id": REPO_KEY}]),
         listed([agora_entry], [{"service": "Agora", "ref": "Agora:prod"}]),
         listed([agora_entry, entry("NAME", service="Fish Audio")], [{"service": "Agora", "ref": "NAME"}]),
         listed([agora_entry, entry("NAME")], [{"service": "Fish Audio", "ref": "NAME"}]),
         listed([agora_entry], [{"service": "Agora", "ref": "Agora:dev"}, {"service": "AGORA", "ref": "agora:dev"}]),
-        listed([agora_entry], [{"service": "Agora", "ref": "Agora:dev", "project_id": PROJECT_ID}] * 2),
+        listed([agora_entry], [{"service": "Agora", "ref": "Agora:dev", "group_id": GROUP_ID}] * 2),
     ]
     invalid_cases = []
     for text_ in invalid:
@@ -2762,7 +2762,7 @@ def build_names_list():
     # The counts' bounds, each list given by its rule and its JSON's hash
     # rather than in full: `entries` named N0000, N0001, … in the global
     # scope with an empty description; `defaults` for the service Agora and
-    # the one entry Agora:dev (global), default i for the project
+    # the one entry Agora:dev (global), default i for the group
     # <i as 8 hex digits>-0000-4000-8000-000000000000.
     bounds = []
     for what, count in (("entries", 1024), ("entries", 1025), ("defaults", 256), ("defaults", 257)):
@@ -2771,7 +2771,7 @@ def build_names_list():
         else:
             text_ = listed(
                 [entry("Agora:dev")],
-                [{"service": "Agora", "ref": "Agora:dev", "project_id": f"{i:08x}-0000-4000-8000-000000000000"}
+                [{"service": "Agora", "ref": "Agora:dev", "group_id": f"{i:08x}-0000-4000-8000-000000000000"}
                  for i in range(count)],
             )
         case = {"what": what, "count": count, "bytes": len(text_.encode("utf-8")),
@@ -2784,18 +2784,18 @@ def build_names_list():
     assert [("reason" in c) for c in bounds] == [False, True, False, True]
 
     alone = []
-    for service, project_id in [
+    for service, group_id in [
         ("Agora", None),
-        ("Agora", PROJECT_ID),
-        ("AGORA", OTHER_PROJECT_ID),
+        ("Agora", GROUP_ID),
+        ("AGORA", OTHER_GROUP_ID),
         ("Fish Audio", None),
-        ("fish audio", PROJECT_ID),
-        ("OpenRouter", PROJECT_ID),
+        ("fish audio", GROUP_ID),
+        ("OpenRouter", GROUP_ID),
         ("Anthropic", None),
         ("DEPLOY_TOKEN", None),
-        ("ElevenLabs", PROJECT_ID),
+        ("ElevenLabs", GROUP_ID),
     ]:
-        alone.append(dict({"service": service, "project_id": project_id}, **service_alone(names, service, project_id)))
+        alone.append(dict({"service": service, "group_id": group_id}, **service_alone(names, service, group_id)))
     words = ["FISH_AUDIO_API_KEY", "deploy_token", "Agora", "OpenRouter", "Agora:Astation dev", "atem.names",
              "NOT_LISTED", "not a name", "ElevenLabs"]
     return {
@@ -2819,9 +2819,9 @@ def build_commits(members):
     builder refuses; `grants` seal a commit's keys to a host; `held` name a
     key a committed directory pins."""
     index = (INDEX_KEY, INDEX_KID)
-    G, P, H, R = ("global", None), ("project", PROJECT_ID), ("host", HOST_ID), ("repo", REPO_KEY)
-    keys = {G: SCOPE_KEYS["global"], P: SCOPE_KEYS["project"], H: SCOPE_KEYS["host"], R: SCOPE_KEYS["repo"]}
-    next_project_key = (b"\x18" * 32, "708192a3")
+    G, P, H, R = ("global", None), ("group", GROUP_ID), ("host", HOST_ID), ("repo", REPO_KEY)
+    keys = {G: SCOPE_KEYS["global"], P: SCOPE_KEYS["group"], H: SCOPE_KEYS["host"], R: SCOPE_KEYS["repo"]}
+    next_group_key = (b"\x18" * 32, "708192a3")
     conn = "Agora:Astation dev"
     fish = "FISH_AUDIO_API_KEY"
 
@@ -2835,7 +2835,7 @@ def build_commits(members):
 
     conn_entry = {"ref": conn, "description": "Test calls for Astation", "scopes": [P]}
     fish_entry = {"ref": fish, "service": "Fish Audio", "description": "Voices for the demo page", "scopes": [G]}
-    fish_copy = {"ref": fish, "service": "Fish Audio", "description": "Voices, the project's own key", "scopes": [P]}
+    fish_copy = {"ref": fish, "service": "Fish Audio", "description": "Voices, the group's own key", "scopes": [P]}
     agora_default = {"service": "Agora", "ref": conn}
     list_1 = listed([conn_entry, fish_entry], [agora_default])
     list_2 = listed([conn_entry, fish_entry, fish_copy], [agora_default])
@@ -3017,8 +3017,8 @@ def build_commits(members):
 
     first = commit(
         "first",
-        "The account's first commit, with no directory yet: the global scope and a project's, the list of "
-        "names, a named value in global and an Agora connection in the project. Every counter is 1; the "
+        "The account's first commit, with no directory yet: the global scope and a group's, the list of "
+        "names, a named value in global and an Agora connection in the group. Every counter is 1; the "
         "index key and both scope keys are to grant.",
         empty_world(), [],
         [("add_scope", G, *keys[G]), ("add_scope", P, *keys[P]), ("names", list_1),
@@ -3031,9 +3031,9 @@ def build_commits(members):
         "a_new_key_from_the_service",
         "Routine: the service handed over a new key, so the connection gets its next version in the one "
         "scope its entry names, the list unchanged. The builder reads the list from the global scope's "
-        "state, which the commit doesn't touch, and opens the committed row, given with the project's "
+        "state, which the commit doesn't touch, and opens the committed row, given with the group's "
         "state: the same public fields, sessions in neither, so only the secret changes. Only the row, "
-        "the project's manifest and the directory are signed.",
+        "the group's manifest and the directory are signed.",
         worlds["first"], [(G, [NAMES_LIST]), (P, [conn])],
         [("put", P, conn, agora("0f1e2d3c4b5a69788796a5b4c3d2e1f0"))],
         "routine", 1,
@@ -3090,26 +3090,26 @@ def build_commits(members):
         "Copy To: the named value in a second scope is a separate credential, with its own row and its own "
         "entry in the list.",
         worlds["the_last_session_ended"], [(G, [NAMES_LIST]), (P, [])],
-        [("names", list_2), ("put", P, fish, named_value("fa-key-project"))],
+        [("names", list_2), ("put", P, fish, named_value("fa-key-group"))],
         "fresh", 2,
     )
     rekey = commit(
-        "a_host_left_the_project",
-        "A host left the project: the project's scope gets a new key at a new kid, each row sealed again at "
+        "a_host_left_the_group",
+        "A host left the group: the group's scope gets a new key at a new kid, each row sealed again at "
         "its version (the commit is given every row of the scope), and the key is to grant to the hosts "
         "that stay.",
         worlds["copy_to"], [(P, "all")],
-        [("new_key", P, *next_project_key)],
+        [("new_key", P, *next_group_key)],
         "fresh", 2,
     )
     before = {r["ref"]: parse_row(r["statement"])["version"] for r in worlds["copy_to"]["scopes"][P]["rows"].values()}
     assert {r["ref"]: r["version"] for r in rekey["rows"]} == before == {conn: 4, fish: 1}
-    assert [(g["type"], g["kid"]) for g in rekey["grants"]] == [("scope", next_project_key[1])]
+    assert [(g["type"], g["kid"]) for g in rekey["grants"]] == [("scope", next_group_key[1])]
     removed = commit(
-        "the_project_was_removed",
-        "project_remove: the project's scope is deleted with its rows, and the list, written in the same "
+        "the_group_was_removed",
+        "group_remove: the group's scope is deleted with its rows, and the list, written in the same "
         "commit, names neither any more.",
-        worlds["a_host_left_the_project"], [(G, [NAMES_LIST])],
+        worlds["a_host_left_the_group"], [(G, [NAMES_LIST])],
         [("delete_scope", P), ("names", list_3)],
         "fresh", 1,
     )
@@ -3117,7 +3117,7 @@ def build_commits(members):
     commit(
         "a_value_deleted",
         "A named value deleted with its entry.",
-        worlds["the_project_was_removed"], [(G, [NAMES_LIST])],
+        worlds["the_group_was_removed"], [(G, [NAMES_LIST])],
         [("delete", G, fish), ("names", list_4)],
         "fresh", 1,
     )
@@ -3332,7 +3332,7 @@ def build_commits(members):
     refuse(
         "a_named_value_in_a_second_scope",
         "A named value in two scopes without Copy To's separate entry: the list names it in global only.",
-        w1, names_row + [(P, [])], [("put", P, fish, named_value("fa-key-project"))],
+        w1, names_row + [(P, [])], [("put", P, fish, named_value("fa-key-group"))],
         "malformed", "the list of names doesn't name a row the commit puts",
     )
     two_scopes = listed([dict(conn_entry, scopes=[P, R])])
@@ -3396,7 +3396,7 @@ def build_commits(members):
     )
     refuse(
         "sessions_outside_a_host_scope",
-        "A row with sessions in a project's scope.",
+        "A row with sessions in a group's scope.",
         w1, names_row + [(P, [])],
         [("put", P, conn, dict(agora(CERTIFICATE), sessions=[SESSION_A]))],
         "malformed", "only a row in a host scope carries sessions",
@@ -3456,11 +3456,11 @@ def build_commits(members):
         "a_key_at_another_kid",
         "A scope's key that isn't at its manifest's kid.",
         w1, names_row + [(P, [])], [("put", P, conn, agora(CERTIFICATE))],
-        "mismatch", "a scope's key isn't at its manifest's kid", key={P: next_project_key},
+        "mismatch", "a scope's key isn't at its manifest's kid", key={P: next_group_key},
     )
     refuse(
         "a_scope_added_twice", "A scope the directory already holds, added.",
-        w1, [], [("add_scope", P, *next_project_key)],
+        w1, [], [("add_scope", P, *next_group_key)],
         "mismatch", "the directory already holds a scope the commit adds",
     )
     refuse(
@@ -3477,12 +3477,12 @@ def build_commits(members):
     refuse(
         "a_new_key_without_every_row",
         "A scope's new key, the commit given only one of its two rows.",
-        w8, [(P, [conn])], [("new_key", P, *next_project_key)],
+        w8, [(P, [conn])], [("new_key", P, *next_group_key)],
         "malformed", "a new key seals every row of its scope again: the commit lacks one",
     )
     refuse(
         "sessions_removed_outside_a_host_scope",
-        "Sessions taken from a row in a project's scope: only a host's scope holds a row for some sessions.",
+        "Sessions taken from a row in a group's scope: only a host's scope holds a row for some sessions.",
         w3, [(P, [conn])], [("remove_sessions", P, conn, [SESSION_A])],
         "malformed", "only a row in a host scope carries sessions",
     )
@@ -3543,8 +3543,8 @@ def build_commits(members):
     )
     refuse(
         "a_manifest_of_another_scope",
-        "The project's manifest given as the state of a repo's scope: under the index key it is the "
-        "project's.",
+        "The group's manifest given as the state of a repo's scope: under the index key it is the "
+        "group's.",
         w1, names_row + [(P, [])], [("put", P, conn, agora(CERTIFICATE))],
         "mismatch", "a scope's manifest isn't that scope's under the index key", named={P: R},
     )
@@ -3563,7 +3563,7 @@ def build_commits(members):
     refuse(
         "a_scope_deleted_and_given_a_new_key",
         "One scope deleted and given a new key in one commit.",
-        w1, names_row + [(P, "all")], [("delete_scope", P), ("new_key", P, *next_project_key)],
+        w1, names_row + [(P, "all")], [("delete_scope", P), ("new_key", P, *next_group_key)],
         "malformed", "a scope is added, deleted or given a new key once",
     )
     refuse(
@@ -3595,14 +3595,14 @@ def build_commits(members):
     )
     refuse(
         "a_new_index_key_without_a_scope",
-        "A new index key, the commit not given the project's scope: its rows would be lost.",
+        "A new index key, the commit not given the group's scope: its rows would be lost.",
         w4, [(G, "all"), (H, "all")], [("new_index_key", *new_index_keys[0])],
         "mismatch",
         f"a new index key renames every scope: the commit lacks {scope_hmac(INDEX_KEY, *P).hex()}",
     )
     refuse(
         "a_new_index_key_without_a_row",
-        "A new index key, the commit given the project's scope without its one row.",
+        "A new index key, the commit given the group's scope without its one row.",
         w4, [(G, "all"), (P, []), (H, "all")], [("new_index_key", *new_index_keys[0])],
         "mismatch",
         f"a new index key renames every row: the commit lacks "
@@ -3755,96 +3755,96 @@ def build_commits(members):
 def build_holders():
     """credentials.md "Scopes and keys": who holds which key, and what a
     change of the list calls for."""
-    P1, P2 = PROJECT_ID, OTHER_PROJECT_ID
+    P1, P2 = GROUP_ID, OTHER_GROUP_ID
     other_repo = "github.com/agora-build/atem"
-    every = [("global", None), ("host", "host-a"), ("host", "host-b"), ("project", P1), ("project", P2),
+    every = [("global", None), ("host", "host-a"), ("host", "host-b"), ("group", P1), ("group", P2),
              ("repo", REPO_KEY), ("repo", other_repo)]
 
-    def project(pid, hosts, repos):
-        return {"project_id": pid, "hosts": hosts, "repos": repos}
+    def group(pid, hosts, repos):
+        return {"group_id": pid, "hosts": hosts, "repos": repos}
 
-    def view_json(hosts, projects):
-        return {"hosts": hosts, "projects": projects}
+    def view_json(hosts, groups):
+        return {"hosts": hosts, "groups": groups}
 
     base = (["host-a", "host-b", "host-c"],
-            [project(P1, ["host-a", "host-b"], [REPO_KEY]), project(P2, ["host-b"], [REPO_KEY, other_repo])])
+            [group(P1, ["host-a", "host-b"], [REPO_KEY]), group(P2, ["host-b"], [REPO_KEY, other_repo])])
 
     invalid = []
-    for hosts, projects, reason in [
+    for hosts, groups, reason in [
         (["host-a", "host-a"], [], "a current host's id is by the id rule, there once"),
         (["host a"], [], "a current host's id is by the id rule, there once"),
         ([""], [], "a current host's id is by the id rule, there once"),
-        (["host-a"], [project(P1, ["host-b"], [])], "a project's hosts are current hosts, each once"),
-        (["host-a"], [project(P1, ["host-a", "host-a"], [])], "a project's hosts are current hosts, each once"),
-        (["host-a"], [project(P1, [], ["GitHub.com/Agora-Build/DialF"])],
-         "a project's repos are repo keys, each once"),
-        (["host-a"], [project(P1, [], ["local:scratch"])], "a project's repos are repo keys, each once"),
-        (["host-a"], [project(P1, [], [REPO_KEY, REPO_KEY])], "a project's repos are repo keys, each once"),
-        (["host-a"], [project("project-1", [], [])], "a live project's id is a lowercase UUID v4, there once"),
-        (["host-a"], [project(P1, [], []), project(P1, ["host-a"], [])],
-         "a live project's id is a lowercase UUID v4, there once"),
+        (["host-a"], [group(P1, ["host-b"], [])], "a group's hosts are current hosts, each once"),
+        (["host-a"], [group(P1, ["host-a", "host-a"], [])], "a group's hosts are current hosts, each once"),
+        (["host-a"], [group(P1, [], ["GitHub.com/Agora-Build/DialF"])],
+         "a group's repos are repo keys, each once"),
+        (["host-a"], [group(P1, [], ["local:scratch"])], "a group's repos are repo keys, each once"),
+        (["host-a"], [group(P1, [], [REPO_KEY, REPO_KEY])], "a group's repos are repo keys, each once"),
+        (["host-a"], [group("group-1", [], [])], "a live group's id is a lowercase UUID v4, there once"),
+        (["host-a"], [group(P1, [], []), group(P1, ["host-a"], [])],
+         "a live group's id is a lowercase UUID v4, there once"),
     ]:
         try:
-            list_view(hosts, projects)
+            list_view(hosts, groups)
         except Refused as r:
-            assert (r.cls, r.reason) == ("malformed", reason), (hosts, projects, r.reason)
+            assert (r.cls, r.reason) == ("malformed", reason), (hosts, groups, r.reason)
         else:
-            raise AssertionError((hosts, projects))
-        invalid.append(dict(view_json(hosts, projects), reason=reason))
+            raise AssertionError((hosts, groups))
+        invalid.append(dict(view_json(hosts, groups), reason=reason))
 
     called = []
-    for about, (hosts, projects), scopes in [
-        ("Every scope the views name is in the directory: host-a holds global, its own scope, its project's "
-         "and that project's repo; host-b is in both projects; host-c, in no project, holds global alone "
+    for about, (hosts, groups), scopes in [
+        ("Every scope the views name is in the directory: host-a holds global, its own scope, its group's "
+         "and that group's repo; host-b is in both groups; host-c, in no group, holds global alone "
          "(the directory has no scope of its own for it).", base, every),
         ("Only the scopes the directory holds are granted.", base, [("global", None), ("repo", other_repo)]),
-        ("No project: every current host holds global and its own scope.", (["host-a", "host-b"], []), every),
-        ("No host: no grant.", ([], [project(P1, [], [REPO_KEY])]), every),
+        ("No group: every current host holds global and its own scope.", (["host-a", "host-b"], []), every),
+        ("No host: no grant.", ([], [group(P1, [], [REPO_KEY])]), every),
     ]:
         called.append({
-            "about": about, "view": view_json(hosts, projects), "scopes": [scope_json(sc) for sc in scopes],
+            "about": about, "view": view_json(hosts, groups), "scopes": [scope_json(sc) for sc in scopes],
             "expect": [
                 {"host_id": k["host_id"], "scopes": [scope_json(sc) for sc in k["scopes"]]}
-                for k in keys_called_for(list_view(hosts, projects), scopes)
+                for k in keys_called_for(list_view(hosts, groups), scopes)
             ],
         })
     assert [len(k["scopes"]) for k in called[0]["expect"]] == [4, 6, 1]
 
     two = ["host-a", "host-b"]
-    before = (two, [project(P1, ["host-a", "host-b"], [REPO_KEY]), project(P2, ["host-b"], [REPO_KEY, other_repo])])
+    before = (two, [group(P1, ["host-a", "host-b"], [REPO_KEY]), group(P2, ["host-b"], [REPO_KEY, other_repo])])
     changes = []
     for name, about, start, after, expect in [
-        ("a_host_leaves_a_project",
-         "host-b leaves the first project: the project's scope gets a new key. The repo doesn't: host-b still "
-         "reaches it through the second project.",
-         before, (two, [project(P1, ["host-a"], [REPO_KEY]), project(P2, ["host-b"], [REPO_KEY, other_repo])]),
-         (False, [("project", P1)], [])),
-        ("a_host_leaves_its_only_project_with_a_repo",
-         "host-b leaves the second project, the only one through which it reached the other repo: that "
-         "project's scope and that repo's get a new key.",
-         before, (two, [project(P1, ["host-a", "host-b"], [REPO_KEY]), project(P2, [], [REPO_KEY, other_repo])]),
-         (False, [("project", P2), ("repo", other_repo)], [])),
+        ("a_host_leaves_a_group",
+         "host-b leaves the first group: the group's scope gets a new key. The repo doesn't: host-b still "
+         "reaches it through the second group.",
+         before, (two, [group(P1, ["host-a"], [REPO_KEY]), group(P2, ["host-b"], [REPO_KEY, other_repo])]),
+         (False, [("group", P1)], [])),
+        ("a_host_leaves_its_only_group_with_a_repo",
+         "host-b leaves the second group, the only one through which it reached the other repo: that "
+         "group's scope and that repo's get a new key.",
+         before, (two, [group(P1, ["host-a", "host-b"], [REPO_KEY]), group(P2, [], [REPO_KEY, other_repo])]),
+         (False, [("group", P2), ("repo", other_repo)], [])),
         ("remove_host",
          "host-b leaves the list: the index key and every scope key it held are rotated (global, both "
-         "projects', both repos'), and its own scope is deleted.",
-         before, (["host-a"], [project(P1, ["host-a"], [REPO_KEY]), project(P2, [], [REPO_KEY, other_repo])]),
-         (True, [("global", None), ("project", P1), ("project", P2), ("repo", other_repo), ("repo", REPO_KEY)],
+         "groups', both repos'), and its own scope is deleted.",
+         before, (["host-a"], [group(P1, ["host-a"], [REPO_KEY]), group(P2, [], [REPO_KEY, other_repo])]),
+         (True, [("global", None), ("group", P1), ("group", P2), ("repo", other_repo), ("repo", REPO_KEY)],
           [("host", "host-b")])),
-        ("project_remove",
-         "The second project is removed: its scope is deleted, and the repo only it held gets a new key (its "
+        ("group_remove",
+         "The second group is removed: its scope is deleted, and the repo only it held gets a new key (its "
          "hosts no longer reach it).",
-         before, (two, [project(P1, ["host-a", "host-b"], [REPO_KEY])]),
-         (False, [("repo", other_repo)], [("project", P2)])),
-        ("a_repo_leaves_a_project",
-         "The second project drops a repo: the hosts that reached it only there lose it, so it gets a new "
+         before, (two, [group(P1, ["host-a", "host-b"], [REPO_KEY])]),
+         (False, [("repo", other_repo)], [("group", P2)])),
+        ("a_repo_leaves_a_group",
+         "The second group drops a repo: the hosts that reached it only there lose it, so it gets a new "
          "key.",
-         before, (two, [project(P1, ["host-a", "host-b"], [REPO_KEY]), project(P2, ["host-b"], [REPO_KEY])]),
+         before, (two, [group(P1, ["host-a", "host-b"], [REPO_KEY]), group(P2, ["host-b"], [REPO_KEY])]),
          (False, [("repo", other_repo)], [])),
         ("a_host_joins",
-         "A host joins the list and a project: nothing is rotated or deleted (the grants it lacks are what the "
+         "A host joins the list and a group: nothing is rotated or deleted (the grants it lacks are what the "
          "list calls for).",
-         (["host-a"], [project(P1, ["host-a"], [REPO_KEY])]),
-         (two, [project(P1, ["host-a", "host-b"], [REPO_KEY])]),
+         (["host-a"], [group(P1, ["host-a"], [REPO_KEY])]),
+         (two, [group(P1, ["host-a", "host-b"], [REPO_KEY])]),
          (False, [], [])),
     ]:
         got = change_calls_for(list_view(*start), list_view(*after), every)
@@ -3858,7 +3858,7 @@ def build_holders():
     return {
         "about": (
             "Who holds which key. A view is the part of a verified device list that decides it: its current "
-            "hosts and its live projects, each with its hosts and the repo keys it holds. `invalid`: views "
+            "hosts and its live groups, each with its hosts and the repo keys it holds. `invalid`: views "
             "refused (malformed). `called_for`: the scopes, among those the directory holds, whose key each "
             "current host is granted (every one of them also holds the index grant). `changes`: what the "
             "change from `before` to `after` calls for among `scopes`: the scopes that get a new key, those "

@@ -1,6 +1,6 @@
 //! (`impl HostBridge`) The agents an item's target leads to on this host
 //! (designs/messages-and-tasks.md §3): the live sessions that belong to the
-//! address's project, narrowed by its repo and session parts, or the one
+//! address's group, narrowed by its repo and session parts, or the one
 //! session it names, never the session that sent it. With none the item
 //! waits, `no agent running`, until its expiry. A task runs on exactly one:
 //! recorded once and kept; with several it ends, `several agents match:
@@ -42,8 +42,8 @@ impl HostBridge {
                             session_id,
                             process_gen,
                         } => session_id == sid && *process_gen == s.process_gen,
-                        Aim::Project {
-                            project_id,
+                        Aim::Group {
+                            group_id,
                             repo,
                             session,
                         } => {
@@ -53,7 +53,7 @@ impl HostBridge {
                                         .key_of(sid)
                                         .is_some_and(|key| names_repo(part, key))
                                 })
-                                && self.project_of(sid).as_deref() == Some(project_id)
+                                && self.group_of(sid).as_deref() == Some(group_id)
                         }
                     }
             })
@@ -161,14 +161,14 @@ impl HostBridge {
         Ok(())
     }
 
-    /// `r` runs on `agent`: its workspace's repo key and the project its
+    /// `r` runs on `agent`: its workspace's repo key and the group its
     /// launch named are recorded with it, and, sent to that session itself,
-    /// the project it belongs to now.
+    /// the group it belongs to now.
     pub(super) fn record_agent(&self, r: &mut WorkRecord, agent: wire::Target) {
-        r.project = self.session_task_project(&agent.session_id);
+        r.repo = self.session_task_repo(&agent.session_id);
         r.named = self.repos.named_of(&agent.session_id).map(str::to_string);
-        if r.project_id.is_none() {
-            r.project_id = self.project_of(&agent.session_id);
+        if r.group_id.is_none() {
+            r.group_id = self.group_of(&agent.session_id);
         }
         r.agent = Some(agent);
     }

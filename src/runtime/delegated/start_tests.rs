@@ -70,15 +70,15 @@ provider = "claude"
     )
 }
 
-/// The workspace a launch of the tests runs in (`local:project`).
+/// The workspace a launch of the tests runs in (`local:repo`).
 fn workspace() -> crate::runtime::workspace_launch::ResolvedWorkspace {
     crate::runtime::workspace_launch::ResolvedWorkspace {
         id: "ws-aaaaaaaaaaaa".into(),
-        dir: "/tmp/start-check/project".into(),
-        project: Some("local:project".into()),
+        dir: "/tmp/start-check/repo".into(),
+        repo: Some("local:repo".into()),
         no_repo_config: false,
         root: "/tmp/start-check".into(),
-        path: "project".into(),
+        path: "repo".into(),
         dir_id: crate::runtime::workspaces::DirId {
             dev: 1,
             ino: 2,
@@ -125,7 +125,7 @@ fn task_of(admission: Admission, deadline: u64) -> StartTask {
             session_id: S1.into(),
             process_gen: P1.into(),
         }),
-        repo_key: "local:project".into(),
+        repo_key: "local:repo".into(),
         named: None,
         ending: None,
     }
@@ -221,37 +221,37 @@ fn an_events_reason_says_whether_the_task_waits_or_ends() {
     }
 }
 
-/// designs/projects.md §4 and §7: a service whose scope has `projects`
-/// reaches a session only when that session belongs to a listed project,
+/// designs/groups.md §4 and §7: a service whose scope has `groups`
+/// reaches a session only when that session belongs to a listed group,
 /// judged by the repo key its record holds, the documents held and the
-/// project its launch named: else its task is narrowed. The same service
-/// without `projects` starts.
+/// group its launch named: else its task is narrowed. The same service
+/// without `groups` starts.
 #[test]
-fn a_service_scoped_to_projects_reaches_its_projects_sessions() {
-    use crate::session_protocol::membership::r9log::project_id;
+fn a_service_scoped_to_groups_reaches_its_groups_sessions() {
+    use crate::session_protocol::membership::r9log::group_id;
     use atem_client::membership::ServiceScope;
     let log = log_with(|_| {});
     let mut bot = task(&log, BOT, LATER);
     assert_eq!(may_start(&view(&log), &bot, Some(0)), Ok(()));
     const ATEM: &str = "github.com/agora-build/atem";
     let document = |address: &str| {
-        atem_client::project_repos::ReposDocument::build(&project_id(address), &[ATEM]).unwrap()
+        atem_client::group_repos::ReposDocument::build(&group_id(address), &[ATEM]).unwrap()
     };
     let (build, other) = (document("build"), document("other"));
     let scoped = log_with(|log| {
-        let project = log.set_project_repos("build", &[HOST], false, Some(build.repos_hash()));
-        assert_eq!(project, project_id("build"));
-        log.set_project_repos("other", &[HOST], false, Some(other.repos_hash()));
+        let group = log.set_group_repos("build", &[HOST], false, Some(build.repos_hash()));
+        assert_eq!(group, group_id("build"));
+        log.set_group_repos("other", &[HOST], false, Some(other.repos_hash()));
         log.set_service(
             "svc-bot",
             &ServiceScope::new([HOST])
-                .projects(Some([project]))
+                .groups(Some([group]))
                 .ops(["notify", "prompt", "view"]),
             host_now().wall_ms + 3_600_000,
         );
     });
     let mut v = view(&scoped);
-    // No document held: a session with no repo key is in no project; any
+    // No document held: a session with no repo key is in no group; any
     // other's can't be told, so its task waits, by its deadline.
     bot.repo_key.clear();
     assert_eq!(may_start(&v, &bot, Some(0)), Err(Reason::SenderRemoved));
@@ -262,7 +262,7 @@ fn a_service_scoped_to_projects_reaches_its_projects_sessions() {
     // named `build`, whose document is still to come.
     v.repos = Arc::new([other.clone()].into_iter().collect());
     assert_eq!(may_start(&v, &bot, Some(0)), Err(Reason::SenderRemoved));
-    bot.named = Some(project_id("build"));
+    bot.named = Some(group_id("build"));
     assert_eq!(may_start(&v, &bot, Some(0)), Err(Reason::HostNotReady));
     bot.named = None;
     // `build`'s document held: the one match.
@@ -274,9 +274,9 @@ fn a_service_scoped_to_projects_reaches_its_projects_sessions() {
     bot.repo_key = ATEM.into();
     v.repos = Arc::new([build, other].into_iter().collect());
     assert_eq!(may_start(&v, &bot, Some(0)), Err(Reason::SenderRemoved));
-    bot.named = Some(project_id("build"));
+    bot.named = Some(group_id("build"));
     assert_eq!(may_start(&v, &bot, Some(0)), Ok(()));
-    bot.named = Some(project_id("other"));
+    bot.named = Some(group_id("other"));
     assert_eq!(may_start(&v, &bot, Some(0)), Err(Reason::SenderRemoved));
 }
 
@@ -827,8 +827,8 @@ fn the_start_check_withdraws_without_a_reading() {
 /// deadline: what ends the sender's work fails the launch with the event's
 /// detail, as an unusable device list does, what makes it wait makes the
 /// launch wait, and an expiry passed is `expired before
-/// the spawn`. A service whose scope has `projects` launches only where one
-/// of them holds the workspace's repo (designs/projects.md §4).
+/// the spawn`. A service whose scope has `groups` launches only where one
+/// of them holds the workspace's repo (designs/groups.md §4).
 #[test]
 fn the_launch_check_gives_may_starts_events_for_a_launch() {
     use crate::runtime::delegated::details;
@@ -850,13 +850,13 @@ fn the_launch_check_gives_may_starts_events_for_a_launch() {
         launch_check(&v, &bot, 1_000),
         LaunchVerdict::Fail(details::EXPIRED_BEFORE_THE_SPAWN)
     );
-    // A scope with `projects`: narrowed.
+    // A scope with `groups`: narrowed.
     let scoped = log_of(&["launch", "notify", "prompt", "view"], |log| {
-        let project = log.set_project("build", &[HOST], false);
+        let group = log.set_group("build", &[HOST], false);
         log.set_service(
             "svc-bot",
             &atem_client::membership::ServiceScope::new([HOST])
-                .projects(Some([project]))
+                .groups(Some([group]))
                 .ops(["launch", "notify", "prompt", "view"]),
             host_now().wall_ms + 3_600_000,
         );
@@ -865,10 +865,10 @@ fn the_launch_check_gives_may_starts_events_for_a_launch() {
         launch_check(&view(&scoped), &bot, 0),
         LaunchVerdict::Fail(details::AUTHORIZATION_NARROWED)
     );
-    // Its project's document not held: the launch waits, by its expiry;
+    // Its group's document not held: the launch waits, by its expiry;
     // held with the workspace's repo it goes, held without it it fails.
     let mut checkout = workspace();
-    checkout.project = Some("github.com/agora-build/atem".into());
+    checkout.repo = Some("github.com/agora-build/atem".into());
     let bot = StartLaunch {
         workspace: checkout,
         ..bot
@@ -880,14 +880,14 @@ fn the_launch_check_gives_may_starts_events_for_a_launch() {
             LaunchVerdict::Fail(details::AUTHORIZATION_NARROWED),
         ),
     ] {
-        let id = crate::session_protocol::membership::r9log::project_id("build");
-        let document = atem_client::project_repos::ReposDocument::build(&id, &[repo]).unwrap();
+        let id = crate::session_protocol::membership::r9log::group_id("build");
+        let document = atem_client::group_repos::ReposDocument::build(&id, &[repo]).unwrap();
         let named = log_of(&["launch", "notify", "prompt", "view"], |log| {
-            log.set_project_repos("build", &[HOST], false, Some(document.repos_hash()));
+            log.set_group_repos("build", &[HOST], false, Some(document.repos_hash()));
             log.set_service(
                 "svc-bot",
                 &atem_client::membership::ServiceScope::new([HOST])
-                    .projects(Some([id.clone()]))
+                    .groups(Some([id.clone()]))
                     .ops(["launch", "notify", "prompt", "view"]),
                 host_now().wall_ms + 3_600_000,
             );
@@ -1062,12 +1062,12 @@ fn a_launch_waits_for_the_gates_device_list_part_too() {
     }
 }
 
-/// The list of [`log_with`], with host B and a project `build` holding this
+/// The list of [`log_with`], with host B and a group `build` holding this
 /// host and B with messaging on; `change` edits it after.
 fn host_log(change: impl FnOnce(&mut TestLog)) -> TestLog {
     log_with(|log| {
         log.add_host("host-b", 1, &secret("start host b"));
-        log.set_project("build", &[HOST, "host-b"], true);
+        log.set_group("build", &[HOST, "host-b"], true);
         change(log);
     })
 }
@@ -1075,12 +1075,12 @@ fn host_log(change: impl FnOnce(&mut TestLog)) -> TestLog {
 /// Host B's task, sent under `build` and admitted on `log`'s head, on S1.
 fn host_task(log: &TestLog, deadline: u64) -> StartTask {
     use crate::runtime::delegated::host_senders::host_sender_permits;
-    let build = crate::session_protocol::membership::r9log::project_id("build");
+    let build = crate::session_protocol::membership::r9log::group_id("build");
     let epoch = host_sender_permits(&log.log, HOST, "host-b", &build, None).unwrap();
     let admission = Admission::for_host(&log.log, "host-b", epoch).unwrap();
     StartTask {
         address: Some(AddressedTo {
-            project_id: build,
+            group_id: build,
             session: None,
         }),
         ..task_of(admission, deadline)
@@ -1094,16 +1094,16 @@ fn host_view(log: &TestLog) -> StartView {
     v
 }
 
-/// designs/projects.md §6 in the start check (conditions 2 and 3): a host
+/// designs/groups.md §6 in the start check (conditions 2 and 3): a host
 /// sender's task starts while its sender is a current host at the epoch
-/// its admission recorded and the project it was sent under is live, its
+/// its admission recorded and the group it was sent under is live, its
 /// `messaging` `true`, and holds the two hosts; a re-verification (a newer `add_host`) changes
 /// nothing. A removal (and a re-add after it) ends it, `sender removed`; so
-/// do the sender or this host leaving the project, `messaging` turned off and
-/// the project's removal, each for its own reason, whatever other messaging
-/// project holds both.
+/// do the sender or this host leaving the group, `messaging` turned off and
+/// the group's removal, each for its own reason, whatever other messaging
+/// group holds both.
 #[test]
-fn the_start_check_refuses_a_removed_host_sender_and_one_no_project_holds() {
+fn the_start_check_refuses_a_removed_host_sender_and_one_no_group_holds() {
     use crate::session_protocol::membership::r9log::MAC;
     use atem_client::membership::entry::Action;
     let start = |change: &dyn Fn(&mut TestLog)| {
@@ -1133,45 +1133,45 @@ fn the_start_check_refuses_a_removed_host_sender_and_one_no_project_holds() {
         start(&|log| {
             remove(log);
             log.add_host("host-b", 3, &secret("start host b 3"));
-            log.set_project("build", &[HOST, "host-b"], true);
+            log.set_group("build", &[HOST, "host-b"], true);
         }),
         Err(Reason::SenderRemoved),
         "a new epoch: never started after a re-add"
     );
     assert_eq!(
         start(&|log| {
-            log.set_project("build", &[HOST], true);
+            log.set_group("build", &[HOST], true);
         }),
-        Err(Reason::SenderLeftTheProject),
-        "the sender left the project"
+        Err(Reason::SenderLeftTheGroup),
+        "the sender left the group"
     );
     assert_eq!(
         start(&|log| {
-            log.set_project("build", &["host-b"], true);
+            log.set_group("build", &["host-b"], true);
         }),
-        Err(Reason::SenderLeftTheProject),
-        "this host left the project"
+        Err(Reason::SenderLeftTheGroup),
+        "this host left the group"
     );
     assert_eq!(
         start(&|log| {
-            log.set_project("build", &[HOST, "host-b"], false);
+            log.set_group("build", &[HOST, "host-b"], false);
         }),
         Err(Reason::MessagingOff),
         "messaging turned off"
     );
     assert_eq!(
         start(&|log| {
-            log.remove_project("build");
+            log.remove_group("build");
         }),
         Err(Reason::MessagingOff)
     );
     assert_eq!(
         start(&|log| {
-            log.set_project("docs", &[HOST, "host-b"], true);
-            log.remove_project("build");
+            log.set_group("docs", &[HOST, "host-b"], true);
+            log.remove_group("build");
         }),
         Err(Reason::MessagingOff),
-        "another messaging project holds both"
+        "another messaging group holds both"
     );
 }
 
@@ -1309,7 +1309,7 @@ fn a_host_senders_task_waits_for_the_device_lists_effects() {
 
 /// The admission record of a host sender's task (design I.4.1): its
 /// principal and principal key (the hex SHA-256 of the newest `add_host`
-/// key), its membership epoch, no ops (a project's `messaging` is its whole
+/// key), its membership epoch, no ops (a group's `messaging` is its whole
 /// grant), no scope or expiry; read back the same.
 #[test]
 fn a_host_senders_admission_records_its_epoch() {
@@ -1344,7 +1344,7 @@ fn a_host_senders_admission_records_its_epoch() {
 /// Session-v1 R9.14 item 3 for a host sender's task (design I.4.3, "The
 /// same check runs at the start"): its attempt waiting `accepted` behind
 /// another turn is withdrawn at `executing` when its sender was removed,
-/// left the project or lost `messaging` while it waited (the device list
+/// left the group or lost `messaging` while it waited (the device list
 /// as it committed), keeping the reason; unchanged, it starts.
 #[test]
 fn a_host_senders_attempt_is_withdrawn_at_executing() {
@@ -1371,16 +1371,16 @@ fn a_host_senders_attempt_is_withdrawn_at_executing() {
             Reason::SenderRemoved,
         ),
         (
-            "the sender leaving the project",
+            "the sender leaving the group",
             changed(&|log| {
-                log.set_project("build", &[HOST], true);
+                log.set_group("build", &[HOST], true);
             }),
-            Reason::SenderLeftTheProject,
+            Reason::SenderLeftTheGroup,
         ),
         (
             "messaging turned off",
             changed(&|log| {
-                log.set_project("build", &[HOST, "host-b"], false);
+                log.set_group("build", &[HOST, "host-b"], false);
             }),
             Reason::MessagingOff,
         ),
@@ -1514,19 +1514,19 @@ fn a_browsers_task_is_judged_by_its_grant_and_its_issuer() {
 /// This host's own task (`local`) starts while the device list is usable and
 /// its deadline ahead: no gate, no control state that doesn't read, no
 /// deferred entry and no action this build doesn't know holds it
-/// (designs/projects.md §8, "local use goes on"). One it sent to an address
-/// follows that project's own rule: live, with `messaging` on and this host
+/// (designs/groups.md §8, "local use goes on"). One it sent to an address
+/// follows that group's own rule: live, with `messaging` on and this host
 /// in it.
 #[test]
-fn a_local_task_needs_only_the_list_its_project_and_its_deadline() {
+fn a_local_task_needs_only_the_list_its_group_and_its_deadline() {
     let log = log_with(|log| {
-        log.set_project("build", &[HOST], true);
-        log.set_project("quiet", &[HOST], false);
+        log.set_group("build", &[HOST], true);
+        log.set_group("quiet", &[HOST], false);
     });
     let local = task_of(Admission::for_local(log.log.head().seq), LATER);
     let to = |address: &str| StartTask {
         address: Some(AddressedTo {
-            project_id: crate::session_protocol::membership::r9log::project_id(address),
+            group_id: crate::session_protocol::membership::r9log::group_id(address),
             session: None,
         }),
         ..local.clone()

@@ -817,7 +817,7 @@ fn handle(
                 .iter()
                 .map(|(id, (summary, _))| {
                     json!({"vault_id": id, "summary": summary,
-                        "scope": "global", "host": "", "project": "", "repo": ""})
+                        "scope": "global", "host": "", "group": "", "repo": ""})
                 })
                 .collect(),
         ),
@@ -1324,7 +1324,7 @@ async fn sync_run(
         labels: Default::default(),
         atem_id: "atem-perf".into(),
         allow_tracked: false,
-        projects: BTreeMap::new(),
+        groups: BTreeMap::new(),
         applied: vec![Scope::Global],
     };
     match scenario {
@@ -1608,7 +1608,7 @@ async fn perf_2d_the_directory_of_repo_names() {
                     labels: Default::default(),
                     atem_id: "atem-perf".into(),
                     allow_tracked: false,
-                    projects: BTreeMap::new(),
+                    groups: BTreeMap::new(),
                     applied: vec![Scope::Global],
                 };
                 let run = |base, directory| {

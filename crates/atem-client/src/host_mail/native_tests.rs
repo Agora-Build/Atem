@@ -168,7 +168,7 @@ impl World {
                 kind: MemberKind::Service {
                     scope: Scope {
                         hosts: vec!["host-b".into()],
-                        projects: None,
+                        groups: None,
                         sessions: None,
                         ops: vec!["prompt".into(), "view".into()],
                     },

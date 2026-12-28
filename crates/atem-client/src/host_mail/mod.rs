@@ -13,11 +13,11 @@
 //!          "recipient":{"host_id","host_trust_gen","enc_kid"},
 //!          "id":…,"created_at":…,"expires_at":…,
 //!          "signed_at_head":{"seq","hash"},"sealed_hash":…,
-//!          "kind":…,"project_id":…},
+//!          "kind":…,"group_id":…},
 //!  "sig":…,"enc":…,"ct":…}
 //! ```
 //!
-//! A result's body has no `kind` and no `project_id`.
+//! A result's body has no `kind` and no `group_id`.
 //!
 //! - [`body`]: [`MailBody`] (the signed body and its strict reader),
 //!   [`MailFields`] (the body before the seal names its `sealed_hash`),

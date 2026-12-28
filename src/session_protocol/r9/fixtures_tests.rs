@@ -135,8 +135,8 @@ impl Run {
             host["host_id"].as_str().unwrap(),
             host["host_trust_gen"].as_u64().unwrap(),
             seed,
-            // The recorded launch project isn't part of the r8 setup (no
-            // project is recorded in the runtime yet: `NoProjects`).
+            // The recorded launch group isn't part of the r8 setup (no
+            // group is recorded in the runtime yet: `NoGroups`).
             json!(
                 setup["sessions"]
                     .as_array()
@@ -144,7 +144,7 @@ impl Run {
                     .iter()
                     .map(|s| {
                         let mut s = s.clone();
-                        s.as_object_mut().unwrap().remove("project");
+                        s.as_object_mut().unwrap().remove("group");
                         s
                     })
                     .collect::<Vec<_>>()

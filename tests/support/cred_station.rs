@@ -125,26 +125,26 @@ fn pin_list(config: &Path, list: &atem_client::membership::Membership) {
 /// The vectors' `dev-1`'s `host_key`.
 const HOST_SEED: [u8; 32] = [0x5c; 32];
 
-/// The project of [`project_host`], and the folder in the home that is a
+/// The group of [`group_host`], and the folder in the home that is a
 /// checkout of its repo.
-pub const PROJECT: &str = "dialf";
+pub const GROUP: &str = "dialf";
 pub const CHECKOUT: &str = "dialf";
 
-/// A host profile as [`ready_host`]'s whose device list has a project on it,
-/// [`PROJECT`], that holds the repo of the home's [`CHECKOUT`], its repos
+/// A host profile as [`ready_host`]'s whose device list has a group on it,
+/// [`GROUP`], that holds the repo of the home's [`CHECKOUT`], its repos
 /// read by the host or not (`read`); and the books its manager writes
 /// credentials in.
-pub fn project_host(sandbox: &Sandbox, read: bool) -> ([Process; 2], scenario::Books) {
-    use super::r9log::{MAC, TestLog, project_id, secret};
-    let repo = super::project_repos::checkout(&sandbox.home.join(CHECKOUT), "dialf");
+pub fn group_host(sandbox: &Sandbox, read: bool) -> ([Process; 2], scenario::Books) {
+    use super::r9log::{MAC, TestLog, group_id, secret};
+    let repo = super::group_repos::checkout(&sandbox.home.join(CHECKOUT), "dialf");
     let document =
-        atem_client::project_repos::ReposDocument::build(&project_id(PROJECT), &[&repo]).unwrap();
+        atem_client::group_repos::ReposDocument::build(&group_id(GROUP), &[&repo]).unwrap();
     let mac = secret("credentials astation");
     let mut log = TestLog::genesis("acct-1", &mac);
     log.add_host("dev-1", 1, &HOST_SEED);
-    log.set_project_repos(PROJECT, &["dev-1"], false, Some(document.repos_hash()));
+    log.set_group_repos(GROUP, &["dev-1"], false, Some(document.repos_hash()));
     if read {
-        super::project_repos::keep(&sandbox.config(), &document);
+        super::group_repos::keep(&sandbox.config(), &document);
     }
     let host = host_with(sandbox, &log.log);
     let device = scenario::device();

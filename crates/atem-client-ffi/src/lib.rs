@@ -22,8 +22,8 @@
 //!   clock;
 //! - [`service`]: service member builders (`add`/`set_roles` action JSON,
 //!   renewal, narrowing) and the repo key with its `h1.` keyed hash;
-//! - [`host_actions`]: projects (designs/projects.md: `project_set`,
-//!   `project_remove`, the address made from a name) and a host's
+//! - [`host_actions`]: groups (designs/groups.md: `group_set`,
+//!   `group_remove`, the address made from a name) and a host's
 //!   encryption key (`host_enc_key`): their builders, the host's `enc_sig`
 //!   check and the log's queries over the state they derive;
 //! - [`control`]: control records of delegated host work (build, parse,
@@ -99,9 +99,9 @@
 //!   `send_key_put` send them); the `key_needed` hint is [`push`]'s;
 //! - [`field_seal`]: the `e1.` field seal under the account key
 //!   (e2e-encryption.md "What gets encrypted");
-//! - [`project_repos`]: a project's repos document (designs/projects.md
+//! - [`group_repos`]: a group's repos document (designs/groups.md
 //!   §3): built, read, hashed, sealed under the account key, opened, and
-//!   accepted for a signed project entry;
+//!   accepted for a signed group entry;
 //! - [`rows`]: the memory, skill and vault rows
 //!   (designs/memory-and-vault-scopes.md): their scope fields, a fact, a
 //!   skill version, a vault and the directory of repo names, and a stored
@@ -154,6 +154,7 @@ pub mod encoding;
 pub mod error;
 pub mod field_seal;
 pub mod framing;
+pub mod group_repos;
 pub mod host_actions;
 pub mod host_lock;
 #[cfg(feature = "host")]
@@ -166,13 +167,12 @@ pub mod log;
 pub mod mailbox;
 pub mod member_report;
 pub mod native_mail;
-pub mod project_repos;
 pub mod provider;
 pub mod publish;
 pub mod push;
 pub mod rows;
 pub mod service;
-pub mod session_project;
+pub mod session_group;
 pub mod station;
 pub mod station_binding;
 pub mod station_route;

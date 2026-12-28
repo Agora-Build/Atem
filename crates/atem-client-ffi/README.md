@@ -52,7 +52,7 @@ request, `answers`, `gates` and `reply` result vectors of `requests-v1.json`
 (`host_work_result_id`, `host_work_request_valid`,
 `host_work_result_answers`,
 `host_work_interrupt_rollback_allowed`, `host_work_request_available`: a
-task to a project and one with a mark among them, a `reply_query` with a
+task to a group and one with a mark among them, a `reply_query` with a
 reply in each state, `work_interrupt` with `rollback`, and whether a host
 listing a welcome's features takes each request) through the generated
 bindings; the end-to-end

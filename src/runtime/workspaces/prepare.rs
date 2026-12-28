@@ -34,7 +34,7 @@
 //!    or pruning runs Git on it meanwhile.
 //! 6. unless given up meanwhile (then failed, [`NOT_ENDED`]), its record
 //!    `ready` with what its content proves (a clone's names), and its facts
-//!    read for the launch (its project, the clones on its way down:
+//!    read for the launch (its repo, the clones on its way down:
 //!    [`DirFacts`]).
 //!
 //! A step after 3 that fails removes what this preparation made (the
@@ -62,9 +62,8 @@
 use super::git::{Git, Groups, hold};
 use super::lifecycle::{Abandoned, Holds, LiveSession, holds_session};
 use super::{
-    CloneName, MARKER, NewSpot, PathRefusal, Resolved, Roots, StoreError, UNREAD_PROJECT,
-    WorkspaceDb, WorkspaceRow, atem_clone_of, bare_name, make_dir, marker_id, nesting, repos_dir,
-    write_marker,
+    CloneName, MARKER, NewSpot, PathRefusal, Resolved, Roots, StoreError, UNREAD_REPO, WorkspaceDb,
+    WorkspaceRow, atem_clone_of, bare_name, make_dir, marker_id, nesting, repos_dir, write_marker,
 };
 use crate::runtime::host_work::{Config, RepoConfig, ref_allowed};
 use crate::runtime::workspace_launch::{DirFacts, Job, JobBudget, Polled, TagStart};
@@ -387,7 +386,7 @@ fn prepare(plan: &CreatePlan) -> Result<(Resolved, DirFacts), Failure> {
         dir_id: at.id(),
         kind: WorkspaceKind::Created,
         // Read from the directory once it holds its content (step 6).
-        project: UNREAD_PROJECT.to_string(),
+        repo_key: UNREAD_REPO.to_string(),
         state: WorkspaceState::Preparing,
         git_ref,
         branch: branch.clone(),
@@ -460,8 +459,8 @@ fn prepare(plan: &CreatePlan) -> Result<(Resolved, DirFacts), Failure> {
         .prepared(&plan.id, clone.as_ref())
         .map_err(|e| fail(because(RECORDS_FAILED)(e)))?;
     let facts = DirFacts::read(&at, &repos);
-    if let Some(project) = &facts.project {
-        let _ = store.set_project(at.id(), project);
+    if let Some(repo) = &facts.repo {
+        let _ = store.set_repo_key(at.id(), repo);
     }
     Ok((at, facts))
 }

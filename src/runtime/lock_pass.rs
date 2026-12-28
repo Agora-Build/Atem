@@ -3,7 +3,7 @@
 //! host with a pinned list: `host.creds`' requests answered, or handed to
 //! [`Holder`] or to the runtime's unlock; the Station's newest lock
 //! statement asked for when Atem's link to it came up, and again until it
-//! answered (after the pause of the other reads there); the projects the
+//! answered (after the pause of the other reads there); the groups the
 //! host left, and what it stores and may not hold any more
 //! (`memory::may_hold`); the sessions that ended; the holder's turn; and what
 //! that changed: the unlocks that end, the unlock the host opens by itself
@@ -85,9 +85,9 @@ pub struct Locks {
     asking: Option<mpsc::Receiver<Result<Option<SignedStatement>, String>>>,
     /// Station refuses this host's route now.
     refused: bool,
-    /// This host's projects at the head they were last read at; none since
+    /// This host's groups at the head they were last read at; none since
     /// the runtime started.
-    projects: Option<(Head, BTreeSet<String>)>,
+    groups: Option<(Head, BTreeSet<String>)>,
     /// The stored memory and skills are to be compared with the list
     /// (`memory::may_hold`): the head changed since, or it failed.
     compare: bool,
@@ -128,7 +128,7 @@ impl Locks {
             failed: None,
             asking: None,
             refused: false,
-            projects: None,
+            groups: None,
             compare: false,
             comparing: None,
             compare_failed: None,
@@ -142,20 +142,20 @@ impl Locks {
         }
     }
 
-    /// Whether `list` no longer has this host in a project it was in: the
+    /// Whether `list` no longer has this host in a group it was in: the
     /// credential keys opened here go. So does it at the first look since
     /// the runtime started, which may have stopped between the two: `None`.
-    pub(super) fn left_project(&mut self, list: &Membership, host_id: &str) -> Option<bool> {
+    pub(super) fn left_group(&mut self, list: &Membership, host_id: &str) -> Option<bool> {
         let head = list.head();
-        if self.projects.as_ref().is_some_and(|(at, _)| *at == head) {
+        if self.groups.as_ref().is_some_and(|(at, _)| *at == head) {
             return Some(false);
         }
         let now: BTreeSet<String> = list
-            .host_projects(host_id)
+            .host_groups(host_id)
             .into_iter()
-            .map(|project| project.id.clone())
+            .map(|group| group.id.clone())
             .collect();
-        let before = self.projects.replace((head, now.clone()));
+        let before = self.groups.replace((head, now.clone()));
         self.compare = true;
         before.map(|(_, before)| !before.is_subset(&now))
     }
@@ -255,7 +255,7 @@ impl HostBridge {
         }
         self.locks.refused = refused;
 
-        let left = self.locks.left_project(list, &host_id);
+        let left = self.locks.left_group(list, &host_id);
         let running: BTreeSet<SessionId> = cx
             .sessions
             .iter()

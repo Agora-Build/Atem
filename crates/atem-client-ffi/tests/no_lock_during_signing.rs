@@ -189,7 +189,7 @@ fn host_core() -> HostCore {
         vec![HostSession {
             session_id: "ses-aaaaaaaaaaaa".into(),
             process_gen: "22222222-2222-4222-8222-222222222222".into(),
-            project: None,
+            group: None,
         }],
     )
 }
@@ -1171,7 +1171,7 @@ fn send_creds_ops_through_the_binding() {
                     reference: "FISH_AUDIO_DEMO_KEY".into(),
                     why: "Run the audio test".into(),
                     session_id: None,
-                    project_id: None,
+                    group_id: None,
                     repo: None,
                     created_at: WALL,
                     expires_at: WALL + REQUEST_LIFETIME_MS,
@@ -1301,14 +1301,14 @@ fn send_item_ops_through_the_binding() {
     const TASK: &str = "aaaaaaaa-0000-4000-8000-0000000000a1";
     const DECISION: &str = "aaaaaaaa-0000-4000-8000-0000000000a3";
     const ANSWER: &str = "aaaaaaaa-0000-4000-8000-0000000000a4";
-    const PROJECT: &str = "aaaaaaaa-0000-4000-8000-0000000000a5";
+    const GROUP: &str = "aaaaaaaa-0000-4000-8000-0000000000a5";
     const AT: u64 = 1_793_264_005_000;
-    fn entry(seq: u64, project: Option<&str>) -> Entry {
+    fn entry(seq: u64, group: Option<&str>) -> Entry {
         Entry::new(
             seq,
             TASK,
             Kind::Task,
-            project,
+            group,
             EntryFrom {
                 sender: "member:dev-phone".into(),
                 session: None,
@@ -1347,11 +1347,11 @@ fn send_item_ops_through_the_binding() {
             Some("work_done") => vec![answer(status(Status::Completed))],
             _ => {
                 let after = data["after"].as_u64().unwrap();
-                let project = data["project_id"].as_str();
-                let page = Activity::new(vec![entry(after + 1, project)], after + 1, false);
+                let group = data["group_id"].as_str();
+                let page = Activity::new(vec![entry(after + 1, group)], after + 1, false);
                 let changed = ActivityChanged {
                     id: ANSWER.into(),
-                    entry: entry(after + 2, project),
+                    entry: entry(after + 2, group),
                 };
                 vec![
                     answer(ResultBody::Activity(page.unwrap())),
@@ -1446,7 +1446,7 @@ fn send_item_ops_through_the_binding() {
     }
     // The list, and the change the host sends after its answer.
     let out = conn
-        .send_activity_list(Some(PROJECT.into()), 41, 1_000)
+        .send_activity_list(Some(GROUP.into()), 41, 1_000)
         .unwrap();
     let events = exchange(out.frame);
     assert_eq!(events.len(), 2, "{events:?}");
@@ -1458,8 +1458,8 @@ fn send_item_ops_through_the_binding() {
     assert_eq!((page.entries.len(), page.next, page.more), (1, 42, false));
     let listed = &page.entries[0];
     assert_eq!(
-        (listed.seq, listed.id.as_str(), listed.project_id.as_deref()),
-        (42, TASK, Some(PROJECT))
+        (listed.seq, listed.id.as_str(), listed.group_id.as_deref()),
+        (42, TASK, Some(GROUP))
     );
     assert_eq!(
         listed.to,

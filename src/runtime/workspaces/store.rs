@@ -4,8 +4,8 @@
 //! ([`DirId`]) and spelled as first recorded, and both are checked on disk
 //! again at every use ([`WorkspaceStore::validated`]): an identity can
 //! change (a remount, a restore) or pass to another directory (a reused
-//! inode), so what a directory is (created by Atem or not, its project) is
-//! read from the directory ([`super::created`], [`super::project_key`]),
+//! inode), so what a directory is (created by Atem or not, its repo) is
+//! read from the directory ([`super::created`], [`super::repo_key`]),
 //! never from its record. A created workspace's record keeps what its
 //! content proves (a clone's names in Atem's store, or its marker's id,
 //! the record's own), and that content leads to its record first
@@ -24,7 +24,7 @@
 //! stops managing that directory.
 use anyhow::{Result, bail};
 use atem_client::session::workspace::{
-    RefName, WorkspaceKind, WorkspaceState, is_project_key, is_repo_key, is_workspace_id,
+    RefName, WorkspaceKind, WorkspaceState, is_repo_key, is_workspace_id, is_workspace_repo,
     reason_ok, ref_name_ok, rel_path_ok, root_ok,
 };
 use rusqlite::types::Value;
@@ -60,9 +60,9 @@ pub struct WorkspaceRow {
     /// The directory's identity when last checked.
     pub dir_id: DirId,
     pub kind: WorkspaceKind,
-    /// The project key when recorded (a launch reads the directory's own,
-    /// [`super::project_key`]).
-    pub project: String,
+    /// The repo key when recorded (a launch reads the directory's own,
+    /// [`super::repo_key`]).
+    pub repo_key: String,
     pub state: WorkspaceState,
     /// The ref a created Git workspace started from.
     pub git_ref: Option<RefName>,
@@ -170,7 +170,7 @@ CREATE TABLE IF NOT EXISTS workspaces (
     ino INTEGER NOT NULL,
     born INTEGER,
     kind TEXT NOT NULL CHECK (kind IN ('existing','created')),
-    project TEXT NOT NULL,
+    repo_key TEXT NOT NULL,
     state TEXT NOT NULL CHECK (state IN ('preparing','ready','failed','deleted')),
     ref_kind TEXT CHECK (ref_kind IN ('branch','tag')),
     ref_name TEXT,
@@ -260,7 +260,7 @@ impl WorkspaceDb {
     }
 }
 
-const COLUMNS: &str = "id, root, path, dev, ino, born, kind, project, state, ref_kind,
+const COLUMNS: &str = "id, root, path, dev, ino, born, kind, repo_key, state, ref_kind,
     ref_name, branch, repo, clone_bare, clone_worktree, created_by, created_at, last_used,
     reason, agent_config, start";
 const COLUMN_COUNT: usize = 21;
@@ -328,9 +328,9 @@ fn parse_row(v: &[Value]) -> Option<WorkspaceRow> {
         "created" => WorkspaceKind::Created,
         _ => return None,
     };
-    // Empty: first recorded with its project unread ([`UNREAD_PROJECT`]),
+    // Empty: first recorded with its repo unread ([`UNREAD_REPO`]),
     // never a key a reader could take.
-    let project = text(7).filter(|p| p.is_empty() || is_project_key(p))?;
+    let repo_key = text(7).filter(|p| p.is_empty() || is_workspace_repo(p))?;
     let state = match text(8)?.as_str() {
         "preparing" => WorkspaceState::Preparing,
         "ready" => WorkspaceState::Ready,
@@ -389,7 +389,7 @@ fn parse_row(v: &[Value]) -> Option<WorkspaceRow> {
         path,
         dir_id,
         kind,
-        project,
+        repo_key,
         state,
         git_ref,
         branch,
@@ -437,11 +437,11 @@ fn id_text(raw: &[Value]) -> String {
     }
 }
 
-/// The project a record gets when it is first made for a directory whose
-/// project couldn't be read (ruling R10): bookkeeping only, never shown or
+/// The repo a record gets when it is first made for a directory whose
+/// repo couldn't be read (ruling R10): bookkeeping only, never shown or
 /// compared (a list and a launch read the directory's own key), replaced
-/// by the first key read ([`WorkspaceStore::set_project`]).
-pub const UNREAD_PROJECT: &str = "";
+/// by the first key read ([`WorkspaceStore::set_repo_key`]).
+pub const UNREAD_REPO: &str = "";
 
 /// Why a record became `deleted` when its directory was found gone, or
 /// when it gave up a directory's identity it could no longer follow (its
@@ -978,7 +978,7 @@ impl<'a> WorkspaceStore<'a> {
         &self,
         roots: &Roots,
         at: &Resolved,
-        project: Option<&str>,
+        repo_key: Option<&str>,
         now: u64,
     ) -> Result<WorkspaceRow, StoreError> {
         if at.path().is_empty() {
@@ -1000,7 +1000,7 @@ impl<'a> WorkspaceStore<'a> {
                         path: at.path().to_string(),
                         dir_id: at.id(),
                         kind: WorkspaceKind::Existing,
-                        project: project.unwrap_or(UNREAD_PROJECT).to_string(),
+                        repo_key: repo_key.unwrap_or(UNREAD_REPO).to_string(),
                         state: WorkspaceState::Ready,
                         git_ref: None,
                         branch: None,
@@ -1246,22 +1246,22 @@ impl<'a> WorkspaceStore<'a> {
     }
 
     /// The live record holding `dir` (its device and inode, and its birth
-    /// time where both have one) takes `project`, its directory's project
+    /// time where both have one) takes `repo_key`, its directory's repo
     /// key as read now: a record's key is bookkeeping, never shown or
     /// compared (a lookup reads the directory's own); none when no record
-    /// holds it, or `project` isn't a project key.
-    pub fn set_project(&self, dir: DirId, project: &str) -> rusqlite::Result<()> {
-        if !is_project_key(project) {
+    /// holds it, or `repo_key` isn't one.
+    pub fn set_repo_key(&self, dir: DirId, repo_key: &str) -> rusqlite::Result<()> {
+        if !is_workspace_repo(repo_key) {
             return Ok(());
         }
         self.db.execute(
-            "UPDATE workspaces SET project=?3
-            WHERE dev=?1 AND ino=?2 AND state!='deleted' AND project!=?3
+            "UPDATE workspaces SET repo_key=?3
+            WHERE dev=?1 AND ino=?2 AND state!='deleted' AND repo_key!=?3
                 AND (born IS NULL OR ?4 IS NULL OR born=?4)",
             params![
                 dir.dev as i64,
                 dir.ino as i64,
-                project,
+                repo_key,
                 dir.born.map(|born| born as i64)
             ],
         )?;
@@ -1743,7 +1743,7 @@ impl<'a> WorkspaceStore<'a> {
                 row.dir_id.ino as i64,
                 row.dir_id.born.map(|b| b as i64),
                 kind_text(row.kind),
-                row.project,
+                row.repo_key,
                 state_text(row.state),
                 ref_kind,
                 ref_name,

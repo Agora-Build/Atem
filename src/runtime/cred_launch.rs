@@ -15,7 +15,7 @@
 use super::broker::BrokerSession;
 use super::worker_protocol::{CredentialKind, WireCredential};
 use crate::creds::read::{KeptRows, KeyFamily, KeyKind, LaunchRefusal};
-use crate::runtime::session_project::Place;
+use crate::runtime::session_group::Place;
 use crate::session::{Provider, SessionId};
 use atem_client::session::agent_options::Refusal;
 use std::collections::BTreeMap;
@@ -82,7 +82,7 @@ impl From<LaunchRefusal> for CredRefused {
 pub trait CredResolver: Send + Sync + 'static {
     /// The credential for a launch, or a session, of `provider`'s agent
     /// (Claude Code's Anthropic credential, Codex's OpenAI key), looked up
-    /// from `place` (its session, repo and project), reading again only the
+    /// from `place` (its session, repo and group), reading again only the
     /// rows whose manifest entry changed since `kept` kept them.
     fn resolve(
         &self,
@@ -340,7 +340,7 @@ pub fn refresh_pass(
 /// Every worker holding a credential drops it at once
 /// (`credential_refused`, unasked, with `refusal`), until a refresh resolves
 /// one again. The keys were locked (`cred_locked`: a refresh finds the cred
-/// agent locked until an unlock), or this host left a project
+/// agent locked until an unlock), or this host left a group
 /// (`cred_unavailable`: a refresh looks up again from where the session is
 /// then). How many were told.
 pub fn drop_all(sessions: &mut BTreeMap<SessionId, BrokerSession>, refusal: Refusal) -> usize {

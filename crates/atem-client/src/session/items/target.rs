@@ -1,6 +1,6 @@
 //! The `target` of a task or a message on a channel
 //! (designs/messages-and-tasks.md §4.2): the host triple with either one
-//! session named directly, or a project with an optional repo and session
+//! session named directly, or a group with an optional repo and session
 //! (an address the host resolves).
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -19,10 +19,10 @@ pub enum Aim {
         session_id: String,
         process_gen: String,
     },
-    /// An address: `project_id` (the project's id, a UUID v4) with the
+    /// An address: `group_id` (the group's id, a UUID v4) with the
     /// address's repo part and session part, each optional.
-    Project {
-        project_id: String,
+    Group {
+        group_id: String,
         repo: Option<String>,
         session: Option<String>,
     },
@@ -53,13 +53,13 @@ impl Target {
                     return Err("process_gen");
                 }
             }
-            Aim::Project {
-                project_id,
+            Aim::Group {
+                group_id,
                 repo,
                 session,
             } => {
-                if !is_uuid_v4(project_id) {
-                    return Err("project_id");
+                if !is_uuid_v4(group_id) {
+                    return Err("group_id");
                 }
                 if repo.as_deref().is_some_and(|r| !repo_part_ok(r)) {
                     return Err("repo");
@@ -94,12 +94,12 @@ impl Target {
                 o["session_id"] = json!(session_id);
                 o["process_gen"] = json!(process_gen);
             }
-            Aim::Project {
-                project_id,
+            Aim::Group {
+                group_id,
                 repo,
                 session,
             } => {
-                o["project_id"] = json!(project_id);
+                o["group_id"] = json!(group_id);
                 if let Some(repo) = repo {
                     o["repo"] = json!(repo);
                 }
@@ -125,7 +125,7 @@ impl Target {
         } else {
             object(
                 value,
-                &[TRIPLE.as_slice(), &["project_id"]].concat(),
+                &[TRIPLE.as_slice(), &["group_id"]].concat(),
                 &["repo", "session"],
             )?
         };
@@ -145,8 +145,8 @@ impl Target {
                 process_gen: text(o, "process_gen")?.to_owned(),
             }
         } else {
-            Aim::Project {
-                project_id: text(o, "project_id")?.to_owned(),
+            Aim::Group {
+                group_id: text(o, "group_id")?.to_owned(),
                 repo: part("repo")?,
                 session: part("session")?,
             }

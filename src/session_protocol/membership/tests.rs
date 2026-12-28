@@ -1540,7 +1540,7 @@ fn mac_keys() -> (atem_client::SoftwareKeys, atem_client::KeyId) {
 /// list (host-a at trust generation 1, its `host_key` the vectors' seed),
 /// each after the one before it.
 fn new_actions() -> Vec<atem_client::membership::Action> {
-    r9log::project_actions(
+    r9log::group_actions(
         "acct-test-1",
         &vectors().hash("E1"),
         "host-a",
@@ -1573,7 +1573,7 @@ fn signed_on(
 }
 
 /// II.3.1 "Crash safety: effects belong to R9.3's step 4": a host principal
-/// has no attachments, so the project entries and `host_enc_key` fence
+/// has no attachments, so the group entries and `host_enc_key` fence
 /// nothing; the host-work
 /// effects (cancellations, interrupt intents) come in step 4 with
 /// host-work's own applied device-list seq. Alone or after a removal (whose
@@ -1639,7 +1639,7 @@ fn carriage_with_new_actions_commits_without_fences() {
         // the evaluation, in order, and none is a fence.
         let eval = result.evaluation.as_ref().unwrap();
         assert_eq!(eval.stop, None, "{case}");
-        let demo = r9log::project_id("demo");
+        let demo = r9log::group_id("demo");
         let effects: Vec<&Change> = eval
             .effects
             .iter()
@@ -1652,14 +1652,14 @@ fn carriage_with_new_actions_commits_without_fences() {
                 &Change::HostKeyChanged {
                     host_id: "host-b".into()
                 },
-                &Change::ProjectSet {
-                    project_id: demo.clone()
+                &Change::GroupSet {
+                    group_id: demo.clone()
                 },
-                &Change::ProjectSet {
-                    project_id: demo.clone()
+                &Change::GroupSet {
+                    group_id: demo.clone()
                 },
-                &Change::ProjectRemoved {
-                    project_id: demo.clone()
+                &Change::GroupRemoved {
+                    group_id: demo.clone()
                 },
                 &Change::HostEncKeySet {
                     host_id: "host-a".into(),
@@ -1672,8 +1672,8 @@ fn carriage_with_new_actions_commits_without_fences() {
 }
 
 /// Every new entry counts as an entry (the head's `seq`, against the limit
-/// of 1,024); only `add_host` moves the hosts, and a `project_set`, a
-/// `project_remove` or a `host_enc_key` adds no host and no member.
+/// of 1,024); only `add_host` moves the hosts, and a `group_set`, a
+/// `group_remove` or a `host_enc_key` adds no host and no member.
 #[test]
 fn capacity_counts_new_entries() {
     let rig = Rig::new();
@@ -1717,12 +1717,12 @@ fn capacity_counts_new_entries() {
 
 // ── Deferrals and host-work's start view (step 4, Task 19) ──
 
-// ── The hold at an unknown action (designs/projects.md §8) ──
+// ── The hold at an unknown action (designs/groups.md §8) ──
 
 fn archive_at(seq: u64) -> UnknownAction {
     UnknownAction {
         seq,
-        action: "project_archive".into(),
+        action: "group_archive".into(),
     }
 }
 
@@ -1766,7 +1766,7 @@ fn an_unknown_action_holds_the_host_across_restarts() {
     );
     // `atem status`: where it is held, and what to do.
     const HELD: &str =
-        "held at entry 7 (action `project_archive`, which this build doesn't know); update Atem";
+        "held at entry 7 (action `group_archive`, which this build doesn't know); update Atem";
     let status =
         crate::runtime::host_bridge::device_list_status_of(Some(&host), None, 0, &t0()).unwrap();
     assert_eq!(status.state, "update");
@@ -1777,7 +1777,7 @@ fn an_unknown_action_holds_the_host_across_restarts() {
     assert_eq!(
         status.authorization.as_deref(),
         Some(
-            "not authorized (the device list is held at entry 7, action `project_archive`, which this build doesn't know: update Atem; nothing is served until then)"
+            "not authorized (the device list is held at entry 7, action `group_archive`, which this build doesn't know: update Atem; nothing is served until then)"
         )
     );
     // The same from the files, with no runtime running.
@@ -1822,7 +1822,7 @@ fn the_entries_before_an_unknown_action_commit_and_the_rest_is_kept() {
     assert_eq!(rig.disk_head(), v.head("P8_set"));
     assert_eq!(host.applied().head, v.head("P8_set"));
     assert_eq!(host.needs_update(), Some(&archive_at(9)));
-    assert_eq!(host.list_state().membership.projects().count(), 1);
+    assert_eq!(host.list_state().membership.groups().count(), 1);
     assert_eq!(
         kept_on_disk(&rig),
         Some((archive_at(9), vec![v.wire("U9_hold").clone()]))
@@ -1897,10 +1897,10 @@ fn a_build_that_knows_the_action_reads_on_from_the_kept_entries() {
 #[test]
 fn a_hold_that_doesnt_read_refuses_the_file() {
     for hold in [
-        json!({"seq": 7, "action": "project_archive", "entries": []}),
-        json!({"seq": 7, "action": "project_archive"}),
+        json!({"seq": 7, "action": "group_archive", "entries": []}),
+        json!({"seq": 7, "action": "group_archive"}),
         json!({"seq": 7, "entries": [{}]}),
-        json!("project_archive"),
+        json!("group_archive"),
     ] {
         let rig = Rig::new();
         rig.pin(&LOG6);

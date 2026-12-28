@@ -18,8 +18,8 @@
 //!   task carrying it, its prompt framed as another host's result), only
 //!   while that session runs (the same process), within 24 h of its receipt,
 //!   and while its sender is still a host this one takes work from (not
-//!   removed, a live project with `messaging` holding both:
-//!   designs/projects.md §6).
+//!   removed, a live group with `messaging` holding both:
+//!   designs/groups.md §6).
 //!   Otherwise it is kept as data, for `atem message status`. A delivery
 //!   that still waits is looked at again each pass: one whose sender no
 //!   longer qualifies is cancelled and its answer kept.
@@ -54,10 +54,10 @@ enum Check {
 }
 
 /// Whether `list` still lets `d`'s sender reach this host `me`
-/// (designs/projects.md §6): a current host at the `add_host` generation and
+/// (designs/groups.md §6): a current host at the `add_host` generation and
 /// membership epoch its answer was accepted under (review M1: verified
 /// again, or removed and added again, the key it came under is gone), in one
-/// live project whose `messaging` is `true` with this host.
+/// live group whose `messaging` is `true` with this host.
 fn still_sends(list: &Membership, me: &str, d: &Delivering) -> bool {
     let host_id = d.host_id.as_str();
     list.host(host_id)

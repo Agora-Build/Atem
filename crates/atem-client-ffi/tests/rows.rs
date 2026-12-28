@@ -44,7 +44,7 @@ fn scope(v: &Value) -> RowScopeData {
     RowScopeData {
         scope: s(&v["scope"]),
         host: s(&v["host"]),
-        project: s(&v["project"]),
+        group: s(&v["group"]),
         repo: s(&v["repo"]),
     }
 }
@@ -90,7 +90,7 @@ fn scopes_are_built_and_read() {
         let built = match &*want.scope {
             "global" => row_scope_global(),
             "host" => row_scope_host(want.host.clone()).unwrap(),
-            "project" => row_scope_project(want.project.clone()).unwrap(),
+            "group" => row_scope_group(want.group.clone()).unwrap(),
             _ => row_scope_repo(kid.clone(), key.clone(), s(&c["repo_key"])).unwrap(),
         };
         assert_eq!(built, want, "{}", c["name"]);

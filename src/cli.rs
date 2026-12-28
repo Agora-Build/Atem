@@ -109,7 +109,7 @@ pub enum Commands {
         #[command(subcommand)]
         agent_command: AgentCommands,
     },
-    /// Send messages and tasks to agents by address: PROJECT[/HOST[/REPO[/SESSION]]]
+    /// Send messages and tasks to agents by address: GROUP[/HOST[/REPO[/SESSION]]]
     Message {
         #[command(subcommand)]
         command: MessageCommands,
@@ -264,10 +264,10 @@ pub enum AgentCommands {
     /// Start the original interactive CLI as a runtime session and open it
     /// here; detaching (prefix, then h) leaves it running
     Launch {
-        /// The project the session belongs to, by address (e.g. truck-genie),
+        /// The group the session belongs to, by address (e.g. truck-genie),
         /// when its workspace is in several; before the agent type
         #[arg(long, value_name = "ADDRESS")]
-        project: Option<String>,
+        group: Option<String>,
         /// Agent type to launch (claude, claude-code or codex)
         #[arg(default_value = "claude-code")]
         agent_type: String,
@@ -300,7 +300,7 @@ pub enum MessageCommands {
         /// Send a task: it goes to one agent, and its answer comes back
         #[arg(long)]
         task: bool,
-        /// PROJECT[/HOST[/REPO[/SESSION]]], as `atem message directory` lists them, or `astation`: the people in Astation
+        /// GROUP[/HOST[/REPO[/SESSION]]], as `atem message directory` lists them, or `astation`: the people in Astation
         #[arg(long, value_name = "ADDRESS")]
         to: String,
         /// A fact to send with it, by its id (repeatable)
@@ -333,7 +333,7 @@ pub enum MessageCommands {
     Resume { id: String },
     /// Complete a task that is paused with its turn over as it stands, with the agent's reply if it made one
     Done { id: String },
-    /// Show this host's projects with their hosts and repos, and the agents on this host
+    /// Show this host's groups with their hosts and repos, and the agents on this host
     Directory,
 }
 
@@ -563,7 +563,7 @@ pub enum CredCommands {
         #[arg(long)]
         why: String,
     },
-    /// Set what a service alone means: for the session, else the project here, else this host
+    /// Set what a service alone means: for the session, else the group here, else this host
     Default {
         /// `Service:name` sets it; `Service` alone shows the choices
         name: String,
@@ -581,15 +581,15 @@ pub enum CredCommands {
 /// (designs/memory-and-vault-scopes.md "Adding").
 #[derive(clap::Args, Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScopeArgs {
-    /// The repo or the project it runs in, this host, or every host
-    #[arg(long, value_parser = ["repo", "project", "host", "global"])]
+    /// The repo or the group it runs in, this host, or every host
+    #[arg(long, value_parser = ["repo", "group", "host", "global"])]
     pub scope: Option<String>,
     /// The repo of this Git remote
     #[arg(long, value_name = "REMOTE", conflicts_with = "scope")]
     pub repo: Option<String>,
-    /// The project with this address (this host must be in it)
+    /// The group with this address (this host must be in it)
     #[arg(long, value_name = "ADDRESS", conflicts_with_all = ["scope", "repo"])]
-    pub project: Option<String>,
+    pub group: Option<String>,
 }
 
 impl ScopeArgs {
@@ -600,16 +600,16 @@ impl ScopeArgs {
 }
 
 /// Where `atem cred get` and `list` look, outside any session: by default
-/// in the scopes of the current folder's repo and project, this host's, then
+/// in the scopes of the current folder's repo and group, this host's, then
 /// every host's.
 #[derive(clap::Args, Debug)]
 pub struct CredScopes {
     /// Look from this repo (a remote or host/owner/repo) instead of the current one
     #[arg(long, value_name = "REMOTE", conflicts_with = "global")]
     repo: Option<String>,
-    /// Look from this project (its address) instead of the folder's
+    /// Look from this group (its address) instead of the folder's
     #[arg(long, value_name = "ADDRESS", conflicts_with = "global")]
-    project: Option<String>,
+    group: Option<String>,
     /// Look only among the credentials of every host
     #[arg(long)]
     global: bool,
@@ -617,14 +617,14 @@ pub struct CredScopes {
 
 impl From<CredScopes> for crate::creds::place::Told {
     fn from(scopes: CredScopes) -> Self {
-        let CredScopes { repo, project, global } = scopes;
-        Self { repo, project, global }
+        let CredScopes { repo, group, global } = scopes;
+        Self { repo, group, global }
     }
 }
 
 #[derive(clap::Subcommand, Debug)]
 pub enum VaultCommands {
-    /// Create a vault (default scope: the project it runs in, else this host)
+    /// Create a vault (default scope: the group it runs in, else this host)
     New {
         /// Human/agent description of the vault
         #[arg(long)]
@@ -670,7 +670,7 @@ pub enum VaultCommands {
 
 #[derive(clap::Subcommand, Debug)]
 pub enum MemoryCommands {
-    /// Add a memory, a short, durable fact (default scope: the project it runs in, else this host)
+    /// Add a memory, a short, durable fact (default scope: the group it runs in, else this host)
     Add {
         /// The fact to remember
         content: String,
@@ -694,7 +694,7 @@ pub enum MemoryCommands {
         #[command(flatten)]
         scope: ScopeArgs,
         /// Every memory this host has, whatever its scope
-        #[arg(long, conflicts_with_all = ["scope", "repo", "project"])]
+        #[arg(long, conflicts_with_all = ["scope", "repo", "group"])]
         all: bool,
         /// Include outdated facts and show replacement chains, oldest first
         /// (with an id: just the chain containing it)
@@ -751,7 +751,7 @@ pub enum MemoryCommands {
 #[derive(clap::Subcommand, Debug)]
 pub enum SkillCommands {
     /// Add (or update) a skill from a directory containing SKILL.md (default
-    /// scope: that of the skill Atem installed there, else the project it runs in, else this host)
+    /// scope: that of the skill Atem installed there, else the group it runs in, else this host)
     Add {
         dir: String,
         #[command(flatten)]
@@ -762,7 +762,7 @@ pub enum SkillCommands {
     },
     /// List skills
     List,
-    /// Remove a skill everywhere (default scope: the project it runs in, else this host)
+    /// Remove a skill everywhere (default scope: the group it runs in, else this host)
     Rm {
         name: String,
         #[command(flatten)]
@@ -780,13 +780,13 @@ pub enum SkillCommands {
         #[arg(short, long, requires = "purge")]
         yes: bool,
     },
-    /// Every version of a skill, newest first (asks the relay; default scope: the project it runs in, else this host)
+    /// Every version of a skill, newest first (asks the relay; default scope: the group it runs in, else this host)
     History {
         name: String,
         #[command(flatten)]
         scope: ScopeArgs,
     },
-    /// Re-push an old version's files as a new version (history is kept; default scope: the project it runs in, else this host)
+    /// Re-push an old version's files as a new version (history is kept; default scope: the group it runs in, else this host)
     Restore {
         name: String,
         #[arg(long)]
@@ -1049,10 +1049,10 @@ pub async fn handle_cli_command(command: Commands) -> Result<()> {
         Commands::Message { command } => crate::runtime::commands::message(command).await,
         Commands::Agent { agent_command } => match agent_command {
             AgentCommands::Launch {
-                project,
+                group,
                 agent_type,
                 agent_args,
-            } => crate::runtime::commands::launch(&agent_type, agent_args, project).await,
+            } => crate::runtime::commands::launch(&agent_type, agent_args, group).await,
             AgentCommands::Attach { session_id } => {
                 crate::runtime::commands::attach(&session_id).await
             }
@@ -1787,27 +1787,27 @@ mod tests {
         }
     }
 
-    /// `--project` is Atem's before the agent type; after it, the agent's.
+    /// `--group` is Atem's before the agent type; after it, the agent's.
     #[test]
-    fn cli_agent_launch_takes_a_project_before_the_agent_type() {
+    fn cli_agent_launch_takes_a_group_before_the_agent_type() {
         let launch = |args: &[&str]| {
             let args = ["atem", "agent", "launch"].iter().chain(args);
             match Cli::try_parse_from(args).unwrap().command {
                 Some(Commands::Agent {
-                    agent_command: AgentCommands::Launch { project, agent_type, agent_args },
-                }) => (project, agent_type, agent_args),
+                    agent_command: AgentCommands::Launch { group, agent_type, agent_args },
+                }) => (group, agent_type, agent_args),
                 _ => panic!("expected agent launch"),
             }
         };
         let web = Some("truck-genie".to_string());
-        assert_eq!(launch(&["--project", "truck-genie"]), (web.clone(), "claude-code".into(), vec![]));
+        assert_eq!(launch(&["--group", "truck-genie"]), (web.clone(), "claude-code".into(), vec![]));
         assert_eq!(
-            launch(&["--project", "truck-genie", "codex", "--profile", "oss"]),
+            launch(&["--group", "truck-genie", "codex", "--profile", "oss"]),
             (web, "codex".into(), vec!["--profile".into(), "oss".into()])
         );
         assert_eq!(
-            launch(&["codex", "--", "--project", "x"]),
-            (None, "codex".into(), vec!["--project".into(), "x".into()])
+            launch(&["codex", "--", "--group", "x"]),
+            (None, "codex".into(), vec!["--group".into(), "x".into()])
         );
     }
 
@@ -1891,9 +1891,9 @@ mod tests {
             &["atem", "serv", "diagrams"],
             &["atem", "login"],
             &["atem", "logout"],
-            &["atem", "project", "list"],
+            &["atem", "group", "list"],
             &["atem", "config", "clear"],
-            &["atem", "cred", "projects"],
+            &["atem", "cred", "groups"],
         ] {
             let err = match Cli::try_parse_from(args) {
                 Ok(_) => panic!("{args:?} should be rejected"),
@@ -2277,7 +2277,7 @@ mod tests {
             }
         };
         assert!(new(&[]).is_none());
-        assert_eq!(new(&["--project", "atem-dev"]).project.as_deref(), Some("atem-dev"));
+        assert_eq!(new(&["--group", "atem-dev"]).group.as_deref(), Some("atem-dev"));
     }
 
     #[test]
@@ -2817,7 +2817,7 @@ mod tests {
             assert!(send(bad).is_err(), "{bad:?}");
         }
         let Err(help) = send(&["--help"]) else { panic!("help") };
-        assert!(help.to_string().contains("PROJECT[/HOST[/REPO[/SESSION]]]"), "{help}");
+        assert!(help.to_string().contains("GROUP[/HOST[/REPO[/SESSION]]]"), "{help}");
     }
 
     #[test]

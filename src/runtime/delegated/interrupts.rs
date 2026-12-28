@@ -127,7 +127,7 @@ pub(super) enum Interrupt {
 /// the error its channel answers, and whether it can clear on its own. A
 /// fault is no verdict: a store that can't be read (a `busy` with nothing
 /// more to say), a caller rule that can't be decided yet, a device list not
-/// serving, a rollback task's session whose project isn't read yet (after a
+/// serving, a rollback task's session whose group isn't read yet (after a
 /// restart). A channel answers either the same way; a native's mailbox
 /// `interrupt` waits on a fault and is tried again, and only a verdict
 /// refuses it (designs/offline-tasks.md §3.5; row 6 review, M1).
@@ -373,8 +373,8 @@ impl HostBridge {
     /// sender holding `interrupt` with current authority or the owner
     /// ([`interrupter`]): anything else is `forbidden` (a task the host doesn't
     /// have, `local`), or `busy` while the rule can't be decided yet (a service
-    /// while the control state doesn't read, ruling T32b; a `projects`
-    /// comparison not made yet, its launch project registered first, ruling
+    /// while the control state doesn't read, ruling T32b; a `groups`
+    /// comparison not made yet, its launch group registered first, ruling
     /// T20c), as for the task's other requests.
     ///
     /// When the task's current attempt runs the session's current turn
@@ -481,7 +481,7 @@ impl HostBridge {
     }
 
     /// `work_interrupt`'s checks of `a`'s request about the task `r` (its
-    /// launch project already kept, `keep_task_project`), with `rollback` asked
+    /// launch group already kept, `keep_task_group`), with `rollback` asked
     /// of `host` (the request's), each as [`HostBridge::work_interrupt`] makes
     /// them, before anything is written: the rule (`interrupter`'s code, `busy`
     /// while it can't be decided yet, ruling T32b), a rollback of a rollback
@@ -556,12 +556,12 @@ impl HostBridge {
                 }
                 // Refused, it is the rollback's (`rollback task refused:
                 // <why>`); a fault of the check (a store that can't be
-                // read), or its session's project not read yet, can clear.
+                // read), or its session's group not read yet, can clear.
                 let record = self
                     .rollback_task(a, &r, rb, digest, wall, cx.sessions)
                     .map_err(|e| PlanRefused {
                         transient: (e.code == "busy" && e.detail.is_none())
-                            || self.project_unread(&r, cx.sessions),
+                            || self.group_unread(&r, cx.sessions),
                         error: rollback_refused(e),
                     })?;
                 // Room for it, before anything acts.
@@ -609,9 +609,9 @@ impl HostBridge {
     }
 
     /// Whether `r`'s session runs at its process generation with its
-    /// launch project not read yet (after a restart, its worker record not
+    /// launch group not read yet (after a restart, its worker record not
     /// read): a task to it can't be checked now, but will be.
-    pub(super) fn project_unread(
+    pub(super) fn group_unread(
         &self,
         r: &WorkRecord,
         sessions: &BTreeMap<SessionId, BrokerSession>,

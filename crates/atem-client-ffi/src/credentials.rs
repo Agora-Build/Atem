@@ -3,7 +3,7 @@
 //! definition of the formats Astation's Mac and phones write with and a
 //! host reads with.
 //!
-//! - **Scopes and references**: `CredScope` (`global`, a host, a project,
+//! - **Scopes and references**: `CredScope` (`global`, a host, a group,
 //!   a repo), `cred_read_order` (the order a lookup takes them in),
 //!   `cred_scope_hmac` and `cred_name_hmac` under the index key;
 //!   `cred_reference` (a named value, a connection `Service:name`, or the
@@ -79,7 +79,7 @@ use atem_client::credentials::commit::{
 };
 use atem_client::credentials::floor::Floor;
 use atem_client::credentials::grant::{self, GrantFor};
-use atem_client::credentials::holders::{self, ListView, LiveProject};
+use atem_client::credentials::holders::{self, ListView, LiveGroup};
 use atem_client::credentials::list::{DefaultFor, Entry, NamesList};
 use atem_client::credentials::names::{RefKind, Reference};
 use atem_client::credentials::read::{self, ManifestPin, ReadInput, Signed};
@@ -211,14 +211,14 @@ cred_unit_enum! {
     pub enum CredScopeKind {
         Global,
         Host,
-        Project,
+        Group,
         Repo,
     }
 }
 
 cred_record! {
     /// A scope: `global` (no `id`), a host's (`id` its `host_id`), a
-    /// project's (`id` its `project_id`, a lowercase UUID v4) or a repo's
+    /// group's (`id` its `group_id`, a lowercase UUID v4) or a repo's
     /// (`id` its repo key by the core's `is_repo_key`, never a `local:`
     /// one).
     pub struct CredScope {
@@ -276,12 +276,12 @@ cred_record! {
 }
 
 cred_record! {
-    /// The default credential of a service: in one project, or (no
-    /// `project_id`) everywhere.
+    /// The default credential of a service: in one group, or (no
+    /// `group_id`) everywhere.
     pub struct CredListDefault {
         pub service: String,
         pub reference: String,
-        pub project_id: Option<String>,
+        pub group_id: Option<String>,
     }
 }
 
@@ -323,11 +323,11 @@ impl std::fmt::Debug for CredContent {
 
 cred_record! {
     /// What a service alone means by the list of names: its default in the
-    /// asked project, its default everywhere, the service's credentials in
+    /// asked group, its default everywhere, the service's credentials in
     /// the list (each reference once, in the list's order), and `only`,
     /// its one credential when it has exactly one.
     pub struct CredServiceAlone {
-        pub project_default: Option<String>,
+        pub group_default: Option<String>,
         pub default_everywhere: Option<String>,
         pub credentials: Vec<String>,
         pub only: Option<String>,
@@ -482,10 +482,10 @@ cred_record! {
 }
 
 cred_record! {
-    /// A live project of the device list: its hosts and the repo keys it
-    /// holds (`ProjectReposData.repos`, not its `labels`).
-    pub struct CredLiveProject {
-        pub project_id: String,
+    /// A live group of the device list: its hosts and the repo keys it
+    /// holds (`GroupReposData.repos`, not its `labels`).
+    pub struct CredLiveGroup {
+        pub group_id: String,
         pub hosts: Vec<String>,
         pub repos: Vec<String>,
     }
@@ -493,10 +493,10 @@ cred_record! {
 
 cred_record! {
     /// The device list's part that decides who holds which key: its
-    /// current hosts and its live projects.
+    /// current hosts and its live groups.
     pub struct CredListView {
         pub hosts: Vec<String>,
-        pub projects: Vec<CredLiveProject>,
+        pub groups: Vec<CredLiveGroup>,
     }
 }
 
@@ -1035,7 +1035,7 @@ fn scope_of(scope: &CredScope) -> Result<Scope> {
     let kind = match scope.kind {
         CredScopeKind::Global => "global",
         CredScopeKind::Host => "host",
-        CredScopeKind::Project => "project",
+        CredScopeKind::Group => "group",
         CredScopeKind::Repo => "repo",
     };
     Ok(Scope::of(kind, scope.id.as_deref())?)
@@ -1046,7 +1046,7 @@ fn scope_info(scope: &Scope) -> CredScope {
         kind: match scope {
             Scope::Global => CredScopeKind::Global,
             Scope::Host(_) => CredScopeKind::Host,
-            Scope::Project(_) => CredScopeKind::Project,
+            Scope::Group(_) => CredScopeKind::Group,
             Scope::Repo(_) => CredScopeKind::Repo,
         },
         id: scope.id().map(str::to_owned),
@@ -1077,7 +1077,7 @@ fn list_of(list: &CredNamesList) -> Result<NamesList> {
             Ok(DefaultFor::new(
                 &d.service,
                 Reference::parse(&d.reference)?,
-                d.project_id.as_deref(),
+                d.group_id.as_deref(),
             )?)
         })
         .collect::<Result<Vec<_>>>()?;
@@ -1102,7 +1102,7 @@ fn list_info(list: &NamesList) -> CredNamesList {
             .map(|d| CredListDefault {
                 service: d.service().to_owned(),
                 reference: d.reference().as_str().to_owned(),
-                project_id: d.project_id().map(str::to_owned),
+                group_id: d.group_id().map(str::to_owned),
             })
             .collect(),
     }
@@ -1258,16 +1258,16 @@ fn key_to_grant_of(grant: &CredKeyToGrant) -> Result<KeyToGrant> {
 }
 
 fn view_of(view: &CredListView) -> Result<ListView> {
-    let projects: Vec<LiveProject> = view
-        .projects
+    let groups: Vec<LiveGroup> = view
+        .groups
         .iter()
-        .map(|p| LiveProject {
-            project_id: p.project_id.clone(),
+        .map(|p| LiveGroup {
+            group_id: p.group_id.clone(),
             hosts: p.hosts.clone(),
             repos: p.repos.clone(),
         })
         .collect();
-    Ok(ListView::new(&view.hosts, &projects)?)
+    Ok(ListView::new(&view.hosts, &groups)?)
 }
 
 // ----------------------------------------------------------- derivations
@@ -1300,27 +1300,23 @@ pub fn cred_reference(reference: String) -> Result<CredReference> {
     })
 }
 
-/// The scopes a lookup takes, in order: the repo's, the project's, the
+/// The scopes a lookup takes, in order: the repo's, the group's, the
 /// host's, then global, each present only when the caller has it (a
 /// `local:` repo key is no repo). `Credential{malformed}` for an id
 /// outside its scope's rule.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn cred_read_order(
     repo_key: Option<String>,
-    project_id: Option<String>,
+    group_id: Option<String>,
     host_id: Option<String>,
 ) -> Result<Vec<CredScope>> {
-    let order = Scope::read_order(
-        repo_key.as_deref(),
-        project_id.as_deref(),
-        host_id.as_deref(),
-    )?;
+    let order = Scope::read_order(repo_key.as_deref(), group_id.as_deref(), host_id.as_deref())?;
     Ok(order.iter().map(scope_info).collect())
 }
 
 /// `scope_hmac` of `scope` under the 32-byte index key
 /// (`Credential{malformed}` for a scope outside its rule: a `global` with
-/// an id, another without one, a host id outside the id rule, a project id
+/// an id, another without one, a host id outside the id rule, a group id
 /// that isn't a lowercase UUID v4, a repo's id that isn't a repo key).
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn cred_scope_hmac(index_key: Vec<u8>, scope: CredScope) -> Result<String> {
@@ -1540,20 +1536,20 @@ pub fn cred_names_has_name(list: CredNamesList, word: String) -> Result<bool> {
     Ok(list_of(&list)?.has_name(&word))
 }
 
-/// What `service` alone means by `list`, for a session of `project_id`
-/// (none: a session in no project): its default in that project, its
+/// What `service` alone means by `list`, for a session of `group_id`
+/// (none: a session in no group): its default in that group, its
 /// default everywhere, and the service's credentials.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn cred_names_service_alone(
     list: CredNamesList,
     service: String,
-    project_id: Option<String>,
+    group_id: Option<String>,
 ) -> Result<CredServiceAlone> {
     let list = list_of(&list)?;
-    let alone = list.service_alone(&service, project_id.as_deref());
+    let alone = list.service_alone(&service, group_id.as_deref());
     let text = |reference: &Reference| reference.as_str().to_owned();
     Ok(CredServiceAlone {
-        project_default: alone.project_default.map(text),
+        group_default: alone.group_default.map(text),
         default_everywhere: alone.default.map(text),
         credentials: alone.credentials.iter().copied().map(text).collect(),
         only: alone.only().map(text),
@@ -2507,10 +2503,10 @@ pub fn cred_grant_request_with_ikm(
 
 /// The grants a device list calls for: for each current host of `view`,
 /// the scopes among `scopes` (the scopes the directory holds) whose key it
-/// holds: `global`, its own, its projects' and the repos its projects
+/// holds: `global`, its own, its groups' and the repos its groups
 /// hold. Every host listed also holds the index key.
 /// `Credential{malformed}` for a view outside its rules (a host or a
-/// project there twice, a project's host that isn't a current host).
+/// group there twice, a group's host that isn't a current host).
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn cred_keys_called_for(
     view: CredListView,
@@ -2528,8 +2524,8 @@ pub fn cred_keys_called_for(
 
 /// What one entry of the device list calls for among `scopes` (the scopes
 /// the directory holds): the scopes that get a new key because a host that
-/// held it no longer does (it left a project, the project or a repo left
-/// it, or it left the list), the scopes deleted (a removed project's, a
+/// held it no longer does (it left a group, the group or a repo left
+/// it, or it left the list), the scopes deleted (a removed group's, a
 /// removed host's own), and whether the index key is rotated (a host left
 /// the list).
 ///

@@ -274,11 +274,11 @@ pub fn is_repo_key(repo: &str) -> bool {
     repo.len() <= MAX_ROOT_PATH_BYTES && crate::repo::is_repo_key(repo)
 }
 
-/// A project key as the host reports it (a remote's, or `local:<folder
+/// A repo key as the host reports it (a remote's, or `local:<folder
 /// name>`, case kept): 1 to [`MAX_ROOT_PATH_BYTES`] bytes, no control
 /// character.
-pub fn is_project_key(project: &str) -> bool {
-    (1..=MAX_ROOT_PATH_BYTES).contains(&project.len()) && !project.chars().any(char::is_control)
+pub fn is_workspace_repo(repo: &str) -> bool {
+    (1..=MAX_ROOT_PATH_BYTES).contains(&repo.len()) && !repo.chars().any(char::is_control)
 }
 
 /// `create.name`: 1 to [`MAX_NAME_BYTES`] bytes of `[A-Za-z0-9._-]`, not
@@ -355,7 +355,7 @@ pub struct WorkspaceInfo {
     /// Relative to `root`, never `""`: a root is never a workspace.
     pub path: String,
     pub kind: WorkspaceKind,
-    pub project: String,
+    pub repo: String,
     pub state: WorkspaceState,
     /// The ref a created Git workspace started from.
     #[serde(
@@ -407,7 +407,7 @@ impl WorkspaceInfo {
         is_workspace_id(&self.id)
             && root_ok(&self.root)
             && rel_path_ok(&self.path, false)
-            && is_project_key(&self.project)
+            && is_workspace_repo(&self.repo)
             && self
                 .git_ref
                 .as_ref()
@@ -485,13 +485,13 @@ pub struct BrowseEntry {
     pub name: String,
     /// A Git checkout.
     pub git: bool,
-    /// Its project key, exactly when it is a Git checkout.
+    /// Its repo key, exactly when it is a Git checkout.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "present"
     )]
-    pub project: Option<String>,
+    pub repo: Option<String>,
     /// The workspace it is, if the host knows it.
     #[serde(
         default,
@@ -516,12 +516,12 @@ pub fn browse_name_ok(name: &str) -> bool {
 }
 
 impl BrowseEntry {
-    /// Its name ([`browse_name_ok`]), a project key exactly when it is a
+    /// Its name ([`browse_name_ok`]), a repo key exactly when it is a
     /// Git checkout, and a workspace id of its form.
     pub fn valid(&self) -> bool {
         browse_name_ok(&self.name)
-            && self.project.is_some() == self.git
-            && self.project.as_deref().is_none_or(is_project_key)
+            && self.repo.is_some() == self.git
+            && self.repo.as_deref().is_none_or(is_workspace_repo)
             && self.workspace_id.as_deref().is_none_or(is_workspace_id)
     }
 }
@@ -998,7 +998,7 @@ mod tests {
             root: "~/Dev".into(),
             path: "atem".into(),
             kind: WorkspaceKind::Created,
-            project: "github.com/agora-build/atem".into(),
+            repo: "github.com/agora-build/atem".into(),
             state: WorkspaceState::Ready,
             git_ref: Some(RefName::Branch("main".into())),
             branch: Some("fix/login".into()),
@@ -1019,7 +1019,7 @@ mod tests {
         assert_eq!(wire["state"], "ready");
         let existing = WorkspaceInfo {
             kind: WorkspaceKind::Existing,
-            project: "local:notes".into(),
+            repo: "local:notes".into(),
             git_ref: None,
             branch: None,
             sessions: vec![],
@@ -1058,7 +1058,7 @@ mod tests {
             ("a path", |w| w.path = "../x".into()),
             ("a . component", |w| w.path = "a/.".into()),
             ("a control character", |w| w.path = "a\nb".into()),
-            ("a project", |w| w.project = String::new()),
+            ("a repo", |w| w.repo = String::new()),
             ("a ref on an existing one", |w| {
                 w.kind = WorkspaceKind::Existing
             }),
@@ -1220,7 +1220,7 @@ mod tests {
         BrowseEntry {
             name: name.into(),
             git: false,
-            project: None,
+            repo: None,
             workspace_id: None,
             in_use: false,
         }
@@ -1230,7 +1230,7 @@ mod tests {
     fn browse_entries_are_bounded_sorted_and_visible() {
         let git = BrowseEntry {
             git: true,
-            project: Some("github.com/agora-build/atem".into()),
+            repo: Some("github.com/agora-build/atem".into()),
             workspace_id: Some(WS.into()),
             in_use: true,
             ..entry("atem")
@@ -1260,11 +1260,11 @@ mod tests {
         assert!(!entry(&"a".repeat(256)).valid());
         assert!(
             !BrowseEntry {
-                project: None,
+                repo: None,
                 ..git.clone()
             }
             .valid(),
-            "a Git checkout names its project"
+            "a Git checkout names its repo"
         );
         assert!(
             !BrowseEntry {
@@ -1272,7 +1272,7 @@ mod tests {
                 ..git.clone()
             }
             .valid(),
-            "only a Git checkout names a project"
+            "only a Git checkout names a group"
         );
         assert!(
             !BrowseEntry {
@@ -1291,7 +1291,7 @@ mod tests {
         assert!(!browse_valid(&[], true));
         // Never `null`.
         let mut v = serde_json::to_value(&git).unwrap();
-        v["project"] = Value::Null;
+        v["repo"] = Value::Null;
         assert!(serde_json::from_value::<BrowseEntry>(v).is_err());
     }
 }

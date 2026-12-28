@@ -8,14 +8,14 @@
 //! I_scope    = HKDF-SHA256(salt = empty, IKM = index key, info = "atem-idx-scope-v1", L = 32)
 //! scope_hmac = HMAC-SHA256(I_scope, enc("global"))
 //!            = HMAC-SHA256(I_scope, enc("host", host_id))
-//!            = HMAC-SHA256(I_scope, enc("project", project_id))
+//!            = HMAC-SHA256(I_scope, enc("group", group_id))
 //!            = HMAC-SHA256(I_scope, enc("repo", repo_key))
 //! name_hmac  = HMAC-SHA256(I_name,  enc(scope_hmac, ascii_lowercase(reference)))
 //! ```
 //!
 //! An empty salt is 32 zero bytes (RFC 5869). `scope_hmac` is 32 raw bytes
 //! inside `name_hmac`'s input, as the HMAC gave it. The ids are those of
-//! projects.md: a host's device-list id, a project's id (a lowercase UUID
+//! groups.md: a host's device-list id, a group's id (a lowercase UUID
 //! v4) and a repo key (`crate::repo::is_repo_key`: exactly what
 //! `crate::repo::repo_key_of_remote` makes of a remote,
 //! `github.com/agora-build/dialf`): never empty, never a remote as typed
@@ -42,8 +42,8 @@ pub enum Scope {
     Global,
     /// A host's device-list id.
     Host(String),
-    /// A project's id.
-    Project(String),
+    /// A group's id.
+    Group(String),
     /// A repo key.
     Repo(String),
 }
@@ -58,13 +58,13 @@ impl Scope {
         Ok(Scope::Host(host_id.to_owned()))
     }
 
-    /// A project's scope. Refused (`malformed`): an id that isn't a
+    /// A group's scope. Refused (`malformed`): an id that isn't a
     /// lowercase UUID v4.
-    pub fn project(project_id: &str) -> CredResult<Scope> {
-        if !is_uuid_v4(project_id) {
-            return Err(Refusal::malformed("a project id is a lowercase UUID v4"));
+    pub fn group(group_id: &str) -> CredResult<Scope> {
+        if !is_uuid_v4(group_id) {
+            return Err(Refusal::malformed("a group id is a lowercase UUID v4"));
         }
-        Ok(Scope::Project(project_id.to_owned()))
+        Ok(Scope::Group(group_id.to_owned()))
     }
 
     /// A repo's scope, for its repo key ([`is_repo_key`]: exactly what
@@ -81,7 +81,7 @@ impl Scope {
         Ok(Scope::Repo(repo_key.to_owned()))
     }
 
-    /// The scope of a kind and an id as projects.md writes them (`id`
+    /// The scope of a kind and an id as groups.md writes them (`id`
     /// absent for `global` only). Refused (`malformed`): another kind, an
     /// id that doesn't fit the kind.
     pub fn of(kind: &str, id: Option<&str>) -> CredResult<Scope> {
@@ -89,23 +89,21 @@ impl Scope {
             ("global", None) => Ok(Scope::Global),
             ("global", Some(_)) => Err(Refusal::malformed("the global scope has no id")),
             ("host", Some(id)) => Scope::host(id),
-            ("project", Some(id)) => Scope::project(id),
+            ("group", Some(id)) => Scope::group(id),
             ("repo", Some(id)) => Scope::repo(id),
-            ("host" | "project" | "repo", None) => {
+            ("host" | "group" | "repo", None) => {
                 Err(Refusal::malformed("a scope other than global has an id"))
             }
-            _ => Err(Refusal::malformed(
-                "a scope is global, host, project or repo",
-            )),
+            _ => Err(Refusal::malformed("a scope is global, host, group or repo")),
         }
     }
 
-    /// `global`, `host`, `project` or `repo`.
+    /// `global`, `host`, `group` or `repo`.
     pub const fn kind(&self) -> &'static str {
         match self {
             Scope::Global => "global",
             Scope::Host(_) => "host",
-            Scope::Project(_) => "project",
+            Scope::Group(_) => "group",
             Scope::Repo(_) => "repo",
         }
     }
@@ -114,24 +112,24 @@ impl Scope {
     pub fn id(&self) -> Option<&str> {
         match self {
             Scope::Global => None,
-            Scope::Host(id) | Scope::Project(id) | Scope::Repo(id) => Some(id),
+            Scope::Host(id) | Scope::Group(id) | Scope::Repo(id) => Some(id),
         }
     }
 
     /// The scopes a lookup takes, in order (credentials.md "Lookup"): the
-    /// repo's, the project's, the host's, then global, each present only
+    /// repo's, the group's, the host's, then global, each present only
     /// when the caller has it (a `local:` key is no repo).
     pub fn read_order(
         repo_key: Option<&str>,
-        project_id: Option<&str>,
+        group_id: Option<&str>,
         host_id: Option<&str>,
     ) -> CredResult<Vec<Scope>> {
         let mut order = Vec::with_capacity(4);
         if let Some(key) = repo_key.filter(|key| !key.starts_with("local:")) {
             order.push(Scope::repo(key)?);
         }
-        if let Some(id) = project_id {
-            order.push(Scope::project(id)?);
+        if let Some(id) = group_id {
+            order.push(Scope::group(id)?);
         }
         if let Some(id) = host_id {
             order.push(Scope::host(id)?);
@@ -213,7 +211,7 @@ mod tests {
     use super::*;
     use crate::encoding::hex;
 
-    const PROJECT: &str = "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3";
+    const GROUP: &str = "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3";
 
     #[test]
     fn the_scope_inputs_are_enc() {
@@ -223,8 +221,8 @@ mod tests {
             enc(&[b"host", b"Genie-dc1649f-956631ec"])
         );
         assert_eq!(
-            Scope::project(PROJECT).unwrap().input(),
-            enc(&[b"project", PROJECT.as_bytes()])
+            Scope::group(GROUP).unwrap().input(),
+            enc(&[b"group", GROUP.as_bytes()])
         );
         assert_eq!(
             Scope::repo("github.com/agora-build/dialf").unwrap().input(),
@@ -243,11 +241,7 @@ mod tests {
             "3F0C9A52-7D1E-4B8A-9C46-2E5D8F71A0B3",
             "3f0c9a52-7d1e-1b8a-9c46-2e5d8f71a0b3",
         ] {
-            assert_eq!(
-                Scope::project(bad).unwrap_err().code(),
-                "malformed",
-                "{bad}"
-            );
+            assert_eq!(Scope::group(bad).unwrap_err().code(), "malformed", "{bad}");
         }
         assert!(Scope::repo("github.com/agora-build/dialf").is_ok());
         for bad in [
@@ -270,7 +264,7 @@ mod tests {
         for scope in [
             Scope::Global,
             Scope::host("dev-1").unwrap(),
-            Scope::project(PROJECT).unwrap(),
+            Scope::group(GROUP).unwrap(),
             Scope::repo("github.com/a/b").unwrap(),
         ] {
             assert_eq!(Scope::of(scope.kind(), scope.id()).unwrap(), scope);
@@ -278,7 +272,7 @@ mod tests {
         for (kind, id) in [
             ("global", Some("x")),
             ("host", None),
-            ("project", Some("github.com/a/b")),
+            ("group", Some("github.com/a/b")),
             ("repo", Some("github.com/A/b")),
             ("Global", None),
             ("account", Some("x")),
@@ -292,7 +286,7 @@ mod tests {
     }
 
     #[test]
-    fn the_lookup_order_is_repo_project_host_global() {
+    fn the_lookup_order_is_repo_group_host_global() {
         assert_eq!(
             Scope::read_order(None, None, None).unwrap(),
             [Scope::Global]
@@ -302,17 +296,17 @@ mod tests {
             [Scope::Global]
         );
         assert_eq!(
-            Scope::read_order(Some("github.com/a/b"), Some(PROJECT), Some("dev-1")).unwrap(),
+            Scope::read_order(Some("github.com/a/b"), Some(GROUP), Some("dev-1")).unwrap(),
             [
                 Scope::Repo("github.com/a/b".into()),
-                Scope::Project(PROJECT.into()),
+                Scope::Group(GROUP.into()),
                 Scope::Host("dev-1".into()),
                 Scope::Global
             ]
         );
         assert_eq!(
-            Scope::read_order(None, Some(PROJECT), None).unwrap(),
-            [Scope::Project(PROJECT.into()), Scope::Global]
+            Scope::read_order(None, Some(GROUP), None).unwrap(),
+            [Scope::Group(GROUP.into()), Scope::Global]
         );
         assert!(Scope::read_order(Some("github.com/A/b"), None, None).is_err());
         assert!(Scope::read_order(None, Some("not-a-uuid"), None).is_err());

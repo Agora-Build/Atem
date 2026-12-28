@@ -1067,21 +1067,21 @@ pub fn cred_reference(reference: String) -> JsResult<JsValue> {
 }
 
 /// The scopes a lookup takes, in order: `[{kind, id}]`, the repo's, the
-/// project's, the host's, then `{kind: "global"}`
+/// group's, the host's, then `{kind: "global"}`
 /// (`credentials::cred_read_order`).
 #[wasm_bindgen(js_name = credReadOrder)]
 pub fn cred_read_order(
     repo_key: Option<String>,
-    project_id: Option<String>,
+    group_id: Option<String>,
     host_id: Option<String>,
 ) -> JsResult<JsValue> {
     ok(crate::credentials::cred_read_order(
-        repo_key, project_id, host_id,
+        repo_key, group_id, host_id,
     ))
 }
 
 /// `scope_hmac` (hex) of `scope` under the 32-byte index key; `scope` is
-/// `{kind: "global"}` or `{kind: "host" | "project" | "repo", id}`
+/// `{kind: "global"}` or `{kind: "host" | "group" | "repo", id}`
 /// (`kind: "credential"`, `code: "malformed"` for one outside its rule).
 #[wasm_bindgen(js_name = credScopeHmac)]
 pub fn cred_scope_hmac(index_key: Vec<u8>, scope: JsValue) -> JsResult<String> {
@@ -1119,7 +1119,7 @@ pub fn cred_associated_data(kind: String, binding: JsValue) -> JsResult<Vec<u8>>
 /// value, sessions}`, `{type: "connection", publicFields, secretFields,
 /// sessions}` (fields `[{name, value}]`) or `{type: "names", list}` (`list`
 /// `{entries: [{reference, service, description, scopes}], defaults:
-/// [{service, reference, projectId}]}`); `sessions` is `[]` for a row for
+/// [{service, reference, groupId}]}`); `sessions` is `[]` for a row for
 /// every session.
 #[wasm_bindgen(js_name = credContentJson)]
 pub fn cred_content_json(reference: String, scope: JsValue, content: JsValue) -> JsResult<String> {
@@ -1256,19 +1256,19 @@ pub fn cred_names_has_name(list: JsValue, word: String) -> JsResult<bool> {
     ))
 }
 
-/// What `service` alone means by `list` for a session of `projectId`:
-/// `{projectDefault, defaultEverywhere, credentials, only}`
+/// What `service` alone means by `list` for a session of `groupId`:
+/// `{groupDefault, defaultEverywhere, credentials, only}`
 /// (`credentials::cred_names_service_alone`).
 #[wasm_bindgen(js_name = credNamesServiceAlone)]
 pub fn cred_names_service_alone(
     list: JsValue,
     service: String,
-    project_id: Option<String>,
+    group_id: Option<String>,
 ) -> JsResult<JsValue> {
     ok(crate::credentials::cred_names_service_alone(
         from_js(list, "list")?,
         service,
-        project_id,
+        group_id,
     ))
 }
 
@@ -2013,7 +2013,7 @@ pub fn cred_grant_request_with_ikm(
 }
 
 /// The grants a device list calls for: `[{hostId, scopes}]`; `view` is
-/// `{hosts, projects: [{projectId, hosts, repos}]}`
+/// `{hosts, groups: [{groupId, hosts, repos}]}`
 /// (`credentials::cred_keys_called_for`).
 #[wasm_bindgen(js_name = credKeysCalledFor)]
 pub fn cred_keys_called_for(view: JsValue, scopes: JsValue) -> JsResult<JsValue> {
@@ -2069,7 +2069,7 @@ pub fn host_work_request_valid(message_json: String) -> bool {
 /// effectiveAt}`, a host waiting for the account's recovery (#234 item 2);
 /// a `busy` carrying `unknown_action` is `{type: "host_needs_update", seq,
 /// action}`, a host whose list is held at an entry its Atem doesn't know
-/// (designs/projects.md §8).
+/// (designs/groups.md §8).
 /// Throws `malformed` for what the connection would not read as a session
 /// `error`.
 #[wasm_bindgen(js_name = refusedNextStep)]
@@ -2213,7 +2213,7 @@ pub fn item_result_answers(request_json: String, result_json: String) -> bool {
     crate::items::item_result_answers(request_json, result_json)
 }
 
-/// One activity entry read strictly: `{seq, id, kind, projectId?, from,
+/// One activity entry read strictly: `{seq, id, kind, groupId?, from,
 /// to, status, reason?, n, createdAt, changedAt}`, `to` `{type: "host",
 /// hostId, sessions}` or `{type: "astation"}`.
 #[wasm_bindgen(js_name = activityEntryRead)]
@@ -2228,23 +2228,23 @@ pub fn activity_changed_read(message_json: String) -> JsResult<JsValue> {
 }
 
 /// An address read by the splitting rule: `{type: "astation"}` or `{type:
-/// "project", project, host?, repo?, session?}`.
+/// "group", group, host?, repo?, session?}`.
 #[wasm_bindgen(js_name = itemAddressParse)]
 pub fn item_address_parse(text: String) -> JsResult<JsValue> {
     ok(crate::items::item_address_parse(text))
 }
 
-/// A project address's text from its parts (`undefined` for an absent
+/// A group address's text from its parts (`undefined` for an absent
 /// part).
 #[wasm_bindgen(js_name = itemAddressFormat)]
 pub fn item_address_format(
-    project: String,
+    group: String,
     host: Option<String>,
     repo: Option<String>,
     session: Option<String>,
 ) -> JsResult<String> {
     err(crate::items::item_address_format(
-        project, host, repo, session,
+        group, host, repo, session,
     ))
 }
 
@@ -2266,23 +2266,23 @@ pub fn item_target_session(
     ))
 }
 
-/// A channel request's `target` naming a project on the host, with an
+/// A channel request's `target` naming a group on the host, with an
 /// address's repo and session parts (`undefined` for an absent one;
 /// canonical JSON).
-#[wasm_bindgen(js_name = itemTargetProject)]
-pub fn item_target_project(
+#[wasm_bindgen(js_name = itemTargetGroup)]
+pub fn item_target_group(
     account_id: String,
     atem_device_id: String,
     host_trust_gen: f64,
-    project_id: String,
+    group_id: String,
     repo: Option<String>,
     session: Option<String>,
 ) -> JsResult<String> {
-    err(crate::items::item_target_project(
+    err(crate::items::item_target_group(
         account_id,
         atem_device_id,
         count(host_trust_gen, "hostTrustGen")?,
-        project_id,
+        group_id,
         repo,
         session,
     ))
@@ -2474,13 +2474,13 @@ impl MembershipLog {
         to_js(&self.0.capacity())
     }
     /// `null` to go ahead, else `{type: "log_full" | "members_full" |
-    /// "hosts_full" | "service_change_too_soon" | "projects_full" |
+    /// "hosts_full" | "service_change_too_soon" | "groups_full" |
     /// "enc_key_reused" | "k_backup_drops_kid" |
     /// "k_backup_older_kid_first" | "k_backup_out_of_order", lastSignedAt?,
     /// retryAt?, kid?}`
     /// (advisory, for signers: `service_change_too_soon` carries
-    /// `lastSignedAt` and `retryAt`; `projects_full` is a `project_set` of
-    /// a new project beside 64 live ones; `enc_key_reused` a `host_enc_key` of a key already set for
+    /// `lastSignedAt` and `retryAt`; `groups_full` is a `group_set` of
+    /// a new group beside 64 live ones; `enc_key_reused` a `host_enc_key` of a key already set for
     /// that host since its newest `add_host`; `k_backup_drops_kid` a
     /// `k_backup` leaving out `kid`, which the newest committed `k_backup`
     /// lists, `k_backup_older_kid_first` one whose current kid `kid` is an
@@ -2520,7 +2520,7 @@ impl MembershipLog {
     pub fn check_member(&self, member_json: String) -> JsResult<String> {
         err(self.0.check_member(member_json))
     }
-    /// `{scope: {hosts, projects?, sessions?, ops}, expiresAt}` of the
+    /// `{scope: {hosts, groups?, sessions?, ops}, expiresAt}` of the
     /// active service member, or `null` (status only: an expired service is
     /// still returned; compare `expiresAt` with the time yourself).
     #[wasm_bindgen(js_name = serviceGrant)]
@@ -2532,7 +2532,7 @@ impl MembershipLog {
     pub fn service_key_fingerprint(&self, device_id: String) -> Option<String> {
         self.0.service_key_fingerprint(device_id)
     }
-    /// The entry this list is held at (designs/projects.md §8): `{seq,
+    /// The entry this list is held at (designs/groups.md §8): `{seq,
     /// action}`, the entry right after the head whose action this verifier
     /// doesn't know, as the last `verify` or `extend` found it; `null`
     /// when neither found one, and once the head moved.
@@ -2546,48 +2546,48 @@ impl MembershipLog {
     pub fn host_membership_epoch(&self, host_id: String) -> JsResult<JsValue> {
         to_js(&self.0.host_membership_epoch(host_id))
     }
-    /// The live projects, by id: `[{id, name, address, hosts, messaging,
+    /// The live groups, by id: `[{id, name, address, hosts, messaging,
     /// reposHash}]` (`hosts` the hosts in it now; `reposHash` `null` for
-    /// a project with no repos).
-    pub fn projects(&self) -> JsResult<JsValue> {
-        to_js(&self.0.projects())
+    /// a group with no repos).
+    pub fn groups(&self) -> JsResult<JsValue> {
+        to_js(&self.0.groups())
     }
-    /// The live project `projectId`, or `null`.
-    pub fn project(&self, project_id: String) -> JsResult<JsValue> {
-        to_js(&self.0.project(project_id))
+    /// The live group `groupId`, or `null`.
+    pub fn group(&self, group_id: String) -> JsResult<JsValue> {
+        to_js(&self.0.group(group_id))
     }
-    /// The live project with `address` (ignoring ASCII case), or `null`.
-    #[wasm_bindgen(js_name = projectByAddress)]
-    pub fn project_by_address(&self, address: String) -> JsResult<JsValue> {
-        to_js(&self.0.project_by_address(address))
+    /// The live group with `address` (ignoring ASCII case), or `null`.
+    #[wasm_bindgen(js_name = groupByAddress)]
+    pub fn group_by_address(&self, address: String) -> JsResult<JsValue> {
+        to_js(&self.0.group_by_address(address))
     }
-    /// Whether a `project_remove` ended `projectId`.
-    #[wasm_bindgen(js_name = projectRemoved)]
-    pub fn project_removed(&self, project_id: String) -> bool {
-        self.0.project_removed(project_id)
+    /// Whether a `group_remove` ended `groupId`.
+    #[wasm_bindgen(js_name = groupRemoved)]
+    pub fn group_removed(&self, group_id: String) -> bool {
+        self.0.group_removed(group_id)
     }
-    /// The live projects the host is in, by id.
-    #[wasm_bindgen(js_name = hostProjects)]
-    pub fn host_projects(&self, host_id: String) -> JsResult<JsValue> {
-        to_js(&self.0.host_projects(host_id))
+    /// The live groups the host is in, by id.
+    #[wasm_bindgen(js_name = hostGroups)]
+    pub fn host_groups(&self, host_id: String) -> JsResult<JsValue> {
+        to_js(&self.0.host_groups(host_id))
     }
-    /// The projects under which the two hosts may message each other
+    /// The groups under which the two hosts may message each other
     /// (live, `messaging` true, holding both; empty for one host with
     /// itself), by id.
-    #[wasm_bindgen(js_name = messagingProjects)]
-    pub fn messaging_projects(&self, a: String, b: String) -> JsResult<JsValue> {
-        to_js(&self.0.messaging_projects(a, b))
+    #[wasm_bindgen(js_name = messagingGroups)]
+    pub fn messaging_groups(&self, a: String, b: String) -> JsResult<JsValue> {
+        to_js(&self.0.messaging_groups(a, b))
     }
     /// Whether the two hosts may message each other.
     #[wasm_bindgen(js_name = mayMessage)]
     pub fn may_message(&self, a: String, b: String) -> bool {
         self.0.may_message(a, b)
     }
-    /// An address for a project named `name` that no live project of this
+    /// An address for a group named `name` that no live group of this
     /// list has.
-    #[wasm_bindgen(js_name = projectAddress)]
-    pub fn project_address(&self, name: String) -> String {
-        self.0.project_address(name)
+    #[wasm_bindgen(js_name = groupAddress)]
+    pub fn group_address(&self, name: String) -> String {
+        self.0.group_address(name)
     }
     /// `{current, previous}` of a host's encryption keys, each `{encKid,
     /// key, seq, hostTrustGen}` (`previous` adds `retired` and
@@ -2626,24 +2626,24 @@ impl MembershipLog {
     }
 }
 
-// ------------------------------------------- service builders, projects
+// ------------------------------------------- service builders, groups
 
-/// `{hosts, projects?, sessions?, ops}` (any order; `view` is added).
+/// `{hosts, groups?, sessions?, ops}` (any order; `view` is added).
 fn service_scope(v: JsValue) -> JsResult<crate::types::ServiceScopeInfo> {
     #[derive(Deserialize)]
     struct S {
         hosts: Vec<String>,
         #[serde(default)]
-        projects: Option<Vec<String>>,
+        groups: Option<Vec<String>>,
         #[serde(default)]
         sessions: Option<Vec<String>>,
         ops: Vec<String>,
     }
     let s: S = serde_wasm_bindgen::from_value(v)
-        .map_err(|_| bad("scope {hosts, projects?, sessions?, ops}"))?;
+        .map_err(|_| bad("scope {hosts, groups?, sessions?, ops}"))?;
     Ok(crate::types::ServiceScopeInfo {
         hosts: s.hosts,
-        projects: s.projects,
+        groups: s.groups,
         sessions: s.sessions,
         ops: s.ops,
     })
@@ -2684,20 +2684,20 @@ pub fn service_set_roles_action(
     ))
 }
 
-/// The action JSON of a `project_set`: `project` is the project's whole
+/// The action JSON of a `group_set`: `group` is the group's whole
 /// state `{id, name, address, hosts, messaging, reposHash?}` (`hosts` in
 /// any order; `reposHash` absent, `undefined` or `null` for no repos).
-#[wasm_bindgen(js_name = projectSetAction)]
-pub fn project_set_action(project: JsValue, signed_at: f64) -> JsResult<String> {
-    err(crate::host_actions::project_set_action(
-        js_project(project)?,
+#[wasm_bindgen(js_name = groupSetAction)]
+pub fn group_set_action(group: JsValue, signed_at: f64) -> JsResult<String> {
+    err(crate::host_actions::group_set_action(
+        js_group(group)?,
         ms(signed_at)?,
     ))
 }
 
-/// A project as `projectSetAction` takes one and `MembershipLog.projects`
+/// A group as `groupSetAction` takes one and `MembershipLog.groups`
 /// gives one.
-fn js_project(project: JsValue) -> JsResult<crate::types::ProjectInfo> {
+fn js_group(group: JsValue) -> JsResult<crate::types::GroupInfo> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     struct P {
@@ -2710,13 +2710,13 @@ fn js_project(project: JsValue) -> JsResult<crate::types::ProjectInfo> {
         repos_hash: Option<String>,
     }
     only_fields(
-        &project,
+        &group,
         &["id", "name", "address", "hosts", "messaging", "reposHash"],
-        "a project",
+        "a group",
     )?;
-    let p: P = serde_wasm_bindgen::from_value(project)
-        .map_err(|_| bad("project {id, name, address, hosts, messaging, reposHash?}"))?;
-    Ok(crate::types::ProjectInfo {
+    let p: P = serde_wasm_bindgen::from_value(group)
+        .map_err(|_| bad("group {id, name, address, hosts, messaging, reposHash?}"))?;
+    Ok(crate::types::GroupInfo {
         id: p.id,
         name: p.name,
         address: p.address,
@@ -2726,57 +2726,51 @@ fn js_project(project: JsValue) -> JsResult<crate::types::ProjectInfo> {
     })
 }
 
-/// The projects that match a session on `hostId` whose workspace has
-/// `repoKey` (`undefined`: none): `projects` as `MembershipLog.projects`
+/// The groups that match a session on `hostId` whose workspace has
+/// `repoKey` (`undefined`: none): `groups` as `MembershipLog.groups`
 /// gives them, `documents` the accepted repos documents' bytes
 /// (`Uint8Array[]`).
-#[wasm_bindgen(js_name = matchingProjects)]
-pub fn matching_projects(
-    projects: Vec<JsValue>,
+#[wasm_bindgen(js_name = matchingGroups)]
+pub fn matching_groups(
+    groups: Vec<JsValue>,
     documents: Vec<js_sys::Uint8Array>,
     host_id: String,
     repo_key: Option<String>,
 ) -> JsResult<JsValue> {
-    ok(crate::session_project::matching_projects(
-        projects
-            .into_iter()
-            .map(js_project)
-            .collect::<JsResult<_>>()?,
+    ok(crate::session_group::matching_groups(
+        groups.into_iter().map(js_group).collect::<JsResult<_>>()?,
         documents.iter().map(js_sys::Uint8Array::to_vec).collect(),
         host_id,
         repo_key,
     ))
 }
 
-/// The session's project among its `matches` (`matchingProjects`), its
-/// launch having `named` a project's id or none; `undefined` or `null`:
+/// The session's group among its `matches` (`matchingGroups`), its
+/// launch having `named` a group's id or none; `undefined` or `null`:
 /// none.
-#[wasm_bindgen(js_name = sessionProject)]
-pub fn session_project(matches: Vec<JsValue>, named: Option<String>) -> JsResult<JsValue> {
-    ok(crate::session_project::session_project(
-        matches
-            .into_iter()
-            .map(js_project)
-            .collect::<JsResult<_>>()?,
+#[wasm_bindgen(js_name = sessionGroup)]
+pub fn session_group(matches: Vec<JsValue>, named: Option<String>) -> JsResult<JsValue> {
+    ok(crate::session_group::session_group(
+        matches.into_iter().map(js_group).collect::<JsResult<_>>()?,
         named,
     ))
 }
 
-/// The action JSON of a `project_remove`.
-#[wasm_bindgen(js_name = projectRemoveAction)]
-pub fn project_remove_action(project_id: String, signed_at: f64) -> JsResult<String> {
-    err(crate::host_actions::project_remove_action(
-        project_id,
+/// The action JSON of a `group_remove`.
+#[wasm_bindgen(js_name = groupRemoveAction)]
+pub fn group_remove_action(group_id: String, signed_at: f64) -> JsResult<String> {
+    err(crate::host_actions::group_remove_action(
+        group_id,
         ms(signed_at)?,
     ))
 }
 
-/// The address an app gives a project named `name` (`taken`: the
-/// addresses of the list's live projects; `MembershipLog.projectAddress`
+/// The address an app gives a group named `name` (`taken`: the
+/// addresses of the list's live groups; `MembershipLog.groupAddress`
 /// passes them itself).
-#[wasm_bindgen(js_name = projectAddressFromName)]
-pub fn project_address_from_name(name: String, taken: Vec<String>) -> String {
-    crate::host_actions::project_address_from_name(name, taken)
+#[wasm_bindgen(js_name = groupAddressFromName)]
+pub fn group_address_from_name(name: String, taken: Vec<String>) -> String {
+    crate::host_actions::group_address_from_name(name, taken)
 }
 
 /// The action JSON of a `host_enc_key` (`encAlg` `x25519`; `encSigB64u` the
@@ -3490,7 +3484,7 @@ pub fn relay_membership_fetch_refused(code: String) -> JsResult<String> {
 }
 
 /// A route proof checked as a removed host's (`verify_removed_host_route`;
-/// `designs/projects.md` §10): `{hostId, hostTrustGen, removedAtSeq}`, or
+/// `designs/groups.md` §10): `{hostId, hostTrustGen, removedAtSeq}`, or
 /// an `invalid` error with the route proof's code. `nonce` is the
 /// challenge's 32 bytes.
 #[wasm_bindgen(js_name = verifyRemovedHostRoute)]
@@ -4810,7 +4804,7 @@ impl ClientConnection {
     pub fn send_cred_requests(&self, now_ms: f64) -> JsResult<JsValue> {
         ok(self.0.send_cred_requests(ms(now_ms)?))
     }
-    /// `cred_answer`, `answer` `"session"`, `"repo"`, `"project"`,
+    /// `cred_answer`, `answer` `"session"`, `"repo"`, `"group"`,
     /// `"host"`, `"global"` or `"denied"`: `{id, frame}`.
     #[wasm_bindgen(js_name = sendCredAnswer)]
     pub fn send_cred_answer(
@@ -4893,18 +4887,18 @@ impl ClientConnection {
             .send_work_interrupt(task_id, rollback_task_id, ms(now_ms)?))
     }
     /// `activity_list` after the cursor `after` (0 for the start), of one
-    /// project with `projectId` (else `undefined`): `{id, frame}`; only to
+    /// group with `groupId` (else `undefined`): `{id, frame}`; only to
     /// a host listing `host.activity`.
     #[wasm_bindgen(js_name = sendActivityList)]
     pub fn send_activity_list(
         &self,
-        project_id: Option<String>,
+        group_id: Option<String>,
         after: f64,
         now_ms: f64,
     ) -> JsResult<JsValue> {
         ok(self
             .0
-            .send_activity_list(project_id, count(after, "after")?, ms(now_ms)?))
+            .send_activity_list(group_id, count(after, "after")?, ms(now_ms)?))
     }
 }
 
@@ -5241,7 +5235,7 @@ fn mail_host(v: JsValue, what: &str) -> JsResult<crate::mailbox::MailHostData> {
 
 /// A body's fields as JS passes them: `{accountId, genesisHash, sender,
 /// recipient, encKid, id, createdAt, expiresAt, signedAtHead: {seq, hash},
-/// item?: {kind, projectId}}` (`item` an envelope's only).
+/// item?: {kind, groupId}}` (`item` an envelope's only).
 #[cfg(all(feature = "software-keys", feature = "host"))]
 fn mail_fields(v: JsValue) -> JsResult<crate::host_mail::MailFieldsData> {
     let get =
@@ -5286,7 +5280,7 @@ fn mail_fields(v: JsValue) -> JsResult<crate::host_mail::MailFieldsData> {
         expires_at: time("expiresAt")?,
         signed_at_head: head(head_value)?,
         item: serde_wasm_bindgen::from_value(get("item"))
-            .map_err(|_| bad("mail fields: item {kind, projectId}"))?,
+            .map_err(|_| bad("mail fields: item {kind, groupId}"))?,
     })
 }
 
@@ -6518,7 +6512,7 @@ pub fn unlock_pending_message(
 
 /// An access request read strictly from its JSON
 /// (`cred_requests::cred_request_read`): `{requestId, reference, why,
-/// sessionId, projectId, repo, createdAt, expiresAt}`, an absent one `null`.
+/// sessionId, groupId, repo, createdAt, expiresAt}`, an absent one `null`.
 #[wasm_bindgen(js_name = credRequestRead)]
 pub fn cred_request_read(json: String) -> JsResult<JsValue> {
     ok(crate::cred_requests::cred_request_read(json))
@@ -6622,7 +6616,7 @@ const CRED_REQUEST: &[&str] = &[
     "reference",
     "why",
     "sessionId",
-    "projectId",
+    "groupId",
     "repo",
     "createdAt",
     "expiresAt",
@@ -7181,64 +7175,58 @@ pub fn field_kid(text: String) -> JsResult<String> {
     err(crate::field_seal::field_kid(text))
 }
 
-/// A new repos document with a fresh salt: `{projectId, repos, labels,
+/// A new repos document with a fresh salt: `{groupId, repos, labels,
 /// document, reposHash}`.
-#[wasm_bindgen(js_name = projectReposBuild)]
-pub fn project_repos_build(project_id: String, labels: Vec<String>) -> JsResult<JsValue> {
-    ok(crate::project_repos::project_repos_build(
-        project_id, labels,
-    ))
+#[wasm_bindgen(js_name = groupReposBuild)]
+pub fn group_repos_build(group_id: String, labels: Vec<String>) -> JsResult<JsValue> {
+    ok(crate::group_repos::group_repos_build(group_id, labels))
 }
 
-/// `projectReposBuild` with a given salt (known-answer vectors only).
+/// `groupReposBuild` with a given salt (known-answer vectors only).
 #[cfg(feature = "test-vectors")]
-#[wasm_bindgen(js_name = projectReposBuildWithSalt)]
-pub fn project_repos_build_with_salt(
-    project_id: String,
+#[wasm_bindgen(js_name = groupReposBuildWithSalt)]
+pub fn group_repos_build_with_salt(
+    group_id: String,
     salt: Vec<u8>,
     labels: Vec<String>,
 ) -> JsResult<JsValue> {
-    ok(crate::project_repos::project_repos_build_with_salt(
-        project_id, salt, labels,
+    ok(crate::group_repos::group_repos_build_with_salt(
+        group_id, salt, labels,
     ))
 }
 
 /// Reads a document's bytes strictly.
-#[wasm_bindgen(js_name = projectReposRead)]
-pub fn project_repos_read(document: Vec<u8>) -> JsResult<JsValue> {
-    ok(crate::project_repos::project_repos_read(document))
+#[wasm_bindgen(js_name = groupReposRead)]
+pub fn group_repos_read(document: Vec<u8>) -> JsResult<JsValue> {
+    ok(crate::group_repos::group_repos_read(document))
 }
 
 /// Lowercase hex SHA-256 of a document's exact bytes.
-#[wasm_bindgen(js_name = projectReposHash)]
-pub fn project_repos_hash(document: Vec<u8>) -> String {
-    crate::project_repos::project_repos_hash(document)
+#[wasm_bindgen(js_name = groupReposHash)]
+pub fn group_repos_hash(document: Vec<u8>) -> String {
+    crate::group_repos::group_repos_hash(document)
 }
 
 /// Seals a document's exact bytes under the account key.
-#[wasm_bindgen(js_name = projectReposSeal)]
-pub fn project_repos_seal(
-    kid: String,
-    account_key: Vec<u8>,
-    document: Vec<u8>,
-) -> JsResult<String> {
-    err(crate::project_repos::project_repos_seal(
+#[wasm_bindgen(js_name = groupReposSeal)]
+pub fn group_repos_seal(kid: String, account_key: Vec<u8>, document: Vec<u8>) -> JsResult<String> {
+    err(crate::group_repos::group_repos_seal(
         kid,
         account_key,
         document,
     ))
 }
 
-/// `projectReposSeal` with a given nonce (known-answer vectors only).
+/// `groupReposSeal` with a given nonce (known-answer vectors only).
 #[cfg(feature = "test-vectors")]
-#[wasm_bindgen(js_name = projectReposSealWithNonce)]
-pub fn project_repos_seal_with_nonce(
+#[wasm_bindgen(js_name = groupReposSealWithNonce)]
+pub fn group_repos_seal_with_nonce(
     kid: String,
     account_key: Vec<u8>,
     document: Vec<u8>,
     nonce: Vec<u8>,
 ) -> JsResult<String> {
-    err(crate::project_repos::project_repos_seal_with_nonce(
+    err(crate::group_repos::group_repos_seal_with_nonce(
         kid,
         account_key,
         document,
@@ -7246,41 +7234,41 @@ pub fn project_repos_seal_with_nonce(
     ))
 }
 
-/// Opens the sealed copy of a project's document: its bytes.
-#[wasm_bindgen(js_name = projectReposOpen)]
-pub fn project_repos_open(
+/// Opens the sealed copy of a group's document: its bytes.
+#[wasm_bindgen(js_name = groupReposOpen)]
+pub fn group_repos_open(
     kid: String,
     account_key: Vec<u8>,
-    project_id: String,
+    group_id: String,
     text: String,
 ) -> JsResult<Vec<u8>> {
-    err(crate::project_repos::project_repos_open(
+    err(crate::group_repos::group_repos_open(
         kid,
         account_key,
-        project_id,
+        group_id,
         text,
     ))
 }
 
-/// Checks an opened document against its signed project entry.
-#[wasm_bindgen(js_name = projectReposAccept)]
-pub fn project_repos_accept(
+/// Checks an opened document against its signed group entry.
+#[wasm_bindgen(js_name = groupReposAccept)]
+pub fn group_repos_accept(
     document: Vec<u8>,
     repos_hash: String,
-    project_id: String,
+    group_id: String,
 ) -> JsResult<JsValue> {
-    ok(crate::project_repos::project_repos_accept(
-        document, repos_hash, project_id,
+    ok(crate::group_repos::group_repos_accept(
+        document, repos_hash, group_id,
     ))
 }
 
 // ------------------------------------------ memory, skill and vault rows
 
 fn row_scope(v: JsValue) -> JsResult<crate::rows::RowScopeData> {
-    io_js(v, &["scope", "host", "project", "repo"], "scope")
+    io_js(v, &["scope", "host", "group", "repo"], "scope")
 }
 
-/// The scope every host reads: `{scope, host, project, repo}`.
+/// The scope every host reads: `{scope, host, group, repo}`.
 #[wasm_bindgen(js_name = rowScopeGlobal)]
 pub fn row_scope_global() -> JsResult<JsValue> {
     to_js(&crate::rows::row_scope_global())
@@ -7292,10 +7280,10 @@ pub fn row_scope_host(atem_id: String) -> JsResult<JsValue> {
     ok(crate::rows::row_scope_host(atem_id))
 }
 
-/// One project's scope, by its id.
-#[wasm_bindgen(js_name = rowScopeProject)]
-pub fn row_scope_project(project_id: String) -> JsResult<JsValue> {
-    ok(crate::rows::row_scope_project(project_id))
+/// One group's scope, by its id.
+#[wasm_bindgen(js_name = rowScopeGroup)]
+pub fn row_scope_group(group_id: String) -> JsResult<JsValue> {
+    ok(crate::rows::row_scope_group(group_id))
 }
 
 /// One repo's scope, by its repo key hashed under the account key.

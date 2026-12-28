@@ -79,12 +79,12 @@ unit_enum! {
 
 io_record! {
     /// What an envelope is about, in its body
-    /// (designs/messages-and-tasks.md §4.1): its item's kind and the project
+    /// (designs/messages-and-tasks.md §4.1): its item's kind and the group
     /// it is sent under.
     pub struct MailItemData {
         pub kind: ItemKind,
-        /// The project's id (UUID v4).
-        pub project_id: String,
+        /// The group's id (UUID v4).
+        pub group_id: String,
     }
 }
 
@@ -340,7 +340,7 @@ fn body_data(kind: MailKind, body: MailBody) -> MailBodyData {
                 Kind::Message => ItemKind::Message,
                 Kind::Task => ItemKind::Task,
             },
-            project_id: item.project_id,
+            group_id: item.group_id,
         }),
         sealed_hash: body.sealed_hash.to_hex(),
     }

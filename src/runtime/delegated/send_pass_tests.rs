@@ -1,7 +1,7 @@
 // The sending host in the bridge (design II.4.4, II.6; host-work-v1
 // §11.5): the rig's host (`host`) as a
 // host-sender host whose list gives host B (`host-b`) an encryption key,
-// and project `build` lists both with messaging on. A send to B is planned,
+// and group `build` lists both with messaging on. A send to B is planned,
 // its envelope sealed to B's key and committed with the item before any
 // put, and the item's status here moves with the puts. Shares the mailbox
 // tests' rig (`mb_host`); every name here starts with `sp_`.
@@ -103,7 +103,7 @@ fn sp_request(rig: &LocalRig, id: &str) -> atem_client::host_mail::ItemRequest {
 }
 
 /// A send to B: planned from the committed list, its envelope (the item's
-/// kind and project in its body, its text and target sealed to B's key)
+/// kind and group in its body, its text and target sealed to B's key)
 /// committed with the item, Sent, before any put. Nothing runs here.
 #[test]
 fn a_send_to_another_host_commits_its_sealed_envelope_before_any_put() {
@@ -147,7 +147,7 @@ fn a_send_to_another_host_commits_its_sealed_envelope_before_any_put() {
 }
 
 /// The address's repo and session parts go to B as they were written, and an
-/// address with no host part is the project's one other host.
+/// address with no host part is the group's one other host.
 #[test]
 fn an_addresss_repo_and_session_go_to_its_host() {
     local_test(async |root| {
@@ -164,21 +164,21 @@ fn an_addresss_repo_and_session_go_to_its_host() {
         let item = rig.bridge.collab_status(None, &id).unwrap();
         assert_eq!(item.hosts[0].host_id.as_deref(), Some("host-b"));
         // What names no host or repo makes no item, with the choices (the
-        // repos once the host read the project's document).
+        // repos once the host read the group's document).
         rig.until(|r| **r.bridge.documents.held() != Default::default())
             .await;
         for (to, why) in [
             (
                 "build/x",
-                "no host x in project build; its hosts: host, host-b",
+                "no host x in group build; its hosts: host, host-b",
             ),
             (
                 "build/host-b/api",
-                "no repo api in project build; its repos: github.com/agora-build/build",
+                "no repo api in group build; its repos: github.com/agora-build/build",
             ),
             (
                 "other/host-b",
-                "no project other of this host; its projects: build",
+                "no group other of this host; its groups: build",
             ),
         ] {
             let before = rows(&rig, "outbox");
@@ -826,7 +826,7 @@ fn a_list_move_between_a_put_and_its_forbidden_counts() {
         sign_and_carry(
             &mut rig,
             &mut host.s,
-            hs_project("more", "more", &["host", "host-b"], true),
+            hs_group("more", "more", &["host", "host-b"], true),
         );
         sp_refused(&mut rig, &put, PutRefusal::Forbidden);
         assert_eq!(sp_code(&rig, &id).as_deref(), Some("forbidden"));

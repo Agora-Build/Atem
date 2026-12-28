@@ -1,4 +1,4 @@
-//! The `host:<host_id>` principal (designs/projects.md §6; host-work-v1
+//! The `host:<host_id>` principal (designs/groups.md §6; host-work-v1
 //! §11.5).
 //!
 //! A host's identity in the device list is its `host_id` (the

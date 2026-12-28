@@ -849,8 +849,8 @@ pub async fn serve(spec: WorkerSpec, listener: UnixListener, options: WorkerOpti
         agent_pid,
         agent_start_time: agent_pid.and_then(process_start_time),
         exited: None,
-        project_key: spec.project_key.clone(),
-        project_id: spec.project_id.clone(),
+        repo_key: spec.repo_key.clone(),
+        group_id: spec.group_id.clone(),
         workspace_id: spec.workspace_id.clone(),
         model: spec.model.clone(),
         models: spec.models.clone(),
@@ -2403,7 +2403,7 @@ mod approval_settings_tests {
 
     fn spec(provider: &str) -> WorkerSpec {
         WorkerSpec {
-            project_id: None,
+            group_id: None,
             session_id: SessionId::new().to_string(),
             process_gen: uuid::Uuid::new_v4().to_string(),
             provider: provider.into(),
@@ -2412,7 +2412,7 @@ mod approval_settings_tests {
             rows: 24,
             cols: 80,
             socket: PathBuf::from("/nonexistent.sock"),
-            project_key: None,
+            repo_key: None,
             workspace_id: None,
             dir_id: None,
             no_repo_config: false,

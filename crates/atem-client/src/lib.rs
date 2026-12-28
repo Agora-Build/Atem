@@ -86,7 +86,7 @@
 //!
 //! - [`credentials`]: the one definition of the credential statements
 //!   (row, manifest, scope directory, grant), the index subkeys and the
-//!   `scope_hmac`/`name_hmac` of the four scopes (global, host, project,
+//!   `scope_hmac`/`name_hmac` of the four scopes (global, host, group,
 //!   repo), a row's reference and its sealed value (a named value, a
 //!   connection, the list of names), the `c1.` seal, a host's floor, the
 //!   checks across statements of a read, the grant's seal, the base-URL and
@@ -125,10 +125,10 @@
 //!
 //! - [`field_seal`]: the `e1.` field seal, the one definition the host's
 //!   cred agent and the apps use;
-//! - [`project_repos`]: a project's repos document (designs/projects.md
+//! - [`group_repos`]: a group's repos document (designs/groups.md
 //!   §3), its `repos_hash`, seal and a host's acceptance;
-//! - [`session_project`]: which project a session belongs to (§4), from the
-//!   list's projects and the accepted documents;
+//! - [`session_group`]: which group a session belongs to (§4), from the
+//!   list's groups and the accepted documents;
 //! - [`rows`]: the memory, skill and vault rows
 //!   (designs/memory-and-vault-scopes.md): a row's scope fields, and a fact,
 //!   a skill version, a vault and the directory of repo names built and
@@ -163,6 +163,7 @@ pub mod domain;
 pub mod encoding;
 pub mod error;
 pub mod field_seal;
+pub mod group_repos;
 pub mod host_features;
 pub mod host_mail;
 pub mod host_principal;
@@ -174,14 +175,13 @@ pub mod kit;
 pub mod member_report;
 pub mod membership;
 pub mod principal;
-pub mod project_repos;
 pub mod provider;
 pub mod push;
 pub mod repo;
 pub mod restore;
 pub mod rows;
 pub mod session;
-pub mod session_project;
+pub mod session_group;
 pub mod signed;
 #[cfg(feature = "software-keys")]
 pub mod software;

@@ -1,7 +1,7 @@
 // Admission of host senders' mail on the receiving host, in the bridge
 // (design II.4.2 step 7, II.4.4, II.6, II.7; host-work-v1 §11.5): the
 // sending host's rig turned round (`sp_host`: host B has an encryption key,
-// and project `build` lists this host and B with messaging on); B's
+// and group `build` lists this host and B with messaging on); B's
 // objects reach the inbox through this
 // host's mailbox, or are written there as the mailbox writes them; then
 // admission (`admit_mail`) and the receipts owed (`mail_receipts`), opened
@@ -20,10 +20,10 @@ fn ad_here(rig: &LocalRig) -> HostTarget {
     rig.bridge.work_host()
 }
 
-/// B's task for project `build` on this host: fresh ids, alive an hour.
+/// B's task for group `build` on this host: fresh ids, alive an hour.
 fn ad_item(rig: &LocalRig) -> WorkTask {
-    let aim = Aim::Project {
-        project_id: mb_item().project_id,
+    let aim = Aim::Group {
+        group_id: mb_item().group_id,
         repo: None,
         session: None,
     };
@@ -37,8 +37,8 @@ fn ad_item(rig: &LocalRig) -> WorkTask {
 
 /// `item` as B's `request` carries it.
 fn ad_plain(item: &WorkTask) -> EnvelopePlain {
-    let Aim::Project { repo, session, .. } = item.target.aim().clone() else {
-        panic!("a project's");
+    let Aim::Group { repo, session, .. } = item.target.aim().clone() else {
+        panic!("a group's");
     };
     EnvelopePlain::Request(atem_client::host_mail::ItemRequest {
         target: atem_client::host_mail::SealedTarget { repo, session },
@@ -409,11 +409,11 @@ fn a_request_is_admitted_with_its_receipt_owed_in_one_commit() {
 }
 
 /// Nothing of B's is taken that this host's list doesn't allow under the
-/// item's own project (designs/projects.md §6), whatever other project holds
+/// item's own group (designs/groups.md §6), whatever other group holds
 /// both hosts: each is answered with one Cancelled receipt that says why, and
 /// its record keeps it.
 #[test]
-fn a_request_its_project_doesnt_allow_is_cancelled() {
+fn a_request_its_group_doesnt_allow_is_cancelled() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
@@ -426,17 +426,17 @@ fn a_request_its_project_doesnt_allow_is_cancelled() {
             assert_eq!(ad_told(rig, &item.task_id), [format!("{told} n 1")]);
             assert_eq!(ad_inbox_rows(rig), 0);
         };
-        let under = |rig: &LocalRig, project: &str| {
+        let under = |rig: &LocalRig, group: &str| {
             let mut item = ad_item(rig);
-            let aim = Aim::Project {
-                project_id: crate::session_protocol::membership::r9log::project_id(project),
+            let aim = Aim::Group {
+                group_id: crate::session_protocol::membership::r9log::group_id(group),
                 repo: None,
                 session: None,
             };
             item.target = Target::new(ad_here(rig), aim).unwrap();
             item
         };
-        let none = under(&rig, "no such project");
+        let none = under(&rig, "no such group");
         ends(&mut rig, none, "messaging off");
         let mut stale = ad_item(&rig);
         let here = HostTarget {
@@ -447,10 +447,10 @@ fn a_request_its_project_doesnt_allow_is_cancelled() {
         ends(&mut rig, stale, "not accepted");
         // B out of `build`, then `build`'s messaging turned off, `more`
         // holding both with it on.
-        let more = hs_project("more", "more", &["host", "host-b"], true);
+        let more = hs_group("more", "more", &["host", "host-b"], true);
         sign_and_carry(&mut rig, &mut host.s, more);
         for (change, reason) in [
-            (hs_left(), "sender left the project"),
+            (hs_left(), "sender left the group"),
             (hs_muted(), "messaging off"),
         ] {
             sign_and_carry(&mut rig, &mut host.s, change);
@@ -694,7 +694,7 @@ fn a_cancel_reaches_only_the_senders_current_tasks() {
         assert_eq!(ad_inbox_rows(&rig), 0);
         assert_eq!(said(&rig, &item.task_id), "delivered");
         assert_eq!(ad_receipts(&rig).len(), told);
-        // Added again, in the project again: the task admitted before the
+        // Added again, in the group again: the task admitted before the
         // removal isn't its own.
         let entry = host.s.log.add_host("host-b", 2, &secret("host b"));
         carry(&mut rig, &host.s.log, entry);
@@ -809,7 +809,7 @@ fn a_stop_before_its_request_is_kept_and_applied_at_admission() {
     });
 }
 
-/// Host C added to the list (B's rig, `sp_host`), and to project `build`
+/// Host C added to the list (B's rig, `sp_host`), and to group `build`
 /// with this host and B: a second host sender.
 fn ad_with_host_c(rig: &mut LocalRig, host: &mut MbHost) {
     use crate::session_protocol::membership::r9log::secret;
@@ -823,7 +823,7 @@ fn ad_with_host_c(rig: &mut LocalRig, host: &mut MbHost) {
     mb_tick(rig, host, 0);
 }
 
-/// Host `host_id`'s task of `prompt` for project `build` (as
+/// Host `host_id`'s task of `prompt` for group `build` (as
 /// [`host_task`] makes B's), admitted on the host's committed list now: its
 /// id.
 fn ad_task_of(
@@ -835,7 +835,7 @@ fn ad_task_of(
 ) -> String {
     let id = phone_task(rig, &s.phone, prompt, expires_at);
     let list = rig.bridge.membership.as_ref().unwrap().membership();
-    let epoch = host_sender_permits(list, "host", host_id, &mb_item().project_id, None).unwrap();
+    let epoch = host_sender_permits(list, "host", host_id, &mb_item().group_id, None).unwrap();
     let admission = Admission::for_host(list, host_id, epoch).unwrap();
     let store = rig.bridge.work.store.as_ref().unwrap();
     let mut r = store.work(&id).unwrap().unwrap();
@@ -1195,7 +1195,7 @@ fn a_receipt_is_owed_at_each_change_and_supersedes_the_unstored_one() {
         let states: Vec<String> = ad_receipts(&rig).into_iter().map(|(s, _)| s).collect();
         assert_eq!(states[..6], ["done"; 6]);
         assert_eq!(states[6..], ["queued"]);
-        // One stored stays as it was when a newer one comes: the project's
+        // One stored stays as it was when a newer one comes: the group's
         // messaging turned off cancels an unstarted task.
         let waiting = ad_item(&rig);
         ad_inbox_request(&rig, &waiting);

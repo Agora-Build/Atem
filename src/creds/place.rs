@@ -6,7 +6,7 @@
 //! The runtime says which session a command is in, by the caller's verified
 //! process ancestry, and that session's place ([`Caller`]). Outside one it
 //! is the current folder's, judged by the same rule
-//! (`runtime::session_project`) on the pinned device list and the repos
+//! (`runtime::session_group`) on the pinned device list and the repos
 //! documents the runtime keeps. A place that can't be told yet is refused
 //! ([`UNTOLD`]), never guessed; so is every place when the runtime can't
 //! say whether the command is in a session.
@@ -19,17 +19,17 @@ use atem_client::membership::Membership;
 use super::cmd::Local;
 use super::read::Failure;
 use crate::runtime::client::RuntimeClient;
-use crate::runtime::session_project::{Caller, Place, Projects};
+use crate::runtime::session_group::{Caller, Groups, Place};
 
-/// `Failure.code`: which session, repo or project a lookup is from can't be
+/// `Failure.code`: which session, repo or group a lookup is from can't be
 /// told yet (exit 1).
 pub const UNTOLD: &str = "place_untold";
 
 impl Place {
     /// The scopes of a lookup from here on host `host_id`, in order: the
-    /// repo's, the project's, this host's, then `global`.
+    /// repo's, the group's, this host's, then `global`.
     pub fn order(&self, host_id: &str) -> Result<Vec<Scope>, Failure> {
-        Scope::read_order(self.repo.as_deref(), self.project.as_deref(), Some(host_id))
+        Scope::read_order(self.repo.as_deref(), self.group.as_deref(), Some(host_id))
             .map_err(Failure::refusal)
     }
 }
@@ -39,8 +39,8 @@ impl Place {
 pub struct Told {
     /// `--repo <remote>`: in place of the current folder's repo.
     pub repo: Option<String>,
-    /// `--project <address>`: in place of the folder's project.
-    pub project: Option<String>,
+    /// `--group <address>`: in place of the folder's group.
+    pub group: Option<String>,
     /// `--global`: `global` only.
     pub global: bool,
 }
@@ -92,7 +92,7 @@ pub fn of_command(
     if let Some(place) = caller.place {
         if *told != Told::default() {
             return Err(usage(
-                "--repo, --project and --global are for a terminal outside any session; a session looks in its own scopes",
+                "--repo, --group and --global are for a terminal outside any session; a session looks in its own scopes",
             ));
         }
         return match caller.untold {
@@ -115,28 +115,21 @@ pub fn of_command(
             .map(|repo| repo.key)
             .unwrap_or_default(),
     };
-    let documents = crate::runtime::project_documents::kept_documents(state, &local.list, host_id);
-    let projects = Projects {
+    let documents = crate::runtime::group_documents::kept_documents(state, &local.list, host_id);
+    let groups = Groups {
         list: Some(&local.list),
         repos: &documents,
         host_id,
     };
-    let named =
-        match &told.project {
-            Some(address) => Some(projects.named(address).map(|p| p.id.clone()).ok_or_else(
-                || {
-                    Failure::new(
-                        3,
-                        "no_project",
-                        format!("this host is in no project {address}"),
-                    )
-                },
-            )?),
-            None => None,
-        };
-    let mut place = projects.place(&repo, None).map_err(untold)?;
+    let named = match &told.group {
+        Some(address) => Some(groups.named(address).map(|p| p.id.clone()).ok_or_else(|| {
+            Failure::new(3, "no_group", format!("this host is in no group {address}"))
+        })?),
+        None => None,
+    };
+    let mut place = groups.place(&repo, None).map_err(untold)?;
     if named.is_some() {
-        place.project = named;
+        place.group = named;
     }
     Lookup::from(place, local)
 }
@@ -156,16 +149,16 @@ impl Words<'_> {
             Scope::Global => "every host".into(),
             Scope::Host(id) if id == self.host_id => "this host".into(),
             Scope::Host(id) => format!("host {id}"),
-            Scope::Project(id) => self.project(id),
+            Scope::Group(id) => self.group(id),
             Scope::Repo(key) if self.place.repo.as_ref() == Some(key) => "this repo".into(),
             Scope::Repo(key) => format!("repo {}", self.labels.get(key).unwrap_or(key)),
         }
     }
 
-    /// Project `id` by its address (its id when it isn't live).
-    pub fn project(&self, id: &str) -> String {
-        let address = self.list.project(id).map(|p| p.address.as_str());
-        format!("project {}", address.unwrap_or(id))
+    /// Group `id` by its address (its id when it isn't live).
+    pub fn group(&self, id: &str) -> String {
+        let address = self.list.group(id).map(|p| p.address.as_str());
+        format!("group {}", address.unwrap_or(id))
     }
 
     pub fn scopes(&self, scopes: &[Scope]) -> String {

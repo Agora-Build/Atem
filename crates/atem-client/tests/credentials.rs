@@ -29,7 +29,7 @@ use atem_client::credentials::grant::{
     GrantFor, SealedGrant, open_grant_with_secret, seal_grant_with_ikm,
 };
 use atem_client::credentials::holders::{
-    HostKeys, KeyChanges, ListView, LiveProject, change_calls_for, keys_called_for,
+    HostKeys, KeyChanges, ListView, LiveGroup, change_calls_for, keys_called_for,
 };
 use atem_client::credentials::list::{DefaultFor, Entry as ListEntry, NamesList};
 use atem_client::credentials::names::Reference;
@@ -56,8 +56,8 @@ use atem_client::credentials::{
 use atem_client::encoding::{Hash32, hex};
 use atem_client::hpke;
 use atem_client::membership::{
-    Action, Entry, HostNow, HostRecord, Member, MemberKind, Membership, Project, Role,
-    ServiceScope, draft_on, project_set, service_add, sign_entry,
+    Action, Entry, Group, HostNow, HostRecord, Member, MemberKind, Membership, Role, ServiceScope,
+    draft_on, group_set, service_add, sign_entry,
 };
 use atem_client::repo::{remote_label, repo_key_of_remote};
 use atem_client::{KeyId, KeyProvider, SoftwareKeys};
@@ -346,7 +346,7 @@ fn scope_of(v: &Value, kind: &str) -> Scope {
     let id = match kind {
         "global" => None,
         "host" => Some(s(&v["inputs"]["host_id"])),
-        "project" => Some(s(&v["inputs"]["project_id"])),
+        "group" => Some(s(&v["inputs"]["group_id"])),
         "repo" => Some(s(&v["inputs"]["repo_key"])),
         other => panic!("no such scope: {other}"),
     };
@@ -377,7 +377,7 @@ fn derived_values() {
     let idx = index_keys(&v);
     assert_eq!(hex(idx.i_name()), s(&d["i_name"]));
     assert_eq!(hex(idx.i_scope()), s(&d["i_scope"]));
-    for kind in ["global", "host", "project", "repo"] {
+    for kind in ["global", "host", "group", "repo"] {
         let scope = scope_of(&v, kind);
         assert_eq!(scope.kind(), kind);
         assert_eq!(
@@ -458,12 +458,8 @@ fn scopes_take_their_own_ids_and_a_lookup_its_order() {
     let orders = v["scopes"]["order"].as_array().unwrap();
     assert_eq!(orders.len(), 6);
     for c in orders {
-        let order = Scope::read_order(
-            c["repo"].as_str(),
-            c["project"].as_str(),
-            c["host"].as_str(),
-        )
-        .unwrap();
+        let order =
+            Scope::read_order(c["repo"].as_str(), c["group"].as_str(), c["host"].as_str()).unwrap();
         let got: Vec<Value> = order.iter().map(scope_json).collect();
         assert_eq!(Value::Array(got), c["order"], "{c}");
     }
@@ -607,7 +603,7 @@ fn list_from(json: &Value) -> CredResult<NamesList> {
             DefaultFor::new(
                 s(&d["service"]),
                 Reference::parse(s(&d["ref"]))?,
-                d["project_id"].as_str(),
+                d["group_id"].as_str(),
             )
         })
         .collect::<CredResult<Vec<_>>>()?;
@@ -799,7 +795,7 @@ fn the_names_list_follows_its_table() {
     let entry = |i: usize| json!({"ref": format!("N{i:04}"), "description": "", "scopes": [{"scope": "global"}]});
     let default = |i: usize| {
         json!({"service": "Agora", "ref": "Agora:dev",
-               "project_id": format!("{i:08x}-0000-4000-8000-000000000000")})
+               "group_id": format!("{i:08x}-0000-4000-8000-000000000000")})
     };
     let bounds = names["bounds"].as_array().unwrap();
     assert_eq!(bounds.len(), 4);
@@ -836,8 +832,8 @@ fn the_names_list_follows_its_table() {
                         s(&e["ref"])
                     )),
                     part(&shown["defaults"], &|d| format!(
-                        r#"{{"service":"Agora","ref":"Agora:dev","project_id":"{}"}}"#,
-                        s(&d["project_id"])
+                        r#"{{"service":"Agora","ref":"Agora:dev","group_id":"{}"}}"#,
+                        s(&d["group_id"])
                     )),
                 );
                 assert_eq!(u(&c["bytes"]), text.len() as u64);
@@ -862,8 +858,8 @@ fn a_service_alone_is_the_lists_default_or_its_one_credential() {
     let cases = lookup["service_alone"].as_array().unwrap();
     assert_eq!(cases.len(), 9);
     for c in cases {
-        let alone = list.service_alone(s(&c["service"]), c["project_id"].as_str());
-        assert_eq!(shown(alone.project_default), c["project_default"], "{c}");
+        let alone = list.service_alone(s(&c["service"]), c["group_id"].as_str());
+        assert_eq!(shown(alone.group_default), c["group_default"], "{c}");
         assert_eq!(shown(alone.default), c["default"], "{c}");
         let credentials: Vec<&str> = alone.credentials.iter().map(|r| r.as_str()).collect();
         assert_eq!(json!(credentials), c["credentials"], "{c}");
@@ -2374,14 +2370,14 @@ fn only_three_kinds_of_commit_are_routine() {
     // Without the committed row at hand the builder can't see that only
     // the secret changes, so it asks: a row for every session,
     let mut unseen = routine.clone();
-    let project = unseen["scopes"]
+    let group = unseen["scopes"]
         .as_array_mut()
         .unwrap()
         .iter_mut()
-        .find(|scope| scope["scope"]["scope"] == "project")
+        .find(|scope| scope["scope"]["scope"] == "group")
         .unwrap();
-    assert_eq!(project["rows"].as_array().unwrap().len(), 1);
-    project["rows"] = json!([]);
+    assert_eq!(group["rows"].as_array().unwrap().len(), 1);
+    group["rows"] = json!([]);
     unseen.as_object_mut().unwrap().remove("expect");
     assert_eq!(confirmation(&unseen), Ok(Confirmation::Fresh));
     // and a sessions row, whose sessions it can't see are the same.
@@ -2537,7 +2533,7 @@ fn a_commits_keys_are_granted_to_current_hosts() {
     assert_eq!(refusal.class, RefusalClass::SignerNotManager);
     // A host scope's key goes to that host only: the same grant naming
     // another host's scope is refused for this device, with the vectors'
-    // ephemeral too, and a project's or the index key's isn't.
+    // ephemeral too, and a group's or the index key's isn't.
     let host_key = CredKey::new(s(&grants[3]["kid"]), &unhex32(s(&grants[3]["key"]))).unwrap();
     let mut another = key_to_grant(&grants[3]["grant"]);
     another.scope = Some(Scope::host("dev-2").unwrap());
@@ -2745,11 +2741,11 @@ fn names_change(entries: &[(&str, &Scope)]) -> Change {
 }
 
 /// Five scopes: `global` (the list and a named value, at its second
-/// version), a project's and a repo's with one named value each, the host
+/// version), a group's and a repo's with one named value each, the host
 /// `dev-1`'s with one for a session, and the removed host `host-old`'s,
 /// with no row left.
 fn an_account(list: &Membership, keys: &SoftwareKeys) -> Books {
-    let project = Scope::project("3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3").unwrap();
+    let group = Scope::group("3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3").unwrap();
     let repo = Scope::repo("github.com/agora-build/dialf").unwrap();
     let (host, old) = (
         Scope::host("dev-1").unwrap(),
@@ -2770,10 +2766,10 @@ fn an_account(list: &Membership, keys: &SoftwareKeys) -> Books {
         keys,
         &[
             add(&global, cred_key("2a3b4c5d", 0x13)),
-            add(&project, cred_key("6f708192", 0x17)),
-            names_change(&[("SHARED", &global), ("PROJECT_KEY", &project)]),
+            add(&group, cred_key("6f708192", 0x17)),
+            names_change(&[("SHARED", &global), ("GROUP_KEY", &group)]),
             put_value(&global, "SHARED", "shared-1"),
-            put_value(&project, "PROJECT_KEY", "project-1"),
+            put_value(&group, "GROUP_KEY", "group-1"),
         ],
     );
     books.commit(
@@ -2783,7 +2779,7 @@ fn an_account(list: &Membership, keys: &SoftwareKeys) -> Books {
             add(&repo, cred_key("3c4d5e6f", 0x14)),
             names_change(&[
                 ("SHARED", &global),
-                ("PROJECT_KEY", &project),
+                ("GROUP_KEY", &group),
                 ("Repo_Key", &repo),
             ]),
             put_value(&repo, "Repo_Key", "repo-1"),
@@ -3191,8 +3187,8 @@ fn add_host(v: &Value, host_id: &str) -> Action {
 fn a_commits_size_is_the_text_its_request_carries() {
     let v = vectors();
     let keys = signer_keys(&v);
-    // A second host, whose id is longer, and a project on the first.
-    let project = Project {
+    // A second host, whose id is longer, and a group on the first.
+    let group = Group {
         id: "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3".into(),
         name: "DialF".into(),
         address: "dialf".into(),
@@ -3204,7 +3200,7 @@ fn a_commits_size_is_the_text_its_request_carries() {
         &v,
         vec![
             add_host(&v, "a-second-host-with-a-longer-id"),
-            project_set(project, T0 + 201).unwrap(),
+            group_set(group, T0 + 201).unwrap(),
         ],
     );
     let account = an_account(&list, &keys);
@@ -3231,7 +3227,7 @@ fn a_commits_size_is_the_text_its_request_carries() {
         body.push(row.value_c1.clone());
         body.push(row.name_c1.clone());
     }
-    let project = Scope::project("3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3").unwrap();
+    let group = Scope::group("3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3").unwrap();
     let repo = Scope::repo("github.com/agora-build/dialf").unwrap();
     let mut grants = Vec::new();
     for host in list.hosts() {
@@ -3240,10 +3236,10 @@ fn a_commits_size_is_the_text_its_request_carries() {
             device_pub: device(&v).device_pub,
         };
         for grant in &commit.grants {
-            // A project's key goes to its hosts, a host's own to that host.
+            // A group's key goes to its hosts, a host's own to that host.
             let first = host.host_id == "dev-1";
             let own = Some(Scope::host("dev-1").unwrap());
-            if !first && (grant.scope == own || grant.scope.as_ref() == Some(&project)) {
+            if !first && (grant.scope == own || grant.scope.as_ref() == Some(&group)) {
                 continue;
             }
             let key = CredKey::new(&grant.kid, &[7; 32]).unwrap();
@@ -3265,7 +3261,7 @@ fn a_commits_size_is_the_text_its_request_carries() {
     body.extend(grants.into_iter().map(|(_, text)| text));
     assert_eq!(commit.size(), body.iter().map(String::len).sum::<usize>());
     // A host scope whose host isn't current is granted to no one, nor is a
-    // project's that the list doesn't hold.
+    // group's that the list doesn't hold.
     let first = |scope: Scope| {
         let add = Change::AddScope {
             scope,
@@ -3275,7 +3271,7 @@ fn a_commits_size_is_the_text_its_request_carries() {
     };
     let nobody = first(Scope::host("host-old").unwrap());
     assert_eq!(
-        first(Scope::project("9b2e4c10-5a6f-4d3e-8c7b-1f0a2b3c4d5e").unwrap()),
+        first(Scope::group("9b2e4c10-5a6f-4d3e-8c7b-1f0a2b3c4d5e").unwrap()),
         nobody
     );
     assert!(first(Scope::host("dev-1").unwrap()) > nobody);
@@ -3403,17 +3399,17 @@ fn a_commit_over_its_size_is_refused_last() {
 // ------------------------------------------------ who holds which key
 
 fn view_from(json: &Value) -> CredResult<ListView> {
-    let projects: Vec<LiveProject> = json["projects"]
+    let groups: Vec<LiveGroup> = json["groups"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|p| LiveProject {
-            project_id: s(&p["project_id"]).into(),
+        .map(|p| LiveGroup {
+            group_id: s(&p["group_id"]).into(),
             hosts: strings(&p["hosts"]),
             repos: strings(&p["repos"]),
         })
         .collect();
-    ListView::new(&strings(&json["hosts"]), &projects)
+    ListView::new(&strings(&json["hosts"]), &groups)
 }
 
 fn scopes_from(json: &Value) -> Vec<Scope> {

@@ -32,7 +32,7 @@ fn request(created_at: u64) -> CredRequest {
         reference: "FISH_AUDIO_DEMO_KEY".into(),
         why: "Run the audio test".into(),
         session_id: Some("ses-abcdefgh2345".into()),
-        project_id: None,
+        group_id: None,
         repo: None,
         created_at,
         expires_at: created_at + REQUEST_LIFETIME_MS,

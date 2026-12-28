@@ -20,7 +20,7 @@
 //! connection, `atem.names` the list), only a `host` scope's row carries
 //! `sessions`, the list is a row of the `global` scope, and an `Agora`
 //! connection has `public.app_id`, 32 lowercase hex, and, when the Agora
-//! project has one, `secret.certificate`, 32 lowercase hex.
+//! group has one, `secret.certificate`, 32 lowercase hex.
 //!
 //! A builder refuses what breaks a rule as `malformed`; a reader refuses a
 //! row that opens to it as `mismatch` (exit 6), with the same reason. A

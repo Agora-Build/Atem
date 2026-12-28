@@ -5,56 +5,56 @@
 //! |---|---|
 //! | `global` | every current host |
 //! | `host` | that host |
-//! | `project` | the project's hosts |
-//! | `repo` | the hosts of every live project that holds the repo |
+//! | `group` | the group's hosts |
+//! | `repo` | the hosts of every live group that holds the repo |
 //!
 //! Every current host also holds the index grant. [`keys_called_for`]
 //! gives, host by host, the scopes whose key a list calls for;
 //! [`change_calls_for`] what one entry of the list calls for (it is called
 //! once per entry, with the list before and after it): the scopes that get
 //! a new key because a host that held it no longer does (it left a
-//! project, the project or the repo left it, or it left the list), the
-//! scopes deleted (a removed project's, a removed host's) and whether the
+//! group, the group or the repo left it, or it left the list), the
+//! scopes deleted (a removed group's, a removed host's) and whether the
 //! index key is rotated (a host left the list).
 //!
 //! The list's part both read is a [`ListView`]: its current hosts and its
-//! live projects, each with its hosts and the repo keys it holds. The
+//! live groups, each with its hosts and the repo keys it holds. The
 //! caller fills it from the device list it verified and each live
-//! project's repos document.
+//! group's repos document.
 use super::index::Scope;
 use super::statements::id_ok;
 use super::{CredResult, Refusal};
 use crate::membership::Membership;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// A live project, as far as its credentials' keys go.
+/// A live group, as far as its credentials' keys go.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LiveProject {
-    /// The project's id (a lowercase UUID v4).
-    pub project_id: String,
+pub struct LiveGroup {
+    /// The group's id (a lowercase UUID v4).
+    pub group_id: String,
     /// Its hosts: current hosts of the list.
     pub hosts: Vec<String>,
     /// The repo keys it holds (`crate::repo::is_repo_key`).
     pub repos: Vec<String>,
 }
 
-/// The current hosts and the live projects of a verified device list.
+/// The current hosts and the live groups of a verified device list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListView {
     hosts: BTreeSet<String>,
-    /// By project id: its hosts and its repo scopes.
-    projects: BTreeMap<String, (BTreeSet<String>, BTreeSet<Scope>)>,
+    /// By group id: its hosts and its repo scopes.
+    groups: BTreeMap<String, (BTreeSet<String>, BTreeSet<Scope>)>,
 }
 
 impl ListView {
     /// Refused (`malformed`): a host id outside the device list's id rule
-    /// or there twice; a project id that isn't a lowercase UUID v4 or
-    /// there twice; a project's host that isn't a current host or there
-    /// twice; a repo key outside its rule or there twice in its project.
-    pub fn new(hosts: &[String], projects: &[LiveProject]) -> CredResult<ListView> {
+    /// or there twice; a group id that isn't a lowercase UUID v4 or
+    /// there twice; a group's host that isn't a current host or there
+    /// twice; a repo key outside its rule or there twice in its group.
+    pub fn new(hosts: &[String], groups: &[LiveGroup]) -> CredResult<ListView> {
         let mut view = ListView {
             hosts: BTreeSet::new(),
-            projects: BTreeMap::new(),
+            groups: BTreeMap::new(),
         };
         for host in hosts {
             if !id_ok(host) || !view.hosts.insert(host.clone()) {
@@ -63,32 +63,32 @@ impl ListView {
                 ));
             }
         }
-        for project in projects {
+        for group in groups {
             let mut members = BTreeSet::new();
-            for host in &project.hosts {
+            for host in &group.hosts {
                 if !view.hosts.contains(host) || !members.insert(host.clone()) {
                     return Err(Refusal::malformed(
-                        "a project's hosts are current hosts, each once",
+                        "a group's hosts are current hosts, each once",
                     ));
                 }
             }
             let mut repos = BTreeSet::new();
-            for repo in &project.repos {
+            for repo in &group.repos {
                 let scope = Scope::repo(repo).ok();
                 if !scope.is_some_and(|scope| repos.insert(scope)) {
                     return Err(Refusal::malformed(
-                        "a project's repos are repo keys, each once",
+                        "a group's repos are repo keys, each once",
                     ));
                 }
             }
-            if Scope::project(&project.project_id).is_err()
+            if Scope::group(&group.group_id).is_err()
                 || view
-                    .projects
-                    .insert(project.project_id.clone(), (members, repos))
+                    .groups
+                    .insert(group.group_id.clone(), (members, repos))
                     .is_some()
             {
                 return Err(Refusal::malformed(
-                    "a live project's id is a lowercase UUID v4, there once",
+                    "a live group's id is a lowercase UUID v4, there once",
                 ));
             }
         }
@@ -104,9 +104,9 @@ impl ListView {
         }
         scopes.insert(Scope::Global);
         scopes.insert(Scope::Host(host.to_owned()));
-        for (project_id, (hosts, repos)) in &self.projects {
+        for (group_id, (hosts, repos)) in &self.groups {
             if hosts.contains(host) {
-                scopes.insert(Scope::Project(project_id.clone()));
+                scopes.insert(Scope::Group(group_id.clone()));
                 scopes.extend(repos.iter().cloned());
             }
         }
@@ -116,17 +116,17 @@ impl ListView {
 
 /// The current hosts of `list` a key may go to (none: the index key), as a
 /// commit's size counts its grants: a `host` scope's, that host; a
-/// project's, the hosts its entry in the list names; the index key and
+/// group's, the hosts its entry in the list names; the index key and
 /// `global`'s, every current host. A repo's too: the list doesn't say
-/// which projects hold a repo.
+/// which groups hold a repo.
 pub(super) fn may_be_granted<'a>(list: &'a Membership, scope: Option<&Scope>) -> Vec<&'a str> {
     match scope {
         Some(Scope::Host(host_id)) => {
             let host = list.host(host_id);
             host.iter().map(|host| host.host_id.as_str()).collect()
         }
-        Some(Scope::Project(project_id)) => {
-            let hosts = list.project(project_id).map(|project| &project.hosts);
+        Some(Scope::Group(group_id)) => {
+            let hosts = list.group(group_id).map(|group| &group.hosts);
             hosts.into_iter().flatten().map(String::as_str).collect()
         }
         None | Some(Scope::Global | Scope::Repo(_)) => {
@@ -170,7 +170,7 @@ pub struct KeyChanges {
     /// The scopes that get a new key, in order: a host that held the key
     /// no longer does.
     pub new_keys: Vec<Scope>,
-    /// The scopes deleted with their rows, in order: a removed project's
+    /// The scopes deleted with their rows, in order: a removed group's
     /// and a removed host's own.
     pub deleted: Vec<Scope>,
 }
@@ -195,8 +195,8 @@ pub fn change_calls_for(before: &ListView, after: &ListView, scopes: &[Scope]) -
         .copied()
         .filter(|scope| match scope {
             Scope::Host(host) => before.hosts.contains(host) && !after.hosts.contains(host),
-            Scope::Project(project) => {
-                before.projects.contains_key(project) && !after.projects.contains_key(project)
+            Scope::Group(group) => {
+                before.groups.contains_key(group) && !after.groups.contains_key(group)
             }
             _ => false,
         })
@@ -236,16 +236,16 @@ mod tests {
         items.iter().map(|s| (*s).to_owned()).collect()
     }
 
-    fn project(id: &str, hosts: &[&str], repos: &[&str]) -> LiveProject {
-        LiveProject {
-            project_id: id.to_owned(),
+    fn group(id: &str, hosts: &[&str], repos: &[&str]) -> LiveGroup {
+        LiveGroup {
+            group_id: id.to_owned(),
             hosts: strings(hosts),
             repos: strings(repos),
         }
     }
 
-    fn view(hosts: &[&str], projects: &[LiveProject]) -> ListView {
-        ListView::new(&strings(hosts), projects).unwrap()
+    fn view(hosts: &[&str], groups: &[LiveGroup]) -> ListView {
+        ListView::new(&strings(hosts), groups).unwrap()
     }
 
     fn all_scopes() -> Vec<Scope> {
@@ -253,8 +253,8 @@ mod tests {
             Scope::Global,
             Scope::host("host-a").unwrap(),
             Scope::host("host-b").unwrap(),
-            Scope::project(P1).unwrap(),
-            Scope::project(P2).unwrap(),
+            Scope::group(P1).unwrap(),
+            Scope::group(P2).unwrap(),
             Scope::repo(REPO).unwrap(),
             Scope::repo(OTHER).unwrap(),
         ]
@@ -268,9 +268,9 @@ mod tests {
     fn a_removal_stopped_after_its_first_commit_still_calls_for_the_rotation() {
         let before = view(
             &["host-a", "host-b"],
-            &[project(P1, &["host-a", "host-b"], &[REPO])],
+            &[group(P1, &["host-a", "host-b"], &[REPO])],
         );
-        let after = view(&["host-a"], &[project(P1, &["host-a"], &[REPO])]);
+        let after = view(&["host-a"], &[group(P1, &["host-a"], &[REPO])]);
         let first = change_calls_for(&before, &after, &all_scopes());
         let gone = Scope::host("host-b").unwrap();
         assert_eq!(first.deleted, vec![gone.clone()]);
@@ -281,7 +281,7 @@ mod tests {
                 index_key: true,
                 new_keys: vec![
                     Scope::Global,
-                    Scope::project(P1).unwrap(),
+                    Scope::group(P1).unwrap(),
                     Scope::repo(REPO).unwrap(),
                 ],
                 deleted: vec![],
@@ -295,8 +295,8 @@ mod tests {
         let v = view(
             &["host-a", "host-b", "host-c"],
             &[
-                project(P1, &["host-a", "host-b"], &[REPO]),
-                project(P2, &["host-b"], &[REPO, OTHER]),
+                group(P1, &["host-a", "host-b"], &[REPO]),
+                group(P2, &["host-b"], &[REPO, OTHER]),
             ],
         );
         let keys = keys_called_for(&v, &all_scopes());
@@ -305,7 +305,7 @@ mod tests {
             vec![
                 Scope::Global,
                 Scope::host("host-a").unwrap(),
-                Scope::project(P1).unwrap(),
+                Scope::group(P1).unwrap(),
                 Scope::repo(REPO).unwrap(),
             ]
         );
@@ -319,28 +319,28 @@ mod tests {
         let before = view(
             &["host-a", "host-b"],
             &[
-                project(P1, &["host-a", "host-b"], &[REPO]),
-                project(P2, &["host-b"], &[REPO, OTHER]),
+                group(P1, &["host-a", "host-b"], &[REPO]),
+                group(P2, &["host-b"], &[REPO, OTHER]),
             ],
         );
         // host-b leaves P1: it still reaches the repo through P2.
         let after = view(
             &["host-a", "host-b"],
             &[
-                project(P1, &["host-a"], &[REPO]),
-                project(P2, &["host-b"], &[REPO, OTHER]),
+                group(P1, &["host-a"], &[REPO]),
+                group(P2, &["host-b"], &[REPO, OTHER]),
             ],
         );
         let calls = change_calls_for(&before, &after, &all_scopes());
         assert!(!calls.index_key);
-        assert_eq!(calls.new_keys, vec![Scope::project(P1).unwrap()]);
+        assert_eq!(calls.new_keys, vec![Scope::group(P1).unwrap()]);
         assert!(calls.deleted.is_empty());
         // host-b leaves the list.
         let after = view(
             &["host-a"],
             &[
-                project(P1, &["host-a"], &[REPO]),
-                project(P2, &[], &[REPO, OTHER]),
+                group(P1, &["host-a"], &[REPO]),
+                group(P2, &[], &[REPO, OTHER]),
             ],
         );
         let calls = change_calls_for(&before, &after, &all_scopes());
@@ -349,8 +349,8 @@ mod tests {
             calls.new_keys,
             vec![
                 Scope::Global,
-                Scope::project(P1).unwrap(),
-                Scope::project(P2).unwrap(),
+                Scope::group(P1).unwrap(),
+                Scope::group(P2).unwrap(),
                 Scope::repo(OTHER).unwrap(),
                 Scope::repo(REPO).unwrap(),
             ]
@@ -360,12 +360,12 @@ mod tests {
         // new key.
         let after = view(
             &["host-a", "host-b"],
-            &[project(P1, &["host-a", "host-b"], &[REPO])],
+            &[group(P1, &["host-a", "host-b"], &[REPO])],
         );
         let calls = change_calls_for(&before, &after, &all_scopes());
         assert!(!calls.index_key);
         assert_eq!(calls.new_keys, vec![Scope::repo(OTHER).unwrap()]);
-        assert_eq!(calls.deleted, vec![Scope::project(P2).unwrap()]);
+        assert_eq!(calls.deleted, vec![Scope::group(P2).unwrap()]);
     }
 
     #[test]
@@ -373,8 +373,8 @@ mod tests {
         let with_b = view(
             &["host-a", "host-b"],
             &[
-                project(P1, &["host-a", "host-b"], &[REPO]),
-                project(P2, &["host-a"], &[OTHER]),
+                group(P1, &["host-a", "host-b"], &[REPO]),
+                group(P2, &["host-a"], &[OTHER]),
             ],
         );
         // One entry, `remove_host(host-b)`: its scope is deleted, the index
@@ -383,8 +383,8 @@ mod tests {
         let without_b = view(
             &["host-a"],
             &[
-                project(P1, &["host-a"], &[REPO]),
-                project(P2, &["host-a"], &[OTHER]),
+                group(P1, &["host-a"], &[REPO]),
+                group(P2, &["host-a"], &[OTHER]),
             ],
         );
         let removed = change_calls_for(&with_b, &without_b, &all_scopes());
@@ -393,18 +393,18 @@ mod tests {
             removed.new_keys,
             vec![
                 Scope::Global,
-                Scope::project(P1).unwrap(),
+                Scope::group(P1).unwrap(),
                 Scope::repo(REPO).unwrap(),
             ]
         );
         assert_eq!(removed.deleted, vec![Scope::host("host-b").unwrap()]);
         // The next entry, `add_host(host-b)` (the host paired again, in no
-        // project yet), calls for no rotation.
+        // group yet), calls for no rotation.
         let again = view(
             &["host-a", "host-b"],
             &[
-                project(P1, &["host-a"], &[REPO]),
-                project(P2, &["host-a"], &[OTHER]),
+                group(P1, &["host-a"], &[REPO]),
+                group(P2, &["host-a"], &[OTHER]),
             ],
         );
         let added = change_calls_for(&without_b, &again, &all_scopes());
@@ -427,8 +427,8 @@ mod tests {
 
     #[test]
     fn a_view_is_read_strictly() {
-        let refused = |hosts: &[&str], projects: &[LiveProject]| {
-            ListView::new(&strings(hosts), projects).unwrap_err().reason
+        let refused = |hosts: &[&str], groups: &[LiveGroup]| {
+            ListView::new(&strings(hosts), groups).unwrap_err().reason
         };
         assert_eq!(
             refused(&["host-a", "host-a"], &[]),
@@ -439,20 +439,20 @@ mod tests {
             "a current host's id is by the id rule, there once"
         );
         assert_eq!(
-            refused(&["host-a"], &[project(P1, &["host-b"], &[])]),
-            "a project's hosts are current hosts, each once"
+            refused(&["host-a"], &[group(P1, &["host-b"], &[])]),
+            "a group's hosts are current hosts, each once"
         );
         assert_eq!(
-            refused(&["host-a"], &[project(P1, &[], &["GitHub.com/A/B"])]),
-            "a project's repos are repo keys, each once"
+            refused(&["host-a"], &[group(P1, &[], &["GitHub.com/A/B"])]),
+            "a group's repos are repo keys, each once"
         );
         assert_eq!(
-            refused(&["host-a"], &[project("p1", &[], &[])]),
-            "a live project's id is a lowercase UUID v4, there once"
+            refused(&["host-a"], &[group("p1", &[], &[])]),
+            "a live group's id is a lowercase UUID v4, there once"
         );
         assert_eq!(
-            refused(&["host-a"], &[project(P1, &[], &[]), project(P1, &[], &[])]),
-            "a live project's id is a lowercase UUID v4, there once"
+            refused(&["host-a"], &[group(P1, &[], &[]), group(P1, &[], &[])]),
+            "a live group's id is a lowercase UUID v4, there once"
         );
     }
 }

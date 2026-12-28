@@ -225,14 +225,14 @@ pub mod code {
     pub const UNKNOWN_SESSION: &str = "unknown_session";
 }
 
-/// The detail of a held host's `busy` (designs/projects.md §8).
+/// The detail of a held host's `busy` (designs/groups.md §8).
 pub const HOST_NEEDS_UPDATE: &str = "this host needs an update";
 
 /// A session `error` with r9's fields (§R9.11): `head`, `index`, `detail`
 /// and `need_before` for `membership_invalid`; `head` for
 /// `membership_incomplete`; `entry_hash`/`effective_at` for
 /// `recovery_pending`; `revision` for `unsupported_version`;
-/// `unknown_action` for a held host's `busy` (designs/projects.md §8).
+/// `unknown_action` for a held host's `busy` (designs/groups.md §8).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SessionError {
     pub id: Option<String>,
@@ -245,7 +245,7 @@ pub struct SessionError {
     pub need_before: Option<u64>,
     pub entry_hash: Option<crate::Hash32>,
     pub effective_at: Option<u64>,
-    /// Where the host's device list is held (designs/projects.md §8).
+    /// Where the host's device list is held (designs/groups.md §8).
     pub unknown_action: Option<crate::membership::UnknownAction>,
     /// r8 §F: the lease holder a `lease_held` names (a confirmed takeover
     /// sends it back as `expected_controller`).
@@ -263,7 +263,7 @@ impl SessionError {
         }
     }
 
-    /// A held host's refusal of a `hello` (designs/projects.md §8): `busy`,
+    /// A held host's refusal of a `hello` (designs/groups.md §8): `busy`,
     /// [`HOST_NEEDS_UPDATE`], with where its list is held.
     pub fn host_needs_update(unknown: crate::membership::UnknownAction) -> Self {
         SessionError {

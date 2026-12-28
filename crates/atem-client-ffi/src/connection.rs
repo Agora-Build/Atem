@@ -141,14 +141,14 @@ fn session_info(d: &wire::Descriptor) -> SessionInfo {
             at: m.at(),
             preview: m.preview().into(),
         }),
-        project_id: d.project_id.clone(),
+        group_id: d.group_id.clone(),
         json: canonical_lossy(&value),
     }
 }
 
 /// One session descriptor (session-v1 §4, the JSON of an entry of a
 /// `sessions` message or a `session_changed`'s `descriptor`) as the
-/// registry reads it: `None` when a v1 field or `project_id` is broken (the
+/// registry reads it: `None` when a v1 field or `group_id` is broken (the
 /// descriptor is refused as a whole); else its `SessionInfo`, its optional fields
 /// (`model`, `models`, `sign_in`, `last_message`) as read, a value the
 /// core doesn't know read as absent. What `sessions()` holds for it; the
@@ -168,7 +168,7 @@ pub fn session_descriptor_read(descriptor_json: String) -> Option<SessionInfo> {
 /// paired during the account's recovery and waiting for it (#234 item 2);
 /// a `busy` carrying `unknown_action` is `HostNeedsUpdate{seq, action}`,
 /// the host's list held at an entry its Atem doesn't know
-/// (designs/projects.md §8), whatever else the error carries.
+/// (designs/groups.md §8), whatever else the error carries.
 /// Refused `Invalid` `malformed` for anything the connection would not read
 /// as a session `error` (the first record would be `malformed` there).
 /// Vectors: `r9-vectors-held-tail`'s `hello_refusals`.
@@ -1111,23 +1111,23 @@ impl ClientConnection {
     }
 
     /// `activity_list` (feature `host.activity`; §12): the host's activity
-    /// entries with `seq` above `after` (0 for the start), of one project
-    /// with `project_id`, at most 64 a page. Refused (`Request` "host
+    /// entries with `seq` above `after` (0 for the start), of one group
+    /// with `group_id`, at most 64 a page. Refused (`Request` "host
     /// feature not available") to a host that doesn't list `host.activity`.
     /// The answer, a `host_work_result` with this request's `id` as `re`,
     /// arrives as a `session` `Family` event (`item_result_read`: the page,
     /// its `next` the cursor to ask with again, while `more`); a page that
-    /// doesn't follow the cursor or the project asked for fails `on_frame`
+    /// doesn't follow the cursor or the group asked for fails `on_frame`
     /// `malformed` and closes the channel. Once one is answered, the host's
     /// `activity_changed` messages arrive on this channel as `session`
     /// `Family` events too (`activity_changed_read`).
     pub fn send_activity_list(
         &self,
-        project_id: Option<String>,
+        group_id: Option<String>,
         after: u64,
         now_ms: u64,
     ) -> Result<Outgoing> {
-        self.request(|a| a.send_activity_list(project_id.as_deref(), after, now_ms))
+        self.request(|a| a.send_activity_list(group_id.as_deref(), after, now_ms))
     }
 
     /// `membership{entries}`: entries carried on the open channel (a new

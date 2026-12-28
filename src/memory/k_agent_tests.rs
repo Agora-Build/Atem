@@ -924,24 +924,24 @@ fn a_damaged_floor_is_rebuilt_retiring_the_older_kids() {
     assert_eq!(floor[ACCOUNT].iter().collect::<Vec<_>>(), [A]);
 }
 
-/// A repos document (designs/projects.md §3) opens in the agent with the
+/// A repos document (designs/groups.md §3) opens in the agent with the
 /// key of its kid while that may open: its plaintext comes back, never `K`;
 /// a locked agent and the core's refusals have their codes.
 #[test]
 fn a_repos_document_opens_in_the_agent() {
-    use atem_client::project_repos::ReposDocument;
+    use atem_client::group_repos::ReposDocument;
     let dir = tempfile::tempdir().unwrap();
     let mut device = UnlockedDevice::new(dir.path());
     device.set_key(EncryptionMode::On, A, [1; 32]);
-    let id = crate::session_protocol::membership::r9log::project_id("web");
+    let id = crate::session_protocol::membership::r9log::group_id("web");
     let document = ReposDocument::build(&id, &["github.com/agora-build/atem"]).unwrap();
     let sealed = document.seal(A, &[1; 32]).unwrap();
     assert_eq!(
-        device.agent.project_repos(&id, &sealed).unwrap(),
+        device.agent.group_repos(&id, &sealed).unwrap(),
         document.bytes()
     );
     let code = |device: &UnlockedDevice, text: &str| {
-        let error = device.agent.project_repos(&id, text).unwrap_err();
+        let error = device.agent.group_repos(&id, text).unwrap_err();
         error.downcast_ref::<Coded>().expect("a code").code.clone()
     };
     let wrong_key = document.seal(A, &[2; 32]).unwrap();

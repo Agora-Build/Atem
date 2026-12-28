@@ -1,4 +1,4 @@
-//! A host held at an action its build doesn't know (designs/projects.md §8)
+//! A host held at an action its build doesn't know (designs/groups.md §8)
 //! and r9 admission, in process: the engine with the real device list, the
 //! real session host, and clients that are the shared core. Every `hello`
 //! is refused `busy`, "this host needs an update", naming the entry, after
@@ -15,7 +15,7 @@ use atem_client::session::r9::HOST_NEEDS_UPDATE;
 use serde_json::{Value, json};
 
 /// The action no build knows.
-const ARCHIVE: &str = "project_archive";
+const ARCHIVE: &str = "group_archive";
 
 /// An entry of [`ARCHIVE`] on the rig's head, signed by the Mac (a manager
 /// in effect), and where a verifier holds at it.

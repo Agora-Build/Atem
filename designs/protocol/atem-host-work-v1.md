@@ -88,14 +88,14 @@ channel, a browser quarantine, or a key that differs from the channel's is
 
 - **Launch.** A profile names no caller: pairing is the consent
   ([../agent-hosting.md](../agent-hosting.md)). The caller's scope has no `sessions`
-  restriction, and a `projects` restriction lists the project a session in
-  the workspace belongs to ([../projects.md](../projects.md) §4, §7; a
-  profile names no project: §3, "Workspaces").
+  restriction, and a `groups` restriction lists the group a session in
+  the workspace belongs to ([../groups.md](../groups.md) §4, §7; a
+  profile names no repo: §3, "Workspaces").
 - **Work.** Who may send a task or a message to a session:
   [../messages-and-tasks.md](../messages-and-tasks.md) §2. A member device
   holds `control`; a service or a browser grant holds `notify` and `prompt`
   and its scope covers the target: the session, or, for an address, its
-  project and the session it names. Checked at enqueue, on every request
+  group and the session it names. Checked at enqueue, on every request
   about the task (§4, "Query, cancel, resume, done") and before it starts (§11.6).
 - **Uploads.** Browsers are `forbidden`. A service's `scope.hosts` includes
   this host.
@@ -110,7 +110,7 @@ principal is `request_id_reused`.
 | Op | Fields | Result `kind` |
 |---|---|---|
 | `host_profiles` | — | `profiles` |
-| `host_launch` | `request_id`, `profile_id`, `profile_revision`, `expires_at`, `workspace`, `auth`?, `model`?, `project_id`? | `launch` |
+| `host_launch` | `request_id`, `profile_id`, `profile_revision`, `expires_at`, `workspace`, `auth`?, `model`?, `group_id`? | `launch` |
 | `host_launch_query` | `request_id` | `launch` |
 | `host_agent_options` | — | `agent_options` |
 | `host_launch_report` | `request_id` | `launch_report` |
@@ -134,8 +134,8 @@ principal is `request_id_reused`.
   below). A launch without it is `invalid_request` before anything is read.
 - `auth`, `model` (optional, `host.agent_options`): the sign-in mode and
   the model ("Sign-in modes and models" below).
-- `project_id` (optional, a lowercase UUID v4, never `null`): the project
-  the session is to belong to ([projects.md](../projects.md) §4), needed
+- `group_id` (optional, a lowercase UUID v4, never `null`): the group
+  the session is to belong to ([groups.md](../groups.md) §4), needed
   where several match the workspace. The host keeps it with the session and
   judges it again at each use.
 - Commands, arguments and environment values are never accepted; a path
@@ -145,13 +145,13 @@ The host checks, in order: the profile and the caller's permission
 (`forbidden`); an existing `request_id` (the same principal and the same
 digest return the recorded status, even after expiry; anything else is
 `request_id_reused`; the digest is the SHA-256 of `jcs` of the request's
-data without `v`, `op`, `id` and `request_id`, so `project_id` is in it);
+data without `v`, `op`, `id` and `request_id`, so `group_id` is in it);
 the expiry (`invalid_request`); the live-session limit (`busy`); the
 workspace ("Workspaces" below: `forbidden` or `busy` with its fixed detail,
-nothing reserved); its project (`forbidden`, nothing reserved: "the
-workspace is in several projects; name one" when several match and the
-launch names none, "the workspace isn't in that project" when the one it
-names doesn't match); a scoped caller's `projects` (the project the session
+nothing reserved); its group (`forbidden`, nothing reserved: "the
+workspace is in several groups; name one" when several match and the
+launch names none, "the workspace isn't in that group" when the one it
+names doesn't match); a scoped caller's `groups` (the group the session
 would belong to is one of them); the durable reservation (`busy` when full or on a storage
 failure).
 
@@ -194,7 +194,7 @@ A host writes it on:
   ready while it couldn't start before its expiry; its sender's control
   changed while it was prepared; and the other ends of a launch waiting
   for its workspace (hosting switched off, a receipt-database fault, a
-  scope that doesn't hold its project, Codex in a clone whose
+  scope that doesn't hold its group, Codex in a clone whose
   configuration is off);
 - `launch_refused`: the runtime refused to start the launch (the
   live-session limit, a restart under way);
@@ -292,7 +292,7 @@ the requests below are `busy`, as `host_profiles` is (§1).
 
 | Op | Fields | Result `kind` | Op (§2) |
 |---|---|---|---|
-| `workspace_list` | `root`?, `project`? | `workspaces` | `launch` |
+| `workspace_list` | `root`?, `repo`? | `workspaces` | `launch` |
 | `workspace_browse` | `root`, `path` | `browse` | `launch` |
 | `workspace_delete` | `request_id`, `workspace_id`, `discard`? | `workspace_deleted` | `view` |
 
@@ -327,8 +327,8 @@ profile". Both are reads: nothing is reserved or granted.
   host refuses at the request, before anything is made (`forbidden` with a
   fixed detail): "not a repo this host may clone", "the ref isn't one its
   repo's patterns allow", the path rules' details, "the path already
-  exists", a scoped caller's project out of scope ("the workspace's
-  project isn't in the caller's scope"), and a Codex launch into a repo
+  exists", a group out of a scoped caller's scope ("the workspace's
+  group isn't in the caller's scope"), and a Codex launch into a repo
   whose agent configuration is off (below); `busy`, "the most workspaces
   Atem may create exist", when `[workspaces] max` created workspaces exist
   or are being prepared. Otherwise the launch is reserved `starting`
@@ -353,7 +353,7 @@ profile". Both are reads: nothing is reserved or granted.
   the one it came on, or another (a phone that backgrounded and reconnected, or
   polls on a new channel), checked again as at a new launch (a service not
   refused for its control standing, the profile as approved and allowed to that
-  authority, the scope over the workspace's project). Its principal's control
+  authority, the scope over the workspace's group). Its principal's control
   generation must still be the one the launch was accepted under (§2,
   `control_gen`): a fence during the preparation fails it, "its sender's control
   changed while its workspace was prepared", whatever channel it would go on, as
@@ -391,19 +391,19 @@ workspace the directory is can't be checked on disk now), "the workspace
 is being prepared" (a created workspace), and "the workspace can't be checked
 now" (above).
 
-The session's project key is its workspace directory's (its `origin`'s
+The session's repo key is its workspace directory's (its `origin`'s
 normalized form, else `local:<the checkout's folder>`, else `local:<the
 directory's name>`), read from the directory, never from a record, and
-never guessed ("Details" below). A caller scoped to `projects` (project ids,
-[../projects.md](../projects.md) §7) launches only into a workspace where the
-session would belong to a project its scope lists (projects.md §4), judged from
-that key and the launch's `project_id`: else `forbidden` ("the workspace's
-project isn't in the caller's scope"), or `busy` ("the workspace's project
+never guessed ("Details" below). A caller scoped to `groups` (group ids,
+[../groups.md](../groups.md) §7) launches only into a workspace where the
+session would belong to a group its scope lists (groups.md §4), judged from
+that key and the launch's `group_id`: else `forbidden` ("the workspace's
+group isn't in the caller's scope"), or `busy` ("the workspace's repo
 couldn't be read") while the key can't be read, as for any caller's launch that
-names a project. The lists below ask less of such a caller's workspace: that one
-of the projects it matches is in the scope. The workspace is checked again at
+names a group. The lists below ask less of such a caller's workspace: that one
+of the groups it matches is in the scope. The workspace is checked again at
 the spawn boundary: the same directory (its identity on disk) at the same place,
-of the same project, with the same decision on the repo's own agent
+of the same repo, with the same decision on the repo's own agent
 configuration; a launch whose workspace changed is not started (`failed`, or
 `outcome_unknown` past the spawn boundary). That decision (a clone's own agent
 configuration stays out unless its `[[repos]]` entry allows it) is made at the
@@ -414,14 +414,14 @@ runtime.toml to run Codex there" (its CLI has no flag that keeps a project's
 configuration out), by `{id}`, `{root, path}` and `{create}` (before anything is
 made), and refused again at the spawn.
 
-**Read off the host's pass.** A directory's project key and Git state are read
+**Read off the host's pass.** A directory's repo key and Git state are read
 with Git, bounded, never on the runtime's own pass. A `host_launch` naming a
 directory not read in the last 60 s answers `busy`, "reading the workspace's
-project", first, while it is read; `workspace_browse` answers `busy`, "reading
+repo", first, while it is read; `workspace_browse` answers `busy`, "reading
 the directory", the same way (a browse's read is kept 10 s). A `workspace_list`
 ask starts a read the host carries to its end on its own (its records checked,
-their directories' projects and the chosen rows' Git state read in the
-background): `busy`, "reading the workspaces' projects", until it is done,
+their directories' repo keys and the chosen rows' Git state read in the
+background): `busy`, "reading the workspaces' repos", until it is done,
 whatever the client's retry cadence; then the answer, kept 10 s after it is
 first given for the client's retries (5 minutes while never asked again). A
 later ask reads again, and so does one after the host recorded a workspace or a
@@ -435,7 +435,7 @@ the caller may use:
 {"kind":"workspaces","roots":["~/Dev"],
  "repos":[{"repo":"github.com/agora-build/atem","refs":["main","release/*"]}],
  "workspaces":[{"id":"ws-abcdefgh2345","root":"~/Dev","path":"atem","kind":"existing",
-   "project":"github.com/agora-build/atem","state":"ready","sessions":["ses-abcdefghijkl"],
+   "repo":"github.com/agora-build/atem","state":"ready","sessions":["ses-abcdefghijkl"],
    "last_used":1793620800000,"dirty":false,"unpushed":false}],
  "more":false}
 ```
@@ -443,12 +443,12 @@ the caller may use:
 - **`roots`:** as configured, in order (the first is a created
   workspace's default spot), to every caller that may launch: they are the
   host's bounds. **`repos`:** each `[[repos]]` key with its ref patterns,
-  sorted by `repo`, never its URL; to a caller scoped to `projects`, only
-  those whose key belongs to a project its scope lists.
+  sorted by `repo`, never its URL; to a caller scoped to `groups`, only
+  those whose key belongs to a group its scope lists.
 - **`workspaces`:** those Atem has used or made. Each record is checked on
   disk first: one whose directory is gone is retired and left out, one
-  that can't be checked now is left out and kept. Its `project` and Git
-  state are read from its directory; one whose project can't be read is
+  that can't be checked now is left out and kept. Its `repo` and Git
+  state are read from its directory; one whose repo can't be read is
   left out and kept ("Details" below). `sessions`: the live sessions there the
   caller may see (`list`'s rule; a scoped caller's scope), sorted. `last_used`:
   when a session last started or ended there. `dirty`: tracked changes, or
@@ -457,12 +457,12 @@ the caller may use:
   directory or above it up to its root); inside Git, when Git can't tell (a
   worktree whose gitdir is gone, a damaged repository, a timeout), both `true`,
   with the `reason` "its Git state couldn't be read", never clean.
-- **Filters:** `root` matches a workspace's `root` and `project` its
-  `project`, each exactly, both together when both are named.
-- **Scope:** a caller scoped to `projects` sees only the workspaces that
-  belong to a project its scope lists. The scope is
-  applied before the `project` filter, so a filter never tells such a
-  caller whether a project exists.
+- **Filters:** `root` matches a workspace's `root` and `repo` its
+  `repo`, each exactly, both together when both are named.
+- **Scope:** a caller scoped to `groups` sees only the workspaces that
+  belong to a group its scope lists. The scope is
+  applied before the `repo` filter, so a filter never tells such a
+  caller whether a repo is there.
 - **Bounds:** at most 256 workspaces, the most recently used, sorted by
   `id` in the reply; `more` is `true` only with a full 256 (others left
   out). The host reads at most the 1,024 records used most recently.
@@ -472,7 +472,7 @@ root itself, checked as a launch's `{root, path}` is:
 
 ```json
 {"kind":"browse","root":"~/Dev","path":"",
- "entries":[{"name":"atem","git":true,"project":"github.com/agora-build/atem",
+ "entries":[{"name":"atem","git":true,"repo":"github.com/agora-build/atem",
    "workspace_id":"ws-abcdefgh2345","in_use":true},
   {"name":"notes","git":false,"in_use":false}],
  "more":false}
@@ -482,31 +482,31 @@ root itself, checked as a launch's `{root, path}` is:
   this user's, writable by no other user, its name not hidden, no control
   character, UTF-8. Files are left out.
 - `git`: a Git checkout (a `.git` directory or file in it), with its
-  `project` exactly then. `workspace_id`: the workspace it is, by its
+  `repo` exactly then. `workspace_id`: the workspace it is, by its
   record's directory identity. `in_use`: a live session the caller may see
   runs there.
 - At most 256, the first by name (by bytes), sorted; `more` is `true` only
   with a full 256. There is no cursor: a directory with more subdirectories
   than that lists its first 256.
-- A caller scoped to `projects` sees only the subdirectories that belong
-  to a project its scope lists, judged from the key a
+- A caller scoped to `groups` sees only the subdirectories that belong
+  to a group its scope lists, judged from the key a
   launch there takes (a checkout's own; else the browsed directory's when
   that is in a Git work tree; else `local:<name>`), as the list and
   `host_launch` judge it. Judged before the 256 are cut, among the first
   1,024 names.
-- A checkout whose project key can't be read is left out, and so, for a
-  caller scoped to `projects`, is a plain directory whose launch key can't
+- A checkout whose repo key can't be read is left out, and so, for a
+  caller scoped to `groups`, is a plain directory whose launch key can't
   be read ("Details" below).
 
 **`workspace_delete`.** Deletes a workspace Atem created (`view`: any caller
-the host admits, a caller scoped to `projects` only one that belongs to a
-project its scope lists).
+the host admits, a caller scoped to `groups` only one that belongs to a
+group its scope lists).
 `request_id` is a UUID v4 kept across retries; `discard` is `true` or absent
 (`false` is `invalid_request`). The answer is `{"kind":"workspace_deleted",
 "request_id":"…","workspace_id":"ws-…"}`, or an error:
 
 - `forbidden`: "no such workspace" (no live record, or, for a caller scoped
-  to `projects`, a workspace that belongs to no project its scope lists:
+  to `groups`, a workspace that belongs to no group its scope lists:
   answered as for a missing one), "not a workspace Atem created" (an
   existing directory, a failed record, a record whose content no longer
   proves Atem made it, or a worktree the clone's registry doesn't list);
@@ -525,8 +525,8 @@ project its scope lists).
     "it couldn't be removed";
   - "the workspace is being prepared", "the workspace is being deleted",
     "the workspace can't be checked now";
-  - a caller scoped to `projects`: "reading the workspace's project", "the
-    workspace's project couldn't be read", "its project changed" (since
+  - a caller scoped to `groups`: "reading the workspace's repo", "the
+    workspace's repo couldn't be read", "its repo changed" (since
     its scope was judged);
   - "the last run's workspaces are being settled" (a delete waits for the
     start's settling), "too many workspaces are being deleted", "too many
@@ -556,7 +556,7 @@ removal does to the directory are
   request only when every workspace listed matches each filter named.
 - Bounds of 64: roots, repos, ref patterns per repo, and sessions per
   workspace (a `runtime.toml` keeps within the first three).
-- A repo key is the shared core's one repo key (designs/projects.md §3:
+- A repo key is the shared core's one repo key (designs/groups.md §3:
   exactly what it makes of a Git remote, so `<host>/<path>` in ASCII
   lowercase with no outer `/` and no `.git` ending, no control or format
   character, no white space and none of `@`, `:`, `?` and `#`), of at
@@ -564,32 +564,32 @@ removal does to the directory are
 - `create.name` is 1 to 64 bytes of `[A-Za-z0-9._-]`, not beginning with
   `.`, and goes only with the default spot (never beside `root` and
   `path`); `branch` only with a repo.
-- A residual for a caller scoped to `projects`: `workspace_browse`, as
+- A residual for a caller scoped to `groups`: `workspace_browse`, as
   `host_launch` with `{root, path}`, tells by its refusal (a fixed detail)
   or its answer (empty when nothing there is in its scope) whether a path
   exists under a root; the names have to be guessed.
-- A project key is read, never guessed: when a `.git` is on
+- A repo key is read, never guessed: when a `.git` is on
   the way from a directory up to its root and Git fails or runs out of
-  time, the directory's project can't be read. Then:
+  time, the directory's repo key can't be read. Then:
   - a scoped caller's `host_launch` there answers `busy`, "the workspace's
-    project couldn't be read" (asked again, it reads again; a broken
+    repo couldn't be read" (asked again, it reads again; a broken
     repository keeps it `busy`);
   - `workspace_list` leaves out a recorded workspace whose key can't be
     read (the record is kept, not deleted);
   - `workspace_browse` leaves out a checkout whose key can't be read, and,
-    for a caller scoped to `projects`, a plain directory whose launch key
+    for a caller scoped to `groups`, a plain directory whose launch key
     can't be read, so `more: false` doesn't mean the listing is complete;
-  - a launch by a caller not scoped to `projects` (a native member, a
-    service without a `projects` restriction) goes ahead with
-    no project: its session is in no `projects` scope, and no address leads
+  - a launch by a caller not scoped to `groups` (a native member, a
+    service without a `groups` restriction) goes ahead with no repo key: its
+    session is in no group, so in no `groups` scope, and no address leads
     to it. A `work_enqueue` that names the session reaches it; a caller scoped to
-    `projects` never does, nor does a task admitted under such a
+    `groups` never does, nor does a task admitted under such a
     scope.
 - Roots bound the search for a `.git`: a `.git` above a root is out of
   view (a directory under a root whose only `.git` is above it reads as
   no checkout).
 - An answer kept for a client's retries (a list's, a browse's) may carry
-  facts, project keys included, up to 5 minutes old; a launch reads its
+  facts, repo keys included, up to 5 minutes old; a launch reads its
   directory fresh and checks it again at the spawn.
 
 **Created workspaces** (the shared core's vectors cover the forms, not these
@@ -641,7 +641,7 @@ behaviours).
   squash-merged and deleted upstream keeps its clone until the owner
   deletes the branch.
 - **A scoped create of an unnamed empty directory is `forbidden`.** An
-  integration scoped to `projects` that creates an empty directory without
+  integration scoped to `groups` that creates an empty directory without
   `name` and without `{root, path}` would get a directory named by its new
   id, in no scope; with a name, its key is `local:<name>`, judged as any
   workspace's key is.
@@ -673,7 +673,7 @@ behaviours).
 | Field | Rule |
 |---|---|
 | `task_id`, `workflow_id` | UUID v4; `task_id` is the task's identity |
-| `target` | the request's host triple with either `session_id` and a UUID v4 `process_gen` (one session, named directly, as above) or `project_id` (UUID v4) with optional `repo` and `session` (an address: [../messages-and-tasks.md](../messages-and-tasks.md) §3 and §4.2). Never both, never neither |
+| `target` | the request's host triple with either `session_id` and a UUID v4 `process_gen` (one session, named directly, as above) or `group_id` (UUID v4) with optional `repo` and `session` (an address: [../messages-and-tasks.md](../messages-and-tasks.md) §3 and §4.2). Never both, never neither |
 | `expires_at` | later than now and at most 24 h ahead at enqueue (else `invalid_request`) |
 | `prompt` | not blank (it may be with a `mark`), at most 17 KiB, no NUL |
 | `context` | 0–8 context snapshots |
@@ -816,7 +816,7 @@ launched locally or remotely, in a workspace or not. A task to one that
 isn't live is taken too: it waits, `no agent running`, until it expires.
 
 An address is taken as it stands; the host finds its agent when the task is
-next looked at: the live sessions that belong to the project, narrowed by
+next looked at: the live sessions that belong to the group, narrowed by
 `repo` and `session`, never the session that sent the task. With one, the
 task runs on it: the choice is recorded once, with the session's
 `process_gen`, and kept. With several, the task is Cancelled, `several agents
@@ -1258,7 +1258,7 @@ A control record is a signed stop of a **service** principal
 (`service:<device_id>`), which the Station that hosts the integration signs
 with the integration's own service key and serves in its control feed
 (design I.5). A record names a service, never a host: what stops a host
-sender is the device list itself ([../projects.md](../projects.md) §6,
+sender is the device list itself ([../groups.md](../groups.md) §6,
 §10; §11.6, "Host senders on the receiving host"). Hosts verify each
 record against their device list and apply it to the delegated work they
 hold for that principal. Types: `atem_client::control::{record, verify,
@@ -1561,9 +1561,9 @@ until it reads (every request it makes: its admission, its own tasks' queries,
 `attachment_put`, `host_profiles`, `host_launch` and its query; the owner still
 reads): never as uncovered, which a revoke or hold wouldn't stop. A sender's
 request about its own task (§4, "Query, cancel, resume, done") is `forbidden`
-once its current grant no longer covers the task; a grant with `projects` covers
+once its current grant no longer covers the task; a grant with `groups` covers
 the tasks of sessions that belong to one of them
-([../projects.md](../projects.md) §4, §7), and while a task has no agent, one
+([../groups.md](../groups.md) §4, §7), and while a task has no agent, one
 whose address names one of them.
 
 **The effects on tasks.** A record's effects are written in its transaction with
@@ -2856,7 +2856,7 @@ calling"):
   R9.7b's `host_challenge{nonce, room}`, answered by `host_route{proof}` signed
   with the host's `host_channel_key` at its device list's head.
 
-**A removed host can read its removal** ([../projects.md](../projects.md)
+**A removed host can read its removal** ([../groups.md](../groups.md)
 §10; the Station's part). The Station refuses the route proof of a host
 that isn't current with `unknown_host` (session-v1 R9.7b). When that
 proof's signature verifies under a host key the list held for that host
@@ -2866,7 +2866,7 @@ newer, answers nothing else there, and then closes the link. The entries
 are a carriage like any other (R9.3). Atem's host reads them on the
 refused link before it drops it (session-v1 R9.7b).
 
-**A host held at an unknown action** (projects.md §8: its device list
+**A host held at an unknown action** (groups.md §8: its device list
 stopped at an entry whose action this build doesn't know) proves its
 route as usual and makes one Station call, `membership_fetch`. It sends
 no `control_sync`, no `control_ack`, no mailbox call (§11.5) and no
@@ -3363,7 +3363,7 @@ gate are design I.5.2 and I.5.8's, as §11.1 ("Resets") states them:
   read as never sent (in memory), so a second refused connection in a row that
   never took one loses none.
 - **Records only.** A device-list entry gets no acknowledgment: what a
-  `remove_host` or a project entry does to a host sender's tasks (§11.6,
+  `remove_host` or a group entry does to a host sender's tasks (§11.6,
   "Host senders on the receiving host") is the receiving host's own, and
   no result of it goes to the Station.
 
@@ -3666,7 +3666,7 @@ checksum manifest lists the file.
 ### 11.5 Envelopes and results
 
 A **host sender** (`host:<host_id>`; which hosts may send each other work
-is [../projects.md](../projects.md) §6) sends work to another host of the
+is [../groups.md](../groups.md) §6) sends work to another host of the
 account as signed, sealed objects
 through the receiving host's mailbox on the Station (design II.4.2 to
 II.4.4, III.1): an **`atem-envelope`** from the sending host (a request, or
@@ -3703,7 +3703,7 @@ hash of the sealed part, with the sealed part beside it.
   "recipient":{"host_id":"host-b","host_trust_gen":1,"enc_kid":"<16 hex>"},
   "id":"<UUID v4>","created_at":1793620800000,"expires_at":1793624400000,
   "signed_at_head":{"seq":10,"hash":"<hex>"},
-  "kind":"task","project_id":"<UUID v4>","sealed_hash":"<hex>"},
+  "kind":"task","group_id":"<UUID v4>","sealed_hash":"<hex>"},
  "sig":"<b64u>","enc":"<b64u>","ct":"<b64u>"}
 ```
 
@@ -3716,7 +3716,7 @@ hash of the sealed part, with the sealed part beside it.
 | `id` | UUID v4; a request's is its item's id, a decision's a fresh one |
 | `created_at`, `expires_at` | ms; their order, length and freshness are the receiver's (step 5), not the parse's |
 | `signed_at_head` | `{seq, hash}`, `seq` ≥ 1: the head of the sender's own device list when it signed |
-| `kind`, `project_id` | an envelope's only (a result has neither): the item's kind, `message` or `task`, and the id (UUID v4) of the project it is sent under, a decision's its item's. Under the signature only; the Station reads both and judges neither |
+| `kind`, `group_id` | an envelope's only (a result has neither): the item's kind, `message` or `task`, and the id (UUID v4) of the group it is sent under, a decision's its item's. Under the signature only; the Station reads both and judges neither |
 | `sealed_hash` | `SHA-256(enc([enc, ct]))`, lowercase hex |
 
 Session-v1 R9.1 applies: strict I-JSON, no `null`, exactly these fields
@@ -3751,7 +3751,7 @@ strips and re-signs as its own doesn't open.
 
 | Object | Plaintext |
 |---|---|
-| envelope | `{"kind":"request","target":{"repo"?,"session"?},"workflow_id","from_session"?,"text","context","reply_to"?}`: the item's target and content ([../messages-and-tasks.md](../messages-and-tasks.md) §4.1); its id, times, kind and project are the body's. A task's has no `reply_to` and is a valid task of §4 (`WorkTask::valid`); no screenshot and no mark goes between hosts |
+| envelope | `{"kind":"request","target":{"repo"?,"session"?},"workflow_id","from_session"?,"text","context","reply_to"?}`: the item's target and content ([../messages-and-tasks.md](../messages-and-tasks.md) §4.1); its id, times, kind and group are the body's. A task's has no `reply_to` and is a valid task of §4 (`WorkTask::valid`); no screenshot and no mark goes between hosts |
 | envelope | `{"kind":"cancel","id":"<UUID v4>"}`: the item it cancels |
 | envelope | `{"kind":"resume","id":"<UUID v4>"}`, `{"kind":"done","id":"<UUID v4>"}`: the task it resumes, or completes as it stands (§4, "Paused") |
 | result | `{"kind":"receipt","id":"<UUID v4>","status","reason"?,"at","n","answer"?}`: the item's receipt ([../messages-and-tasks.md](../messages-and-tasks.md) §7; `items::Receipt`). `answer` is the agent's reply, as `reply_query` returns it once `submitted` and still kept (not `dropped`), its `result_id` the item's ("`result_id`" below) |
@@ -3816,10 +3816,10 @@ names its reason; the reasons are stable and snake_case.
    24 h later (`lifetime_too_long`), not passed (`expired`: the clock at or
    past `expires_at`), and `created_at` at most 60 s ahead of the host's
    clock (`created_too_far_ahead`). The clock is design I.6.5's. Then, for
-   an envelope, **the project** at this list's head
-   ([../projects.md](../projects.md) §6): its `project_id` names a live
-   project whose `messaging` is `true` (`messaging_off`) and that holds both
-   hosts (`sender_left_the_project`); judged only when `signed_at_head.seq`
+   an envelope, **the group** at this list's head
+   ([../groups.md](../groups.md) §6): its `group_id` names a live
+   group whose `messaging` is `true` (`messaging_off`) and that holds both
+   hosts (`sender_left_the_group`); judged only when `signed_at_head.seq`
    is not beyond this host's head. The sender is authenticated by then, so
    it is told why.
 6. **The open and the plaintext.** The seal opens under the accepted key
@@ -3839,7 +3839,7 @@ storage and its receipts are the host's.
   when `signed_at_head.seq` is beyond this host's head and neither the
   sender's standing nor the key settles it: entries this host hasn't seen
   may add the sender (unknown here), add it again at a newer generation
-  (removed), put it in a project with this host, bring its newer generation, or bring this
+  (removed), put it in a group with this host, bring its newer generation, or bring this
   host's own new `host_enc_key`, the key the object is sealed to, and no sender
   can know the hash of an entry that doesn't exist. Step 5 runs first, on the
   body's times, and a failure is refused. Two claims are settled at any head,
@@ -3879,7 +3879,7 @@ storage and its receipts are the host's.
 | `Open{plain, sender}` | checks 1 to 6 passed; `sender` is `host:<host_id>` | step 7 |
 | `Pending{host_id, host_trust_gen}` | above | keeps it, not done; judges it again |
 | `Refused{reason, evidence}` | before the copy is shown to be the sender's: steps 1 to 4 (step 2's key part at a head this host holds, or for a key id this host never made), and step 5 on an object signed beyond this host's head | marks it done under `evidence = SHA-256(enc([jcs(body), sig, enc, ct]))` (`enc` and `ct` empty when absent); claims no id; tells nobody |
-| `RefusedAuthenticated{object_id, reason, sender}` | steps 5 and 6, once step 4 showed the copy to be the sender's, intact; `sender` is `{host_id, host_trust_gen}`: the host, and the generation whose `add_host` key verified the copy | marks it done; it claims `(sender.host_id, object_id)`; answers the sender with a Cancelled receipt for `object_id`, `n` 1, its reason `expired`, `messaging off` or `sender left the project` as the refusal says, else `not accepted` (`host_mail::cancelled`). For a result nothing goes back |
+| `RefusedAuthenticated{object_id, reason, sender}` | steps 5 and 6, once step 4 showed the copy to be the sender's, intact; `sender` is `{host_id, host_trust_gen}`: the host, and the generation whose `add_host` key verified the copy | marks it done; it claims `(sender.host_id, object_id)`; answers the sender with a Cancelled receipt for `object_id`, `n` 1, its reason `expired`, `messaging off` or `sender left the group` as the refusal says, else `not accepted` (`host_mail::cancelled`). For a result nothing goes back |
 | `Unavailable{error}` | a local failure: the key provider failed (the key missing, or not the one its kid names) | decides nothing; judges it again later |
 
 A seal that doesn't open under the key is `open_failed`, the sender's
@@ -3925,20 +3925,20 @@ others are final by the rule alone: they depend on this host itself (its own
 trust generation, the keys it accepts at a head it holds) or on its clock
 (`created_too_far_ahead`). The converse doesn't hold: bytes that opened
 would be refused at a later head once the sender's standing changes
-(removed, re-verified, no longer in a project with this host whose
+(removed, re-verified, no longer in a group with this host whose
 `messaging` is `true`). An Open is the verdict when the host judged
 it, and the host's start check re-checks the sender's standing before work
 starts (design I.4.3). The vectors show both: a request that opens on the
 list it was signed at is `removed_sender` or `stale_sender_generation` after
-a removal or a re-verification, `sender_left_the_project` after a project
+a removal or a re-verification, `sender_left_the_group` after a group
 entry that takes either host out, and `messaging_off` after one that turns
-`messaging` off or removes the project.
+`messaging` off or removes the group.
 
 **The sending host's result check** (design II.4.4; `accept_result`). The
 same checks for an `atem-result`, against the item it answers (one item sent
 to one host: the host and generation its envelope went to, and its id),
 with these differences: the sender must be that host (step 3); check
-5's project and check 3's current-host parts don't refuse a result, which is
+5's group and check 3's current-host parts don't refuse a result, which is
 verified with the key its sender last held (a removed host's newest
 `add_host`, which the list keeps); and its plaintext must be a receipt that
 reads (an answer's `result_id` is its item's, below) and names the item
@@ -3946,7 +3946,7 @@ reads (an answer's `result_id` is its item's, below) and names the item
 
 | Verdict | When |
 |---|---|
-| `Accepted{receipt, sender}` | it answers the item and its sender is a current host this host may message (projects.md §6); delivering its answer into a session is the host's rule ("The delivery", below) |
+| `Accepted{receipt, sender}` | it answers the item and its sender is a current host this host may message (groups.md §6); delivering its answer into a session is the host's rule ("The delivery", below) |
 | `NotDelivered{receipt, sender, reason}` | the same, but its sender is a host this list has removed, or a current one this host may not message: its status counts, its answer is kept as data (shown by `atem message status`, never prompted); `reason` says which of the two |
 | `Pending`, `Refused`, `RefusedAuthenticated`, `Unavailable` | as for an envelope; nothing is reported back for a result |
 
@@ -4411,8 +4411,8 @@ Station that answers otherwise doesn't match the vectors):
       pause, an outage; never judged so under a clock anchor);
     - `sender removed`: signed before the sender's removal and its being added
       again;
-    - `sender left the project`, `messaging off`: the device list's rule for
-      the project it was sent under ([../projects.md](../projects.md) §6),
+    - `sender left the group`, `messaging off`: the device list's rule for
+      the group it was sent under ([../groups.md](../groups.md) §6),
       judged at this host's committed head;
     - `by sender`: a cancel of it came first (below);
     - `not accepted`: sealed to another trust generation of this host, or
@@ -4460,7 +4460,7 @@ Station that answers otherwise doesn't match the vectors):
     (another host key than the one it came under, its old outbox gone) gets
     none: the record keeps the status for the owner. This host signs whether
     or not it may still message the asking host
-    ([../projects.md](../projects.md) §6): a receipt gives it no right to
+    ([../groups.md](../groups.md) §6): a receipt gives it no right to
     start or send work.
     The sender's resend of an admitted request that the mailbox reads as a
     duplicate (its claim held) marks the task's receipt owed again (the Station
@@ -4487,7 +4487,7 @@ Station that answers otherwise doesn't match the vectors):
   a current one with a current `host_enc_key`, and this host sends only while
   its own list shows it a current
   host at its trust generation, and not while it is held at an unknown
-  action ([../projects.md](../projects.md) §8). A send counts once at the
+  action ([../groups.md](../groups.md) §8). A send counts once at the
   sender (30 in an hour from a session, 8 of a workflow).
 - The item is recorded Sent, on each of its hosts, with an envelope to each
   under the one id, in the transaction that
@@ -4554,7 +4554,7 @@ Station that answers otherwise doesn't match the vectors):
     queue, readiness, approval and lease checks), for 24 hours from its
     receipt (the task's own expiry, which a resume moves, is its host's),
     only while that session runs (the same process) and its sender is still
-    a host this host may message ([../projects.md](../projects.md) §6) at the
+    a host this host may message ([../groups.md](../groups.md) §6) at the
     `add_host` generation and membership epoch its receipt was accepted
     under (verified again, or removed and added again, the key it came under
     is gone). Otherwise it is kept as data, as one to the owner's terminal
@@ -4622,7 +4622,7 @@ bound of rule 9.
    "recipient":{"host_id":"host-b","host_trust_gen":1,"enc_kid":"<16 hex>"},
    "id":"3f1e2d4c-5b6a-4978-8a9b-0c1d2e3f4a5b","created_at":1793620800000,"expires_at":1793624400000,
    "signed_at_head":{"seq":10,"hash":"<hex>"},
-   "kind":"task","project_id":"<UUID v4>","sealed_hash":"<hex>"},
+   "kind":"task","group_id":"<UUID v4>","sealed_hash":"<hex>"},
   "sig":"<b64u>","enc":"<b64u>","ct":"<b64u>"}}
 {"type":"relay","op":"mailbox_stored","request_id":"55aa5bab-e253-4b6c-a83f-c86e6b028aa1",
  "id":"3f1e2d4c-5b6a-4978-8a9b-0c1d2e3f4a5b","online":true}
@@ -5504,7 +5504,7 @@ senders' admission does theirs:
   settled: a refusal row `busy`, removed, a runtime.log line. A fault inside
   the rules admission reuses is no verdict either: a store that can't be
   read, a caller rule not decidable yet, a device list not serving, an
-  `interrupt`'s rollback task to a session whose launch project isn't read
+  `interrupt`'s rollback task to a session whose launch repo isn't read
   yet (after a restart); only a verdict refuses or settles a row. A held
   stop (below) is decided again only when something it waits on changed (an
   early stop taken or pruned, a task stored) or every 10 s, never with a
@@ -5523,7 +5523,7 @@ senders' admission does theirs:
      judged under a clock anchor: a closed record, `expired`.
   4. **The target** is taken as it stands (§4 "Enqueue"): a session that is
      gone, or an address nothing matches, waits `no agent running`. While a
-     session's launch project is still being read, the row waits (nothing
+     session's launch repo is still being read, the row waits (nothing
      written, nothing counted).
   5. **The early stops** (below), and **the room** among the unfinished
      tasks: with none the row waits in the inbox (§11.6, "Capacity").
@@ -5554,7 +5554,7 @@ senders' admission does theirs:
   any early stop its native kept for its id taken as it is stored: a `cancel(R)`
   read before `interrupt(T, R)` cancels R) and its durable stop intent are
   stored with the row's removal, and the Esc of a turn shown running goes once
-  that commits. While the rollback task's session's launch project isn't read
+  that commits. While the rollback task's session's launch repo isn't read
   yet (after a restart) the row waits, uncounted, as a task's does at step 4, so
   it is never settled for it before its own expiry (settled, it would lose the
   stop's Esc too); a rollback part refused (`forbidden`, `request_id_reused`, a
@@ -5735,7 +5735,7 @@ host-work transaction (design I.4.3):
    `control`), isn't held (`sender on hold`), and no device-list update is
    deferred on this
    host, nor is its list held at an action this build doesn't know
-   ([../projects.md](../projects.md) §8). A host sender is a current host,
+   ([../groups.md](../groups.md) §8). A host sender is a current host,
    and its membership epoch is the one recorded at admission; otherwise the
    task is Cancelled, `sender removed`.
    - 2a. A device list is open and isn't frozen, held or faulted, and the
@@ -5743,8 +5743,8 @@ host-work transaction (design I.4.3):
      ready`, to its expiry at most.
 3. The current grant still covers the target, `notify` and `prompt` (a
    lapsed grant is judged as it stood when it lapsed). For a host sender,
-   a live project whose `messaging` is `true` still holds it and this host
-   ([../projects.md](../projects.md) §6).
+   a live group whose `messaging` is `true` still holds it and this host
+   ([../groups.md](../groups.md) §6).
 4. For a launch, its profile is unchanged.
 5. The sender's revocation gate is open (the table above; for a native
    with `host.native_mail`, the native mailbox's part and none of its own
@@ -5753,7 +5753,7 @@ host-work transaction (design I.4.3):
    no lease held, no question on its screen (`agent not ready`), no turn or
    approval open (`agent working`), and the task's attachments verified
    (`waiting for attachments`). It has the task's process
-   generation and the launch project recorded with it: at admission for a
+   generation and the launch repo recorded with it: at admission for a
    session named directly, when the task's address found it otherwise (§4
    "Enqueue").
 
@@ -5785,15 +5785,15 @@ The sender's channel and online status are not conditions.
   task waits (`host not ready`), for at most the
   24 h recovery wait (session-v1 R9.5). Running turns go on, and local
   tasks run. The same while the list is held at an action this
-  build doesn't know ([../projects.md](../projects.md) §8), until an
+  build doesn't know ([../groups.md](../groups.md) §8), until an
   updated build reads on; no control record applies meanwhile.
-- **A `projects` scope.** A grant scoped to `projects` covers a session by
-  the project it belongs to ([../projects.md](../projects.md) §4, §7),
+- **A `groups` scope.** A grant scoped to `groups` covers a session by
+  the group it belongs to ([../groups.md](../groups.md) §4, §7),
   judged at each start: a task on a session that belongs to none of them
   is Cancelled, `sender removed`. While the host lacks a repos
-  document that may put the session in one of them (projects.md §3), the
+  document that may put the session in one of them (groups.md §3), the
   task waits instead (`host not ready`), until its
-  expiry at the latest. The project a session's launch named is kept
+  expiry at the latest. The group a session's launch named is kept
   with the task, as its repo key is, so both outlive the session.
 - **Launches.** The launch of a member device or of a service a feed covers
   is checked at the spawn boundary against conditions 2, 2a, 3 (with
@@ -5824,16 +5824,16 @@ rules into each host sender's task, and the start check asks them again.
   since), at the membership epoch it has then, which its task records at
   admission (design I.4.1, with the list's
   head then). Otherwise it is refused.
-- **The one rule** ([../projects.md](../projects.md) §6). A host sender
+- **The one rule** ([../groups.md](../groups.md) §6). A host sender
   may send this host tasks while both are current hosts in
-  the live project the task was sent under and its `messaging` is `true`,
+  the live group the task was sent under and its `messaging` is `true`,
   each host judging at its
   own committed head. No setting of this host is read. No
   host puts mail to itself.
 - **The start check** (conditions 2 and 3 for a host sender). A task of a
   sender removed, or added again since (another epoch), is Cancelled, `sender
   removed`. A new key
-  changes none of it. The rule must still hold (`sender left the project`,
+  changes none of it. The rule must still hold (`sender left the group`,
   `messaging off`). A host sender is
   never held, and no control record names it. Its gate is the host's own
   Station's, both parts (design
@@ -5842,19 +5842,19 @@ rules into each host sender's task, and the start check asks them again.
   channel); a task record naming a host
   sender without what its admission recorded fails closed (`sender
   removed`).
-- **The device list's effects** ([../projects.md](../projects.md) §6). An
+- **The device list's effects** ([../groups.md](../groups.md) §6). An
   entry after which the sender may no longer send here ends every unfinished
   task of that sender admitted before it, a running turn included ("Stops",
   below): a `remove_host` of the sender at `seq` (epoch below `seq`),
-  `sender removed`; a `project_set` that leaves the sender or this host out,
-  `sender left the project`; one that turns `messaging` off, and a
-  `project_remove`, `messaging off`. A newer `add_host` does nothing. A task
+  `sender removed`; a `group_set` that leaves the sender or this host out,
+  `sender left the group`; one that turns `messaging` off, and a
+  `group_remove`, `messaging off`. A newer `add_host` does nothing. A task
   Paused with its turn over is unfinished too, and is Cancelled at once. A
-  task this host sent to an address on itself follows the same project
+  task this host sent to an address on itself follows the same group
   entries, the rule asked of this host alone. The entries that end a member
   device's or a service's tasks are its removal and a change of its role or
   scope, judged the same way: what its request needed, as the entry leaves
-  it. A project entry ends a service's too, when its scope no longer covers
+  it. A group entry ends a service's too, when its scope no longer covers
   the task's session; while the repos document that decides it is still to be
   read, it ends nothing.
 - **Crash safety.** Host-work keeps its own applied device-list `seq` in
@@ -5864,7 +5864,7 @@ rules into each host sender's task, and the start check asks them again.
   interrupt intents, goes with the control records' followups), and at a
   start before the recovery of the tasks (so the recovery's interrupt-intent
   step sees its intents). A list held at an action this build doesn't know
-  ([../projects.md](../projects.md) §8) still gets the effects of the
+  ([../groups.md](../groups.md) §8) still gets the effects of the
   entries committed before that one. A crash between an entry's commit and
   its effects is replayed from that `seq`, idempotently. These effects can lag
   the device list's commit by one pass, since they are written in host-work's
@@ -5876,13 +5876,13 @@ rules into each host sender's task, and the start check asks them again.
   waits, then gets a new attempt. A stop is on its task's record ("Stops",
   below), so what follows the commit (a crash, a receipt-database fault, a
   halted journal) never loses it.
-- **Project entries are judged per entry** (no start may cross a missing stop).
+- **Group entries are judged per entry** (no start may cross a missing stop).
   Each entry at `seq` in a catch-up judges the unfinished tasks of the senders
   it names, admitted on a list before it (their admission's `device_list_seq`
   below `seq`), on the device list as of `seq`: the chain up to and including
   that entry, the standing `verify_chain` derives from that prefix with the same
   pin (the shared core's `Membership::prefixes`, read forward once a catch-up;
-  nothing is verified again; what it reads is a read-only view of projects and
+  nothing is verified again; what it reads is a read-only view of groups and
   standings, `ListAsOf`, never a stored or servable list). A task it ends stays
   ended: an entry that restores the messaging, in the same catch-up or later,
   revives nothing, and a replay after a crash writes it once. Entries go in
@@ -5991,7 +5991,7 @@ display text that clients don't parse, exact, and in `runtime.log` (§3 has no
 | `failed` | `expired before the spawn` | it still waited at the spawn boundary at its expiry |
 | `starting` | `paused` | the sender is held (a `hold` record) |
 | `starting` | `revocations not yet checked` | the revocation gate is closed |
-| `starting` | `device list update pending` | the last carriage or fetch stopped at a deferred entry, or the device list is held at an action this build doesn't know (`designs/projects.md` §8), or the host lacks a repos document that decides whether the grant covers the workspace (§3 there) |
+| `starting` | `device list update pending` | the last carriage or fetch stopped at a deferred entry, or the device list is held at an action this build doesn't know (`designs/groups.md` §8), or the host lacks a repos document that decides whether the grant covers the workspace (§3 there) |
 | `starting` | `journal halted; restart Atem` | the session journal halted with the device list usable (no fault): session-v1 §I's own text |
 
 #### Clocks

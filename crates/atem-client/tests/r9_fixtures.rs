@@ -1242,7 +1242,7 @@ fn run_host(file: &Value, v: &Vectors, book: &Book) -> Report {
                 .map(|s| HostSession {
                     session_id: s["session_id"].as_str().unwrap().into(),
                     process_gen: s["process_gen"].as_str().unwrap().into(),
-                    project: None,
+                    group: None,
                 })
                 .collect()
         })

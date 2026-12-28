@@ -6,7 +6,7 @@ use super::client::RuntimeClient;
 use super::collab::results::ReplyState;
 use super::delegated::decisions::Decision;
 use super::protocol::{ClientMsg, LaunchEnv, RuntimeMsg, SessionSummary};
-use super::session_project::Caller;
+use super::session_group::Caller;
 use anyhow::{Context, Result, anyhow, bail};
 use atem_client::session::items::{Entry, EntryTo, Kind, Reason};
 use std::collections::BTreeMap;
@@ -259,7 +259,7 @@ fn host_lines(host: &super::collab::HostView) -> Vec<String> {
     lines
 }
 
-/// What `atem message directory` prints: each project with its hosts and
+/// What `atem message directory` prints: each group with its hosts and
 /// repos, then the agents on this host.
 fn directory_lines(
     directory: super::collab::Directory,
@@ -270,13 +270,10 @@ fn directory_lines(
         shown.map_or(repo, String::as_str).to_string()
     };
     let mut lines = Vec::new();
-    for project in directory.projects {
-        let messaging = if project.messaging { "on" } else { "off" };
-        lines.push(format!(
-            "project {}  messaging {messaging}",
-            project.address
-        ));
-        for host in project.hosts {
+    for group in directory.groups {
+        let messaging = if group.messaging { "on" } else { "off" };
+        lines.push(format!("group {}  messaging {messaging}", group.address));
+        for host in group.hosts {
             let own = if host == directory.host_id {
                 " (this host)"
             } else {
@@ -284,7 +281,7 @@ fn directory_lines(
             };
             lines.push(format!("  host {host}{own}"));
         }
-        match project.repos {
+        match group.repos {
             Some(repos) => lines.extend(repos.iter().map(|repo| format!("  repo {}", label(repo)))),
             None => lines.push("  repos not read yet; see `atem status`".into()),
         }
@@ -293,7 +290,7 @@ fn directory_lines(
         lines.push(format!(
             "agent {}  {}  {}",
             agent.session_id,
-            agent.project.as_deref().unwrap_or("(no project)"),
+            agent.group.as_deref().unwrap_or("(no group)"),
             agent
                 .repo
                 .as_deref()
@@ -401,7 +398,7 @@ pub async fn launch_session(
     client: &mut RuntimeClient,
     agent: &str,
     args: Vec<String>,
-    project: Option<String>,
+    group: Option<String>,
     size: (u16, u16),
 ) -> Result<SessionSummary> {
     let cwd = std::env::current_dir().context("no current directory")?;
@@ -413,7 +410,7 @@ pub async fn launch_session(
             env: LaunchEnv::current(),
             rows: size.0,
             cols: size.1,
-            project,
+            group,
         })
         .await?;
     reply(client, "launch", |m| match m {
@@ -435,8 +432,8 @@ fn terminal_size() -> (u16, u16) {
         .unwrap_or((24, 80))
 }
 
-/// `atem agent launch [--project <address>] <provider> [args…]`.
-pub async fn launch(agent: &str, args: Vec<String>, project: Option<String>) -> Result<()> {
+/// `atem agent launch [--group <address>] <provider> [args…]`.
+pub async fn launch(agent: &str, args: Vec<String>, group: Option<String>) -> Result<()> {
     check_provider(agent)?;
     require_terminal("launch")?;
     if agent == "codex" {
@@ -445,7 +442,7 @@ pub async fn launch(agent: &str, args: Vec<String>, project: Option<String>) -> 
         crate::chat::codex::setup_on_launch();
     }
     let mut client = RuntimeClient::connect_or_start().await?;
-    let session = launch_session(&mut client, agent, args, project, terminal_size()).await?;
+    let session = launch_session(&mut client, agent, args, group, terminal_size()).await?;
     crate::tui::frontend::run_frontend(client, &session.id).await?;
     Ok(())
 }
@@ -712,20 +709,20 @@ mod tests {
         assert_eq!(status_lines(view)[3], "  astation: sent");
     }
 
-    /// `atem message directory`: each project with its hosts (this one
+    /// `atem message directory`: each group with its hosts (this one
     /// marked) and its repos as Git spells them, then the agents on this host.
     #[test]
-    fn the_directory_shows_projects_and_this_hosts_agents() {
-        use super::super::collab::{Directory, DirectoryAgent, DirectoryProject};
-        let project = |address: &str, messaging, repos| DirectoryProject {
+    fn the_directory_shows_groups_and_this_hosts_agents() {
+        use super::super::collab::{Directory, DirectoryAgent, DirectoryGroup};
+        let group = |address: &str, messaging, repos| DirectoryGroup {
             address: address.into(),
             messaging,
             hosts: vec!["host-a".into(), "host-b".into()],
             repos,
         };
-        let agent = |id: &str, project: Option<&str>, repo: Option<&str>| DirectoryAgent {
+        let agent = |id: &str, group: Option<&str>, repo: Option<&str>| DirectoryAgent {
             session_id: id.into(),
-            project: project.map(str::to_string),
+            group: group.map(str::to_string),
             repo: repo.map(str::to_string),
         };
         let labels = [(
@@ -734,9 +731,9 @@ mod tests {
         )];
         let directory = Directory {
             host_id: "host-a".into(),
-            projects: vec![
-                project("build", true, Some(vec!["example.com/a/App".into()])),
-                project("docs", false, None),
+            groups: vec![
+                group("build", true, Some(vec!["example.com/a/App".into()])),
+                group("docs", false, None),
             ],
             agents: vec![
                 agent("ses-aaaaaaaaaaaa", Some("build"), Some("example.com/a/app")),
@@ -747,16 +744,16 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "project build  messaging on",
+                "group build  messaging on",
                 "  host host-a (this host)",
                 "  host host-b",
                 "  repo example.com/A/App",
-                "project docs  messaging off",
+                "group docs  messaging off",
                 "  host host-a (this host)",
                 "  host host-b",
                 "  repos not read yet; see `atem status`",
                 "agent ses-aaaaaaaaaaaa  build  example.com/A/App",
-                "agent ses-bbbbbbbbbbbb  (no project)  (no repo)",
+                "agent ses-bbbbbbbbbbbb  (no group)  (no repo)",
             ]
         );
     }

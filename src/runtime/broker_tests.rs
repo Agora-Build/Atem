@@ -25,7 +25,7 @@ async fn launch(body: &str) -> Setup {
         chat_root: dir.path().join("chat"),
     });
     let request = SpawnRequest {
-        project_id: None,
+        group_id: None,
         model: None,
         models: Vec::new(),
         session_id: SessionId::new(),
@@ -168,7 +168,7 @@ async fn the_first_chat_snapshot_names_the_chat_capabilities() {
         chat_root: dir.path().join("chat"),
     });
     let request = SpawnRequest {
-        project_id: None,
+        group_id: None,
         model: None,
         models: Vec::new(),
         session_id: SessionId::new(),

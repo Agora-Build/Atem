@@ -699,10 +699,10 @@ fn the_planner_and_the_host_measure_carriage_bytes_the_same_way() {
     let kit1 = kit(1);
     let (mut client, mac_keys) = genesis(&kit1);
     let host = client.clone();
-    // Large entries (~4 KiB each: a service scope listing 64 projects and
+    // Large entries (~4 KiB each: a service scope listing 64 groups and
     // as many sessions as fit a body), so the byte bound binds before the
     // 64-entry one.
-    let projects: Vec<String> = (0..64)
+    let groups: Vec<String> = (0..64)
         .map(|i| format!("00000000-0000-4000-8000-{i:012}"))
         .collect();
     let base32 = |i: usize| char::from(b"234567abcdefghijklmnopqrstuvwxyz"[i]);
@@ -718,7 +718,7 @@ fn the_planner_and_the_host_measure_carriage_bytes_the_same_way() {
         kind: MemberKind::Service {
             scope: Scope {
                 hosts: vec!["host-a".into()],
-                projects: Some(projects.clone()),
+                groups: Some(groups.clone()),
                 sessions: Some(sessions),
                 ops: vec!["view".into()],
             },

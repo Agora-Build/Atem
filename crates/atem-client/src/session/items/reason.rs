@@ -3,7 +3,7 @@
 
 use super::{MAX_AGENTS, Status};
 use crate::identity::atem_id_ok;
-use crate::membership::projects::Project;
+use crate::membership::groups::Group;
 use crate::session::wire::is_session_id;
 
 /// A reason's bound: the `task_status` hint detail's.
@@ -57,8 +57,8 @@ pub enum Reason {
     /// session ids, ascending, `, ` between them, as many as fit
     /// ([`Reason::several_agents_match`]).
     SeveralAgentsMatch { sessions: Vec<String> },
-    /// Cancelled, `sender left the project`.
-    SenderLeftTheProject,
+    /// Cancelled, `sender left the group`.
+    SenderLeftTheGroup,
     /// Cancelled, `messaging off`.
     MessagingOff,
     /// Cancelled, `sender removed`.
@@ -89,7 +89,7 @@ impl Reason {
         Reason::ByOwner,
         Reason::Expired,
         Reason::NoDecision,
-        Reason::SenderLeftTheProject,
+        Reason::SenderLeftTheGroup,
         Reason::MessagingOff,
         Reason::SenderRemoved,
         Reason::NotAccepted,
@@ -117,7 +117,7 @@ impl Reason {
             Reason::Expired => "expired",
             Reason::NoDecision => "no_decision",
             Reason::SeveralAgentsMatch { .. } => "several_agents_match",
-            Reason::SenderLeftTheProject => "sender_left_the_project",
+            Reason::SenderLeftTheGroup => "sender_left_the_group",
             Reason::MessagingOff => "messaging_off",
             Reason::SenderRemoved => "sender_removed",
             Reason::NotAccepted => "not_accepted",
@@ -147,7 +147,7 @@ impl Reason {
             | Reason::Expired
             | Reason::NoDecision
             | Reason::SeveralAgentsMatch { .. }
-            | Reason::SenderLeftTheProject
+            | Reason::SenderLeftTheGroup
             | Reason::MessagingOff
             | Reason::SenderRemoved
             | Reason::NotAccepted => Status::Cancelled,
@@ -170,14 +170,14 @@ impl Reason {
     }
 
     /// Why the hosts `a` and `b` may not send to each other under
-    /// `project`, a project as a device list holds it (none: it is
+    /// `group`, a group as a device list holds it (none: it is
     /// removed); none when they may (§2, §10).
-    pub fn of_project(project: Option<&Project>, a: &str, b: &str) -> Option<Reason> {
-        let Some(project) = project.filter(|p| p.messaging) else {
+    pub fn of_group(group: Option<&Group>, a: &str, b: &str) -> Option<Reason> {
+        let Some(group) = group.filter(|p| p.messaging) else {
             return Some(Reason::MessagingOff);
         };
-        let holds = |host: &str| project.hosts.iter().any(|h| h == host);
-        (!holds(a) || !holds(b)).then_some(Reason::SenderLeftTheProject)
+        let holds = |host: &str| group.hosts.iter().any(|h| h == host);
+        (!holds(a) || !holds(b)).then_some(Reason::SenderLeftTheGroup)
     }
 
     const fn fixed_text(&self) -> &'static str {
@@ -198,7 +198,7 @@ impl Reason {
             Reason::ByOwner => "by owner",
             Reason::Expired => "expired",
             Reason::NoDecision => "no decision",
-            Reason::SenderLeftTheProject => "sender left the project",
+            Reason::SenderLeftTheGroup => "sender left the group",
             Reason::MessagingOff => "messaging off",
             Reason::SenderRemoved => "sender removed",
             Reason::NotAccepted => "not accepted",

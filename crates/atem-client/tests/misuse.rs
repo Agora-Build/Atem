@@ -227,7 +227,7 @@ fn sets_must_be_sorted_and_unique_when_signed_and_when_parsed() {
         SignedObject::sign(&keys, &signer, grant(json!(["view", "prompt"]))),
         Err(Error::ArrayNotCanonical)
     );
-    for field in ["hosts", "projects", "sessions", "ops"] {
+    for field in ["hosts", "groups", "sessions", "ops"] {
         let mut body = entry_body(&keys, json!(["service"]));
         body["member"]["scope"] = json!({ field: ["b", "a"] });
         assert_eq!(

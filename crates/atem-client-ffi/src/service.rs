@@ -1,5 +1,5 @@
 //! Service member builders (§R9.6) and the repo key with its keyed hash
-//! (designs/projects.md §3) over `atem_client::membership::service` and
+//! (designs/groups.md §3) over `atem_client::membership::service` and
 //! `atem_client::repo`: the
 //! builders return the action JSON `MembershipLog::draft_entry` and
 //! `check_change` take, already checked by the verifier's structural
@@ -18,7 +18,7 @@ impl From<&ServiceScopeInfo> for ServiceScope {
     fn from(s: &ServiceScopeInfo) -> Self {
         ServiceScope::new(s.hosts.iter().cloned())
             .ops(s.ops.iter().cloned())
-            .projects(s.projects.clone())
+            .groups(s.groups.clone())
             .sessions(s.sessions.clone())
     }
 }
@@ -26,7 +26,7 @@ impl From<&ServiceScopeInfo> for ServiceScope {
 pub(crate) fn scope_info(scope: &Scope) -> ServiceScopeInfo {
     ServiceScopeInfo {
         hosts: scope.hosts.clone(),
-        projects: scope.projects.clone(),
+        groups: scope.groups.clone(),
         sessions: scope.sessions.clone(),
         ops: scope.ops.clone(),
     }
@@ -109,7 +109,7 @@ pub fn service_key_fingerprint(auth_key: PublicKeyData) -> Result<String> {
 }
 
 /// The repo key of a repository's `origin` remote
-/// (`github.com/agora-build/atem`; designs/projects.md §3); `None` for a
+/// (`github.com/agora-build/atem`; designs/groups.md §3); `None` for a
 /// remote with no host and path, and for one whose key would hold `@`,
 /// `:`, `?` or `#` (nothing is stripped or guessed).
 #[cfg_attr(feature = "uniffi", uniffi::export)]
@@ -237,7 +237,7 @@ mod tests {
     fn scope(ops: &[&str]) -> ServiceScopeInfo {
         ServiceScopeInfo {
             hosts: vec!["host-a".into()],
-            projects: None,
+            groups: None,
             sessions: Some(vec!["ses-bbbbbbbbbbbb".into(), "ses-aaaaaaaaaaaa".into()]),
             ops: ops.iter().map(|s| s.to_string()).collect(),
         }

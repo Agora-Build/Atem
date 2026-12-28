@@ -18,7 +18,7 @@
 //!    next passes carry it out once it is rebound), and a turn that ended
 //!    makes it do nothing.
 //! 4. **Reconcile** every task with an attempt, the start view made current
-//!    first (the device list, `runtime.toml`, the standings, the project
+//!    first (the device list, `runtime.toml`, the standings, the group
 //!    scopes, a reading of the delegated clock): a live attempt is settled
 //!    from its receipt, a task in its turn follows its receipt, exactly as
 //!    every scheduling pass does it (`dispatch.rs`). Nothing is submitted

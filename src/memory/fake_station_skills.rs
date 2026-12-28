@@ -106,7 +106,7 @@ fn refused_files(row: &Value) -> Result<(), &'static str> {
 /// (designs/memory-and-vault-scopes.md "The scope on a row"): the one its
 /// scope names is set, and no other.
 pub(crate) fn scope_fits(row: &Value) -> bool {
-    let set: Option<Vec<&str>> = ["host", "project", "repo"]
+    let set: Option<Vec<&str>> = ["host", "group", "repo"]
         .into_iter()
         .filter_map(|field| match row[field].as_str() {
             Some("") => None,
@@ -192,7 +192,7 @@ mod tests {
 
     fn push(files: Value) -> Value {
         json!({"op": "push", "base_version": 0, "skill": {
-            "scope": "global", "host": "", "project": "", "repo": "",
+            "scope": "global", "host": "", "group": "", "repo": "",
             "name": "demo", "version": 1, "files_encoding": "e1-text", "files": files,
             "content_hash": format!("h1.0123abcd.{}", "a".repeat(64)),
             "source_agent": "test", "source_machine": "synthetic",
@@ -249,7 +249,7 @@ mod tests {
     #[test]
     fn a_row_whose_scope_fields_dont_fit_is_an_invalid_skill() {
         let mut op = push(json!({}));
-        op["skill"]["project"] = json!("x");
+        op["skill"]["group"] = json!("x");
         let answer = batch(&json!({"ops": [op]}), |_| panic!("applied"));
         assert_eq!(answer.1["results"][0]["error"], "invalid skill");
     }

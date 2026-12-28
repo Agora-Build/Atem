@@ -1,23 +1,23 @@
-//! `session_projects` of `host-work/requests-v1` through the production
-//! exports: which projects match a session, and which one it belongs to
-//! (the core's runner is `crates/atem-client/tests/session_projects.rs`).
+//! `session_groups` of `host-work/requests-v1` through the production
+//! exports: which groups match a session, and which one it belongs to
+//! (the core's runner is `crates/atem-client/tests/session_groups.rs`).
 use atem_client_ffi::error::AtemError;
-use atem_client_ffi::session_project::{matching_projects, session_project};
-use atem_client_ffi::types::ProjectInfo;
+use atem_client_ffi::session_group::{matching_groups, session_group};
+use atem_client_ffi::types::GroupInfo;
 use serde_json::{Value, json};
 
 #[test]
-fn shared_session_projects_through_the_production_binding() {
+fn shared_session_groups_through_the_production_binding() {
     let vectors: Value = serde_json::from_str(include_str!(
         "../../../designs/protocol/fixtures/host-work/requests-v1.json"
     ))
     .unwrap();
-    let group = &vectors["session_projects"];
-    let projects: Vec<ProjectInfo> = group["projects"]
+    let section = &vectors["session_groups"];
+    let groups: Vec<GroupInfo> = section["groups"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|p| ProjectInfo {
+        .map(|p| GroupInfo {
             id: p["id"].as_str().unwrap().into(),
             name: p["name"].as_str().unwrap().into(),
             address: p["address"].as_str().unwrap().into(),
@@ -26,16 +26,16 @@ fn shared_session_projects_through_the_production_binding() {
             repos_hash: p["repos_hash"].as_str().map(str::to_owned),
         })
         .collect();
-    let documents: Vec<Vec<u8>> = group["documents"]
+    let documents: Vec<Vec<u8>> = section["documents"]
         .as_array()
         .unwrap()
         .iter()
         .map(|d| d.as_str().unwrap().as_bytes().to_vec())
         .collect();
-    for case in group["cases"].as_array().unwrap() {
+    for case in section["cases"].as_array().unwrap() {
         let name = &case["name"];
-        let matches = matching_projects(
-            projects.clone(),
+        let matches = matching_groups(
+            groups.clone(),
             documents.clone(),
             case["host_id"].as_str().unwrap().into(),
             case["repo_key"].as_str().map(str::to_owned),
@@ -44,11 +44,11 @@ fn shared_session_projects_through_the_production_binding() {
         let ids: Vec<&str> = matches.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(json!(ids), case["matches"], "{name}");
         let named = case["named"].as_str().map(str::to_owned);
-        let project = session_project(matches, named).unwrap();
-        assert_eq!(json!(project.map(|p| p.id)), case["project_id"], "{name}");
+        let group = session_group(matches, named).unwrap();
+        assert_eq!(json!(group.map(|p| p.id)), case["group_id"], "{name}");
     }
     assert!(matches!(
-        matching_projects(projects, vec![b"{}".to_vec()], "h".into(), None),
+        matching_groups(groups, vec![b"{}".to_vec()], "h".into(), None),
         Err(AtemError::Repos { code, .. }) if code == "malformed"
     ));
 }

@@ -6,7 +6,7 @@
 //! `HostWaitsForRecovery{entry_hash, effective_at}` (#234 item 2), apart
 //! from this device's own `WaitForRecovery`; a `busy` carrying
 //! `unknown_action` is a host whose list is held at an entry its Atem
-//! doesn't know, `HostNeedsUpdate{seq, action}` (designs/projects.md §8),
+//! doesn't know, `HostNeedsUpdate{seq, action}` (designs/groups.md §8),
 //! whatever else it carries. The core's runner is
 //! `crates/atem-client/tests/held_tail.rs`.
 use atem_client_ffi::connection::refused_next_step;

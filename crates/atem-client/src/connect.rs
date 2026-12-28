@@ -121,7 +121,7 @@ pub enum NextStep {
     },
     /// `busy` naming an `unknown_action`: the host's device list is held at
     /// the entry `seq`, whose `action` its Atem doesn't know
-    /// (designs/projects.md §8). The host needs an update; nothing is
+    /// (designs/groups.md §8). The host needs an update; nothing is
     /// served until then, so don't loop.
     HostNeedsUpdate { seq: u64, action: String },
     /// `busy`: retry later.
@@ -1591,7 +1591,7 @@ impl Attached {
     }
 
     /// `activity_list`: one page of the host's activity list after the
-    /// cursor `after` (0 at first), of one project when `project_id` names
+    /// cursor `after` (0 at first), of one group when `group_id` names
     /// it ([`crate::session::items::Request::ActivityList`];
     /// designs/messages-and-tasks.md §12). Only to a host that advertised
     /// `host.activity`. The answer (`{"kind":"activity","entries","next",
@@ -1601,13 +1601,13 @@ impl Attached {
     /// with [`crate::session::items::ActivityChanged::from_data`]).
     pub fn send_activity_list(
         &mut self,
-        project_id: Option<&str>,
+        group_id: Option<&str>,
         after: u64,
         now_ms: u64,
     ) -> Result<(String, Vec<u8>), ConnectError> {
         use crate::session::items::Request;
         let id = new_id();
-        let request = Request::activity_list(&id, &self.host_target(), project_id, after);
+        let request = Request::activity_list(&id, &self.host_target(), group_id, after);
         Ok((id, self.send_item_request(request, now_ms)?))
     }
 

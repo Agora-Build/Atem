@@ -122,8 +122,8 @@ impl HostRef {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MailItem {
     pub kind: Kind,
-    /// The id of the project the sender sends under (UUID v4).
-    pub project_id: String,
+    /// The id of the group the sender sends under (UUID v4).
+    pub group_id: String,
 }
 
 /// An envelope's or a result's body before the seal names its
@@ -162,9 +162,9 @@ impl MailFields {
             || self
                 .item
                 .as_ref()
-                .is_some_and(|item| !is_uuid_v4(&item.project_id))
+                .is_some_and(|item| !is_uuid_v4(&item.group_id))
         {
-            return Err(Error::Malformed("project_id"));
+            return Err(Error::Malformed("group_id"));
         }
         check_common(&Common {
             account_id: &self.account_id,
@@ -267,7 +267,7 @@ const BODY_KEYS: [&str; 11] = [
     "signed_at_head",
     "sealed_hash",
 ];
-const ITEM_KEYS: [&str; 2] = ["kind", "project_id"];
+const ITEM_KEYS: [&str; 2] = ["kind", "group_id"];
 
 impl MailBody {
     pub fn from_fields(fields: MailFields, sealed_hash: Hash32) -> Self {
@@ -320,7 +320,7 @@ impl MailBody {
         o.insert("signed_at_head".into(), self.signed_at_head.to_json());
         if let Some(item) = &self.item {
             o.insert("kind".into(), json!(item.kind.as_str()));
-            o.insert("project_id".into(), json!(item.project_id));
+            o.insert("group_id".into(), json!(item.group_id));
         }
         o.insert("sealed_hash".into(), json!(self.sealed_hash.to_hex()));
         Value::Object(o)
@@ -341,7 +341,7 @@ impl MailBody {
                 exact(o, &[BODY_KEYS.as_slice(), &ITEM_KEYS].concat())?;
                 Some(MailItem {
                     kind: Kind::parse(str_of(o, "kind")?).ok_or(Error::Malformed("kind"))?,
-                    project_id: str_of(o, "project_id")?.to_owned(),
+                    group_id: str_of(o, "group_id")?.to_owned(),
                 })
             }
             MailKind::Result => {
@@ -489,7 +489,7 @@ pub struct SealedTarget {
 }
 
 /// An item's target and content, a `request`'s plaintext beside its `kind`.
-/// Its id, its times, its kind and its project are the body's.
+/// Its id, its times, its kind and its group are the body's.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ItemRequest {
@@ -534,7 +534,7 @@ impl ItemRequest {
         }
     }
 
-    /// The task it is under `body`: the item's id, times and project from
+    /// The task it is under `body`: the item's id, times and group from
     /// the body, its address on the body's recipient. None when `body`
     /// isn't an envelope's or a part is out of its grammar.
     pub fn task(&self, body: &MailBody) -> Option<WorkTask> {
@@ -543,8 +543,8 @@ impl ItemRequest {
             atem_device_id: body.recipient.host_id.clone(),
             host_trust_gen: body.recipient.host_trust_gen,
         };
-        let aim = Aim::Project {
-            project_id: body.item.as_ref()?.project_id.clone(),
+        let aim = Aim::Group {
+            group_id: body.item.as_ref()?.group_id.clone(),
             repo: self.target.repo.clone(),
             session: self.target.session.clone(),
         };
@@ -696,7 +696,7 @@ mod tests {
             v["body"]["type"] = json!("atem-result");
             let body = v["body"].as_object_mut().unwrap();
             body.remove("kind");
-            body.remove("project_id");
+            body.remove("group_id");
         };
         let (kind, read) = body_of(result).unwrap();
         assert_eq!(kind, MailKind::Result);
@@ -726,14 +726,14 @@ mod tests {
                 Box::new(|v| v["body"]["kind"] = json!("request")),
             ),
             (
-                "no project",
+                "no group",
                 Box::new(|v| {
-                    v["body"].as_object_mut().unwrap().remove("project_id");
+                    v["body"].as_object_mut().unwrap().remove("group_id");
                 }),
             ),
             (
-                "project not a v4",
-                Box::new(|v| v["body"]["project_id"] = json!(V5)),
+                "group not a v4",
+                Box::new(|v| v["body"]["group_id"] = json!(V5)),
             ),
             (
                 "no id",
@@ -1013,7 +1013,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&made.target).unwrap(),
             json!({"account_id": "acct-test-1", "atem_device_id": "host-b", "host_trust_gen": 3,
-                   "project_id": PROJECT, "repo": "api"})
+                   "group_id": GROUP, "repo": "api"})
         );
         for (request, as_task, as_message) in [
             (request(), true, true),

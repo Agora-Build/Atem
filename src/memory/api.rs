@@ -130,8 +130,8 @@ pub fn skills_pull_request(base: &str, client_id: &str, since: i64, limit: u32) 
 /// A skill named by its scope fields and name, as a query.
 fn skill_key_query(scope: &RowScope, name: &str) -> String {
     format!(
-        "scope={}&host={}&project={}&repo={}&name={}",
-        scope.scope(), enc(scope.host()), enc(scope.project()), enc(scope.repo()), enc(name),
+        "scope={}&host={}&group={}&repo={}&name={}",
+        scope.scope(), enc(scope.host()), enc(scope.group()), enc(scope.repo()), enc(name),
     )
 }
 
@@ -184,7 +184,7 @@ struct VersionPage {
 pub const VERSION_CONFLICT: &str = "version_conflict";
 
 /// The Station's final answer to a write in a scope this host isn't sent,
-/// or whose host or project isn't live (memory-and-vault-scopes.md "What
+/// or whose host or group isn't live (memory-and-vault-scopes.md "What
 /// Station sends"): of an `add` or a `push` per op, of a vault call as 403.
 pub const OUT_OF_SCOPE: &str = "out of scope";
 
@@ -408,7 +408,7 @@ fn sealed_ops(encryption: &EncryptionContext, ops: &[PendingOp]) -> anyhow::Resu
 /// The op `op` on the skill `rest` names in `scope`.
 fn on_skill(op: &str, scope: &RowScope, mut rest: Value) -> Value {
     rest["op"] = op.into();
-    for (field, value) in [("scope", scope.scope()), ("host", scope.host()), ("project", scope.project()), ("repo", scope.repo())] {
+    for (field, value) in [("scope", scope.scope()), ("host", scope.host()), ("group", scope.group()), ("repo", scope.repo())] {
         rest[field] = value.into();
     }
     rest
@@ -1139,22 +1139,22 @@ mod tests {
     }
 
     const REPO: &str = "github.com/acme/dialf";
-    const PROJECT: &str = "3f2b1c9e-8a4d-4f6b-9c1e-2d3a4b5c6d7e";
+    const GROUP: &str = "3f2b1c9e-8a4d-4f6b-9c1e-2d3a4b5c6d7e";
 
     /// Each scope with the fields its rows and ops carry.
     fn scopes() -> [(Scope, Value); 4] {
         let hash = test_rows::repo_hash(REPO);
         [
-            (Scope::Global, json!({"scope": "global", "host": "", "project": "", "repo": ""})),
-            (Scope::Host("m1".into()), json!({"scope": "host", "host": "m1", "project": "", "repo": ""})),
-            (Scope::Project(PROJECT.into()), json!({"scope": "project", "host": "", "project": PROJECT, "repo": ""})),
-            (Scope::Repo(REPO.into()), json!({"scope": "repo", "host": "", "project": "", "repo": hash})),
+            (Scope::Global, json!({"scope": "global", "host": "", "group": "", "repo": ""})),
+            (Scope::Host("m1".into()), json!({"scope": "host", "host": "m1", "group": "", "repo": ""})),
+            (Scope::Group(GROUP.into()), json!({"scope": "group", "host": "", "group": GROUP, "repo": ""})),
+            (Scope::Repo(REPO.into()), json!({"scope": "repo", "host": "", "group": "", "repo": hash})),
         ]
     }
 
     /// The scope fields of `row`.
     fn fields(row: &Value) -> Value {
-        json!({"scope": row["scope"], "host": row["host"], "project": row["project"], "repo": row["repo"]})
+        json!({"scope": row["scope"], "host": row["host"], "group": row["group"], "repo": row["repo"]})
     }
 
     #[test]
@@ -1243,13 +1243,13 @@ mod tests {
     fn skill_history_request_urls() {
         let r = skill_versions_request("https://relay.example/", "inst 1", &RowScope::for_host("m1").unwrap(), "deploy check");
         assert_eq!(r.method, "GET");
-        assert_eq!(r.url, "https://relay.example/api/skills/versions?id=inst%201&scope=host&host=m1&project=&repo=&name=deploy%20check");
+        assert_eq!(r.url, "https://relay.example/api/skills/versions?id=inst%201&scope=host&host=m1&group=&repo=&name=deploy%20check");
         assert!(r.body.is_none());
         let repo = test_rows::repo_hash(REPO);
         let scope = test_rows::row_scope(&Scope::Repo(REPO.into()));
         assert_eq!(
             skill_version_request("https://relay.example", "i", &scope, "demo", 4).url,
-            format!("https://relay.example/api/skills/version?id=i&scope=repo&host=&project=&repo={repo}&name=demo&version=4")
+            format!("https://relay.example/api/skills/version?id=i&scope=repo&host=&group=&repo={repo}&name=demo&version=4")
         );
         let info: SkillVersionInfo = serde_json::from_value(json!({"version": 2, "created_at": 5})).unwrap();
         assert_eq!((info.file_count, info.deleted, info.purged, info.source_agent.as_str()), (0, false, false, ""));

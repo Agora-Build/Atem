@@ -158,7 +158,7 @@ fn the_inbox_names_its_senders_durably() {
 
 // ------------------------------------------------- the objects' decisions
 
-use crate::session_protocol::membership::r9log::{TestLog, project_id, secret};
+use crate::session_protocol::membership::r9log::{TestLog, group_id, secret};
 use atem_client::host_mail::receive::reason;
 use atem_client::host_mail::{
     EnvelopePlain, HostRef, MailFields, MailItem, Recipient, seal_envelope,
@@ -180,7 +180,7 @@ fn uuid() -> String {
 }
 
 /// This host (`host`, generation 1) and host B (`host-b`, generation 1)
-/// in one device list, both in the project `mail` with messaging on; B's
+/// in one device list, both in the group `mail` with messaging on; B's
 /// `host_key` and this host's encryption key.
 struct Mail {
     log: TestLog,
@@ -195,7 +195,7 @@ impl Mail {
         let mut log = TestLog::genesis("acct-m", &secret("mail astation"));
         log.add_host("host", 1, &secret("mail host"));
         log.add_host("host-b", 1, &secret("mail host b"));
-        log.set_project("mail", &["host", "host-b"], true);
+        log.set_group("mail", &["host", "host-b"], true);
         let mut sender = SoftwareKeys::new();
         sender.insert_ed25519(KeyId::new("host-b"), &secret("mail host b"));
         let mut keys = SoftwareKeys::new();
@@ -216,13 +216,13 @@ impl Mail {
         }
     }
 
-    /// Host C (`host-c`, generation 1) joins the list and the project; the
+    /// Host C (`host-c`, generation 1) joins the list and the group; the
     /// list as it was before.
     fn add_c(&mut self) -> atem_client::membership::Membership {
         let before = self.log.log.clone();
         self.log.add_host("host-c", 1, &secret("mail host c"));
         self.log
-            .set_project("mail", &["host", "host-b", "host-c"], true);
+            .set_group("mail", &["host", "host-b", "host-c"], true);
         before
     }
 
@@ -256,7 +256,7 @@ impl Mail {
             signed_at_head: head,
             item: Some(MailItem {
                 kind: atem_client::session::items::Kind::Task,
-                project_id: project_id("mail"),
+                group_id: group_id("mail"),
             }),
         }
     }
@@ -631,7 +631,7 @@ fn a_waiting_object_is_judged_again_when_the_list_advances() {
     let mut mail = Mail::new();
     let mut b = Box::new();
     // Host C signs at a head this host doesn't hold yet: its `add_host`
-    // and the project entry that lists it.
+    // and the group entry that lists it.
     let short = mail.add_c();
     let mut sender = SoftwareKeys::new();
     sender.insert_ed25519(KeyId::new("host-b"), &secret("mail host c"));
@@ -677,7 +677,7 @@ fn short_list(log: &TestLog) -> atem_client::membership::Membership {
 }
 
 /// Host C's cancel to this host, signed at the head of `mail`'s list after
-/// C's `add_host` and the project entry that lists it; this host's list
+/// C's `add_host` and the group entry that lists it; this host's list
 /// stops before them (the returned full list goes back in later).
 fn waiting_from_c(mail: &mut Mail) -> (SignedObject, atem_client::membership::Membership) {
     let short = mail.add_c();

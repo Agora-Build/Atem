@@ -18,14 +18,14 @@ fn al_channel(rig: &mut LocalRig, log: &TestLog, device: &str) -> Authority {
 fn al_ask(
     rig: &mut LocalRig,
     who: &Authority,
-    project_id: Option<&str>,
+    group_id: Option<&str>,
     after: u64,
 ) -> Result<items::Activity, &'static str> {
     let req = hw::Request::Item(items::Request::ActivityList {
         v: 1,
         id: uuid::Uuid::new_v4().to_string(),
         host: rig.bridge.work_host(),
-        project_id: project_id.map(str::to_owned),
+        group_id: group_id.map(str::to_owned),
         after,
     });
     match ask_req(rig, who, &req).map_err(|e| e.code)? {
@@ -99,7 +99,7 @@ fn al_only_a_manager_reads_the_list() {
         assert!(rig.bridge.work.followers.is_empty());
         let page = al_ask(&mut rig, &s.mac, None, 0).unwrap();
         assert_eq!(page.entries().len(), 1);
-        // The same request for one project, and from beyond the last number.
+        // The same request for one group, and from beyond the last number.
         let other = uuid::Uuid::new_v4().to_string();
         let page = al_ask(&mut rig, &s.mac, Some(&other), 0).unwrap();
         assert_eq!(
@@ -118,7 +118,7 @@ fn al_only_a_manager_reads_the_list() {
 }
 
 /// What an entry says of an item from each kind of sender, and to each kind
-/// of target: its principal and session, its project, its created time.
+/// of target: its principal and session, its group, its created time.
 #[test]
 fn al_an_entry_says_where_an_item_came_from_and_went() {
     local_test(async |root| {
@@ -128,12 +128,12 @@ fn al_an_entry_says_where_an_item_came_from_and_went() {
         let agents = ms_agents(&mut rig, root, 1).await;
         let (a, b) = (agents[0].sid.to_string(), agents[1].sid.to_string());
         let mac = al_channel(&mut rig, &host.s.log, MAC);
-        let project = mb_item().project_id;
+        let group = mb_item().group_id;
         let from_b = ms_from_b(&mut rig, &mut host, "AL_FROM_B", None).task_id;
         rig.until(|r| said(r, &from_b) == "consumed").await;
         let phone = ms_message(&rig, &host.s.phone, "AL_PHONE");
         ms_publish(&mut rig, &host.s.phone, &phone).unwrap();
-        // The phone's task for the session itself: its project's.
+        // The phone's task for the session itself: its group's.
         let direct = phone_task(
             &mut rig,
             &host.s.phone,
@@ -162,7 +162,7 @@ fn al_an_entry_says_where_an_item_came_from_and_went() {
             (
                 json["from"].clone(),
                 json["to"].clone(),
-                json["project_id"].clone(),
+                json["group_id"].clone(),
             )
         };
         let member = json!({"sender": host.s.phone.name()});
@@ -174,7 +174,7 @@ fn al_an_entry_says_where_an_item_came_from_and_went() {
                 (
                     json!({"sender": "host:host-b", "session": OTHER_SESSION}),
                     json!({"host_id": "host", "sessions": [a, b]}),
-                    json!(project),
+                    json!(group),
                 ),
             ),
             (
@@ -182,7 +182,7 @@ fn al_an_entry_says_where_an_item_came_from_and_went() {
                 (
                     member.clone(),
                     json!({"host_id": "host", "sessions": [a, b]}),
-                    json!(project),
+                    json!(group),
                 ),
             ),
             (
@@ -190,7 +190,7 @@ fn al_an_entry_says_where_an_item_came_from_and_went() {
                 (
                     member,
                     json!({"host_id": "host", "sessions": [a]}),
-                    json!(project),
+                    json!(group),
                 ),
             ),
             (
@@ -198,21 +198,14 @@ fn al_an_entry_says_where_an_item_came_from_and_went() {
                 (
                     session.clone(),
                     json!({"host_id": "host", "sessions": [b]}),
-                    json!(project),
+                    json!(group),
                 ),
             ),
             (
                 &there,
-                (
-                    session.clone(),
-                    json!({"host_id": "host-b"}),
-                    json!(project),
-                ),
+                (session.clone(), json!({"host_id": "host-b"}), json!(group)),
             ),
-            (
-                &people,
-                (session, json!({"astation": true}), json!(project)),
-            ),
+            (&people, (session, json!({"astation": true}), json!(group))),
             (
                 &terminal,
                 (
@@ -231,8 +224,8 @@ fn al_an_entry_says_where_an_item_came_from_and_went() {
         }
         let of_phone = page.entries().iter().find(|e| e.id() == phone.message_id);
         assert_eq!(of_phone.unwrap().created_at(), phone.created_at);
-        // The project's alone leave out the terminal's to Astation.
-        let page = al_ask(&mut rig, &mac, Some(&project), 0).unwrap();
+        // The group's alone leave out the terminal's to Astation.
+        let page = al_ask(&mut rig, &mac, Some(&group), 0).unwrap();
         assert_eq!(page.entries().len(), 6);
         // Astation finds its message by its entry, and reads it with its id.
         let read = ms_query(&mut rig, &mac, &people).unwrap();
@@ -251,7 +244,7 @@ fn al_an_entry_says_where_an_item_came_from_and_went() {
 }
 
 /// A change follows on the channel as its latest answered request admits:
-/// none before one, only those of its project, and those of a later one in
+/// none before one, only those of its group, and those of a later one in
 /// their place; a refused one changes nothing. What changed several times
 /// between two passes comes once, as it is.
 #[test]
@@ -261,7 +254,7 @@ fn al_changes_follow_the_channels_latest_answered_request() {
         let os = ManualOs::at(host_now().wall_ms);
         let s = host_senders_host(&mut rig, root, &os);
         let mac = al_channel(&mut rig, &s.log, MAC);
-        let project = mb_item().project_id;
+        let group = mb_item().group_id;
         let first = al_message(&mut rig, &s.phone);
         waits(&mut rig, &first, "no agent running").await;
         assert_eq!(al_told(&mut rig), [], "it asked for nothing yet");
@@ -280,7 +273,7 @@ fn al_changes_follow_the_channels_latest_answered_request() {
         );
         let page = al_ask(&mut rig, &mac, None, page.next()).unwrap();
         assert_eq!(page.entries(), told, "as the list has it");
-        // Another project's request: nothing of this one's.
+        // Another group's request: nothing of this one's.
         let other = uuid::Uuid::new_v4().to_string();
         al_ask(&mut rig, &mac, Some(&other), 0).unwrap();
         let cancel = |rig: &mut LocalRig, id: &str| {
@@ -289,7 +282,7 @@ fn al_changes_follow_the_channels_latest_answered_request() {
         cancel(&mut rig, &first);
         assert_eq!(al_told(&mut rig), []);
         // This one's; what changed before it was answered isn't told.
-        al_ask(&mut rig, &mac, Some(&project), 0).unwrap();
+        al_ask(&mut rig, &mac, Some(&group), 0).unwrap();
         assert_eq!(al_told(&mut rig), []);
         // Refused: the one before it still follows.
         let refused = al_ask(&mut rig, &mac, None, 1_000_000);
@@ -299,7 +292,7 @@ fn al_changes_follow_the_channels_latest_answered_request() {
             al_states(&al_told(&mut rig)),
             [(second, "cancelled (by sender)".into())]
         );
-        // An item of no project isn't that project's.
+        // An item of no group isn't that group's.
         ms_send(&mut rig, None, "astation", "AL_TERMINAL").unwrap();
         assert_eq!(al_told(&mut rig), []);
     });

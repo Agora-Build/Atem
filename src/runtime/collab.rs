@@ -68,17 +68,17 @@ pub enum Replied {
     Message(String),
 }
 
-/// What `atem message directory` prints: this host's projects, and the
+/// What `atem message directory` prints: this host's groups, and the
 /// agents on it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Directory {
     pub host_id: String,
-    pub projects: Vec<DirectoryProject>,
+    pub groups: Vec<DirectoryGroup>,
     pub agents: Vec<DirectoryAgent>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DirectoryProject {
+pub struct DirectoryGroup {
     pub address: String,
     pub messaging: bool,
     pub hosts: Vec<String>,
@@ -89,8 +89,8 @@ pub struct DirectoryProject {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirectoryAgent {
     pub session_id: String,
-    /// The address of the project it belongs to.
-    pub project: Option<String>,
+    /// The address of the group it belongs to.
+    pub group: Option<String>,
     /// Its workspace's repo key.
     pub repo: Option<String>,
 }
@@ -99,20 +99,20 @@ pub struct DirectoryAgent {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum To {
-    /// Agents of a project, on the hosts its rows of `outbox_hosts` name.
+    /// Agents of a group, on the hosts its rows of `outbox_hosts` name.
     Agents {
-        project_id: String,
+        group_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         repo: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session: Option<String>,
     },
     /// The people in Astation (designs/messages-and-tasks.md §4.3): a
-    /// message, which stays on this host. `project_id`: the project its
+    /// message, which stays on this host. `group_id`: the group its
     /// session belonged to when it sent it.
     Astation {
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        project_id: Option<String>,
+        group_id: Option<String>,
     },
 }
 
@@ -149,38 +149,38 @@ impl Sent {
         self.sender_session().filter(|_| self.reply_to.is_none())
     }
 
-    /// The project it is sent under; none to the people in Astation.
-    pub fn project_id(&self) -> Option<&str> {
+    /// The group it is sent under; none to the people in Astation.
+    pub fn group_id(&self) -> Option<&str> {
         match &self.to {
-            To::Agents { project_id, .. } => Some(project_id),
+            To::Agents { group_id, .. } => Some(group_id),
             To::Astation { .. } => None,
         }
     }
 
-    /// The project the activity list has it under: the one it is sent under,
+    /// The group the activity list has it under: the one it is sent under,
     /// or, to the people in Astation, its session's.
-    pub fn entry_project(&self) -> Option<&str> {
+    pub fn entry_group(&self) -> Option<&str> {
         match &self.to {
-            To::Agents { project_id, .. } => Some(project_id),
-            To::Astation { project_id } => project_id.as_deref(),
+            To::Agents { group_id, .. } => Some(group_id),
+            To::Astation { group_id } => group_id.as_deref(),
         }
     }
 
     /// What `host` takes of it: the item as a task's fields. To the people in
-    /// Astation it has the target of no project: only its content counts.
+    /// Astation it has the target of no group: only its content counts.
     pub fn task(&self, host: HostTarget) -> Result<WorkTask> {
         let aim = match &self.to {
             To::Agents {
-                project_id,
+                group_id,
                 repo,
                 session,
-            } => Aim::Project {
-                project_id: project_id.clone(),
+            } => Aim::Group {
+                group_id: group_id.clone(),
                 repo: repo.clone(),
                 session: session.clone(),
             },
-            To::Astation { .. } => Aim::Project {
-                project_id: self.task_id.clone(),
+            To::Astation { .. } => Aim::Group {
+                group_id: self.task_id.clone(),
                 repo: None,
                 session: None,
             },
@@ -660,7 +660,7 @@ pub(super) fn record(
     };
     for host in hosts {
         tx.execute(
-            "INSERT INTO outbox_hosts(id,host,host_gen,kind,status,at_ms,project_id)
+            "INSERT INTO outbox_hosts(id,host,host_gen,kind,status,at_ms,group_id)
             VALUES(?1,?2,?3,?4,'sent',?5,?6)",
             params![
                 sent.task_id,
@@ -668,7 +668,7 @@ pub(super) fn record(
                 host.host_trust_gen,
                 sent.kind.as_str(),
                 sent.created_at,
-                sent.entry_project()
+                sent.entry_group()
             ],
         )?;
     }

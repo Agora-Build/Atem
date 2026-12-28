@@ -9,9 +9,9 @@ use atem_client::session::host_work::{
 };
 use atem_client::session::items::{
     ACTIVITY_FEATURE, Activity, ActivityChanged, Address, Aim, Content, Entry, EntryFrom, EntryTo,
-    Item, Kind, MAX_ACTIVITY_ENTRIES, MAX_ADDRESS_BYTES, MAX_REASON_BYTES, MAX_RECEIPT_BYTES,
-    MESSAGES_FEATURE, Message, ProjectAddress, Reason, Receipt, Request, Response, ResultBody,
-    Status, Target, project_address_ok, replaces, repo_part_ok,
+    GroupAddress, Item, Kind, MAX_ACTIVITY_ENTRIES, MAX_ADDRESS_BYTES, MAX_REASON_BYTES,
+    MAX_RECEIPT_BYTES, MESSAGES_FEATURE, Message, Reason, Receipt, Request, Response, ResultBody,
+    Status, Target, group_address_ok, replaces, repo_part_ok,
 };
 use serde_json::{Map, Value, json};
 use support::*;
@@ -122,7 +122,7 @@ fn table() -> Vec<(Status, &'static str, Reason)> {
                 sessions: vec![s(SES_A), s(SES_B)],
             },
         ),
-        (Cancelled, "sender left the project", SenderLeftTheProject),
+        (Cancelled, "sender left the group", SenderLeftTheGroup),
         (Cancelled, "messaging off", MessagingOff),
         (Cancelled, "sender removed", SenderRemoved),
         (Cancelled, "not accepted", NotAccepted),
@@ -928,12 +928,7 @@ fn receipts() -> Vec<(&'static str, Receipt)> {
         ),
         (
             "cancelled",
-            receipt(
-                Status::Cancelled,
-                Some(Reason::SenderLeftTheProject),
-                3,
-                None,
-            ),
+            receipt(Status::Cancelled, Some(Reason::SenderLeftTheGroup), 3, None),
         ),
     ]
 }
@@ -1186,55 +1181,55 @@ fn a_receipt_is_its_canonical_plaintext() {
 const REPO_KEY: &str = "github.com/agora-build/atem";
 
 fn addresses() -> Vec<(String, Address)> {
-    let project = |project: &str, host: Option<&str>, repo: Option<&str>, session: Option<&str>| {
-        Address::Project(ProjectAddress::new(project, host, repo, session).unwrap())
+    let group = |group: &str, host: Option<&str>, repo: Option<&str>, session: Option<&str>| {
+        Address::Group(GroupAddress::new(group, host, repo, session).unwrap())
     };
     let host = "Genie-dc1649f-956631ec";
     vec![
         (s("astation"), Address::Astation),
-        (s("atem"), project("atem", None, None, None)),
-        (s("Atem-2"), project("Atem-2", None, None, None)),
-        ("p".repeat(32), project(&"p".repeat(32), None, None, None)),
+        (s("atem"), group("atem", None, None, None)),
+        (s("Atem-2"), group("Atem-2", None, None, None)),
+        ("p".repeat(32), group(&"p".repeat(32), None, None, None)),
         (
             format!("atem/{host}"),
-            project("atem", Some(host), None, None),
+            group("atem", Some(host), None, None),
         ),
-        (s("atem/Genie"), project("atem", Some("Genie"), None, None)),
+        (s("atem/Genie"), group("atem", Some("Genie"), None, None)),
         // With only two parts the second is the host, whatever its form.
         (
             format!("atem/{SES_A}"),
-            project("atem", Some(SES_A), None, None),
+            group("atem", Some(SES_A), None, None),
         ),
         (
             s("atem/Genie/atem"),
-            project("atem", Some("Genie"), Some("atem"), None),
+            group("atem", Some("Genie"), Some("atem"), None),
         ),
         // A full repo key keeps its own `/`.
         (
             format!("atem/Genie/{REPO_KEY}"),
-            project("atem", Some("Genie"), Some(REPO_KEY), None),
+            group("atem", Some("Genie"), Some(REPO_KEY), None),
         ),
         (
             format!("atem/Genie/atem/{SES_A}"),
-            project("atem", Some("Genie"), Some("atem"), Some(SES_A)),
+            group("atem", Some("Genie"), Some("atem"), Some(SES_A)),
         ),
         (
             format!("atem/Genie/{REPO_KEY}/{SES_A}"),
-            project("atem", Some("Genie"), Some(REPO_KEY), Some(SES_A)),
+            group("atem", Some("Genie"), Some(REPO_KEY), Some(SES_A)),
         ),
         // A last part in the form of a session id is the session.
         (
             format!("atem/Genie/{SES_A}"),
-            project("atem", Some("Genie"), None, Some(SES_A)),
+            group("atem", Some("Genie"), None, Some(SES_A)),
         ),
         (
             format!("atem/Genie/{SES_A}/{SES_B}"),
-            project("atem", Some("Genie"), Some(SES_A), Some(SES_B)),
+            group("atem", Some("Genie"), Some(SES_A), Some(SES_B)),
         ),
         // Not a session id: a repo's name.
         (
             s("atem/Genie/ses-ABCDEFGHIJKL"),
-            project("atem", Some("Genie"), Some("ses-ABCDEFGHIJKL"), None),
+            group("atem", Some("Genie"), Some("ses-ABCDEFGHIJKL"), None),
         ),
         (
             format!(
@@ -1243,7 +1238,7 @@ fn addresses() -> Vec<(String, Address)> {
                 "h".repeat(128),
                 "r".repeat(256)
             ),
-            project(
+            group(
                 &"p".repeat(32),
                 Some(&"h".repeat(128)),
                 Some(&"r".repeat(256)),
@@ -1255,16 +1250,16 @@ fn addresses() -> Vec<(String, Address)> {
 
 fn addresses_refused() -> Vec<(String, &'static str)> {
     vec![
-        (s(""), "project"),
-        (s("/"), "project"),
-        (s("/Genie"), "project"),
-        (s("my project"), "project"),
-        (s("atem_2"), "project"),
-        (s("atém"), "project"),
-        ("p".repeat(33), "project"),
-        // The reserved word is no project's address, in any case.
-        (s("astation/Genie"), "project"),
-        (s("Astation/Genie/atem"), "project"),
+        (s(""), "group"),
+        (s("/"), "group"),
+        (s("/Genie"), "group"),
+        (s("my group"), "group"),
+        (s("atem_2"), "group"),
+        (s("atém"), "group"),
+        ("p".repeat(33), "group"),
+        // The reserved word is no group's address, in any case.
+        (s("astation/Genie"), "group"),
+        (s("Astation/Genie/atem"), "group"),
         (s("atem/"), "host"),
         (s("atem//atem"), "host"),
         (s("atem/Genie host"), "host"),
@@ -1305,16 +1300,16 @@ fn an_address_splits_by_the_rule() {
         assert_eq!(Address::parse(word), Ok(Address::Astation));
     }
     assert_eq!(Address::Astation.format(), "astation");
-    let Address::Project(full) = Address::parse(&format!("atem/Genie/{REPO_KEY}/{SES_A}")).unwrap()
+    let Address::Group(full) = Address::parse(&format!("atem/Genie/{REPO_KEY}/{SES_A}")).unwrap()
     else {
-        panic!("a project address");
+        panic!("a group address");
     };
     assert_eq!(
-        (full.project(), full.host(), full.repo(), full.session()),
+        (full.group(), full.host(), full.repo(), full.session()),
         ("atem", Some("Genie"), Some(REPO_KEY), Some(SES_A))
     );
     // A builder makes no address that would read as another.
-    let new = ProjectAddress::new;
+    let new = GroupAddress::new;
     assert_eq!(new("atem", None, Some("atem"), None), Err("host"));
     assert_eq!(new("atem", None, None, Some(SES_A)), Err("host"));
     assert_eq!(new("atem", Some("Genie"), Some(SES_A), None), Err("repo"));
@@ -1327,9 +1322,9 @@ fn an_address_splits_by_the_rule() {
         new("atem", Some("Genie"), None, Some("ses-A")),
         Err("session")
     );
-    assert_eq!(new("astation", None, None, None), Err("project"));
+    assert_eq!(new("astation", None, None, None), Err("group"));
     assert_eq!(new("atem", Some("a/b"), None, None), Err("host"));
-    assert!(project_address_ok("a") && !project_address_ok("AStation") && !project_address_ok(""));
+    assert!(group_address_ok("a") && !group_address_ok("AStation") && !group_address_ok(""));
     assert!(repo_part_ok(REPO_KEY) && !repo_part_ok("") && !repo_part_ok("/atem"));
     assert!(repo_part_ok("atém") && !repo_part_ok("at em") && !repo_part_ok("atem\n"));
 }
@@ -1337,7 +1332,7 @@ fn an_address_splits_by_the_rule() {
 // ------------------------------------------------------------ targets
 
 const PROCESS: &str = "9b2e4c6d-8f0a-4b1c-9d3e-5f7a9b1c3d5e";
-const PROJECT: &str = "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8";
+const GROUP: &str = "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8";
 
 fn host_triple() -> HostTarget {
     HostTarget {
@@ -1348,11 +1343,11 @@ fn host_triple() -> HostTarget {
 }
 
 fn targets() -> Vec<(&'static str, Target)> {
-    let project = |repo: Option<&str>, session: Option<&str>| {
+    let group = |repo: Option<&str>, session: Option<&str>| {
         Target::new(
             host_triple(),
-            Aim::Project {
-                project_id: s(PROJECT),
+            Aim::Group {
+                group_id: s(GROUP),
                 repo: repo.map(s),
                 session: session.map(s),
             },
@@ -1371,23 +1366,20 @@ fn targets() -> Vec<(&'static str, Target)> {
             )
             .unwrap(),
         ),
-        ("a project", project(None, None)),
-        ("a project and a repo", project(Some("atem"), None)),
+        ("a group", group(None, None)),
+        ("a group and a repo", group(Some("atem"), None)),
+        ("a group and a full repo key", group(Some(REPO_KEY), None)),
+        ("a group and a session", group(None, Some(SES_A))),
         (
-            "a project and a full repo key",
-            project(Some(REPO_KEY), None),
-        ),
-        ("a project and a session", project(None, Some(SES_A))),
-        (
-            "a project, a repo and a session",
-            project(Some("atem"), Some(SES_A)),
+            "a group, a repo and a session",
+            group(Some("atem"), Some(SES_A)),
         ),
     ]
 }
 
 fn targets_refused() -> Vec<(&'static str, Value, &'static str)> {
     let direct = || json!({"account_id": ACCOUNT, "atem_device_id": "host-a", "host_trust_gen": 1, "session_id": SES_A, "process_gen": PROCESS});
-    let project = || json!({"account_id": ACCOUNT, "atem_device_id": "host-a", "host_trust_gen": 1, "project_id": PROJECT});
+    let group = || json!({"account_id": ACCOUNT, "atem_device_id": "host-a", "host_trust_gen": 1, "group_id": GROUP});
     let with = |mut o: Value, key: &str, value: Value| {
         o[key] = value;
         o
@@ -1400,10 +1392,10 @@ fn targets_refused() -> Vec<(&'static str, Value, &'static str)> {
         ("not an object", json!("atem"), "not an object"),
         (
             "both forms",
-            with(direct(), "project_id", json!(PROJECT)),
+            with(direct(), "group_id", json!(GROUP)),
             "members",
         ),
-        ("neither form", without(project(), "project_id"), "members"),
+        ("neither form", without(group(), "group_id"), "members"),
         (
             "a session with no process_gen",
             without(direct(), "process_gen"),
@@ -1416,22 +1408,18 @@ fn targets_refused() -> Vec<(&'static str, Value, &'static str)> {
         ),
         (
             "no host_trust_gen",
-            without(project(), "host_trust_gen"),
+            without(group(), "host_trust_gen"),
             "members",
         ),
         (
             "an unknown member",
-            with(project(), "host", json!("Genie")),
+            with(group(), "host", json!("Genie")),
             "members",
         ),
-        (
-            "a null repo",
-            with(project(), "repo", Value::Null),
-            "members",
-        ),
+        ("a null repo", with(group(), "repo", Value::Null), "members"),
         (
             "an empty account_id",
-            with(project(), "account_id", json!("")),
+            with(group(), "account_id", json!("")),
             "host",
         ),
         (
@@ -1445,44 +1433,44 @@ fn targets_refused() -> Vec<(&'static str, Value, &'static str)> {
             "process_gen",
         ),
         (
-            "a project_id that is no UUID v4",
-            with(project(), "project_id", json!("atem")),
-            "project_id",
+            "a group_id that is no UUID v4",
+            with(group(), "group_id", json!("atem")),
+            "group_id",
         ),
-        ("an empty repo", with(project(), "repo", json!("")), "repo"),
+        ("an empty repo", with(group(), "repo", json!("")), "repo"),
         (
             "a repo over 256 bytes",
-            with(project(), "repo", json!("r".repeat(257))),
+            with(group(), "repo", json!("r".repeat(257))),
             "repo",
         ),
         (
             "a repo that is no text",
-            with(project(), "repo", json!(7)),
+            with(group(), "repo", json!(7)),
             "repo",
         ),
         (
             "a session that is no session id",
-            with(project(), "session", json!("atem")),
+            with(group(), "session", json!("atem")),
             "session",
         ),
         (
             "a repo with a space",
-            with(project(), "repo", json!("my repo")),
+            with(group(), "repo", json!("my repo")),
             "repo",
         ),
         (
             "a repo with a control character",
-            with(project(), "repo", json!("at\u{7}em")),
+            with(group(), "repo", json!("at\u{7}em")),
             "repo",
         ),
         (
             "a repo with a format character",
-            with(project(), "repo", json!("at\u{200b}em")),
+            with(group(), "repo", json!("at\u{200b}em")),
             "repo",
         ),
         (
             "an account_id that is no text",
-            with(project(), "account_id", json!(7)),
+            with(group(), "account_id", json!(7)),
             "account_id",
         ),
         (
@@ -1492,7 +1480,7 @@ fn targets_refused() -> Vec<(&'static str, Value, &'static str)> {
         ),
         (
             "a host_trust_gen that is text",
-            with(project(), "host_trust_gen", json!("1")),
+            with(group(), "host_trust_gen", json!("1")),
             "host_trust_gen",
         ),
     ]
@@ -1514,8 +1502,8 @@ fn a_target_names_a_session_or_an_address() {
     let mut large = targets()[0].1.to_json();
     large["host_trust_gen"] = json!(1u64 << 53);
     assert_eq!(Target::read(&large), Err("host_trust_gen"));
-    let bad = Aim::Project {
-        project_id: s(PROJECT),
+    let bad = Aim::Group {
+        group_id: s(GROUP),
         repo: Some(s("a//b")),
         session: None,
     };
@@ -1532,8 +1520,8 @@ fn shapes() -> Map<String, Value> {
     };
     let address = |text: String, address: Address| match address {
         Address::Astation => json!({"text": text, "astation": true}),
-        Address::Project(a) => {
-            let mut o = json!({"text": text, "project": a.project()});
+        Address::Group(a) => {
+            let mut o = json!({"text": text, "group": a.group()});
             for (key, part) in [
                 ("host", a.host()),
                 ("repo", a.repo()),
@@ -1608,7 +1596,7 @@ const MSG: &str = "11111111-1111-4111-8111-111111111111";
 const DECISION: &str = "22222222-2222-4222-8222-222222222222";
 const ANSWER: &str = "33333333-3333-4333-8333-333333333333";
 const ATTACHMENT: &str = "44444444-4444-4444-8444-444444444444";
-const OTHER_PROJECT: &str = "5f6a7b8c-9d0e-4f1a-b2c3-d4e5f6a7b8c9";
+const OTHER_GROUP: &str = "5f6a7b8c-9d0e-4f1a-b2c3-d4e5f6a7b8c9";
 const SES_D: &str = "ses-dddddddddddd";
 /// A rollback task's id.
 const ROLLBACK: &str = "55555555-5555-4555-8555-555555555555";
@@ -1631,8 +1619,8 @@ fn done() -> Request {
     Request::work_done(MSG, &host_triple(), TASK, DECISION)
 }
 
-fn list(project_id: Option<&str>, after: u64) -> Request {
-    Request::activity_list(MSG, &host_triple(), project_id, after)
+fn list(group_id: Option<&str>, after: u64) -> Request {
+    Request::activity_list(MSG, &host_triple(), group_id, after)
 }
 
 /// A cancel of the task or the message `id`.
@@ -1677,8 +1665,8 @@ fn service_message() -> Message {
         sender: s("service:ci"),
         target: Target::new(
             host_triple(),
-            Aim::Project {
-                project_id: s(PROJECT),
+            Aim::Group {
+                group_id: s(GROUP),
                 repo: None,
                 session: None,
             },
@@ -1697,10 +1685,7 @@ fn requests() -> Vec<(&'static str, Request)> {
             done(),
         ),
         ("the activity list from its start", list(None, 0)),
-        (
-            "one project's activity after a cursor",
-            list(Some(PROJECT), 41),
-        ),
+        ("one group's activity after a cursor", list(Some(GROUP), 41)),
         ("the largest cursor", list(None, (1 << 53) - 1)),
         ("cancel a task", cancel(TASK)),
         ("cancel a message", cancel(MESSAGE)),
@@ -1711,7 +1696,7 @@ fn requests() -> Vec<(&'static str, Request)> {
             publish(message()),
         ),
         (
-            "a service's message to a project, a snapshot its only content",
+            "a service's message to a group, a snapshot its only content",
             publish(service_message()),
         ),
         ("interrupt a task's running turn", interrupt(None)),
@@ -1726,7 +1711,7 @@ fn requests() -> Vec<(&'static str, Request)> {
 /// with why.
 fn requests_refused() -> Vec<(&'static str, Value, &'static str)> {
     let resume = || resume().to_json()["data"].clone();
-    let list = || list(Some(PROJECT), 41).to_json()["data"].clone();
+    let list = || list(Some(GROUP), 41).to_json()["data"].clone();
     let cancel = || cancel(TASK).to_json()["data"].clone();
     let query = || query().to_json()["data"].clone();
     let message_query = || message_query().to_json()["data"].clone();
@@ -1789,14 +1774,14 @@ fn requests_refused() -> Vec<(&'static str, Value, &'static str)> {
             "members",
         ),
         (
-            "a null project_id",
-            set(list(), "project_id", Value::Null),
+            "a null group_id",
+            set(list(), "group_id", Value::Null),
             "members",
         ),
         (
-            "a project_id that is no UUID v4",
-            set(list(), "project_id", json!("atem")),
-            "project_id",
+            "a group_id that is no UUID v4",
+            set(list(), "group_id", json!("atem")),
+            "group_id",
         ),
         (
             "a negative cursor",
@@ -2011,7 +1996,7 @@ fn the_requests_read_as_they_were_built() {
             Request::work_done(MSG, &host_triple(), &result_id(TASK), DECISION),
             "task_id",
         ),
-        (list(Some("atem"), 0), "project_id"),
+        (list(Some("atem"), 0), "group_id"),
         (list(None, 1 << 53), "after"),
         (cancel("task"), "task_id"),
         (cancel(&result_id(TASK)), "task_id"),
@@ -2162,7 +2147,7 @@ fn entries() -> Vec<(&'static str, Entry)> {
             "a task a phone sent, working",
             s(TASK),
             Kind::Task,
-            Some(PROJECT),
+            Some(GROUP),
             from("member:dev-phone", None),
             to_host("host-a", &[SES_A]),
             Status::Working,
@@ -2173,7 +2158,7 @@ fn entries() -> Vec<(&'static str, Entry)> {
             "a message an agent on another host sent to three agents, one took it",
             s(MESSAGE),
             Kind::Message,
-            Some(PROJECT),
+            Some(GROUP),
             from("host:host-b", Some(SES_D)),
             to_host("host-a", &[SES_A, SES_B, SES_C]),
             Status::Delivered,
@@ -2184,7 +2169,7 @@ fn entries() -> Vec<(&'static str, Entry)> {
             "a message this host sent, before Station took it",
             item_id(3),
             Kind::Message,
-            Some(PROJECT),
+            Some(GROUP),
             host_a(SES_A),
             to_host("host-b", &[]),
             Status::Sent,
@@ -2195,7 +2180,7 @@ fn entries() -> Vec<(&'static str, Entry)> {
             "a task this host sent, its target offline",
             item_id(4),
             Kind::Task,
-            Some(PROJECT),
+            Some(GROUP),
             host_a(SES_A),
             to_host("host-b", &[]),
             Status::Relayed,
@@ -2206,7 +2191,7 @@ fn entries() -> Vec<(&'static str, Entry)> {
             "a message to the people in Astation, read",
             item_id(5),
             Kind::Message,
-            Some(PROJECT),
+            Some(GROUP),
             host_a(SES_B),
             EntryTo::Astation,
             Status::Consumed,
@@ -2214,7 +2199,7 @@ fn entries() -> Vec<(&'static str, Entry)> {
             1,
         ),
         (
-            "an item with no project",
+            "an item with no group",
             item_id(6),
             Kind::Task,
             None,
@@ -2228,7 +2213,7 @@ fn entries() -> Vec<(&'static str, Entry)> {
             "a service's task that needs a decision",
             item_id(7),
             Kind::Task,
-            Some(OTHER_PROJECT),
+            Some(OTHER_GROUP),
             from("service:ci-bot", None),
             to_host("host-a", &[SES_A]),
             Status::Paused,
@@ -2239,7 +2224,7 @@ fn entries() -> Vec<(&'static str, Entry)> {
             "a task its sender cancelled before an agent took it",
             item_id(8),
             Kind::Task,
-            Some(OTHER_PROJECT),
+            Some(OTHER_GROUP),
             from("member:dev-phone", None),
             to_host("host-a", &[]),
             Status::Cancelled,
@@ -2250,7 +2235,7 @@ fn entries() -> Vec<(&'static str, Entry)> {
             "a task completed",
             item_id(9),
             Kind::Task,
-            Some(PROJECT),
+            Some(GROUP),
             from("browser:grant-1", None),
             to_host("host-a", &[SES_C]),
             Status::Completed,
@@ -2261,12 +2246,12 @@ fn entries() -> Vec<(&'static str, Entry)> {
     rows.into_iter()
         .zip(1u64..)
         .map(
-            |((name, id, kind, project, from, to, status, reason, n), seq)| {
+            |((name, id, kind, group, from, to, status, reason, n), seq)| {
                 let entry = Entry::new(
                     seq,
                     &id,
                     kind,
-                    project,
+                    group,
                     from,
                     to,
                     status,
@@ -2289,7 +2274,7 @@ fn entry_own_cancel() -> Entry {
         10,
         &item_id(10),
         Kind::Task,
-        Some(PROJECT),
+        Some(GROUP),
         from("host:host-a", Some(SES_A)),
         to_host("host-b", &[]),
         Status::Cancelled,
@@ -2341,14 +2326,14 @@ fn entries_refused() -> Vec<(&'static str, Value, &'static str)> {
             "members",
         ),
         (
-            "a null project_id",
-            set(task(), "project_id", Value::Null),
+            "a null group_id",
+            set(task(), "group_id", Value::Null),
             "members",
         ),
         (
-            "a project_id that is no UUID v4",
-            set(task(), "project_id", json!("atem")),
-            "project_id",
+            "a group_id that is no UUID v4",
+            set(task(), "group_id", json!("atem")),
+            "group_id",
         ),
         (
             "an id that is no UUID v4",
@@ -2524,10 +2509,7 @@ fn an_activity_entry_reads_as_it_was_built() {
             assert!(value.get(key).is_none(), "{name}: {key}");
         }
         assert_eq!(value.get("reason").is_some(), entry.reason().is_some());
-        assert_eq!(
-            value.get("project_id").is_some(),
-            entry.project_id().is_some()
-        );
+        assert_eq!(value.get("group_id").is_some(), entry.group_id().is_some());
     }
     let unknown = Entry::read(&entry_unknown_reason()).unwrap();
     assert_eq!(
@@ -2547,7 +2529,7 @@ fn an_activity_entry_reads_as_it_was_built() {
     assert_eq!(first.seq(), 1);
     assert_eq!(first.id(), TASK);
     assert_eq!(first.kind(), Kind::Task);
-    assert_eq!(first.project_id(), Some(PROJECT));
+    assert_eq!(first.group_id(), Some(GROUP));
     assert_eq!(first.from(), &from("member:dev-phone", None));
     assert_eq!(first.to(), &to_host("host-a", &[SES_A]));
     assert_eq!(first.status(), Status::Working);
@@ -2570,7 +2552,7 @@ fn an_activity_entry_reads_as_it_was_built() {
             1,
             TASK,
             kind,
-            Some(PROJECT),
+            Some(GROUP),
             from("member:dev-phone", None),
             to,
             status,
@@ -2621,12 +2603,12 @@ fn page(range: std::ops::Range<usize>, next: u64, more: bool) -> Activity {
     Activity::new(entries, next, more).unwrap()
 }
 
-/// Only the project's entries of the examples, in order.
-fn project_page(project: &str, after: u64, next: u64) -> Activity {
+/// Only the group's entries of the examples, in order.
+fn group_page(group: &str, after: u64, next: u64) -> Activity {
     let entries = entries()
         .into_iter()
         .map(|(_, e)| e)
-        .filter(|e| e.seq() > after && e.project_id() == Some(project))
+        .filter(|e| e.seq() > after && e.group_id() == Some(group))
         .collect();
     Activity::new(entries, next, false).unwrap()
 }
@@ -2681,10 +2663,10 @@ fn results() -> Vec<(&'static str, Response)> {
             response(&list(None, 4), ResultBody::Activity(page(4..9, 9, false))),
         ),
         (
-            "one project's entries, the cursor past the ones left out",
+            "one group's entries, the cursor past the ones left out",
             response(
-                &list(Some(OTHER_PROJECT), 0),
-                ResultBody::Activity(project_page(OTHER_PROJECT, 0, 9)),
+                &list(Some(OTHER_GROUP), 0),
+                ResultBody::Activity(group_page(OTHER_GROUP, 0, 9)),
             ),
         ),
         (
@@ -2882,7 +2864,7 @@ fn answers() -> Vec<(&'static str, Request, Response, bool)> {
         ResultBody::Item(Item::new(id, kind, Status::Delivered, None, 7, AT).unwrap())
     };
     let pages = |range, next, more| ResultBody::Activity(page(range, next, more));
-    let project = |project, after, next| ResultBody::Activity(project_page(project, after, next));
+    let group = |group, after, next| ResultBody::Activity(group_page(group, after, next));
     let other_host = HostTarget {
         host_trust_gen: 2,
         ..host_triple()
@@ -2894,7 +2876,7 @@ fn answers() -> Vec<(&'static str, Request, Response, bool)> {
             done(),
             list(None, 0),
             list(None, 4),
-            list(Some(OTHER_PROJECT), 0),
+            list(Some(OTHER_GROUP), 0),
             list(None, 9),
             cancel(TASK),
             cancel(MESSAGE),
@@ -2979,27 +2961,27 @@ fn answers() -> Vec<(&'static str, Request, Response, bool)> {
             true,
         ),
         (
-            "another project's entries",
-            list(Some(PROJECT), 0),
-            response(&list(Some(PROJECT), 0), project(OTHER_PROJECT, 0, 9)),
+            "another group's entries",
+            list(Some(GROUP), 0),
+            response(&list(Some(GROUP), 0), group(OTHER_GROUP, 0, 9)),
             false,
         ),
         (
-            "an entry with no project in one project's list",
-            list(Some(PROJECT), 5),
-            response(&list(Some(PROJECT), 5), pages(5..6, 6, false)),
+            "an entry with no group in one group's list",
+            list(Some(GROUP), 5),
+            response(&list(Some(GROUP), 5), pages(5..6, 6, false)),
             false,
         ),
         (
-            "one project's entries for the whole list",
+            "one group's entries for the whole list",
             list(None, 0),
-            response(&list(None, 0), project(PROJECT, 0, 9)),
+            response(&list(None, 0), group(GROUP, 0, 9)),
             true,
         ),
         (
-            "an empty page for one project, the cursor moved",
-            list(Some(OTHER_PROJECT), 8),
-            response(&list(Some(OTHER_PROJECT), 8), pages(9..9, 9, false)),
+            "an empty page for one group, the cursor moved",
+            list(Some(OTHER_GROUP), 8),
+            response(&list(Some(OTHER_GROUP), 8), pages(9..9, 9, false)),
             true,
         ),
         (
@@ -3137,9 +3119,9 @@ fn a_result_answers_its_request() {
     let whole = Activity::new(all, 9, false).unwrap();
     assert!(whole.follows(0, None));
     assert!(!whole.follows(1, None));
-    assert!(!whole.follows(0, Some(PROJECT)));
+    assert!(!whole.follows(0, Some(GROUP)));
     let empty = Activity::new(Vec::new(), 0, false).unwrap();
-    assert!(empty.follows(0, None) && empty.follows(0, Some(PROJECT)));
+    assert!(empty.follows(0, None) && empty.follows(0, Some(GROUP)));
     assert!(!empty.follows(1, None));
 }
 
@@ -3152,7 +3134,7 @@ fn changes() -> Vec<(&'static str, ActivityChanged)> {
     vec![
         ("a task's change", changed(0)),
         ("a message to the people in Astation, read", changed(4)),
-        ("an item with no project", changed(5)),
+        ("an item with no group", changed(5)),
     ]
 }
 
@@ -3289,7 +3271,7 @@ fn calls() -> Map<String, Value> {
 
 // ------------------------------------------------------------ the file
 
-const NOTE: &str = "Items of v0.20.0 (designs/messages-and-tasks.md), read and built by the shared core (crates/atem-client, session/items). statuses: the eight statuses in §5's order with their wire names; `finished_message` and `finished_task` (whether an item of that kind with the status is finished: Completed or Cancelled, or, for a message, Consumed), `receipt` (a receipt may carry it; the others are a sending host's own) and whether a message or a task can have it. reasons: every reason of §6's table and more texts of those with a varying part, each `text` beside its `status` reading as `reason` (`name` is the reason's name in code, never on the wire; `host`, `k` and `n`, `sessions` its varying parts; `turn_over` for a Paused task's reason: false while the turn is alive, true once it is over). reasons_unknown: texts under the hint detail's rules that are no reason of the table beside that status (another status's reason included): each reads as an unknown reason that keeps its text, and no reader refuses its status for it. reasons_refused: texts that are no reason beside any status (empty, over 256 bytes, a control or format character). several_agents_match: the agents `matched` give the reason `text`: the ids ascending, each once, as many as fit in 256 bytes. items: `host_work_result` results `{kind: item, item}` that read (§4.2, with §4.3's `text`, `context` and `from_session` of a message to astation that a member device reads), a sending host's own status among them, the one it has of an item it sent before the target's first receipt: `sent` and `relayed` only with `n` 0, and `n` 0 only with `sent`, `relayed` or `cancelled`; items_refused: ones no reader takes, each with `why` (the member or rule that refuses it). receipts: a receipt's sealed plaintext as text, the jcs of `{kind: receipt, …}` (§7), its `answer` a reply in state `submitted` that isn't dropped, its status never `sent` or `relayed` and its `n` from 1; receipts_refused with `why`. addresses: texts that parse by §3's splitting rule into `project`, `host`, `repo` and `session` (an absent part has no member), or the word `astation`; each formats back to its text; addresses_refused with `why`. targets: a channel request's `target` (§4.2), the host triple with `session_id` and `process_gen`, or with `project_id` and an optional `repo` and `session`; targets_refused with `why`. requests: the `session` messages `work_resume` and `work_done` (§9: a person's decision about a task Paused with its turn over; `request_id` makes a repeat return the status and do nothing more), `activity_list` (§12), `message_publish` with its `message` (§4.2: its text and context within a prompt's 32,768 bytes, as a task's are checked), and `work_cancel` (its `task_id` the id of a task or of a message), `work_query`, `message_query` and `work_interrupt` with its optional `rollback` (§4.2, §10; host-work-v1 §11.2), each with the `feature` a host lists to serve it; requests_refused: messages no reader takes as one of them, each with `why` (a host answers every one `invalid_request`). gates: whether a host whose welcome lists `features` is sent the `request` (its op; `rollback: true` for a `work_interrupt` that carries a `rollback`, which needs `host.interrupt_rollback` too). entries: activity entries that read (§12: no text, context or answer; `n` 0 before the target host's first receipt, always with `sent` and `relayed` and with a `cancelled` the sending host recorded itself, every other status with `n` from 1; `sessions` left out while no agent was reached); entries_refused with `why`. results: `host_work_result` data answering the eight requests, `{kind: item, item}` for every one but the list and `{kind: activity, entries, next, more}` for the list; results_refused with `why`. answers: a `request`, a `result` that reads, and whether it answers the request: its `re` and host triple; then the status of the item the request names (a task's for a decision, a `work_query` and a `work_interrupt`, never its rollback task's; a task's or a message's for a `work_cancel`; a message's for a `message_publish` and a `message_query`, which alone may come with the message's content), or a page whose entries all come after the cursor and belong to the project asked for, its `next` never behind the cursor and ahead of it when `more`. activity_changed: the unsolicited `session` message a host sends a channel after it answered an `activity_list` there, one entry each; activity_changed_refused with `why`.";
+const NOTE: &str = "Items of v0.20.0 (designs/messages-and-tasks.md), read and built by the shared core (crates/atem-client, session/items). statuses: the eight statuses in §5's order with their wire names; `finished_message` and `finished_task` (whether an item of that kind with the status is finished: Completed or Cancelled, or, for a message, Consumed), `receipt` (a receipt may carry it; the others are a sending host's own) and whether a message or a task can have it. reasons: every reason of §6's table and more texts of those with a varying part, each `text` beside its `status` reading as `reason` (`name` is the reason's name in code, never on the wire; `host`, `k` and `n`, `sessions` its varying parts; `turn_over` for a Paused task's reason: false while the turn is alive, true once it is over). reasons_unknown: texts under the hint detail's rules that are no reason of the table beside that status (another status's reason included): each reads as an unknown reason that keeps its text, and no reader refuses its status for it. reasons_refused: texts that are no reason beside any status (empty, over 256 bytes, a control or format character). several_agents_match: the agents `matched` give the reason `text`: the ids ascending, each once, as many as fit in 256 bytes. items: `host_work_result` results `{kind: item, item}` that read (§4.2, with §4.3's `text`, `context` and `from_session` of a message to astation that a member device reads), a sending host's own status among them, the one it has of an item it sent before the target's first receipt: `sent` and `relayed` only with `n` 0, and `n` 0 only with `sent`, `relayed` or `cancelled`; items_refused: ones no reader takes, each with `why` (the member or rule that refuses it). receipts: a receipt's sealed plaintext as text, the jcs of `{kind: receipt, …}` (§7), its `answer` a reply in state `submitted` that isn't dropped, its status never `sent` or `relayed` and its `n` from 1; receipts_refused with `why`. addresses: texts that parse by §3's splitting rule into `group`, `host`, `repo` and `session` (an absent part has no member), or the word `astation`; each formats back to its text; addresses_refused with `why`. targets: a channel request's `target` (§4.2), the host triple with `session_id` and `process_gen`, or with `group_id` and an optional `repo` and `session`; targets_refused with `why`. requests: the `session` messages `work_resume` and `work_done` (§9: a person's decision about a task Paused with its turn over; `request_id` makes a repeat return the status and do nothing more), `activity_list` (§12), `message_publish` with its `message` (§4.2: its text and context within a prompt's 32,768 bytes, as a task's are checked), and `work_cancel` (its `task_id` the id of a task or of a message), `work_query`, `message_query` and `work_interrupt` with its optional `rollback` (§4.2, §10; host-work-v1 §11.2), each with the `feature` a host lists to serve it; requests_refused: messages no reader takes as one of them, each with `why` (a host answers every one `invalid_request`). gates: whether a host whose welcome lists `features` is sent the `request` (its op; `rollback: true` for a `work_interrupt` that carries a `rollback`, which needs `host.interrupt_rollback` too). entries: activity entries that read (§12: no text, context or answer; `n` 0 before the target host's first receipt, always with `sent` and `relayed` and with a `cancelled` the sending host recorded itself, every other status with `n` from 1; `sessions` left out while no agent was reached); entries_refused with `why`. results: `host_work_result` data answering the eight requests, `{kind: item, item}` for every one but the list and `{kind: activity, entries, next, more}` for the list; results_refused with `why`. answers: a `request`, a `result` that reads, and whether it answers the request: its `re` and host triple; then the status of the item the request names (a task's for a decision, a `work_query` and a `work_interrupt`, never its rollback task's; a task's or a message's for a `work_cancel`; a message's for a `message_publish` and a `message_query`, which alone may come with the message's content), or a page whose entries all come after the cursor and belong to the group asked for, its `next` never behind the cursor and ahead of it when `more`. activity_changed: the unsolicited `session` message a host sends a channel after it answered an `activity_list` there, one entry each; activity_changed_refused with `why`.";
 
 fn vectors() -> Value {
     let mut file = Map::new();
@@ -3393,9 +3375,9 @@ fn the_items_file() {
         assert_eq!(address.format(), text);
         match &address {
             Address::Astation => assert_eq!(case["astation"], true),
-            Address::Project(a) => {
+            Address::Group(a) => {
                 let part = |part: Option<&str>| part.map_or(Value::Null, |p| json!(p));
-                assert_eq!(json!(a.project()), case["project"], "{text}");
+                assert_eq!(json!(a.group()), case["group"], "{text}");
                 assert_eq!(part(a.host()), case["host"], "{text}");
                 assert_eq!(part(a.repo()), case["repo"], "{text}");
                 assert_eq!(part(a.session()), case["session"], "{text}");

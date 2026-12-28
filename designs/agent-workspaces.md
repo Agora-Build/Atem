@@ -33,7 +33,7 @@ Two concepts, kept apart **(owner)**:
 
 | Concept | Meaning |
 |---|---|
-| **Profile** | how to launch an agent: provider, arguments, environment; it names no directory and no project |
+| **Profile** | how to launch an agent: provider, arguments, environment; it names no directory and no repo |
 | **Workspace** | where the agent works: a directory under one of the owner's folders, a Git checkout or not |
 
 A managed execution environment (a sandbox) comes later **(owner)**. It would
@@ -50,7 +50,7 @@ max = 64                                   # Atem-made workspaces
 min_free_gb = 10                           # no new workspace below this much free disk
 
 [[repos]]                                  # what may be cloned into a new workspace
-repo = "github.com/agora-build/atem"       # the project key (normalized origin)
+repo = "github.com/agora-build/atem"       # the repo key (normalized origin)
 url = "git@github.com:Agora-Build/Atem.git" # how to clone, with the host's own git credentials
 refs = ["release/*", "main", "v2/*"]       # branch and tag name patterns; default ["*"]
 agent_config = false                       # load the cloned repo's own agent configuration? default false
@@ -94,7 +94,7 @@ first appears ([agent-hosting.md](agent-hosting.md) §2).
 
 The account's grant says what a member or an integration may ever do (a
 native member's role; an integration's ops, `launch` and `prompt` among
-them, sessions and projects): the account's manager signs it into the device
+them, sessions and groups): the account's manager signs it into the device
 list through Astation, and it applies on every host of the account. The
 host's owner bounds where agents may start and which repos Atem may clone,
 in this host's `runtime.toml`. Pairing is the consent to work inside those
@@ -110,10 +110,10 @@ the agent can clone or make directories itself. A separate permission to
 create a workspace would be no real boundary. The owner bounds workspaces
 with the folders, `[[repos]]` and the limits.
 
-**An integration** whose signed scope has `projects` (project ids,
-[projects.md](projects.md) §7) only ever uses or creates workspaces whose
-sessions belong to a listed project (§4), whatever else it is allowed. A
-workspace several projects match is one it sees when any of them is listed;
+**An integration** whose signed scope has `groups` (group ids,
+[groups.md](groups.md) §7) only ever uses or creates workspaces whose
+sessions belong to a listed group (§4), whatever else it is allowed. A
+workspace several groups match is one it sees when any of them is listed;
 to launch there it names a listed one.
 
 ### Repositories and refs
@@ -165,18 +165,18 @@ Every workspace Atem has used or made has:
 - an id: `ws-` followed by 12 base32 characters;
 - its root and its path relative to the root;
 - its kind;
-- its project key: from the Git `origin` as today, or `local:<directory
+- its repo key: from the Git `origin` as today, or `local:<directory
   name>` when it isn't a Git checkout (today's rule). It is read, never
   guessed (**Atem's reading, for Astation**): when a `.git` is on the way
   from the directory up to its root and Git fails or runs out of time, the
-  project can't be read. A `workspace_list` then leaves the workspace out
+  repo key can't be read. A `workspace_list` then leaves the workspace out
   until it reads, a `workspace_browse` leaves out a checkout whose key
-  can't be read (and, to a caller scoped to `projects`, a plain directory
+  can't be read (and, to a caller scoped to `groups`, a plain directory
   whose launch key can't be), a scoped caller's launch there is `busy`, and
-  one by a caller not scoped to `projects` (a native, an unscoped service,
-  a host sender) goes ahead with no project, its session in no `projects`
-  scope: a task to a project never finds such a session, one to its session
-  id does, except from a scoped caller. Roots bound the search for a
+  one by a caller not scoped to `groups` (a native, an unscoped service,
+  a host sender) goes ahead with no repo key, its session in no group, so in
+  no `groups` scope: a task to a group never finds such a session, one to
+  its session id does, except from a scoped caller. Roots bound the search for a
   `.git`: one above a root is out of view. An answer nobody asked for
   meanwhile may be up to five minutes old, its keys too; a launch reads fresh and checks again at the spawn;
 - for a created one, the repo and ref it started from (if any), and who
@@ -187,7 +187,7 @@ Every workspace Atem has used or made has:
 The records live in `runtime/workspaces.sqlite`, a file of their own (a new
 host identity retires `runtime/host-work.sqlite`, never this), and survive
 restarts, as sessions and tasks do. A record is bookkeeping: what a directory
-is (its project, whether Atem created it) is read from the directory at each
+is (its repo, whether Atem created it) is read from the directory at each
 use, never from the record.
 
 ### Finding workspaces
@@ -198,14 +198,14 @@ There's no background scan. Astation finds workspaces in two ways (§4):
   ones an agent has run in. This is the picker's recent list.
 - **`workspace_browse`:** walks the directories under a root on demand, like a
   file picker. One directory's subdirectories at a time, each marked as a Git
-  checkout (with its project key) or not, known to Atem or not, and in use or
+  checkout (with its repo key) or not, known to Atem or not, and in use or
   not. Git and non-Git directories alike show up, and the listing is always
   current.
 
 ### Who may use which
 
 Any caller allowed to launch may pick any workspace under the roots,
-whoever made it **(owner)**, within a scoped service's projects scope.
+whoever made it **(owner)**, within a scoped service's `groups` scope.
 
 A workspace may hold several agent sessions, as an owner's directory can
 today. A fresh workspace per task is the default that avoids conflicts.
@@ -372,9 +372,9 @@ contents exist anywhere else. It goes only by an explicit delete.
   `discard: true` when it isn't empty.
 - **The refusals, in the order the code runs them (Atem's reading, for
   Astation):**
-  1. *Scope.* A caller scoped to `projects` whose scope doesn't hold the
-     workspace's project, read from its directory now, is answered as for a
-     missing workspace (`forbidden`, "no such workspace"). A project that
+  1. *Scope.* A caller scoped to `groups` whose scope doesn't hold the
+     workspace's group, judged from its directory's repo now, is answered as
+     for a missing workspace (`forbidden`, "no such workspace"). A repo that
      can't be read is `busy`, never guessed.
   2. *Created, by record, content and identity.* The workspace must be one
      Atem created: by its record (kind `created`, state `ready`;
@@ -404,9 +404,9 @@ contents exist anywhere else. It goes only by an explicit delete.
   while being checked", "the workspace changed while it was checked", "a
   filesystem is mounted in it", "it couldn't be removed"; "the workspace is
   being prepared", "the workspace is being deleted", "the workspace can't
-  be checked now", "its project changed" (a scoped caller's, since its
-  scope was compared), "reading the workspace's project", "the workspace's
-  project couldn't be read"; "the last run's workspaces are being settled",
+  be checked now", "its repo changed" (a scoped caller's, since its
+  scope was compared), "reading the workspace's repo", "the workspace's
+  repo couldn't be read"; "the last run's workspaces are being settled",
   "the workspace is being checked and deleted", "its delete didn't end",
   "too many workspaces are being deleted", "too many workspace jobs",
   "workspace records unavailable", "the workspace records are
@@ -531,21 +531,21 @@ Commands, arguments and environment values still never come over the wire.
   delete a workspace Atem created **(owner)**. That covers a native member, an
   integration and a browser grant. The safety rules below still apply.
 - **A scoped integration** sees, uses and deletes only workspaces whose
-  sessions belong to a project its signed `projects` scope lists
-  ([projects.md](projects.md) §4, §7), judged from the workspace's repo
-  key; one several projects match is in scope when any of them is listed.
+  sessions belong to a group its signed `groups` scope lists
+  ([groups.md](groups.md) §4, §7), judged from the workspace's repo
+  key; one several groups match is in scope when any of them is listed.
 
 | Request | Answer |
 |---|---|
-| `workspace_list {root?, project?}` | **The host's bounds:** the roots, and the repos Atem may clone, each with its ref patterns. **The workspaces Atem knows** that the caller may use, each with its id, root and path, kind, project, the ref a created Git workspace started from, state, live sessions, last use, and whether it has uncommitted or unpushed work. |
-| `workspace_browse {root, path}` | The subdirectories of one directory under a root (the root itself when `path` is empty), at most 256, sorted by name. Each says whether it's a Git checkout (with its project key), whether it's a workspace Atem knows (with its id), and whether an agent runs there. The path follows the rules above; hidden directories are left out. |
+| `workspace_list {root?, repo?}` | **The host's bounds:** the roots, and the repos Atem may clone, each with its ref patterns. **The workspaces Atem knows** that the caller may use, each with its id, root and path, kind, repo, the ref a created Git workspace started from, state, live sessions, last use, and whether it has uncommitted or unpushed work. |
+| `workspace_browse {root, path}` | The subdirectories of one directory under a root (the root itself when `path` is empty), at most 256, sorted by name. Each says whether it's a Git checkout (with its repo key), whether it's a workspace Atem knows (with its id), and whether an agent runs there. The path follows the rules above; hidden directories are left out. |
 | `workspace_delete {request_id, workspace_id, discard?}` | `workspace_deleted`; or `busy` with the reason (a live session, or uncommitted or unpushed work without `discard: true`, a first ask while the job runs, and the others in §3, "Explicit delete"); or `forbidden` for a directory Atem didn't create or one out of the caller's scope. Idempotent by `request_id` (the same id with another workspace, `discard` or sender is `request_id_reused`). `discard` is `true` or absent. |
 
 Creating a workspace happens only through `host_launch`. Astation's flow is
 always to pick or make a workspace and then launch an agent in it.
 
-`host_launch` has an optional `project_id`, the project its session is to
-belong to ([projects.md](projects.md) §4), and a required `workspace` field,
+`host_launch` has an optional `group_id`, the group its session is to
+belong to ([groups.md](groups.md) §4), and a required `workspace` field,
 in one of three forms:
 
 - `{"id": "ws-…"}`: a recorded workspace.
@@ -557,9 +557,9 @@ in one of three forms:
   - **What:** with `repo` and `ref` (`{"branch": …}` or `{"tag": …}`), a fresh
     worktree, detached at the ref or on a new `branch` if one is named.
     Without them, an empty directory.
-  - **Scope:** an integration may create only a workspace whose project is in
+  - **Scope:** an integration may create only a workspace whose group is in
     its scope. An empty directory the host would name by its new id (no
-    `name`, no `{root, path}`) is in no `projects` scope, so a scoped
+    `name`, no `{root, path}`) is in no `groups` scope, so a scoped
     caller's create of one is `forbidden` (Atem's reading, for Astation).
   - **Refused at the request**, before anything is made: `forbidden` for a
     repo `[[repos]]` doesn't list, a ref its patterns don't allow, a place
@@ -585,7 +585,7 @@ is handed on over its principal's current authority on any live channel:
 the one it came on, or another after a reconnect, checked again as at a
 new launch (a service not refused for its control standing, the profile
 as approved and allowed to that authority, the scope over the workspace's
-project). Its principal's control generation must still be the one the
+group). Its principal's control generation must still be the one the
 launch was accepted under: a §H fence during the preparation (`control`
 removed and given back, a service held and released, or unchecked then
 checked) fails it, "its sender's control changed while its workspace was
@@ -602,10 +602,10 @@ start". A delegated sender's launch is unchanged: it needs no channel.
 
 ## 5. Launching
 
-- **The agent runs in the workspace's directory.** The session's project key is
-  the workspace's, checked again at spawn. Which project the session
-  belongs to, and so which services' `projects` scopes hold it, is
-  [projects.md](projects.md) §4's: judged from that key again at each use,
+- **The agent runs in the workspace's directory.** The session's repo key is
+  the workspace's, checked again at spawn. Which group the session
+  belongs to, and so which services' `groups` scopes hold it, is
+  [groups.md](groups.md) §4's: judged from that key again at each use,
   and named by the launch when several match.
 - **A cloned repo's own agent configuration is not loaded** unless its
   `[[repos]]` entry says `agent_config = true` **(owner)**. The decision is

@@ -24,7 +24,7 @@
       "scope": {
         "scope": "global",
         "host": "",
-        "project": "",
+        "group": "",
         "repo": ""
       }
     },
@@ -33,16 +33,16 @@
       "scope": {
         "scope": "host",
         "host": "Genie-dc1649f-956631ec",
-        "project": "",
+        "group": "",
         "repo": ""
       }
     },
     {
-      "name": "a_project",
+      "name": "a_group",
       "scope": {
-        "scope": "project",
+        "scope": "group",
         "host": "",
-        "project": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+        "group": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
         "repo": ""
       }
     },
@@ -51,7 +51,7 @@
       "scope": {
         "scope": "repo",
         "host": "",
-        "project": "",
+        "group": "",
         "repo": "h1.7a3c9e10.46da04e7d0dae4d2b3cd78ba756f5538e3d5621b2307123ca9d22b283c3588cf"
       },
       "repo_key": "github.com/agora-build/atem"
@@ -63,7 +63,7 @@
       "scope": {
         "scope": "",
         "host": "",
-        "project": "",
+        "group": "",
         "repo": ""
       }
     },
@@ -72,7 +72,7 @@
       "scope": {
         "scope": "machine",
         "host": "",
-        "project": "",
+        "group": "",
         "repo": ""
       }
     },
@@ -81,7 +81,7 @@
       "scope": {
         "scope": "Global",
         "host": "",
-        "project": "",
+        "group": "",
         "repo": ""
       }
     },
@@ -90,16 +90,16 @@
       "scope": {
         "scope": "global",
         "host": "Genie-dc1649f-956631ec",
-        "project": "",
+        "group": "",
         "repo": ""
       }
     },
     {
-      "name": "global_with_a_project",
+      "name": "global_with_a_group",
       "scope": {
         "scope": "global",
         "host": "",
-        "project": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+        "group": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
         "repo": ""
       }
     },
@@ -108,7 +108,7 @@
       "scope": {
         "scope": "global",
         "host": "",
-        "project": "",
+        "group": "",
         "repo": "h1.7a3c9e10.46da04e7d0dae4d2b3cd78ba756f5538e3d5621b2307123ca9d22b283c3588cf"
       }
     },
@@ -117,7 +117,7 @@
       "scope": {
         "scope": "host",
         "host": "",
-        "project": "",
+        "group": "",
         "repo": ""
       }
     },
@@ -126,7 +126,7 @@
       "scope": {
         "scope": "host",
         "host": "Genie_1",
-        "project": "",
+        "group": "",
         "repo": ""
       }
     },
@@ -135,61 +135,61 @@
       "scope": {
         "scope": "host",
         "host": "ggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg",
-        "project": "",
+        "group": "",
         "repo": ""
       }
     },
     {
-      "name": "a_host_and_a_project",
+      "name": "a_host_and_a_group",
       "scope": {
         "scope": "host",
         "host": "Genie-dc1649f-956631ec",
-        "project": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+        "group": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
         "repo": ""
       }
     },
     {
-      "name": "a_host_scope_with_only_a_project",
+      "name": "a_host_scope_with_only_a_group",
       "scope": {
         "scope": "host",
         "host": "",
-        "project": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+        "group": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
         "repo": ""
       }
     },
     {
-      "name": "a_project_scope_with_no_project",
+      "name": "a_group_scope_with_no_group",
       "scope": {
-        "scope": "project",
+        "scope": "group",
         "host": "",
-        "project": "",
+        "group": "",
         "repo": ""
       }
     },
     {
-      "name": "a_project_by_its_address",
+      "name": "a_group_by_its_address",
       "scope": {
-        "scope": "project",
+        "scope": "group",
         "host": "",
-        "project": "truck-genie",
+        "group": "truck-genie",
         "repo": ""
       }
     },
     {
-      "name": "a_project_in_capitals",
+      "name": "a_group_in_capitals",
       "scope": {
-        "scope": "project",
+        "scope": "group",
         "host": "",
-        "project": "3F0C9A52-7D1E-4B8A-9C46-2E5D8F71A0B3",
+        "group": "3F0C9A52-7D1E-4B8A-9C46-2E5D8F71A0B3",
         "repo": ""
       }
     },
     {
-      "name": "a_project_and_a_repo",
+      "name": "a_group_and_a_repo",
       "scope": {
-        "scope": "project",
+        "scope": "group",
         "host": "",
-        "project": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+        "group": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
         "repo": "h1.7a3c9e10.46da04e7d0dae4d2b3cd78ba756f5538e3d5621b2307123ca9d22b283c3588cf"
       }
     },
@@ -198,7 +198,7 @@
       "scope": {
         "scope": "repo",
         "host": "",
-        "project": "",
+        "group": "",
         "repo": ""
       }
     },
@@ -207,7 +207,7 @@
       "scope": {
         "scope": "repo",
         "host": "",
-        "project": "",
+        "group": "",
         "repo": "github.com/agora-build/atem"
       }
     },
@@ -216,7 +216,7 @@
       "scope": {
         "scope": "repo",
         "host": "",
-        "project": "",
+        "group": "",
         "repo": "h1..46da04e7d0dae4d2b3cd78ba756f5538e3d5621b2307123ca9d22b283c3588cf"
       }
     },
@@ -225,7 +225,7 @@
       "scope": {
         "scope": "repo",
         "host": "",
-        "project": "",
+        "group": "",
         "repo": "h1.7a3c9e10.46da04e7d0dae4d2b3cd78ba756f5538e3d5621b2307123ca9d22b283c3588c"
       }
     },
@@ -234,7 +234,7 @@
       "scope": {
         "scope": "repo",
         "host": "",
-        "project": "",
+        "group": "",
         "repo": "h1.7a3c9e10.46DA04E7D0DAE4D2B3CD78BA756F5538E3D5621B2307123CA9D22B283C3588CF"
       }
     },
@@ -243,7 +243,7 @@
       "scope": {
         "scope": "repo",
         "host": "Genie-dc1649f-956631ec",
-        "project": "",
+        "group": "",
         "repo": "h1.7a3c9e10.46da04e7d0dae4d2b3cd78ba756f5538e3d5621b2307123ca9d22b283c3588cf"
       }
     }
@@ -283,7 +283,7 @@
     "scope": {
       "scope": "repo",
       "host": "",
-      "project": "",
+      "group": "",
       "repo": "h1.7a3c9e10.46da04e7d0dae4d2b3cd78ba756f5538e3d5621b2307123ca9d22b283c3588cf"
     },
     "content": "The Station listens on port 3000 — déployé.",
@@ -298,46 +298,46 @@
   },
   "skill": {
     "scope": {
-      "scope": "project",
+      "scope": "group",
       "host": "",
-      "project": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+      "group": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
       "repo": ""
     },
     "skill": "deploy",
     "version": 3,
-    "record": "project:deploy:3",
+    "record": "group:deploy:3",
     "files": [
       {
         "path": "SKILL.md",
         "bytes_hex": "23206465706c6f790a52756e2074686520636865636b732066697273742e0a",
         "sealed_path": {
-          "record": "project:deploy:3",
+          "record": "group:deploy:3",
           "field": "path",
           "plain_hex": "534b494c4c2e6d64",
           "nonce": "7c23c54da3574e74c6a758b22b9579cc1b2e6dc097894a1b",
-          "text": "e1.7a3c9e10.fCPFTaNXTnTGp1iyK5V5zBsubcCXiUobaUPfYSy1ROpZCZ4iyaCErrtzzxYTc0xZ"
+          "text": "e1.7a3c9e10.fCPFTaNXTnTGp1iyK5V5zBsubcCXiUobaUPfYSy1ROpEpnRw4NCcmTLninNyGzm5"
         },
         "sealed_file": {
-          "record": "project:deploy:3",
-          "field": "file:e1.7a3c9e10.fCPFTaNXTnTGp1iyK5V5zBsubcCXiUobaUPfYSy1ROpZCZ4iyaCErrtzzxYTc0xZ",
+          "record": "group:deploy:3",
+          "field": "file:e1.7a3c9e10.fCPFTaNXTnTGp1iyK5V5zBsubcCXiUobaUPfYSy1ROpEpnRw4NCcmTLninNyGzm5",
           "plain_hex": "23206465706c6f790a52756e2074686520636865636b732066697273742e0a",
           "nonce": "8da37cf9353e49ed88f1eb17a9299de75d32054ec42cd5a8",
-          "text": "e1.7a3c9e10.jaN8+TU+Se2I8esXqSmd510yBU7ELNWovbEF4LUkCBx8pQPQSA/XxwKg0n8XAQVvR1HhKE+lJBFbE/1GkNRZO7yYVENu9Ts="
+          "text": "e1.7a3c9e10.jaN8+TU+Se2I8esXqSmd510yBU7ELNWovbEF4LUkCBx8pQPQSA/XxwKg0n8XAQVvR1HhKE+lJP7pyUHB6XvDM2Y2jno0Mqc="
         }
       },
       {
         "path": "reference/.gitkeep",
         "bytes_hex": "",
         "sealed_path": {
-          "record": "project:deploy:3",
+          "record": "group:deploy:3",
           "field": "path",
           "plain_hex": "7265666572656e63652f2e6769746b656570",
           "nonce": "44f7d93db3028d37b32e66747344ac8e2319433201d4fc0e",
-          "text": "e1.7a3c9e10.RPfZPbMCjTezLmZ0c0SsjiMZQzIB1PwOyTEptFM6/3lHLRKTeLAfozdF81/vSudKrKh2gfygOJAo/Q=="
+          "text": "e1.7a3c9e10.RPfZPbMCjTezLmZ0c0SsjiMZQzIB1PwOyTEptFM6/3lHLRKTeLAfozdFCchn0Na04DcEew3GeMQuKA=="
         },
         "sealed_file": {
-          "record": "project:deploy:3",
-          "field": "file:e1.7a3c9e10.RPfZPbMCjTezLmZ0c0SsjiMZQzIB1PwOyTEptFM6/3lHLRKTeLAfozdF81/vSudKrKh2gfygOJAo/Q==",
+          "record": "group:deploy:3",
+          "field": "file:e1.7a3c9e10.RPfZPbMCjTezLmZ0c0SsjiMZQzIB1PwOyTEptFM6/3lHLRKTeLAfozdFCchn0Na04DcEew3GeMQuKA==",
           "plain_hex": "",
           "nonce": "c175a7c3991a29bfda3d47e31dada1a48a30d54d37f4cacc",
           "text": ""
@@ -351,16 +351,16 @@
       "name": "another_version",
       "kid": "7a3c9e10",
       "scope": {
-        "scope": "project",
+        "scope": "group",
         "host": "",
-        "project": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+        "group": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
         "repo": ""
       },
       "skill": "deploy",
       "version": 4,
       "files": {
-        "e1.7a3c9e10.fCPFTaNXTnTGp1iyK5V5zBsubcCXiUobaUPfYSy1ROpZCZ4iyaCErrtzzxYTc0xZ": "e1.7a3c9e10.jaN8+TU+Se2I8esXqSmd510yBU7ELNWovbEF4LUkCBx8pQPQSA/XxwKg0n8XAQVvR1HhKE+lJBFbE/1GkNRZO7yYVENu9Ts=",
-        "e1.7a3c9e10.RPfZPbMCjTezLmZ0c0SsjiMZQzIB1PwOyTEptFM6/3lHLRKTeLAfozdF81/vSudKrKh2gfygOJAo/Q==": ""
+        "e1.7a3c9e10.fCPFTaNXTnTGp1iyK5V5zBsubcCXiUobaUPfYSy1ROpEpnRw4NCcmTLninNyGzm5": "e1.7a3c9e10.jaN8+TU+Se2I8esXqSmd510yBU7ELNWovbEF4LUkCBx8pQPQSA/XxwKg0n8XAQVvR1HhKE+lJP7pyUHB6XvDM2Y2jno0Mqc=",
+        "e1.7a3c9e10.RPfZPbMCjTezLmZ0c0SsjiMZQzIB1PwOyTEptFM6/3lHLRKTeLAfozdFCchn0Na04DcEew3GeMQuKA==": ""
       },
       "code": "auth_failed"
     },
@@ -368,16 +368,16 @@
       "name": "another_skill",
       "kid": "7a3c9e10",
       "scope": {
-        "scope": "project",
+        "scope": "group",
         "host": "",
-        "project": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+        "group": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
         "repo": ""
       },
       "skill": "deploy2",
       "version": 3,
       "files": {
-        "e1.7a3c9e10.fCPFTaNXTnTGp1iyK5V5zBsubcCXiUobaUPfYSy1ROpZCZ4iyaCErrtzzxYTc0xZ": "e1.7a3c9e10.jaN8+TU+Se2I8esXqSmd510yBU7ELNWovbEF4LUkCBx8pQPQSA/XxwKg0n8XAQVvR1HhKE+lJBFbE/1GkNRZO7yYVENu9Ts=",
-        "e1.7a3c9e10.RPfZPbMCjTezLmZ0c0SsjiMZQzIB1PwOyTEptFM6/3lHLRKTeLAfozdF81/vSudKrKh2gfygOJAo/Q==": ""
+        "e1.7a3c9e10.fCPFTaNXTnTGp1iyK5V5zBsubcCXiUobaUPfYSy1ROpEpnRw4NCcmTLninNyGzm5": "e1.7a3c9e10.jaN8+TU+Se2I8esXqSmd510yBU7ELNWovbEF4LUkCBx8pQPQSA/XxwKg0n8XAQVvR1HhKE+lJP7pyUHB6XvDM2Y2jno0Mqc=",
+        "e1.7a3c9e10.RPfZPbMCjTezLmZ0c0SsjiMZQzIB1PwOyTEptFM6/3lHLRKTeLAfozdFCchn0Na04DcEew3GeMQuKA==": ""
       },
       "code": "auth_failed"
     },
@@ -387,14 +387,14 @@
       "scope": {
         "scope": "global",
         "host": "",
-        "project": "",
+        "group": "",
         "repo": ""
       },
       "skill": "deploy",
       "version": 3,
       "files": {
-        "e1.7a3c9e10.fCPFTaNXTnTGp1iyK5V5zBsubcCXiUobaUPfYSy1ROpZCZ4iyaCErrtzzxYTc0xZ": "e1.7a3c9e10.jaN8+TU+Se2I8esXqSmd510yBU7ELNWovbEF4LUkCBx8pQPQSA/XxwKg0n8XAQVvR1HhKE+lJBFbE/1GkNRZO7yYVENu9Ts=",
-        "e1.7a3c9e10.RPfZPbMCjTezLmZ0c0SsjiMZQzIB1PwOyTEptFM6/3lHLRKTeLAfozdF81/vSudKrKh2gfygOJAo/Q==": ""
+        "e1.7a3c9e10.fCPFTaNXTnTGp1iyK5V5zBsubcCXiUobaUPfYSy1ROpEpnRw4NCcmTLninNyGzm5": "e1.7a3c9e10.jaN8+TU+Se2I8esXqSmd510yBU7ELNWovbEF4LUkCBx8pQPQSA/XxwKg0n8XAQVvR1HhKE+lJP7pyUHB6XvDM2Y2jno0Mqc=",
+        "e1.7a3c9e10.RPfZPbMCjTezLmZ0c0SsjiMZQzIB1PwOyTEptFM6/3lHLRKTeLAfozdFCchn0Na04DcEew3GeMQuKA==": ""
       },
       "code": "auth_failed"
     },
@@ -402,16 +402,16 @@
       "name": "another_kid",
       "kid": "b982533d",
       "scope": {
-        "scope": "project",
+        "scope": "group",
         "host": "",
-        "project": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+        "group": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
         "repo": ""
       },
       "skill": "deploy",
       "version": 3,
       "files": {
-        "e1.7a3c9e10.fCPFTaNXTnTGp1iyK5V5zBsubcCXiUobaUPfYSy1ROpZCZ4iyaCErrtzzxYTc0xZ": "e1.7a3c9e10.jaN8+TU+Se2I8esXqSmd510yBU7ELNWovbEF4LUkCBx8pQPQSA/XxwKg0n8XAQVvR1HhKE+lJBFbE/1GkNRZO7yYVENu9Ts=",
-        "e1.7a3c9e10.RPfZPbMCjTezLmZ0c0SsjiMZQzIB1PwOyTEptFM6/3lHLRKTeLAfozdF81/vSudKrKh2gfygOJAo/Q==": ""
+        "e1.7a3c9e10.fCPFTaNXTnTGp1iyK5V5zBsubcCXiUobaUPfYSy1ROpEpnRw4NCcmTLninNyGzm5": "e1.7a3c9e10.jaN8+TU+Se2I8esXqSmd510yBU7ELNWovbEF4LUkCBx8pQPQSA/XxwKg0n8XAQVvR1HhKE+lJP7pyUHB6XvDM2Y2jno0Mqc=",
+        "e1.7a3c9e10.RPfZPbMCjTezLmZ0c0SsjiMZQzIB1PwOyTEptFM6/3lHLRKTeLAfozdFCchn0Na04DcEew3GeMQuKA==": ""
       },
       "code": "unavailable_kid"
     },
@@ -419,15 +419,15 @@
       "name": "a_path_as_its_file",
       "kid": "7a3c9e10",
       "scope": {
-        "scope": "project",
+        "scope": "group",
         "host": "",
-        "project": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+        "group": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
         "repo": ""
       },
       "skill": "deploy",
       "version": 3,
       "files": {
-        "e1.7a3c9e10.fCPFTaNXTnTGp1iyK5V5zBsubcCXiUobaUPfYSy1ROpZCZ4iyaCErrtzzxYTc0xZ": "e1.7a3c9e10.fCPFTaNXTnTGp1iyK5V5zBsubcCXiUobaUPfYSy1ROpZCZ4iyaCErrtzzxYTc0xZ"
+        "e1.7a3c9e10.fCPFTaNXTnTGp1iyK5V5zBsubcCXiUobaUPfYSy1ROpEpnRw4NCcmTLninNyGzm5": "e1.7a3c9e10.fCPFTaNXTnTGp1iyK5V5zBsubcCXiUobaUPfYSy1ROpEpnRw4NCcmTLninNyGzm5"
       },
       "code": "auth_failed"
     },
@@ -435,15 +435,15 @@
       "name": "a_file_as_its_path",
       "kid": "7a3c9e10",
       "scope": {
-        "scope": "project",
+        "scope": "group",
         "host": "",
-        "project": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+        "group": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
         "repo": ""
       },
       "skill": "deploy",
       "version": 3,
       "files": {
-        "e1.7a3c9e10.jaN8+TU+Se2I8esXqSmd510yBU7ELNWovbEF4LUkCBx8pQPQSA/XxwKg0n8XAQVvR1HhKE+lJBFbE/1GkNRZO7yYVENu9Ts=": "e1.7a3c9e10.jaN8+TU+Se2I8esXqSmd510yBU7ELNWovbEF4LUkCBx8pQPQSA/XxwKg0n8XAQVvR1HhKE+lJBFbE/1GkNRZO7yYVENu9Ts="
+        "e1.7a3c9e10.jaN8+TU+Se2I8esXqSmd510yBU7ELNWovbEF4LUkCBx8pQPQSA/XxwKg0n8XAQVvR1HhKE+lJP7pyUHB6XvDM2Y2jno0Mqc=": "e1.7a3c9e10.jaN8+TU+Se2I8esXqSmd510yBU7ELNWovbEF4LUkCBx8pQPQSA/XxwKg0n8XAQVvR1HhKE+lJP7pyUHB6XvDM2Y2jno0Mqc="
       },
       "code": "auth_failed"
     },
@@ -451,15 +451,15 @@
       "name": "another_paths_file",
       "kid": "7a3c9e10",
       "scope": {
-        "scope": "project",
+        "scope": "group",
         "host": "",
-        "project": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+        "group": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
         "repo": ""
       },
       "skill": "deploy",
       "version": 3,
       "files": {
-        "e1.7a3c9e10.3h2TP1pN/uPU+rQaoJRPFOJATFF9wFLMXgO6q0qBjkbhJw1iPPeOgIv5HvGrf51B": "e1.7a3c9e10.jaN8+TU+Se2I8esXqSmd510yBU7ELNWovbEF4LUkCBx8pQPQSA/XxwKg0n8XAQVvR1HhKE+lJBFbE/1GkNRZO7yYVENu9Ts="
+        "e1.7a3c9e10.3h2TP1pN/uPU+rQaoJRPFOJATFF9wFLMXgO6q0qBjkYLoGHUBMsxP/5reg6jV/Fi": "e1.7a3c9e10.jaN8+TU+Se2I8esXqSmd510yBU7ELNWovbEF4LUkCBx8pQPQSA/XxwKg0n8XAQVvR1HhKE+lJP7pyUHB6XvDM2Y2jno0Mqc="
       },
       "code": "auth_failed"
     },
@@ -467,15 +467,15 @@
       "name": "a_file_bound_to_the_plain_path",
       "kid": "7a3c9e10",
       "scope": {
-        "scope": "project",
+        "scope": "group",
         "host": "",
-        "project": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+        "group": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
         "repo": ""
       },
       "skill": "deploy",
       "version": 3,
       "files": {
-        "e1.7a3c9e10.fCPFTaNXTnTGp1iyK5V5zBsubcCXiUobaUPfYSy1ROpZCZ4iyaCErrtzzxYTc0xZ": "e1.7a3c9e10.+wTis7kiFZlwkB8XgMWkjLqbf24TWeraCwZGWWjj1jbw+YKO1lTYeYtN71YhixjXumGAhFvwT7Vmr2heZScqSxdNtvCaKwU="
+        "e1.7a3c9e10.fCPFTaNXTnTGp1iyK5V5zBsubcCXiUobaUPfYSy1ROpEpnRw4NCcmTLninNyGzm5": "e1.7a3c9e10.+wTis7kiFZlwkB8XgMWkjLqbf24TWeraCwZGWWjj1jbw+YKO1lTYeYtN71YhixjXumGAhFvwT2PuWphfuwdoQ+AeEnjYi3k="
       },
       "code": "auth_failed"
     },
@@ -483,17 +483,17 @@
       "name": "a_path_that_opens_twice",
       "kid": "7a3c9e10",
       "scope": {
-        "scope": "project",
+        "scope": "group",
         "host": "",
-        "project": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+        "group": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
         "repo": ""
       },
       "skill": "deploy",
       "version": 3,
       "files": {
-        "e1.7a3c9e10.fCPFTaNXTnTGp1iyK5V5zBsubcCXiUobaUPfYSy1ROpZCZ4iyaCErrtzzxYTc0xZ": "e1.7a3c9e10.jaN8+TU+Se2I8esXqSmd510yBU7ELNWovbEF4LUkCBx8pQPQSA/XxwKg0n8XAQVvR1HhKE+lJBFbE/1GkNRZO7yYVENu9Ts=",
-        "e1.7a3c9e10.RPfZPbMCjTezLmZ0c0SsjiMZQzIB1PwOyTEptFM6/3lHLRKTeLAfozdF81/vSudKrKh2gfygOJAo/Q==": "",
-        "e1.7a3c9e10.3h2TP1pN/uPU+rQaoJRPFOJATFF9wFLMXgO6q0qBjkbhJw1iPPeOgIv5HvGrf51B": "e1.7a3c9e10.EXQtnSqu0L8y4ffKz6EpXPJXJNvCKHNRTixhUdKi+3xsVfKOUtm5IfEu56FUbvI="
+        "e1.7a3c9e10.fCPFTaNXTnTGp1iyK5V5zBsubcCXiUobaUPfYSy1ROpEpnRw4NCcmTLninNyGzm5": "e1.7a3c9e10.jaN8+TU+Se2I8esXqSmd510yBU7ELNWovbEF4LUkCBx8pQPQSA/XxwKg0n8XAQVvR1HhKE+lJP7pyUHB6XvDM2Y2jno0Mqc=",
+        "e1.7a3c9e10.RPfZPbMCjTezLmZ0c0SsjiMZQzIB1PwOyTEptFM6/3lHLRKTeLAfozdFCchn0Na04DcEew3GeMQuKA==": "",
+        "e1.7a3c9e10.3h2TP1pN/uPU+rQaoJRPFOJATFF9wFLMXgO6q0qBjkYLoGHUBMsxP/5reg6jV/Fi": "e1.7a3c9e10.EXQtnSqu0L8y4ffKz6EpXPJXJNvCKHNRTixhUdKi+2Ltm2F+BDZLlCKzK15GO4Y="
       },
       "code": "bad_row"
     },
@@ -501,17 +501,17 @@
       "name": "a_plain_path",
       "kid": "7a3c9e10",
       "scope": {
-        "scope": "project",
+        "scope": "group",
         "host": "",
-        "project": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+        "group": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
         "repo": ""
       },
       "skill": "deploy",
       "version": 3,
       "files": {
-        "e1.7a3c9e10.fCPFTaNXTnTGp1iyK5V5zBsubcCXiUobaUPfYSy1ROpZCZ4iyaCErrtzzxYTc0xZ": "e1.7a3c9e10.jaN8+TU+Se2I8esXqSmd510yBU7ELNWovbEF4LUkCBx8pQPQSA/XxwKg0n8XAQVvR1HhKE+lJBFbE/1GkNRZO7yYVENu9Ts=",
-        "e1.7a3c9e10.RPfZPbMCjTezLmZ0c0SsjiMZQzIB1PwOyTEptFM6/3lHLRKTeLAfozdF81/vSudKrKh2gfygOJAo/Q==": "",
-        "notes.md": "e1.7a3c9e10.EXQtnSqu0L8y4ffKz6EpXPJXJNvCKHNRTixhUdKi+3xsVfKOUtm5IfEu56FUbvI="
+        "e1.7a3c9e10.fCPFTaNXTnTGp1iyK5V5zBsubcCXiUobaUPfYSy1ROpEpnRw4NCcmTLninNyGzm5": "e1.7a3c9e10.jaN8+TU+Se2I8esXqSmd510yBU7ELNWovbEF4LUkCBx8pQPQSA/XxwKg0n8XAQVvR1HhKE+lJP7pyUHB6XvDM2Y2jno0Mqc=",
+        "e1.7a3c9e10.RPfZPbMCjTezLmZ0c0SsjiMZQzIB1PwOyTEptFM6/3lHLRKTeLAfozdFCchn0Na04DcEew3GeMQuKA==": "",
+        "notes.md": "e1.7a3c9e10.EXQtnSqu0L8y4ffKz6EpXPJXJNvCKHNRTixhUdKi+2Ltm2F+BDZLlCKzK15GO4Y="
       },
       "code": "bad_row"
     },
@@ -519,15 +519,15 @@
       "name": "a_plain_file",
       "kid": "7a3c9e10",
       "scope": {
-        "scope": "project",
+        "scope": "group",
         "host": "",
-        "project": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+        "group": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
         "repo": ""
       },
       "skill": "deploy",
       "version": 3,
       "files": {
-        "e1.7a3c9e10.fCPFTaNXTnTGp1iyK5V5zBsubcCXiUobaUPfYSy1ROpZCZ4iyaCErrtzzxYTc0xZ": "# deploy"
+        "e1.7a3c9e10.fCPFTaNXTnTGp1iyK5V5zBsubcCXiUobaUPfYSy1ROpEpnRw4NCcmTLninNyGzm5": "# deploy"
       },
       "code": "bad_row"
     },
@@ -535,9 +535,9 @@
       "name": "no_path",
       "kid": "7a3c9e10",
       "scope": {
-        "scope": "project",
+        "scope": "group",
         "host": "",
-        "project": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+        "group": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
         "repo": ""
       },
       "skill": "deploy",
@@ -551,15 +551,15 @@
       "name": "a_path_that_isnt_utf8",
       "kid": "7a3c9e10",
       "scope": {
-        "scope": "project",
+        "scope": "group",
         "host": "",
-        "project": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+        "group": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
         "repo": ""
       },
       "skill": "deploy",
       "version": 3,
       "files": {
-        "e1.7a3c9e10.XBwjKfFWOfSPgoaGItj99xaOP+yyPqCWe8fCNaLjPHU1vfEH3wDyBbA=": ""
+        "e1.7a3c9e10.XBwjKfFWOfSPgoaGItj99xaOP+yyPqCWexaGFf5tb3OYs9962i9j56k=": ""
       },
       "code": "bad_row"
     }
@@ -774,7 +774,7 @@
           "scope": {
             "scope": "repo",
             "host": "",
-            "project": "",
+            "group": "",
             "repo": "h1.b982533d.fbfaf3cea2338d71a27c6cf250281fcb03e2019ac299179d0fb1c16b02392293"
           },
           "content": "e1.b982533d.t597U0MCDWgDqRMA6XJgye3F59n51O4d5SrNTubrU8kEfmHuh96HRLuvl12yXs2jiWqSkda5NaJm5LpDuiOWgCWA3thItom8B2oHxtMnoDo7Tww=",
@@ -790,13 +790,13 @@
         }
       },
       {
-        "name": "of_a_project",
+        "name": "of_a_group",
         "row": {
           "id": "mem_5b1e0c7a9d2f4e3688a1c4f07be9d215",
           "scope": {
-            "scope": "project",
+            "scope": "group",
             "host": "",
-            "project": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+            "group": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
             "repo": ""
           },
           "content": "e1.b982533d.raiX1HHIQy1u5RSa9QimagD8G/ZWP0KIOhd4N56+H8kx0SREL0PI+seAINQAy1Sty4HDDaf4QDuVFG00o29vH9DHoq1IMMkkJWI7T5SrqCrBS2E=",
@@ -807,7 +807,7 @@
           "op": "rewrite",
           "id": "mem_5b1e0c7a9d2f4e3688a1c4f07be9d215",
           "repo": "",
-          "content": "e1.7a3c9e10.DlOsCQWbZypW1BHtmys1bxRRQqPP7CDV3Wft6liml4VduK/l1JIneTHqsW1i+0WpRJzib1uHARubpU5lmGrLFdDTbMziCGS2vQ6iakSNKKgYvzQ=",
+          "content": "e1.7a3c9e10.g9wROTBiwQ8y3IF4o3MtjHN1zCFqLybWYvLQttspZ2vBAGBRo36hJJUX84CCyHuqQWovYqDnV5X7DgARUwP+TmnfDWt+SVRzPGDvhOsX/Rq58NM=",
           "content_hash": "h1.7a3c9e10.74eda0fd4c3f6fc5aacebdf71a6b283764877bad16385fdb9250788b7d89d5cd"
         }
       },
@@ -818,7 +818,7 @@
           "scope": {
             "scope": "repo",
             "host": "",
-            "project": "",
+            "group": "",
             "repo": "h1.b982533d.fbfaf3cea2338d71a27c6cf250281fcb03e2019ac299179d0fb1c16b02392293"
           },
           "content": "",
@@ -834,13 +834,13 @@
         }
       },
       {
-        "name": "deleted_of_a_project",
+        "name": "deleted_of_a_group",
         "row": {
           "id": "mem_5b1e0c7a9d2f4e3688a1c4f07be9d215",
           "scope": {
-            "scope": "project",
+            "scope": "group",
             "host": "",
-            "project": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+            "group": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
             "repo": ""
           },
           "content": "",
@@ -855,7 +855,7 @@
           "scope": {
             "scope": "repo",
             "host": "",
-            "project": "",
+            "group": "",
             "repo": "h1.7a3c9e10.46da04e7d0dae4d2b3cd78ba756f5538e3d5621b2307123ca9d22b283c3588cf"
           },
           "content": "e1.7a3c9e10.vE2vIfJT5MDmLeUecJBIacIrroZJnoEU3O8rx6KCERD3erWNzez9nlkl0X6OeTo6Ut7xAhzO357lLWfi3BU19UBbfOUMTpl8ioEwa3ejHMFEZGk=",
@@ -870,7 +870,7 @@
           "scope": {
             "scope": "repo",
             "host": "",
-            "project": "",
+            "group": "",
             "repo": "h1.b982533d.e990be02e6d2406cff5f644d5dc1b5ca9014fcc7ced490a967949287b8fa5a85"
           },
           "content": "e1.b982533d.dd9LEbOfAQIP2beKvV/wG5PgMZjhKTHh6JBNVyll4jI+TevsjUxeoMt3d4hbXF8RCYybw+jT+fCKGO0QSSSnxWA5n3iP3VpRoUgGHnYG/VpnKAE=",
@@ -885,7 +885,7 @@
           "scope": {
             "scope": "global",
             "host": "",
-            "project": "",
+            "group": "",
             "repo": ""
           },
           "content": "e1.0123abcd.Af2CerPHDhRHnVkrTQ8Ad1Va+iiYNolJBDPbGa2nnsfj07+L/54itxYPi4CyY1GY5IKRgG1Og/qq1RWv7gjBhm/5rNV8rnGNnCgInTZszStdYh0=",
@@ -901,7 +901,7 @@
           "scope": {
             "scope": "repo",
             "host": "",
-            "project": "",
+            "group": "",
             "repo": "h1.0123abcd.fbfaf3cea2338d71a27c6cf250281fcb03e2019ac299179d0fb1c16b02392293"
           },
           "content": "e1.b982533d.XHRoC0L6hxYXt7hnKChuP7V6GGJuoN2C3AqkZPTqs0ekXz/n2AOjd8afw2eh8N3gHg/C93u/5cG29D577jwUT7V4WD/v3wTh63GruPHwYlE5mdk=",
@@ -917,7 +917,7 @@
           "scope": {
             "scope": "global",
             "host": "",
-            "project": "",
+            "group": "",
             "repo": ""
           },
           "content": "e1.b982533d.deknSNRRKnAj3c3K36xWV3NarRx7364/cD9jsqjtFaPwAI0SsBPte6rwjjbNx2+qTnroybGeO+yIaHbMuEpGEu7fIAkxeT4Z6Cdys0d2As268gc=",
@@ -933,7 +933,7 @@
           "scope": {
             "scope": "global",
             "host": "",
-            "project": "",
+            "group": "",
             "repo": ""
           },
           "content": "Run the checks before a release → always.",
@@ -950,7 +950,7 @@
           "scope": {
             "scope": "repo",
             "host": "",
-            "project": "",
+            "group": "",
             "repo": "h1.b982533d.fbfaf3cea2338d71a27c6cf250281fcb03e2019ac299179d0fb1c16b02392293"
           },
           "skill": "deploy",
@@ -966,7 +966,7 @@
           "op": "rewrite",
           "scope": "repo",
           "host": "",
-          "project": "",
+          "group": "",
           "repo": "h1.7a3c9e10.46da04e7d0dae4d2b3cd78ba756f5538e3d5621b2307123ca9d22b283c3588cf",
           "old_repo": "h1.b982533d.fbfaf3cea2338d71a27c6cf250281fcb03e2019ac299179d0fb1c16b02392293",
           "name": "deploy",
@@ -985,7 +985,7 @@
           "scope": {
             "scope": "host",
             "host": "Genie-dc1649f-956631ec",
-            "project": "",
+            "group": "",
             "repo": ""
           },
           "skill": "deploy",
@@ -1001,7 +1001,7 @@
           "op": "rewrite",
           "scope": "host",
           "host": "Genie-dc1649f-956631ec",
-          "project": "",
+          "group": "",
           "repo": "",
           "old_repo": "",
           "name": "deploy",
@@ -1020,7 +1020,7 @@
           "scope": {
             "scope": "repo",
             "host": "",
-            "project": "",
+            "group": "",
             "repo": "h1.b982533d.fbfaf3cea2338d71a27c6cf250281fcb03e2019ac299179d0fb1c16b02392293"
           },
           "skill": "deploy",
@@ -1033,7 +1033,7 @@
           "op": "rewrite",
           "scope": "repo",
           "host": "",
-          "project": "",
+          "group": "",
           "repo": "h1.7a3c9e10.46da04e7d0dae4d2b3cd78ba756f5538e3d5621b2307123ca9d22b283c3588cf",
           "old_repo": "h1.b982533d.fbfaf3cea2338d71a27c6cf250281fcb03e2019ac299179d0fb1c16b02392293",
           "name": "deploy",
@@ -1044,12 +1044,12 @@
         }
       },
       {
-        "name": "deleted_of_a_project",
+        "name": "deleted_of_a_group",
         "row": {
           "scope": {
-            "scope": "project",
+            "scope": "group",
             "host": "",
-            "project": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+            "group": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
             "repo": ""
           },
           "skill": "deploy",
@@ -1065,7 +1065,7 @@
           "scope": {
             "scope": "repo",
             "host": "",
-            "project": "",
+            "group": "",
             "repo": "h1.7a3c9e10.46da04e7d0dae4d2b3cd78ba756f5538e3d5621b2307123ca9d22b283c3588cf"
           },
           "skill": "deploy",
@@ -1084,7 +1084,7 @@
           "scope": {
             "scope": "repo",
             "host": "",
-            "project": "",
+            "group": "",
             "repo": "h1.b982533d.e990be02e6d2406cff5f644d5dc1b5ca9014fcc7ced490a967949287b8fa5a85"
           },
           "skill": "deploy",
@@ -1103,7 +1103,7 @@
           "scope": {
             "scope": "global",
             "host": "",
-            "project": "",
+            "group": "",
             "repo": ""
           },
           "skill": "deploy",
@@ -1126,7 +1126,7 @@
           "scope": {
             "scope": "repo",
             "host": "",
-            "project": "",
+            "group": "",
             "repo": "h1.b982533d.fbfaf3cea2338d71a27c6cf250281fcb03e2019ac299179d0fb1c16b02392293"
           },
           "summary": "e1.b982533d.mc4JWPu36nXFkMW06sDZVcEFfGs7HTg/BbgwOArwhS+zhgbqlkhqGZrpGc/zJUF4qzK5F9k=",
@@ -1172,13 +1172,13 @@
         }
       },
       {
-        "name": "of_a_project",
+        "name": "of_a_group",
         "row": {
           "id": "v-8ut37j7X",
           "scope": {
-            "scope": "project",
+            "scope": "group",
             "host": "",
-            "project": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+            "group": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
             "repo": ""
           },
           "summary": "e1.b982533d.zhdphvwWR8+Yviib7lfSJqlrr0TA6jg8KKi/xjyiMN/TtFw8UdjCBTAy7Z5eTYUECV0i9Yg=",
@@ -1202,22 +1202,22 @@
         },
         "gives": "rewrite",
         "body": {
-          "summary": "e1.7a3c9e10.nZ5lOCFI6jLVw7MeiIAarO9RMnlGLacSaxP4WxU7RdLr4N87k6s2sM+VyDNZjcos+99u/ic=",
+          "summary": "e1.7a3c9e10.z08d3xYcWzOnmb7wa12JkgQfD3qxjXgkSiFRcE+d372xvYrI2iJwUjz+9UcLFOLlezRXSu8=",
           "entries": [
             {
               "entry_no": 1,
               "version": 1,
-              "content": "e1.7a3c9e10.dyv/CrH21gqJrHLdvpKGMZ5gBbs5wXJgMDyHWQ85+7wCQ+fLLzJ+ZGvcSZm786sXL0/89GBfPMlHYLGPJzrQzV6M"
+              "content": "e1.7a3c9e10.4AYP74Lzm0gnTC+bIV15iHDdy+vzttkyp15QfEL5mMvE0ZDvnoeQtLoGnfbnxrwfkWKgpRfXMX0dXVicwRq8L6jC"
             },
             {
               "entry_no": 2,
               "version": 1,
-              "content": "e1.7a3c9e10.kdB73dd71hzRvl5uGxlHLj3DxFDrFfGn+tk7hVn5gjTtYnUn4hmcVq/A97ss9/IkaRrhHaw0/Q=="
+              "content": "e1.7a3c9e10.dDaceHIFAX6qSxrVlTuybljwQF9hT9VAFlB9uTWDkkzlZ/RtHIdld1NKj8YCvq+aMiGili1yeQ=="
             },
             {
               "entry_no": 1,
               "version": 2,
-              "content": "e1.7a3c9e10.zYMXwSIChvlzF+NIVJZFeb1MM4uaX/KaBJYJBa83ZG2jgk4YHHMcKn2KXYA01+1Z9tL5U3a/fzRVUS6TEdELElqMlFpSWi/4"
+              "content": "e1.7a3c9e10.M8VF1xXCMvmp8WsTqZ/EOZU8CiRFEM0fEd0goYPgkk7/aFeyRE1ZG/0vBH/QHh67gVpF74V/LP24bKTfxB9AS1QivAWDVrco"
             }
           ]
         }
@@ -1229,7 +1229,7 @@
           "scope": {
             "scope": "repo",
             "host": "",
-            "project": "",
+            "group": "",
             "repo": "h1.7a3c9e10.46da04e7d0dae4d2b3cd78ba756f5538e3d5621b2307123ca9d22b283c3588cf"
           },
           "summary": "e1.7a3c9e10.AwOIc5xad7cCljf/uHaO4Iu4zx4fRwQlJyFuPLt2STNVL6bVfC4X91zbinHcT9LGdBSnX1g=",
@@ -1276,7 +1276,7 @@
           "scope": {
             "scope": "global",
             "host": "",
-            "project": "",
+            "group": "",
             "repo": ""
           },
           "summary": "e1.b982533d.z0nb5zib1fW5O91iqFlIIHACNQVLt0MzTAJ7TktKkQLi7YU5zLND+t5ki3u4CxVnkgijSss=",
@@ -1301,7 +1301,7 @@
           "scope": {
             "scope": "global",
             "host": "",
-            "project": "",
+            "group": "",
             "repo": ""
           },
           "summary": "",
@@ -1352,7 +1352,7 @@
           "scope": {
             "scope": "global",
             "host": "",
-            "project": "",
+            "group": "",
             "repo": ""
           },
           "summary": "e1.b982533d.NUcst/RgZsjKVZQ/t7Im1oe1N71MIA4iXuh3H/Owqflu2Xz2iXN4+fxOU5X9aUuk+pg=",
@@ -1388,7 +1388,7 @@
           "scope": {
             "scope": "repo",
             "host": "",
-            "project": "",
+            "group": "",
             "repo": "h1.7a3c9e10.46da04e7d0dae4d2b3cd78ba756f5538e3d5621b2307123ca9d22b283c3588cf"
           },
           "summary": "e1.7a3c9e10.k92hTacL9uUGzhQVhonYuiKfyO+S27Nmr7N92rDtXH1NCGPge0JYYhN1YenSggIuUdTpz9k=",
@@ -1409,7 +1409,7 @@
           "scope": {
             "scope": "repo",
             "host": "",
-            "project": "",
+            "group": "",
             "repo": "h1.b982533d.e990be02e6d2406cff5f644d5dc1b5ca9014fcc7ced490a967949287b8fa5a85"
           },
           "summary": "e1.b982533d.xbbFS3wViIyb+sRkiQt0PCObmnabN6/lqwgW/bRQDHvNCNy4K9D5PA/vH1KUn3Kr/s8ALNQ=",
@@ -1440,7 +1440,7 @@
           "scope": {
             "scope": "global",
             "host": "",
-            "project": "",
+            "group": "",
             "repo": ""
           },
           "summary": "",
@@ -1472,7 +1472,7 @@
           "scope": {
             "scope": "repo",
             "host": "",
-            "project": "",
+            "group": "",
             "repo": "h1.5d1f0c24.bd885b037a0331780d688d0c4fb6027c1eacaf85c14f6a4fda54174c8d28ab5c"
           },
           "summary": "e1.b982533d.bJqztVS6txeT+n9wWoWgbYAw0ZPs6Wi9o+4BhgXTC/ihlmHCzk30A3mYIXVO1uGUIjDAAHk=",
@@ -1524,7 +1524,7 @@
           "scope": {
             "scope": "repo",
             "host": "",
-            "project": "",
+            "group": "",
             "repo": "h1.b982533d.fbfaf3cea2338d71a27c6cf250281fcb03e2019ac299179d0fb1c16b02392293"
           },
           "summary": "e1.b982533d.rEoa9FfEmK+z3q9joKNVTDRiiVN0cQk9CO2BVkbvwc1516kA8AWt02BZIFwtGAGP8ArlMLE=",

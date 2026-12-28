@@ -1,26 +1,26 @@
-//! The repos documents of this host's projects (designs/projects.md §3, the
-//! host's side): which repos each project has here.
+//! The repos documents of this host's groups (designs/groups.md §3, the
+//! host's side): which repos each group has here.
 //!
-//! - An accepted document's plaintext is kept in `<config>/runtime/project-repos/`,
+//! - An accepted document's plaintext is kept in `<config>/runtime/group-repos/`,
 //!   a private file named by its digest (the entry's `repos_hash`). The
 //!   digest fixes the plaintext, so a kept file is checked against its name
-//!   when it is read and never fetched again; a file no live project names
+//!   when it is read and never fetched again; a file no live group names
 //!   any more is removed.
 //! - A missing one is read from the host's Station by its digest
 //!   ([`StationDocuments`], authenticated as the vault calls are), opened by
 //!   the running cred agent (`K` never leaves it) and accepted by the shared
 //!   core's rule, on a thread of its own, one at a time.
-//! - When that fails the project has no repos here ([`Missing`] says why,
-//!   in runtime.log at most once an hour per project and reason, and in
+//! - When that fails the group has no repos here ([`Missing`] says why,
+//!   in runtime.log at most once an hour per group and reason, and in
 //!   `atem status`), and it is tried again when the committed head moves,
 //!   when the cred agent holds an account key it didn't (unlocked, or the
 //!   key arrived), and every [`RETRY`].
 use super::custody::jobs::AgentSource;
 use crate::memory::cred_keys::{CRED_LOCKED, Coded};
 use atem_client::encoding::Hash32;
+use atem_client::group_repos::{MAX_SEALED_BYTES, ReposDocument, accept};
 use atem_client::membership::Membership;
-use atem_client::project_repos::{MAX_SEALED_BYTES, ReposDocument, accept};
-use atem_client::session_project::ProjectRepos;
+use atem_client::session_group::GroupRepos;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -28,13 +28,13 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 /// The kept documents' directory, under the runtime's state directory.
-pub const DIR: &str = "project-repos";
+pub const DIR: &str = "group-repos";
 /// How often a missing document is tried again.
 pub const RETRY: Duration = Duration::from_secs(600);
-/// How long a project's reason isn't logged again.
+/// How long a group's reason isn't logged again.
 const LOG_EVERY: Duration = Duration::from_secs(3600);
 
-/// Why a project with a `repos_hash` has no repos on this host.
+/// Why a group with a `repos_hash` has no repos on this host.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Missing {
     /// The Station didn't give it, or it couldn't be opened for a reason of
@@ -63,7 +63,7 @@ pub trait DocumentSource: Send + Sync {
     fn sealed(&self, digest: &Hash32) -> Result<String, String>;
 }
 
-/// The host's Station: `GET /api/project-repos/<repos_hash>`.
+/// The host's Station: `GET /api/group-repos/<repos_hash>`.
 #[cfg_attr(test, allow(dead_code))]
 pub struct StationDocuments;
 
@@ -107,7 +107,7 @@ async fn get(
     let mut response = crate::creds::station::wire::http_client()
         .map_err(|e| e.to_string())?
         .get(format!(
-            "{}/api/project-repos/{}?id={}",
+            "{}/api/group-repos/{}?id={}",
             base.trim_end_matches('/'),
             digest.to_hex(),
             urlencoding::encode(client_id)
@@ -131,54 +131,54 @@ async fn get(
     String::from_utf8(body).map_err(|_| "the Station's copy isn't text".into())
 }
 
-/// A document a live project of this host names.
+/// A document a live group of this host names.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Wanted {
-    project_id: String,
+    group_id: String,
     address: String,
     digest: Hash32,
 }
 
-/// The documents host `host_id`'s live projects in `list` name.
+/// The documents host `host_id`'s live groups in `list` name.
 fn wanted(list: &Membership, host_id: &str) -> Vec<Wanted> {
-    list.host_projects(host_id)
+    list.host_groups(host_id)
         .into_iter()
-        .filter_map(|project| {
+        .filter_map(|group| {
             Some(Wanted {
-                project_id: project.id.clone(),
-                address: project.address.clone(),
-                digest: project.repos_hash?,
+                group_id: group.id.clone(),
+                address: group.address.clone(),
+                digest: group.repos_hash?,
             })
         })
         .collect()
 }
 
 /// Those of `wanted` kept in `dir`, each checked against its name.
-fn kept(dir: &Path, wanted: &[Wanted]) -> ProjectRepos {
+fn kept(dir: &Path, wanted: &[Wanted]) -> GroupRepos {
     wanted
         .iter()
         .filter_map(|w| {
             let bytes = super::worker::read_private(&dir.join(w.digest.to_hex())).ok()?;
-            accept(&bytes, &w.digest, &w.project_id).ok()
+            accept(&bytes, &w.digest, &w.group_id).ok()
         })
         .collect()
 }
 
-/// The documents of host `host_id`'s projects in `list` that are kept under
+/// The documents of host `host_id`'s groups in `list` that are kept under
 /// the runtime's state directory `state`, for a command outside the runtime.
-pub fn kept_documents(state: &Path, list: &Membership, host_id: &str) -> ProjectRepos {
+pub fn kept_documents(state: &Path, list: &Membership, host_id: &str) -> GroupRepos {
     kept(&state.join(DIR), &wanted(list, host_id))
 }
 
 type Fetched = Vec<(Wanted, Result<ReposDocument, Missing>)>;
 
 /// The documents this host holds, and those it lacks (the module docs).
-pub struct ProjectDocuments {
+pub struct GroupDocuments {
     dir: PathBuf,
     station: Arc<dyn DocumentSource>,
     agent: Arc<dyn AgentSource>,
-    held: Arc<ProjectRepos>,
-    /// Why each project (by id) whose document isn't held lacks it; none
+    held: Arc<GroupRepos>,
+    /// Why each group (by id) whose document isn't held lacks it; none
     /// for one not tried yet.
     missing: BTreeMap<String, Missing>,
     /// The committed head the documents were last looked at for.
@@ -191,14 +191,14 @@ pub struct ProjectDocuments {
     logged: HashMap<(String, Missing), Instant>,
 }
 
-impl ProjectDocuments {
+impl GroupDocuments {
     /// The documents under the runtime's state directory `state`.
     pub fn new(
         state: &Path,
         station: Arc<dyn DocumentSource>,
         agent: Arc<dyn AgentSource>,
-    ) -> ProjectDocuments {
-        ProjectDocuments {
+    ) -> GroupDocuments {
+        GroupDocuments {
             dir: state.join(DIR),
             station,
             agent,
@@ -213,7 +213,7 @@ impl ProjectDocuments {
     }
 
     /// The accepted documents.
-    pub fn held(&self) -> &Arc<ProjectRepos> {
+    pub fn held(&self) -> &Arc<GroupRepos> {
         &self.held
     }
 
@@ -268,8 +268,8 @@ impl ProjectDocuments {
         let lacking: Vec<Wanted> = wanted
             .into_iter()
             .filter(|w| {
-                list.project(&w.project_id)
-                    .is_some_and(|project| self.held.of(project).is_none())
+                list.group(&w.group_id)
+                    .is_some_and(|group| self.held.of(group).is_none())
             })
             .collect();
         if may_fetch && !lacking.is_empty() && self.job.is_none() && now >= self.due {
@@ -279,30 +279,30 @@ impl ProjectDocuments {
         before != self.held
     }
 
-    /// `atem status`'s `Projects:` line: each project of `list` this host is
+    /// `atem status`'s `Groups:` line: each group of `list` this host is
     /// in by its address, with its repo count, or `no repos` and why.
     pub fn status(&self, list: &Membership, host_id: &str) -> String {
-        let projects: Vec<String> = list
-            .host_projects(host_id)
+        let groups: Vec<String> = list
+            .host_groups(host_id)
             .into_iter()
-            .map(|project| {
-                let repos = match (self.held.of(project), project.repos_hash) {
+            .map(|group| {
+                let repos = match (self.held.of(group), group.repos_hash) {
                     (Some(document), _) => match document.repos().len() {
                         1 => "1 repo".to_string(),
                         n => format!("{n} repos"),
                     },
                     (None, None) => "no repos".to_string(),
-                    (None, Some(_)) => match self.missing.get(&project.id) {
+                    (None, Some(_)) => match self.missing.get(&group.id) {
                         Some(why) => format!("no repos: {why}"),
                         None => "no repos: not fetched: being read".to_string(),
                     },
                 };
-                format!("{} ({repos})", project.address)
+                format!("{} ({repos})", group.address)
             })
             .collect();
-        match projects.is_empty() {
+        match groups.is_empty() {
             true => "none".to_string(),
-            false => projects.join(", "),
+            false => groups.join(", "),
         }
     }
 
@@ -310,11 +310,11 @@ impl ProjectDocuments {
         self.dir.join(digest.to_hex())
     }
 
-    /// Removes the kept files no live project of `list` names.
+    /// Removes the kept files no live group of `list` names.
     fn tidy(&self, list: &Membership) {
         let named: Vec<String> = list
-            .projects()
-            .filter_map(|project| project.repos_hash.map(|digest| digest.to_hex()))
+            .groups()
+            .filter_map(|group| group.repos_hash.map(|digest| digest.to_hex()))
             .collect();
         for entry in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
             if !named.iter().any(|name| entry.file_name() == name.as_str()) {
@@ -332,25 +332,25 @@ impl ProjectDocuments {
                 });
                 if let Err(error) = kept {
                     eprintln!(
-                        "atem runtime: project {}: its repos document can't be kept ({error})",
+                        "atem runtime: group {}: its repos document can't be kept ({error})",
                         wanted.address
                     );
                 }
-                self.missing.remove(&wanted.project_id);
+                self.missing.remove(&wanted.group_id);
                 Arc::make_mut(&mut self.held).insert(document);
             }
             Err(why) => {
                 self.logged
                     .retain(|_, at| now.duration_since(*at) < LOG_EVERY);
-                let line = (wanted.project_id.clone(), why.clone());
+                let line = (wanted.group_id.clone(), why.clone());
                 if let std::collections::hash_map::Entry::Vacant(first) = self.logged.entry(line) {
                     first.insert(now);
                     eprintln!(
-                        "atem runtime: project {} has no repos on this host ({why}); tried again when the device list moves, when the cred agent gets a key and every 10 minutes",
+                        "atem runtime: group {} has no repos on this host ({why}); tried again when the device list moves, when the cred agent gets a key and every 10 minutes",
                         wanted.address
                     );
                 }
-                self.missing.insert(wanted.project_id, why);
+                self.missing.insert(wanted.group_id, why);
             }
         }
     }
@@ -388,16 +388,16 @@ fn fetch(
         .map_err(Missing::NotFetched)?;
     let agent = agent.agent().ok_or(Missing::Locked)?;
     let opened = agent
-        .project_repos(&wanted.project_id, &sealed)
+        .group_repos(&wanted.group_id, &sealed)
         .map_err(|error| match error.downcast_ref::<Coded>() {
             Some(coded) if coded.code == CRED_LOCKED => Missing::Locked,
             Some(coded) => Missing::Refused(coded.code.clone()),
             None => Missing::NotFetched(format!("the cred agent failed: {error:#}")),
         })?;
-    accept(&opened, &wanted.digest, &wanted.project_id)
+    accept(&opened, &wanted.digest, &wanted.group_id)
         .map_err(|refusal| Missing::Refused(refusal.code().to_string()))
 }
 
 #[cfg(test)]
-#[path = "project_documents_tests.rs"]
+#[path = "group_documents_tests.rs"]
 pub(in crate::runtime) mod tests;

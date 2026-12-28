@@ -32,7 +32,7 @@ content. Two kinds of data, one foundation:
 | Data | Key | Who writes |
 |---|---|---|
 | Memory, skills, vault notes | account key `K` | any verified atem, and a manager's app |
-| Credentials (`atem cred`) | one key per scope: `global`, a host, a project, a repo | any current manager's Astation app, with the owner's confirmation |
+| Credentials (`atem cred`) | one key per scope: `global`, a host, a group, a repo | any current manager's Astation app, with the owner's confirmation |
 
 Both share the same trust root (Astation), device verification, sealed
 device key, unlock policy and recovery kit, described once below.
@@ -86,7 +86,7 @@ fields. The threat model below has the details.
 | Performance | A requirement with budgets, set from measurements; a change that breaks one doesn't ship. See "Performance". |
 | Credentials encryption | Always on. |
 | Offline credential reads | Grants per device. A device decrypts on its own while Astation is offline; a read still needs the Station, which serves the statements and rows. |
-| Credential grant granularity | Per scope: `global`, a host, a project or a repo (`credentials.md` "Scopes and keys"). |
+| Credential grant granularity | Per scope: `global`, a host, a group or a repo (`credentials.md` "Scopes and keys"). |
 | Who writes credentials | A manager's Astation app, with the owner's confirmation (credentials.md says which writes need none). Any current manager by the device list signs, whose P-256 `auth_key` holds `manage` at the host's committed head. |
 | Who writes memory | Any verified device. **Not implemented:** a signature by that device on every write. |
 | Signing key | Secure Enclave P-256 (or the platform keystore on phones). Each signature needs the owner's confirmation in Astation (Touch ID or Face ID, with the device password as fallback). Astation enforces it; the Secure Enclave key is bound to the device and can't be exported, but has no biometric flag of its own (adding the flag would mean new keys on every manager and a device-list change for each). |
@@ -110,7 +110,7 @@ holding `K` never opens a credential.
 | Key | Type | Purpose | Held by |
 |---|---|---|---|
 | Account key `K` | 256-bit random, short id `kid` | Root of memory, skills and vault encryption: the AEAD key of `e1.` fields and the HMAC key of `h1.` hashes (directly, see below) | Astation Keychain; every verified device, sealed |
-| Scope key | 256-bit random, one per credential scope, short id `kid` (8 lowercase hex) | Encrypts the rows of one scope: `global`, a host, a project or a repo | The custodian manager's keystore; granted devices, sealed |
+| Scope key | 256-bit random, one per credential scope, short id `kid` (8 lowercase hex) | Encrypts the rows of one scope: `global`, a host, a group or a repo | The custodian manager's keystore; granted devices, sealed |
 | Index key | 256-bit random, short id `index_kid` (8 lowercase hex) | HMACs credential names and scopes, so the relay can look up rows without learning names | The custodian manager's keystore; every verified device, sealed |
 | Signing key | P-256, Secure Enclave: a manager's device-list `auth_key` | Signs the device certificate (with its generation, `sign_gen`), `K`'s states and grants, unlock grants and every credential statement. All but the certificate name their `signer` and are verified with that manager's device-list `auth_key`, which must hold `manage` at the host's committed head | Astation only; atems pin the public half |
 | Astation encryption key | X25519 | Covered by the safety code. The manager's device-list `enc_key` is the same key: custody copies, reports and push hints are sealed to it as the committed list gives it, never to the ceremony's copy | Astation Keychain, sealed by the Secure Enclave |
@@ -188,7 +188,7 @@ flowchart TB
 about another's. Astation keeps the table `scope → (scope key, kid)` in
 its Keychain. The relay knows a scope only as its `scope_hmac`:
 `HMAC(I_scope, enc("global"))`, `enc("host", host_id)`,
-`enc("project", project_id)` or `enc("repo", repo_key)` under the same key
+`enc("group", group_id)` or `enc("repo", repo_key)` under the same key
 (credentials.md "Scopes and keys"; "Credentials formats (build step 5)").
 
 **Why the signatures.** A scope key keeps a value secret; it doesn't prove
@@ -230,11 +230,11 @@ one included (the test `every_domain_string_is_distinct` in
 | `atem-device-verified-v1` | signing key | account, sign_gen, device_id, device_pub, device_sign_pub, unlock_auth_pub, transcript, epoch | Certifies a device after the safety code. `transcript` binds it to one ceremony (see "Verification"). `sign_gen` is recorded and `epoch` read; neither is compared with anything. |
 | `atem-grant-v2` | a current manager's `auth_key` | account, signer, device_id, device_pub, kid, SHA-256(sealed key) | Proves a manager, not the relay, sealed `K` of a kid the newest `k_backup` lists to this host's device key (HPKE info `atem-grant-info-v2`). |
 | `atem-cred-grant-v1` | a current manager's `auth_key` | account, signer, type (`index` / `scope`), device_id, device_pub, kid, scope_hmac, dir_counter (at least 1), SHA-256(sealed key) | Proves a manager, not the relay, sealed a credential key to this device, and raises the device's directory floor (`dir_counter`). |
-| `atem-scope-directory-v1` | a current manager's `auth_key` | account, signer, counter, index_kid, [(scope_hmac, manifest counter, manifest_hash, current scope kid)] | Every credential scope that exists, each pinned to exactly one manifest (its counter, the SHA-256 of its statement and its kid), so a missing project scope can't be faked and no other manifest passes for the pinned one. |
+| `atem-scope-directory-v1` | a current manager's `auth_key` | account, signer, counter, index_kid, [(scope_hmac, manifest counter, manifest_hash, current scope kid)] | Every credential scope that exists, each pinned to exactly one manifest (its counter, the SHA-256 of its statement and its kid), so a missing group scope can't be faked and no other manifest passes for the pinned one. |
 | `atem-cred-row-v1` | a current manager's `auth_key` | account, signer, scope_hmac, kid, name_hmac, version, ct_hash (SHA-256 of the value's `c1.` text), name_ct_hash (SHA-256 of the display name's `c1.` text) | One credential version. |
 | `atem-cred-manifest-v1` | a current manager's `auth_key` | account, signer, scope_hmac, kid, counter, [(name_hmac, version, ct_hash)] | Every credential in a scope; the counter never restarts for a `scope_hmac` (across `kid` rotations, and after the scope is removed and made again), and the directory pins the manifest by counter, hash and kid. |
 | `atem-revoked-v1` | signing key | account, sign_gen, epoch, [device_id] | **Not implemented** (build step 3). Devices whose writes are rejected and whose grants are void. |
-| `atem-mem-write-v1` | device signing key | account, device_id, record id, kind, scope, project_hmac, version or entry number, validity (valid_at, invalid_at, superseded_by), SHA-256(each encrypted field) | **Not implemented** (build step 3). One memory, skill or vault write, including invalidations. |
+| `atem-mem-write-v1` | device signing key | account, device_id, record id, kind, scope, repo_hmac, version or entry number, validity (valid_at, invalid_at, superseded_by), SHA-256(each encrypted field) | **Not implemented** (build step 3). One memory, skill or vault write, including invalidations. |
 | `atem-unlock-request-v1` | unlock-auth key | account, device_id, boot_id, ticket (always empty), e_pub, nonce, time (Unix seconds), storage_kid | Asks the host's unlock custodians to release this device's storage key, sealed to the single-use `e_pub`. |
 | `atem-custody` (an r9 signed object, label `atem-custody-v1`) | the host's `host_channel_key` (its `add_host`'s `host_key`) | account_id, genesis_hash, host_id, host_trust_gen, unlock_auth_pub, custodian {device_id, enc_kid}, epoch, storage_kid, prev_storage_kid, key_check, created_at, signed_at_head, sealed_hash | A copy of the host's new storage key for one custodian, sealed to its `enc_key`, kept by the Station ("Unlock custody (#234)"). |
 | `atem-unlock-grant-v2` | a custodian's `auth_key` (P-256, `manage` at the host's committed head) | account, signer, device_id, storage_kid, SHA-256(request statement bytes), SHA-256(sealed storage key) | A custodian's answer to exactly one unlock request. |
@@ -262,9 +262,9 @@ for two key sets that produce the same short code: it gets one guess with a
 5. **Both sides confirm.** `atem pair` prints the code and asks
    `Does the code on your Astation device match? Type y or n:`. Astation's dialog shows the same code and the
    device name; you confirm with Touch ID. Either side answering no aborts
-   and discards everything. (Which credential projects a host gets is
-   ticked afterwards, in the custodian's Devices sheet, and its grants come
-   from the Station.)
+   and discards everything. (Which groups the host is in is chosen
+   afterwards, in Astation › Agents, and its credential grants come from
+   the Station.)
 6. Until both confirmations are in, atem's pins are **pending** and it
    fails closed: no grant is used and nothing syncs. They become final when
    atem has answered `y` **and** received an `atem-device-verified-v1`
@@ -375,9 +375,9 @@ forgets the grant, and one kid never names two keys: `key_conflict`) and
 `MigrationReport` (kept for the counting `enabling` state). `Crypt` seals and
 hashes only under the current kid while it may seal and opens only what
 `KeyStatus::may_open` allows, else refuses with why (`no key yet`, `missing
-key`, `waiting for state`, `key retired`) and the write queues. `ProjectRepos`
-(a project's id and its `e1.` text) opens a project's repos document under the
-same rule and returns the plaintext ([projects.md](projects.md) §3). A pending
+key`, `waiting for state`, `key retired`) and the write queues. `GroupRepos`
+(a group's id and its `e1.` text) opens a group's repos document under the
+same rule and returns the plaintext ([groups.md](groups.md) §3). A pending
 item, or a key put while the agent is locked, waits (at most 8, 24 h): the
 next unlock or committed head judges it again.
 
@@ -485,7 +485,7 @@ macOS login keychain is locked in SSH sessions, and most atems run over SSH.
   that had already answered at least once (the build check's `status` counts)
   drops after a request was written but before any byte of its reply, only a
   request that leaves the agent as it was (`Status`, `PublicKeys`, `Crypt`,
-  `KeyStatus`, `KeyReconcile`, `ProjectRepos`, `CredHmacs`, `CredOpen`,
+  `KeyStatus`, `KeyReconcile`, `GroupRepos`, `CredHmacs`, `CredOpen`,
   `CredToken`, `CredKey`, `CustodyStatus`: `resendable` in `agent_socket.rs`)
   is sent once more on a new connection, at most once; for every other
   request, and for any request on a connection that never answered, the
@@ -1516,7 +1516,7 @@ The cred agent's requests for it (`src/memory/custody_grant.rs`;
   (another session, or everyone, which drops every `E`), and moves no file.
 - **`session_ended{session}`** drops one session; the keys go with the last
   one served. **`cred_forget`** drops every credential key the agent opened
-  (this host left a project); a read opens them again from the grants it
+  (this host left a group); a read opens them again from the grants it
   brings.
 - **The refusals** are coded: the grant's own by the core's codes
   (`malformed` … `open_failed`, which a carrier answers `refused`;
@@ -3287,14 +3287,14 @@ different values. They are their own feature: `atem vault` stays the
 shared notepad for agents (see [[vault]]) and gets no credential commands.
 Memory and skills only *name* a credential (see [[atem-memory]]).
 
-### Projects and isolation
+### Groups and isolation
 
 A repo is its normalized git `origin` URL, the same key Atem
 Memory uses (`src/memory/repo.rs`): `git@github.com:Agora-Build/DialF.git`
 and `https://github.com/agora-build/dialf` are both
-`github.com/agora-build/dialf`. A project is one of the device list's
-(`projects.md`). A repo with no remote, or one that no live project of this
-host holds, has no repo scope and no project.
+`github.com/agora-build/dialf`. A group is one of the device list's
+(`groups.md`). A repo with no remote, or one that no live group of this
+host holds, has no repo scope and no group.
 
 Isolation between scopes is cryptographic: a device can decrypt only the
 scopes whose keys were sealed to it. The relay also refuses to serve rows
@@ -3303,7 +3303,7 @@ for scopes the device has no grant for, but nothing depends on that.
 **The current directory is not a security boundary.** `atem cred get`
 picks DialF's scopes because the current folder is in DialF's repo. On one
 device, any process running as your user can read every scope that device was
-granted. To keep two projects apart, give them separate devices: another
+granted. To keep two groups apart, give them separate devices: another
 box, VM or OS user. Each OS user has its own device keys.
 
 ### Names and values
@@ -3336,7 +3336,7 @@ sequenceDiagram
   Note over R: never sees the value, the scope key, or the names
 ```
 
-The scopes (global, a host, a project, a repo), what a row holds (a named
+The scopes (global, a host, a group, a repo), what a row holds (a named
 value, a connection, the list of names) and which commits need no
 confirmation are `credentials.md`'s ("Scopes and keys", "The two kinds",
 "The list of names"). The shared core builds a whole commit from the
@@ -3673,18 +3673,18 @@ text above leaves a case open):
   paired, a command asks the runtime (`caller`, a request of its local
   protocol; one that is restarting is waited for, one that isn't running is
   started) for the session it is in, by its verified process ancestry: the
-  answer is that session's id, repo and project (or why those two can't be
+  answer is that session's id, repo and group (or why those two can't be
   told yet), or that it is in none. A runtime that can't be asked is exit 1:
   no answer never means no session. In a session, those are the scopes, and
-  `--repo`, `--project` and `--global` are refused (exit 1). Outside one,
+  `--repo`, `--group` and `--global` are refused (exit 1). Outside one,
   the repo is the current folder's
   (`atem_client::repo::repo_key_of_remote`'s canonical key) or `--repo`'s,
-  and the project is judged from it by the sessions' own rule
-  (`projects.md`) on the device list and the repos documents the runtime
-  keeps, or is `--project`'s, which this host must be in (else exit 3).
-- **A place that can't be told.** By the one rule for a session's project
-  (`Projects::untold`): a live project of this host names a repos document
-  this host doesn't hold yet, and no project is known to hold the repo, or
+  and the group is judged from it by the sessions' own rule
+  (`groups.md`) on the device list and the repos documents the runtime
+  keeps, or is `--group`'s, which this host must be in (else exit 3).
+- **A place that can't be told.** By the one rule for a session's group
+  (`Groups::untold`): a live group of this host names a repos document
+  this host doesn't hold yet, and no group is known to hold the repo, or
   that one is what the session's launch named. A lookup there is refused
   (exit 1, the launch mode's `cred_unavailable`): a scope is never guessed or
   passed over. A locked host may not be able to read the document, so `atem
@@ -3928,11 +3928,11 @@ atem, read-only (needs a pairing: `auth::require_pairing`). `atem status`
 shows the lock state, since when and why. **Not implemented:** `atem cred add`.
 
 ```
-atem cred get <name> [--repo <remote>] [--project <address>] [--global]
+atem cred get <name> [--repo <remote>] [--group <address>] [--global]
                       # value only → stdout (an Agora connection: its App ID)
 atem cred run <name>… [--env-file <file>] -- <command>
                       # the command with them in its environment (credentials.md "`atem cred run`")
-atem cred list [<name or service>] [--repo <remote>] [--project <address>] [--global]
+atem cred list [<name or service>] [--repo <remote>] [--group <address>] [--global]
                       # name, service, where, usable here, description; never values
 atem cred default <service>[:<name>] [--clear]
                       # what a service alone means, here; the service alone shows it
@@ -3950,7 +3950,7 @@ when stdout is a terminal, so `atem cred get NAME > file` and a pipe get
 its very bytes (a PEM key's own final newline included).
 
 A usage error also exits 2: clap's own (an unknown flag, a missing name,
-`--project` with `--global`), told apart from "not in the list" by its
+`--group` with `--global`), told apart from "not in the list" by its
 stderr, which starts with `error:` and shows the usage, where "not in the
 list" says `atem cred: No such credential: <name>`. A usage error atem
 finds itself (a `--repo` that is no remote, a flag inside a session) exits
@@ -3972,7 +3972,7 @@ the same case ("The `credentials` launch mode"):
 | 0 | Found; the value is on stdout | (the launch goes on) |
 | 1 | Anything else, no value printed, and never a fallback: the Station unreachable or refusing; a granted scope's manifest, or a listed name's row, that doesn't come; a running cred agent that doesn't answer or is from an older build; a signer absent from this host's committed device list; a service with several credentials and no default; a connection asked for a value it doesn't have; a runtime that can't be asked, or a place that can't be told yet (Atem's reading: #236 lists 0 and 2–6, which leave these out) | `cred_unavailable` |
 | 2 | Not in the list of names | `no_key`: no scope holds a key |
-| 3 | `Denied`: the owner denied the caller's session it (credentials.md "Requests"). In the list, but in none of the caller's scopes; `--project` names one this host isn't in; a scope the order reaches is in the directory, and this read's grants hold no grant for it at the kid the directory pins (an older kid's grant included); or no index grant for the directory's `index_kid` | `cred_no_grant` |
+| 3 | `Denied`: the owner denied the caller's session it (credentials.md "Requests"). In the list, but in none of the caller's scopes; `--group` names one this host isn't in; a scope the order reaches is in the directory, and this read's grants hold no grant for it at the kid the directory pins (an older kid's grant included); or no index grant for the directory's `index_kid` | `cred_no_grant` |
 | 4 | The cred agent is locked, open for other sessions only, or not running, and the unlock was denied, timed out, or not asked (a script) | `cred_locked` (refused at once, no unlock asked). Kept apart from exit 1: a locked or absent agent is 4, a running agent that fails to answer is 1 |
 | 5 | Not paired, the device isn't verified, no device list is pinned (`atem pair` pins one), or the pinned list is held, frozen or faulted (named in the detail) | `cred_unavailable` |
 | 6 | Integrity failure, no value printed: a malformed statement, a bad signature, a signer removed, demoted, a service or not P-256, a directory below the floor or other bytes at it, a manifest that isn't its pin (counter, hash, kid), a row that isn't its manifest entry, a `ct_hash` that isn't the text's, a value that doesn't open | `cred_integrity` |
@@ -3980,7 +3980,8 @@ the same case ("The `credentials` launch mode"):
 Astation:
 - **Credentials tab:** add, update and delete per scope, each
   behind Touch ID.
-- **Devices tab:** verify by safety code, tick projects, revoke.
+- **Devices tab:** verify by safety code, revoke.
+- **Agents:** which groups a host is in.
 - **Fetch log** for each credential: which device fetched which version.
 
 Memory names a credential like this: "DialF's OpenAI key is cred `openai`
@@ -4010,7 +4011,7 @@ key?", defaulting to No. The agent-to-proxy hop is plain HTTP on loopback by
 necessity; it carries only the session token, never the credential.)
 
 **Where it looks.** The session's own scopes, in the order of
-`credentials.md` "Lookup": its workspace's repo, its project, this host,
+`credentials.md` "Lookup": its workspace's repo, its group, this host,
 then `global` (`HostBridge::credential_place`), judged at the launch and
 again at each refresh. While they can't be told ("The host's read
 path"), a launch is refused `cred_unavailable`, and a refresh answers it.
@@ -4228,7 +4229,7 @@ constant time.
   place of the loopback port.
 
 **Codex.** A Codex agent gets the account's **OpenAI key** the same way (#236
-7903606597), under the same project, scope, refresh, lock and refusal rules:
+7903606597), under the same scope, refresh, lock and refusal rules:
 - **The credential kind.** `OPENAI_API_KEY`, sent upstream as `Authorization:
   Bearer <key>`; the scope's base URL is `OPENAI_BASE_URL`, under
   `ANTHROPIC_BASE_URL`'s rules, else `https://api.openai.com/v1`. A base URL
@@ -4461,12 +4462,12 @@ Android):** a floor per host and a release log ("Unlock custody (#234)").
 **Encoding.** Every hashed, signed, HMAC'd or associated-data input is
 encoded as `enc(field, field, …)`: each field as a 4-byte big-endian length
 followed by its bytes, starting with the label. This prevents field
-boundaries from shifting (project `…/a/b` + name `cd` can't collide with
-project `…/a/bc` + name `d`).
+boundaries from shifting (repo `…/a/b` + name `cd` can't collide with
+repo `…/a/bc` + name `d`).
 
 | Use | Format | Bound to |
 |---|---|---|
-| Memory / skill / vault field | `e1.<kid>.<base64(nonce ‖ ciphertext)>`, XChaCha20-Poly1305 under `K` | `"<record id>\n<field>"`; not implemented (build step 3): `enc("atem-mem-field-v1", record id, field, scope, project_hmac, version or entry number)` |
+| Memory / skill / vault field | `e1.<kid>.<base64(nonce ‖ ciphertext)>`, XChaCha20-Poly1305 under `K` | `"<record id>\n<field>"`; not implemented (build step 3): `enc("atem-mem-field-v1", record id, field, scope, repo_hmac, version or entry number)` |
 | Memory write signature (not implemented) | Ed25519, device signing key | `atem-mem-write-v1` |
 | Credential value | `c1.<kid>.<base64(nonce ‖ ciphertext)>`, XChaCha20-Poly1305 under the scope key | `enc("atem-cred-v1", account, scope_hmac, kid, name_hmac, u64(version))` |
 | Credential display name | same, under the scope key | `enc("atem-cred-name-v1", account, scope_hmac, kid, name_hmac, u64(version))` |
@@ -4476,7 +4477,7 @@ project `…/a/bc` + name `d`).
 | Unlock reply from a custodian | same HPKE to the request's `e_pub`, empty AAD | `info = enc("atem-unlock-info-v1", account, device_id, storage_kid, SHA-256(request statement bytes))`; the signed `atem-unlock-grant-v2` names its `signer` and carries SHA-256(enc(encapped_key, ciphertext)) |
 | `device_keys.sealed` | JSON `{version: 1, device_id, storage_kid, nonce, ciphertext}`; XChaCha20-Poly1305 under the 32-byte storage key; plaintext is the device key, the device signing key and `account_keys`, per account the current kid and key and the previous keys; the payload `version` is 2 when `account_keys` is present, else 1 (the unlock-auth key lives in its own 0600 file `unlock_auth_key`) | AAD `enc("atem-device-keys-v1", device_id, storage_kid)` |
 | Credential names | `HMAC-SHA256(I_name, enc(scope_hmac, ascii_lowercase(reference)))`, 32 raw bytes | — |
-| Credential scopes | `HMAC-SHA256(I_scope, x)` with `x` one of `enc("global")`, `enc("host", host_id)`, `enc("project", project_id)`, `enc("repo", repo_key)` (credentials.md "Scopes and keys"); 32 raw bytes | — |
+| Credential scopes | `HMAC-SHA256(I_scope, x)` with `x` one of `enc("global")`, `enc("host", host_id)`, `enc("group", group_id)`, `enc("repo", repo_key)` (credentials.md "Scopes and keys"); 32 raw bytes | — |
 | Repos of memory, skill and vault rows | `h1.<kid>.<hex HMAC-SHA256(K, repo_key)>` | — |
 | Astation signatures | P-256 ECDSA (Secure Enclave), SHA-256, carried as fixed 64-byte `r ‖ s`; CryptoKit may give a high S, so Astation normalizes to low S (`s = n − s` when `s > n/2`); atem rejects high S | the statement's encoding |
 | Device, unlock-auth and recovery signatures | Ed25519, 64 bytes | the statement's encoding |
@@ -4511,10 +4512,10 @@ all use it, so Swift and Rust can't drift. Vectors: "Test vectors (build step
   reference is a named value's name, a connection's `Service:name` or the
   list of names' `atem.names` (`credentials.md` "The two kinds").
 - A scope's id (`credentials.md` "Scopes and keys"): none for `global`; a
-  host's device-list `host_id`; a project's id, a lowercase UUID v4; a
+  host's device-list `host_id`; a group's id, a lowercase UUID v4; a
   repo's key.
 - Repo key: the canonical key `atem_client::repo::repo_key_of_remote` makes of
-  a remote (`github.com/agora-build/dialf`; `is_repo_key`, projects.md §3),
+  a remote (`github.com/agora-build/dialf`; `is_repo_key`, groups.md §3),
   never empty, and only that: a `scope_hmac` is never computed over a remote
   as typed or its original-case label (`github.com/Agora-Build/DialF`), which
   the vectors' `remotes` cases show give another hmac. Managers normalize with
@@ -4546,7 +4547,7 @@ An empty salt is 32 zero bytes (RFC 5869), as for the migration proof key.
 ```
 scope_hmac (global)    = HMAC-SHA256(I_scope, enc("global"))
 scope_hmac (a host)    = HMAC-SHA256(I_scope, enc("host", host_id))
-scope_hmac (a project) = HMAC-SHA256(I_scope, enc("project", project_id))
+scope_hmac (a group)   = HMAC-SHA256(I_scope, enc("group", group_id))
 scope_hmac (a repo)    = HMAC-SHA256(I_scope, enc("repo", repo_key))
 name_hmac              = HMAC-SHA256(I_name,  enc(scope_hmac, ascii_lowercase(reference)))
 ```
@@ -4751,7 +4752,7 @@ for Astation's confirmation, #236):
   typed, an empty one, a `local:` one, one holding `@`, `:`, `?` or `#`)
   gets no `scope_hmac` (`malformed`):
   a manager can't make one and a reader computes none. The same holds for
-  a host id outside the id rule and a project id that isn't a lowercase
+  a host id outside the id rule and a group id that isn't a lowercase
   UUID v4.
 - A manifest above the pin with no directory fetched again is the
   manifest that isn't its pin (`mismatch`, exit 6), as one still above the
@@ -4828,7 +4829,7 @@ not typed):
   space`, `café`, `a/b`, a newline);
 - credentials.md's shapes, each with what a reader refuses and why:
   `scopes` (21 that are no scope, and the lookup order in six cases, with
-  and without a repo and a project), `references` (named values,
+  and without a repo and a group), `references` (named values,
   connections and the list of names: 14 that read, 17 that don't, the
   spellings that share a `name_hmac` and two that don't), `sealed_values`
   (the sealed JSON of a named value and of a connection: 12 that read, 4

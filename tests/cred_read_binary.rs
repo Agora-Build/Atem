@@ -3,7 +3,7 @@
 //! (designs/credentials.md "Lookup", "What an agent may do", "Requests";
 //! e2e-encryption.md "Reading"): a temp profile paired and verified as
 //! the vectors' device `dev-1`, a device list pinned (the vectors', or one
-//! with a project that holds the repo of a checkout), a real `atem
+//! with a group that holds the repo of a checkout), a real `atem
 //! cred-agent` unlocked with `dev-1`'s keys, a real `atem runtime`, which
 //! says whether a command is in a session, and the Station's answers (made
 //! with the shared core's own writer) served over HTTP by a fake Station
@@ -27,24 +27,24 @@ use support::cred_station::scenario::{
     self, Books, entry, for_sessions, put_connection, put_names, put_value,
 };
 use support::cred_station::{
-    self as cs, Ran, kept_floor, openai_doc, project_host, ready_host, run, run_http,
-    run_over_http, start_agent, start_runtime, write_list, write_trust,
+    self as cs, Ran, group_host, kept_floor, openai_doc, ready_host, run, run_http, run_over_http,
+    start_agent, start_runtime, write_list, write_trust,
 };
 
-/// The apps' Agora app ids: the repo's project's, and everyone's.
+/// The apps' Agora app ids: the repo's group's, and everyone's.
 const APP_ID: &str = "0123456789abcdef0123456789abcdef";
 const OTHER_APP_ID: &str = "fedcba9876543210fedcba9876543210";
 
-/// What `books` of a [`project_host`] hold: `KEY` in the repo, in this
+/// What `books` of a [`group_host`] hold: `KEY` in the repo, in this
 /// host's scope and in `global`; `ONLY_HERE` for this host; the connections
-/// `Agora:dev` (the project's) and `Agora:prod` and `Slack:bot` (every
+/// `Agora:dev` (the group's) and `Agora:prod` and `Slack:bot` (every
 /// host's), with every host's Agora default `Agora:prod`; and `ELSEWHERE`
-/// on another host. `(repo, project, host)`'s scopes.
+/// on another host. `(repo, group, host)`'s scopes.
 fn write_books(books: &mut Books) -> (Scope, Scope, Scope) {
     let global = Scope::Global;
     let repo = Scope::repo("github.com/agora-build/dialf").unwrap();
-    let project = support::r9log::project_id(cs::PROJECT);
-    let project = Scope::project(&project).unwrap();
+    let group = support::r9log::group_id(cs::GROUP);
+    let group = Scope::group(&group).unwrap();
     let host = Scope::host("dev-1").unwrap();
     let other = Scope::host("dev-2").unwrap();
     let app_id = [("app_id", APP_ID)];
@@ -55,7 +55,7 @@ fn write_books(books: &mut Books) -> (Scope, Scope, Scope) {
         put_value(&global, "KEY", "sk-global"),
         put_value(&host, "ONLY_HERE", "sk-here"),
         put_value(&other, "ELSEWHERE", "sk-elsewhere"),
-        put_connection(&project, "Agora:dev", &app_id, &secret),
+        put_connection(&group, "Agora:dev", &app_id, &secret),
         put_connection(&global, "Agora:prod", &[("app_id", OTHER_APP_ID)], &[]),
         put_connection(&global, "Slack:bot", &[], &[("token", "xoxb-1")]),
         put_names(
@@ -65,14 +65,14 @@ fn write_books(books: &mut Books) -> (Scope, Scope, Scope) {
                 entry("KEY", None, "", &[&global]),
                 entry("ONLY_HERE", None, "", &[&host]),
                 entry("ELSEWHERE", None, "", &[&other]),
-                entry("Agora:dev", None, "For tests", &[&project]),
+                entry("Agora:dev", None, "For tests", &[&group]),
                 entry("Agora:prod", None, "", &[&global]),
                 entry("Slack:bot", None, "", &[&global]),
             ],
             &[("Agora", "Agora:prod", None)],
         ),
     ]);
-    (repo, project, host)
+    (repo, group, host)
 }
 
 /// What a command gave: its exit code, and its stdout (on exit 0) or its
@@ -88,28 +88,28 @@ fn said(ran: &Ran) -> (i32, &str) {
 }
 
 /// `atem cred get` over HTTP, in every build: in a checkout, the repo's
-/// value before this host's and every host's, and its project's connection;
-/// outside it, or with `--repo`, `--project` or `--global`, by those scopes;
+/// value before this host's and every host's, and its group's connection;
+/// outside it, or with `--repo`, `--group` or `--global`, by those scopes;
 /// only the value on stdout, and for a connection only an Agora app id. Exit
 /// 2 for what the list doesn't have, 3 for what is only elsewhere.
 #[test]
 fn a_lookup_through_the_binary() {
     let sandbox = Sandbox::new();
-    let (_host, mut books) = project_host(&sandbox, true);
+    let (_host, mut books) = group_host(&sandbox, true);
     write_books(&mut books);
     let doc = books.doc();
     let (home, checkout) = (sandbox.home.clone(), sandbox.home.join(cs::CHECKOUT));
     let repo = "https://github.com/Agora-Build/DialF";
-    let project = "--project=DIALF";
+    let group = "--group=DIALF";
     for (cwd, args, out) in [
         (&checkout, &["key"][..], "sk-repo"),
         (&home, &["KEY"], "sk-host"),
         (&home, &["KEY", "--repo", repo], "sk-repo"),
-        (&home, &["KEY", project], "sk-host"),
+        (&home, &["KEY", group], "sk-host"),
         (&checkout, &["KEY", "--global"], "sk-global"),
         (&checkout, &["ONLY_HERE"], "sk-here"),
         (&checkout, &["Agora:dev"], APP_ID),
-        (&home, &["agora:DEV", project], APP_ID),
+        (&home, &["agora:DEV", group], APP_ID),
         (&checkout, &["Agora"], OTHER_APP_ID),
     ] {
         let args = [&["cred", "get"], args].concat();
@@ -120,7 +120,7 @@ fn a_lookup_through_the_binary() {
         let rows = fetched.iter().filter(|f| f.starts_with("row "));
         assert_eq!(rows.count(), 2, "{args:?} {fetched:?}");
     }
-    let nowhere = ["--project", "nowhere"];
+    let nowhere = ["--group", "nowhere"];
     for (cwd, args, code, err) in [
         (&home, &["NOWHERE"][..], 2, "No such credential: NOWHERE"),
         (&home, &["has space"], 2, "No such credential: has space"),
@@ -134,7 +134,7 @@ fn a_lookup_through_the_binary() {
             &home,
             &["Agora:dev"],
             3,
-            "No access here: Agora:dev is for project dialf",
+            "No access here: Agora:dev is for group dialf",
         ),
         (
             &checkout,
@@ -146,7 +146,7 @@ fn a_lookup_through_the_binary() {
             &home,
             &["KEY", nowhere[0], nowhere[1]],
             3,
-            "No access here: this host is in no project nowhere",
+            "No access here: this host is in no group nowhere",
         ),
         (
             &home,
@@ -168,14 +168,14 @@ fn a_lookup_through_the_binary() {
 
 /// `atem cred list` and `atem cred default` over HTTP, in every build: the
 /// names, never a value, no row read but the list's; a default set for the
-/// project in its checkout and for this host outside it, used by `get`,
+/// group in its checkout and for this host outside it, used by `get`,
 /// cleared; and the list as last read, with a line on stderr, while the
 /// Station can't be reached and while the host is locked, where `get` reads
 /// nothing. `atem unpair` removes both files.
 #[test]
 fn a_listing_and_the_defaults_through_the_binary() {
     let sandbox = Sandbox::new();
-    let (_host, mut books) = project_host(&sandbox, true);
+    let (_host, mut books) = group_host(&sandbox, true);
     write_books(&mut books);
     let doc = books.doc();
     let (home, checkout) = (sandbox.home.clone(), sandbox.home.join(cs::CHECKOUT));
@@ -184,15 +184,15 @@ fn a_listing_and_the_defaults_through_the_binary() {
         run_over_http(&sandbox, &args, cwd, &doc)
     };
     let all = "\
-NAME        SERVICE  WHERE          HERE  DESCRIPTION
-KEY         -        this repo      yes
-KEY         -        this host      yes
-KEY         -        every host     yes
-ONLY_HERE   -        this host      yes
-ELSEWHERE   -        host dev-2     no
-Agora:dev   Agora    project dialf  yes   For tests
-Agora:prod  Agora    every host     yes
-Slack:bot   Slack    every host     yes
+NAME        SERVICE  WHERE        HERE  DESCRIPTION
+KEY         -        this repo    yes
+KEY         -        this host    yes
+KEY         -        every host   yes
+ONLY_HERE   -        this host    yes
+ELSEWHERE   -        host dev-2   no
+Agora:dev   Agora    group dialf  yes   For tests
+Agora:prod  Agora    every host   yes
+Slack:bot   Slack    every host   yes
 Default for Agora: Agora:prod (every host, set in Astation)
 ";
     let (ran, fetched) = cred(&["list"], &checkout);
@@ -204,7 +204,7 @@ Default for Agora: Agora:prod (every host, set in Astation)
     let (ran, _) = cred(&["list", "Stripe"], &home);
     assert_eq!(said(&ran), (2, "atem cred: No such credential: Stripe\n"));
 
-    let get = |cwd: &std::path::Path| cred(&["get", "Agora", "--project=dialf"], cwd).0.stdout;
+    let get = |cwd: &std::path::Path| cred(&["get", "Agora", "--group=dialf"], cwd).0.stdout;
     let default = |args: &[&str], cwd: &std::path::Path| {
         let (ran, _) = cred(&[&["default"], args].concat(), cwd);
         assert_eq!((ran.code, ran.stderr.as_str()), (0, ""), "{ran:?}");
@@ -213,11 +213,11 @@ Default for Agora: Agora:prod (every host, set in Astation)
     assert_eq!(get(&checkout), OTHER_APP_ID);
     assert_eq!(
         default(&["agora:dev"], &checkout),
-        "Agora now means Agora:dev for project dialf on this host\n"
+        "Agora now means Agora:dev for group dialf on this host\n"
     );
     assert_eq!(get(&checkout), APP_ID);
     let shown = default(&["Agora"], &checkout);
-    let last = "Default: Agora:dev (set for this project on this host)";
+    let last = "Default: Agora:dev (set for this group on this host)";
     assert_eq!(shown.lines().last(), Some(last));
     assert_eq!(
         default(&["Agora:prod"], &home),
@@ -226,7 +226,7 @@ Default for Agora: Agora:prod (every host, set in Astation)
 
     // Locked: what was last read, said; nothing else is read.
     let own = "\
-Default for Agora: Agora:dev (project dialf on this host)
+Default for Agora: Agora:dev (group dialf on this host)
 Default for Agora: Agora:prod (this host)
 Default for Agora: Agora:prod (every host, set in Astation)
 ";
@@ -265,7 +265,7 @@ Default for Agora: Agora:prod (every host, set in Astation)
     // A default is set and cleared from the kept list too.
     assert_eq!(
         default(&["Agora", "--clear"], &checkout),
-        "Agora no longer means Agora:dev for project dialf on this host\n"
+        "Agora no longer means Agora:dev for group dialf on this host\n"
     );
     assert!(paths.cred_names.exists() && paths.cred_defaults.exists());
     let (_, _, unpaired) = sandbox.atem(&["unpair", "--yes"]);
@@ -347,7 +347,7 @@ fn ok(stdout: &str) -> (i32, String, String) {
 )]
 fn inside_a_session_the_runtime_says_the_scopes() {
     let sandbox = Sandbox::new();
-    let (_host, mut books) = project_host(&sandbox, true);
+    let (_host, mut books) = group_host(&sandbox, true);
     let (_, _, host) = write_books(&mut books);
     let checkout = sandbox.home.join(cs::CHECKOUT);
     let mut frontend = agent(
@@ -374,7 +374,7 @@ cred default Agora",
     let ran = agents_creds(&sandbox, &doc);
     assert_eq!(ran[0], ok("sk-repo"));
     assert_eq!(ran[1], ok("sk-one"));
-    let refused = "atem cred: --repo, --project and --global are for a terminal outside any session; a session looks in its own scopes\n";
+    let refused = "atem cred: --repo, --group and --global are for a terminal outside any session; a session looks in its own scopes\n";
     assert_eq!(ran[2], (1, String::new(), refused.into()));
     assert_eq!(ran[3], ok("Agora now means Agora:dev for this session\n"));
     assert_eq!(ran[4], ok(APP_ID));
@@ -397,7 +397,7 @@ cred default Agora",
     sandbox.track();
 }
 
-/// While the host hasn't read the repos of its project, no project holds a
+/// While the host hasn't read the repos of its group, no group holds a
 /// folder's repo for certain: `get` is refused, in a session as in a
 /// terminal, and `list` says what it leaves out. A session still sets and
 /// clears its own default, which needs its id alone.
@@ -408,11 +408,11 @@ cred default Agora",
 )]
 fn a_place_that_cant_be_told_is_never_guessed() {
     let sandbox = Sandbox::new();
-    let (_host, mut books) = project_host(&sandbox, false);
+    let (_host, mut books) = group_host(&sandbox, false);
     write_books(&mut books);
     let doc = books.doc();
     let checkout = sandbox.home.join(cs::CHECKOUT);
-    let why = "the repos of project dialf aren't read on this host yet, so the project here can't be told; `atem status` says why";
+    let why = "the repos of group dialf aren't read on this host yet, so the group here can't be told; `atem status` says why";
     let untold = format!("atem cred: {why}\n");
     let mut frontend = agent(
         &sandbox,
@@ -459,7 +459,7 @@ fn a_request_through_the_binary() {
     let request = ["cred", "request", "ELSEWHERE", "--why", "Run it"];
     let unpaired = run_http(&sandbox, &request, &sandbox.home, "http://127.0.0.1:1");
     assert_eq!(unpaired.code, 5, "{unpaired:?}");
-    let (_host, mut books) = project_host(&sandbox, true);
+    let (_host, mut books) = group_host(&sandbox, true);
     write_books(&mut books);
     let doc = books.doc();
     let ask = |word: &str, why: &str| {
@@ -477,7 +477,7 @@ fn a_request_through_the_binary() {
     let mut all = vec![first.clone()];
     for words in [
         &["Slack:bot", "slack"][..],
-        // This host has the key of the project it is for.
+        // This host has the key of the group it is for.
         &[APP_ID, "Agora:dev"],
         // The default.
         &["Agora", "Agora:prod", OTHER_APP_ID],
@@ -590,7 +590,7 @@ fn the_steps_before_a_read_give_their_exit_codes() {
 }
 
 /// From a terminal, a locked agent makes `get` ask for an unlock (in `atem
-/// runtime`, on its Astation link), before a folder whose project can't be
+/// runtime`, on its Astation link), before a folder whose group can't be
 /// told is refused; one that doesn't complete (here: the device has no
 /// sealed keys) is exit 4, with the unlock's reason.
 #[test]
@@ -600,7 +600,7 @@ fn the_steps_before_a_read_give_their_exit_codes() {
 )]
 fn a_terminal_asks_for_the_unlock() {
     let sandbox = Sandbox::new();
-    let _host = project_host(&sandbox, false);
+    let _host = group_host(&sandbox, false);
     let (_, why, locked) = sandbox.atem(&["cred", "lock"]);
     assert!(locked, "{why}");
     // A Station to fetch from: without one nothing is asked.
@@ -642,7 +642,7 @@ fn a_terminal_asks_for_the_unlock() {
 fn a_managers_lock_at_the_station_ends_the_read() {
     use support::r9log::{MAC, TestLog, secret};
     let sandbox = Sandbox::new();
-    let (_host, mut books) = project_host(&sandbox, true);
+    let (_host, mut books) = group_host(&sandbox, true);
     books.commit(vec![put_value(&Scope::Global, "KEY", "sk-global")]);
     let mut doc = books.doc();
     let get = |doc: &Value| {
@@ -650,7 +650,7 @@ fn a_managers_lock_at_the_station_ends_the_read() {
         run(&sandbox, &args, &sandbox.home, Some(doc)).0
     };
     assert_eq!(get(&doc).stdout, "sk-global");
-    // The manager of `project_host`'s list.
+    // The manager of `group_host`'s list.
     let manager = TestLog::genesis("acct-1", &secret("credentials astation"));
     let lock = manager.host_lock(MAC, "dev-1", 1, (true, true));
     let b64 = |bytes: &[u8]| {

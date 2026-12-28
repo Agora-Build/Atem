@@ -82,17 +82,17 @@
 //!
 //! Registry scope (§4, §R9.6): an r9 attachment's authority
 //! (`scope_attachment`, from its channel's admission) says which sessions
-//! it may see; with the project each session belongs to, as the runtime
-//! tells it (`registry_rescope`; designs/projects.md §4), it decides every
+//! it may see; with the group each session belongs to, as the runtime
+//! tells it (`registry_rescope`; designs/groups.md §4), it decides every
 //! `session_changed` the host makes (`sees_session`,
 //! `Authority::session_in_scope`): one out of an attachment's scope is
 //! never sent to it, so it spends no `seq` of that attachment's. r9's own
-//! filter reads the same project (`session_project`), so a session a
+//! filter reads the same group (`session_group`), so a session a
 //! snapshot lists is never one whose changes are held back. A session that
 //! leaves an attachment's scope leaves its list at once: the attachment is
 //! sent an unsolicited `sessions` snapshot (no `re`) at its next `seq`,
 //! which leaves the session out (agreed with Astation, #120 7689564172).
-//! The runtime forgets a session's project (`forget_project`) once its
+//! The runtime forgets a session's group (`forget_group`) once its
 //! removal went out.
 //!
 //! Atem session rules (r7.2): the runtime reports a session's active rules
@@ -904,13 +904,13 @@ pub struct SessionHost<J: Journal> {
     /// runtime reported them (r7.2). Not persisted: the workers report
     /// them again.
     rules: BTreeMap<String, (String, Vec<AlwaysRule>)>,
-    /// session_id → the id of the project it belongs to, as the runtime
-    /// told it (`registry_rescope`; designs/projects.md §4): what a
-    /// `projects` scope is compared with (§7), here and by r9's filter. No
+    /// session_id → the id of the group it belongs to, as the runtime
+    /// told it (`registry_rescope`; designs/groups.md §4): what a
+    /// `groups` scope is compared with (§7), here and by r9's filter. No
     /// entry: it belongs to none, so it is in no such scope. Kept past a
-    /// removal until the runtime forgets it (`forget_project`), so the
+    /// removal until the runtime forgets it (`forget_group`), so the
     /// removal reaches whoever saw the session.
-    session_projects: HashMap<String, String>,
+    session_groups: HashMap<String, String>,
     /// Admission order of the next new request.
     next_order: u64,
     /// principal → its control state (r8 §H).
@@ -1006,7 +1006,7 @@ impl<J: Journal> SessionHost<J> {
             approvals: BTreeMap::new(),
             approvals_opened: 0,
             rules: BTreeMap::new(),
-            session_projects: HashMap::new(),
+            session_groups: HashMap::new(),
             next_order: 0,
             principals: BTreeMap::new(),
             kept: HashSet::new(),
@@ -1365,7 +1365,7 @@ impl<J: Journal> SessionHost<J> {
 
     /// Whether attachment `att` may see session `sid`: an r9 attachment by
     /// its scope (`Authority::session_in_scope`, on this host, with the
-    /// project the session belongs to as the runtime last told it), the
+    /// group the session belongs to as the runtime last told it), the
     /// runtime's own every session. False for an attachment it doesn't
     /// have.
     pub fn sees_session(&self, att: &str, sid: &str) -> bool {
@@ -1373,22 +1373,22 @@ impl<J: Journal> SessionHost<J> {
             return false;
         };
         a.scope.as_ref().is_none_or(|authority| {
-            authority.session_in_scope(&self.ctx.atem_device_id, sid, self.session_project(sid))
+            authority.session_in_scope(&self.ctx.atem_device_id, sid, self.session_group(sid))
         })
     }
 
-    /// The id of the project session `sid` belongs to, as the runtime last
+    /// The id of the group session `sid` belongs to, as the runtime last
     /// told it (`registry_rescope`); `None` for one that belongs to none
-    /// (in no `projects` scope). What r9's filter compares a scope with too.
-    pub fn session_project(&self, sid: &str) -> Option<&str> {
-        self.session_projects.get(sid).map(String::as_str)
+    /// (in no `groups` scope). What r9's filter compares a scope with too.
+    pub fn session_group(&self, sid: &str) -> Option<&str> {
+        self.session_groups.get(sid).map(String::as_str)
     }
 
-    /// Forgets session `sid`'s project: once its removal went out (the
+    /// Forgets session `sid`'s group: once its removal went out (the
     /// runtime's pass, after the removal's effects), or for a session the
     /// host never registered.
-    pub fn forget_project(&mut self, sid: &str) {
-        self.session_projects.remove(sid);
+    pub fn forget_group(&mut self, sid: &str) {
+        self.session_groups.remove(sid);
     }
 
     /// The principal's link authenticated with (`has`) or without `control`.
@@ -3407,8 +3407,8 @@ impl<J: Journal> SessionHost<J> {
             // Per viewer, from the runtime's chat history: filled in as each
             // attachment's copy is sent (`session.last_message`).
             last_message: None,
-            // The project it belongs to (designs/projects.md §4).
-            project_id: self.session_project(&s.spec.session_id).map(str::to_string),
+            // The group it belongs to (designs/groups.md §4).
+            group_id: self.session_group(&s.spec.session_id).map(str::to_string),
         }
     }
 
@@ -3506,16 +3506,16 @@ impl<J: Journal> SessionHost<J> {
         true
     }
 
-    /// The project session `sid` belongs to now (its id; none: it belongs
-    /// to none; designs/projects.md §4), what `projects` scopes are compared
+    /// The group session `sid` belongs to now (its id; none: it belongs
+    /// to none; designs/groups.md §4), what `groups` scopes are compared
     /// with (given before the session is registered too): one session's
     /// [`SessionHost::registry_rescope_all`].
-    pub fn registry_rescope(&mut self, sid: &str, project: Option<String>) {
-        self.registry_rescope_all(vec![(sid.to_string(), project)]);
+    pub fn registry_rescope(&mut self, sid: &str, group: Option<String>) {
+        self.registry_rescope_all(vec![(sid.to_string(), group)]);
     }
 
-    /// The project each session belongs to now, for every session whose
-    /// project changed at once (given before a session is registered too).
+    /// The group each session belongs to now, for every session whose
+    /// group changed at once (given before a session is registered too).
     /// Who may see them may have changed; for the sessions the host has,
     /// each subscribed viewer:
     /// - that saw one of them and doesn't any more is sent one unsolicited
@@ -3524,7 +3524,7 @@ impl<J: Journal> SessionHost<J> {
     ///   leaves its list at once (§4, agreed with Astation, #120
     ///   7689564172);
     /// - else, that sees one now, is sent its descriptor (which names its
-    ///   project);
+    ///   group);
     /// - else gets nothing.
     ///
     /// Then, to one that came to see any and may answer approvals, their
@@ -3536,7 +3536,7 @@ impl<J: Journal> SessionHost<J> {
     pub fn registry_rescope_all(&mut self, changes: Vec<(String, Option<String>)>) {
         let known: Vec<String> = changes
             .iter()
-            .filter(|(sid, project)| self.session_project(sid) != project.as_deref())
+            .filter(|(sid, group)| self.session_group(sid) != group.as_deref())
             .map(|(sid, _)| sid.clone())
             .filter(|sid| self.sessions.contains_key(sid))
             .collect();
@@ -3554,10 +3554,10 @@ impl<J: Journal> SessionHost<J> {
                 (a, saw)
             })
             .collect();
-        for (sid, project) in changes {
-            match project {
-                Some(project) => self.session_projects.insert(sid, project),
-                None => self.session_projects.remove(&sid),
+        for (sid, group) in changes {
+            match group {
+                Some(group) => self.session_groups.insert(sid, group),
+                None => self.session_groups.remove(&sid),
             };
         }
         for (att, saw) in before {

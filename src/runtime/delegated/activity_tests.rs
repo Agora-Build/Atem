@@ -13,8 +13,8 @@ use std::collections::BTreeMap;
 
 const ME: &str = "host";
 const T0: u64 = 1_800_000_000_000;
-const PROJECT: &str = "aaaaaaaa-0000-4000-8000-000000000001";
-const OTHER_PROJECT: &str = "aaaaaaaa-0000-4000-8000-000000000002";
+const GROUP: &str = "aaaaaaaa-0000-4000-8000-000000000001";
+const OTHER_GROUP: &str = "aaaaaaaa-0000-4000-8000-000000000002";
 
 fn store() -> (tempfile::TempDir, Store) {
     let dir = tempfile::tempdir().unwrap();
@@ -63,15 +63,15 @@ fn sent(kind: Kind, to: To) -> Sent {
     }
 }
 
-fn to_project(project_id: &str) -> To {
+fn to_group(group_id: &str) -> To {
     To::Agents {
-        project_id: project_id.into(),
+        group_id: group_id.into(),
         repo: None,
         session: None,
     }
 }
 
-const TO_ASTATION: To = To::Astation { project_id: None };
+const TO_ASTATION: To = To::Astation { group_id: None };
 
 /// `sent` to `hosts`, recorded and accepted as `collab_accept` does it.
 fn send(store: &Store, sent: &Sent, hosts: &[&str]) {
@@ -99,12 +99,12 @@ fn received(store: &Store, host: &str, receipt: &Receipt) -> bool {
 }
 
 /// The whole list, read page after page: each page's rules hold.
-fn all(store: &Store, project_id: Option<&str>) -> Vec<Entry> {
+fn all(store: &Store, group_id: Option<&str>) -> Vec<Entry> {
     let mut entries = Vec::new();
     let mut after = 0;
     loop {
-        let page = store.activity(ME, project_id, after).unwrap();
-        assert!(page.follows(after, project_id));
+        let page = store.activity(ME, group_id, after).unwrap();
+        assert!(page.follows(after, group_id));
         entries.extend_from_slice(page.entries());
         after = page.next();
         if !page.more() {
@@ -152,7 +152,7 @@ const NOTHING: (u64, Vec<(String, String)>) = (0, vec![]);
 #[test]
 fn each_change_of_a_sent_item_takes_the_next_number() {
     let (_dir, store) = store();
-    let item = sent(Kind::Task, to_project(PROJECT));
+    let item = sent(Kind::Task, to_group(GROUP));
     let id = item.task_id.as_str();
     let both = || vec![at(id, "b"), at(id, "c")];
     let relay = |online| {
@@ -195,7 +195,7 @@ fn each_change_of_a_sent_item_takes_the_next_number() {
     assert_eq!(cancel(), one("b"));
     assert_eq!(cancel(), NOTHING);
     // One statement, two hosts: a number for each.
-    let never = sent(Kind::Task, to_project(PROJECT));
+    let never = sent(Kind::Task, to_group(GROUP));
     send(&store, &never, &["b", "c"]);
     let ended = change(&store, |store| {
         let tx = store.immediate().unwrap();
@@ -396,11 +396,11 @@ fn a_message_to_one_session_names_it_once() {
 fn an_entry_is_its_items_own_row() {
     let (_dir, store) = store();
     let mut task = from_phone(Kind::Task);
-    task.project_id = Some(PROJECT.into());
+    task.group_id = Some(GROUP.into());
     task.created_at = 7;
     task.from_session = Some("ses-cccccccccccc".into());
     store.enqueue(&task).unwrap();
-    let message = sent(Kind::Message, to_project(OTHER_PROJECT));
+    let message = sent(Kind::Message, to_group(OTHER_GROUP));
     send(&store, &message, &["b"]);
     let later = serde_json::json!({"kind": "receipt", "id": message.task_id,
         "status": "delivered", "reason": "waiting for a new thing", "at": 5, "n": 1});
@@ -410,7 +410,7 @@ fn an_entry_is_its_items_own_row() {
     let people = sent(
         Kind::Message,
         To::Astation {
-            project_id: Some(PROJECT.into()),
+            group_id: Some(GROUP.into()),
         },
     );
     send(&store, &people, &[]);
@@ -426,31 +426,31 @@ fn an_entry_is_its_items_own_row() {
         json,
         [
             serde_json::json!({
-                "seq": 1, "id": task.task.task_id, "kind": "task", "project_id": PROJECT,
+                "seq": 1, "id": task.task.task_id, "kind": "task", "group_id": GROUP,
                 "from": {"sender": "member:dev-phone", "session": "ses-cccccccccccc"},
                 "to": {"host_id": "host", "sessions": ["ses-aaaaaaaaaaaa"]},
                 "status": "delivered", "n": 1, "created_at": 7,
             }),
             serde_json::json!({
                 "seq": 3, "id": message.task_id, "kind": "message",
-                "project_id": OTHER_PROJECT, "from": {"sender": "host:host"},
+                "group_id": OTHER_GROUP, "from": {"sender": "host:host"},
                 "to": {"host_id": "b"}, "status": "delivered",
                 "reason": "waiting for a new thing", "n": 1, "created_at": T0,
             }),
             serde_json::json!({
-                "seq": 4, "id": people.task_id, "kind": "message", "project_id": PROJECT,
+                "seq": 4, "id": people.task_id, "kind": "message", "group_id": GROUP,
                 "from": {"sender": "host:host"}, "to": {"astation": true},
                 "status": "sent", "n": 0, "created_at": T0,
             }),
         ]
     );
-    // One project's: the same entries, its own alone.
+    // One group's: the same entries, its own alone.
     let of =
-        |project: &str| -> Vec<u64> { all(&store, Some(project)).iter().map(Entry::seq).collect() };
-    assert_eq!((of(PROJECT), of(OTHER_PROJECT)), (vec![1, 4], vec![3]));
+        |group: &str| -> Vec<u64> { all(&store, Some(group)).iter().map(Entry::seq).collect() };
+    assert_eq!((of(GROUP), of(OTHER_GROUP)), (vec![1, 4], vec![3]));
     // To this host by its own name: `outbox_hosts` has it until it is
     // accepted here, `work` from then on.
-    let own = sent(Kind::Task, to_project(PROJECT));
+    let own = sent(Kind::Task, to_group(GROUP));
     let mut here = from_phone(Kind::Task);
     here.task.task_id = own.task_id.clone();
     let tx = store.immediate().unwrap();
@@ -473,7 +473,7 @@ fn an_entry_is_its_items_own_row() {
 #[test]
 fn the_numbers_survive_a_restart() {
     let (dir, store) = store();
-    let item = sent(Kind::Task, to_project(PROJECT));
+    let item = sent(Kind::Task, to_group(GROUP));
     send(&store, &item, &["b"]);
     let mut task = from_phone(Kind::Task);
     store.enqueue(&task).unwrap();
@@ -501,20 +501,20 @@ fn pages_read_while_items_change_miss_none() {
     let mut tasks: Vec<WorkRecord> = Vec::new();
     let mut messages: Vec<Sent> = Vec::new();
     for n in 0..150 {
-        let project = [PROJECT, OTHER_PROJECT][n % 2];
+        let group = [GROUP, OTHER_GROUP][n % 2];
         let mut task = from_phone(Kind::Task);
-        task.project_id = Some(project.into());
+        task.group_id = Some(group.into());
         store.enqueue(&task).unwrap();
         tasks.push(task);
-        let message = sent(Kind::Message, to_project(project));
+        let message = sent(Kind::Message, to_group(group));
         send(&store, &message, &["b", "c"]);
         messages.push(message);
     }
-    for project in [None, Some(PROJECT)] {
+    for group in [None, Some(GROUP)] {
         let mut read: BTreeMap<(String, String), Entry> = BTreeMap::new();
         let (mut after, mut pages) = (0, 0);
         loop {
-            let page = store.activity(ME, project, after).unwrap();
+            let page = store.activity(ME, group, after).unwrap();
             assert!(page.entries().len() <= MAX_ACTIVITY_ENTRIES);
             for entry in page.entries() {
                 assert!(entry.seq() > after && entry.seq() <= page.next());
@@ -539,16 +539,16 @@ fn pages_read_while_items_change_miss_none() {
                 assert!(receipt(&store, id, "c", Status::Delivered, n));
             }
             let mut new = from_phone(Kind::Task);
-            new.project_id = Some(PROJECT.into());
+            new.group_id = Some(GROUP.into());
             store.enqueue(&new).unwrap();
         }
         assert!(pages > 3, "{pages} pages");
         let mut read: Vec<Entry> = read.into_values().collect();
         read.sort_by_key(Entry::seq);
-        assert_eq!(read, all(&store, project));
+        assert_eq!(read, all(&store, group));
         assert!(
             store
-                .activity(ME, project, after)
+                .activity(ME, group, after)
                 .unwrap()
                 .entries()
                 .is_empty()
@@ -589,7 +589,7 @@ fn a_finished_item_stays_listed_for_30_days() {
         let list = if ends { &mut finished } else { &mut unfinished };
         list.push(at(&item.task.task_id, ME));
     }
-    let item = sent(Kind::Task, to_project(PROJECT));
+    let item = sent(Kind::Task, to_group(GROUP));
     send(&store, &item, &["b", "c"]);
     let tx = store.immediate().unwrap();
     assert!(collab::cancelled(&tx, &item.task_id, "b", &Reason::Expired).unwrap());
@@ -625,7 +625,7 @@ fn a_finished_item_stays_listed_for_30_days() {
 fn an_item_whose_record_cant_be_read_is_passed_over() {
     let (_dir, store) = store();
     let task = from_phone(Kind::Task);
-    let item = sent(Kind::Task, to_project(PROJECT));
+    let item = sent(Kind::Task, to_group(GROUP));
     let last = from_phone(Kind::Task);
     store.enqueue(&task).unwrap();
     send(&store, &item, &["b"]);
@@ -678,16 +678,13 @@ fn a_page_and_a_change_cost_the_same_among_thousands_of_items() {
             );
         }
     }
-    let (template, message) = (
-        from_phone(Kind::Task),
-        sent(Kind::Task, to_project(PROJECT)),
-    );
+    let (template, message) = (from_phone(Kind::Task), sent(Kind::Task, to_group(GROUP)));
     let fill = |n: usize| {
         let tx = store.immediate().unwrap();
         for _ in 0..n {
             let mut task = template.clone();
             task.task.task_id = uuid::Uuid::new_v4().to_string();
-            task.project_id = Some(PROJECT.into());
+            task.group_id = Some(GROUP.into());
             store.insert(&task).unwrap();
             let id = uuid::Uuid::new_v4().to_string();
             tx.execute(
@@ -696,9 +693,9 @@ fn a_page_and_a_change_cost_the_same_among_thousands_of_items() {
             )
             .unwrap();
             tx.execute(
-                "INSERT INTO outbox_hosts(id,host,host_gen,kind,status,at_ms,project_id)
+                "INSERT INTO outbox_hosts(id,host,host_gen,kind,status,at_ms,group_id)
                 VALUES(?1,'b',1,'task','completed',0,?2)",
-                params![id, PROJECT],
+                params![id, GROUP],
             )
             .unwrap();
         }
@@ -719,7 +716,7 @@ fn a_page_and_a_change_cost_the_same_among_thousands_of_items() {
         [
             steps(&store, PAGE, params![0, None::<&str>, 65]),
             steps(&store, PAGE, params![half, None::<&str>, 65]),
-            steps(&store, PAGE, params![half, PROJECT, 65]),
+            steps(&store, PAGE, params![half, GROUP, 65]),
             steps(&store, REACHED, [&template.task.task_id]),
             steps(&store, &unlisting[1], [0]),
             receipt(),

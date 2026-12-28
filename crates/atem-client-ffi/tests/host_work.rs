@@ -94,7 +94,7 @@ fn every_request_case_reads_as_the_vectors_say() {
         );
     }
     for name in [
-        "enqueue_to_a_project",
+        "enqueue_to_a_group",
         "enqueue_with_a_mark",
         "approved_profile_launch_workspace_id",
         "approved_profile_launch_workspace_path",

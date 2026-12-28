@@ -97,7 +97,7 @@ fn body_json(b: &MailBodyData) -> Value {
             ItemKind::Message => json!("message"),
             ItemKind::Task => json!("task"),
         };
-        body["project_id"] = json!(item.project_id);
+        body["group_id"] = json!(item.group_id);
     }
     body
 }

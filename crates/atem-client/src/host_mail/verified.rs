@@ -248,7 +248,7 @@ mod tests {
             let body = v["body"].as_object_mut().unwrap();
             body.insert("type".into(), json!("atem-result"));
             body.remove("kind");
-            body.remove("project_id");
+            body.remove("group_id");
         });
         assert_eq!(
             VerifiedMail::verify(&retyped, &key).map(|_| ()),

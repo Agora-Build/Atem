@@ -13,7 +13,7 @@
 //! 1. a created workspace, by its record and its content together: the
 //!    record `created` and `ready`, under a root configured now, its
 //!    directory of its identity (`WorkspaceStore::validated`; a scoped
-//!    caller's project read again), and its content proving Atem made it: a
+//!    caller's group read again), and its content proving Atem made it: a
 //!    worktree of Atem's clone of its repo whose names are the record's and
 //!    which the clone's registry lists at this path (read after step 2,
 //!    under the clone's hold), or the record's marker with no `.git` from
@@ -59,7 +59,7 @@ use super::git::{Git, GitError, Groups, Held, Worktree, hold};
 use super::store::{DELETED, DISCARDED, DeleteRequest, EXPIRED, PARTLY_REMOVED};
 use super::{
     DirId, KeyRead, MARKER, Resolved, Roots, Validity, WorkspaceDb, WorkspaceRow, atem_clone_of,
-    bare_name, git_entry, git_on_the_way, marker_id, one_line, project_key, repos_dir,
+    bare_name, git_entry, git_on_the_way, marker_id, one_line, repo_key, repos_dir,
 };
 use crate::runtime::workspace_launch::{
     GitWork, Job, JobBudget, MAX_LISTED, Polled, TagStart, WorkList,
@@ -99,9 +99,9 @@ const NOT_REMOVED: &str = "it couldn't be removed";
 pub const CONTENT_CHANGED: &str = "it changed while being checked";
 /// A filesystem is mounted at or under it (or the mounts can't be read).
 const MOUNTED: &str = "a filesystem is mounted in it";
-/// The project key a scoped caller's scope was compared with is no longer
+/// The repo key a scoped caller's scope was compared with is no longer
 /// its directory's (or can't be read).
-pub const PROJECT_CHANGED: &str = "its project changed";
+pub const REPO_CHANGED: &str = "its repo changed";
 /// A workspace held for removal takes no launch.
 pub const BEING_DELETED: &str = "the workspace is being deleted";
 /// A listing cut at its bound (a Git workspace's uncommitted entries past
@@ -542,8 +542,8 @@ impl Checked {
 /// read): a created workspace under a root configured now (a record whose
 /// root isn't is never followed to another for a removal), its directory
 /// checked on disk (`WorkspaceStore::validated`: a gone one retired), with
-/// `scope_key` the project key a scoped caller's scope was compared with
-/// still its directory's (read again, ruling R10: [`PROJECT_CHANGED`] when
+/// `scope_key` the repo key a scoped caller's scope was compared with
+/// still its directory's (read again, ruling R10: [`REPO_CHANGED`] when
 /// it differs or can't be read), its content proving it, no session of
 /// `sessions` in it (checked before its clone's hold is waited for), and,
 /// under that hold, the clone's registry listing it. A Git workspace's
@@ -569,9 +569,9 @@ pub fn check(
         Err(_) => return Err(Refusal::Busy(RECORDS_FAILED.into())),
     };
     if let Some(key) = scope_key {
-        match project_key(&at) {
+        match repo_key(&at) {
             KeyRead::Read(now) | KeyRead::NoGit(now) if now == key => {}
-            _ => return Err(Refusal::Busy(PROJECT_CHANGED.into())),
+            _ => return Err(Refusal::Busy(REPO_CHANGED.into())),
         }
     }
     match row.state {
@@ -1219,9 +1219,9 @@ pub struct DeletePlan {
     pub request_id: String,
     /// Who asked.
     pub principal: String,
-    /// For a caller scoped to `projects`, the project key its scope was
+    /// For a caller scoped to `groups`, the repo key its scope was
     /// compared with (read again, [`check`]).
-    pub project: Option<String>,
+    pub repo: Option<String>,
     /// The sessions when it was asked, and the launches under way.
     pub sessions: Vec<LiveSession>,
     /// Unix ms on the host's wall clock.
@@ -1265,7 +1265,7 @@ pub fn delete(plan: &DeletePlan) -> Result<(), Refusal> {
         &plan.roots,
         &plan.git,
         &plan.row,
-        plan.project.as_deref(),
+        plan.repo.as_deref(),
         &plan.sessions,
     )?;
     let safety = safety(&plan.git, &checked);

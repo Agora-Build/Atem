@@ -19,12 +19,12 @@ use super::scenario::{
 use super::station::FileStation;
 use super::tests::{Host, private, value};
 use crate::memory::cred_keys::OpenedContent;
-use crate::runtime::session_project::{Caller, Place};
-use crate::session_protocol::membership::r9log::{TestLog, project_id, secret};
+use crate::runtime::session_group::{Caller, Place};
+use crate::session_protocol::membership::r9log::{TestLog, group_id, secret};
 use crate::token::TokenSpec;
 
 const HOST: &str = "dev-1";
-const PROJECT: &str = "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3";
+const GROUP: &str = "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3";
 const REPO: &str = "github.com/agora-build/dialf";
 const SESSION: &str = "ses-abcdefghij23";
 const OTHER_SESSION: &str = "ses-zyxwvutsrq76";
@@ -36,15 +36,15 @@ fn repo() -> Scope {
     Scope::repo(REPO).unwrap()
 }
 
-fn project() -> Scope {
-    Scope::project(PROJECT).unwrap()
+fn group() -> Scope {
+    Scope::group(GROUP).unwrap()
 }
 
 fn host() -> Scope {
     Scope::host(HOST).unwrap()
 }
 
-/// A session of the project, in the repo.
+/// A session of the group, in the repo.
 fn in_session(id: &str) -> Place {
     Place {
         session: Some(id.into()),
@@ -57,7 +57,7 @@ fn in_repo() -> Place {
     Place {
         session: None,
         repo: Some(REPO.into()),
-        project: Some(PROJECT.into()),
+        group: Some(GROUP.into()),
     }
 }
 
@@ -207,7 +207,7 @@ fn cells(table: &str) -> Vec<Vec<&str>> {
 #[test]
 fn the_first_of_the_four_scopes_gives_it() {
     let mut rig = Rig::new();
-    let scopes = [repo(), project(), host(), Scope::Global];
+    let scopes = [repo(), group(), host(), Scope::Global];
     assert_eq!(in_repo().order(HOST).unwrap(), scopes);
     let put = |scope: &Scope| put_value(scope, "KEY", scope.kind());
     rig.books.commit(scopes.iter().map(put).collect());
@@ -231,7 +231,7 @@ fn the_first_of_the_four_scopes_gives_it() {
 
 /// Exit 2 for what the list doesn't have, whatever it is called; exit 3,
 /// with the scopes the list names, for what is only elsewhere. Outside the
-/// repo and the project their credentials are elsewhere too.
+/// repo and the group their credentials are elsewhere too.
 #[test]
 fn not_in_the_list_and_not_here_are_told_apart() {
     let mut rig = Rig::new();
@@ -285,25 +285,25 @@ fn a_scope_without_its_key_ends_the_lookup() {
         put_value(&Scope::Global, "LATER", "sk-later"),
     ]);
     assert_eq!(rig.get(&in_repo(), "LATER").unwrap(), "sk-later");
-    rig.books.withhold(project());
-    rig.books.commit(vec![put_value(&project(), "OTHER", "x")]);
+    rig.books.withhold(group());
+    rig.books.commit(vec![put_value(&group(), "OTHER", "x")]);
     assert_eq!(
         rig.get(&in_repo(), "LATER").unwrap_err(),
         (
             3,
             format!(
-                "No access here: LATER is for every host; the lookup stops at project {PROJECT}, whose key this host hasn't been given"
+                "No access here: LATER is for every host; the lookup stops at group {GROUP}, whose key this host hasn't been given"
             )
         )
     );
     assert_eq!(rig.get(&in_repo(), "FIRST").unwrap(), "sk-first");
-    // Out of the project, nothing is in the way.
+    // Out of the group, nothing is in the way.
     assert_eq!(rig.get(&Place::default(), "LATER").unwrap(), "sk-later");
     // `list` says so too: only the repo's is usable here.
     let listing = rig.names(&in_repo());
     assert_eq!(listing.usable.scopes, [repo()]);
     let out = rig.listed(&in_repo(), None).unwrap().text;
-    let there = format!("project {PROJECT}");
+    let there = format!("group {GROUP}");
     assert_eq!(
         cells(&out)[1..],
         [
@@ -384,12 +384,12 @@ fn what_was_denied_isnt_given() {
     rig.books.commit(vec![
         put_value(&Scope::Global, "KEY", "sk-key"),
         put_value(&Scope::Global, "OPENAI_API_KEY", "sk-openai"),
-        put_connection(&project(), "Agora:prod", &[("app_id", APP_ID)], &[]),
+        put_connection(&group(), "Agora:prod", &[("app_id", APP_ID)], &[]),
         put_names(
             vec![
                 entry("KEY", None, "", &[&Scope::Global]),
                 entry("OPENAI_API_KEY", Some("OpenAI"), "", &[&Scope::Global]),
-                entry("Agora:prod", None, "", &[&project()]),
+                entry("Agora:prod", None, "", &[&group()]),
             ],
             &[],
         ),
@@ -497,11 +497,11 @@ fn a_request_names_what_the_word_means() {
 }
 
 /// The launch mode's key by the session's own scopes in the same order: the
-/// repo's, the project's, this host's, then global's.
+/// repo's, the group's, this host's, then global's.
 #[test]
 fn a_launch_looks_in_the_sessions_scopes() {
     let mut rig = Rig::new();
-    let scopes = [Scope::Global, host(), project(), repo()];
+    let scopes = [Scope::Global, host(), group(), repo()];
     for scope in scopes {
         let key = format!("sk-ant-{}", scope.kind());
         rig.books
@@ -599,7 +599,7 @@ fn the_list_of_names_and_the_copy_kept() {
 }
 
 /// A service alone means its default, the closest one: the session's, the
-/// project's on this host, the list's for the project, this host's, the
+/// group's on this host, the list's for the group, this host's, the
 /// list's for everywhere; then the service's one credential; else it is
 /// refused with the choices. A default the list no longer has is exit 2,
 /// never another credential.
@@ -617,10 +617,7 @@ fn a_service_alone_means_its_closest_default() {
         put_names(entries.into(), defaults)
     };
     let mut changes: Vec<Change> = named.map(|n| put_value(&global, n, n)).into();
-    changes.push(put(&[
-        ("OpenAI", "P", Some(PROJECT)),
-        ("OpenAI", "E", None),
-    ]));
+    changes.push(put(&[("OpenAI", "P", Some(GROUP)), ("OpenAI", "E", None)]));
     rig.books.commit(changes);
     let cred = rig.local.cred.clone();
     let set = |target: Target, name: Option<&str>| {
@@ -628,7 +625,7 @@ fn a_service_alone_means_its_closest_default() {
         names::set_default(&cred, "acct-1", service, reference.as_ref(), |_| true).unwrap();
     };
     let session = || Target::Session(SESSION.into());
-    let here = || Target::Project(PROJECT.into());
+    let here = || Target::Group(GROUP.into());
     set(session(), Some("S"));
     set(here(), Some("PH"));
     set(Target::Host, Some("H"));
@@ -639,18 +636,18 @@ fn a_service_alone_means_its_closest_default() {
     };
     assert_eq!(rig.get(&at, "openai").unwrap(), "S");
     assert_eq!(means(&at), (reference("S"), Level::Session));
-    // Another session, and the folder outside any: the project's.
+    // Another session, and the folder outside any: the group's.
     for place in [in_session(OTHER_SESSION), in_repo()] {
         assert_eq!(rig.get(&place, "OpenAI").unwrap(), "PH");
-        assert_eq!(means(&place).1, Level::ProjectHere);
+        assert_eq!(means(&place).1, Level::GroupHere);
     }
-    // Out of the project: this host's.
+    // Out of the group: this host's.
     assert_eq!(rig.get(&Place::default(), "OpenAI").unwrap(), "H");
     assert_eq!(means(&Place::default()).1, Level::Host);
     set(session(), None);
     set(here(), None);
     assert_eq!(rig.get(&at, "OpenAI").unwrap(), "P");
-    assert_eq!(means(&at).1, Level::Project);
+    assert_eq!(means(&at).1, Level::Group);
     set(Target::Host, None);
     assert_eq!(rig.get(&Place::default(), "OpenAI").unwrap(), "E");
     assert_eq!(means(&Place::default()).1, Level::Everywhere);
@@ -696,12 +693,12 @@ fn a_connection_gives_its_public_fields_only() {
     let certificate = "fedcba9876543210fedcba9876543210";
     rig.books.commit(vec![
         put_connection(
-            &project(),
+            &group(),
             "Agora:dev",
             &[("app_id", APP_ID)],
             &[("certificate", certificate)],
         ),
-        put_names(vec![entry("Agora:dev", None, "", &[&project()])], &[]),
+        put_names(vec![entry("Agora:dev", None, "", &[&group()])], &[]),
     ]);
     for word in ["Agora:dev", "agora:DEV", "agora"] {
         let found = rig.find(&in_repo(), word).unwrap();
@@ -730,7 +727,7 @@ fn a_token_and_a_start_requests_values() {
     let secret = [("certificate", certificate)];
     let openai = put_connection(&global, "OpenAI:work", &[], &[("api_key", "sk-1")]);
     rig.books.commit(vec![
-        put_connection(&project(), "Agora:dev", &app_id, &secret),
+        put_connection(&group(), "Agora:dev", &app_id, &secret),
         put_connection(&global, "Agora:bare", &[("app_id", OTHER_APP_ID)], &[]),
         for_sessions(
             put_connection(&host(), "Agora:mine", &app_id, &secret),
@@ -741,7 +738,7 @@ fn a_token_and_a_start_requests_values() {
         put_value(&global, "KEY", "line 1\nline 2"),
         put_names(
             vec![
-                entry("Agora:dev", None, "", &[&project()]),
+                entry("Agora:dev", None, "", &[&group()]),
                 entry("Agora:bare", None, "", &[&global]),
                 entry("Agora:mine", None, "", &[]),
                 entry("OpenAI:work", None, "", &[&global]),
@@ -810,7 +807,7 @@ fn a_token_and_a_start_requests_values() {
     assert_eq!(rig.of_app_id(&session, APP_ID).unwrap(), "Agora:mine");
 }
 
-/// `atem cred default`: set for the session, the project or this host, by
+/// `atem cred default`: set for the session, the group or this host, by
 /// where it runs; shown with the choices; cleared; a session's entry dropped
 /// once a write finds the session gone; all of it gone with the pairing.
 #[test]
@@ -854,8 +851,8 @@ fn defaults_set_shown_and_cleared() {
         (&nowhere, "this host", "set for this host"),
         (
             &folder,
-            "project 3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3 on this host",
-            "set for this project on this host",
+            "group 3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3 on this host",
+            "set for this group on this host",
         ),
         (&session, "this session", "set for this session"),
     ] {
@@ -873,7 +870,7 @@ fn defaults_set_shown_and_cleared() {
         lines,
         [
             "Default for Agora: Agora:dev (this host)",
-            "Default for Agora: Agora:dev (project 3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3 on this host)",
+            "Default for Agora: Agora:dev (group 3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3 on this host)",
             "Default for Agora: Agora:prod (every host, set in Astation)",
         ]
     );
@@ -915,7 +912,7 @@ fn defaults_set_shown_and_cleared() {
     cmd::cleared(&rig.local, &nowhere, "Agora").unwrap();
     let left = rig.defaults();
     assert_eq!(left.len(), 1);
-    assert_eq!(left[0].target(), Target::Project(PROJECT.into()));
+    assert_eq!(left[0].target(), Target::Group(GROUP.into()));
     // Unreadable is said, never taken for none.
     let path = &rig.local.cred.cred_defaults;
     let text = std::fs::read_to_string(path).unwrap();
@@ -937,7 +934,7 @@ fn defaults_set_shown_and_cleared() {
     assert!(!rig.local.cred.cred_names.exists() && !path.exists());
 }
 
-/// Credentials of every host, of a repo, of a project and another host, and
+/// Credentials of every host, of a repo, of a group and another host, and
 /// of none.
 fn listing_rig() -> Rig {
     let mut rig = Rig::new();
@@ -946,12 +943,12 @@ fn listing_rig() -> Rig {
         put_value(&repo(), "OPENAI_API_KEY", "sk-1"),
         put_value(&Scope::Global, "OPENAI_API_KEY", "sk-2"),
         put_connection(&there, "Agora:prod", &[("app_id", APP_ID)], &[]),
-        put_connection(&project(), "Agora:prod", &[("app_id", APP_ID)], &[]),
+        put_connection(&group(), "Agora:prod", &[("app_id", APP_ID)], &[]),
         put_names(
             vec![
                 entry("OPENAI_API_KEY", Some("OpenAI"), "The repo's", &[&repo()]),
                 entry("OPENAI_API_KEY", Some("OpenAI"), "", &[&Scope::Global]),
-                entry("Agora:prod", None, "Live", &[&there, &project()]),
+                entry("Agora:prod", None, "Live", &[&there, &group()]),
                 entry("Slack:bot", None, "", &[]),
             ],
             &[("Agora", "Agora:prod", None)],
@@ -973,7 +970,7 @@ pub(crate) fn a_listing() -> Listed {
 fn a_listing_says_where_each_can_be_used() {
     let rig = listing_rig();
     let listed = a_listing();
-    let agora = format!("host dev-2, project {PROJECT}");
+    let agora = format!("host dev-2, group {GROUP}");
     assert_eq!(
         cells(&listed.text),
         [
@@ -1034,7 +1031,7 @@ fn a_listing_says_where_each_can_be_used() {
     assert!(out.contains("  yes   Live"), "{out}");
 }
 
-/// A host `dev-1` of a device list with projects, and the folder `dir` a
+/// A host `dev-1` of a device list with groups, and the folder `dir` a
 /// command runs in.
 struct Folders {
     _root: tempfile::TempDir,
@@ -1060,17 +1057,17 @@ impl Folders {
         }
     }
 
-    /// A project at `address` on `host` that holds `repos`, its document
+    /// A group at `address` on `host` that holds `repos`, its document
     /// kept here when `held`.
-    fn project(&mut self, address: &str, host: &str, repos: &[&str], held: bool) {
-        use atem_client::project_repos::ReposDocument;
-        let document = ReposDocument::build(&project_id(address), repos).unwrap();
+    fn group(&mut self, address: &str, host: &str, repos: &[&str], held: bool) {
+        use atem_client::group_repos::ReposDocument;
+        let document = ReposDocument::build(&group_id(address), repos).unwrap();
         let hash = document.repos_hash();
         self.log
-            .set_project_repos(address, &[host], false, Some(hash));
+            .set_group_repos(address, &[host], false, Some(hash));
         self.local.list = self.log.log.clone();
         if held {
-            let dir = self.state().join(crate::runtime::project_documents::DIR);
+            let dir = self.state().join(crate::runtime::group_documents::DIR);
             let text = std::str::from_utf8(document.bytes()).unwrap();
             private(&dir.join(hash.to_hex()), text);
         }
@@ -1105,8 +1102,8 @@ fn git_repo(dir: &Path, remote: &str) {
 }
 
 /// A command outside a session looks from the current folder's repo and its
-/// project; `--repo` and `--project` put another in their place, `--global`
-/// looks in `global` only. A repo no live project of this host holds gives
+/// group; `--repo` and `--group` put another in their place, `--global`
+/// looks in `global` only. A repo no live group of this host holds gives
 /// no repo scope.
 #[test]
 fn a_commands_scopes() {
@@ -1116,10 +1113,10 @@ fn a_commands_scopes() {
     let folder = tempfile::tempdir().unwrap();
     git_repo(folder.path(), "git@github.com:Agora-Build/Atem.git");
     let cwd = Some(folder.path());
-    at.project("atem", HOST, &[ATEM], true);
-    at.project("station", HOST, &[STATION], true);
-    at.project("there", "dev-2", &[STATION], true);
-    let project = |address: &str| Scope::project(&project_id(address)).unwrap();
+    at.group("atem", HOST, &[ATEM], true);
+    at.group("station", HOST, &[STATION], true);
+    at.group("there", "dev-2", &[STATION], true);
+    let group = |address: &str| Scope::group(&group_id(address)).unwrap();
     let repo = |key: &str| Scope::repo(key).unwrap();
     let last = [host(), Scope::Global];
     let order = |told: Told, cwd| at.told(&told, cwd).unwrap().1;
@@ -1127,15 +1124,15 @@ fn a_commands_scopes() {
         repo: Some(repo.into()),
         ..Told::default()
     };
-    let to_project = |project: &str| Told {
-        project: Some(project.into()),
+    let to_group = |group: &str| Told {
+        group: Some(group.into()),
         ..Told::default()
     };
 
-    let atem = [&[repo(ATEM), project("atem")][..], &last].concat();
+    let atem = [&[repo(ATEM), group("atem")][..], &last].concat();
     assert_eq!(order(Told::default(), cwd), atem);
     assert_eq!(order(Told::default(), None), last);
-    let station = [&[repo(STATION), project("station")][..], &last].concat();
+    let station = [&[repo(STATION), group("station")][..], &last].concat();
     for remote in [
         STATION,
         "https://github.com/Agora-Build/Station.git",
@@ -1145,15 +1142,15 @@ fn a_commands_scopes() {
         assert_eq!(order(to_repo(remote), None), station, "{remote}");
     }
     assert_eq!(order(to_repo("github.com/agora-build/unknown"), cwd), last);
-    // The folder's repo stays when only the project is named.
-    let named = [&[repo(ATEM), project("station")][..], &last].concat();
-    assert_eq!(order(to_project("STATION"), cwd), named);
+    // The folder's repo stays when only the group is named.
+    let named = [&[repo(ATEM), group("station")][..], &last].concat();
+    assert_eq!(order(to_group("STATION"), cwd), named);
     let both = Told {
         repo: Some(STATION.into()),
-        project: Some("atem".into()),
+        group: Some("atem".into()),
         global: false,
     };
-    let named = [&[repo(STATION), project("atem")][..], &last].concat();
+    let named = [&[repo(STATION), group("atem")][..], &last].concat();
     assert_eq!(order(both, cwd), named);
     let global = Told {
         global: true,
@@ -1163,13 +1160,13 @@ fn a_commands_scopes() {
         at.told(&global, cwd).unwrap(),
         (Place::default(), vec![Scope::Global])
     );
-    // A project this host isn't in, and one there isn't.
+    // A group this host isn't in, and one there isn't.
     for address in ["there", "none"] {
         assert_eq!(
-            at.told(&to_project(address), cwd),
+            at.told(&to_group(address), cwd),
             Err((
                 3,
-                format!("No access here: this host is in no project {address}")
+                format!("No access here: this host is in no group {address}")
             ))
         );
     }
@@ -1181,9 +1178,9 @@ fn a_commands_scopes() {
     );
 }
 
-/// Which project the folder is in can't be told while no project holds its
-/// repo and the repos of a live project of this host aren't read: refused
-/// (exit 1), never a guess. Once one holds it, the project is that one. A
+/// Which group the folder is in can't be told while no group holds its
+/// repo and the repos of a live group of this host aren't read: refused
+/// (exit 1), never a guess. Once one holds it, the group is that one. A
 /// folder with no remote, and `--global`, need neither.
 #[test]
 fn a_place_that_cant_be_told_is_refused() {
@@ -1192,14 +1189,14 @@ fn a_place_that_cant_be_told_is_refused() {
     let folder = tempfile::tempdir().unwrap();
     git_repo(folder.path(), "https://github.com/agora-build/atem");
     let cwd = Some(folder.path());
-    at.project("unread", HOST, &[ATEM], false);
-    at.project("other", HOST, &["github.com/agora-build/other"], true);
+    at.group("unread", HOST, &[ATEM], false);
+    at.group("other", HOST, &["github.com/agora-build/other"], true);
     let named = |address: &str| Told {
-        project: Some(address.into()),
+        group: Some(address.into()),
         ..Told::default()
     };
-    let untold = "the repos of project unread aren't read on this host yet, so the project here can't be told; `atem status` says why";
-    // Whichever project is named, the repo's scope can't be told.
+    let untold = "the repos of group unread aren't read on this host yet, so the group here can't be told; `atem status` says why";
+    // Whichever group is named, the repo's scope can't be told.
     for told in [Told::default(), named("other"), named("unread")] {
         assert_eq!(at.told(&told, cwd), Err((1, untold.into())), "{told:?}");
     }
@@ -1213,20 +1210,20 @@ fn a_place_that_cant_be_told_is_refused() {
     };
     assert!(at.told(&global, cwd).is_ok());
 
-    at.project("atem", HOST, &[ATEM], true);
-    let project = |told: &Told| at.told(told, cwd).unwrap().0;
+    at.group("atem", HOST, &[ATEM], true);
+    let group = |told: &Told| at.told(told, cwd).unwrap().0;
     for (told, address) in [
         (Told::default(), "atem"),
         (named("other"), "other"),
         (named("unread"), "unread"),
     ] {
-        let place = project(&told);
+        let place = group(&told);
         assert_eq!(place.repo.as_deref(), Some(ATEM), "{told:?}");
-        assert_eq!(place.project, Some(project_id(address)), "{told:?}");
+        assert_eq!(place.group, Some(group_id(address)), "{told:?}");
     }
-    // Another host's project says nothing about this one's.
+    // Another host's group says nothing about this one's.
     let mut at = Folders::new();
-    at.project("there", "dev-2", &[ATEM], false);
+    at.group("there", "dev-2", &[ATEM], false);
     let (place, _) = at.told(&Told::default(), cwd).unwrap();
     assert_eq!(place, Place::default());
 }
@@ -1243,14 +1240,14 @@ fn a_session_looks_in_its_own_scopes() {
     };
     let lookup = of(&caller, &Told::default()).unwrap();
     assert_eq!(lookup.place, in_session(SESSION));
-    assert_eq!(lookup.order, [repo(), project(), host(), Scope::Global]);
+    assert_eq!(lookup.order, [repo(), group(), host(), Scope::Global]);
     for told in [
         Told {
             repo: Some("github.com/agora-build/other".into()),
             ..Told::default()
         },
         Told {
-            project: Some("other".into()),
+            group: Some("other".into()),
             ..Told::default()
         },
         Told {

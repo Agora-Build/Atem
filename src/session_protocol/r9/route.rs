@@ -114,7 +114,7 @@ pub enum RouteState {
         id: RouteIdentity,
         key: Arc<HostKey>,
         /// The device list is held at an action this build doesn't know
-        /// (designs/projects.md §8): the challenge is answered as usual,
+        /// (designs/groups.md §8): the challenge is answered as usual,
         /// and nothing is announced to the Station
         /// ([`LinkRoute::announcement`]).
         held: bool,
@@ -789,7 +789,7 @@ impl LinkRoute {
     /// route didn't count (a duplicate, an earlier proof's), nothing on a
     /// socket where this host's identity changed ([`LinkRoute::retired`]),
     /// and nothing while the device list is held at an action this build
-    /// doesn't know (designs/projects.md §8: on the relay such a host only
+    /// doesn't know (designs/groups.md §8: on the relay such a host only
     /// fetches the device list and refuses every `hello`).
     pub fn announcement(&self, verdict: Option<&RouteResult>) -> Option<String> {
         use atem_client::host_features::{HOST_NATIVE_MAIL, HOST_SENDERS, HostFeatures};
@@ -1830,7 +1830,7 @@ mod tests {
         assert_eq!(refused.contact(), contact((0, 1), (0, 0, 0)));
     }
 
-    /// Held at an action this build doesn't know (designs/projects.md §8):
+    /// Held at an action this build doesn't know (designs/groups.md §8):
     /// the host still answers the relay's challenge, its proof at its
     /// committed head, and its link is held routed on the `ok`; it
     /// announces no `host_features`. The hold over (it ends only at a

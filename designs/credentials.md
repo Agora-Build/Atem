@@ -2,7 +2,7 @@
 
 A contract between Atem, the Astation apps and Station, for v0.20.0.
 
-A credential is a secret the owner keeps in Astation for agents to use. Each row has one of the four scopes of [projects.md](projects.md): `global`, `host`, `project` or `repo`. Credentials are added, changed, moved and deleted only in the apps. A host reads them and never writes one.
+A credential is a secret the owner keeps in Astation for agents to use. Each row has one of the four scopes of [groups.md](groups.md): `global`, `host`, `group` or `repo`. Credentials are added, changed, moved and deleted only in the apps. A host reads them and never writes one.
 
 **The rule.** Scopes are kept apart by encryption. Each scope has its own key, and only the hosts that scope covers are given it. Station holds ciphertext and can't read a name or a value.
 
@@ -21,23 +21,21 @@ These stay as defined. This document says only what differs.
 | Unlock custody: custodians, the custody copies, `atem-unlock-request-v1`, `atem-unlock-grant-v2`, a custodian's checks, the 7-day window | `e2e-encryption.md`, "Unlock custody" |
 | The unlock hint, `unlock_get`, `unlock_answer` | [atem-session-v1.md](protocol/atem-session-v1.md), R9.9 and R9.15 |
 
-Where those sections say a project's scope and `project_key`, read the repo scope and the repo key.
-
 ## Scopes and keys
 
 | Scope | `scope_hmac` is `HMAC-SHA256(I_scope, x)`, with `x` | Its key is granted to |
 |---|---|---|
 | `global` | `enc("global")` | Every current host |
 | `host` | `enc("host", host_id)` | That host |
-| `project` | `enc("project", project_id)` | The project's hosts |
-| `repo` | `enc("repo", repo_key)` | The hosts of every live project that holds the repo |
+| `group` | `enc("group", group_id)` | The group's hosts |
+| `repo` | `enc("repo", repo_key)` | The hosts of every live group that holds the repo |
 
-- The ids are those of `projects.md`: the device list's host id, the project's id, the repo key in its lowercase form.
+- The ids are those of `groups.md`: the device list's host id, the group's id, the repo key in its lowercase form.
 - A grant is `atem-cred-grant-v1` with type `scope`, for every kind of scope. Every current host also holds the index grant.
-- A manager signs the grants that a device-list change calls for under the same confirmation as that change: at pairing, the index key and `global`; a host's own scope with its first row; when a host joins a project, the project's scope and the scope of each repo the project holds.
-- **A host leaves a project.** A manager gives the project's scope, and each repo scope the host doesn't reach through another project, a new key (a new `kid`, with each row sealed again at its version, as "Credentials formats" says), and grants it to the hosts that stay. The apps list what the leaving host could read, so the owner can change those values at their provider.
-- **`project_remove`:** the manager deletes the project's scope and its rows. **`remove_host`:** the manager deletes that host's scope and rotates the index key and every scope key the host held (`e2e-encryption.md`, "Revoking a device", step 3). The new index key renames every scope and every row, so the rotation is one commit for the whole account, in one request to Station: every row is sealed again at its version, and every key is granted again. When the list of names still names that host's scope, a commit before it deletes the scope and writes the list without it.
-- **A commit's size.** A manager builds no commit over 15 MiB (15,728,640 bytes), which leaves 1 MiB of the 16 MiB that Station takes in one request for the JSON around it. What counts is each part as the text in that JSON: each statement as base64 with its signature's 88 characters, each `c1.` text as it is, and each key's grant to every host it may go to (its statement, its signature, and its two sealed parts as base64). A repo's key is counted for every current host, since the device list doesn't say which projects hold a repo.
+- A manager signs the grants that a device-list change calls for under the same confirmation as that change: at pairing, the index key and `global`; a host's own scope with its first row; when a host joins a group, the group's scope and the scope of each repo the group holds.
+- **A host leaves a group.** A manager gives the group's scope, and each repo scope the host doesn't reach through another group, a new key (a new `kid`, with each row sealed again at its version, as "Credentials formats" says), and grants it to the hosts that stay. The apps list what the leaving host could read, so the owner can change those values at their provider.
+- **`group_remove`:** the manager deletes the group's scope and its rows. **`remove_host`:** the manager deletes that host's scope and rotates the index key and every scope key the host held (`e2e-encryption.md`, "Revoking a device", step 3). The new index key renames every scope and every row, so the rotation is one commit for the whole account, in one request to Station: every row is sealed again at its version, and every key is granted again. When the list of names still names that host's scope, a commit before it deletes the scope and writes the list without it.
+- **A commit's size.** A manager builds no commit over 15 MiB (15,728,640 bytes), which leaves 1 MiB of the 16 MiB that Station takes in one request for the JSON around it. What counts is each part as the text in that JSON: each statement as base64 with its signature's 88 characters, each `c1.` text as it is, and each key's grant to every host it may go to (its statement, its signature, and its two sealed parts as base64). A repo's key is counted for every current host, since the device list doesn't say which groups hold a repo.
 
 ## The two kinds
 
@@ -87,11 +85,11 @@ The list is one row in the `global` scope, named `atem.names`. It is signed, sea
 ```json
 {"v":1,"kind":"names",
  "entries":[
-  {"ref":"Agora:Astation dev","description":"Test calls for Astation","scopes":[{"scope":"project","id":"<project id>"}]},
+  {"ref":"Agora:Astation dev","description":"Test calls for Astation","scopes":[{"scope":"group","id":"<group id>"}]},
   {"ref":"FISH_AUDIO_API_KEY","service":"Fish Audio","description":"Voices for the demo page","scopes":[{"scope":"global"}]}],
  "defaults":[
   {"service":"Agora","ref":"Agora:Astation dev"},
-  {"service":"Agora","ref":"Agora:Playground","project_id":"<project id>"}]}
+  {"service":"Agora","ref":"Agora:Playground","group_id":"<group id>"}]}
 ```
 
 | Field | Rule |
@@ -100,8 +98,8 @@ The list is one row in the `global` scope, named `atem.names`. It is signed, sea
 | `ref` | The reference |
 | `service` | Only on a named value, and optional. A connection's service is in its `ref` |
 | `description` | 0 to 256 bytes of UTF-8, with no control or format character. Every host reads it, so it holds no secret |
-| `scopes` | 0 to 64 scopes, each once: where the credential's rows are. Each is written `{"scope": <kind>, "id": <id>}`, with the kind and the id of `projects.md`, section 5. `id` is absent for `global`. A named value has exactly one; a connection may have none. A `sessions` row isn't listed |
-| `defaults` | 0 to 256. `service`, the `ref` of an entry, and an optional `project_id`. At most one for each service and project, and one for each service with no project |
+| `scopes` | 0 to 64 scopes, each once: where the credential's rows are. Each is written `{"scope": <kind>, "id": <id>}`, with the kind and the id of `groups.md`, section 5. `id` is absent for `global`. A named value has exactly one; a connection may have none. A `sessions` row isn't listed |
+| `defaults` | 0 to 256. `service`, the `ref` of an entry, and an optional `group_id`. At most one for each service and group, and one for each service with no group |
 
 - A connection's entry with no scope has no row anywhere: every host sees its name and description, none can use it, and an agent can ask for it.
 - The list holds no value and no key. The whole of it fits the sealed value's 65,536 bytes.
@@ -112,23 +110,23 @@ The list is one row in the `global` scope, named `atem.names`. It is signed, sea
 
 A session runs in one workspace on one host. Its scopes, in order:
 
-1. `repo`: the repo of its workspace, when this host is in a live project that holds it.
-2. `project`: the project the session belongs to (`projects.md`), when it has one.
+1. `repo`: the repo of its workspace, when this host is in a live group that holds it.
+2. `group`: the group the session belongs to (`groups.md`), when it has one.
 3. `host`: this host.
 4. `global`.
 
 - The host looks for the reference in each scope's manifest, in that order, and stops at the first scope that has it. This is the read of "Reading", with four scopes.
 - A scope in that order that the directory lists, and for which the host has no grant at the pinned kid, ends the lookup with exit 3. The host never goes on to the next scope.
-- Outside a session, the scopes are those of the current folder's repo and project, by the same rule. `--repo <remote>` and `--project <address>` put that repo or project in place of the folder's. `--global` looks in `global` only.
+- Outside a session, the scopes are those of the current folder's repo and group, by the same rule. `--repo <remote>` and `--group <address>` put that repo or group in place of the folder's. `--global` looks in `global` only.
 - **A service alone** (`Agora`) means its default. The closest default wins:
 
   | Order | Default for | Set |
   |---|---|---|
   | 1 | This session | On the host, by the session's agent |
-  | 2 | This project, on this host | On the host |
-  | 3 | This project, on all its hosts | In the apps: the list's `defaults`, with `project_id` |
+  | 2 | This group, on this host | On the host |
+  | 3 | This group, on all its hosts | In the apps: the list's `defaults`, with `group_id` |
   | 4 | This host | On the host |
-  | 5 | Everywhere | In the apps: the list's `defaults`, with no `project_id` |
+  | 5 | Everywhere | In the apps: the list's `defaults`, with no `group_id` |
 
   With no default, a service that has exactly one credential in the list means that one. Otherwise the host refuses and lists the choices. It never picks another one by itself.
 - A word with no `:` is a named value when the list has that name, else a service.
@@ -161,8 +159,8 @@ A session runs in one workspace on one host. Its scopes, in order:
 
 ## Connections on the host
 
-- **The host uses the secret, and the agent never gets it.** `atem token`, `atem serv rtc` and `atem serv convo` sign with the certificate of the default Agora connection for the session's project on this host. They give the agent the token and the App ID, and say which connection they used.
-- **`atem cred default`** sets a default for the project the command runs in, on this host, or for the host itself in a folder with no project. Run by an agent, it sets the default for that agent's session only. It needs no approval and works while locked, because it only chooses among credentials. The host reports its defaults to the apps in its `cred` state (below).
+- **The host uses the secret, and the agent never gets it.** `atem token`, `atem serv rtc` and `atem serv convo` sign with the certificate of the default Agora connection for the session's group on this host. They give the agent the token and the App ID, and say which connection they used.
+- **`atem cred default`** sets a default for the group the command runs in, on this host, or for the host itself in a folder with no group. Run by an agent, it sets the default for that agent's session only. It needs no approval and works while locked, because it only chooses among credentials. The host reports its defaults to the apps in its `cred` state (below).
 - **A settings file or an env file names a credential and never holds its value:** `credential:NAME`, `credential:Service:name`, or `credential:Service` for the default. For Agora, an App ID in place of a reference names the connection with that `app_id` among those the host can use.
 - **From code.** For a connection with a `base_url`, the host gives the command a local address on 127.0.0.1 and a temporary token that ends with the command. It forwards each call to `base_url` with `Authorization: Bearer <api_key>`, and sends the key nowhere else. Station isn't on this path.
 - **A voice agent.** `atem serv convo` resolves each `credential:` reference in its settings when the voice agent starts. The values go in the start request to the environment the settings name, Agora's own unless a custom one is set, which needs them to call the other services. Atem shows them nowhere, but it doesn't check a custom environment: whoever writes the settings chooses who gets the values, a connection's `api_key` included.
@@ -172,7 +170,7 @@ A session runs in one workspace on one host. Its scopes, in order:
 
 - Each `NAME` that is a named value becomes an environment variable of that name, for that command only. A name that isn't a valid variable name is refused. Use an env file for it.
 - `--env-file FILE`: each line `VAR=credential:REF` is filled in, and other lines go through as they are. Atem never writes a value into the file.
-- A connection never gives its secret to a command. `credential:Agora` gives the App ID. An Agora connection named on the command line is the one `atem token` and `atem serv` use inside that command. Outside a session, that holds for the `atem` commands run in folders of the same project. A connection with a `base_url` gives `<SERVICE>_BASE_URL` (the local address) and `<SERVICE>_API_KEY` (the temporary token). `<SERVICE>` is the service with its letters in upper case, its digits as they are and `_` for every other character. A name that starts with a digit gets `_` in front: `S3 Storage` gives `S3_STORAGE_API_KEY`, and `11Labs` gives `_11LABS_API_KEY`.
+- A connection never gives its secret to a command. `credential:Agora` gives the App ID. An Agora connection named on the command line is the one `atem token` and `atem serv` use inside that command. Outside a session, that holds for the `atem` commands run in folders of the same group. A connection with a `base_url` gives `<SERVICE>_BASE_URL` (the local address) and `<SERVICE>_API_KEY` (the temporary token). `<SERVICE>` is the service with its letters in upper case, its digits as they are and `_` for every other character. A name that starts with a digit gets `_` in front: `S3 Storage` gives `S3_STORAGE_API_KEY`, and `11Labs` gives `_11LABS_API_KEY`.
 - Where the command's output is relayed to a chat, a terminal viewer or a log, each value is replaced by `[NAME hidden by Atem]`.
 - It needs access and an unlocked host. If any name fails, the command doesn't start, Atem says which name, and the exit code is the one in the table above. Once the command starts, the exit code is the command's.
 
@@ -182,7 +180,7 @@ A session runs in one workspace on one host. Its scopes, in order:
 
 ```json
 {"request_id":"<uuid v4>","ref":"FISH_AUDIO_DEMO_KEY","why":"Run the audio test",
- "session_id":"ses-…","project_id":"<project id>","repo":"github.com/agora-build/atem",
+ "session_id":"ses-…","group_id":"<group id>","repo":"github.com/agora-build/atem",
  "created_at":1793264007000,"expires_at":1793350407000}
 ```
 
@@ -192,7 +190,7 @@ A session runs in one workspace on one host. Its scopes, in order:
 | `ref` | A reference, a service, or an App ID |
 | `why` | 1 to 256 bytes, not blank, with no control or format character |
 | `session_id` | The asking session. Absent from a terminal |
-| `project_id`, `repo` | The session's project and repo key, when it has them |
+| `group_id`, `repo` | The session's group and repo key, when it has them |
 | `expires_at` | `created_at` + 24 hours. A request also ends when its session ends |
 
 It is strict JSON with exactly these members, the optional ones absent when they don't apply. The host is the hint's `host_id`.
@@ -210,17 +208,17 @@ It is strict JSON with exactly these members, the optional ones absent when they
 | Request | Answer |
 |---|---|
 | `cred_requests {id}` | `cred_requests_result {re, requests}`: the open requests, oldest first, at most 64 |
-| `cred_answer {id, request_id, answer}`, with `answer` one of `session`, `repo`, `project`, `host`, `global`, `denied` | `cred_answer_result {re, request_id, outcome}`: `recorded`, or `ended` when the request already has an answer or has ended. The first answer stays. `busy` when the host can't keep the answer now: nothing is recorded, and it is sent again |
+| `cred_answer {id, request_id, answer}`, with `answer` one of `session`, `repo`, `group`, `host`, `global`, `denied` | `cred_answer_result {re, request_id, outcome}`: `recorded`, or `ended` when the request already has an answer or has ended. The first answer stays. `busy` when the host can't keep the answer now: nothing is recorded, and it is sent again |
 
 **Approving** is an ordinary credential write, under the owner's confirmation. The owner picks where, and `answer` names it:
 
 | Choice | `answer` | The manager writes |
 |---|---|---|
 | This session (picked first) | `session` | A row in the asking host's scope with `sessions` naming the session, or that id added to such a row |
-| This repo, this project, this host, every host | `repo`, `project`, `host`, `global` | A row in that scope, with the list entry, and the scope's grants where a host lacks them |
+| This repo, this group, this host, every host | `repo`, `group`, `host`, `global` | A row in that scope, with the list entry, and the scope's grants where a host lacks them |
 
 - The manager commits the write to Station first, then sends `cred_answer`. On an approval the host reads again.
-- The host gives the asking session one line of Atem's own, as it gives a task's answer (`messages-and-tasks.md`, section 8): as data, when the agent can take it. The line is `REF: approved for this session` (or `this repo`, `this project`, `this host`, `every host`), or `REF: denied`.
+- The host gives the asking session one line of Atem's own, as it gives a task's answer (`messages-and-tasks.md`, section 8): as data, when the agent can take it. The line is `REF: approved for this session` (or `this repo`, `this group`, `this host`, `every host`), or `REF: denied`.
 - A session has one open request for each reference. After `denied`, the host sends no further request for that reference from that session.
 - **A `sessions` row ends** when its session ends or the host restarts: the host drops what it opened. A manager removes the id from the row, or the row, when it sees the session is gone (with no confirmation, "The two kinds") or when the owner ends the access.
 
@@ -239,7 +237,7 @@ It is strict JSON with exactly these members, the optional ones absent when they
 
 ```json
 "cred":{"state":"locked","since":1793264007000,"cause":"manager","by":"dev-phone","lock":3,
-        "defaults":[{"service":"Agora","ref":"Agora:Playground","project_id":"<project id>"}]}
+        "defaults":[{"service":"Agora","ref":"Agora:Playground","group_id":"<group id>"}]}
 ```
 
 | Field | Rule |
@@ -249,7 +247,7 @@ It is strict JSON with exactly these members, the optional ones absent when they
 | `by` | The device id of the manager whose lock statement or grant caused it. Absent otherwise |
 | `sessions` | With `session`: the session ids served |
 | `lock` | The counter of the newest lock statement the host applied, or 0 |
-| `defaults` | The defaults set on this host: `service`, `ref`, and `project_id` or `session_id`, or neither for the host's own |
+| `defaults` | The defaults set on this host: `service`, `ref`, and `group_id` or `session_id`, or neither for the host's own |
 
 ## Unlock
 
@@ -286,7 +284,7 @@ It is strict JSON with exactly these members, the optional ones absent when they
 - **A host that got no answer asks again** when a custodian's channel is welcomed, while it is still Locked from its start (`cause: start`), automatic unlock is allowed and no unlock for the whole host is open. After the owner's denial it asks no more until it starts again. For a host that is Locked, the start of Atem's runtime is a start, so it asks again after the next one: a denial means "not now", and an owner who wants the host shut locks it.
 - **What the owner accepted:** a copy of the host's disk, started on the same network while the real host is off, isn't stopped when it can give the proof. A copy on another machine can't sign with a hardware key, and can forge a fingerprint. A stolen host started on its own network is unlocked too, until it is locked or removed.
 
-**The machine proof.** A host registers one when it is paired. It reveals `machine` in `verifyReveal`, and the manager copies it unchanged into `host` of the `add_host` it signs. The host pins a list only when its `add_host` carries exactly what it revealed. `machine` is outside the commitment and the safety code. Its form in the entry is `projects.md`'s (section 1): the device-list verifier checks the form only, and a custodian checks the proof.
+**The machine proof.** A host registers one when it is paired. It reveals `machine` in `verifyReveal`, and the manager copies it unchanged into `host` of the `add_host` it signs. The host pins a list only when its `add_host` carries exactly what it revealed. `machine` is outside the commitment and the safety code. Its form in the entry is `groups.md`'s (section 1): the device-list verifier checks the form only, and a custodian checks the proof.
 
 | `kind` | Registered | In `ask.machine` |
 |---|---|---|
@@ -326,8 +324,8 @@ It is strict JSON with exactly these members, the optional ones absent when they
 | What the host sees | What it does |
 |---|---|
 | Its own `remove_host`, in the device list it verified | It locks, and deletes its device keys, every scope key and value it holds, its copy of the list and its defaults. Its memory, skills and vault text go too (`memory-and-vault-scopes.md`, "When things change") |
-| Station refuses it, and its verified list doesn't say why | It locks and keeps its data. It reads the device list as `projects.md`, section 10, says, and then acts on what it verifies |
-| An entry it committed takes it out of one project | It drops that project's scope key, the key of each repo scope it doesn't reach through another project, and what it opened under them |
+| Station refuses it, and its verified list doesn't say why | It locks and keeps its data. It reads the device list as `groups.md`, section 10, says, and then acts on what it verifies |
+| An entry it committed takes it out of one group | It drops that group's scope key, the key of each repo scope it doesn't reach through another group, and what it opened under them |
 
 A removed host gets no grant: Station deletes its custody copies and every custodian refuses it ("Unlock custody"). The managers rotate the keys it held ("Scopes and keys").
 

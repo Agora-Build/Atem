@@ -128,7 +128,7 @@ impl Rig {
     }
 
     /// A Claude session running the fake agent, detached: its id and the
-    /// fake's control directory. Its launch project is `local:home`.
+    /// fake's control directory. Its launch repo is `local:home`.
     fn agent(&self) -> (String, PathBuf) {
         let fake = self.sandbox.dir.path().join("fake");
         std::fs::create_dir_all(&fake).unwrap();
@@ -335,7 +335,7 @@ impl Dev {
             .collect()
     }
 
-    /// Lists until `sid` shows (a project hash may still be on its way:
+    /// Lists until `sid` shows (a group hash may still be on its way:
     /// the runtime asks the hasher off its pass).
     fn sees(&mut self, router: &mut Router, sid: &str) {
         let deadline = Instant::now() + WAIT;
@@ -475,10 +475,10 @@ fn an_approval_reaches_a_service_with_the_approval_op_which_answers_it() {
 /// a session sees only that session (here enrolled live, carried by the
 /// Mac after the session started), and one restricted to another session
 /// sees nothing and gets `unknown_session` for this one; so does one
-/// restricted to a project (designs/projects.md §7), this host's own
+/// restricted to a group (designs/groups.md §7), this host's own
 /// included, which holds no repo: the session belongs to none.
 #[test]
-fn session_host_and_project_restrictions_scope_what_a_service_sees() {
+fn session_host_and_group_restrictions_scope_what_a_service_sees() {
     let wall = r9log::host_now().wall_ms;
     let mut rig = Rig::new(
         |log| {
@@ -492,12 +492,12 @@ fn session_host_and_project_restrictions_scope_what_a_service_sees() {
                 &ServiceScope::new([HOST]).sessions(Some(["ses-zzzzzzzzzzzz"])),
                 wall + HOUR,
             );
-            let project = log.set_project("build", &[HOST], false);
+            let group = log.set_group("build", &[HOST], false);
             log.enroll_service(
-                "svc-project",
+                "svc-group",
                 &ServiceScope::new([HOST])
                     .ops(["prompt"])
-                    .projects(Some([project])),
+                    .groups(Some([group])),
                 wall + HOUR,
             );
         },
@@ -560,15 +560,10 @@ fn session_host_and_project_restrictions_scope_what_a_service_sees() {
         &service("svc-other-session"),
     );
     next_init();
-    let mut project = Dev::connect(&mut router, "project", &rig.log, &service("svc-project"));
-    let w = project
-        .a
-        .welcome()
-        .scope
-        .clone()
-        .expect("a service's scope");
-    assert_eq!(w.projects, Some(vec![r9log::project_id("build")]), "{w:?}");
-    for dev in [&mut other, &mut project] {
+    let mut group = Dev::connect(&mut router, "group", &rig.log, &service("svc-group"));
+    let w = group.a.welcome().scope.clone().expect("a service's scope");
+    assert_eq!(w.groups, Some(vec![r9log::group_id("build")]), "{w:?}");
+    for dev in [&mut other, &mut group] {
         assert!(dev.sessions(&mut router).is_empty());
         // A target it can't see, with the Mac's binding: unknown_session.
         let mut target = m.read(&sid);

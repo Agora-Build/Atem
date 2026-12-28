@@ -148,9 +148,9 @@ atem pair / cred / list  ─┘  (same user)    └─ one authenticated Astatio
 
 ### Local frontends
 
-- `atem agent launch [--project <address>] <provider> [args…]` = launch +
-  attach. `--project` names the session's project when several match its
-  directory ([projects.md](projects.md) §4); it stands before the provider,
+- `atem agent launch [--group <address>] <provider> [args…]` = launch +
+  attach. `--group` names the session's group when several match its
+  directory ([groups.md](groups.md) §4); it stands before the provider,
   since everything after goes to the agent.
   `atem agent attach <id>`, `atem agent list`, `atem agent stop <id>`.
 - A frontend sends keys, paste and resize; the runtime sends a restore
@@ -217,7 +217,7 @@ inside the runtime, so it only connects to the one that is running
 (`RuntimeClient::connect_existing`). It never starts a runtime, never replaces
 one of another build and fails with a message when none runs or its protocol
 differs, so an agent can't restart the runtime in the middle of its own task.
-`atem cred get|run|list|default`, and on a host in a project a memory, skill or
+`atem cred get|run|list|default`, and on a host in a group a memory, skill or
 vault command that needs the default scope, which agents run too, can't go on
 without the runtime's answer (`caller`): they wait for one that is restarting and start one
 when none runs (`RuntimeClient::reconnect`), and never replace one of another
@@ -246,7 +246,7 @@ JSON lines, `{"v":1,"op":…,"request_id"?:…}`. Terminal bytes are base64.
 | `reclaim` | client | `session_id`: take control back from a remote lease holder (prefix `g`) |
 | `reload` | client | sent by `atem unpair`: re-read the pairing; a link whose pairing is gone is dropped with its channels |
 | `status` | client / runtime | read-only → `status {status}`: the link (`astation`, `relay` label `<host> as <atem_id>`, `retrying`, `reauthenticating`), `list_pinned` (a device list is pinned and opened), `journal_halted`, `host_error`, `adopting`, `sessions` (each with its worker's `worker_build`); never a secret |
-| `caller` | client / runtime | which session the client runs in, by its verified process ancestry (every request judged by that waits while the client's agent is still being launched or adopted) → `caller {place?: {session, repo?, project?}, untold?}`: where its credentials are looked up from and what it saves goes, or `untold`, why its repo and project can't be told yet; nothing in no session |
+| `caller` | client / runtime | which session the client runs in, by its verified process ancestry (every request judged by that waits while the client's agent is still being launched or adopted) → `caller {place?: {session, repo?, group?}, untold?}`: where its credentials are looked up from and what it saves goes, or `untold`, why its repo and group can't be told yet; nothing in no session |
 | `restart` / `restarting` | client / runtime | the runtime exits after this pass so the client can start its own build, which adopts the workers; refused (`error`, "An Astation operation is running…") while an operation runs |
 | `astation_op` | client | `request_id`, `kind` (`pair`, `cred_unlock`: from an agent session, by the client's verified process ancestry, the unlock is that session's; else the whole host's) |
 | `print` | runtime | `request_id`, `level` (info/warn), `text` |

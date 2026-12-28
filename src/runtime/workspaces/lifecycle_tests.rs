@@ -112,7 +112,7 @@ impl Rig {
             discard,
             request_id: request_id.into(),
             principal: "member:dev-phone".into(),
-            project: None,
+            repo: None,
             sessions: sessions.to_vec(),
             now: 1,
             abandoned: Default::default(),
@@ -366,7 +366,7 @@ fn what_atem_did_not_create_is_forbidden() {
         discard: true,
         request_id: "req".into(),
         principal: "member:owner".into(),
-        project: None,
+        repo: None,
         sessions: Vec::new(),
         now: 1,
         abandoned: Default::default(),
@@ -824,13 +824,13 @@ fn a_failed_fetch_holds_a_delete_without_discard() {
     );
 }
 
-/// Review M8: a scoped caller's delete reads the workspace's project again:
+/// Review M8: a scoped caller's delete reads the workspace's repo again:
 /// another key than the one its scope was compared with is `busy`.
 #[test]
-fn a_project_that_changed_since_the_scope_check_holds_a_delete() {
+fn a_repo_that_changed_since_the_scope_check_holds_a_delete() {
     let rig = Rig::new();
     let (id, at) = rig.create(CreateKind::Empty);
-    let plan = |project: &str| DeletePlan {
+    let plan = |repo: &str| DeletePlan {
         state: rig.state.clone(),
         roots: rig.roots.clone(),
         git: Git::default(),
@@ -838,12 +838,12 @@ fn a_project_that_changed_since_the_scope_check_holds_a_delete() {
         discard: false,
         request_id: uuid::Uuid::new_v4().to_string(),
         principal: "service:svc".into(),
-        project: Some(project.into()),
+        repo: Some(repo.into()),
         sessions: Vec::new(),
         now: 1,
         abandoned: Default::default(),
     };
-    assert_eq!(delete(&plan("local:other")), busy(PROJECT_CHANGED));
+    assert_eq!(delete(&plan("local:other")), busy(REPO_CHANGED));
     assert!(at.dir().exists());
     delete(&plan(&format!("local:{id}"))).unwrap();
     assert!(!at.dir().exists());
@@ -1022,7 +1022,7 @@ fn a_given_up_delete_removes_nothing() {
         discard: false,
         request_id: "req".into(),
         principal: "member:owner".into(),
-        project: None,
+        repo: None,
         sessions: Vec::new(),
         now: 1,
         abandoned: abandoned.clone(),

@@ -13,7 +13,7 @@
 //!   [`item_replaces`]: which of two statuses of one item on one host to
 //!   keep;
 //! - [`item_address_parse`] and [`item_address_format`]: an address (§3);
-//! - [`item_target_session`] and [`item_target_project`]: a channel
+//! - [`item_target_session`] and [`item_target_group`]: a channel
 //!   request's `target` (§4.2);
 //! - `ClientConnection::send_work_resume`, `send_work_done`,
 //!   `send_work_cancel`, `send_work_query`, `send_message_query`,
@@ -34,7 +34,7 @@
 
 use atem_client::session::host_work::HostTarget;
 use atem_client::session::items::{
-    self, Activity, ActivityChanged, Address, Aim, Entry, EntryTo, Item, Kind, ProjectAddress,
+    self, Activity, ActivityChanged, Address, Aim, Entry, EntryTo, GroupAddress, Item, Kind,
     Reason, Request, Response, ResultBody, Status, Target,
 };
 
@@ -57,7 +57,7 @@ io_unit_enum! {
         Sent,
         /// Station holds the envelope in the target host's mailbox.
         Relayed,
-        /// The target host opened it and checked the sender and the project.
+        /// The target host opened it and checked the sender and the group.
         Delivered,
         /// An agent took it as its next prompt. A message ends here.
         Consumed,
@@ -114,7 +114,7 @@ unit_enum! {
         NoDecision,
         /// Cancelled, `several agents match: <session ids>` (`sessions`).
         SeveralAgentsMatch,
-        SenderLeftTheProject,
+        SenderLeftTheGroup,
         MessagingOff,
         SenderRemoved,
         NotAccepted,
@@ -217,7 +217,7 @@ record! {
         pub seq: u64,
         pub id: String,
         pub kind: ItemKind,
-        pub project_id: Option<String>,
+        pub group_id: Option<String>,
         pub from: ActivityFrom,
         pub to: ActivityTo,
         /// Any of the eight: the sender's own `Sent` and `Relayed` too.
@@ -279,11 +279,11 @@ data_enum! {
     pub enum ItemAddress {
         /// The word `astation`: the people in Astation.
         Astation,
-        /// `project[/host[/repo[/session]]]`: the project's address, a host
-        /// id of the project or a start of one, a repo's short name or full
+        /// `group[/host[/repo[/session]]]`: the group's address, a host
+        /// id of the group or a start of one, a repo's short name or full
         /// key, a session id.
-        Project {
-            project: String,
+        Group {
+            group: String,
             host: Option<String>,
             repo: Option<String>,
             session: Option<String>,
@@ -352,7 +352,7 @@ pub(crate) fn reason_info(reason: &Reason) -> ItemReason {
         Reason::Expired => ItemReasonKind::Expired,
         Reason::NoDecision => ItemReasonKind::NoDecision,
         Reason::SeveralAgentsMatch { .. } => ItemReasonKind::SeveralAgentsMatch,
-        Reason::SenderLeftTheProject => ItemReasonKind::SenderLeftTheProject,
+        Reason::SenderLeftTheGroup => ItemReasonKind::SenderLeftTheGroup,
         Reason::MessagingOff => ItemReasonKind::MessagingOff,
         Reason::SenderRemoved => ItemReasonKind::SenderRemoved,
         Reason::NotAccepted => ItemReasonKind::NotAccepted,
@@ -401,7 +401,7 @@ fn entry_info(entry: &Entry) -> ActivityEntry {
         seq: entry.seq(),
         id: entry.id().to_owned(),
         kind: kind_info(entry.kind()),
-        project_id: entry.project_id().map(str::to_owned),
+        group_id: entry.group_id().map(str::to_owned),
         from: ActivityFrom {
             sender: entry.from().sender.clone(),
             session: entry.from().session.clone(),
@@ -569,7 +569,7 @@ fn response_of(message_json: &str) -> Result<Response> {
 /// status of the task or the message it named, a `message_publish` and a
 /// `message_query` by the status of the message they named, the second
 /// alone perhaps with the message's content; an `activity_list` by a page whose
-/// entries all come after the cursor asked with and belong to the project
+/// entries all come after the cursor asked with and belong to the group
 /// asked for, its `next` never behind that cursor and ahead of it when
 /// `more`. Not checked: the channel binding, which only the connection
 /// has.
@@ -581,7 +581,7 @@ pub fn item_result_answers(request_json: String, result_json: String) -> bool {
     response_of(&result_json).is_ok_and(|response| response.answers(&request))
 }
 
-/// Reads one activity entry (§12; `{seq, id, kind, project_id?, from, to,
+/// Reads one activity entry (§12; `{seq, id, kind, group_id?, from, to,
 /// status, reason?, n, created_at, changed_at}`), as a page and an
 /// `activity_changed` carry it.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
@@ -595,7 +595,7 @@ pub fn activity_entry_read(entry_json: String) -> Result<ActivityEntry> {
 /// no request, to a channel it answered an `activity_list` on; the
 /// connection reads none before that, and hands the app every one the host
 /// sends there (the host decides which changes follow a list; the
-/// connection filters none by the list's `project_id`). Keep the entry with
+/// connection filters none by the list's `group_id`). Keep the entry with
 /// the highest `seq` per item and target host.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn activity_changed_read(message_json: String) -> Result<ActivityChangedMessage> {
@@ -608,18 +608,18 @@ pub fn activity_changed_read(message_json: String) -> Result<ActivityChangedMess
 }
 
 /// Reads an address by §3's splitting rule: split at `/`, first the
-/// project's address, then the host part; a last part after them in the
+/// group's address, then the host part; a last part after them in the
 /// form of a session id (`ses-` and 12 characters) is the session; what
 /// lies between is the repo part, its own `/` included. The word
 /// `astation` alone, in any case, is the people in Astation. Parsing only:
-/// which project, hosts and agents the parts name is the sending host's to
+/// which group, hosts and agents the parts name is the sending host's to
 /// resolve.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn item_address_parse(text: String) -> Result<ItemAddress> {
     Ok(match Address::parse(&text).map_err(AtemError::malformed)? {
         Address::Astation => ItemAddress::Astation,
-        Address::Project(a) => ItemAddress::Project {
-            project: a.project().to_owned(),
+        Address::Group(a) => ItemAddress::Group {
+            group: a.group().to_owned(),
             host: a.host().map(str::to_owned),
             repo: a.repo().map(str::to_owned),
             session: a.session().map(str::to_owned),
@@ -627,8 +627,8 @@ pub fn item_address_parse(text: String) -> Result<ItemAddress> {
     })
 }
 
-/// The text of a project address from its parts, which
-/// [`item_address_parse`] reads back as the same parts: a project's
+/// The text of a group address from its parts, which
+/// [`item_address_parse`] reads back as the same parts: a group's
 /// address (1 to 32 of `[A-Za-z0-9-]`), a host part (1 to 128 bytes of the
 /// device list's id rule), a repo part (at most 256 bytes, with no control
 /// or format character and no white space) and a session id. A repo or
@@ -636,19 +636,14 @@ pub fn item_address_parse(text: String) -> Result<ItemAddress> {
 /// by the word `astation`.)
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn item_address_format(
-    project: String,
+    group: String,
     host: Option<String>,
     repo: Option<String>,
     session: Option<String>,
 ) -> Result<String> {
-    let address = ProjectAddress::new(
-        &project,
-        host.as_deref(),
-        repo.as_deref(),
-        session.as_deref(),
-    )
-    .map_err(AtemError::malformed)?;
-    Ok(Address::Project(address).format())
+    let address = GroupAddress::new(&group, host.as_deref(), repo.as_deref(), session.as_deref())
+        .map_err(AtemError::malformed)?;
+    Ok(Address::Group(address).format())
 }
 
 fn target_json(
@@ -689,15 +684,15 @@ pub fn item_target_session(
     )
 }
 
-/// A channel request's `target` naming a project on the host (§4.2), as
-/// canonical JSON: the host triple with `project_id` (the project's id, a
+/// A channel request's `target` naming a group on the host (§4.2), as
+/// canonical JSON: the host triple with `group_id` (the group's id, a
 /// UUID v4) and an address's repo part and session part, each optional.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
-pub fn item_target_project(
+pub fn item_target_group(
     account_id: String,
     atem_device_id: String,
     host_trust_gen: u64,
-    project_id: String,
+    group_id: String,
     repo: Option<String>,
     session: Option<String>,
 ) -> Result<String> {
@@ -705,8 +700,8 @@ pub fn item_target_project(
         account_id,
         atem_device_id,
         host_trust_gen,
-        Aim::Project {
-            project_id,
+        Aim::Group {
+            group_id,
             repo,
             session,
         },

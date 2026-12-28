@@ -36,14 +36,14 @@ fn wr_list(
     rig: &mut LocalRig,
     a: &Authority,
     root: Option<&str>,
-    project: Option<&str>,
+    repo: Option<&str>,
 ) -> Result<ResultBody, HostWorkError> {
     let req = hw::Request::WorkspaceList {
         v: 1,
         id: uuid::Uuid::new_v4().to_string(),
         host: rig.bridge.work_host(),
         root: root.map(str::to_string),
-        project: project.map(str::to_string),
+        repo: repo.map(str::to_string),
     };
     wr_ask(rig, Some(a), req)
 }
@@ -131,8 +131,8 @@ fn wr_stranger() -> Authority {
 
 /// Spec §4: `workspace_list` answers the host's bounds (its roots as
 /// configured, each repo with its ref patterns, never its URL) and the
-/// workspaces it knows, each with its project read from its directory and
-/// its live sessions; `root` and `project` filter exactly, together when
+/// workspaces it knows, each with its repo read from its directory and
+/// its live sessions; `root` and `repo` filter exactly, together when
 /// both are named. A record whose directory is gone is retired and left
 /// out; one that can't be checked now is left out and kept.
 #[test]
@@ -178,11 +178,11 @@ fn wr_a_list_answers_the_bounds_and_the_workspaces_it_knows() {
             }]
         );
         assert!(!more);
-        // The rig's own session runs in `project` (a local launch there).
-        assert_eq!(wr_paths(&workspaces), ["proj-a", "proj-b", "project"]);
-        let project = workspaces.iter().find(|w| w.path == "project").unwrap();
-        assert_eq!(project.sessions, [rig.sid.to_string()]);
-        assert_eq!(project.project, "local:project");
+        // The rig's own session runs in `repo` (a local launch there).
+        assert_eq!(wr_paths(&workspaces), ["proj-a", "proj-b", "repo"]);
+        let repo = workspaces.iter().find(|w| w.path == "repo").unwrap();
+        assert_eq!(repo.sessions, [rig.sid.to_string()]);
+        assert_eq!(repo.repo, "local:repo");
         assert!(workspaces.iter().all(|w| {
             w.root == top
                 && w.kind == WorkspaceKind::Existing
@@ -193,13 +193,13 @@ fn wr_a_list_answers_the_bounds_and_the_workspaces_it_knows() {
         }));
         let a = workspaces.iter().find(|w| w.path == "proj-a").unwrap();
         assert_eq!(
-            (a.id.as_str(), a.project.as_str()),
+            (a.id.as_str(), a.repo.as_str()),
             (ids["proj-a"].as_str(), "local:proj-a")
         );
         assert!(a.sessions.is_empty());
         // Filters: exact, and together.
-        let listed = |rig: &mut LocalRig, root: Option<&str>, project: Option<&str>| {
-            wr_paths(&wr_workspaces(wr_list(rig, &phone, root, project)))
+        let listed = |rig: &mut LocalRig, root: Option<&str>, repo: Option<&str>| {
+            wr_paths(&wr_workspaces(wr_list(rig, &phone, root, repo)))
         };
         assert_eq!(listed(&mut rig, Some(top), None).len(), 3);
         assert!(listed(&mut rig, Some("/elsewhere"), None).is_empty());
@@ -215,7 +215,7 @@ fn wr_a_list_answers_the_bounds_and_the_workspaces_it_knows() {
         // kept for its retries).
         std::fs::remove_dir(root.join("proj-b")).unwrap();
         rig.bridge.work.lists.forget();
-        assert_eq!(listed(&mut rig, None, None), ["proj-a", "project"]);
+        assert_eq!(listed(&mut rig, None, None), ["proj-a", "repo"]);
         let store = |rig: &LocalRig, id: &str| {
             rig.bridge
                 .work
@@ -233,20 +233,20 @@ fn wr_a_list_answers_the_bounds_and_the_workspaces_it_knows() {
         std::fs::set_permissions(root.join("proj-a"), std::fs::Permissions::from_mode(0o777))
             .unwrap();
         rig.bridge.work.lists.forget();
-        assert_eq!(listed(&mut rig, None, None), ["project"]);
+        assert_eq!(listed(&mut rig, None, None), ["repo"]);
         assert_eq!(store(&rig, &ids["proj-a"]), WsState::Ready);
         std::fs::set_permissions(root.join("proj-a"), std::fs::Permissions::from_mode(0o755))
             .unwrap();
         rig.bridge.work.lists.forget();
-        assert_eq!(listed(&mut rig, None, None), ["proj-a", "project"]);
+        assert_eq!(listed(&mut rig, None, None), ["proj-a", "repo"]);
     });
 }
 
 /// Ruling R7 and the review's I1: one ask starts a list's read, and the
 /// runtime's pass drives it to its end with no other ask (each record
-/// checked and its directory's project read off the pass, then the chosen
-/// rows' Git work): `busy`, "reading the workspaces' projects", until then;
-/// the next ask gets the answer. It shows the directory's project, never
+/// checked and its directory's repo read off the pass, then the chosen
+/// rows' Git work): `busy`, "reading the workspaces' repos", until then;
+/// the next ask gets the answer. It shows the directory's repo, never
 /// the record's, and the record takes the one read. A Git checkout with
 /// uncommitted work and a commit on no remote branch shows both; a plain
 /// directory neither.
@@ -280,7 +280,7 @@ fn wr_a_list_reads_each_directory_off_the_pass() {
                 .by_id(&id)
                 .unwrap()
                 .unwrap()
-                .project
+                .repo_key
         };
         rig.bridge
             .work
@@ -288,7 +288,7 @@ fn wr_a_list_reads_each_directory_off_the_pass() {
             .as_ref()
             .unwrap()
             .store()
-            .set_project(dir, "local:stale")
+            .set_repo_key(dir, "local:stale")
             .unwrap();
         assert_eq!(record(&rig), "local:stale");
         // One ask; then only the pass.
@@ -296,16 +296,16 @@ fn wr_a_list_reads_each_directory_off_the_pass() {
         rig.bridge.work.lists.inline = false;
         assert_eq!(
             wr_list(&mut rig, &phone, None, None).unwrap_err(),
-            ws_refused("busy", "reading the workspaces' projects")
+            ws_refused("busy", "reading the workspaces' repos")
         );
         let caller = Sender::Remote(Box::new(phone.clone())).name();
         rig.until(|r| r.bridge.work.lists.done(&caller, None, None))
             .await;
         let workspaces = wr_workspaces(wr_list(&mut rig, &phone, None, None));
         let g = workspaces.iter().find(|w| w.path == "proj-g").unwrap();
-        assert_eq!(g.project, "local:proj-g");
+        assert_eq!(g.repo, "local:proj-g");
         assert!(g.dirty && g.unpushed && g.reason.is_none(), "{g:?}");
-        let plain = workspaces.iter().find(|w| w.path == "project").unwrap();
+        let plain = workspaces.iter().find(|w| w.path == "repo").unwrap();
         assert!(!plain.dirty && !plain.unpushed);
         // The record took the key read.
         assert_eq!(record(&rig), "local:proj-g");
@@ -321,7 +321,7 @@ fn wr_a_list_reads_each_directory_off_the_pass() {
 
 /// Review I1: with more than 256 records, one ask and no other until the
 /// pass has read them (no polling): the next ask gets the 256 most
-/// recently used, sorted by id, `more` set; a caller scoped to `projects`
+/// recently used, sorted by id, `more` set; a caller scoped to `groups`
 /// over those 300 records gets none of them, from one ask too.
 #[test]
 fn wr_a_list_of_many_records_answers_after_one_ask() {
@@ -361,7 +361,7 @@ fn wr_a_list_of_many_records_answers_after_one_ask() {
         };
         assert_eq!(
             ask(&mut rig, &phone).unwrap_err(),
-            ws_refused("busy", "reading the workspaces' projects")
+            ws_refused("busy", "reading the workspaces' repos")
         );
         let caller = Sender::Remote(Box::new(phone.clone())).name();
         rig.until(|r| r.bridge.work.lists.done(&caller, None, None))
@@ -377,13 +377,13 @@ fn wr_a_list_of_many_records_answers_after_one_ask() {
         // The most recently used: the rig's own (used now), then d299 down.
         let mut paths = wr_paths(&workspaces);
         paths.sort();
-        assert!(paths.contains(&"project".to_string()));
+        assert!(paths.contains(&"repo".to_string()));
         assert!(paths.contains(&"d299".to_string()) && paths.contains(&"d045".to_string()));
         assert!(!paths.contains(&"d044".to_string()));
         assert!(workspaces.windows(2).all(|w| w[0].id < w[1].id));
         assert_eq!(asks, 2);
         // A scoped caller over the same 300: none (no session, so no
-        // workspace, belongs to a project). Its read has no row to read,
+        // workspace, belongs to a group). Its read has no row to read,
         // so its job may end before the ask looks at it: answered at once,
         // or after one `busy`.
         let service = ws_service_as(&["launch", "view"], true);
@@ -391,10 +391,7 @@ fn wr_a_list_of_many_records_answers_after_one_ask() {
         let mine = match wr_list(&mut rig, &service, None, None) {
             Ok(body) => wr_workspaces(Ok(body)),
             Err(refused) => {
-                assert_eq!(
-                    refused,
-                    ws_refused("busy", "reading the workspaces' projects")
-                );
+                assert_eq!(refused, ws_refused("busy", "reading the workspaces' repos"));
                 rig.until(|r| r.bridge.work.lists.done(&caller, None, None))
                     .await;
                 wr_workspaces(wr_list(&mut rig, &service, None, None))
@@ -441,7 +438,7 @@ fn wr_a_caller_who_may_launch_no_profile_is_refused() {
 }
 
 /// Spec §4: `workspace_browse` lists a directory's subdirectories by name,
-/// each a Git checkout with its project key or not, the workspace it is
+/// each a Git checkout with its repo key or not, the workspace it is
 /// and whether a session runs there; hidden directories and files are left
 /// out. A path that is a file, missing, or under no root is `forbidden`
 /// with its fixed detail.
@@ -468,17 +465,17 @@ fn wr_a_browse_marks_checkouts_workspaces_and_sessions() {
         assert!(names.windows(2).all(|pair| pair[0] < pair[1]), "{names:?}");
         assert!(!names.contains(&".hidden") && !names.contains(&"notes.txt"));
         let entry = |name: &str| entries.iter().find(|e| e.name == name).unwrap().clone();
-        let project = entry("project");
-        assert!(project.in_use && !project.git);
+        let repo = entry("repo");
+        assert!(repo.in_use && !repo.git);
         assert_eq!(
-            project.workspace_id,
+            repo.workspace_id,
             rig.sessions[&rig.sid].workspace_id.clone()
         );
         let proj_a = entry("proj-a");
         assert_eq!(proj_a.workspace_id.as_deref(), Some(a.as_str()));
-        assert!(!proj_a.in_use && !proj_a.git && proj_a.project.is_none());
+        assert!(!proj_a.in_use && !proj_a.git && proj_a.repo.is_none());
         let proj_g = entry("proj-g");
-        assert_eq!(proj_g.project.as_deref(), Some("local:proj-g"));
+        assert_eq!(proj_g.repo.as_deref(), Some("local:proj-g"));
         assert!(proj_g.git && proj_g.workspace_id.is_none() && !proj_g.in_use);
         // One level down.
         let inner = wr_entries(wr_browse(&mut rig, &phone, &top, "proj-a"));
@@ -526,17 +523,17 @@ fn wr_a_browse_reads_its_directory_off_the_pass() {
             Err(e) => panic!("{e:?}"),
         })
         .await;
-        assert!(names.contains(&"project".to_string()), "{names:?}");
+        assert!(names.contains(&"repo".to_string()), "{names:?}");
     });
 }
 
-/// designs/projects.md §4: a service scoped to `projects` lists and
-/// browses what belongs to its projects, and no workspace, repo or
+/// designs/groups.md §4: a service scoped to `groups` lists and
+/// browses what belongs to its groups, and no workspace, repo or
 /// directory does: the roots (the host's bounds, to every launcher) and
-/// nothing under them. A `project` filter never tells whether a project
+/// nothing under them. A `repo` filter never tells whether a repo
 /// exists: the same answer for one that does and one that doesn't.
 #[test]
-fn wr_a_service_scoped_to_projects_lists_and_browses_nothing() {
+fn wr_a_service_scoped_to_groups_lists_and_browses_nothing() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         ws_configure(
@@ -561,10 +558,9 @@ fn wr_a_service_scoped_to_projects_lists_and_browses_nothing() {
         let service = ws_service_as(&["launch", "view"], true);
         ws_session(&mut rig, &root.join("proj-a")).await;
         let top = root.to_str().unwrap().to_string();
-        let list = |rig: &mut LocalRig, a: &Authority, project: Option<&str>| {
-            wr_list(rig, a, None, project)
-        };
-        // A project that exists, and one that doesn't.
+        let list =
+            |rig: &mut LocalRig, a: &Authority, repo: Option<&str>| wr_list(rig, a, None, repo);
+        // A group that exists, and one that doesn't.
         let (b, none) = (
             list(&mut rig, &service, Some("local:proj-b")),
             list(&mut rig, &service, Some("local:nothing")),
@@ -593,7 +589,7 @@ fn wr_a_service_scoped_to_projects_lists_and_browses_nothing() {
         assert_eq!(repos.len(), 2);
         assert_eq!(
             wr_paths(&workspaces),
-            ["proj-a", "proj-b", "proj-c", "project"]
+            ["proj-a", "proj-b", "proj-c", "repo"]
         );
         assert!(workspaces.iter().any(|w| !w.sessions.is_empty()));
         // Its browse: no entry; the phone's: the directories.
@@ -604,7 +600,7 @@ fn wr_a_service_scoped_to_projects_lists_and_browses_nothing() {
 }
 
 /// A browse of a directory with more than 256 subdirectories gives the
-/// first 256 by name, `more` set; a caller scoped to `projects` gets none
+/// first 256 by name, `more` set; a caller scoped to `groups` gets none
 /// of them.
 #[test]
 fn wr_a_browse_of_many_names_gives_the_first_256() {
@@ -656,12 +652,12 @@ fn wr_a_browse_of_many_names_gives_the_first_256() {
     });
 }
 
-/// Ruling R10: a row whose project couldn't be read (a `.git` Git can't
+/// Ruling R10: a row whose repo couldn't be read (a `.git` Git can't
 /// read) is left out of a list and a browse, never shown under
 /// `local:<folder>`, and its record never takes a guessed key. Read again
 /// once it reads.
 #[test]
-fn wr_a_row_whose_project_was_cut_short_is_left_out_not_guessed() {
+fn wr_a_row_whose_repo_was_cut_short_is_left_out_not_guessed() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         ws_configure(&mut rig, "");
@@ -691,7 +687,7 @@ fn wr_a_row_whose_project_was_cut_short_is_left_out_not_guessed() {
             .store()
             .record_existing(&roots, &at, Some("local:stale"), 1_000)
             .unwrap();
-        // A caller that sees every project: it is left out (not under
+        // A caller that sees every group: it is left out (not under
         // `local:broken`), the plain one is not, and the record is as it was.
         let phone = ws_phone();
         let (_, answer) = ws_launch(&mut rig, &phone, ws_at(root, "fine"));
@@ -702,10 +698,10 @@ fn wr_a_row_whose_project_was_cut_short_is_left_out_not_guessed() {
         rig.bridge.take_remote_launches();
         rig.bridge.work.lists.forget();
         let listed = wr_workspaces(wr_list(&mut rig, &phone, None, None));
-        assert_eq!(wr_paths(&listed), ["fine", "project"]);
-        assert!(listed.iter().all(|w| w.project != "local:broken"));
+        assert_eq!(wr_paths(&listed), ["fine", "repo"]);
+        assert!(listed.iter().all(|w| w.repo != "local:broken"));
         let others = ["chat", "fake", "profile", "runtime", "ws"];
-        assert_eq!(store_row(&mut rig).project, "local:stale");
+        assert_eq!(store_row(&mut rig).repo_key, "local:stale");
         let entries = wr_entries(wr_browse(&mut rig, &phone, &top, ""));
         let names = |entries: &[BrowseEntry]| -> Vec<String> {
             entries
@@ -714,14 +710,14 @@ fn wr_a_row_whose_project_was_cut_short_is_left_out_not_guessed() {
                 .filter(|n| !others.contains(&n.as_str()))
                 .collect()
         };
-        assert_eq!(names(&entries), ["fine", "project"]);
+        assert_eq!(names(&entries), ["fine", "repo"]);
         // Read again once it reads: Git can read it now.
         std::fs::remove_file(root.join("broken/.git")).unwrap();
         wr_git(&root.join("broken"), &["init", "-q"]);
         rig.bridge.work.lists.forget();
         let listed = wr_workspaces(wr_list(&mut rig, &phone, None, None));
         assert!(wr_paths(&listed).contains(&"broken".to_string()));
-        assert_eq!(store_row(&mut rig).project, "local:broken");
+        assert_eq!(store_row(&mut rig).repo_key, "local:broken");
     });
 }
 
@@ -740,7 +736,7 @@ fn wr_a_caller_holds_four_reads_and_an_unasked_one_is_dropped() {
             crate::runtime::workspace_launch::JobBudget::with(Duration::from_secs(60), 0),
         );
         rig.bridge.work.lists.inline = false;
-        let reading = ws_refused("busy", "reading the workspaces' projects");
+        let reading = ws_refused("busy", "reading the workspaces' repos");
         for i in 0..4 {
             let filter = format!("local:x{i}");
             assert_eq!(
@@ -847,11 +843,11 @@ fn wr_a_change_and_the_kept_time_drop_an_answer_given() {
     });
 }
 
-/// designs/projects.md §4, §7: a service scoped to `projects` lists,
-/// browses and deletes the workspaces a listed project matches, one that
-/// several match among them, and sees nothing of another project's.
+/// designs/groups.md §4, §7: a service scoped to `groups` lists,
+/// browses and deletes the workspaces a listed group matches, one that
+/// several match among them, and sees nothing of another group's.
 #[test]
-fn wr_a_scoped_service_sees_its_projects_workspaces() {
+fn wr_a_scoped_service_sees_its_repos_workspaces() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let src = tempfile::tempdir().unwrap();
@@ -868,13 +864,13 @@ fn wr_a_scoped_service_sees_its_projects_workspaces() {
             ["one", "both", "theirs"].map(|n| format!("github.com/agora-build/{n}"));
         let (created, offered) = ("example.invalid/fixture/repo", "example.com/fixture/repo");
         let mut log = ws_service_log(&["launch", "view"], true);
-        ws_project(&rig, &mut log, "proj-a", &[&one, &both, created, offered]);
-        ws_project(&rig, &mut log, "proj-b", &[&both, &theirs, created]);
+        ws_group(&rig, &mut log, "proj-a", &[&one, &both, created, offered]);
+        ws_group(&rig, &mut log, "proj-b", &[&both, &theirs, created]);
         ws_pin(&mut rig, &log);
         idle(&mut rig, 1).await;
         let (phone, service) = (ws_phone(), ws_service_of(&log));
         for name in ["one", "both", "theirs"] {
-            let a = crate::session_protocol::membership::r9log::project_id("proj-a");
+            let a = crate::session_protocol::membership::r9log::group_id("proj-a");
             let named = (name == "both").then_some(&a);
             let (_, answer) = ws_launch_named(&mut rig, Some(&phone), ws_at(root, name), named);
             assert!(answer.is_ok(), "{answer:?}");
@@ -887,7 +883,7 @@ fn wr_a_scoped_service_sees_its_projects_workspaces() {
             panic!("a workspaces result");
         };
         assert_eq!(wr_paths(&workspaces), ["both", "one"]);
-        assert_eq!(repos.len(), 1, "the repo of its project");
+        assert_eq!(repos.len(), 1, "the repo of its group");
         let top = root.to_str().unwrap().to_string();
         let mut names: Vec<String> = wr_entries(wr_browse(&mut rig, &service, &top, ""))
             .into_iter()
@@ -896,7 +892,7 @@ fn wr_a_scoped_service_sees_its_projects_workspaces() {
         names.sort();
         assert_eq!(names, ["both", "one"]);
 
-        // A created workspace both projects match, and one of neither.
+        // A created workspace both groups match, and one of neither.
         wl_settled(&mut rig).await;
         let empty = crate::runtime::workspaces::prepare::CreateKind::Empty;
         let (shared, shared_dir) = wl_create(&rig, wl_worktree(&url), None);

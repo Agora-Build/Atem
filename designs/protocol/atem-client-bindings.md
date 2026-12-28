@@ -67,7 +67,7 @@ session feature `chat.task_turns` (`revision::CHAT_TASK_TURNS`, below).
 | Feature | Operations | Contract |
 |---|---|---|
 | `host.launch` | `host_profiles`, `host_launch_query`; `host_launch` is gated on `host.workspaces` (below), its `workspace` being required | [Host work](atem-host-work-v1.md) |
-| `host.work` | `work_enqueue` (its task's `target` one session or a project's address, its optional `mark`), `work_query`, `work_cancel`, `work_interrupt`: each answered with the task's status, an `item` (`item_result_read`; "Items" below) | [Host work](atem-host-work-v1.md), [Messages and tasks](../messages-and-tasks.md) |
+| `host.work` | `work_enqueue` (its task's `target` one session or a group's address, its optional `mark`), `work_query`, `work_cancel`, `work_interrupt`: each answered with the task's status, an `item` (`item_result_read`; "Items" below) | [Host work](atem-host-work-v1.md), [Messages and tasks](../messages-and-tasks.md) |
 | `host.reply` | `reply_query` | [Host work](atem-host-work-v1.md#reply) |
 | `host.messages` | `message_publish`, `message_query` | [Messages and tasks](../messages-and-tasks.md) |
 | `host.activity` | `activity_list`, and the host's `activity_changed` after it | [Messages and tasks §12](../messages-and-tasks.md#12-the-activity-list) |
@@ -122,8 +122,8 @@ A service needs the scoped `launch`, `message` or `notify` ops signed in its gra
 Every production SDK artifact includes these files, each listed in its SHA-256
 manifest (`atem-client-<version>-` before each name):
 `host-work-requests-v1.json`, `host-work-items-v1.json` (the items,
-designs/messages-and-tasks.md), `projects-project-repos-v1.json` (the field seal
-and a project's repos document, designs/projects.md §3), `rows-rows-v1.json`
+designs/messages-and-tasks.md), `groups-group-repos-v1.json` (the field seal
+and a group's repos document, designs/groups.md §3), `rows-rows-v1.json`
 (memory, skill and vault rows, designs/memory-and-vault-scopes.md),
 `session-descriptors-v1.json`, `session-submit-v1.json`,
 `session-identity-v1.json` (a host's identity, designs/atem-identity.md: the
@@ -148,7 +148,7 @@ device list, §2 "Credential requests, lock states and automatic unlock"),
 eight `r9-control-ack-*.json`. They are the shared positive/negative request
 vectors from `fixtures/host-work/requests-v1.json`, session descriptors and what
 a client reads from each (`last_message`, `model`, `models`, `sign_in`,
-`project_id`; a broken v1 field or `project_id` refuses the descriptor) from
+`group_id`; a broken v1 field or `group_id` refuses the descriptor) from
 `fixtures/session/descriptors-v1.json`, session-v1 submits with and without
 `deliver` (a string; `force_send` the only mode a host takes, the reserved
 `queue` and any other value refused; never in the payload digest; refused beside
@@ -263,7 +263,7 @@ UpperCamelCase types (`MembershipLog.verify(accountId:genesisHash:entries:now:)`
 | `MembershipLog::verify(account_id, genesis_hash, entries, now)` | a new log from signed entries alone (first enrollment, a fetch from the genesis): every pending wait starts at `now` |
 | `entries()` | the entries (canonical JSON, in order): to carry or show |
 | `extend(entries, now)` | after fetching `…/entries?after=` from the relay: keeps the valid prefix; check `stop` (`invalid` → report, `need_before` → fetch an earlier window, `deferred` → wait, `conflict:freeze` / `frozen` → show the frozen state, stop signing entries, `UnknownAction{index, seq, action}` (JS `{type: "unknown_action", index, seq, action}`) → the list is held at an entry whose action this build doesn't know: `unknown_action()` below) |
-| `unknown_action()` | `UnknownActionInfo{seq, action}` (JS `unknownAction()`: `{seq, action}` or `null`) while the list is held at an entry whose action this verifier doesn't know (designs/projects.md §8), as the last `verify` or `extend` found it; `None` when neither found one, and once the head moved. While it is set: commit nothing more, sign no entry, open no channel to a host, and say `Update Astation`. `stored_json()` is the list before that entry, so a log rebuilt with `from_stored` knows of no hold until it reads the entry again. Only a build that knows the action reads on |
+| `unknown_action()` | `UnknownActionInfo{seq, action}` (JS `unknownAction()`: `{seq, action}` or `null`) while the list is held at an entry whose action this verifier doesn't know (designs/groups.md §8), as the last `verify` or `extend` found it; `None` when neither found one, and once the head moved. While it is set: commit nothing more, sign no entry, open no channel to a host, and say `Update Astation`. `stored_json()` is the list before that entry, so a log rebuilt with `from_stored` knows of no hold until it reads the entry again. Only a build that knows the action reads on |
 | `evaluate(entries, now)` | the same without keeping it |
 | `head()`, `relation(head)` | how a head another party signed relates (`same`, `host_behind`, `host_ahead` → fetch and extend, `diverged`) |
 | `members()`, `member(id)`, `host(id)`, `recovery_key()`, `k_backup()`, `frozen()` | display, and the keys the app needs (a member's `enc_key`, the current kit) |
@@ -273,19 +273,19 @@ UpperCamelCase types (`MembershipLog.verify(accountId:genesisHash:entries:now:)`
 | `check_member(member_json)` | a member object for `add` / `recovery_add`, checked |
 | `capacity()` | `CapacityInfo{entries, max_entries, members, max_members, hosts, max_hosts, level, entries_level, members_level, hosts_level}`: the verifier's own counts against its limits (1024 entries; 256 members, counting members in effect and pending `recovery_add`s; 64 current hosts); `level` `ok` / `nearly_full` (≥ 90 % of any) / `full`. From `nearly_full` show a warning per limit: entries, "renewals use one entry each; a full list needs re-pairing"; members, "remove expired or unused services so a place stays free for a Recovery Kit" (a full member list refuses the kit's `recovery_add` too); hosts, "remove hosts no longer used" |
 | `change_advisories(action_json, now_ms)` | the same arguments as `check_change` (WASM `changeAdvisories`): `ChangeReviewInfo{refusal, advisories}` (JS `{refusal, advisories}`): `refusal` is `check_change`'s (then `advisories` is empty: the refusal stands), else `null` and `advisories`: `PreviousKeyWindow{host_id, previous_enc_kid, replaced_at_seq, replaced_signed_at}` (JS `{type: "previous_key_window", hostId, previousEncKid, replacedAtSeq, replacedSignedAt}`) for a `host_enc_key` of a host whose previous key isn't retired in the derived state and was replaced by an entry signed less than 24 h before `now_ms`: the list keeps one previous key only, so this rotation, routine or `retire_previous`, ends the window in which the host still opens mail sealed to that key and refuses mail still in flight to it. Show it (`replaced_signed_at`, the signer's clock: how long ago the rotation was) and ask for an explicit confirmation; a compromise rotation stays possible at once. Approximate (optimistic): the signers' clocks stand in for the host's application, which comes later, so a window the host opened late can still be open when it is no longer reported. Advisory: it bypasses neither `check_change`'s refusals nor the device check |
-| `check_change(action_json, now_ms)` | before `draft_entry` (same `action_json`; `now_ms` the `signed_at` it would carry): `None` to go ahead, else `ChangeRefusalInfo` `LogFull` (no entry fits, a removal included), `MembersFull` (no `add`, and no `recovery_add`: a Recovery Kit can't bring the account back until a member is removed), `HostsFull` (no `add_host` of a host that isn't current), `ServiceChangeTooSoon{last_signed_at, retry_at}` (JS `service_change_too_soon`: a service `set_roles` that grants anything new, e.g. a renewal, within 24 h of that service's last grant; a narrowing doesn't restart the clock; narrowing and `remove` are never paced), `ProjectsFull` (JS `projects_full`: a `project_set` of an id that isn't live while 64 projects are; the verifier would refuse it, `too_many_projects`; a live project's change still fits), `EncKeyReused` (JS `enc_key_reused`: a `host_enc_key` of a key already set for that host since its newest `add_host`, the current, previous, a retired or a dropped one; the verifier would refuse it, `enc_key_reused`: ask the host for a new key), `KBackupDropsKid{kid}` (JS `k_backup_drops_kid`: a `k_backup` whose `kids` leave out `kid`, which the newest committed `k_backup` lists: it would roll the account's keys back; to prune, `check_k_backup_prune`), `KBackupOlderKidFirst{kid}` (JS `k_backup_older_kid_first`: a `k_backup` whose current kid is a kid a committed `k_backup` listed but not the newest one's current kid), `KBackupOutOfOrder{kid}` (JS `k_backup_out_of_order`: a kept kid moved against the others the newest committed `k_backup` lists, a never-listed kid anywhere but first, or a re-listed kid, one an earlier committed `k_backup` listed, before a kept one). A `project_remove` is never refused here; neither the project actions nor a `host_enc_key` is paced, nor is a `k_backup`. Advisory for signers: hosts still accept any valid entry |
+| `check_change(action_json, now_ms)` | before `draft_entry` (same `action_json`; `now_ms` the `signed_at` it would carry): `None` to go ahead, else `ChangeRefusalInfo` `LogFull` (no entry fits, a removal included), `MembersFull` (no `add`, and no `recovery_add`: a Recovery Kit can't bring the account back until a member is removed), `HostsFull` (no `add_host` of a host that isn't current), `ServiceChangeTooSoon{last_signed_at, retry_at}` (JS `service_change_too_soon`: a service `set_roles` that grants anything new, e.g. a renewal, within 24 h of that service's last grant; a narrowing doesn't restart the clock; narrowing and `remove` are never paced), `GroupsFull` (JS `groups_full`: a `group_set` of an id that isn't live while 64 groups are; the verifier would refuse it, `too_many_groups`; a live group's change still fits), `EncKeyReused` (JS `enc_key_reused`: a `host_enc_key` of a key already set for that host since its newest `add_host`, the current, previous, a retired or a dropped one; the verifier would refuse it, `enc_key_reused`: ask the host for a new key), `KBackupDropsKid{kid}` (JS `k_backup_drops_kid`: a `k_backup` whose `kids` leave out `kid`, which the newest committed `k_backup` lists: it would roll the account's keys back; to prune, `check_k_backup_prune`), `KBackupOlderKidFirst{kid}` (JS `k_backup_older_kid_first`: a `k_backup` whose current kid is a kid a committed `k_backup` listed but not the newest one's current kid), `KBackupOutOfOrder{kid}` (JS `k_backup_out_of_order`: a kept kid moved against the others the newest committed `k_backup` lists, a never-listed kid anywhere but first, or a re-listed kid, one an earlier committed `k_backup` listed, before a kept one). A `group_remove` is never refused here; neither the group actions nor a `host_enc_key` is paced, nor is a `k_backup`. Advisory for signers: hosts still accept any valid entry |
 | `check_k_backup_prune(action_json, now_ms, pruned)` | `check_change` for a `k_backup` that drops kids on purpose (WASM `checkKBackupPrune`, `pruned` an array of kids): the kids in `pruned` may be left out of its `kids`. Each must be a trailing kid of the newest committed `k_backup` after its current one, every kid listed after it pruned too, else `KBackupPruneNotTrailing{kid}` (JS `k_backup_prune_not_trailing`; also any kid with another action). A manager prunes a kid only once `on` for a newer kid retired it, which the list can't show. `pruned` empty is `check_change` |
 | `admit_carrier(device_id, entries, more, now)` | host role, feature `host` only (never in an app build) |
 | `service_grant(device_id)` | `ServiceGrantInfo{scope, expires_at}` of an active service member (its scope in canonical order), else `None`: what a renewal or narrowing starts from. Status only: an expired service is still returned; compare `expires_at` with the time yourself |
 | `service_renewal_action(device_id, expires_at, signed_at)` | the action JSON of a renewal (the current scope, a later `expires_at` ≤ 90 days after `signed_at`); `Invalid` `not_a_service` / `not_a_renewal`. Run `check_change` on it first: a renewal is paced |
 | `service_narrowing_action(device_id, scope, expires_at?, signed_at)` | the action JSON of a narrowing (`expires_at` `None`: unchanged): nothing new granted and something changed, else `Invalid` `not_a_narrowing`; never paced |
 | `host_membership_epoch(host_id)` | the `seq` of the host's first `add_host` after its last `remove_host` (its first if never removed); `None` for a host never added, or removed and not added again |
-| `projects()` | the live projects (set and not removed), by id: `ProjectInfo{id, name, address, hosts, messaging, repos_hash?}` (designs/projects.md §2), each as it stands: its newest `project_set`'s state without the hosts a `remove_host` took out since (`repos_hash` 64 lowercase hex, absent when the project has no repos). A project whose hosts were all removed stays live, with no `hosts`, until a `project_remove` |
-| `project(project_id)`, `project_by_address(address)` | the live project of that id, or with that address (ASCII case ignored); `None` when there is none (JS `null`) |
-| `project_removed(project_id)` | whether a `project_remove` ended that id, which is never set again |
-| `host_projects(host_id)` | the live projects the host is in, by id |
-| `messaging_projects(a, b)`, `may_message(a, b)` | the projects under which two hosts may send each other messages and tasks (projects.md §6): the live ones whose `messaging` is `true` and that hold both, by id; `may_message` is whether there is one. Empty (false) when `a` is `b`, or either isn't a current host |
-| `project_address(name)` | an address for a new project named `name` that no live project of this list has: `project_address_from_name(name, taken)` (below) against this list |
+| `groups()` | the live groups (set and not removed), by id: `GroupInfo{id, name, address, hosts, messaging, repos_hash?}` (designs/groups.md §2), each as it stands: its newest `group_set`'s state without the hosts a `remove_host` took out since (`repos_hash` 64 lowercase hex, absent when the group has no repos). A group whose hosts were all removed stays live, with no `hosts`, until a `group_remove` |
+| `group(group_id)`, `group_by_address(address)` | the live group of that id, or with that address (ASCII case ignored); `None` when there is none (JS `null`) |
+| `group_removed(group_id)` | whether a `group_remove` ended that id, which is never set again |
+| `host_groups(host_id)` | the live groups the host is in, by id |
+| `messaging_groups(a, b)`, `may_message(a, b)` | the groups under which two hosts may send each other messages and tasks (groups.md §6): the live ones whose `messaging` is `true` and that hold both, by id; `may_message` is whether there is one. Empty (false) when `a` is `b`, or either isn't a current host |
+| `group_address(name)` | an address for a new group named `name` that no live group of this list has: `group_address_from_name(name, taken)` (below) against this list |
 | `host_enc_key(host_id)` | `HostEncKeysInfo{current, previous?}` of a current host for its newest `add_host` (II.4.1), else `None`: each key `HostEncKeyInfo{enc_kid, key (X25519), seq, host_trust_gen}`, the previous `PreviousHostEncKeyInfo{key, retired, replaced_at_seq}`. A re-verification (a newer `add_host`) or a removal voids both |
 
 The log object is shared by reference: `extend`, `advance`, a publisher's
@@ -419,7 +419,7 @@ Effects and timers:
   retry after it (or after an approval); `HostNeedsUpdate{seq, action}` (JS
   `{type: "host_needs_update", seq, action}`) → the host is held at the
   device-list entry `seq`, whose `action` its Atem doesn't know (a `busy`
-  carrying `unknown_action`, whatever else it carries; designs/projects.md §8):
+  carrying `unknown_action`, whatever else it carries; designs/groups.md §8):
   say the host needs an update, and don't retry until it was updated; any other
   `busy` is `RetryLater` (busy); `Stop` → show the error, don't loop.
   `refused_next_step(error_json)` (WASM `refusedNextStep`) gives the same
@@ -451,7 +451,7 @@ Effects and timers:
   optional `model`, `models`, `sign_in` and `last_message`: a value the
   core doesn't know reads as absent, never a refused descriptor; `model`
   may be one the CLI refused; `last_message` is this attachment's own,
-  updated when a message is final; and its `project_id`, the project the
+  updated when a message is final; and its `group_id`, the group the
   session belongs to, absent when none: another form than a UUID v4 does
   refuse the descriptor), approvals, `lease_changed`, errors
   with `re`.
@@ -722,14 +722,14 @@ for its shape, or its own refusal (`Membership` `bad_scope`,
 |---|---|
 | `service_add_action(device_id, auth_key, scope, expires_at, signed_at)` | the `add` of a service (`auth_key` P-256 or Ed25519, the bot's own key; `expires_at` ≤ 90 days after `signed_at`): `{"action":"add","member":{…}}`, for `check_change` then `draft_entry` (purpose `Enroll`) |
 | `service_set_roles_action(device_id, scope, expires_at, signed_at)` | a service `set_roles` (purpose `Roles`). Any `set_roles` fences the service's live channels at once (`unauthorized` "roles changed"); it reconnects under the new grant |
-| `ServiceScopeInfo{hosts, projects?, sessions?, ops}` | lists in any order: sorted by bytes, duplicates dropped, `view` added to `ops`; `projects`/`sessions` absent don't restrict (`hosts` 1–16; `projects`, project ids, and `sessions` 1–64 when present; ops from §R9.6) |
+| `ServiceScopeInfo{hosts, groups?, sessions?, ops}` | lists in any order: sorted by bytes, duplicates dropped, `view` added to `ops`; `groups`/`sessions` absent don't restrict (`hosts` 1–16; `groups`, group ids, and `sessions` 1–64 when present; ops from §R9.6) |
 | `service_key_fingerprint(auth_key)`, `MembershipLog::service_key_fingerprint(device_id)` | `r9_svc` (Atem #81): lowercase hex SHA-256 of the service `auth_key`'s raw public bytes as its `add` entry carries them (P-256: 65-byte SEC1 uncompressed; Ed25519: 32 bytes), nothing else hashed (no alg, no JSON); the key is checked first (`bad_key`, `weak_key`, X25519 `wrong_alg`). The log form: an active service member's, else `None` (status only). Vectors: `crates/atem-client/vectors/r9-svc-fingerprint.json` (Auth's station-token `r9Key`/`r9Svc` pairs and E5's svc-discord) |
 
-`projects` entries are project `id`s (designs/projects.md §7: UUID v4,
-lowercase; anything else, a project's address or a keyed hash included, is
+`groups` entries are group `id`s (designs/groups.md §7: UUID v4,
+lowercase; anything else, a group's address or a keyed hash included, is
 `bad_scope`). The verifier checks their form only: an id that names no
-live project reaches no session, and a rename changes nothing. A session
-is in such a scope when it belongs to a listed project (projects.md §4),
+live group reaches no session, and a rename changes nothing. A session
+is in such a scope when it belongs to a listed group (groups.md §4),
 which the host judges at each use; nothing in a scope depends on the
 account key. A service `add` or `set_roles` whose scope holds `launch`,
 `message` or `notify` waits for the device check
@@ -739,44 +739,44 @@ account key. A service `add` or `set_roles` whose scope holds `launch`,
 
 | call | effect for the app |
 |---|---|
-| `repo_key_of_remote(url)`, `local_folder_key(folder_name)` | a workspace's repo key, as Atem records it: the normalized `origin` remote (`github.com/agora-build/atem`, ASCII lowercase, credentials/port/outer `/`/`.git` dropped until none is left; always one `project_repos_build` takes, none for a remote with white space or an invisible character, and none for one whose key would hold `@`, `:`, `?` or `#`: nothing is stripped or guessed, so `https://github.com/org/repo.git?x=1#frag` has no key, while `https://user:TOKEN@github.com/org/repo.git` is `github.com/org/repo`; designs/projects.md §3), else `local:<folder>` (case kept) |
+| `repo_key_of_remote(url)`, `local_folder_key(folder_name)` | a workspace's repo key, as Atem records it: the normalized `origin` remote (`github.com/agora-build/atem`, ASCII lowercase, credentials/port/outer `/`/`.git` dropped until none is left; always one `group_repos_build` takes, none for a remote with white space or an invisible character, and none for one whose key would hold `@`, `:`, `?` or `#`: nothing is stripped or guessed, so `https://github.com/org/repo.git?x=1#frag` has no key, while `https://user:TOKEN@github.com/org/repo.git` is `github.com/org/repo`; designs/groups.md §3), else `local:<folder>` (case kept) |
 | `repo_key_hash_from_mac(kid, mac)` | **the recommended path**: `h1.<kid>.<hex>` of the HMAC-SHA256 the platform computed with `K` itself (no derived subkey) for the generation `kid` over `repo_key_hash_input(repo_key)`; the key stays in the key store (WebCrypto: `crypto.subtle.sign("HMAC", key, input)`). Memory sync's keyed hash of a repo key |
 | `repo_key_hash(account_key, repo_key)` | the software form, only for an app that already holds `K` bytes in memory (the restore and K-backup flows, as `seal_k_backup` takes them); WASM: `software-keys` builds only |
 | `is_repo_key_hash(text)` | whether `text` has that form |
 
-### Projects and host keys (designs/projects.md §2, §6)
+### Groups and host keys (designs/groups.md §2, §6)
 
-What a native manager drafts to put hosts in a project, and to install a
-host's encryption key (the entries, rules and vectors are projects.md §2
-and `atem-session-v1.md` R9.2, "Projects", "The host encryption key").
+What a native manager drafts to put hosts in a group, and to install a
+host's encryption key (the entries, rules and vectors are groups.md §2
+and `atem-session-v1.md` R9.2, "Groups", "The host encryption key").
 Like the service builders, each returns action JSON for `check_change`,
 then `draft_entry`, already checked by the verifier's own structural
 parse (a shape it refuses by itself is its refusal here, `Membership`
-`bad_project`, `malformed` or `wrong_alg`; there is no second wire form).
-Whether the entry is valid on the chain (a project's id not removed, its
+`bad_group`, `malformed` or `wrong_alg`; there is no second wire form).
+Whether the entry is valid on the chain (a group's id not removed, its
 hosts current, its address free, room for it, the key binding) is the
 verifier's, after signing. **Atem never signs these entries.** An app
-signs a project entry (with each `host_enc_key` of its batch) only once
-every verifier of the account passed the device check (projects.md §9;
+signs a group entry (with each `host_enc_key` of its batch) only once
+every verifier of the account passed the device check (groups.md §9;
 `membership_required_version`, below); one fresh confirmation may cover
 the batch, shown together: the `host_enc_key` entries the listed hosts
-lack, then the `project_set`, at consecutive `seq`s (session-v1 R9.6
+lack, then the `group_set`, at consecutive `seq`s (session-v1 R9.6
 rule 4).
 
 | call | effect for the app |
 |---|---|
-| `project_set_action(project, signed_at)` | a `project_set` of `project`, a `ProjectInfo{id, name, address, hosts, messaging, repos_hash?}`: the project's whole new state, replacing any earlier one of that `id` (a rename included). `id` a lowercase UUID v4 the app mints once, `name` 1–256 bytes with no control character (apply the display-name rule, `display_name_check`, before signing and when showing it: the verifier doesn't), `address` 1–32 of `[A-Za-z0-9-]`, never `astation` (make it with `project_address`), `hosts` 0–64 host ids in any order, duplicates dropped, `messaging` whether its hosts may send each other messages and tasks, `repos_hash` the repos document's `project_repos_hash` or absent. `bad_project` otherwise. The verifier, on the chain: `project_removed`, `not_a_host`, `address_taken`, `too_many_projects` (`check_change` says the last first, `ProjectsFull`). Purpose `Project` |
-| `project_remove_action(project_id, signed_at)` | a `project_remove` (the project must be live: the verifier says `not_a_project`). Its id is never set again; its address is free. Purpose `Project` |
-| `project_address_from_name(name, taken)` (JS `projectAddressFromName`) | the address an app gives a project named `name`: the name's ASCII letters and digits kept as written, every other run of characters one `-`, none at either end, cut to 32 characters, `project` when nothing is left; when that is one of `taken` (the live projects' addresses, compared ignoring ASCII case) or is `astation`, the first free of `<address>-2`, `<address>-3`, …, cut so each stays within 32. `MembershipLog::project_address(name)` passes the list's own addresses. Vectors: `r9-vectors-membership-log`'s `addresses` |
+| `group_set_action(group, signed_at)` | a `group_set` of `group`, a `GroupInfo{id, name, address, hosts, messaging, repos_hash?}`: the group's whole new state, replacing any earlier one of that `id` (a rename included). `id` a lowercase UUID v4 the app mints once, `name` 1–256 bytes with no control character (apply the display-name rule, `display_name_check`, before signing and when showing it: the verifier doesn't), `address` 1–32 of `[A-Za-z0-9-]`, never `astation` (make it with `group_address`), `hosts` 0–64 host ids in any order, duplicates dropped, `messaging` whether its hosts may send each other messages and tasks, `repos_hash` the repos document's `group_repos_hash` or absent. `bad_group` otherwise. The verifier, on the chain: `group_removed`, `not_a_host`, `address_taken`, `too_many_groups` (`check_change` says the last first, `GroupsFull`). Purpose `Group` |
+| `group_remove_action(group_id, signed_at)` | a `group_remove` (the group must be live: the verifier says `not_a_group`). Its id is never set again; its address is free. Purpose `Group` |
+| `group_address_from_name(name, taken)` (JS `groupAddressFromName`) | the address an app gives a group named `name`: the name's ASCII letters and digits kept as written, every other run of characters one `-`, none at either end, cut to 32 characters, `group` when nothing is left; when that is one of `taken` (the live groups' addresses, compared ignoring ASCII case) or is `astation`, the first free of `<address>-2`, `<address>-3`, …, cut so each stays within 32. `MembershipLog::group_address(name)` passes the list's own addresses. Vectors: `r9-vectors-membership-log`'s `addresses` |
 | `host_enc_key_action(host_id, host_trust_gen, enc_key, enc_sig_b64u, retire_previous, signed_at)` | a `host_enc_key`: install the X25519 `enc_key` the host vouched for with `enc_sig` (64 bytes of base64url, from the host over its channel), for its newest trust generation. `retire_previous` (false is omitted: its only form) retires the key this one replaces at once, after a suspected compromise. `wrong_alg` for a key that isn't X25519. The verifier: `not_a_host`, `host_trust_gen_not_current`, `bad_enc_sig`, `enc_key_reused` (a key set for the host since its newest `add_host` never comes back, a retired one included; `check_change` says it first). Purpose `HostEncKey` |
 | `verify_host_enc_sig(host_key, account_id, genesis_hash, host_id, host_trust_gen, enc_key, enc_sig_b64u)` | `true` when `enc_sig` is the host's (`host_key`, Ed25519 strict) signature over exactly this account, genesis, host, generation and `enc_key`; `false` for anything else, malformed inputs included, never an error (JS `verifyHostEncSig` too: an unknown `hostAlg` or `encAlg`, or a `hostTrustGen` that isn't a non-negative safe integer, is `false`). Check what the host handed over before building the entry. The host signs `enc_sig` itself, in Rust (label `atem-host-enc-key-v1`); no binding signs it, and an app provider never sees that label except as `HostSigning` |
 
-The queries are on `MembershipLog` (`host_membership_epoch`, `projects`,
-`project`, `project_by_address`, `project_removed`, `host_projects`,
-`messaging_projects`, `may_message`, `host_enc_key`, above), and a host's
+The queries are on `MembershipLog` (`host_membership_epoch`, `groups`,
+`group`, `group_by_address`, `group_removed`, `host_groups`,
+`messaging_groups`, `may_message`, `host_enc_key`, above), and a host's
 machine proof is `HostInfo.machine` (`MachineInfo{kind, key?, value?}`,
-projects.md §1). Their effects through `extend`/`evaluate`:
-`ProjectSet{project_id}`, `ProjectRemoved{project_id}` and
+groups.md §1). Their effects through `extend`/`evaluate`:
+`GroupSet{group_id}`, `GroupRemoved{group_id}` and
 `HostEncKeySet{host_id, retire_previous}`. The vectors (`others`: `P*`,
 `F*`, `H7_machine_*`, `SV7_*`, `U*`, `EK*`, each with its `chain` on log L
 and either `expect`, the state the queries above read, or `valid: false`
@@ -788,9 +788,9 @@ the hold against `unknown_action` (the stop and `unknown_action()`),
 every builder against the vector's `jcs` byte for byte where a builder can
 write the body (not another signer's entry, `retire_previous: false`, a
 missing or extra field, or a set out of order; a shape the verifier refuses
-by itself is the builder's `bad_project`, `malformed` or `wrong_alg` too),
-`project_address_from_name` against `addresses`,
-`check_change` on a 65th project and on a reused host
+by itself is the builder's `bad_group`, `malformed` or `wrong_alg` too),
+`group_address_from_name` against `addresses`,
+`check_change` on a 65th group and on a reused host
 key, `change_advisories` (its refusal and `previous_key_window` on a host key
 rotation over a previous key not retired, replaced within 24 h), `verify_host_enc_sig` on every `enc_sig`
 whose binding fields parse,
@@ -807,8 +807,8 @@ verifier by this. `WelcomeInfo.verifier` is the host's inventory when its
 `welcome` carried one; every Atem host sends one. It is the host's claim
 about itself at that welcome.
 
-**The device check** is designs/projects.md §9: before an app signs a
-`project_set` or `project_remove` (with each `host_enc_key` of its batch),
+**The device check** is designs/groups.md §9: before an app signs a
+`group_set` or `group_remove` (with each `host_enc_key` of its batch),
 or a service's `add` or `set_roles` whose scope holds `launch`, `message`
 or `notify`, every verifier of the account must have confirmed that it
 knows the entry's action, at a version at least the first that accepts
@@ -828,10 +828,10 @@ as JSON text (not the `{body, sig}` object) and returns an optional
 `VerifierRequirement{action, minimum_version}` (JS `null` or `{action,
 minimumVersion}`):
 
-- version 3 for `project_set` and `project_remove`, and for a service's
+- version 3 for `group_set` and `group_remove`, and for a service's
   `add` or `set_roles` whose scope holds `launch`, `message` or `notify`;
 - none (`nil`, `null`) for every other entry: the other actions
-  (`host_enc_key` among them: it waits only with the project entry of its
+  (`host_enc_key` among them: it waits only with the group entry of its
   batch, on that entry's requirement), a native member's `add` and
   `set_roles`, and a service's `add` or `set_roles` whose scope has R9.6's
   seven other ops only.
@@ -844,7 +844,7 @@ rules. A body that doesn't parse is never read as needing none: it throws
 `AtemError.Membership{code: "membership_invalid", detail, index: nil}` (JS
 `kind: "membership"`, `code: "membership_invalid"`, `detail`), `detail` the
 verifier's code for that shape (`malformed`, `too_large`, `unknown_field`,
-`array_not_canonical`, `wrong_alg`, `bad_scope`, `bad_project`, …). An
+`array_not_canonical`, `wrong_alg`, `bad_scope`, `bad_group`, …). An
 action this build doesn't know is `malformed`, like any malformed field (a
 refusal reason is part of the verifier's rules, so it keeps its code): to
 tell a newer action from a damaged body, compare the body's `action` with
@@ -853,12 +853,12 @@ tell a newer action from a damaged body, compare the body's `action` with
 The helper checks no signature or chain (a body of the right shape may
 still be refused on its chain), authenticates no verifier and confirms no
 inventory: the check's other conditions (each verifier's answer, and
-which answers count) are the app's, as projects.md §9 gives them.
+which answers count) are the app's, as groups.md §9 gives them.
 
 Tests:
 - `r9-vectors-required-verifier` covers all fourteen actions, every scope op
   in a service's `add` and `set_roles`, the strict reader's refusals, both
-  size bounds and refused shapes of the project entries and of
+  size bounds and refused shapes of the group entries and of
   `host_enc_key`, each refusal
   with its `reason`: the core's and the FFI's `tests/required_verifier.rs`
   and all three suites check every case.
@@ -1080,7 +1080,7 @@ keys, statements, `c1.` payloads and signatures are bytes. In JS every counter,
 `version` and `dirCounter` comes back a `bigint` (a counter goes to 2^62) and is
 taken as a number or a `bigint`; the enums are strings (`"row"`, `"manifest"`,
 `"directory"`, `"grant"`; `"value"`, `"display_name"`; `"index"`, `"scope"`;
-`"global"`, `"host"`, `"project"`, `"repo"`; `"value"`, `"connection"`,
+`"global"`, `"host"`, `"group"`, `"repo"`; `"value"`, `"connection"`,
 `"names"`; `"routine"`, `"fresh"`), and an enum with data is an object with its
 `type` (`CredContent`: `"value"`, `"connection"`, `"names"`; `CredChange`:
 `"put"`, `"delete"`, `"add_scope"`, `"delete_scope"`, `"new_key"`,
@@ -1091,7 +1091,7 @@ vectors' words.
 What an app passes:
 
 - **A scope**, `CredScope{kind, id?}`: `Global` (no `id`), `Host` (`id` its
-  `host_id`), `Project` (`id` its `project_id`, a lowercase UUID v4) or
+  `host_id`), `Group` (`id` its `group_id`, a lowercase UUID v4) or
   `Repo` (`id` a repo key by the core's `is_repo_key`: exactly what
   `repo_key_of_remote` makes of a remote; never a `local:` key, a label
   or a remote as typed, and never text holding `@`, `:`, `?` or `#`). A scope
@@ -1110,8 +1110,8 @@ What an app passes:
   value's `service`; a connection's is its reference's; a named value has
   one scope, a connection 0 to 64: one with none is ticked as a whole and
   has no row, so every host sees it and none can use it) and
-  `CredListDefault{service, reference, project_id?}` (a service's default
-  credential in one project, or everywhere).
+  `CredListDefault{service, reference, group_id?}` (a service's default
+  credential in one group, or everywhere).
 - **A key**, `CredKey{kid, key}`: the index key or a scope's (32 bytes)
   with its kid.
 
@@ -1125,14 +1125,14 @@ it is shown or used, and hold it no longer.
 |---|---|
 | `cred_name_valid(name)` / `cred_service_valid(service)` | a named value's name rule, `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`, and a service's: 1 to 32 characters of `[A-Za-z0-9 ._-]`, the first and the last a letter or a digit |
 | `cred_reference(reference)` | a reference read by its rule: `CredReference{kind, service?, key}`, `kind` `Value`, `Connection` (a `:`; the first one ends the service, the rest a display name in its canonical form) or `Names` (`atem.names` in any ASCII case), `key` its ASCII-lowercase form, which two spellings of one reference share; `malformed` with the reason for a name, a service or a connection's name outside its rule |
-| `cred_read_order(repo_key?, project_id?, host_id?)` | the scopes a lookup takes, in order: the repo's, the project's, the host's, then `Global`, each present only when the caller has it (a `local:` repo key is no repo) |
+| `cred_read_order(repo_key?, group_id?, host_id?)` | the scopes a lookup takes, in order: the repo's, the group's, the host's, then `Global`, each present only when the caller has it (a `local:` repo key is no repo) |
 | `cred_scope_hmac(index_key, scope)` | `scope_hmac` of a `CredScope` under the 32-byte index key |
 | `cred_name_hmac(index_key, scope_hmac, reference)` | `name_hmac` of `reference` in that scope (`malformed` outside its rule) |
 | `cred_associated_data(kind, binding)` | a `c1.` text's associated data; `kind` `Value` (`atem-cred-v1`) or `DisplayName` (`atem-cred-name-v1`), `binding: CredTextBinding{account, scope_hmac, kid, name_hmac, version}` |
 | `cred_seal_value(scope_key, binding, reference, scope, content)` / `cred_open_value(scope_key, binding, reference, scope, text)` | a row's value, the `c1.<kid>.<base64>` text of its sealed JSON under the 32-byte scope key `binding.kid` names (XChaCha20-Poly1305, a fresh random nonce). The content must be what the row named `reference` in `scope` may hold (`malformed` otherwise, with the reason): its kind the reference's; `sessions` only in a host scope; the list of names only in `global`; an `Agora` connection's `app_id` (and `certificate`, if any) 32 lowercase hex; a `base_url` by the launch mode's rule and only beside an `api_key`; at most 65,536 bytes of JSON. Open refuses a text that doesn't read (`malformed`), and one naming another kid, not opening under the binding, not the sealed JSON or holding what this row may not (`mismatch`). `cred_seal_value_with_nonce` (feature `test-vectors` only) reproduces the vectors |
 | `cred_seal_name(scope_key, binding, reference)` / `cred_open_name(scope_key, binding, text)` | a row's display name: the reference in the spelling it was written with (`mismatch` for a text that doesn't open to a reference). `cred_seal_name_with_nonce` (feature `test-vectors` only) reproduces the vectors |
 | `cred_content_json(reference, scope, content)` / `cred_content_parse(json)` | the sealed JSON itself, as `cred_seal_value` writes it (no white space, the members in the document's order, a connection's fields by name) and as `cred_open_value` reads it (strict: any member order and white space, no member twice or unknown, `v` exactly 1). An app needs neither to write or read a row; the conformance suites run the vectors' JSON through them |
-| `cred_names_entry(list, reference, scope)` / `cred_names_has_name(list, word)` / `cred_names_service_alone(list, service, project_id?)` | the list of names read: the entry that holds `reference` in `scope`; whether a word with no `:` is a named value of the list (else it is read as a service); and what a service alone means for a session of `project_id`: `CredServiceAlone{project_default?, default_everywhere?, credentials, only?}`, its default in that project, its default everywhere, the service's credentials (each reference once, in the list's order) and its one credential when it has exactly one. A list outside its rules is `malformed` |
+| `cred_names_entry(list, reference, scope)` / `cred_names_has_name(list, word)` / `cred_names_service_alone(list, service, group_id?)` | the list of names read: the entry that holds `reference` in `scope`; whether a word with no `:` is a named value of the list (else it is read as a service); and what a service alone means for a session of `group_id`: `CredServiceAlone{group_default?, default_everywhere?, credentials, only?}`, its default in that group, its default everywhere, the service's credentials (each reference once, in the list's order) and its one credential when it has exactly one. A list outside its rules is `malformed` |
 | `cred_ct_hash(text)`, `cred_statement_hash(statement)` | SHA-256 of a `c1.` text's exact bytes (`ct_hash`, `name_ct_hash`), of a statement's (`manifest_hash`, a directory's floor hash) |
 | `cred_statement_encode(statement)` | a `CredStatement` (`Row{row}`, `Manifest{manifest}`, `Directory{directory}`, `Grant{grant}`; records `CredRow`, `CredManifest` with `CredManifestEntry`s, `CredDirectory` with `CredDirectoryPin`s, `CredGrant`) as its exact bytes, each its own signing input: a manifest's entries and a directory's scopes sorted, then the reader's own parse (a name twice, a counter of 0 or above 2^62, more than 1,024 entries, an index grant naming a scope: `malformed`) |
 | `cred_statement_parse(kind, statement)` | the strict parse, in the generator's order (`malformed`, the reason naming the field) |
@@ -1150,12 +1150,12 @@ it is shown or used, and hold it no longer.
 | `CredCommit(log, input, changes, key_id)` | **one write, whole**: an immutable handle (UniFFI Object, a WASM class) holding the commit the core built. `input: CredCommitInput{signer, index, floor, directory?, scopes}`: the signer (this app's `device_id`), the index key, the app's floor, the current directory as received (none for an account with none yet) and each scope the commit touches, once, as `CredScopeState{scope, key, manifest, rows}`: its key at its manifest's kid, its manifest as received, and the stored rows the commit needs, each `CredStoredRow{row, value_c1, name_c1}`: every row of a scope that gets a new key; every scope with every row for a new index key; `global`'s `atem.names` row for a commit that puts or deletes a row, deletes a scope or changes the list; a row whose sessions it changes; a connection's committed row for its new version to be routine (without it the commit is `Fresh`). `changes` is a list of `CredChange`: `Put{scope, reference, content}` (a new row, or its next version), `Delete{scope, reference}`, `AddScope{scope, key}` (a scope the directory doesn't hold, with its first key), `DeleteScope{scope}`, `NewKey{scope, key}` (at a new kid: every row sealed again at its version), `NewIndexKey{key}` (the account's new index key, at a new kid: every scope and row written again under its new name, a row at its version, every manifest at the new directory's counter, every old `scope_hmac` deleted and every key to grant again; beside it only `DeleteScope` and `NewKey`), `Names{list}` (the list of names, put or changed) and `RemoveSessions{scope, reference, sessions}` (ids taken from a `sessions` row, the row deleted when none is left). The directory is verified again inside against `log` and `floor`, and each manifest against `log` and exactly the directory's pin, so nothing is taken from unverified bytes; with no directory, the floor must show none existed (`counter_refused`). The core then keeps the rules a writer must: the list of names after the commit names every row it puts that carries no `sessions`, in the entry's own spelling, and none it deletes; a connection's rows are written together, one in each scope of its entries, with the same content (none for a connection whose entry has no scope); a row is changed once; a version is the row's next (1 for a new one); the directory's counter the next, each touched manifest's the next, an added scope's kid and a new key's kid never one the directory pins. Refused, in this order: the binding's own checks of the state (`malformed`, `bad_signature`, `mismatch`, `counter_refused`); a signer that may not sign (`list_frozen`, `signer_unknown`, `signer_not_manager`, `signer_not_p256`); a state that isn't the directory's (`mismatch`); a new index key beside another change (`malformed`), for an account with no directory, at the kid of the index key or a scope key the directory names, without a scope the directory holds, or without a row of a scope (`mismatch` each, the last two naming what is missing); a change that breaks a rule (`malformed`; `not_listed` for a row to delete or take sessions from that its manifest doesn't list); a counter out of its rule (`counter_refused`); for a new index key, a stored row whose display name isn't its name (`mismatch`); a commit over its size (`too_large`, below). `CredCommit.with_nonces(…, nonces)` (feature `test-vectors` only; two nonces per sealed row) reproduces the vectors |
 | `commit.confirmation()` | `Routine` or `Fresh`, **decided by the core from the changes, never by the app** (credentials.md "The two kinds"): `Routine` only when every change is a `RemoveSessions`, or a `Put` of a connection whose row its manifest already lists (a new version in the same scopes, the list of names untouched) and whose committed row was given in `rows` and has the same public fields and the same `sessions` as the new content (none in both included), so that only the secret changes: a changed `base_url` or `app_id`, a row made for every session or for other sessions, and a committed row the commit wasn't given are `Fresh`; or when the one change is `Names` and the new list is the committed one with entries added, each a connection's with no scope (a connection ticked as a whole: the entries it held, in their order, and the defaults as they were); every other commit is `Fresh` |
 | `commit.rows()` / `deleted_rows()` / `manifests()` / `deleted_scopes()` / `directory()` / `grants()` / `statements()` | what the commit writes: the rows (`CredCommitRow{scope, scope_hmac, name_hmac, value_c1, name_c1, statement}`, by `scope_hmac` then `name_hmac`), the rows deleted (`CredDeletedRow{scope_hmac, name_hmac}`), each touched scope's next manifest, the `scope_hmac`s the new directory no longer holds, their rows gone with them (the scopes deleted, and with a new index key every one of the directory before: the scopes that stay are written under their new `scope_hmac`), the next directory, the keys the commit made (`CredKeyToGrant{grant_type, scope?, scope_hmac?, kid, dir_counter}`: the index key with the account's first directory, an added scope's key, a scope's new key; every key with a new index key), each to grant to the hosts its scope covers; and every statement to sign, in the commit's order: the rows, the manifests, the directory |
-| `commit.size()` | what the commit puts into the Station's request, in bytes (JS a number), counted as credentials.md "Scopes and keys" says: at most 15 MiB, else the commit is refused `too_large`. The keys to grant are in the count, each at the size of its sealed grant for every host it may go to: a `host` scope's one, a project's own by the device list, every current host for the others (a repo's too, whose projects the list doesn't name) |
+| `commit.size()` | what the commit puts into the Station's request, in bytes (JS a number), counted as credentials.md "Scopes and keys" says: at most 15 MiB, else the commit is refused `too_large`. The keys to grant are in the count, each at the size of its sealed grant for every host it may go to: a `host` scope's one, a group's own by the device list, every current host for the others (a repo's too, whose groups the list doesn't name) |
 | `commit.sign_requests()` / `commit.finish(signatures)` | the `SignRequest`s for `key_id`, one per statement of `statements()`: purpose **`CredentialsRoutine`** (`fresh_confirmation: false`: no confirmation) for a `Routine` commit, else `Credentials` (`fresh_confirmation: true`; one confirmation may cover this one commit's statements); `label` the statement's, `input` the statement itself, no `body_json`. `finish` gives the signed statements (`CredSigned`, in that order) once each signature verifies under the signer's key over its statement (`bad_signature` otherwise; `malformed` for another number of signatures) |
 | `sign_cred_commit(provider, commit)` (Swift, Kotlin; JS `signCredCommit(store, commit)` with a `SoftwareKeyStore`, tests and tools only) | the provider asked each of `sign_requests()` in order, then `finish`: `signing_failed` when it declines (the owner cancelled) or fails, nothing asked after it |
-| `cred_key_to_grant_index(log, floor, directory)` / `cred_key_to_grant_scope(log, floor, directory, index, scope)` | a key a committed directory already pins, as a `CredKeyToGrant` (a host that joined a project, a new host): the directory verified against `log` and `floor`; `mismatch` when it doesn't hold the scope |
-| `cred_grant_request(log, signer, grant, key, device)` | `key` (the one `grant` names: `mismatch` at another kid) sealed to one host, and the grant's statement, checked against `log` as `signer`: `CredGrantToSign{sealed, statement}`. Sign the statement with a `CredStatementRequest` of kind `Grant` (purpose `Credentials`). `device` must be a current host of `log` (`mismatch` for one the list doesn't hold or removed), and a `host` scope's key goes to that host only (`mismatch` for any other device; which hosts get a project's or a repo's key is `cred_keys_called_for`'s to say and the app's to follow). **Authenticate the host's device key first**, as for `cred_seal_grant`. `cred_grant_request_with_ikm` (feature `test-vectors` only) reproduces the vectors |
-| `cred_keys_called_for(view, scopes)` / `cred_change_calls_for(before, after, scopes)` | who holds which key, from the device list's part that decides it, `CredListView{hosts, projects}` (its current hosts and its live projects, `CredLiveProject{project_id, hosts, repos}`, its repos' keys; a host or a project there twice, or a project's host that isn't a current host, `malformed`), over `scopes`, the scopes the directory holds. The first gives, per current host, the scopes whose key it holds (`CredHostKeys{host_id, scopes}`: `global`, its own, its projects' and the repos its projects hold; every host listed also holds the index key). The second gives what one entry of the device list calls for, `CredKeyChanges{index_key, new_keys, deleted}`: the scopes that get a new key because a host that held it no longer does (it left a project, the project or a repo left it, or it left the list), the scopes deleted (a removed project's, a removed host's own) and whether the index key is rotated (a host left the list). **Call it once per device-list entry**: `before` is the list before that entry and `after` the list after it. A view carries host ids only, so across several entries a host removed and added again (the same id, new device keys) is in both views, and the rotation its removal calls for would be missed |
+| `cred_key_to_grant_index(log, floor, directory)` / `cred_key_to_grant_scope(log, floor, directory, index, scope)` | a key a committed directory already pins, as a `CredKeyToGrant` (a host that joined a group, a new host): the directory verified against `log` and `floor`; `mismatch` when it doesn't hold the scope |
+| `cred_grant_request(log, signer, grant, key, device)` | `key` (the one `grant` names: `mismatch` at another kid) sealed to one host, and the grant's statement, checked against `log` as `signer`: `CredGrantToSign{sealed, statement}`. Sign the statement with a `CredStatementRequest` of kind `Grant` (purpose `Credentials`). `device` must be a current host of `log` (`mismatch` for one the list doesn't hold or removed), and a `host` scope's key goes to that host only (`mismatch` for any other device; which hosts get a group's or a repo's key is `cred_keys_called_for`'s to say and the app's to follow). **Authenticate the host's device key first**, as for `cred_seal_grant`. `cred_grant_request_with_ikm` (feature `test-vectors` only) reproduces the vectors |
+| `cred_keys_called_for(view, scopes)` / `cred_change_calls_for(before, after, scopes)` | who holds which key, from the device list's part that decides it, `CredListView{hosts, groups}` (its current hosts and its live groups, `CredLiveGroup{group_id, hosts, repos}`, its repos' keys; a host or a group there twice, or a group's host that isn't a current host, `malformed`), over `scopes`, the scopes the directory holds. The first gives, per current host, the scopes whose key it holds (`CredHostKeys{host_id, scopes}`: `global`, its own, its groups' and the repos its groups hold; every host listed also holds the index key). The second gives what one entry of the device list calls for, `CredKeyChanges{index_key, new_keys, deleted}`: the scopes that get a new key because a host that held it no longer does (it left a group, the group or a repo left it, or it left the list), the scopes deleted (a removed group's, a removed host's own) and whether the index key is rotated (a host left the list). **Call it once per device-list entry**: `before` is the list before that entry and `after` the list after it. A view carries host ids only, so across several entries a host removed and added again (the same id, new device keys) is in both views, and the rotation its removal calls for would be missed |
 | `CredStatementRequest(log, kind, statement, signer, key_id)` | one statement to sign, as an immutable handle (UniFFI Object, a WASM class) holding it once the core checked it against `log` as `signer` (this app's `device_id`): a grant's (`cred_grant_request`), or a statement an app built itself. Refused, in this order: `malformed`; `signer_mismatch` (the statement names another signer); `list_frozen`, `signer_unknown`, `signer_not_manager`, `signer_not_p256`; `mismatch` (another account) |
 | `request.sign_request()` / `request.statement()` / `request.statement_bytes()` / `request.finish(signature)` | the `SignRequest` for `key_id` (purpose `Credentials`, `fresh_confirmation: true`, `label` the statement's, `input` the statement itself, no `body_json`); the held statement's fields, for the confirmation; its bytes; the signature normalized to low S once it verifies under the signer's key over the held statement (`bad_signature` otherwise) |
 | `sign_cred_statement(provider, log, kind, statement, signer, key_id)` (Swift, Kotlin; JS `signCredStatement(store, …)` with a `SoftwareKeyStore`, tests and tools only) | the request's checks, then the provider signs at once after the owner's fresh confirmation (no log lock held meanwhile): the signature, or `signing_failed`, `bad_signature` |
@@ -1461,7 +1461,7 @@ lock, defaults}`: `LockState` is `Locked`, `Unlocked` or `Session{sessions}`;
 `CredCause` is `Start`, `Command`, `Manager`, `SessionEnd`, `Removed` or
 `Grant` (`Grant` with the two open states only); `by` is the manager's device
 id, only with `Manager` or `Grant`; `defaults` are `HostDefault{service,
-reference, scope}` with `scope` `Host`, `Project{project_id}` or
+reference, scope}` with `scope` `Host`, `Group{group_id}` or
 `Session{session_id}`, one for each service and scope, services compared
 ignoring ASCII case and a connection's reference of that service, as in the
 list of names. `WelcomeInfo.cred` gives it (none from a host that
@@ -1480,12 +1480,12 @@ that is `unlocked`).
 | call (WASM) | what it asks | the answer |
 |---|---|---|
 | `send_cred_requests(now)` (`sendCredRequests`) | the access requests the host has open | `cred_requests_result_read` → `CredRequestsResult{id, re, requests}`, oldest first, at most 64 |
-| `send_cred_answer(request_id, answer, now)` (`sendCredAnswer`) | the owner's answer, `CredAnswer` `Session`, `Repo`, `Project`, `Host`, `Global` or `Denied`: on an approval, after the credentials commit was stored | `cred_answer_result_read` → `CredAnswerResult{id, re, request_id, outcome}`, `Recorded`, or `Ended` when it already had an answer or had ended |
+| `send_cred_answer(request_id, answer, now)` (`sendCredAnswer`) | the owner's answer, `CredAnswer` `Session`, `Repo`, `Group`, `Host`, `Global` or `Denied`: on an approval, after the credentials commit was stored | `cred_answer_result_read` → `CredAnswerResult{id, re, request_id, outcome}`, `Recorded`, or `Ended` when it already had an answer or had ended |
 | `send_host_lock(lock, now)` (`sendHostLock`) | the host's newest lock statement (`HostLockRequest`'s `CredSigned`), after the Station took it | `host_lock_result_read` → `HostLockResult{id, re, counter}`, the counter of the newest statement the host applied |
 | `send_unlock_begin(now)` (`sendUnlockBegin`) | Unlock Host: an unlock for the whole host, or the one that is open | `unlock_pending_read` → `UnlockPendingInfo`, answered with `send_unlock_answer` |
 
 **An access request**, `CredRequest{request_id, reference, why, session_id?,
-project_id?, repo?, created_at, expires_at}`: `cred_request_read(json)` reads
+group_id?, repo?, created_at, expires_at}`: `cred_request_read(json)` reads
 one strictly (`reference` a reference, a service or an App ID; `why` 1 to 256
 bytes, not blank, no control or format character; `expires_at` exactly 24
 hours after `created_at`).
@@ -1708,9 +1708,9 @@ another device refused and the channel closed), as do
 confirmation, while another thread reads the same log) and `KeyHint.open`
 (while another thread reads the log and offers the hint to a book).
 
-### The field seal and a project's repos document
+### The field seal and a group's repos document
 
-`atem_client::field_seal` and `atem_client::project_repos` ([projects.md](../projects.md)
+`atem_client::field_seal` and `atem_client::group_repos` ([groups.md](../groups.md)
 §3; the seal is e2e-encryption.md "What gets encrypted"). The host's cred
 agent uses the same field seal: there is one definition.
 
@@ -1719,74 +1719,74 @@ agent uses the same field seal: there is one definition.
   `<record>\n<field>`; `""` for empty plain text) and `field_open(kid,
   account_key, record, field, text)` → the plain bytes. `field_kid(text)`
   says which key a text needs; nothing is authenticated until it opens.
-- `project_repos_build(project_id, labels)` → `ProjectReposData{project_id,
+- `group_repos_build(group_id, labels)` → `GroupReposData{group_id,
   repos, labels, document, repos_hash}`: a new document with a fresh random
   salt, of the repos' labels (as Git spells them, any order, 1 to 256, no two
   of one repo; a label holds none of `@`, `:`, `?` and `#`). Of the result,
   show `labels` and compare `repos`, their keys; each is sorted by bytes, so
   their orders can differ.
-  Build one whenever a project's repos change. `document` is its exact bytes:
+  Build one whenever a group's repos change. `document` is its exact bytes:
   never encode it again.
-- `project_repos_read(document)` reads bytes strictly;
-  `project_repos_hash(document)` is the entry's `repos_hash` (lowercase hex
+- `group_repos_read(document)` reads bytes strictly;
+  `group_repos_hash(document)` is the entry's `repos_hash` (lowercase hex
   SHA-256 of the exact bytes).
-- `project_repos_seal(kid, account_key, document)` → the `e1.` text the
+- `group_repos_seal(kid, account_key, document)` → the `e1.` text the
   Station keeps: the bytes as they are, after a strict read, sealed as the
-  project the document names (record its id, field `atem-project-repos-v1`).
+  group the document names (record its id, field `atem-group-repos-v1`).
   When the account key changes, seal the same bytes under the new key: the
   digest stays, no entry is signed; at that change an app seals the exact
   bytes it opened, and when this SDK's reader refuses the document (a later
   version) it seals those bytes with `field_seal` under record = the
-  project's id and field `atem-project-repos-v1`. `project_repos_open(kid, account_key,
-  project_id, text)` → the bytes (`Field{too_long}` for a text over 131,072
+  group's id and field `atem-group-repos-v1`. `group_repos_open(kid, account_key,
+  group_id, text)` → the bytes (`Field{too_long}` for a text over 131,072
   bytes).
-- `project_repos_accept(document, repos_hash, project_id)` checks an opened
+- `group_repos_accept(document, repos_hash, group_id)` checks an opened
   document against its signed entry, in order: the digest; strict JSON of at
   most 65,536 bytes with an integer `v`; `v` is 1; exactly the fields within
-  their rules; the project. Use nothing of a document before it. On
+  their rules; the group. Use nothing of a document before it. On
   `unsupported_version` a later version wrote it: say "update".
 
 The account key crosses as bytes, as in `key_grant_request`: the `Vec` it (or
 a field's plain text) arrives in is wiped before the call returns; the app
 wipes its own copy and what an open gives it. A refused seal or open is
 `Field{code, detail}`, a refused document `Repos{code, detail}` (§4). JS has
-the same functions in camelCase (`fieldSeal`, `projectReposAccept`, …). The
-known-answer `field_seal_with_nonce`, `project_repos_seal_with_nonce` and
-`project_repos_build_with_salt` exist only with `test-vectors`, never in a
+the same functions in camelCase (`fieldSeal`, `groupReposAccept`, …). The
+known-answer `field_seal_with_nonce`, `group_repos_seal_with_nonce` and
+`group_repos_build_with_salt` exist only with `test-vectors`, never in a
 shipped package.
 
-Tests: `projects/project-repos-v1.json` (written by
+Tests: `groups/group-repos-v1.json` (written by
 `scripts/gen-repos-vectors.py`) runs in the core's and the FFI's
-`tests/project_repos.rs` and in five checks of each conformance suite.
+`tests/group_repos.rs` and in five checks of each conformance suite.
 
-### Which project a session belongs to
+### Which group a session belongs to
 
-`atem_client::session_project` ([projects.md](../projects.md) §4), the
+`atem_client::session_group` ([groups.md](../groups.md) §4), the
 functions a host judges with. The app passes what it holds; nothing is
 fetched.
 
-- `matching_projects(projects, documents, host_id, repo_key?)` → the
-  `ProjectInfo`s that match a session on `host_id` whose workspace has
-  `repo_key` (a `WorkspaceInfo`'s `project`; none: nothing matches):
-  `projects` the log's `projects()`, `documents` the exact bytes of the
-  repos documents it accepted, any order. A project whose document isn't
+- `matching_groups(groups, documents, host_id, repo_key?)` → the
+  `GroupInfo`s that match a session on `host_id` whose workspace has
+  `repo_key` (a `WorkspaceInfo`'s `repo`; none: nothing matches):
+  `groups` the log's `groups()`, `documents` the exact bytes of the
+  repos documents it accepted, any order. A group whose document isn't
   among them has no repos. A document that doesn't read is
   `Repos{malformed}`.
-- `session_project(matches, named?)` → the session's project among them:
-  the one match; among several, the one `named` (a project's id) while it is
+- `session_group(matches, named?)` → the session's group among them:
+  the one match; among several, the one `named` (a group's id) while it is
   among them; else none.
-- A launch names one with `host_launch`'s optional `project_id`
+- A launch names one with `host_launch`'s optional `group_id`
   (host-work-v1 §3), in the request's JSON as its other fields. With several
   matches an app asks the user and names it; the host's refusals are
-  `forbidden` with the detail `the workspace is in several projects; name
-  one` or `the workspace isn't in that project`.
-- `SessionInfo.project_id` is what the host says of a running session.
+  `forbidden` with the detail `the workspace is in several groups; name
+  one` or `the workspace isn't in that group`.
+- `SessionInfo.group_id` is what the host says of a running session.
 
-JS: `matchingProjects(projects, documents, hostId, repoKey)` with
-`documents` an array of `Uint8Array`, and `sessionProject(matches, named)`.
+JS: `matchingGroups(groups, documents, hostId, repoKey)` with
+`documents` an array of `Uint8Array`, and `sessionGroup(matches, named)`.
 
-Tests: `host-work/requests-v1.json`'s `session_projects` in the core's and
-the FFI's `tests/session_projects.rs` and in one check of each conformance
+Tests: `host-work/requests-v1.json`'s `session_groups` in the core's and
+the FFI's `tests/session_groups.rs` and in one check of each conformance
 suite.
 
 ### Memory, skill and vault rows
@@ -1797,13 +1797,13 @@ of a row is sealed for, its keyed hashes and its scope fields. An app builds
 and opens rows with these calls, not with `field_seal`: a text sealed for
 another record or field opens on no host.
 
-`RowScopeData{scope, host, project, repo}` is the four scope fields as a row
+`RowScopeData{scope, host, group, repo}` is the four scope fields as a row
 carries them.
 
 | Call | Gives |
 |---|---|
 | `row_scope_global()` | the `global` scope |
-| `row_scope_host(atem_id)`, `row_scope_project(project_id)` | a host's, a project's |
+| `row_scope_host(atem_id)`, `row_scope_group(group_id)` | a host's, a group's |
 | `row_scope_repo(kid, account_key, repo_key)` | a repo's, by its repo key (`repo_key_of_remote`), hashed under the account key; anything else is refused, a `local:` key too, since such a folder has no repo |
 | `row_scope_check(scope)` | nothing, or the refusal of a row whose four fields don't fit the contract's table. Every call below that takes a scope checks it the same way |
 | `fact_seal(kid, account_key, id, scope, content)` | `SealedFactData{scope, content, content_hash}`, what the fact's row carries: `content` sealed for the fact's id, `content_hash` the keyed hash of the exact text. Empty `content` is refused |
@@ -1817,7 +1817,7 @@ carries them.
 | `repo_directory_read(kid, account_key, id, entries)` | `RepoDirectoryData{names, skipped}`: `names` each repo's label by the hash of its repo key under `kid`, the `repo` a scope carries (of two labels of one repo, the lesser by bytes: the one with capitals); `skipped` how many of the sealed `entries` don't open or hold no label. `repo_key_of_remote("https://" + label)` gives a label's repo key |
 
 - A skill's files are sealed for the scope's name (`global`, `host`,
-  `project`, `repo`), the skill's name and its version: open the files and
+  `group`, `repo`), the skill's name and its version: open the files and
   seal them again for another of the three. `content_hash` stays the same
   under one account key.
 - Nothing binds a fact or a vault to its scope: `scope` in `fact_seal` is
@@ -1894,23 +1894,23 @@ way. In every package (UniFFI and WASM). Vectors
 | `item_reason_read(status, text)` | the reason beside a status (§6), `ItemReason{text, kind, host, k, n, sessions, turn_over}`: `kind` an `ItemReasonKind`, one of the table's 23 or `Unknown` for a text the table doesn't hold beside that status (show `text` as it is); `host` for `<host> is offline`, `k` and `n` for `taken by <k> of <n> agents`, `sessions` for `several agents match: <session ids>`; `turn_over` for a Paused task's reason, false while its turn waits for a person, true once the turn is over and a person decides (`send_work_resume`, `send_work_done` or a cancel). None for a text no reason may be (empty, over 256 bytes, a control or format character) |
 | `item_read(item_json)` | an item's status on one host as a channel request is answered (§4.2), `ItemInfo{id, kind, status, reason, n, at, content}`: `n` the status's counter on the target host, from 1, or 0 for a sending host's own status before the target's first receipt (`sent` and `relayed` only with `n` 0; `n` 0 only with `sent`, `relayed` or `cancelled`); `content` (`ItemContent{text, context, from_session}`: text that isn't blank, or at least one context snapshot) only on a message to `astation` read by a manager (§4.3) |
 | `item_replaces(n, held_n)` | whether a status with counter `n` replaces the one held with `held_n` for the same item on the same host: the higher counter wins (§7) |
-| `item_address_parse(text)` | an address (§3): `ItemAddress` `Astation` (the word `astation`, any case) or `Project{project, host, repo, session}` (`project[/host[/repo[/session]]]`); a repo part holds no control or format character and no white space |
-| `item_address_format(project, host, repo, session)` | the text `item_address_parse` reads back as those parts; a repo or session part needs the host part |
-| `item_target_session(account_id, atem_device_id, host_trust_gen, session_id, process_gen)`, `item_target_project(account_id, atem_device_id, host_trust_gen, project_id, repo, session)` | a channel request's `target` (§4.2) as canonical JSON: the welcome's host triple with one session named directly, or a project's id with an address's repo and session parts |
+| `item_address_parse(text)` | an address (§3): `ItemAddress` `Astation` (the word `astation`, any case) or `Group{group, host, repo, session}` (`group[/host[/repo[/session]]]`); a repo part holds no control or format character and no white space |
+| `item_address_format(group, host, repo, session)` | the text `item_address_parse` reads back as those parts; a repo or session part needs the host part |
+| `item_target_session(account_id, atem_device_id, host_trust_gen, session_id, process_gen)`, `item_target_group(account_id, atem_device_id, host_trust_gen, group_id, repo, session)` | a channel request's `target` (§4.2) as canonical JSON: the welcome's host triple with one session named directly, or a group's id with an address's repo and session parts |
 | `ClientConnection::send_work_resume(task_id, request_id, now)`, `send_work_done(task_id, request_id, now)` | → `Outgoing{id, frame}`: a person's decision about a task Paused with its turn over (§9): deliver it to its agent again, or take it as done as it stands. Only to a host listing `host.work` (else `Request`, "host feature not available", nothing sealed); `request_id` a UUID v4 the app keeps, the same request again returning the task's status |
-| `ClientConnection::send_json(message_json, now)` with a `message_publish` | → the frame: a message to one session or to an address (§4.2). The app builds the whole session message, `{"type":"session","data":{"v":1,"op":"message_publish","id","host","message"}}`: `message` `{message_id, workflow_id, sender, created_at, expires_at, target, text, context}`, `sender` this connection's principal (`member:<device_id>`), `target` from `item_target_session` or `item_target_project`, `framing_checked_len` of its text and context at most 32,768. Only to a host listing `host.messages`. Answered with the message's status, as a cancel is |
+| `ClientConnection::send_json(message_json, now)` with a `message_publish` | → the frame: a message to one session or to an address (§4.2). The app builds the whole session message, `{"type":"session","data":{"v":1,"op":"message_publish","id","host","message"}}`: `message` `{message_id, workflow_id, sender, created_at, expires_at, target, text, context}`, `sender` this connection's principal (`member:<device_id>`), `target` from `item_target_session` or `item_target_group`, `framing_checked_len` of its text and context at most 32,768. Only to a host listing `host.messages`. Answered with the message's status, as a cancel is |
 | `ClientConnection::send_work_cancel(item_id, now)` | → `Outgoing{id, frame}`: cancel a task or a message (§9, §10), `item_id` either one's id. Only to a host listing `host.work`. Answered with the item's status in the one status shape (`item_result_read`) |
 | `ClientConnection::send_work_query(task_id, now)`, `send_message_query(message_id, now)` | → `Outgoing{id, frame}`: a task's status, a message's status (§4.2). Only to a host listing `host.work`; `host.messages` for a message's. Answered as a cancel is; a message to `astation` a member device reads comes with its `content` (§4.3); its id is its activity entry's (`to` `Astation`) or the hint's |
 | `ClientConnection::send_work_interrupt(task_id, rollback_task_id, now)` | → `Outgoing{id, frame}`: interrupt a task's running turn (host-work-v1 §11.2), answered with the task's status. Only to a host listing `host.work`. With `rollback_task_id`, a fresh UUID v4 other than `task_id`, the host also queues a rollback task under that id (follow it with `send_work_query`); that form goes only to a host listing `host.interrupt_rollback` too |
-| `ClientConnection::send_activity_list(project_id, after, now)` | → `Outgoing{id, frame}`: the host's activity entries with `seq` above `after` (0 for the start), of one project with `project_id`, at most 64 a page (§12). Only to a host listing `host.activity` |
+| `ClientConnection::send_activity_list(group_id, after, now)` | → `Outgoing{id, frame}`: the host's activity entries with `seq` above `after` (0 for the start), of one group with `group_id`, at most 64 a page (§12). Only to a host listing `host.activity` |
 | `item_result_read(message_json)` | the answer to one of the eight, a `session` `Family` event with `op` `host_work_result` (its `json`, the whole session message): `ItemResultMessage{id, re, result}`, `result` an `ItemResult` `Item{item}` or `Activity{page}` (`ActivityPage{entries, next, more}`: ask again with `next` as `after` while `more`) |
-| `activity_changed_read(message_json)` | after an answered `activity_list`, each change arrives on that channel as a `session` `Family` event with `op` `activity_changed`: `ActivityChangedMessage{id, entry}`. The app gets every `activity_changed` the host sends on that channel: the host decides which changes follow (the channel's latest answered `activity_list`), and the bindings filter none by project |
-| `activity_entry_read(entry_json)` | one entry (§12), `ActivityEntry{seq, id, kind, project_id, from, to, status, reason, n, created_at, changed_at}`: `from` an `ActivityFrom{sender, session}`, `to` an `ActivityTo` `Host{host_id, sessions}` or `Astation`; any of the eight statuses, `n` 0 before the target's first receipt (`sent`, `relayed`, or a `cancelled` the host recorded itself), else from 1; no text, context or answer |
+| `activity_changed_read(message_json)` | after an answered `activity_list`, each change arrives on that channel as a `session` `Family` event with `op` `activity_changed`: `ActivityChangedMessage{id, entry}`. The app gets every `activity_changed` the host sends on that channel: the host decides which changes follow (the channel's latest answered `activity_list`), and the bindings filter none by group |
+| `activity_entry_read(entry_json)` | one entry (§12), `ActivityEntry{seq, id, kind, group_id, from, to, status, reason, n, created_at, changed_at}`: `from` an `ActivityFrom{sender, session}`, `to` an `ActivityTo` `Host{host_id, sessions}` or `Astation`; any of the eight statuses, `n` 0 before the target's first receipt (`sent`, `relayed`, or a `cancelled` the host recorded itself), else from 1; no text, context or answer |
 | `item_request_check(message_json)`, `item_request_available(message_json, features)`, `item_result_answers(request_json, result_json)` | the checks the connection applies, for a message an app holds: the eight requests' strict reader (nothing returned; one it refuses is `Invalid{malformed}` with why as its `detail`), its feature check (a `work_interrupt` with `rollback` needs `host.interrupt_rollback` beside `host.work`), and whether a result answers a request: the status of the item it names, a task's for a decision, a `work_query` and a `work_interrupt` (never the rollback task's), a task's or a message's for a `work_cancel`, a message's for a `message_publish` and a `message_query`, which alone may come with the message's content (not the channel binding, which only the connection has). Each takes the whole session message |
 
 The connection tracks each of the eight requests: a result that doesn't
 answer it (another item or kind, a page that doesn't follow the cursor or
-the project asked for) fails `on_frame` with `malformed` and closes the
+the group asked for) fails `on_frame` with `malformed` and closes the
 channel, and an `activity_changed` before an `activity_list` was answered
 on the attachment is refused the same way. One an app built itself goes
 through `send_json` under the same checks. A refused request arrives as
@@ -1921,14 +1921,14 @@ rule that refuses it, the vectors' `why`); JSON that isn't strict is
 return `null` for none, statuses and kinds are their wire names (a
 reason's `kind` its snake_case name, `"unknown"` included), `ItemResult`,
 `ActivityTo` and `ItemAddress` objects carry a `type` tag (`"item"`,
-`"activity"`; `"host"`, `"astation"`; `"astation"`, `"project"`),
+`"activity"`; `"host"`, `"astation"`; `"astation"`, `"group"`),
 `itemFinished(kind, status)` takes the two wire names, `itemRequestCheck`
 throws for a refused request, and
 `sendWorkResume(taskId, requestId, nowMs)`, `sendWorkDone`,
 `sendWorkCancel(itemId, nowMs)`, `sendWorkQuery(taskId, nowMs)`,
 `sendMessageQuery(messageId, nowMs)`,
 `sendWorkInterrupt(taskId, rollbackTaskId?, nowMs)` and
-`sendActivityList(projectId?, after, nowMs)` are the sends. The receipt a
+`sendActivityList(groupId?, after, nowMs)` are the sends. The receipt a
 host seals in an `atem-result` (§7) and a target's reader are the core's
 only (hosts read them), not exported.
 
@@ -2092,10 +2092,10 @@ The bindings carry them so the Swift, Kotlin and WASM suites run
 
 | call | effect |
 |---|---|
-| `seal_envelope(provider, host_key_id, fields, plain_json, recipient_enc)`, `seal_result(…)` | the object's wire JSON (canonical): `plain_json` (one plaintext shape, read by the receiver's own strict parse: no `null`, exactly its fields; its canonical form is what is sealed; within its bound) sealed to the recipient host's X25519 encryption key, whose `enc_kid` must be `fields.enc_kid` (`malformed` otherwise), and the body signed with the Ed25519 `host_key_id` (purpose `HostSigning`). `fields` is `MailFieldsData{account_id, genesis_hash, sender, recipient, enc_kid, id, created_at, expires_at, signed_at_head, item}`, its `item` an envelope's `MailItemData{kind, project_id}` (none for a result; designs/messages-and-tasks.md §4.1), its `sender` and `recipient` each a `MailHostData{host_id, host_trust_gen}` |
+| `seal_envelope(provider, host_key_id, fields, plain_json, recipient_enc)`, `seal_result(…)` | the object's wire JSON (canonical): `plain_json` (one plaintext shape, read by the receiver's own strict parse: no `null`, exactly its fields; its canonical form is what is sealed; within its bound) sealed to the recipient host's X25519 encryption key, whose `enc_kid` must be `fields.enc_kid` (`malformed` otherwise), and the body signed with the Ed25519 `host_key_id` (purpose `HostSigning`). `fields` is `MailFieldsData{account_id, genesis_hash, sender, recipient, enc_kid, id, created_at, expires_at, signed_at_head, item}`, its `item` an envelope's `MailItemData{kind, group_id}` (none for a result; designs/messages-and-tasks.md §4.1), its `sender` and `recipient` each a `MailHostData{host_id, host_trust_gen}` |
 | `seal_envelope_with_ikm(…, ikm_e)`, `seal_result_with_ikm(…, ikm_e)` | the same with the ephemeral `DeriveKeyPair(ikm_e)`: the vectors' objects byte for byte (feature `test-vectors`) |
 | `open_envelope(object_json, log, me, provider, now_ms)` | the receiver's checks 1 to 6 against its device list: `EnvelopeVerdictInfo` `Open{plain_json, sender}`, `Pending{host_id, host_trust_gen}`, `Refused{reason, evidence}`, `RefusedAuthenticated{object_id, reason, sender_host}` or `Unavailable{code, detail}`. `Pending` may also mean the object is sealed to a key this host made but hasn't applied yet (signed at a head beyond its own): judge it again after each device-list advance and each change of `me.keys`. `Refused` (any refusal before the copy is shown to be the sender's, signed and intact: steps 1 to 4, for example a bad signature or a sealed part its `sealed_hash` doesn't name) claims no id and is never reported; the ids `Open` and `RefusedAuthenticated` claim are the authenticated sender's, `(sender_host.host_id, id)`, and `RefusedAuthenticated.sender_host` is that sender, a `MailHostData{host_id, host_trust_gen}` (its `host_trust_gen` says which `add_host` key verified the copy; it is no part of the claim; named apart from `Open`'s `sender`, the principal string, so one field name has one type; the `sender` of host-work-v1 §11.5 and of the host-envelope vectors' `expect` is this field). `me` is `MailRecipientData{host_id, host_trust_gen, keys, generated}`: the host's own trust generation from its pairing (never one read from its device list), the keys it accepts now (`MailKeyData{key_id, enc_kid}`) and the `enc_kid` (16 hex) of every key it made in that generation, from its own record, each written durably before the key was handed out (design II.4.1); a key in `keys` counts as made, listed here or not (a key id in neither is refused `enc_key_not_accepted` even beyond its head, for good; one only in `generated` waits there) |
-| `accept_result(object_json, log, me, outbox, provider, now_ms)` | the sending host's check of a receipt against its row `MailOutboxData{recipient, item_id}`: `ResultVerdictInfo` `Accepted{plain_json, sender}` (the receipt's canonical JSON), `NotDelivered{plain_json, sender, reason}` (kept as data, never delivered: the result of a host the list removed, `reason` `result not delivered: sender removed`, or of a current host no live project with `messaging` holds with this one, `result not delivered: no project with messaging holds both hosts`; designs/projects.md §6), and the same `Pending`, `Refused`, `RefusedAuthenticated`, `Unavailable` |
+| `accept_result(object_json, log, me, outbox, provider, now_ms)` | the sending host's check of a receipt against its row `MailOutboxData{recipient, item_id}`: `ResultVerdictInfo` `Accepted{plain_json, sender}` (the receipt's canonical JSON), `NotDelivered{plain_json, sender, reason}` (kept as data, never delivered: the result of a host the list removed, `reason` `result not delivered: sender removed`, or of a current host no live group with `messaging` holds with this one, `result not delivered: no group with messaging holds both hosts`; designs/groups.md §6), and the same `Pending`, `Refused`, `RefusedAuthenticated`, `Unavailable` |
 
 The verdict functions throw only for bytes that don't parse as a signed
 object: for example not strict JSON (a duplicate key, a float, a `null`),
@@ -2243,7 +2243,7 @@ errors: ProviderError.Cancelled{reason} | UnknownKey | OpenFailed | Failed{reaso
   | `Remove` | `remove` | fresh |
   | `Roles` | `set_roles` | fresh |
   | `Host` | `add_host`, `remove_host` | fresh |
-  | `Project` | `project_set`, `project_remove`: a project, which hosts it holds and whether their agents may message each other (show the name, the address, the hosts and `messaging`, or the removal) | fresh; one confirmation may cover a project's batch, the `host_enc_key` entries its hosts lack, then its `project_set` (session-v1 R9.6 rule 4) |
+  | `Group` | `group_set`, `group_remove`: a group, which hosts it holds and whether their agents may message each other (show the name, the address, the hosts and `messaging`, or the removal) | fresh; one confirmation may cover a group's batch, the `host_enc_key` entries its hosts lack, then its `group_set` (session-v1 R9.6 rule 4) |
   | `HostEncKey` | `host_enc_key`: install the encryption key a host vouched for, which other hosts seal mail to (show the host, its trust generation, the key's `enc_kid` and `retire_previous`) | fresh |
   | `ControlRecord` | a native manager's control record (`signer` `member:<device_id>`): `revoke` or `interrupt_running` of a service (show the principal, the action and `interrupt_running`) | fresh |
   | `ServiceControl` | a control record signed with the principal's own service key (`signer` equal to a `service:` principal): the Station that hosts the integration signs it on its own, from the Portal's feed (§9) | none; never asked of a native member's key (refuse it: such a signature would never verify) |
@@ -2322,8 +2322,8 @@ errors: ProviderError.Cancelled{reason} | UnknownKey | OpenFailed | Failed{reaso
 | `Credential{code, detail}` | an account Credentials statement, value, grant, floor or read refused (§2 "Account Credentials"): the reader's classes in its order, `malformed`, `list_frozen` (exit 5), `signer_unknown`, `signer_not_manager`, `signer_not_p256`, `bad_signature`, `mismatch`; a read's `no_grant` and `not_listed`; a manager's `signer_mismatch`, `counter_refused`, `too_large`, `signing_failed`; `detail` the reason in the vectors' words; `cred_refusal_exit(code)` its `atem cred get` exit code (JS `kind: "credential"`) |
 | `Custody{code, detail, denied}` | unlock custody refused (§2 "Unlock custody (#234)"): a custodian's read and the bridge (`malformed`, `binding`, `list_behind`, `host_not_current`, `host_trust_gen_not_current`, `bad_signature`, `head_mismatch`, `not_for_this_device`, `not_a_custodian`, `not_for_this_key`, `bad_sealed`, `created_in_future`, `stale`, `conflict`, `open_failed`, `key_check_mismatch`, and `unavailable`: the key store failed, nothing decided); a custodian's checks of an unlock request and its grant's builder (`not_a_custodian`, `bad_request`, `no_custody`, `storage_kid_not_current`, `time`, `copy_too_old`), each with `denied`, the `UnlockDenied` to answer with as it is; the host's check of a grant (`malformed`, `signer_unknown`, `signer_not_p256`, `signer_not_custodian`, `bad_signature`, `mismatch`, `open_failed`); a grant's signing (`cancelled`: the owner declined, answer nothing; `signing_failed`: the provider failed; `confirmations`, `bad_signature`); `denied` none but for a custodian's refusal (JS `kind: "custody"` with `denied`) |
 | `Keys{code, detail}` | K rotation v2 refused (§2 "K rotation v2 (#234)"): a statement, grant, report or `host.keys` message read or judged (a reader given JSON that isn't strict answers `Invalid{not_strict_json}` first, as every reader of the bindings does; `Keys{malformed}` is a shape it refuses), in the host's order (`malformed`, `signer_unknown`, `signer_not_p256`, `signer_not_manager`, `bad_signature`, `mismatch`, `kid_not_listed`, `not_current_kid`, `locked`, `open_failed`, `key_conflict`; `signer_unknown`, `kid_not_listed` and `locked` are what a host keeps pending), a manager's builder refusing before any signature as a host would at the signer's head, and the signer's `signing_failed` (the provider declined or failed); `detail` the reason (JS `kind: "keys"`) |
-| `Field{code, detail}` | a field sealed under the account key (§2 "The field seal and a project's repos document"): an open's, in its order, `malformed`, `unavailable_kid` (the text is under another kid), `invalid` (not base64), `too_short`, `auth_failed`; a seal's `bad_kid`, `seal_failed`; `bad_key` (not 32 bytes); a reseal's `key_conflict` (one kid with two keys); `project_repos_open`'s `too_long`; `bad_row`, a memory, skill or vault row that is malformed (§2 "Memory, skill and vault rows") (JS `kind: "field"`) |
-| `Repos{code, detail}` | a project's repos document refused (the same section): `digest_mismatch`, `malformed` (the builder's only code; in a reader, not strict JSON or no integer `v`, and in version 1 a field outside its rule), `unsupported_version` (any other integer `v`), `wrong_project`; `detail` the reason in the vectors' words (JS `kind: "repos"`) |
+| `Field{code, detail}` | a field sealed under the account key (§2 "The field seal and a group's repos document"): an open's, in its order, `malformed`, `unavailable_kid` (the text is under another kid), `invalid` (not base64), `too_short`, `auth_failed`; a seal's `bad_kid`, `seal_failed`; `bad_key` (not 32 bytes); a reseal's `key_conflict` (one kid with two keys); `group_repos_open`'s `too_long`; `bad_row`, a memory, skill or vault row that is malformed (§2 "Memory, skill and vault rows") (JS `kind: "field"`) |
+| `Repos{code, detail}` | a group's repos document refused (the same section): `digest_mismatch`, `malformed` (the builder's only code; in a reader, not strict JSON or no integer `v`, and in version 1 a field outside its rule), `unsupported_version` (any other integer `v`), `wrong_group`; `detail` the reason in the vectors' words (JS `kind: "repos"`) |
 | `State{detail}` | `state` (a call out of order: `already started`, `not waiting for accept`, `no signature pending`, …; or the object changed while the provider was signing) |
 
 `detail` is for logs and may change; branch on the variant and `code`.
@@ -2534,9 +2534,9 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   the `host.keys` messages read or refused; the migration reports; and
   `r9-vectors-push-hint`'s `key_needed` hints (both verifiers, open, acks,
   the 31 refusals with the book, sequences, other kinds).
-- **The field seal and repos documents** (`tests/project_repos.rs` in the
+- **The field seal and repos documents** (`tests/group_repos.rs` in the
   core and the FFI; five conformance checks per language, of the 245 and 247
-  above): `projects/project-repos-v1.json`'s field seals both ways, the
+  above): `groups/group-repos-v1.json`'s field seals both ways, the
   fields that don't open, the remotes' keys, the documents built, read, hashed, sealed and
   opened, the ones the builder and the reader refuse, and the acceptance in
   its order.
@@ -2621,15 +2621,15 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   checks in JS, nine in Kotlin and Swift, of the 245 and 247 above): every
   chained vector of `r9-vectors-membership-log` (its `P*`, `F*`,
   `H7_machine_*`, `SV7_*`, `U*` and `EK*` labels) through the queries
-  (`expect`: the live projects, the removed ones, who may message whom, a
+  (`expect`: the live groups, the removed ones, who may message whom, a
   host's machine proof), the refusals (`reason`) and the hold (`hold`: the
   carriage commits up to the unknown action and stops there,
   `unknown_action()` says where, the hold ends when the head moves, and an
   entry that doesn't hold is refused); the builders against the vectors'
   `jcs`, refusing the shapes the verifier refuses, and `check_change`'s
-  advice (a new project beside 64 live ones, a reused key);
-  `project_address_from_name` over the file's `addresses`; a service
-  scope's project ids; the effects a host replays (a project set or
+  advice (a new group beside 64 live ones, a reused key);
+  `group_address_from_name` over the file's `addresses`; a service
+  scope's group ids; the effects a host replays (a group set or
   removed, a host's key); `verify_host_enc_sig` on every `enc_sig` whose
   binding fields parse (and `false`, never a throw, for inputs that can't
   be a key, a generation or an algorithm); and (Rust, Kotlin and Swift) a
@@ -3035,7 +3035,7 @@ gate.
 | `relay_heads(feeds, membership)` | each covering feed's `RelayFeedHead{origin, feed_id, head, station_time}` (at most 64, a feed once) and the device list's `LogHead`. Send it on every (re)connection, every 30 seconds and at once when a record is stored. `membership` is the stored log's `LogHead` exactly: the host compares `seq` and hash (host-work-v1 §11.4, "The gate") |
 | `relay_membership_fetch_result(head, entries)` | the device list's head and the entries after the host's `after` (signed objects' JSON), at most 64: an R9.3 carriage |
 | `relay_control_sync_refused(code)`, `relay_membership_fetch_refused(code)`, `relay_control_ack_refused(code)` | a refusal of that call on this link (`code`: `RelayRefusalCode::Forbidden`, the only one); never send an empty page or an ack instead. `relay_decode_to_host` reads them as `ControlSyncRefused{code}`, `MembershipFetchRefused{code}`, `ControlAckRefused{code}` |
-| `verify_removed_host_route(log, proof_json, nonce, room, atem_id)` (WASM `verifyRemovedHostRoute`) | a route proof (`{"body","sig"}`, the `proof` of a `host_route` message as received) checked as a **removed** host's, against your own list, your challenge (`nonce`, its 32 bytes: Swift `Data`, Kotlin `ByteArray`, JS `Uint8Array`; `room`) and the connection's `atem_id`: `RemovedHostRoute{host_id, host_trust_gen, removed_at_seq}` (JS `{hostId, hostTrustGen, removedAtSeq}`), the host, the trust generation of its newest `add_host` before the removal, whose key signed, and the `seq` of the `remove_host` that removed it. For the Station that refused the route `unknown_host` and still answers that host's `membership_fetch` for 60 seconds, up to and including that entry (`designs/projects.md` §10); it gives no route. Every check of the route proof (session-v1 R9.7b) in its order with its codes, as `Invalid{code}`: `malformed`, `frozen`, `wrong_account`, `unknown_host` (no removed host at your head: a current host, one added again, or one never added), `bad_signature`, `stale_log`, `fork`, `nonce_mismatch`, `room_mismatch`, `atem_id_mismatch`; a `nonce` that isn't 32 bytes is `Invalid{malformed}` before the proof is read. Vectors: `r9-vectors-host-route`'s `removed` |
+| `verify_removed_host_route(log, proof_json, nonce, room, atem_id)` (WASM `verifyRemovedHostRoute`) | a route proof (`{"body","sig"}`, the `proof` of a `host_route` message as received) checked as a **removed** host's, against your own list, your challenge (`nonce`, its 32 bytes: Swift `Data`, Kotlin `ByteArray`, JS `Uint8Array`; `room`) and the connection's `atem_id`: `RemovedHostRoute{host_id, host_trust_gen, removed_at_seq}` (JS `{hostId, hostTrustGen, removedAtSeq}`), the host, the trust generation of its newest `add_host` before the removal, whose key signed, and the `seq` of the `remove_host` that removed it. For the Station that refused the route `unknown_host` and still answers that host's `membership_fetch` for 60 seconds, up to and including that entry (`designs/groups.md` §10); it gives no route. Every check of the route proof (session-v1 R9.7b) in its order with its codes, as `Invalid{code}`: `malformed`, `frozen`, `wrong_account`, `unknown_host` (no removed host at your head: a current host, one added again, or one never added), `bad_signature`, `stale_log`, `fork`, `nonce_mismatch`, `room_mismatch`, `atem_id_mismatch`; a `nonce` that isn't 32 bytes is `Invalid{malformed}` before the proof is read. Vectors: `r9-vectors-host-route`'s `removed` |
 | `relay_control_sync(request_id, origin, feed_id, after)`, `relay_control_ack(ack)`, `relay_membership_fetch(after)`, `relay_decode_to_host(message)` | the host's side, for tests and other hosts (`request_id`: the caller's, a fresh lowercase UUID v4 for every call; `relay_decode_to_host` reads a page as `ControlSyncResult{request_id, origin, feed_id, after, head, station_time, records}`) |
 | `relay_decode_to_host_with(message, accept)` | `relay_decode_to_host` with the fields `RelayAccept{mailbox}` turns on: `RelayToHostWithMailbox{message, mailbox}`, `message` as `relay_decode_to_host` reads it and, beside a `heads` read with `mailbox: true` on a connection whose host announced `host.senders` (`host_features`), the host's own `RelayMailboxHead{mailbox_id, head}` when the Station announces one (`None` otherwise; host-work-v1 §11.5 rule 6, the core's `Heads::decode_with`). With `mailbox: false` it is `relay_decode_to_host` exactly (a `heads` carrying `mailbox` is `Invalid{unknown_field}`). The mailbox calls are `relay_mailbox_decode_to_host`'s (below) |
 | `relay_host_features(features)`, `relay_decode_host_features(message)` | a host's `host_features{features}`, sent once after each verified route proof on its connection (`host.senders` and `host.native_mail` are the defined names): the builder (each name 1 to 64 bytes of `[a-z0-9._-]`, at most 8, distinct) and the Station's strict reader (at most 1 KiB, exactly its four keys), which gives the listed names this build defines and ignores the others; `Invalid{code}` (`too_large`, `not_strict_json`, `malformed`) for anything else, which a Station ignores and logs. Accept it only on a link whose latest route proof verified, and keep it only for that connection: a new proof, a refusal, a suspension or the connection's end retires it |

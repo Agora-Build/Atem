@@ -84,8 +84,8 @@ pub enum DelegatedSender {
     /// ([`SenderStanding::coverage`]); with none its tasks wait.
     Service { device_id: String },
     /// Another host of the account (`host:<host_id>`): its stops come from
-    /// the device list (`remove_host`, and a project entry after which it
-    /// may no longer send to this host, designs/projects.md §6). Its
+    /// the device list (`remove_host`, and a group entry after which it
+    /// may no longer send to this host, designs/groups.md §6). Its
     /// membership epoch at admission, which the start check compares
     /// (I.4.3, condition 2).
     Host { host_id: String, epoch: u64 },
@@ -151,11 +151,11 @@ pub struct Admission {
     pub sender: DelegatedSender,
     /// The ops it held (`notify` and `prompt` among them), sorted: a
     /// service's or a browser's grant's, every op for a native member
-    /// holding `control`, none for a host sender (a project's `messaging`
+    /// holding `control`, none for a host sender (a group's `messaging`
     /// is its whole grant) and `local`.
     pub ops_at_admission: Vec<String>,
     /// A service's or a browser's grant's scope (`ops`, `hosts`, and
-    /// `sessions` and `projects` when it has them); null for every other
+    /// `sessions` and `groups` when it has them); null for every other
     /// sender.
     pub scope_at_admission: Value,
     /// A service's or a browser's grant's expiry; none for every other
@@ -214,7 +214,7 @@ impl Admission {
     /// its sender in the membership epoch `epoch`
     /// ([`host_senders::host_sender_permits`]): its principal `host:<host_id>`
     /// and principal key (the hex SHA-256 of its newest `add_host` key, kept
-    /// for audit: authorization follows the `host_id`), no ops (a project's
+    /// for audit: authorization follows the `host_id`), no ops (a group's
     /// `messaging` is its whole grant) and no expiry. None when `host_id` isn't
     /// a current host of `list`. Mailbox admission (`admit_pass.rs`) is its
     /// caller; tests make host senders' tasks with it too.
@@ -293,7 +293,7 @@ impl Admission {
             for (key, list) in [
                 ("hosts", &scope.hosts),
                 ("sessions", &scope.sessions),
-                ("projects", &scope.projects),
+                ("groups", &scope.groups),
             ] {
                 if let Some(list) = list {
                     out[key] = json!(list);

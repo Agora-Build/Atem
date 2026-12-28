@@ -484,7 +484,7 @@ pub struct RouteRefusedError {
     pub code: String,
     /// The device-list entries after this host's head that the Station
     /// answered before it closed the link, a page each: a removed host's
-    /// removal (designs/projects.md §10).
+    /// removal (designs/groups.md §10).
     pub removal: Vec<Vec<atem_client::SignedObject>>,
 }
 
@@ -495,7 +495,7 @@ impl RouteRefusedError {
 }
 
 /// How long a host that the Station refused `unknown_host` reads the device
-/// list on that link (designs/projects.md §10: the Station answers for up to
+/// list on that link (designs/groups.md §10: the Station answers for up to
 /// 60 s). A Station that knows no key of this host's answers nothing, and
 /// the refusal itself waits for this.
 const REMOVAL_READ: Duration = Duration::from_secs(15);
@@ -2159,7 +2159,7 @@ impl AstationClient {
     }
 
     /// The device list after this host's head, on a link the Station
-    /// refused `unknown_host` (designs/projects.md §10): the entries up to
+    /// refused `unknown_host` (designs/groups.md §10): the entries up to
     /// the one that removed this host, as many pages as it answers `within`.
     /// Nothing is judged here: the runtime applies them as any carriage.
     async fn read_removal(&mut self, within: Duration) -> Vec<Vec<atem_client::SignedObject>> {
@@ -2461,7 +2461,7 @@ mod tests {
         handle
     }
 
-    /// designs/projects.md §10: on the link a Station refused
+    /// designs/groups.md §10: on the link a Station refused
     /// `unknown_host`, the entries after this host's head come with the
     /// refusal, page by page; none from a Station that closes it at once.
     #[tokio::test]

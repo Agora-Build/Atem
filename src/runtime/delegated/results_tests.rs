@@ -638,8 +638,8 @@ fn a_delivery_whose_turn_ends_unknown_is_completed() {
     });
 }
 
-/// The answer of a host this list removed meanwhile, or of one no project
-/// with messaging holds with this host any more (the project removed, or its
+/// The answer of a host this list removed meanwhile, or of one no group
+/// with messaging holds with this host any more (the group removed, or its
 /// messaging off), is kept as data, never delivered; its receipt is the
 /// item's status all the same.
 #[test]
@@ -907,7 +907,7 @@ fn results_waiting_for_this_hosts_list_are_never_dropped() {
         let entry = host
             .s
             .log
-            .append(MAC, hs_project("later", "later", &["host", "host-b"], true));
+            .append(MAC, hs_group("later", "later", &["host", "host-b"], true));
         let ahead = host.s.log.log.head();
         let objects = [rb_answer(&id, "ahead"), rb_is(&id, Status::Working, 3)]
             .map(|receipt| rb_from_b_at(&rig, &host, ahead, &receipt));

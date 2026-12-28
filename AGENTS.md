@@ -71,7 +71,7 @@ The repository is a Cargo workspace: the `atem` binary at the root and four libr
 | Runtime (the broker), its local protocol, workers | `src/runtime/{mod,server,protocol,client,commands,broker,adopt}.rs`, `worker*.rs` | `agent-runtime.md` |
 | The per-user service that starts the runtime with the machine | `src/service.rs` | `agent-hosting.md` |
 | Session host: sessions, leases, receipts, journal | `src/session_protocol/`, `src/runtime/host_bridge.rs` | `protocol/atem-session-v1.md` |
-| Device list, projects, r9 channel admission, push hints, host route | `src/session_protocol/{membership,r9}/`, `src/runtime/session_project.rs` | `projects.md`, `account-trust.md`, the r9 appendix of `protocol/atem-session-v1.md` |
+| Device list, groups, r9 channel admission, push hints, host route | `src/session_protocol/{membership,r9}/`, `src/runtime/session_group.rs` | `groups.md`, `account-trust.md`, the r9 appendix of `protocol/atem-session-v1.md` |
 | Astation link: connect, authentication, the selected Station | `src/app.rs`, `app/`, `websocket_client.rs`, `station_route.rs` | `astation-connection.md`, `protocol/station-route-v1.md` |
 | Pairing and device verification | `src/pairing.rs`, `pairing_wire.rs`, `pair_verify.rs`, `pair_folders.rs`, `memory/verification.rs`, `runtime/ops.rs` | `astation-connection.md`, `e2e-encryption.md` |
 | Agent PTY and the shared terminal | `src/pty_session.rs`, `pty_open.rs`, `terminal_share.rs`, `tui/` | `shared-terminal.md` |
@@ -94,7 +94,7 @@ The repository is a Cargo workspace: the `atem` binary at the root and four libr
 | Debug-only test hooks | `src/runtime/test_hooks.rs` | |
 | Test support: sandbox, fake Astation, fake Station, r9 clients | `tests/support/`, `tests/r9_runner/` | `protocol/README.md` |
 
-`projects.md`, `memory-and-vault-scopes.md`, `messages-and-tasks.md` and `credentials.md` are contracts with Astation: agree a change to one with Astation first.
+`groups.md`, `memory-and-vault-scopes.md`, `messages-and-tasks.md` and `credentials.md` are contracts with Astation: agree a change to one with Astation first.
 
 Kept but unused, don't build on it: the Agora RTM wrapper (`src/rtm_client.rs`, `native/`, feature `real_rtm`).
 

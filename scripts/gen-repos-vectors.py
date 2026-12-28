@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Generates, or checks, the project repos document vectors.
+"""Generates, or checks, the group repos document vectors.
 
-The formats are designs/projects.md §3 "The repos document" (its strict JSON,
+The formats are designs/groups.md §3 "The repos document" (its strict JSON,
 its bounds, `repos_hash`, a host's acceptance in its order) and the `e1.`
 field seal it is sealed with, the one of memory and vault fields
 (designs/e2e-encryption.md "What gets encrypted"):
@@ -25,7 +25,7 @@ Usage:
   python3 -I scripts/gen-repos-vectors.py OUT.json          # write
   python3 -I scripts/gen-repos-vectors.py --check OUT.json  # compare
 
-The vectors' file is designs/protocol/fixtures/projects/project-repos-v1.json.
+The vectors' file is designs/protocol/fixtures/groups/group-repos-v1.json.
 """
 
 import base64
@@ -128,31 +128,31 @@ def open_field(kid, key, record, field, text):
 
 # ------------------------------------------------------ the repos document
 
-FIELD = "atem-project-repos-v1"
+FIELD = "atem-group-repos-v1"
 MAX_BYTES = 65_536
 MAX_REPOS = 256
 UUID4 = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
 
 TOO_LARGE = "a repos document is at most 65,536 bytes"
 NOT_STRICT = "a repos document isn't strict JSON"
-FIELDS = "a repos document is exactly {v, project_id, salt, repos}"
-PROJECT_ID = "project_id isn't a lowercase UUID v4"
+FIELDS = "a repos document is exactly {v, group_id, salt, repos}"
+GROUP_ID = "group_id isn't a lowercase UUID v4"
 SALT = "salt isn't 32 bytes (base64url without padding)"
 REPOS = "repos isn't an array of strings"
-COUNT = "a project has 1 to 256 repos"
+COUNT = "a group has 1 to 256 repos"
 REPO = "a repo isn't canonical"
 REPEATED = "a repo is repeated"
 ORDER = "repos aren't sorted by bytes, each once"
 NO_VERSION = "v is missing or isn't an integer"
 VERSION = "v isn't 1"
 DIGEST = "the document's SHA-256 isn't the entry's repos_hash"
-PROJECT = "the document names another project than the entry"
+GROUP = "the document names another group than the entry"
 
 
 WHITE_SPACE = "\t\n\x0b\x0c\r \x85\xa0\u1680" + "".join(map(chr, range(0x2000, 0x200B))) + "\u2028\u2029\u202f\u205f\u3000"
 
 
-# What no repo key holds (projects.md section 3).
+# What no repo key holds (groups.md section 3).
 EXCLUDED = "@:?#"
 
 
@@ -161,7 +161,7 @@ def ascii_lower(text):
 
 
 def repo_key_of_remote(url):
-    """The repo key of a Git remote, or None (projects.md section 3)."""
+    """The repo key of a Git remote, or None (groups.md section 3)."""
     url = url.strip(WHITE_SPACE)
     if "://" in url:
         host, _, path = url.split("://", 1)[1].partition("/")
@@ -198,15 +198,15 @@ def keys_of(labels):
     return sorted(keys, key=str.encode)
 
 
-def build(project_id, salt, repos):
-    if not UUID4.fullmatch(project_id):
-        raise Refused("malformed", PROJECT_ID)
+def build(group_id, salt, repos):
+    if not UUID4.fullmatch(group_id):
+        raise Refused("malformed", GROUP_ID)
     if len(salt) != 32:
         raise Refused("malformed", SALT)
     if not 1 <= len(repos) <= MAX_REPOS:
         raise Refused("malformed", COUNT)
     keys_of(repos)
-    document = {"project_id": project_id, "repos": sorted(repos, key=str.encode), "salt": b64u(salt), "v": 1}
+    document = {"group_id": group_id, "repos": sorted(repos, key=str.encode), "salt": b64u(salt), "v": 1}
     data = json.dumps(document, ensure_ascii=False, separators=(",", ":"))
     if len(data.encode()) > MAX_BYTES:
         raise Refused("malformed", TOO_LARGE)
@@ -249,11 +249,11 @@ def read(document):
         raise Refused("malformed", NO_VERSION)
     if value["v"] != 1:
         raise Refused("unsupported_version", VERSION)
-    if set(value) != {"v", "project_id", "salt", "repos"}:
+    if set(value) != {"v", "group_id", "salt", "repos"}:
         raise Refused("malformed", FIELDS)
-    project_id, salt, repos = value["project_id"], value["salt"], value["repos"]
-    if not isinstance(project_id, str) or not UUID4.fullmatch(project_id):
-        raise Refused("malformed", PROJECT_ID)
+    group_id, salt, repos = value["group_id"], value["salt"], value["repos"]
+    if not isinstance(group_id, str) or not UUID4.fullmatch(group_id):
+        raise Refused("malformed", GROUP_ID)
     if not isinstance(salt, str) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", salt):
         raise Refused("malformed", SALT)
     raw = base64.urlsafe_b64decode(salt + "=")
@@ -267,15 +267,15 @@ def read(document):
     texts = [r.encode() for r in repos]
     if any(a >= b for a, b in zip(texts, texts[1:])):
         raise Refused("malformed", ORDER)
-    return {"project_id": project_id, "salt": raw.hex(), "labels": repos, "keys": keys}
+    return {"group_id": group_id, "salt": raw.hex(), "labels": repos, "keys": keys}
 
 
 def accept(text, entry_hash, entry_id):
     if sha256(text.encode()).hex() != entry_hash:
         raise Refused("digest_mismatch", DIGEST)
     document = read(text)
-    if document["project_id"] != entry_id:
-        raise Refused("wrong_project", PROJECT)
+    if document["group_id"] != entry_id:
+        raise Refused("wrong_group", GROUP)
     return document
 
 
@@ -357,7 +357,7 @@ def make():
         opens.append({"name": name, "kid": kid, "record": record, "field": field, "text": text, "code": code})
 
     documents = []
-    for name, project_id, repos in [
+    for name, group_id, repos in [
         ("two_repos_given_unsorted", ID, [ATEM, ASTATION]),
         ("one_repo", OTHER, [ATEM]),
         ("sorted_by_bytes", ID, ["git.example.com/z", "git.example.com/é", "git.example.com/a-b", "git.example.com/a/b", "git.example.com/a+b"]),
@@ -369,23 +369,23 @@ def make():
         ("256_repos", ID, [f"git.example.com/team/repo-{i:03}" for i in reversed(range(256))]),
     ]:
         salt = salt_of(name)
-        text = build(project_id, salt, repos)
+        text = build(group_id, salt, repos)
         got = read(text)
         assert got["salt"] == salt.hex() and sorted(got["labels"]) == sorted(repos)
         sealed = {}
         for kid in (OLD, NEW):
             nonce = nonce_of(f"{name}/{kid}")
-            sealed[kid] = {"nonce": nonce.hex(), "text": seal(kid, K[kid], project_id, FIELD, text.encode(), nonce)}
-        documents.append({"name": name, "project_id": project_id, "salt": salt.hex(), "repos": repos, "labels": got["labels"], "keys": got["keys"], "document": text, "repos_hash": sha256(text.encode()).hex(), "sealed": sealed})
+            sealed[kid] = {"nonce": nonce.hex(), "text": seal(kid, K[kid], group_id, FIELD, text.encode(), nonce)}
+        documents.append({"name": name, "group_id": group_id, "salt": salt.hex(), "repos": repos, "labels": got["labels"], "keys": got["keys"], "document": text, "repos_hash": sha256(text.encode()).hex(), "sealed": sealed})
     two = documents[0]
     base = two["document"]
 
     salt = salt_of("refused").hex()
     long_keys = [f"git.example.com/{i:03}{'a' * 250}" for i in range(256)]
     build_refused = []
-    for name, project_id, salt_hex, repos, reason in [
-        ("uppercase_id", ID.upper(), salt, [ATEM], PROJECT_ID),
-        ("id_of_another_version", ID.replace("-4b8a-", "-1b8a-"), salt, [ATEM], PROJECT_ID),
+    for name, group_id, salt_hex, repos, reason in [
+        ("uppercase_id", ID.upper(), salt, [ATEM], GROUP_ID),
+        ("id_of_another_version", ID.replace("-4b8a-", "-1b8a-"), salt, [ATEM], GROUP_ID),
         ("salt_of_31_bytes", ID, salt[2:], [ATEM], SALT),
         ("salt_of_33_bytes", ID, salt + "00", [ATEM], SALT),
         ("no_repos", ID, salt, [], COUNT),
@@ -412,12 +412,12 @@ def make():
         ("no_path", ID, salt, ["github.com"], REPO),
         ("too_large", ID, salt, long_keys, TOO_LARGE),
     ]:
-        _, refused = outcome(build, project_id, bytes.fromhex(salt_hex), repos)
+        _, refused = outcome(build, group_id, bytes.fromhex(salt_hex), repos)
         assert refused and (refused.code, refused.reason) == ("malformed", reason), (name, refused)
-        build_refused.append({"name": name, "project_id": project_id, "salt": salt_hex, "repos": repos, "code": refused.code, "reason": reason})
+        build_refused.append({"name": name, "group_id": group_id, "salt": salt_hex, "repos": repos, "code": refused.code, "reason": reason})
 
     # A document's bytes are its writer's: any strict JSON of the four fields.
-    pretty = json.dumps({k: json.loads(base)[k] for k in ("v", "project_id", "salt", "repos")}, indent=1) + "\n"
+    pretty = json.dumps({k: json.loads(base)[k] for k in ("v", "group_id", "salt", "repos")}, indent=1) + "\n"
     reads = []
     for name, text in [("another_key_order_and_white_space", pretty), ("escaped", base.replace("github.com/agora-build/atem", "github.com\\/agora-build\\/atem"))]:
         got = read(text)
@@ -448,11 +448,11 @@ def make():
         ("no_version", doc(',"v":1', ""), "malformed", NO_VERSION),
         ("version_null", doc('"v":1', '"v":null'), "malformed", NO_VERSION),
         ("version_true", doc('"v":1', '"v":true'), "malformed", NO_VERSION),
-        ("project_id_null", doc(f'"{ID}"', "null"), "malformed", PROJECT_ID),
+        ("group_id_null", doc(f'"{ID}"', "null"), "malformed", GROUP_ID),
         ("salt_null", doc(f'"{b64_salt}"', "null"), "malformed", SALT),
         ("repos_null", doc(repos_text, "null"), "malformed", REPOS),
         ("a_renamed_field", doc('"salt"', '"pepper"'), "malformed", FIELDS),
-        ("uppercase_id", doc(ID, ID.upper()), "malformed", PROJECT_ID),
+        ("uppercase_id", doc(ID, ID.upper()), "malformed", GROUP_ID),
         ("salt_with_padding", doc(b64_salt, b64_salt + "="), "malformed", SALT),
         ("salt_with_loose_bits", doc(b64_salt, loose), "malformed", SALT),
         ("salt_of_31_bytes", doc(b64_salt, b64u(bytes(31))), "malformed", SALT),
@@ -507,10 +507,10 @@ def make():
         ("not_json", "{", own("{"), ID, "malformed"),
         ("not_json_and_version_2", not_json, own(not_json), ID, "malformed"),
         ("not_the_fields_and_version_2", bad, own(bad), ID, "unsupported_version"),
-        ("not_the_fields_of_another_project", fields, own(fields), OTHER, "malformed"),
+        ("not_the_fields_of_another_group", fields, own(fields), OTHER, "malformed"),
         ("version_2", v2, own(v2), ID, "unsupported_version"),
-        ("version_2_of_another_project", v2, own(v2), OTHER, "unsupported_version"),
-        ("another_project", base, two["repos_hash"], OTHER, "wrong_project"),
+        ("version_2_of_another_group", v2, own(v2), OTHER, "unsupported_version"),
+        ("another_group", base, two["repos_hash"], OTHER, "wrong_group"),
     ]:
         _, refused = outcome(accept, text, entry_hash, entry_id)
         assert (refused.code if refused else None) == code, (name, refused)
@@ -521,7 +521,7 @@ def make():
         ("git@github.com:Agora-Build/Atem.git", ATEM),
         ("ssh://nas/srv/app/.git", "nas/srv/app"),
         ("git@nas:srv/app/.git", "nas/srv/app"),
-        ("https://example.com/project/.git", "example.com/project"),
+        ("https://example.com/group/.git", "example.com/group"),
         ("https://host/a.git.git", "host/a"),
         ("https://host/A.GIT/", "host/a"),
         ("https://git.example.com/\u00c9cole", "git.example.com/\u00c9cole"),
@@ -545,7 +545,7 @@ def make():
         remotes.append({"remote": remote, "key": key})
 
     return {
-        "comment": "A project's repos document (designs/projects.md §3) and the e1. field seal it is sealed with. Made by scripts/gen-repos-vectors.py. Every key is a test key, never a real one.",
+        "comment": "A group's repos document (designs/groups.md §3) and the e1. field seal it is sealed with. Made by scripts/gen-repos-vectors.py. Every key is a test key, never a real one.",
         "inputs": {
             "keys_note": "SHA-256(enc([\"atem-r9-test-key\", label])), as keys/keys-v1.json publishes them",
             "k": {kid: {"label": K_LABELS[kid], "secret": K[kid].hex()} for kid in (OLD, NEW)},

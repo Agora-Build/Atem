@@ -40,7 +40,7 @@
 //!   history, a clock or an author's stops are complete.
 //!
 //! - **A removed host's route proof.** `verify_removed_host_route` checks
-//!   a route proof as a host's the list removed (`designs/projects.md`
+//!   a route proof as a host's the list removed (`designs/groups.md`
 //!   §10): the host, the trust generation of the key that signed and the
 //!   `seq` of the entry that removed it, for the 60 seconds a Station
 //!   still answers that host's `membership_fetch`.
@@ -636,14 +636,14 @@ record! {
         /// removal, whose `host_channel_key` signed the proof.
         pub host_trust_gen: u64,
         /// The `seq` of the `remove_host` entry that removed it: the last
-        /// entry a Station carries to it (`designs/projects.md` §10).
+        /// entry a Station carries to it (`designs/groups.md` §10).
         pub removed_at_seq: u64,
     }
 }
 
 /// A route proof (`{"body","sig"}`, the `proof` of a `host_route` relay
 /// message, as received) checked as a **removed** host's
-/// (`designs/projects.md` §10), against the Station's own list and its own
+/// (`designs/groups.md` §10), against the Station's own list and its own
 /// challenge (`nonce`, 32 bytes; `room`) and the connection's `atem_id`.
 /// For the Station that refused the route `unknown_host` and still answers
 /// that host's `membership_fetch` for 60 seconds, up to the entry that

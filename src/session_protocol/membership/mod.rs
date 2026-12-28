@@ -361,7 +361,7 @@ pub enum Hello {
     /// behind the account's pending recovery (#234 item 2).
     RecoveryWait(RecoveryWait),
     /// `busy` "this host needs an update", naming the entry: the list is
-    /// held at an unknown action (designs/projects.md §8).
+    /// held at an unknown action (designs/groups.md §8).
     NeedsUpdate(UnknownAction),
 }
 
@@ -409,7 +409,7 @@ pub enum Held {
     IntentMismatch(Head),
 }
 
-/// The hold at an unknown action (designs/projects.md §8): the entry the
+/// The hold at an unknown action (designs/groups.md §8): the entry the
 /// list is held at, which this build doesn't know, and what the carriage
 /// that brought it held from that entry on, as received. Nothing from that
 /// entry on is committed; kept in `membership.json` (`unknown_action`), so
@@ -470,7 +470,7 @@ pub struct ListState {
     /// Held after a recorded fault or a carriage record that can't be
     /// reconciled (§R9.3).
     pub held: bool,
-    /// Held at an action this build doesn't know (designs/projects.md §8):
+    /// Held at an action this build doesn't know (designs/groups.md §8):
     /// what is committed stands, and nothing new starts until an updated
     /// build reads on.
     pub needs_update: bool,
@@ -1302,7 +1302,7 @@ impl MembershipHost {
             }
         }
         // The entries kept at an unknown action, read again as the
-        // carriage they came in (designs/projects.md §8): a build that
+        // carriage they came in (designs/groups.md §8): a build that
         // knows the action commits them and reads on; any other is held
         // there again. A frozen or faulted list reads nothing.
         if let Some(hold) = kept {
@@ -1726,7 +1726,7 @@ impl MembershipHost {
     }
 
     /// The entry the list is held at, of an action this build doesn't know
-    /// (designs/projects.md §8): nothing is served until a build that knows
+    /// (designs/groups.md §8): nothing is served until a build that knows
     /// it reads on. None on a frozen list, which says so itself.
     pub fn needs_update(&self) -> Option<&UnknownAction> {
         self.unknown
@@ -1756,7 +1756,7 @@ impl MembershipHost {
         &carried[..stored]
     }
 
-    /// Notes the hold `eval` began (designs/projects.md §8): the entry it
+    /// Notes the hold `eval` began (designs/groups.md §8): the entry it
     /// stopped at, of an action this build doesn't know, and what `carried`
     /// held from it on. True when it did; the caller writes it.
     fn keep_unknown(&mut self, eval: &Evaluation, carried: &[StrictValue]) -> bool {
@@ -2342,12 +2342,12 @@ impl MembershipHost {
                 // Delegated host-work (design II.2.2, II.3.1, II.4.1): no
                 // fence in step 3. A host principal has no attachments here;
                 // cancelling a revoked host's unstarted tasks, interrupt
-                // intents and re-checking a project's tasks are host-work's
+                // intents and re-checking a group's tasks are host-work's
                 // effects, which belong to R9.3's step 4 and come in step 4
                 // with host-work's own applied device-list seq (II.3.1,
                 // "Crash safety: effects belong to R9.3's step 4").
-                Change::ProjectSet { .. }
-                | Change::ProjectRemoved { .. }
+                Change::GroupSet { .. }
+                | Change::GroupRemoved { .. }
                 | Change::HostEncKeySet { .. } => continue,
             };
             if let Some(state) = eval.next.member(device) {
@@ -2392,8 +2392,8 @@ impl MembershipHost {
                 // The new actions (see `planned_fences`): nothing to fence
                 // or replay in step 3; their host-work effects are step 4's,
                 // keyed to host-work's applied seq, not to this one.
-                Action::ProjectSet { .. }
-                | Action::ProjectRemove { .. }
+                Action::GroupSet { .. }
+                | Action::GroupRemove { .. }
                 | Action::HostEncKey { .. } => continue,
             };
             if let Some(state) = self.m.member(&device) {
@@ -2576,7 +2576,7 @@ impl MembershipHost {
         if let Some(wait) = self.recovery_wait(now) {
             return Hello::RecoveryWait(wait);
         }
-        // Held at an unknown action (designs/projects.md §8): every `hello`
+        // Held at an unknown action (designs/groups.md §8): every `hello`
         // is refused, after its carriage.
         if let Some(at) = self.needs_update() {
             return Hello::NeedsUpdate(at.clone());
@@ -2815,7 +2815,7 @@ fn state_bytes(
                    "entries": held.entries.iter().map(|e| e.object().to_json()).collect::<Vec<_>>()}),
         );
     }
-    // The hold at an unknown action (designs/projects.md §8): where, and
+    // The hold at an unknown action (designs/groups.md §8): where, and
     // what was received from that entry on.
     if let Some(hold) = unknown {
         object.insert(
@@ -3392,7 +3392,7 @@ pub fn passive_status(
             pending,
         ));
     }
-    // Held at an action this build doesn't know (designs/projects.md §8).
+    // Held at an action this build doesn't know (designs/groups.md §8).
     if let Some(hold) = &unknown {
         return Some((
             "update",
@@ -3484,22 +3484,22 @@ pub struct CommittedHost {
 }
 
 impl CommittedHost {
-    /// The projects this host is in: address by id.
-    pub fn projects(&self) -> BTreeMap<String, String> {
-        host_projects(&self.list, &self.host_id)
+    /// The groups this host is in: address by id.
+    pub fn groups(&self) -> BTreeMap<String, String> {
+        host_groups(&self.list, &self.host_id)
     }
 
-    /// The projects this host is in, each with the `seq` of the entry that
+    /// The groups this host is in, each with the `seq` of the entry that
     /// last put it there: one it left and is in again has a later one.
     pub fn joined(&self) -> BTreeMap<String, u64> {
         let mut joined = BTreeMap::new();
         for entry in self.list.entries() {
             match &entry.action {
-                Action::ProjectSet { project } if project.hosts.contains(&self.host_id) => {
-                    joined.entry(project.id.clone()).or_insert(entry.seq);
+                Action::GroupSet { group } if group.hosts.contains(&self.host_id) => {
+                    joined.entry(group.id.clone()).or_insert(entry.seq);
                 }
-                Action::ProjectSet { project } => _ = joined.remove(&project.id),
-                Action::ProjectRemove { project_id } => _ = joined.remove(project_id),
+                Action::GroupSet { group } => _ = joined.remove(&group.id),
+                Action::GroupRemove { group_id } => _ = joined.remove(group_id),
                 Action::RemoveHost { host_id } if *host_id == self.host_id => joined.clear(),
                 _ => {}
             }
@@ -3514,11 +3514,11 @@ impl CommittedHost {
     }
 }
 
-/// The projects `list` has the host `host_id` in: address by id.
-pub fn host_projects(list: &Membership, host_id: &str) -> BTreeMap<String, String> {
-    let projects = list.host_projects(host_id).into_iter();
-    projects
-        .map(|project| (project.id.clone(), project.address.clone()))
+/// The groups `list` has the host `host_id` in: address by id.
+pub fn host_groups(list: &Membership, host_id: &str) -> BTreeMap<String, String> {
+    let groups = list.host_groups(host_id).into_iter();
+    groups
+        .map(|group| (group.id.clone(), group.address.clone()))
         .collect()
 }
 

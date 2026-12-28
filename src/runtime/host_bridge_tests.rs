@@ -651,7 +651,7 @@ impl Runtime {
                 ]),
                 rows: 24,
                 cols: 80,
-                project: None,
+                group: None,
             })
             .await
             .unwrap();
@@ -1502,7 +1502,7 @@ async fn session_running(dir: &Path, agent: &Path) -> crate::runtime::broker::Br
         chat_root: dir.join("chat"),
     });
     let request = SpawnRequest {
-        project_id: None,
+        group_id: None,
         model: None,
         models: Vec::new(),
         session_id: crate::session::SessionId::new(),
@@ -1790,7 +1790,7 @@ fn interrupts_write_esc_only_while_a_turn_is_known_to_run() {
                 ]),
                 rows: 24,
                 cols: 80,
-                project: None,
+                group: None,
             })
             .await
             .unwrap();
@@ -2596,7 +2596,7 @@ impl Runtime {
                 ),
                 rows: 24,
                 cols: 80,
-                project: None,
+                group: None,
             })
             .await
             .unwrap();
@@ -2947,7 +2947,7 @@ async fn approval_codex(dir: &Path, fake: &Path) -> crate::runtime::broker::Brok
         chat_root: dir.join("chat"),
     });
     let request = SpawnRequest {
-        project_id: None,
+        group_id: None,
         model: None,
         models: Vec::new(),
         session_id: crate::session::SessionId::new(),
@@ -3229,7 +3229,7 @@ impl Runtime {
                 ]),
                 rows: 24,
                 cols: 80,
-                project: None,
+                group: None,
             })
             .await
             .unwrap();
@@ -4120,7 +4120,7 @@ async fn host_rebinds_drop_the_workers_session_rules() {
         chat_root: dir.path().join("chat"),
     });
     let request = SpawnRequest {
-        project_id: None,
+        group_id: None,
         model: None,
         models: Vec::new(),
         session_id: crate::session::SessionId::new(),
@@ -4579,26 +4579,26 @@ fn a_lost_journal_takes_an_epoch_above_every_recorded_one() {
     );
 }
 
-/// designs/projects.md §4: a runtime just started judges a request it gets
+/// designs/groups.md §4: a runtime just started judges a request it gets
 /// before its first pass by the repos documents it keeps: here a launch that
-/// names its project.
+/// names its group.
 #[test]
 fn the_kept_repos_documents_are_known_before_the_first_pass() {
-    use crate::session_protocol::membership::r9log::{TestLog, project_id, secret};
+    use crate::session_protocol::membership::r9log::{TestLog, group_id, secret};
     use crate::session_protocol::membership::{HostPin, MembershipHost};
-    use atem_client::project_repos::ReposDocument;
+    use atem_client::group_repos::ReposDocument;
     const REPO: &str = "github.com/agora-build/dialf";
     let dir = short_dir();
     let sources = crate::profile::Sources::in_dir(&dir.path().join("profile"));
     let journal = dir.path().join("runtime").join("journal");
-    let document = ReposDocument::build(&project_id("dialf"), &[REPO]).unwrap();
+    let document = ReposDocument::build(&group_id("dialf"), &[REPO]).unwrap();
     let kept = (dir.path().join("runtime"))
-        .join(crate::runtime::project_documents::DIR)
+        .join(crate::runtime::group_documents::DIR)
         .join(document.repos_hash().to_hex());
     crate::paths::write_test_file(&kept, document.bytes());
     let mut log = TestLog::genesis(ACCOUNT, &secret("bridge astation"));
     log.add_host(DEVICE, TRUST_GEN, &secret("bridge host"));
-    log.set_project_repos("dialf", &[DEVICE], false, Some(document.repos_hash()));
+    log.set_group_repos("dialf", &[DEVICE], false, Some(document.repos_hash()));
     let pin = HostPin {
         host_id: DEVICE.into(),
         host_trust_gen: TRUST_GEN,
@@ -4608,10 +4608,10 @@ fn the_kept_repos_documents_are_known_before_the_first_pass() {
 
     let bridge = super::HostBridge::open(&journal, Some(&sources), Clock::default()).unwrap();
     let launch = |address| {
-        let projects = bridge.local_projects();
-        projects.launch(|| Some(REPO.into()), Some(address))
+        let groups = bridge.local_groups();
+        groups.launch(|| Some(REPO.into()), Some(address))
     };
-    assert_eq!(launch("dialf"), Ok(Some(project_id("dialf"))));
+    assert_eq!(launch("dialf"), Ok(Some(group_id("dialf"))));
 }
 
 /// §R9.7b: the relay link answers the relay's `host_challenge` only on a

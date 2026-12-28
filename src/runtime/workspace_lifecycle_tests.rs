@@ -74,13 +74,13 @@ fn wl_delete(rig: &LocalRig, id: &str, request_id: &str, discard: Option<bool>) 
 }
 
 /// `a` asks `req` until it is no longer being read or done off the pass
-/// (its job, its directory's project): the answer.
+/// (its job, its directory's group): the answer.
 async fn wl_answer(
     rig: &mut LocalRig,
     a: &Authority,
     req: &hw::Request,
 ) -> Result<ResultBody, HostWorkError> {
-    let waiting = [WL_DELETING, WL_SETTLING, "reading the workspace's project"];
+    let waiting = [WL_DELETING, WL_SETTLING, "reading the workspace's repo"];
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let answer = ws_ask(rig, a, req);
@@ -157,7 +157,7 @@ fn wl_a_delete_is_answered_and_idempotent_by_its_request() {
 }
 
 /// Spec §4 and the rulings' order: no such workspace; a caller scoped to
-/// `projects` whose scope doesn't hold the workspace's project is answered
+/// `groups` whose scope doesn't hold the workspace's group is answered
 /// as for a missing one (before anything else, an existing directory
 /// included); an existing directory is `forbidden`; a session in it (in a
 /// directory under it) is `busy` even with `discard`; work it holds needs
@@ -197,7 +197,7 @@ fn wl_refusals_come_in_their_order() {
             Err(ws_refused("forbidden", "not a workspace Atem created"))
         );
         // A created one is no more in the service's scope (no workspace
-        // belongs to a project); the phone's delete removes it.
+        // belongs to a group); the phone's delete removes it.
         let empty = crate::runtime::workspaces::prepare::CreateKind::Empty;
         let (mine, mine_dir) = wl_create(&rig, empty, Some("proj-a"));
         let req = wl_delete(&rig, &mine, "req-2", None);
@@ -606,7 +606,7 @@ fn wl_an_interrupted_session_counts_until_its_processes_are_gone() {
         ended.wait().unwrap();
         let interrupted = |cwd: &str, agent: (u32, u64)| {
             let record = WorkerRecord {
-                project_id: None,
+                group_id: None,
                 session_id: SessionId::new().to_string(),
                 process_gen: uuid::Uuid::new_v4().to_string(),
                 provider: "claude".into(),
@@ -618,7 +618,7 @@ fn wl_an_interrupted_session_counts_until_its_processes_are_gone() {
                 agent_pid: Some(agent.0),
                 agent_start_time: Some(agent.1),
                 exited: None,
-                project_key: None,
+                repo_key: None,
                 workspace_id: None,
                 model: None,
                 models: Vec::new(),

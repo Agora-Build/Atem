@@ -47,12 +47,12 @@ io_record! {
     /// A row's four scope fields: the one `scope` names is set, the others
     /// are `""`.
     pub struct RowScopeData {
-        /// `global`, `host`, `project` or `repo`.
+        /// `global`, `host`, `group` or `repo`.
         pub scope: String,
         /// A host's `atem_id`.
         pub host: String,
-        /// A project's id (a lowercase UUID v4).
-        pub project: String,
+        /// A group's id (a lowercase UUID v4).
+        pub group: String,
         /// `h1.<kid>.<64 hex>`, a repo key's keyed hash.
         pub repo: String,
     }
@@ -63,7 +63,7 @@ impl From<RowScope> for RowScopeData {
         RowScopeData {
             scope: scope.scope().into(),
             host: scope.host().into(),
-            project: scope.project().into(),
+            group: scope.group().into(),
             repo: scope.repo().into(),
         }
     }
@@ -74,7 +74,7 @@ impl RowScopeData {
         Ok(RowScope::read(
             &self.scope,
             &self.host,
-            &self.project,
+            &self.group,
             &self.repo,
         )?)
     }
@@ -135,10 +135,10 @@ pub fn row_scope_host(atem_id: String) -> Result<RowScopeData> {
     Ok(RowScope::for_host(&atem_id)?.into())
 }
 
-/// One project's scope, by its id.
+/// One group's scope, by its id.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
-pub fn row_scope_project(project_id: String) -> Result<RowScopeData> {
-    Ok(RowScope::for_project(&project_id)?.into())
+pub fn row_scope_group(group_id: String) -> Result<RowScopeData> {
+    Ok(RowScope::for_group(&group_id)?.into())
 }
 
 /// One repo's scope, by its repo key (`github.com/agora-build/atem`; a

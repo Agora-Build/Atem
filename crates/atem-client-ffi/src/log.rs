@@ -9,7 +9,7 @@
 //! Mutating calls (`extend`, `advance`, a publisher's reply) change the
 //! object in place, so every holder sees the new state; `snapshot` copies.
 //!
-//! **The hold at an unknown action** (designs/projects.md §8). An entry
+//! **The hold at an unknown action** (designs/groups.md §8). An entry
 //! whose action this verifier doesn't know, signed by a native manager in
 //! effect and chained to the head, holds the list: `verify` and `extend`
 //! keep the entries before it and nothing from it on, `evaluate` and
@@ -54,17 +54,17 @@ pub const MAX_STORED_JSON: usize = 16 << 20;
 pub const STORED_VERSION: u64 = 1;
 
 /// The device check's requirement of one unsigned membership-entry body
-/// (designs/projects.md §9; `atem_client::membership::required_version`).
+/// (designs/groups.md §9; `atem_client::membership::required_version`).
 /// `body_json` is the body's JSON text (not the `{body, sig}` object).
 /// `None` for an entry that doesn't wait for the check, else the action
 /// and the first verifier version that accepts the entry: 3 for
-/// `project_set`, `project_remove` and a service `add` or `set_roles`
+/// `group_set`, `group_remove` and a service `add` or `set_roles`
 /// whose scope carries `launch`, `message` or `notify`.
 ///
 /// A body that doesn't parse as an entry throws `AtemError::Membership{code:
 /// "membership_invalid", detail, index: None}`, `detail` the verifier's code
 /// for that shape (`malformed`, `too_large`, `unknown_field`,
-/// `array_not_canonical`, `wrong_alg`, `bad_scope`, `bad_project`, …). An
+/// `array_not_canonical`, `wrong_alg`, `bad_scope`, `bad_group`, …). An
 /// action this build doesn't know is `malformed`, like any malformed field:
 /// to tell it from a damaged body, compare the body's `action` with
 /// `verifier_inventory()`'s `actions`. This checks no signature or chain
@@ -147,7 +147,7 @@ pub(crate) fn objects_of(json: &[String]) -> Result<Vec<SignedObject>> {
 /// Entries as received, for the verifier's own reader. Each is strict JSON
 /// and a signed object, as `objects_of` requires, except one that names an
 /// action this verifier doesn't know: of that entry the verifier reads the
-/// common fields only (designs/projects.md §8), so its other fields are
+/// common fields only (designs/groups.md §8), so its other fields are
 /// left to it, and it holds the list or is refused where it stands.
 pub(crate) fn carried_of(json: &[String]) -> Result<Vec<StrictValue>> {
     json.iter().map(|text| carried(text)).collect()
@@ -237,7 +237,7 @@ fn refusal_info(refusal: ChangeRefusal) -> ChangeRefusalInfo {
             last_signed_at,
             retry_at,
         },
-        ChangeRefusal::ProjectsFull => ChangeRefusalInfo::ProjectsFull,
+        ChangeRefusal::GroupsFull => ChangeRefusalInfo::GroupsFull,
         ChangeRefusal::EncKeyReused => ChangeRefusalInfo::EncKeyReused,
         ChangeRefusal::KBackupDropsKid { kid } => ChangeRefusalInfo::KBackupDropsKid { kid },
         ChangeRefusal::KBackupOlderKidFirst { kid } => {
@@ -291,11 +291,11 @@ pub(crate) fn effect_info(effect: &Effect) -> MembershipEffect {
         Effect::KBackupRecorded { blob_version } => MembershipEffect::KBackupRecorded {
             blob_version: *blob_version,
         },
-        Effect::ProjectSet { project_id } => MembershipEffect::ProjectSet {
-            project_id: project_id.clone(),
+        Effect::GroupSet { group_id } => MembershipEffect::GroupSet {
+            group_id: group_id.clone(),
         },
-        Effect::ProjectRemoved { project_id } => MembershipEffect::ProjectRemoved {
-            project_id: project_id.clone(),
+        Effect::GroupRemoved { group_id } => MembershipEffect::GroupRemoved {
+            group_id: group_id.clone(),
         },
         Effect::HostEncKeySet {
             host_id,
@@ -625,7 +625,7 @@ impl MembershipLog {
         Self::wrap_held(self.lock().clone(), self.held().clone())
     }
 
-    /// The entry this list is held at (designs/projects.md §8): the one
+    /// The entry this list is held at (designs/groups.md §8): the one
     /// right after the head, whose action this verifier doesn't know, as
     /// the last `verify` or `extend` found it. `None` when neither found
     /// one, and once the head moved. While it is set: commit nothing more,
@@ -824,8 +824,8 @@ impl MembershipLog {
     /// ahead, else why not (`LogFull`, `MembersFull`, `HostsFull`, or `ServiceChangeTooSoon` for a
     /// service change that grants anything new, e.g. a renewal, within
     /// 24 h of that service's last grant; narrowing and `remove` are never
-    /// paced and never restart the 24 h; `ProjectsFull` for a
-    /// `project_set` of a new project beside 64 live ones;
+    /// paced and never restart the 24 h; `GroupsFull` for a
+    /// `group_set` of a new group beside 64 live ones;
     /// `EncKeyReused` for a `host_enc_key` of a key already set for that
     /// host since its newest `add_host`; `KBackupDropsKid` for a
     /// `k_backup` whose `kids` leave out a kid the newest committed

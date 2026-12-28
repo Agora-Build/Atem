@@ -8,7 +8,7 @@
 //!   new member, R9.2), no `revoke` record, its grant unexpired, `notify`
 //!   and `prompt` in that grant, and the grant still covering the task's
 //!   target (design I.3.3: "readable within the new grant"): the session
-//!   its agent is and the project that one belongs to, or what its address
+//!   its agent is and the group that one belongs to, or what its address
 //!   names while it has no agent (`StartTask::reaches`). A changed `control_gen` doesn't forbid
 //!   anything (a renewal, any `set_roles`; I.4.5). A browser grant is the sender of its own tasks: its
 //!   channel's authority is its grant's, resolved for each request (R9.6),
@@ -59,7 +59,7 @@ pub enum Refused {
     /// The sender, its grant expired.
     Expired,
     /// The sender, its current grant without `notify` and `prompt`, or no
-    /// longer covering the task's target (host, session, project).
+    /// longer covering the task's target (host, session, group).
     NotCovered,
     /// The sender, a service, while the host's control state can't be read
     /// (damaged or not loaded): its revocation and hold can't be checked,
@@ -97,9 +97,9 @@ pub struct Grounds<'a> {
     /// The time a grant's expiry is compared with: the host's wall clock,
     /// or the delegated clock's `D` when that is later.
     pub now_ms: u64,
-    /// The task's project (`StartTask::reaches`; none: its session belongs to
-    /// none, and a `projects` scope leaves it out).
-    pub project: Option<&'a str>,
+    /// The task's group (`StartTask::reaches`; none: its session belongs to
+    /// none, and a `groups` scope leaves it out).
+    pub group: Option<&'a str>,
 }
 
 /// A caller rule ([`interaction`] or [`interrupter`]), as the bridge
@@ -222,7 +222,7 @@ fn sender_authority(
             _ => Refused::NotCovered,
         },
     )?;
-    if !may_send_task(&grant, at.host_id, session_id, at.project) {
+    if !may_send_task(&grant, at.host_id, session_id, at.group) {
         return Err(Refused::NotCovered);
     }
     if interrupt && !grant.allows(Need::Op(Op::Interrupt)) {
@@ -332,7 +332,7 @@ mod tests {
                 unchecked: false,
                 host_id: HOST,
                 now_ms,
-                project: None,
+                group: None,
             },
         )
     }
@@ -400,7 +400,7 @@ mod tests {
                     unchecked: true,
                     host_id: HOST,
                     now_ms: 0,
-                    project: None,
+                    group: None,
                 },
             )
         };
@@ -499,7 +499,7 @@ mod tests {
 
     /// Design I.3.3 (narrowing: "readable within the new grant"): the
     /// sender's current grant must still hold `notify` and `prompt` and
-    /// cover the task's session; a pending project comparison (a locked
+    /// cover the task's session; a pending group comparison (a locked
     /// cred agent) leaves it out.
     #[test]
     fn the_current_grant_must_cover_the_task() {
@@ -543,7 +543,7 @@ mod tests {
                 unchecked: false,
                 host_id: HOST,
                 now_ms: 0,
-                project: None,
+                group: None,
             },
         );
         assert_eq!(s2, Ok(Caller::Sender), "a task on S2 still is");
@@ -560,7 +560,7 @@ mod tests {
                 unchecked: false,
                 host_id: HOST,
                 now_ms: 0,
-                project: None,
+                group: None,
             },
         );
         assert_eq!(s2, Err(Refused::NotCovered));
@@ -590,7 +590,7 @@ mod tests {
                     unchecked: false,
                     host_id: HOST,
                     now_ms: 0,
-                    project: None,
+                    group: None,
                 },
             )
         };
@@ -645,7 +645,7 @@ mod tests {
             unchecked: false,
             host_id: HOST,
             now_ms: 0,
-            project: None,
+            group: None,
         };
         assert_eq!(
             interrupter("service:svc-bot", &key(&log, "svc-bot"), &bot, S1, &at),
@@ -653,24 +653,24 @@ mod tests {
         );
     }
 
-    /// designs/projects.md §4: a sender scoped to `projects` covers its
-    /// task while the task's session belongs to a listed project.
+    /// designs/groups.md §4: a sender scoped to `groups` covers its
+    /// task while the task's session belongs to a listed group.
     #[test]
-    fn a_projects_scope_covers_a_task_of_a_listed_project_only() {
+    fn a_groups_scope_covers_a_task_of_a_listed_group_only() {
         let mut log = log(later());
-        let project = log.set_project("build", &[HOST], false);
-        let other = log.set_project("docs", &[HOST], false);
-        log.add_service_projects(
+        let group = log.set_group("build", &[HOST], false);
+        let other = log.set_group("docs", &[HOST], false);
+        log.add_service_groups(
             "svc-proj",
             &[HOST],
-            Some(&[project.as_str()]),
+            Some(&[group.as_str()]),
             None,
             &["notify", "prompt", "view"],
             later(),
         );
         let task = admitted(&log, "service:svc-proj");
         let none = SenderStanding::default();
-        let at = |project: Option<&str>| {
+        let at = |group: Option<&str>| {
             interaction(
                 "service:svc-proj",
                 &key(&log, "svc-proj"),
@@ -682,11 +682,11 @@ mod tests {
                     unchecked: false,
                     host_id: HOST,
                     now_ms: 0,
-                    project,
+                    group,
                 },
             )
         };
-        assert_eq!(at(Some(&project)), Ok(Caller::Sender));
+        assert_eq!(at(Some(&group)), Ok(Caller::Sender));
         assert_eq!(at(Some(&other)), Err(Refused::NotCovered));
         assert_eq!(at(None), Err(Refused::NotCovered));
     }

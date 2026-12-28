@@ -133,7 +133,7 @@
         "pub_hex": "2c1c77d3cf24cfe374c81c29767ce4304b583a457a911f0f0cae34da8f3106c2",
         "secret_hex": "ca45c5a83e71b650829cfbb61f4676189112045e50c50d2ff1896248d34a81f5"
       },
-      "note": "the second host of the project vectors, host_trust_gen 1 (label \"host-b host_channel_key\")"
+      "note": "the second host of the group vectors, host_trust_gen 1 (label \"host-b host_channel_key\")"
     },
     "host-b-enc-1": {
       "enc": {

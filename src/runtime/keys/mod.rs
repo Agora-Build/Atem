@@ -174,7 +174,7 @@ impl Migration {
     /// is `enabling` for the current kid, its `K` held, none running, and
     /// none under this kid ended in the last [`MIGRATION_RETRY_MS`]; and
     /// either no report is served yet, or the one served left rows (under
-    /// projects this host couldn't name) and a later pass could make
+    /// groups this host couldn't name) and a later pass could make
     /// progress. That is a whole pass when the committed head, the listed
     /// kids or the kids the agent holds moved since the last whole one (a
     /// newly held kid names rows under it), or [`MIGRATION_BACKSTOP_MS`]

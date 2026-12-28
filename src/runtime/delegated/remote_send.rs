@@ -112,9 +112,9 @@ pub fn seal(
         created_at: lives.0,
         expires_at: lives.1,
         signed_at_head: list.head(),
-        item: sent.project_id().map(|project_id| MailItem {
+        item: sent.group_id().map(|group_id| MailItem {
             kind: sent.kind,
-            project_id: project_id.to_owned(),
+            group_id: group_id.to_owned(),
         }),
     };
     let object = sealer

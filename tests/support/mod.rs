@@ -8,10 +8,10 @@ pub mod cred_station;
 pub mod custodian;
 pub mod custody;
 pub mod delegated;
+pub mod group_repos;
 pub mod host_clock;
 pub mod phone;
 pub mod profile;
-pub mod project_repos;
 pub mod r9;
 pub mod r9log;
 pub mod sender;
@@ -118,14 +118,14 @@ pub fn folders_toml(home: &Path) -> String {
     format!("folders = [{:?}]\n", workspace_root(home))
 }
 
-/// Whether a `host_launch` answer says its workspace's project is still
+/// Whether a `host_launch` answer says its workspace's group is still
 /// being read off the runtime's pass (designs/agent-workspaces.md, ruling
 /// R7): asked again shortly, it answers.
 pub fn reading_workspace(reply: &serde_json::Value) -> bool {
-    reply["code"] == "busy" && reply["detail"] == "reading the workspace's project"
+    reply["code"] == "busy" && reply["detail"] == "reading the workspace's repo"
 }
 
-/// `ask()` (a `host_launch`) again while its workspace's project is being
+/// `ask()` (a `host_launch`) again while its workspace's group is being
 /// read ([`reading_workspace`]): the first other answer.
 pub fn launch_answer(mut ask: impl FnMut() -> serde_json::Value) -> serde_json::Value {
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -136,7 +136,7 @@ pub fn launch_answer(mut ask: impl FnMut() -> serde_json::Value) -> serde_json::
         }
         assert!(
             Instant::now() < deadline,
-            "the workspace's project was never read"
+            "the workspace's group was never read"
         );
         std::thread::sleep(Duration::from_millis(50));
     }

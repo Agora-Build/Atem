@@ -20,7 +20,7 @@
 //! custodian's channel, and nowhere else: the log has a request's id.
 use super::*;
 use crate::runtime::cred_requests::{self as kept, Open};
-use crate::runtime::session_project::Caller;
+use crate::runtime::session_group::Caller;
 use crate::session_protocol::r9::push::HostKind;
 use anyhow::{anyhow, bail};
 use atem_client::credentials::CredRequest;
@@ -36,7 +36,7 @@ pub(super) fn line(reference: &str, answer: CredAnswer) -> String {
     let given = match answer {
         CredAnswer::Session => "this session",
         CredAnswer::Repo => "this repo",
-        CredAnswer::Project => "this project",
+        CredAnswer::Group => "this group",
         CredAnswer::Host => "this host",
         CredAnswer::Global => "every host",
         CredAnswer::Denied => return format!("{reference}: denied"),
@@ -85,7 +85,7 @@ impl HostBridge {
             reference,
             why,
             session_id: place.session,
-            project_id: place.project,
+            group_id: place.group,
             repo: place.repo,
             created_at,
             expires_at: created_at + REQUEST_LIFETIME_MS,

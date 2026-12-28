@@ -1096,13 +1096,11 @@ pub fn entry(name: &str, service: Option<&str>, about: &str, scopes: &[&Scope]) 
 }
 
 /// The list of names: its entries, and its defaults (a service, the
-/// reference, the project).
+/// reference, the group).
 pub fn put_names(entries: Vec<list::Entry>, defaults: &[(&str, &str, Option<&str>)]) -> Change {
     let defaults = defaults
         .iter()
-        .map(|(service, name, project)| {
-            DefaultFor::new(service, reference(name), *project).unwrap()
-        })
+        .map(|(service, name, group)| DefaultFor::new(service, reference(name), *group).unwrap())
         .collect();
     Change::Names(NamesList::new(entries, defaults).unwrap())
 }

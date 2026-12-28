@@ -10,8 +10,8 @@
 //! - **A request**: deduplicated against this host's own permanent records
 //!   (never only the mailbox's claims); its deadline; the sender's standing
 //!   on the committed list (`signed_at_head` at or after its current
-//!   membership epoch) and the device list's rule for the project it was
-//!   sent under (`host_sender_permits`, designs/projects.md §6: live,
+//!   membership epoch) and the device list's rule for the group it was
+//!   sent under (`host_sender_permits`, designs/groups.md §6: live,
 //!   `messaging` `true`, holding both hosts); its early stops; the limits.
 //!   Taken, it is a Delivered task or message (`Admission::for_host`),
 //!   whose agents the dispatch finds (`target.rs`); not taken, a Cancelled
@@ -561,9 +561,9 @@ impl HostBridge {
         } else {
             match task.target.aim() {
                 // Sealed to this host at another trust generation.
-                Aim::Project { project_id, .. } if task.target.host() == &host => {
+                Aim::Group { group_id, .. } if task.target.host() == &host => {
                     let me = &host.atem_device_id;
-                    host_sender_permits(list, me, sender, project_id, None).err()
+                    host_sender_permits(list, me, sender, group_id, None).err()
                 }
                 _ => Some(Reason::NotAccepted),
             }

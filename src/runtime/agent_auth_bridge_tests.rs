@@ -139,7 +139,7 @@ fn aa_launch_req(
     model: Option<&str>,
 ) -> hw::Request {
     hw::Request::Launch {
-        project_id: None,
+        group_id: None,
         v: 1,
         id: aa_id(),
         host: rig.bridge.work_host(),
@@ -576,12 +576,12 @@ fn aa_a_launch_takes_only_what_its_profile_approves() {
     });
 }
 
-/// `auth`, `model` and `project_id` enter the launch's digest, the shared
+/// `auth`, `model` and `group_id` enter the launch's digest, the shared
 /// core's (`Request::launch_digest`): the same request id with any of them
 /// changed is `request_id_reused`, the same content answers the recorded
 /// launch.
 #[test]
-fn aa_auth_model_and_project_enter_the_digest() {
+fn aa_auth_model_and_group_enter_the_digest() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         aa_configure(&mut rig);
@@ -620,10 +620,10 @@ fn aa_auth_model_and_project_enter_the_digest() {
             aa_ask(&mut rig, &phone, &req),
             Ok(ResultBody::Launch { launch })
         );
-        // The project it names, too.
+        // The group it names, too.
         let mut req = again(&rig, Some(AuthMode::Oauth), Some("opus"));
-        if let hw::Request::Launch { project_id, .. } = &mut req {
-            *project_id = Some(aa_id());
+        if let hw::Request::Launch { group_id, .. } = &mut req {
+            *group_id = Some(aa_id());
         }
         assert_eq!(
             aa_ask(&mut rig, &phone, &req),
@@ -709,7 +709,7 @@ struct AaCreds {
             crate::runtime::cred_launch::CredRefused,
         >,
     >,
-    asked: std::sync::Mutex<Vec<crate::runtime::session_project::Place>>,
+    asked: std::sync::Mutex<Vec<crate::runtime::session_group::Place>>,
     /// Whose key each resolution was for.
     providers: std::sync::Mutex<Vec<crate::session::Provider>>,
 }
@@ -718,7 +718,7 @@ impl crate::runtime::cred_launch::CredResolver for AaCreds {
     fn resolve(
         &self,
         provider: crate::session::Provider,
-        place: &crate::runtime::session_project::Place,
+        place: &crate::runtime::session_group::Place,
         _: &mut crate::creds::read::KeptRows,
     ) -> Result<
         crate::runtime::worker_protocol::WireCredential,
@@ -1011,7 +1011,7 @@ fn aa_a_credentials_launch_resolves_its_key_before_the_spawn() {
 /// Codex in the `credentials` mode (designs/agent-auth.md §2): listed for
 /// a Codex profile that approves it; a launch resolves the account's
 /// OpenAI key (the resolver asked for Codex's) before its spawn, for its
-/// workspace's project, and hands it on with check `key`, every variable
+/// workspace's group, and hands it on with check `key`, every variable
 /// that could carry a key, a login or another endpoint gone from the
 /// agent's environment; arguments that would take Codex past the key proxy
 /// (`CODEX_CLI_ARGS` passing `-c`) refuse `codex_args` before any read,

@@ -838,7 +838,7 @@ impl Runtime {
                 ]),
                 rows: 24,
                 cols: 80,
-                project: None,
+                group: None,
             })
             .await
             .unwrap();
@@ -3231,7 +3231,7 @@ fn a_plain_row_is_never_sealed_or_applied() {
                 labels: Default::default(),
                 atem_id: "atem-1".into(),
                 allow_tracked: false,
-                projects: Default::default(),
+                groups: Default::default(),
                 applied: vec![Scope::Global],
             };
             std::fs::create_dir_all(ctx.home.join(".claude")).unwrap();

@@ -1,11 +1,11 @@
-//! The repos documents on the host (designs/projects.md §3): fetched once,
+//! The repos documents on the host (designs/groups.md §3): fetched once,
 //! kept by digest, opened by the cred agent, accepted by the core's rule;
 //! what a missing one says and when it is tried again. The Station and the
 //! cred agent are stand-ins; `get` runs against a fake HTTP server.
 use super::*;
 use crate::creds::fake_http::{Answer, FakeHttp};
 use crate::memory::cred_agent::{CredAgentApi, Reply, Request};
-use crate::session_protocol::membership::r9log::{TestLog, project_id, secret};
+use crate::session_protocol::membership::r9log::{TestLog, group_id, secret};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::os::unix::fs::PermissionsExt;
 use std::sync::Mutex;
@@ -49,16 +49,16 @@ pub struct Agent(pub Arc<AtomicBool>);
 
 impl CredAgentApi for Agent {
     fn call(&self, request: Request) -> anyhow::Result<Reply> {
-        let Request::ProjectRepos { project_id, text } = request else {
+        let Request::GroupRepos { group_id, text } = request else {
             panic!("only repos documents are asked of the agent");
         };
         if !self.0.load(Ordering::SeqCst) {
             return Err(Coded::locked());
         }
         let key_of = |kid: &str| (kid == KID).then_some(&KEY);
-        let document = atem_client::project_repos::open(key_of, &project_id, &text)
+        let document = atem_client::group_repos::open(key_of, &group_id, &text)
             .map_err(|refusal| Coded::error(refusal.code(), refusal.to_string()))?;
-        Ok(Reply::ProjectRepos {
+        Ok(Reply::GroupRepos {
             document: STANDARD.encode(&*document),
         })
     }
@@ -78,7 +78,7 @@ struct Rig {
     dir: tempfile::TempDir,
     station: Arc<Copies>,
     agent: Agent,
-    documents: ProjectDocuments,
+    documents: GroupDocuments,
     log: TestLog,
     now: Instant,
 }
@@ -91,7 +91,7 @@ impl Rig {
         let mut log = TestLog::genesis("acct", &secret("documents astation"));
         log.add_host(HOST, 1, &secret("documents host"));
         Rig {
-            documents: ProjectDocuments::new(dir.path(), station.clone(), Arc::new(agent.clone())),
+            documents: GroupDocuments::new(dir.path(), station.clone(), Arc::new(agent.clone())),
             dir,
             station,
             agent,
@@ -100,15 +100,15 @@ impl Rig {
         }
     }
 
-    /// A project at `address` on this host with `repos`, its sealed copy at
+    /// A group at `address` on this host with `repos`, its sealed copy at
     /// the Station when `served`.
-    fn project(&mut self, address: &str, repos: &[&str], served: bool) -> ReposDocument {
-        let document = ReposDocument::build(&project_id(address), repos).unwrap();
+    fn group(&mut self, address: &str, repos: &[&str], served: bool) -> ReposDocument {
+        let document = ReposDocument::build(&group_id(address), repos).unwrap();
         if served {
             self.station.serve(&document);
         }
         self.log
-            .set_project_repos(address, &[HOST], false, Some(document.repos_hash()));
+            .set_group_repos(address, &[HOST], false, Some(document.repos_hash()));
         document
     }
 
@@ -156,8 +156,8 @@ impl Rig {
 fn a_document_is_fetched_once_and_kept_by_its_digest() {
     let mut rig = Rig::new();
     assert_eq!(rig.status(), "none");
-    let web = rig.project("web", &[ATEM, "github.com/agora-build/site"], true);
-    rig.log.set_project("app", &[HOST], false);
+    let web = rig.group("web", &[ATEM, "github.com/agora-build/site"], true);
+    rig.log.set_group("app", &[HOST], false);
     rig.pass();
     assert_eq!(rig.asked(), 1);
     assert_eq!(rig.files(), [web.repos_hash().to_hex()]);
@@ -173,7 +173,7 @@ fn a_document_is_fetched_once_and_kept_by_its_digest() {
     rig.now += RETRY * 2;
     rig.pass();
     let again = |rig: &mut Rig| {
-        rig.documents = ProjectDocuments::new(
+        rig.documents = GroupDocuments::new(
             rig.dir.path(),
             rig.station.clone(),
             Arc::new(rig.agent.clone()),
@@ -185,7 +185,7 @@ fn a_document_is_fetched_once_and_kept_by_its_digest() {
     assert!(rig.status().contains("web (2 repos)"));
 
     // Another document's bytes under that name: not taken.
-    let other = ReposDocument::build(&project_id("web"), &[ATEM]).unwrap();
+    let other = ReposDocument::build(&group_id("web"), &[ATEM]).unwrap();
     std::fs::write(&path, other.bytes()).unwrap();
     again(&mut rig);
     assert_eq!(rig.asked(), 2);
@@ -199,7 +199,7 @@ fn a_document_is_fetched_once_and_kept_by_its_digest() {
 #[test]
 fn a_missing_document_is_tried_again() {
     let mut rig = Rig::new();
-    let web = rig.project("web", &[ATEM], false);
+    let web = rig.group("web", &[ATEM], false);
     rig.pass();
     let missing = "web (no repos: not fetched: the Station has no copy)";
     assert_eq!((rig.asked(), rig.status()), (1, missing.into()));
@@ -231,7 +231,7 @@ fn a_missing_document_is_tried_again() {
 #[test]
 fn a_new_key_makes_a_missing_document_due() {
     let mut rig = Rig::new();
-    rig.project("web", &[ATEM], false);
+    rig.group("web", &[ATEM], false);
     rig.pass();
     assert_eq!(rig.asked(), 1);
     let kids = [KID.to_string(), "89abcdef".to_string()];
@@ -248,16 +248,16 @@ fn a_new_key_makes_a_missing_document_due() {
     }
 }
 
-/// designs/projects.md §8: with no Station call allowed a missing document
+/// designs/groups.md §8: with no Station call allowed a missing document
 /// isn't fetched, whatever is due, while a kept one is read; it is fetched
 /// once a call is allowed again.
 #[test]
 fn a_host_that_may_not_fetch_reads_its_kept_files() {
     let mut rig = Rig::new();
-    let web = rig.project("web", &[ATEM], true);
+    let web = rig.group("web", &[ATEM], true);
     rig.pass();
-    rig.project("app", &["github.com/a/b"], true);
-    rig.documents = ProjectDocuments::new(
+    rig.group("app", &["github.com/a/b"], true);
+    rig.documents = GroupDocuments::new(
         rig.dir.path(),
         rig.station.clone(),
         Arc::new(rig.agent.clone()),
@@ -276,15 +276,15 @@ fn a_host_that_may_not_fetch_reads_its_kept_files() {
     assert!(rig.status().contains("app (1 repo)"));
 }
 
-/// A project's reason is logged once an hour, another reason of its at
+/// A group's reason is logged once an hour, another reason of its at
 /// once: `logged` has the time each line was last printed.
 #[test]
-fn a_projects_reason_is_logged_once_an_hour() {
+fn a_groups_reason_is_logged_once_an_hour() {
     let mut rig = Rig::new();
-    let web = rig.project("web", &[ATEM], false);
+    let web = rig.group("web", &[ATEM], false);
     let start = rig.now;
     let absent = (
-        project_id("web"),
+        group_id("web"),
         Missing::NotFetched("the Station has no copy".into()),
     );
     for (minutes, printed) in [(0, 0), (10, 0), (50, 0), (60, 60), (70, 60)] {
@@ -301,7 +301,7 @@ fn a_projects_reason_is_logged_once_an_hour() {
     assert_eq!(
         rig.documents
             .logged
-            .get(&(project_id("web"), Missing::Locked)),
+            .get(&(group_id("web"), Missing::Locked)),
         Some(&rig.now)
     );
 }
@@ -311,8 +311,8 @@ fn a_projects_reason_is_logged_once_an_hour() {
 #[test]
 fn a_refused_document_is_not_kept() {
     let mut rig = Rig::new();
-    let web = rig.project("web", &[ATEM], false);
-    let other = ReposDocument::build(&project_id("web"), &["github.com/a/b"]).unwrap();
+    let web = rig.group("web", &[ATEM], false);
+    let other = ReposDocument::build(&group_id("web"), &["github.com/a/b"]).unwrap();
     for (sealed, code) in [
         (web.seal(KID, &[8; 32]).unwrap(), "auth_failed"),
         (web.seal("89abcdef", &KEY).unwrap(), "unavailable_kid"),
@@ -324,34 +324,34 @@ fn a_refused_document_is_not_kept() {
         rig.pass();
         assert_eq!(rig.status(), format!("web (no repos: refused: {code})"));
         assert!(rig.files().is_empty());
-        assert_eq!(**rig.documents.held(), ProjectRepos::default());
+        assert_eq!(**rig.documents.held(), GroupRepos::default());
     }
 }
 
-/// A kept file goes once no live project names it: replaced, its project
-/// removed. This host leaving a project keeps the file while another host
+/// A kept file goes once no live group names it: replaced, its group
+/// removed. This host leaving a group keeps the file while another host
 /// has it, and nothing is held for a list that is gone.
 #[test]
-fn kept_files_follow_the_projects() {
+fn kept_files_follow_the_groups() {
     let mut rig = Rig::new();
     rig.log.add_host("other", 1, &secret("other host"));
-    rig.project("web", &[ATEM], true);
+    rig.group("web", &[ATEM], true);
     rig.pass();
-    let second = rig.project("web", &["github.com/a/b"], true);
+    let second = rig.group("web", &["github.com/a/b"], true);
     rig.pass();
     assert_eq!(rig.files(), [second.repos_hash().to_hex()]);
     rig.log
-        .set_project_repos("web", &["other"], false, Some(second.repos_hash()));
+        .set_group_repos("web", &["other"], false, Some(second.repos_hash()));
     rig.pass();
     assert_eq!(rig.status(), "none");
     assert_eq!(rig.files().len(), 1);
-    assert_eq!(**rig.documents.held(), ProjectRepos::default());
-    rig.project("web", &["github.com/a/b"], true);
+    assert_eq!(**rig.documents.held(), GroupRepos::default());
+    rig.group("web", &["github.com/a/b"], true);
     rig.pass();
     assert_eq!(rig.status(), "web (1 repo)");
     assert!(rig.documents.pass(None, HOST, &[], false, rig.now));
-    assert_eq!(**rig.documents.held(), ProjectRepos::default());
-    rig.log.remove_project("web");
+    assert_eq!(**rig.documents.held(), GroupRepos::default());
+    rig.log.remove_group("web");
     rig.pass();
     assert!(rig.files().is_empty());
 }
@@ -370,10 +370,7 @@ async fn a_sealed_copy_is_read_as_a_vault_call() {
     assert_eq!(got, Ok("e1.text".into()));
     let [asked] = &asked[..] else { panic!() };
     assert_eq!(asked.method, "GET");
-    assert_eq!(
-        asked.path,
-        format!("/api/project-repos/{}", "ab".repeat(32))
-    );
+    assert_eq!(asked.path, format!("/api/group-repos/{}", "ab".repeat(32)));
     assert_eq!(asked.query, "id=id%201");
     assert_eq!(asked.header("authorization"), Some("session s-1"));
     let (got, _) = ask(Answer::new(404, "")).await;

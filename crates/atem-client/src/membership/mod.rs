@@ -52,9 +52,9 @@ use crate::signed::SignedObject;
 pub mod capacity;
 pub mod draft;
 pub mod entry;
+pub mod groups;
 pub mod held;
 pub mod host_enc_key;
-pub mod projects;
 pub mod publish;
 pub mod required_version;
 pub mod service;
@@ -71,15 +71,15 @@ pub use entry::{
     MemberKind, RECOVERY_SIGNER, Role, RolesChange, Scope, UnknownEntry, VERIFIER_VERSION,
     action_name_ok, known_actions,
 };
+pub use groups::{
+    DEFAULT_ADDRESS, Group, MAX_GROUP_ADDRESS, MAX_GROUP_HOSTS, MAX_GROUP_NAME_BYTES, MAX_GROUPS,
+    RESERVED_ADDRESS, address_from_name, group_address_ok, group_id_ok, group_name_ok,
+    group_remove, group_set,
+};
 pub use held::{HeldCheck, HeldRefusal, HeldTail};
 pub use host_enc_key::{
     EncKey, HostEncKeys, PreviousEncKey, host_enc_key, host_enc_sig_input, sign_host_enc_key,
     verify_host_enc_sig,
-};
-pub use projects::{
-    DEFAULT_ADDRESS, MAX_PROJECT_ADDRESS, MAX_PROJECT_HOSTS, MAX_PROJECT_NAME_BYTES, MAX_PROJECTS,
-    Project, RESERVED_ADDRESS, address_from_name, project_address_ok, project_id_ok,
-    project_name_ok, project_remove, project_set,
 };
 pub use required_version::{VerifierRequirement, required_version};
 pub use service::{
@@ -93,7 +93,7 @@ pub use wait::{HostNow, RECOVERY_WAIT_MS, WaitClock};
 /// itself", the r9 `welcome`'s `verifier`, R9.8): its version and the
 /// actions it knows. A signer reads it as a claim of the verifier that sent
 /// it, over the channel that authenticated it (the device check,
-/// designs/projects.md §9).
+/// designs/groups.md §9).
 ///
 /// Built only through [`VerifierInventory::new`] (or [`ours`](Self::ours),
 /// [`from_json`](Self::from_json)), which checks what a reader checks: a
@@ -229,7 +229,7 @@ pub enum Invalid {
     ServiceExpiry,
     BadScope,
     /// A host that isn't current where the action needs one: a
-    /// `remove_host` of it, a `project_set` listing it, or a
+    /// `remove_host` of it, a `group_set` listing it, or a
     /// `host_enc_key` for it.
     NotAHost,
     /// `add_host` whose `host_trust_gen` isn't above every earlier one.
@@ -243,20 +243,20 @@ pub enum Invalid {
     BlobVersionNotIncreasing,
     /// A `k_backup` naming a kit that is neither current nor pending.
     KBackupKitNotCurrent,
-    /// A `project_set` whose `project`, or a `project_remove` whose
-    /// `project_id`, doesn't follow its field rules (designs/projects.md
+    /// A `group_set` whose `group`, or a `group_remove` whose
+    /// `group_id`, doesn't follow its field rules (designs/groups.md
     /// §2's table; `astation` as an address included).
-    BadProject,
-    /// A `project_set` whose `id` a `project_remove` ended: a removed id is
+    BadGroup,
+    /// A `group_set` whose `id` a `group_remove` ended: a removed id is
     /// never set again.
-    ProjectRemoved,
-    /// A `project_set` whose `address` another live project has, ignoring
+    GroupRemoved,
+    /// A `group_set` whose `address` another live group has, ignoring
     /// ASCII case.
     AddressTaken,
-    /// A `project_set` that would make more than 64 projects live.
-    TooManyProjects,
-    /// A `project_remove` of an id no live project has.
-    NotAProject,
+    /// A `group_set` that would make more than 64 groups live.
+    TooManyGroups,
+    /// A `group_remove` of an id no live group has.
+    NotAGroup,
     /// A `host_enc_key` whose `host_trust_gen` isn't the host's newest
     /// `add_host`'s at `seq-1` (II.4.1).
     HostTrustGenNotCurrent,
@@ -312,11 +312,11 @@ impl Invalid {
             Invalid::SelfApproval => "self_approval",
             Invalid::BlobVersionNotIncreasing => "blob_version_not_increasing",
             Invalid::KBackupKitNotCurrent => "k_backup_kit_not_current",
-            Invalid::BadProject => "bad_project",
-            Invalid::ProjectRemoved => "project_removed",
+            Invalid::BadGroup => "bad_group",
+            Invalid::GroupRemoved => "group_removed",
             Invalid::AddressTaken => "address_taken",
-            Invalid::TooManyProjects => "too_many_projects",
-            Invalid::NotAProject => "not_a_project",
+            Invalid::TooManyGroups => "too_many_groups",
+            Invalid::NotAGroup => "not_a_group",
             Invalid::HostTrustGenNotCurrent => "host_trust_gen_not_current",
             Invalid::BadEncSig => "bad_enc_sig",
             Invalid::EncKeyReused => "enc_key_reused",
@@ -587,14 +587,14 @@ pub enum Effect {
     KBackupRecorded {
         blob_version: u64,
     },
-    /// A project's new state took effect (designs/projects.md §2): a host
+    /// A group's new state took effect (designs/groups.md §2): a host
     /// stops the items of the senders that may no longer message it.
-    ProjectSet {
-        project_id: String,
+    GroupSet {
+        group_id: String,
     },
-    /// A project stopped being live (designs/projects.md §10).
-    ProjectRemoved {
-        project_id: String,
+    /// A group stopped being live (designs/groups.md §10).
+    GroupRemoved {
+        group_id: String,
     },
     /// The host's encryption key was set (II.4.1): its first for this
     /// trust generation, or a rotation. The key it replaced is retired at
@@ -630,7 +630,7 @@ struct HostState {
 }
 
 /// What follows from a chain prefix: members, hosts, keys, the newest K
-/// backup, projects, host encryption keys. Pure function of the entries
+/// backup, groups, host encryption keys. Pure function of the entries
 /// and the recorded decisions.
 #[derive(Debug, Clone, PartialEq)]
 struct Derived {
@@ -642,7 +642,7 @@ struct Derived {
     /// `kit: "lost"` replacements still pending: (entry hash, new key).
     pending_keys: Vec<(Hash32, PublicKey)>,
     k_backup: Option<KBackupRecord>,
-    projects: projects::Projects,
+    groups: groups::Groups,
     host_enc_keys: host_enc_key::EncKeys,
 }
 
@@ -671,7 +671,7 @@ impl Derived {
             used_keys: vec![recovery_key.clone()],
             pending_keys: Vec::new(),
             k_backup: None,
-            projects: projects::Projects::default(),
+            groups: groups::Groups::default(),
             host_enc_keys: host_enc_key::EncKeys::default(),
         }
     }
@@ -727,7 +727,7 @@ impl Derived {
             }
             Action::AddHost { host } => {
                 // A current host paired again keeps its epoch (and every
-                // project it is in); one added after its removal starts a
+                // group it is in); one added after its removal starts a
                 // new one.
                 let epoch = self
                     .hosts
@@ -749,9 +749,9 @@ impl Derived {
                 if let Some(host) = self.hosts.get_mut(host_id) {
                     host.removed = true;
                 }
-                // Out of every live project at once (designs/projects.md
+                // Out of every live group at once (designs/groups.md
                 // §10); no entry is signed for it.
-                self.projects.host_removed(host_id);
+                self.groups.host_removed(host_id);
                 self.host_enc_keys.void(host_id);
             }
             Action::SetRecoveryKey { recovery_key, kit } => {
@@ -763,8 +763,8 @@ impl Derived {
             }
             Action::RecoveryApprove { .. } | Action::RecoveryVeto { .. } => {}
             Action::KBackup(record) => self.k_backup = Some(record.clone()),
-            Action::ProjectSet { project } => self.projects.set(project),
-            Action::ProjectRemove { project_id } => self.projects.remove(project_id),
+            Action::GroupSet { group } => self.groups.set(group),
+            Action::GroupRemove { group_id } => self.groups.remove(group_id),
             Action::HostEncKey {
                 host_id,
                 host_trust_gen,
@@ -875,16 +875,16 @@ pub struct Membership {
 /// those decisions), without verifying anything again: each entry of a
 /// `Membership` was verified when it was appended. One pass over the log
 /// however many positions are asked (each entry applied once), so a host
-/// can judge what an entry did on the list as it was then (a project
+/// can judge what an entry did on the list as it was then (a group
 /// entry's or a `remove_host`'s effect on host senders' tasks, judged per
-/// entry; designs/projects.md §10).
+/// entry; designs/groups.md §10).
 pub struct Prefixes<'a> {
     list: &'a Membership,
     view: ListAsOf,
 }
 
 /// A verified list's standing as of one of its entries ([`Prefixes::as_of`]):
-/// its head there and what the entries up to it give (hosts, projects, who
+/// its head there and what the entries up to it give (hosts, groups, who
 /// may message whom). Read-only, and not a [`Membership`]: it
 /// can't be stored, carried onto, or read for serving or a freeze (the
 /// list's own freeze and evidence are the verifier's, not the entries'),
@@ -962,7 +962,7 @@ pub struct Verified {
     pub unknown_action: Option<(usize, UnknownAction)>,
 }
 
-/// Where a list is held (designs/projects.md §8): the entry at `seq` names
+/// Where a list is held (designs/groups.md §8): the entry at `seq` names
 /// `action`, which this verifier doesn't know, and is otherwise the list's
 /// next entry by a manager in effect. Nothing from that entry on is applied
 /// until a verifier that knows the action reads it. On the wire it is the
@@ -1123,7 +1123,7 @@ impl Membership {
     }
 
     /// Whether `entry`, of an action this verifier doesn't know, holds the
-    /// list at this head (designs/projects.md §8): this list's account and
+    /// list at this head (designs/groups.md §8): this list's account and
     /// genesis, the next `seq` chained to the head, signed by a native
     /// member holding `manage` in effect here, the signature verifying. No
     /// other field of it is read. `None` when any of that fails, and on a
@@ -1547,15 +1547,15 @@ impl Membership {
                     return Err(Invalid::KBackupKitNotCurrent);
                 }
             }
-            // designs/projects.md §2, after R9.2's own checks above and in
-            // its order: the id not a removed project's, every listed host
-            // current at `seq-1`, the address no other live project's, at
-            // most 64 live; a removal needs a live project.
-            Action::ProjectSet { project } => {
-                d.projects
-                    .check_set(project, |host| d.current_host(host).is_some())?;
+            // designs/groups.md §2, after R9.2's own checks above and in
+            // its order: the id not a removed group's, every listed host
+            // current at `seq-1`, the address no other live group's, at
+            // most 64 live; a removal needs a live group.
+            Action::GroupSet { group } => {
+                d.groups
+                    .check_set(group, |host| d.current_host(host).is_some())?;
             }
-            Action::ProjectRemove { project_id } => d.projects.check_remove(project_id)?,
+            Action::GroupRemove { group_id } => d.groups.check_remove(group_id)?,
             // II.4.1: a current host, its newest `add_host`'s generation,
             // and the host's `enc_sig` with that `add_host`'s key.
             Action::HostEncKey {
@@ -1655,11 +1655,11 @@ impl Membership {
             Action::KBackup(record) => effects.push(Effect::KBackupRecorded {
                 blob_version: record.blob_version,
             }),
-            Action::ProjectSet { project } => effects.push(Effect::ProjectSet {
-                project_id: project.id.clone(),
+            Action::GroupSet { group } => effects.push(Effect::GroupSet {
+                group_id: group.id.clone(),
             }),
-            Action::ProjectRemove { project_id } => effects.push(Effect::ProjectRemoved {
-                project_id: project_id.clone(),
+            Action::GroupRemove { group_id } => effects.push(Effect::GroupRemoved {
+                group_id: group_id.clone(),
             }),
             Action::HostEncKey {
                 host_id,
@@ -2314,7 +2314,7 @@ pub enum Stop {
         index: usize,
         outcome: Conflict,
     },
-    /// The list is held at this entry (designs/projects.md §8): the entries
+    /// The list is held at this entry (designs/groups.md §8): the entries
     /// before it apply, nothing from it on. Not a conflict, not invalid,
     /// nothing frozen.
     UnknownAction {
@@ -2367,7 +2367,7 @@ pub enum Admission {
     /// `unauthorized` with this detail (`removed`, `not a member`).
     Unauthorized(&'static str),
     /// `busy`, `this host needs an update`, with `unknown_action{seq,
-    /// action}`: the list is held (designs/projects.md §8).
+    /// action}`: the list is held (designs/groups.md §8).
     UnknownAction(UnknownAction),
     /// A member in effect at the committed head.
     Member { head: Head, state: MemberState },

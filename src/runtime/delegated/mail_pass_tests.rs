@@ -21,11 +21,11 @@ struct MbHost {
     mono: u64,
 }
 
-/// What B's envelopes are about: a task in project `build`.
+/// What B's envelopes are about: a task in group `build`.
 fn mb_item() -> atem_client::host_mail::MailItem {
     atem_client::host_mail::MailItem {
         kind: atem_client::session::items::Kind::Task,
-        project_id: crate::session_protocol::membership::r9log::project_id("build"),
+        group_id: crate::session_protocol::membership::r9log::group_id("build"),
     }
 }
 
@@ -104,15 +104,15 @@ fn mb_pub(slot: &Value) -> atem_client::PublicKey {
     atem_client::PublicKey::new(atem_client::Alg::X25519, &public).unwrap()
 }
 
-/// Host C (`host-c`, generation 1) joins the list and the project `build`
-/// with this host and B: its `add_host` and the `project_set` that lists
+/// Host C (`host-c`, generation 1) joins the list and the group `build`
+/// with this host and B: its `add_host` and the `group_set` that lists
 /// it, to carry.
 fn mb_add_c(host: &mut MbHost) -> [Value; 2] {
     use crate::session_protocol::membership::r9log::secret;
     let add = host.s.log.add_host("host-c", 1, &secret("host c"));
     host.s
         .log
-        .set_project("build", &["host", "host-b", "host-c"], true);
+        .set_group("build", &["host", "host-b", "host-c"], true);
     [add, host.s.log.entries.last().unwrap().object().to_json()]
 }
 

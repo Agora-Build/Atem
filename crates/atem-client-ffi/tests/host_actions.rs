@@ -1,8 +1,8 @@
-//! The device-list actions of projects and of a host's encryption key
-//! through the bindings (`project_set`, `project_remove`, `host_enc_key`):
+//! The device-list actions of groups and of a host's encryption key
+//! through the bindings (`group_set`, `group_remove`, `host_enc_key`):
 //! the builders return action JSON the verifier takes (`draft_entry`,
 //! `check_change`), the log's queries read the derived state the shared
-//! vectors' `expect` writes down (the live projects, the pairs of hosts
+//! vectors' `expect` writes down (the live groups, the pairs of hosts
 //! that may message each other, a host's machine proof), a list held at an
 //! unknown action says so, an address is made from a name, and the signing
 //! purposes name what a manager is asked to confirm.
@@ -23,7 +23,7 @@ use atem_client::KeyProvider as _;
 use atem_client::provider::KeyId;
 use atem_client_ffi::AtemError;
 use atem_client_ffi::host_actions::{
-    host_enc_key_action, project_address_from_name, project_remove_action, project_set_action,
+    group_address_from_name, group_remove_action, group_set_action, host_enc_key_action,
     verify_host_enc_sig,
 };
 use atem_client_ffi::log::MembershipLog;
@@ -31,8 +31,8 @@ use atem_client_ffi::provider::{AppKeyProvider, ProviderError};
 use atem_client_ffi::publish::EntryPublisher;
 use atem_client_ffi::service::service_set_roles_action;
 use atem_client_ffi::types::{
-    CarriageStop, ChangeAdvisoryInfo, ChangeRefusalInfo, HostClock, KeyAlg, MembershipEffect,
-    ProjectInfo, PublicKeyData, PublishOutcome, ServiceScopeInfo, SignRequest, SigningPurpose,
+    CarriageStop, ChangeAdvisoryInfo, ChangeRefusalInfo, GroupInfo, HostClock, KeyAlg,
+    MembershipEffect, PublicKeyData, PublishOutcome, ServiceScopeInfo, SignRequest, SigningPurpose,
     UnknownActionInfo,
 };
 use serde_json::Value;
@@ -41,9 +41,9 @@ use support::*;
 const WALL: u64 = 1_793_264_001_000;
 const L: [&str; 6] = ["E1", "E2", "E3", "E4", "E5", "E6"];
 /// The actions this file's builders write.
-const BUILT: [&str; 3] = ["project_set", "project_remove", "host_enc_key"];
-/// The projects the `P*` vectors use.
-const PROJECTS: [&str; 3] = [
+const BUILT: [&str; 3] = ["group_set", "group_remove", "host_enc_key"];
+/// The groups the `P*` vectors use.
+const GROUPS: [&str; 3] = [
     "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
     "8b1d4c7e-2a6f-4e39-b05d-71c8e3f9a4d2",
     "c5e2a1f8-93b4-4d07-8a6e-0f4b7d2c9e15",
@@ -127,16 +127,16 @@ fn key_of(key: &Value) -> PublicKeyData {
     }
 }
 
-/// The project a `project_set` body carries, when every field has the
+/// The group a `group_set` body carries, when every field has the
 /// type the builder takes (`None` for a body no caller of the builder can
 /// express: a field missing or of another type).
-fn project_info_of(project: &Value) -> Option<ProjectInfo> {
-    let o = project.as_object()?;
+fn group_info_of(group: &Value) -> Option<GroupInfo> {
+    let o = group.as_object()?;
     let repos_hash = match o.get("repos_hash") {
         Some(hash) => Some(hash.as_str()?.to_owned()),
         None => None,
     };
-    Some(ProjectInfo {
+    Some(GroupInfo {
         id: o.get("id")?.as_str()?.to_owned(),
         name: o.get("name")?.as_str()?.to_owned(),
         address: o.get("address")?.as_str()?.to_owned(),
@@ -159,8 +159,8 @@ fn unbuildable(vector: &Value) -> bool {
     let body = &vector["entry"]["body"];
     body["signer"] != "dev-mac"
         || body.get("retire_previous") == Some(&Value::Bool(false))
-        || (body["action"] == "project_set" && project_info_of(&body["project"]).is_none())
-        || (body["action"] == "project_remove" && !body["project_id"].is_string())
+        || (body["action"] == "group_set" && group_info_of(&body["group"]).is_none())
+        || (body["action"] == "group_remove" && !body["group_id"].is_string())
         || matches!(
             vector.get("reason").and_then(Value::as_str),
             Some("unknown_field" | "array_not_canonical")
@@ -193,8 +193,8 @@ fn is_built(vector: &Value) -> bool {
 fn built(body: &Value) -> Result<String, AtemError> {
     let at = body["signed_at"].as_u64().unwrap();
     match body["action"].as_str().unwrap() {
-        "project_set" => project_set_action(project_info_of(&body["project"]).unwrap(), at),
-        "project_remove" => project_remove_action(body["project_id"].as_str().unwrap().into(), at),
+        "group_set" => group_set_action(group_info_of(&body["group"]).unwrap(), at),
+        "group_remove" => group_remove_action(body["group_id"].as_str().unwrap().into(), at),
         "host_enc_key" => host_enc_key_action(
             body["host_id"].as_str().unwrap().into(),
             body["host_trust_gen"].as_u64().unwrap(),
@@ -216,7 +216,7 @@ fn detail(e: &AtemError) -> String {
 
 /// Every vector's body, rebuilt by the builder, is what `draft_entry` makes
 /// on the vector's chain (`jcs`, byte for byte); `check_change` agrees with
-/// the verifier on a new project beside 64 live ones and on a reused host
+/// the verifier on a new group beside 64 live ones and on a reused host
 /// key, and `change_advisories` reports `previous_key_window` for a host
 /// key rotation on a list whose previous key isn't retired; a shape the
 /// verifier refuses on its own is refused by the builder with its detail.
@@ -244,7 +244,7 @@ fn every_builder_goes_through_draft_entry_and_check_change() {
                 // A shape the verifier refuses by itself: the builder says so.
                 assert_eq!(Some(detail(&e).as_str()), reason, "{label}: {e:?}");
                 assert!(
-                    ["bad_project", "malformed", "wrong_alg"].contains(&detail(&e).as_str()),
+                    ["bad_group", "malformed", "wrong_alg"].contains(&detail(&e).as_str()),
                     "{label}"
                 );
                 refused_by_builder += 1;
@@ -261,23 +261,23 @@ fn every_builder_goes_through_draft_entry_and_check_change() {
             "{label}"
         );
         let advice = log.check_change(action.clone(), signed_at).unwrap();
-        // A project that isn't live, beside 64 live ones.
-        let new_at_the_limit = body["action"] == "project_set"
-            && log.projects().len() == 64
+        // A group that isn't live, beside 64 live ones.
+        let new_at_the_limit = body["action"] == "group_set"
+            && log.groups().len() == 64
             && log
-                .project(body["project"]["id"].as_str().unwrap().into())
+                .group(body["group"]["id"].as_str().unwrap().into())
                 .is_none();
         let want = if new_at_the_limit {
             full += 1;
-            Some(ChangeRefusalInfo::ProjectsFull)
+            Some(ChangeRefusalInfo::GroupsFull)
         } else if reason == Some("enc_key_reused") {
             Some(ChangeRefusalInfo::EncKeyReused)
         } else {
             None
         };
         assert_eq!(advice, want, "{label}");
-        if reason == Some("too_many_projects") {
-            assert_eq!(advice, Some(ChangeRefusalInfo::ProjectsFull), "{label}");
+        if reason == Some("too_many_groups") {
+            assert_eq!(advice, Some(ChangeRefusalInfo::GroupsFull), "{label}");
         }
         // `change_advisories`: the refusal as check_change gives it, and
         // `previous_key_window` for a host_enc_key of a host whose previous
@@ -316,7 +316,7 @@ fn every_builder_goes_through_draft_entry_and_check_change() {
         advised >= 1,
         "a rotation on a list with a previous key: {advised}"
     );
-    // A new project beside 64: the one the verifier refuses for it, the one
+    // A new group beside 64: the one the verifier refuses for it, the one
     // it refuses for its address first, and the one that follows a removal
     // is let through.
     assert_eq!(full, 2);
@@ -332,11 +332,11 @@ fn every_builder_goes_through_draft_entry_and_check_change() {
             "P8_hosts_missing",
             "P8_messaging_missing",
             "P8_messaging_string",
-            "P8_project_string",
+            "P8_group_string",
             "P8_hosts_unsorted",
             "P8_hosts_duplicate",
             "P8_unknown_field",
-            "P9_remove_with_project",
+            "P9_remove_with_group",
             "P9_set_by_service",
             "P9_set_by_recovery",
             "P9_set_by_phone",
@@ -357,8 +357,8 @@ fn alg_name(alg: KeyAlg) -> &'static str {
     }
 }
 
-/// A project as the vectors' `expect` states it.
-fn project_json(p: &ProjectInfo) -> Value {
+/// A group as the vectors' `expect` states it.
+fn group_json(p: &GroupInfo) -> Value {
     let mut v = serde_json::json!({
         "name": p.name,
         "address": p.address,
@@ -371,8 +371,8 @@ fn project_json(p: &ProjectInfo) -> Value {
     v
 }
 
-fn ids(projects: &[ProjectInfo]) -> Vec<String> {
-    projects.iter().map(|p| p.id.clone()).collect()
+fn ids(groups: &[GroupInfo]) -> Vec<String> {
+    groups.iter().map(|p| p.id.clone()).collect()
 }
 
 /// What the vectors' `expect` writes down, read through the queries.
@@ -421,25 +421,25 @@ fn state_of(log: &MembershipLog) -> Value {
             keys.insert(host.into(), Value::Object(entry));
         }
     }
-    let projects: serde_json::Map<String, Value> = log
-        .projects()
+    let groups: serde_json::Map<String, Value> = log
+        .groups()
         .iter()
-        .map(|p| (p.id.clone(), project_json(p)))
+        .map(|p| (p.id.clone(), group_json(p)))
         .collect();
-    let removed: Vec<&str> = PROJECTS
+    let removed: Vec<&str> = GROUPS
         .into_iter()
-        .filter(|id| log.project_removed((*id).into()))
+        .filter(|id| log.group_removed((*id).into()))
         .collect();
-    let granted = ids(&log.messaging_projects("host-a".into(), "host-b".into()));
+    let granted = ids(&log.messaging_groups("host-a".into(), "host-b".into()));
     let messaging: Vec<Value> = if granted.is_empty() {
         Vec::new()
     } else {
-        vec![serde_json::json!({"hosts": ["host-a", "host-b"], "projects": granted})]
+        vec![serde_json::json!({"hosts": ["host-a", "host-b"], "groups": granted})]
     };
     let mut state = serde_json::json!({
         "hosts": hosts,
-        "projects": projects,
-        "removed_projects": removed,
+        "groups": groups,
+        "removed_groups": removed,
         "messaging": messaging,
         "host_enc_keys": keys,
     });
@@ -450,7 +450,7 @@ fn state_of(log: &MembershipLog) -> Value {
 }
 
 /// A valid vector applies on its chain and the queries read its `expect`
-/// (the live projects, the removed ones, who may message whom, a host's
+/// (the live groups, the removed ones, who may message whom, a host's
 /// machine proof); a refused one stops with its `reason`; a held one stops
 /// the carriage at its unknown action and the log says where it is held.
 #[test]
@@ -540,11 +540,11 @@ fn the_queries_read_the_vectors_expect_and_refusals_carry_their_reason() {
             .as_array()
             .unwrap()
             .first()
-            .map(|pair| strs(&pair["projects"]))
+            .map(|pair| strs(&pair["groups"]))
             .unwrap_or_default();
         for (a, b) in [("host-a", "host-b"), ("host-b", "host-a")] {
             assert_eq!(
-                ids(&log.messaging_projects(a.into(), b.into())),
+                ids(&log.messaging_groups(a.into(), b.into())),
                 granted,
                 "{label}: {a} {b}"
             );
@@ -560,35 +560,35 @@ fn the_queries_read_the_vectors_expect_and_refusals_carry_their_reason() {
             "{label}"
         );
         assert!(
-            log.messaging_projects("host-a".into(), "host-a".into())
+            log.messaging_groups("host-a".into(), "host-a".into())
                 .is_empty(),
             "{label}"
         );
-        let projects = expect["projects"].as_object().unwrap();
+        let groups = expect["groups"].as_object().unwrap();
         for host in ["host-a", "host-b"] {
-            let mut of_host: Vec<String> = projects
+            let mut of_host: Vec<String> = groups
                 .iter()
                 .filter(|(_, p)| strs(&p["hosts"]).iter().any(|h| h == host))
                 .map(|(id, _)| id.clone())
                 .collect();
             of_host.sort();
             assert_eq!(
-                ids(&log.host_projects(host.into())),
+                ids(&log.host_groups(host.into())),
                 of_host,
                 "{label}: {host}"
             );
         }
-        for p in log.projects() {
-            assert_eq!(log.project(p.id.clone()), Some(p.clone()), "{label}");
+        for p in log.groups() {
+            assert_eq!(log.group(p.id.clone()), Some(p.clone()), "{label}");
             assert_eq!(
-                log.project_by_address(p.address.to_ascii_uppercase()),
+                log.group_by_address(p.address.to_ascii_uppercase()),
                 Some(p.clone()),
                 "{label}: an address is compared ignoring ASCII case"
             );
-            assert!(!log.project_removed(p.id.clone()), "{label}");
+            assert!(!log.group_removed(p.id.clone()), "{label}");
         }
-        for id in strs(&expect["removed_projects"]) {
-            assert_eq!(log.project(id), None, "{label}");
+        for id in strs(&expect["removed_groups"]) {
+            assert_eq!(log.group(id), None, "{label}");
         }
     }
     assert_eq!(held, 3);
@@ -614,14 +614,14 @@ fn a_list_is_held_at_an_unknown_action_until_its_head_moves() {
         Some(CarriageStop::UnknownAction {
             index: 2,
             seq: 9,
-            action: "project_archive".into()
+            action: "group_archive".into()
         })
     );
     assert_eq!(log.head().seq, 8);
     let held = log.unknown_action().unwrap();
-    assert_eq!((held.seq, held.action.as_str()), (9, "project_archive"));
-    // The entries before it count: the project is live.
-    assert_eq!(log.projects().len(), 1);
+    assert_eq!((held.seq, held.action.as_str()), (9, "group_archive"));
+    // The entries before it count: the group is live.
+    assert_eq!(log.groups().len(), 1);
     // Nothing behind the held entry is read.
     let again = log
         .extend(wires(&v, &["U9_hold", "P9_second"]), now())
@@ -662,8 +662,8 @@ fn a_list_is_held_at_an_unknown_action_until_its_head_moves() {
     assert_eq!(log.unknown_action(), None);
 }
 
-/// The address an app gives a project: the vectors' `addresses` through
-/// the export, and the log's own form passing its live projects' addresses.
+/// The address an app gives a group: the vectors' `addresses` through
+/// the export, and the log's own form passing its live groups' addresses.
 #[test]
 fn an_address_is_made_from_a_name() {
     let v = Vectors::load();
@@ -672,29 +672,29 @@ fn an_address_is_made_from_a_name() {
     for case in cases {
         let name = case["name"].as_str().unwrap();
         assert_eq!(
-            project_address_from_name(name.into(), strs(&case["taken"])),
+            group_address_from_name(name.into(), strs(&case["taken"])),
             case["address"].as_str().unwrap(),
             "{name:?}"
         );
     }
-    // P8_set's project has the address `atem`.
+    // P8_set's group has the address `atem`.
     let log = log_after(&v, &["P7_add_host_b", "P8_set"]);
-    assert_eq!(log.project_address("Atem".into()), "Atem-2");
+    assert_eq!(log.group_address("Atem".into()), "Atem-2");
     assert_eq!(
-        log.project_address("Truck and Genie".into()),
+        log.group_address("Truck and Genie".into()),
         "Truck-and-Genie"
     );
     assert_eq!(
-        log.project_address("Atem".into()),
-        project_address_from_name("Atem".into(), vec!["atem".into()])
+        log.group_address("Atem".into()),
+        group_address_from_name("Atem".into(), vec!["atem".into()])
     );
 }
 
-/// A service scope's `projects` are project ids: the builder writes the
+/// A service scope's `groups` are group ids: the builder writes the
 /// `SV7*` vectors' bodies and refuses what the verifier refuses, and the
 /// log reads the grant back.
 #[test]
-fn a_service_scope_lists_project_ids() {
+fn a_service_scope_lists_group_ids() {
     let v = Vectors::load();
     let mut built_ok = 0;
     let mut refused = 0;
@@ -713,7 +713,7 @@ fn a_service_scope_lists_project_ids() {
         let list = |name: &str| scope.get(name).map(strs);
         let info = ServiceScopeInfo {
             hosts: strs(&scope["hosts"]),
-            projects: list("projects"),
+            groups: list("groups"),
             sessions: list("sessions"),
             ops: strs(&scope["ops"]),
         };
@@ -759,12 +759,12 @@ fn the_effects_name_what_a_host_replays() {
         assert_eq!(r.stop, None, "{label}");
         r.effects
     };
-    assert!(effects("P8_set").contains(&MembershipEffect::ProjectSet {
-        project_id: PROJECTS[0].into()
+    assert!(effects("P8_set").contains(&MembershipEffect::GroupSet {
+        group_id: GROUPS[0].into()
     }));
     assert!(
-        effects("P10_remove").contains(&MembershipEffect::ProjectRemoved {
-            project_id: PROJECTS[0].into()
+        effects("P10_remove").contains(&MembershipEffect::GroupRemoved {
+            group_id: GROUPS[0].into()
         })
     );
     assert!(
@@ -776,12 +776,12 @@ fn the_effects_name_what_a_host_replays() {
 }
 
 /// The builders refuse what the verifier refuses on its own, with its detail
-/// (`bad_project`, `malformed`, `wrong_alg`), and nothing is drafted; a
-/// project's hosts are a set, in any order.
+/// (`bad_group`, `malformed`, `wrong_alg`), and nothing is drafted; a
+/// group's hosts are a set, in any order.
 #[test]
 fn the_builders_refuse_shapes_the_verifier_refuses() {
-    let good = || ProjectInfo {
-        id: PROJECTS[0].into(),
+    let good = || GroupInfo {
+        id: GROUPS[0].into(),
         name: "Atem".into(),
         address: "atem".into(),
         hosts: vec!["host-b".into(), "host-a".into(), "host-b".into()],
@@ -789,10 +789,10 @@ fn the_builders_refuse_shapes_the_verifier_refuses() {
         repos_hash: None,
     };
     assert_eq!(
-        project_set_action(good(), 1).unwrap(),
+        group_set_action(good(), 1).unwrap(),
         format!(
-            r#"{{"action":"project_set","project":{{"address":"atem","hosts":["host-a","host-b"],"id":"{}","messaging":true,"name":"Atem"}}}}"#,
-            PROJECTS[0]
+            r#"{{"action":"group_set","group":{{"address":"atem","hosts":["host-a","host-b"],"id":"{}","messaging":true,"name":"Atem"}}}}"#,
+            GROUPS[0]
         )
     );
     let bad = |r: Result<String, AtemError>, want: &str| {
@@ -800,7 +800,7 @@ fn the_builders_refuse_shapes_the_verifier_refuses() {
         assert_eq!(e.code(), "membership_invalid", "{e:?}");
         assert_eq!(detail(&e), want, "{e:?}");
     };
-    let edits: [fn(&mut ProjectInfo); 10] = [
+    let edits: [fn(&mut GroupInfo); 10] = [
         |p| p.id = p.id.to_ascii_uppercase(),
         |p| p.id = "atem".into(),
         |p| p.name = String::new(),
@@ -813,22 +813,19 @@ fn the_builders_refuse_shapes_the_verifier_refuses() {
         |p| p.repos_hash = Some("ab".repeat(31)),
     ];
     for (i, edit) in edits.iter().enumerate() {
-        let mut project = good();
-        edit(&mut project);
-        let e = project_set_action(project, 1).unwrap_err();
-        assert_eq!(detail(&e), "bad_project", "edit {i}: {e:?}");
+        let mut group = good();
+        edit(&mut group);
+        let e = group_set_action(group, 1).unwrap_err();
+        assert_eq!(detail(&e), "bad_group", "edit {i}: {e:?}");
     }
-    bad(project_remove_action("atem".into(), 1), "bad_project");
+    bad(group_remove_action("atem".into(), 1), "bad_group");
     bad(
-        project_remove_action(PROJECTS[0].to_ascii_uppercase(), 1),
-        "bad_project",
+        group_remove_action(GROUPS[0].to_ascii_uppercase(), 1),
+        "bad_group",
     );
     assert_eq!(
-        project_remove_action(PROJECTS[0].into(), 1).unwrap(),
-        format!(
-            r#"{{"action":"project_remove","project_id":"{}"}}"#,
-            PROJECTS[0]
-        )
+        group_remove_action(GROUPS[0].into(), 1).unwrap(),
+        format!(r#"{{"action":"group_remove","group_id":"{}"}}"#, GROUPS[0])
     );
     // `enc_key` is X25519; `enc_sig` is 64 bytes of strict base64url.
     let v = Vectors::load();
@@ -858,13 +855,13 @@ fn the_builders_refuse_shapes_the_verifier_refuses() {
     }
     // A time above 2^53 - 1 is outside the canonical domain.
     assert_eq!(
-        project_remove_action(PROJECTS[0].into(), 1 << 53)
+        group_remove_action(GROUPS[0].into(), 1 << 53)
             .unwrap_err()
             .code(),
         "not_canonical"
     );
     assert_eq!(
-        project_set_action(good(), 1 << 53).unwrap_err().code(),
+        group_set_action(good(), 1 << 53).unwrap_err().code(),
         "not_canonical"
     );
     assert_eq!(
@@ -1070,7 +1067,7 @@ fn a_manager_signs_each_action_under_its_own_purpose() {
         book: Book::load(),
         requests: Mutex::new(Vec::new()),
     });
-    // L plus host-b (P7_add_host_b), so a project can hold two hosts.
+    // L plus host-b (P7_add_host_b), so a group can hold two hosts.
     let log = log_after(&v, &["P7_add_host_b"]);
     let host_a_enc = atem_client::provider::KeyProvider::public_key(
         &book.provider,
@@ -1100,19 +1097,19 @@ fn a_manager_signs_each_action_under_its_own_purpose() {
         enc_sig.clone()
     ));
     let at = |n: u64| 1_793_620_800_000 + n * 1000;
-    let project = ProjectInfo {
-        id: PROJECTS[1].into(),
+    let group = GroupInfo {
+        id: GROUPS[1].into(),
         name: "Truck and Genie".into(),
-        address: log.project_address("Truck and Genie".into()),
+        address: log.group_address("Truck and Genie".into()),
         hosts: vec!["host-b".into(), "host-a".into()],
         messaging: true,
         repos_hash: None,
     };
     let actions = [
         (
-            project_set_action(project.clone(), at(8)).unwrap(),
-            SigningPurpose::Project,
-            "project_set",
+            group_set_action(group.clone(), at(8)).unwrap(),
+            SigningPurpose::Group,
+            "group_set",
         ),
         (
             host_enc_key_action("host-a".into(), 1, enc_key, enc_sig, false, at(9)).unwrap(),
@@ -1120,9 +1117,9 @@ fn a_manager_signs_each_action_under_its_own_purpose() {
             "host_enc_key",
         ),
         (
-            project_remove_action(project.id.clone(), at(10)).unwrap(),
-            SigningPurpose::Project,
-            "project_remove",
+            group_remove_action(group.id.clone(), at(10)).unwrap(),
+            SigningPurpose::Group,
+            "group_remove",
         ),
     ];
     for (i, (action, purpose, name)) in actions.into_iter().enumerate() {
@@ -1151,22 +1148,22 @@ fn a_manager_signs_each_action_under_its_own_purpose() {
             ),
             "{name}: {request:?}"
         );
-        if name == "project_set" {
-            // The two hosts are in one live project whose messaging is on.
+        if name == "group_set" {
+            // The two hosts are in one live group whose messaging is on.
             assert!(log.may_message("host-a".into(), "host-b".into()));
             assert_eq!(
-                log.project_address("Truck and Genie".into()),
+                log.group_address("Truck and Genie".into()),
                 "Truck-and-Genie-2"
             );
         }
     }
     assert_eq!(log.head().seq, 10);
-    // The end state: the project is gone for good, host-a has its key.
-    assert!(log.projects().is_empty());
-    assert!(log.project_removed(project.id.clone()));
+    // The end state: the group is gone for good, host-a has its key.
+    assert!(log.groups().is_empty());
+    assert!(log.group_removed(group.id.clone()));
     assert!(!log.may_message("host-a".into(), "host-b".into()));
     assert_eq!(
-        log.project_address("Truck and Genie".into()),
+        log.group_address("Truck and Genie".into()),
         "Truck-and-Genie"
     );
     let keys = log.host_enc_key("host-a".into()).unwrap();

@@ -1084,14 +1084,14 @@ fn a_sessions_read_opens_the_keys_for_it_alone() {
     second.end();
 }
 
-/// The next entry of the list, which has `hosts` in the project `dialf`,
-/// committed by the host. The project's id.
-fn put_in_project(rig: &mut Rig, hosts: &[&str]) -> String {
-    let project = rig.log.set_project("dialf", hosts, false);
+/// The next entry of the list, which has `hosts` in the group `dialf`,
+/// committed by the host. The group's id.
+fn put_in_group(rig: &mut Rig, hosts: &[&str]) -> String {
+    let group = rig.log.set_group("dialf", hosts, false);
     let entry = rig.log.wire().pop().unwrap();
     let carried = rig.carry(vec![entry]);
     assert!(carried.starts_with("Committed"), "{carried}");
-    project
+    group
 }
 
 /// The approval tests' fake Claude in a session, which reads what it is
@@ -1309,7 +1309,7 @@ fn a_custodian_answers_an_agents_request() {
 /// A host that reads its own removal in the device list locks, whatever
 /// unlocked it, then deletes its keys, those of its channels included, and
 /// all it stores of memory and skills, from the agents' files too; `atem
-/// status` says why. One that leaves a project deletes only that project's.
+/// status` says why. One that leaves a group deletes only that group's.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -1330,18 +1330,17 @@ fn a_removed_host_deletes_its_keys_and_its_memory() {
     let pairing = rig.sandbox.config().join("pairing");
     assert!(pairing.join("host_channel_key").exists());
     std::fs::create_dir_all(rig.sandbox.home.join(".claude")).unwrap();
-    let project = put_in_project(&mut rig, &[HOST]);
+    let group = put_in_group(&mut rig, &[HOST]);
     for fact in ["Release on Tuesdays", "The fan is loud"] {
         let add = ["memory", "add", fact, "--scope", "global"];
         let (_, said, done) = rig.sandbox.atem(&add);
         assert!(done, "{fact}: {said}");
     }
-    // The first is the project's: the sandbox's own id isn't the list's, so
-    // its commands are in no project.
+    // The first is the group's: the sandbox's own id isn't the list's, so
+    // its commands are in no group.
     let store = rusqlite::Connection::open(rig.sandbox.config().join("knowledge.db")).unwrap();
-    let of_project =
-        "UPDATE memories SET scope = 'project', scope_id = ?1 WHERE content LIKE 'Rel%'";
-    assert_eq!(store.execute(of_project, [&project]).unwrap(), 1);
+    let of_group = "UPDATE memories SET scope = 'group', scope_id = ?1 WHERE content LIKE 'Rel%'";
+    assert_eq!(store.execute(of_group, [&group]).unwrap(), 1);
     drop(store);
     rig.sandbox.atem(&["sync"]);
     let facts = |rig: &Rig| {
@@ -1349,10 +1348,8 @@ fn a_removed_host_deletes_its_keys_and_its_memory() {
         ["Release on Tuesdays", "The fan is loud"].map(|fact| list.contains(fact))
     };
     assert_eq!(facts(&rig), [true, true]);
-    put_in_project(&mut rig, &[]);
-    support::within("the project's fact deleted", || {
-        facts(&rig) == [false, true]
-    });
+    put_in_group(&mut rig, &[]);
+    support::within("the group's fact deleted", || facts(&rig) == [false, true]);
     let claudes = rig.sandbox.home.join(".claude/CLAUDE.md");
     let claudes = || std::fs::read_to_string(&claudes).unwrap();
     assert!(claudes().contains("The fan is loud"));

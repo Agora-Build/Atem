@@ -52,7 +52,7 @@ use crate::memory::repo_names::labels_here;
 use crate::memory::statements::SignedWire;
 use crate::memory::trust::TrustStore;
 use crate::runtime::client::{Look, RuntimeClient};
-use crate::runtime::session_project::{Caller, Place};
+use crate::runtime::session_group::{Caller, Place};
 
 /// What a read needs from this host, all local (step 1 of "Reading").
 pub struct Local {
@@ -273,7 +273,7 @@ pub fn read_again(request: &CredRequest) -> Result<(), Failure> {
     let place = Place {
         session: request.session_id.clone(),
         repo: request.repo.clone(),
-        project: request.project_id.clone(),
+        group: request.group_id.clone(),
     };
     let Lookup { place, order } = Lookup::from(place, &local)?;
     read_now(&src, &local, &place, |reader| {
@@ -473,7 +473,7 @@ impl Lookups {
         self.caller.get().is_none_or(|c| c.place.is_some())
     }
 
-    /// The caller, from `ask` until it could tell: one whose repo or project
+    /// The caller, from `ask` until it could tell: one whose repo or group
     /// isn't known yet is asked for again at the next read.
     pub(super) async fn caller(
         &self,
@@ -596,7 +596,7 @@ async fn looked(local: &Arc<Local>, caller: &Caller, told: &Told) -> Result<Look
     .await
 }
 
-/// `atem cred get NAME [--repo …] [--project …] [--global]`: a named
+/// `atem cred get NAME [--repo …] [--group …] [--global]`: a named
 /// value's value, or an Agora connection's App ID, on stdout; or the
 /// contract's exit code with the reason on stderr.
 pub async fn get(word: String, told: Told) -> anyhow::Result<()> {
@@ -803,8 +803,8 @@ pub fn default_agora(src: &crate::profile::Sources, runtime: &Look) -> String {
 fn whose(level: Level) -> &'static str {
     match level {
         Level::Session => "set for this session",
-        Level::ProjectHere => "set for this project on this host",
-        Level::Project => "set for this project in Astation",
+        Level::GroupHere => "set for this group on this host",
+        Level::Group => "set for this group in Astation",
         Level::Host => "set for this host",
         Level::Everywhere => "set for every host in Astation",
         Level::Only => "none is set, and it is the only one",
@@ -892,7 +892,7 @@ pub fn listed(
                 "this session".to_string()
             }
             Target::Session(_) => continue,
-            Target::Project(id) => format!("{} on this host", words.project(&id)),
+            Target::Group(id) => format!("{} on this host", words.group(&id)),
             Target::Host => "this host".into(),
         };
         if of(&default.reference, Some(&default.service)) {
@@ -900,8 +900,8 @@ pub fn listed(
         }
     }
     for default in list.defaults() {
-        let whose = match default.project_id() {
-            Some(id) => format!("{}, set in Astation", words.project(id)),
+        let whose = match default.group_id() {
+            Some(id) => format!("{}, set in Astation", words.group(id)),
             None => "every host, set in Astation".into(),
         };
         let reference = default.reference().as_str();
@@ -953,7 +953,7 @@ fn table(entries: &[&Entry], here: &Here<'_>) -> String {
 
 /// `atem cred default Service[:name] [--clear]`: sets what `Service` alone
 /// means, for the session it runs in (its id is all that needs), else the
-/// project, else this host; with the service alone, its credentials and the
+/// group, else this host; with the service alone, its credentials and the
 /// default in force.
 pub async fn default(word: String, clear: bool) -> anyhow::Result<()> {
     let (src, local, caller) = Lookups::default().started().await.map_err(exit)?;
@@ -1133,7 +1133,7 @@ fn write_default(
 fn target_words(local: &Local, place: &Place, target: &Target) -> String {
     match target {
         Target::Session(_) => "this session".into(),
-        Target::Project(id) => format!("{} on this host", local.words(place).project(id)),
+        Target::Group(id) => format!("{} on this host", local.words(place).group(id)),
         Target::Host => "this host".into(),
     }
 }

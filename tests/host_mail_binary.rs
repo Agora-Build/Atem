@@ -21,8 +21,8 @@ mod support;
 
 use atem_client::control::RefusedCall;
 use atem_client::encoding::Hash32;
+use atem_client::group_repos::ReposDocument;
 use atem_client::host_mail::mailbox::{MailboxDone, MailboxToStation, PutRefusal};
-use atem_client::project_repos::ReposDocument;
 use atem_client::session::items::{Reason, Receipt, Status};
 use serde_json::{Value, json};
 use std::cell::Cell;
@@ -33,11 +33,11 @@ use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::time::{Duration, Instant};
 use support::astation::{ASTATION, Event, FakeAstation, RelayEvent, Reply, write_verified_pairing};
 use support::delegated::{WAIT, hosting_toml, private};
+use support::group_repos::{checkout, keep};
 use support::host_clock::HostClock;
-use support::project_repos::{checkout, keep};
 use support::r9::write_pin;
-use support::r9log::{TestLog, project_id, secret};
-use support::sender::{Item, PROJECT, Receiver, SenderHost};
+use support::r9log::{TestLog, group_id, secret};
+use support::sender::{GROUP, Item, Receiver, SenderHost};
 use support::station::{FakeStation, Held, MailboxQuota, Pump};
 use support::{Sandbox, within};
 
@@ -106,7 +106,7 @@ struct Rig {
     relay_url: String,
     /// The sending host, in trust generation 1.
     sender: SenderHost,
-    /// The digest of [`PROJECT`]'s repos document.
+    /// The digest of [`GROUP`]'s repos document.
     repos: Hash32,
 }
 
@@ -131,13 +131,13 @@ impl Rig {
     }
 
     /// [`Rig::admitting`], the other host ([`OTHER_HOST`]) a second sending
-    /// host: project [`PROJECT`] lists it too.
+    /// host: group [`GROUP`] lists it too.
     fn admitting_two() -> Rig {
         Rig::build_with(Via::Relay, true, true)
     }
 
     /// [`Rig::start`] on the relay, the other host ([`OTHER_HOST`]) a
-    /// second sending host: project [`PROJECT`] lists it too.
+    /// second sending host: group [`GROUP`] lists it too.
     fn start_two() -> Rig {
         Rig::build_with(Via::Relay, false, true)
     }
@@ -165,8 +165,8 @@ impl Rig {
             sender = sender.with_enc(&secret("host mail sender enc"));
             log.append(support::r9log::MAC, sender.enc_key_action());
         }
-        // The project that lets the sending host message this one
-        // (designs/projects.md §6), messaging on; the home the fake agent
+        // The group that lets the sending host message this one
+        // (designs/groups.md §6), messaging on; the home the fake agent
         // runs in is a checkout of its one repo.
         let hosts: &[&str] = if two {
             &[HOST, SENDER, OTHER_HOST]
@@ -174,10 +174,10 @@ impl Rig {
             &[HOST, SENDER]
         };
         let repo = checkout(&sandbox.home, "backend");
-        let document = ReposDocument::build(&project_id(PROJECT), &[&repo]).unwrap();
+        let document = ReposDocument::build(&group_id(GROUP), &[&repo]).unwrap();
         keep(&sandbox.config(), &document);
         let repos = document.repos_hash();
-        log.set_project_repos(PROJECT, hosts, true, Some(repos));
+        log.set_group_repos(GROUP, hosts, true, Some(repos));
         write_pin(&sandbox.config(), &log, HOST, 1, &host_seed);
         // The host's profile, its fake agent.
         let fake = sandbox.dir.path().join("fake");
@@ -758,11 +758,11 @@ impl Rig {
         })
     }
 
-    /// [`PROJECT`]'s `messaging` turned `on` or off, for this host and the
+    /// [`GROUP`]'s `messaging` turned `on` or off, for this host and the
     /// sending host, in the test's list.
     fn messaging(&mut self, on: bool) {
         self.log
-            .set_project_repos(PROJECT, &[HOST, SENDER], on, Some(self.repos));
+            .set_group_repos(GROUP, &[HOST, SENDER], on, Some(self.repos));
     }
 
     /// The runtime stops (SIGKILL), its link ended.
@@ -1953,7 +1953,7 @@ fn an_identity_change_on_the_live_link_sends_only_the_retired_stores_done_under_
 // ── Admission (design II.4.2 step 7, II.4.4, II.7; VII.B 23, 28, 30, 31, 34,
 // 35, 37) ──
 
-/// A host sender's request reaches the one agent of its project on this
+/// A host sender's request reaches the one agent of its group on this
 /// host: admitted into a task delegated as the sending host's, its id the
 /// item's, it starts once host senders' gate opens (the mailbox read to its
 /// head, its request decided), runs on the fake agent and completes at its
@@ -2141,9 +2141,9 @@ fn a_kill_after_admission_applies_nothing_twice() {
     assert!(rig.inbox().is_empty());
 }
 
-/// VII.B 30 at admission (designs/projects.md §6): a request opened while
+/// VII.B 30 at admission (designs/groups.md §6): a request opened while
 /// its sender could message this host (admission held meanwhile) and
-/// admitted after their project's `messaging` was turned off is Cancelled,
+/// admitted after their group's `messaging` was turned off is Cancelled,
 /// `messaging off`, no task run; an envelope read after it is refused at its
 /// opening (`messaging_off`), its receipt the same; with messaging on
 /// again a request is admitted.
@@ -2187,7 +2187,7 @@ fn a_request_opened_before_messaging_went_off_is_refused_at_its_admission() {
     rig.within("admitted", || rig.admitted(&fresh.id));
 }
 
-/// VII.B 28: the Station withholds the entry that turns the project's
+/// VII.B 28: the Station withholds the entry that turns the group's
 /// `messaging` off (it keeps serving the list before it) and keeps
 /// delivering the sending host's envelopes; the Mac connects to this host
 /// and carries the entry on its channel. The host applies it: the
@@ -2198,7 +2198,7 @@ fn a_request_opened_before_messaging_went_off_is_refused_at_its_admission() {
     not(debug_assertions),
     ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
-fn a_withheld_project_entry_carried_by_a_native_stops_and_refuses() {
+fn a_withheld_group_entry_carried_by_a_native_stops_and_refuses() {
     use support::delegated::{Dev, HostIds};
     use support::r9::Router;
     let mut rig = Rig::admitting();
@@ -2574,9 +2574,9 @@ impl Rig {
 
     /// The agent sends the task `text` to the sending host: the item's id,
     /// once its envelope is in that host's mailbox, sealed to it and naming
-    /// its project.
+    /// its group.
     fn send_to_other(&self, text: &str) -> String {
-        let to = format!("{PROJECT}/{SENDER}");
+        let to = format!("{GROUP}/{SENDER}");
         let out = self.agent(1, &["message", "send", "--task", "--to", &to, text]);
         assert_eq!(out["code"], 0, "{out}");
         let id = out["stdout"].as_str().unwrap().trim().to_owned();
@@ -2594,7 +2594,7 @@ impl Rig {
         let body = atem_client::host_mail::MailBody::from_object(&envelope)
             .unwrap()
             .1;
-        assert_eq!(body.item.unwrap().project_id, project_id(PROJECT));
+        assert_eq!(body.item.unwrap().group_id, group_id(GROUP));
         let atem_client::host_mail::EnvelopePlain::Request(request) =
             self.sender.open_envelope(&envelope, &key)
         else {
@@ -2743,8 +2743,8 @@ fn a_reply_from_another_host_is_delivered_and_shown() {
     );
 }
 
-/// The project the two hosts share stops messaging after this host sent to
-/// the other (designs/projects.md §6): this host cancels the item, `messaging
+/// The group the two hosts share stops messaging after this host sent to
+/// the other (designs/groups.md §6): this host cancels the item, `messaging
 /// off` (designs/messages-and-tasks.md §10). The other host, which had
 /// completed it, says so: that is the item's status, its answer kept as
 /// data for `atem message status`, never delivered.
@@ -2783,9 +2783,9 @@ fn a_reply_from_a_host_it_may_no_longer_message_is_kept_as_data() {
 }
 
 /// VII.B 25, per entry (the owner's decision, 2026-11-22; host-work-v1
-/// §11.6, "Project entries are judged per entry"): the sending host's task
+/// §11.6, "Group entries are judged per entry"): the sending host's task
 /// is admitted and queued (host-work's scheduling held), then their
-/// project's `messaging` turned off and on again reach the host together
+/// group's `messaging` turned off and on again reach the host together
 /// from the Station. The first entry cancels the task, `messaging off`: it
 /// never runs once scheduling is back, and its sender hears so; a request
 /// sent after the second is admitted and runs.

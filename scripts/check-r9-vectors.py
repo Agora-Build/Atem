@@ -13,22 +13,22 @@ parts of the push hints and of the envelopes and results between hosts
 ephemeral to the same bytes).
 
 It derives the device list's verdicts with a verifier of version 3 written
-here (`DeviceList`, from R9.2 to R9.5 and designs/projects.md), which the
+here (`DeviceList`, from R9.2 to R9.5 and designs/groups.md), which the
 checkers of the control records, of the host and native envelopes and of
 the re-signed copies read their lists with too. On
 `r9-vectors-membership-log`: every entry's verdict (valid with the state
 the list derives after it, deferred on a pending record, held with its
 unknown action, or refused with its reason) over the fourteen actions; a
-project's rules among them (designs/projects.md §2: `project_set` and
-`project_remove`, the project's id, name, address and hosts, its
+group's rules among them (designs/groups.md §2: `group_set` and
+`group_remove`, the group's id, name, address and hosts, its
 `messaging` and `repos_hash`, an id removed never set again), a host's
 machine proof on its `add_host` (§1: `secure_enclave`, `tpm2` or
-`fingerprint`), a service scope's project ids (§7), and the hold (§8: an
+`fingerprint`), a service scope's group ids (§7), and the hold (§8: an
 entry of an action the verifier doesn't know, by a manager in effect at
 the head, holds the list there); and the address an app gives each named
-project (`addresses`). On `r9-vectors-required-verifier`: the device
+group (`addresses`). On `r9-vectors-required-verifier`: the device
 check's requirement for each unsigned entry body, or its refusal
-(designs/projects.md §9). On
+(designs/groups.md §9). On
 `r9-vectors-held-tail` (a pairing's list held behind a pending
 `recovery_add`, #234 item 2), every chain's stop, held tail's
 verdict, decision and preview head, refusal and carriage outcome, with a
@@ -37,13 +37,13 @@ refusal's next step (a waiting host's `busy` naming the recovery, a held
 host's naming the unknown action). On `r9-vectors-host-route`, the relay
 replies and `service_suspended` notices, read with readers written here
 from R9.7b and the delegated host-work design III.5, and its `removed`
-section, a removed host's proof (designs/projects.md section 10), every
+section, a removed host's proof (designs/groups.md section 10), every
 verdict derived by a model written here. On
 `r9-vectors-host-envelope`, every check's verdict and reason from the
 bytes, the device list and the receiver (II.4.2's checks 1 to 6 and
 II.4.4's, written here from host-work-v1 §11.5; two hosts exchange mail
-only while a live project with `messaging` on lists both,
-designs/projects.md §6). And
+only while a live group with `messaging` on lists both,
+designs/groups.md §6). And
 `r9-vectors-native-envelope`, a native member's sealed object for a host's
 native mailbox (designs/offline-tasks.md §1, host-work-v1 §11.5 "Native
 envelopes"), whose every check's verdict, reason and device, every claim,
@@ -546,20 +546,20 @@ SET_PATHS = {
     ("member", "roles"),
     ("roles",),
     ("member", "scope", "hosts"),
-    ("member", "scope", "projects"),
+    ("member", "scope", "groups"),
     ("member", "scope", "sessions"),
     ("member", "scope", "ops"),
     ("scope", "hosts"),
-    ("scope", "projects"),
+    ("scope", "groups"),
     ("scope", "sessions"),
     ("scope", "ops"),
-    ("project", "hosts"),
+    ("group", "hosts"),
 }
 SEQUENCE_PATHS = {("k_backup", "kids")}
 MAX_BACKUP_KIDS = 8
 
 # A verifier of version 3 (R9.2 "How a verifier reports itself",
-# designs/projects.md §8): the fields every entry has, and each action it
+# designs/groups.md §8): the fields every entry has, and each action it
 # knows with the fields of its own.
 VERIFIER_VERSION = 3
 ENTRY_FIELDS = ("type", "v", "account_id", "genesis_hash", "seq", "prev_hash", "action", "signer", "signed_at")
@@ -576,8 +576,8 @@ ACTION_FIELDS = {
     "recovery_approve": ("target",),
     "recovery_veto": ("target",),
     "k_backup": ("k_backup",),
-    "project_set": ("project",),
-    "project_remove": ("project_id",),
+    "group_set": ("group",),
+    "group_remove": ("group_id",),
 }
 KNOWN_ACTIONS = sorted(ACTION_FIELDS, key=str.encode)
 VERIFIER_ACTION = r"[a-z][a-z0-9_]{0,31}"
@@ -590,9 +590,9 @@ ENTRY_SESSION = r"ses-[a-z2-7]{12}"
 NATIVE_ROLES = {"control", "manage", "view"}
 SCOPE_OPS = ("approval", "interrupt", "launch", "message", "notify", "prompt", "rule_revoke", "stop", "terminal", "view")
 SERVICE_MAX_LIFETIME_MS = 90 * 24 * 60 * 60 * 1000
-MAX_ENTRIES, MAX_MEMBERS, MAX_HOSTS, MAX_PROJECTS = 1024, 256, 64, 64
-PROJECT_FIELDS = ("id", "name", "address", "hosts", "messaging", "repos_hash")
-MAX_PROJECT_ADDRESS = 32
+MAX_ENTRIES, MAX_MEMBERS, MAX_HOSTS, MAX_GROUPS = 1024, 256, 64, 64
+GROUP_FIELDS = ("id", "name", "address", "hosts", "messaging", "repos_hash")
+MAX_GROUP_ADDRESS = 32
 RESERVED_ADDRESS = "astation"
 ED25519_D = -121665 * pow(121666, -1, ED25519_P) % ED25519_P
 ED25519_SQRT_M1 = pow(2, (ED25519_P - 1) // 4, ED25519_P)
@@ -764,12 +764,12 @@ def entry_strings(value):
 
 
 def entry_scope(value):
-    """A service's scope (R9.6, designs/projects.md §7): exactly hosts (1
-    to 16 ids), projects? (1 to 64 project ids, each a lowercase UUID v4),
+    """A service's scope (R9.6, designs/groups.md §7): exactly hosts (1
+    to 16 ids), groups? (1 to 64 group ids, each a lowercase UUID v4),
     sessions? (1 to 64 session ids) and ops (of R9.6's ten, with view)."""
     if not isinstance(value, dict):
         raise Refused("bad_scope")
-    entry_only(value, ("hosts", "projects", "sessions", "ops"))
+    entry_only(value, ("hosts", "groups", "sessions", "ops"))
 
     def items(name, most, ok):
         if name not in value:
@@ -783,7 +783,7 @@ def entry_scope(value):
 
     scope = {
         "hosts": items("hosts", 16, lambda item: re.fullmatch(ENTRY_ID, item) is not None),
-        "projects": items("projects", 64, lambda item: re.fullmatch(ENTRY_UUID_V4, item) is not None),
+        "groups": items("groups", 64, lambda item: re.fullmatch(ENTRY_UUID_V4, item) is not None),
         "sessions": items("sessions", 64, lambda item: re.fullmatch(ENTRY_SESSION, item) is not None),
         "ops": items("ops", len(SCOPE_OPS), lambda item: item in SCOPE_OPS),
     }
@@ -823,7 +823,7 @@ def entry_member(value, signed_at):
 
 
 def entry_machine(value):
-    """A host's machine proof (designs/projects.md §1): {kind: secure_enclave
+    """A host's machine proof (designs/groups.md §1): {kind: secure_enclave
     | tpm2, key} with a P-256 key, or {kind: fingerprint, value} with 64
     lowercase hex characters; exactly the members of its kind."""
     if not isinstance(value, dict) or not isinstance(value.get("kind"), str):
@@ -837,22 +837,22 @@ def entry_machine(value):
     raise Refused("malformed")
 
 
-def project_name_ok(name):
+def group_name_ok(name):
     """1 to 256 bytes of UTF-8 with no control character (U+0000 to U+001F,
     U+007F to U+009F)."""
     return 1 <= len(name.encode()) <= 256 and not any(ord(ch) <= 0x1F or 0x7F <= ord(ch) <= 0x9F for ch in name)
 
 
-def project_address_ok(address):
+def group_address_ok(address):
     """1 to 32 of [A-Za-z0-9-], and not `astation` in any ASCII case."""
     return re.fullmatch(r"[A-Za-z0-9-]{1,32}", address) is not None and ascii_lower(address) != RESERVED_ADDRESS
 
 
-def project_address(name, taken):
-    """The address an app gives a project named `name` beside the live
-    projects' addresses `taken` (designs/projects.md §2; Atem's proposal for
+def group_address(name, taken):
+    """The address an app gives a group named `name` beside the live
+    groups' addresses `taken` (designs/groups.md §2; Atem's proposal for
     how): the name's ASCII letters and digits as written, every other run of
-    characters one `-`, none at either end, cut to 32 characters; `project`
+    characters one `-`, none at either end, cut to 32 characters; `group`
     when nothing is left; when that is taken, ignoring ASCII case, or is
     `astation`, the first free of `<address>-2`, `<address>-3`, ..., the
     address cut so that each stays within 32."""
@@ -864,53 +864,53 @@ def project_address(name, taken):
             base += ch
         elif base and not base.endswith("-"):
             base += "-"
-    base = cut(base, MAX_PROJECT_ADDRESS) or "project"
+    base = cut(base, MAX_GROUP_ADDRESS) or "group"
     if ascii_lower(base) not in taken:
         return base
     n = 2
-    while ascii_lower(cut(base, MAX_PROJECT_ADDRESS - len(f"-{n}")) + f"-{n}") in taken:
+    while ascii_lower(cut(base, MAX_GROUP_ADDRESS - len(f"-{n}")) + f"-{n}") in taken:
         n += 1
-    return cut(base, MAX_PROJECT_ADDRESS - len(f"-{n}")) + f"-{n}"
+    return cut(base, MAX_GROUP_ADDRESS - len(f"-{n}")) + f"-{n}"
 
 
-def entry_project(value):
-    """A project_set's project by designs/projects.md §2's table: exactly its
-    six fields (another is unknown_field), anything else bad_project."""
+def entry_group(value):
+    """A group_set's group by designs/groups.md §2's table: exactly its
+    six fields (another is unknown_field), anything else bad_group."""
     if not isinstance(value, dict):
-        raise Refused("bad_project")
-    entry_only(value, PROJECT_FIELDS)
+        raise Refused("bad_group")
+    entry_only(value, GROUP_FIELDS)
 
     def text(name, ok):
         found = value.get(name)
         if not isinstance(found, str) or not ok(found):
-            raise Refused("bad_project")
+            raise Refused("bad_group")
         return found
 
-    project = {
+    group = {
         "id": text("id", lambda t: re.fullmatch(ENTRY_UUID_V4, t) is not None),
-        "name": text("name", project_name_ok),
-        "address": text("address", project_address_ok),
+        "name": text("name", group_name_ok),
+        "address": text("address", group_address_ok),
     }
     hosts = value.get("hosts")
     if not isinstance(hosts, list) or len(hosts) > 64:
-        raise Refused("bad_project")
+        raise Refused("bad_group")
     if not all(isinstance(host, str) and re.fullmatch(ENTRY_ID, host) is not None for host in hosts):
-        raise Refused("bad_project")
+        raise Refused("bad_group")
     if not isinstance(value.get("messaging"), bool):
-        raise Refused("bad_project")
-    project.update(hosts=list(hosts), messaging=value["messaging"])
+        raise Refused("bad_group")
+    group.update(hosts=list(hosts), messaging=value["messaging"])
     if "repos_hash" in value:
         if not isinstance(value["repos_hash"], str) or re.fullmatch(ENTRY_HASH, value["repos_hash"]) is None:
-            raise Refused("bad_project")
-        project["repos_hash"] = value["repos_hash"]
-    return project
+            raise Refused("bad_group")
+        group["repos_hash"] = value["repos_hash"]
+    return group
 
 
 def read_entry(wire):
     """An entry as a verifier of version 3 reads it, before its chain: the
     wire object, R9.2's common fields, and its action's own fields by its
-    rules (a project's, a host's machine and a scope's project ids by
-    designs/projects.md §1, §2 and §7). Raises Refused with the code a
+    rules (a group's, a host's machine and a scope's group ids by
+    designs/groups.md §1, §2 and §7). Raises Refused with the code a
     verifier gives (`membership_invalid`'s detail)."""
     text, sig, kit_sig = entry_signed(wire)
     body = wire["body"]
@@ -1016,12 +1016,12 @@ def read_entry(wire):
             "recovery_key": entry_key(entry_field(record, "recovery_key"), ("ed25519",)),
         }
         entry_hex(entry_field(record, "backup_hash"))
-    elif action == "project_set":
-        entry["project"] = entry_project(entry_field(body, "project"))
-    elif action == "project_remove":
-        entry["project_id"] = entry_field(body, "project_id")
-        if not isinstance(entry["project_id"], str) or re.fullmatch(ENTRY_UUID_V4, entry["project_id"]) is None:
-            raise Refused("bad_project")
+    elif action == "group_set":
+        entry["group"] = entry_group(entry_field(body, "group"))
+    elif action == "group_remove":
+        entry["group_id"] = entry_field(body, "group_id")
+        if not isinstance(entry["group_id"], str) or re.fullmatch(ENTRY_UUID_V4, entry["group_id"]) is None:
+            raise Refused("bad_group")
 
     # The recovery key signs a recovery_add and nothing else (R9.5).
     if (signer == "recovery") != (action == "recovery_add"):
@@ -1032,7 +1032,7 @@ def read_entry(wire):
 
 
 def read_unknown_entry(wire):
-    """An entry of an action this verifier doesn't know (designs/projects.md
+    """An entry of an action this verifier doesn't know (designs/groups.md
     §8), or None: R9.2's common fields in their forms, a well-formed action
     name that isn't a known one, no null, a jcs of at most 4096 bytes.
     Nothing else of it is read, so no array rule applies to it."""
@@ -1069,11 +1069,11 @@ def read_unknown_entry(wire):
 
 
 class DeviceList:
-    """One verifier's device list (R9.2 to R9.5, designs/projects.md §1, §2,
+    """One verifier's device list (R9.2 to R9.5, designs/groups.md §1, §2,
     §8, §10, the delegated host-work design II.4.1), written here from
     those rules: what its entries derive (members and their standing, the
     recovery key and the pending records, hosts, their machine proofs and
-    encryption keys, the live and the removed projects), the next entry's
+    encryption keys, the live and the removed groups), the next entry's
     verdict (`check`: valid, deferred on a pending record, or invalid with
     the verifier's code), and what holds it (`hold_failures`)."""
 
@@ -1091,7 +1091,7 @@ class DeviceList:
         self.hosts = {}  # host_id -> {host_id, gen, key, machine, removed, epoch}
         self.enc_keys, self.enc_keys_set = {}, {}  # host_id -> {current, previous?}; every key set since its add_host
         self.k_backup = None
-        self.projects, self.removed_projects = {}, set()
+        self.groups, self.removed_groups = {}, set()
         self.entries = [genesis]
 
     def copy(self):
@@ -1236,21 +1236,21 @@ class DeviceList:
                 raise Refused("blob_version_not_increasing")
             if entry["k_backup"]["recovery_key"] not in [self.recovery_key, *self.pending_keys.values()]:
                 raise Refused("k_backup_kit_not_current")
-        elif action == "project_set":
-            # designs/projects.md §2, in its order.
-            project = entry["project"]
-            address = ascii_lower(project["address"])
-            if project["id"] in self.removed_projects:
-                raise Refused("project_removed")
-            if any(self.current_host(host) is None for host in project["hosts"]):
+        elif action == "group_set":
+            # designs/groups.md §2, in its order.
+            group = entry["group"]
+            address = ascii_lower(group["address"])
+            if group["id"] in self.removed_groups:
+                raise Refused("group_removed")
+            if any(self.current_host(host) is None for host in group["hosts"]):
                 raise Refused("not_a_host")
-            if any(pid != project["id"] and ascii_lower(live["address"]) == address for pid, live in self.projects.items()):
+            if any(pid != group["id"] and ascii_lower(live["address"]) == address for pid, live in self.groups.items()):
                 raise Refused("address_taken")
-            if project["id"] not in self.projects and len(self.projects) >= MAX_PROJECTS:
-                raise Refused("too_many_projects")
-        elif action == "project_remove":
-            if entry["project_id"] not in self.projects:
-                raise Refused("not_a_project")
+            if group["id"] not in self.groups and len(self.groups) >= MAX_GROUPS:
+                raise Refused("too_many_groups")
+        elif action == "group_remove":
+            if entry["group_id"] not in self.groups:
+                raise Refused("not_a_group")
         elif action == "host_enc_key":
             # II.4.1: a current host, its newest add_host's generation, the
             # host's enc_sig with that add_host's key, a key never set since.
@@ -1310,15 +1310,15 @@ class DeviceList:
         elif action == "add_host":
             host = entry["host"]
             earlier = self.current_host(host["host_id"])
-            # A current host paired again keeps its epoch and its projects.
+            # A current host paired again keeps its epoch and its groups.
             self.hosts[host["host_id"]] = dict(host, removed=False, epoch=earlier["epoch"] if earlier else entry["seq"])
             self.add_hosts[(host["host_id"], host["gen"])] = entry["seq"]
             self._void_enc_keys(host["host_id"])
         elif action == "remove_host":
             self.hosts[entry["host_id"]]["removed"] = True
-            # Out of every live project at once (designs/projects.md §10).
-            for project in self.projects.values():
-                project["hosts"] = [host for host in project["hosts"] if host != entry["host_id"]]
+            # Out of every live group at once (designs/groups.md §10).
+            for group in self.groups.values():
+                group["hosts"] = [host for host in group["hosts"] if host != entry["host_id"]]
             self._void_enc_keys(entry["host_id"])
         elif action == "set_recovery_key":
             self.used_keys.append(entry["recovery_key"])
@@ -1334,11 +1334,11 @@ class DeviceList:
                 self.decide(entry["target"], state, reason)
         elif action == "k_backup":
             self.k_backup = entry["k_backup"]
-        elif action == "project_set":
-            self.projects[entry["project"]["id"]] = dict(entry["project"])
-        elif action == "project_remove":
-            del self.projects[entry["project_id"]]
-            self.removed_projects.add(entry["project_id"])
+        elif action == "group_set":
+            self.groups[entry["group"]["id"]] = dict(entry["group"])
+        elif action == "group_remove":
+            del self.groups[entry["group_id"]]
+            self.removed_groups.add(entry["group_id"])
         elif action == "host_enc_key":
             public = b64u_decode(entry["enc_key"]["pub"])
             key = {"enc_kid": enc_kid(public), "pub": entry["enc_key"]["pub"], "seq": entry["seq"], "host_trust_gen": entry["gen"]}
@@ -1360,7 +1360,7 @@ class DeviceList:
 
     def hold_failures(self, unknown):
         """Why an entry of an unknown action doesn't hold this list
-        (designs/projects.md §8); empty when it does: this list's account
+        (designs/groups.md §8); empty when it does: this list's account
         and genesis, the next seq chained to the head, signed by a native
         manager in effect here, the signature verifying."""
         failures = [
@@ -1381,41 +1381,41 @@ class DeviceList:
                 failures.append("signature")
         return failures
 
-    def messaging_projects(self, a, b):
-        """The live projects with messaging that hold both hosts, by id
-        (designs/projects.md §6); none for a host and itself."""
+    def messaging_groups(self, a, b):
+        """The live groups with messaging that hold both hosts, by id
+        (designs/groups.md §6); none for a host and itself."""
         if a == b:
             return []
         return sorted(
-            (pid for pid, p in self.projects.items() if p["messaging"] and a in p["hosts"] and b in p["hosts"]),
+            (pid for pid, p in self.groups.items() if p["messaging"] and a in p["hosts"] and b in p["hosts"]),
             key=str.encode,
         )
 
-    def project_refusal(self, pid, sender, receiver):
-        """Why an envelope under the project `pid` is refused, or None
-        (designs/messages-and-tasks.md §4.1): no such live project or its
+    def group_refusal(self, pid, sender, receiver):
+        """Why an envelope under the group `pid` is refused, or None
+        (designs/messages-and-tasks.md §4.1): no such live group or its
         messaging off, else one that doesn't hold both hosts."""
-        project = self.projects.get(pid)
-        if project is None or not project["messaging"]:
+        group = self.groups.get(pid)
+        if group is None or not group["messaging"]:
             return "messaging_off"
-        return None if {sender, receiver} <= set(project["hosts"]) else "sender_left_the_project"
+        return None if {sender, receiver} <= set(group["hosts"]) else "sender_left_the_group"
 
     def state(self):
         """What the vectors' `expect` states of a list: the current hosts
         and their generation, their machine proofs (only when one has one),
-        the live projects by id, each as it stands, the removed ids, the
-        pairs of hosts that may message each other with the projects that
+        the live groups by id, each as it stands, the removed ids, the
+        pairs of hosts that may message each other with the groups that
         grant it, and the hosts' encryption keys."""
         current = sorted((host_id for host_id, host in self.hosts.items() if not host["removed"]), key=str.encode)
         state = {
             "hosts": {host_id: self.hosts[host_id]["gen"] for host_id in current},
-            "projects": {pid: {k: v for k, v in p.items() if k != "id"} for pid, p in self.projects.items()},
-            "removed_projects": sorted(self.removed_projects, key=str.encode),
+            "groups": {pid: {k: v for k, v in p.items() if k != "id"} for pid, p in self.groups.items()},
+            "removed_groups": sorted(self.removed_groups, key=str.encode),
             "messaging": [
-                {"hosts": [a, b], "projects": self.messaging_projects(a, b)}
+                {"hosts": [a, b], "groups": self.messaging_groups(a, b)}
                 for i, a in enumerate(current)
                 for b in current[i + 1 :]
-                if self.messaging_projects(a, b)
+                if self.messaging_groups(a, b)
             ],
             "host_enc_keys": copy.deepcopy(self.enc_keys),
         }
@@ -1487,7 +1487,7 @@ def check_membership_log(file, data, report, context):
     list derives after it (`expect`). Any other is judged on its own
     ancestry (through prev_hash), as it stands and with every wait before it
     over: accepted (valid, or deferred on a pending record), or refused.
-    And `addresses`: the address an app gives each named project."""
+    And `addresses`: the address an app gives each named group."""
     keys = context["keys"]
     context["membership_log"] = data
     vectors = data["log"] + data["others"]
@@ -1672,7 +1672,7 @@ def check_membership_log(file, data, report, context):
 
     with report.case(file, "coverage") as case:
         codes = {verdict[1] for verdict in derived.values() if verdict[0] == "invalid"}
-        for code in ("bad_project", "project_removed", "not_a_host", "address_taken", "too_many_projects", "not_a_project"):
+        for code in ("bad_group", "group_removed", "not_a_host", "address_taken", "too_many_groups", "not_a_group"):
             case.check(code in codes, f"{code} derived")
         held = [label for label, verdict in derived.items() if verdict[0] == "hold"]
         case.check(bool(held), f"an unknown action holds the list ({', '.join(held)})")
@@ -1681,13 +1681,13 @@ def check_membership_log(file, data, report, context):
         accepted = [v["entry"]["body"] for v in vectors if derived.get(v["label"]) == ("valid",)]
         machines = {body["host"]["machine"]["kind"] for body in accepted if "machine" in body.get("host", {})}
         case.equal(sorted(machines), ["fingerprint", "secure_enclave", "tpm2"], "each kind of machine proof accepted")
-        case.check(any("projects" in body.get("scope", {}) for body in accepted), "a service scope with project ids accepted")
+        case.check(any("groups" in body.get("scope", {}) for body in accepted), "a service scope with group ids accepted")
 
     for index, c in enumerate(data["addresses"]):
         with report.case(file, f"address {index}") as case:
-            address = project_address(c["name"], c["taken"])
+            address = group_address(c["name"], c["taken"])
             case.equal(address, c["address"], f"{c['name'][:40]!r} beside {len(c['taken'])} taken: {address}")
-            case.check(project_address_ok(address), "an address by the rule")
+            case.check(group_address_ok(address), "an address by the rule")
             case.check(ascii_lower(address) not in {ascii_lower(t) for t in c["taken"]}, "not a taken one")
 
 
@@ -1695,19 +1695,19 @@ def check_membership_log(file, data, report, context):
 
 # The scope ops a service's entry waits for the device check with, and the
 # first verifier version that accepts an entry the check covers
-# (designs/projects.md §9).
+# (designs/groups.md §9).
 CHECKED_OPS = {"launch", "message", "notify"}
 CHECKED_SINCE = 3
 
 
 def required_version(body_json):
     """The device check's requirement for one unsigned entry body
-    (designs/projects.md §9), or Refused with the code a verifier gives a
+    (designs/groups.md §9), or Refused with the code a verifier gives a
     body of that shape: the text strict I-JSON within 16 KiB (malformed),
     then the body read as a received entry's (read_entry) beside a
     placeholder signature, and a placeholder kit_sig on a set_recovery_key
-    with kit current. {action, minimum_version} for a project_set, a
-    project_remove, and a service's add or set_roles whose scope holds
+    with kit current. {action, minimum_version} for a group_set, a
+    group_remove, and a service's add or set_roles whose scope holds
     launch, message or notify; None for every other entry."""
     body = vr_strict(body_json, VR_MAX_OBJECT_BYTES)
     wire = {"body": body, "sig": b64u_encode(bytes(64))}
@@ -1721,12 +1721,12 @@ def required_version(body_json):
         scope = None if entry["change"]["native"] else entry["change"]["scope"]
     else:
         scope = None
-    checked = action in ("project_set", "project_remove") or (scope is not None and bool(CHECKED_OPS & set(scope["ops"])))
+    checked = action in ("group_set", "group_remove") or (scope is not None and bool(CHECKED_OPS & set(scope["ops"])))
     return {"action": action, "minimum_version": CHECKED_SINCE} if checked else None
 
 
 def check_required_verifier(file, data, report, context):
-    """Every case's answer derived here from designs/projects.md §9 and the
+    """Every case's answer derived here from designs/groups.md §9 and the
     entry reader (required_version): the requirement, null for an entry that
     doesn't wait for the device check, or the refusal's code. A label
     starting with a capital letter is that entry of
@@ -1760,9 +1760,9 @@ def check_required_verifier(file, data, report, context):
                     if "reason" in got:
                         case.equal(verdicts.get(label), ("invalid", got["reason"]), "the signed entry's verdict there")
     with report.case(file, "coverage") as case:
-        case.equal(sorted(required), ["add", "project_remove", "project_set", "set_roles"], "each action the check covers required")
+        case.equal(sorted(required), ["add", "group_remove", "group_set", "set_roles"], "each action the check covers required")
         case.check(
-            {"malformed", "too_large", "unknown_field", "array_not_canonical", "wrong_alg", "bad_scope", "bad_project"} <= refused,
+            {"malformed", "too_large", "unknown_field", "array_not_canonical", "wrong_alg", "bad_scope", "bad_group"} <= refused,
             "the shapes a verifier refuses",
             f"got {sorted(refused)}",
         )
@@ -4308,16 +4308,16 @@ def key_need_ok(plain, body):
 def cred_request_ok(plain, body):
     """A cred_requested hint's sealed plaintext: the access request whose id
     the hint names, by designs/credentials.md's field table. (The two here
-    name a reference and a service, and no project: cred-requests-v1.json
+    name a reference and a service, and no group: cred-requests-v1.json
     holds every form.)"""
-    optional = {"session_id", "project_id", "repo"} & set(plain)
+    optional = {"session_id", "group_id", "repo"} & set(plain)
     return (
         set(plain) - optional == {"request_id", "ref", "why", "created_at", "expires_at"}
         and plain["request_id"] == body["request_id"]
         and re.fullmatch(r"[A-Z][A-Z0-9_]*|[a-z0-9][a-z0-9.-]*", plain["ref"]) is not None
         and service_text_ok(plain["why"])
         and re.fullmatch(SESSION_ID, plain.get("session_id", "ses-" + "a" * 12)) is not None
-        and "project_id" not in plain
+        and "group_id" not in plain
         and ("repo" not in plain or repo_key_ok(plain["repo"]))
         and plain["expires_at"] - plain["created_at"] == 86_400_000
     )
@@ -5250,22 +5250,22 @@ MAIL_BODY_KEYS = sorted(
     ]
 )
 # An envelope's body names its item too (designs/messages-and-tasks.md §4.1).
-MAIL_ITEM_KEYS = ["kind", "project_id"]
+MAIL_ITEM_KEYS = ["kind", "group_id"]
 MAX_PLAINTEXT_BYTES = 240 * 1024  # every plaintext between hosts
 MAX_MAIL_OBJECT_BYTES = 512 * 1024  # one mailbox call (owner choice 13)
 MAX_LIFETIME_MS = 24 * 3600 * 1000
 MAX_CREATED_AHEAD_MS = 60_000
 # The reasons a receiver's verdict names (II.4.2's checks,
-# designs/messages-and-tasks.md §4.1's project rule, and why a receipt is
-# only kept as data, designs/projects.md §6).
+# designs/messages-and-tasks.md §4.1's group rule, and why a receipt is
+# only kept as data, designs/groups.md §6).
 MAIL_REASONS = {
     "malformed", "wrong_kind", "pin_mismatch", "not_for_this_host", "recipient_generation_not_current",
     "enc_key_not_accepted", "unknown_sender", "removed_sender", "stale_sender_generation", "generation_ahead",
-    "messaging_off", "sender_left_the_project", "signed_at_head_wrong_hash", "not_the_recipient", "bad_signature", "bad_times",
+    "messaging_off", "sender_left_the_group", "signed_at_head_wrong_hash", "not_the_recipient", "bad_signature", "bad_times",
     "lifetime_too_long", "expired", "created_too_far_ahead", "sealed_hash_mismatch", "open_failed",
     "plaintext_null", "plaintext_too_large", "plaintext_malformed", "invalid_item",
     "does_not_answer_outbox_row",
-    "result not delivered: no project with messaging holds both hosts", "result not delivered: sender removed",
+    "result not delivered: no group with messaging holds both hosts", "result not delivered: sender removed",
 }
 UUID_V5 = r"[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
 MAIL_HOST_ID = r"[A-Za-z0-9._:-]{1,128}"
@@ -5341,7 +5341,7 @@ def mail_evidence(wire):
 
 def mail_well_formed(wire):
     """Check 1's strict reading of a mailbox object: exact fields in their
-    grammar (an envelope's `kind` and `project_id` too), a sealed part of
+    grammar (an envelope's `kind` and `group_id` too), a sealed part of
     the right shape, a body within 4,096 bytes."""
     try:
         if sorted(wire) != ["body", "ct", "enc", "sig"]:
@@ -5352,7 +5352,7 @@ def mail_well_formed(wire):
         envelope = body["type"] == "atem-envelope"
         if sorted(body) != sorted(MAIL_BODY_KEYS + (MAIL_ITEM_KEYS if envelope else [])):
             return False
-        if envelope and not (body["kind"] in ITEM_KINDS and is_uuid(body["project_id"], 4)):
+        if envelope and not (body["kind"] in ITEM_KINDS and is_uuid(body["group_id"], 4)):
             return False
         if body["v"] != 1 or type(body["v"]) is not int:
             return False
@@ -5438,7 +5438,7 @@ def item_request_ok(value, body):
     return "reply_to" not in value and work_task_valid({
         "task_id": body["id"], "workflow_id": value["workflow_id"],
         "target": dict(target, account_id=body["account_id"], atem_device_id=r["host_id"],
-                       host_trust_gen=r["host_trust_gen"], project_id=body["project_id"]),
+                       host_trust_gen=r["host_trust_gen"], group_id=body["group_id"]),
         "expires_at": body["expires_at"], "prompt": value["text"], "context": value["context"],
     })
 
@@ -5475,7 +5475,7 @@ def mail_verdict(wire, call, hosts, receiver_keys, generated, receiver, now, out
     `hosts` is the receiver's device list (a `DeviceList`): its hosts,
     current or removed, with the key of their newest add_host, the seq of
     each (host, generation)'s add_host, each entry's hash, and whether a
-    live project with messaging holds two hosts (designs/projects.md §6).
+    live group with messaging holds two hosts (designs/groups.md §6).
     `receiver_keys` maps each kid it accepts to its secret; `generated` is
     every kid it made at its generation."""
     body = wire.get("body")
@@ -5551,9 +5551,9 @@ def mail_verdict(wire, call, hosts, receiver_keys, generated, receiver, now, out
         return refused("stale_sender_generation")
     generation_ahead = sgen > newest
     # The sender may message this host at this list's head: an envelope under
-    # the project it names (designs/messages-and-tasks.md §4.1). A result of
+    # the group it names (designs/messages-and-tasks.md §4.1). A result of
     # one that may not is kept as data, not refused.
-    may_message = not removed and bool(hosts.messaging_projects(sid, receiver["host_id"]))
+    may_message = not removed and bool(hosts.messaging_groups(sid, receiver["host_id"]))
     if not ahead:
         if removed and (envelope or generation_ahead):
             return refused("removed_sender")
@@ -5585,10 +5585,10 @@ def mail_verdict(wire, call, hosts, receiver_keys, generated, receiver, now, out
     reason = mail_times(body, now)
     if reason:
         return authenticated(reason)
-    # The project the envelope names (designs/messages-and-tasks.md §4.1),
+    # The group the envelope names (designs/messages-and-tasks.md §4.1),
     # said to the sender by a receipt: so judged once the copy is its own.
     if envelope:
-        why = hosts.project_refusal(body["project_id"], sid, receiver["host_id"])
+        why = hosts.group_refusal(body["group_id"], sid, receiver["host_id"])
         if why:
             return authenticated(why)
     # 6. The open, the plaintext.
@@ -5608,7 +5608,7 @@ def mail_verdict(wire, call, hosts, receiver_keys, generated, receiver, now, out
         return authenticated("does_not_answer_outbox_row")
     if may_message:
         return {"verdict": "accepted", "sender": principal}, plain
-    detail = "sender removed" if removed else "no project with messaging holds both hosts"
+    detail = "sender removed" if removed else "no group with messaging holds both hosts"
     return {"verdict": "not_delivered", "sender": principal, "reason": f"result not delivered: {detail}"}, plain
 
 
@@ -5846,7 +5846,7 @@ def _text(v):
 def work_task_shape_ok(t):
     """A WorkTask as work_enqueue's reader takes its shape (host-work-v1
     §4): exactly its fields (attachments and a mark only when there is one),
-    each of its type, its target one session or a project. What makes it one
+    each of its type, its target one session or a group. What makes it one
     work_enqueue takes is work_task_valid's."""
     if not isinstance(t, dict):
         return False
@@ -8080,7 +8080,7 @@ def route_proof_body_ok(proof):
 
 
 def removed_route_verdict(bodies, proof, nonce, room, atem_id):
-    """A removed host's proof (designs/projects.md section 10), judged from
+    """A removed host's proof (designs/groups.md section 10), judged from
     the contract against the verifier's list `bodies` (never frozen here)
     and its own challenge: ("ok", host_id, host_trust_gen, removed_at_seq)
     or ("refused", code). The route proof's checks in R9.7b's order with
@@ -10275,7 +10275,7 @@ def ref_pattern_ok(v):
 
 
 def repo_key_ok(v):
-    """A repo key (designs/projects.md section 3), the one rule: exactly
+    """A repo key (designs/groups.md section 3), the one rule: exactly
     what the shared core makes of some Git remote. So `<host>/<path>` with a
     host and a path, no `A`-`Z`, the path with no outer `/` and no `.git`
     ending, no control (Cc) or format (Cf) character, no White_Space and
@@ -10293,8 +10293,8 @@ def repo_key_ok(v):
     )
 
 
-def project_key_ok(v):
-    """A project key as the host reports it: 1-1024 bytes, no control
+def workspace_repo_ok(v):
+    """A repo key as the host reports it: 1-1024 bytes, no control
     character."""
     return isinstance(v, str) and 1 <= len(v.encode()) <= MAX_ROOT_PATH_BYTES and not any(is_cc(c) for c in v)
 
@@ -10367,7 +10367,7 @@ def workspace_request_ok(text):
     if op == "host_launch":
         required = base | {"request_id", "profile_id", "profile_revision", "expires_at", "workspace"}
         return (
-            required <= keys <= required | {"auth", "model", "project_id"}
+            required <= keys <= required | {"auth", "model", "group_id"}
             and is_uuid(d["request_id"], 4)
             and isinstance(d["profile_id"], str) and re.fullmatch(OPAQUE_ID, d["profile_id"]) is not None
             and safe_int(d["profile_revision"], 1)
@@ -10375,13 +10375,13 @@ def workspace_request_ok(text):
             and workspace_spec_ok(d["workspace"])
             and ("auth" not in d or auth_mode_ok(d["auth"]))
             and ("model" not in d or model_name_ok(d["model"]))
-            and ("project_id" not in d or is_uuid(d["project_id"], 4))
+            and ("group_id" not in d or is_uuid(d["group_id"], 4))
         )
     if op == "workspace_list":
         return (
-            base <= keys <= base | {"root", "project"}
+            base <= keys <= base | {"root", "repo"}
             and ("root" not in d or ws_root_ok(d["root"]))
-            and ("project" not in d or project_key_ok(d["project"]))
+            and ("repo" not in d or workspace_repo_ok(d["repo"]))
         )
     if op == "workspace_browse":
         return keys == base | {"root", "path"} and ws_root_ok(d["root"]) and ws_request_path_ok(d["path"], True)
@@ -10422,7 +10422,7 @@ def workspace_info_ok(w):
     reading); a ref only on a created one, a branch only with a ref; at
     most 64 sessions sorted by id, each once; a reason whenever it
     failed."""
-    required = {"id", "root", "path", "kind", "project", "state", "sessions", "last_used", "dirty", "unpushed"}
+    required = {"id", "root", "path", "kind", "repo", "state", "sessions", "last_used", "dirty", "unpushed"}
     if not isinstance(w, dict) or not required <= set(w) <= required | {"ref", "branch", "reason"}:
         return False
     sessions = w["sessions"]
@@ -10436,7 +10436,7 @@ def workspace_info_ok(w):
         and ws_root_ok(w["root"])
         and ws_rel_path_ok(w["path"], False)
         and w["kind"] in ("existing", "created")
-        and project_key_ok(w["project"])
+        and workspace_repo_ok(w["repo"])
         and w["state"] in ("preparing", "ready", "failed", "deleted")
         and ("ref" not in w or git_ref_ok(w["ref"]) and w["kind"] == "created")
         and ("branch" not in w or ref_name_ok(w["branch"]) and "ref" in w)
@@ -10492,19 +10492,19 @@ def workspaces_result_ok(r):
 
 
 def browse_entry_ok(e):
-    """A subdirectory: exactly name, git, in_use, and project (exactly when
+    """A subdirectory: exactly name, git, in_use, and repo (exactly when
     it is a Git checkout) and workspace_id when known, never null; a name of
     1-255 bytes, no `/` or NUL, not starting with `.`."""
     required = {"name", "git", "in_use"}
-    if not isinstance(e, dict) or not required <= set(e) <= required | {"project", "workspace_id"}:
+    if not isinstance(e, dict) or not required <= set(e) <= required | {"repo", "workspace_id"}:
         return False
     name = e["name"]
     return (
         isinstance(name, str) and 1 <= len(name.encode()) <= 255
         and not name.startswith(".") and "/" not in name and not any(is_cc(c) for c in name)
         and type(e["git"]) is bool and type(e["in_use"]) is bool
-        and ("project" in e) == e["git"]
-        and ("project" not in e or project_key_ok(e["project"]))
+        and ("repo" in e) == e["git"]
+        and ("repo" not in e or workspace_repo_ok(e["repo"]))
         and ("workspace_id" not in e or ws_id_ok(e["workspace_id"]))
     )
 
@@ -10564,7 +10564,7 @@ def launch_result_ok(r):
 def workspace_answer(request, result):
     """Whether a result (its data) answers a workspace request: its `re` and
     host, then a `workspaces` result to a `workspace_list` (asked for a root
-    or a project, every workspace under that root or of that project), a
+    or a group, every workspace under that root or of that group), a
     `browse` result of the directory asked, a `workspace_deleted` of the
     request and workspace asked, a `launch` of the launch asked."""
     d = request["data"]
@@ -10573,7 +10573,7 @@ def workspace_answer(request, result):
     body, op = result["result"], d["op"]
     if op == "workspace_list" and body["kind"] == "workspaces":
         return all(
-            ("root" not in d or w["root"] == d["root"]) and ("project" not in d or w["project"] == d["project"])
+            ("root" not in d or w["root"] == d["root"]) and ("repo" not in d or w["repo"] == d["repo"])
             for w in body["workspaces"]
         )
     if op == "workspace_browse" and body["kind"] == "browse":
@@ -10619,7 +10619,7 @@ def check_host_work_workspaces(file, data, report):
                 and all(not c["valid"] for c in launches if isinstance(c["message"]["data"].get("workspace"), dict) and isinstance(c["message"]["data"]["workspace"].get("path"), str) and component in c["message"]["data"]["workspace"]["path"].split("/")),
                 f"a launch path with {what} refused",
             )
-        # A repo is a repo key by the one rule (designs/projects.md section
+        # A repo is a repo key by the one rule (designs/groups.md section
         # 3), within this wire's 1024 bytes: each shape here, read or
         # refused as that rule says.
         repos = {
@@ -11000,69 +11000,69 @@ def check_host_work_agent_options(file, data, report):
             case.equal(agent_options_answer(c["request"], c["result"]), c["answers"], f"{c['name']}: answers")
 
 
-# ------------------------------- host-work/requests-v1 (session projects)
+# ------------------------------- host-work/requests-v1 (session groups)
 
-# The two contract texts of a refused `host_launch` (designs/projects.md §4),
+# The two contract texts of a refused `host_launch` (designs/groups.md §4),
 # each `forbidden`.
-NAME_A_PROJECT = "the workspace is in several projects; name one"
-NOT_IN_THAT_PROJECT = "the workspace isn't in that project"
+NAME_A_GROUP = "the workspace is in several groups; name one"
+NOT_IN_THAT_GROUP = "the workspace isn't in that group"
 
 
 def check_host_work_launch_digests(file, data, report):
     """host-work/requests-v1's `host_launch` cases with a `digest`: the
     SHA-256 of the JCS of the request's data without v, op, id and
-    request_id (host-work-v1 §3), `project_id` in it when there is one."""
+    request_id (host-work-v1 §3), `group_id` in it when there is one."""
     with report.case(file, "launch digests") as case:
         launches = [c for c in data["cases"] if "digest" in c and c.get("message", {}).get("data", {}).get("op") == "host_launch"]
         for c in launches:
             asked = {k: v for k, v in c["message"]["data"].items() if k not in ("v", "op", "id", "request_id")}
             case.check(c["valid"], f"{c['name']}: a valid launch")
             case.equal(hashlib.sha256(jcs(asked).encode()).hexdigest(), c["digest"], f"{c['name']}: digest")
-        case.check(any("project_id" in c["message"]["data"] for c in launches), "a launch naming a project")
-        case.check(any("project_id" not in c["message"]["data"] for c in launches), "a launch naming none")
+        case.check(any("group_id" in c["message"]["data"] for c in launches), "a launch naming a group")
+        case.check(any("group_id" not in c["message"]["data"] for c in launches), "a launch naming none")
         case.equal(len({c["digest"] for c in launches}), len(launches), "every digest another")
 
 
-def check_session_projects(file, data, report):
-    """host-work/requests-v1's `session_projects` (designs/projects.md §4):
-    each case's matches, project and launch verdict derived from the
-    projects and the documents, whose digests are computed here."""
-    with report.case(file, "session projects") as case:
-        group = data["session_projects"]
+def check_session_groups(file, data, report):
+    """host-work/requests-v1's `session_groups` (designs/groups.md §4):
+    each case's matches, group and launch verdict derived from the
+    groups and the documents, whose digests are computed here."""
+    with report.case(file, "session groups") as case:
+        section = data["session_groups"]
         documents = {}
-        for text in group["documents"]:
+        for text in section["documents"]:
             document = json.loads(text, object_pairs_hook=_no_duplicates)
-            case.equal(sorted(document), ["project_id", "repos", "salt", "v"], "a document's fields")
+            case.equal(sorted(document), ["group_id", "repos", "salt", "v"], "a document's fields")
             labels = document["repos"]
             case.equal(labels, sorted(labels), "its repos sorted")
             case.equal(len({ascii_lower(label) for label in labels}), len(labels), "each repo once")
             documents[hashlib.sha256(text.encode()).hexdigest()] = document
 
-        def repos_of(project):
-            document = documents.get(project.get("repos_hash"))
-            return [ascii_lower(label) for label in document["repos"]] if document and document["project_id"] == project["id"] else []
+        def repos_of(group):
+            document = documents.get(group.get("repos_hash"))
+            return [ascii_lower(label) for label in document["repos"]] if document and document["group_id"] == group["id"] else []
 
         seen = set()
-        for c in group["cases"]:
-            matches = [p["id"] for p in group["projects"] if c["host_id"] in p["hosts"] and c["repo_key"] in repos_of(p)]
+        for c in section["cases"]:
+            matches = [p["id"] for p in section["groups"] if c["host_id"] in p["hosts"] and c["repo_key"] in repos_of(p)]
             named = c["named"]
             if len(matches) == 1:
-                project = matches[0]
+                group = matches[0]
             else:
-                project = named if named in matches else None
+                group = named if named in matches else None
             if named is not None and named not in matches:
-                launch = {"code": "forbidden", "detail": NOT_IN_THAT_PROJECT}
+                launch = {"code": "forbidden", "detail": NOT_IN_THAT_GROUP}
             elif named is None and len(matches) > 1:
-                launch = {"code": "forbidden", "detail": NAME_A_PROJECT}
+                launch = {"code": "forbidden", "detail": NAME_A_GROUP}
             else:
-                launch = {"project_id": project}
+                launch = {"group_id": group}
             case.equal(c["matches"], matches, f"{c['name']}: matches")
-            case.equal(c["project_id"], project, f"{c['name']}: the session's project")
+            case.equal(c["group_id"], group, f"{c['name']}: the session's group")
             case.equal(c["launch"], launch, f"{c['name']}: a launch")
             seen.add(launch.get("detail", "refused by none"))
-        case.equal(seen, {NAME_A_PROJECT, NOT_IN_THAT_PROJECT, "refused by none"}, "both refusals and a launch")
-        case.check(any(p.get("repos_hash") and p["repos_hash"] not in documents for p in group["projects"]), "a document not held")
-        case.check(any("repos_hash" not in p for p in group["projects"]), "a project without repos")
+        case.equal(seen, {NAME_A_GROUP, NOT_IN_THAT_GROUP, "refused by none"}, "both refusals and a launch")
+        case.check(any(p.get("repos_hash") and p["repos_hash"] not in documents for p in section["groups"]), "a document not held")
+        case.check(any("repos_hash" not in p for p in section["groups"]), "a group without repos")
 
 
 # ------------------------------------------------------ host-work/items-v1
@@ -11098,7 +11098,7 @@ ITEM_REASONS = {
     ),
     "cancelled": (
         "by sender", "by owner", "expired", "no decision",
-        "sender left the project", "messaging off", "sender removed", "not accepted",
+        "sender left the group", "messaging off", "sender removed", "not accepted",
     ),
 }
 # A Paused task's reasons while its turn is alive; with the others it is over.
@@ -11376,7 +11376,7 @@ def _repo_part(v):
 
 def item_address(text):
     """An address by §3's splitting rule: (why, None), or (None, parts):
-    `{"astation": True}` for the word in any case, else the project (1 to
+    `{"astation": True}` for the word in any case, else the group (1 to
     32 of [A-Za-z0-9-], never that word), then the host (the device list's
     id rule), then the repo (the parts left, joined again) and the session
     (the last part when it is a session id)."""
@@ -11384,10 +11384,10 @@ def item_address(text):
         return "too long", None
     if text.isascii() and text.lower() == "astation":
         return None, {"astation": True}
-    project, *rest = text.split("/")
-    if re.fullmatch(r"[A-Za-z0-9-]{1,32}", project) is None or project.lower() == "astation":
-        return "project", None
-    parts = {"project": project}
+    group, *rest = text.split("/")
+    if re.fullmatch(r"[A-Za-z0-9-]{1,32}", group) is None or group.lower() == "astation":
+        return "group", None
+    parts = {"group": group}
     if rest:
         host, *rest = rest
         if not _opaque_id(host):
@@ -11406,10 +11406,10 @@ def item_address(text):
 def item_target_why(value):
     """A channel request's `target` (§4.2): the host triple with exactly
     `session_id` and `process_gen` (one session named directly), or with
-    `project_id` and an optional `repo` and `session`."""
+    `group_id` and an optional `repo` and `session`."""
     triple = ["account_id", "atem_device_id", "host_trust_gen"]
     direct = isinstance(value, dict) and "session_id" in value
-    names = ["session_id", "process_gen"] if direct else ["project_id", "repo", "session"]
+    names = ["session_id", "process_gen"] if direct else ["group_id", "repo", "session"]
     why = _item_members(value, triple + names[: 2 if direct else 1], names[2 if direct else 1:])
     if why:
         return why
@@ -11425,7 +11425,7 @@ def item_target_why(value):
         return "host"
     rules = {
         "session_id": _session_id, "process_gen": lambda v: is_uuid(v, 4),
-        "project_id": lambda v: is_uuid(v, 4), "repo": _repo_part, "session": _session_id,
+        "group_id": lambda v: is_uuid(v, 4), "repo": _repo_part, "session": _session_id,
     }
     for key in names:
         if key in value and not rules[key](value[key]):
@@ -11465,7 +11465,7 @@ def item_request_why(message):
     None. Within a request's bound, one of the eight ops, the op's exact
     members (never null), v 1, a UUID v4 id, the host triple; a decision
     names its task and its `request_id` (UUID v4s), a list optionally one
-    project and its cursor `after`; a cancel, a query and an interrupt name
+    group and its cursor `after`; a cancel, a query and an interrupt name
     their item by a UUID v4 (`message_id` for a message's query, `task_id`
     for the others, a cancel's the id of a task or of a message); an
     interrupt's optional `rollback` is exactly `{task_id}`, a UUID v4 other
@@ -11479,7 +11479,7 @@ def item_request_why(message):
     if op in ("work_resume", "work_done"):
         why = _item_members(d, ["v", "op", "id", "host", "task_id", "request_id"])
     elif op == "activity_list":
-        why = _item_members(d, ["v", "op", "id", "host", "after"], ["project_id"])
+        why = _item_members(d, ["v", "op", "id", "host", "after"], ["group_id"])
     elif op in ("work_cancel", "work_query"):
         why = _item_members(d, ["v", "op", "id", "host", "task_id"])
     elif op == "message_publish":
@@ -11499,8 +11499,8 @@ def item_request_why(message):
     if not host_target_ok(d["host"]):
         return "host"
     if op == "activity_list":
-        if "project_id" in d and not is_uuid(d["project_id"], 4):
-            return "project_id"
+        if "group_id" in d and not is_uuid(d["group_id"], 4):
+            return "group_id"
         return None if safe_int(d["after"]) else "after"
     if op == "message_publish":
         return None if item_message_ok(d["message"], d["host"]) else "message"
@@ -11531,11 +11531,11 @@ def activity_entry_why(value):
     (`{astation: true}`, a message only, or `{host_id, sessions?}`: the
     agents reached, each once, at most 32 for a message and one for a task,
     left out while none was), `status`, `n`, `created_at`, `changed_at` and
-    an optional `project_id` and `reason`; no text, context or answer. A
+    an optional `group_id` and `reason`; no text, context or answer. A
     `host:` sender follows the host id rule. Any of the eight statuses:
     `n` 0 with Sent and Relayed, and with a Cancelled the host recorded
     itself."""
-    why = _item_members(value, ["seq", "id", "kind", "from", "to", "status", "n", "created_at", "changed_at"], ["project_id", "reason"])
+    why = _item_members(value, ["seq", "id", "kind", "from", "to", "status", "n", "created_at", "changed_at"], ["group_id", "reason"])
     if why:
         return why
     sender, to = value["from"], value["to"]
@@ -11561,8 +11561,8 @@ def activity_entry_why(value):
         return "id"
     if value["kind"] not in ITEM_KINDS:
         return "kind"
-    if "project_id" in value and not isinstance(value["project_id"], str):
-        return "project_id"
+    if "group_id" in value and not isinstance(value["group_id"], str):
+        return "group_id"
     for key in ("created_at", "changed_at"):
         if not safe_int(value[key]):
             return key
@@ -11570,8 +11570,8 @@ def activity_entry_why(value):
         return "seq"
     if not is_uuid(value["id"], 4):
         return "id"
-    if "project_id" in value and not is_uuid(value["project_id"], 4):
-        return "project_id"
+    if "group_id" in value and not is_uuid(value["group_id"], 4):
+        return "group_id"
     form, _, name = sender["sender"].partition(":")
     sender_ok = _host_id(name) if form == "host" else form in ("member", "service", "browser") and _opaque_id(name)
     if not sender_ok or ("session" in sender and not _session_id(sender["session"])):
@@ -11655,8 +11655,8 @@ def item_result_answers(request, result):
     for a `work_cancel`, a message's for a `message_publish` and a
     `message_query`, which alone may come with the message's content (§4.3); or a page that follows the
     cursor asked with: every entry after it, `next` never behind it and
-    ahead of it when `more`, and with a project asked for only that
-    project's entries."""
+    ahead of it when `more`, and with a group asked for only that
+    group's entries."""
     d, body = request["data"], result["result"]
     if result["re"] != d["id"] or result["host"] != d["host"]:
         return False
@@ -11676,7 +11676,7 @@ def item_result_answers(request, result):
         (not entries or entries[0]["seq"] > after)
         and body["next"] >= after
         and (not body["more"] or body["next"] > after)
-        and ("project_id" not in d or all(e.get("project_id") == d["project_id"] for e in entries))
+        and ("group_id" not in d or all(e.get("group_id") == d["group_id"] for e in entries))
     )
 
 
@@ -11785,7 +11785,7 @@ def check_items(file, data, report):
         for c in data["addresses"]:
             parts = {k: v for k, v in c.items() if k != "text"}
             case.equal(item_address(c["text"])[1], parts, f"{c['text'][:48]!r}: its parts")
-            back = "astation" if parts.get("astation") else "/".join(parts[k] for k in ("project", "host", "repo", "session") if k in parts)
+            back = "astation" if parts.get("astation") else "/".join(parts[k] for k in ("group", "host", "repo", "session") if k in parts)
             case.equal(back, c["text"], f"{c['text'][:48]!r}: formats back")
     group("targets", item_target_why, lambda c: c["target"])
     with report.case(file, "requests") as case:
@@ -11915,7 +11915,7 @@ def descriptor_read(text):
     """A descriptor's text as a client reads it: None when it is refused (not
     strict JSON: a duplicate key, a lone surrogate or an unsafe integer
     literal anywhere, checked first; a v1 field missing or broken, or a
-    project_id that is no lowercase UUID v4, null included), else its
+    group_id that is no lowercase UUID v4, null included), else its
     optional fields as read, a value the reader doesn't know read as
     absent."""
     try:
@@ -11953,8 +11953,8 @@ def descriptor_read(text):
         and isinstance(d["capabilities"], list)
         and all(isinstance(c, str) for c in d["capabilities"])
     )
-    if "project_id" in d:
-        ok = ok and isinstance(d["project_id"], str) and re.fullmatch(UUID_V4, d["project_id"]) is not None
+    if "group_id" in d:
+        ok = ok and isinstance(d["group_id"], str) and re.fullmatch(UUID_V4, d["group_id"]) is not None
     if not ok:
         return None
     models = d.get("models")
@@ -11963,7 +11963,7 @@ def descriptor_read(text):
         "models": models if distinct_strings(models, model_name_ok) and len(models) <= MAX_MODELS else [],
         "sign_in": "needed" if d.get("sign_in") == "needed" else None,
         "last_message": last_message_read(d.get("last_message")),
-        "project_id": d.get("project_id"),
+        "group_id": d.get("group_id"),
     }
 
 
@@ -11999,8 +11999,8 @@ def check_session_descriptors(file, data, report):
         case.check(any(c["set"]["last_message"] is None for c in absent), "null: absent")
         case.check(any("raw" in c and c["valid"] for c in cases), "a fraction at: absent")
         case.check(any(not c["valid"] for c in cases), "a broken v1 field refused")
-        case.check(any(c["valid"] and c["read"]["project_id"] for c in cases), "a project_id read")
-        case.check(any(not c["valid"] and "project_id" in c.get("set", {}) and c["set"]["project_id"] is None for c in cases), "a project_id null refused")
+        case.check(any(c["valid"] and c["read"]["group_id"] for c in cases), "a group_id read")
+        case.check(any(not c["valid"] and "group_id" in c.get("set", {}) and c["set"]["group_id"] is None for c in cases), "a group_id null refused")
         for what in ("\\ud800", '"preview":"Run","preview"', "9007199254740992"):
             case.check(any(not c["valid"] and what in c.get("raw", "") for c in cases), f"strict JSON first: {what} refused")
 
@@ -12392,7 +12392,7 @@ def check_held_model(base, on, tail):
 def hello_refusal_next_step(message):
     """What a client does after a host refused its hello with `message`, a
     session `error` as sent (session-v1 R9.11; R9.5 "A host paired during
-    the recovery", #234 item 2; designs/projects.md §8): read as a client's
+    the recovery", #234 item 2; designs/groups.md §8): read as a client's
     reader reads it (`op` `error`, `code` a string, the optional fields well
     typed, `entry_hash` 64 lowercase hex, `unknown_action` an object with a
     `seq` of 1 to 2^53 - 1 and a well-formed action name, its other members
@@ -12618,7 +12618,7 @@ def main(argv):
     check_host_work_agent_options(requests, requests_data, report)
     check_host_work_gates(requests, requests_data, report)
     check_host_work_launch_digests(requests, requests_data, report)
-    check_session_projects(requests, requests_data, report)
+    check_session_groups(requests, requests_data, report)
     items = "host-work/items-v1"
     check_items(items, load_strict(fixtures / f"{items}.json"), report)
     descriptors = "session/descriptors-v1"

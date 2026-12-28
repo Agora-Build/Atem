@@ -3,7 +3,7 @@
 //!
 //! - **An entry is its item's own row:** of `work` for an item this host has,
 //!   of `outbox_hosts` for one it sent, one for each host it went to. The
-//!   row's `seq` places it in the list, `project_id` is what a read is limited
+//!   row's `seq` places it in the list, `group_id` is what a read is limited
 //!   by, and `changed_ms` says when the entry last changed here. A row
 //!   without a `seq` is in no list: a message's agent, which is part of the
 //!   message's `to`; what only hands a session something to read
@@ -31,12 +31,12 @@ const LISTED: [&str; 2] = ["work", "outbox_hosts"];
 const FINISHED: &str = "(status IN ('completed','cancelled')
     OR (kind='message' AND status='consumed'))";
 
-/// One page: the entries after `?1`, of the project `?2` if any, one more
+/// One page: the entries after `?1`, of the group `?2` if any, one more
 /// than a page holds; the row of `work` or, with a host, of `outbox_hosts`.
 const PAGE: &str = "SELECT seq,id,NULL,changed_ms FROM work
-        WHERE seq>?1 AND (?2 IS NULL OR project_id=?2)
+        WHERE seq>?1 AND (?2 IS NULL OR group_id=?2)
     UNION ALL SELECT seq,id,host,changed_ms FROM outbox_hosts
-        WHERE seq>?1 AND (?2 IS NULL OR project_id=?2)
+        WHERE seq>?1 AND (?2 IS NULL OR group_id=?2)
     ORDER BY 1 LIMIT ?3";
 
 const LAST: &str = "SELECT seq FROM activity_seq";
@@ -110,18 +110,18 @@ impl Store {
         Ok(self.db.prepare_cached(LAST)?.query_row([], |r| r.get(0))?)
     }
 
-    /// The page of the list after `after` ([`Activity`]), of the project
-    /// `project_id` when one is named; `me` is this host's id. An entry that
+    /// The page of the list after `after` ([`Activity`]), of the group
+    /// `group_id` when one is named; `me` is this host's id. An entry that
     /// can't be made (its record doesn't read: damage) is left out, and
     /// `next` is past it.
-    pub fn activity(&self, me: &str, project_id: Option<&str>, after: u64) -> Result<Activity> {
+    pub fn activity(&self, me: &str, group_id: Option<&str>, after: u64) -> Result<Activity> {
         type Row = (u64, String, Option<String>, u64);
         let limit = MAX_ACTIVITY_ENTRIES + 1;
         let read = |r: &rusqlite::Row| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?));
         let mut rows: Vec<Row> = self
             .db
             .prepare_cached(PAGE)?
-            .query_map(params![after, project_id, limit], read)?
+            .query_map(params![after, group_id, limit], read)?
             .collect::<rusqlite::Result<_>>()?;
         let more = rows.len() == limit;
         rows.truncate(MAX_ACTIVITY_ENTRIES);
@@ -152,7 +152,7 @@ impl Store {
                 seq,
                 id,
                 r.state.kind,
-                r.project_id.as_deref(),
+                r.group_id.as_deref(),
                 EntryFrom {
                     sender: wire_sender(&r.principal, me),
                     session: r.from_session.clone(),
@@ -203,7 +203,7 @@ impl Store {
                 seq,
                 id,
                 state.kind,
-                row.sent.entry_project(),
+                row.sent.entry_group(),
                 EntryFrom {
                     sender: host_principal(me),
                     session: row.sent.sender_session().map(str::to_owned),

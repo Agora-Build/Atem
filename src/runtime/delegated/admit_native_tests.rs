@@ -484,7 +484,7 @@ fn an_a_task_past_its_deadline_is_a_closed_expired_record() {
 
 /// designs/messages-and-tasks.md §6: a target session the host doesn't have,
 /// of another process generation, or no longer running keeps the task
-/// Delivered, `no agent running`, as a channel's. One whose project is still
+/// Delivered, `no agent running`, as a channel's. One whose group is still
 /// being read waits in the inbox (no record, no failure counted) and is
 /// admitted once it is known.
 #[test]
@@ -521,7 +521,7 @@ fn an_ended_target_session_leaves_the_task_delivered() {
             assert_eq!(said(&rig, task), "delivered (no agent running)");
         }
         rig.sessions.get_mut(&rig.sid).unwrap().state = SessionState::Running;
-        // Its project still being read: the row waits.
+        // Its group still being read: the row waits.
         let sid = rig.sid.to_string();
         let key = rig.bridge.repos.key_of(&sid).map(String::from);
         rig.bridge.repos.forget(&sid);
@@ -1517,7 +1517,7 @@ fn an_interrupt_is_one_across_transports() {
 /// Review M1: a fault while the stop is decided is no verdict. A
 /// store write that fails (its intent can't be stored): the row stays, a failing row counted (settled only after 8 tries and a
 /// minute), nothing written and no Esc. The task's session whose launch
-/// project isn't read yet (as after a restart; final review M3): the row
+/// group isn't read yet (as after a restart; final review M3): the row
 /// waits uncounted, as a task's does at step 4, so it is never settled for
 /// it (which would lose the stop's Esc too). Once each clears, the stop and
 /// its rollback go.
@@ -1565,7 +1565,7 @@ fn an_a_fault_in_a_stop_with_rollback_waits_and_is_tried_again() {
         an_admit(&mut rig);
         waits(&rig, &row, &rb, &[2]);
         db(&rig, "DROP TRIGGER an_no_intent");
-        // The session's launch project not read yet: uncounted, past a
+        // The session's launch group not read yet: uncounted, past a
         // minute too.
         let sid = rig.sid.to_string();
         let key = rig.bridge.repos.key_of(&sid).map(String::from);

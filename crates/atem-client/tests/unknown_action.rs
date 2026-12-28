@@ -1,4 +1,4 @@
-//! The hold at an unknown action (designs/projects.md §8) through a
+//! The hold at an unknown action (designs/groups.md §8) through a
 //! carriage and a chain read, the way a host and an app drive the
 //! verifier. The entry's own conditions, one by one, are the vectors'
 //! (`r9-vectors-membership-log`, the `U*` labels); this file is what
@@ -121,7 +121,7 @@ impl Log {
         });
     }
 
-    /// An entry of the action `project_archive`, which no verifier knows,
+    /// An entry of the action `group_archive`, which no verifier knows,
     /// drafted on `on`'s head: a known entry's body with the action
     /// replaced and a field no rule names, signed by `dev-mac`.
     fn unknown_on(&self, on: &Membership) -> SignedObject {
@@ -130,7 +130,7 @@ impl Log {
 
     fn unknown_by(&self, on: &Membership, signer: &str, keys: &SoftwareKeys) -> SignedObject {
         let mut body = on.draft(signer, T0 + 2, &self.add_host("host-z"));
-        body["action"] = "project_archive".into();
+        body["action"] = "group_archive".into();
         body["until"] = json!({"at": 1});
         SignedObject::sign(keys, &auth(), body).unwrap()
     }
@@ -139,7 +139,7 @@ impl Log {
 fn archive(seq: u64) -> UnknownAction {
     UnknownAction {
         seq,
-        action: "project_archive".into(),
+        action: "group_archive".into(),
     }
 }
 
@@ -243,7 +243,7 @@ fn an_unknown_action_that_does_not_hold_refuses_the_whole_carriage() {
         "a signature that doesn't verify under the signer's key",
     );
     let mut elsewhere = second.draft("dev-mac", T0 + 2, &log.add_host("host-z"));
-    elsewhere["action"] = "project_archive".into();
+    elsewhere["action"] = "group_archive".into();
     elsewhere["prev_hash"] = "ab".repeat(32).into();
     refused(
         SignedObject::sign(&log.mac, &auth(), elsewhere).unwrap(),
@@ -265,7 +265,7 @@ fn nothing_holds_behind_an_entry_that_stops_the_carriage() {
         },
     );
     let mut body = log.m.draft("dev-mac", T0 + 2, &log.add_host("host-z"));
-    body["action"] = "project_archive".into();
+    body["action"] = "group_archive".into();
     body["seq"] = json!(3);
     let unknown = SignedObject::sign(&log.mac, &auth(), body).unwrap();
     let eval = log
@@ -377,10 +377,10 @@ fn the_verifier_is_version_3_with_fourteen_actions() {
             "add",
             "add_host",
             "genesis",
+            "group_remove",
+            "group_set",
             "host_enc_key",
             "k_backup",
-            "project_remove",
-            "project_set",
             "recovery_add",
             "recovery_approve",
             "recovery_veto",
@@ -391,15 +391,15 @@ fn the_verifier_is_version_3_with_fourteen_actions() {
         ]
     );
     assert_eq!(ours.actions(), known_actions());
-    for name in ["a", "project_archive", "x9_", &"a".repeat(32)] {
+    for name in ["a", "group_archive", "x9_", &"a".repeat(32)] {
         assert!(action_name_ok(name), "{name}");
     }
     for name in [
         "",
         "9a",
         "_a",
-        "Project",
-        "project-archive",
+        "Group",
+        "group-archive",
         "a b",
         &"a".repeat(33),
     ] {
@@ -414,22 +414,22 @@ fn the_verifier_is_version_3_with_fourteen_actions() {
 fn the_unknown_action_reads_from_its_refusal() {
     let read = |value: Value| UnknownAction::from_json(&value);
     assert_eq!(
-        read(json!({"seq": 9, "action": "project_archive"})),
+        read(json!({"seq": 9, "action": "group_archive"})),
         Some(archive(9))
     );
     assert_eq!(
-        read(json!({"seq": 9, "action": "project_archive", "more": [1]})),
+        read(json!({"seq": 9, "action": "group_archive", "more": [1]})),
         Some(archive(9)),
         "a member a later host adds is ignored"
     );
     for bad in [
-        json!({"seq": 0, "action": "project_archive"}),
-        json!({"seq": 9_007_199_254_740_992u64, "action": "project_archive"}),
-        json!({"seq": "9", "action": "project_archive"}),
-        json!({"seq": 9, "action": "Project"}),
+        json!({"seq": 0, "action": "group_archive"}),
+        json!({"seq": 9_007_199_254_740_992u64, "action": "group_archive"}),
+        json!({"seq": "9", "action": "group_archive"}),
+        json!({"seq": 9, "action": "Group"}),
         json!({"seq": 9}),
-        json!({"action": "project_archive"}),
-        json!("project_archive"),
+        json!({"action": "group_archive"}),
+        json!("group_archive"),
     ] {
         assert_eq!(read(bad.clone()), None, "{bad}");
     }

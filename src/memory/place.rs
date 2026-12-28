@@ -1,13 +1,13 @@
 //! Where a memory, skill or vault command runs: this host, the checkout it
-//! is in and this host's projects, with the scopes that apply there and the
+//! is in and this host's groups, with the scopes that apply there and the
 //! scope an option names (designs/memory-and-vault-scopes.md "What a host
-//! applies", "Adding"). Which project a session or a folder is in is
-//! `runtime::session_project`'s to say.
+//! applies", "Adding"). Which group a session or a folder is in is
+//! `runtime::session_group`'s to say.
 use std::path::Path;
 
 use anyhow::{Result, anyhow, bail};
 use atem_client::membership::Membership;
-use atem_client::session_project::ProjectRepos;
+use atem_client::session_group::GroupRepos;
 
 use crate::cli::ScopeArgs;
 use crate::memory::adapters::Ctx;
@@ -18,13 +18,13 @@ use crate::memory::repo_names::labels_here;
 use crate::paths::CredPaths;
 use crate::profile::Sources;
 use crate::runtime::client::RuntimeClient;
-use crate::runtime::project_documents::kept_documents;
-use crate::runtime::session_project::{Caller, Projects};
-use crate::session_protocol::membership::{committed_head, host_projects};
+use crate::runtime::group_documents::kept_documents;
+use crate::runtime::session_group::{Caller, Groups};
+use crate::session_protocol::membership::{committed_head, host_groups};
 
-/// `--scope project` on a host in no project.
-pub const NO_PROJECT: &str =
-    "This host isn't in a project. Add it in Astation › Settings › Projects, or use --scope host.";
+/// `--scope group` on a host in no group.
+pub const NO_GROUP: &str =
+    "This host isn't in a group. Add it to one in Astation › Agents, or use --scope host.";
 
 /// `--scope repo` in a folder with no Git remote.
 pub const NO_REMOTE: &str = "This folder has no Git remote, so it has no repo scope. Use another --scope, or name a repo with --repo <remote>.";
@@ -32,10 +32,10 @@ pub const NO_REMOTE: &str = "This folder has no Git remote, so it has no repo sc
 /// Where a command runs, on this host's committed device list.
 pub struct Here {
     pub ctx: Ctx,
-    /// None while no list is pinned: no project then.
+    /// None while no list is pinned: no group then.
     list: Option<Membership>,
-    /// The repos of this host's projects, as far as the runtime has read them.
-    documents: ProjectRepos,
+    /// The repos of this host's groups, as far as the runtime has read them.
+    documents: GroupRepos,
 }
 
 impl Here {
@@ -77,9 +77,9 @@ impl Here {
                 home,
                 repo,
                 labels: labels.unwrap_or_default(),
-                projects: list
+                groups: list
                     .as_ref()
-                    .map(|list| host_projects(list, &atem_id))
+                    .map(|list| host_groups(list, &atem_id))
                     .unwrap_or_default(),
                 applied: Vec::new(),
                 atem_id,
@@ -101,8 +101,8 @@ impl Here {
         )
     }
 
-    fn projects(&self) -> Projects<'_> {
-        Projects {
+    fn groups(&self) -> Groups<'_> {
+        Groups {
             list: self.list.as_ref(),
             repos: &self.documents,
             host_id: &self.ctx.atem_id,
@@ -116,7 +116,7 @@ impl Here {
     }
 
     /// The scopes that apply here, the closest first: the repo and the
-    /// projects that hold it in a checkout inside the host's `folders`, then
+    /// groups that hold it in a checkout inside the host's `folders`, then
     /// the host and `global`.
     fn applied(&self, profile: &Path) -> Vec<Scope> {
         let key = self.repo_key();
@@ -127,44 +127,44 @@ impl Here {
             && folders.hold(&repo.root)
         {
             applied.push(Scope::Repo(key.into()));
-            let projects = self.projects().matching(key);
-            applied.extend(projects.iter().map(|p| Scope::Project(p.id.clone())));
+            let groups = self.groups().matching(key);
+            applied.extend(groups.iter().map(|p| Scope::Group(p.id.clone())));
         }
         applied.extend([Scope::Host(self.ctx.atem_id.clone()), Scope::Global]);
         applied
     }
 
-    /// The project this command is in ([`Here::project_of`] its session, as
+    /// The group this command is in ([`Here::group_of`] its session, as
     /// the runtime says). A runtime that can't be asked is an error, never
     /// "in no session".
-    async fn project(&self) -> Result<Option<String>> {
-        if self.ctx.projects.is_empty() {
+    async fn group(&self) -> Result<Option<String>> {
+        if self.ctx.groups.is_empty() {
             return Ok(None);
         }
         // An agent's command never replaces the runtime it runs in.
         let mut runtime = RuntimeClient::reconnect().await?;
-        self.project_of(crate::runtime::commands::caller(&mut runtime).await?)
+        self.group_of(crate::runtime::commands::caller(&mut runtime).await?)
     }
 
-    /// The project of the session `caller` is in, else this folder's; or why
+    /// The group of the session `caller` is in, else this folder's; or why
     /// it can't be told yet.
-    fn project_of(&self, caller: Caller) -> Result<Option<String>> {
+    fn group_of(&self, caller: Caller) -> Result<Option<String>> {
         let place = match (caller.untold, caller.place) {
             (Some(why), _) => Err(why),
             (None, Some(place)) => Ok(place),
-            (None, None) => self.projects().place(self.repo_key(), None),
+            (None, None) => self.groups().place(self.repo_key(), None),
         };
-        Ok(place.map_err(|why| anyhow!(why))?.project)
+        Ok(place.map_err(|why| anyhow!(why))?.group)
     }
 
-    /// Where what is added goes when no scope is named: the project, else
+    /// Where what is added goes when no scope is named: the group, else
     /// this host.
     pub async fn default_scope(&self) -> Result<Scope> {
-        Ok(self.project_or_host(self.project().await?))
+        Ok(self.group_or_host(self.group().await?))
     }
 
-    fn project_or_host(&self, project: Option<String>) -> Scope {
-        project.map_or_else(|| Scope::Host(self.ctx.atem_id.clone()), Scope::Project)
+    fn group_or_host(&self, group: Option<String>) -> Scope {
+        group.map_or_else(|| Scope::Host(self.ctx.atem_id.clone()), Scope::Group)
     }
 
     /// The scope `told` names, else [`Here::default_scope`].
@@ -174,12 +174,12 @@ impl Here {
                 .map(Scope::Repo)
                 .ok_or_else(|| anyhow!("--repo {remote:?} isn't a Git remote"));
         }
-        if let Some(address) = &told.project {
+        if let Some(address) = &told.group {
             return self
-                .projects()
+                .groups()
                 .named(address)
-                .map(|project| Scope::Project(project.id.clone()))
-                .ok_or_else(|| anyhow!("This host is in no project {address}."));
+                .map(|group| Scope::Group(group.id.clone()))
+                .ok_or_else(|| anyhow!("This host is in no group {address}."));
         }
         match told.scope.as_deref() {
             None => self.default_scope().await,
@@ -189,14 +189,14 @@ impl Here {
                 "" => bail!(NO_REMOTE),
                 key => Ok(Scope::Repo(key.into())),
             },
-            Some("project") if self.ctx.projects.is_empty() => bail!(NO_PROJECT),
-            Some("project") => match self.project().await? {
-                Some(id) => Ok(Scope::Project(id)),
+            Some("group") if self.ctx.groups.is_empty() => bail!(NO_GROUP),
+            Some("group") => match self.group().await? {
+                Some(id) => Ok(Scope::Group(id)),
                 None => {
                     let addresses: Vec<&str> =
-                        self.ctx.projects.values().map(String::as_str).collect();
+                        self.ctx.groups.values().map(String::as_str).collect();
                     bail!(
-                        "No single project matches here. Pick one with --project: {}.",
+                        "No single group matches here. Pick one with --group: {}.",
                         addresses.join(", ")
                     )
                 }
@@ -206,13 +206,13 @@ impl Here {
     }
 
     /// The scopes of what Claude saved by itself in this checkout: its repo,
-    /// and its own project, else this host, whatever session asks.
+    /// and its own group, else this host, whatever session asks.
     pub fn note_scopes(&self) -> NoteScopes {
         let repo = Some(self.repo_key()).filter(|key| !key.is_empty());
-        let place = self.projects().place(self.repo_key(), None);
+        let place = self.groups().place(self.repo_key(), None);
         NoteScopes {
             repo: repo.map(|key| Scope::Repo(key.into())),
-            default: place.map(|place| self.project_or_host(place.project)),
+            default: place.map(|place| self.group_or_host(place.group)),
         }
     }
 }
@@ -222,9 +222,9 @@ pub(crate) mod tests {
     use super::*;
     use crate::memory::crypto::write_private;
     use crate::memory::fake_astation::commit_list;
-    use crate::runtime::session_project::Place;
-    use crate::session_protocol::membership::r9log::{TestLog, project_id, secret};
-    use atem_client::project_repos::ReposDocument;
+    use crate::runtime::session_group::Place;
+    use crate::session_protocol::membership::r9log::{TestLog, group_id, secret};
+    use atem_client::group_repos::ReposDocument;
 
     pub const ATEM: &str = "github.com/agora-build/atem";
     const STATION: &str = "github.com/agora-build/station";
@@ -267,15 +267,15 @@ pub(crate) mod tests {
             commit_list(&self.sources().paths.cred, &self.log.log, &self.id);
         }
 
-        /// A project at `address` on `host` that holds `repos`, its document
+        /// A group at `address` on `host` that holds `repos`, its document
         /// kept here when `read`. Its id.
-        pub fn project(&mut self, address: &str, host: &str, repos: &[&str], read: bool) -> String {
-            let document = ReposDocument::build(&project_id(address), repos).unwrap();
+        pub fn group(&mut self, address: &str, host: &str, repos: &[&str], read: bool) -> String {
+            let document = ReposDocument::build(&group_id(address), repos).unwrap();
             let hash = document.repos_hash();
-            let id = (self.log).set_project_repos(address, &[host], false, Some(hash));
+            let id = (self.log).set_group_repos(address, &[host], false, Some(hash));
             if read {
                 let kept = crate::runtime::state_dir(self.dir.path())
-                    .join(crate::runtime::project_documents::DIR)
+                    .join(crate::runtime::group_documents::DIR)
                     .join(hash.to_hex());
                 write_private(&kept, document.bytes()).unwrap();
             }
@@ -315,35 +315,35 @@ pub(crate) mod tests {
         assert!(git.unwrap().success(), "git {args:?}");
     }
 
-    fn told(scope: Option<&str>, repo: Option<&str>, project: Option<&str>) -> ScopeArgs {
+    fn told(scope: Option<&str>, repo: Option<&str>, group: Option<&str>) -> ScopeArgs {
         ScopeArgs {
             scope: scope.map(str::to_string),
             repo: repo.map(str::to_string),
-            project: project.map(str::to_string),
+            group: group.map(str::to_string),
         }
     }
 
-    /// A repo shows as a document of this host's projects spells it, when
+    /// A repo shows as a document of this host's groups spells it, when
     /// nothing recorded here spells it better.
     #[test]
-    fn a_repo_shows_as_a_projects_document_spells_it() {
+    fn a_repo_shows_as_a_groups_document_spells_it() {
         let mut host = Host::new();
         let mine = host.id.clone();
         let (station, core) = ("github.com/Agora-Build/Astation", "github.com/Acme/core");
-        host.project("ours", &mine, &[ATEM, station], true);
-        host.project(
+        host.group("ours", &mine, &[ATEM, station], true);
+        host.group(
             "ops",
             &mine,
             &["github.com/Agora-Build/astation", core],
             true,
         );
-        host.project("there", "dev-2", &["github.com/Else/Where"], true);
+        host.group("there", "dev-2", &["github.com/Else/Where"], true);
         let labels = host.at(host.dir.path()).ctx.labels;
         let shown = [core, station, ATEM].map(|l| (l.to_ascii_lowercase(), l.to_string()));
         assert_eq!(labels, shown.into());
     }
 
-    /// The repo's scope and every project of this host that holds it apply
+    /// The repo's scope and every group of this host that holds it apply
     /// in its checkout inside the host's `folders`; elsewhere only this
     /// host's and `global`.
     #[test]
@@ -355,18 +355,18 @@ pub(crate) mod tests {
         let in_repo = [&[repo.clone()][..], &last].concat();
         assert_eq!(host.at(&inside).ctx.applied, in_repo);
         let mine = host.id.clone();
-        let a = host.project("atem", &mine, &[ATEM, STATION], true);
-        let b = host.project("ops", &mine, &[ATEM], true);
-        host.project("web", &mine, &[STATION], true);
-        host.project("there", "dev-2", &[ATEM], true);
-        host.project("unread", &mine, &[ATEM], false);
+        let a = host.group("atem", &mine, &[ATEM, STATION], true);
+        let b = host.group("ops", &mine, &[ATEM], true);
+        host.group("web", &mine, &[STATION], true);
+        host.group("there", "dev-2", &[ATEM], true);
+        host.group("unread", &mine, &[ATEM], false);
         let applied = host.at(&inside).ctx.applied;
         assert_eq!((&applied[0], &applied[3..]), (&repo, &last[..]));
-        let mut projects = [a, b].map(Scope::Project);
-        projects.sort();
+        let mut groups = [a, b].map(Scope::Group);
+        groups.sort();
         let mut found = applied[1..3].to_vec();
         found.sort();
-        assert_eq!(found, projects);
+        assert_eq!(found, groups);
 
         let outside = host.checkout("elsewhere/atem", ATEM);
         assert_eq!(host.at(&outside).ctx.applied, last);
@@ -409,68 +409,68 @@ pub(crate) mod tests {
         assert!(applies(&link(&atem, host.dir.path().join("in"))), "led in");
     }
 
-    /// In a session it is the session's project, else the one project that
+    /// In a session it is the session's group, else the one group that
     /// holds the folder's repo; an error while that can't be told. What
     /// Claude saved in the folder goes to the folder's, in a session too.
     #[test]
-    fn the_project_it_runs_in() {
+    fn the_group_it_runs_in() {
         let mut host = Host::new();
         let mine = host.id.clone();
-        let atem = host.project("atem", &mine, &[ATEM], true);
-        let station = host.project("station", &mine, &[STATION], true);
+        let atem = host.group("atem", &mine, &[ATEM], true);
+        let station = host.group("station", &mine, &[STATION], true);
         let checkout = host.checkout("work/atem", ATEM);
         let here = host.at(&checkout);
-        let folder = |here: &Here| here.project_of(Caller::default());
+        let folder = |here: &Here| here.group_of(Caller::default());
         assert_eq!(folder(&here).unwrap(), Some(atem.clone()));
         let home = host.at(host.dir.path());
         assert_eq!(folder(&home).unwrap(), None);
         let notes = here.note_scopes();
         assert_eq!(notes.repo, Some(Scope::Repo(ATEM.into())));
-        assert_eq!(notes.default, Ok(Scope::Project(atem)));
+        assert_eq!(notes.default, Ok(Scope::Group(atem)));
         let notes = home.note_scopes();
         assert_eq!((notes.repo, notes.default), (None, Ok(host.own())));
 
-        let session = |project: Option<&String>| Place {
-            project: project.cloned(),
+        let session = |group: Option<&String>| Place {
+            group: group.cloned(),
             ..Place::default()
         };
-        let of = |place| here.project_of(Caller::in_session("s1", place));
+        let of = |place| here.group_of(Caller::in_session("s1", place));
         assert_eq!(of(Ok(session(Some(&station)))).unwrap(), Some(station));
         assert_eq!(of(Ok(session(None))).unwrap(), None);
         let error = of(Err("why".into())).unwrap_err();
         assert_eq!(error.to_string(), "why");
 
-        // Two projects hold it: no single one. A third can't be read yet.
-        host.project("ops", &mine, &[ATEM], true);
+        // Two groups hold it: no single one. A third can't be read yet.
+        host.group("ops", &mine, &[ATEM], true);
         let several = host.at(&checkout);
         assert_eq!(folder(&several).unwrap(), None);
         assert_eq!(several.note_scopes().default, Ok(host.own()));
         let other = host.checkout("work/other", "github.com/agora-build/other");
-        host.project("unread", &mine, &["github.com/agora-build/other"], false);
+        host.group("unread", &mine, &["github.com/agora-build/other"], false);
         let untold = host.at(&other);
         let error = folder(&untold).unwrap_err().to_string();
-        assert!(error.contains("project unread aren't read"), "{error}");
+        assert!(error.contains("group unread aren't read"), "{error}");
         assert_eq!(untold.note_scopes().default, Err(error));
     }
 
     /// The scopes the options name, and the three refusals
     /// (memory-and-vault-scopes.md "Adding"); with none named on a host in
-    /// no project, this host's.
+    /// no group, this host's.
     #[tokio::test]
     async fn the_scope_an_option_names() {
         let mut host = Host::new();
         let checkout = host.checkout("work/atem", ATEM);
         let (here, home) = (host.at(&checkout), host.at(host.dir.path()));
         let refused = async |here: &Here, told| here.scope(&told).await.unwrap_err().to_string();
-        let project = || told(Some("project"), None, None);
-        assert_eq!(refused(&here, project()).await, NO_PROJECT);
+        let group = || told(Some("group"), None, None);
+        assert_eq!(refused(&here, group()).await, NO_GROUP);
         let repo = || told(Some("repo"), None, None);
         assert_eq!(refused(&home, repo()).await, NO_REMOTE);
         assert_eq!(here.default_scope().await.unwrap(), host.own());
 
         let mine = host.id.clone();
-        let atem = host.project("atem", &mine, &[ATEM], true);
-        host.project("there", "dev-2", &[STATION], true);
+        let atem = host.group("atem", &mine, &[ATEM], true);
+        host.group("there", "dev-2", &[STATION], true);
         let here = host.at(&checkout);
         for (told, want) in [
             (repo(), Scope::Repo(ATEM.into())),
@@ -481,13 +481,13 @@ pub(crate) mod tests {
                 Scope::Repo(STATION.into()),
             ),
             (told(None, Some(STATION), None), Scope::Repo(STATION.into())),
-            (told(None, None, Some("atem")), Scope::Project(atem)),
+            (told(None, None, Some("atem")), Scope::Group(atem)),
         ] {
             assert_eq!(here.scope(&told).await.unwrap(), want, "{told:?}");
         }
         for address in ["there", "nowhere"] {
             let error = refused(&here, told(None, None, Some(address))).await;
-            assert_eq!(error, format!("This host is in no project {address}."));
+            assert_eq!(error, format!("This host is in no group {address}."));
         }
         let error = refused(&here, told(None, Some("not a remote"), None)).await;
         assert_eq!(error, "--repo \"not a remote\" isn't a Git remote");

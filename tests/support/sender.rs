@@ -20,7 +20,7 @@
 //! runtime's envelopes ([`SenderHost::open_envelope`]) and sends receipts
 //! back ([`SenderHost::result_of`]).
 
-use super::r9log::{TestLog, project_id, secret};
+use super::r9log::{TestLog, group_id, secret};
 use super::station::FakeStation;
 use atem_client::encoding::{Hash32, b64u_decode};
 use atem_client::host_mail::mailbox::{MailboxPut, MailboxToHost, PutRefusal};
@@ -36,8 +36,8 @@ use atem_client::session::items::{Kind, Reason, Receipt, Status};
 use atem_client::{Alg, KeyId, KeyProvider, PublicKey, SignedObject, SoftwareKeys};
 use std::path::Path;
 
-/// The project (its label, [`project_id`]) this host sends under.
-pub const PROJECT: &str = "hm";
+/// The group (its label, [`group_id`]) this host sends under.
+pub const GROUP: &str = "hm";
 
 /// How long an object lives (its `expires_at` after now).
 const LIFE_MS: u64 = 60 * 60 * 1000;
@@ -216,7 +216,7 @@ impl SenderHost {
     }
 
     /// A task of this host's saying `text` for the one agent of
-    /// [`PROJECT`] on the host it goes to: fresh ids, made a second ago,
+    /// [`GROUP`] on the host it goes to: fresh ids, made a second ago,
     /// alive an hour.
     pub fn task(&self, text: &str) -> Item {
         let now = now_ms();
@@ -299,12 +299,12 @@ impl SenderHost {
     }
 
     /// An envelope's body fields: [`SenderHost::fields`] of a task sent
-    /// under [`PROJECT`].
+    /// under [`GROUP`].
     fn envelope(&self, to: &Receiver, signed_at: Head) -> MailFields {
         MailFields {
             item: Some(MailItem {
                 kind: Kind::Task,
-                project_id: project_id(PROJECT),
+                group_id: group_id(GROUP),
             }),
             ..self.fields(to, signed_at)
         }

@@ -500,16 +500,16 @@ impl HostBridge {
 
     /// Condition 6 (design I.4.3): the session is live, with chat, `ready`, no
     /// draft, no lease held, no approval open, and is the one the task was
-    /// admitted to (its process and its launch project: `""` matches a session
+    /// admitted to (its process and its launch repo: `""` matches a session
     /// recorded with none, ruling R10, only for a task admitted under no
-    /// `projects` scope; a scoped sender's task never reaches such a session).
+    /// `groups` scope; a scoped sender's task never reaches such a session).
     /// What it waits for, if it waits.
     pub(super) fn delegated_session_blocker(&self, r: &WorkRecord, cx: &Cx) -> Option<Reason> {
         let sid = r.session_id();
         let Some(s) = SessionId::parse(sid)
             .and_then(|id| cx.sessions.get(&id))
             .filter(|s| s.is_live() && s.process_gen == r.process_gen())
-            .filter(|_| self.session_project_is(sid, &r.project))
+            .filter(|_| self.session_repo_is(sid, &r.repo))
         else {
             return Some(Reason::NoAgentRunning);
         };
