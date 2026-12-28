@@ -362,6 +362,9 @@ pub struct ChatSession {
     /// proves it was delivered, so its turn may still complete with its requestId.
     expired: Option<(String, String)>,
     input_mark: u64,
+    /// Text was typed since the last Enter, before the session started
+    /// (`on_input`).
+    typed_early: bool,
     current_turn: Option<(String, Option<String>)>,
     /// Remote prompts this runtime pasted that the agent took into the
     /// current turn after its own prompt (Claude takes queued input at a
@@ -597,6 +600,17 @@ pub fn clean_prompt(text: &str) -> Result<&str, &'static str> {
     Ok(text)
 }
 
+/// Whether `bytes`, one terminal input, type text: not arrows and other keys
+/// sent as an escape sequence, a control key, a digit or a space.
+fn types_text(bytes: &[u8]) -> bool {
+    if bytes.starts_with(b"\x1b") {
+        return bytes.starts_with(b"\x1b[200~");
+    }
+    bytes
+        .iter()
+        .any(|b| !b.is_ascii_control() && !b.is_ascii_digit() && *b != b' ')
+}
+
 /// The prompt as sent and as the agent recorded it: equal once trimmed,
 /// or equal but for the length and kind of whitespace runs (an agent may
 /// store a pasted prompt as several text blocks, which the adapter joins
@@ -731,6 +745,7 @@ impl ChatSession {
             pending: None,
             expired: None,
             input_mark: 0,
+            typed_early: false,
             current_turn: None,
             riders: Vec::new(),
             last_completed: None,
@@ -2060,6 +2075,24 @@ impl ChatSession {
         self.status.state == State::Ready && self.pending.is_none()
     }
 
+    /// Terminal input `bytes`, which `input_count` counts, goes to the agent.
+    /// Before the session starts, keys that type no text (arrows, a digit,
+    /// Enter) answer what the agent asks first (Claude: whether to trust the
+    /// folder): they are no draft. Text is one, with its Enter too (that may
+    /// have submitted a prompt), until its turn ends or such keys follow it.
+    pub fn on_input(&mut self, bytes: &[u8], input_count: u64) {
+        if self.started {
+            return;
+        }
+        self.typed_early |= types_text(bytes);
+        if !self.typed_early {
+            self.input_mark = input_count;
+        }
+        if bytes.ends_with(b"\r") {
+            self.typed_early = false;
+        }
+    }
+
     /// Terminal input (`input_count`) arrived since the last prompt was
     /// submitted: a draft that a pasted prompt or legacy input would submit.
     pub fn has_unsent_input(&self, input_count: u64) -> bool {
@@ -2562,6 +2595,41 @@ mod tests {
         assert_eq!(s.status().state, State::Ready);
         assert!(s.has_unsent_input(3));
         assert!(s.submit("r", "g1", "remote prompt", 3, false).is_err());
+    }
+
+    /// Before the session starts, keys that answer a question of the agent's
+    /// are no draft, and typed text is.
+    #[test]
+    fn keys_that_answer_a_question_before_the_start_are_no_draft() {
+        const DOWN: &[u8] = b"\x1b[B";
+        const PASTE: &[u8] = b"\x1b[200~fix\x1b[201~";
+        for (typed, draft) in [
+            (&[DOWN, b"\r"][..], false),
+            (&[b"1"], false),
+            (&[b"\x1bOB", b"\t", b" ", b"\r", b"2", b"\r"], false),
+            // A code to sign in with, then two more questions.
+            (&[b"\r", b"Ab3#x", b"\r", b"\r", DOWN, b"\r"], false),
+            (&[DOWN, b"\r", b"fix"], true),
+            (&[b"\r", b"f", b"1"], true),
+            (&[b"\r", PASTE], true),
+            (&[b"\r", "修".as_bytes()], true),
+            // Maybe a prompt, whose turn isn't seen yet.
+            (&[b"\r", b"fix", b"\r"], true),
+            (&[b"\r", b"fix\r"], true),
+        ] {
+            let mut s = ChatSession::new("g1".into(), 0);
+            let mut count = 0;
+            for bytes in typed {
+                count += 1;
+                s.on_input(bytes, count);
+            }
+            s.on_event(started(), 1, count);
+            assert_eq!(s.has_unsent_input(count), draft, "{typed:?}");
+        }
+        // Once it runs, any key may be one.
+        let mut s = ready();
+        s.on_input(b"\r", 1);
+        assert!(s.has_unsent_input(1));
     }
     fn user(id: &str, turn: &str, text: &str) -> LogItem {
         LogItem::UserMessage {

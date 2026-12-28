@@ -478,12 +478,12 @@ pub fn format_list(client: &super::client::Welcome, sessions: &[SessionSummary])
         return text;
     }
     text.push_str(&format!(
-        "{:<16}  {:<8}  {:<17}  {:<7}  {:<8}  CWD\n",
+        "{:<16}  {:<8}  {:<17}  {:<12}  {:<8}  CWD\n",
         "ID", "PROVIDER", "STATE", "STATUS", "ATTACHED"
     ));
     for s in sessions {
         text.push_str(&format!(
-            "{:<16}  {:<8}  {:<17}  {:<7}  {:<8}  {}\n",
+            "{:<16}  {:<8}  {:<17}  {:<12}  {:<8}  {}\n",
             s.id,
             s.provider,
             s.state,

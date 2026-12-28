@@ -1444,8 +1444,12 @@ impl Worker {
                     .and_then(|bytes| self.admit(input_epoch).map(|()| bytes));
                 match result {
                     Ok(bytes) => {
+                        let typed = bytes.clone();
                         match self.input.write_fenced(bytes, input_epoch, seq, not_after) {
-                            Ok(()) => self.input_sent(),
+                            Ok(()) => {
+                                self.chat.on_input(&typed, self.input.input_count());
+                                self.input_sent()
+                            }
                             Err(error) => self.send(&failed(seq, error.to_string())),
                         }
                     }
