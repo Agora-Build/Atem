@@ -2752,6 +2752,12 @@ impl<J: Journal> SessionHost<J> {
             .map(|l| l.attachment.as_str())
     }
 
+    /// The principal whose attachment holds `session_id`'s lease.
+    pub fn lease_principal(&self, session_id: &str) -> Option<&str> {
+        let lease = self.sessions.get(session_id)?.lease.as_ref()?;
+        Some(&lease.principal)
+    }
+
     /// The session's current descriptor (as `list` would send it).
     pub fn descriptor_of(&self, session_id: &str) -> Option<Descriptor> {
         self.sessions.get(session_id).map(|s| self.descriptor(s))

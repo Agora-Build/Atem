@@ -135,7 +135,7 @@ atem pair / cred / list  ─┘  (same user)    └─ one authenticated Astatio
   Restarting an agent is `stop` then `launch` (a new session).
 - Attributes: provider (`claude`, `codex`), working directory, created-at,
   status (from chat-v1 where an adapter exists, else `Unknown`), local
-  frontend attached (yes/no), remote controller (yes/no), exited (status).
+  frontend attached (yes/no), remote controller (its kind), exited (status).
 - At most 16 live sessions per runtime; a launch beyond that is refused.
 - Launch environment: a launch carries the frontend's working directory and
   environment (at most 512 entries, 256 KiB in total). The agent is spawned
@@ -229,7 +229,7 @@ JSON lines, `{"v":1,"op":…,"request_id"?:…}`. Terminal bytes are base64.
 
 | op | from | fields |
 |---|---|---|
-| `hello` / `welcome` | client / runtime | `protocol`, `build`, `passive` (a client that never keeps an idle runtime running, e.g. the menu's look); runtime adds its pid, `astation` (link up), `host_error?` and `worker_protocol` |
+| `hello` / `welcome` | client / runtime | `protocol`, `build`, `passive` (a client that never keeps an idle runtime running, e.g. the menu's look); runtime adds its pid, `station` (its link to the Station is up), `host_error?` and `worker_protocol` |
 | `paste` | client | `session_id`, `bytes` (base64 UTF-8, ≤ 1 MiB): one local input, written whole (bracketed when the agent asked for it) |
 | `stopped` | runtime | `session_id`, `removed`: the answer to `stop` |
 | `launch` | client | `provider`, `args`, `cwd`, `env`, `rows`, `cols` → `launched {session}` |
@@ -242,7 +242,7 @@ JSON lines, `{"v":1,"op":…,"request_id"?:…}`. Terminal bytes are base64.
 | `stop` | client | `session_id` |
 | `notice` | runtime | text for the frontend |
 | `session` | runtime | the attached session's changed summary (status, remote control, state) |
-| `astation` | runtime | `connected`, on every change of the Astation link |
+| `station` | runtime | `connected`, on every change of the link to the Station |
 | `reclaim` | client | `session_id`: take control back from a remote lease holder (prefix `g`) |
 | `reload` | client | sent by `atem unpair`: re-read the pairing; a link whose pairing is gone is dropped with its channels |
 | `status` | client / runtime | read-only → `status {status}`: the link (`astation`, `relay` label `<host> as <atem_id>`, `retrying`, `reauthenticating`), `list_pinned` (a device list is pinned and opened), `journal_halted`, `host_error`, `adopting`, `sessions` (each with its worker's `worker_build`); never a secret |

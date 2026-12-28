@@ -159,6 +159,8 @@ pub struct App {
     /// agent panel), or why it couldn't be asked.
     pub runtime_sessions: Vec<SessionSummary>,
     pub runtime_note: Option<String>,
+    /// The menu: the runtime's link to the Station is up.
+    pub runtime_station: bool,
     /// Cursor position in the AgentPanel list.
     pub agent_panel_selected: usize,
     /// The Credentials page.
@@ -237,6 +239,7 @@ impl App {
             config,
             runtime_sessions: Vec::new(),
             runtime_note: None,
+            runtime_station: false,
             agent_panel_selected: 0,
             credentials: Default::default(),
             astation_connect_rx: None,
@@ -886,7 +889,7 @@ mod tests {
             state: state.into(),
             status: "unknown".into(),
             attached: false,
-            remote_controlled: false,
+            remote_control: None,
             exited: None,
             rows: 24,
             cols: 80,

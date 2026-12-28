@@ -4,8 +4,9 @@
 //! `resize`, and the status row, prefix keys, history and copy kept here.
 //! Detaching leaves the session running in its worker.
 
-use super::{clipboard, draw, terminal_view};
+use super::{clipboard, draw, health, terminal_view};
 use crate::runtime::client::{RuntimeClient, RuntimeWriter};
+use crate::runtime::host_bridge::TASK;
 use crate::runtime::protocol::{
     ClientMsg, MAX_INPUT, MAX_PASTE, RuntimeMsg, SessionSummary, unb64,
 };
@@ -17,6 +18,7 @@ use ratatui::{
     backend::Backend,
     layout::Rect,
     style::{Color, Style},
+    text::{Line, Span},
     widgets::{Block, Borders, Clear, Paragraph, Wrap},
 };
 use std::time::{Duration, Instant};
@@ -65,7 +67,8 @@ pub struct View {
     pub parser: vt100::Parser,
     /// The stream position the next output byte has.
     pub next_offset: u64,
-    pub astation: bool,
+    /// The runtime's link to the Station is up.
+    pub station: bool,
     /// The runtime's r9 device list, when it has one (the row shows its
     /// label: held, frozen, paused, failed, recovery pending).
     pub device_list: Option<crate::runtime::protocol::DeviceListStatus>,
@@ -74,6 +77,8 @@ pub struct View {
     pub exited: Option<String>,
     /// Clear the outer terminal before the next draw.
     pub redraw: bool,
+    /// The machine's numbers for the status row, read while attached.
+    health: Option<health::Watch>,
 }
 
 /// What a runtime message means for the frontend.
@@ -89,17 +94,18 @@ pub enum Applied {
 }
 
 impl View {
-    pub fn new(sid: &str, astation: bool, prefix: Option<&str>) -> Self {
+    pub fn new(sid: &str, station: bool, prefix: Option<&str>) -> Self {
         Self {
             sid: sid.to_string(),
             summary: None,
             parser: vt100::Parser::new(24, 80, crate::pty_session::SCROLLBACK_ROWS),
             next_offset: 0,
-            astation,
+            station,
             device_list: None,
             ui: terminal_view::State::new(prefix),
             exited: None,
             redraw: false,
+            health: None,
         }
     }
 
@@ -158,7 +164,7 @@ impl View {
                 self.notice("Atem's runtime is restarting; reattaching…".into());
                 return Applied::Reattach;
             }
-            RuntimeMsg::Astation { connected } => self.astation = connected,
+            RuntimeMsg::Station { connected } => self.station = connected,
             RuntimeMsg::DeviceList { status } => {
                 // A new state is a notice (its text says what to do).
                 if let Some(s) = status.as_ref().filter(|s| s.label.is_some())
@@ -190,22 +196,25 @@ impl View {
             .map_or("Agent", |p| p.label())
     }
 
-    /// The status row (`Atem | Claude|Codex | Local|Remote | Astation ✓|✗ …`).
-    pub fn status_line(&self) -> String {
+    /// The status row (`Atem | Claude|Codex | Local|Astation|… | C12M43D10 |
+    /// Station ✓|✗ …`).
+    pub fn status_line(&self) -> Line<'static> {
         let prefix = self.ui.prefix.label();
         if self.ui.help {
-            return "Atem | Esc: close help | Up/Down: scroll details".to_string();
+            return "Atem | Esc: close help | Up/Down: scroll details".into();
         }
         if self.ui.pending {
             return format!(
                 "{prefix} | h:detach g:take a:answered x:stop r:redraw [:history c:copy ?:help"
-            );
+            )
+            .into();
         }
         if let Some(browse) = &self.ui.browse {
             return format!(
                 "Atem | history +{} | arrows:move Space:select Enter:copy PgUp/PgDn:scroll Esc:live",
                 browse.offset
-            );
+            )
+            .into();
         }
         if let Some((message, _)) = self
             .ui
@@ -213,20 +222,21 @@ impl View {
             .as_ref()
             .filter(|(_, when)| when.elapsed().as_secs() < 4)
         {
-            return format!("Atem | {message}");
+            return format!("Atem | {message}").into();
         }
         let provider = self.provider();
         if let Some(status) = &self.exited {
             return format!(
                 "Atem | {provider} | Exited ({status}) | any key: close | {prefix} then [:history c:copy"
-            );
+            )
+            .into();
         }
-        let control = if self.summary.as_ref().is_some_and(|s| s.remote_controlled) {
-            "Remote"
-        } else {
-            "Local"
-        };
-        let link = if self.astation { "✓" } else { "✗" };
+        let control = self
+            .summary
+            .as_ref()
+            .and_then(|s| s.remote_control.as_deref())
+            .unwrap_or("Local");
+        let link = if self.station { "✓" } else { "✗" };
         let list = self
             .device_list
             .as_ref()
@@ -238,9 +248,13 @@ impl View {
         } else {
             " | Notice"
         };
-        format!(
-            "Atem | {provider} | {control} | Astation {link}{list}{notice} | {prefix} then ?:help"
-        )
+        let health = self.health.as_ref().map(health::Watch::now);
+        let mut row = vec![Span::raw(format!("Atem | {provider} | {control} | "))];
+        row.extend(health.unwrap_or_default().spans());
+        row.push(Span::raw(format!(
+            " | Station {link}{list}{notice} | {prefix} then ?:help"
+        )));
+        row.into()
     }
 
     /// History at `offset` rows back, from the local parser.
@@ -274,12 +288,16 @@ impl View {
 
     /// Whether the mouse is the agent's now: it asked for it, and its live
     /// screen is what shows. Not while a remote viewer has control, which
-    /// any local input takes back.
+    /// any local input takes back; a task's the mouse leaves alone.
     pub fn agent_has_mouse(&self) -> bool {
         self.exited.is_none()
             && !self.ui.help
             && self.ui.browse.is_none()
-            && !self.summary.as_ref().is_some_and(|s| s.remote_controlled)
+            && self
+                .summary
+                .as_ref()
+                .and_then(|s| s.remote_control.as_deref())
+                .is_none_or(|who| who == TASK)
             && self.parser.screen().mouse_protocol_mode() != vt100::MouseProtocolMode::None
     }
 
@@ -338,7 +356,7 @@ fn pieces(bytes: &[u8]) -> Vec<Vec<u8>> {
 fn help_text(ui: &terminal_view::State) -> String {
     let prefix = ui.prefix.label();
     let mut text = format!(
-        "{prefix}, then:\n\nh / m  Detach; the session keeps running (atem agent attach reopens it)\ng      Take control back from a remote viewer\na      An approval was answered here, in the agent's own dialog: end its wait\n       (Atem can't tell from the agent; chat prompts are held until then)\nx      Stop the agent\nr      Redraw the screen\n[      Browse local history\nc      Copy the visible terminal text\n?      Open these details\n\nPress the prefix twice to send it to the agent.\nterminal_prefix in ~/.config/atem/config.toml or ATEM_TERMINAL_PREFIX changes the prefix (for example Ctrl-a).\n\nHistory: arrows move, Space starts a selection, Enter copies; Esc returns live.\nThe mouse is the agent's when it asks for it, as Claude and Codex do: then\nShift+drag (iTerm2: Option+drag) selects in your terminal.\nCopy requests use the tmux buffer or OSC 52; the outer terminal must support clipboard access.\n\nRecent notices (newest first):\n"
+        "{prefix}, then:\n\nh / m  Detach; the session keeps running (atem agent attach reopens it)\ng      Take control back from a remote viewer\na      An approval was answered here, in the agent's own dialog: end its wait\n       (Atem can't tell from the agent; chat prompts are held until then)\nx      Stop the agent\nr      Redraw the screen\n[      Browse local history\nc      Copy the visible terminal text\n?      Open these details\n\nPress the prefix twice to send it to the agent.\nterminal_prefix in ~/.config/atem/config.toml or ATEM_TERMINAL_PREFIX changes the prefix (for example Ctrl-a).\n\nHistory: arrows move, Space starts a selection, Enter copies; Esc returns live.\nThe mouse is the agent's when it asks for it, as Claude and Codex do: then\nShift+drag (iTerm2: Option+drag) selects in your terminal.\nCopy requests use the tmux buffer or OSC 52; the outer terminal must support clipboard access.\n\nC12M43D10 in the status row: CPU used, memory used and disk free, in percent.\nRed: more than 90% of memory used, or less than 10% of the disk free.\n\nRecent notices (newest first):\n"
     );
     for message in ui.messages.iter().rev() {
         text.push('\n');
@@ -385,7 +403,7 @@ pub async fn attach_in<B: Backend>(
     let prefix = crate::config::AtemConfig::load()
         .unwrap_or_default()
         .terminal_prefix;
-    let mut view = View::new(sid, client.welcome.astation, prefix.as_deref());
+    let mut view = View::new(sid, client.welcome.station, prefix.as_deref());
     view.device_list = client.welcome.device_list.clone();
     let mut client = client;
     let mut mouse = super::MouseCapture::default();
@@ -430,7 +448,7 @@ pub async fn attach_in<B: Backend>(
                 mouse.set(false)?;
                 terminal.draw(|frame| view.draw(frame))?;
                 client = RuntimeClient::reconnect().await?;
-                view.astation = client.welcome.astation;
+                view.station = client.welcome.station;
                 view.device_list = client.welcome.device_list.clone();
             }
         }
@@ -465,6 +483,12 @@ async fn run_loop<B: Backend>(
                     }));
                 }
             }
+        }
+        if view.health.is_none() {
+            view.health = view
+                .summary
+                .as_ref()
+                .map(|s| health::Watch::start(s.cwd.clone()));
         }
         mouse.set(view.agent_has_mouse())?;
         if view.redraw {
@@ -702,7 +726,7 @@ mod tests {
             state: "running".into(),
             status: "unknown".into(),
             attached: true,
-            remote_controlled: false,
+            remote_control: None,
             exited: None,
             rows: 4,
             cols: 20,
@@ -781,9 +805,9 @@ mod tests {
         };
         view.apply(RuntimeMsg::DeviceList { status: Some(held) });
         view.ui.feedback = None;
-        let row = view.status_line();
+        let row = view.status_line().to_string();
         assert!(
-            row.contains("| Astation ✓ | Remote held | Notice |"),
+            row.contains("| Station ✓ | Remote held | Notice |"),
             "{row}"
         );
         assert!(
@@ -799,7 +823,7 @@ mod tests {
                 ..Default::default()
             }),
         });
-        assert!(!view.status_line().contains("Remote held"));
+        assert!(!view.status_line().to_string().contains("Remote held"));
     }
 
     #[test]
@@ -807,23 +831,27 @@ mod tests {
         let mut view = View::new(SID, false, None);
         attached(&mut view, "x", 0);
         assert_eq!(
-            view.status_line(),
-            "Atem | Codex | Local | Astation ✗ | Ctrl+] then ?:help"
+            view.status_line().to_string(),
+            "Atem | Codex | Local | C--M--D-- | Station ✗ | Ctrl+] then ?:help"
         );
-        view.apply(RuntimeMsg::Astation { connected: true });
+        view.apply(RuntimeMsg::Station { connected: true });
         let mut remote = summary(SID);
-        remote.remote_controlled = true;
+        remote.remote_control = Some("Astation".into());
         view.apply(RuntimeMsg::Session { session: remote });
         assert_eq!(
-            view.status_line(),
-            "Atem | Codex | Remote | Astation ✓ | Ctrl+] then ?:help"
+            view.status_line().to_string(),
+            "Atem | Codex | Astation | C--M--D-- | Station ✓ | Ctrl+] then ?:help"
         );
         view.apply(RuntimeMsg::Notice {
             text: "Hello".into(),
         });
-        assert_eq!(view.status_line(), "Atem | Hello");
+        assert_eq!(view.status_line().to_string(), "Atem | Hello");
         view.ui.feedback = None;
-        assert!(view.status_line().contains("Astation ✓ | Notice |"));
+        assert!(
+            view.status_line()
+                .to_string()
+                .contains("Station ✓ | Notice |")
+        );
         view.apply(RuntimeMsg::Exited {
             session_id: SID.into(),
             generation: "g".into(),
@@ -831,6 +859,7 @@ mod tests {
         });
         assert!(
             view.status_line()
+                .to_string()
                 .starts_with("Atem | Codex | Exited (0) | any key: close")
         );
     }
@@ -853,9 +882,14 @@ mod tests {
         assert!(!view.agent_has_mouse());
         view.ui.help = false;
         let mut remote = summary(SID);
-        remote.remote_controlled = true;
-        view.apply(RuntimeMsg::Session { session: remote });
+        remote.remote_control = Some("Astation".into());
+        view.apply(RuntimeMsg::Session {
+            session: remote.clone(),
+        });
         assert!(!view.agent_has_mouse());
+        remote.remote_control = Some(TASK.into());
+        view.apply(RuntimeMsg::Session { session: remote });
+        assert!(view.agent_has_mouse());
         view.apply(RuntimeMsg::Session {
             session: summary(SID),
         });

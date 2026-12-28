@@ -260,20 +260,26 @@ fn refused(refusal: PathRefusal) -> Failure {
     failed(refusal.detail())
 }
 
-/// Free space, in whole GiB, on the filesystem `dir` would be on:
-/// `statvfs` of its nearest existing ancestor (the space an unprivileged
-/// user may take).
+/// Free space, in whole GiB, on the filesystem `dir` would be on (the
+/// space an unprivileged user may take).
 pub fn free_gb(dir: &Path) -> std::io::Result<u64> {
+    let st = filesystem(dir)?;
+    // Their widths differ by platform.
+    #[allow(clippy::unnecessary_cast)]
+    let bytes = (st.f_bavail as u64).saturating_mul(st.f_frsize as u64);
+    Ok(bytes >> 30)
+}
+
+/// The filesystem `dir` would be on: `statvfs` of its nearest existing
+/// ancestor.
+pub fn filesystem(dir: &Path) -> std::io::Result<libc::statvfs> {
     use std::os::unix::ffi::OsStrExt;
     let mut last = None;
     for at in dir.ancestors() {
         let path = std::ffi::CString::new(at.as_os_str().as_bytes())?;
         let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
         if unsafe { libc::statvfs(path.as_ptr(), &mut st) } == 0 {
-            // Their widths differ by platform.
-            #[allow(clippy::unnecessary_cast)]
-            let bytes = (st.f_bavail as u64).saturating_mul(st.f_frsize as u64);
-            return Ok(bytes >> 30);
+            return Ok(st);
         }
         let e = std::io::Error::last_os_error();
         if e.raw_os_error() != Some(libc::ENOENT) {

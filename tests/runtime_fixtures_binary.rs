@@ -2097,7 +2097,7 @@ impl<'a> Host<'a> {
             "resizes" => json!(resizes),
             "lease_holder" => {
                 let listed = self.frontend.list();
-                let held = listed.iter().any(|s| s["remote_controlled"] == true);
+                let held = listed.iter().any(|s| s["remote_control"] == "Astation");
                 if held {
                     json!(self.client)
                 } else {

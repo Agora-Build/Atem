@@ -2,6 +2,7 @@ mod clipboard;
 pub mod credentials;
 pub mod draw;
 pub mod frontend;
+mod health;
 pub mod terminal_view;
 
 use anyhow::Result;
@@ -92,7 +93,7 @@ impl Drop for MouseCapture {
 /// How long the menu waits for the runtime's answer.
 const LOOK_WAIT: Duration = Duration::from_secs(2);
 
-/// What the menu learned from the runtime: its Astation link and sessions,
+/// What the menu learned from the runtime: its link to the Station and sessions,
 /// `None` when none runs, or why it couldn't be asked.
 type Look = Result<Option<(bool, Vec<SessionSummary>)>, String>;
 
@@ -103,7 +104,7 @@ async fn look_at(locator: crate::runtime::client::Locator, wait: Duration) -> Lo
         match RuntimeClient::existing_at(&locator, true).await {
             Ok(Some(mut client)) => crate::runtime::commands::sessions(&mut client)
                 .await
-                .map(|sessions| Some((client.welcome.astation, sessions)))
+                .map(|sessions| Some((client.welcome.station, sessions)))
                 .map_err(|e| format!("The atem runtime didn't list its sessions: {e:#}")),
             Ok(None) => Ok(None),
             Err(error) => Err(format!("The atem runtime can't be reached: {error:#}")),
@@ -115,19 +116,19 @@ async fn look_at(locator: crate::runtime::client::Locator, wait: Duration) -> Lo
 
 fn apply_look(app: &mut App, look: Look) {
     match look {
-        Ok(Some((astation, sessions))) => {
-            app.astation_connected = astation;
+        Ok(Some((station, sessions))) => {
+            app.runtime_station = station;
             app.runtime_sessions = sessions;
             app.runtime_note = None;
         }
         Ok(None) => {
-            app.astation_connected = false;
+            app.runtime_station = false;
             app.runtime_sessions.clear();
             app.runtime_note =
                 Some("No atem runtime is running; launching an agent starts one.".into());
         }
         Err(note) => {
-            app.astation_connected = false;
+            app.runtime_station = false;
             app.runtime_sessions.clear();
             app.runtime_note = Some(note);
         }
@@ -379,7 +380,7 @@ mod tests {
         let mut app = App::new();
         apply_look(&mut app, look);
         assert_eq!(app.runtime_note.as_deref(), Some("The atem runtime didn't answer"));
-        assert!(!app.astation_connected && app.runtime_sessions.is_empty());
+        assert!(!app.runtime_station && app.runtime_sessions.is_empty());
     }
 
     #[tokio::test]

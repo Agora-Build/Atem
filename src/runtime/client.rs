@@ -22,8 +22,8 @@ pub struct Welcome {
     pub protocol: u32,
     pub build: String,
     pub pid: u32,
-    /// The runtime's Astation link was up when it greeted.
-    pub astation: bool,
+    /// The runtime's link to the Station was up when it greeted.
+    pub station: bool,
     /// Why remote sessions are off in this runtime, if they are.
     pub host_error: Option<String>,
     /// The worker protocol its workers speak.
@@ -321,7 +321,7 @@ impl RuntimeClient {
                 protocol: 0,
                 build: String::new(),
                 pid: 0,
-                astation: false,
+                station: false,
                 host_error: None,
                 worker_protocol: 0,
                 device_list: None,
@@ -343,7 +343,7 @@ impl RuntimeClient {
                 protocol,
                 build,
                 pid,
-                astation,
+                station,
                 host_error,
                 worker_protocol,
                 device_list,
@@ -352,7 +352,7 @@ impl RuntimeClient {
                     protocol,
                     build,
                     pid,
-                    astation,
+                    station,
                     host_error,
                     worker_protocol,
                     device_list,
@@ -385,14 +385,21 @@ impl RuntimeClient {
     }
 
     /// The next message; `None` once the runtime closed the connection.
+    /// `welcome` follows the link's and the device list's changes, which
+    /// come at any time: a frontend starts from it.
     pub async fn recv(&mut self) -> Result<Option<RuntimeMsg>> {
         if !super::server::read_line(&mut self.reader, &mut self.line).await? {
             return Ok(None);
         }
         let text = std::str::from_utf8(&self.line).context("the runtime sent invalid text")?;
-        decode_runtime(text)
-            .map(Some)
-            .map_err(|error| anyhow!("the runtime sent an invalid message: {error}"))
+        let message = decode_runtime(text)
+            .map_err(|error| anyhow!("the runtime sent an invalid message: {error}"))?;
+        match &message {
+            RuntimeMsg::Station { connected } => self.welcome.station = *connected,
+            RuntimeMsg::DeviceList { status } => self.welcome.device_list = status.clone(),
+            _ => {}
+        }
+        Ok(Some(message))
     }
 }
 
@@ -905,7 +912,7 @@ pub fn look(locator: &Locator, timeout: Duration) -> Look {
             protocol,
             build,
             pid,
-            astation,
+            station,
             host_error,
             worker_protocol,
             device_list,
@@ -913,7 +920,7 @@ pub fn look(locator: &Locator, timeout: Duration) -> Look {
             protocol,
             build,
             pid,
-            astation,
+            station,
             host_error,
             worker_protocol,
             device_list,
@@ -1001,7 +1008,7 @@ mod tests {
                 protocol: PROTOCOL,
                 build: "a build".into(),
                 pid: 1,
-                astation: false,
+                station: false,
                 host_error: None,
                 worker_protocol: 1,
                 device_list: None,
@@ -1020,6 +1027,44 @@ mod tests {
         let seen = look(&locator, std::time::Duration::from_secs(5));
         runtime.join().unwrap();
         assert_eq!(seen, Look::NotRunning);
+    }
+
+    /// The link can come up between the welcome and a frontend's attach.
+    #[tokio::test]
+    async fn the_welcome_follows_what_changes_before_the_attach() {
+        use super::super::protocol::{PROTOCOL, RuntimeMsg, encode_runtime};
+        use tokio::io::AsyncWriteExt;
+        let dir = tempfile::Builder::new()
+            .prefix("atem-welcome")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let socket = dir.path().join("s");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let runtime = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            for message in [
+                RuntimeMsg::Welcome {
+                    protocol: PROTOCOL,
+                    build: "a build".into(),
+                    pid: 1,
+                    station: false,
+                    host_error: None,
+                    worker_protocol: 1,
+                    device_list: None,
+                },
+                RuntimeMsg::Station { connected: true },
+            ] {
+                let line = encode_runtime(&message);
+                stream.write_all(line.as_bytes()).await.unwrap();
+            }
+            stream
+        };
+        let (client, _stream) =
+            tokio::join!(super::RuntimeClient::connect_passive_at(&socket), runtime);
+        let mut client = client.unwrap();
+        assert!(!client.welcome.station);
+        client.recv().await.unwrap();
+        assert!(client.welcome.station);
     }
 
     #[test]
