@@ -243,8 +243,8 @@ struct Server {
     bridge: Option<HostBridge>,
     /// Why there is no session host (sent in every `welcome`).
     host_error: Option<String>,
-    /// The Astation link state the clients last heard.
-    astation: bool,
+    /// Whether the clients last heard that the link to the Station is up.
+    station: bool,
     /// The device list state the clients last heard.
     device_list: Option<super::protocol::DeviceListStatus>,
     /// The running Astation operations: one pairing, or unlocks (at most one
@@ -386,7 +386,7 @@ pub async fn serve(
         wake: wake.clone(),
         bridge,
         host_error,
-        astation: false,
+        station: false,
         device_list: None,
         ops: Vec::new(),
         started_ops: 0,
@@ -406,7 +406,7 @@ pub async fn serve(
                 server.app.tick_host().await;
                 server.host_pass().await;
                 server.forward_status();
-                server.forward_astation();
+                server.forward_station();
                 server.forward_device_list();
                 server.op_tick();
                 // §R9.7b: after a pin or reconciliation, once no operation
@@ -796,7 +796,6 @@ impl Server {
         }
     }
 
-    /// Every greeted client hears when the Astation link goes up or down.
     /// The r9 device list's state, to every greeted client when it changes
     /// (the status row shows it).
     fn forward_device_list(&mut self) {
@@ -820,13 +819,16 @@ impl Server {
         }
     }
 
-    fn forward_astation(&mut self) {
-        let connected = self.app.astation_connected;
-        if connected == self.astation {
+    /// Every greeted client hears when the link to the Station goes up or
+    /// down: with it remote clients reach this host, also while no Astation
+    /// has authenticated it.
+    fn forward_station(&mut self) {
+        let connected = self.app.r9_channels_up();
+        if connected == self.station {
             return;
         }
-        self.astation = connected;
-        let message = RuntimeMsg::Astation { connected };
+        self.station = connected;
+        let message = RuntimeMsg::Station { connected };
         for client in self.clients.values().filter(|c| c.greeted) {
             client.send(&message);
         }
@@ -1162,7 +1164,7 @@ impl Server {
                             protocol: PROTOCOL,
                             build: crate::memory::cred_agent::build_id().to_string(),
                             pid: std::process::id(),
-                            astation: self.astation,
+                            station: self.station,
                             host_error,
                             worker_protocol: super::worker_protocol::WORKER_PROTOCOL,
                             device_list: self.device_list.clone(),
@@ -2460,10 +2462,11 @@ impl Server {
 
     fn summary(&self, sid: &SessionId) -> SessionSummary {
         let mut summary = self.sessions[sid].summary(self.attached.contains_key(sid));
-        summary.remote_controlled = self
+        summary.remote_control = self
             .bridge
             .as_ref()
-            .is_some_and(|b| b.lease_holder(sid.as_str()).is_some());
+            .and_then(|b| b.controller(sid.as_str()))
+            .map(str::to_string);
         summary
     }
 

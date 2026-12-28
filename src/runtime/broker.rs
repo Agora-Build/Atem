@@ -965,7 +965,7 @@ impl BrokerSession {
             },
             attached,
             // Remote control leases come with the session host.
-            remote_controlled: false,
+            remote_control: None,
             exited: self.exit_status.clone(),
             rows,
             cols,

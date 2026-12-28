@@ -177,7 +177,7 @@ fn detach_attach_restores_two_sessions_and_stop_ends_them() {
         let text = first.text();
         let row = text.lines().find(|l| l.contains("Atem | Codex | Local | "));
         let parts: Vec<&str> = row.unwrap_or_default().split(" | ").collect();
-        if let [_, _, _, numbers, "Astation \u{2717}", ..] = parts[..]
+        if let [_, _, _, numbers, "Station \u{2717}", ..] = parts[..]
             && !numbers.contains('-')
         {
             let digits = numbers.replace(['C', 'M', 'D'], "");

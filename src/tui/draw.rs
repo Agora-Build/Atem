@@ -87,16 +87,16 @@ pub(crate) fn draw_ui(frame: &mut Frame, app: &mut App) {
 }
 
 pub(crate) fn draw_main_menu(frame: &mut Frame, area: ratatui::layout::Rect, app: &App) {
-    // The atem runtime holds the Astation link; the menu shows its state.
+    // The atem runtime holds the link to the Station; the menu shows its state.
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(u16::from(!app.astation_connected)),
+            Constraint::Length(u16::from(!app.runtime_station)),
             Constraint::Min(0),
         ])
         .split(area);
-    if !app.astation_connected {
-        let pairing = Paragraph::new("Astation \u{2717} (the atem runtime holds the connection; pair to control agents remotely)")
+    if !app.runtime_station {
+        let pairing = Paragraph::new("Station \u{2717} (the atem runtime holds the connection; pair to control agents remotely)")
             .style(Style::default().fg(Color::DarkGray));
         frame.render_widget(pairing, chunks[0]);
     }
@@ -402,7 +402,7 @@ mod tests {
                 state: "running".into(),
                 status: "unknown".into(),
                 attached: true,
-                remote_controlled: false,
+                remote_control: None,
                 exited: None,
                 rows,
                 cols,
@@ -421,7 +421,7 @@ mod tests {
         let backend = ratatui::backend::TestBackend::new(100, 40);
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
         let mut view = view("claude", 39, 100);
-        view.astation = true;
+        view.station = true;
         terminal.draw(|frame| view.draw(frame)).unwrap();
         assert_eq!(view.parser.screen().size(), (39, 100));
         let text: String = terminal
@@ -431,7 +431,7 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect();
-        assert!(text.contains("Atem | Claude | Local | C--M--D-- | Astation \u{2713}"));
+        assert!(text.contains("Atem | Claude | Local | C--M--D-- | Station \u{2713}"));
     }
 
     #[test]

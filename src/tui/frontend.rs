@@ -66,7 +66,8 @@ pub struct View {
     pub parser: vt100::Parser,
     /// The stream position the next output byte has.
     pub next_offset: u64,
-    pub astation: bool,
+    /// The runtime's link to the Station is up.
+    pub station: bool,
     /// The runtime's r9 device list, when it has one (the row shows its
     /// label: held, frozen, paused, failed, recovery pending).
     pub device_list: Option<crate::runtime::protocol::DeviceListStatus>,
@@ -92,13 +93,13 @@ pub enum Applied {
 }
 
 impl View {
-    pub fn new(sid: &str, astation: bool, prefix: Option<&str>) -> Self {
+    pub fn new(sid: &str, station: bool, prefix: Option<&str>) -> Self {
         Self {
             sid: sid.to_string(),
             summary: None,
             parser: vt100::Parser::new(24, 80, crate::pty_session::SCROLLBACK_ROWS),
             next_offset: 0,
-            astation,
+            station,
             device_list: None,
             ui: terminal_view::State::new(prefix),
             exited: None,
@@ -162,7 +163,7 @@ impl View {
                 self.notice("Atem's runtime is restarting; reattaching…".into());
                 return Applied::Reattach;
             }
-            RuntimeMsg::Astation { connected } => self.astation = connected,
+            RuntimeMsg::Station { connected } => self.station = connected,
             RuntimeMsg::DeviceList { status } => {
                 // A new state is a notice (its text says what to do).
                 if let Some(s) = status.as_ref().filter(|s| s.label.is_some())
@@ -194,8 +195,8 @@ impl View {
             .map_or("Agent", |p| p.label())
     }
 
-    /// The status row (`Atem | Claude|Codex | Local|Remote | C12M43D10 |
-    /// Astation ✓|✗ …`).
+    /// The status row (`Atem | Claude|Codex | Local|Remote: … | C12M43D10 |
+    /// Station ✓|✗ …`).
     pub fn status_line(&self) -> Line<'static> {
         let prefix = self.ui.prefix.label();
         if self.ui.help {
@@ -229,12 +230,12 @@ impl View {
             )
             .into();
         }
-        let control = if self.summary.as_ref().is_some_and(|s| s.remote_controlled) {
-            "Remote"
-        } else {
-            "Local"
-        };
-        let link = if self.astation { "✓" } else { "✗" };
+        let control = self
+            .summary
+            .as_ref()
+            .and_then(|s| s.remote_control.as_ref())
+            .map_or("Local".into(), |who| format!("Remote: {who}"));
+        let link = if self.station { "✓" } else { "✗" };
         let list = self
             .device_list
             .as_ref()
@@ -250,7 +251,7 @@ impl View {
         let mut row = vec![Span::raw(format!("Atem | {provider} | {control} | "))];
         row.extend(health.unwrap_or_default().spans());
         row.push(Span::raw(format!(
-            " | Astation {link}{list}{notice} | {prefix} then ?:help"
+            " | Station {link}{list}{notice} | {prefix} then ?:help"
         )));
         row.into()
     }
@@ -291,7 +292,10 @@ impl View {
         self.exited.is_none()
             && !self.ui.help
             && self.ui.browse.is_none()
-            && !self.summary.as_ref().is_some_and(|s| s.remote_controlled)
+            && !self
+                .summary
+                .as_ref()
+                .is_some_and(|s| s.remote_control.is_some())
             && self.parser.screen().mouse_protocol_mode() != vt100::MouseProtocolMode::None
     }
 
@@ -397,7 +401,7 @@ pub async fn attach_in<B: Backend>(
     let prefix = crate::config::AtemConfig::load()
         .unwrap_or_default()
         .terminal_prefix;
-    let mut view = View::new(sid, client.welcome.astation, prefix.as_deref());
+    let mut view = View::new(sid, client.welcome.station, prefix.as_deref());
     view.device_list = client.welcome.device_list.clone();
     let mut client = client;
     let mut mouse = super::MouseCapture::default();
@@ -442,7 +446,7 @@ pub async fn attach_in<B: Backend>(
                 mouse.set(false)?;
                 terminal.draw(|frame| view.draw(frame))?;
                 client = RuntimeClient::reconnect().await?;
-                view.astation = client.welcome.astation;
+                view.station = client.welcome.station;
                 view.device_list = client.welcome.device_list.clone();
             }
         }
@@ -720,7 +724,7 @@ mod tests {
             state: "running".into(),
             status: "unknown".into(),
             attached: true,
-            remote_controlled: false,
+            remote_control: None,
             exited: None,
             rows: 4,
             cols: 20,
@@ -801,7 +805,7 @@ mod tests {
         view.ui.feedback = None;
         let row = view.status_line().to_string();
         assert!(
-            row.contains("| Astation ✓ | Remote held | Notice |"),
+            row.contains("| Station ✓ | Remote held | Notice |"),
             "{row}"
         );
         assert!(
@@ -826,15 +830,15 @@ mod tests {
         attached(&mut view, "x", 0);
         assert_eq!(
             view.status_line().to_string(),
-            "Atem | Codex | Local | C--M--D-- | Astation ✗ | Ctrl+] then ?:help"
+            "Atem | Codex | Local | C--M--D-- | Station ✗ | Ctrl+] then ?:help"
         );
-        view.apply(RuntimeMsg::Astation { connected: true });
+        view.apply(RuntimeMsg::Station { connected: true });
         let mut remote = summary(SID);
-        remote.remote_controlled = true;
+        remote.remote_control = Some("Astation".into());
         view.apply(RuntimeMsg::Session { session: remote });
         assert_eq!(
             view.status_line().to_string(),
-            "Atem | Codex | Remote | C--M--D-- | Astation ✓ | Ctrl+] then ?:help"
+            "Atem | Codex | Remote: Astation | C--M--D-- | Station ✓ | Ctrl+] then ?:help"
         );
         view.apply(RuntimeMsg::Notice {
             text: "Hello".into(),
@@ -844,7 +848,7 @@ mod tests {
         assert!(
             view.status_line()
                 .to_string()
-                .contains("Astation ✓ | Notice |")
+                .contains("Station ✓ | Notice |")
         );
         view.apply(RuntimeMsg::Exited {
             session_id: SID.into(),
@@ -876,7 +880,7 @@ mod tests {
         assert!(!view.agent_has_mouse());
         view.ui.help = false;
         let mut remote = summary(SID);
-        remote.remote_controlled = true;
+        remote.remote_control = Some("Astation".into());
         view.apply(RuntimeMsg::Session { session: remote });
         assert!(!view.agent_has_mouse());
         view.apply(RuntimeMsg::Session {

@@ -294,8 +294,11 @@ pub struct SessionSummary {
     pub status: String,
     /// A local frontend is attached.
     pub attached: bool,
-    /// A remote terminal-v1 viewer holds the control lease.
-    pub remote_controlled: bool,
+    /// Who holds the control lease, when it isn't this terminal: `Astation`
+    /// (one of its apps), `integration`, `browser`, or `task` (work this
+    /// host was sent, while its turn runs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_control: Option<String>,
     /// The exit status once the process has ended, or why the session
     /// isn't running.
     pub exited: Option<String>,
@@ -541,10 +544,10 @@ pub enum RuntimeMsg {
         protocol: u32,
         build: String,
         pid: u32,
-        /// The runtime's Astation link is authenticated (`astation` follows
-        /// on every change).
+        /// The runtime's link to the Station is up, and serves remote clients
+        /// (`station` follows on every change).
         #[serde(default)]
-        astation: bool,
+        station: bool,
         /// Why remote sessions are off in this runtime (its session host
         /// could not start), if they are.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -632,8 +635,9 @@ pub enum RuntimeMsg {
     Session {
         session: SessionSummary,
     },
-    /// The runtime's Astation link went up or down; sent to every client.
-    Astation {
+    /// The runtime's link to the Station went up or down; sent to every
+    /// client.
+    Station {
         connected: bool,
     },
     /// The answer to `caller`: its session with the repo key of its
@@ -850,7 +854,7 @@ mod tests {
             state: "running".into(),
             status: "unknown".into(),
             attached: true,
-            remote_controlled: false,
+            remote_control: None,
             exited: None,
             rows: 24,
             cols: 80,
@@ -955,7 +959,7 @@ mod tests {
                 protocol: 1,
                 build: "b".into(),
                 pid: 7,
-                astation: true,
+                station: true,
                 host_error: Some("remote sessions disabled: x".into()),
                 worker_protocol: 1,
                 device_list: None,
@@ -988,7 +992,7 @@ mod tests {
                 removed: true,
             },
             RuntimeMsg::Session { session: summary() },
-            RuntimeMsg::Astation { connected: false },
+            RuntimeMsg::Station { connected: false },
             RuntimeMsg::Caller(Default::default()),
             RuntimeMsg::Caller(crate::runtime::session_project::Caller::in_session(
                 "ses-abcdefghijkl",

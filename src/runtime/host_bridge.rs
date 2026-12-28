@@ -761,6 +761,17 @@ struct Cx<'a> {
     sessions: &'a mut BTreeMap<SessionId, BrokerSession>,
 }
 
+/// What the status row calls the holder of a control lease.
+pub(super) fn controller(principal: &str) -> &'static str {
+    match principal.split(':').next() {
+        Some("member") => "Astation",
+        Some("service") => "integration",
+        Some("browser") => "browser",
+        Some(wire::HOST_WORK_PRINCIPAL) => "task",
+        _ => "other",
+    }
+}
+
 impl HostBridge {
     /// This host's display name from `config` (at the bridge's open, and a
     /// `reload` after `atem config set display_name`): the welcomes that
@@ -2232,6 +2243,12 @@ impl HostBridge {
     /// The attachment holding `session_id`'s lease.
     pub fn lease_holder(&self, session_id: &str) -> Option<&str> {
         self.host.lease_holder(session_id)
+    }
+
+    /// Who holds `session_id`'s lease, as the status row names it
+    /// (`SessionSummary::remote_control`).
+    pub fn controller(&self, session_id: &str) -> Option<&'static str> {
+        self.host.lease_principal(session_id).map(controller)
     }
 
     /// An adopted worker's input epoch against the journal (before the

@@ -1767,7 +1767,7 @@ fn the_frontend_hears_the_astation_link_and_its_session_summary_changes() {
         let runtime = runtime_on(dir);
         let mut client = runtime.client().await;
         // No pairing: the welcome says the link is down.
-        assert!(!client.welcome.astation);
+        assert!(!client.welcome.station);
         fake.heard("request_screen").await;
         fake.screen("HERE", 0, 24, 80);
         let view = attach(&mut client, &fake.sid).await;
@@ -1783,7 +1783,7 @@ fn the_frontend_hears_the_astation_link_and_its_session_summary_changes() {
         .await;
         assert_eq!(session.id, fake.sid);
         assert_eq!(session.status, "working");
-        assert!(session.attached && !session.remote_controlled);
+        assert!(session.attached && session.remote_control.is_none());
         runtime.shutdown().await;
     });
 }
@@ -2109,7 +2109,7 @@ fn a_runtime_of_another_worker_protocol_is_kept() {
                         protocol: PROTOCOL,
                         build: "9.9.9+1".into(),
                         pid: 1,
-                        astation: false,
+                        station: false,
                         host_error: None,
                         worker_protocol: 9,
                         device_list: None,
@@ -2123,7 +2123,7 @@ fn a_runtime_of_another_worker_protocol_is_kept() {
                             state: "running".into(),
                             status: "ready".into(),
                             attached: false,
-                            remote_controlled: false,
+                            remote_control: None,
                             exited: None,
                             rows: 24,
                             cols: 80,
@@ -2184,7 +2184,7 @@ fn fake_runtime(
                             protocol,
                             build: build.clone(),
                             pid: 1,
-                            astation: false,
+                            station: false,
                             host_error: None,
                             worker_protocol: 9,
                             device_list: None,
@@ -2351,7 +2351,7 @@ fn a_replacement_already_done_by_another_client_is_joined() {
                                     protocol: PROTOCOL,
                                     build,
                                     pid,
-                                    astation: false,
+                                    station: false,
                                     host_error: None,
                                     worker_protocol: 1,
                                     device_list: None,

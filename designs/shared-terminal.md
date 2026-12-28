@@ -33,6 +33,9 @@ stream, or additional network listener.
   and warnings appear in a details overlay; background diagnostics never write
   directly over Ratatui's screen. The PTY and emulator start at the same viewport
   dimensions, and hardware cursor placement follows the agent's cursor.
+- `Station ✓` in the status row, the menu and `atem agent list` means that this
+  host's link to the Station is up, so remote clients reach it, whether or not
+  the Astation app on the Mac has authenticated it (`atem status` tells).
 - The status row shows the machine's numbers as `C12M43D10`: CPU used, memory
   used (without the file cache) and free space on the disk of the agent's
   folder, in percent. The frontend reads them itself every minute; the
@@ -209,7 +212,9 @@ bounded PTY backpressure.
 ## Control and lifetime
 
 Control is a session-v1 lease (`acquire`, `renew`, `release`). While a remote
-viewer holds it, the local status row says remote. Local typing takes control back,
+viewer holds it, the local status row says who: `Remote: Astation` (one of its
+apps), `Remote: integration` or `Remote: browser`; and `Remote: task` while a task
+this host was sent runs. Otherwise it says `Local`. Local typing takes control back,
 and so does the Atem prefix followed by `g`, without typing. A takeover, a
 release, expiry and the end of the process end the lease too. Taking control
 preserves the CLI's unfinished input.
