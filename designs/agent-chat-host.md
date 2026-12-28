@@ -454,8 +454,13 @@ Known limits, each failing closed (`working`, so no prompt goes in):
 Then Atem writes the text as one bracketed paste followed by Enter, and
 records the request. It is `accepted` when **both** the `UserPromptSubmit`
 hook and the matching `user` entry in the transcript have arrived with the
-same text (compared without leading and trailing whitespace). No acceptance within 10 s → `error {requestId, "delivery unknown;
-check the terminal"}`; it is never resent.
+same text (compared without leading and trailing whitespace). Claude Code
+records a paste of several lines between tags of its own (2.1.358:
+`<pasted_content id="9957">` and `</pasted_content id="9957">`): Atem takes
+them off as it reads the hook and the transcript (`without_paste_tags`), so
+acceptance and the chat both see the text as sent. No acceptance within 10 s
+→ `error {requestId, "delivery unknown; check the terminal"}`; it is never
+resent.
 
 Prompts typed in the terminal arrive the same way and appear as user
 messages with `origin: "local"`.
