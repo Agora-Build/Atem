@@ -7181,11 +7181,13 @@ pub fn field_kid(text: String) -> JsResult<String> {
     err(crate::field_seal::field_kid(text))
 }
 
-/// A new repos document with a fresh salt: `{projectId, repos, document,
-/// reposHash}`.
+/// A new repos document with a fresh salt: `{projectId, repos, labels,
+/// document, reposHash}`.
 #[wasm_bindgen(js_name = projectReposBuild)]
-pub fn project_repos_build(project_id: String, repos: Vec<String>) -> JsResult<JsValue> {
-    ok(crate::project_repos::project_repos_build(project_id, repos))
+pub fn project_repos_build(project_id: String, labels: Vec<String>) -> JsResult<JsValue> {
+    ok(crate::project_repos::project_repos_build(
+        project_id, labels,
+    ))
 }
 
 /// `projectReposBuild` with a given salt (known-answer vectors only).
@@ -7194,10 +7196,10 @@ pub fn project_repos_build(project_id: String, repos: Vec<String>) -> JsResult<J
 pub fn project_repos_build_with_salt(
     project_id: String,
     salt: Vec<u8>,
-    repos: Vec<String>,
+    labels: Vec<String>,
 ) -> JsResult<JsValue> {
     ok(crate::project_repos::project_repos_build_with_salt(
-        project_id, salt, repos,
+        project_id, salt, labels,
     ))
 }
 

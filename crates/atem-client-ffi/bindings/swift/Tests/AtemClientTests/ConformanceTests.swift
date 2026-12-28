@@ -6763,11 +6763,12 @@ final class ConformanceTests: XCTestCase {
                 let made = try projectReposBuildWithSalt(projectId: id, salt: unhex(s(c["salt"])), repos: prStrings(c["repos"]))
                 try eq(made.document, bytes, name)
                 try eq(made.projectId, id)
-                try eq(made.repos, prStrings(c["sorted"]))
+                try eq(made.repos, prStrings(c["keys"]))
+                try eq(made.labels, prStrings(c["labels"]))
                 try eq(made.reposHash, s(c["repos_hash"]))
                 try eq(projectReposHash(document: bytes), s(c["repos_hash"]))
                 let built = try projectReposBuild(projectId: id, repos: prStrings(c["repos"]))
-                try eq(built.repos, prStrings(c["sorted"]))
+                try eq([built.repos, built.labels], [prStrings(c["keys"]), prStrings(c["labels"])])
                 try eq(built.reposHash != s(c["repos_hash"]), true, "a fresh salt")
                 for (kid, value) in o(c["sealed"]) {
                     let sealed = o(value)
@@ -6790,7 +6791,7 @@ final class ConformanceTests: XCTestCase {
                 let got = try projectReposRead(document: utf8(s(c["document"])))
                 try eq(got.document, utf8(s(c["document"])), s(c["name"]))
                 try eq(got.projectId, s(c["project_id"]))
-                try eq(got.repos, prStrings(c["repos"]))
+                try eq([got.repos, got.labels], [prStrings(c["keys"]), prStrings(c["labels"])])
                 try eq(got.reposHash, s(c["repos_hash"]))
             }
         }

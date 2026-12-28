@@ -4956,10 +4956,10 @@ check("project repos: documents built, read, hashed, sealed and opened", () => {
   for (const c of pr.documents) {
     const made = m.projectReposBuildWithSalt(c.project_id, unhex(c.salt), c.repos);
     eq(hex(made.document), hex(utf8(c.document)), c.name);
-    eq([made.projectId, made.repos, made.reposHash], [c.project_id, c.sorted, c.repos_hash]);
+    eq([made.projectId, made.repos, made.labels, made.reposHash], [c.project_id, c.keys, c.labels, c.repos_hash]);
     eq(m.projectReposHash(utf8(c.document)), c.repos_hash);
     const built = m.projectReposBuild(c.project_id, c.repos);
-    eq(built.repos, c.sorted);
+    eq([built.repos, built.labels], [c.keys, c.labels]);
     eq(built.reposHash !== c.repos_hash, true, "a fresh salt");
     for (const [kid, sealed] of Object.entries(c.sealed)) {
       eq(m.projectReposSealWithNonce(kid, prK(kid), made.document, unhex(sealed.nonce)), sealed.text, c.name);
@@ -4976,7 +4976,7 @@ check("project repos: documents built, read, hashed, sealed and opened", () => {
   for (const c of pr.reads) {
     const got = m.projectReposRead(utf8(c.document));
     eq(hex(got.document), hex(utf8(c.document)), c.name);
-    eq([got.projectId, got.repos, got.reposHash], [c.project_id, c.repos, c.repos_hash]);
+    eq([got.projectId, got.repos, got.labels, got.reposHash], [c.project_id, c.keys, c.labels, c.repos_hash]);
   }
 });
 check("project repos: documents the builder and the reader refuse", () => {

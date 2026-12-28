@@ -82,7 +82,7 @@ pub struct DirectoryProject {
     pub address: String,
     pub messaging: bool,
     pub hosts: Vec<String>,
-    /// Its repos' keys; none while its document isn't read on this host.
+    /// Its repos' labels; none while its document isn't read on this host.
     pub repos: Option<Vec<String>>,
 }
 

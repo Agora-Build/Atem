@@ -6,10 +6,10 @@
 
 use atem_client::encoding::{Hash32, hex};
 use atem_client::field_seal::{field_kid, open_field, seal_field, seal_field_with_nonce};
-use atem_client::repo::{is_repo_key, repo_key_of_remote};
 use atem_client::project_repos::{
     MAX_DOCUMENT_BYTES, REPOS_FIELD, ReposDocument, ReposRefusal, accept, open, repos_hash,
 };
+use atem_client::repo::{is_repo_key, repo_key_of_remote};
 use serde_json::Value;
 
 fn file() -> Value {
@@ -100,7 +100,8 @@ fn a_document_is_built_read_hashed_sealed_and_opened() {
         let document =
             ReposDocument::build_with_salt(id, &unhex(&c["salt"]), &strings(&c["repos"])).unwrap();
         assert_eq!(document.bytes(), text.as_bytes(), "{}", c["name"]);
-        assert_eq!(document.repos(), strings(&c["sorted"]));
+        assert_eq!(document.repos(), strings(&c["keys"]));
+        assert_eq!(document.labels(), strings(&c["labels"]));
         assert_eq!(document.repos_hash().to_hex(), s(&c["repos_hash"]));
         assert_eq!(ReposDocument::read(text.as_bytes()), Ok(document.clone()));
         for (kid, sealed) in c["sealed"].as_object().unwrap() {
@@ -163,7 +164,8 @@ fn a_read_document_keeps_its_writers_bytes() {
         assert_eq!(got.bytes(), bytes, "{}", c["name"]);
         assert_eq!(got.project_id(), s(&c["project_id"]));
         assert_eq!(hex(got.salt()), s(&c["salt"]));
-        assert_eq!(got.repos(), strings(&c["repos"]));
+        assert_eq!(got.repos(), strings(&c["keys"]));
+        assert_eq!(got.labels(), strings(&c["labels"]));
         assert_eq!(got.repos_hash().to_hex(), s(&c["repos_hash"]));
     }
     for c in list(&file["padded"]["cases"]) {

@@ -9,7 +9,7 @@
 //!   project but this one: a message goes to each that has an encryption key,
 //!   the others named as left out; a task goes to one, so there must be one.
 //! - **repo**: a repo of the project's document by its short name (the last
-//!   part of its key), or by its full key. The host that takes the item finds
+//!   part of it), or in full, ASCII case ignored. The host that takes the item finds
 //!   its sessions there (`delegated_target.rs`).
 //! - **session**: by its form only; that host knows its sessions.
 //!
@@ -151,8 +151,8 @@ fn to_hosts<'a>(
 /// Checks that `part` names one repo of `project`.
 fn repo(project: &Project, repos: &ProjectRepos, part: &str) -> Result<(), String> {
     let address = &project.address;
-    let keys: &[String] = match (repos.of(project), project.repos_hash) {
-        (Some(document), _) => document.repos(),
+    let labels: &[String] = match (repos.of(project), project.repos_hash) {
+        (Some(document), _) => document.labels(),
         (None, None) => &[],
         (None, Some(_)) => {
             return Err(format!(
@@ -160,30 +160,30 @@ fn repo(project: &Project, repos: &ProjectRepos, part: &str) -> Result<(), Strin
             ));
         }
     };
-    let found: Vec<&str> = keys
+    let found: Vec<&str> = labels
         .iter()
         .map(String::as_str)
-        .filter(|key| names_repo(part, key))
+        .filter(|label| names_repo(part, label))
         .collect();
     match found.as_slice() {
         [_] => Ok(()),
         [] => Err(format!(
             "no repo {part} in project {address}; {}",
-            choices("its repos", keys.iter().map(String::as_str))
+            choices("its repos", labels.iter().map(String::as_str))
         )),
-        several if several.iter().any(|key| part.eq_ignore_ascii_case(key)) => Ok(()),
+        several if several.iter().any(|label| part.eq_ignore_ascii_case(label)) => Ok(()),
         several => Err(format!(
-            "{part} names several repos of project {address}; use a full key: {}",
+            "{part} names several repos of project {address}; use a full name: {}",
             several.join(", ")
         )),
     }
 }
 
-/// Whether an address's repo part names the repo `key`: its full key, or its
-/// short name (the last part of its key).
-pub fn names_repo(part: &str, key: &str) -> bool {
-    let short = key.rsplit('/').next().unwrap_or(key);
-    part.eq_ignore_ascii_case(key) || part.eq_ignore_ascii_case(short)
+/// Whether an address's repo part names `repo`, a key or a label: in full, or
+/// by its short name (its last part).
+pub fn names_repo(part: &str, repo: &str) -> bool {
+    let short = repo.rsplit('/').next().unwrap_or(repo);
+    part.eq_ignore_ascii_case(repo) || part.eq_ignore_ascii_case(short)
 }
 
 fn choices<'a>(what: &str, of: impl Iterator<Item = &'a str>) -> String {

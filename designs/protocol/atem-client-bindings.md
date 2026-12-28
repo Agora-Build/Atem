@@ -739,7 +739,7 @@ account key. A service `add` or `set_roles` whose scope holds `launch`,
 
 | call | effect for the app |
 |---|---|
-| `repo_key_of_remote(url)`, `local_folder_key(folder_name)` | a workspace's repo key, as Atem records it: the normalized `origin` remote (`github.com/agora-build/atem`, ASCII lowercase, credentials/port/outer `/`/`.git` dropped until none is left; always a key `project_repos_build` takes, none for a remote with white space or an invisible character, and none for one whose key would hold `@`, `:`, `?` or `#`: nothing is stripped or guessed, so `https://github.com/org/repo.git?x=1#frag` has no key, while `https://user:TOKEN@github.com/org/repo.git` is `github.com/org/repo`; designs/projects.md §3), else `local:<folder>` (case kept) |
+| `repo_key_of_remote(url)`, `local_folder_key(folder_name)` | a workspace's repo key, as Atem records it: the normalized `origin` remote (`github.com/agora-build/atem`, ASCII lowercase, credentials/port/outer `/`/`.git` dropped until none is left; always one `project_repos_build` takes, none for a remote with white space or an invisible character, and none for one whose key would hold `@`, `:`, `?` or `#`: nothing is stripped or guessed, so `https://github.com/org/repo.git?x=1#frag` has no key, while `https://user:TOKEN@github.com/org/repo.git` is `github.com/org/repo`; designs/projects.md §3), else `local:<folder>` (case kept) |
 | `repo_key_hash_from_mac(kid, mac)` | **the recommended path**: `h1.<kid>.<hex>` of the HMAC-SHA256 the platform computed with `K` itself (no derived subkey) for the generation `kid` over `repo_key_hash_input(repo_key)`; the key stays in the key store (WebCrypto: `crypto.subtle.sign("HMAC", key, input)`). Memory sync's keyed hash of a repo key |
 | `repo_key_hash(account_key, repo_key)` | the software form, only for an app that already holds `K` bytes in memory (the restore and K-backup flows, as `seal_k_backup` takes them); WASM: `software-keys` builds only |
 | `is_repo_key_hash(text)` | whether `text` has that form |
@@ -1719,10 +1719,12 @@ agent uses the same field seal: there is one definition.
   `<record>\n<field>`; `""` for empty plain text) and `field_open(kid,
   account_key, record, field, text)` → the plain bytes. `field_kid(text)`
   says which key a text needs; nothing is authenticated until it opens.
-- `project_repos_build(project_id, repos)` → `ProjectReposData{project_id,
-  repos, document, repos_hash}`: a new document with a fresh random salt, the
-  repos (canonical repo keys, any order, 1 to 256, each once; a key holds
-  none of `@`, `:`, `?` and `#`) sorted by bytes.
+- `project_repos_build(project_id, labels)` → `ProjectReposData{project_id,
+  repos, labels, document, repos_hash}`: a new document with a fresh random
+  salt, of the repos' labels (as Git spells them, any order, 1 to 256, no two
+  of one repo; a label holds none of `@`, `:`, `?` and `#`). Of the result,
+  show `labels` and compare `repos`, their keys; each is sorted by bytes, so
+  their orders can differ.
   Build one whenever a project's repos change. `document` is its exact bytes:
   never encode it again.
 - `project_repos_read(document)` reads bytes strictly;

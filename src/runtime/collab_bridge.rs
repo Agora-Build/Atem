@@ -870,7 +870,7 @@ impl HostBridge {
                 messaging: p.messaging,
                 hosts: p.hosts.clone(),
                 repos: match (repos.of(p), p.repos_hash) {
-                    (Some(document), _) => Some(document.repos().to_vec()),
+                    (Some(document), _) => Some(document.labels().to_vec()),
                     (None, None) => Some(vec![]),
                     (None, Some(_)) => None,
                 },

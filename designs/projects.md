@@ -98,7 +98,7 @@ A project's repos are a document that only the account's devices can read.
 
 ```json
 {"v":1,"project_id":"3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3","salt":"<43 characters>",
- "repos":["github.com/agora-build/astation","github.com/agora-build/atem"]}
+ "repos":["github.com/Agora-Build/Astation","github.com/Agora-Build/Atem"]}
 ```
 
 | Field | Rule |
@@ -106,7 +106,7 @@ A project's repos are a document that only the account's devices can read.
 | `v` | `1` |
 | `project_id` | The project's `id` |
 | `salt` | 32 random bytes, base64url without padding (R9.1), drawn again whenever `repos` changes |
-| `repos` | 1 to 256 repo keys, each once, sorted by bytes |
+| `repos` | 1 to 256 repo labels, no two of one repo, sorted by bytes |
 
 - A **repo key** is what the shared core makes of a Git remote: `<host>/<path>`
   in ASCII lowercase, without credentials or port, and with no outer `/` and
@@ -119,6 +119,11 @@ A project's repos are a document that only the account's devices can read.
   `https://user:TOKEN@github.com/org/repo.git` gives `github.com/org/repo`,
   its credentials dropped with the rest of what stands before the host).
   A checkout with no usable `origin` has none.
+- A repo's **label** is the same with the remote's capitals kept
+  (`github.com/Agora-Build/Atem`); in ASCII lowercase it is the key. Atem and
+  the apps show the label and compare the key, which is all that hashes,
+  scopes and other messages carry. A key is a label too: an app that knows
+  only the key writes it.
 - The document is strict JSON (R9.1) with exactly these fields, at most
   65,536 bytes. Its bytes are what its writer wrote; nobody encodes it again.
   `repos_hash` is the SHA-256 of those bytes.
@@ -174,7 +179,7 @@ A project's repos are a document that only the account's devices can read.
 
 One, or none. The host decides, against its committed list. A live project
 **matches** a session when this host is in its `hosts` and the repo key of
-the session's workspace is in its repos.
+the session's workspace is the key of one of its repos.
 
 | Matches | The session's project |
 |---|---|
@@ -207,7 +212,7 @@ for all but `global`, an id.
 | `global` | none | Every current host | Every current host |
 | `host` | A host id | That host | That host |
 | `project` | A project's `id` | The project's `hosts` | The project's `hosts` |
-| `repo` | A repo key | The hosts of every live project whose repos hold the key | Every current host; applied where that repo is checked out |
+| `repo` | A repo key | The hosts of every live project that has a repo of that key | Every current host; applied where that repo is checked out |
 
 - A `project` scope uses the project's `id`, so a rename changes nothing. A
   host is in a project's scope whether `messaging` is `true` or `false`.

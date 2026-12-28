@@ -129,8 +129,11 @@ fn documents_are_built_read_sealed_and_opened() {
         assert_eq!(read.repos_hash, s(&c["repos_hash"]));
         assert_eq!(project_repos_hash(document.clone()), read.repos_hash);
         // Every build draws its own salt.
-        let built = project_repos_build(id.clone(), read.repos.iter().rev().cloned().collect());
+        let built = project_repos_build(id.clone(), read.labels.iter().rev().cloned().collect());
         let built = built.unwrap();
+        assert_eq!(built.labels, strings(&c["labels"]));
+        assert_eq!(built.labels, read.labels);
+        assert_eq!(built.repos, strings(&c["keys"]));
         assert_eq!(built.repos, read.repos);
         assert_ne!(built.repos_hash, read.repos_hash);
         #[cfg(feature = "test-vectors")]

@@ -140,8 +140,8 @@ PROJECT_ID = "project_id isn't a lowercase UUID v4"
 SALT = "salt isn't 32 bytes (base64url without padding)"
 REPOS = "repos isn't an array of strings"
 COUNT = "a project has 1 to 256 repos"
-REPO_KEY = "a repo key isn't canonical"
-REPEATED = "a repo key is repeated"
+REPO = "a repo isn't canonical"
+REPEATED = "a repo is repeated"
 ORDER = "repos aren't sorted by bytes, each once"
 NO_VERSION = "v is missing or isn't an integer"
 VERSION = "v isn't 1"
@@ -188,6 +188,16 @@ def repo_key_ok(key):
     return repo_key_of_remote("https://" + key) == key
 
 
+def keys_of(labels):
+    """The repo keys of a document's labels: each the label in ASCII lowercase, sorted by bytes."""
+    keys = [ascii_lower(label) for label in labels]
+    if not all(map(repo_key_ok, keys)):
+        raise Refused("malformed", REPO)
+    if len(set(keys)) != len(keys):
+        raise Refused("malformed", REPEATED)
+    return sorted(keys, key=str.encode)
+
+
 def build(project_id, salt, repos):
     if not UUID4.fullmatch(project_id):
         raise Refused("malformed", PROJECT_ID)
@@ -195,10 +205,7 @@ def build(project_id, salt, repos):
         raise Refused("malformed", SALT)
     if not 1 <= len(repos) <= MAX_REPOS:
         raise Refused("malformed", COUNT)
-    if not all(map(repo_key_ok, repos)):
-        raise Refused("malformed", REPO_KEY)
-    if len(set(repos)) != len(repos):
-        raise Refused("malformed", REPEATED)
+    keys_of(repos)
     document = {"project_id": project_id, "repos": sorted(repos, key=str.encode), "salt": b64u(salt), "v": 1}
     data = json.dumps(document, ensure_ascii=False, separators=(",", ":"))
     if len(data.encode()) > MAX_BYTES:
@@ -256,12 +263,11 @@ def read(document):
         raise Refused("malformed", REPOS)
     if not 1 <= len(repos) <= MAX_REPOS:
         raise Refused("malformed", COUNT)
-    if not all(map(repo_key_ok, repos)):
-        raise Refused("malformed", REPO_KEY)
-    keys = [r.encode() for r in repos]
-    if any(a >= b for a, b in zip(keys, keys[1:])):
+    keys = keys_of(repos)
+    texts = [r.encode() for r in repos]
+    if any(a >= b for a, b in zip(texts, texts[1:])):
         raise Refused("malformed", ORDER)
-    return {"project_id": project_id, "salt": raw.hex(), "repos": repos}
+    return {"project_id": project_id, "salt": raw.hex(), "labels": repos, "keys": keys}
 
 
 def accept(text, entry_hash, entry_id):
@@ -358,17 +364,19 @@ def make():
         # U+FF5E sorts before U+1F600 by bytes, after it by UTF-16 code units.
         ("sorted_by_bytes_not_utf16", ID, ["git.example.com/\U0001f600", "git.example.com/\uff5e"]),
         ("not_ascii_uppercase", ID, ["git.example.com/\u00c9cole"]),
+        # The labels keep their remotes' spelling; the keys sort differently.
+        ("labels", ID, [ATEM, "github.com/Zed/Editor", "GitHub.com/Agora-Build/Astation"]),
         ("256_repos", ID, [f"git.example.com/team/repo-{i:03}" for i in reversed(range(256))]),
     ]:
         salt = salt_of(name)
         text = build(project_id, salt, repos)
         got = read(text)
-        assert got["salt"] == salt.hex() and sorted(got["repos"]) == sorted(repos)
+        assert got["salt"] == salt.hex() and sorted(got["labels"]) == sorted(repos)
         sealed = {}
         for kid in (OLD, NEW):
             nonce = nonce_of(f"{name}/{kid}")
             sealed[kid] = {"nonce": nonce.hex(), "text": seal(kid, K[kid], project_id, FIELD, text.encode(), nonce)}
-        documents.append({"name": name, "project_id": project_id, "salt": salt.hex(), "repos": repos, "sorted": got["repos"], "document": text, "repos_hash": sha256(text.encode()).hex(), "sealed": sealed})
+        documents.append({"name": name, "project_id": project_id, "salt": salt.hex(), "repos": repos, "labels": got["labels"], "keys": got["keys"], "document": text, "repos_hash": sha256(text.encode()).hex(), "sealed": sealed})
     two = documents[0]
     base = two["document"]
 
@@ -383,23 +391,25 @@ def make():
         ("no_repos", ID, salt, [], COUNT),
         ("257_repos", ID, salt, [f"h/{i}" for i in range(257)], COUNT),
         ("a_repeated_key", ID, salt, [ATEM, ASTATION, ATEM], REPEATED),
-        ("uppercase_key", ID, salt, ["github.com/Agora-Build/atem"], REPO_KEY),
-        ("a_remote_not_a_key", ID, salt, ["git@github.com:agora-build/atem.git"], REPO_KEY),
-        ("a_git_suffix", ID, salt, [ATEM + ".git"], REPO_KEY),
-        ("a_port", ID, salt, ["github.com:22/agora-build/atem"], REPO_KEY),
-        ("credentials", ID, salt, ["git@github.com/agora-build/atem"], REPO_KEY),
-        ("a_folder_key", ID, salt, ["local:atem"], REPO_KEY),
-        ("a_trailing_slash", ID, salt, [ATEM + "/"], REPO_KEY),
-        ("a_git_suffix_and_a_slash", ID, salt, [ATEM + "/.git/"], REPO_KEY),
-        ("a_folder_key_with_a_path", ID, salt, ["local:x/y"], REPO_KEY),
-        ("an_at_sign", ID, salt, ["github.com/agora-build/atem@v1"], REPO_KEY),
-        ("a_colon", ID, salt, ["github.com/agora-build/a:tem"], REPO_KEY),
-        ("a_question_mark", ID, salt, ["github.com/agora-build/atem?x=1"], REPO_KEY),
-        ("a_number_sign", ID, salt, ["github.com/agora-build/atem#frag"], REPO_KEY),
-        ("white_space", ID, salt, ["github.com/agora-build/a tem"], REPO_KEY),
-        ("a_control_character", ID, salt, ["github.com/agora-build/a\x00tem"], REPO_KEY),
-        ("a_format_character", ID, salt, ["github.com/agora-build/a\u200btem"], REPO_KEY),
-        ("no_path", ID, salt, ["github.com"], REPO_KEY),
+        ("two_labels_of_one_repo", ID, salt, [ATEM, "github.com/Agora-Build/Atem"], REPEATED),
+        ("a_git_suffix_in_capitals", ID, salt, ["github.com/Agora-Build/Atem.GIT"], REPO),
+        ("a_folder_key_in_capitals", ID, salt, ["Local:x/y"], REPO),
+        ("a_remote_not_a_key", ID, salt, ["git@github.com:agora-build/atem.git"], REPO),
+        ("a_git_suffix", ID, salt, [ATEM + ".git"], REPO),
+        ("a_port", ID, salt, ["github.com:22/agora-build/atem"], REPO),
+        ("credentials", ID, salt, ["git@github.com/agora-build/atem"], REPO),
+        ("a_folder_key", ID, salt, ["local:atem"], REPO),
+        ("a_trailing_slash", ID, salt, [ATEM + "/"], REPO),
+        ("a_git_suffix_and_a_slash", ID, salt, [ATEM + "/.git/"], REPO),
+        ("a_folder_key_with_a_path", ID, salt, ["local:x/y"], REPO),
+        ("an_at_sign", ID, salt, ["github.com/agora-build/atem@v1"], REPO),
+        ("a_colon", ID, salt, ["github.com/agora-build/a:tem"], REPO),
+        ("a_question_mark", ID, salt, ["github.com/agora-build/atem?x=1"], REPO),
+        ("a_number_sign", ID, salt, ["github.com/agora-build/atem#frag"], REPO),
+        ("white_space", ID, salt, ["github.com/agora-build/a tem"], REPO),
+        ("a_control_character", ID, salt, ["github.com/agora-build/a\x00tem"], REPO),
+        ("a_format_character", ID, salt, ["github.com/agora-build/a\u200btem"], REPO),
+        ("no_path", ID, salt, ["github.com"], REPO),
         ("too_large", ID, salt, long_keys, TOO_LARGE),
     ]:
         _, refused = outcome(build, project_id, bytes.fromhex(salt_hex), repos)
@@ -411,13 +421,13 @@ def make():
     reads = []
     for name, text in [("another_key_order_and_white_space", pretty), ("escaped", base.replace("github.com/agora-build/atem", "github.com\\/agora-build\\/atem"))]:
         got = read(text)
-        assert got["repos"] == two["sorted"] and text != base
+        assert got["labels"] == two["labels"] and text != base
         reads.append({"name": name, "document": text, "repos_hash": sha256(text.encode()).hex(), **got})
 
     b64_salt = json.loads(base)["salt"]
     last = b64_salt[-1]
     loose = b64_salt[:-1] + "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"["ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_".index(last) + 1]
-    repos_text = json.dumps(two["sorted"], separators=(",", ":"))
+    repos_text = json.dumps(two["labels"], separators=(",", ":"))
     read_refused = []
 
     def doc(old, new):
@@ -450,12 +460,13 @@ def make():
         ("a_repo_not_a_string", doc(repos_text, f'["{ATEM}",1]'), "malformed", REPOS),
         ("no_repos", doc(repos_text, "[]"), "malformed", COUNT),
         ("257_repos", doc(repos_text, json.dumps([f"h/{i:03}" for i in range(257)])), "malformed", COUNT),
-        ("a_key_not_canonical", doc(ATEM, "github.com/Agora-Build/atem"), "malformed", REPO_KEY),
-        ("a_git_suffix", doc(ATEM, ATEM + ".git"), "malformed", REPO_KEY),
-        ("a_folder_key", doc(ATEM, "local:x/y"), "malformed", REPO_KEY),
+        ("two_labels_of_one_repo", doc(repos_text, f'["github.com/Agora-Build/Atem","{ATEM}"]'), "malformed", REPEATED),
+        ("labels_sorted_as_their_keys", doc(repos_text, f'["{ATEM}","github.com/Zed/Editor"]'), "malformed", ORDER),
+        ("a_git_suffix", doc(ATEM, ATEM + ".git"), "malformed", REPO),
+        ("a_folder_key", doc(ATEM, "local:x/y"), "malformed", REPO),
         ("sorted_by_utf16", doc(repos_text, '["git.example.com/\U0001f600","git.example.com/\uff5e"]'), "malformed", ORDER),
         ("unsorted", doc(repos_text, f'["{ATEM}","{ASTATION}"]'), "malformed", ORDER),
-        ("a_repeated_key", doc(repos_text, f'["{ATEM}","{ATEM}"]'), "malformed", ORDER),
+        ("a_repeated_key", doc(repos_text, f'["{ATEM}","{ATEM}"]'), "malformed", REPEATED),
         ("version_2", doc('"v":1', '"v":2'), "unsupported_version", VERSION),
         ("version_0", doc('"v":1', '"v":0'), "unsupported_version", VERSION),
         ("version_minus_1", doc('"v":1', '"v":-1'), "unsupported_version", VERSION),
