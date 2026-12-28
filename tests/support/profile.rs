@@ -19,7 +19,7 @@ pub fn agent_sock(run: &Path) -> PathBuf {
 }
 
 /// Makes `config` a profile of this layout, so what a test puts in it before
-/// the first `atem` is read, not set aside.
+/// the first `atem` is read, not refused.
 pub fn mark(config: &Path) {
     paths::create_private_dir(config).unwrap();
     std::fs::write(

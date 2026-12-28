@@ -5,7 +5,6 @@
 //! and `runtime::state_dir`.
 //!
 //! ```text
-//! ~/.config/atem.lock     held while an older Atem's profile is set aside
 //! ~/.config/atem/
 //!   layout           the mark: this layout's number
 //!   pairing/         0700: the one pairing
@@ -24,8 +23,8 @@ pub const LAYOUT: u32 = 1;
 /// The profile's layout.
 #[derive(Debug, Clone)]
 pub struct ProfilePaths {
-    /// `layout`: the mark, with [`LAYOUT`] in it. A profile without it is an
-    /// older Atem's: set aside whole (`profile::ready`).
+    /// `layout`: the mark, with [`LAYOUT`] in it, a profile's first file
+    /// (`profile::ready`).
     pub mark: PathBuf,
     /// `config.toml`.
     pub config: PathBuf,
@@ -241,31 +240,11 @@ impl CredPaths {
     }
 }
 
-/// `<path><suffix>`.
-fn beside(path: &Path, suffix: &str) -> PathBuf {
-    let mut name = path.as_os_str().to_owned();
-    name.push(suffix);
-    PathBuf::from(name)
-}
-
 /// The lock beside an agent socket: `<socket>.lock`.
 pub fn socket_lock(socket: &Path) -> PathBuf {
-    beside(socket, ".lock")
-}
-
-/// The lock beside the profile `dir`, not in it: `<dir>.lock`, held by the
-/// command that sets an older Atem's profile aside (`profile::ready`).
-pub fn profile_lock(dir: &Path) -> PathBuf {
-    beside(dir, ".lock")
-}
-
-/// Where an older Atem's profile at `dir` goes: `<dir>.before-0.20`, and
-/// from `n` = 2 on, for when that is taken, `<dir>.before-0.20-<n>`.
-pub fn older_profile(dir: &Path, n: u32) -> PathBuf {
-    match n {
-        0 | 1 => beside(dir, ".before-0.20"),
-        n => beside(dir, &format!(".before-0.20-{n}")),
-    }
+    let mut name = socket.as_os_str().to_owned();
+    name.push(".lock");
+    PathBuf::from(name)
 }
 
 /// Tests: writes `bytes` to `path`, creating its directory (the cred dir).
@@ -298,10 +277,6 @@ mod tests {
         assert_eq!(profile.pairing.record, dir.join("pairing/pairing.enc"));
         assert_eq!(profile.pairing.trust_gen, dir.join("pairing/trust_gen"));
         assert_eq!(profile.cred.dir, dir.join("cred"));
-        assert_eq!(profile_lock(dir), Path::new("/home/u/.config/atem.lock"));
-        for (n, name) in [(1, "atem.before-0.20"), (2, "atem.before-0.20-2")] {
-            assert_eq!(older_profile(dir, n), dir.with_file_name(name));
-        }
     }
 
     #[test]

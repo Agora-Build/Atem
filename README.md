@@ -44,17 +44,6 @@ cargo build --release      # the binary is target/release/atem
 
 Install the agents' own programs, `claude` and `codex`, yourself.
 
-### From an earlier version
-
-Update Atem and your Astation apps together. Version 0.20 starts with a new
-profile, and memory, skills, vaults and credentials start empty. With the old
-version, first save what you want to keep and stop your `atem serv` servers. The
-first command of 0.20 then renames `~/.config/atem` to
-`~/.config/atem.before-0.20`, with everything in it, and keeps only this host's
-id and name. If the old Atem still runs, the command changes nothing and says how
-to stop it; stopping it ends its agents' work. Then run `atem pair`, and set
-again what you had in the four settings files.
-
 ## Pair this machine
 
 ```bash

@@ -2171,8 +2171,8 @@ mod tests {
     }
 
     /// `--version` reads only a profile that is ready, and a token is
-    /// decoded from its text: neither makes nor sets aside a profile. What
-    /// the environment decides is in tests/fresh_profile_binary.rs.
+    /// decoded from its text: neither makes a profile. What the environment
+    /// decides is in tests/fresh_profile_binary.rs.
     #[test]
     fn commands_that_use_no_profile() {
         let uses = |line: &str| Cli::try_parse_from(line.split(' ')).unwrap().uses_profile();

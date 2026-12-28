@@ -117,9 +117,8 @@ pub fn render_with_host(
     out
 }
 
-/// `atem --version` (blocking: socket I/O). Without a profile, or with an
-/// older Atem's (`profile::ready`), the first line alone: nothing else is
-/// read.
+/// `atem --version` (blocking: socket I/O). Without a profile of this layout
+/// (`profile::ready`), the first line alone: nothing else is read.
 pub fn text() -> String {
     use crate::runtime::client::{LOOK_TIMEOUT, Locator, look};
     let own = crate::memory::cred_agent::build_id();
