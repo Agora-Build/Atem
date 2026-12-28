@@ -27,7 +27,6 @@ fn list(v: &Value) -> &Vec<Value> {
     v.as_array().filter(|l| !l.is_empty()).expect("cases")
 }
 
-#[cfg(feature = "test-vectors")]
 fn strings(v: &Value) -> Vec<String> {
     v.as_array().unwrap().iter().map(s).collect()
 }
