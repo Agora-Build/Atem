@@ -180,4 +180,4 @@ The apps read the directory to show repo names, and don't list it among the vaul
 
 ## The fresh start
 
-Station starts v0.20.0 with empty memory, skill and vault tables, and every row is sealed under the new account key. A script outside the product copies the earlier content once: a Git project's memory and skills to that repo's scope, a machine's memory to that host's scope, and vaults to `global`. Nothing in Atem, the apps or Station converts old rows.
+Station starts v0.20.0 with empty memory, skill and vault tables, and every row is sealed under the new account key. Nothing in Atem, the apps or Station converts old rows.

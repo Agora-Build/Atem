@@ -19,7 +19,7 @@ A design says what is. Work that isn't built is marked **Not implemented:**, or
 
 | Document | What it covers |
 |---|---|
-| [agent-runtime.md](agent-runtime.md) | `atem runtime` and its workers: sessions, the local protocol, the profile's first run |
+| [agent-runtime.md](agent-runtime.md) | `atem runtime` and its workers: sessions, the local protocol, the profile's mark |
 | [agent-hosting.md](agent-hosting.md) | `runtime.toml`, launches from Astation, running tasks, the service that starts Atem with the machine |
 | [agent-workspaces.md](agent-workspaces.md) | The directories agents work in: existing ones, and those Atem makes |
 | [agent-auth.md](agent-auth.md) | How an agent signs in to its provider, and which model it runs |

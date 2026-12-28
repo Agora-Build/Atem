@@ -52,14 +52,14 @@ launches and work from other devices.
   lease it types, prompts (a chat Send may take the lease), interrupts and
   stops; with `control` alone it answers approvals and revokes session rules;
   it publishes Chisel/mark through the shared authenticated task queue.
-- **CLI.** `atem status` is the one status command, offline; it changes nothing,
-  but as the first command it sets an older Atem's profile aside (below). `atem
-  pair` on a paired, verified profile only reports; replacing a pairing is `atem
-  unpair`, then `atem pair`. On a paired profile that isn't verified with its
-  device list pinned, `atem pair` verifies the existing pairing and keeps it on
-  failure. `atem cred unlock|lock` never start pairing or verification (lock
-  works offline). `atem unpair` commits a new host trust generation and ends
-  remote access, keeping account data, keys and running agents.
+- **CLI.** `atem status` is the one status command, offline; it changes
+  nothing in a profile. `atem pair` on a paired, verified profile only reports; replacing a
+  pairing is `atem unpair`, then `atem pair`. On a paired profile that isn't
+  verified with its device list pinned, `atem pair` verifies the existing
+  pairing and keeps it on failure. `atem cred unlock|lock` never start pairing
+  or verification (lock works offline). `atem unpair` commits a new host trust
+  generation and ends remote access, keeping account data, keys and running
+  agents.
 
 ## The broker and its workers
 
@@ -180,52 +180,21 @@ the journal opened, while workers are still adopted, ends the run in order.
 Its clean close resolves the start first (r8 §I), so it never vouches for work
 an unclean run left queued.
 
-### The first run on an older Atem's profile
+### The profile's mark
 
-The profile has one mark, the file `layout` with this layout's number in it
+A profile's first file is its mark, `layout`, with this layout's number in it
 (`src/paths.rs`). Every command that reads or writes the profile first looks
 at it (`profile::ready`, called by `main`; so do the runtime, the workers and
-the cred agent as they start). A profile without the mark is an older Atem's.
-It is renamed as a whole to `~/.config/atem.before-0.20` (`-2`, `-3`, … when
-that name is taken), a new one is made with the mark, and two lines on stderr
-say where the old files are and to run `atem pair`. With no profile, or an
-empty directory (a volume's own `lost+found` doesn't count), the new one is
-made and nothing is said.
+the cred agent as they start). Without a profile, or with an empty directory (a
+mounted volume's own `lost+found` and the boot service's `runtime.log` don't
+count), it makes one. Files without the mark are an error, and so is a mark
+with a higher number, a newer Atem's; nothing changes then.
 
-- **The host stays the same one.** The new `config.toml` starts with the old
-  one's `instance_id`, `atem_id` and `display_name`, each only when it is valid
-  by its rule (atem-identity.md), and nothing else of it. Nothing else in the
-  old profile is read, converted or removed. The host trust generation starts
-  at 1 again: the account's device list starts afresh with v0.20.0, and what
-  the Station keeps about a host it keeps per list.
-- **An older Atem still runs.** A held `runtime.lock`, `cred/agent.lock` or
-  `runtime/workers/<session>.lock` names it: the command fails, lists those
-  processes with their ids, says that stopping them ends their agents' work
-  and that an agent leaves that to its user, and moves nothing. It offers the
-  `kill` (the commands that stop them are refused too) only for processes it
-  confirmed (`daemon::confirmed_atem_pid`; on macOS none). A lock that can't be
-  opened refuses as well.
-- **A newer Atem's profile,** whose mark has a higher number, is an error;
-  nothing moves. Any other content of the mark counts as none.
-- **Another user's profile** (`sudo atem` with the user's `HOME`) is an error
-  too; nothing changes.
-- **Commands at once.** One holds `~/.config/atem.lock`, beside the profile;
-  the others, the service's `atem runtime` among them, wait for it and find
-  the new profile. With nothing to move, a lock that can't be made (a volume
-  mounted in a directory of root's) is done without.
-- **A failure.** A rename that is refused (no permission, a mount point)
-  leaves the old profile where it was. When the new one can't be made, the
-  old one is moved back, or the error says where it is whole. The identity is
-  written before the mark. A command killed after the rename leaves the rest
-  to the next one: it finds no mark and, at most, that identity, reads it from
-  the last profile set aside, finishes the new one and says the two lines.
-- **A symlink** at `~/.config/atem` is renamed itself; the directory it leads
-  to stays where it is.
-- **Commands that leave the profile alone:** `--help`, `token … decode`,
-  `token … create` with App ID and certificate in the environment, `serv
-  convo --setup --validate --config FILE` and the hidden `log-prefix`
-  (`Cli::uses_profile`). `atem --version` prints its first line alone until
-  there is a profile of this layout.
+Commands that leave the profile alone: `--help`, `token … decode`, `token …
+create` with App ID and certificate in the environment, `serv convo --setup
+--validate --config FILE` and the hidden `log-prefix` (`Cli::uses_profile`).
+`atem --version` prints its first line alone until there is a profile of this
+layout.
 
 ### Replacing a runtime of another build
 

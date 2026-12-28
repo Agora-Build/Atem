@@ -72,7 +72,7 @@ fn main() -> Result<()> {
     {
         log_time::install_if_log_file();
     }
-    // An older Atem's profile is set aside before anything reads it.
+    // A new user's profile is made before anything reads it.
     if cli_args.uses_profile() {
         profile::ready()?;
     }
