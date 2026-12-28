@@ -196,7 +196,7 @@ impl View {
             .map_or("Agent", |p| p.label())
     }
 
-    /// The status row (`Atem | Claude|Codex | Local|Astation|… | C12M43D10 |
+    /// The status row (`Atem | Claude|Codex | Local|Astation|… | C12M43D84 |
     /// Station ✓|✗ …`).
     pub fn status_line(&self) -> Line<'static> {
         let prefix = self.ui.prefix.label();
@@ -356,7 +356,7 @@ fn pieces(bytes: &[u8]) -> Vec<Vec<u8>> {
 fn help_text(ui: &terminal_view::State) -> String {
     let prefix = ui.prefix.label();
     let mut text = format!(
-        "{prefix}, then:\n\nh / m  Detach; the session keeps running (atem agent attach reopens it)\ng      Take control back from a remote viewer\na      An approval was answered here, in the agent's own dialog: end its wait\n       (Atem can't tell from the agent; chat prompts are held until then)\nx      Stop the agent\nr      Redraw the screen\n[      Browse local history\nc      Copy the visible terminal text\n?      Open these details\n\nPress the prefix twice to send it to the agent.\nterminal_prefix in ~/.config/atem/config.toml or ATEM_TERMINAL_PREFIX changes the prefix (for example Ctrl-a).\n\nHistory: arrows move, Space starts a selection, Enter copies; Esc returns live.\nThe mouse is the agent's when it asks for it, as Claude and Codex do: then\nShift+drag (iTerm2: Option+drag) selects in your terminal.\nCopy requests use the tmux buffer or OSC 52; the outer terminal must support clipboard access.\n\nC12M43D10 in the status row: CPU used, memory used and disk free, in percent.\nRed: more than 90% of memory used, or less than 10% of the disk free.\n\nRecent notices (newest first):\n"
+        "{prefix}, then:\n\nh / m  Detach; the session keeps running (atem agent attach reopens it)\ng      Take control back from a remote viewer\na      An approval was answered here, in the agent's own dialog: end its wait\n       (Atem can't tell from the agent; chat prompts are held until then)\nx      Stop the agent\nr      Redraw the screen\n[      Browse local history\nc      Copy the visible terminal text\n?      Open these details\n\nPress the prefix twice to send it to the agent.\nterminal_prefix in ~/.config/atem/config.toml or ATEM_TERMINAL_PREFIX changes the prefix (for example Ctrl-a).\n\nHistory: arrows move, Space starts a selection, Enter copies; Esc returns live.\nThe mouse is the agent's when it asks for it, as Claude and Codex do: then\nShift+drag (iTerm2: Option+drag) selects in your terminal.\nCopy requests use the tmux buffer or OSC 52; the outer terminal must support clipboard access.\n\nC12M43D84 in the status row: CPU, memory and disk used, in percent.\nRed: more than 90% of the memory or the disk used.\n\nRecent notices (newest first):\n"
     );
     for message in ui.messages.iter().rev() {
         text.push('\n');
