@@ -608,6 +608,18 @@ fn a_denied_astation_authentication_keeps_the_routed_link() {
         rig.runtime_log()
     );
     assert!(rig.status().contains("r9 routed (no Astation)"));
+    // Remote clients reach the host: what Astation has to say to it doesn't
+    // count for the mark in the list, the menu and the status row.
+    let (list, err, _) = rig.sandbox.atem(&["agent", "list"]);
+    assert!(list.contains("Station \u{2713}"), "{list}{err}");
+    let agent = rig.sandbox.script("echo-agent", "echo READY; cat");
+    let terminal = rig.sandbox.spawn(
+        &["agent", "launch", "codex"],
+        &rig.sandbox.home,
+        &[("CODEX_CLI_BIN", agent.to_str().unwrap())],
+    );
+    terminal.shows("READY");
+    terminal.shows("| Station \u{2713}");
     // An Astation operation gets the advice at once (no 15 s wait).
     let started = Instant::now();
     let (out, err, ok) = rig.sandbox.atem(&["pair"]);
@@ -628,6 +640,9 @@ fn a_denied_astation_authentication_keeps_the_routed_link() {
             .contains("Astation authenticated the routed relay link")
     });
     assert!(rig.event(Duration::from_millis(500)).is_none(), "same link");
+    // An open terminal hears that the link went.
+    rig.relay.close(1);
+    terminal.shows("| Station \u{2717}");
 }
 
 /// The route's line for a proof whose verdict never came (`route.rs`).

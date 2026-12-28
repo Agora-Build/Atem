@@ -115,6 +115,16 @@ runtime. In a session, press Ctrl+] and then:
 | `x` | Stop the agent |
 | `?` | Help and recent notices |
 
+The bottom line reads, for example,
+`Atem | Claude | Local | C12M43D10 | Station ✓`:
+
+- `Local`: this terminal has control. Otherwise `Astation` (one of its apps),
+  `Integration`, `Browser`, or `Task` while the agent works on a task or a
+  message it was sent.
+- `C12M43D10`: 12% of the CPU and 43% of the memory used, 10% of the disk free,
+  read once a minute. Memory over 90% or disk under 10% turns red.
+- `Station ✓`: this machine is connected to the relay.
+
 On a paired host, your Astation devices see the same sessions. They can start
 agents, chat with them, take over the terminal, and allow or deny what an agent
 asks permission for. The first `atem agent launch codex` asks whether to add

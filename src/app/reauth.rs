@@ -3,7 +3,7 @@
 //! When Astation alone reconnects to the relay, or a manager re-checks the
 //! host, Astation challenges this open socket again with `auth_required`.
 //! Until the proof is accepted the socket is alive but not authenticated:
-//! Atem shows `Astation ✗` and ignores Astation's requests. The link's r9
+//! Atem ignores Astation's requests, and `atem status` says so. The link's r9
 //! channels go on throughout: their authority is `atem-ch1`'s and the
 //! device list's, never Astation's (session-v1 R9.7a item 6, Atem's
 //! amendment at Astation's request, #120 7669966860). They end only when
@@ -407,7 +407,7 @@ mod tests {
 
         let proof = next_auth(&mut app, &mut peer).await;
         // Offline for Astation's own traffic; the link's r9 channels stay.
-        assert!(!app.astation_connected, "status bar must show Astation ✗");
+        assert!(!app.astation_connected);
         assert!(app.r9_channels_up());
         assert_eq!(app.astation_link_gen, link);
         assert_eq!(proof["session_id"], SESSION_ID);

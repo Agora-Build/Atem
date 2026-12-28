@@ -186,9 +186,62 @@ pub struct PtyInput {
 
 /// Whether `bytes`, typed at the terminal, may leave a draft in the agent's
 /// input. An Esc alone types nothing: an interrupt's, the host's own or a
-/// person's, may reach the agent just after its turn ended.
+/// person's, may reach the agent just after its turn ended. Neither do the
+/// mouse, the keys that scroll and those that only change what is shown.
 pub fn may_leave_a_draft(bytes: &[u8]) -> bool {
-    bytes != b"\x1b"
+    let mut rest = bytes;
+    while let Some(length) = types_nothing(rest) {
+        rest = &rest[length..];
+    }
+    !rest.is_empty()
+}
+
+/// Whether `bytes` are the mouse's alone.
+pub fn is_mouse(bytes: &[u8]) -> bool {
+    let mut rest = bytes;
+    while let Some(length) = mouse_event(rest) {
+        rest = &rest[length..];
+    }
+    rest.is_empty() && !bytes.is_empty()
+}
+
+/// The length of the key or mouse event `bytes` start with, when it leaves
+/// no text in the agent's input.
+fn types_nothing(bytes: &[u8]) -> Option<usize> {
+    match bytes {
+        // Esc; Ctrl+C, Ctrl+L, Ctrl+O and Ctrl+T.
+        b"\x1b" | [0x03 | 0x0c | 0x0f | 0x14, ..] => Some(1),
+        // Home, End.
+        [0x1b, b'O', b'H' | b'F', ..] => Some(3),
+        _ => mouse_event(bytes).or_else(|| {
+            let (parameters, last) = csi(bytes)?;
+            let scrolls = match last {
+                // Home, End, Shift+Tab, and the window's focus in and out.
+                b'H' | b'F' | b'Z' | b'I' | b'O' => true,
+                // Page Up, Page Down.
+                b'~' => matches!(parameters, [b'5' | b'6'] | [b'5' | b'6', b';', ..]),
+                _ => false,
+            };
+            scrolls.then_some(parameters.len() + 3)
+        }),
+    }
+}
+
+/// The length of the mouse event `bytes` start with.
+fn mouse_event(bytes: &[u8]) -> Option<usize> {
+    match csi(bytes)? {
+        ([], b'M') if bytes.len() >= 6 => Some(6),
+        ([b'<', parameters @ ..], b'M' | b'm') => Some(parameters.len() + 4),
+        _ => None,
+    }
+}
+
+/// The parameters and the final byte of the control sequence `bytes` start
+/// with.
+fn csi(bytes: &[u8]) -> Option<(&[u8], u8)> {
+    let rest = bytes.strip_prefix(b"\x1b[")?;
+    let end = rest.iter().position(|b| !(0x30..=0x3f).contains(b))?;
+    Some((&rest[..end], rest[end]))
 }
 
 impl PtyInput {
@@ -1031,6 +1084,57 @@ mod tests {
     /// it; a slow runner (the Intel macOS CI one takes ~340 s for ~45 s of
     /// tests) needs the slack, and a hung test still ends.
     const WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+    #[test]
+    fn keys_that_type_nothing_leave_no_draft() {
+        for bytes in [
+            &b"\x1b"[..],
+            b"\x03",
+            b"\x0f",
+            b"\x1b[Z",
+            b"\x1b[H",
+            b"\x1bOF",
+            b"\x1b[1;5F",
+            b"\x1b[5~",
+            b"\x1b[6;5~",
+            b"\x1b[6~\x1b[6~",
+            b"\x1b[I",
+        ] {
+            assert!(!may_leave_a_draft(bytes), "{bytes:?}");
+            assert!(!is_mouse(bytes), "{bytes:?}");
+        }
+        for bytes in [
+            &b"\x1b[<64;10;5M"[..],
+            b"\x1b[<0;10;5m",
+            b"\x1b[<65;1;1M\x1b[<65;1;1M",
+            b"\x1b[M`!!",
+        ] {
+            assert!(!may_leave_a_draft(bytes), "{bytes:?}");
+            assert!(is_mouse(bytes), "{bytes:?}");
+        }
+        for bytes in [
+            &b"a"[..],
+            b"1",
+            b"\r",
+            b"\t",
+            b"\x7f",
+            b"\x16",
+            b"\x1b[A",
+            b"\x1bOB",
+            b"\x1bb",
+            b"\x1b\r",
+            b"\x1b[3~",
+            b"\x1b[15~",
+            b"\x1b[200~x\x1b[201~",
+            b"\x1b[<64;10;5Ma",
+            b"\x1b[<64;1",
+            b"\x1b[M`!",
+        ] {
+            assert!(may_leave_a_draft(bytes), "{bytes:?}");
+            assert!(!is_mouse(bytes), "{bytes:?}");
+        }
+        assert!(!is_mouse(b""));
+    }
 
     #[test]
     fn respond_writes_without_counting_as_terminal_input() {

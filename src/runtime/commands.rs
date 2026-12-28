@@ -460,9 +460,9 @@ pub async fn attach(sid: &str) -> Result<()> {
 
 /// The table `atem agent list` prints.
 pub fn format_list(client: &super::client::Welcome, sessions: &[SessionSummary]) -> String {
-    let link = if client.astation { "✓" } else { "✗" };
+    let link = if client.station { "✓" } else { "✗" };
     let mut text = format!(
-        "Runtime pid {} \u{b7} protocol {} \u{b7} build {} \u{b7} Astation {link}\n",
+        "Runtime pid {} \u{b7} protocol {} \u{b7} build {} \u{b7} Station {link}\n",
         client.pid, client.protocol, client.build
     );
     if let Some(error) = &client.host_error {
@@ -828,7 +828,7 @@ mod tests {
             state: state.into(),
             status: "ready".into(),
             attached: state == "running",
-            remote_controlled: false,
+            remote_control: None,
             exited: exited.map(str::to_string),
             rows: 24,
             cols: 80,
@@ -846,7 +846,7 @@ mod tests {
             protocol: 1,
             build: "b".into(),
             pid: 42,
-            astation: true,
+            station: true,
             host_error: None,
             worker_protocol: 1,
             device_list: Some(DeviceListStatus {
@@ -891,7 +891,7 @@ mod tests {
             protocol: 1,
             build: "0.7.0+1".into(),
             pid: 42,
-            astation: false,
+            station: false,
             host_error: None,
             worker_protocol: 1,
             device_list: None,

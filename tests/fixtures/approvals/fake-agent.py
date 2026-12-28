@@ -26,6 +26,8 @@
 #                       "transcribed <n>")
 #   trust               there at the start: it asks first whether to trust the
 #                       folder, and its session starts at an Enter
+#   typed               the next line typed, up to its Enter, is a prompt; the
+#                       file goes as it is taken
 #   run-<n>.json        {argv}: run as its own child, to its end (run-<n>.out)
 #   hold-prompt         while it exists, a prompt that reached the terminal
 #                       isn't taken: no hook, no transcript entry
@@ -305,6 +307,18 @@ commands_run = set()
 queued = []  # (text, stamp, mode) of input Claude queued during the turn
 asked, questions = set(), set()
 
+def begin_turn(text):
+    global n_turns
+    n_turns += 1
+    turn = "turn-%d" % n_turns
+    fire("UserPromptSubmit", {"prompt": tagged(text), "prompt_id": turn})
+    log({"type": "user", "uuid": "u-%d" % n_turns, "promptId": turn,
+         "message": {"role": "user", "content": tagged(text)}})
+    if os.environ.get("FAKE_AUTH_STATUS") == "signed_out":
+        signed_out(turn)
+    else:
+        turns.append(turn)
+
 def stamp_now():
     now = time.time()
     return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(now)) + ".%03dZ" % (int(now * 1000) % 1000)
@@ -354,15 +368,12 @@ while True:
                 queued.append((text, stamp, mode))
                 events.write("queued %s\n" % text)
                 continue
-            n_turns += 1
-            turn = "turn-%d" % n_turns
-            fire("UserPromptSubmit", {"prompt": tagged(text), "prompt_id": turn})
-            log({"type": "user", "uuid": "u-%d" % n_turns, "promptId": turn,
-                 "message": {"role": "user", "content": tagged(text)}})
-            if os.environ.get("FAKE_AUTH_STATUS") == "signed_out":
-                signed_out(turn)
-                continue
-            turns.append(turn)
+            begin_turn(text)
+        typed = os.path.join(ctl, "typed")
+        if buf.endswith(b"\r") and os.path.exists(typed):
+            line, buf = buf[:-1].rpartition(b"\r")[2], b""
+            os.remove(typed)
+            begin_turn(line.decode("utf-8", "replace"))
         while True:
             m = buf.find(b"/model ")
             r = buf.find(b"\r", m) if m >= 0 else -1

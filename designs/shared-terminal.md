@@ -33,6 +33,14 @@ stream, or additional network listener.
   and warnings appear in a details overlay; background diagnostics never write
   directly over Ratatui's screen. The PTY and emulator start at the same viewport
   dimensions, and hardware cursor placement follows the agent's cursor.
+- `Station ✓` in the status row, the menu and `atem agent list` means that this
+  host's link to the Station is up, whether or not the Astation app on the Mac
+  has authenticated it. `atem status` says whether remote clients are served.
+- The status row shows the machine's numbers as `C12M43D10`: CPU used, memory
+  used (without the file cache) and free space on the disk of the agent's
+  folder, in percent. The frontend reads them itself every minute; the
+  runtime and Astation have no part in it. More than 90% of memory used, or
+  less than 10% of the disk free, is red. `--` is a number it can't read.
 - Reverse-video highlights preserve both explicit and terminal-default colors.
   Codex's own startup animation and status spinner remain visible while active;
   the renderer removes cells when the CLI clears them.
@@ -54,10 +62,16 @@ stream, or additional network listener.
   may provide their own history; Atem does not reconstruct hidden conversations.
 - Copy uses `tmux load-buffer -w -` inside tmux and OSC 52 otherwise. This
   requests the system clipboard; terminal support and nested multiplexer policy
-  still determine whether it reaches that clipboard. Mouse capture stays off,
-  preserving the outer terminal's selection. Multiline paste uses the agent's
-  bracketed-paste mode and is submitted as one input operation (up to 1 MiB
-  locally, as one `paste`).
+  still determine whether it reaches that clipboard. Multiline paste uses the
+  agent's bracketed-paste mode and is submitted as one input operation (up to
+  1 MiB locally, as one `paste`).
+- While the agent asks for the mouse (Claude and Codex do, to scroll their history),
+  clicks, drags and the wheel go to it, in the encoding it asked for; a pointer
+  that only moves isn't sent. Dragging then selects in the agent, and Shift+drag
+  (Option+drag in iTerm2) in the outer terminal. The outer terminal keeps its
+  mouse when the agent doesn't ask, in Atem's history and help, and while a
+  remote viewer has control, which any local input would take back. A task keeps
+  its control whatever the mouse does.
 - Local agent launch works without Astation. Remote access uses the existing
   authenticated Astation connection and its pairing rules.
 - Any number of sessions run in `atem runtime`, each in its own `atem worker`;
@@ -199,8 +213,10 @@ bounded PTY backpressure.
 ## Control and lifetime
 
 Control is a session-v1 lease (`acquire`, `renew`, `release`). While a remote
-viewer holds it, the local status row says remote. Local typing takes control back,
-and so does the Atem prefix followed by `g`, without typing. A takeover, a
+viewer holds it, the local status row says who: `Astation` (one of its apps),
+`Integration` or `Browser`; and `Task` during a turn Atem started for a task or a
+message, whoever sent it. Otherwise it says `Local`. Local typing takes control
+back, and so does the Atem prefix followed by `g`, without typing. A takeover, a
 release, expiry and the end of the process end the lease too. Taking control
 preserves the CLI's unfinished input.
 

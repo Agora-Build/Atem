@@ -622,8 +622,8 @@ pub enum WorkerMsg {
     },
     /// What the chat adapter read since the last `chat`, in the order the
     /// App handles it (events, log, turn ends follow the log), with the
-    /// terminal input count at that moment and the adapter's capability.
-    /// At most `worker_chat::BATCH_BYTES` of items; a text over the chat cap
+    /// terminal input count at that moment, without a draft's
+    /// (`typed::Typed::sent`), and the adapter's capability. At most `worker_chat::BATCH_BYTES` of items; a text over the chat cap
     /// ends with `… (truncated)`. `gap`: items dropped right before these
     /// (no broker took them in time), so the history is incomplete.
     Chat {
@@ -702,6 +702,11 @@ pub enum WorkerMsg {
     /// since (designs/agent-auth.md §4): kept in the record first.
     SignIn {
         needed: bool,
+    },
+    /// The `input_count`th terminal input emptied the agent's input: what was
+    /// typed is no draft any more.
+    InputEmptied {
+        input_count: u64,
     },
     /// Chat prompts are held back now, and why (`None`: no longer): sent on
     /// every change and on connecting. The broker refuses a force send
@@ -1152,6 +1157,7 @@ mod tests {
             },
             WorkerMsg::SignIn { needed: false },
             WorkerMsg::CredentialRefresh { seq: 7 },
+            WorkerMsg::InputEmptied { input_count: 5 },
             WorkerMsg::PromptsHeld {
                 why: Some(Held::Question),
                 all: false,

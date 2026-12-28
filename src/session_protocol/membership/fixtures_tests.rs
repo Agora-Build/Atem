@@ -1833,7 +1833,7 @@ impl Runner {
                 protocol: 1,
                 build: String::new(),
                 pid: 0,
-                astation: true,
+                station: true,
                 host_error: None,
                 worker_protocol: 1,
                 device_list: None,

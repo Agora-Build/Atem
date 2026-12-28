@@ -82,7 +82,8 @@ no `chat-v1` capability.
   run as a shell heredoc is a command like any other: its rule is
   byte-exact, patch text included. Claude's rules are unchanged.
 - **Never merge with a local draft.** A chat prompt is refused when anyone
-  typed into the terminal since Claude's last turn ended.
+  typed into the terminal since Claude's last turn ended, or typed during that
+  turn and didn't send it.
 - **Never resend.** A prompt whose delivery is unknown is reported, not retried.
 - **Honest status.** States come from real events; when Atem can't tell, it
   says `unknown`.
@@ -259,7 +260,7 @@ them as follows:
 | `UserPromptSubmit`, `PreToolUse` | `working` |
 | `Notification` asking for permission | `waiting` (approve on the card or in the terminal) |
 | `Stop`, or `StopFailure` in its place when an API error ended the turn | `ready` (and `complete`, below), unless read late (below) |
-| `SessionStart` `startup`/`clear`, or a different transcript | `ready`; the draft mark is reset |
+| `SessionStart` `startup`/`clear`, or a different transcript | `ready`; the draft mark is reset, but for text typed and not sent |
 | `SessionStart` `compact`/`resume` on the transcript being read (or any `SessionStart` on it while a turn is in progress) | unchanged: the turn, a prompt waiting for acceptance and the draft mark stay |
 | transcript: assistant entry with `stop_reason: "end_turn"`, or the interrupt marker after Esc | `ready` (and `complete`, outcome `interrupted` for an interrupt), even if `Stop` was missed; not while the next prompt's hook waits for its entry (below) |
 | agent process exits | `unknown`; the generation is retired |
@@ -445,13 +446,17 @@ Known limits, each failing closed (`working`, so no prompt goes in):
    available from chat": a `/` command fires no hook, and `!` runs a shell
    command without a permission prompt; `#` is allowed);
 4. status is `ready` and no other prompt is waiting for acceptance;
-5. **nobody typed into the terminal since the last turn ended** (local or
-   Astation terminal input both count; an Esc alone types nothing and doesn't,
-   as an interrupt's may arrive just after its turn ended). Before the
-   session starts, an Enter or a digit answers what the agent asks first, such
-   as whether to trust the folder: up to it nothing counts, unless text was
-   typed. Input typed while the agent is working is treated as consumed when
-   the turn ends; an unfinished draft typed during a turn is not detected (v1);
+5. **the terminal's input holds no draft**: nobody typed since the last turn
+   ended, and what was typed during it was sent (local or Astation terminal
+   input both count). Atem reads the keys, not the input itself: the worker
+   (`src/runtime/typed.rs`) follows the text typed during a turn until an Enter
+   sends it. Keys that go to a dialog or a question then are none of it, and an
+   earlier prompt recalled with Up isn't noticed. Text that Backspace or Ctrl+U
+   surely deleted whole is no draft any more, and a Ctrl+C right after typing,
+   between turns, ends any. Esc, the keys that scroll or only change what is
+   shown, and the mouse never count. Before the session starts, an Enter or a
+   digit answers what the agent asks first, such as whether to trust the
+   folder: up to it nothing counts, unless text was typed;
 6. no Astation viewer holds terminal control.
 
 Then Atem writes the text as one bracketed paste followed by Enter, and

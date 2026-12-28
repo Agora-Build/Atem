@@ -25,6 +25,7 @@
 
 use super::adopt::process_start_time;
 use super::session_model::SignInWatch;
+use super::typed::Typed;
 use super::worker_approvals::{Approvals, Event as ApprovalEvent};
 use super::worker_protocol::{
     APPROVAL_HANDED, APPROVAL_IN_DIALOG, Activity, BrokerMsg, Held, MAX_LINE, MAX_OUTPUT,
@@ -645,6 +646,11 @@ struct Worker {
     /// (`chat::codex::ready_question_on_screen`): every chat prompt and
     /// `model` switch is held.
     ready_question_on_screen: bool,
+    /// What the keys typed left in the agent's input.
+    typed: Typed,
+    /// The last key went into its input: no mouse, no scrolling, no other
+    /// view (Ctrl+O, Ctrl+R).
+    typing: bool,
     /// Why chat prompts are held, and whether every one is, as last told to
     /// the broker (`WorkerMsg::PromptsHeld`).
     held: (Option<Held>, bool),
@@ -877,6 +883,8 @@ pub async fn serve(spec: WorkerSpec, listener: UnixListener, options: WorkerOpti
         dialog_on_screen: false,
         question_on_screen: false,
         ready_question_on_screen: false,
+        typed: Typed::default(),
+        typing: false,
         held: (None, false),
         force_pastes: Default::default(),
         offset: 0,
@@ -1292,7 +1300,9 @@ impl Worker {
                         FencedOutcome::Failed(error)
                             if error == crate::pty_session::KEYS_WITHOUT_ENTER =>
                         {
-                            self.input.count_input();
+                            let count = self.input.count_input();
+                            let keys = format!("/model {model}");
+                            self.typed.on_input(keys.as_bytes(), count, false);
                         }
                         _ => {}
                     }
@@ -1452,6 +1462,7 @@ impl Worker {
                     .and_then(|bytes| self.admit(input_epoch).map(|()| bytes));
                 match result {
                     Ok(bytes) => {
+                        self.typed_at_the_terminal(&bytes);
                         match self.input.write_fenced(bytes, input_epoch, seq, not_after) {
                             Ok(()) => self.input_sent(),
                             Err(error) => self.send(&failed(seq, error.to_string())),
@@ -1633,6 +1644,40 @@ impl Worker {
             codex.set_approvals(self.open_approvals.len(), released, now_ms());
         }
         self.hold_prompts();
+    }
+
+    /// Terminal input on its way to the agent, counted already: whether it
+    /// leaves a draft. Not before the session starts (`ChatSession::on_input`
+    /// tells then), nor while a dialog or a question on the screen takes it.
+    fn typed_at_the_terminal(&mut self, bytes: &[u8]) {
+        let state = self.chat.status().state;
+        if state == State::Unknown
+            || self.dialog_on_screen
+            || self.question_on_screen
+            || self.ready_question_on_screen
+        {
+            return;
+        }
+        let input_count = self.input.input_count();
+        let counts = crate::pty_session::may_leave_a_draft(bytes);
+        let typing = std::mem::replace(&mut self.typing, counts && bytes != b"\x12");
+        let emptied = if bytes == b"\x03" {
+            // Between turns it empties the input, whatever that held; else it
+            // may copy a selection or leave a view.
+            state == State::Ready && typing
+        } else if counts {
+            let tab_sends =
+                state != State::Ready && matches!(self.adapter, Some(ChatAdapter::Codex(_)));
+            let since = self.typed.on_input(bytes, input_count, tab_sends);
+            since == Some(self.chat.input_mark())
+        } else {
+            false
+        };
+        if emptied {
+            self.typed = Typed::default();
+            self.chat.input_emptied(input_count);
+            self.send(&WorkerMsg::InputEmptied { input_count });
+        }
     }
 
     /// Chat prompts are held at the PTY write boundary while the agent
@@ -1919,7 +1964,8 @@ impl Worker {
         let Some(adapter) = self.adapter.as_mut().map(ChatAdapter::get) else {
             return;
         };
-        let input_count = self.input.input_count();
+        // What a turn's end leaves is a draft.
+        let input_count = self.typed.sent(self.input.input_count());
         let now = now_ms();
         let events = adapter.poll_events();
         let mut log = adapter.poll_log();
