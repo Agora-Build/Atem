@@ -431,7 +431,7 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect();
-        assert!(text.contains("Atem | Claude | Local | Astation \u{2713}"));
+        assert!(text.contains("Atem | Claude | Local | C--M--D-- | Astation \u{2713}"));
     }
 
     #[test]

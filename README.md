@@ -115,6 +115,10 @@ runtime. In a session, press Ctrl+] and then:
 | `x` | Stop the agent |
 | `?` | Help and recent notices |
 
+The bottom line also shows how the machine is doing: `C12M43D10` means 12% of
+the CPU and 43% of the memory used, and 10% of the disk free. Memory over 90%
+or disk under 10% turns red.
+
 On a paired host, your Astation devices see the same sessions. They can start
 agents, chat with them, take over the terminal, and allow or deny what an agent
 asks permission for. The first `atem agent launch codex` asks whether to add

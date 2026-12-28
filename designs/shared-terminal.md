@@ -33,6 +33,11 @@ stream, or additional network listener.
   and warnings appear in a details overlay; background diagnostics never write
   directly over Ratatui's screen. The PTY and emulator start at the same viewport
   dimensions, and hardware cursor placement follows the agent's cursor.
+- The status row shows the machine's numbers as `C12M43D10`: CPU used, memory
+  used (without the file cache) and free space on the disk of the agent's
+  folder, in percent. The frontend reads them itself every minute; the
+  runtime and Astation have no part in it. More than 90% of memory used, or
+  less than 10% of the disk free, is red. `--` is a number it can't read.
 - Reverse-video highlights preserve both explicit and terminal-default colors.
   Codex's own startup animation and status spinner remain visible while active;
   the renderer removes cells when the CLI clears them.

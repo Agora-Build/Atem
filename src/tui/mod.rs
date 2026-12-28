@@ -2,6 +2,7 @@ mod clipboard;
 pub mod credentials;
 pub mod draw;
 pub mod frontend;
+mod health;
 pub mod terminal_view;
 
 use anyhow::Result;

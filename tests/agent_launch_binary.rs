@@ -5,6 +5,7 @@
 
 mod support;
 
+use std::time::{Duration, Instant};
 use support::{Sandbox, within};
 
 /// A fixture agent that records its arguments, then echoes input lines.
@@ -170,7 +171,23 @@ fn detach_attach_restores_two_sessions_and_stop_ends_them() {
         &[("CODEX_CLI_BIN", agent), ("FAKE_NAME", "one")],
     );
     first.shows("READY one");
-    first.shows("Atem | Codex | Local | Astation \u{2717}");
+    // The status row, once CPU use has its second reading.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let text = first.text();
+        let row = text.lines().find(|l| l.contains("Atem | Codex | Local | "));
+        let parts: Vec<&str> = row.unwrap_or_default().split(" | ").collect();
+        if let [_, _, _, numbers, "Astation \u{2717}", ..] = parts[..]
+            && !numbers.contains('-')
+        {
+            let digits = numbers.replace(['C', 'M', 'D'], "");
+            assert!(numbers.len() == 9 && digits.len() == 6, "{numbers}");
+            assert!(digits.parse::<u32>().is_ok(), "{numbers}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "no numbers:\n{text}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     first.send(b"hello\r");
     first.shows("got:hello");
     let one = first.detach();

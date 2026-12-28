@@ -4,7 +4,7 @@
 //! `resize`, and the status row, prefix keys, history and copy kept here.
 //! Detaching leaves the session running in its worker.
 
-use super::{clipboard, draw, terminal_view};
+use super::{clipboard, draw, health, terminal_view};
 use crate::runtime::client::{RuntimeClient, RuntimeWriter};
 use crate::runtime::protocol::{
     ClientMsg, MAX_INPUT, MAX_PASTE, RuntimeMsg, SessionSummary, unb64,
@@ -17,6 +17,7 @@ use ratatui::{
     backend::Backend,
     layout::Rect,
     style::{Color, Style},
+    text::{Line, Span},
     widgets::{Block, Borders, Clear, Paragraph, Wrap},
 };
 use std::time::{Duration, Instant};
@@ -74,6 +75,8 @@ pub struct View {
     pub exited: Option<String>,
     /// Clear the outer terminal before the next draw.
     pub redraw: bool,
+    /// The machine's numbers for the status row, read while attached.
+    health: Option<health::Watch>,
 }
 
 /// What a runtime message means for the frontend.
@@ -100,6 +103,7 @@ impl View {
             ui: terminal_view::State::new(prefix),
             exited: None,
             redraw: false,
+            health: None,
         }
     }
 
@@ -190,22 +194,25 @@ impl View {
             .map_or("Agent", |p| p.label())
     }
 
-    /// The status row (`Atem | Claude|Codex | Local|Remote | Astation ✓|✗ …`).
-    pub fn status_line(&self) -> String {
+    /// The status row (`Atem | Claude|Codex | Local|Remote | C12M43D10 |
+    /// Astation ✓|✗ …`).
+    pub fn status_line(&self) -> Line<'static> {
         let prefix = self.ui.prefix.label();
         if self.ui.help {
-            return "Atem | Esc: close help | Up/Down: scroll details".to_string();
+            return "Atem | Esc: close help | Up/Down: scroll details".into();
         }
         if self.ui.pending {
             return format!(
                 "{prefix} | h:detach g:take a:answered x:stop r:redraw [:history c:copy ?:help"
-            );
+            )
+            .into();
         }
         if let Some(browse) = &self.ui.browse {
             return format!(
                 "Atem | history +{} | arrows:move Space:select Enter:copy PgUp/PgDn:scroll Esc:live",
                 browse.offset
-            );
+            )
+            .into();
         }
         if let Some((message, _)) = self
             .ui
@@ -213,13 +220,14 @@ impl View {
             .as_ref()
             .filter(|(_, when)| when.elapsed().as_secs() < 4)
         {
-            return format!("Atem | {message}");
+            return format!("Atem | {message}").into();
         }
         let provider = self.provider();
         if let Some(status) = &self.exited {
             return format!(
                 "Atem | {provider} | Exited ({status}) | any key: close | {prefix} then [:history c:copy"
-            );
+            )
+            .into();
         }
         let control = if self.summary.as_ref().is_some_and(|s| s.remote_controlled) {
             "Remote"
@@ -238,9 +246,13 @@ impl View {
         } else {
             " | Notice"
         };
-        format!(
-            "Atem | {provider} | {control} | Astation {link}{list}{notice} | {prefix} then ?:help"
-        )
+        let health = self.health.as_ref().map(health::Watch::now);
+        let mut row = vec![Span::raw(format!("Atem | {provider} | {control} | "))];
+        row.extend(health.unwrap_or_default().spans());
+        row.push(Span::raw(format!(
+            " | Astation {link}{list}{notice} | {prefix} then ?:help"
+        )));
+        row.into()
     }
 
     /// History at `offset` rows back, from the local parser.
@@ -338,7 +350,7 @@ fn pieces(bytes: &[u8]) -> Vec<Vec<u8>> {
 fn help_text(ui: &terminal_view::State) -> String {
     let prefix = ui.prefix.label();
     let mut text = format!(
-        "{prefix}, then:\n\nh / m  Detach; the session keeps running (atem agent attach reopens it)\ng      Take control back from a remote viewer\na      An approval was answered here, in the agent's own dialog: end its wait\n       (Atem can't tell from the agent; chat prompts are held until then)\nx      Stop the agent\nr      Redraw the screen\n[      Browse local history\nc      Copy the visible terminal text\n?      Open these details\n\nPress the prefix twice to send it to the agent.\nterminal_prefix in ~/.config/atem/config.toml or ATEM_TERMINAL_PREFIX changes the prefix (for example Ctrl-a).\n\nHistory: arrows move, Space starts a selection, Enter copies; Esc returns live.\nThe mouse is the agent's when it asks for it, as Claude and Codex do: then\nShift+drag (iTerm2: Option+drag) selects in your terminal.\nCopy requests use the tmux buffer or OSC 52; the outer terminal must support clipboard access.\n\nRecent notices (newest first):\n"
+        "{prefix}, then:\n\nh / m  Detach; the session keeps running (atem agent attach reopens it)\ng      Take control back from a remote viewer\na      An approval was answered here, in the agent's own dialog: end its wait\n       (Atem can't tell from the agent; chat prompts are held until then)\nx      Stop the agent\nr      Redraw the screen\n[      Browse local history\nc      Copy the visible terminal text\n?      Open these details\n\nPress the prefix twice to send it to the agent.\nterminal_prefix in ~/.config/atem/config.toml or ATEM_TERMINAL_PREFIX changes the prefix (for example Ctrl-a).\n\nHistory: arrows move, Space starts a selection, Enter copies; Esc returns live.\nThe mouse is the agent's when it asks for it, as Claude and Codex do: then\nShift+drag (iTerm2: Option+drag) selects in your terminal.\nCopy requests use the tmux buffer or OSC 52; the outer terminal must support clipboard access.\n\nC12M43D10 in the status row: CPU used, memory used and disk free, in percent.\nRed: more than 90% of memory used, or less than 10% of the disk free.\n\nRecent notices (newest first):\n"
     );
     for message in ui.messages.iter().rev() {
         text.push('\n');
@@ -465,6 +477,12 @@ async fn run_loop<B: Backend>(
                     }));
                 }
             }
+        }
+        if view.health.is_none() {
+            view.health = view
+                .summary
+                .as_ref()
+                .map(|s| health::Watch::start(s.cwd.clone()));
         }
         mouse.set(view.agent_has_mouse())?;
         if view.redraw {
@@ -781,7 +799,7 @@ mod tests {
         };
         view.apply(RuntimeMsg::DeviceList { status: Some(held) });
         view.ui.feedback = None;
-        let row = view.status_line();
+        let row = view.status_line().to_string();
         assert!(
             row.contains("| Astation ✓ | Remote held | Notice |"),
             "{row}"
@@ -799,7 +817,7 @@ mod tests {
                 ..Default::default()
             }),
         });
-        assert!(!view.status_line().contains("Remote held"));
+        assert!(!view.status_line().to_string().contains("Remote held"));
     }
 
     #[test]
@@ -807,23 +825,27 @@ mod tests {
         let mut view = View::new(SID, false, None);
         attached(&mut view, "x", 0);
         assert_eq!(
-            view.status_line(),
-            "Atem | Codex | Local | Astation ✗ | Ctrl+] then ?:help"
+            view.status_line().to_string(),
+            "Atem | Codex | Local | C--M--D-- | Astation ✗ | Ctrl+] then ?:help"
         );
         view.apply(RuntimeMsg::Astation { connected: true });
         let mut remote = summary(SID);
         remote.remote_controlled = true;
         view.apply(RuntimeMsg::Session { session: remote });
         assert_eq!(
-            view.status_line(),
-            "Atem | Codex | Remote | Astation ✓ | Ctrl+] then ?:help"
+            view.status_line().to_string(),
+            "Atem | Codex | Remote | C--M--D-- | Astation ✓ | Ctrl+] then ?:help"
         );
         view.apply(RuntimeMsg::Notice {
             text: "Hello".into(),
         });
-        assert_eq!(view.status_line(), "Atem | Hello");
+        assert_eq!(view.status_line().to_string(), "Atem | Hello");
         view.ui.feedback = None;
-        assert!(view.status_line().contains("Astation ✓ | Notice |"));
+        assert!(
+            view.status_line()
+                .to_string()
+                .contains("Astation ✓ | Notice |")
+        );
         view.apply(RuntimeMsg::Exited {
             session_id: SID.into(),
             generation: "g".into(),
@@ -831,6 +853,7 @@ mod tests {
         });
         assert!(
             view.status_line()
+                .to_string()
                 .starts_with("Atem | Codex | Exited (0) | any key: close")
         );
     }
