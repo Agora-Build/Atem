@@ -778,7 +778,7 @@ impl BrokerSession {
         }
         let worker = self.worker.as_ref().expect("live");
         let seq = self.next_seq;
-        let release = self.releases_approvals();
+        let release = self.releases_approvals() && !crate::pty_session::is_mouse(bytes);
         worker.write_until(seq, bytes, self.input_epoch, not_after, release)?;
         // Chat batches can lag behind terminal writes (or contain no new
         // events). Protect the draft as soon as input is handed to the worker.
@@ -1249,6 +1249,10 @@ impl BrokerSession {
                     }
                 }
             },
+            WorkerMsg::InputEmptied { input_count } => {
+                self.input_count = self.input_count.max(input_count);
+                self.chat.input_emptied(input_count);
+            }
             WorkerMsg::PromptsHeld { why, all } => {
                 self.held = why;
                 self.held_all = all && why == Some(super::worker_protocol::Held::Question);

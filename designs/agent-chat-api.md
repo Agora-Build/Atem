@@ -395,7 +395,7 @@ Reported as `rejected`/`error` with these texts:
 | `prompt is empty` | |
 | `commands and shell mode are not available from chat` | first non-space char is `/` or `!` (`#` is fine) |
 | `the agent is busy; wait for the current turn to finish` | status not `ready`, or another prompt waits for acceptance |
-| `the terminal has unsent input; finish or clear it there` | someone typed locally since the last turn ended |
+| `the terminal has unsent input; finish or clear it there` | someone typed locally since the last turn ended, or during it and didn't send it |
 | `type a first prompt in the terminal: Codex reports nothing before it (and Atem's Codex hooks must be trusted in its /hooks)` | Codex before its first hook (status `unknown`) |
 | `chat is not available for this agent[: <reason>]` | no `chat-v1` capability (Codex hooks off, Claude hooks inactive) |
 
@@ -418,7 +418,6 @@ binary, not a captured screen. Codex's other questions (its
 `request_user_input` view, its permissions, network-access and
 send-input-to-terminal prompts) and Claude's show only during a turn,
 where a plain prompt is already refused: they refuse force sends only.
-A draft typed during a running turn is not detected (v1 limit).
 
 ### 3.5 Unsure? Query, do not resend
 

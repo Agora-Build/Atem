@@ -602,7 +602,7 @@ pub fn clean_prompt(text: &str) -> Result<&str, &'static str> {
 
 /// Whether `bytes`, one terminal input, type text: not arrows and other keys
 /// sent as an escape sequence, a control key, a digit or a space.
-fn types_text(bytes: &[u8]) -> bool {
+pub fn types_text(bytes: &[u8]) -> bool {
     if bytes.starts_with(b"\x1b") {
         return bytes.starts_with(b"\x1b[200~");
     }
@@ -2091,8 +2091,19 @@ impl ChatSession {
         }
     }
 
-    /// Terminal input (`input_count`) arrived since the last prompt was
-    /// submitted: a draft that a pasted prompt or legacy input would submit.
+    /// The count up to which terminal input is gone from the agent's input.
+    pub fn input_mark(&self) -> u64 {
+        self.input_mark
+    }
+
+    /// The `input_count`th terminal input emptied the agent's input.
+    pub fn input_emptied(&mut self, input_count: u64) {
+        self.input_mark = input_count;
+    }
+
+    /// Terminal input (`input_count`) arrived since the last turn ended, or
+    /// that turn left a draft of it (`runtime::typed`): a pasted prompt would
+    /// submit it.
     pub fn has_unsent_input(&self, input_count: u64) -> bool {
         input_count != self.input_mark
     }
