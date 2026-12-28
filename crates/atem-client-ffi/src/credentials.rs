@@ -483,7 +483,7 @@ cred_record! {
 
 cred_record! {
     /// A live project of the device list: its hosts and the repo keys it
-    /// holds.
+    /// holds (`ProjectReposData.repos`, not its `labels`).
     pub struct CredLiveProject {
         pub project_id: String,
         pub hosts: Vec<String>,

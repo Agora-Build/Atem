@@ -54,7 +54,8 @@ A `repo` scope is on the wire as the keyed hash of the repo key
 (`h1.<kid>.<hex>`). Each host keeps the hash → key names it computed itself
 in `cred/repo_names.json`, with each repo's label, and learns others from the
 account's directory of repo names ([e2e-encryption.md](e2e-encryption.md),
-"The directory of repo names").
+"The directory of repo names"). The repos documents of its projects give it
+labels too.
 
 A repo key is lowercase ([projects.md](projects.md), section 3), and repos are
 compared by it. What atem **shows** is the last part of the label, the repo as
