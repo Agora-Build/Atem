@@ -761,13 +761,16 @@ struct Cx<'a> {
     sessions: &'a mut BTreeMap<SessionId, BrokerSession>,
 }
 
+/// What the status row says during a turn Atem started.
+pub const TASK: &str = "Task";
+
 /// What the status row calls the holder of a control lease.
 pub(super) fn controller(principal: &str) -> &'static str {
     match principal.split(':').next() {
         Some("member") => "Astation",
         Some("service") => "Integration",
         Some("browser") => "Browser",
-        Some(wire::HOST_WORK_PRINCIPAL) => "Task",
+        Some(wire::HOST_WORK_PRINCIPAL) => TASK,
         _ => "Remote",
     }
 }
@@ -2292,6 +2295,14 @@ impl HostBridge {
                 // No remote lease can exist: nothing to reclaim.
                 return Ok(());
             }
+            let session = cx
+                .sessions
+                .get_mut(sid)
+                .ok_or_else(|| anyhow::anyhow!("The session has ended"))?;
+            return session.write(&bytes);
+        }
+        // Scrolling through a task's turn doesn't end its control.
+        if crate::pty_session::is_mouse(&bytes) && self.controller(sid.as_str()) == Some(TASK) {
             let session = cx
                 .sessions
                 .get_mut(sid)

@@ -34,8 +34,8 @@ stream, or additional network listener.
   directly over Ratatui's screen. The PTY and emulator start at the same viewport
   dimensions, and hardware cursor placement follows the agent's cursor.
 - `Station ✓` in the status row, the menu and `atem agent list` means that this
-  host's link to the Station is up, so remote clients reach it, whether or not
-  the Astation app on the Mac has authenticated it (`atem status` tells).
+  host's link to the Station is up, whether or not the Astation app on the Mac
+  has authenticated it. `atem status` says whether remote clients are served.
 - The status row shows the machine's numbers as `C12M43D10`: CPU used, memory
   used (without the file cache) and free space on the disk of the agent's
   folder, in percent. The frontend reads them itself every minute; the
@@ -70,7 +70,8 @@ stream, or additional network listener.
   that only moves isn't sent. Dragging then selects in the agent, and Shift+drag
   (Option+drag in iTerm2) in the outer terminal. The outer terminal keeps its
   mouse when the agent doesn't ask, in Atem's history and help, and while a
-  remote viewer has control, which any local input would take back.
+  remote viewer has control, which any local input would take back. A task keeps
+  its control whatever the mouse does.
 - Local agent launch works without Astation. Remote access uses the existing
   authenticated Astation connection and its pairing rules.
 - Any number of sessions run in `atem runtime`, each in its own `atem worker`;
@@ -213,9 +214,9 @@ bounded PTY backpressure.
 
 Control is a session-v1 lease (`acquire`, `renew`, `release`). While a remote
 viewer holds it, the local status row says who: `Astation` (one of its apps),
-`Integration` or `Browser`; and `Task` while a task this host was sent runs.
-Otherwise it says `Local`. Local typing takes control back,
-and so does the Atem prefix followed by `g`, without typing. A takeover, a
+`Integration` or `Browser`; and `Task` during a turn Atem started for a task or a
+message, whoever sent it. Otherwise it says `Local`. Local typing takes control
+back, and so does the Atem prefix followed by `g`, without typing. A takeover, a
 release, expiry and the end of the process end the lease too. Taking control
 preserves the CLI's unfinished input.
 

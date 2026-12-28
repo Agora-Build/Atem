@@ -6,6 +6,7 @@
 
 use super::{clipboard, draw, health, terminal_view};
 use crate::runtime::client::{RuntimeClient, RuntimeWriter};
+use crate::runtime::host_bridge::TASK;
 use crate::runtime::protocol::{
     ClientMsg, MAX_INPUT, MAX_PASTE, RuntimeMsg, SessionSummary, unb64,
 };
@@ -287,15 +288,16 @@ impl View {
 
     /// Whether the mouse is the agent's now: it asked for it, and its live
     /// screen is what shows. Not while a remote viewer has control, which
-    /// any local input takes back.
+    /// any local input takes back; a task's the mouse leaves alone.
     pub fn agent_has_mouse(&self) -> bool {
         self.exited.is_none()
             && !self.ui.help
             && self.ui.browse.is_none()
-            && !self
+            && self
                 .summary
                 .as_ref()
-                .is_some_and(|s| s.remote_control.is_some())
+                .and_then(|s| s.remote_control.as_deref())
+                .is_none_or(|who| who == TASK)
             && self.parser.screen().mouse_protocol_mode() != vt100::MouseProtocolMode::None
     }
 
@@ -881,8 +883,13 @@ mod tests {
         view.ui.help = false;
         let mut remote = summary(SID);
         remote.remote_control = Some("Astation".into());
-        view.apply(RuntimeMsg::Session { session: remote });
+        view.apply(RuntimeMsg::Session {
+            session: remote.clone(),
+        });
         assert!(!view.agent_has_mouse());
+        remote.remote_control = Some(TASK.into());
+        view.apply(RuntimeMsg::Session { session: remote });
+        assert!(view.agent_has_mouse());
         view.apply(RuntimeMsg::Session {
             session: summary(SID),
         });

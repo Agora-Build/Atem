@@ -820,8 +820,7 @@ impl Server {
     }
 
     /// Every greeted client hears when the link to the Station goes up or
-    /// down: with it remote clients reach this host, also while no Astation
-    /// has authenticated it.
+    /// down, authenticated by an Astation or not.
     fn forward_station(&mut self) {
         let connected = self.app.r9_channels_up();
         if connected == self.station {

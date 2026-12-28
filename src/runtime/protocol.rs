@@ -295,8 +295,8 @@ pub struct SessionSummary {
     /// A local frontend is attached.
     pub attached: bool,
     /// Who holds the control lease, when it isn't this terminal: `Astation`
-    /// (one of its apps), `Integration`, `Browser`, or `Task` (work this
-    /// host was sent, while its turn runs).
+    /// (one of its apps), `Integration`, `Browser`, or `Task` (Atem's own
+    /// turns: a task's, a message's).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_control: Option<String>,
     /// The exit status once the process has ended, or why the session
@@ -544,8 +544,8 @@ pub enum RuntimeMsg {
         protocol: u32,
         build: String,
         pid: u32,
-        /// The runtime's link to the Station is up, and serves remote clients
-        /// (`station` follows on every change).
+        /// The runtime's link to the Station is up (`station` follows on
+        /// every change).
         #[serde(default)]
         station: bool,
         /// Why remote sessions are off in this runtime (its session host

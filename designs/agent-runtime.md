@@ -135,7 +135,7 @@ atem pair / cred / list  ─┘  (same user)    └─ one authenticated Astatio
   Restarting an agent is `stop` then `launch` (a new session).
 - Attributes: provider (`claude`, `codex`), working directory, created-at,
   status (from chat-v1 where an adapter exists, else `Unknown`), local
-  frontend attached (yes/no), remote controller (yes/no), exited (status).
+  frontend attached (yes/no), remote controller (its kind), exited (status).
 - At most 16 live sessions per runtime; a launch beyond that is refused.
 - Launch environment: a launch carries the frontend's working directory and
   environment (at most 512 entries, 256 KiB in total). The agent is spawned

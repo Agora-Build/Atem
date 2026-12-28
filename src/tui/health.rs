@@ -217,9 +217,14 @@ mod machine {
         let pages: libc::vm_statistics64 = statistics(libc::HOST_VM_INFO64)?;
         let own =
             u64::from(pages.internal_page_count).saturating_sub(u64::from(pages.purgeable_count));
-        let used = own + u64::from(pages.wire_count) + u64::from(pages.compressor_page_count);
-        let all = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
-        percent(used, u64::try_from(all).ok()?)
+        let kept = u64::from(pages.wire_count) + u64::from(pages.compressor_page_count);
+        // Of the pages the kernel counts: their size differs from the
+        // process's under Rosetta.
+        let all = kept
+            + u64::from(pages.free_count)
+            + u64::from(pages.active_count)
+            + u64::from(pages.inactive_count);
+        percent(own + kept, all)
     }
 }
 

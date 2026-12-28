@@ -1760,7 +1760,7 @@ fn reclaim_without_a_remote_lease_keeps_queued_local_input() {
 }
 
 #[test]
-fn the_frontend_hears_the_astation_link_and_its_session_summary_changes() {
+fn the_frontend_hears_the_station_link_and_its_session_summary_changes() {
     local(async {
         let dir = std::rc::Rc::new(short_dir());
         let mut fake = FakeWorker::start(dir.path(), 0);
