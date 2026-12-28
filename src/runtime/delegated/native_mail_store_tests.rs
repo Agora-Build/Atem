@@ -436,7 +436,7 @@ fn each_native_verdict_has_its_row() {
         signed_at_head: phone.log.log.head(),
         item: Some(atem_client::host_mail::MailItem {
             kind: atem_client::session::items::Kind::Task,
-            project_id: uuid(),
+            group_id: uuid(),
         }),
     };
     let envelope = atem_client::host_mail::seal_envelope(

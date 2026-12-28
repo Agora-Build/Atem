@@ -54,10 +54,10 @@ A `repo` scope is on the wire as the keyed hash of the repo key
 (`h1.<kid>.<hex>`). Each host keeps the hash → key names it computed itself
 in `cred/repo_names.json`, with each repo's label, and learns others from the
 account's directory of repo names ([e2e-encryption.md](e2e-encryption.md),
-"The directory of repo names"). The repos documents of its projects give it
+"The directory of repo names"). The repos documents of its groups give it
 labels too.
 
-A repo key is lowercase ([projects.md](projects.md), section 3), and repos are
+A repo key is lowercase ([groups.md](groups.md), section 3), and repos are
 compared by it. What atem **shows** is the last part of the label, the repo as
 Git spells it: `repo Atem`. A sync records the label of the checkout it runs
 in and takes the others from the directory; a repo with none shows its key's.
@@ -174,10 +174,10 @@ MVP.
   the file body.
 - **Scope:** that of the checkout Claude wrote the file in, whatever session
   runs the sync, so the harvest asks no runtime. Type `project` or `reference`
-  gets the `repo` scope. `user` or `feedback` gets the project the checkout is
-  in ([projects.md](projects.md), section 4), else the host. A file whose
+  gets the `repo` scope. `user` or `feedback` gets the group the checkout is
+  in ([groups.md](groups.md), section 4), else the host. A file whose
   scope can't be told isn't harvested, and `atem sync` says why, once: a
-  folder with no Git remote has no `repo` scope, and a project whose repos this
+  folder with no Git remote has no `repo` scope, and a group whose repos this
   host hasn't read yet can't be told.
   One whose text the note's scope or `global` already holds is linked to that
   fact and not saved again.
@@ -255,15 +255,15 @@ there's no window where it's readable by others:
 - `memories` and `skills`: the opened rows this host was sent (latest skill
   version only), each scope as its name and id (`scope`, `scope_id`), plus the
   `memories_fts` search index (see "Search"). A row in another host's scope,
-  or of a project this host isn't in, is never stored.
+  or of a group this host isn't in, is never stored.
 - `replacements`: a local-only record of which memory this machine wrote
   to replace which (see "Two replacements of the same fact").
 - `pending_ops`: an outbound queue of `add`/`delete`/`invalidate` memory and
   `push`/`delete`/`purge` skill, applied locally first.
 - `sync_state`: the last pulled `seq`, per account (paired Astation id), the
   last clean sync time, the account keys the list named at a pull and this
-  host's projects, each with the `seq` of the entry that last put it there (a
-  new key or another `seq` starts the pull again from 0; a project's goes with
+  host's groups, each with the `seq` of the entry that last put it there (a
+  new key or another `seq` starts the pull again from 0; a group's goes with
   its rows), and, on a host that was removed, the `seq` of the own
   `remove_host` the store was last emptied for (by the account of the device
   list). A host removed while it was off, and paired again, finds a later one
@@ -416,17 +416,17 @@ and safety checks for every agent.
 Which scopes apply is the contract's
 ([memory-and-vault-scopes.md](memory-and-vault-scopes.md), "What a host
 applies"). `global` and `host` facts go to the user's own files, and `repo` and
-`project` facts to the checkout's:
+`group` facts to the checkout's:
 
 | Fact | Claude | Codex |
 |---|---|---|
 | `global`, `host` | `~/.claude/CLAUDE.md` | `~/.codex/AGENTS.md` |
-| `repo`, `project` | `<repo>/CLAUDE.local.md` | `<repo>/AGENTS.md`, only if not tracked by git |
+| `repo`, `group` | `<repo>/CLAUDE.local.md` | `<repo>/AGENTS.md`, only if not tracked by git |
 
 ```markdown
 <!-- atem:memory:begin (managed by atem — edits here are overwritten) -->
 - (repo DialF) DialF advertises _dialfd._tcp and listens on TCP 8765.
-- (project voice) The OpenAI key is the credential `OPENAI_API_KEY`.
+- (group voice) The OpenAI key is the credential `OPENAI_API_KEY`.
 
 Credentials are never stored in memory. Save a credential's name, never its
 value, and never paste a credential value into memory, skills, or instruction
@@ -434,7 +434,7 @@ files.
 <!-- atem:memory:end -->
 ```
 
-Each fact begins with its scope: `global`, `host`, `project <address>` or
+Each fact begins with its scope: `global`, `host`, `group <address>` or
 `repo <name>`.
 
 Every block ends with this standing instruction for Claude and Codex, so a
@@ -463,12 +463,12 @@ credential named in memory is always fetched when it is used, never copied.
 | Skill scope | Claude | Codex |
 |---|---|---|
 | `global`, `host` | `~/.claude/skills/<name>/` | `~/.agents/skills/<name>/` |
-| `repo`, `project` | `<repo>/.claude/skills/<name>/` | `<repo>/.agents/skills/<name>/` |
+| `repo`, `group` | `<repo>/.claude/skills/<name>/` | `<repo>/.agents/skills/<name>/` |
 
 - Skills that share a name get other directory names
   ([memory-and-vault-scopes.md](memory-and-vault-scopes.md), "What a host
   applies"): in the user's own directory a skill gives way to one of any repo
-  this host can name and of any project it is in, checked out here or not.
+  this host can name and of any group it is in, checked out here or not.
 - Every directory atem writes gets a `.atem-skill` marker file (scope, name,
   version, hash). atem **never overwrites a skill directory it didn't
   create.** A name clash with an unmanaged skill is reported as skipped.
@@ -476,7 +476,7 @@ credential named in memory is always fetched when it is used, never copied.
   `by_hand`, until a sync writes another version there.
 - A directory atem wrote for a skill that is deleted, no longer applies here
   or has another name now is removed, unless the user edited it.
-- When the device list takes a project from this host, or removes the host,
+- When the device list takes a group from this host, or removes the host,
   the agents' files in every recorded checkout are `due` from the transaction
   that deletes the rows. The runtime then writes them again, or a sync that
   runs there first; the directories of the deleted skills go, unless the user
@@ -496,7 +496,7 @@ credential named in memory is always fetched when it is used, never copied.
 ### Rules for writing into repos
 
 - **Only into a checkout inside this host's `folders`.** Elsewhere no `repo`
-  or `project` row applies.
+  or `group` row applies.
 - **Never write into a file tracked by git.** A repo's `CLAUDE.md` and
   `AGENTS.md` are often committed, and this repo commits `CLAUDE.md`. Before
   every write into a repo, atem runs `git ls-files --error-unmatch` and skips
@@ -624,11 +624,11 @@ atem status                         # its Memory: lines: pending ops, last sync,
                                     # held skill versions that don't open here
 ```
 
-- `<scope>` is one of `--scope repo|project|host|global`, `--repo <remote>` and
-  `--project <address>`; with none, the default scope
+- `<scope>` is one of `--scope repo|group|host|global`, `--repo <remote>` and
+  `--group <address>`; with none, the default scope
   ([memory-and-vault-scopes.md](memory-and-vault-scopes.md), "Adding"). On a
-  host in a project that is the project of the session the command runs in, as
-  the runtime says (`caller`), else the one project that holds the checkout's
+  host in a group that is the group of the session the command runs in, as
+  the runtime says (`caller`), else the one group that holds the checkout's
   repo; while either can't be told, the command fails and says why.
   `memory list` with none shows the facts that apply where it runs, and with
   one exactly that scope. `memory search` with none searches every fact this
@@ -773,7 +773,7 @@ atem status                         # its Memory: lines: pending ops, last sync,
    change"), and a page's transaction does it again when the device list's file
    changed since. When that changed what this host may hold, or the cursor went
    back, the page isn't stored, and the next sync goes on. A row in another
-   host's scope, or of a project this host isn't in, is dropped. A row of a
+   host's scope, or of a group this host isn't in, is dropped. A row of a
    repo this machine can't name is kept unnamed (see "Repos not known here
    yet"); it never stops the pull, and neither does a skill version that
    doesn't open here, which is held (see "Skill versions that don't open
@@ -807,7 +807,7 @@ to check `atem status`, then sync again, and "last sync" isn't recorded.
   a migration (any other listed kid it can't open stops the pull or fails the
   pass). When the list later names a kid it didn't before (a host whose list
   lagged behind a rotation), the pull cursors start over and the rows are read
-  again; so they do when an entry put this host in a project since the pull
+  again; so they do when an entry put this host in a group since the pull
   before.
 - **An unverified device syncs nothing.** `atem sync`, `atem vault` and the
   relay steps of `atem memory` and `atem skill` say "This device isn't
@@ -1194,8 +1194,8 @@ A delete marker is returned with `deleted: true` and no files; `restore`
 refuses it.
 
 The concurrent-push note has a pointer: *"… both versions are kept and v5 is now
-the latest. See them with `atem skill history <name> --project <address>`."* A
-command Atem prints names the scope whole (`--project <address>`, `--repo
+the latest. See them with `atem skill history <name> --group <address>`."* A
+command Atem prints names the scope whole (`--group <address>`, `--repo
 <key>`, `--scope host`, `--scope global`), so it means the same skill wherever it
 is run. For a repo this host can't name, no command is printed.
 

@@ -1701,7 +1701,7 @@
         "reason": "another atem_id than the relay's, on L + H7_remove_host"
       }
     ],
-    "note": "A removed host's proof (designs/projects.md section 10; verify_removed_host_route): the same proof, challenge and atem_id, verified against log L followed by `chain`. Every check of the route proof in its order with its codes, except the host: host_id must be a host the list removed and hasn't added again (unknown_host for a current host and for one never added), and the signature must be by the key of its newest add_host before the removal (bad_signature). `expect`: the host, that add_host's host_trust_gen and the seq of the remove_host that removed it. It gives no route: the relay's verifier refuses every valid case unknown_host.",
+    "note": "A removed host's proof (designs/groups.md section 10; verify_removed_host_route): the same proof, challenge and atem_id, verified against log L followed by `chain`. Every check of the route proof in its order with its codes, except the host: host_id must be a host the list removed and hasn't added again (unknown_host for a current host and for one never added), and the signature must be by the key of its newest add_host before the removal (bad_signature). `expect`: the host, that add_host's host_trust_gen and the seq of the remove_host that removed it. It gives no route: the relay's verifier refuses every valid case unknown_host.",
     "valid": [
       {
         "chain": [

@@ -57,7 +57,7 @@ async fn start_with(
     let state = dir.path().join("state");
     let sid = SessionId::new();
     let spec = WorkerSpec {
-        project_id: None,
+        group_id: None,
         model: None,
         models: Vec::new(),
         session_id: sid.to_string(),
@@ -68,7 +68,7 @@ async fn start_with(
         rows: 24,
         cols: 80,
         socket: dir.path().join("sock").join(format!("{sid}.sock")),
-        project_key: None,
+        repo_key: None,
         workspace_id: None,
         dir_id: None,
         no_repo_config: false,
@@ -464,7 +464,7 @@ fn gone_record(state: &Path) -> WorkerRecord {
     let pid = child.id();
     child.wait().unwrap();
     WorkerRecord {
-        project_id: None,
+        group_id: None,
         model: None,
         models: Vec::new(),
         sign_in: false,
@@ -479,7 +479,7 @@ fn gone_record(state: &Path) -> WorkerRecord {
         agent_pid: None,
         agent_start_time: None,
         exited: None,
-        project_key: None,
+        repo_key: None,
         workspace_id: None,
         credentials: false,
         profile_id: None,
@@ -554,7 +554,7 @@ fn records_and_specs_are_private_files() {
     std::os::unix::fs::symlink(&path, &link).unwrap();
     assert!(read_record(&link).is_err());
     let spec = WorkerSpec {
-        project_id: None,
+        group_id: None,
         model: None,
         models: Vec::new(),
         session_id: record.session_id.clone(),
@@ -565,7 +565,7 @@ fn records_and_specs_are_private_files() {
         rows: 24,
         cols: 80,
         socket: "/tmp/x.sock".into(),
-        project_key: None,
+        repo_key: None,
         workspace_id: None,
         dir_id: None,
         no_repo_config: false,
@@ -629,7 +629,7 @@ async fn a_silent_connection_does_not_use_up_the_first_connect_window() {
         .unwrap();
     let sid = SessionId::new();
     let spec = WorkerSpec {
-        project_id: None,
+        group_id: None,
         model: None,
         models: Vec::new(),
         session_id: sid.to_string(),
@@ -640,7 +640,7 @@ async fn a_silent_connection_does_not_use_up_the_first_connect_window() {
         rows: 24,
         cols: 80,
         socket: dir.path().join("sock").join(format!("{sid}.sock")),
-        project_key: None,
+        repo_key: None,
         workspace_id: None,
         dir_id: None,
         no_repo_config: false,

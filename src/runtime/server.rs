@@ -1186,7 +1186,7 @@ impl Server {
                 env,
                 rows,
                 cols,
-                project,
+                group,
             } => {
                 let provider = match provider.as_str() {
                     "claude-code" => Some(Provider::Claude),
@@ -1238,7 +1238,7 @@ impl Server {
                 #[cfg(not(debug_assertions))]
                 let session_id = SessionId::new();
                 let mut request = SpawnRequest {
-                    project_id: None,
+                    group_id: None,
                     model: None,
                     models: Vec::new(),
                     session_id,
@@ -1254,8 +1254,8 @@ impl Server {
                     cred_rows: Default::default(),
                     profile_id: None,
                 };
-                // What its project is judged by (designs/projects.md §4).
-                let projects = self.bridge.as_ref().map(HostBridge::local_projects);
+                // What its group is judged by (designs/groups.md §4).
+                let groups = self.bridge.as_ref().map(HostBridge::local_groups);
                 self.launching += 1;
                 let launcher = self.options.launcher.clone();
                 let (tx, wake) = (self.launches.clone(), self.wake.clone());
@@ -1296,12 +1296,12 @@ impl Server {
                                     cwd: cwd.clone(),
                                 })
                             });
-                            let named = projects.unwrap_or_default().launch(
+                            let named = groups.unwrap_or_default().launch(
                                 || match &local.workspace {
-                                    Some(workspace) => workspace.project.clone(),
+                                    Some(workspace) => workspace.repo.clone(),
                                     None => Some(crate::memory::repo::repo_key_for(&cwd)),
                                 },
-                                project.as_deref(),
+                                group.as_deref(),
                             );
                             (local, held, named)
                         })
@@ -1320,7 +1320,7 @@ impl Server {
                         let result = match (local, named) {
                             (Ok(_), Err(refused)) => Err(anyhow::anyhow!("{refused}")),
                             (Ok(local), Ok(named)) => {
-                                request.project_id = named;
+                                request.group_id = named;
                                 Ok(local)
                             }
                             (Err(error), _) => Err(error),
@@ -1722,7 +1722,7 @@ impl Server {
                     return;
                 };
                 let caller = caller.map(|sid| {
-                    use crate::runtime::session_project::Caller;
+                    use crate::runtime::session_group::Caller;
                     match &mut self.bridge {
                         Some(bridge) => bridge.caller_in(sid.as_str()),
                         None => Caller::in_session(sid.as_str(), Err(NO_SESSION_HOST.into())),
@@ -1802,7 +1802,7 @@ impl Server {
             custody_progress: self.bridge.as_ref().and_then(HostBridge::custody_progress),
             locked: self.bridge.as_ref().and_then(HostBridge::locked_status),
             keys: self.bridge.as_ref().and_then(HostBridge::keys_status),
-            projects: self.bridge.as_ref().and_then(HostBridge::projects_status),
+            groups: self.bridge.as_ref().and_then(HostBridge::groups_status),
             host_config: self
                 .bridge
                 .as_ref()
@@ -2286,7 +2286,7 @@ impl Server {
             let provider =
                 Provider::from_alias(&launch.profile.provider).expect("validated provider");
             let request = SpawnRequest {
-                project_id: launch.named.clone(),
+                group_id: launch.named.clone(),
                 model: None,
                 models: Vec::new(),
                 session_id: SessionId::parse(&launch.session_id).expect("reserved session id"),

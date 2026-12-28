@@ -17,10 +17,10 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use support::cred_station::fake_http::{Answer, Asked, FakeHttp};
 use support::cred_station::scenario::{Books, entry, put_connection, put_names, put_value};
-use support::cred_station::{self as cs, Ran, project_host, station_over_http};
+use support::cred_station::{self as cs, Ran, group_host, station_over_http};
 use support::{Sandbox, within};
 
-/// Two Agora projects: the repo's project's own, and every host's.
+/// Two Agora projects: the repo's group's own, and every host's.
 const DEV: (&str, &str) = (
     "0123456789abcdef0123456789abcdef",
     "00112233445566778899aabbccddeeff",
@@ -36,20 +36,20 @@ const ASR_KEY: &str = "asr-key-1";
 /// A value that is part of nearly every text.
 const SPEED: &str = "1";
 
-/// The credentials of these tests: `Agora:dev` for the repo's project,
+/// The credentials of these tests: `Agora:dev` for the repo's group,
 /// `Agora:prod` for every host and its default there, `Agora:bare` with no
 /// certificate, `OpenAI:main` with a key, `ASR_KEY` and `SPEED`; and
 /// `ELSEWHERE` on another host.
 fn write_books(books: &mut Books) {
     let global = Scope::Global;
-    let project = Scope::project(&support::r9log::project_id(cs::PROJECT)).unwrap();
+    let group = Scope::group(&support::r9log::group_id(cs::GROUP)).unwrap();
     let other = Scope::host("dev-2").unwrap();
     let agora = |scope: &Scope, name: &str, (app_id, certificate): (&str, &str)| {
         let secret = [("certificate", certificate)];
         put_connection(scope, name, &[("app_id", app_id)], &secret)
     };
     books.commit(vec![
-        agora(&project, "Agora:dev", DEV),
+        agora(&group, "Agora:dev", DEV),
         agora(&global, "Agora:prod", PROD),
         put_connection(&global, "Agora:bare", &[("app_id", BARE_APP_ID)], &[]),
         put_connection(&global, "OpenAI:main", &[], &[("api_key", LLM_KEY)]),
@@ -58,7 +58,7 @@ fn write_books(books: &mut Books) {
         put_value(&other, "ELSEWHERE", "sk-elsewhere"),
         put_names(
             vec![
-                entry("Agora:dev", None, "", &[&project]),
+                entry("Agora:dev", None, "", &[&group]),
                 entry("Agora:prod", None, "", &[&global]),
                 entry("Agora:bare", None, "", &[&global]),
                 entry("OpenAI:main", None, "", &[&global]),
@@ -81,7 +81,7 @@ struct Host {
 impl Host {
     fn new() -> Self {
         let sandbox = Sandbox::new();
-        let (host, mut books) = project_host(&sandbox, true);
+        let (host, mut books) = group_host(&sandbox, true);
         write_books(&mut books);
         Self {
             station: station_over_http(books.doc()),
@@ -226,7 +226,7 @@ fn the_project_a_token_is_for() {
     };
     let (code, said) = refused(&home, Some(BARE_APP_ID));
     assert!(code == 1 && said.ends_with("Agora:bare has no certificate\n"));
-    // The project's connection isn't usable outside its checkout, and no
+    // The group's connection isn't usable outside its checkout, and no
     // connection has the other App ID.
     for app_id in [DEV.0, "22222222222222222222222222222222"] {
         let (code, said) = refused(&home, Some(app_id));

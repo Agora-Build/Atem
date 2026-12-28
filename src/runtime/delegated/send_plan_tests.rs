@@ -1,11 +1,11 @@
 // Where an address leads from this host `a` (designs/messages-and-tasks.md
-// §3): project `build` holds a, `box-1`, `box-2` and `cli`, each with a key;
+// §3): group `build` holds a, `box-1`, `box-2` and `cli`, each with a key;
 // `docs` a and `d`, which has none; `notes` a and `cli`; `solo` a alone;
 // `quiet` a and `cli` with messaging off; `far` not a.
 use super::*;
-use crate::session_protocol::membership::r9log::{MAC, TestLog, project_id, secret};
+use crate::session_protocol::membership::r9log::{MAC, TestLog, group_id, secret};
+use atem_client::group_repos::ReposDocument;
 use atem_client::membership::{host_enc_key, sign_host_enc_key};
-use atem_client::project_repos::ReposDocument;
 use atem_client::session::items::Address;
 use atem_client::{KeyId, KeyProvider, PublicKey, SoftwareKeys};
 
@@ -46,7 +46,7 @@ pub(crate) fn add_enc(log: &mut TestLog, host: &str) -> PublicKey {
 }
 
 /// The list, and the repos document of `build`.
-fn list() -> (TestLog, ProjectRepos) {
+fn list() -> (TestLog, GroupRepos) {
     let mut log = TestLog::genesis("acct", &secret("plan astation"));
     for host in ["a", "box-1", "box-2", "cli", "d"] {
         log.add_host(host, 1, &secret(host));
@@ -54,9 +54,9 @@ fn list() -> (TestLog, ProjectRepos) {
     for host in ["a", "box-1", "box-2", "cli"] {
         add_enc(&mut log, host);
     }
-    let build = ReposDocument::build(&project_id("build"), &REPOS).unwrap();
+    let build = ReposDocument::build(&group_id("build"), &REPOS).unwrap();
     let hosts = ["a", "box-1", "box-2", "cli"];
-    log.set_project_repos("build", &hosts, true, Some(build.repos_hash()));
+    log.set_group_repos("build", &hosts, true, Some(build.repos_hash()));
     for (address, hosts, messaging) in [
         ("docs", &["a", "d"][..], true),
         ("notes", &["a", "cli"], true),
@@ -64,7 +64,7 @@ fn list() -> (TestLog, ProjectRepos) {
         ("quiet", &["a", "cli"], false),
         ("far", &["box-1", "cli"], true),
     ] {
-        log.set_project(address, hosts, messaging);
+        log.set_group(address, hosts, messaging);
     }
     (log, [build].into_iter().collect())
 }
@@ -72,45 +72,40 @@ fn list() -> (TestLog, ProjectRepos) {
 /// Where an item of `kind` to `to` leads.
 fn planned(
     log: &TestLog,
-    repos: &ProjectRepos,
+    repos: &GroupRepos,
     me: Me,
     to: &str,
     kind: Kind,
 ) -> Result<Plan, String> {
-    let Ok(Address::Project(address)) = Address::parse(to) else {
-        panic!("not a project's address: {to}");
+    let Ok(Address::Group(address)) = Address::parse(to) else {
+        panic!("not a group's address: {to}");
     };
     plan(&log.log, repos, me, &address, kind)
 }
 
-/// Where a task to `to` leads: (project, host, repo, session).
+/// Where a task to `to` leads: (group, host, repo, session).
 type Led = (String, String, Option<String>, Option<String>);
-fn led(log: &TestLog, repos: &ProjectRepos, me: Me, to: &str) -> Result<Led, String> {
+fn led(log: &TestLog, repos: &GroupRepos, me: Me, to: &str) -> Result<Led, String> {
     let plan = planned(log, repos, me, to, Kind::Task)?;
     let [host] = plan.hosts.as_slice() else {
         panic!("one host: {:?}", plan.hosts);
     };
     assert_eq!((host.host_trust_gen, plan.left_out.len()), (1, 0));
-    Ok((
-        plan.project_id,
-        host.host_id.clone(),
-        plan.repo,
-        plan.session,
-    ))
+    Ok((plan.group_id, host.host_id.clone(), plan.repo, plan.session))
 }
 
-/// The project by its address in any case, a host by its id or by a start
-/// only one host of the project has, no host as the project's one other, this
+/// The group by its address in any case, a host by its id or by a start
+/// only one host of the group has, no host as the group's one other, this
 /// host by its name, a repo by its short name or in full, a session by
 /// its form.
 #[test]
 fn an_address_leads_to_one_host() {
     let (log, repos) = list();
-    let goes = |to: &str, project: &str, host: &str, repo: Option<&str>, session: Option<&str>| {
+    let goes = |to: &str, group: &str, host: &str, repo: Option<&str>, session: Option<&str>| {
         assert_eq!(
             led(&log, &repos, ME, to),
             Ok((
-                project_id(project),
+                group_id(group),
                 host.into(),
                 repo.map(Into::into),
                 session.map(Into::into)
@@ -139,31 +134,31 @@ fn an_address_leads_to_one_host() {
 }
 
 /// A part that matches nothing, or several, refuses the send with the
-/// choices; so do a project with messaging off, one that doesn't hold this
+/// choices; so do a group with messaging off, one that doesn't hold this
 /// host, and a host with no key.
 #[test]
 fn what_leads_nowhere_or_to_several_is_refused_with_the_choices() {
     let (log, repos) = list();
-    let projects = "its projects: build, docs, notes, quiet, solo";
+    let groups = "its groups: build, docs, notes, quiet, solo";
     for (to, why) in [
-        ("nope", format!("no project nope of this host; {projects}")),
-        ("far/cli", format!("no project far of this host; {projects}")),
-        ("quiet/cli", "messaging is off in project quiet".into()),
+        ("nope", format!("no group nope of this host; {groups}")),
+        ("far/cli", format!("no group far of this host; {groups}")),
+        ("quiet/cli", "messaging is off in group quiet".into()),
         (
             "build",
-            "a task goes to one host; name one of project build's: box-1, box-2, cli".into(),
+            "a task goes to one host; name one of group build's: box-1, box-2, cli".into(),
         ),
         (
             "build/box",
-            "box is the start of several hosts of project build: box-1, box-2".into(),
+            "box is the start of several hosts of group build: box-1, box-2".into(),
         ),
         (
             "build/z",
-            "no host z in project build; its hosts: a, box-1, box-2, cli".into(),
+            "no host z in group build; its hosts: a, box-1, box-2, cli".into(),
         ),
         (
             "solo",
-            "project solo has no other host; name this one: solo/a".into(),
+            "group solo has no other host; name this one: solo/a".into(),
         ),
         (
             "docs",
@@ -171,29 +166,26 @@ fn what_leads_nowhere_or_to_several_is_refused_with_the_choices() {
         ),
         (
             "build/cli/web",
-            "web names several repos of project build; use a full name: github.com/Acme/Web, gitlab.com/acme/web"
+            "web names several repos of group build; use a full name: github.com/Acme/Web, gitlab.com/acme/web"
                 .into(),
         ),
         (
             "build/cli/ops",
-            format!("no repo ops in project build; its repos: {}", REPOS.join(", ")),
+            format!("no repo ops in group build; its repos: {}", REPOS.join(", ")),
         ),
-        ("notes/cli/api", "no repo api in project notes; its repos: none".into()),
+        ("notes/cli/api", "no repo api in group notes; its repos: none".into()),
     ] {
         assert_eq!(led(&log, &repos, ME, to), Err(why), "{to}");
     }
-    // The project's document isn't here yet: which repo it is can't be said.
+    // The group's document isn't here yet: which repo it is can't be said.
     assert_eq!(
-        led(&log, &ProjectRepos::default(), ME, "build/cli/api"),
-        Err(
-            "the repos of project build aren't read on this host yet; `atem status` says why"
-                .into()
-        )
+        led(&log, &GroupRepos::default(), ME, "build/cli/api"),
+        Err("the repos of group build aren't read on this host yet; `atem status` says why".into())
     );
 }
 
 /// designs/messages-and-tasks.md §3: with no host part a message goes to
-/// every host of the project but the sender's own, one with no key left out
+/// every host of the group but the sender's own, one with no key left out
 /// and named; else to the one its host part names, as a task does. With no
 /// host that has a key nothing goes.
 #[test]
@@ -209,13 +201,13 @@ fn a_message_goes_to_every_other_host_that_has_a_key() {
     assert_eq!(goes(&log, "build"), to("box-1 box-2 cli", ""));
     assert_eq!(
         goes(&log, "build/api"),
-        Err("no host api in project build; its hosts: a, box-1, box-2, cli".into())
+        Err("no host api in group build; its hosts: a, box-1, box-2, cli".into())
     );
     assert_eq!(goes(&log, "build/cli"), to("cli", ""));
     assert_eq!(goes(&log, "build/a"), to("a", ""));
     assert!(goes(&log, "build/box").is_err());
     assert!(goes(&log, "solo").is_err());
-    log.set_project("mixed", &["a", "cli", "d"], true);
+    log.set_group("mixed", &["a", "cli", "d"], true);
     assert_eq!(goes(&log, "mixed"), to("cli", "d"));
     let none = "host d has no encryption key in the device list yet; nothing can be sent there";
     for address in ["mixed/d", "docs"] {

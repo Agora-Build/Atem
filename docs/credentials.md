@@ -11,7 +11,7 @@ There are two kinds:
   holds a public part (an App ID or an address) and a secret part, which Atem never
   gives to an agent.
 
-Each credential belongs to one or more places: a repo, a project, a host, or every
+Each credential belongs to one or more places: a repo, a group, a host, or every
 host. A named value has exactly one.
 
 ## 1. Pair the machine
@@ -45,9 +45,9 @@ atem cred get Agora:prod                  # print an Agora connection's App ID
 Prefer `cred run`: the agent doesn't see the value. If the command prints it, the
 session shows `[NPM_TOKEN hidden by Atem]`.
 
-Atem looks in the repo first, then the project, then this host, then every host,
+Atem looks in the repo first, then the group, then this host, then every host,
 from the folder the command runs in. In a terminal, `cred get` and `cred list`
-take `--repo <remote>`, `--project <address>` or `--global` to look from somewhere
+take `--repo <remote>`, `--group <address>` or `--global` to look from somewhere
 else.
 
 ### What the command gets
@@ -86,8 +86,8 @@ atem cred default Agora --clear
 ```
 
 Typed by an agent, it counts for that session only. Typed by you, it counts for the
-folder's project on this machine, or for the whole machine when the folder has no
-project.
+folder's group on this machine, or for the whole machine when the folder has no
+group.
 
 ## 4. The agent asks for one it can't use
 
@@ -96,7 +96,7 @@ atem cred request PROD_KEY --why "Run the release"
 ```
 
 The request appears in Astation on your Mac and phones. Allow it for that session,
-its repo, its project, the host or every host, or deny it. The agent gets the answer
+its repo, its group, the host or every host, or deny it. The agent gets the answer
 as a line in its session: `PROD_KEY: approved for this session`, or
 `PROD_KEY: denied`. After a denial it can't ask for that one again in the same
 session. A request ends after 24 hours, or with its session.

@@ -37,7 +37,7 @@ use super::gate::{GateWait, Gates};
 use super::host_senders::host_sender_permits;
 use super::{Admission, DelegatedSender, SenderStanding, grant_issuer, wire_sender};
 use crate::runtime::host_work::{Config, Profile, WorkRecord, may_send_task};
-use crate::runtime::session_project::Projects;
+use crate::runtime::session_group::Groups;
 use crate::session_protocol::host::{StartCheck, StartRequest, StartVerdict};
 use crate::session_protocol::membership::ListState;
 use crate::session_protocol::wire::Target;
@@ -71,13 +71,13 @@ pub enum Event {
     /// mailbox's part too (designs/offline-tasks.md §3.7).
     GateClosed,
     /// The host's last carriage stopped at a deferred entry, or the list is
-    /// held at an action this build doesn't know (designs/projects.md §8:
+    /// held at an action this build doesn't know (designs/groups.md §8:
     /// nothing starts until an updated build reads on).
     Deferred,
     /// Host-work's effects of the device list's entries aren't written up
     /// to its committed head yet (`StartView::host_effects_at`), or a
-    /// service's `projects` scope may hold the session once a repos
-    /// document this host lacks is read (`Projects::untold`).
+    /// service's `groups` scope may hold the session once a repos
+    /// document this host lacks is read (`Groups::untold`).
     EffectsPending,
     /// The session journal halted, the device list usable.
     Halted,
@@ -121,10 +121,10 @@ impl Event {
     }
 }
 
-/// The project and the session part a task's address names.
+/// The group and the session part a task's address names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AddressedTo {
-    pub project_id: String,
+    pub group_id: String,
     pub session: Option<String>,
 }
 
@@ -140,8 +140,8 @@ pub struct StartTask {
     pub address: Option<AddressedTo>,
     /// The agent it runs on; none while no agent matched its address.
     pub agent: Option<Target>,
-    /// Its agent's workspace's repo key (`WorkRecord::project`), and the
-    /// project its launch named (`WorkRecord::named`).
+    /// Its agent's workspace's repo key (`WorkRecord::repo`), and the
+    /// group its launch named (`WorkRecord::named`).
     pub repo_key: String,
     pub named: Option<String>,
     /// Why it ends ([`WorkRecord::ending`]): it never starts.
@@ -156,36 +156,34 @@ impl StartTask {
             deadline: r.task.expires_at,
             address: match r.task.target.aim() {
                 Aim::Session { .. } => None,
-                Aim::Project {
-                    project_id,
-                    session,
-                    ..
+                Aim::Group {
+                    group_id, session, ..
                 } => Some(AddressedTo {
-                    project_id: project_id.clone(),
+                    group_id: group_id.clone(),
                     session: session.clone(),
                 }),
             },
             agent: r.agent.clone(),
-            repo_key: r.project.clone(),
+            repo_key: r.repo.clone(),
             named: r.named.clone(),
             ending: r.ending.clone(),
         }
     }
 
-    /// The session and the project a sender's scope is asked about
+    /// The session and the group a sender's scope is asked about
     /// ([`may_send_task`]; designs/messages-and-tasks.md §2), the same at its
     /// enqueue, for each request about it and before its start: its agent's
-    /// session and the project that one belongs to; while it has no agent,
-    /// its address's session part (`""` for none) and project.
-    pub fn reaches(&self, projects: &Projects<'_>) -> (&str, Option<String>) {
+    /// session and the group that one belongs to; while it has no agent,
+    /// its address's session part (`""` for none) and group.
+    pub fn reaches(&self, groups: &Groups<'_>) -> (&str, Option<String>) {
         match (&self.agent, &self.address) {
             (None, Some(to)) => (
                 to.session.as_deref().unwrap_or_default(),
-                Some(to.project_id.clone()),
+                Some(to.group_id.clone()),
             ),
             (agent, _) => (
                 agent.as_ref().map_or("", |agent| &agent.session_id),
-                projects.of(&self.repo_key, self.named.as_deref()),
+                groups.of(&self.repo_key, self.named.as_deref()),
             ),
         }
     }
@@ -229,9 +227,9 @@ pub struct StartView {
     /// This host's id (a service scope's `hosts`; a host sender's
     /// receiving host, design II.2.3).
     pub host_id: String,
-    /// The repos documents held (`project_documents`): with the committed
-    /// list, what a session's project is judged by (designs/projects.md §4).
-    pub repos: Arc<atem_client::session_project::ProjectRepos>,
+    /// The repos documents held (`group_documents`): with the committed
+    /// list, what a session's group is judged by (designs/groups.md §4).
+    pub repos: Arc<atem_client::session_group::GroupRepos>,
     /// Host-work's applied device-list `seq` (design II.3.1) with the
     /// genesis of the list it counts in, as host senders' pass last wrote
     /// or read it (`host_senders_pass`): a host sender's task starts only
@@ -324,9 +322,9 @@ impl StartView {
         self.live.get(attempt_id)
     }
 
-    /// What it judges a project by.
-    pub fn projects(&self) -> Projects<'_> {
-        Projects {
+    /// What it judges a group by.
+    pub fn groups(&self) -> Groups<'_> {
+        Groups {
             list: self.list.as_ref().map(|list| &*list.membership),
             repos: &self.repos,
             host_id: &self.host_id,
@@ -367,9 +365,9 @@ impl StartView {
 /// 2. the sender removed from the list (or another key in its place), a
 ///    browser grant's issuer removed, under another key or without
 ///    `control`, then revoked (2): `sender removed`;
-/// 3. the grant narrowed (3): `sender removed`; the project of an address
+/// 3. the grant narrowed (3): `sender removed`; the group of an address
 ///    this host sent to on itself, gone or without `messaging`: §6's
-///    project reasons;
+///    group reasons;
 /// 4. its expiry passed: `expired`;
 /// 5. the sender held (2): `sender on hold`; the journal halted (2a), a
 ///    control state that doesn't read (5), a deferred entry or the list
@@ -383,7 +381,7 @@ impl StartView {
 /// grant names its ops and session for good, so what admitted the task still
 /// holds (3), and a task's deadline is never past the grant's expiry, so the
 /// deadline (4) is that expiry's check too. `local` passes 2, 3 and the gate:
-/// nobody revokes it; one sent to an address needs its project as a host
+/// nobody revokes it; one sent to an address needs its group as a host
 /// sender's does. Before all of them, a task that ends
 /// ([`WorkRecord::ending`]) never starts.
 pub fn may_start(view: &StartView, task: &StartTask, now_d_ms: Option<u64>) -> Result<(), Reason> {
@@ -396,8 +394,8 @@ pub fn may_start(view: &StartView, task: &StartTask, now_d_ms: Option<u64>) -> R
     }
     let sender = in_effect(view, adm).map_err(Event::reason)?;
     if let (DelegatedSender::Local, Some(to)) = (&adm.sender, &task.address)
-        && let Some(reason) = Reason::of_project(
-            sender.list.membership.project(&to.project_id),
+        && let Some(reason) = Reason::of_group(
+            sender.list.membership.group(&to.group_id),
             &view.host_id,
             &view.host_id,
         )
@@ -405,7 +403,7 @@ pub fn may_start(view: &StartView, task: &StartTask, now_d_ms: Option<u64>) -> R
         return Err(reason);
     }
     let covered = match sender.authority(view).map_err(Event::reason)? {
-        Some(authority) => covers(&view.projects(), &authority, task),
+        Some(authority) => covers(&view.groups(), &authority, task),
         None => Ok(()),
     };
     if let Err(event) = covered
@@ -423,32 +421,28 @@ pub fn may_start(view: &StartView, task: &StartTask, now_d_ms: Option<u64>) -> R
 
 /// Condition 3 for `task` under `authority`, its sender's now
 /// ([`may_send_task`], asked about what the task reaches): `Narrowed` when
-/// it doesn't cover it, `EffectsPending` while the session's project can't
+/// it doesn't cover it, `EffectsPending` while the session's group can't
 /// be told.
-pub fn covers(
-    projects: &Projects<'_>,
-    authority: &Authority,
-    task: &StartTask,
-) -> Result<(), Event> {
-    let (session, project) = task.reaches(projects);
-    project_in_scope(
-        projects,
-        project,
+pub fn covers(groups: &Groups<'_>, authority: &Authority, task: &StartTask) -> Result<(), Event> {
+    let (session, group) = task.reaches(groups);
+    group_in_scope(
+        groups,
+        group,
         &task.repo_key,
         task.named.as_deref(),
-        |project| may_send_task(authority, projects.host_id, session, project),
+        |group| may_send_task(authority, groups.host_id, session, group),
     )
 }
 
-/// [`may_start`] for a host sender's task (designs/projects.md §6), in the
+/// [`may_start`] for a host sender's task (designs/groups.md §6), in the
 /// same order:
 ///
 /// 1. the device list usable (2a): else `host not ready`;
 /// 2. its standing (2): a current host at the membership epoch its
 ///    admission recorded: else `sender removed`. A new key changes nothing;
 ///    a host sender is never held;
-/// 3. the rule (3): the project it was sent under still live, `messaging`
-///    on, holding both hosts ([`host_sender_permits`]): else §6's project
+/// 3. the rule (3): the group it was sent under still live, `messaging`
+///    on, holding both hosts ([`host_sender_permits`]): else §6's group
 ///    reasons;
 /// 4. the deadline, then the waits: the journal halted, a control state that
 ///    doesn't read, a deferred entry, the host's own Station's gate (its
@@ -456,7 +450,7 @@ pub fn covers(
 ///    inbox rows waiting for admission; another sender's rows don't hold
 ///    it), and last host-work's effects of the device list's entries not yet
 ///    written up to its head ([`StartView::host_effects_at`]), so no start
-///    crosses a stop an entry has and the head doesn't show (a project left
+///    crosses a stop an entry has and the head doesn't show (a group left
 ///    and joined again by a later entry, per entry).
 ///
 /// A record that names a host sender without what its admission recorded
@@ -465,9 +459,9 @@ fn host_may_start(view: &StartView, task: &StartTask, now_d_ms: Option<u64>) -> 
     let adm = &task.admission;
     let list = usable(view).map_err(Event::reason)?;
     let (host_id, epoch) = adm.host_admitted().ok_or(Reason::SenderRemoved)?;
-    let project = task.address.as_ref().map_or("", |to| &to.project_id);
+    let group = task.address.as_ref().map_or("", |to| &to.group_id);
     let me = &view.host_id;
-    host_sender_permits(&list.membership, me, host_id, project, Some(epoch))?;
+    host_sender_permits(&list.membership, me, host_id, group, Some(epoch))?;
     if now_d_ms.is_some_and(|d| d >= task.deadline) {
         return Err(Reason::Expired);
     }
@@ -593,22 +587,22 @@ fn grant_revoked(view: &StartView, adm: &Admission) -> bool {
         .is_some_and(|(grant_id, revoked)| revoked.contains(grant_id, 0))
 }
 
-/// Condition 3's scope: `project` (a task's, [`StartTask::reaches`], or the
-/// one a launch's session belongs to, designs/projects.md §4, §7) is
-/// `in_scope`, else `Narrowed`; while the project of a session with the
+/// Condition 3's scope: `group` (a task's, [`StartTask::reaches`], or the
+/// one a launch's session belongs to, designs/groups.md §4, §7) is
+/// `in_scope`, else `Narrowed`; while the group of a session with the
 /// recorded repo key `repo_key` (`""` for none, or for no session yet), its
-/// launch having named `named`, can't be told (`Projects::untold`),
+/// launch having named `named`, can't be told (`Groups::untold`),
 /// `EffectsPending`: the caller's last wait, after its deadline.
-fn project_in_scope(
-    projects: &Projects<'_>,
-    project: Option<String>,
+fn group_in_scope(
+    groups: &Groups<'_>,
+    group: Option<String>,
     repo_key: &str,
     named: Option<&str>,
     in_scope: impl Fn(Option<&str>) -> bool,
 ) -> Result<(), Event> {
-    if in_scope(project.as_deref()) {
+    if in_scope(group.as_deref()) {
         Ok(())
-    } else if projects
+    } else if groups
         .untold(repo_key, named, |id| in_scope(Some(id)))
         .is_some()
     {
@@ -690,7 +684,7 @@ pub enum LaunchVerdict {
 /// What the spawn-boundary check needs of a delegated sender's launch
 /// (`host_launch`, §3): its admission record, the profile it was approved
 /// under (as approved), the workspace it runs
-/// in and its expiry; a `projects` scope is compared with the project a session in its
+/// in and its expiry; a `groups` scope is compared with the group a session in its
 /// workspace belongs to (as the launch itself was authorized).
 #[derive(Clone)]
 pub struct StartLaunch {
@@ -698,7 +692,7 @@ pub struct StartLaunch {
     pub profile: Profile,
     /// Where it runs (designs/agent-workspaces.md §5).
     pub workspace: crate::runtime::workspace_launch::ResolvedWorkspace,
-    /// The project it names (`host_launch`'s `project_id`).
+    /// The group it names (`host_launch`'s `group_id`).
     pub named: Option<String>,
     /// `expires_at`, compared with the delegated clock.
     pub expires_at: u64,
@@ -734,19 +728,19 @@ fn launch_event(view: &StartView, launch: &StartLaunch, now_d_ms: u64) -> Result
     if view.config.profile(&launch.profile.id) != Some(&launch.profile) {
         return Err(Event::ProfileChanged);
     }
-    // None when the launch couldn't read it (ruling R10): a `projects`
+    // None when the launch couldn't read it (ruling R10): a `groups`
     // scope never holds it. A launch names no session.
-    let repo_key = launch.workspace.project.as_deref().unwrap_or_default();
+    let repo_key = launch.workspace.repo.as_deref().unwrap_or_default();
     let covered = match sender.authority(view)? {
         // Still `launch` with no `sessions` scope, as the device list gives
         // it (as `host_launch` was authorized, §3).
         Some(authority) if !launch.profile.permits(&authority) => return Err(Event::Narrowed),
         Some(authority) => {
             let named = launch.named.as_deref();
-            let projects = view.projects();
-            let project = projects.of(repo_key, named);
-            project_in_scope(&projects, project, repo_key, named, |project| {
-                authority.session_in_scope(&view.host_id, "", project)
+            let groups = view.groups();
+            let group = groups.of(repo_key, named);
+            group_in_scope(&groups, group, repo_key, named, |group| {
+                authority.session_in_scope(&view.host_id, "", group)
             })
         }
         None => Ok(()),

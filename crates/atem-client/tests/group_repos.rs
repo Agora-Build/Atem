@@ -1,12 +1,12 @@
-//! The account-key field seal (`atem_client::field_seal`) and a project's
-//! repos document (`atem_client::project_repos`; designs/projects.md §3)
-//! over `projects/project-repos-v1.json`, which `scripts/gen-repos-vectors.py`
+//! The account-key field seal (`atem_client::field_seal`) and a group's
+//! repos document (`atem_client::group_repos`; designs/groups.md §3)
+//! over `groups/group-repos-v1.json`, which `scripts/gen-repos-vectors.py`
 //! computes a second time.
 #![cfg(feature = "test-vectors")]
 
 use atem_client::encoding::{Hash32, hex};
 use atem_client::field_seal::{field_kid, open_field, seal_field, seal_field_with_nonce};
-use atem_client::project_repos::{
+use atem_client::group_repos::{
     MAX_DOCUMENT_BYTES, REPOS_FIELD, ReposDocument, ReposRefusal, accept, open, repos_hash,
 };
 use atem_client::repo::{is_repo_key, repo_key_of_remote};
@@ -14,7 +14,7 @@ use serde_json::Value;
 
 fn file() -> Value {
     serde_json::from_str(include_str!(
-        "../../../designs/protocol/fixtures/projects/project-repos-v1.json"
+        "../../../designs/protocol/fixtures/groups/group-repos-v1.json"
     ))
     .unwrap()
 }
@@ -96,7 +96,7 @@ fn a_document_is_built_read_hashed_sealed_and_opened() {
     let file = file();
     assert_eq!(s(&file["inputs"]["field"]), REPOS_FIELD);
     for c in list(&file["documents"]) {
-        let (id, text) = (s(&c["project_id"]), s(&c["document"]));
+        let (id, text) = (s(&c["group_id"]), s(&c["document"]));
         let document =
             ReposDocument::build_with_salt(id, &unhex(&c["salt"]), &strings(&c["repos"])).unwrap();
         assert_eq!(document.bytes(), text.as_bytes(), "{}", c["name"]);
@@ -126,7 +126,7 @@ fn the_builder_and_the_reader_refuse_what_the_vectors_refuse() {
     let file = file();
     for c in list(&file["build_refused"]) {
         let got = ReposDocument::build_with_salt(
-            s(&c["project_id"]),
+            s(&c["group_id"]),
             &unhex(&c["salt"]),
             &strings(&c["repos"]),
         );
@@ -162,7 +162,7 @@ fn a_read_document_keeps_its_writers_bytes() {
         let bytes = s(&c["document"]).as_bytes();
         let got = ReposDocument::read(bytes).unwrap();
         assert_eq!(got.bytes(), bytes, "{}", c["name"]);
-        assert_eq!(got.project_id(), s(&c["project_id"]));
+        assert_eq!(got.group_id(), s(&c["group_id"]));
         assert_eq!(hex(got.salt()), s(&c["salt"]));
         assert_eq!(got.repos(), strings(&c["keys"]));
         assert_eq!(got.labels(), strings(&c["labels"]));

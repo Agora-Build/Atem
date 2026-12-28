@@ -31,8 +31,8 @@ The Station serves them over HTTPS. Each carries `?id=` and `Authorization: sess
 
 | Call | Body | Answer |
 |---|---|---|
-| `POST /api/vault` | `{summary, scope, host, project, repo}` | `{vault_id}` |
-| `GET /api/vault` | none | `[{vault_id, summary, scope, host, project, repo}]`, oldest first |
+| `POST /api/vault` | `{summary, scope, host, group, repo}` | `{vault_id}` |
+| `GET /api/vault` | none | `[{vault_id, summary, scope, host, group, repo}]`, oldest first |
 | `GET /api/vault/<id>?since=&history=` | none | The current view. With `history`, every row. With `since`, only rows after that `seq` |
 | `POST /api/vault/<id>` | `{text, entry_id?}` | `{entry_no, version, seq}` |
 | `POST /api/vault/<id>/summary` | `{text}` | `200` |

@@ -10,7 +10,7 @@ A design says what is. Work that isn't built is marked **Not implemented:**, or
 
 | Document | What it covers |
 |---|---|
-| [projects.md](projects.md) | The account's signed device list, projects and their repos, which project a session belongs to, the four scopes, what a service may reach, removing a host |
+| [groups.md](groups.md) | The account's signed device list, groups and their repos, which group a session belongs to, the four scopes, what a service may reach, removing a host |
 | [messages-and-tasks.md](messages-and-tasks.md) | Messages and tasks: addresses, who may send to whom, the eight statuses, receipts, answers, pausing, cancelling, limits |
 | [credentials.md](credentials.md) | Credentials: scopes and keys, the list of names, lookup, what an agent may do, requests for access, locking and unlocking |
 | [memory-and-vault-scopes.md](memory-and-vault-scopes.md) | Which hosts get a fact, a skill or a vault, and where each applies |

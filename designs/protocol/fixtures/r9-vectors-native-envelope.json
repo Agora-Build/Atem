@@ -147,10 +147,10 @@
         "sender": "member:dev-phone",
         "verdict": "open"
       },
-      "label": "task_to_a_project_opens",
+      "label": "task_to_a_group_opens",
       "note": "a task to an address",
       "now": 1793620801000,
-      "object": "task_to_a_project",
+      "object": "task_to_a_group",
       "receiver": {
         "generated": [
           "host-b-enc-1",
@@ -254,7 +254,7 @@
         "N9_add_desk"
       ],
       "expect": {
-        "evidence": "3f9b4943d9c60c82f226510301cc21c27e9d6052648e75fa61409c16c5c7c567",
+        "evidence": "a0cca1dfc212239c6473e1e493798dd2d74e690cec00e78ce067cf8363444781",
         "reason": "wrong_kind",
         "verdict": "refused"
       },
@@ -310,7 +310,7 @@
         "N9_add_desk"
       ],
       "expect": {
-        "evidence": "b69230f8aa5aee3dcc23340611ed14b71e3c5e75a3db06b8970ebd4eec13ea50",
+        "evidence": "065513ea45b83c415461fd61eeac2a1a5977311305f1ce0e0e1b1af9c1f3a96a",
         "reason": "malformed",
         "verdict": "refused"
       },
@@ -3044,23 +3044,23 @@
     },
     {
       "built": true,
-      "jcs": "{\"account_id\":\"acct-test-1\",\"created_at\":1793620800000,\"expires_at\":1793624400000,\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"id\":\"26c7c878-56f9-4c53-b90e-c551ea6c462c\",\"recipient\":{\"enc_kid\":\"5111aaa2578909e8\",\"host_id\":\"host-b\",\"host_trust_gen\":1},\"sealed_hash\":\"ebe45770bcc686c5742feaf64386c98655649a57aacbc5bbc87e01dced226288\",\"sender\":{\"device_id\":\"dev-phone\"},\"signed_at_head\":{\"hash\":\"99b5f73a4d603fa6e4cf7d84437b17560177fd8b6e1d59b3c75bcb39fd5b9f24\",\"seq\":9},\"type\":\"atem-native-envelope\",\"v\":1}",
+      "jcs": "{\"account_id\":\"acct-test-1\",\"created_at\":1793620800000,\"expires_at\":1793624400000,\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"id\":\"8c97a124-925d-4a43-9c99-138bbacee4c1\",\"recipient\":{\"enc_kid\":\"5111aaa2578909e8\",\"host_id\":\"host-b\",\"host_trust_gen\":1},\"sealed_hash\":\"eb5bc710ea895f2909c00033d8321485a54dc87458bdc3146069708c32110236\",\"sender\":{\"device_id\":\"dev-phone\"},\"signed_at_head\":{\"hash\":\"99b5f73a4d603fa6e4cf7d84437b17560177fd8b6e1d59b3c75bcb39fd5b9f24\",\"seq\":9},\"type\":\"atem-native-envelope\",\"v\":1}",
       "kind": "native",
-      "label": "task_to_a_project",
-      "note": "a task to an address: a project of host-b's, narrowed to one repo",
+      "label": "task_to_a_group",
+      "note": "a task to an address: a group of host-b's, narrowed to one repo",
       "object": {
         "body": {
           "account_id": "acct-test-1",
           "created_at": 1793620800000,
           "expires_at": 1793624400000,
           "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
-          "id": "26c7c878-56f9-4c53-b90e-c551ea6c462c",
+          "id": "8c97a124-925d-4a43-9c99-138bbacee4c1",
           "recipient": {
             "enc_kid": "5111aaa2578909e8",
             "host_id": "host-b",
             "host_trust_gen": 1
           },
-          "sealed_hash": "ebe45770bcc686c5742feaf64386c98655649a57aacbc5bbc87e01dced226288",
+          "sealed_hash": "eb5bc710ea895f2909c00033d8321485a54dc87458bdc3146069708c32110236",
           "sender": {
             "device_id": "dev-phone"
           },
@@ -3071,20 +3071,20 @@
           "type": "atem-native-envelope",
           "v": 1
         },
-        "ct": "-Vnk6KpBMhysdYExV_tVpEzy_GAqphnsHtahGu59iYqYNgGF23cMFf5xktwUM9sIC1Qyp2J8ha-mR2mQ5k5ksrmEUSFwIDIXDqweva_6sdA0503tKZx3GFKWQhsxfDmYOTppFw1K9LtKOAgSq93I5QyLRjHe8rfPd1ZADI5yjOjPfhsNqsGWIJiw6XCowvnlVU0LIcH9VlA3Ye1QxvGtFh2qKxo95p1mZzgANebslUDKZ5d1EDQOiqEQQvIXPLFsTwQ3ezJ5R6maTUwOgXxJLyOemw9Vg9kWmh-Xh2nwMeiTXGafs5KnYuMeTCLR0KTcXy0PMM1732aEfk75wtNTdHJrpBPrqC4pgRJ7Co6SvWhY4QTKh_8Ff6rKh__zVOuUxkMncYvhJotOog6u60U-0GAtQqgXnSogrKSri7LsEsgH9rxTDTGA7yfGSluzHA7fqMk_vq1CMuzyQ_671JreBMU_WBGpd84PoOdDMG2HVnekYuEqRra0khLcoVVEwfpBtlGXY98rufjDqK9c3Uc98aSSTEIoref7lCV-9asyxQi_nOM0d0WXhNoxA5K3Iu3hL0kCOLxka7P-vUB6_l5tZJSu41Zbq7mahtyilPOpLvwq8SzRri-0fgOD36fc1S6X6Qh1KFgFjeaozROCL-MiymlQkonKRGOf-W50wZH8yIi7_JUdaTvp5qHK8c7FHIU4LDDGBmUap4BIFA8Lt7Nk_CpKDQaPMwNpy36a3qt6aEf2v0ZrZWdwXhSUlI1Yz6p9N4WWIHVl37BDIKah8n6RBNShLj_FXdvxRyvWVtVwa_0yhCj12kfJaop6FJxuJPc7Wb9ZOHG9_HBvIjtQqjY5P8_H2PMXbyhOASoGATgNhvsmggJkxigXuQA5b4Y3LqU_mHBOKu6YN4oKy6nyvCWJsgRTXaWyAHYYXBQCfNlehF0wxkjSLqSpCKgAYxn8I9lO_shAPB6eXo0h56LmgJCTFUgFPnErOON39BsMi6emH-t29lYbT3LNwnWq0rTmtLCMtTGQUCzFZp7gYmEbzCNnsipGYwXtwCdpYPojdN1rxBE3yY0sSwBGpJa0iS8LRDxsHG227B-dwcqFknGg--lYBk7Sdk3RdK6gvdOmosATbysFoyLA2n4lcgu7IEECx9-muKsTtSEXcD9FYuAZIfi9nugZ4L85QYkqB-oNr9nK11oM7yWvJ1z2WE6glA2eznxMNxbmH2QUvJgPQQ-rZNSW4FAb--OgK0taEL-itKllnmCgwXmdKRlBK8h2yZWYrNg_2EL8ZPgRKJbzq5QDvTafaYPjaN-1l0gHsO3HlQrLRpxrjossbefT2lMS_bvNMUijcxzG3IQ48VBJp1gwcpwLPssgohyZGtzkEM07tAQnVNkU-D31igJ6OhWBJ0A628Mx7uMLx5eBWdmlzYokEKiWH-pUAwnjZPdf9CH0v87G_JwJ85i35aN0ST-jyo02nM8rSDQQF1a3ZaCJ3XzZqUFYaJIh1-hksKRe-jVmTkowZJ2Gz-Rkc4F1VaanyA_D386LRri9DA2c4RszyE-itmim8AlClV1oEeTe9gj4XG9rUdH1aduqMqaU0mbBxGGk3MQ7hS_M43qOwToSha_1aWp8-u9_TdH7-BhMDxcsjfh6J7uZmO-TBZ2_Tn6TryyPrkxOOKcJ_CMA8PJf2ncFoUFfh_43GwjFi475s0r2Pzgf4NCIy4RBbdQdaYrMPiD9vRadsldtnnpZ8Rohongouw7tUOrEmjSclV0vKduNbdk2Y_PqLTVvG9o_HztgG1EozFlAacdCo1DFc0BweklkAyXKiE_YLZ35wMGh5FB6ZoHrMYZDDc2rTAUcs_D4jtcNDoRNyMXCCz52t61yWQTmRulfDNXbWggBaSLAuslNzLmgV9RTCwP5RQZB18MQrakyD8muTY7w-cT71lJ0RKN4lDqfhrpXluIz_6h5Tq0H9OuKWNxqXWyz0T1DOexGRtOrVWk34dg3W4ioQKbyKAYGAuSWNVuzJ2hBSChtwy_J9jnVd3IrPvk-7_MxlVXlOsI2bTgZOhIkbkKoREo9IcbLnzCGEtlS54aMEIOoj_j3rJYjHvFmyTcVSJjKDFDkuvz2CK_wZDbHOFHUCzchbz6D2fsQuky_0VN3pmXNBTgXFmUgDcJBlgLfrClLfi2I_i1oZfKu_bpXUrmba06WBS93JQRJENt2BH_FDfdPmIUVTr79TdDuObjyvOLDbnmKxxx8GGbAKF4SIbPyfoMdoMfZI3I1VjSEkLFfq3UfXcd4QiavvbL73EzHE9q2SeecQBX7R-q1e0X5kBXq-gVBCoDFtuime7e-t8Aj6gD6ytuwgMkKbjrKXo43bRgQ8mGCFf7dMJebb5Pi50c4k6KZNaOxXxwINQS6RynK_3EGtDfDV0rW8r4eRkGdZSNCfBghRIE7spppv-3Ts9xdtKlGaT7xX3XZzMxTCcsPyhpaAH56WBLFDkRU5hymTChQUwLdkTswSpXk6IxXQ00_2Nmahn76el_JwDv8FvKJelLgc6qOfpSWAvJfZNXfFnvt1PmQOyRvYn5pVqcU84xqXZ6AoU6WrYlngmifH1x_uHt8AJ3IpyHtmIqo8ncHyy22HyMwXal0ImqEeBmyNS-8MYtB0BJi15E3INhqKH_bJtePuX-HMHS2Z4n7lcJGDy5qQl5MCC39NNXWgzDwbwt-565Mlb40CelBG4j5EK26eBx5jOJm0IvDRn8_R9lXvdW64CcFEJNIB9mk3C7F2QjH4pABN_n-frcN7-f_CkxoVXNxnMFDYTpokqkdTpdd3GHU21M7a9-PMQOuvBDSCF2DmoMZn1m0I2U3TNwpdk445ZsdVySQ5PiXVfTevnV_EzhSdSDcxQ6Qxu8gwW9X4FylxEKt1URjnuLeVYRFm2L2jCvnyujcVp9A7cDMz4fHHx2PtojtnoVfDGlomlu30IxsGDtRk3cSYNJbmc1O_6EqU9j9Ybw80NzWo-JfwmGs0lY8LmpSNuv-EuxPvL_vlZe79TsWmrokRyXXUNSh_3em97ouDp8vC7cr_dxOcemzwiB_in-WZwNWcfxPYZLm9_s_cz2j1AnXHK4ZAVkedYyUlH49VkxsINpNtTz0B0hMZkW6yLRJn-cZciIH-U9s-x2YmGGWVIL7peir4Hi_TTb_Zqdf-Km5Cra8HXxiSCaIcu7xK1UK_OoiwmLkCUYnysN9ojB5UjLlctrFRWJq6lJmQgGzS-aNphr3WIN0mLF-Lu-mY_X85Rkhui_vowoUjjsP6E2H8fOilIWpuTp2YXupF22hFltzI1uGBR0m0G5Ujhyg8nqmzRaUH4riSYNXkGZtkZ0s4LM2q_eQwwK4v_yGc5Uusc75Q7e5gcyDyzxPtXod8gFduNH4TNY",
-        "enc": "SC3Dy--WllVyGbSdiyopIDIm2CFKcbcKNM_k-eSg2Q4",
-        "sig": "So7yggcuQqJDg-AlGvBQK1pddad85cdeYcucGmXJo54jtBYFKbl9dUWjahSmv3MuYMD5O6j5569chKpxmzqJlQ"
+        "ct": "Ymu0oqnLhbugA_gAswkWlQzf0NFg9kuoXUURDHd7bi6PEgl-jn06G_9L3nMCgRo34l5vpUggviaYbn3RRM0Lq2_pSRKK5qMJB3Pboeivgs9f0hjP6K3jX2wNX6gq7NaX32ykLMwRZxIzyKU36FHhcTYooqkkGlp2b1TpzyW9w5QuBHiq6-WyuqlC5SUJfYQZW5lR79G5wCGeOyKSU3DebmIUiEbElitGYD40WXi6vS66iXqjMJArn2xltALqwYxfcNKidXf-0i--T2fjtg_FnkIX2yQ2qYp730a03HkrRyYV3HTfyV1iGEFE_ZU_osXlGzMelaxZMRBeoxRleeBShgqOGX6MwhNLUThB--M_nwSc58vM0Mz2rIUXLdNhVC1SE3bGbVWA1VV0xGIbLlhipR3a4r2iGjLT35WejBlY-Sgwsc7Xt2oa-kPvwm8tVyidAwjkcjc-3RM27k79JB-9XUUwpw2G_DuQXJN-j90MIbSfIPEz7ElM_1cI-jJwxfLYVMg3dpE9s54a0mN_okBrA62NHEMurVWv6AB50KKJImdIHPjEpLJx0fc10C_VePwmmfKxhdCYe0GSS-g7IKyXBbp1c3N42rpQktSsetgkVKEkIIXsJhcRY3I5y5nlUjRQZ9TMy9rv-7e1aGQj-lTRdwCg3pU6B3COkL3fNIYjNNmdBzX5s3TlyH_jXyfXjV5YVhzT-Pr_3zTLTDBSp1W-4QChEQ7gScUc4QK-OsmZQEeePsSzn4thdIKJMNMEev8azawQl48vVGhHINOiSAc-HvesVF-OMHlakQz7u9QQoQtuH0u314SEE0rqLugTax1oshrQXqZAjKMnZM0OyQVb1oAbcCujyxsWiboi2jWMzT0sCfi-X2dG_OCCm9jtV8iPTYYw_856rasndei-zVvXm92hk2CqAeb45jVj7eShw4EJwlaoGEHoXzdxio61IJ2XsNWuaREKxcpAIm8EJ2BfT2wyYV42OeGUt3SoOBVkGPuVElmR0UUY8UW8i678-bSCgOmC_EbMLCP5gL85IT1g4DW50KJnZIpKxgxJGdEoWc4dUvm0IPcY-u3TIlNNzL4RA6q-T-O8OjuzhsdSH6rKLKMjWlGDChOhVUzxQ_5ySvte9QUri2TlvFybIHn_GadxvGCSeNGXJbDm6sWR5OKXM1CPFTTkEqHGmcZ966IDe8FGjDWiW72egMJ-J5HDFw3ewjN5ZhB5MoTo4II0Ci46uTSkngzyaELnvVVAi1Hjet5P2mZd5TYZhncSpypGtOYoIUsfNTJNjGPPbb0TX2yqYFJodSliYe8MJBbPJguHZmaexaCt3Z4cRXNzSFtC1v661WDL3MIHE1m8wgF6nwmQegLoam9M-V5hpnq3CCl8kZ8ZtkN0oLpmosw1IVNK0bxoAcp5wosqyz3UwXWMzR7TyJWKxALgOVnxePAiXZ4K_jWTxYVkPb7DunCYbQk_pvG4SwEUbsgdoRm6f8RtxRWaw9w6mdcRDrQDIN_QSx4s6YxS0K9nOL4KL-ywWSJqpIcW10r0uuIx0jrx59FgIMjEhqxXuQQThx2qwjiu3Bc7Jd0rb9foTRzTcFM-gzozJaNCYr_UneZUVQfu4HxOyPVdkZJ4_oTQtobf0W4JVsEPLYTKx9nLs8Bt7cPQi5nOM0_bIGMSWk_KQHoBmSdmF4TQxJU0-b5U5xFfGvAYDDcCAp7rl80xAyF-9UyHBJWe-rVLb2Uz4MnzKtyTAc1trwEgl98jvULQMTfOV_azn9iXuEQwacCvS3T4rjfOW95FHJMeQ_ZMPXOw3nED-FKu2IBhDaFnuPv217wh7wLtREfyU3NiFMySEcx1rFRM17_EHCI76vzHywcxU5qWGDt54f7T6nXMazraq8GtUqCZs1scQvrEhS3sgKuhPf8sbcMchQ6s7uozHGmq7VqT7axHqNmaFZuyvep7NefgzxBAhJOJjHVfx7rJZuVPJVfk_ME0g93Xhnxw3mce0dJM8V22h1v0Uiv_XUwHfQcAnJELBUf0ww6CIblJuMsCAfT-d4fAfiLAnfH1ds7LOFiZY-Krlqk_UMum8N1TJ3rIp3QxdRDR37t6_ZxrrS7yaJypy9sG5tI2Ct04WDVP4Xz_Tq5TXK9d1DVUSTrTyiVkeX6WoHZFHw-RbJZl3H2KxlDiCX6CpdwBKdhhNA-Q0hxxQjBnvvYCly-OFhiASfV6c_CgYfKKUVJtGOvYQtXOyV03AF9Ppz4R-sK9Ar4ygiB145EDtVVOSvLiYhqDJ_7Y6LSXmNtVf3JSzYnMHTWIACSq9hDG0JxmghIePtebWKVdLw4po6UmAyu36gYT7Fb-QTyKA6IUieAs_J4qNfyElhagLh4ZR13-KDk7kL3f6uBBvwoLTjVB9rgFFV6GRrpwWL7btN5nXyZXMML2Aam4OelKYVEXpufttcZa8NTnMXy5xp6f70TiXlhR3sGm1f21p3X_1wIbRJFu5WU0xgCZ1rwj7HOzu7q2wCc0hcQHdgFsZK99_YJ4Mdb-Fel9DUGsSb0OfIjXZCS8nYEdP3LjEuik0qb1wLc5a4lyRZAdjkajE9KGmt3pZOymJ0FK0u_wIJ26sey0LnHN4qeqlvuoTV_3DGdA8GeLClEpVoE-b0_uOJ4LioY1F6Z1k7z2mbfOX8BMYcbGxotISDSsXe97BxjY2iJlVL-5ozBPF0sfXIrNgVEY4PLqpCGikSxffv-qKgQcduRKzXII5JlVUJAp940FrEDEkPJ3A87ag5kLVSkBcfa7fSOHuzRfrR2SkAtC46nM35MHzE7q6pQi8co0duM_v2ZYwrtTxjDSugbLqMaCJuGaYu5DNwtPkGYStGo3xGNebW7ZwcdIxEK9Ojo-AvakPQCZcQfh_-DRDO0hkDrTcevJnhwPaV9O8qimLXka9T86dajl9bc6oScbRR6LOvchVNytKJ-05bsRY63H7n3pQD7dVRKTOhHYEP5pz5aphs2923D1LCiS0H867pF_HD376A1KaGAjBDadt-aF-pVsMMZTJwm-JC03UrsG02PwdXtYvyElOea4fFCxyDGzbOzGV8gU-hzAr6MXbOLHh7mGAA80FrdJ0nDzixAr6YPNTqDrjSKRXEltWP1jD3m3txKaOTPbeOh3-Info72RZyjX2JBsdCtnXCbaSvhOdQ7Pd8UW4P2Blptw9qzlyuCHKRlgTlvlA3bVtmZX7t5PpqGBYex0Qgb8PVTOnvP9QxN-DrdVtrI3iNvQek9n6Zhem4N05rui0qKaBTOVqytUBHt9RF5gsiPwzwRV_EuvANszzKTM9GfyK2hbyqFMbBcH0sZpt75NP5oSt9lpzPzh8AQpA4Zko5azJ_K0P1GFy5rkn4CAO8OFPBoCSQAzYCNDxsuvGDUBL3A",
+        "enc": "eSDoatIvWlvlE2UBN2x_7x-ylRFFUWvQ-LJojOR2CyI",
+        "sig": "dKF6ChqkjfQnkgU0UMVQpIU-FlXm_DCs3eqmswXy3yhGkUP0poenVu4qSpNIGIEvo_02QdM7y0VElqssheS5Gw"
       },
       "sealed": {
-        "ikmE_hex": "af15ea7c11cfd773abf0aa63cbec1e97b31fe2f531bacf81dda09c91cbaed45a",
-        "ikm_label": "native-envelope task_to_a_project",
-        "info_hex": "0000001c6174656d2d6e61746976652d656e76656c6f70652d7365616c2d76310000000b616363742d746573742d310000002093501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89000000096465762d70686f6e6500000006686f73742d6200000008000000000000000100000010353131316161613235373839303965380000002432366337633837382d353666392d346335332d623930652d63353531656136633436326300000008000001a19c21720000000008000001a19c586080",
-        "plaintext": "{\"host\":{\"account_id\":\"acct-test-1\",\"atem_device_id\":\"host-b\",\"host_trust_gen\":1},\"kind\":\"task\",\"pad\":\"                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            \",\"task\":{\"context\":[{\"digest\":\"716655548ac11d070fe03ae9f28c9b9e042889e6e2b5b4fda512bd39a321b1a6\",\"id\":\"ctx-1\",\"kind\":\"memory\",\"text\":\"The orders API moved to /v2.\",\"version\":1}],\"expires_at\":1793624400000,\"prompt\":\"Fix the failing test in tests/orders.rs\",\"target\":{\"account_id\":\"acct-test-1\",\"atem_device_id\":\"host-b\",\"host_trust_gen\":1,\"project_id\":\"99de446e-b353-4185-a235-29db0372e6df\",\"repo\":\"api\"},\"task_id\":\"34796763-3c02-4118-ab6a-370cbb88ebae\",\"workflow_id\":\"966810ae-b0de-4f04-bfbb-3ea35ac9ece0\"}}",
-        "sealed_hash": "ebe45770bcc686c5742feaf64386c98655649a57aacbc5bbc87e01dced226288",
+        "ikmE_hex": "0d0cc2eedcad0d6be337e625a05514b818251045b82d49346254b445bb5ab63b",
+        "ikm_label": "native-envelope task_to_a_group",
+        "info_hex": "0000001c6174656d2d6e61746976652d656e76656c6f70652d7365616c2d76310000000b616363742d746573742d310000002093501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89000000096465762d70686f6e6500000006686f73742d6200000008000000000000000100000010353131316161613235373839303965380000002438633937613132342d393235642d346134332d396339392d31333862626163656534633100000008000001a19c21720000000008000001a19c586080",
+        "plaintext": "{\"host\":{\"account_id\":\"acct-test-1\",\"atem_device_id\":\"host-b\",\"host_trust_gen\":1},\"kind\":\"task\",\"pad\":\"                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              \",\"task\":{\"context\":[{\"digest\":\"716655548ac11d070fe03ae9f28c9b9e042889e6e2b5b4fda512bd39a321b1a6\",\"id\":\"ctx-1\",\"kind\":\"memory\",\"text\":\"The orders API moved to /v2.\",\"version\":1}],\"expires_at\":1793624400000,\"prompt\":\"Fix the failing test in tests/orders.rs\",\"target\":{\"account_id\":\"acct-test-1\",\"atem_device_id\":\"host-b\",\"group_id\":\"2b0b09f8-bb60-4e76-aa33-f3ce0f705a05\",\"host_trust_gen\":1,\"repo\":\"api\"},\"task_id\":\"34796763-3c02-4118-ab6a-370cbb88ebae\",\"workflow_id\":\"966810ae-b0de-4f04-bfbb-3ea35ac9ece0\"}}",
+        "sealed_hash": "eb5bc710ea895f2909c00033d8321485a54dc87458bdc3146069708c32110236",
         "to": "host-b-enc-1"
       },
       "signed_with": "dev-phone/auth",
-      "signing_input_hex": "000000176174656d2d6e61746976652d656e76656c6f70652d76310000021e7b226163636f756e745f6964223a22616363742d746573742d31222c22637265617465645f6174223a313739333632303830303030302c22657870697265735f6174223a313739333632343430303030302c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c226964223a2232366337633837382d353666392d346335332d623930652d633535316561366334363263222c22726563697069656e74223a7b22656e635f6b6964223a2235313131616161323537383930396538222c22686f73745f6964223a22686f73742d62222c22686f73745f74727573745f67656e223a317d2c227365616c65645f68617368223a2265626534353737306263633638366335373432666561663634333836633938363535363439613537616163626335626263383765303164636564323236323838222c2273656e646572223a7b226465766963655f6964223a226465762d70686f6e65227d2c227369676e65645f61745f68656164223a7b2268617368223a2239396235663733613464363033666136653463663764383434333762313735363031373766643862366531643539623363373562636233396664356239663234222c22736571223a397d2c2274797065223a226174656d2d6e61746976652d656e76656c6f7065222c2276223a317d"
+      "signing_input_hex": "000000176174656d2d6e61746976652d656e76656c6f70652d76310000021e7b226163636f756e745f6964223a22616363742d746573742d31222c22637265617465645f6174223a313739333632303830303030302c22657870697265735f6174223a313739333632343430303030302c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c226964223a2238633937613132342d393235642d346134332d396339392d313338626261636565346331222c22726563697069656e74223a7b22656e635f6b6964223a2235313131616161323537383930396538222c22686f73745f6964223a22686f73742d62222c22686f73745f74727573745f67656e223a317d2c227365616c65645f68617368223a2265623562633731306561383935663239303963303030333364383332313438356135346463383734353862646333313436303639373038633332313130323336222c2273656e646572223a7b226465766963655f6964223a226465762d70686f6e65227d2c227369676e65645f61745f68656164223a7b2268617368223a2239396235663733613464363033666136653463663764383434333762313735363031373766643862366531643539623363373562636233396664356239663234222c22736571223a397d2c2274797065223a226174656d2d6e61746976652d656e76656c6f7065222c2276223a317d"
     },
     {
       "built": false,
@@ -4763,7 +4763,7 @@
     },
     {
       "built": true,
-      "jcs": "{\"account_id\":\"acct-test-1\",\"created_at\":1793620800000,\"expires_at\":1793624400000,\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"id\":\"100e8943-596a-4f67-9bb9-fb740dd6df89\",\"kind\":\"task\",\"project_id\":\"99de446e-b353-4185-a235-29db0372e6df\",\"recipient\":{\"enc_kid\":\"5111aaa2578909e8\",\"host_id\":\"host-b\",\"host_trust_gen\":1},\"sealed_hash\":\"591880b66ef90b1226d2fe8c5f59cf4833df18b9f8b92a1f6960eafa2e925c88\",\"sender\":{\"host_id\":\"host-a\",\"host_trust_gen\":1},\"signed_at_head\":{\"hash\":\"99b5f73a4d603fa6e4cf7d84437b17560177fd8b6e1d59b3c75bcb39fd5b9f24\",\"seq\":9},\"type\":\"atem-envelope\",\"v\":1}",
+      "jcs": "{\"account_id\":\"acct-test-1\",\"created_at\":1793620800000,\"expires_at\":1793624400000,\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"group_id\":\"2b0b09f8-bb60-4e76-aa33-f3ce0f705a05\",\"id\":\"100e8943-596a-4f67-9bb9-fb740dd6df89\",\"kind\":\"task\",\"recipient\":{\"enc_kid\":\"5111aaa2578909e8\",\"host_id\":\"host-b\",\"host_trust_gen\":1},\"sealed_hash\":\"591880b66ef90b1226d2fe8c5f59cf4833df18b9f8b92a1f6960eafa2e925c88\",\"sender\":{\"host_id\":\"host-a\",\"host_trust_gen\":1},\"signed_at_head\":{\"hash\":\"99b5f73a4d603fa6e4cf7d84437b17560177fd8b6e1d59b3c75bcb39fd5b9f24\",\"seq\":9},\"type\":\"atem-envelope\",\"v\":1}",
       "kind": "envelope",
       "label": "host_cancel",
       "note": "a host sender's atem-envelope (host-a to host-b): a cancel",
@@ -4773,9 +4773,9 @@
           "created_at": 1793620800000,
           "expires_at": 1793624400000,
           "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "group_id": "2b0b09f8-bb60-4e76-aa33-f3ce0f705a05",
           "id": "100e8943-596a-4f67-9bb9-fb740dd6df89",
           "kind": "task",
-          "project_id": "99de446e-b353-4185-a235-29db0372e6df",
           "recipient": {
             "enc_kid": "5111aaa2578909e8",
             "host_id": "host-b",
@@ -4795,10 +4795,10 @@
         },
         "ct": "ljNwcCZ8QnCaguivViOF2hkPAw2mzFvPYVm0pMjzwddQY74o4ScxKqkdH0SMCsOlVdF37Hen-4BPHXdzqmVPzEiC-hbTCWIfDca6ekA",
         "enc": "ERQHOm0v89ylGZFpss-EOHtnoTqLqY-AbZeeTl2rYTE",
-        "sig": "cgnpp1L1wuBPMWrdEVXsmiJJnl-9CR__9rI5_CCAMbklP4EtYWW69VCX7aRJezhbrh-gQTI_04WWxcs8igjuCQ"
+        "sig": "Vvp7dYlZIao8TO0pPb8642mJAfvsolbd07WAWRP3wpZmOd4vjnGfYr4h-TLETlMTh3SZgDx5RMoU4lF5pGiPAg"
       },
       "signed_with": "host-a/host_key",
-      "signing_input_hex": "000000106174656d2d656e76656c6f70652d7631000002677b226163636f756e745f6964223a22616363742d746573742d31222c22637265617465645f6174223a313739333632303830303030302c22657870697265735f6174223a313739333632343430303030302c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c226964223a2231303065383934332d353936612d346636372d396262392d666237343064643664663839222c226b696e64223a227461736b222c2270726f6a6563745f6964223a2239396465343436652d623335332d343138352d613233352d323964623033373265366466222c22726563697069656e74223a7b22656e635f6b6964223a2235313131616161323537383930396538222c22686f73745f6964223a22686f73742d62222c22686f73745f74727573745f67656e223a317d2c227365616c65645f68617368223a2235393138383062363665663930623132323664326665386335663539636634383333646631386239663862393261316636393630656166613265393235633838222c2273656e646572223a7b22686f73745f6964223a22686f73742d61222c22686f73745f74727573745f67656e223a317d2c227369676e65645f61745f68656164223a7b2268617368223a2239396235663733613464363033666136653463663764383434333762313735363031373766643862366531643539623363373562636233396664356239663234222c22736571223a397d2c2274797065223a226174656d2d656e76656c6f7065222c2276223a317d"
+      "signing_input_hex": "000000106174656d2d656e76656c6f70652d7631000002657b226163636f756e745f6964223a22616363742d746573742d31222c22637265617465645f6174223a313739333632303830303030302c22657870697265735f6174223a313739333632343430303030302c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c2267726f75705f6964223a2232623062303966382d626236302d346537362d616133332d663363653066373035613035222c226964223a2231303065383934332d353936612d346636372d396262392d666237343064643664663839222c226b696e64223a227461736b222c22726563697069656e74223a7b22656e635f6b6964223a2235313131616161323537383930396538222c22686f73745f6964223a22686f73742d62222c22686f73745f74727573745f67656e223a317d2c227365616c65645f68617368223a2235393138383062363665663930623132323664326665386335663539636634383333646631386239663862393261316636393630656166613265393235633838222c2273656e646572223a7b22686f73745f6964223a22686f73742d61222c22686f73745f74727573745f67656e223a317d2c227369676e65645f61745f68656164223a7b2268617368223a2239396235663733613464363033666136653463663764383434333762313735363031373766643862366531643539623363373562636233396664356239663234222c22736571223a397d2c2274797065223a226174656d2d656e76656c6f7065222c2276223a317d"
     },
     {
       "built": false,
@@ -5057,7 +5057,7 @@
     {
       "built": false,
       "edited_from": "host_cancel",
-      "jcs": "{\"account_id\":\"acct-test-1\",\"created_at\":1793620800000,\"expires_at\":1793624400000,\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"id\":\"100e8943-596a-4f67-9bb9-fb740dd6df89\",\"kind\":\"task\",\"project_id\":\"99de446e-b353-4185-a235-29db0372e6df\",\"recipient\":{\"enc_kid\":\"5111aaa2578909e8\",\"host_id\":\"host-b\",\"host_trust_gen\":1},\"sealed_hash\":\"591880b66ef90b1226d2fe8c5f59cf4833df18b9f8b92a1f6960eafa2e925c88\",\"sender\":{\"host_id\":\"host-a\",\"host_trust_gen\":1},\"signed_at_head\":{\"hash\":\"99b5f73a4d603fa6e4cf7d84437b17560177fd8b6e1d59b3c75bcb39fd5b9f24\",\"seq\":9},\"type\":\"atem-native-envelope\",\"v\":1}",
+      "jcs": "{\"account_id\":\"acct-test-1\",\"created_at\":1793620800000,\"expires_at\":1793624400000,\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"group_id\":\"2b0b09f8-bb60-4e76-aa33-f3ce0f705a05\",\"id\":\"100e8943-596a-4f67-9bb9-fb740dd6df89\",\"kind\":\"task\",\"recipient\":{\"enc_kid\":\"5111aaa2578909e8\",\"host_id\":\"host-b\",\"host_trust_gen\":1},\"sealed_hash\":\"591880b66ef90b1226d2fe8c5f59cf4833df18b9f8b92a1f6960eafa2e925c88\",\"sender\":{\"host_id\":\"host-a\",\"host_trust_gen\":1},\"signed_at_head\":{\"hash\":\"99b5f73a4d603fa6e4cf7d84437b17560177fd8b6e1d59b3c75bcb39fd5b9f24\",\"seq\":9},\"type\":\"atem-native-envelope\",\"v\":1}",
       "kind": "native",
       "label": "host_relabelled",
       "note": "a host's envelope with its body's type changed to atem-native-envelope",
@@ -5067,9 +5067,9 @@
           "created_at": 1793620800000,
           "expires_at": 1793624400000,
           "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "group_id": "2b0b09f8-bb60-4e76-aa33-f3ce0f705a05",
           "id": "100e8943-596a-4f67-9bb9-fb740dd6df89",
           "kind": "task",
-          "project_id": "99de446e-b353-4185-a235-29db0372e6df",
           "recipient": {
             "enc_kid": "5111aaa2578909e8",
             "host_id": "host-b",
@@ -5089,9 +5089,9 @@
         },
         "ct": "ljNwcCZ8QnCaguivViOF2hkPAw2mzFvPYVm0pMjzwddQY74o4ScxKqkdH0SMCsOlVdF37Hen-4BPHXdzqmVPzEiC-hbTCWIfDca6ekA",
         "enc": "ERQHOm0v89ylGZFpss-EOHtnoTqLqY-AbZeeTl2rYTE",
-        "sig": "cgnpp1L1wuBPMWrdEVXsmiJJnl-9CR__9rI5_CCAMbklP4EtYWW69VCX7aRJezhbrh-gQTI_04WWxcs8igjuCQ"
+        "sig": "Vvp7dYlZIao8TO0pPb8642mJAfvsolbd07WAWRP3wpZmOd4vjnGfYr4h-TLETlMTh3SZgDx5RMoU4lF5pGiPAg"
       },
-      "signing_input_hex": "000000176174656d2d6e61746976652d656e76656c6f70652d76310000026e7b226163636f756e745f6964223a22616363742d746573742d31222c22637265617465645f6174223a313739333632303830303030302c22657870697265735f6174223a313739333632343430303030302c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c226964223a2231303065383934332d353936612d346636372d396262392d666237343064643664663839222c226b696e64223a227461736b222c2270726f6a6563745f6964223a2239396465343436652d623335332d343138352d613233352d323964623033373265366466222c22726563697069656e74223a7b22656e635f6b6964223a2235313131616161323537383930396538222c22686f73745f6964223a22686f73742d62222c22686f73745f74727573745f67656e223a317d2c227365616c65645f68617368223a2235393138383062363665663930623132323664326665386335663539636634383333646631386239663862393261316636393630656166613265393235633838222c2273656e646572223a7b22686f73745f6964223a22686f73742d61222c22686f73745f74727573745f67656e223a317d2c227369676e65645f61745f68656164223a7b2268617368223a2239396235663733613464363033666136653463663764383434333762313735363031373766643862366531643539623363373562636233396664356239663234222c22736571223a397d2c2274797065223a226174656d2d6e61746976652d656e76656c6f7065222c2276223a317d"
+      "signing_input_hex": "000000176174656d2d6e61746976652d656e76656c6f70652d76310000026c7b226163636f756e745f6964223a22616363742d746573742d31222c22637265617465645f6174223a313739333632303830303030302c22657870697265735f6174223a313739333632343430303030302c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c2267726f75705f6964223a2232623062303966382d626236302d346537362d616133332d663363653066373035613035222c226964223a2231303065383934332d353936612d346636372d396262392d666237343064643664663839222c226b696e64223a227461736b222c22726563697069656e74223a7b22656e635f6b6964223a2235313131616161323537383930396538222c22686f73745f6964223a22686f73742d62222c22686f73745f74727573745f67656e223a317d2c227365616c65645f68617368223a2235393138383062363665663930623132323664326665386335663539636634383333646631386239663862393261316636393630656166613265393235633838222c2273656e646572223a7b22686f73745f6964223a22686f73742d61222c22686f73745f74727573745f67656e223a317d2c227369676e65645f61745f68656164223a7b2268617368223a2239396235663733613464363033666136653463663764383434333762313735363031373766643862366531643539623363373562636233396664356239663234222c22736571223a397d2c2274797065223a226174656d2d6e61746976652d656e76656c6f7065222c2276223a317d"
     }
   ],
   "recipients": [

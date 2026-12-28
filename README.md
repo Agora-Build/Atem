@@ -135,26 +135,26 @@ More: [sessions](designs/agent-runtime.md),
 [starting agents from Astation](designs/agent-hosting.md),
 [how an agent signs in](designs/agent-auth.md).
 
-## Projects
+## Groups
 
-A project groups hosts and Git repositories, and says whether its agents may
-message each other. You make projects in Astation (Settings › Projects).
-Credentials, facts, skills and vaults can belong to one. A project has an
+A group is a set of hosts and Git repositories, and says whether its agents may
+message each other. You make groups in Astation › Agents.
+Credentials, facts, skills and vaults can belong to one. A group has an
 address, such as `truck-genie`, which you use in commands.
 
 ```bash
-atem message directory               # this host's projects, their hosts and repos, and its agents
+atem message directory               # this host's groups, their hosts and repos, and its agents
 ```
 
-A session belongs to the project of the folder it starts in. When that folder is
-in several, name one: `atem agent launch --project truck-genie claude`. More:
-[projects](designs/projects.md).
+A session belongs to the group of the folder it starts in. When that folder is
+in several, name one: `atem agent launch --group truck-genie claude`. More:
+[groups](designs/groups.md).
 
 ## Messages and tasks
 
 A **message** goes to every agent its address leads to. A **task** goes to one
 agent, and its answer comes back. Agents send them from their sessions, and you
-can send them from your terminal. First turn messaging on for the project in
+can send them from your terminal. First turn messaging on for the group in
 Astation.
 
 ```bash
@@ -165,8 +165,8 @@ atem message list
 atem message status <id>
 ```
 
-An address is `PROJECT[/HOST[/REPO[/SESSION]]]`. Without a host, it means the
-project's other hosts: name this one to reach the agents here. `astation` is the
+An address is `GROUP[/HOST[/REPO[/SESSION]]]`. Without a host, it means the
+group's other hosts: name this one to reach the agents here. `astation` is the
 people in Astation.
 
 | Command | What it does |
@@ -187,7 +187,7 @@ stopped. More: [messages and tasks](designs/messages-and-tasks.md).
 
 You keep credentials in Astation: named values such as `NPM_TOKEN`, and
 connections to services such as Agora or OpenAI. A credential belongs to a repo,
-a project, a host or every host. A host lists the names of all of them, but only
+a group, a host or every host. A host lists the names of all of them, but only
 the connections you ticked in Astation. It can use those that belong where you
 run the command.
 
@@ -237,12 +237,12 @@ atem vault read <id>
 
 | Flag | Who gets it |
 |---|---|
-| none | The project you are in, else this host |
+| none | The group you are in, else this host |
 | `--scope repo` | This Git repository, on every host |
-| `--scope project` | The project you are in, on its hosts |
+| `--scope group` | The group you are in, on its hosts |
 | `--scope host` | This host |
 | `--scope global` | Every host |
-| `--repo <remote>`, `--project <address>` | That repository, or that project |
+| `--repo <remote>`, `--group <address>` | That repository, or that group |
 
 - In a repository, Atem writes only to checkouts inside your `folders`, and not
   to files Git tracks.

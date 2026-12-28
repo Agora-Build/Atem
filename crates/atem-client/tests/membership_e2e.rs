@@ -271,7 +271,7 @@ fn devices_build_the_log_and_a_host_verifies_every_carriage() {
         kind: MemberKind::Service {
             scope: Scope {
                 hosts: vec!["host-a".into()],
-                projects: None,
+                groups: None,
                 sessions: None,
                 ops: vec!["prompt".into(), "view".into()],
             },

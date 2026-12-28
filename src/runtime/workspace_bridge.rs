@@ -4,17 +4,17 @@
 //! - a launch names its workspace ([`WorkspaceSpec`]): a recorded one by
 //!   its id, or an existing directory under a root as `{root, path}`
 //!   (recorded the first time it is used). It is checked on disk now, its
-//!   project read from the directory off the pass (ruling R7:
+//!   repo read from the directory off the pass (ruling R7:
 //!   [`DirFactsCache`](crate::runtime::workspace_launch::DirFactsCache);
 //!   `busy` while
-//!   it's being read), and a scoped caller's `projects` scope must hold
-//!   that project; its guard and its worker check it again at the spawn
+//!   it's being read), and a scoped caller's `groups` scope must hold
+//!   that group; its guard and its worker check it again at the spawn
 //!   boundary from fresh content ([`ResolvedWorkspace::still`], the
 //!   worker's identity check);
 //! - or it asks for one to be created (`{create}`: [`HostBridge::launch_create`]):
 //!   what needs no disk is checked at once (the repo `[[repos]]` lists, a
 //!   ref its patterns allow, the place's form, the caller's scope over the
-//!   new workspace's project, `[workspaces] max`), with one look at the
+//!   new workspace's repo, `[workspaces] max`), with one look at the
 //!   place and at the free space there; the launch is reserved `starting`
 //!   and the workspace prepared off the pass
 //!   ([`prepare`](crate::runtime::workspaces::prepare)), then the launch is
@@ -27,7 +27,7 @@
 //!
 //! | Caller | Function | When the facts are still being read |
 //! |---|---|---|
-//! | `host_launch` (a remote sender) | [`HostBridge::resolve_workspace`] | `busy`, "reading the workspace's project" |
+//! | `host_launch` (a remote sender) | [`HostBridge::resolve_workspace`] | `busy`, "reading the workspace's repo" |
 //! | a local `atem agent launch` | `workspace_launch::local_launch` | off the pass already |
 //!
 //! `workspace_list` and `workspace_browse` are `workspace_requests.rs`'.
@@ -75,13 +75,13 @@ const EXPIRED_UNREADY: &str = "it expired before its workspace was ready";
 const EXPIRED_WAITING: &str = "it expired before it could start";
 /// `[workspaces] max` created workspaces exist (or are being prepared).
 const CREATED_FULL: &str = crate::runtime::workspaces::prepare::FULL;
-/// A workspace whose directory's project is being read off the pass
+/// A workspace whose directory's repo is being read off the pass
 /// (ruling R7): asked again shortly, it answers.
-pub(in crate::runtime) const READING_PROJECT: &str = "reading the workspace's project";
-/// A scoped caller's launch whose directory's project couldn't be read
+pub(in crate::runtime) const READING_REPO: &str = "reading the workspace's repo";
+/// A scoped caller's launch whose directory's repo couldn't be read
 /// (Git failed or ran out of time: ruling R10, never a guessed key): asked
 /// again shortly, it reads again.
-pub(in crate::runtime) const PROJECT_UNREAD: &str = "the workspace's project couldn't be read";
+pub(in crate::runtime) const REPO_UNREAD: &str = "the workspace's repo couldn't be read";
 /// A workspace id no live record has (or whose directory is gone).
 const NO_SUCH_WORKSPACE: &str = crate::runtime::workspaces::lifecycle::NO_SUCH_WORKSPACE;
 /// A root itself, which is never a workspace (Atem's reading; the wire's
@@ -102,8 +102,8 @@ const RECORD_UNCHECKED: &str = "the workspace's record can't be checked";
 /// A recorded workspace whose directory can't be checked on disk now
 /// (`Validity::Unusable`): asked again later, it may be.
 const WORKSPACE_UNCHECKED: &str = crate::runtime::workspaces::lifecycle::UNCHECKED;
-/// A scoped caller's `projects` don't hold the workspace's project.
-const OUT_OF_SCOPE: &str = "the workspace's project isn't in the caller's scope";
+/// A scoped caller's `groups` don't hold the workspace's group.
+const OUT_OF_SCOPE: &str = "the workspace's group isn't in the caller's scope";
 pub(in crate::runtime) fn forbidden(detail: &'static str) -> HostWorkError {
     HostWorkError {
         code: "forbidden",
@@ -226,7 +226,7 @@ impl HostBridge {
         roots
     }
 
-    /// `at`'s facts (its project, the clones on its way down), read off the
+    /// `at`'s facts (its repo, the clones on its way down), read off the
     /// pass (ruling R7): none while they're being read.
     pub(in crate::runtime) fn dir_facts(&self, at: &Resolved) -> Option<DirFacts> {
         self.work
@@ -237,7 +237,7 @@ impl HostBridge {
     }
 
     /// The facts' finished reads collected, expired answers dropped, the
-    /// directories browsed likewise (each pass); each project read since
+    /// directories browsed likewise (each pass); each repo read since
     /// written to its directory's record, if any (a record's key is never
     /// shown: a list reads the directory's own).
     pub(in crate::runtime) fn dir_facts_pass(&mut self) {
@@ -256,17 +256,17 @@ impl HostBridge {
         }
         if let Some(db) = self.work.workspaces.as_ref() {
             let store = db.store();
-            for (dir, project) in read {
-                let _ = store.set_project(dir, &project);
+            for (dir, repo) in read {
+                let _ = store.set_repo_key(dir, &repo);
             }
         }
     }
 
     /// The workspace `spec` names for a launch by `a`, resolved now
     /// (designs/agent-workspaces.md §4, §5): the disk now
-    /// ([`HostBridge::locate_workspace`]), its project off the pass (ruling
-    /// R7: `busy`, "reading the workspace's project", until read), then
-    /// the project it `named`, `a`'s scope and its record
+    /// ([`HostBridge::locate_workspace`]), its repo off the pass (ruling
+    /// R7: `busy`, "reading the workspace's repo", until read), then
+    /// the group it `named`, `a`'s scope and its record
     /// ([`HostBridge::workspace_with_facts`]).
     pub(in crate::runtime) fn resolve_workspace(
         &mut self,
@@ -275,7 +275,7 @@ impl HostBridge {
         named: Option<&str>,
     ) -> Result<ResolvedWorkspace, HostWorkError> {
         let (roots, at, recorded) = self.locate_workspace(spec)?;
-        let facts = self.dir_facts(&at).ok_or(busy(READING_PROJECT))?;
+        let facts = self.dir_facts(&at).ok_or(busy(READING_REPO))?;
         self.workspace_with_facts(a, &roots, &at, recorded, &facts, named)
     }
 
@@ -333,8 +333,8 @@ impl HostBridge {
     }
 
     /// `at` (its content's `facts`, its record's id if `recorded`) as `a`'s
-    /// launch's workspace: a scoped caller's `projects` must hold its
-    /// project ([`HostBridge::workspace_in_scope`]), checked before
+    /// launch's workspace: a scoped caller's `groups` must hold its
+    /// group ([`HostBridge::workspace_in_scope`]), checked before
     /// anything is recorded (a record of an existing directory is
     /// bookkeeping: it is written before the launch itself is reserved or
     /// refused); a directory with no record yet is recorded the first time
@@ -348,7 +348,7 @@ impl HostBridge {
         facts: &DirFacts,
         named: Option<&str>,
     ) -> Result<ResolvedWorkspace, HostWorkError> {
-        self.workspace_in_scope(a, facts.project.as_deref(), named)?;
+        self.workspace_in_scope(a, facts.repo.as_deref(), named)?;
         match recorded {
             Some(id) => Ok(ResolvedWorkspace::of(
                 at,
@@ -379,7 +379,7 @@ impl HostBridge {
             .ok_or(busy(RECORDS_UNAVAILABLE))?;
         let row = db
             .store()
-            .record_existing(roots, at, facts.project.as_deref(), host_now().wall_ms)
+            .record_existing(roots, at, facts.repo.as_deref(), host_now().wall_ms)
             .map_err(|error| match error {
                 StoreError::Busy => busy(RECORD_UNCHECKED),
                 StoreError::Db(_) | StoreError::Full => busy(RECORDS_UNAVAILABLE),
@@ -413,15 +413,15 @@ impl HostBridge {
     }
 
     /// Whether `a` may launch into a workspace whose repo key is `repo_key`,
-    /// naming the project `named` (designs/projects.md §4, §7): the session's
-    /// project must be plain (`forbidden`: the workspace is in several
-    /// projects and none is named, or it isn't in the named one) and in
-    /// `a`'s scope (a caller scoped to `projects`; `local`, natives and
+    /// naming the group `named` (designs/groups.md §4, §7): the session's
+    /// group must be plain (`forbidden`: the workspace is in several
+    /// groups and none is named, or it isn't in the named one) and in
+    /// `a`'s scope (a caller scoped to `groups`; `local`, natives and
     /// unscoped callers always).
     ///
     /// A repo key that couldn't be read (`None`, ruling R10: never guessed)
-    /// is `busy` for a launch its project decides (a scoped caller's, one
-    /// naming a project: the read is tried again), a launch with none for
+    /// is `busy` for a launch its group decides (a scoped caller's, one
+    /// naming a group: the read is tried again), a launch with none for
     /// the others.
     fn workspace_in_scope(
         &self,
@@ -430,16 +430,15 @@ impl HostBridge {
         named: Option<&str>,
     ) -> Result<(), HostWorkError> {
         let Some(repo_key) = repo_key else {
-            return match projects_scoped(a) || named.is_some() {
-                true => Err(busy(PROJECT_UNREAD)),
+            return match groups_scoped(a) || named.is_some() {
+                true => Err(busy(REPO_UNREAD)),
                 false => Ok(()),
             };
         };
-        let projects = self.projects();
-        let project =
-            atem_client::session_project::launch_project(&projects.matching(repo_key), named)
-                .map_err(forbidden)?;
-        match a.in_scope(projects.host_id, "", project.map(|p| p.id.as_str())) {
+        let groups = self.groups();
+        let group = atem_client::session_group::launch_group(&groups.matching(repo_key), named)
+            .map_err(forbidden)?;
+        match a.in_scope(groups.host_id, "", group.map(|p| p.id.as_str())) {
             true => Ok(()),
             false => Err(forbidden(OUT_OF_SCOPE)),
         }
@@ -448,16 +447,16 @@ impl HostBridge {
     /// Whether `a`'s scope holds the workspaces whose repo key is
     /// `repo_key` (designs/agent-workspaces.md §2, "An integration"):
     /// always for `local`, natives and unscoped callers; for one scoped to
-    /// `projects`, when it lists a project a session launched there can
+    /// `groups`, when it lists a group a session launched there can
     /// belong to (a match; among several, the one its launch names:
-    /// designs/projects.md §4). A `sessions` scope covers no workspace.
-    pub(in crate::runtime) fn project_scope(&self, a: &Sender, repo_key: &str) -> bool {
-        let projects = self.projects();
-        a.in_scope(projects.host_id, "", None)
-            || projects
+    /// designs/groups.md §4). A `sessions` scope covers no workspace.
+    pub(in crate::runtime) fn group_scope(&self, a: &Sender, repo_key: &str) -> bool {
+        let groups = self.groups();
+        a.in_scope(groups.host_id, "", None)
+            || groups
                 .matching(repo_key)
                 .iter()
-                .any(|p| a.in_scope(projects.host_id, "", Some(&p.id)))
+                .any(|p| a.in_scope(groups.host_id, "", Some(&p.id)))
     }
 
     /// A session ran in workspace `id` now (it started, was adopted or
@@ -473,7 +472,7 @@ impl HostBridge {
     /// `order`'s launch into the workspace `create` asks for
     /// (designs/agent-workspaces.md §4): checked as
     /// [`HostBridge::plan_create`] says, nothing made yet; then its record
-    /// reserved `starting` (its workspace's id known, its project once read
+    /// reserved `starting` (its workspace's id known, its repo once read
     /// from the directory) and the workspace's preparation queued. A retry
     /// of the request is answered from that record. The launch goes to the
     /// launcher once its workspace is ready, or fails with the reason
@@ -495,7 +494,7 @@ impl HostBridge {
         let store = self.work.store.as_ref().ok_or("busy")?;
         let workspace = LaunchedWorkspace {
             id: id.clone(),
-            project: None,
+            repo: None,
             created: true,
             handed: false,
         };
@@ -556,9 +555,9 @@ impl HostBridge {
     /// - where: `{root, path}` (a configured root, a path a request may
     ///   name) or the default spot ([`Roots::spot_of`]: `forbidden` with its
     ///   fixed detail);
-    /// - `a`'s scope over its project, before anything is made: the repo's
+    /// - `a`'s scope over its group, before anything is made: the repo's
     ///   key, or an empty directory's `local:<its name>` (one the default
-    ///   spot names by its new id is in no `projects` scope); read again
+    ///   spot names by its new id is in no `groups` scope); read again
     ///   from the directory once made ([`HostBridge::hand_create`]);
     /// - one look at the place (`forbidden`, "the path already exists");
     /// - `busy` when `[workspaces] max` created workspaces exist or are
@@ -603,17 +602,17 @@ impl HostBridge {
         let (_, path, dir) = roots
             .spot_of(at.as_ref(), create.name.as_deref(), kind.repo(), id)
             .map_err(|refusal| forbidden(refusal.detail()))?;
-        let project = match &kind {
+        let repo = match &kind {
             CreateKind::Git { repo, .. } => repo.repo.clone(),
-            // Named by its new id: in no `projects` scope.
-            CreateKind::Empty if at.is_none() && create.name.is_none() && projects_scoped(a) => {
+            // Named by its new id: in no `groups` scope.
+            CreateKind::Empty if at.is_none() && create.name.is_none() && groups_scoped(a) => {
                 return Err(forbidden(OUT_OF_SCOPE));
             }
             CreateKind::Empty => {
                 atem_client::repo::local_folder_key(path.rsplit('/').next().unwrap_or(&path))
             }
         };
-        self.workspace_in_scope(a, Some(&project), named)?;
+        self.workspace_in_scope(a, Some(&repo), named)?;
         if std::fs::symlink_metadata(&dir).is_ok() {
             return Err(forbidden(PathRefusal::Exists.detail()));
         }
@@ -716,11 +715,11 @@ impl HostBridge {
     }
 
     /// Launch `request`, its workspace ready, handed to the launcher as any
-    /// launch is ([`HostBridge::hand_launch`]), its record naming the project
+    /// launch is ([`HostBridge::hand_launch`]), its record naming the repo
     /// read from the workspace, once its admission is decided (waits while it
-    /// can't be), its sender is connected, and its caller's scope holds that
-    /// project (one the scope doesn't hold, or a project that couldn't be read
-    /// for a caller scoped to `projects`, fails it; one that can't be told until
+    /// can't be), its sender is connected, and its caller's scope holds its
+    /// group (one the scope doesn't hold, or a repo that couldn't be read
+    /// for a caller scoped to `groups`, fails it; one that can't be told until
     /// a repos document is read waits). A delegated sender's
     /// launch goes as accepted (no channel of its sender needed: design I.4.3);
     /// any other is bound to its principal's current authority on a live
@@ -807,14 +806,14 @@ impl HostBridge {
         }
         let sender = bound.as_ref().map_or(&accepted, |(_, a)| a);
         if let Err(refused) =
-            self.workspace_in_scope(sender, facts.project.as_deref(), named.as_deref())
+            self.workspace_in_scope(sender, facts.repo.as_deref(), named.as_deref())
         {
-            // Its project can't be told until a repos document is read:
+            // Its group can't be told until a repos document is read:
             // it waits, by its expiry at the latest.
-            let projects = self.projects();
-            let repo_key = facts.project.as_deref().unwrap_or_default();
-            let in_scope = |id: &str| sender.in_scope(projects.host_id, "", Some(id));
-            if projects
+            let groups = self.groups();
+            let repo_key = facts.repo.as_deref().unwrap_or_default();
+            let in_scope = |id: &str| sender.in_scope(groups.host_id, "", Some(id));
+            if groups
                 .untold(repo_key, named.as_deref(), in_scope)
                 .is_some()
             {

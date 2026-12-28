@@ -44,7 +44,8 @@ it to the user's Agora login. As a result:
 
 The data account is the Astation's own ID until the user merges it. After a
 merge, every Astation in the group points at a shared group id
-(`group-<UUID>`).
+(`group-<UUID>`). Here a group is a set of merged Astations, not one of
+[groups.md](groups.md)'s.
 
 The relay keeps one new table:
 
@@ -122,8 +123,8 @@ operator step is needed.
 Everything filed under each side moves to the group:
 
 - **Memories:** ids are UUIDs, so rows just move. A duplicate fact is deduped
-  by the existing `(scope, project, machine, content_hash)` rule.
-- **Skills:** the same `(scope, project, name)` on both sides becomes one
+  by the existing rule (the same scope, machine and content hash).
+- **Skills:** two with the same scope and name, one on each side, become one
   history. The other side's versions are appended, so none is lost.
 - **Vaults:** vault ids are unique, so vaults just move.
 - **Sequence numbers:** moved rows get new `seq` values, so every atem's next

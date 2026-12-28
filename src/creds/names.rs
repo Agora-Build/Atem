@@ -7,7 +7,7 @@
 //!   a newer one. `atem cred list` and `atem cred default` show it while
 //!   the host is locked or the Station can't be reached;
 //! - the defaults set here with `atem cred default` (`cred_defaults.json`):
-//!   each for a session, for a project on this host, or for this host.
+//!   each for a session, for a group on this host, or for this host.
 //!
 //! Neither holds a value or a key. A file of another data account than the
 //! pinned list's counts for nothing.
@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::memory::trust::TrustStore;
 use crate::paths::CredPaths;
-use crate::runtime::session_project::Place;
+use crate::runtime::session_group::Place;
 
 #[derive(Serialize, Deserialize)]
 struct KeptNames {
@@ -101,14 +101,14 @@ pub fn keep(paths: &CredPaths, account: &str, counter: u64, list: &NamesList) ->
 }
 
 /// A default set on this host: what `service` alone means for a session,
-/// for a project here, or (neither) for this host.
+/// for a group here, or (neither) for this host.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostDefault {
     pub service: String,
     #[serde(rename = "ref")]
     pub reference: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub project_id: Option<String>,
+    pub group_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
 }
@@ -119,9 +119,9 @@ impl HostDefault {
     }
 
     pub fn target(&self) -> Target {
-        match (&self.session_id, &self.project_id) {
+        match (&self.session_id, &self.group_id) {
             (Some(session), _) => Target::Session(session.clone()),
-            (None, Some(project)) => Target::Project(project.clone()),
+            (None, Some(group)) => Target::Group(group.clone()),
             (None, None) => Target::Host,
         }
     }
@@ -131,17 +131,17 @@ impl HostDefault {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
     Session(String),
-    Project(String),
+    Group(String),
     Host,
 }
 
 impl Target {
     /// What `atem cred default` sets one for at `place`: the session it runs
-    /// in, else the project, else this host.
+    /// in, else the group, else this host.
     pub fn at(place: &Place) -> Self {
-        match (&place.session, &place.project) {
+        match (&place.session, &place.group) {
             (Some(session), _) => Target::Session(session.clone()),
-            (None, Some(project)) => Target::Project(project.clone()),
+            (None, Some(group)) => Target::Group(group.clone()),
             (None, None) => Target::Host,
         }
     }
@@ -177,15 +177,15 @@ pub fn set_default(
     let before = at.map(|i| held.remove(i));
     held.retain(|d| d.session_id.as_deref().is_none_or(&running));
     if let Some(reference) = reference {
-        let (session_id, project_id) = match target.clone() {
+        let (session_id, group_id) = match target.clone() {
             Target::Session(id) => (Some(id), None),
-            Target::Project(id) => (None, Some(id)),
+            Target::Group(id) => (None, Some(id)),
             Target::Host => (None, None),
         };
         held.push(HostDefault {
             service: service.into(),
             reference: reference.as_str().into(),
-            project_id,
+            group_id,
             session_id,
         });
     }
@@ -203,13 +203,13 @@ pub fn set_default(
 pub enum Level {
     /// This session's.
     Session,
-    /// This project's on this host.
-    ProjectHere,
-    /// The list's, for this project.
-    Project,
+    /// This group's on this host.
+    GroupHere,
+    /// The list's, for this group.
+    Group,
     /// This host's.
     Host,
-    /// The list's, with no project.
+    /// The list's, with no group.
     Everywhere,
     /// None is set: the service's one credential.
     Only,
@@ -228,19 +228,16 @@ pub fn service_alone(
             .find(|d| d.is_for(service, &target))
             .and_then(|d| Reference::parse(&d.reference).ok())
     };
-    let listed = list.service_alone(service, place.project.as_deref());
+    let listed = list.service_alone(service, place.group.as_deref());
     let session = place
         .session
         .clone()
         .and_then(|id| here(Target::Session(id)));
-    let project = place
-        .project
-        .clone()
-        .and_then(|id| here(Target::Project(id)));
+    let group = place.group.clone().and_then(|id| here(Target::Group(id)));
     [
         (session, Level::Session),
-        (project, Level::ProjectHere),
-        (listed.project_default.cloned(), Level::Project),
+        (group, Level::GroupHere),
+        (listed.group_default.cloned(), Level::Group),
         (here(Target::Host), Level::Host),
         (listed.default.cloned(), Level::Everywhere),
         (listed.only().cloned(), Level::Only),

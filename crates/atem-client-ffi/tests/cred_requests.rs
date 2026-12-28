@@ -262,7 +262,7 @@ fn the_requests_to_a_host() {
                 let name = match answer {
                     CredAnswer::Session => "session",
                     CredAnswer::Repo => "repo",
-                    CredAnswer::Project => "project",
+                    CredAnswer::Group => "group",
                     CredAnswer::Host => "host",
                     CredAnswer::Global => "global",
                     CredAnswer::Denied => "denied",
@@ -291,7 +291,7 @@ fn the_requests_to_a_host() {
             "global",
             "host",
             "host_lock",
-            "project",
+            "group",
             "repo",
             "session",
             "unlock_begin"

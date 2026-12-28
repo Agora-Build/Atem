@@ -339,7 +339,7 @@ mod tests {
 
     #[test]
     fn a_fact_is_sealed_under_each_scope_and_opens_for_its_id_only() {
-        let project = "3f2b1c9e-8a4d-4f6b-9c1e-2d3a4b5c6d7e";
+        let group = "3f2b1c9e-8a4d-4f6b-9c1e-2d3a4b5c6d7e";
         for (scope, row) in [
             (Scope::Global, RowScope::global()),
             (
@@ -347,8 +347,8 @@ mod tests {
                 RowScope::for_host("h-1").unwrap(),
             ),
             (
-                Scope::Project(project.into()),
-                RowScope::for_project(project).unwrap(),
+                Scope::Group(group.into()),
+                RowScope::for_group(group).unwrap(),
             ),
             (
                 Scope::Repo(REPO.into()),

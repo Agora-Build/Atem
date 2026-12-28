@@ -273,14 +273,14 @@ impl Wire for Scope {
 
 impl Wire for RowScope {
     fn put(&self, out: &mut dyn FnMut(&[u8])) {
-        for field in [self.scope(), self.host(), self.project(), self.repo()] {
+        for field in [self.scope(), self.host(), self.group(), self.repo()] {
             put_bytes(field.as_bytes(), out);
         }
     }
     fn get(body: &mut Fields) -> Result<Self> {
         let mut field = || String::get(body);
-        let (scope, host, project, repo) = (field()?, field()?, field()?, field()?);
-        Ok(RowScope::read(&scope, &host, &project, &repo)?)
+        let (scope, host, group, repo) = (field()?, field()?, field()?, field()?);
+        Ok(RowScope::read(&scope, &host, &group, &repo)?)
     }
 }
 
@@ -403,11 +403,11 @@ mod tests {
     /// text.
     fn mixed_ops() -> Vec<CryptOp> {
         let sealed = seal_skill(skill());
-        let project = "3f2b1c9e-8a4d-4f6b-9c1e-2d3a4b5c6d7e";
+        let group = "3f2b1c9e-8a4d-4f6b-9c1e-2d3a4b5c6d7e";
         vec![
             CryptOp::SealFact {
                 id: "mem-1".into(),
-                scope: Scope::Project(project.into()),
+                scope: Scope::Group(group.into()),
                 content: Zeroizing::new("SECRET fact".into()),
             },
             CryptOp::OpenFact {

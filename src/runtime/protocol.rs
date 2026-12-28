@@ -74,9 +74,9 @@ pub enum ClientMsg {
         env: LaunchEnv,
         rows: u16,
         cols: u16,
-        /// The project it names, by address (`atem agent launch --project`).
+        /// The group it names, by address (`atem agent launch --group`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        project: Option<String>,
+        group: Option<String>,
     },
     /// → `attached` (a restore snapshot), then `output`
     Attach {
@@ -453,11 +453,11 @@ pub struct RuntimeStatus {
     /// host waits for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keys: Option<String>,
-    /// The projects this host is in (`HostBridge::projects_status`,
-    /// designs/projects.md §3, §4): each by address, with its repos or why
+    /// The groups this host is in (`HostBridge::groups_status`,
+    /// designs/groups.md §3, §4): each by address, with its repos or why
     /// it has none here; only while a list is pinned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub projects: Option<String>,
+    pub groups: Option<String>,
     /// `runtime.toml` as the runtime uses it (`HostBridge::
     /// host_config_status`): the folders in use and what its last read
     /// skipped; none before its first read.
@@ -589,7 +589,7 @@ pub enum RuntimeMsg {
         sessions: Vec<SessionSummary>,
     },
     /// The item a send, or a reply to a session's message, made; `left_out`:
-    /// the project's hosts it doesn't go to, for they have no encryption key.
+    /// the group's hosts it doesn't go to, for they have no encryption key.
     MessageSent {
         id: String,
         left_out: Vec<String>,
@@ -641,10 +641,10 @@ pub enum RuntimeMsg {
         connected: bool,
     },
     /// The answer to `caller`: its session with the repo key of its
-    /// workspace, when this host is in a live project that holds it, and the
-    /// id of its project, or `untold`, why those two can't be told yet, and
+    /// workspace, when this host is in a live group that holds it, and the
+    /// id of its group, or `untold`, why those two can't be told yet, and
     /// what the owner denied it; nothing for a caller in no session.
-    Caller(crate::runtime::session_project::Caller),
+    Caller(crate::runtime::session_group::Caller),
     /// The answer to `cred_request`: the open request; none when the owner
     /// denied the caller's session one for the same reference.
     CredRequested {
@@ -884,7 +884,7 @@ mod tests {
                 env: LaunchEnv(vec![("PATH".into(), "/bin".into())]),
                 rows: 24,
                 cols: 80,
-                project: None,
+                group: None,
             },
             ClientMsg::Attach {
                 session_id: "ses-abcdefghijkl".into(),
@@ -994,19 +994,19 @@ mod tests {
             RuntimeMsg::Session { session: summary() },
             RuntimeMsg::Station { connected: false },
             RuntimeMsg::Caller(Default::default()),
-            RuntimeMsg::Caller(crate::runtime::session_project::Caller::in_session(
+            RuntimeMsg::Caller(crate::runtime::session_group::Caller::in_session(
                 "ses-abcdefghijkl",
-                Ok(crate::runtime::session_project::Place {
+                Ok(crate::runtime::session_group::Place {
                     session: None,
                     repo: Some("github.com/agora-build/atem".into()),
-                    project: None,
+                    group: None,
                 }),
             )),
-            RuntimeMsg::Caller(crate::runtime::session_project::Caller::in_session(
+            RuntimeMsg::Caller(crate::runtime::session_group::Caller::in_session(
                 "ses-abcdefghijkl",
                 Err("why".into()),
             )),
-            RuntimeMsg::Caller(crate::runtime::session_project::Caller {
+            RuntimeMsg::Caller(crate::runtime::session_group::Caller {
                 denied: vec!["FISH_AUDIO_DEMO_KEY".into()],
                 ..Default::default()
             }),
@@ -1117,7 +1117,7 @@ mod tests {
             env: LaunchEnv(env),
             rows: 24,
             cols: 80,
-            project: None,
+            group: None,
         };
         let many = (0..513).map(|i| (format!("K{i}"), "v".into())).collect();
         assert!(decode_client(&encode_client(&launch(many))).is_err());
@@ -1132,7 +1132,7 @@ mod tests {
             env: LaunchEnv::default(),
             rows: 24,
             cols: 80,
-            project: None,
+            group: None,
         };
         assert!(decode_client(&encode_client(&args)).is_err());
     }
@@ -1146,7 +1146,7 @@ mod tests {
             env: LaunchEnv(vec![("ANTHROPIC_API_KEY".into(), "sk-secret".into())]),
             rows: 24,
             cols: 80,
-            project: None,
+            group: None,
         };
         let debug = format!("{message:?}");
         assert!(

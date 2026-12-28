@@ -168,14 +168,14 @@ Descriptor:
   don't know, and read a value of these three they don't know (an unknown
   `sign_in`, a name that isn't a model name, `null`) as absent: the client
   core never refuses a descriptor for them.
-- And `project_id`: the id (a lowercase UUID v4) of the project the
-  session belongs to ([projects.md](../projects.md) §4), judged by the host
+- And `group_id`: the id (a lowercase UUID v4) of the group the
+  session belongs to ([groups.md](../groups.md) §4), judged by the host
   against its committed list. Omitted when it belongs to none, never `null`:
   a reader refuses the descriptor for any other form, as for a required
   field's. No feature gates it. A change is a `session_changed`.
 
   ```json
-  "project_id": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3"
+  "group_id": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3"
   ```
 - And `last_message` (feature `session.last_message`): the session's newest
   message with text as this viewer's chat history shows it, for a chat
@@ -264,7 +264,7 @@ Descriptor:
     `null`; its unknown fields are left out; the descriptor is never refused
     for it. Vectors:
     [fixtures/session/descriptors-v1.json](fixtures/session/descriptors-v1.json)
-    (with `model`, `models`, `sign_in` and `project_id`).
+    (with `model`, `models`, `sign_in` and `group_id`).
 - `state`: `running`, `exited`, `interrupted`, `recovery_required`, `closed`,
   `removed`. `activity`: `ready`, `working`, `waiting`, `unknown`.
 - **Runtime fencing.** `runtime_epoch` is a host-persisted counter incremented
@@ -286,7 +286,7 @@ Descriptor:
   changes to sessions it can't see (out of its scope, R9.6) never create
   gaps: none of them, the host's own (`activity`, `model`, a lease) included,
   is sent to it or spends its `seq`. A session that comes into its scope
-  (it came to belong to a listed project, R9.6) is sent as a `session_changed`.
+  (it came to belong to a listed group, R9.6) is sent as a `session_changed`.
   A session's removal reaches every attachment that saw it.
   Within an epoch the client
   applies a change only if `seq == last + 1`; `seq ≤ last` is a duplicate and is
@@ -296,7 +296,7 @@ Descriptor:
   lower than the last applied one; one whose `seq` is lower (same epoch) is
   discarded.
 - **Scope gap: an unsolicited snapshot.** A session that leaves an attachment's
-  scope (it no longer belongs to a listed project, R9.6) leaves that
+  scope (it no longer belongs to a listed group, R9.6) leaves that
   attachment's list at once: the host sends that attachment, and no other, an
   unsolicited `sessions` snapshot in its sequence, listing every session the
   attachment sees now, the one that left not among them.
@@ -316,7 +316,7 @@ Descriptor:
     later `seq` and applies too. A client that takes only a `list`'s reply as a
     snapshot finds the gap at its next registry message and lists again.
   - **Batching.** When several sessions' scopes change at once (one pass of
-    the host's reading of its sessions' projects), an attachment that lost
+    the host's reading of its sessions' groups), an attachment that lost
     sight of any of
     them gets one such snapshot, which also lists those it came to see,
     with no `session_changed` for them; one that only came to see some
@@ -1857,15 +1857,15 @@ differ.
 | `add` | `member` | `device_id` never used before in this log (ids are never reused, even after `remove`) |
 | `remove` | `device_id` | a current member; at least one native manager remains |
 | `set_roles` | `device_id`, `roles`, `scope?`, `expires_at?` | a current member; same kind rules as `add`; at least one native manager remains. **Always a revocation** (R9.3) |
-| `add_host` | `host{host_id, host_trust_gen, host_key{alg:"ed25519",pub}, machine?}` | `host_trust_gen` greater than every earlier `add_host` of that `host_id`; the newest one is the host's only valid key. `machine` (the machine proof the host revealed at pairing) is checked for its form only ([projects.md](../projects.md) §1) |
+| `add_host` | `host{host_id, host_trust_gen, host_key{alg:"ed25519",pub}, machine?}` | `host_trust_gen` greater than every earlier `add_host` of that `host_id`; the newest one is the host's only valid key. `machine` (the machine proof the host revealed at pairing) is checked for its form only ([groups.md](../groups.md) §1) |
 | `remove_host` | `host_id` | a current host |
 | `recovery_add` | `member` | R9.5; `signer` is exactly `"recovery"`, verified with the current recovery key. **Pending** for 24 h on each host's clock (R9.5) |
 | `set_recovery_key` | `recovery_key{alg:"ed25519",pub}`, `kit` (`"current"` or `"lost"`) | R9.5; a manager signs; a key never used in this log before. `current`: the wire object also carries `kit_sig` by the current recovery key, in effect at once. `lost`: no `kit_sig`, **pending** like a `recovery_add` |
 | `recovery_approve` | `target` (hex `entry_hash`) | R9.5; `target` is a `recovery_add` or a `kit: "lost"` `set_recovery_key` in this log; a manager other than the target's signer. Ends the wait at once |
 | `recovery_veto` | `target` | R9.5; same `target` rule; any manager. Cancels the target if it is still pending on this host |
 | `k_backup` | `k_backup{blob_version, kids, recovery_key, backup_hash}` | R9.5; a manager; `blob_version` above every earlier one; `recovery_key` current or pending. Records the newest K backup (the restore's version floor) |
-| `project_set` | `project{id, name, address, hosts, messaging, repos_hash?}` | [projects.md](../projects.md) §2. The project's whole new state |
-| `project_remove` | `project_id` | projects.md §2. A live project |
+| `group_set` | `group{id, name, address, hosts, messaging, repos_hash?}` | [groups.md](../groups.md) §2. The group's whole new state |
+| `group_remove` | `group_id` | groups.md §2. A live group |
 | `host_enc_key` | `host_id`, `host_trust_gen`, `enc_key{alg:"x25519",pub}`, `enc_sig`, `retire_previous?` (only `true`) | "The host encryption key" below. A current host; `host_trust_gen` its newest `add_host`'s; `enc_sig` by that `add_host`'s `host_key`; `enc_key` not the host's current key |
 
 `member`: `device_id` (opaque id, 1–128 bytes `[A-Za-z0-9._:-]`, never
@@ -1884,7 +1884,7 @@ one meaning has one encoding:
 
 | kind | fields | rule |
 |---|---|---|
-| **set** | `member.roles`, `set_roles.roles`, `scope.hosts`, `scope.projects`, `scope.sessions`, `scope.ops`, a grant's `ops`, `project.hosts` | sorted ascending by bytes (UTF-8), no duplicates |
+| **set** | `member.roles`, `set_roles.roles`, `scope.hosts`, `scope.groups`, `scope.sessions`, `scope.ops`, a grant's `ops`, `group.hosts` | sorted ascending by bytes (UTF-8), no duplicates |
 | **sequence** | `k_backup.kids` (entry), the envelope's `kids` and its plaintext `keys` (R9.5) | in meaning order: the current key first, then retained previous generations newest first; no duplicate kid; never sorted. The entry's `kids`, the envelope's `kids` and the plaintext's `keys[].kid` are the same sequence |
 
 A set that isn't sorted, or any array with a duplicate, is invalid
@@ -1908,7 +1908,7 @@ that it depends on an entry still pending on this host is **deferred**,
 not invalid (R9.3, R9.5). An entry that links to the head, that a native
 manager in effect signed, and whose well-formed `action` the verifier
 doesn't know **holds** the verifier at it: neither invalid nor a
-conflict ([projects.md](../projects.md) §8). The `alg` of a key is fixed
+conflict ([groups.md](../groups.md) §8). The `alg` of a key is fixed
 when it enters the log; a new key is a new member (or a new `add_host`).
 Re-verifying a device keeps its device id. A new id is a new member, and the old
 one is removed explicitly: a replacement is never inferred from a hostname, a
@@ -1942,11 +1942,11 @@ limit at nearly full or full; runtime.log gets one line naming the
 limits when a commit moves a limit into nearly full or full, and one
 when a list opens already there.
 
-**Projects, the hold and the device check** are
-[projects.md](../projects.md)'s: the project entry and its repos
-document (§2, §3), a service scope's `projects` (§7), the hold at an
+**Groups, the hold and the device check** are
+[groups.md](../groups.md)'s: the group entry and its repos
+document (§2, §3), a service scope's `groups` (§7), the hold at an
 action a verifier doesn't know (§8), and the device check a signer makes
-before it signs a project entry or a service's `launch`, `message` or
+before it signs a group entry or a service's `launch`, `message` or
 `notify` (§9). The shared core's verifier (`atem_client::membership`)
 is version 3 and knows the fourteen actions of the table above. Atem
 signs no entry.
@@ -1967,9 +1967,9 @@ which entries:
   vectors (`r9-vectors-membership-log`, `r9-vectors-recovery`, the
   `r9-chain-*` fixtures) then pin the new rule. A verifier never forgets
   an action: one that a released version accepted stays known to every
-  later version for the life of the list (projects.md §8).
+  later version for the life of the list (groups.md §8).
   - Version 3 is the fourteen actions of the table above with this
-    appendix's rules and projects.md's. It is the shared core's, and the
+    appendix's rules and groups.md's. It is the shared core's, and the
     lowest any verifier of a list reports: every account's list begins at
     its own v0.20.0 genesis.
 - The shared core gives every consumer its own inventory:
@@ -1997,9 +1997,9 @@ which entries:
   neither forge nor strip it. It is the host's own claim about its own
   verifier at that welcome. It says nothing about member devices or
   Station, nor about the host after a later update. What counts for a
-  signer is the device check's (projects.md §9).
+  signer is the device check's (groups.md §9).
 - *The device check's helper.* Which entries wait for every verifier's
-  confirmation, and what counts as one, is projects.md §9. The shared
+  confirmation, and what counts as one, is groups.md §9. The shared
   helper gives a signer each entry's requirement, so no app keeps its own
   table of actions and ops:
   `atem_client::membership::required_version(body)`, in the bindings
@@ -2010,11 +2010,11 @@ which entries:
   returns no requirement for an entry that doesn't wait for the check, or
   `{action, minimum_version}`: the entry's action and the first version
   that accepts it:
-  - version 3 for `project_set` and `project_remove`, and for a service
+  - version 3 for `group_set` and `group_remove`, and for a service
     `add` or `set_roles` whose scope carries `launch`, `message` or
     `notify`;
   - none for every other entry, among them a `host_enc_key` (one of a
-    project's batch waits with its `project_set`, on that entry's
+    group's batch waits with its `group_set`, on that entry's
     requirement), a native member's `add` or `set_roles` and a service's
     whose scope carries only R9.6's seven ops.
 
@@ -2110,19 +2110,19 @@ which entries:
     report counts.
   - Vectors: `r9-vectors-verifier-report` (R9.12).
 
-*Projects.* `project_set` and `project_remove` are
-[projects.md](../projects.md) §2's: the fields and their rules, the
+*Groups.* `group_set` and `group_remove` are
+[groups.md](../groups.md) §2's: the fields and their rules, the
 refusal details and their order, and what `remove_host` and `add_host`
-do to a project. A native manager signs each, like every entry but
+do to a group. A native manager signs each, like every entry but
 `recovery_add` (the recovery key signing one is
 `recovery_signer_action`), with a fresh confirmation bound to the body
 shown (R9.6 rule 4). Every rule is judged at `seq-1`, on the state the
 chain before the entry derives. From them a verifier derives the live
-projects, each with the state its newest `project_set` gave it less the
-hosts removed since (`Membership::projects`, `project`,
-`project_by_address`, `host_projects`), and whether two hosts may send
-each other messages and tasks (`Membership::may_message`; projects.md
-§6: both current hosts in one live project whose `messaging` is `true`,
+groups, each with the state its newest `group_set` gave it less the
+hosts removed since (`Membership::groups`, `group`,
+`group_by_address`, `host_groups`), and whether two hosts may send
+each other messages and tasks (`Membership::may_message`; groups.md
+§6: both current hosts in one live group whose `messaging` is `true`,
 never a host and itself).
 
 *Hosts.* The **membership epoch** of a host is the `seq` of its first
@@ -2130,14 +2130,14 @@ never a host and itself).
 never removed); none while it is removed. What each entry about a host H
 does to what a verifier derives:
 
-| entry | H current | projects | encryption keys | membership epoch |
+| entry | H current | groups | encryption keys | membership epoch |
 |---|---|---|---|---|
 | H's first `add_host` | yes | none | none | `seq` |
 | a newer `add_host`, no removal (H paired again) | yes, new `host_key` | unchanged | voided | unchanged |
 | `remove_host` | no | H leaves every one | voided | none |
-| `add_host` after `remove_host` | yes, new `host_key` | none until a `project_set` lists H | none | this `seq` |
+| `add_host` after `remove_host` | yes, new `host_key` | none until a `group_set` lists H | none | this `seq` |
 | `host_enc_key` | unchanged | unchanged | set (below) | unchanged |
-| `project_set`, `project_remove` | unchanged | as the entry sets them | unchanged | unchanged |
+| `group_set`, `group_remove` | unchanged | as the entry sets them | unchanged | unchanged |
 
 *The host encryption key.* `host_enc_key{host_id, host_trust_gen,
 enc_key{alg:"x25519",pub}, enc_sig, retire_previous?}`. Its shape, at
@@ -2146,7 +2146,7 @@ integer ≥ 1 and `enc_sig` base64url of exactly 64 bytes, each
 `malformed` otherwise; `enc_key` pinned to `x25519` (`wrong_alg`
 otherwise). A `host_id` outside the id grammar is `malformed` for every
 action that carries one (`remove_host`, `host_enc_key`); only an id
-inside `project.hosts` is `bad_project`. Then, against the chain, in
+inside `group.hosts` is `bad_group`. Then, against the chain, in
 this order:
 
 1. `host_id` is a current host, else `not_a_host`.
@@ -2190,33 +2190,33 @@ with no previous key. The key id is R9.9's `enc_kid`.
 *On a host.* These entries are carried, verified, committed and frozen
 like every entry (R9.3, R9.4; a conflicting alternative is judged
 against `C[..seq-1]` with the states above at that position). They
-fence nothing: a host principal has no attachments. What a project
+fence nothing: a host principal has no attachments. What a group
 entry or a `remove_host` does to another host's messages and tasks on
 this host (the unstarted ones stopped, a running turn interrupted) is
 host work's, written with its applied device-list `seq` (host-work-v1
 §11.6, "Host senders on the receiving host").
 
 *Signers.* `check_change` never paces these actions. Beside the full
-log it refuses to draft a `project_set` of an id that isn't live while
-64 projects are (`projects_full`; the verifier's `too_many_projects`),
+log it refuses to draft a `group_set` of an id that isn't live while
+64 groups are (`groups_full`; the verifier's `too_many_groups`),
 and a `host_enc_key` of a key already set for that host since its
 newest `add_host` (`enc_key_reused`: two managers handed the same key).
-The typed builders (`project_set`, `project_remove`, `host_enc_key`)
+The typed builders (`group_set`, `group_remove`, `host_enc_key`)
 produce exactly the verifier's forms: a canonical `hosts` set,
 `repos_hash` and `retire_previous` omitted when absent or false.
-`Membership::project_address(name)` gives an app an address for a new
-project from its name, free among the live projects (vectors:
+`Membership::group_address(name)` gives an app an address for a new
+group from its name, free among the live groups (vectors:
 `r9-vectors-membership-log`'s `addresses`).
 
-Details of `membership_invalid` for these actions: `bad_project`,
-`project_removed`, `not_a_host` (`project_set`, `host_enc_key`, as for
-`remove_host`), `address_taken`, `too_many_projects`, `not_a_project`,
+Details of `membership_invalid` for these actions: `bad_group`,
+`group_removed`, `not_a_host` (`group_set`, `host_enc_key`, as for
+`remove_host`), `address_taken`, `too_many_groups`, `not_a_group`,
 `host_trust_gen_not_current`, `bad_enc_sig` and `enc_key_reused`; shape
 errors as for every action (`malformed`, `unknown_field`, `wrong_alg`,
 `bad_key`, `array_not_canonical`, `too_large`).
 
 Vectors: `r9-vectors-membership-log` (E1–E6 and the alternatives used
-by the scenarios; the `P*` and `F*` projects, `H7_machine_*` machine
+by the scenarios; the `P*` and `F*` groups, `H7_machine_*` machine
 proofs, `SV7_*` service scopes, `U*` unknown actions and `EK*` host
 encryption keys, each naming its `chain` after L and, when valid, the
 state a verifier derives, `expect`);
@@ -2344,7 +2344,7 @@ connections are serialized; the head may have moved since `accept`):
    deferral is not an error: the carrier is admitted, and its `welcome`
    shows the head below its own and the pending entry.
 
-**A host held at an unknown action** (R9.2; designs/projects.md §8). A
+**A host held at an unknown action** (R9.2; designs/groups.md §8). A
 carriage, or the host's own fetch, that reaches an entry that holds
 commits the entries before it as above and nothing from it on. The host
 keeps what it received from that entry on, as received, in
@@ -2549,7 +2549,7 @@ row that matches (the first three are the recovery decisions of R9.5):
 
 An entry at head + 1 is never a conflict. One whose well-formed `action`
 the verifier doesn't know, signed by a native manager in effect,
-**holds** the verifier at it ([projects.md](../projects.md) §8); at
+**holds** the verifier at it ([groups.md](../groups.md) §8); at
 `seq` ≤ head an unknown action is a bad action (the fourth row).
 
 **Freeze:** `frozen` (with both entries) is made durable first (R9.3
@@ -3079,15 +3079,15 @@ need one of `prompt`, `interrupt`, `stop`, `terminal`. A request outside
 the ops is `forbidden`. A `deny` with `message` also needs `prompt` (§G, "`message`
 needs `prompt`"); without it the request is `invalid_request`.
 
-**Service scope** (designs/projects.md §7): `{"hosts":[host_id] (1–16),
-"projects"?:[project id] (1–64), "sessions"?:["ses-…"] (1–64), "ops":[…]}`;
-an absent list doesn't restrict. `projects` holds project `id`s (UUID v4,
+**Service scope** (designs/groups.md §7): `{"hosts":[host_id] (1–16),
+"groups"?:[group id] (1–64), "sessions"?:["ses-…"] (1–64), "ops":[…]}`;
+an absent list doesn't restrict. `groups` holds group `id`s (UUID v4,
 lowercase), a sorted set; the verifier checks their form only, and an id
-that names no live project reaches no session. A session is in scope when
-its host is listed, it belongs to a listed project (when `projects` is
-present; which project a session belongs to is projects.md §4, judged by
+that names no live group reaches no session. A session is in scope when
+its host is listed, it belongs to a listed group (when `groups` is
+present; which group a session belongs to is groups.md §4, judged by
 the host against its committed list at each use) and its id is listed
-(when `sessions` is present). A service whose scope has `projects`
+(when `sessions` is present). A service whose scope has `groups`
 launches only a session that belongs to one of them. Nothing in a scope
 depends on the account key or on the host being unlocked. Out-of-scope
 sessions are `unknown_session` in registry, chat, terminal and receipts
@@ -3159,14 +3159,14 @@ observe them; the shared core exposes signing as an effect):
    from another, so the app alone keeps this limit.
 4. Entry signing (`add`, `remove`, `set_roles`, `add_host`,
    `remove_host`, enrollment approval, `recovery_approve`,
-   `recovery_veto`, `set_recovery_key` of either kind, `project_set`,
-   `project_remove` and `host_enc_key`), a native manager's control
+   `recovery_veto`, `set_recovery_key` of either kind, `group_set`,
+   `group_remove` and `host_enc_key`), a native manager's control
    records (host-work-v1 §11.1: `revoke` and `interrupt_running` of a
    service) and recovery need
    a **fresh**
    confirmation bound to the exact body shown (account, head and `seq`,
-   applicant keys, roles, scope, expiry; for a project entry, the
-   project's name, address, hosts and `messaging`, or the project it
+   applicant keys, roles, scope, expiry; for a group entry, the
+   group's name, address, hosts and `messaging`, or the group it
    removes; for a `host_enc_key`, the host, its generation, the key's
    `enc_kid` and `retire_previous`; for a control record, the service,
    its action and `interrupt_running`);
@@ -3175,12 +3175,12 @@ observe them; the shared core exposes signing as an effect):
    notification extension. One fresh confirmation may cover one batch,
    shown together, at consecutive `seq`s: in a verification ceremony, the
    `add_host` and the host's `host_enc_key` (host-work-v1 §11.5, "The
-   host encryption key in the ceremony"); for a project, the
-   `host_enc_key` entries the listed hosts lack, then the `project_set`
-   (designs/projects.md §2). Before it signs a project entry (with each
+   host encryption key in the ceremony"); for a group, the
+   `host_enc_key` entries the listed hosts lack, then the `group_set`
+   (designs/groups.md §2). Before it signs a group entry (with each
    `host_enc_key` of its batch), or a service's `add` or `set_roles`
    whose scope holds `launch`, `message` or `notify`, an app runs the
-   device check (projects.md §9; R9.2, "The device check's helper").
+   device check (groups.md §9; R9.2, "The device check's helper").
 5. Services hold a software key in their own secret store; their
    enrollment shows what they may do and that output posted to a third
    party (Discord) is disclosed to it.
@@ -3514,7 +3514,7 @@ relay envelope (`{"type":"relay",…}`); Atem opens no port.
 
 A held, frozen or faulted host, and a host without a pinned list,
 answers no challenge, so it only ever has carrier (A). A host held at an
-action its build doesn't know (R9.4; designs/projects.md §8) is none of
+action its build doesn't know (R9.4; designs/groups.md §8) is none of
 these: it answers the challenge as usual, at its own committed head, as
 any host behind the Station's head does, so every device can open a
 channel and read its refusal (R9.11, `busy` with `unknown_action`). On
@@ -3584,7 +3584,7 @@ removed after that head is `unknown_host`; a host whose key was replaced
 (a later `add_host` of the same `host_id`) is `bad_signature` for a
 proof signed with the old key.
 
-**A removed host can read its removal** (designs/projects.md §10; the
+**A removed host can read its removal** (designs/groups.md §10; the
 Station's obligation). When a proof refused `unknown_host` carries a
 signature that verifies under a host key the list held for that
 `host_id`, the Station still answers `membership_fetch` (host-work-v1
@@ -3670,7 +3670,7 @@ link **routed**: no 10 s wait for `auth_required`, no 30 s retry loop. A
 routed link carries channel envelopes (R9.7a; every channel admitted by
 `atem-ch1` and R9.6/R9.8 as always, identity never inferred from the
 route) and push relay messages (`push_hint`, `push_seen`, `push_ack`,
-R9.9), nothing else: no Astation operation (pair, cred unlock/projects)
+R9.9), nothing else: no Astation operation (pair, cred unlock)
 runs on it, no encryption message is applied, no mark task is taken or reported.
 A routed link also carries the Station calls of host-work-v1 §11.4
 (`control_sync`, `control_sync_result`, `heads`, `control_ack`,
@@ -3915,7 +3915,7 @@ a text on a verifier code, an unknown field, a duplicate key;
 `service_suspended`: the open link's notice, valid at the 1 KiB bound and
 refused with the shared core's code past it and for each bad text, field
 and key; `removed`: the same proofs checked as a removed host's,
-`designs/projects.md` §10). The relay replies, the notices and the
+`designs/groups.md` §10). The relay replies, the notices and the
 removed-host cases are checked by `scripts/check-r9-vectors.py` with
 readers of its own.
 
@@ -3924,7 +3924,7 @@ readers of its own.
 | op | dir | fields |
 |---|---|---|
 | `hello` | C→H (the `finish` plaintext) | `revision: 9` (required), `proof{principal, sig}` (`sig` = `sig_c`, b64u), `membership{head{seq,hash}, entries, more?}`, `grant?` (signed grant, browser only); no `resume` |
-| `welcome` | H→C (first record) | §3's fields, `revision: 9`, `features` (§A), `principal` (string), `client_kind` (`native`/`service`/`browser`), `permissions`, `scope?` (service/browser: `{ops, sessions?, projects?}`), `head{seq,hash}` (after the carriage), `pending_recovery` (always present, possibly empty: `[{entry_hash, seq, action, subject, effective_at}]`, R9.5), `channel_id`, `authorization_ms_left`, `verifier?` (`{version, actions}`, the host verifier's inventory, read strictly, absent rather than `null`; R9.2 "How a verifier reports itself"), `display_name?` (what a person calls the host, any script: a string in its canonical form by the shared core's rule, `atem_client::identity::DisplayName` (NFC, White_Space trimmed, 1–64 scalar values, no Cc, Cf (but ZWJ and ZWNJ between two visible characters and the tag characters of a flag tag sequence), Zl, Zp or Co character, not blank-like only), read strictly, absent rather than `null`, a malformed one refusing the welcome; Atem's runtime sends it to native members only; designs/atem-identity.md, vectors `session/identity-v1.json` and `r9-vectors-delegated-wire`'s `welcome`; no feature name: the rule and its Unicode data change only with both sides together, or behind a feature name, since a reader refuses the whole welcome for a name its own rule refuses; an app shows it beside the `atem_id`, never in its place, in a bidi isolate, and reads a name from any other path by the same rule: designs/atem-identity.md "Showing a name"), `cred?` (the host's lock state, to native members only, read strictly, absent rather than `null`, a malformed one refusing the welcome; R9.17) |
+| `welcome` | H→C (first record) | §3's fields, `revision: 9`, `features` (§A), `principal` (string), `client_kind` (`native`/`service`/`browser`), `permissions`, `scope?` (service/browser: `{ops, sessions?, groups?}`), `head{seq,hash}` (after the carriage), `pending_recovery` (always present, possibly empty: `[{entry_hash, seq, action, subject, effective_at}]`, R9.5), `channel_id`, `authorization_ms_left`, `verifier?` (`{version, actions}`, the host verifier's inventory, read strictly, absent rather than `null`; R9.2 "How a verifier reports itself"), `display_name?` (what a person calls the host, any script: a string in its canonical form by the shared core's rule, `atem_client::identity::DisplayName` (NFC, White_Space trimmed, 1–64 scalar values, no Cc, Cf (but ZWJ and ZWNJ between two visible characters and the tag characters of a flag tag sequence), Zl, Zp or Co character, not blank-like only), read strictly, absent rather than `null`, a malformed one refusing the welcome; Atem's runtime sends it to native members only; designs/atem-identity.md, vectors `session/identity-v1.json` and `r9-vectors-delegated-wire`'s `welcome`; no feature name: the rule and its Unicode data change only with both sides together, or behind a feature name, since a reader refuses the whole welcome for a name its own rule refuses; an app shows it beside the `atem_id`, never in its place, in a bidi isolate, and reads a name from any other path by the same rule: designs/atem-identity.md "Showing a name"), `cred?` (the host's lock state, to native members only, read strictly, absent rather than `null`, a malformed one refusing the welcome; R9.17) |
 | `membership` | C→H | `entries` (R9.3) → `membership_head{re, head}` |
 | `membership_head` | H→C | `head`, `pending_recovery` (event when Atem's head moves or a pending entry changes state; reply with `re`) |
 | `revoke_grant` | C→H | `grant_id` → `grant_revoked{re}` (issuer or a member with `control`) |
@@ -3941,8 +3941,8 @@ readers of its own.
 | `key_put_result` | H→C | `re`, `state?`, `grants`: one `{outcome, code?, detail?}` per item, the grants in the request's order, `outcome` `applied`, `duplicate`, `pending` or `refused` (R9.16) |
 | `cred_requests`, `cred_answer`, `host_lock`, `unlock_begin` | C→H | designs/credentials.md "Requests" and "Unlock" → `cred_requests_result{re}`, `cred_answer_result{re}`, `host_lock_result{re}`, `unlock_pending{re}` (feature `host.creds`; a custodian at the host's committed head; R9.17) |
 | `cred_changed` | H→C | `id`, `cred`: the host's lock state changed (an event, to each attached native member; R9.17) |
-| `workspace_list` | C→H | `id`, `host`, `root?`, `project?` (exact filters, both together when both are named) → `host_work_result{re}`, `result` `{kind: "workspaces", roots, repos: [{repo, refs}], workspaces: [{id, root, path, kind, project, state, ref?, branch?, sessions, last_used, dirty, unpushed, reason?}], more}`: the host's bounds and the workspaces it knows that the caller may use, at most 256 (the most recently used), sorted by `id`, `more` only with a full list (feature `host.workspaces`, listed with hosting on; the `launch` op, and a profile the caller may launch; a scoped caller sees only its projects; `busy` "reading the workspaces' projects" while the host reads its directories; host-work-v1 §3 "Workspaces") |
-| `workspace_browse` | C→H | `id`, `host`, `root`, `path` (`""`: the root) → `host_work_result{re}`, `result` `{kind: "browse", root, path, entries: [{name, git, project?, workspace_id?, in_use}], more}`: one directory's subdirectories under a root, at most 256, the first by name, no cursor (feature `host.workspaces`; the `launch` op, and a profile the caller may launch; a path outside the roots or no directory `forbidden`; `busy` "reading the directory" while the host reads it; host-work-v1 §3 "Workspaces") |
+| `workspace_list` | C→H | `id`, `host`, `root?`, `repo?` (exact filters, both together when both are named) → `host_work_result{re}`, `result` `{kind: "workspaces", roots, repos: [{repo, refs}], workspaces: [{id, root, path, kind, repo, state, ref?, branch?, sessions, last_used, dirty, unpushed, reason?}], more}`: the host's bounds and the workspaces it knows that the caller may use, at most 256 (the most recently used), sorted by `id`, `more` only with a full list (feature `host.workspaces`, listed with hosting on; the `launch` op, and a profile the caller may launch; a scoped caller sees only its groups; `busy` "reading the workspaces' repos" while the host reads its directories; host-work-v1 §3 "Workspaces") |
+| `workspace_browse` | C→H | `id`, `host`, `root`, `path` (`""`: the root) → `host_work_result{re}`, `result` `{kind: "browse", root, path, entries: [{name, git, repo?, workspace_id?, in_use}], more}`: one directory's subdirectories under a root, at most 256, the first by name, no cursor (feature `host.workspaces`; the `launch` op, and a profile the caller may launch; a path outside the roots or no directory `forbidden`; `busy` "reading the directory" while the host reads it; host-work-v1 §3 "Workspaces") |
 | `workspace_delete` | C→H | `id`, `host`, `request_id`, `workspace_id`, `discard?` (`true` or absent) → `host_work_result{re}`, `result` `{kind: "workspace_deleted", request_id, workspace_id}` (feature `host.workspaces`; the `view` op; host-work-v1 §3 "Workspaces") |
 
 - A `hello` without `revision: 9` gets `error{code:"unsupported_version",
@@ -4497,12 +4497,12 @@ key, head and fences don't depend on the Mac or the cred agent. Fixtures:
 | `stale_target` | channel (clear) | `init` names another genesis, host id or trust generation |
 | `account_frozen` | channel (clear, advisory) and session | the host is frozen (R9.4); also closes every attachment when it freezes. A client never persists a freeze from the clear form |
 | `recovery_pending` | session | the principal is the subject of a `recovery_add` pending on this host, or is added only behind one; carries `entry_hash`, `effective_at` (R9.5) |
-| `membership_invalid` | session | a carried entry failed (R9.3); carries `head` (after the valid prefix), `index`, `detail` (e.g. `signer_not_manager`, `recovery_key_retired`, `kit_sig_missing`, `self_approval`, `not_a_recovery_entry`, `blob_version_not_increasing`, `array_not_canonical`; a project entry's and a `host_enc_key`'s: the details of R9.2 "Signers"), and `need_before` when the window starts after a divergence |
+| `membership_invalid` | session | a carried entry failed (R9.3); carries `head` (after the valid prefix), `index`, `detail` (e.g. `signer_not_manager`, `recovery_key_retired`, `kit_sig_missing`, `self_approval`, `not_a_recovery_entry`, `blob_version_not_increasing`, `array_not_canonical`; a group entry's and a `host_enc_key`'s: the details of R9.2 "Signers"), and `need_before` when the window starts after a divergence |
 | `membership_incomplete` | session | `more` and the principal isn't in the chain yet; carries `head`; reconnect with the next window |
 | `unauthorized` | session | not a current member, removed, expired, grant revoked or issuer fenced (detail says which; the principal is authenticated); a service a control record revoked on this host (`revoked`: its attachments when it is fenced, and its later `hello`s; host-work-v1 §11.1) |
 | `forbidden` | session | also: an op outside a service's or grant's `ops` |
 | `unknown_session` | all | also: a session outside a service's or grant's scope |
-| `busy` | channel/session | also: `init` rate; a device list that exists but can't be opened (clear, at `init`); a failed device-list write ("device list not recorded"), then the journal halt; a held host (a recorded device-list fault, or a carriage record the start can't reconcile): every `hello` but a manager's reconciliation ("device list not reconciled", R9.3); a host held at an entry whose action its build doesn't know (R9.4; designs/projects.md §8): every `hello`, after its carriage, and every channel open when the hold begins ("this host needs an update", with `unknown_action: {seq, action}`, the entry's; the shared core reads a `busy` carrying `unknown_action` as the next step `HostNeedsUpdate`, whatever else it carries); every service's `hello` the device list would admit while that state is damaged, doesn't load, was never read (a new store's, a first pairing's or a re-verify's, until its first complete read of the host's own Station's feed), is another identity's (hosting paused across a re-verify or a re-pair: until hosting makes this identity's store and it reads in full; a service revoked under the old identity included), or can't be checked because the host's receipt database faulted (until `atem runtime restart`), and its attachments when that state begins ("revocations not yet checked"; it comes after the device-list decision, so a removed or expired service gets its final `unauthorized`; host-work-v1 §11.1); a service a control record holds on this host (a `hold` not released since), its `hello`s and its attachments when the hold is applied, and any request of such an attachment that reaches the host before its close ("paused"; reversible: a `release` admits its next `hello`; host-work-v1 §11.1) |
+| `busy` | channel/session | also: `init` rate; a device list that exists but can't be opened (clear, at `init`); a failed device-list write ("device list not recorded"), then the journal halt; a held host (a recorded device-list fault, or a carriage record the start can't reconcile): every `hello` but a manager's reconciliation ("device list not reconciled", R9.3); a host held at an entry whose action its build doesn't know (R9.4; designs/groups.md §8): every `hello`, after its carriage, and every channel open when the hold begins ("this host needs an update", with `unknown_action: {seq, action}`, the entry's; the shared core reads a `busy` carrying `unknown_action` as the next step `HostNeedsUpdate`, whatever else it carries); every service's `hello` the device list would admit while that state is damaged, doesn't load, was never read (a new store's, a first pairing's or a re-verify's, until its first complete read of the host's own Station's feed), is another identity's (hosting paused across a re-verify or a re-pair: until hosting makes this identity's store and it reads in full; a service revoked under the old identity included), or can't be checked because the host's receipt database faulted (until `atem runtime restart`), and its attachments when that state begins ("revocations not yet checked"; it comes after the device-list decision, so a removed or expired service gets its final `unauthorized`; host-work-v1 §11.1); a service a control record holds on this host (a `hold` not released since), its `hello`s and its attachments when the hold is applied, and any request of such an attachment that reaches the host before its close ("paused"; reversible: a `release` admits its next `hello`; host-work-v1 §11.1) |
 | `unsupported_version` | session | also: `hello` without `revision: 9` |
 | `request_id_reused` | session | also: a `request_id` recorded under another submitter when either is the `host-work` principal (R9.14 item 7) |
 | relay `push_hint` refusals | relay | `skew`, `invalid_times`, `duplicate`, `bad_signature`, `stale` |
@@ -4549,26 +4549,26 @@ receiver's checks and of the sending host's result check: a re-signed and
 a redirected copy, stale, newer and unheld generations, a tampered
 `sealed_hash`, `signed_at_head` before the sender's generation or naming a
 wrong hash, removed and unknown senders, and two hosts that no live
-project with `messaging` on holds at the receiver's head (projects.md §6:
-the sender or the receiver out of the project, `sender_left_the_project`;
-`messaging` off or the project removed, `messaging_off`; a removed host's envelope
+group with `messaging` on holds at the receiver's head (groups.md §6:
+the sender or the receiver out of the group, `sender_left_the_group`;
+`messaging` off or the group removed, `messaging_off`; a removed host's envelope
 refused even when signed beyond the receiver's head, its result waiting;
-an envelope of a host out of the project waiting when signed beyond that
-head, and opening once the list holds the `project_set` that put the host
+an envelope of a host out of the group waiting when signed beyond that
+head, and opening once the list holds the `group_set` that put the host
 back), a copy whose sealed
 part its `sealed_hash` doesn't name (refused unauthenticated), mail to a
 key the receiver hasn't applied yet (waiting when signed beyond its head),
 expiry and every time
 check, mismatched plaintext ids, attachments, a plaintext with `null`, a
 retired previous key, a result from a host the row didn't go to, a dropped
-reply, results of a removed host and of a host no such project holds kept
+reply, results of a removed host and of a host no such group holds kept
 as data, and an object at
 each plaintext bound) and `r9-vectors-required-verifier` (R9.2 "The device
-check's helper", projects.md §9: unsigned entry bodies only, nothing signed,
+check's helper", groups.md §9: unsigned entry bodies only, nothing signed,
 each with
 the requirement `required_version` gives it or its refusal's `reason`: every
 action and every scope op, the strict reader's refusals, the 16 KiB input
-and 4,096-byte body bounds, and refused shapes of the project entries and
+and 4,096-byte body bounds, and refused shapes of the group entries and
 of `host_enc_key`;
 its runners are `crates/atem-client/tests/required_verifier.rs`, the FFI's,
 the binding conformance suites and `scripts/check-r9-vectors.py`, which
@@ -4601,33 +4601,33 @@ refusals in its order; the immutable request's finishes; its runners are
 `crates/atem-client/tests/station_binding.rs`, the FFI's, the binding
 conformance suites and `scripts/check-r9-vectors.py`, which derives every
 verdict). The membership log carries, beside log L and its other entries:
-projects (projects.md §2: `P7_add_host_b`, `P8_set`, the replacing `P9_replace`,
-`P10_remove`; an address free again after its project's removal,
-`P11_address_free`; `messaging` off and a second project, `P9_messaging_off`,
-`P9_second`; a project with no hosts, `P9_no_hosts`; a host removed and added
-again, `P9_remove_host_b`, `P10_readd_host_b`, `P11_set_again`; a project
+groups (groups.md §2: `P7_add_host_b`, `P8_set`, the replacing `P9_replace`,
+`P10_remove`; an address free again after its group's removal,
+`P11_address_free`; `messaging` off and a second group, `P9_messaging_off`,
+`P9_second`; a group with no hosts, `P9_no_hosts`; a host removed and added
+again, `P9_remove_host_b`, `P10_readd_host_b`, `P11_set_again`; a group
 emptied by `remove_host` and still removable, `P10_remove_host_a`,
 `P11_remove_emptied`; a re-verified host, `P9_reverify_a`; refused:
-`P11_remove_again` and `P7_remove_unknown` `not_a_project`, `P11_set_removed`
-`project_removed`, `P7_not_a_host` (never added) and `P10_set_removed_host`
+`P11_remove_again` and `P7_remove_unknown` `not_a_group`, `P11_set_removed`
+`group_removed`, `P7_not_a_host` (never added) and `P10_set_removed_host`
 (added, then removed) `not_a_host`, `P9_address_taken` `address_taken`; the
 order of the details, `P9_bad_before_signer`, `P11_signer_before_removed`,
 `P11_removed_before_not_a_host`, `P9_not_a_host_before_address`; the bound of 64
-live projects on the chain `F7` to `F70`, `F71_too_many` `too_many_projects`,
+live groups on the chain `F7` to `F70`, `F71_too_many` `too_many_groups`,
 `F71_address_before_too_many`, `F71_replace_at_64`, `F71_remove_at_64`,
-`F72_set_after_remove`; every field's rule, the `P8_*` cases `bad_project`,
+`F72_set_after_remove`; every field's rule, the `P8_*` cases `bad_group`,
 `P8_hosts_unsorted` and `P8_hosts_duplicate` `array_not_canonical` (the
 signed-object parse refuses them before the action is read), `P8_unknown_field`
-and `P9_remove_with_project` `unknown_field`, `P8_hosts_64_unknown` `not_a_host`
+and `P9_remove_with_group` `unknown_field`, `P8_hosts_64_unknown` `not_a_host`
 (64 hosts are within the bound, so the chain judges them), `P8_bounds` and
-`P8_name_nbsp` valid, `P9_remove_bad_id` `bad_project`; the signer,
+`P8_name_nbsp` valid, `P9_remove_bad_id` `bad_group`; the signer,
 `P9_set_by_service` `signer_not_manager`, `P9_set_by_recovery`
 `recovery_signer_action`, `P9_set_by_phone` valid), a host's machine proof on
-its `add_host` (projects.md §1: the `H7_machine_*` cases, each kind valid and
-each malformed shape refused), a service scope's project ids (projects.md §7:
-`SV7_projects`, `SV7_sessions`, `SV7_projects_64` valid; unsorted or repeated
+its `add_host` (groups.md §1: the `H7_machine_*` cases, each kind valid and
+each malformed shape refused), a service scope's group ids (groups.md §7:
+`SV7_groups`, `SV7_sessions`, `SV7_groups_64` valid; unsorted or repeated
 ids `array_not_canonical`; an empty list, 65 ids, a keyed hash, an uppercase id
-and an address `bad_scope`), the hold (projects.md §8: `U7_hold`,
+and an address `bad_scope`), the hold (groups.md §8: `U7_hold`,
 `U7_hold_by_phone` and `U9_hold` hold with `unknown_action`; every entry that
 doesn't, with the verdict R9.2's reader gives it: an action that isn't well
 formed, another account or genesis, a `seq` or `prev_hash` that doesn't link to
@@ -4646,7 +4646,7 @@ and `EK10_dropped_again` (a key no longer kept) `enc_key_reused`, each with the
 `EK7_gen_zero` (`host_trust_gen` 0), `EK7_short_enc_sig` and `EK7_long_enc_sig`
 (an `enc_sig` of 63 and 65 bytes) `malformed`, `EK7_ed25519_enc_key`
 `wrong_alg`). Its `addresses` give the address an app makes from each named
-project (`Membership::project_address`). With them come the test keys they add
+group (`Membership::group_address`). With them come the test keys they add
 to `r9-vectors-keys`. The independent check is `scripts/check-r9-vectors.py`
 (Python, the `cryptography` package only; `python3 -I
 scripts/check-r9-vectors.py designs/protocol/fixtures`): it recomputes and
@@ -4655,7 +4655,7 @@ verifies every cryptographic value of `r9-vectors-keys` and
 derivations and `enc_kid`s, every Ed25519 and low-S P-256 signature by the key
 its chain names, `kit_sig` and each `enc_sig` whose binding fields parse) and
 the arrays' canonical forms, and derives the device list's verdicts with a
-verifier of version 3 written there from R9.2 to R9.5 and projects.md, which its
+verifier of version 3 written there from R9.2 to R9.5 and groups.md, which its
 checkers of the control records and of the envelopes read their lists with too
 (every entry of `r9-vectors-membership-log`: valid with the state the list
 derives after it, deferred on a pending record, held with its unknown action, or

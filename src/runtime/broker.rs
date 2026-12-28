@@ -231,7 +231,7 @@ pub struct BrokerSession {
     /// An interrupted session's worker and agent as last known, until both
     /// are confirmed gone ([`BrokerSession::may_still_run`]).
     processes: Option<Processes>,
-    /// A `credentials` session's launch project and refreshes
+    /// A `credentials` session's launch repo and refreshes
     /// (`cred_launch`): its worker runs the key proxy.
     pub cred: Option<super::cred_launch::CredSession>,
     /// Its worker and agent were confirmed gone (a pid never comes back as
@@ -1529,11 +1529,11 @@ impl InProcess {
             anyhow::bail!("a credentials launch carries its credential, and only it");
         }
         let sid = request.session_id.to_string();
-        let project_key = adopt::launch_project(&request).await;
+        let repo_key = adopt::launch_repo(&request).await;
         let spec = super::worker_protocol::WorkerSpec::of(
             &request,
             self.socket_dir.join(format!("{sid}.sock")),
-            project_key,
+            repo_key,
         );
         let listener = worker::listen(&spec.socket)?;
         let pid = std::process::id();

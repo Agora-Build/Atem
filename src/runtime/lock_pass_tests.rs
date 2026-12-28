@@ -77,15 +77,15 @@ fn cred(rig: &LocalRig) -> CredState {
 }
 
 /// The store of the profile `root` has, with rows and unsent changes of
-/// each project in `projects`, of this host (`own`) and of the account
+/// each group in `groups`, of this host (`own`) and of the account
 /// (`global`), and Claude's own file recorded as written.
-fn stored(root: &Path, projects: &[&str]) -> crate::memory::store::Store {
+fn stored(root: &Path, groups: &[&str]) -> crate::memory::store::Store {
     use crate::memory::model::Scope;
     use crate::memory::place::Here;
-    use crate::session_protocol::membership::r9log::project_id;
+    use crate::session_protocol::membership::r9log::group_id;
     let store = store_of(&crate::paths::CredPaths::in_dir(&root.join("profile")));
-    for project in projects {
-        put(&store, &Scope::Project(project_id(project)), project);
+    for group in groups {
+        put(&store, &Scope::Group(group_id(group)), group);
     }
     put(&store, &Scope::Host("host".into()), "own");
     put(&store, &Scope::Global, "global");
@@ -376,39 +376,39 @@ fn a_host_that_reads_its_removal_deletes_its_keys() {
     });
 }
 
-/// An entry that takes this host out of a project drops what it opened;
+/// An entry that takes this host out of a group drops what it opened;
 /// one that puts it into another doesn't.
 #[test]
-fn a_host_that_leaves_a_project_is_told_once() {
+fn a_host_that_leaves_a_group_is_told_once() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let (mut log, _, _) = lock_rig(&mut rig, root);
         let locks = &mut rig.bridge.locks;
-        assert_eq!(locks.left_project(&log.log, "host"), None, "the first look");
-        assert_eq!(locks.left_project(&log.log, "host"), Some(false));
-        log.set_project("app", &["host"], false);
-        log.set_project("web", &["host"], false);
-        assert_eq!(locks.left_project(&log.log, "host"), Some(false), "joined");
-        log.set_project("app", &[], false);
-        assert_eq!(locks.left_project(&log.log, "host"), Some(true));
-        assert_eq!(locks.left_project(&log.log, "host"), Some(false));
-        log.remove_project("web");
-        assert_eq!(locks.left_project(&log.log, "host"), Some(true));
+        assert_eq!(locks.left_group(&log.log, "host"), None, "the first look");
+        assert_eq!(locks.left_group(&log.log, "host"), Some(false));
+        log.set_group("app", &["host"], false);
+        log.set_group("web", &["host"], false);
+        assert_eq!(locks.left_group(&log.log, "host"), Some(false), "joined");
+        log.set_group("app", &[], false);
+        assert_eq!(locks.left_group(&log.log, "host"), Some(true));
+        assert_eq!(locks.left_group(&log.log, "host"), Some(false));
+        log.remove_group("web");
+        assert_eq!(locks.left_group(&log.log, "host"), Some(true));
     });
 }
 
-/// The runtime deletes what the host stores of a project when it commits the
+/// The runtime deletes what the host stores of a group when it commits the
 /// entry that takes the host out of it, and at its first look, as it may
 /// have stopped in between; never because Station refuses the host.
 #[test]
-fn a_host_that_leaves_a_project_deletes_what_it_stored_of_it() {
+fn a_host_that_leaves_a_group_deletes_what_it_stored_of_it() {
     use crate::app::retry::Failure;
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let mut log = TestLog::genesis("acct", &secret("delegated astation"));
         log.add_host("host", 1, &secret("delegated host"));
-        log.set_project("app", &["host"], false);
-        log.set_project("web", &["host"], false);
+        log.set_group("app", &["host"], false);
+        log.set_group("web", &["host"], false);
         rig.pin(&root.join("profile"), &log, "delegated host");
         let store = stored(root, &["app", "web", "left"]);
         let _agent = open_agent(&mut rig, root);
@@ -417,7 +417,7 @@ fn a_host_that_leaves_a_project_deletes_what_it_stored_of_it() {
         });
 
         let known = log.entries.len();
-        log.set_project("app", &[], false);
+        log.set_group("app", &[], false);
         rig.app.connect_retry.failed(Failure::UnknownHost);
         pass_until_state(&mut rig, LockState::Locked, CredCause::Removed);
         assert_eq!(names(&store), ["app", "global", "own", "web"], "refused");

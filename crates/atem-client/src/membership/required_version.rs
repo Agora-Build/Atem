@@ -1,13 +1,13 @@
 //! The device check's requirement for one unsigned entry body
-//! (designs/projects.md §9).
+//! (designs/groups.md §9).
 //!
-//! Before an app signs a `project_set` or `project_remove`, or a service's
+//! Before an app signs a `group_set` or `group_remove`, or a service's
 //! `add` or `set_roles` whose scope holds `launch`, `message` or `notify`,
 //! every verifier of the account must have confirmed that it knows the
 //! entry's action at a version at least the first that accepts the entry:
 //! [`VERIFIER_VERSION`](super::VERIFIER_VERSION) 3 for every action. No
 //! other entry waits for the check; a `host_enc_key` waits only with the
-//! project entry of its batch, on that entry's requirement.
+//! group entry of its batch, on that entry's requirement.
 //!
 //! The actions are classified by an exhaustive match, the scope ops by
 //! `OP_CHECKED`, one entry per op of [`OPS`] in its order: a new action or
@@ -67,7 +67,7 @@ const OP_CHECKED: [(&str, bool); OPS.len()] = [
 /// for text that isn't strict JSON (more than 16 KiB of it included) or a
 /// missing or mistyped field, `too_large` for a body over 4,096 bytes of
 /// JCS, `unknown_field`, `array_not_canonical`, `wrong_alg`, `bad_key`,
-/// `bad_scope`, `bad_roles`, `bad_project`, …. An action this build doesn't
+/// `bad_scope`, `bad_roles`, `bad_group`, …. An action this build doesn't
 /// know is `Invalid::Malformed("unknown action")`, code `malformed` like
 /// any other malformed field: to tell a newer action from a damaged body,
 /// compare the body's `action` with [`known_actions`](super::known_actions).
@@ -77,7 +77,7 @@ pub fn required_version(body_json: &[u8]) -> Result<Option<VerifierRequirement>,
     let body = StrictValue::parse(body_json, MAX_OBJECT_BYTES).map_err(crate::Error::from)?;
     let entry = check_body(body.value())?;
     let checked = match &entry.action {
-        Action::ProjectSet { .. } | Action::ProjectRemove { .. } => true,
+        Action::GroupSet { .. } | Action::GroupRemove { .. } => true,
         Action::Add { member } => match &member.kind {
             MemberKind::Service { scope, .. } => scope_checked(scope)?,
             MemberKind::Native { .. } => false,
@@ -126,7 +126,7 @@ mod tests {
     fn scope(ops: &[&str]) -> Scope {
         Scope {
             hosts: vec!["host-a".into()],
-            projects: None,
+            groups: None,
             sessions: None,
             ops: ops.iter().map(|op| (*op).to_owned()).collect(),
         }

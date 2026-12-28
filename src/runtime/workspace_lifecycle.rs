@@ -6,11 +6,11 @@
 //! they work on, and starts them.
 //!
 //! - `workspace_delete` is in the `view` op: any admitted caller may ask.
-//!   Refused in this order: a caller scoped to `projects` whose scope
-//!   doesn't hold the workspace's project, read from its directory now
+//!   Refused in this order: a caller scoped to `groups` whose scope
+//!   doesn't hold the workspace's repo, read from its directory now
 //!   (ruling R10: never a guessed key), as for a missing workspace; a
 //!   workspace Atem didn't create by its record, content and identity (the
-//!   record's kind and state here; in the job its identity, its project
+//!   record's kind and state here; in the job its identity, its repo
 //!   read again for a scoped caller, then its content); a session in it or
 //!   under it (the sessions and launches under way when it was asked),
 //!   even with `discard: true`; a Git workspace the clone's worktree
@@ -43,9 +43,7 @@
 //! - `atem status` reads [`HostBridge::workspaces_status`]: counted from
 //!   the records and what the expiry and the lists last read of each
 //!   workspace's work (no Git for it), at most every [`STATUS_EVERY`].
-use super::workspace_bridge::{
-    PROJECT_UNREAD, READING_PROJECT, RECORDS_UNAVAILABLE, busy, forbidden,
-};
+use super::workspace_bridge::{READING_REPO, RECORDS_UNAVAILABLE, REPO_UNREAD, busy, forbidden};
 use super::*;
 use crate::runtime::protocol::WorkspacesStatus;
 use crate::runtime::workspaces::git::Git;
@@ -141,9 +139,9 @@ impl HostBridge {
             .filter(|row| row.state != WorkspaceState::Deleted)
             .ok_or(forbidden(NO_SUCH_WORKSPACE))?;
         let roots = self.work_roots();
-        // 1. A scoped caller's projects, by its directory's project now
+        // 1. A scoped caller's groups, by its directory's repo now
         // (read again by the job).
-        let project = match projects_scoped(a) {
+        let repo = match groups_scoped(a) {
             true => Some(self.delete_in_scope(a, &roots, &row)?),
             false => None,
         };
@@ -186,7 +184,7 @@ impl HostBridge {
             discard,
             request_id: request_id.to_string(),
             principal,
-            project,
+            repo,
             sessions: Vec::new(),
             now: host_now().wall_ms,
             abandoned: Default::default(),
@@ -198,11 +196,11 @@ impl HostBridge {
         }
     }
 
-    /// Whether a caller scoped to `projects` may delete `row`: its scope
-    /// holds the project read from its directory now (off the pass, as a
+    /// Whether a caller scoped to `groups` may delete `row`: its scope
+    /// holds the repo read from its directory now (off the pass, as a
     /// launch's: `busy` while it's read; one that couldn't be read is
     /// never guessed, `busy`), else `forbidden` as for a missing
-    /// workspace. The project compared (the job reads it again).
+    /// workspace. The repo compared (the job reads it again).
     fn delete_in_scope(
         &mut self,
         a: &Sender,
@@ -220,10 +218,10 @@ impl HostBridge {
             Validity::Gone => return Err(forbidden(NO_SUCH_WORKSPACE)),
             Validity::Unusable(_) => return Err(busy(UNCHECKED)),
         };
-        let facts = self.dir_facts(&at).ok_or(busy(READING_PROJECT))?;
-        let project = facts.project.ok_or(busy(PROJECT_UNREAD))?;
-        match self.project_scope(a, &project) {
-            true => Ok(project),
+        let facts = self.dir_facts(&at).ok_or(busy(READING_REPO))?;
+        let repo = facts.repo.ok_or(busy(REPO_UNREAD))?;
+        match self.group_scope(a, &repo) {
+            true => Ok(repo),
             false => Err(forbidden(NO_SUCH_WORKSPACE)),
         }
     }

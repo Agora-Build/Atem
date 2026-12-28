@@ -64,8 +64,8 @@ io_record! {
         pub why: String,
         /// The asking session; none from a terminal.
         pub session_id: Option<String>,
-        /// The session's project, when it has one.
-        pub project_id: Option<String>,
+        /// The session's group, when it has one.
+        pub group_id: Option<String>,
         /// The session's repo key, when it has one.
         pub repo: Option<String>,
         pub created_at: u64,
@@ -80,7 +80,7 @@ fn request_info(r: &core::CredRequest) -> CredRequest {
         reference: r.reference.clone(),
         why: r.why.clone(),
         session_id: r.session_id.clone(),
-        project_id: r.project_id.clone(),
+        group_id: r.group_id.clone(),
         repo: r.repo.clone(),
         created_at: r.created_at,
         expires_at: r.expires_at,
@@ -94,7 +94,7 @@ fn request_of(r: &CredRequest) -> core::CredRequest {
         reference: r.reference.clone(),
         why: r.why.clone(),
         session_id: r.session_id.clone(),
-        project_id: r.project_id.clone(),
+        group_id: r.group_id.clone(),
         repo: r.repo.clone(),
         created_at: r.created_at,
         expires_at: r.expires_at,
@@ -406,8 +406,8 @@ io_unit_enum! {
         Session,
         /// This repo.
         Repo,
-        /// This project.
-        Project,
+        /// This group.
+        Group,
         /// This host.
         Host,
         /// Every host.
@@ -463,7 +463,7 @@ pub(crate) fn answer_of(a: CredAnswer) -> ops::CredAnswer {
     match a {
         CredAnswer::Session => ops::CredAnswer::Session,
         CredAnswer::Repo => ops::CredAnswer::Repo,
-        CredAnswer::Project => ops::CredAnswer::Project,
+        CredAnswer::Group => ops::CredAnswer::Group,
         CredAnswer::Host => ops::CredAnswer::Host,
         CredAnswer::Global => ops::CredAnswer::Global,
         CredAnswer::Denied => ops::CredAnswer::Denied,
@@ -543,7 +543,7 @@ pub fn creds_request_read(message_json: String) -> Result<CredsRequest> {
             answer: match answer {
                 ops::CredAnswer::Session => CredAnswer::Session,
                 ops::CredAnswer::Repo => CredAnswer::Repo,
-                ops::CredAnswer::Project => CredAnswer::Project,
+                ops::CredAnswer::Group => CredAnswer::Group,
                 ops::CredAnswer::Host => CredAnswer::Host,
                 ops::CredAnswer::Global => CredAnswer::Global,
                 ops::CredAnswer::Denied => CredAnswer::Denied,
@@ -642,7 +642,7 @@ io_data_enum! {
     pub enum DefaultScope {
         /// The host's own.
         Host,
-        Project { project_id: String },
+        Group { group_id: String },
         Session { session_id: String },
     }
 }
@@ -702,8 +702,8 @@ pub(crate) fn state_info(s: &ops::CredState) -> CredState {
                 reference: d.reference.clone(),
                 scope: match &d.scope {
                     ops::DefaultScope::Host => DefaultScope::Host,
-                    ops::DefaultScope::Project { project_id } => DefaultScope::Project {
-                        project_id: project_id.clone(),
+                    ops::DefaultScope::Group { group_id } => DefaultScope::Group {
+                        group_id: group_id.clone(),
                     },
                     ops::DefaultScope::Session { session_id } => DefaultScope::Session {
                         session_id: session_id.clone(),
@@ -744,9 +744,7 @@ pub fn cred_state_json(state: CredState) -> Result<String> {
                 reference: d.reference,
                 scope: match d.scope {
                     DefaultScope::Host => ops::DefaultScope::Host,
-                    DefaultScope::Project { project_id } => {
-                        ops::DefaultScope::Project { project_id }
-                    }
+                    DefaultScope::Group { group_id } => ops::DefaultScope::Group { group_id },
                     DefaultScope::Session { session_id } => {
                         ops::DefaultScope::Session { session_id }
                     }

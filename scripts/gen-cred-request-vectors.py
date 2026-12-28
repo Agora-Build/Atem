@@ -104,7 +104,7 @@ def matches(rule, value):
 
 LIFETIME_MS = 86_400_000
 REQUIRED = ["request_id", "ref", "why", "created_at", "expires_at"]
-OPTIONAL = ["session_id", "project_id", "repo"]
+OPTIONAL = ["session_id", "group_id", "repo"]
 SHAPE = "a request has exactly the members of the table, each its type"
 
 
@@ -137,7 +137,7 @@ def read_request(o):
         (ref_ok(o["ref"]), "a request's ref is a reference, a service or an App ID"),
         (why_ok(o["why"]), "why is 1 to 256 bytes, not blank, with no control or format character"),
         ("session_id" not in o or matches(SESSION, o["session_id"]), "a request's session_id isn't a session id"),
-        ("project_id" not in o or matches(UUID4, o["project_id"]), "a request's project_id is a lowercase UUID v4"),
+        ("group_id" not in o or matches(UUID4, o["group_id"]), "a request's group_id is a lowercase UUID v4"),
         ("repo" not in o or cred.repo_key_ok(o["repo"]), "a request's repo isn't a repo key"),
         (o["expires_at"] == o["created_at"] + LIFETIME_MS, "a request's expires_at is its created_at + 24 hours"),
     ]:
@@ -147,7 +147,7 @@ def read_request(o):
 
 # ------------------------------------------------------------ the messages
 
-ANSWERS = ["session", "repo", "project", "host", "global", "denied"]
+ANSWERS = ["session", "repo", "group", "host", "global", "denied"]
 
 
 def message(op, **fields):
@@ -347,7 +347,7 @@ MAX_STATE_BYTES = 16 * 1024
 
 
 def read_default(d):
-    if not isinstance(d, dict) or not {"service", "ref"} <= set(d) or len(d) > 3 or not set(d) <= {"service", "ref", "project_id", "session_id"}:
+    if not isinstance(d, dict) or not {"service", "ref"} <= set(d) or len(d) > 3 or not set(d) <= {"service", "ref", "group_id", "session_id"}:
         return False
     if not all(isinstance(v, str) for v in d.values()) or cred.SERVICE_RE.fullmatch(d["service"]) is None:
         return False
@@ -361,7 +361,7 @@ def read_default(d):
     # list of names says.
     if kind == "connection" and cred.ascii_lower(d["ref"].split(":", 1)[0]) != cred.ascii_lower(d["service"]):
         return False
-    return ("project_id" not in d or matches(UUID4, d["project_id"])) and ("session_id" not in d or matches(SESSION, d["session_id"]))
+    return ("group_id" not in d or matches(UUID4, d["group_id"])) and ("session_id" not in d or matches(SESSION, d["session_id"]))
 
 
 def read_state(s):
@@ -394,7 +394,7 @@ def read_state(s):
         raise Refused("by")
     if not all(read_default(d) for d in defaults):
         raise Refused("defaults")
-    order = [(cred.ascii_lower(d["service"]).encode(), (d.get("project_id") or d.get("session_id") or "").encode()) for d in defaults]
+    order = [(cred.ascii_lower(d["service"]).encode(), (d.get("group_id") or d.get("session_id") or "").encode()) for d in defaults]
     if order != sorted(set(order)):
         raise Refused("defaults")
     if len(jcs(s).encode()) > MAX_STATE_BYTES:
@@ -516,7 +516,7 @@ RE = "aaaaaaaa-0000-4000-8000-0000000000e2"
 UNLOCK = "aaaaaaaa-0000-4000-8000-0000000000e3"
 REQUEST_ID = "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3"
 OTHER_ID = "7c1e5a2b-9d3f-4a8e-b6c4-1f2e3d4c5b6a"
-PROJECT = "9b2e4c10-5a6f-4d3e-8c7b-1f0a2b3c4d5e"
+GROUP = "9b2e4c10-5a6f-4d3e-8c7b-1f0a2b3c4d5e"
 UUID_V5 = "6ba7b810-9dad-51d1-80b4-00c04fd430c8"
 SES_A, SES_B = "ses-abcdefgh2345", "ses-bcdefghi3456"
 APP_ID = "0123456789abcdef0123456789abcdef"
@@ -550,26 +550,26 @@ def request_cases(now):
         "ref": "FISH_AUDIO_DEMO_KEY",
         "why": "Run the audio test",
         "session_id": SES_A,
-        "project_id": PROJECT,
+        "group_id": GROUP,
         "repo": "github.com/agora-build/atem",
         "created_at": now - 60_000,
         "expires_at": now - 60_000 + LIFETIME_MS,
     }
     terminal = but(full, *OPTIONAL)
-    rid, ref, why, session, project, repo, expires = [
+    rid, ref, why, session, group, repo, expires = [
         "a request_id is a lowercase UUID v4",
         "a request's ref is a reference, a service or an App ID",
         "why is 1 to 256 bytes, not blank, with no control or format character",
         "a request's session_id isn't a session id",
-        "a request's project_id is a lowercase UUID v4",
+        "a request's group_id is a lowercase UUID v4",
         "a request's repo isn't a repo key",
         "a request's expires_at is its created_at + 24 hours",
     ]
     cases = [
         ("from_a_session", full, None),
         ("from_a_terminal", terminal, None),
-        ("a_session_with_no_project", but(full, "project_id", "repo"), None),
-        ("a_project_and_a_repo_with_no_session", but(full, "session_id"), None),
+        ("a_session_with_no_group", but(full, "group_id", "repo"), None),
+        ("a_group_and_a_repo_with_no_session", but(full, "session_id"), None),
         ("a_connection", but(terminal, ref="Agora:Playground"), None),
         ("a_service", but(terminal, ref="Fish Audio"), None),
         ("an_app_id", but(terminal, ref=APP_ID), None),
@@ -579,7 +579,7 @@ def request_cases(now):
         ("another_member", but(full, host_id="dev-1"), SHAPE),
         *[(f"no_{key}", but(full, key), SHAPE) for key in REQUIRED],
         ("a_null_session_id", but(full, session_id=None), SHAPE),
-        ("a_null_project_id", but(full, project_id=None), SHAPE),
+        ("a_null_group_id", but(full, group_id=None), SHAPE),
         ("a_null_repo", but(full, repo=None), SHAPE),
         ("a_ref_that_is_a_number", but(full, ref=7), SHAPE),
         ("times_as_strings", but(full, created_at="1", expires_at="86400001"), SHAPE),
@@ -597,7 +597,7 @@ def request_cases(now):
         ("a_why_with_a_bidi_override", but(full, why="Run \u202etset"), why),
         ("a_why_with_a_line_separator", but(full, why="Run\u2028the test"), why),
         ("another_session_id", but(full, session_id="ses-1"), session),
-        ("a_project_id_of_version_5", but(full, project_id=UUID_V5), project),
+        ("a_group_id_of_version_5", but(full, group_id=UUID_V5), group),
         ("a_repo_url", but(full, repo="https://github.com/agora-build/atem"), repo),
         ("a_repo_in_capitals", but(full, repo="github.com/Agora-Build/atem"), repo),
         ("a_folder", but(full, repo="local:/home/dev/atem"), repo),
@@ -608,8 +608,8 @@ def request_cases(now):
         ("a_bad_id_and_a_bad_ref", but(full, request_id="", ref=""), rid),
         ("a_bad_ref_and_a_bad_why", but(full, ref="", why=""), ref),
         ("a_bad_why_and_a_bad_session", but(full, why="", session_id=""), why),
-        ("a_bad_session_and_a_bad_project", but(full, session_id="", project_id=""), session),
-        ("a_bad_project_and_a_bad_repo", but(full, project_id="", repo=""), project),
+        ("a_bad_session_and_a_bad_group", but(full, session_id="", group_id=""), session),
+        ("a_bad_group_and_a_bad_repo", but(full, group_id="", repo=""), group),
         ("a_bad_repo_and_a_bad_expiry", but(full, repo="", expires_at=0), repo),
     ]
     return full, terminal, [judged(name, value, read_request, why_not) for name, value, why_not in cases]
@@ -641,7 +641,7 @@ def message_cases(world, full, terminal):
         ("requests_of_another_version", data(ask_requests, v=2), "not a cred_requests message"),
         ("requests_with_no_id", data(ask_requests, "id"), "not a cred_requests message"),
         ("requests_with_an_id_of_version_5", data(ask_requests, id=UUID_V5), "not a cred_requests message"),
-        ("requests_of_one_project", data(ask_requests, project_id=PROJECT), "not a cred_requests message"),
+        ("requests_of_one_group", data(ask_requests, group_id=GROUP), "not a cred_requests message"),
         ("another_answer", data(answer, answer="approved"), "not a cred_answer message"),
         ("an_answer_to_nothing", data(answer, "request_id"), "not a cred_answer message"),
         ("an_answer_to_a_request_id_of_version_5", data(answer, request_id=UUID_V5), "not a cred_answer message"),
@@ -861,10 +861,10 @@ def auto_cases(world):
 
 def state_cases(now):
     default = {"service": "Agora", "ref": "Agora:Playground"}
-    of_project, of_session = {**default, "project_id": PROJECT}, {**default, "session_id": SES_A}
+    of_group, of_session = {**default, "group_id": GROUP}, {**default, "session_id": SES_A}
     fish = {"service": "Fish Audio", "ref": "FISH_AUDIO_DEMO_KEY"}
     started = {"state": "locked", "since": now, "cause": "start", "lock": 0, "defaults": []}
-    by_hand = {**started, "cause": "manager", "by": "mgr-1", "lock": 3, "defaults": [of_project]}
+    by_hand = {**started, "cause": "manager", "by": "mgr-1", "lock": 3, "defaults": [of_group]}
     unlocked = {**started, "state": "unlocked", "cause": "grant", "by": "mgr-1"}
     session = {**unlocked, "state": "session", "sessions": [SES_A]}
     cases = [
@@ -877,7 +877,7 @@ def state_cases(now):
         ("an_unlocked_host_that_names_nobody", but(unlocked, "by"), None),
         ("a_host_open_for_two_sessions", {**session, "sessions": [SES_A, SES_B]}, None),
         ("the_highest_counter_json_carries", {**started, "lock": MAX_SAFE}, None),
-        ("a_default_of_each_scope", {**started, "defaults": [default, of_project, of_session, fish]}, None),
+        ("a_default_of_each_scope", {**started, "defaults": [default, of_group, of_session, fish]}, None),
         ("defaults_sorted_by_service_ignoring_case", {**started, "defaults": [{**default, "service": "agora"}, fish]}, None),
         ("not_an_object", "locked", "cred"),
         ("another_member", {**started, "host_id": "dev-1"}, "cred"),
@@ -898,7 +898,7 @@ def state_cases(now):
         ("no_lock", but(started, "lock"), "lock"),
         ("a_negative_lock", {**started, "lock": -1}, "lock"),
         ("no_defaults", but(started, "defaults"), "defaults"),
-        ("a_default_for_a_project_and_a_session", {**started, "defaults": [{**of_project, "session_id": SES_A}]}, "defaults"),
+        ("a_default_for_a_group_and_a_session", {**started, "defaults": [{**of_group, "session_id": SES_A}]}, "defaults"),
         ("a_default_with_no_ref", {**started, "defaults": [but(default, "ref")]}, "defaults"),
         ("a_default_with_another_member", {**started, "defaults": [{**default, "repo": "github.com/agora-build/atem"}]}, "defaults"),
         ("a_default_that_is_the_list_of_names", {**started, "defaults": [{**default, "ref": "atem.names"}]}, "defaults"),
@@ -907,7 +907,7 @@ def state_cases(now):
         ("two_defaults_for_a_service_in_another_case", {**started, "defaults": [default, {"service": "agora", "ref": "agora:Live"}]}, "defaults"),
         ("a_default_whose_ref_is_of_another_service", {**started, "defaults": [{**default, "ref": "Cloudflare:Production"}]}, "defaults"),
         ("defaults_out_of_order_by_service", {**started, "defaults": [fish, default]}, "defaults"),
-        ("defaults_out_of_order_by_id", {**started, "defaults": [of_session, of_project]}, "defaults"),
+        ("defaults_out_of_order_by_id", {**started, "defaults": [of_session, of_group]}, "defaults"),
     ]
     return [judged(name, value, read_state, why_not) for name, value, why_not in cases]
 

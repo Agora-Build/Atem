@@ -13,7 +13,7 @@ use atem_client_ffi::items::{
     ItemResult, ItemStatus, activity_changed_read, activity_entry_read, item_address_format,
     item_address_parse, item_finished, item_read, item_reason_read, item_replaces,
     item_request_available, item_request_check, item_result_answers, item_result_read,
-    item_status_info, item_status_read, item_target_project, item_target_session,
+    item_status_info, item_status_read, item_target_group, item_target_session,
 };
 use serde_json::{Value, json};
 
@@ -142,8 +142,8 @@ fn entry_json(entry: &ActivityEntry) -> Value {
         "changed_at": entry.changed_at,
         "from": {"sender": entry.from.sender},
     });
-    if let Some(project) = &entry.project_id {
-        out["project_id"] = json!(project);
+    if let Some(group) = &entry.group_id {
+        out["group_id"] = json!(group);
     }
     if let Some(session) = &entry.from.session {
         out["from"]["session"] = json!(session);
@@ -291,15 +291,15 @@ fn every_address_reads_as_the_vectors_say() {
             continue;
         }
         let parts = (
-            text(&case["project"]),
+            text(&case["group"]),
             optional(&case["host"]),
             optional(&case["repo"]),
             optional(&case["session"]),
         );
         assert_eq!(
             address,
-            ItemAddress::Project {
-                project: parts.0.clone(),
+            ItemAddress::Group {
+                group: parts.0.clone(),
                 host: parts.1.clone(),
                 repo: parts.2.clone(),
                 session: parts.3.clone(),
@@ -326,12 +326,12 @@ fn every_address_reads_as_the_vectors_say() {
             case["text"]
         );
     }
-    // A repo or session part needs the host part; the word is no project;
+    // A repo or session part needs the host part; the word is no group;
     // no repo part that would read back as another address.
-    for (project, host, repo, session, why) in [
+    for (group, host, repo, session, why) in [
         ("atem", None, Some("atem"), None, "host"),
         ("atem", None, None, Some("ses-aaaaaaaaaaaa"), "host"),
-        ("astation", None, None, None, "project"),
+        ("astation", None, None, None, "group"),
         ("atem", Some("Genie"), Some("a//b"), None, "repo"),
         ("atem", Some("Genie"), Some("my repo"), None, "repo"),
         (
@@ -345,13 +345,13 @@ fn every_address_reads_as_the_vectors_say() {
     ] {
         assert_eq!(
             refusal(item_address_format(
-                project.into(),
+                group.into(),
                 host.map(str::to_owned),
                 repo.map(str::to_owned),
                 session.map(str::to_owned),
             )),
             ("malformed".into(), why.into()),
-            "{project} {host:?} {repo:?} {session:?}"
+            "{group} {host:?} {repo:?} {session:?}"
         );
     }
 }
@@ -367,7 +367,7 @@ fn build_target(target: &Value) -> Option<Result<String, AtemError>> {
         "host_trust_gen",
         "session_id",
         "process_gen",
-        "project_id",
+        "group_id",
         "repo",
         "session",
     ];
@@ -378,7 +378,7 @@ fn build_target(target: &Value) -> Option<Result<String, AtemError>> {
     let account = string("account_id")??;
     let device = string("atem_device_id")??;
     let generation = members.get("host_trust_gen")?.as_u64()?;
-    let aimed = ["session_id", "process_gen", "project_id", "repo", "session"]
+    let aimed = ["session_id", "process_gen", "group_id", "repo", "session"]
         .iter()
         .filter(|name| members.contains_key(**name))
         .count();
@@ -397,7 +397,7 @@ fn build_target(target: &Value) -> Option<Result<String, AtemError>> {
     if members.contains_key("session_id") || members.contains_key("process_gen") {
         return None;
     }
-    let project = string("project_id")??;
+    let group = string("group_id")??;
     let repo = match string("repo") {
         Some(repo) => Some(repo?),
         None => None,
@@ -406,8 +406,8 @@ fn build_target(target: &Value) -> Option<Result<String, AtemError>> {
         Some(session) => Some(session?),
         None => None,
     };
-    Some(item_target_project(
-        account, device, generation, project, repo, session,
+    Some(item_target_group(
+        account, device, generation, group, repo, session,
     ))
 }
 
@@ -443,7 +443,7 @@ fn every_target_is_built_as_the_vectors_say() {
             "an empty account_id",
             "a session_id that is no session id",
             "a process_gen that is no UUID v4",
-            "a project_id that is no UUID v4",
+            "a group_id that is no UUID v4",
             "an empty repo",
             "a repo over 256 bytes",
             "a session that is no session id",

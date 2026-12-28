@@ -153,10 +153,10 @@ impl Sender {
             .is_some_and(|a| a.client_kind == atem_client::principal::ClientKind::Browser)
     }
     /// Whether its scope covers `session` on `host`, a session of
-    /// `project` (designs/projects.md §4, §7).
-    fn in_scope(&self, host: &str, session: &str, project: Option<&str>) -> bool {
+    /// `group` (designs/groups.md §4, §7).
+    fn in_scope(&self, host: &str, session: &str, group: Option<&str>) -> bool {
         self.remote()
-            .is_none_or(|a| a.session_in_scope(host, session, project))
+            .is_none_or(|a| a.session_in_scope(host, session, group))
     }
 }
 
@@ -167,12 +167,12 @@ pub struct RemoteLaunch {
     /// Where it runs (designs/agent-workspaces.md §5): checked again by its
     /// guard and by its worker at the spawn boundary.
     pub workspace: ResolvedWorkspace,
-    /// The project it names (`host_launch`'s `project_id`), kept with its
+    /// The group it names (`host_launch`'s `group_id`), kept with its
     /// session.
     pub named: Option<String>,
     /// Where a `credentials` launch's credential is looked up from, or why
     /// that couldn't be told.
-    pub place: Result<crate::runtime::session_project::Place, String>,
+    pub place: Result<crate::runtime::session_group::Place, String>,
     pub session_id: String,
     pub process_gen: String,
     pub guard: super::super::adopt::SpawnGuard,
@@ -220,7 +220,7 @@ pub(super) struct LaunchOrder {
     /// Its sign-in mode and model (designs/agent-auth.md §2), as approved.
     auth: crate::runtime::agent_auth::AuthMode,
     model: Option<String>,
-    /// The project it names (`project_id`).
+    /// The group it names (`group_id`).
     named: Option<String>,
 }
 
@@ -238,7 +238,7 @@ impl LaunchOrder {
             digest: self.digest.clone(),
             status: self.status.clone(),
             workspace,
-            project_id: self.named.clone(),
+            group_id: self.named.clone(),
             report: LaunchAuth::pending(self.auth, self.model.clone()),
         }
     }
@@ -308,7 +308,7 @@ pub(super) struct State {
     /// ([`STORE_RETRY`]). None once it opened.
     store_retry: Option<(String, Instant)>,
     /// What the directories launches and lists name contain (their
-    /// project, the clones on their way down, their Git work), read off the
+    /// repo, the clones on their way down, their Git work), read off the
     /// pass (ruling R7).
     facts: std::sync::Mutex<crate::runtime::workspace_launch::DirFactsCache>,
     /// The directories `workspace_browse` read off the pass.
@@ -671,10 +671,10 @@ impl HostBridge {
     /// Launch `order`, its record reserved, handed to the launcher in its
     /// workspace `ws` (its permit `permit`; `delegated`, its record, guard
     /// and check at the spawn boundary: [`HostBridge::delegated_launch`]):
-    /// a scoped caller's keeps its workspace's project hashed (its check at
+    /// a scoped caller's keeps its workspace's repo hashed (its check at
     /// the spawn boundary compares it); every other launch gets the guard
     /// that checks, at the spawn, the profile as approved and its workspace
-    /// still the same directory at the same place, of the same project and
+    /// still the same directory at the same place, of the same repo and
     /// agent configuration decision.
     fn hand_launch(
         &mut self,
@@ -712,7 +712,7 @@ impl HostBridge {
             named: order.named.clone(),
             place: self.place_in(
                 &order.status.session_id,
-                ws.project.as_deref(),
+                ws.repo.as_deref(),
                 order.named.as_deref(),
             ),
             session_id: order.status.session_id.clone(),
@@ -1096,7 +1096,7 @@ impl HostBridge {
     }
 
     /// A new task of `a`, admitted as `admission`, before its checks:
-    /// Delivered, its project its session's workspace's (fixed at launch;
+    /// Delivered, its repo its session's workspace's (fixed at launch;
     /// `""`: none, or not read yet, and then the task isn't admitted). `work_enqueue`'s, a native's mailbox task's, a
     /// rollback task's (`work_interrupt` with `rollback`) and a delivery's.
     fn new_work_record(
@@ -1194,8 +1194,8 @@ impl HostBridge {
 
     /// Whether `authority` may see `profile` (with `launch`, launch it):
     /// the `launch` op, and a scope covering this
-    /// host (a `sessions` scope covers no profile, nor an empty `projects`
-    /// one). A profile names no project: a `projects` scope bounds the
+    /// host (a `sessions` scope covers no profile, nor an empty `groups`
+    /// one). A profile names no group: a `groups` scope bounds the
     /// workspaces a launch may use (`resolve_workspace`), not the profiles.
     fn profile_allowed(&self, profile: &Profile, authority: &Sender, launch: bool) -> bool {
         let host = &self.host.context().atem_device_id;
@@ -1205,7 +1205,7 @@ impl HostBridge {
                 .and_then(|a| a.scope.as_ref())
                 .is_none_or(|scope| {
                     scope.sessions.is_none()
-                        && scope.projects.as_ref().is_none_or(|p| !p.is_empty())
+                        && scope.groups.as_ref().is_none_or(|p| !p.is_empty())
                         && scope
                             .hosts
                             .as_ref()
@@ -1215,7 +1215,7 @@ impl HostBridge {
 
     /// Whether `a` may send `record`'s new task to its target: a session on
     /// this host at the target's process generation, its launch record read
-    /// (so the task records its project), or an address on this host; and
+    /// (so the task records its group), or an address on this host; and
     /// `a`'s right to send it there ([`HostBridge::task_in_scope`]).
     fn work_allowed(
         &self,
@@ -1237,32 +1237,31 @@ impl HostBridge {
     fn task_in_scope(&self, record: &WorkRecord, a: &Sender) -> bool {
         let host = self.work_host();
         let task = StartTask::of(record);
-        let (session, project) = task.reaches(&self.projects());
+        let (session, group) = task.reaches(&self.groups());
         record.task.target.host() == &host
-            && a.remote().is_some_and(|a| {
-                may_send_task(a, &host.atem_device_id, session, project.as_deref())
-            })
+            && a.remote()
+                .is_some_and(|a| may_send_task(a, &host.atem_device_id, session, group.as_deref()))
     }
 
-    /// The launch project a task to `sid` is recorded with: its session's
+    /// The launch repo a task to `sid` is recorded with: its session's
     /// (`""` when it has none, ruling R10, or isn't known).
-    fn session_task_project(&self, sid: &str) -> String {
+    fn session_task_repo(&self, sid: &str) -> String {
         self.repos.key_of(sid).unwrap_or_default().to_string()
     }
 
-    /// Whether `project`, a task's recorded launch project, is still its
+    /// Whether `repo`, a task's recorded launch repo, is still its
     /// session's `sid`: the same key, or `""` for a session recorded with
-    /// none; false while the session's project isn't known.
-    fn session_project_is(&self, sid: &str, project: &str) -> bool {
+    /// none; false while the session's repo isn't known.
+    fn session_repo_is(&self, sid: &str, repo: &str) -> bool {
         self.repos
             .repo_of(sid)
-            .is_some_and(|key| key.unwrap_or_default() == project)
+            .is_some_and(|key| key.unwrap_or_default() == repo)
     }
 
     /// Whether `a`'s scope covers the live session `session_id` on
-    /// `host_id`: the host, the session and the project it belongs to.
+    /// `host_id`: the host, the session and the group it belongs to.
     fn authority_session(&self, a: &Sender, host_id: &str, session_id: &str) -> bool {
-        a.in_scope(host_id, session_id, self.project_of(session_id).as_deref())
+        a.in_scope(host_id, session_id, self.group_of(session_id).as_deref())
     }
 
     /// The `Tasks:` line's data (`atem status`): the tasks that wait for a
@@ -1794,7 +1793,7 @@ impl HostBridge {
                 workspace,
                 auth,
                 model,
-                project_id,
+                group_id,
                 ..
             } => {
                 let p = self
@@ -1852,7 +1851,7 @@ impl HostBridge {
                     },
                     auth: mode,
                     model: launch_model,
-                    named: project_id.clone(),
+                    named: group_id.clone(),
                 };
                 // A workspace to create: its launch reserved now, handed to
                 // the launcher once the workspace is ready
@@ -1861,11 +1860,11 @@ impl HostBridge {
                     return self.launch_create(order, create);
                 }
                 // Where it runs (designs/agent-workspaces.md §4, §5):
-                // checked on disk, its project (read off the pass) in the
+                // checked on disk, its group (read off the pass) in the
                 // caller's scope. An existing directory's record may be
                 // written here, before the launch is reserved or refused:
                 // bookkeeping only.
-                let ws = self.resolve_workspace(&a, workspace, project_id.as_deref())?;
+                let ws = self.resolve_workspace(&a, workspace, group_id.as_deref())?;
                 // Codex in a clone whose repo's configuration is off (owner
                 // decision 2026-12-12): refused.
                 if crate::runtime::workspace_launch::codex_refused(&p.provider, ws.no_repo_config) {
@@ -1878,14 +1877,8 @@ impl HostBridge {
                 // Checked at the spawn boundary (design I.4.3, "Launches");
                 // `busy` for a service whose control state can't be checked
                 // (ruling T32b), before the launch is stored.
-                let delegated = self.delegated_launch(
-                    &a,
-                    &p,
-                    &ws,
-                    project_id.as_deref(),
-                    *expires_at,
-                    &permit,
-                )?;
+                let delegated =
+                    self.delegated_launch(&a, &p, &ws, group_id.as_deref(), *expires_at, &permit)?;
                 store
                     .reserve_launch(&order.record(Some(ws.launched())))
                     .map_err(crate::runtime::store_busy::store_busy("launched"))?;
@@ -2006,12 +1999,12 @@ impl HostBridge {
                 task_id, rollback, ..
             }) => self.work_interrupt(&a, req.host(), task_id, rollback.as_ref(), wall, cx),
             Request::Item(items::Request::ActivityList {
-                project_id, after, ..
-            }) => self.activity_list(attachment, &a, project_id.as_deref(), *after),
+                group_id, after, ..
+            }) => self.activity_list(attachment, &a, group_id.as_deref(), *after),
             // Agent workspaces (designs/agent-workspaces.md §4, `host.workspaces`):
             // reads under the `launch` op, nothing reserved or granted.
-            Request::WorkspaceList { root, project, .. } => {
-                self.workspace_list(&a, root.as_deref(), project.as_deref(), cx.sessions)
+            Request::WorkspaceList { root, repo, .. } => {
+                self.workspace_list(&a, root.as_deref(), repo.as_deref(), cx.sessions)
             }
             Request::WorkspaceBrowse { root, path, .. } => {
                 self.workspace_browse(&a, root, path, cx.sessions)
@@ -2698,11 +2691,11 @@ fn turn_interrupted(receipt: &wire::Receipt) -> bool {
         && receipt.detail.as_deref() == Some("interrupted")
 }
 
-/// Whether `a` is a remote sender scoped to `projects`.
-fn projects_scoped(a: &Sender) -> bool {
+/// Whether `a` is a remote sender scoped to `groups`.
+fn groups_scoped(a: &Sender) -> bool {
     a.remote()
         .and_then(|a| a.scope.as_ref())
-        .is_some_and(|scope| scope.projects.is_some())
+        .is_some_and(|scope| scope.groups.is_some())
 }
 
 /// Where `schedule_work` looks at a row among the active ones (a stable
@@ -2818,7 +2811,7 @@ mod local_tests {
         sid: SessionId,
         fake: PathBuf,
         /// The rig's root, its one workspace root (canonical): its session
-        /// runs in `<root>/project`.
+        /// runs in `<root>/repo`.
         root: PathBuf,
     }
 
@@ -2841,7 +2834,7 @@ mod local_tests {
         let workspace =
             crate::runtime::workspace_launch::workspace_in(config, &root.join("runtime"), cwd);
         SpawnRequest {
-            project_id: None,
+            group_id: None,
             model: None,
             models: Vec::new(),
             session_id,
@@ -2869,8 +2862,8 @@ mod local_tests {
         for device in ["dev-phone", "other", "tablet"] {
             log.add_native(device, &["control", "view"]);
         }
-        let document = project_document();
-        log.set_project_repos(PROJECT, &["host"], true, Some(document.repos_hash()));
+        let document = group_document();
+        log.set_group_repos(GROUP, &["host"], true, Some(document.repos_hash()));
         let expires_at = host_now().wall_ms + 24 * 3_600_000;
         for service in RIG_SERVICES {
             log.add_service(service, &["host"], None, &["launch", "view"], expires_at);
@@ -2878,28 +2871,28 @@ mod local_tests {
         log
     }
 
-    /// The project on [`rig_log`], of one repo; the rig's sessions belong to
+    /// The group on [`rig_log`], of one repo; the rig's sessions belong to
     /// none until `joins` puts them in it.
-    const PROJECT: &str = "build";
-    const PROJECT_REPO: &str = "github.com/agora-build/build";
+    const GROUP: &str = "build";
+    const GROUP_REPO: &str = "github.com/agora-build/build";
 
-    /// The project's document, the same at every call: each one built has a
+    /// The group's document, the same at every call: each one built has a
     /// salt of its own.
-    fn project_document() -> atem_client::project_repos::ReposDocument {
-        static DOCUMENT: std::sync::LazyLock<atem_client::project_repos::ReposDocument> =
+    fn group_document() -> atem_client::group_repos::ReposDocument {
+        static DOCUMENT: std::sync::LazyLock<atem_client::group_repos::ReposDocument> =
             std::sync::LazyLock::new(|| {
-                let id = crate::session_protocol::membership::r9log::project_id(PROJECT);
-                atem_client::project_repos::ReposDocument::build(&id, &[PROJECT_REPO]).unwrap()
+                let id = crate::session_protocol::membership::r9log::group_id(GROUP);
+                atem_client::group_repos::ReposDocument::build(&id, &[GROUP_REPO]).unwrap()
             });
         DOCUMENT.clone()
     }
 
     /// `document` kept under the rig's `root` as one its host accepted.
-    fn keep_document(root: &Path, document: &atem_client::project_repos::ReposDocument) {
+    fn keep_document(root: &Path, document: &atem_client::group_repos::ReposDocument) {
         use std::os::unix::fs::PermissionsExt;
         let dir = root
             .join("runtime")
-            .join(crate::runtime::project_documents::DIR);
+            .join(crate::runtime::group_documents::DIR);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(document.repos_hash().to_hex());
         std::fs::write(&path, document.bytes()).unwrap();
@@ -2926,14 +2919,14 @@ mod local_tests {
     }
 
     impl LocalRig {
-        /// The rig's project directory (where its session runs) as a
+        /// The rig's repo directory (where its session runs) as a
         /// `host_launch` workspace: `{root, path}`, the rig's root and
-        /// `project`.
+        /// `repo`.
         fn workspace(&self) -> atem_client::session::workspace::WorkspaceSpec {
             atem_client::session::workspace::WorkspaceSpec::Path(
                 atem_client::session::workspace::RootPath {
                     root: self.root.to_str().unwrap().into(),
-                    path: "project".into(),
+                    path: "repo".into(),
                 },
             )
         }
@@ -3065,8 +3058,8 @@ mod local_tests {
             let app = App::new();
             let mut bridge =
                 HostBridge::open(&root.join("runtime/journal"), None, Clock::default()).unwrap();
-            keep_document(root, &project_document());
-            let cwd = root.join("project");
+            keep_document(root, &group_document());
+            let cwd = root.join("repo");
             std::fs::create_dir_all(&cwd).unwrap();
             let fake = root.join("fake");
             std::fs::create_dir_all(&fake).unwrap();
@@ -3187,14 +3180,14 @@ provider = "claude"
         }
 
         /// Session `sid`, once its launch record is read, as one in a
-        /// checkout of [`PROJECT`]'s repo.
+        /// checkout of [`GROUP`]'s repo.
         async fn joins(&mut self, sid: &SessionId) {
             let id = sid.as_str();
             self.until(|r| {
-                r.bridge.per.contains_key(id) && !r.bridge.project_unread.contains_key(id)
+                r.bridge.per.contains_key(id) && !r.bridge.group_unread.contains_key(id)
             })
             .await;
-            let repo = Some(PROJECT_REPO.to_string());
+            let repo = Some(GROUP_REPO.to_string());
             self.bridge.repos.session(id, repo, None);
         }
 
@@ -3509,13 +3502,13 @@ provider = "claude"
     fn document_station(
         rig: &mut LocalRig,
         root: &Path,
-    ) -> Arc<crate::runtime::project_documents::tests::Copies> {
-        use crate::runtime::project_documents::{ProjectDocuments, tests};
+    ) -> Arc<crate::runtime::group_documents::tests::Copies> {
+        use crate::runtime::group_documents::{GroupDocuments, tests};
         let station = Arc::new(tests::Copies::default());
         let agent = tests::Agent::default();
         agent.0.store(true, Ordering::SeqCst);
         let state = root.join("runtime");
-        rig.bridge.documents = ProjectDocuments::new(&state, station.clone(), Arc::new(agent));
+        rig.bridge.documents = GroupDocuments::new(&state, station.clone(), Arc::new(agent));
         station
     }
 
@@ -3569,7 +3562,7 @@ provider = "claude"
     fn grants_are_written_on_change_only_and_a_gone_sender_keeps_its_task() {
         local_test(async |root| {
             let mut rig = LocalRig::new(root).await;
-            let sender = start_session(&mut rig, &root.join("project")).await;
+            let sender = start_session(&mut rig, &root.join("repo")).await;
             let mut origin = origin_of(&rig);
             origin.target.session_id = sender.to_string();
             origin.target.process_gen = rig.sessions[&sender].process_gen.clone();
@@ -3820,7 +3813,7 @@ provider = "claude"
         local_test(async |root| {
             let mut rig = LocalRig::new(root).await;
             // The agent the task goes to.
-            let other = start_session(&mut rig, &root.join("project")).await;
+            let other = start_session(&mut rig, &root.join("repo")).await;
             rig.until(|r| {
                 r.sessions[&other].chat_v1
                     && r.sessions[&other].chat.status().state == ChatState::Ready
@@ -4084,7 +4077,7 @@ provider = "claude"
             task_id: uuid::Uuid::new_v4().to_string(),
             workflow_id: uuid::Uuid::new_v4().to_string(),
             to: crate::runtime::collab::To::Agents {
-                project_id: crate::session_protocol::membership::r9log::project_id(PROJECT),
+                group_id: crate::session_protocol::membership::r9log::group_id(GROUP),
                 repo: None,
                 session: None,
             },
@@ -4626,11 +4619,11 @@ provider = "claude"
         local_test(async |root| {
             let mut rig = LocalRig::new(root).await;
             for (to, why) in [
-                ("bui ld", "invalid address bui ld: project"),
+                ("bui ld", "invalid address bui ld: group"),
                 ("astation", "a task goes to an agent, not to astation"),
                 (
                     "nowhere",
-                    "no project nowhere of this host; its projects: build",
+                    "no group nowhere of this host; its groups: build",
                 ),
             ] {
                 assert_eq!(send(&mut rig, send_request(to)), Err(why.into()));
@@ -4773,7 +4766,7 @@ provider = "claude"
     }
 
     /// Another Claude session in `cwd`, added to the rig's sessions as the
-    /// launcher would, its launch project not read yet.
+    /// launcher would, its launch repo not read yet.
     async fn start_session(rig: &mut LocalRig, cwd: &Path) -> SessionId {
         start_agent(rig, cwd, &fake_agent(), "fake-added").await
     }
@@ -4816,16 +4809,16 @@ provider = "claude"
     }
 
     /// A session the runtime adds (`Server::insert_session` calls
-    /// `session_added`) has its launch's repo and project at once, not at
+    /// `session_added`) has its launch's repo and group at once, not at
     /// the next pass: a task handled in between finds it.
     #[test]
     fn a_session_added_since_the_last_pass_has_its_repo_at_once() {
         local_test(async |root| {
             let mut rig = LocalRig::new(root).await;
-            let sid = start_session(&mut rig, &root.join("project")).await;
+            let sid = start_session(&mut rig, &root.join("repo")).await;
             assert_eq!(rig.bridge.repos.key_of(sid.as_str()), None);
             rig.bridge.session_added(&sid);
-            assert_eq!(rig.bridge.repos.key_of(sid.as_str()), Some("local:project"));
+            assert_eq!(rig.bridge.repos.key_of(sid.as_str()), Some("local:repo"));
             rig.bridge.session_removed(&sid, None);
             assert!(rig.bridge.repos.key_of(sid.as_str()).is_none());
         });
@@ -4859,8 +4852,8 @@ provider = "claude"
             rig.bridge.work.cleanup = Instant::now();
             idle(&mut rig, 300).await;
             // A second session, so a send has an agent to reach: one before
-            // it belongs to the project, one after.
-            let cwd = root.join("project");
+            // it belongs to the group, one after.
+            let cwd = root.join("repo");
             let other = start_session(&mut rig, &cwd).await;
             send(&mut rig, send_request("build/host")).unwrap();
             idle(&mut rig, 300).await;

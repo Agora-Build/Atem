@@ -1147,7 +1147,7 @@ MIGRATION_LABEL = "atem-migration-complete-v2"
 MIGRATION_PROOF = b"atem-migration-proof-v1"
 # The stores a report covers, as bits (memory 1, skills with their history 2,
 # vault with its history 4): fixed. The rows it says are left (memory rows and
-# skill versions under a project the host can't name) are the report's own
+# skill versions under a group the host can't name) are the report's own
 # `remaining`, 0 to 2^53-1, bound by the proof and taken as given.
 MIGRATION_STORES = 1 | 2 | 4
 MAX_REMAINING = 2 ** 53 - 1

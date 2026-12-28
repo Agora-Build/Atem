@@ -1,6 +1,6 @@
 //! The host route proof (§R9.7b) beyond the shared vectors: a fresh
 //! challenge round trip, the challenge's own refusals, a frozen verifier,
-//! the builder's bounds, and a removed host's proof (`designs/projects.md`
+//! the builder's bounds, and a removed host's proof (`designs/groups.md`
 //! §10) checked in the route proof's own order. Every proof refusal has a
 //! vector (`r9-vectors-host-route`, run by `vectors.rs`).
 mod support;
@@ -165,7 +165,7 @@ fn a_frozen_verifier_restores_no_route() {
     );
 }
 
-/// A removed host's proof (`designs/projects.md` §10): the route proof's
+/// A removed host's proof (`designs/groups.md` §10): the route proof's
 /// checks in its order with its codes, the host's standing apart. Each
 /// proof here has two faults that sit side by side in the order, and gets
 /// the earlier one's code; where the host's standing isn't one of the two,

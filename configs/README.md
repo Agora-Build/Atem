@@ -33,7 +33,7 @@ JSON files referenced by the profile; the samples contain variable names
 and placeholders, never credentials.
 
 Agents send each other tasks with no configuration: both hosts are in one
-project whose messaging is on. From inside an Atem-launched agent:
+group whose messaging is on. From inside an Atem-launched agent:
 
 ```bash
 atem message directory

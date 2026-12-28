@@ -1,8 +1,8 @@
-//! The device list's effects on tasks, in the bridge (`designs/projects.md`
+//! The device list's effects on tasks, in the bridge (`designs/groups.md`
 //! section 6): each pass, the entries of the committed device list after
 //! host-work's applied `seq` stop the tasks of the senders they end
 //! ([`host_senders::list_effects`]), and cancel what this host sent to a
-//! host it may no longer send to under the item's project
+//! host it may no longer send to under the item's group
 //! (designs/messages-and-tasks.md §10), in one transaction with the new
 //! applied `seq`; what they ask after the commit (the start check told, the
 //! interrupt intents carried out) goes with the control records' followups
@@ -11,7 +11,7 @@
 //! before anything is dispatched and ahead of the recovery's interrupt-intent
 //! step (design I.6.2). The applied `seq` goes into the start view once
 //! written or read: until it reaches the committed head, a host sender's task
-//! doesn't start (`StartView::host_effects_at`), since a project entry is
+//! doesn't start (`StartView::host_effects_at`), since a group entry is
 //! judged on the list as of that entry, and the head alone may cover a task an
 //! entry before it stopped (the owner's decision, 2026-11-22).
 //!
@@ -36,7 +36,7 @@ impl HostBridge {
             return;
         };
         // The entries before a held unknown action are committed
-        // (`designs/projects.md` section 8): their effects apply.
+        // (`designs/groups.md` section 8): their effects apply.
         let committed = ListState {
             needs_update: false,
             ..list.clone()
@@ -69,13 +69,13 @@ impl HostBridge {
                 store,
                 &tx,
                 &list.membership,
-                &self.start_view().projects(),
+                &self.start_view().groups(),
                 after,
             )?;
             for (sent, host) in crate::runtime::collab::unfinished(&tx)? {
-                let project = sent.project_id().and_then(|id| list.membership.project(id));
+                let group = sent.group_id().and_then(|id| list.membership.group(id));
                 let me = &identity.atem_device_id;
-                if let Some(reason) = Reason::of_project(project, me, &host)
+                if let Some(reason) = Reason::of_group(group, me, &host)
                     && crate::runtime::collab::cancelled(&tx, &sent.task_id, &host, &reason)?
                 {
                     remote_send::settle(&tx, &sent.task_id, &host, true)?;

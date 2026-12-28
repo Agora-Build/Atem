@@ -174,7 +174,7 @@ impl Runtime {
             ]),
             rows: 24,
             cols: 80,
-            project: None,
+            group: None,
         }
     }
 }
@@ -1302,7 +1302,7 @@ fn a_record_without_its_worker_is_listed_interrupted_and_stop_removes_it() {
         let pid = child.id();
         child.wait().unwrap();
         let record = super::worker_protocol::WorkerRecord {
-            project_id: None,
+            group_id: None,
             model: None,
             models: Vec::new(),
             sign_in: false,
@@ -1317,7 +1317,7 @@ fn a_record_without_its_worker_is_listed_interrupted_and_stop_removes_it() {
             agent_pid: None,
             agent_start_time: None,
             exited: None,
-            project_key: None,
+            repo_key: None,
             workspace_id: None,
             credentials: false,
             profile_id: None,
@@ -1440,7 +1440,7 @@ impl FakeWorker {
         let pid = std::process::id();
         let start_time = super::adopt::process_start_time(pid).unwrap();
         let record = WorkerRecord {
-            project_id: None,
+            group_id: None,
             model: None,
             models: Vec::new(),
             sign_in: false,
@@ -1455,7 +1455,7 @@ impl FakeWorker {
             agent_pid: None,
             agent_start_time: None,
             exited: None,
-            project_key: None,
+            repo_key: None,
             workspace_id: None,
             credentials: false,
             profile_id: None,
@@ -2240,7 +2240,7 @@ fn agent_commands_connect_only_to_the_running_runtime() {
 fn a_session_is_never_told_without_the_runtimes_answer() {
     use super::client::{Locator, RESTARTING};
     use crate::creds::place::{UNTOLD, of_session};
-    use crate::runtime::session_project::Caller;
+    use crate::runtime::session_group::Caller;
     local(async {
         let dir = short_dir();
         let locator = Locator::in_dir(dir.path());

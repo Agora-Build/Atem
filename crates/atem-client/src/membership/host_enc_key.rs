@@ -40,7 +40,7 @@
 //!
 //! The key's id is R9.9's `enc_kid` ([`crate::keys::enc_kid`]). Atem never
 //! signs these entries: a native manager does, at a host's pairing or with
-//! a project's batch (designs/projects.md §2, §9).
+//! a group's batch (designs/groups.md §2, §9).
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::domain::{SignLabel, SigningInput};

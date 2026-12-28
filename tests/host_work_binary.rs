@@ -3325,7 +3325,7 @@ fn launch_through_a_change(
     });
     let started = rig.sandbox.records().len();
     let rid = uuid();
-    // Once its workspace's project is read (`busy` until then, nothing
+    // Once its workspace's repo is read (`busy` until then, nothing
     // stored).
     within("the launch in scope", || {
         let reply = dev.launch(r, &rid, &rig.sandbox.home);
@@ -3389,30 +3389,30 @@ fn a_remote_launch_starts_through_a_file_that_isnt_toml_but_not_a_skipped_profil
     launches_through_changed_files(rig, &good, "svc-work");
 }
 
-/// The same of a service scoped to a project (designs/projects.md §7),
-/// launching in a checkout of one of the project's repos.
+/// The same of a service scoped to a group (designs/groups.md §7),
+/// launching in a checkout of one of the group's repos.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
     ignore = "needs the debug ATEM_TEST_PTY_FAULTS hook"
 )]
 fn a_scoped_launch_starts_through_a_file_that_isnt_toml_but_not_a_skipped_profile() {
-    let id = r9log::project_id("web");
+    let id = r9log::group_id("web");
     let repo = "github.com/agora-build/site";
-    let document = atem_client::project_repos::ReposDocument::build(&id, &[repo]).unwrap();
+    let document = atem_client::group_repos::ReposDocument::build(&id, &[repo]).unwrap();
     let (rig, good) = hooked_rig(|log| {
-        log.set_project_repos("web", &[HOST], false, Some(document.repos_hash()));
+        log.set_group_repos("web", &[HOST], false, Some(document.repos_hash()));
         log.enroll_service(
             "svc-web",
             &ServiceScope::new([HOST])
                 .ops(["launch", "view"])
-                .projects(Some([id])),
+                .groups(Some([id])),
             r9log::host_now().wall_ms + 3_600_000,
         );
     });
-    let checked_out = support::project_repos::checkout(&rig.sandbox.home, "site");
+    let checked_out = support::group_repos::checkout(&rig.sandbox.home, "site");
     assert_eq!(checked_out, repo);
-    support::project_repos::keep(&rig.sandbox.config(), &document);
+    support::group_repos::keep(&rig.sandbox.config(), &document);
     launches_through_changed_files(rig, &good, "svc-web");
 }
 
@@ -3501,7 +3501,7 @@ fn a_task_goes_to_a_session_by_control_or_a_services_scope() {
 }
 
 /// `ask()` again while its answer is `busy` with `detail` (what the
-/// runtime reads off its pass first: a directory's project, a directory's
+/// runtime reads off its pass first: a directory's repo, a directory's
 /// subdirectories): the first other answer.
 fn read_answer(detail: &str, mut ask: impl FnMut() -> Value) -> Value {
     let deadline = Instant::now() + WAIT;
@@ -3520,7 +3520,7 @@ fn read_answer(detail: &str, mut ask: impl FnMut() -> Value) -> Value {
 /// `control` browses a root (the directory read off the runtime's pass,
 /// `busy` first), launches its profile in a subdirectory with `{root,
 /// path}`, finds that workspace with its session in `workspace_list` (each
-/// directory's project read off the pass too) and marked in a browse
+/// directory's repo read off the pass too) and marked in a browse
 /// again; a native with `view` only is `forbidden`.
 #[test]
 fn a_native_browses_launches_into_a_workspace_and_finds_its_session() {
@@ -3568,7 +3568,7 @@ fn a_native_browses_launches_into_a_workspace_and_finds_its_session() {
     let list = json!({"op":"workspace_list","host":host()});
     let deadline = Instant::now() + WAIT;
     let workspace = loop {
-        let reply = read_answer("reading the workspaces' projects", || {
+        let reply = read_answer("reading the workspaces' repos", || {
             owner.request(&mut r, list.clone())
         });
         let listed = reply["result"]["workspaces"]
@@ -3587,22 +3587,18 @@ fn a_native_browses_launches_into_a_workspace_and_finds_its_session() {
     };
     assert_eq!(workspace["root"], root.as_str());
     assert_eq!(
-        (
-            &workspace["kind"],
-            &workspace["state"],
-            &workspace["project"]
-        ),
+        (&workspace["kind"], &workspace["state"], &workspace["repo"]),
         (&json!("existing"), &json!("ready"), &json!("local:home"))
     );
     assert_eq!(
         (&workspace["dirty"], &workspace["unpushed"]),
         (&json!(false), &json!(false))
     );
-    // Filtered by its root and its project, together.
-    let filtered = read_answer("reading the workspaces' projects", || {
+    // Filtered by its root and its repo, together.
+    let filtered = read_answer("reading the workspaces' repos", || {
         owner.request(
             &mut r,
-            json!({"op":"workspace_list","host":host(),"root":root,"project":"local:home"}),
+            json!({"op":"workspace_list","host":host(),"root":root,"repo":"local:home"}),
         )
     });
     assert_eq!(
@@ -3623,12 +3619,12 @@ fn a_native_browses_launches_into_a_workspace_and_finds_its_session() {
 }
 
 /// `ask()` again while its answer is `busy` with the detail of a read in
-/// progress (a directory's project or Git state): the first other answer.
+/// progress (a directory's repo or Git state): the first other answer.
 fn settled(mut ask: impl FnMut() -> Value) -> Value {
     const READING: [&str; 3] = [
-        "reading the workspace's project",
+        "reading the workspace's repo",
         "reading the directory",
-        "reading the workspaces' projects",
+        "reading the workspaces' repos",
     ];
     let deadline = Instant::now() + WAIT;
     loop {
@@ -3650,21 +3646,21 @@ fn launch_into(dev: &mut Dev, r: &mut Router, workspace: Value) -> Value {
     settled(|| dev.request(r, request.clone()))
 }
 
-/// Agent workspaces for a service scoped to `projects`, over a real r9
-/// channel (designs/projects.md §7; no project holds the workspaces' repos):
+/// Agent workspaces for a service scoped to `groups`, over a real r9
+/// channel (designs/groups.md §7; no group holds the workspaces' repos):
 /// under a root with two directories it browses nothing, launches into
 /// neither with `{root, path}`, and lists no workspace. The owner launches
 /// into one of them, then lists it; the service still lists none and its
 /// launch by that workspace's `{id}` is refused.
 #[test]
-fn a_projects_scoped_service_browses_lists_and_launches_nothing() {
+fn a_groups_scoped_service_browses_lists_and_launches_nothing() {
     let mut rig = Rig::prepared("claude", |log| {
-        let project = log.set_project("build", &[HOST], false);
+        let group = log.set_group("build", &[HOST], false);
         log.enroll_service(
             "svc-restricted",
             &ServiceScope::new([HOST])
                 .ops(["launch", "view"])
-                .projects(Some([project])),
+                .groups(Some([group])),
             r9log::host_now().wall_ms + 3_600_000,
         );
     });
@@ -3689,7 +3685,7 @@ fn a_projects_scoped_service_browses_lists_and_launches_nothing() {
     let mut r = Router::new(&rig.astation);
     let mut service = Dev::new(&mut r, &rig.log, "svc-restricted", true);
     let mut owner = Dev::new(&mut r, &rig.log, MAC, false);
-    const OUT_OF_SCOPE: &str = "the workspace's project isn't in the caller's scope";
+    const OUT_OF_SCOPE: &str = "the workspace's group isn't in the caller's scope";
     // Browse: nothing; the owner sees both directories.
     let browse = json!({"op":"workspace_browse","host":host(),"root":root,"path":""});
     let browsed = settled(|| service.request(&mut r, browse.clone()));
@@ -3739,20 +3735,20 @@ fn a_projects_scoped_service_browses_lists_and_launches_nothing() {
     assert!(rig.sandbox.records().len() <= 1, "only the owner's launch");
 }
 
-/// A rig whose sessions belong to a messaging project `pair`, their folder a
+/// A rig whose sessions belong to a messaging group `pair`, their folder a
 /// checkout of its repo `site`.
 fn collab_rig() -> Rig {
     let repo = "github.com/agora-build/site";
-    let id = r9log::project_id("pair");
-    let document = atem_client::project_repos::ReposDocument::build(&id, &[repo]).unwrap();
+    let id = r9log::group_id("pair");
+    let document = atem_client::group_repos::ReposDocument::build(&id, &[repo]).unwrap();
     let mut rig = Rig::prepared("claude", |log| {
-        log.set_project_repos("pair", &[HOST], true, Some(document.repos_hash()));
+        log.set_group_repos("pair", &[HOST], true, Some(document.repos_hash()));
     });
     assert_eq!(
-        support::project_repos::checkout(&rig.sandbox.home, "site"),
+        support::group_repos::checkout(&rig.sandbox.home, "site"),
         repo
     );
-    support::project_repos::keep(&rig.sandbox.config(), &document);
+    support::group_repos::keep(&rig.sandbox.config(), &document);
     rig.start();
     rig
 }
@@ -3790,7 +3786,7 @@ fn agent_env(rig: &Rig, fake: &Path) -> Vec<(String, String)> {
 /// Security is at user authentication: an agent acts with the local user's
 /// permissions, so who prompted it doesn't matter. In the turn of a
 /// service's task its agent reads the directory and sends, and the send is a
-/// `local` task for the other agent of the project on this host.
+/// `local` task for the other agent of the group on this host.
 #[test]
 fn an_agent_a_service_prompted_sends_as_local() {
     let rig = collab_rig();
@@ -3803,7 +3799,7 @@ fn an_agent_a_service_prompted_sends_as_local() {
     let lists = directory["stdout"].as_str().unwrap();
     let this = format!("  host {HOST} (this host)\n");
     assert!(
-        lists.starts_with("project pair  ") && lists.contains(&this),
+        lists.starts_with("group pair  ") && lists.contains(&this),
         "{lists}"
     );
     let to = format!("pair/{HOST}");
@@ -5132,6 +5128,11 @@ fn codexs_prompts_shown_while_ready_hold_every_chat_prompt() {
     let mut r = Router::new(&rig.astation);
     let mut mac = Dev::new(&mut r, &rig.log, MAC, false);
     let (sid, binding) = codex_ready(&rig, &fake, &mut r, &mut mac);
+    // Renamed into place: the fake reads it as soon as it is there.
+    let ask = |view: &str| {
+        std::fs::write(fake.join("question.new"), view).unwrap();
+        std::fs::rename(fake.join("question.new"), fake.join("question")).unwrap();
+    };
     let question = "the agent is asking a question in the terminal; answer it there, then send";
     let busy = |dev: &mut Dev, r: &mut Router, data: Value| {
         let id = dev.send(r, data);
@@ -5151,7 +5152,7 @@ fn codexs_prompts_shown_while_ready_hold_every_chat_prompt() {
         data
     };
     for view in ["plan", "limits"] {
-        std::fs::write(fake.join("question"), view).unwrap();
+        ask(view);
         within("asked", || {
             fake_events(&fake).contains(&format!("question {view}"))
         });
@@ -5182,7 +5183,7 @@ fn codexs_prompts_shown_while_ready_hold_every_chat_prompt() {
         "{events}"
     );
     // The request_user_input view: force sends only.
-    std::fs::write(fake.join("question"), "").unwrap();
+    ask("");
     within("asked", || {
         fake_events(&fake).lines().any(|l| l == "question")
     });
@@ -5197,7 +5198,7 @@ fn codexs_prompts_shown_while_ready_hold_every_chat_prompt() {
     std::fs::write(fake.join("complete"), "").unwrap();
     receipt_in(&mut mac, &mut r, &p1, "completed");
     // A task waits while the plan prompt shows, then runs.
-    std::fs::write(fake.join("question"), "plan").unwrap();
+    ask("plan");
     within("asked again", || {
         fake_events(&fake).matches("question plan").count() == 2
     });

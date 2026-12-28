@@ -10,8 +10,8 @@
 // (fixtures/credentials/host-lock-v1.json), the credential request vectors
 // (fixtures/credentials/cred-requests-v1.json), the unlock custody vectors
 // (fixtures/custody/custody-v1.json), the K rotation v2 vectors
-// (fixtures/keys/keys-v1.json), the project repos document vectors
-// (fixtures/projects/project-repos-v1.json) and the memory, skill and vault
+// (fixtures/keys/keys-v1.json), the group repos document vectors
+// (fixtures/groups/group-repos-v1.json) and the memory, skill and vault
 // row vectors (fixtures/rows/rows-v1.json) run through the WASM binding under
 // Node. Usage:
 //   node conformance.mjs <wasm-bindgen nodejs pkg dir> <fixtures dir>
@@ -135,7 +135,7 @@ check("every entry: jcs, signing input, entry_hash", () => {
       continue;
     }
     // An entry of an action this verifier doesn't know is read by the log
-    // alone (designs/projects.md §8).
+    // alone (designs/groups.md §8).
     if (v.hold !== undefined) continue;
     const info = m.signedObjectInfo(str(v.entry));
     if (v.jcs !== undefined) eq(info.bodyJcs, v.jcs, `${v.label} jcs`);
@@ -194,7 +194,7 @@ check("a recovery_add waits 24 h on the verifier's clock", () => {
 // with the recovery's entryHash and when it takes effect on the host's
 // clock (effectiveAt), apart from this device's own wait_for_recovery; a
 // busy carrying unknown_action is a host held at an entry of an action its
-// verifier doesn't know (designs/projects.md §8), host_needs_update with
+// verifier doesn't know (designs/groups.md §8), host_needs_update with
 // the entry's seq and action; a record the connection wouldn't read throws
 // malformed.
 const heldTail = load("r9-vectors-held-tail");
@@ -328,7 +328,7 @@ check("service builders: add, set_roles, renewal, narrowing (§R9.6)", () => {
   // E5's member, rebuilt from its parts in another order: the vector's bytes.
   const shuffled = { hosts: svc.scope.hosts, ops: [...svc.scope.ops].reverse().filter((op) => op !== "view") };
   eq(m.serviceAddAction("svc-discord", "ed25519", svcKey, shuffled, svc.expires_at, at), m.canonicalJson(str({ action: "add", member: svc })));
-  eq(log.serviceGrant("svc-discord"), { scope: { hosts: svc.scope.hosts, projects: null, sessions: null, ops: svc.scope.ops }, expiresAt: svc.expires_at });
+  eq(log.serviceGrant("svc-discord"), { scope: { hosts: svc.scope.hosts, groups: null, sessions: null, ops: svc.scope.ops }, expiresAt: svc.expires_at });
   eq(log.serviceGrant("dev-phone") ?? null, null);
   const newSvc = m.serviceAddAction("svc-new", "ed25519", svcKey, { hosts: ["host-a"], ops: ["prompt"], sessions: ["ses-bbbbbbbbbbbb", "ses-aaaaaaaaaaaa"] }, at + 3600000, at);
   eq(JSON.parse(newSvc).member.scope, { hosts: ["host-a"], ops: ["prompt", "view"], sessions: ["ses-aaaaaaaaaaaa", "ses-bbbbbbbbbbbb"] });
@@ -382,22 +382,22 @@ check("repo keys and their keyed hashes", () => {
   eq(m.isRepoKeyHash("h1.0123abcd.zz"), false);
 });
 
-// ------------------------- the device list: projects, a host's encryption key
+// ------------------------- the device list: groups, a host's encryption key
 // The vectors of `others` that follow a `chain` on log L (P*, F*, H*, SV*,
-// U*, EK*; designs/projects.md): a valid one may carry `expect`, the state
+// U*, EK*; designs/groups.md): a valid one may carry `expect`, the state
 // a verifier derives after it (read here through the log's queries: the
-// live projects, the removed ones, the hosts that may message each other, a
+// live groups, the removed ones, the hosts that may message each other, a
 // host's machine proof and its encryption keys); a held one `hold`, the
 // entry of an action this verifier doesn't know that the list is held at
 // (`evaluate` and `extend` stop there, `unknownAction` says where); a
 // refused one `valid: false` and `reason` (`evaluate` stops with it at
 // index 0; a body the signed-object parse refuses, `array_not_canonical`
-// or `too_large`, never reaches the log: `evaluate` throws). `project_set`,
-// `project_remove` and `host_enc_key` are also rebuilt by their builders,
+// or `too_large`, never reaches the log: `evaluate` throws). `group_set`,
+// `group_remove` and `host_enc_key` are also rebuilt by their builders,
 // byte for byte, where a builder can write the body.
-const BUILT = ["project_set", "project_remove", "host_enc_key"];
-// The projects the P* vectors use.
-const PROJECTS = ["3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3", "8b1d4c7e-2a6f-4e39-b05d-71c8e3f9a4d2", "c5e2a1f8-93b4-4d07-8a6e-0f4b7d2c9e15"];
+const BUILT = ["group_set", "group_remove", "host_enc_key"];
+// The groups the P* vectors use.
+const GROUPS = ["3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3", "8b1d4c7e-2a6f-4e39-b05d-71c8e3f9a4d2", "c5e2a1f8-93b4-4d07-8a6e-0f4b7d2c9e15"];
 const chained = mlog.others.filter((v) => v.chain !== undefined);
 const logAfter = (chain) => {
   const log = logL();
@@ -408,16 +408,16 @@ const logAfter = (chain) => {
 const hostKeyName = (hostId, gen) => (gen === 1 ? hostId : `${hostId}-gen-${gen}`);
 const encKeyOf = (k) => ({ alg: k.alg, raw: b64u(k.pub) });
 const pubOut = (raw) => Buffer.from(raw).toString("base64url");
-const idsOf = (projects) => projects.map((p) => p.id);
-// A project as the vectors' `expect` states it.
-const projectOut = (p) => {
+const idsOf = (groups) => groups.map((p) => p.id);
+// A group as the vectors' `expect` states it.
+const groupOut = (p) => {
   const out = { name: p.name, address: p.address, hosts: p.hosts, messaging: p.messaging };
   if (p.reposHash !== null) out.repos_hash = p.reposHash;
   return out;
 };
 // What the vectors' `expect` writes down, read through the queries.
 const stateOf = (log) => {
-  const state = { hosts: {}, projects: {}, removed_projects: [], messaging: [], host_enc_keys: {} };
+  const state = { hosts: {}, groups: {}, removed_groups: [], messaging: [], host_enc_keys: {} };
   const machines = {};
   const keyOut = (k) => ({ enc_kid: k.encKid, pub: pubOut(k.key.raw), seq: k.seq, host_trust_gen: k.hostTrustGen });
   for (const id of ["host-a", "host-b"]) {
@@ -438,10 +438,10 @@ const stateOf = (log) => {
       if (keysOf.previous) state.host_enc_keys[id].previous = { ...keyOut(keysOf.previous.key), retired: keysOf.previous.retired, replaced_at_seq: keysOf.previous.replacedAtSeq };
     }
   }
-  for (const p of log.projects()) state.projects[p.id] = projectOut(p);
-  state.removed_projects = PROJECTS.filter((id) => log.projectRemoved(id));
-  const granted = idsOf(log.messagingProjects("host-a", "host-b"));
-  if (granted.length > 0) state.messaging = [{ hosts: ["host-a", "host-b"], projects: granted }];
+  for (const p of log.groups()) state.groups[p.id] = groupOut(p);
+  state.removed_groups = GROUPS.filter((id) => log.groupRemoved(id));
+  const granted = idsOf(log.messagingGroups("host-a", "host-b"));
+  if (granted.length > 0) state.messaging = [{ hosts: ["host-a", "host-b"], groups: granted }];
   if (Object.keys(machines).length > 0) state.machines = machines;
   return state;
 };
@@ -502,21 +502,21 @@ check("device list: the queries read every vector's expect, refusals carry their
     if (v.expect === undefined) continue;
     stated++;
     same(stateOf(log), v.expect, v.label);
-    const granted = v.expect.messaging.length > 0 ? v.expect.messaging[0].projects : [];
+    const granted = v.expect.messaging.length > 0 ? v.expect.messaging[0].groups : [];
     for (const [a, b] of [["host-a", "host-b"], ["host-b", "host-a"]]) {
-      eq(idsOf(log.messagingProjects(a, b)), granted, `${v.label} ${a} ${b}`);
+      eq(idsOf(log.messagingGroups(a, b)), granted, `${v.label} ${a} ${b}`);
       eq(log.mayMessage(a, b), granted.length > 0, `${v.label} ${a} ${b}`);
     }
     // A host and itself are not two hosts.
     eq(log.mayMessage("host-a", "host-a"), false, v.label);
-    eq(log.messagingProjects("host-a", "host-a"), [], v.label);
-    for (const id of ["host-a", "host-b"]) eq(idsOf(log.hostProjects(id)), Object.entries(v.expect.projects).filter(([, p]) => p.hosts.includes(id)).map(([pid]) => pid).sort(), `${v.label} ${id}`);
-    for (const p of log.projects()) {
-      same(log.project(p.id), p, v.label);
-      same(log.projectByAddress(p.address.toUpperCase()), p, `${v.label}: an address is compared ignoring ASCII case`);
-      eq(log.projectRemoved(p.id), false, v.label);
+    eq(log.messagingGroups("host-a", "host-a"), [], v.label);
+    for (const id of ["host-a", "host-b"]) eq(idsOf(log.hostGroups(id)), Object.entries(v.expect.groups).filter(([, p]) => p.hosts.includes(id)).map(([pid]) => pid).sort(), `${v.label} ${id}`);
+    for (const p of log.groups()) {
+      same(log.group(p.id), p, v.label);
+      same(log.groupByAddress(p.address.toUpperCase()), p, `${v.label}: an address is compared ignoring ASCII case`);
+      eq(log.groupRemoved(p.id), false, v.label);
     }
-    for (const id of v.expect.removed_projects) eq(log.project(id), null, v.label);
+    for (const id of v.expect.removed_groups) eq(log.group(id), null, v.label);
   }
   eq(held, 3);
   // The sets out of order of the actions this verifier knows, and the body
@@ -528,11 +528,11 @@ check("device list: a carriage commits up to an unknown action and stops there; 
   const log = logL();
   const r = log.extend(["P7_add_host_b", "P8_set", "U9_hold"].map(entry), NOW);
   eq(r.appended, 2);
-  same(r.stop, { type: "unknown_action", index: 2, seq: 9, action: "project_archive" });
+  same(r.stop, { type: "unknown_action", index: 2, seq: 9, action: "group_archive" });
   eq(log.head().seq, 8);
-  same(log.unknownAction(), { seq: 9, action: "project_archive" });
-  // The entries before it count: the project is live.
-  eq(log.projects().length, 1);
+  same(log.unknownAction(), { seq: 9, action: "group_archive" });
+  // The entries before it count: the group is live.
+  eq(log.groups().length, 1);
   // Nothing behind the held entry is read.
   const again = log.extend(["U9_hold", "P9_second"].map(entry), NOW);
   eq(again.appended, 0);
@@ -555,12 +555,12 @@ check("device list: a carriage commits up to an unknown action and stops there; 
   eq(fresh.head().seq, 6);
   eq(fresh.unknownAction(), null);
 });
-// The project a `project_set` body carries, when every field has the type
+// The group a `group_set` body carries, when every field has the type
 // the builder takes (`null` for a body no caller of the builder can
 // express: a field missing or of another type).
-const projectOf = (project) => {
-  if (project === null || typeof project !== "object" || Array.isArray(project)) return null;
-  const { id, name, address, hosts, messaging, repos_hash: reposHash } = project;
+const groupOf = (group) => {
+  if (group === null || typeof group !== "object" || Array.isArray(group)) return null;
+  const { id, name, address, hosts, messaging, repos_hash: reposHash } = group;
   if (typeof id !== "string" || typeof name !== "string" || typeof address !== "string" || typeof messaging !== "boolean") return null;
   if (!Array.isArray(hosts) || !hosts.every((h) => typeof h === "string")) return null;
   if (reposHash !== undefined && typeof reposHash !== "string") return null;
@@ -569,8 +569,8 @@ const projectOf = (project) => {
 const buildAction = (body) => {
   const at = body.signed_at;
   switch (body.action) {
-    case "project_set": return m.projectSetAction(projectOf(body.project), at);
-    case "project_remove": return m.projectRemoveAction(body.project_id, at);
+    case "group_set": return m.groupSetAction(groupOf(body.group), at);
+    case "group_remove": return m.groupRemoveAction(body.group_id, at);
     case "host_enc_key": return m.hostEncKeyAction(body.host_id, body.host_trust_gen, body.enc_key.alg, b64u(body.enc_key.pub), body.enc_sig, body.retire_previous === true, at);
     default: throw new Error(body.action);
   }
@@ -582,16 +582,16 @@ const buildAction = (body) => {
 const unbuildable = (v) =>
   v.entry.body.signer !== "dev-mac" ||
   v.entry.body.retire_previous === false ||
-  (v.entry.body.action === "project_set" && projectOf(v.entry.body.project) === null) ||
-  (v.entry.body.action === "project_remove" && typeof v.entry.body.project_id !== "string") ||
+  (v.entry.body.action === "group_set" && groupOf(v.entry.body.group) === null) ||
+  (v.entry.body.action === "group_remove" && typeof v.entry.body.group_id !== "string") ||
   v.reason === "unknown_field" ||
   v.reason === "array_not_canonical";
 const UNBUILT = [
   "P9_bad_before_signer", "P11_signer_before_removed", "P8_id_missing", "P8_name_number", "P8_hosts_missing", "P8_messaging_missing",
-  "P8_messaging_string", "P8_project_string", "P8_hosts_unsorted", "P8_hosts_duplicate", "P8_unknown_field", "P9_remove_with_project",
+  "P8_messaging_string", "P8_group_string", "P8_hosts_unsorted", "P8_hosts_duplicate", "P8_unknown_field", "P9_remove_with_group",
   "P9_set_by_service", "P9_set_by_recovery", "P9_set_by_phone", "EK8_retire_false",
 ];
-check("device list: the builders reproduce the vectors; check_change advises on a new project beside 64 live ones and a reused key; change_advisories on an early second rotation", () => {
+check("device list: the builders reproduce the vectors; check_change advises on a new group beside 64 live ones and a reused key; change_advisories on an early second rotation", () => {
   let built = 0;
   let refusedByBuilder = 0;
   let full = 0;
@@ -604,7 +604,7 @@ check("device list: the builders reproduce the vectors; check_change advises on 
       continue;
     }
     // A shape the verifier refuses by itself is the builder's refusal too.
-    if (["bad_project", "malformed", "wrong_alg"].includes(v.reason)) {
+    if (["bad_group", "malformed", "wrong_alg"].includes(v.reason)) {
       throwsCode(() => buildAction(body), v.reason);
       refusedByBuilder++;
       continue;
@@ -614,11 +614,11 @@ check("device list: the builders reproduce the vectors; check_change advises on 
     built++;
     eq(log.draftEntry("dev-mac", body.signed_at, action), v.jcs, v.label);
     const advice = log.checkChange(action, body.signed_at);
-    // A project that isn't live, beside 64 live ones.
-    const newAtTheLimit = body.action === "project_set" && log.projects().length === 64 && log.project(body.project.id) === null;
+    // A group that isn't live, beside 64 live ones.
+    const newAtTheLimit = body.action === "group_set" && log.groups().length === 64 && log.group(body.group.id) === null;
     if (newAtTheLimit) full++;
-    eq(advice, newAtTheLimit ? { type: "projects_full" } : v.reason === "enc_key_reused" ? { type: "enc_key_reused" } : null, `${v.label} check_change`);
-    if (v.reason === "too_many_projects") eq(advice, { type: "projects_full" }, v.label);
+    eq(advice, newAtTheLimit ? { type: "groups_full" } : v.reason === "enc_key_reused" ? { type: "enc_key_reused" } : null, `${v.label} check_change`);
+    if (v.reason === "too_many_groups") eq(advice, { type: "groups_full" }, v.label);
     // change_advisories: check_change's refusal, else previous_key_window
     // for a host_enc_key of a host whose previous key isn't retired and was
     // replaced by an entry signed less than 24 h before.
@@ -629,7 +629,7 @@ check("device list: the builders reproduce the vectors; check_change advises on 
     eq(log.changeAdvisories(action, body.signed_at), { refusal: advice, advisories: window }, `${v.label} change_advisories`);
     advised += window.length;
   }
-  // A new project beside 64: the one the verifier refuses for it, and the
+  // A new group beside 64: the one the verifier refuses for it, and the
   // one it refuses for its address first; one that follows a removal is let
   // through.
   eq(full, 2);
@@ -640,11 +640,11 @@ check("device list: the builders reproduce the vectors; check_change advises on 
   if (advised < 1) throw new Error(`${advised} advised`);
 });
 check("device list: shapes the verifier refuses by itself", () => {
-  const good = () => ({ id: PROJECTS[0], name: "Atem", address: "atem", hosts: ["host-b", "host-a", "host-b"], messaging: true });
-  // A project's hosts are a set, in any order.
-  const built = `{"action":"project_set","project":{"address":"atem","hosts":["host-a","host-b"],"id":"${PROJECTS[0]}","messaging":true,"name":"Atem"}}`;
-  eq(m.projectSetAction(good(), 1), built);
-  eq(m.projectSetAction({ ...good(), reposHash: null }, 1), built, "no repos");
+  const good = () => ({ id: GROUPS[0], name: "Atem", address: "atem", hosts: ["host-b", "host-a", "host-b"], messaging: true });
+  // A group's hosts are a set, in any order.
+  const built = `{"action":"group_set","group":{"address":"atem","hosts":["host-a","host-b"],"id":"${GROUPS[0]}","messaging":true,"name":"Atem"}}`;
+  eq(m.groupSetAction(good(), 1), built);
+  eq(m.groupSetAction({ ...good(), reposHash: null }, 1), built, "no repos");
   const edits = [
     (p) => (p.id = p.id.toUpperCase()),
     (p) => (p.id = "atem"),
@@ -658,39 +658,39 @@ check("device list: shapes the verifier refuses by itself", () => {
     (p) => (p.reposHash = "ab".repeat(31)),
   ];
   for (const [i, edit] of edits.entries()) {
-    const project = good();
-    edit(project);
-    const e = throwsCode(() => m.projectSetAction(project, 1), "bad_project");
+    const group = good();
+    edit(group);
+    const e = throwsCode(() => m.groupSetAction(group, 1), "bad_group");
     eq(e.code, "membership_invalid", `edit ${i}`);
   }
-  // A project is exactly its fields.
-  throwsCode(() => m.projectSetAction({ ...good(), ops: ["message"] }, 1), "malformed");
-  throwsCode(() => m.projectSetAction({ ...good(), messaging: "true" }, 1), "malformed");
-  throwsCode(() => m.projectSetAction("atem", 1), "malformed");
-  throwsCode(() => m.projectRemoveAction("atem", 1), "bad_project");
-  throwsCode(() => m.projectRemoveAction(PROJECTS[0].toUpperCase(), 1), "bad_project");
-  eq(m.projectRemoveAction(PROJECTS[0], 1), `{"action":"project_remove","project_id":"${PROJECTS[0]}"}`);
+  // A group is exactly its fields.
+  throwsCode(() => m.groupSetAction({ ...good(), ops: ["message"] }, 1), "malformed");
+  throwsCode(() => m.groupSetAction({ ...good(), messaging: "true" }, 1), "malformed");
+  throwsCode(() => m.groupSetAction("atem", 1), "malformed");
+  throwsCode(() => m.groupRemoveAction("atem", 1), "bad_group");
+  throwsCode(() => m.groupRemoveAction(GROUPS[0].toUpperCase(), 1), "bad_group");
+  eq(m.groupRemoveAction(GROUPS[0], 1), `{"action":"group_remove","group_id":"${GROUPS[0]}"}`);
   const ek = byLabel.EK7_set.entry.body;
   throwsCode(() => m.hostEncKeyAction("host-a", 1, "ed25519", unhex(keys["host-a"].host_key.pub_hex), ek.enc_sig, false, 1), "wrong_alg");
   throwsCode(() => m.hostEncKeyAction("host-a", 1, "x25519", b64u(ek.enc_key.pub), "AAAA", false, 1), "malformed");
   throwsCode(() => m.hostEncKeyAction("host-a", 1, "x25519", b64u(ek.enc_key.pub), `${ek.enc_sig}=`, false, 1), "malformed");
 });
-// The address an app gives a project (designs/projects.md §2; the vectors'
+// The address an app gives a group (designs/groups.md §2; the vectors'
 // `addresses`): through the export, and the log's own form, which passes
-// its live projects' addresses.
+// its live groups' addresses.
 check("device list: an address is made from a name", () => {
   if (mlog.addresses.length < 18) throw new Error(`${mlog.addresses.length} cases`);
-  for (const c of mlog.addresses) eq(m.projectAddressFromName(c.name, c.taken), c.address, str(c.name));
-  // P8_set's project has the address `atem`.
+  for (const c of mlog.addresses) eq(m.groupAddressFromName(c.name, c.taken), c.address, str(c.name));
+  // P8_set's group has the address `atem`.
   const log = logAfter(["P7_add_host_b", "P8_set"]);
-  eq(log.projectAddress("Atem"), "Atem-2");
-  eq(log.projectAddress("Truck and Genie"), "Truck-and-Genie");
-  eq(log.projectAddress("Atem"), m.projectAddressFromName("Atem", ["atem"]));
+  eq(log.groupAddress("Atem"), "Atem-2");
+  eq(log.groupAddress("Truck and Genie"), "Truck-and-Genie");
+  eq(log.groupAddress("Atem"), m.groupAddressFromName("Atem", ["atem"]));
 });
-// A service scope's `projects` are project ids (the SV7* vectors): the
+// A service scope's `groups` are group ids (the SV7* vectors): the
 // builder writes their bodies and refuses what the verifier refuses, and the
 // log reads the grant back.
-check("device list: a service scope lists project ids", () => {
+check("device list: a service scope lists group ids", () => {
   let built = 0;
   let refused = 0;
   for (const v of chained.filter((x) => x.label.startsWith("SV7_"))) {
@@ -698,7 +698,7 @@ check("device list: a service scope lists project ids", () => {
     if (v.reason === "array_not_canonical") continue;
     const body = v.entry.body;
     const scope = { hosts: body.scope.hosts, ops: body.scope.ops };
-    if (body.scope.projects !== undefined) scope.projects = body.scope.projects;
+    if (body.scope.groups !== undefined) scope.groups = body.scope.groups;
     if (body.scope.sessions !== undefined) scope.sessions = body.scope.sessions;
     if (v.reason !== undefined) {
       refused++;
@@ -709,12 +709,12 @@ check("device list: a service scope lists project ids", () => {
     const log = logL();
     eq(log.draftEntry("dev-mac", body.signed_at, m.serviceSetRolesAction(body.device_id, scope, body.expires_at, body.signed_at)), v.jcs, v.label);
     eq(log.extend([entry(v.label)], NOW).stop, null, v.label);
-    eq(log.serviceGrant("svc-discord").scope, { hosts: scope.hosts, projects: scope.projects ?? null, sessions: scope.sessions ?? null, ops: scope.ops }, v.label);
+    eq(log.serviceGrant("svc-discord").scope, { hosts: scope.hosts, groups: scope.groups ?? null, sessions: scope.sessions ?? null, ops: scope.ops }, v.label);
   }
   eq([built, refused], [3, 5]);
 });
 // What a host replays from an entry: its effects.
-check("device list: the effects name a project set or removed and a host's key", () => {
+check("device list: the effects name a group set or removed and a host's key", () => {
   const effects = (label) => {
     const r = logAfter(byLabel[label].chain).evaluate([entry(label)], NOW);
     eq(r.stop, null, label);
@@ -723,8 +723,8 @@ check("device list: the effects name a project set or removed and a host's key",
   const has = (label, effect) => {
     if (!effects(label).includes(str(sorted(effect)))) throw new Error(`${label}: ${effects(label)}`);
   };
-  has("P8_set", { type: "project_set", projectId: PROJECTS[0] });
-  has("P10_remove", { type: "project_removed", projectId: PROJECTS[0] });
+  has("P8_set", { type: "group_set", groupId: GROUPS[0] });
+  has("P10_remove", { type: "group_removed", groupId: GROUPS[0] });
   has("EK9_rotate_retire", { type: "host_enc_key_set", hostId: "host-a", retirePrevious: true });
 });
 check("device list: verifyHostEncSig binds every field of a host's enc_sig", () => {
@@ -772,7 +772,7 @@ check("verifier inventory: version and known actions (R9.2)", () => {
   for (let i = 1; i < ours.actions.length; i++) {
     if (Buffer.compare(bytes(ours.actions[i - 1]), bytes(ours.actions[i])) >= 0) throw new Error(`not sorted at ${ours.actions[i]}`);
   }
-  const unknown = ["project_archive", "Project-Archive"];
+  const unknown = ["group_archive", "Group-Archive"];
   for (const v of [...mlog.log, ...mlog.others]) {
     const action = v.entry.body.action;
     if (ours.actions.includes(action) === unknown.includes(action)) throw new Error(`${v.label}: ${action}`);
@@ -782,7 +782,7 @@ check("verifier inventory: version and known actions (R9.2)", () => {
 
 // ---------------------------- the device check's requirement of each body
 // r9-vectors-required-verifier (session-v1 R9.2 "The device check's
-// helper"; designs/projects.md §9): each unsigned body's requirement, or its
+// helper"; designs/groups.md §9): each unsigned body's requirement, or its
 // refusal as membership/membership_invalid with the case's reason.
 const requirements = load("r9-vectors-required-verifier").cases;
 check("required verifier: the cases", () => eq(requirements.length, 58));
@@ -1816,8 +1816,8 @@ check("Station calls: fixture acks read and write back; pages, heads and fetches
   throwsCode(() => m.relayDecodeToStation("{"), "not_strict");
 });
 // designs/protocol/fixtures/r9-vectors-host-route.json's `removed` section
-// (designs/projects.md §10): a route proof checked as a removed host's.
-check("host route: a removed host's proof names its host, the trust generation of its key and the entry that removed it (projects.md §10)", () => {
+// (designs/groups.md §10): a route proof checked as a removed host's.
+check("host route: a removed host's proof names its host, the trust generation of its key and the entry that removed it (groups.md §10)", () => {
   const route = load("r9-vectors-host-route");
   const own = Object.fromEntries(route.entries.map((e) => [e.label, str(e.entry)]));
   const logOf = (chain) => m.MembershipLog.verify(ACCOUNT, GENESIS, [...L, ...chain.map((label) => own[label])], NOW);
@@ -2059,7 +2059,7 @@ const mailFields = (b) => ({
   expiresAt: b.expires_at,
   signedAtHead: { seq: b.signed_at_head.seq, hash: b.signed_at_head.hash },
   // An envelope's item; a result has none.
-  ...(b.kind === undefined ? {} : { item: { kind: b.kind, projectId: b.project_id } }),
+  ...(b.kind === undefined ? {} : { item: { kind: b.kind, groupId: b.group_id } }),
 });
 // The keys it accepts, and every key it made (`generated`), by their key ids.
 const mailRecipient = (r) => ({
@@ -2098,7 +2098,7 @@ check("host mail: the builders reproduce every built object; a fresh seal opens;
     built++;
   }
   if (built < 20) throw new Error(`${built} built`);
-  const B = ["M7_add_host_b", "M8_enc_a", "M9_enc_b", "M10_add_host_evil", "M11_project"];
+  const B = ["M7_add_host_b", "M8_enc_a", "M9_enc_b", "M10_add_host_evil", "M11_group"];
   const toB = mailRecipient({ host_id: "host-b", host_trust_gen: 1, keys: ["host-b-enc-1"], generated: ["host-b-enc-1"] });
   const req = mailObject.request;
   const fresh = m.sealEnvelope(store, "host-a", mailFields(req.object.body), req.sealed.plaintext, encRaw("host-b-enc-1"));
@@ -2846,7 +2846,7 @@ check("host work: result_id known answers and the reply check (§11.5)", () => {
 // answers case correlated as the connection correlates a result it reads.
 check("host work: request vectors and result correlation", () => {
   for (const c of requests.cases) eq(m.hostWorkRequestValid(c.raw !== undefined ? c.raw : str(c.message)), c.valid, c.name);
-  for (const name of ["enqueue_to_a_project", "enqueue_with_a_mark", "approved_profile_launch_workspace_id", "approved_profile_launch_workspace_path", "approved_profile_launch_workspace_create", "workspace_list", "workspace_browse_root", "workspace_delete", "agent_options", "launch_report", "launch_sign_in_code", "launch_with_auth_none", "launch_with_auth_and_model"]) {
+  for (const name of ["enqueue_to_a_group", "enqueue_with_a_mark", "approved_profile_launch_workspace_id", "approved_profile_launch_workspace_path", "approved_profile_launch_workspace_create", "workspace_list", "workspace_browse_root", "workspace_delete", "agent_options", "launch_report", "launch_sign_in_code", "launch_with_auth_none", "launch_with_auth_and_model"]) {
     if (!requests.cases.some((c) => c.name === name && c.valid)) throw new Error(`${name} missing`);
   }
   // A launch without its workspace isn't sealed any more (host.workspaces).
@@ -3075,7 +3075,7 @@ const itemObject = (i) => {
 };
 const entryObject = (e) => {
   const out = { seq: e.seq, id: e.id, kind: e.kind, status: e.status, n: e.n, created_at: e.createdAt, changed_at: e.changedAt, from: { sender: e.from.sender } };
-  if (e.projectId != null) out.project_id = e.projectId;
+  if (e.groupId != null) out.group_id = e.groupId;
   if (e.from.session != null) out.from.session = e.from.session;
   if (e.to.type === "astation") out.to = { astation: true };
   else out.to = e.to.sessions.length > 0 ? { host_id: e.to.hostId, sessions: e.to.sessions } : { host_id: e.to.hostId };
@@ -3087,17 +3087,17 @@ const entryObject = (e) => {
 // don't have, both forms or neither).
 const targetBuilder = (t) => {
   if (t === null || typeof t !== "object" || Array.isArray(t)) return null;
-  const known = ["account_id", "atem_device_id", "host_trust_gen", "session_id", "process_gen", "project_id", "repo", "session"];
+  const known = ["account_id", "atem_device_id", "host_trust_gen", "session_id", "process_gen", "group_id", "repo", "session"];
   if (Object.keys(t).some((k) => !known.includes(k))) return null;
   const text = (k) => typeof t[k] === "string";
   if (!text("account_id") || !text("atem_device_id") || !Number.isSafeInteger(t.host_trust_gen)) return null;
-  const aimed = ["session_id", "process_gen", "project_id", "repo", "session"].filter((k) => k in t);
+  const aimed = ["session_id", "process_gen", "group_id", "repo", "session"].filter((k) => k in t);
   if ("session_id" in t || "process_gen" in t) {
     if (aimed.length !== 2 || !text("session_id") || !text("process_gen")) return null;
     return () => m.itemTargetSession(t.account_id, t.atem_device_id, t.host_trust_gen, t.session_id, t.process_gen);
   }
-  if (!text("project_id") || aimed.some((k) => !text(k))) return null;
-  return () => m.itemTargetProject(t.account_id, t.atem_device_id, t.host_trust_gen, t.project_id, t.repo, t.session);
+  if (!text("group_id") || aimed.some((k) => !text(k))) return null;
+  return () => m.itemTargetGroup(t.account_id, t.atem_device_id, t.host_trust_gen, t.group_id, t.repo, t.session);
 };
 check("items: every status and reason reads as the vectors say (§5, §6)", () => {
   eq(items.statuses.length, 8);
@@ -3154,15 +3154,15 @@ check("items: items, entries and addresses read as the vectors say; targets are 
       eq(address, { type: "astation" }, c.text);
       continue;
     }
-    same({ type: address.type, project: address.project, host: address.host ?? null, repo: address.repo ?? null, session: address.session ?? null },
-      { type: "project", project: c.project, host: c.host ?? null, repo: c.repo ?? null, session: c.session ?? null }, c.text);
-    eq(m.itemAddressFormat(c.project, c.host, c.repo, c.session), c.text, `${c.text}: formatted`);
+    same({ type: address.type, group: address.group, host: address.host ?? null, repo: address.repo ?? null, session: address.session ?? null },
+      { type: "group", group: c.group, host: c.host ?? null, repo: c.repo ?? null, session: c.session ?? null }, c.text);
+    eq(m.itemAddressFormat(c.group, c.host, c.repo, c.session), c.text, `${c.text}: formatted`);
   }
   eq(m.itemAddressParse("Astation"), { type: "astation" }, "the word in any case");
   eq(items.addresses_refused.length, 27);
   for (const c of items.addresses_refused) refusedFor(() => m.itemAddressParse(c.text), c.why, c.text);
   refusedFor(() => m.itemAddressFormat("atem", undefined, "atem", undefined), "host", "a repo part with no host part");
-  refusedFor(() => m.itemAddressFormat("astation", undefined, undefined, undefined), "project", "the word is no project");
+  refusedFor(() => m.itemAddressFormat("astation", undefined, undefined, undefined), "group", "the word is no group");
   eq(items.targets.length, 6);
   for (const c of items.targets) eq(targetBuilder(c.target)(), m.canonicalJson(str(c.target)), c.name);
   // The refused targets the builders' arguments can express, each with its
@@ -3288,8 +3288,8 @@ check("items: work_cancel, work_query, message_query and work_interrupt, answere
 // designs/protocol/fixtures/session/descriptors-v1.json (session-v1 §4): each
 // descriptor refused (null), or read with its optional fields as the case
 // says (model, models, signIn and lastMessage, session.last_message): a value
-// the core doesn't know reads as absent, never a refused descriptor; projectId
-// (projects.md §4) in another form than a UUID v4 refuses it.
+// the core doesn't know reads as absent, never a refused descriptor; groupId
+// (groups.md §4) in another form than a UUID v4 refuses it.
 const descriptors = JSON.parse(readFileSync(join(fixturesDir, "session", "descriptors-v1.json"), "utf8"));
 check("session descriptors: each read as the vectors say", () => {
   eq(descriptors.cases.length, 56);
@@ -3311,7 +3311,7 @@ check("session descriptors: each read as the vectors say", () => {
       at: info.lastMessage.at,
       preview: info.lastMessage.preview,
     };
-    same({ model: info.model ?? null, models: info.models, sign_in: info.signIn ?? null, last_message: last, project_id: info.projectId ?? null }, c.read, c.name);
+    same({ model: info.model ?? null, models: info.models, sign_in: info.signIn ?? null, last_message: last, group_id: info.groupId ?? null }, c.read, c.name);
   }
 });
 
@@ -3379,10 +3379,10 @@ const credGlobal = { kind: "global", id: null };
 const credScopeOf = (j) => ({ kind: j.scope, id: j.id ?? null });
 const credScopesOf = (a) => a.map(credScopeOf);
 const credScopeNamed = (kind) =>
-  ({ kind, id: { global: null, host: cred.inputs.host_id, project: cred.inputs.project_id, repo: cred.inputs.repo_key }[kind] });
+  ({ kind, id: { global: null, host: cred.inputs.host_id, group: cred.inputs.group_id, repo: cred.inputs.repo_key }[kind] });
 const credListOf = (j) => ({
   entries: j.entries.map((e) => ({ reference: e.ref, service: e.service ?? null, description: e.description, scopes: credScopesOf(e.scopes) })),
-  defaults: j.defaults.map((d) => ({ service: d.service, reference: d.ref, projectId: d.project_id ?? null })),
+  defaults: j.defaults.map((d) => ({ service: d.service, reference: d.ref, groupId: d.group_id ?? null })),
 });
 const credFieldsOf = (o) => Object.keys(o).sort().map((name) => ({ name, value: o[name] }));
 const credContentOf = (j) => {
@@ -3411,7 +3411,7 @@ const credStore = () => {
   return store;
 };
 check("credentials: derivations, remotes and names", () => {
-  for (const kind of ["global", "host", "project", "repo"]) eq(m.credScopeHmac(credIndex, credScopeNamed(kind)), credScope(kind), kind);
+  for (const kind of ["global", "host", "group", "repo"]) eq(m.credScopeHmac(credIndex, credScopeNamed(kind)), credScope(kind), kind);
   const repo = (id) => ({ kind: "repo", id });
   for (const c of cred.remotes.same_scope) {
     eq(m.repoKeyOfRemote(c.remote), c.repo_key, c.remote);
@@ -3439,12 +3439,12 @@ check("credentials: the four scopes, the lookup's order and the references", () 
   eq(cred.scopes.invalid.length, 21);
   let typed = 0;
   for (const c of cred.scopes.invalid) {
-    if (["global", "host", "project", "repo"].includes(c.scope)) typed++;
+    if (["global", "host", "group", "repo"].includes(c.scope)) typed++;
     eq(credRefusal(() => m.credScopeHmac(credIndex, credScopeOf(c)))[0], "malformed", str(c));
   }
   eq(typed, 19);
   eq(cred.scopes.order.length, 6);
-  for (const c of cred.scopes.order) eq(m.credReadOrder(c.repo ?? null, c.project ?? null, c.host ?? null), credScopesOf(c.order), str(c));
+  for (const c of cred.scopes.order) eq(m.credReadOrder(c.repo ?? null, c.group ?? null, c.host ?? null), credScopesOf(c.order), str(c));
   eq(credRefusal(() => m.credReadOrder(null, "not-a-uuid", null))[0], "malformed");
   const repo = credScope("repo");
   const r = cred.references;
@@ -3503,7 +3503,7 @@ check("credentials: the list of names", () => {
       ? { entries: Array.from({ length: c.count }, (_, i) => entry(`N${String(i).padStart(4, "0")}`)), defaults: [] }
       : { entries: [entry("Agora:dev")],
           defaults: Array.from({ length: c.count }, (_, i) => ({ service: "Agora", reference: "Agora:dev",
-            projectId: `${i.toString(16).padStart(8, "0")}-0000-4000-8000-000000000000` })) };
+            groupId: `${i.toString(16).padStart(8, "0")}-0000-4000-8000-000000000000` })) };
     if (c.reason == null) {
       const text = utf8(listJson({ type: "names", list }));
       eq(text.length, c.bytes, `${c.what} ${c.count}`);
@@ -3517,8 +3517,8 @@ check("credentials: the list of names", () => {
   const list = m.credContentParse(lookup.json).list;
   eq(lookup.service_alone.length, 9);
   for (const c of lookup.service_alone) {
-    eq(m.credNamesServiceAlone(list, c.service, c.project_id ?? null),
-      { projectDefault: c.project_default ?? null, defaultEverywhere: c.default ?? null, credentials: c.credentials, only: c.only ?? null }, str(c));
+    eq(m.credNamesServiceAlone(list, c.service, c.group_id ?? null),
+      { groupDefault: c.group_default ?? null, defaultEverywhere: c.default ?? null, credentials: c.credentials, only: c.only ?? null }, str(c));
   }
   eq(lookup.has_name.length, 9);
   for (const c of lookup.has_name) eq(m.credNamesHasName(list, c.word), c.named_value, c.word);
@@ -3961,7 +3961,7 @@ check("credentials: who holds which key, and what a list's change calls for", ()
   const h = cred.holders;
   const view = (j) => ({
     hosts: j.hosts ?? [],
-    projects: j.projects.map((p) => ({ projectId: p.project_id, hosts: p.hosts ?? [], repos: p.repos ?? [] })),
+    groups: j.groups.map((p) => ({ groupId: p.group_id, hosts: p.hosts ?? [], repos: p.repos ?? [] })),
   });
   const good = view(h.called_for[0].view);
   eq(h.invalid.length, 10);
@@ -4867,8 +4867,8 @@ check("lock states: read and written", () => {
     const wire = JSON.parse(c.json);
     eq([state.state.type, state.cause, state.since, state.lock], [wire.state, wire.cause, wire.since, wire.lock], c.name);
     eq([state.state.sessions ?? null, state.by ?? null], [wire.sessions ?? null, wire.by ?? null], c.name);
-    eq(state.defaults.map((d) => [d.service, d.reference, d.scope.projectId ?? null, d.scope.sessionId ?? null]),
-      wire.defaults.map((d) => [d.service, d.ref, d.project_id ?? null, d.session_id ?? null]), c.name);
+    eq(state.defaults.map((d) => [d.service, d.reference, d.scope.groupId ?? null, d.scope.sessionId ?? null]),
+      wire.defaults.map((d) => [d.service, d.ref, d.group_id ?? null, d.session_id ?? null]), c.name);
     eq(m.credStateJson(state), c.json, c.name);
   }
 });
@@ -4922,8 +4922,8 @@ check("cred_requested hints: verify, open, acks, refusals and the other kinds", 
   eq([offer(3), book.isCredRequestResolved(about), offer(1)], ["accepted", true, "ignored_after_resolved"]);
 });
 
-// ------------------------------- the field seal and a project's repos document
-const pr = JSON.parse(readFileSync(join(fixturesDir, "projects", "project-repos-v1.json"), "utf8"));
+// ------------------------------- the field seal and a group's repos document
+const pr = JSON.parse(readFileSync(join(fixturesDir, "groups", "group-repos-v1.json"), "utf8"));
 const prK = (kid) => unhex(pr.inputs.k[kid].secret);
 function refusal(kind, f) {
   try {
@@ -4934,7 +4934,7 @@ function refusal(kind, f) {
   }
   throw new Error(`expected a ${kind} refusal`);
 }
-check("project repos: the field seals, both ways", () => {
+check("group repos: the field seals, both ways", () => {
   for (const c of pr.field_seals) {
     const plain = unhex(c.plain);
     eq(m.fieldSealWithNonce(c.kid, unhex(c.key), c.record, c.field, plain, unhex(c.nonce)), c.text, c.name);
@@ -4945,79 +4945,79 @@ check("project repos: the field seals, both ways", () => {
     }
   }
 });
-check("project repos: a field that doesn't open", () => {
+check("group repos: a field that doesn't open", () => {
   for (const c of pr.field_open_refused) {
     eq(refusal("field", () => m.fieldOpen(c.kid, prK(c.kid), c.record, c.field, c.text))[0], c.code, c.name);
   }
   eq(refusal("field", () => m.fieldSeal("0123abcd", new Uint8Array(31), "r", "f", utf8("x")))[0], "bad_key");
   eq(refusal("field", () => m.fieldSeal("0123ABCD", new Uint8Array(32), "r", "f", utf8("x")))[0], "bad_kid");
 });
-check("project repos: documents built, read, hashed, sealed and opened", () => {
+check("group repos: documents built, read, hashed, sealed and opened", () => {
   for (const c of pr.documents) {
-    const made = m.projectReposBuildWithSalt(c.project_id, unhex(c.salt), c.repos);
+    const made = m.groupReposBuildWithSalt(c.group_id, unhex(c.salt), c.repos);
     eq(hex(made.document), hex(utf8(c.document)), c.name);
-    eq([made.projectId, made.repos, made.labels, made.reposHash], [c.project_id, c.keys, c.labels, c.repos_hash]);
-    eq(m.projectReposHash(utf8(c.document)), c.repos_hash);
-    const built = m.projectReposBuild(c.project_id, c.repos);
+    eq([made.groupId, made.repos, made.labels, made.reposHash], [c.group_id, c.keys, c.labels, c.repos_hash]);
+    eq(m.groupReposHash(utf8(c.document)), c.repos_hash);
+    const built = m.groupReposBuild(c.group_id, c.repos);
     eq([built.repos, built.labels], [c.keys, c.labels]);
     eq(built.reposHash !== c.repos_hash, true, "a fresh salt");
     for (const [kid, sealed] of Object.entries(c.sealed)) {
-      eq(m.projectReposSealWithNonce(kid, prK(kid), made.document, unhex(sealed.nonce)), sealed.text, c.name);
-      for (const text of [sealed.text, m.projectReposSeal(kid, prK(kid), made.document)]) {
-        eq(hex(m.projectReposOpen(kid, prK(kid), c.project_id, text)), hex(made.document));
+      eq(m.groupReposSealWithNonce(kid, prK(kid), made.document, unhex(sealed.nonce)), sealed.text, c.name);
+      for (const text of [sealed.text, m.groupReposSeal(kid, prK(kid), made.document)]) {
+        eq(hex(m.groupReposOpen(kid, prK(kid), c.group_id, text)), hex(made.document));
       }
     }
   }
   for (const c of pr.remotes) {
     const key = m.repoKeyOfRemote(c.remote);
     eq(key ?? null, c.key, c.remote);
-    if (key !== undefined) eq(m.projectReposBuild(pr.documents[0].project_id, [key]).repos, [c.key]);
+    if (key !== undefined) eq(m.groupReposBuild(pr.documents[0].group_id, [key]).repos, [c.key]);
   }
   for (const c of pr.reads) {
-    const got = m.projectReposRead(utf8(c.document));
+    const got = m.groupReposRead(utf8(c.document));
     eq(hex(got.document), hex(utf8(c.document)), c.name);
-    eq([got.projectId, got.repos, got.labels, got.reposHash], [c.project_id, c.keys, c.labels, c.repos_hash]);
+    eq([got.groupId, got.repos, got.labels, got.reposHash], [c.group_id, c.keys, c.labels, c.repos_hash]);
   }
 });
-check("project repos: documents the builder and the reader refuse", () => {
+check("group repos: documents the builder and the reader refuse", () => {
   for (const c of pr.build_refused) {
-    eq(refusal("repos", () => m.projectReposBuildWithSalt(c.project_id, unhex(c.salt), c.repos)), [c.code, c.reason], c.name);
+    eq(refusal("repos", () => m.groupReposBuildWithSalt(c.group_id, unhex(c.salt), c.repos)), [c.code, c.reason], c.name);
   }
   for (const c of pr.read_refused) {
-    eq(refusal("repos", () => m.projectReposRead(utf8(c.document))), [c.code, c.reason], c.name);
+    eq(refusal("repos", () => m.groupReposRead(utf8(c.document))), [c.code, c.reason], c.name);
   }
   for (const c of pr.read_refused_bytes) {
-    eq(refusal("repos", () => m.projectReposRead(unhex(c.document_hex))), [c.code, c.reason], c.name);
+    eq(refusal("repos", () => m.groupReposRead(unhex(c.document_hex))), [c.code, c.reason], c.name);
   }
   for (const c of pr.padded.cases) {
     const bytes = utf8(pr.padded.document.padEnd(c.bytes, " "));
-    eq(m.projectReposHash(bytes), c.repos_hash);
-    if (c.code === null) eq(m.projectReposRead(bytes).reposHash, c.repos_hash);
-    else eq(refusal("repos", () => m.projectReposRead(bytes)), [c.code, c.reason]);
+    eq(m.groupReposHash(bytes), c.repos_hash);
+    if (c.code === null) eq(m.groupReposRead(bytes).reposHash, c.repos_hash);
+    else eq(refusal("repos", () => m.groupReposRead(bytes)), [c.code, c.reason]);
   }
 });
-check("project repos: an opened document accepted for its entry, in order", () => {
+check("group repos: an opened document accepted for its entry, in order", () => {
   for (const c of pr.acceptance) {
-    const accept = () => m.projectReposAccept(utf8(c.document), c.entry.repos_hash, c.entry.id);
+    const accept = () => m.groupReposAccept(utf8(c.document), c.entry.repos_hash, c.entry.id);
     if (c.code === null) eq(accept().reposHash, c.entry.repos_hash, c.name);
     else eq(refusal("repos", accept), [c.code, c.reason], c.name);
   }
-  eq(refusal("invalid", () => m.projectReposAccept(utf8("{}"), "AB", ""))[0], "malformed");
+  eq(refusal("invalid", () => m.groupReposAccept(utf8("{}"), "AB", ""))[0], "malformed");
 });
 
-// session_projects of host-work/requests-v1.json (projects.md §4): which
-// projects match a session, and which one it belongs to.
-check("session projects: the matches and the session's project", () => {
-  const { projects: list, documents: texts, cases } = requests.session_projects;
-  const projects = list.map(({ repos_hash: reposHash, ...p }) => ({ ...p, reposHash }));
+// session_groups of host-work/requests-v1.json (groups.md §4): which
+// groups match a session, and which one it belongs to.
+check("session groups: the matches and the session's group", () => {
+  const { groups: list, documents: texts, cases } = requests.session_groups;
+  const groups = list.map(({ repos_hash: reposHash, ...p }) => ({ ...p, reposHash }));
   const documents = texts.map((t) => utf8(t));
   eq(cases.length, 17);
   for (const c of cases) {
-    const matches = m.matchingProjects(projects, documents, c.host_id, c.repo_key ?? undefined);
+    const matches = m.matchingGroups(groups, documents, c.host_id, c.repo_key ?? undefined);
     eq(matches.map((p) => p.id), c.matches, c.name);
-    eq(m.sessionProject(matches, c.named ?? undefined)?.id ?? null, c.project_id, c.name);
+    eq(m.sessionGroup(matches, c.named ?? undefined)?.id ?? null, c.group_id, c.name);
   }
-  eq(refusal("repos", () => m.matchingProjects(projects, [utf8("{}")], "h", undefined))[0], "malformed");
+  eq(refusal("repos", () => m.matchingGroups(groups, [utf8("{}")], "h", undefined))[0], "malformed");
 });
 
 // ---------------------------------------------- memory, skill and vault rows
@@ -5029,11 +5029,11 @@ const rowRefused = (f, code, what) => eq(refusal("field", f)[0], code, what);
 const boundAs = (text, listed) => eq(hex(m.fieldOpen(rwKid, rwK(), listed.record, listed.field, text)), listed.plain_hex);
 check("rows: the four scope fields, built, read and refused", () => {
   for (const c of rw.scopes) {
-    const { scope, host, project } = c.scope;
+    const { scope, host, group } = c.scope;
     const built = {
       global: () => m.rowScopeGlobal(),
       host: () => m.rowScopeHost(host),
-      project: () => m.rowScopeProject(project),
+      group: () => m.rowScopeGroup(group),
       repo: () => m.rowScopeRepo(rwKid, rwK(), c.repo_key),
     }[scope]();
     same(built, c.scope, c.name);
@@ -5109,7 +5109,7 @@ check("rows: a stored row, sealed again under a new account key", () => {
   const opened = {
     facts: (row, b) => ({ ...b, content: m.factOpen(rwKid, rwK(), row.id, b.content) }),
     skills: (row, b) => {
-      const scope = { scope: b.scope, host: b.host, project: b.project, repo: b.repo };
+      const scope = { scope: b.scope, host: b.host, group: b.group, repo: b.repo };
       const files = m.skillOpen(rwKid, rwK(), scope, b.name, b.version, b.files);
       return { ...b, files: files.map((f) => [f.path, hex(f.bytes)]) };
     },

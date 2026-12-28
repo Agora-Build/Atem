@@ -1,6 +1,6 @@
 // Host senders' tasks and the device list's entries, in the bridge
-// (designs/projects.md §6; host-work-v1 §11.6): the rig's host, its list
-// naming this host, host B and the phone, and a project `build` holding
+// (designs/groups.md §6; host-work-v1 §11.6): the rig's host, its list
+// naming this host, host B and the phone, and a group `build` holding
 // this host and B with messaging on. These tests don't go through the
 // mailbox: a host sender's task is the phone's task rewritten as B's (its
 // admission frozen by `Admission::for_host`), as admission stores it.
@@ -26,8 +26,8 @@ fn host_senders_host(rig: &mut LocalRig, root: &Path, os: &ManualOs) -> HostSend
     log.add_host("host", 1, &secret("delegated host"));
     log.add_native("dev-phone", &["control", "view"]);
     log.add_host("host-b", 1, &secret("host b"));
-    let repos = Some(project_document().repos_hash());
-    log.set_project_repos("build", &["host", "host-b"], true, repos);
+    let repos = Some(group_document().repos_hash());
+    log.set_group_repos("build", &["host", "host-b"], true, repos);
     rig.pin(&root.join("profile"), &log, "delegated host");
     fresh_manual_clock(rig, os);
     rig.bridge.ensure_feeds();
@@ -47,26 +47,26 @@ fn host_task(rig: &mut LocalRig, s: &HostSenders, prompt: &str, expires_at: u64)
     host_task_for(rig, s, "build", prompt, expires_at)
 }
 
-/// [`host_task`] for `project`.
+/// [`host_task`] for `group`.
 fn host_task_for(
     rig: &mut LocalRig,
     s: &HostSenders,
-    project: &str,
+    group: &str,
     prompt: &str,
     expires_at: u64,
 ) -> String {
     use atem_client::session::items::{Aim, Target};
-    let project_id = crate::session_protocol::membership::r9log::project_id(project);
+    let group_id = crate::session_protocol::membership::r9log::group_id(group);
     let id = phone_task(rig, &s.phone, prompt, expires_at);
     let list = rig.bridge.membership.as_ref().unwrap().membership();
-    let epoch = host_sender_permits(list, "host", "host-b", &project_id, None).unwrap();
+    let epoch = host_sender_permits(list, "host", "host-b", &group_id, None).unwrap();
     let admission = Admission::for_host(list, "host-b", epoch).unwrap();
     let store = rig.bridge.work.store.as_ref().unwrap();
     let mut r = store.work(&id).unwrap().unwrap();
     r.principal = HOST_B.into();
     r.delegated = admission;
-    let aim = Aim::Project {
-        project_id,
+    let aim = Aim::Group {
+        group_id,
         repo: None,
         session: None,
     };
@@ -103,13 +103,13 @@ fn carry_newest(rig: &mut LocalRig, s: &HostSenders) {
     carry(rig, &s.log, entry);
 }
 
-/// A `project_set` of the project at `address` (its id the tests'
-/// `project_id(address)`) with `hosts` and `messaging`, named `name`.
-fn hs_project(address: &str, name: &str, hosts: &[&str], messaging: bool) -> ListAction {
-    use crate::session_protocol::membership::r9log::project_id;
-    atem_client::membership::project_set(
-        atem_client::membership::Project {
-            id: project_id(address),
+/// A `group_set` of the group at `address` (its id the tests'
+/// `group_id(address)`) with `hosts` and `messaging`, named `name`.
+fn hs_group(address: &str, name: &str, hosts: &[&str], messaging: bool) -> ListAction {
+    use crate::session_protocol::membership::r9log::group_id;
+    atem_client::membership::group_set(
+        atem_client::membership::Group {
+            id: group_id(address),
             name: name.into(),
             address: address.into(),
             hosts: hosts.iter().map(|h| h.to_string()).collect(),
@@ -121,12 +121,12 @@ fn hs_project(address: &str, name: &str, hosts: &[&str], messaging: bool) -> Lis
     .unwrap()
 }
 
-/// A `project_set` of `build` with `hosts` and `messaging`, named `name`.
+/// A `group_set` of `build` with `hosts` and `messaging`, named `name`.
 fn hs_build(name: &str, hosts: &[&str], messaging: bool) -> ListAction {
-    hs_project("build", name, hosts, messaging)
+    hs_group("build", name, hosts, messaging)
 }
 
-/// B leaves `build`: no project with messaging holds both hosts.
+/// B leaves `build`: no group with messaging holds both hosts.
 fn hs_left() -> ListAction {
     hs_build("build", &["host"], true)
 }
@@ -153,8 +153,8 @@ fn hs_renamed_without_b() -> ListAction {
 
 /// `build` removed.
 fn hs_removed() -> ListAction {
-    use crate::session_protocol::membership::r9log::project_id;
-    atem_client::membership::project_remove(&project_id("build"), 0).unwrap()
+    use crate::session_protocol::membership::r9log::group_id;
+    atem_client::membership::group_remove(&group_id("build"), 0).unwrap()
 }
 
 /// B removed from the device list.
@@ -189,7 +189,7 @@ fn several_agents_end_a_task_that_would_wait() {
         let mut s = host_senders_host(&mut rig, root, &os);
         let phone = s.phone.clone();
         let one = rig.sid.clone();
-        let other = start_session(&mut rig, &root.join("project")).await;
+        let other = start_session(&mut rig, &root.join("repo")).await;
         for sid in [&one, &other] {
             rig.joins(sid).await;
         }
@@ -215,7 +215,7 @@ fn several_agents_end_a_task_that_would_wait() {
 
 /// designs/messages-and-tasks.md §3: the one agent an address led to is
 /// recorded before its turn may start, and kept by the runtime started again,
-/// with another agent in the project by then.
+/// with another agent in the group by then.
 #[test]
 fn a_restart_before_the_start_keeps_the_agent() {
     local_test(async |root| {
@@ -230,7 +230,7 @@ fn a_restart_before_the_start_keeps_the_agent() {
         as_phone(&mut rig, &s.phone, &req).unwrap();
         let task = enqueued(&req);
         waits(&mut rig, &task, "host not ready").await;
-        let other = start_session(&mut rig, &root.join("project")).await;
+        let other = start_session(&mut rig, &root.join("repo")).await;
         rig.joins(&other).await;
         restart(&mut rig, root, &os, false, false);
         for sid in [&one, &other] {
@@ -242,7 +242,7 @@ fn a_restart_before_the_start_keeps_the_agent() {
     });
 }
 
-/// designs/projects.md §6: `remove_host` of B, applied while B's tasks are
+/// designs/groups.md §6: `remove_host` of B, applied while B's tasks are
 /// queued, waiting `accepted` and executing. Host-work's own pass (its
 /// scheduling held, so nothing else acts) cancels the queued one, `sender
 /// removed`, in the transaction that moves its applied `seq` to the entry,
@@ -311,13 +311,13 @@ fn a_remove_host_cancels_unstarted_tasks_and_interrupts_running_turns() {
 }
 
 /// designs/messages-and-tasks.md §10: B leaving `build` cancels B's unstarted
-/// task (`sender left the project`), interrupts its running turn (which
+/// task (`sender left the group`), interrupts its running turn (which
 /// cancels that task for the same reason) and leaves its completed task
-/// alone; B back in the project changes nothing for what ended, and a task
+/// alone; B back in the group changes nothing for what ended, and a task
 /// admitted then is covered; `messaging` turned off cancels that one
-/// (`messaging off`), and so does the project's removal the one after it.
+/// (`messaging off`), and so does the group's removal the one after it.
 #[test]
-fn leaving_the_project_cancels_every_unfinished_task_of_its_sender() {
+fn leaving_the_group_cancels_every_unfinished_task_of_its_sender() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
@@ -331,16 +331,16 @@ fn leaving_the_project_cancels_every_unfinished_task_of_its_sender() {
         hold_host_work(&mut rig);
         sign_and_carry(&mut rig, &mut s, hs_left());
         ticks(&mut rig, 1);
-        assert_eq!(said(&rig, &queued), "cancelled (sender left the project)");
+        assert_eq!(said(&rig, &queued), "cancelled (sender left the group)");
         assert_eq!(said(&rig, &done), "completed");
         assert!(intent(&rig, &done).is_none());
         assert_eq!(intent(&rig, &running), Some(false));
-        // Back in the project: what ended stays ended, a new task is
+        // Back in the group: what ended stays ended, a new task is
         // covered.
         sign_and_carry(&mut rig, &mut s, hs_joined());
         let next = host_task(&mut rig, &s, "HS_LEFT_NEXT", start + HOUR);
         ticks(&mut rig, 1);
-        assert_eq!(said(&rig, &queued), "cancelled (sender left the project)");
+        assert_eq!(said(&rig, &queued), "cancelled (sender left the group)");
         assert_eq!(said(&rig, &next), "delivered");
         sign_and_carry(&mut rig, &mut s, hs_muted());
         ticks(&mut rig, 1);
@@ -360,13 +360,13 @@ fn leaving_the_project_cancels_every_unfinished_task_of_its_sender() {
         passes(&mut rig, 3);
         assert_eq!(escs(&rig), 1, "once per turn");
         turn_interrupted(&mut rig, &running).await;
-        rig.until(|r| said(r, &running) == "cancelled (sender left the project)")
+        rig.until(|r| said(r, &running) == "cancelled (sender left the group)")
             .await;
     });
 }
 
 /// designs/messages-and-tasks.md §10: a task this host sent to an address on
-/// itself follows the rule another host's does, also while it runs. A project
+/// itself follows the rule another host's does, also while it runs. A group
 /// entry that keeps `messaging` on and this host in it changes nothing;
 /// `messaging` off cancels both, the running turn interrupted.
 #[test]
@@ -474,9 +474,9 @@ fn a_crash_between_an_entry_and_its_effects_is_replayed_at_the_start() {
         let store = rig.bridge.work.store.as_ref().unwrap();
         let list = rig.bridge.membership.as_ref().unwrap().membership();
         let tx = store.immediate().unwrap();
-        let projects = rig.bridge.start_view();
-        let projects = projects.projects();
-        host_senders::list_effects(store, &tx, list, &projects, before).unwrap();
+        let groups = rig.bridge.start_view();
+        let groups = groups.groups();
+        host_senders::list_effects(store, &tx, list, &groups, before).unwrap();
         tx.commit().unwrap();
         assert_eq!(rows(&rig, "intents"), 1);
         assert_eq!(said(&rig, &queued), "cancelled (sender removed)");
@@ -503,7 +503,7 @@ fn the_effects_and_the_applied_seq_commit_together() {
             let list = rig.bridge.membership.as_ref().unwrap().membership();
             let tx = store.immediate().unwrap();
             let view = rig.bridge.start_view();
-            host_senders::list_effects(store, &tx, list, &view.projects(), before).unwrap();
+            host_senders::list_effects(store, &tx, list, &view.groups(), before).unwrap();
             host_senders::set_applied_seq(&tx, &genesis, list.head().seq).unwrap();
             drop(tx);
         }
@@ -559,13 +559,13 @@ fn a_pass_with_the_list_unmoved_reads_no_applied_seq() {
     });
 }
 
-// ── Project entries judged per entry; replay ──
+// ── Group entries judged per entry; replay ──
 
-/// The owner's decision (2026-11-22; host-work-v1 §11.6): project entries
+/// The owner's decision (2026-11-22; host-work-v1 §11.6): group entries
 /// are judged per entry, each on the device list as of its `seq`. B
 /// leaving `build` and joining it again, reaching host-work's pass
 /// together, cancel B's queued task at the first entry, `sender left the
-/// project`, and it stays so: neither the second entry nor a later one
+/// group`, and it stays so: neither the second entry nor a later one
 /// revives it, and it never runs.
 #[test]
 fn leaving_and_joining_again_in_one_catch_up_ends_the_task() {
@@ -581,31 +581,31 @@ fn leaving_and_joining_again_in_one_catch_up_ends_the_task() {
         sign_and_carry(&mut rig, &mut s, hs_joined());
         ticks(&mut rig, 1);
         assert_eq!(applied(&rig), s.log.log.head().seq);
-        assert_eq!(said(&rig, &queued), "cancelled (sender left the project)");
+        assert_eq!(said(&rig, &queued), "cancelled (sender left the group)");
         sign_and_carry(&mut rig, &mut s, hs_renamed());
         ticks(&mut rig, 1);
-        assert_eq!(said(&rig, &queued), "cancelled (sender left the project)");
+        assert_eq!(said(&rig, &queued), "cancelled (sender left the group)");
         rig.bridge.work.scheduled = Instant::now();
         passes(&mut rig, 3);
-        assert_eq!(said(&rig, &queued), "cancelled (sender left the project)");
+        assert_eq!(said(&rig, &queued), "cancelled (sender left the group)");
         assert!(!input(&rig).contains("HS_RESTORED_QUEUED"));
     });
 }
 
 /// As [`leaving_and_joining_again_in_one_catch_up_ends_the_task`], for
-/// `messaging` turned off and on again, and for a `project_remove`, whose
-/// project another one of both hosts doesn't stand in for.
+/// `messaging` turned off and on again, and for a `group_remove`, whose
+/// group another one of both hosts doesn't stand in for.
 #[test]
-fn messaging_off_and_on_or_a_removal_and_a_new_project_end_the_task() {
+fn messaging_off_and_on_or_a_removal_and_a_new_group_end_the_task() {
     type Change = fn(&mut HostSenders, &mut LocalRig);
     let cases: [(&str, &str, Change); 2] = [
         ("messaging off, then on", "build", |s, rig| {
             sign_and_carry(rig, s, hs_muted());
             sign_and_carry(rig, s, hs_joined());
         }),
-        ("a removal, then a new project", "rebuild", |s, rig| {
+        ("a removal, then a new group", "rebuild", |s, rig| {
             sign_and_carry(rig, s, hs_removed());
-            s.log.set_project("rebuild", &["host", "host-b"], true);
+            s.log.set_group("rebuild", &["host", "host-b"], true);
             carry_newest(rig, s);
         }),
     ];
@@ -631,8 +631,8 @@ fn messaging_off_and_on_or_a_removal_and_a_new_project_end_the_task() {
     }
 }
 
-/// Per entry, a project entry that leaves both hosts in the task's project,
-/// its messaging on, stops nothing: `build` renamed, another project of the
+/// Per entry, a group entry that leaves both hosts in the task's group,
+/// its messaging on, stops nothing: `build` renamed, another group of the
 /// two made. B's task runs.
 #[test]
 fn an_entry_that_still_lets_the_sender_message_stops_nothing() {
@@ -648,7 +648,7 @@ fn an_entry_that_still_lets_the_sender_message_stops_nothing() {
         ticks(&mut rig, 1);
         assert_eq!(applied(&rig), s.log.log.head().seq);
         assert_eq!(said(&rig, &queued), "delivered", "a rename");
-        s.log.set_project("docs", &["host", "host-b"], true);
+        s.log.set_group("docs", &["host", "host-b"], true);
         carry_newest(&mut rig, &s);
         ticks(&mut rig, 1);
         assert_eq!(applied(&rig), s.log.log.head().seq);
@@ -715,7 +715,7 @@ fn no_start_crosses_an_entry_whose_effects_arent_written() {
         sign_and_carry(&mut rig, &mut s, hs_joined());
         assert_eq!(check(&rig), Err(Reason::HostNotReady));
         ticks(&mut rig, 1);
-        assert_eq!(said(&rig, &queued), "cancelled (sender left the project)");
+        assert_eq!(said(&rig, &queued), "cancelled (sender left the group)");
         // Written: a task admitted now starts.
         let next = host_task(&mut rig, &s, "HS_AFTER_CROSSING", start + HOUR);
         let task = StartTask::of(&stored_record(&rig, &next));
@@ -729,7 +729,7 @@ fn no_start_crosses_an_entry_whose_effects_arent_written() {
 /// joining again follows in the same catch-up), is withdrawn after the
 /// commit and cancelled from that; the phone's turn goes on.
 #[test]
-fn a_live_attempt_is_withdrawn_when_its_sender_leaves_the_project() {
+fn a_live_attempt_is_withdrawn_when_its_sender_leaves_the_group() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
@@ -745,7 +745,7 @@ fn a_live_attempt_is_withdrawn_when_its_sender_leaves_the_project() {
         ticks(&mut rig, 1);
         assert_eq!(applied(&rig), s.log.log.head().seq);
         ticks(&mut rig, 1);
-        assert_eq!(said(&rig, &accepted), "cancelled (sender left the project)");
+        assert_eq!(said(&rig, &accepted), "cancelled (sender left the group)");
         let receipt = rig
             .bridge
             .host
@@ -760,13 +760,13 @@ fn a_live_attempt_is_withdrawn_when_its_sender_leaves_the_project() {
         rig.bridge.work.scheduled = Instant::now();
         complete(&mut rig, &running).await;
         passes(&mut rig, 3);
-        assert_eq!(said(&rig, &accepted), "cancelled (sender left the project)");
+        assert_eq!(said(&rig, &accepted), "cancelled (sender left the group)");
         assert!(!input(&rig).contains("HS_LIVE_ACCEPTED"));
         assert_eq!(escs(&rig), 0);
     });
 }
 
-/// B leaving the project and B's removal in one catch-up, in both orders
+/// B leaving the group and B's removal in one catch-up, in both orders
 /// (the owner's decision, 2026-11-22): a task's first stop, in `seq`
 /// order, is its reason. B's queued task and its task whose attempt waits
 /// `accepted` (withdrawn after the commit, settled from that) take the
@@ -774,7 +774,7 @@ fn a_live_attempt_is_withdrawn_when_its_sender_leaves_the_project() {
 #[test]
 fn leaving_and_a_removal_in_one_catch_up_the_first_stop_wins() {
     let cases = [
-        ("leaving first", true, "cancelled (sender left the project)"),
+        ("leaving first", true, "cancelled (sender left the group)"),
         ("the removal first", false, "cancelled (sender removed)"),
     ];
     for (what, leaving_first, ended) in cases {
@@ -795,7 +795,7 @@ fn leaving_and_a_removal_in_one_catch_up_the_first_stop_wins() {
                 sign_and_carry(&mut rig, &mut s, hs_left());
                 sign_and_carry(&mut rig, &mut s, hs_remove_host());
             } else {
-                // A removed host leaves every project with its removal.
+                // A removed host leaves every group with its removal.
                 sign_and_carry(&mut rig, &mut s, hs_remove_host());
                 sign_and_carry(&mut rig, &mut s, hs_renamed_without_b());
             }
@@ -819,13 +819,13 @@ fn leaving_and_a_removal_in_one_catch_up_the_first_stop_wins() {
     }
 }
 
-/// Per entry, at a bounded cost: a catch-up of several project entries
-/// reads the active tasks once (at its first project entry), the device
+/// Per entry, at a bounded cost: a catch-up of several group entries
+/// reads the active tasks once (at its first group entry), the device
 /// list as of each entry built on one pass over the log, nothing verified
 /// again; each entry stops what the list as of it no longer covers (here
 /// the first leaving, so the later ones reach nothing).
 #[test]
-fn a_catch_up_of_project_entries_reads_the_active_tasks_once() {
+fn a_catch_up_of_group_entries_reads_the_active_tasks_once() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
@@ -852,7 +852,7 @@ fn a_catch_up_of_project_entries_reads_the_active_tasks_once() {
             let list = rig.bridge.membership.as_ref().unwrap().membership();
             let tx = store.immediate().unwrap();
             let view = rig.bridge.start_view();
-            host_senders::list_effects(store, &tx, list, &view.projects(), before).unwrap();
+            host_senders::list_effects(store, &tx, list, &view.groups(), before).unwrap();
             tx.commit().unwrap();
         }
         rig.bridge.work.store.as_mut().unwrap().db.trace(None);
@@ -863,7 +863,7 @@ fn a_catch_up_of_project_entries_reads_the_active_tasks_once() {
                 .count()
         });
         assert_eq!(reads, 1);
-        assert_eq!(said(&rig, &queued), "cancelled (sender left the project)");
+        assert_eq!(said(&rig, &queued), "cancelled (sender left the group)");
     });
 }
 
@@ -889,7 +889,7 @@ fn leaving_and_joining_again_replayed_after_a_crash_stop_the_task_once() {
         assert_eq!(applied(&rig), before);
         let steps = restart(&mut rig, root, &os, false, true);
         assert_eq!(applied(&rig), s.log.log.head().seq);
-        assert_eq!(said(&rig, &queued), "cancelled (sender left the project)");
+        assert_eq!(said(&rig, &queued), "cancelled (sender left the group)");
         assert!(
             !reconciled_at_recovery(&steps, &queued),
             "settled by the replay, before the recovery"
@@ -909,7 +909,7 @@ fn leaving_and_joining_again_replayed_after_a_crash_stop_the_task_once() {
             let tx = store.immediate().unwrap();
             let view = rig.bridge.start_view();
             let again =
-                host_senders::list_effects(store, &tx, list, &view.projects(), before).unwrap();
+                host_senders::list_effects(store, &tx, list, &view.groups(), before).unwrap();
             tx.commit().unwrap();
             again
         };
@@ -930,7 +930,7 @@ fn leaving_and_joining_again_replayed_after_a_crash_stop_the_task_once() {
         sign_and_carry(&mut rig, &mut s, hs_renamed());
         ticks(&mut rig, 1);
         assert_eq!(applied(&rig), s.log.log.head().seq);
-        assert_eq!(said(&rig, &queued), "cancelled (sender left the project)");
+        assert_eq!(said(&rig, &queued), "cancelled (sender left the group)");
     });
 }
 
@@ -943,7 +943,7 @@ fn reconciled_at_recovery(steps: &[RecoveryStep], task: &str) -> bool {
 }
 
 /// "Crash safety", for every entry that ends a sender's messaging: B
-/// leaving the project, `messaging` turned off, the project's removal and
+/// leaving the group, `messaging` turned off, the group's removal and
 /// a `remove_host`, each committed in the device list with the runtime
 /// killed before host-work wrote its effects: the next start replays them
 /// from host-work's applied `seq`, before the recovery (which then finds
@@ -952,7 +952,7 @@ fn reconciled_at_recovery(steps: &[RecoveryStep], task: &str) -> bool {
 fn every_entry_kind_is_replayed_after_a_crash() {
     type Case = (&'static str, fn() -> ListAction, &'static str);
     let cases: [Case; 4] = [
-        ("leaving", hs_left, "cancelled (sender left the project)"),
+        ("leaving", hs_left, "cancelled (sender left the group)"),
         ("messaging off", hs_muted, "cancelled (messaging off)"),
         ("its removal", hs_removed, "cancelled (messaging off)"),
         ("a removal", hs_remove_host, "cancelled (sender removed)"),
@@ -993,7 +993,7 @@ fn a_replay_leaves_tasks_admitted_after_a_re_add() {
         let before_removal = host_task(&mut rig, &s, "HS_BEFORE_REMOVAL", start + HOUR);
         hold_host_work(&mut rig);
         ticks(&mut rig, 1);
-        // A removal and a re-add (the project holding it again) committed,
+        // A removal and a re-add (the group holding it again) committed,
         // host-work's pass not run yet: a task admitted after the re-add,
         // then the pass.
         sign_and_carry(&mut rig, &mut s, hs_remove_host());
@@ -1120,7 +1120,7 @@ fn a_live_attempts_stop_survives_what_comes_after_the_commit() {
                 rig.bridge.work.followups.iter().any(|f| matches!(
                     f,
                     crate::runtime::delegated::effects::Followup::Stop {
-                        reason: Reason::SenderLeftTheProject,
+                        reason: Reason::SenderLeftTheGroup,
                         ..
                     }
                 )),
@@ -1142,7 +1142,7 @@ fn a_live_attempts_stop_survives_what_comes_after_the_commit() {
             passes(&mut rig, 5);
             assert_eq!(
                 said(&rig, &accepted),
-                "cancelled (sender left the project)",
+                "cancelled (sender left the group)",
                 "{what}"
             );
             assert!(!input(&rig).contains("HS_H1_ACCEPTED"), "{what}: never ran");
@@ -1175,16 +1175,16 @@ fn the_start_check_refuses_a_task_an_entry_stopped() {
             let view = rig.bridge.start_view();
             assert_eq!(
                 may_start(&view, &task, view.now_d_ms),
-                Err(Reason::SenderLeftTheProject),
+                Err(Reason::SenderLeftTheGroup),
                 "the record's stop, first"
             );
             // The attempt registered before the stop: the view's copy says
             // so too, so the session host's check at `executing` refuses it.
             let live = view.live_task(&attempt).unwrap().clone();
-            assert_eq!(live.ending, Some(Reason::SenderLeftTheProject));
+            assert_eq!(live.ending, Some(Reason::SenderLeftTheGroup));
             assert_eq!(
                 may_start(&view, &live, view.now_d_ms),
-                Err(Reason::SenderLeftTheProject)
+                Err(Reason::SenderLeftTheGroup)
             );
         }
         // The withdrawal asked after the commit lost: the dispatch settles
@@ -1193,7 +1193,7 @@ fn the_start_check_refuses_a_task_an_entry_stopped() {
         rig.bridge.work.scheduled = Instant::now();
         complete(&mut rig, &running).await;
         passes(&mut rig, 3);
-        assert_eq!(said(&rig, &accepted), "cancelled (sender left the project)");
+        assert_eq!(said(&rig, &accepted), "cancelled (sender left the group)");
         assert_eq!(attempts(&rig, &accepted)[0].0, attempt);
         assert!(!input(&rig).contains("HS_H1_CHECK"), "never ran");
     });

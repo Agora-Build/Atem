@@ -1287,7 +1287,7 @@ async fn introduction_from(client: &mut AstationClient) -> Result<(String, Strin
     }
 }
 
-// ── atem cred unlock | projects ──
+// ── atem cred unlock | groups ──
 
 async fn cred_unlock<U: OpUi>(ui: &U, calls: &OpCalls, env: &OpEnv, by: &AskedBy) -> Result<()> {
     let src = env.sources()?;

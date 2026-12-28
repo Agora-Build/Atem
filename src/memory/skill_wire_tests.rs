@@ -59,16 +59,16 @@ fn skill(scope: Scope, files: &[(&str, &[u8])]) -> Skill {
 /// fit its scope is never read.
 #[test]
 fn a_row_carries_the_scope_fields_that_fit_and_no_other() {
-    let project = "3f2b1c9e-8a4d-4f6b-9c1e-2d3a4b5c6d7e";
+    let group = "3f2b1c9e-8a4d-4f6b-9c1e-2d3a4b5c6d7e";
     for (scope, field) in [
         (Scope::Global, ""),
         (Scope::Host("build-box".into()), "host"),
-        (Scope::Project(project.into()), "project"),
+        (Scope::Group(group.into()), "group"),
         (Scope::Repo("github.com/agora/atem".into()), "repo"),
     ] {
         let row = serde_json::to_value(seal_skill(skill(scope.clone(), &[]))).unwrap();
         assert_eq!(row["scope"], scope.name());
-        for id in ["host", "project", "repo"] {
+        for id in ["host", "group", "repo"] {
             assert_eq!(row[id] != "", id == field, "{row}");
         }
         assert_eq!(push(&row).1["results"][0], json!({"ok": true}));

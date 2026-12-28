@@ -15,8 +15,8 @@
 //! `state_hash` is SHA-256 of the applied `enabling` statement's bytes;
 //! [`MIGRATION_STORES`] (7) names the stores migrated, fixed in a report;
 //! `remaining` the rows the pass left (memory rows and skill versions under
-//! a project the host can't name: it never rewrites or drops one, and a
-//! host that can name them, or the project-name directory, finishes them;
+//! a group the host can't name: it never rewrites or drops one, and a
+//! host that can name them, or the group-name directory, finishes them;
 //! 0 to 2^53−1). A custodian takes `remaining` as given; the Station
 //! refuses `on` while a field under an older kid remains. The channel
 //! authenticates the host (its `host_channel_key`), so there is no device
@@ -52,7 +52,7 @@ pub const STORE_VAULT: u64 = 4;
 pub const MAX_REMAINING: u64 = crate::canonical::MAX_SAFE_INTEGER;
 
 /// A host's report that every protected field is under `kid`, but for the
-/// `remaining` rows it left (under a project it can't name).
+/// `remaining` rows it left (under a group it can't name).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MigrationReport {
     pub kid: String,

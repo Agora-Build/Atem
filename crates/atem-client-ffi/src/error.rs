@@ -149,14 +149,14 @@ pub enum AtemError {
     /// A field sealed under the account key doesn't seal or open
     /// (`field_seal`, `rows`): `code` the core's (`malformed`,
     /// `unavailable_kid`, `invalid`, `too_short`, `auth_failed`; a seal's
-    /// `bad_kid`, `seal_failed`; `project_repos_open`'s `too_long`; a
+    /// `bad_kid`, `seal_failed`; `group_repos_open`'s `too_long`; a
     /// malformed row's `bad_row`), `bad_key` for a key that isn't 32 bytes,
     /// or a reseal's `key_conflict` (one kid with two keys). A new variant:
     /// an exhaustive switch needs a source change.
     Field { code: String, detail: String },
-    /// A project's repos document refused (`project_repos`): `code` the
+    /// A group's repos document refused (`group_repos`): `code` the
     /// step's (`digest_mismatch`, `malformed`, `unsupported_version`,
-    /// `wrong_project`), `detail` the reason in the vectors' words. A new
+    /// `wrong_group`), `detail` the reason in the vectors' words. A new
     /// variant: an exhaustive switch needs a source change.
     Repos { code: String, detail: String },
 }

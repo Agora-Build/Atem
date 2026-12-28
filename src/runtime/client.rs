@@ -809,7 +809,7 @@ pub enum Look {
         welcome: Welcome,
         status: RuntimeStatus,
         /// Which session this process is in; `None`: it didn't say in time.
-        caller: Option<crate::runtime::session_project::Caller>,
+        caller: Option<crate::runtime::session_group::Caller>,
     },
 }
 

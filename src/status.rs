@@ -131,10 +131,10 @@ pub struct StatusReport {
     /// asked), else a passive look at the running cred agent, else
     /// `unknown`. Only for a paired host with a pinned list.
     pub memory_key: Option<Line>,
-    /// `Projects:`: the projects this host is in, by address, with their
-    /// repos or why one has none here (designs/projects.md §3); the running
+    /// `Groups:`: the groups this host is in, by address, with their
+    /// repos or why one has none here (designs/groups.md §3); the running
     /// runtime's line.
-    pub projects: Option<Line>,
+    pub groups: Option<Line>,
     /// Atem Memory's local store (`Memory:`, then its further lines under
     /// it): how much it holds, what waits to sync, and what in it needs
     /// the owner's attention. Only on a paired profile.
@@ -571,8 +571,8 @@ fn gather_report(
         Look::Running { status, .. } => status.workspaces.as_ref().and_then(workspaces_line),
         _ => None,
     };
-    let projects = match runtime {
-        Look::Running { status, .. } => status.projects.clone().map(Line::new),
+    let groups = match runtime {
+        Look::Running { status, .. } => status.groups.clone().map(Line::new),
         _ => None,
     };
     let custody = match runtime {
@@ -616,7 +616,7 @@ fn gather_report(
         host_key: host_key_line(src, running),
         custody,
         memory_key,
-        projects,
+        groups,
         memory: memory_lines(src),
         folders,
         config_problems,
@@ -1161,8 +1161,8 @@ pub fn render(report: &StatusReport) -> String {
     if let Some(line) = &report.memory_key {
         out.push_str(&format!("{:<16}{}\n", "Memory key:", line.value));
     }
-    if let Some(line) = &report.projects {
-        out.push_str(&format!("{:<16}{}\n", "Projects:", line.value));
+    if let Some(line) = &report.groups {
+        out.push_str(&format!("{:<16}{}\n", "Groups:", line.value));
     }
     for (i, line) in report.memory.iter().enumerate() {
         let label = if i == 0 { "Memory:" } else { "" };
@@ -1408,7 +1408,7 @@ pub(crate) mod tests {
             host_key: None,
             custody: None,
             memory_key: None,
-            projects: None,
+            groups: None,
             memory: Vec::new(),
             folders: Line::new(NO_FOLDERS),
             config_problems: Vec::new(),
@@ -1571,7 +1571,7 @@ pub(crate) mod tests {
             host_key: None,
             custody: None,
             memory_key: None,
-            projects: None,
+            groups: None,
             memory: Vec::new(),
             folders: Line::new(NO_FOLDERS),
             config_problems: Vec::new(),
@@ -1829,9 +1829,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// `Projects:` is the running runtime's line, and none without one.
+    /// `Groups:` is the running runtime's line, and none without one.
     #[test]
-    fn status_shows_the_projects_this_host_is_in() {
+    fn status_shows_the_groups_this_host_is_in() {
         let dir = tempfile::tempdir().unwrap();
         let src = Sources::in_dir(dir.path());
         let text = "truck-genie (2 repos), web-shop (no repos: locked)";
@@ -1839,13 +1839,13 @@ pub(crate) mod tests {
             &src,
             None,
             &running(RuntimeStatus {
-                projects: Some(text.into()),
+                groups: Some(text.into()),
                 ..Default::default()
             }),
         );
-        assert!(render(&report).contains(&format!("\nProjects:       {text}\n")));
+        assert!(render(&report).contains(&format!("\nGroups:         {text}\n")));
         let quiet = gather_full(&src, None, &running(RuntimeStatus::default()));
-        assert!(!render(&quiet).contains("Projects:"));
+        assert!(!render(&quiet).contains("Groups:"));
     }
 
     /// Agent workspaces §3, "Lifecycle": the runtime's `Workspaces:` line,

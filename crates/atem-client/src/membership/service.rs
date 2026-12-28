@@ -26,12 +26,12 @@ use super::entry::{Action, Member, MemberKind, RolesChange, Scope};
 use super::{Invalid, MemberStatus, Membership};
 
 /// A service scope (§R9.6) in canonical form: `hosts` and `ops` always,
-/// `projects` and `sessions` when they restrict. `view` is always in `ops`
+/// `groups` and `sessions` when they restrict. `view` is always in `ops`
 /// (§R9.6 requires it). Setters replace a list; duplicates collapse.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceScope {
     hosts: BTreeSet<String>,
-    projects: Option<BTreeSet<String>>,
+    groups: Option<BTreeSet<String>>,
     sessions: Option<BTreeSet<String>>,
     ops: BTreeSet<String>,
 }
@@ -45,7 +45,7 @@ where
 }
 
 impl ServiceScope {
-    /// A scope on `hosts` with only `view`, no project or session
+    /// A scope on `hosts` with only `view`, no group or session
     /// restriction.
     pub fn new<I, S>(hosts: I) -> Self
     where
@@ -54,7 +54,7 @@ impl ServiceScope {
     {
         ServiceScope {
             hosts: set(hosts),
-            projects: None,
+            groups: None,
             sessions: None,
             ops: BTreeSet::from(["view".to_owned()]),
         }
@@ -64,7 +64,7 @@ impl ServiceScope {
     pub fn of(scope: &Scope) -> Self {
         ServiceScope {
             hosts: set(scope.hosts.iter().cloned()),
-            projects: scope.projects.as_ref().map(|p| set(p.iter().cloned())),
+            groups: scope.groups.as_ref().map(|p| set(p.iter().cloned())),
             sessions: scope.sessions.as_ref().map(|s| set(s.iter().cloned())),
             ops: set(scope.ops.iter().cloned()),
         }
@@ -90,14 +90,14 @@ impl ServiceScope {
         self.ops_kept_with_view()
     }
 
-    /// Project ids (designs/projects.md §7): the sessions that belong to
+    /// Group ids (designs/groups.md §7): the sessions that belong to
     /// one of them; `None` doesn't restrict.
-    pub fn projects<I, S>(mut self, projects: Option<I>) -> Self
+    pub fn groups<I, S>(mut self, groups: Option<I>) -> Self
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        self.projects = projects.map(set);
+        self.groups = groups.map(set);
         self
     }
 
@@ -121,7 +121,7 @@ impl ServiceScope {
     pub fn scope(&self) -> Scope {
         Scope {
             hosts: self.hosts.iter().cloned().collect(),
-            projects: self.projects.as_ref().map(|p| p.iter().cloned().collect()),
+            groups: self.groups.as_ref().map(|p| p.iter().cloned().collect()),
             sessions: self.sessions.as_ref().map(|s| s.iter().cloned().collect()),
             ops: self.ops.iter().cloned().collect(),
         }
@@ -249,7 +249,7 @@ pub fn service_renewal(
 }
 
 /// A narrowing: `scope` and `expires_at` (`None`: the current expiry) grant
-/// nothing the service doesn't hold (no new host, op, project or session,
+/// nothing the service doesn't hold (no new host, op, group or session,
 /// no restriction dropped, no later expiry) and change something. Never
 /// paced by [`super::check_change`], and it doesn't restart the 24 h.
 pub fn service_narrowing(
@@ -334,8 +334,8 @@ mod tests {
     use crate::membership::{ChangeRefusal, check_change};
 
     const T0: u64 = 1_800_000_000_000;
-    const PROJECT_A: &str = "11111111-1111-4111-8111-111111111111";
-    const PROJECT_B: &str = "22222222-2222-4222-8222-222222222222";
+    const GROUP_A: &str = "11111111-1111-4111-8111-111111111111";
+    const GROUP_B: &str = "22222222-2222-4222-8222-222222222222";
 
     fn ed_key() -> PublicKey {
         crate::kit::recovery_key_of_seed(&[3; 32])
@@ -435,7 +435,7 @@ mod tests {
             scope.sessions.as_deref(),
             Some(&["ses-aaaaaaaaaaaa".to_owned(), "ses-bbbbbbbbbbbb".to_owned()][..])
         );
-        assert_eq!(scope.projects, None);
+        assert_eq!(scope.groups, None);
         assert_eq!(
             crate::canonical::jcs(&scope.to_json()).unwrap(),
             r#"{"hosts":["host-a","host-b"],"ops":["approval","prompt","view"],"sessions":["ses-aaaaaaaaaaaa","ses-bbbbbbbbbbbb"]}"#
@@ -446,13 +446,13 @@ mod tests {
     fn builders_return_what_the_verifier_parses_or_its_refusal() {
         let scope = ServiceScope::new(["host-a"])
             .ops(["prompt"])
-            .projects(Some([PROJECT_B, PROJECT_A]));
+            .groups(Some([GROUP_B, GROUP_A]));
         let add = service_add("svc-bot", ed_key(), &scope, T0 + 3_600_000, T0).unwrap();
         let Action::Add { member } = &add else {
             panic!("an add")
         };
         assert!(matches!(&member.kind, MemberKind::Service { scope: s, .. }
-            if s.projects.as_deref() == Some(&[PROJECT_A.to_owned(), PROJECT_B.to_owned()][..])));
+            if s.groups.as_deref() == Some(&[GROUP_A.to_owned(), GROUP_B.to_owned()][..])));
         // The verifier's own rules, never the builder's.
         let cases: Vec<(ServiceScope, u64, Invalid)> = vec![
             (
@@ -472,7 +472,7 @@ mod tests {
             ),
             (
                 ServiceScope::new(["host-a"])
-                    .projects(Some(["11111111-1111-1111-8111-111111111111"])),
+                    .groups(Some(["11111111-1111-1111-8111-111111111111"])),
                 T0,
                 Invalid::BadScope,
             ),
@@ -527,7 +527,7 @@ mod tests {
         let (mut log, mut append) = signed_log();
         let scope = ServiceScope::new(["host-a", "host-b"])
             .ops(["prompt", "interrupt"])
-            .projects(Some([PROJECT_A, PROJECT_B]));
+            .groups(Some([GROUP_A, GROUP_B]));
         let add = service_add("svc-bot", ed_key(), &scope, T0 + 3_600_000, T0).unwrap();
         append(&mut log, add, T0);
         assert_eq!(
@@ -572,7 +572,7 @@ mod tests {
             .clone()
             .hosts(["host-a"])
             .ops(["prompt"])
-            .projects(Some([PROJECT_A]))
+            .groups(Some([GROUP_A]))
             .sessions(Some(["ses-aaaaaaaaaaaa"]));
         let narrow = service_narrowing(&log, "svc-bot", &narrower, None, T0 + 60_000).unwrap();
         assert_eq!(check_change(&log, &narrow, T0 + 60_000), Ok(()));
@@ -582,7 +582,7 @@ mod tests {
         for widening in [
             current.clone().hosts(["host-a", "host-c"]),
             current.clone().ops(["prompt", "interrupt", "stop"]),
-            current.clone().projects(None::<Vec<String>>),
+            current.clone().groups(None::<Vec<String>>),
             current.clone(),
         ] {
             assert_eq!(

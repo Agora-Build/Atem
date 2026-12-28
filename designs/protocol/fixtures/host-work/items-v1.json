@@ -9,10 +9,10 @@
             "from": {
               "sender": "member:dev-phone"
             },
+            "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
             "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
             "kind": "task",
             "n": 4,
-            "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
             "seq": 1,
             "status": "working",
             "to": {
@@ -40,10 +40,10 @@
               "sender": "host:host-a",
               "session": "ses-bbbbbbbbbbbb"
             },
+            "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
             "id": "aaaaaaaa-0000-4000-8000-000000000005",
             "kind": "message",
             "n": 1,
-            "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
             "seq": 5,
             "status": "consumed",
             "to": {
@@ -86,7 +86,7 @@
         },
         "type": "session"
       },
-      "name": "an item with no project"
+      "name": "an item with no group"
     }
   ],
   "activity_changed_refused": [
@@ -111,10 +111,10 @@
             "from": {
               "sender": "member:dev-phone"
             },
+            "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
             "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
             "kind": "task",
             "n": 4,
-            "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
             "seq": 1,
             "status": "working",
             "to": {
@@ -142,10 +142,10 @@
             "from": {
               "sender": "member:dev-phone"
             },
+            "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
             "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
             "kind": "task",
             "n": 4,
-            "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
             "seq": 1,
             "status": "working",
             "to": {
@@ -173,10 +173,10 @@
             "from": {
               "sender": "member:dev-phone"
             },
+            "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
             "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
             "kind": "task",
             "n": 4,
-            "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
             "seq": 1,
             "status": "working",
             "to": {
@@ -205,10 +205,10 @@
             "from": {
               "sender": "member:dev-phone"
             },
+            "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
             "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
             "kind": "task",
             "n": 4,
-            "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
             "seq": 1,
             "status": "working",
             "to": {
@@ -241,10 +241,10 @@
             "from": {
               "sender": "member:dev-phone"
             },
+            "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
             "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
             "kind": "task",
             "n": 4,
-            "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
             "seq": 1,
             "status": "working",
             "to": {
@@ -272,10 +272,10 @@
             "from": {
               "sender": "member:dev-phone"
             },
+            "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
             "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
             "kind": "task",
             "n": 4,
-            "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
             "seq": 0,
             "status": "working",
             "to": {
@@ -314,80 +314,80 @@
       "text": "astation"
     },
     {
-      "project": "atem",
+      "group": "atem",
       "text": "atem"
     },
     {
-      "project": "Atem-2",
+      "group": "Atem-2",
       "text": "Atem-2"
     },
     {
-      "project": "pppppppppppppppppppppppppppppppp",
+      "group": "pppppppppppppppppppppppppppppppp",
       "text": "pppppppppppppppppppppppppppppppp"
     },
     {
+      "group": "atem",
       "host": "Genie-dc1649f-956631ec",
-      "project": "atem",
       "text": "atem/Genie-dc1649f-956631ec"
     },
     {
+      "group": "atem",
       "host": "Genie",
-      "project": "atem",
       "text": "atem/Genie"
     },
     {
+      "group": "atem",
       "host": "ses-aaaaaaaaaaaa",
-      "project": "atem",
       "text": "atem/ses-aaaaaaaaaaaa"
     },
     {
+      "group": "atem",
       "host": "Genie",
-      "project": "atem",
       "repo": "atem",
       "text": "atem/Genie/atem"
     },
     {
+      "group": "atem",
       "host": "Genie",
-      "project": "atem",
       "repo": "github.com/agora-build/atem",
       "text": "atem/Genie/github.com/agora-build/atem"
     },
     {
+      "group": "atem",
       "host": "Genie",
-      "project": "atem",
       "repo": "atem",
       "session": "ses-aaaaaaaaaaaa",
       "text": "atem/Genie/atem/ses-aaaaaaaaaaaa"
     },
     {
+      "group": "atem",
       "host": "Genie",
-      "project": "atem",
       "repo": "github.com/agora-build/atem",
       "session": "ses-aaaaaaaaaaaa",
       "text": "atem/Genie/github.com/agora-build/atem/ses-aaaaaaaaaaaa"
     },
     {
+      "group": "atem",
       "host": "Genie",
-      "project": "atem",
       "session": "ses-aaaaaaaaaaaa",
       "text": "atem/Genie/ses-aaaaaaaaaaaa"
     },
     {
+      "group": "atem",
       "host": "Genie",
-      "project": "atem",
       "repo": "ses-aaaaaaaaaaaa",
       "session": "ses-bbbbbbbbbbbb",
       "text": "atem/Genie/ses-aaaaaaaaaaaa/ses-bbbbbbbbbbbb"
     },
     {
+      "group": "atem",
       "host": "Genie",
-      "project": "atem",
       "repo": "ses-ABCDEFGHIJKL",
       "text": "atem/Genie/ses-ABCDEFGHIJKL"
     },
     {
+      "group": "pppppppppppppppppppppppppppppppp",
       "host": "hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh",
-      "project": "pppppppppppppppppppppppppppppppp",
       "repo": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
       "session": "ses-aaaaaaaaaaaa",
       "text": "pppppppppppppppppppppppppppppppp/hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh/rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr/ses-aaaaaaaaaaaa"
@@ -396,39 +396,39 @@
   "addresses_refused": [
     {
       "text": "",
-      "why": "project"
+      "why": "group"
     },
     {
       "text": "/",
-      "why": "project"
+      "why": "group"
     },
     {
       "text": "/Genie",
-      "why": "project"
+      "why": "group"
     },
     {
-      "text": "my project",
-      "why": "project"
+      "text": "my group",
+      "why": "group"
     },
     {
       "text": "atem_2",
-      "why": "project"
+      "why": "group"
     },
     {
       "text": "atém",
-      "why": "project"
+      "why": "group"
     },
     {
       "text": "ppppppppppppppppppppppppppppppppp",
-      "why": "project"
+      "why": "group"
     },
     {
       "text": "astation/Genie",
-      "why": "project"
+      "why": "group"
     },
     {
       "text": "Astation/Genie/atem",
-      "why": "project"
+      "why": "group"
     },
     {
       "text": "atem/",
@@ -624,10 +624,10 @@
               "from": {
                 "sender": "member:dev-phone"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
               "kind": "task",
               "n": 4,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "seq": 1,
               "status": "working",
               "to": {
@@ -644,10 +644,10 @@
                 "sender": "host:host-b",
                 "session": "ses-dddddddddddd"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "2c3d4e5f-6a7b-4c8d-a9e0-f1a2b3c4d5e6",
               "kind": "message",
               "n": 2,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "reason": "taken by 1 of 3 agents",
               "seq": 2,
               "status": "delivered",
@@ -667,10 +667,10 @@
                 "sender": "host:host-a",
                 "session": "ses-aaaaaaaaaaaa"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "aaaaaaaa-0000-4000-8000-000000000003",
               "kind": "message",
               "n": 0,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "seq": 3,
               "status": "sent",
               "to": {
@@ -684,10 +684,10 @@
                 "sender": "host:host-a",
                 "session": "ses-aaaaaaaaaaaa"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "aaaaaaaa-0000-4000-8000-000000000004",
               "kind": "task",
               "n": 0,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "reason": "host-b is offline",
               "seq": 4,
               "status": "relayed",
@@ -740,10 +740,10 @@
                 "sender": "host:host-a",
                 "session": "ses-bbbbbbbbbbbb"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "aaaaaaaa-0000-4000-8000-000000000005",
               "kind": "message",
               "n": 1,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "seq": 5,
               "status": "consumed",
               "to": {
@@ -775,10 +775,10 @@
               "from": {
                 "sender": "service:ci-bot"
               },
+              "group_id": "5f6a7b8c-9d0e-4f1a-b2c3-d4e5f6a7b8c9",
               "id": "aaaaaaaa-0000-4000-8000-000000000007",
               "kind": "task",
               "n": 5,
-              "project_id": "5f6a7b8c-9d0e-4f1a-b2c3-d4e5f6a7b8c9",
               "reason": "needs a decision",
               "seq": 7,
               "status": "paused",
@@ -795,10 +795,10 @@
               "from": {
                 "sender": "member:dev-phone"
               },
+              "group_id": "5f6a7b8c-9d0e-4f1a-b2c3-d4e5f6a7b8c9",
               "id": "aaaaaaaa-0000-4000-8000-000000000008",
               "kind": "task",
               "n": 2,
-              "project_id": "5f6a7b8c-9d0e-4f1a-b2c3-d4e5f6a7b8c9",
               "reason": "by sender",
               "seq": 8,
               "status": "cancelled",
@@ -812,10 +812,10 @@
               "from": {
                 "sender": "browser:grant-1"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "aaaaaaaa-0000-4000-8000-000000000009",
               "kind": "task",
               "n": 7,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "seq": 9,
               "status": "completed",
               "to": {
@@ -835,10 +835,11 @@
     },
     {
       "answers": true,
-      "name": "one project's entries, the cursor past the ones left out",
+      "name": "one group's entries, the cursor past the ones left out",
       "request": {
         "data": {
           "after": 0,
+          "group_id": "5f6a7b8c-9d0e-4f1a-b2c3-d4e5f6a7b8c9",
           "host": {
             "account_id": "acct-test-1",
             "atem_device_id": "host-a",
@@ -846,7 +847,6 @@
           },
           "id": "11111111-1111-4111-8111-111111111111",
           "op": "activity_list",
-          "project_id": "5f6a7b8c-9d0e-4f1a-b2c3-d4e5f6a7b8c9",
           "v": 1
         },
         "type": "session"
@@ -870,10 +870,10 @@
               "from": {
                 "sender": "service:ci-bot"
               },
+              "group_id": "5f6a7b8c-9d0e-4f1a-b2c3-d4e5f6a7b8c9",
               "id": "aaaaaaaa-0000-4000-8000-000000000007",
               "kind": "task",
               "n": 5,
-              "project_id": "5f6a7b8c-9d0e-4f1a-b2c3-d4e5f6a7b8c9",
               "reason": "needs a decision",
               "seq": 7,
               "status": "paused",
@@ -890,10 +890,10 @@
               "from": {
                 "sender": "member:dev-phone"
               },
+              "group_id": "5f6a7b8c-9d0e-4f1a-b2c3-d4e5f6a7b8c9",
               "id": "aaaaaaaa-0000-4000-8000-000000000008",
               "kind": "task",
               "n": 2,
-              "project_id": "5f6a7b8c-9d0e-4f1a-b2c3-d4e5f6a7b8c9",
               "reason": "by sender",
               "seq": 8,
               "status": "cancelled",
@@ -1664,10 +1664,10 @@
               "from": {
                 "sender": "member:dev-phone"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
               "kind": "task",
               "n": 4,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "seq": 1,
               "status": "working",
               "to": {
@@ -1684,10 +1684,10 @@
                 "sender": "host:host-b",
                 "session": "ses-dddddddddddd"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "2c3d4e5f-6a7b-4c8d-a9e0-f1a2b3c4d5e6",
               "kind": "message",
               "n": 2,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "reason": "taken by 1 of 3 agents",
               "seq": 2,
               "status": "delivered",
@@ -1707,10 +1707,10 @@
                 "sender": "host:host-a",
                 "session": "ses-aaaaaaaaaaaa"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "aaaaaaaa-0000-4000-8000-000000000003",
               "kind": "message",
               "n": 0,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "seq": 3,
               "status": "sent",
               "to": {
@@ -1724,10 +1724,10 @@
                 "sender": "host:host-a",
                 "session": "ses-aaaaaaaaaaaa"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "aaaaaaaa-0000-4000-8000-000000000004",
               "kind": "task",
               "n": 0,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "reason": "host-b is offline",
               "seq": 4,
               "status": "relayed",
@@ -1820,10 +1820,10 @@
               "from": {
                 "sender": "member:dev-phone"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
               "kind": "task",
               "n": 4,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "seq": 1,
               "status": "working",
               "to": {
@@ -1840,10 +1840,10 @@
                 "sender": "host:host-b",
                 "session": "ses-dddddddddddd"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "2c3d4e5f-6a7b-4c8d-a9e0-f1a2b3c4d5e6",
               "kind": "message",
               "n": 2,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "reason": "taken by 1 of 3 agents",
               "seq": 2,
               "status": "delivered",
@@ -1863,10 +1863,10 @@
                 "sender": "host:host-a",
                 "session": "ses-aaaaaaaaaaaa"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "aaaaaaaa-0000-4000-8000-000000000003",
               "kind": "message",
               "n": 0,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "seq": 3,
               "status": "sent",
               "to": {
@@ -1880,10 +1880,10 @@
                 "sender": "host:host-a",
                 "session": "ses-aaaaaaaaaaaa"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "aaaaaaaa-0000-4000-8000-000000000004",
               "kind": "task",
               "n": 0,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "reason": "host-b is offline",
               "seq": 4,
               "status": "relayed",
@@ -1936,10 +1936,10 @@
                 "sender": "host:host-a",
                 "session": "ses-bbbbbbbbbbbb"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "aaaaaaaa-0000-4000-8000-000000000005",
               "kind": "message",
               "n": 1,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "seq": 5,
               "status": "consumed",
               "to": {
@@ -1971,10 +1971,10 @@
               "from": {
                 "sender": "service:ci-bot"
               },
+              "group_id": "5f6a7b8c-9d0e-4f1a-b2c3-d4e5f6a7b8c9",
               "id": "aaaaaaaa-0000-4000-8000-000000000007",
               "kind": "task",
               "n": 5,
-              "project_id": "5f6a7b8c-9d0e-4f1a-b2c3-d4e5f6a7b8c9",
               "reason": "needs a decision",
               "seq": 7,
               "status": "paused",
@@ -1991,10 +1991,10 @@
               "from": {
                 "sender": "member:dev-phone"
               },
+              "group_id": "5f6a7b8c-9d0e-4f1a-b2c3-d4e5f6a7b8c9",
               "id": "aaaaaaaa-0000-4000-8000-000000000008",
               "kind": "task",
               "n": 2,
-              "project_id": "5f6a7b8c-9d0e-4f1a-b2c3-d4e5f6a7b8c9",
               "reason": "by sender",
               "seq": 8,
               "status": "cancelled",
@@ -2008,10 +2008,10 @@
               "from": {
                 "sender": "browser:grant-1"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "aaaaaaaa-0000-4000-8000-000000000009",
               "kind": "task",
               "n": 7,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "seq": 9,
               "status": "completed",
               "to": {
@@ -2140,10 +2140,10 @@
                 "sender": "host:host-a",
                 "session": "ses-bbbbbbbbbbbb"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "aaaaaaaa-0000-4000-8000-000000000005",
               "kind": "message",
               "n": 1,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "seq": 5,
               "status": "consumed",
               "to": {
@@ -2175,10 +2175,10 @@
               "from": {
                 "sender": "service:ci-bot"
               },
+              "group_id": "5f6a7b8c-9d0e-4f1a-b2c3-d4e5f6a7b8c9",
               "id": "aaaaaaaa-0000-4000-8000-000000000007",
               "kind": "task",
               "n": 5,
-              "project_id": "5f6a7b8c-9d0e-4f1a-b2c3-d4e5f6a7b8c9",
               "reason": "needs a decision",
               "seq": 7,
               "status": "paused",
@@ -2195,10 +2195,10 @@
               "from": {
                 "sender": "member:dev-phone"
               },
+              "group_id": "5f6a7b8c-9d0e-4f1a-b2c3-d4e5f6a7b8c9",
               "id": "aaaaaaaa-0000-4000-8000-000000000008",
               "kind": "task",
               "n": 2,
-              "project_id": "5f6a7b8c-9d0e-4f1a-b2c3-d4e5f6a7b8c9",
               "reason": "by sender",
               "seq": 8,
               "status": "cancelled",
@@ -2212,10 +2212,10 @@
               "from": {
                 "sender": "browser:grant-1"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "aaaaaaaa-0000-4000-8000-000000000009",
               "kind": "task",
               "n": 7,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "seq": 9,
               "status": "completed",
               "to": {
@@ -2235,10 +2235,11 @@
     },
     {
       "answers": false,
-      "name": "another project's entries",
+      "name": "another group's entries",
       "request": {
         "data": {
           "after": 0,
+          "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
           "host": {
             "account_id": "acct-test-1",
             "atem_device_id": "host-a",
@@ -2246,7 +2247,6 @@
           },
           "id": "11111111-1111-4111-8111-111111111111",
           "op": "activity_list",
-          "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
           "v": 1
         },
         "type": "session"
@@ -2270,10 +2270,10 @@
               "from": {
                 "sender": "service:ci-bot"
               },
+              "group_id": "5f6a7b8c-9d0e-4f1a-b2c3-d4e5f6a7b8c9",
               "id": "aaaaaaaa-0000-4000-8000-000000000007",
               "kind": "task",
               "n": 5,
-              "project_id": "5f6a7b8c-9d0e-4f1a-b2c3-d4e5f6a7b8c9",
               "reason": "needs a decision",
               "seq": 7,
               "status": "paused",
@@ -2290,10 +2290,10 @@
               "from": {
                 "sender": "member:dev-phone"
               },
+              "group_id": "5f6a7b8c-9d0e-4f1a-b2c3-d4e5f6a7b8c9",
               "id": "aaaaaaaa-0000-4000-8000-000000000008",
               "kind": "task",
               "n": 2,
-              "project_id": "5f6a7b8c-9d0e-4f1a-b2c3-d4e5f6a7b8c9",
               "reason": "by sender",
               "seq": 8,
               "status": "cancelled",
@@ -2311,10 +2311,11 @@
     },
     {
       "answers": false,
-      "name": "an entry with no project in one project's list",
+      "name": "an entry with no group in one group's list",
       "request": {
         "data": {
           "after": 5,
+          "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
           "host": {
             "account_id": "acct-test-1",
             "atem_device_id": "host-a",
@@ -2322,7 +2323,6 @@
           },
           "id": "11111111-1111-4111-8111-111111111111",
           "op": "activity_list",
-          "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
           "v": 1
         },
         "type": "session"
@@ -2369,7 +2369,7 @@
     },
     {
       "answers": true,
-      "name": "one project's entries for the whole list",
+      "name": "one group's entries for the whole list",
       "request": {
         "data": {
           "after": 0,
@@ -2403,10 +2403,10 @@
               "from": {
                 "sender": "member:dev-phone"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
               "kind": "task",
               "n": 4,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "seq": 1,
               "status": "working",
               "to": {
@@ -2423,10 +2423,10 @@
                 "sender": "host:host-b",
                 "session": "ses-dddddddddddd"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "2c3d4e5f-6a7b-4c8d-a9e0-f1a2b3c4d5e6",
               "kind": "message",
               "n": 2,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "reason": "taken by 1 of 3 agents",
               "seq": 2,
               "status": "delivered",
@@ -2446,10 +2446,10 @@
                 "sender": "host:host-a",
                 "session": "ses-aaaaaaaaaaaa"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "aaaaaaaa-0000-4000-8000-000000000003",
               "kind": "message",
               "n": 0,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "seq": 3,
               "status": "sent",
               "to": {
@@ -2463,10 +2463,10 @@
                 "sender": "host:host-a",
                 "session": "ses-aaaaaaaaaaaa"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "aaaaaaaa-0000-4000-8000-000000000004",
               "kind": "task",
               "n": 0,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "reason": "host-b is offline",
               "seq": 4,
               "status": "relayed",
@@ -2481,10 +2481,10 @@
                 "sender": "host:host-a",
                 "session": "ses-bbbbbbbbbbbb"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "aaaaaaaa-0000-4000-8000-000000000005",
               "kind": "message",
               "n": 1,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "seq": 5,
               "status": "consumed",
               "to": {
@@ -2497,10 +2497,10 @@
               "from": {
                 "sender": "browser:grant-1"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "aaaaaaaa-0000-4000-8000-000000000009",
               "kind": "task",
               "n": 7,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "seq": 9,
               "status": "completed",
               "to": {
@@ -2520,10 +2520,11 @@
     },
     {
       "answers": true,
-      "name": "an empty page for one project, the cursor moved",
+      "name": "an empty page for one group, the cursor moved",
       "request": {
         "data": {
           "after": 8,
+          "group_id": "5f6a7b8c-9d0e-4f1a-b2c3-d4e5f6a7b8c9",
           "host": {
             "account_id": "acct-test-1",
             "atem_device_id": "host-a",
@@ -2531,7 +2532,6 @@
           },
           "id": "11111111-1111-4111-8111-111111111111",
           "op": "activity_list",
-          "project_id": "5f6a7b8c-9d0e-4f1a-b2c3-d4e5f6a7b8c9",
           "v": 1
         },
         "type": "session"
@@ -2685,10 +2685,10 @@
               "from": {
                 "sender": "member:dev-phone"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
               "kind": "task",
               "n": 4,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "seq": 1,
               "status": "working",
               "to": {
@@ -2705,10 +2705,10 @@
                 "sender": "host:host-b",
                 "session": "ses-dddddddddddd"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "2c3d4e5f-6a7b-4c8d-a9e0-f1a2b3c4d5e6",
               "kind": "message",
               "n": 2,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "reason": "taken by 1 of 3 agents",
               "seq": 2,
               "status": "delivered",
@@ -2728,10 +2728,10 @@
                 "sender": "host:host-a",
                 "session": "ses-aaaaaaaaaaaa"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "aaaaaaaa-0000-4000-8000-000000000003",
               "kind": "message",
               "n": 0,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "seq": 3,
               "status": "sent",
               "to": {
@@ -2745,10 +2745,10 @@
                 "sender": "host:host-a",
                 "session": "ses-aaaaaaaaaaaa"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "aaaaaaaa-0000-4000-8000-000000000004",
               "kind": "task",
               "n": 0,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "reason": "host-b is offline",
               "seq": 4,
               "status": "relayed",
@@ -3231,10 +3231,10 @@
               "from": {
                 "sender": "member:dev-phone"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
               "kind": "task",
               "n": 4,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "seq": 1,
               "status": "working",
               "to": {
@@ -3251,10 +3251,10 @@
                 "sender": "host:host-b",
                 "session": "ses-dddddddddddd"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "2c3d4e5f-6a7b-4c8d-a9e0-f1a2b3c4d5e6",
               "kind": "message",
               "n": 2,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "reason": "taken by 1 of 3 agents",
               "seq": 2,
               "status": "delivered",
@@ -3274,10 +3274,10 @@
                 "sender": "host:host-a",
                 "session": "ses-aaaaaaaaaaaa"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "aaaaaaaa-0000-4000-8000-000000000003",
               "kind": "message",
               "n": 0,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "seq": 3,
               "status": "sent",
               "to": {
@@ -3291,10 +3291,10 @@
                 "sender": "host:host-a",
                 "session": "ses-aaaaaaaaaaaa"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "aaaaaaaa-0000-4000-8000-000000000004",
               "kind": "task",
               "n": 0,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "reason": "host-b is offline",
               "seq": 4,
               "status": "relayed",
@@ -3445,10 +3445,10 @@
         "from": {
           "sender": "member:dev-phone"
         },
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
         "kind": "task",
         "n": 4,
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "seq": 1,
         "status": "working",
         "to": {
@@ -3468,10 +3468,10 @@
           "sender": "host:host-b",
           "session": "ses-dddddddddddd"
         },
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "id": "2c3d4e5f-6a7b-4c8d-a9e0-f1a2b3c4d5e6",
         "kind": "message",
         "n": 2,
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "reason": "taken by 1 of 3 agents",
         "seq": 2,
         "status": "delivered",
@@ -3494,10 +3494,10 @@
           "sender": "host:host-a",
           "session": "ses-aaaaaaaaaaaa"
         },
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "id": "aaaaaaaa-0000-4000-8000-000000000003",
         "kind": "message",
         "n": 0,
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "seq": 3,
         "status": "sent",
         "to": {
@@ -3514,10 +3514,10 @@
           "sender": "host:host-a",
           "session": "ses-aaaaaaaaaaaa"
         },
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "id": "aaaaaaaa-0000-4000-8000-000000000004",
         "kind": "task",
         "n": 0,
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "reason": "host-b is offline",
         "seq": 4,
         "status": "relayed",
@@ -3535,10 +3535,10 @@
           "sender": "host:host-a",
           "session": "ses-bbbbbbbbbbbb"
         },
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "id": "aaaaaaaa-0000-4000-8000-000000000005",
         "kind": "message",
         "n": 1,
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "seq": 5,
         "status": "consumed",
         "to": {
@@ -3567,7 +3567,7 @@
           ]
         }
       },
-      "name": "an item with no project"
+      "name": "an item with no group"
     },
     {
       "entry": {
@@ -3576,10 +3576,10 @@
         "from": {
           "sender": "service:ci-bot"
         },
+        "group_id": "5f6a7b8c-9d0e-4f1a-b2c3-d4e5f6a7b8c9",
         "id": "aaaaaaaa-0000-4000-8000-000000000007",
         "kind": "task",
         "n": 5,
-        "project_id": "5f6a7b8c-9d0e-4f1a-b2c3-d4e5f6a7b8c9",
         "reason": "needs a decision",
         "seq": 7,
         "status": "paused",
@@ -3599,10 +3599,10 @@
         "from": {
           "sender": "member:dev-phone"
         },
+        "group_id": "5f6a7b8c-9d0e-4f1a-b2c3-d4e5f6a7b8c9",
         "id": "aaaaaaaa-0000-4000-8000-000000000008",
         "kind": "task",
         "n": 2,
-        "project_id": "5f6a7b8c-9d0e-4f1a-b2c3-d4e5f6a7b8c9",
         "reason": "by sender",
         "seq": 8,
         "status": "cancelled",
@@ -3619,10 +3619,10 @@
         "from": {
           "sender": "browser:grant-1"
         },
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "id": "aaaaaaaa-0000-4000-8000-000000000009",
         "kind": "task",
         "n": 7,
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "seq": 9,
         "status": "completed",
         "to": {
@@ -3642,10 +3642,10 @@
           "sender": "host:host-a",
           "session": "ses-aaaaaaaaaaaa"
         },
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "id": "aaaaaaaa-0000-4000-8000-00000000000a",
         "kind": "task",
         "n": 0,
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "reason": "expired",
         "seq": 10,
         "status": "cancelled",
@@ -3686,10 +3686,10 @@
         "from": {
           "sender": "member:dev-phone"
         },
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
         "kind": "task",
         "n": 4,
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "seq": 0,
         "status": "working",
         "to": {
@@ -3709,10 +3709,10 @@
         "from": {
           "sender": "member:dev-phone"
         },
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
         "kind": "task",
         "n": 4,
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "status": "working",
         "to": {
           "host_id": "host-a",
@@ -3731,10 +3731,10 @@
         "from": {
           "sender": "member:dev-phone"
         },
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
         "kind": "task",
         "n": 4,
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "seq": 1,
         "status": "working",
         "text": "hello",
@@ -3755,10 +3755,10 @@
         "from": {
           "sender": "member:dev-phone"
         },
+        "group_id": null,
         "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
         "kind": "task",
         "n": 4,
-        "project_id": null,
         "seq": 1,
         "status": "working",
         "to": {
@@ -3768,7 +3768,7 @@
           ]
         }
       },
-      "name": "a null project_id",
+      "name": "a null group_id",
       "why": "members"
     },
     {
@@ -3778,10 +3778,10 @@
         "from": {
           "sender": "member:dev-phone"
         },
+        "group_id": "atem",
         "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
         "kind": "task",
         "n": 4,
-        "project_id": "atem",
         "seq": 1,
         "status": "working",
         "to": {
@@ -3791,8 +3791,8 @@
           ]
         }
       },
-      "name": "a project_id that is no UUID v4",
-      "why": "project_id"
+      "name": "a group_id that is no UUID v4",
+      "why": "group_id"
     },
     {
       "entry": {
@@ -3801,10 +3801,10 @@
         "from": {
           "sender": "member:dev-phone"
         },
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "id": "task-1",
         "kind": "task",
         "n": 4,
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "seq": 1,
         "status": "working",
         "to": {
@@ -3824,10 +3824,10 @@
         "from": {
           "sender": "member:dev-phone"
         },
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
         "kind": "note",
         "n": 4,
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "seq": 1,
         "status": "working",
         "to": {
@@ -3847,10 +3847,10 @@
         "from": {
           "sender": "member:dev-phone"
         },
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
         "kind": "task",
         "n": 4,
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "seq": 1,
         "status": "failed",
         "to": {
@@ -3870,10 +3870,10 @@
         "from": {
           "sender": "member:dev-phone"
         },
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
         "kind": "message",
         "n": 4,
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "seq": 1,
         "status": "working",
         "to": {
@@ -3893,10 +3893,10 @@
         "from": {
           "sender": "member:dev-phone"
         },
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
         "kind": "task",
         "n": 4,
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "seq": 1,
         "status": "paused",
         "to": {
@@ -3916,10 +3916,10 @@
         "from": {
           "sender": "member:dev-phone"
         },
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
         "kind": "task",
         "n": 4,
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "reason": "",
         "seq": 1,
         "status": "working",
@@ -3940,10 +3940,10 @@
         "from": {
           "sender": "member:dev-phone"
         },
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
         "kind": "task",
         "n": 4,
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "seq": 1,
         "status": "sent",
         "to": {
@@ -3963,10 +3963,10 @@
         "from": {
           "sender": "member:dev-phone"
         },
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
         "kind": "task",
         "n": -1,
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "seq": 1,
         "status": "working",
         "to": {
@@ -3987,10 +3987,10 @@
           "sender": "host:host-a",
           "session": "ses-aaaaaaaaaaaa"
         },
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "id": "aaaaaaaa-0000-4000-8000-000000000004",
         "kind": "task",
         "n": 1,
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "reason": "host-b is offline",
         "seq": 4,
         "status": "relayed",
@@ -4032,10 +4032,10 @@
           "sender": "host:host-a",
           "session": "ses-bbbbbbbbbbbb"
         },
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "id": "aaaaaaaa-0000-4000-8000-000000000005",
         "kind": "message",
         "n": 0,
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "seq": 5,
         "status": "consumed",
         "to": {
@@ -4052,10 +4052,10 @@
         "from": {
           "sender": "member:dev-phone"
         },
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
         "kind": "task",
         "n": 0,
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "seq": 1,
         "status": "working",
         "to": {
@@ -4075,10 +4075,10 @@
         "from": {
           "sender": "service:ci-bot"
         },
+        "group_id": "5f6a7b8c-9d0e-4f1a-b2c3-d4e5f6a7b8c9",
         "id": "aaaaaaaa-0000-4000-8000-000000000007",
         "kind": "task",
         "n": 0,
-        "project_id": "5f6a7b8c-9d0e-4f1a-b2c3-d4e5f6a7b8c9",
         "reason": "needs a decision",
         "seq": 7,
         "status": "paused",
@@ -4099,10 +4099,10 @@
         "from": {
           "sender": "browser:grant-1"
         },
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "id": "aaaaaaaa-0000-4000-8000-000000000009",
         "kind": "task",
         "n": 0,
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "seq": 9,
         "status": "completed",
         "to": {
@@ -4121,10 +4121,10 @@
         "from": {
           "sender": "member:dev-phone"
         },
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
         "kind": "task",
         "n": 4,
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "seq": 1,
         "status": "working",
         "to": {
@@ -4144,10 +4144,10 @@
         "from": {
           "sender": "member:dev-phone"
         },
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
         "kind": "task",
         "n": 4,
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "seq": 1,
         "status": "working",
         "to": {
@@ -4167,10 +4167,10 @@
         "from": {
           "sender": "member:dev-phone"
         },
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
         "kind": "task",
         "n": 4,
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "seq": 1,
         "status": "working",
         "to": {
@@ -4190,10 +4190,10 @@
         "from": {
           "sender": "dev-phone"
         },
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
         "kind": "task",
         "n": 4,
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "seq": 1,
         "status": "working",
         "to": {
@@ -4213,10 +4213,10 @@
         "from": {
           "sender": "agent:dev-phone"
         },
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
         "kind": "task",
         "n": 4,
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "seq": 1,
         "status": "working",
         "to": {
@@ -4236,10 +4236,10 @@
         "from": {
           "sender": "member:dev phone"
         },
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
         "kind": "task",
         "n": 4,
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "seq": 1,
         "status": "working",
         "to": {
@@ -4259,10 +4259,10 @@
         "from": {
           "sender": "host:host.b"
         },
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
         "kind": "task",
         "n": 4,
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "seq": 1,
         "status": "working",
         "to": {
@@ -4283,10 +4283,10 @@
           "sender": "host:host-b",
           "session": "claude"
         },
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
         "kind": "task",
         "n": 4,
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "seq": 1,
         "status": "working",
         "to": {
@@ -4307,10 +4307,10 @@
           "host": "host-b",
           "sender": "host:host-b"
         },
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
         "kind": "task",
         "n": 4,
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "seq": 1,
         "status": "working",
         "to": {
@@ -4328,10 +4328,10 @@
         "changed_at": 1793264006000,
         "created_at": 1793264005000,
         "from": "member:dev-phone",
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
         "kind": "task",
         "n": 4,
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "seq": 1,
         "status": "working",
         "to": {
@@ -4351,10 +4351,10 @@
         "from": {
           "sender": "member:dev-phone"
         },
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
         "kind": "task",
         "n": 4,
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "seq": 1,
         "status": "working",
         "to": {
@@ -4376,10 +4376,10 @@
           "sender": "host:host-b",
           "session": "ses-dddddddddddd"
         },
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "id": "2c3d4e5f-6a7b-4c8d-a9e0-f1a2b3c4d5e6",
         "kind": "message",
         "n": 2,
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "reason": "taken by 1 of 3 agents",
         "seq": 2,
         "status": "delivered",
@@ -4402,10 +4402,10 @@
           "sender": "host:host-b",
           "session": "ses-dddddddddddd"
         },
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "id": "2c3d4e5f-6a7b-4c8d-a9e0-f1a2b3c4d5e6",
         "kind": "message",
         "n": 2,
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "reason": "taken by 1 of 3 agents",
         "seq": 2,
         "status": "delivered",
@@ -4425,10 +4425,10 @@
           "sender": "host:host-b",
           "session": "ses-dddddddddddd"
         },
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "id": "2c3d4e5f-6a7b-4c8d-a9e0-f1a2b3c4d5e6",
         "kind": "message",
         "n": 2,
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "reason": "taken by 1 of 3 agents",
         "seq": 2,
         "status": "delivered",
@@ -4482,10 +4482,10 @@
           "sender": "host:host-b",
           "session": "ses-dddddddddddd"
         },
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "id": "2c3d4e5f-6a7b-4c8d-a9e0-f1a2b3c4d5e6",
         "kind": "message",
         "n": 2,
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "reason": "taken by 1 of 3 agents",
         "seq": 2,
         "status": "delivered",
@@ -4507,10 +4507,10 @@
           "sender": "host:host-b",
           "session": "ses-dddddddddddd"
         },
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "id": "2c3d4e5f-6a7b-4c8d-a9e0-f1a2b3c4d5e6",
         "kind": "message",
         "n": 2,
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "reason": "taken by 1 of 3 agents",
         "seq": 2,
         "status": "delivered",
@@ -4530,10 +4530,10 @@
           "sender": "host:host-b",
           "session": "ses-dddddddddddd"
         },
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "id": "2c3d4e5f-6a7b-4c8d-a9e0-f1a2b3c4d5e6",
         "kind": "message",
         "n": 2,
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "reason": "taken by 1 of 3 agents",
         "seq": 2,
         "status": "delivered",
@@ -4551,10 +4551,10 @@
         "from": {
           "sender": "member:dev-phone"
         },
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
         "kind": "task",
         "n": 4,
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "seq": 1,
         "status": "working",
         "to": {
@@ -4572,10 +4572,10 @@
           "sender": "host:host-b",
           "session": "ses-dddddddddddd"
         },
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "id": "2c3d4e5f-6a7b-4c8d-a9e0-f1a2b3c4d5e6",
         "kind": "message",
         "n": 2,
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "reason": "taken by 1 of 3 agents",
         "seq": 2,
         "status": "delivered",
@@ -4594,10 +4594,10 @@
           "sender": "host:host-b",
           "session": "ses-dddddddddddd"
         },
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "id": "2c3d4e5f-6a7b-4c8d-a9e0-f1a2b3c4d5e6",
         "kind": "message",
         "n": 2,
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "reason": "taken by 1 of 3 agents",
         "seq": 2,
         "status": "delivered",
@@ -4617,10 +4617,10 @@
           "sender": "host:host-b",
           "session": "ses-dddddddddddd"
         },
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "id": "2c3d4e5f-6a7b-4c8d-a9e0-f1a2b3c4d5e6",
         "kind": "message",
         "n": 2,
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "reason": "taken by 1 of 3 agents",
         "seq": 2,
         "status": "delivered",
@@ -5949,7 +5949,7 @@
     }
   ],
   "name": "items-v1",
-  "note": "Items of v0.20.0 (designs/messages-and-tasks.md), read and built by the shared core (crates/atem-client, session/items). statuses: the eight statuses in §5's order with their wire names; `finished_message` and `finished_task` (whether an item of that kind with the status is finished: Completed or Cancelled, or, for a message, Consumed), `receipt` (a receipt may carry it; the others are a sending host's own) and whether a message or a task can have it. reasons: every reason of §6's table and more texts of those with a varying part, each `text` beside its `status` reading as `reason` (`name` is the reason's name in code, never on the wire; `host`, `k` and `n`, `sessions` its varying parts; `turn_over` for a Paused task's reason: false while the turn is alive, true once it is over). reasons_unknown: texts under the hint detail's rules that are no reason of the table beside that status (another status's reason included): each reads as an unknown reason that keeps its text, and no reader refuses its status for it. reasons_refused: texts that are no reason beside any status (empty, over 256 bytes, a control or format character). several_agents_match: the agents `matched` give the reason `text`: the ids ascending, each once, as many as fit in 256 bytes. items: `host_work_result` results `{kind: item, item}` that read (§4.2, with §4.3's `text`, `context` and `from_session` of a message to astation that a member device reads), a sending host's own status among them, the one it has of an item it sent before the target's first receipt: `sent` and `relayed` only with `n` 0, and `n` 0 only with `sent`, `relayed` or `cancelled`; items_refused: ones no reader takes, each with `why` (the member or rule that refuses it). receipts: a receipt's sealed plaintext as text, the jcs of `{kind: receipt, …}` (§7), its `answer` a reply in state `submitted` that isn't dropped, its status never `sent` or `relayed` and its `n` from 1; receipts_refused with `why`. addresses: texts that parse by §3's splitting rule into `project`, `host`, `repo` and `session` (an absent part has no member), or the word `astation`; each formats back to its text; addresses_refused with `why`. targets: a channel request's `target` (§4.2), the host triple with `session_id` and `process_gen`, or with `project_id` and an optional `repo` and `session`; targets_refused with `why`. requests: the `session` messages `work_resume` and `work_done` (§9: a person's decision about a task Paused with its turn over; `request_id` makes a repeat return the status and do nothing more), `activity_list` (§12), `message_publish` with its `message` (§4.2: its text and context within a prompt's 32,768 bytes, as a task's are checked), and `work_cancel` (its `task_id` the id of a task or of a message), `work_query`, `message_query` and `work_interrupt` with its optional `rollback` (§4.2, §10; host-work-v1 §11.2), each with the `feature` a host lists to serve it; requests_refused: messages no reader takes as one of them, each with `why` (a host answers every one `invalid_request`). gates: whether a host whose welcome lists `features` is sent the `request` (its op; `rollback: true` for a `work_interrupt` that carries a `rollback`, which needs `host.interrupt_rollback` too). entries: activity entries that read (§12: no text, context or answer; `n` 0 before the target host's first receipt, always with `sent` and `relayed` and with a `cancelled` the sending host recorded itself, every other status with `n` from 1; `sessions` left out while no agent was reached); entries_refused with `why`. results: `host_work_result` data answering the eight requests, `{kind: item, item}` for every one but the list and `{kind: activity, entries, next, more}` for the list; results_refused with `why`. answers: a `request`, a `result` that reads, and whether it answers the request: its `re` and host triple; then the status of the item the request names (a task's for a decision, a `work_query` and a `work_interrupt`, never its rollback task's; a task's or a message's for a `work_cancel`; a message's for a `message_publish` and a `message_query`, which alone may come with the message's content), or a page whose entries all come after the cursor and belong to the project asked for, its `next` never behind the cursor and ahead of it when `more`. activity_changed: the unsolicited `session` message a host sends a channel after it answered an `activity_list` there, one entry each; activity_changed_refused with `why`.",
+  "note": "Items of v0.20.0 (designs/messages-and-tasks.md), read and built by the shared core (crates/atem-client, session/items). statuses: the eight statuses in §5's order with their wire names; `finished_message` and `finished_task` (whether an item of that kind with the status is finished: Completed or Cancelled, or, for a message, Consumed), `receipt` (a receipt may carry it; the others are a sending host's own) and whether a message or a task can have it. reasons: every reason of §6's table and more texts of those with a varying part, each `text` beside its `status` reading as `reason` (`name` is the reason's name in code, never on the wire; `host`, `k` and `n`, `sessions` its varying parts; `turn_over` for a Paused task's reason: false while the turn is alive, true once it is over). reasons_unknown: texts under the hint detail's rules that are no reason of the table beside that status (another status's reason included): each reads as an unknown reason that keeps its text, and no reader refuses its status for it. reasons_refused: texts that are no reason beside any status (empty, over 256 bytes, a control or format character). several_agents_match: the agents `matched` give the reason `text`: the ids ascending, each once, as many as fit in 256 bytes. items: `host_work_result` results `{kind: item, item}` that read (§4.2, with §4.3's `text`, `context` and `from_session` of a message to astation that a member device reads), a sending host's own status among them, the one it has of an item it sent before the target's first receipt: `sent` and `relayed` only with `n` 0, and `n` 0 only with `sent`, `relayed` or `cancelled`; items_refused: ones no reader takes, each with `why` (the member or rule that refuses it). receipts: a receipt's sealed plaintext as text, the jcs of `{kind: receipt, …}` (§7), its `answer` a reply in state `submitted` that isn't dropped, its status never `sent` or `relayed` and its `n` from 1; receipts_refused with `why`. addresses: texts that parse by §3's splitting rule into `group`, `host`, `repo` and `session` (an absent part has no member), or the word `astation`; each formats back to its text; addresses_refused with `why`. targets: a channel request's `target` (§4.2), the host triple with `session_id` and `process_gen`, or with `group_id` and an optional `repo` and `session`; targets_refused with `why`. requests: the `session` messages `work_resume` and `work_done` (§9: a person's decision about a task Paused with its turn over; `request_id` makes a repeat return the status and do nothing more), `activity_list` (§12), `message_publish` with its `message` (§4.2: its text and context within a prompt's 32,768 bytes, as a task's are checked), and `work_cancel` (its `task_id` the id of a task or of a message), `work_query`, `message_query` and `work_interrupt` with its optional `rollback` (§4.2, §10; host-work-v1 §11.2), each with the `feature` a host lists to serve it; requests_refused: messages no reader takes as one of them, each with `why` (a host answers every one `invalid_request`). gates: whether a host whose welcome lists `features` is sent the `request` (its op; `rollback: true` for a `work_interrupt` that carries a `rollback`, which needs `host.interrupt_rollback` too). entries: activity entries that read (§12: no text, context or answer; `n` 0 before the target host's first receipt, always with `sent` and `relayed` and with a `cancelled` the sending host recorded itself, every other status with `n` from 1; `sessions` left out while no agent was reached); entries_refused with `why`. results: `host_work_result` data answering the eight requests, `{kind: item, item}` for every one but the list and `{kind: activity, entries, next, more}` for the list; results_refused with `why`. answers: a `request`, a `result` that reads, and whether it answers the request: its `re` and host triple; then the status of the item the request names (a task's for a decision, a `work_query` and a `work_interrupt`, never its rollback task's; a task's or a message's for a `work_cancel`; a message's for a `message_publish` and a `message_query`, which alone may come with the message's content), or a page whose entries all come after the cursor and belong to the group asked for, its `next` never behind the cursor and ahead of it when `more`. activity_changed: the unsolicited `session` message a host sends a channel after it answered an `activity_list` there, one entry each; activity_changed_refused with `why`.",
   "reasons": [
     {
       "reason": {
@@ -6099,10 +6099,10 @@
     },
     {
       "reason": {
-        "name": "sender_left_the_project"
+        "name": "sender_left_the_group"
       },
       "status": "cancelled",
-      "text": "sender left the project"
+      "text": "sender left the group"
     },
     {
       "reason": {
@@ -6377,7 +6377,7 @@
     },
     {
       "name": "cancelled",
-      "plain": "{\"at\":1793264005000,\"id\":\"7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a\",\"kind\":\"receipt\",\"n\":3,\"reason\":\"sender left the project\",\"status\":\"cancelled\"}"
+      "plain": "{\"at\":1793264005000,\"id\":\"7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a\",\"kind\":\"receipt\",\"n\":3,\"reason\":\"sender left the group\",\"status\":\"cancelled\"}"
     }
   ],
   "receipts_refused": [
@@ -6589,6 +6589,7 @@
       "message": {
         "data": {
           "after": 41,
+          "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
           "host": {
             "account_id": "acct-test-1",
             "atem_device_id": "host-a",
@@ -6596,12 +6597,11 @@
           },
           "id": "11111111-1111-4111-8111-111111111111",
           "op": "activity_list",
-          "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
           "v": 1
         },
         "type": "session"
       },
-      "name": "one project's activity after a cursor"
+      "name": "one group's activity after a cursor"
     },
     {
       "feature": "host.activity",
@@ -6761,8 +6761,8 @@
             "target": {
               "account_id": "acct-test-1",
               "atem_device_id": "host-a",
-              "host_trust_gen": 1,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8"
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
+              "host_trust_gen": 1
             },
             "text": "",
             "workflow_id": "22222222-2222-4222-8222-222222222222"
@@ -6772,7 +6772,7 @@
         },
         "type": "session"
       },
-      "name": "a service's message to a project, a snapshot its only content"
+      "name": "a service's message to a group, a snapshot its only content"
     },
     {
       "feature": "host.work",
@@ -7027,6 +7027,7 @@
     {
       "message": {
         "data": {
+          "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
           "host": {
             "account_id": "acct-test-1",
             "atem_device_id": "host-a",
@@ -7034,7 +7035,6 @@
           },
           "id": "11111111-1111-4111-8111-111111111111",
           "op": "activity_list",
-          "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
           "v": 1
         },
         "type": "session"
@@ -7046,6 +7046,7 @@
       "message": {
         "data": {
           "after": 41,
+          "group_id": null,
           "host": {
             "account_id": "acct-test-1",
             "atem_device_id": "host-a",
@@ -7053,18 +7054,18 @@
           },
           "id": "11111111-1111-4111-8111-111111111111",
           "op": "activity_list",
-          "project_id": null,
           "v": 1
         },
         "type": "session"
       },
-      "name": "a null project_id",
+      "name": "a null group_id",
       "why": "members"
     },
     {
       "message": {
         "data": {
           "after": 41,
+          "group_id": "atem",
           "host": {
             "account_id": "acct-test-1",
             "atem_device_id": "host-a",
@@ -7072,18 +7073,18 @@
           },
           "id": "11111111-1111-4111-8111-111111111111",
           "op": "activity_list",
-          "project_id": "atem",
           "v": 1
         },
         "type": "session"
       },
-      "name": "a project_id that is no UUID v4",
-      "why": "project_id"
+      "name": "a group_id that is no UUID v4",
+      "why": "group_id"
     },
     {
       "message": {
         "data": {
           "after": -1,
+          "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
           "host": {
             "account_id": "acct-test-1",
             "atem_device_id": "host-a",
@@ -7091,7 +7092,6 @@
           },
           "id": "11111111-1111-4111-8111-111111111111",
           "op": "activity_list",
-          "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
           "v": 1
         },
         "type": "session"
@@ -7103,6 +7103,7 @@
       "message": {
         "data": {
           "after": "41",
+          "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
           "host": {
             "account_id": "acct-test-1",
             "atem_device_id": "host-a",
@@ -7110,7 +7111,6 @@
           },
           "id": "11111111-1111-4111-8111-111111111111",
           "op": "activity_list",
-          "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
           "v": 1
         },
         "type": "session"
@@ -7122,6 +7122,7 @@
       "message": {
         "data": {
           "after": 41,
+          "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
           "host": {
             "account_id": "acct-test-1",
             "atem_device_id": "host-a",
@@ -7130,7 +7131,6 @@
           "id": "11111111-1111-4111-8111-111111111111",
           "limit": 64,
           "op": "activity_list",
-          "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
           "v": 1
         },
         "type": "session"
@@ -7142,6 +7142,7 @@
       "message": {
         "data": {
           "after": 41,
+          "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
           "host": {
             "account_id": "acct-test-1",
             "atem_device_id": "host-a",
@@ -7149,7 +7150,6 @@
           },
           "id": "11111111-1111-4111-8111-111111111111",
           "op": "activity_list",
-          "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
           "request_id": "22222222-2222-4222-8222-222222222222",
           "v": 1
         },
@@ -8046,10 +8046,10 @@
               "from": {
                 "sender": "member:dev-phone"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
               "kind": "task",
               "n": 4,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "seq": 1,
               "status": "working",
               "to": {
@@ -8066,10 +8066,10 @@
                 "sender": "host:host-b",
                 "session": "ses-dddddddddddd"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "2c3d4e5f-6a7b-4c8d-a9e0-f1a2b3c4d5e6",
               "kind": "message",
               "n": 2,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "reason": "taken by 1 of 3 agents",
               "seq": 2,
               "status": "delivered",
@@ -8089,10 +8089,10 @@
                 "sender": "host:host-a",
                 "session": "ses-aaaaaaaaaaaa"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "aaaaaaaa-0000-4000-8000-000000000003",
               "kind": "message",
               "n": 0,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "seq": 3,
               "status": "sent",
               "to": {
@@ -8106,10 +8106,10 @@
                 "sender": "host:host-a",
                 "session": "ses-aaaaaaaaaaaa"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "aaaaaaaa-0000-4000-8000-000000000004",
               "kind": "task",
               "n": 0,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "reason": "host-b is offline",
               "seq": 4,
               "status": "relayed",
@@ -8147,10 +8147,10 @@
                 "sender": "host:host-a",
                 "session": "ses-bbbbbbbbbbbb"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "aaaaaaaa-0000-4000-8000-000000000005",
               "kind": "message",
               "n": 1,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "seq": 5,
               "status": "consumed",
               "to": {
@@ -8182,10 +8182,10 @@
               "from": {
                 "sender": "service:ci-bot"
               },
+              "group_id": "5f6a7b8c-9d0e-4f1a-b2c3-d4e5f6a7b8c9",
               "id": "aaaaaaaa-0000-4000-8000-000000000007",
               "kind": "task",
               "n": 5,
-              "project_id": "5f6a7b8c-9d0e-4f1a-b2c3-d4e5f6a7b8c9",
               "reason": "needs a decision",
               "seq": 7,
               "status": "paused",
@@ -8202,10 +8202,10 @@
               "from": {
                 "sender": "member:dev-phone"
               },
+              "group_id": "5f6a7b8c-9d0e-4f1a-b2c3-d4e5f6a7b8c9",
               "id": "aaaaaaaa-0000-4000-8000-000000000008",
               "kind": "task",
               "n": 2,
-              "project_id": "5f6a7b8c-9d0e-4f1a-b2c3-d4e5f6a7b8c9",
               "reason": "by sender",
               "seq": 8,
               "status": "cancelled",
@@ -8219,10 +8219,10 @@
               "from": {
                 "sender": "browser:grant-1"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "aaaaaaaa-0000-4000-8000-000000000009",
               "kind": "task",
               "n": 7,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "seq": 9,
               "status": "completed",
               "to": {
@@ -8241,7 +8241,7 @@
       }
     },
     {
-      "name": "one project's entries, the cursor past the ones left out",
+      "name": "one group's entries, the cursor past the ones left out",
       "result": {
         "attachment_gen": "44444444-4444-4444-8444-444444444444",
         "channel_id": "channel",
@@ -8261,10 +8261,10 @@
               "from": {
                 "sender": "service:ci-bot"
               },
+              "group_id": "5f6a7b8c-9d0e-4f1a-b2c3-d4e5f6a7b8c9",
               "id": "aaaaaaaa-0000-4000-8000-000000000007",
               "kind": "task",
               "n": 5,
-              "project_id": "5f6a7b8c-9d0e-4f1a-b2c3-d4e5f6a7b8c9",
               "reason": "needs a decision",
               "seq": 7,
               "status": "paused",
@@ -8281,10 +8281,10 @@
               "from": {
                 "sender": "member:dev-phone"
               },
+              "group_id": "5f6a7b8c-9d0e-4f1a-b2c3-d4e5f6a7b8c9",
               "id": "aaaaaaaa-0000-4000-8000-000000000008",
               "kind": "task",
               "n": 2,
-              "project_id": "5f6a7b8c-9d0e-4f1a-b2c3-d4e5f6a7b8c9",
               "reason": "by sender",
               "seq": 8,
               "status": "cancelled",
@@ -8969,10 +8969,10 @@
               "from": {
                 "sender": "member:dev-phone"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
               "kind": "task",
               "n": 4,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "seq": 1,
               "status": "working",
               "to": {
@@ -8989,10 +8989,10 @@
                 "sender": "host:host-b",
                 "session": "ses-dddddddddddd"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "2c3d4e5f-6a7b-4c8d-a9e0-f1a2b3c4d5e6",
               "kind": "message",
               "n": 2,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "reason": "taken by 1 of 3 agents",
               "seq": 2,
               "status": "delivered",
@@ -9012,10 +9012,10 @@
                 "sender": "host:host-a",
                 "session": "ses-aaaaaaaaaaaa"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "aaaaaaaa-0000-4000-8000-000000000003",
               "kind": "message",
               "n": 0,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "seq": 3,
               "status": "sent",
               "to": {
@@ -9029,10 +9029,10 @@
                 "sender": "host:host-a",
                 "session": "ses-aaaaaaaaaaaa"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "aaaaaaaa-0000-4000-8000-000000000004",
               "kind": "task",
               "n": 0,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "reason": "host-b is offline",
               "seq": 4,
               "status": "relayed",
@@ -9069,10 +9069,10 @@
               "from": {
                 "sender": "member:dev-phone"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
               "kind": "task",
               "n": 4,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "seq": 1,
               "status": "working",
               "to": {
@@ -9089,10 +9089,10 @@
                 "sender": "host:host-b",
                 "session": "ses-dddddddddddd"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "2c3d4e5f-6a7b-4c8d-a9e0-f1a2b3c4d5e6",
               "kind": "message",
               "n": 2,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "reason": "taken by 1 of 3 agents",
               "seq": 2,
               "status": "delivered",
@@ -9112,10 +9112,10 @@
                 "sender": "host:host-a",
                 "session": "ses-aaaaaaaaaaaa"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "aaaaaaaa-0000-4000-8000-000000000003",
               "kind": "message",
               "n": 0,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "seq": 3,
               "status": "sent",
               "to": {
@@ -9129,10 +9129,10 @@
                 "sender": "host:host-a",
                 "session": "ses-aaaaaaaaaaaa"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "aaaaaaaa-0000-4000-8000-000000000004",
               "kind": "task",
               "n": 0,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "reason": "host-b is offline",
               "seq": 4,
               "status": "relayed",
@@ -9171,10 +9171,10 @@
               "from": {
                 "sender": "member:dev-phone"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
               "kind": "task",
               "n": 4,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "seq": 1,
               "status": "working",
               "to": {
@@ -9191,10 +9191,10 @@
                 "sender": "host:host-b",
                 "session": "ses-dddddddddddd"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "2c3d4e5f-6a7b-4c8d-a9e0-f1a2b3c4d5e6",
               "kind": "message",
               "n": 2,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "reason": "taken by 1 of 3 agents",
               "seq": 2,
               "status": "delivered",
@@ -9214,10 +9214,10 @@
                 "sender": "host:host-a",
                 "session": "ses-aaaaaaaaaaaa"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "aaaaaaaa-0000-4000-8000-000000000003",
               "kind": "message",
               "n": 0,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "seq": 3,
               "status": "sent",
               "to": {
@@ -9231,10 +9231,10 @@
                 "sender": "host:host-a",
                 "session": "ses-aaaaaaaaaaaa"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "aaaaaaaa-0000-4000-8000-000000000004",
               "kind": "task",
               "n": 0,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "reason": "host-b is offline",
               "seq": 4,
               "status": "relayed",
@@ -9295,10 +9295,10 @@
               "from": {
                 "sender": "member:dev-phone"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
               "kind": "task",
               "n": 4,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "seq": 1,
               "status": "working",
               "to": {
@@ -9315,10 +9315,10 @@
                 "sender": "host:host-b",
                 "session": "ses-dddddddddddd"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "2c3d4e5f-6a7b-4c8d-a9e0-f1a2b3c4d5e6",
               "kind": "message",
               "n": 2,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "reason": "taken by 1 of 3 agents",
               "seq": 1,
               "status": "delivered",
@@ -9338,10 +9338,10 @@
                 "sender": "host:host-a",
                 "session": "ses-aaaaaaaaaaaa"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "aaaaaaaa-0000-4000-8000-000000000003",
               "kind": "message",
               "n": 0,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "seq": 3,
               "status": "sent",
               "to": {
@@ -9355,10 +9355,10 @@
                 "sender": "host:host-a",
                 "session": "ses-aaaaaaaaaaaa"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "aaaaaaaa-0000-4000-8000-000000000004",
               "kind": "task",
               "n": 0,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "reason": "host-b is offline",
               "seq": 4,
               "status": "relayed",
@@ -9396,10 +9396,10 @@
               "from": {
                 "sender": "member:dev-phone"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
               "kind": "task",
               "n": 4,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "seq": 1,
               "status": "working",
               "to": {
@@ -9416,10 +9416,10 @@
                 "sender": "host:host-b",
                 "session": "ses-dddddddddddd"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "2c3d4e5f-6a7b-4c8d-a9e0-f1a2b3c4d5e6",
               "kind": "message",
               "n": 2,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "reason": "taken by 1 of 3 agents",
               "seq": 2,
               "status": "delivered",
@@ -9439,10 +9439,10 @@
                 "sender": "host:host-a",
                 "session": "ses-aaaaaaaaaaaa"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "aaaaaaaa-0000-4000-8000-000000000003",
               "kind": "message",
               "n": 0,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "seq": 3,
               "status": "sent",
               "to": {
@@ -9456,10 +9456,10 @@
                 "sender": "host:host-a",
                 "session": "ses-aaaaaaaaaaaa"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "aaaaaaaa-0000-4000-8000-000000000004",
               "kind": "task",
               "n": 0,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "reason": "host-b is offline",
               "seq": 4,
               "status": "relayed",
@@ -9497,10 +9497,10 @@
               "from": {
                 "sender": "member:dev-phone"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
               "kind": "task",
               "n": 4,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "seq": 1,
               "status": "working",
               "to": {
@@ -9517,10 +9517,10 @@
                 "sender": "host:host-b",
                 "session": "ses-dddddddddddd"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "2c3d4e5f-6a7b-4c8d-a9e0-f1a2b3c4d5e6",
               "kind": "message",
               "n": 2,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "reason": "taken by 1 of 3 agents",
               "seq": 2,
               "status": "delivered",
@@ -9540,10 +9540,10 @@
                 "sender": "host:host-a",
                 "session": "ses-aaaaaaaaaaaa"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "aaaaaaaa-0000-4000-8000-000000000003",
               "kind": "message",
               "n": 0,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "seq": 3,
               "status": "sent",
               "to": {
@@ -9557,10 +9557,10 @@
                 "sender": "host:host-a",
                 "session": "ses-aaaaaaaaaaaa"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "aaaaaaaa-0000-4000-8000-000000000004",
               "kind": "task",
               "n": 0,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "reason": "host-b is offline",
               "seq": 4,
               "status": "relayed",
@@ -9598,10 +9598,10 @@
               "from": {
                 "sender": "member:dev-phone"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
               "kind": "note",
               "n": 4,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "seq": 1,
               "status": "working",
               "to": {
@@ -9618,10 +9618,10 @@
                 "sender": "host:host-b",
                 "session": "ses-dddddddddddd"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "2c3d4e5f-6a7b-4c8d-a9e0-f1a2b3c4d5e6",
               "kind": "message",
               "n": 2,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "reason": "taken by 1 of 3 agents",
               "seq": 2,
               "status": "delivered",
@@ -9641,10 +9641,10 @@
                 "sender": "host:host-a",
                 "session": "ses-aaaaaaaaaaaa"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "aaaaaaaa-0000-4000-8000-000000000003",
               "kind": "message",
               "n": 0,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "seq": 3,
               "status": "sent",
               "to": {
@@ -9658,10 +9658,10 @@
                 "sender": "host:host-a",
                 "session": "ses-aaaaaaaaaaaa"
               },
+              "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "id": "aaaaaaaa-0000-4000-8000-000000000004",
               "kind": "task",
               "n": 0,
-              "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
               "reason": "host-b is offline",
               "seq": 4,
               "status": "relayed",
@@ -9778,51 +9778,51 @@
       }
     },
     {
-      "name": "a project",
+      "name": "a group",
       "target": {
         "account_id": "acct-test-1",
         "atem_device_id": "host-a",
-        "host_trust_gen": 1,
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8"
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
+        "host_trust_gen": 1
       }
     },
     {
-      "name": "a project and a repo",
+      "name": "a group and a repo",
       "target": {
         "account_id": "acct-test-1",
         "atem_device_id": "host-a",
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "host_trust_gen": 1,
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "repo": "atem"
       }
     },
     {
-      "name": "a project and a full repo key",
+      "name": "a group and a full repo key",
       "target": {
         "account_id": "acct-test-1",
         "atem_device_id": "host-a",
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "host_trust_gen": 1,
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "repo": "github.com/agora-build/atem"
       }
     },
     {
-      "name": "a project and a session",
+      "name": "a group and a session",
       "target": {
         "account_id": "acct-test-1",
         "atem_device_id": "host-a",
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "host_trust_gen": 1,
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "session": "ses-aaaaaaaaaaaa"
       }
     },
     {
-      "name": "a project, a repo and a session",
+      "name": "a group, a repo and a session",
       "target": {
         "account_id": "acct-test-1",
         "atem_device_id": "host-a",
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "host_trust_gen": 1,
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "repo": "atem",
         "session": "ses-aaaaaaaaaaaa"
       }
@@ -9839,9 +9839,9 @@
       "target": {
         "account_id": "acct-test-1",
         "atem_device_id": "host-a",
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "host_trust_gen": 1,
         "process_gen": "9b2e4c6d-8f0a-4b1c-9d3e-5f7a9b1c3d5e",
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "session_id": "ses-aaaaaaaaaaaa"
       },
       "why": "members"
@@ -9882,7 +9882,7 @@
       "target": {
         "account_id": "acct-test-1",
         "atem_device_id": "host-a",
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8"
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8"
       },
       "why": "members"
     },
@@ -9891,9 +9891,9 @@
       "target": {
         "account_id": "acct-test-1",
         "atem_device_id": "host-a",
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "host": "Genie",
-        "host_trust_gen": 1,
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8"
+        "host_trust_gen": 1
       },
       "why": "members"
     },
@@ -9902,8 +9902,8 @@
       "target": {
         "account_id": "acct-test-1",
         "atem_device_id": "host-a",
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "host_trust_gen": 1,
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "repo": null
       },
       "why": "members"
@@ -9913,8 +9913,8 @@
       "target": {
         "account_id": "",
         "atem_device_id": "host-a",
-        "host_trust_gen": 1,
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8"
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
+        "host_trust_gen": 1
       },
       "why": "host"
     },
@@ -9941,22 +9941,22 @@
       "why": "process_gen"
     },
     {
-      "name": "a project_id that is no UUID v4",
+      "name": "a group_id that is no UUID v4",
       "target": {
         "account_id": "acct-test-1",
         "atem_device_id": "host-a",
-        "host_trust_gen": 1,
-        "project_id": "atem"
+        "group_id": "atem",
+        "host_trust_gen": 1
       },
-      "why": "project_id"
+      "why": "group_id"
     },
     {
       "name": "an empty repo",
       "target": {
         "account_id": "acct-test-1",
         "atem_device_id": "host-a",
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "host_trust_gen": 1,
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "repo": ""
       },
       "why": "repo"
@@ -9966,8 +9966,8 @@
       "target": {
         "account_id": "acct-test-1",
         "atem_device_id": "host-a",
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "host_trust_gen": 1,
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "repo": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
       },
       "why": "repo"
@@ -9977,8 +9977,8 @@
       "target": {
         "account_id": "acct-test-1",
         "atem_device_id": "host-a",
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "host_trust_gen": 1,
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "repo": 7
       },
       "why": "repo"
@@ -9988,8 +9988,8 @@
       "target": {
         "account_id": "acct-test-1",
         "atem_device_id": "host-a",
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "host_trust_gen": 1,
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "session": "atem"
       },
       "why": "session"
@@ -9999,8 +9999,8 @@
       "target": {
         "account_id": "acct-test-1",
         "atem_device_id": "host-a",
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "host_trust_gen": 1,
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "repo": "my repo"
       },
       "why": "repo"
@@ -10010,8 +10010,8 @@
       "target": {
         "account_id": "acct-test-1",
         "atem_device_id": "host-a",
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "host_trust_gen": 1,
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "repo": "at\u0007em"
       },
       "why": "repo"
@@ -10021,8 +10021,8 @@
       "target": {
         "account_id": "acct-test-1",
         "atem_device_id": "host-a",
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "host_trust_gen": 1,
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
         "repo": "at​em"
       },
       "why": "repo"
@@ -10032,8 +10032,8 @@
       "target": {
         "account_id": 7,
         "atem_device_id": "host-a",
-        "host_trust_gen": 1,
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8"
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
+        "host_trust_gen": 1
       },
       "why": "account_id"
     },
@@ -10055,8 +10055,8 @@
       "target": {
         "account_id": "acct-test-1",
         "atem_device_id": "host-a",
-        "host_trust_gen": "1",
-        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8"
+        "group_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
+        "host_trust_gen": "1"
       },
       "why": "host_trust_gen"
     }

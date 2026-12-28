@@ -5,7 +5,7 @@
 //! ```json
 //! {"v":1,"kind":"names",
 //!  "entries":[{"ref","service"?,"description","scopes":[{"scope","id"?}]}],
-//!  "defaults":[{"service","ref","project_id"?}]}
+//!  "defaults":[{"service","ref","group_id"?}]}
 //! ```
 //!
 //! - `entries`: 0 to 1,024; no two entries with the same `ref` share a
@@ -17,8 +17,8 @@
 //!   has no row anywhere: every host reads its name and description, and
 //!   none can use it.
 //! - `defaults`: 0 to 256; a service, the `ref` of an entry of that service
-//!   and an optional `project_id`; at most one for each service and
-//!   project, and one for each service with no project.
+//!   and an optional `group_id`; at most one for each service and
+//!   group, and one for each service with no group.
 //!
 //! References and services are the same when they differ only in ASCII
 //! case. An entry's service is its connection's, or its `service` member.
@@ -124,37 +124,37 @@ impl Entry {
     }
 }
 
-/// A default the apps set: what a service alone means, in one project
+/// A default the apps set: what a service alone means, in one group
 /// (order 3 of "Lookup") or everywhere (order 5).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DefaultFor {
     service: String,
     reference: Reference,
-    project_id: Option<String>,
+    group_id: Option<String>,
 }
 
 impl DefaultFor {
     /// Refused `malformed`: a service outside the service rule, the list's
-    /// own name, a project id that isn't a lowercase UUID v4.
+    /// own name, a group id that isn't a lowercase UUID v4.
     pub fn new(
         service: &str,
         reference: Reference,
-        project_id: Option<&str>,
+        group_id: Option<&str>,
     ) -> CredResult<DefaultFor> {
         if !service_ok(service) {
             return Err(Refusal::malformed(
                 "a default's service is outside the service rule",
             ));
         }
-        if project_id.is_some_and(|id| !is_uuid_v4(id)) {
+        if group_id.is_some_and(|id| !is_uuid_v4(id)) {
             return Err(Refusal::malformed(
-                "a default's project_id is a lowercase UUID v4",
+                "a default's group_id is a lowercase UUID v4",
             ));
         }
         Ok(DefaultFor {
             service: service.to_owned(),
             reference,
-            project_id: project_id.map(str::to_owned),
+            group_id: group_id.map(str::to_owned),
         })
     }
 
@@ -166,8 +166,8 @@ impl DefaultFor {
         &self.reference
     }
 
-    pub fn project_id(&self) -> Option<&str> {
-        self.project_id.as_deref()
+    pub fn group_id(&self) -> Option<&str> {
+        self.group_id.as_deref()
     }
 }
 
@@ -175,8 +175,8 @@ impl DefaultFor {
 /// host's own defaults, orders 1, 2 and 4, come before and between).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceAlone<'a> {
-    /// Order 3: the default for this service in the asked project.
-    pub project_default: Option<&'a Reference>,
+    /// Order 3: the default for this service in the asked group.
+    pub group_default: Option<&'a Reference>,
     /// Order 5: the default for this service everywhere.
     pub default: Option<&'a Reference>,
     /// The service's credentials in the list, each reference once, in the
@@ -256,12 +256,12 @@ impl NamesList {
         }
         let mut targets: Vec<(String, Option<&str>)> = defaults
             .iter()
-            .map(|d| (d.service.to_ascii_lowercase(), d.project_id.as_deref()))
+            .map(|d| (d.service.to_ascii_lowercase(), d.group_id.as_deref()))
             .collect();
         targets.sort_unstable();
         if targets.windows(2).any(|pair| pair[0] == pair[1]) {
             return Err(Refusal::malformed(
-                "two defaults are for the same service and project",
+                "two defaults are for the same service and group",
             ));
         }
         Ok(NamesList { entries, defaults })
@@ -292,14 +292,12 @@ impl NamesList {
     }
 
     /// What `service` alone means by the list, for a session of
-    /// `project_id` (none: a session in no project).
-    pub fn service_alone(&self, service: &str, project_id: Option<&str>) -> ServiceAlone<'_> {
-        let default = |project: Option<&str>| {
+    /// `group_id` (none: a session in no group).
+    pub fn service_alone(&self, service: &str, group_id: Option<&str>) -> ServiceAlone<'_> {
+        let default = |group: Option<&str>| {
             self.defaults
                 .iter()
-                .find(|d| {
-                    d.service.eq_ignore_ascii_case(service) && d.project_id.as_deref() == project
-                })
+                .find(|d| d.service.eq_ignore_ascii_case(service) && d.group_id.as_deref() == group)
                 .map(|d| &d.reference)
         };
         let mut credentials: Vec<&Reference> = Vec::new();
@@ -309,7 +307,7 @@ impl NamesList {
             }
         }
         ServiceAlone {
-            project_default: project_id.and_then(|id| default(Some(id))),
+            group_default: group_id.and_then(|id| default(Some(id))),
             default: default(None),
             credentials,
         }
@@ -375,8 +373,8 @@ impl NamesList {
             out.string(&default.service);
             out.raw(",\"ref\":");
             out.string(default.reference.as_str());
-            if let Some(id) = &default.project_id {
-                out.raw(",\"project_id\":");
+            if let Some(id) = &default.group_id {
+                out.raw(",\"group_id\":");
                 out.string(id);
             }
             out.raw("}");
@@ -429,28 +427,27 @@ fn read_entry(json: &Json) -> CredResult<Entry> {
 }
 
 fn read_default(json: &Json) -> CredResult<DefaultFor> {
-    let shape =
-        || Refusal::malformed("a default has service, ref and, for one project, project_id");
-    let ([service, reference], [project_id]) = json
-        .members(["service", "ref"], ["project_id"])
+    let shape = || Refusal::malformed("a default has service, ref and, for one group, group_id");
+    let ([service, reference], [group_id]) = json
+        .members(["service", "ref"], ["group_id"])
         .ok_or_else(shape)?;
     let (Some(service), Some(reference)) = (service.as_str(), reference.as_str()) else {
         return Err(shape());
     };
-    let project_id = match project_id {
+    let group_id = match group_id {
         Some(id) => Some(id.as_str().ok_or_else(shape)?),
         None => None,
     };
     let reference = Reference::parse(reference)
         .map_err(|_| Refusal::malformed("a default's ref is an entry's of its service"))?;
-    DefaultFor::new(service, reference, project_id)
+    DefaultFor::new(service, reference, group_id)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const PROJECT: &str = "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3";
+    const GROUP: &str = "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3";
     const OTHER: &str = "9b2e4c10-5a6f-4d3e-8c7b-1f0a2b3c4d5e";
 
     fn r(text: &str) -> Reference {
@@ -461,8 +458,8 @@ mod tests {
         Entry::new(r(reference), service, "", scopes).unwrap()
     }
 
-    fn project(id: &str) -> Scope {
-        Scope::project(id).unwrap()
+    fn group(id: &str) -> Scope {
+        Scope::group(id).unwrap()
     }
 
     #[test]
@@ -470,15 +467,7 @@ mod tests {
         let global = vec![Scope::Global];
         assert!(Entry::new(r("NAME"), None, "", global.clone()).is_ok());
         assert!(Entry::new(r("NAME"), Some("Fish Audio"), "Voices", global.clone()).is_ok());
-        assert!(
-            Entry::new(
-                r("Agora:dev"),
-                None,
-                "",
-                vec![Scope::Global, project(PROJECT)]
-            )
-            .is_ok()
-        );
+        assert!(Entry::new(r("Agora:dev"), None, "", vec![Scope::Global, group(GROUP)]).is_ok());
         for (refused, reason) in [
             (
                 Entry::new(r("atem.names"), None, "", global.clone()),
@@ -517,7 +506,7 @@ mod tests {
                 "a names-list entry's scopes are 0 to 64, each once",
             ),
             (
-                Entry::new(r("NAME"), None, "", vec![Scope::Global, project(PROJECT)]),
+                Entry::new(r("NAME"), None, "", vec![Scope::Global, group(GROUP)]),
                 "a named value is in one scope",
             ),
         ] {
@@ -538,7 +527,7 @@ mod tests {
         // Copy To: the same name in two scopes, an entry each.
         let copies = vec![
             entry("NAME", None, vec![Scope::Global]),
-            entry("name", None, vec![project(PROJECT)]),
+            entry("name", None, vec![group(GROUP)]),
         ];
         assert!(NamesList::new(copies, vec![]).is_ok());
         let shared = vec![
@@ -578,15 +567,15 @@ mod tests {
                 entry("PLAIN", None, vec![Scope::Global]),
             ]
         };
-        let default = |service: &str, reference: &str, project: Option<&str>| {
-            DefaultFor::new(service, r(reference), project).unwrap()
+        let default = |service: &str, reference: &str, group: Option<&str>| {
+            DefaultFor::new(service, r(reference), group).unwrap()
         };
         assert!(
             NamesList::new(
                 entries(),
                 vec![
                     default("Agora", "agora:dev", None),
-                    default("agora", "Agora:dev", Some(PROJECT)),
+                    default("agora", "Agora:dev", Some(GROUP)),
                     default("Agora", "Agora:dev", Some(OTHER)),
                     default("fish audio", "FISH", None),
                 ]
@@ -611,14 +600,14 @@ mod tests {
                     default("Agora", "Agora:dev", None),
                     default("AGORA", "Agora:dev", None),
                 ],
-                "two defaults are for the same service and project",
+                "two defaults are for the same service and group",
             ),
             (
                 vec![
-                    default("Agora", "Agora:dev", Some(PROJECT)),
-                    default("Agora", "Agora:dev", Some(PROJECT)),
+                    default("Agora", "Agora:dev", Some(GROUP)),
+                    default("Agora", "Agora:dev", Some(GROUP)),
                 ],
-                "two defaults are for the same service and project",
+                "two defaults are for the same service and group",
             ),
         ] {
             assert_eq!(
@@ -630,7 +619,7 @@ mod tests {
             DefaultFor::new("Agora", r("Agora:dev"), Some("not-a-uuid"))
                 .unwrap_err()
                 .reason,
-            "a default's project_id is a lowercase UUID v4"
+            "a default's group_id is a lowercase UUID v4"
         );
         assert_eq!(
             DefaultFor::new("-Agora", r("Agora:dev"), None)
@@ -644,10 +633,10 @@ mod tests {
     fn a_service_alone_is_its_default_or_its_one_credential() {
         let list = NamesList::new(
             vec![
-                entry("Agora:dev", None, vec![Scope::Global, project(PROJECT)]),
-                entry("Agora:prod", None, vec![project(OTHER)]),
+                entry("Agora:dev", None, vec![Scope::Global, group(GROUP)]),
+                entry("Agora:prod", None, vec![group(OTHER)]),
                 entry("FISH", Some("Fish Audio"), vec![Scope::Global]),
-                entry("fish", Some("Fish Audio"), vec![project(PROJECT)]),
+                entry("fish", Some("Fish Audio"), vec![group(GROUP)]),
                 entry("PLAIN", None, vec![Scope::Global]),
             ],
             vec![
@@ -657,17 +646,17 @@ mod tests {
         )
         .unwrap();
         let agora = list.service_alone("agora", Some(OTHER));
-        assert_eq!(agora.project_default, Some(&r("Agora:prod")));
+        assert_eq!(agora.group_default, Some(&r("Agora:prod")));
         assert_eq!(agora.default, Some(&r("Agora:dev")));
         assert_eq!(agora.credentials, [&r("Agora:dev"), &r("Agora:prod")]);
         assert_eq!(agora.only(), None);
-        let agora = list.service_alone("Agora", Some(PROJECT));
-        assert_eq!(agora.project_default, None);
+        let agora = list.service_alone("Agora", Some(GROUP));
+        assert_eq!(agora.group_default, None);
         assert_eq!(agora.default, Some(&r("Agora:dev")));
-        assert_eq!(list.service_alone("Agora", None).project_default, None);
+        assert_eq!(list.service_alone("Agora", None).group_default, None);
         // One reference in two scopes is one choice.
         let fish = list.service_alone("Fish Audio", None);
-        assert_eq!((fish.project_default, fish.default), (None, None));
+        assert_eq!((fish.group_default, fish.default), (None, None));
         assert_eq!(fish.only(), Some(&r("FISH")));
         let none = list.service_alone("OpenRouter", None);
         assert!(none.credentials.is_empty());

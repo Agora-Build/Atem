@@ -16,7 +16,7 @@ use crate::session_protocol::membership::{CommittedHost, committed_host};
 
 /// Deletes from `store` what this host may not hold by the device list it
 /// committed: everything, once, when the list removed it, though it was
-/// paired again since; and the rows of projects it isn't in, with their
+/// paired again since; and the rows of groups it isn't in, with their
 /// unsent changes. The agents' files are due then wherever Atem wrote them.
 /// Nothing by a list that isn't settled ([`CommittedHost::settled`]). None
 /// without a pinned list.
@@ -34,7 +34,7 @@ pub fn compare(store: &Store, pairing: &PairingPaths) -> Result<Option<Committed
         let removal = host.removal();
         let account = host.list.account_id();
         let emptied = removal.map_or(Ok(false), |removal| store.empty_for(account, removal))?;
-        if store.leave_projects(host.projects().keys())? || emptied {
+        if store.leave_groups(host.groups().keys())? || emptied {
             store.deleted_for_good()?;
         }
     }
@@ -94,7 +94,7 @@ fn write_again(
     } else if path.join(".git").exists() {
         bail!("Git doesn't read it");
     } else {
-        // No checkout any more: no scope of a repo or a project applies.
+        // No checkout any more: no scope of a repo or a group applies.
         Some(RepoInfo {
             root: path.into(),
             key: String::new(),
@@ -242,7 +242,7 @@ mod tests {
     use crate::memory::skills_fs;
     use crate::memory::store::{HarvestEntry, HarvestStatus, SearchQuery, memory_cursor_key};
     use crate::memory::sync::apply_all;
-    use crate::session_protocol::membership::r9log::{MAC, TestLog, project_id, secret};
+    use crate::session_protocol::membership::r9log::{MAC, TestLog, group_id, secret};
     use atem_client::membership::entry::Action;
     use serde_json::json;
     use std::path::PathBuf;
@@ -250,7 +250,7 @@ mod tests {
     const HOST: &str = "host";
 
     /// A host in its account's list, which holds a fact and a skill in each
-    /// kind of scope, and in the projects `app` and `web` it is in.
+    /// kind of scope, and in the groups `app` and `web` it is in.
     struct Rig {
         _dir: tempfile::TempDir,
         paths: CredPaths,
@@ -270,8 +270,8 @@ mod tests {
             let paths = CredPaths::in_dir(dir.path());
             let mut log = TestLog::genesis("acct", &secret("may hold mac"));
             log.add_host(HOST, 1, &secret("may hold host"));
-            log.set_project("app", &[HOST], false);
-            log.set_project("web", &[HOST], false);
+            log.set_group("app", &[HOST], false);
+            log.set_group("web", &[HOST], false);
             let rig = Rig {
                 pairing: ProfilePaths::in_dir(dir.path()).pairing,
                 _dir: dir,
@@ -281,8 +281,8 @@ mod tests {
             rig.commit();
             let store = open(&rig.paths);
             for (scope, name) in [
-                (Scope::Project(project_id("app")), "app"),
-                (Scope::Project(project_id("web")), "web"),
+                (Scope::Group(group_id("app")), "app"),
+                (Scope::Group(group_id("web")), "web"),
                 (Scope::Host(HOST.into()), "own"),
                 (Scope::Repo("github.com/agora/atem".into()), "repo"),
                 (Scope::Global, "global"),
@@ -308,19 +308,19 @@ mod tests {
     const ALL: [&str; 5] = ["app", "global", "own", "repo", "web"];
     const NONE: [&str; 0] = [];
 
-    /// What a host holds of a project goes at the entry that takes it out,
+    /// What a host holds of a group goes at the entry that takes it out,
     /// with its unsent changes and with nothing queued in their place; the
     /// rest stays. So does everything at an entry that doesn't.
     #[test]
-    fn what_a_host_holds_of_a_project_it_left_goes() {
+    fn what_a_host_holds_of_a_group_it_left_goes() {
         let mut rig = Rig::new();
         rig.settle();
         assert_eq!(rig.names(), ALL);
-        rig.log.set_project("app", &[], false);
+        rig.log.set_group("app", &[], false);
         rig.commit();
         rig.settle();
         assert_eq!(rig.names(), ["global", "own", "repo", "web"]);
-        rig.log.remove_project("web");
+        rig.log.remove_group("web");
         rig.commit();
         rig.settle();
         assert_eq!(rig.names(), ["global", "own", "repo"]);
@@ -332,7 +332,7 @@ mod tests {
     #[test]
     fn nothing_goes_by_a_list_that_doesnt_say_what_this_host_may_hold() {
         let mut rig = Rig::new();
-        rig.log.set_project("app", &[], false);
+        rig.log.set_group("app", &[], false);
         rig.commit();
         let settled = std::fs::read(&rig.pairing.membership).unwrap();
         let mut waiting: serde_json::Value = serde_json::from_slice(&settled).unwrap();
@@ -405,12 +405,12 @@ mod tests {
 
         rig.remove();
         rig.log.add_host(HOST, 3, &secret("after the removal"));
-        rig.log.set_project("app", &[HOST], false);
+        rig.log.set_group("app", &[HOST], false);
         rig.commit();
         rig.settle();
         assert_eq!(rig.names(), NONE);
         assert_eq!(store.get_state(&cursor).unwrap(), 0);
-        put(&store, &Scope::Project(project_id("app")), "app");
+        put(&store, &Scope::Group(group_id("app")), "app");
         store.set_state(&cursor, 50).unwrap();
         rig.log.add_native("dev-tablet", &["view"]);
         rig.commit();
@@ -436,7 +436,7 @@ mod tests {
         rig.settle();
         assert_eq!(rig.names(), ["first"]);
     }
-    /// Two checkouts of a repo in the projects `app` and `web` of a host with
+    /// Two checkouts of a repo in the groups `app` and `web` of a host with
     /// both agents, and all it stores written into them, the second time by a
     /// sync. The rows of `app`, `web`, the host and `global` are [`put`]'s,
     /// and the skill `app` in the second checkout was edited by hand.
@@ -446,16 +446,16 @@ mod tests {
         for agent in [".claude", ".codex"] {
             std::fs::create_dir_all(host.dir.path().join("home").join(agent)).unwrap();
         }
-        let app = host.project("app", &id, &[ATEM], true);
-        let web = host.project("web", &id, &[ATEM], true);
+        let app = host.group("app", &id, &[ATEM], true);
+        let web = host.group("web", &id, &[ATEM], true);
         let checkouts = ["work/one", "work/two"].map(|at| {
             let root = host.checkout(at, ATEM);
             std::fs::canonicalize(root).unwrap()
         });
         let store = open(&host.sources().paths.cred);
         for (scope, name) in [
-            (Scope::Project(app), "app"),
-            (Scope::Project(web), "web"),
+            (Scope::Group(app), "app"),
+            (Scope::Group(web), "web"),
             (Scope::Host(id), "own"),
             (Scope::Global, "global"),
         ] {
@@ -517,7 +517,7 @@ mod tests {
         settle(&paths).unwrap();
         assert!(due(&store).is_empty(), "nothing was deleted");
 
-        host.log.set_project("app", &[], false);
+        host.log.set_group("app", &[], false);
         host.commit();
         let pairing = host.sources().paths.pairing;
         let sync = || compare(&store, &pairing);
@@ -548,7 +548,7 @@ mod tests {
         let (mut host, [one, two]) = synced();
         let paths = host.sources().paths.cred.clone();
         let before = host.at(&one).ctx;
-        host.log.set_project("app", &[], false);
+        host.log.set_group("app", &[], false);
         host.commit();
         let store = open(&paths);
         let pairing = host.sources().paths.pairing;
@@ -684,7 +684,7 @@ mod tests {
         let (mut host, [one, two]) = synced();
         let paths = host.sources().paths.cred.clone();
         let store = open(&paths);
-        let app = Scope::Project(project_id("app"));
+        let app = Scope::Group(group_id("app"));
         let dirs = [&one, &two].map(|root| root.join(".claude/skills/mine"));
         for dir in &dirs {
             std::fs::create_dir_all(dir).unwrap();
@@ -704,7 +704,7 @@ mod tests {
         store.put_skill(&skill).unwrap();
         apply_all(&store, &host.at(&two).ctx).unwrap();
 
-        host.log.set_project("app", &[], false);
+        host.log.set_group("app", &[], false);
         host.commit();
         settle(&paths).unwrap();
         assert!(dirs[0].exists());
@@ -723,7 +723,7 @@ mod tests {
             .args(["add", "-f", "AGENTS.md", ".claude/skills/app"])
             .status();
         assert!(git.unwrap().success());
-        host.log.set_project("app", &[], false);
+        host.log.set_group("app", &[], false);
         host.commit();
         let (store, pairing) = (open(&paths), host.sources().paths.pairing);
         let list = store.in_transaction(|| compare(&store, &pairing));
@@ -740,29 +740,29 @@ mod tests {
         assert!(!store.due_checkouts().unwrap().contains(&root.to_string()));
     }
 
-    /// A project has the `seq` of the entry that put this host in it: a later
-    /// change of the project isn't one, and a leave or a removal ends it.
+    /// A group has the `seq` of the entry that put this host in it: a later
+    /// change of the group isn't one, and a leave or a removal ends it.
     #[test]
-    fn a_project_has_the_entry_that_put_this_host_in_it() {
+    fn a_group_has_the_entry_that_put_this_host_in_it() {
         let mut rig = Rig::new();
         let joined = |rig: &Rig| {
             rig.commit();
             let joined = committed_host(&rig.pairing).unwrap().joined();
-            ["app", "web"].map(|project| joined.get(&project_id(project)).copied())
+            ["app", "web"].map(|group| joined.get(&group_id(group)).copied())
         };
         assert_eq!(joined(&rig), [Some(3), Some(4)]);
-        rig.log.set_project("app", &[HOST], true);
+        rig.log.set_group("app", &[HOST], true);
         assert_eq!(joined(&rig), [Some(3), Some(4)]);
-        rig.log.set_project("app", &[], true);
+        rig.log.set_group("app", &[], true);
         assert_eq!(joined(&rig), [None, Some(4)]);
-        rig.log.set_project("app", &[HOST], true);
+        rig.log.set_group("app", &[HOST], true);
         assert_eq!(joined(&rig), [Some(7), Some(4)]);
         rig.remove();
         rig.log.add_host(HOST, 2, &secret("paired again"));
         assert_eq!(joined(&rig), [None, None]);
-        rig.log.set_project("web", &[HOST], false);
+        rig.log.set_group("web", &[HOST], false);
         assert_eq!(joined(&rig), [None, Some(10)]);
-        rig.log.remove_project("web");
+        rig.log.remove_group("web");
         assert_eq!(joined(&rig), [None, None]);
     }
 
@@ -773,7 +773,7 @@ mod tests {
         let mut rig = Rig::new();
         let store = open(&rig.paths);
         for (scope, content) in [
-            (Scope::Project(project_id("app")), "zebra quokka plan"),
+            (Scope::Group(group_id("app")), "zebra quokka plan"),
             (Scope::Global, "a small xylophone"),
         ] {
             store
@@ -800,7 +800,7 @@ mod tests {
         let app = || holds("quo", "zebra quokka plan");
         let global = || holds("xyl", "a small xylophone");
         assert_eq!((app(), global()), ((true, true), (true, true)));
-        rig.log.set_project("app", &[], false);
+        rig.log.set_group("app", &[], false);
         rig.commit();
         rig.settle();
         assert_eq!((app(), global()), ((false, false), (true, true)));

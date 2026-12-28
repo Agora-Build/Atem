@@ -1,5 +1,5 @@
 // Messages (designs/messages-and-tasks.md §1, §3 to §5, §8 to §11, §13), in
-// the bridge: the rig as a host of project `build` with host B (`host-b`),
+// the bridge: the rig as a host of group `build` with host B (`host-b`),
 // its own session and others the tests add as agents in `build`. A message
 // comes from B's mail (`ad_*`), over the phone's channel, or from a session
 // here; the sending side seals to B and C (`sp_*`, `rb_*`). Included beside
@@ -34,7 +34,7 @@ async fn ms_agents(rig: &mut LocalRig, root: &Path, more: usize) -> Vec<MsAgent>
     for n in 0..more {
         let fake = format!("fake-{n}");
         agents.push(MsAgent {
-            sid: start_agent(rig, &root.join("project"), &fake_agent(), &fake).await,
+            sid: start_agent(rig, &root.join("repo"), &fake_agent(), &fake).await,
             fake: root.join(fake),
         });
     }
@@ -118,8 +118,8 @@ fn ms_query(rig: &mut LocalRig, who: &Authority, id: &str) -> Result<ResultBody,
 
 /// `message` to `agent` alone.
 fn ms_to(rig: &LocalRig, agent: &MsAgent, message: &mut items::Message) {
-    let aim = Aim::Project {
-        project_id: mb_item().project_id,
+    let aim = Aim::Group {
+        group_id: mb_item().group_id,
         repo: None,
         session: Some(agent.sid.to_string()),
     };
@@ -160,7 +160,7 @@ async fn ms_never_gets_it(rig: &mut LocalRig, agent: &MsAgent, busy: &str) {
     assert!(!agent.input().contains("MS_HALF"), "{}", agent.input());
 }
 
-/// A crash and a restart (`restart`), the agents in the project again and the
+/// A crash and a restart (`restart`), the agents in the group again and the
 /// host's gate open, which the recovery closed.
 async fn ms_restart(rig: &mut LocalRig, root: &Path, os: &ManualOs, agents: &[MsAgent]) {
     restart(rig, root, os, false, false);
@@ -249,7 +249,7 @@ fn ms_from_b(
     item
 }
 
-/// §5, §7, §11: B's message goes to every agent of the project here, each
+/// §5, §7, §11: B's message goes to every agent of the group here, each
 /// after the turn it runs. It is Consumed once every one of them took it, and
 /// Delivered, `taken by <k> of <n> agents`, until then. Its receipts to B
 /// count each change once, whatever number of passes follow; each agent gets
@@ -497,7 +497,7 @@ fn an_agent_that_exits_leaves_a_message() {
         rig.sessions[&agents[0].sid].stop().unwrap();
         waits(&mut rig, &again.message_id, "no agent running").await;
         assert!(ms_rows(&rig, &again.message_id).is_empty());
-        let cwd = root.join("project");
+        let cwd = root.join("repo");
         let sid = start_agent(&mut rig, &cwd, &fake_agent(), "fake-new").await;
         rig.joins(&sid).await;
         rig.until(|r| said(r, &again.message_id) == "consumed")
@@ -602,7 +602,7 @@ fn a_message_that_expired_while_the_runtime_was_down_ends_at_its_start() {
     });
 }
 
-/// §10: the project's messaging turned off ends another host's message on the
+/// §10: the group's messaging turned off ends another host's message on the
 /// agent that waits, its agents set before; the one that took it keeps it.
 #[test]
 fn messaging_turned_off_ends_a_message_its_agents_wait_for() {
@@ -639,9 +639,9 @@ fn a_services_message_waits_on_its_hold_and_ends_with_its_revoke() {
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
         let until = start + 3 * HOUR;
-        let mut s = delegated_host(&mut rig, root, &os, until, BotScope::Projects, &BOT_OPS);
-        let repos = Some(project_document().repos_hash());
-        s.log.set_project_repos("build", &["host"], true, repos);
+        let mut s = delegated_host(&mut rig, root, &os, until, BotScope::Groups, &BOT_OPS);
+        let repos = Some(group_document().repos_hash());
+        s.log.set_group_repos("build", &["host"], true, repos);
         let entry = s.log.entries.last().unwrap().object().to_json();
         carry(&mut rig, &s.log, entry);
         let control = |rig: &mut LocalRig, action: ControlAction, n: u64| {
@@ -687,7 +687,7 @@ fn a_message_to_more_than_32_agents_is_not_accepted() {
         let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
         std::fs::set_permissions(&cat, mode).unwrap();
         for _ in 0..atem_client::session::items::MAX_AGENTS {
-            let sid = start_agent(&mut rig, &root.join("project"), &cat, "fake-cat").await;
+            let sid = start_agent(&mut rig, &root.join("repo"), &cat, "fake-cat").await;
             rig.joins(&sid).await;
         }
         let sid = rig.sid.clone();
@@ -711,8 +711,8 @@ fn a_published_message_is_checked_as_a_task_is() {
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
         let mut s = with_bot(&mut rig, root, &os, start + 3 * HOUR);
-        let project = s.log.set_project("build", &["host"], true);
-        assert_eq!(project, mb_item().project_id);
+        let group = s.log.set_group("build", &["host"], true);
+        assert_eq!(group, mb_item().group_id);
         let entry = s.log.entries.last().unwrap().object().to_json();
         carry(&mut rig, &s.log, entry);
         let phone = s.phone.clone();
@@ -840,7 +840,7 @@ fn an_agent_that_took_a_message_replies_after_its_expiry() {
 }
 
 /// §3, §8, §13: a session's message to this host by its name goes to the
-/// other agents of the project here, never to it. A reply is a message back
+/// other agents of the group here, never to it. A reply is a message back
 /// to that session, with `reply_to`, of the same workflow; it counts nothing,
 /// its prompt asks for no answer and it takes none, and an agent makes one
 /// alone. `atem message list` shows a session what it sent and received.
@@ -999,7 +999,7 @@ fn a_reply_that_never_arrived_is_made_again() {
 }
 
 /// §3, §7, §10: a message with no host part goes to every other host of the
-/// project, in an envelope of its own under the one id, with one status for
+/// group, in an envelope of its own under the one id, with one status for
 /// each; a host with no encryption key is left out and named. A receipt
 /// changes its own host's status alone, and a cancel goes to each host where
 /// the message isn't finished.

@@ -1,9 +1,9 @@
-//! A project's repos document (designs/projects.md §3): the Git repos of
-//! one project, sealed under the account key, its signed `project_set`
+//! A group's repos document (designs/groups.md §3): the Git repos of
+//! one group, sealed under the account key, its signed `group_set`
 //! holding only the SHA-256 of its bytes (`repos_hash`).
 //!
 //! ```json
-//! {"project_id":"<UUID v4>","repos":["github.com/Agora-Build/Atem"],"salt":"<43 characters>","v":1}
+//! {"group_id":"<UUID v4>","repos":["github.com/Agora-Build/Atem"],"salt":"<43 characters>","v":1}
 //! ```
 //!
 //! - [`ReposDocument::build`] and [`ReposDocument::build_with_salt`]: a
@@ -13,7 +13,7 @@
 //!   nobody encodes it again;
 //! - [`repos_hash`], over those bytes;
 //! - [`ReposDocument::seal`] and [`open`]: the field seal
-//!   ([`crate::field_seal`]) with the project's id as the record and
+//!   ([`crate::field_seal`]) with the group's id as the record and
 //!   [`REPOS_FIELD`] as the field;
 //! - [`accept`]: a host's acceptance of an opened document for a signed
 //!   entry, in the contract's order.
@@ -35,13 +35,13 @@ use crate::field_seal::{FieldRefusal, open_field, seal_field};
 use crate::repo::is_repo_label;
 use crate::session::wire::is_uuid_v4;
 
-/// The field a document is sealed as (its record is the project's id).
-pub const REPOS_FIELD: &str = "atem-project-repos-v1";
+/// The field a document is sealed as (its record is the group's id).
+pub const REPOS_FIELD: &str = "atem-group-repos-v1";
 /// A document's largest size.
 pub const MAX_DOCUMENT_BYTES: usize = 65_536;
 /// The longest sealed text the Station keeps.
 pub const MAX_SEALED_BYTES: usize = 131_072;
-/// Most repos of one project.
+/// Most repos of one group.
 pub const MAX_REPOS: usize = 256;
 const VERSION: i64 = 1;
 
@@ -57,8 +57,8 @@ pub enum ReposCode {
     /// 3. `v` is an integer other than `1`, whatever else the document
     ///    holds: a later version, for a newer Atem to read.
     UnsupportedVersion,
-    /// 5. `project_id` isn't the entry's `id`.
-    WrongProject,
+    /// 5. `group_id` isn't the entry's `id`.
+    WrongGroup,
 }
 
 impl ReposCode {
@@ -68,7 +68,7 @@ impl ReposCode {
             ReposCode::DigestMismatch => "digest_mismatch",
             ReposCode::Malformed => "malformed",
             ReposCode::UnsupportedVersion => "unsupported_version",
-            ReposCode::WrongProject => "wrong_project",
+            ReposCode::WrongGroup => "wrong_group",
         }
     }
 }
@@ -105,12 +105,12 @@ impl std::error::Error for ReposRefusal {}
 const TOO_LARGE: ReposRefusal = ReposRefusal::malformed("a repos document is at most 65,536 bytes");
 const NOT_STRICT: ReposRefusal = ReposRefusal::malformed("a repos document isn't strict JSON");
 const FIELDS: ReposRefusal =
-    ReposRefusal::malformed("a repos document is exactly {v, project_id, salt, repos}");
-const PROJECT_ID: ReposRefusal = ReposRefusal::malformed("project_id isn't a lowercase UUID v4");
+    ReposRefusal::malformed("a repos document is exactly {v, group_id, salt, repos}");
+const GROUP_ID: ReposRefusal = ReposRefusal::malformed("group_id isn't a lowercase UUID v4");
 const SALT: ReposRefusal =
     ReposRefusal::malformed("salt isn't 32 bytes (base64url without padding)");
 const REPOS: ReposRefusal = ReposRefusal::malformed("repos isn't an array of strings");
-const COUNT: ReposRefusal = ReposRefusal::malformed("a project has 1 to 256 repos");
+const COUNT: ReposRefusal = ReposRefusal::malformed("a group has 1 to 256 repos");
 const REPO: ReposRefusal = ReposRefusal::malformed("a repo isn't canonical");
 const REPEATED: ReposRefusal = ReposRefusal::malformed("a repo is repeated");
 const ORDER: ReposRefusal = ReposRefusal::malformed("repos aren't sorted by bytes, each once");
@@ -120,9 +120,9 @@ const DIGEST: ReposRefusal = ReposRefusal::new(
     ReposCode::DigestMismatch,
     "the document's SHA-256 isn't the entry's repos_hash",
 );
-const PROJECT: ReposRefusal = ReposRefusal::new(
-    ReposCode::WrongProject,
-    "the document names another project than the entry",
+const GROUP: ReposRefusal = ReposRefusal::new(
+    ReposCode::WrongGroup,
+    "the document names another group than the entry",
 );
 
 /// `repos_hash`: SHA-256 of a document's exact bytes (lowercase hex with
@@ -134,7 +134,7 @@ pub fn repos_hash(document: &[u8]) -> Hash32 {
 /// A repos document with its exact bytes, as written or read.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ReposDocument {
-    project_id: String,
+    group_id: String,
     salt: [u8; 32],
     labels: Vec<String>,
     repos: Vec<String>,
@@ -160,33 +160,33 @@ impl std::fmt::Debug for ReposDocument {
         write!(
             f,
             "ReposDocument({}, {} repos)",
-            self.project_id,
+            self.group_id,
             self.repos.len()
         )
     }
 }
 
 impl ReposDocument {
-    /// A new document of `project_id` with the repos `labels` name (any
+    /// A new document of `group_id` with the repos `labels` name (any
     /// order; a repo key is a label too) and a fresh salt from the OS's
     /// CSPRNG: build one whenever the repos change. Refused (`malformed`):
     /// an id that isn't a lowercase UUID v4, 0 or more than 256 repos, a
     /// label that isn't canonical, two of one repo, more than 65,536 bytes.
-    pub fn build<S: AsRef<str>>(project_id: &str, labels: &[S]) -> Result<Self, ReposRefusal> {
+    pub fn build<S: AsRef<str>>(group_id: &str, labels: &[S]) -> Result<Self, ReposRefusal> {
         let mut salt = [0u8; 32];
         OsRng.fill_bytes(&mut salt);
-        Self::build_with_salt(project_id, &salt, labels)
+        Self::build_with_salt(group_id, &salt, labels)
     }
 
     /// [`ReposDocument::build`] with a given salt (32 bytes), never one of
     /// another document.
     pub fn build_with_salt<S: AsRef<str>>(
-        project_id: &str,
+        group_id: &str,
         salt: &[u8],
         labels: &[S],
     ) -> Result<Self, ReposRefusal> {
-        if !is_uuid_v4(project_id) {
-            return Err(PROJECT_ID);
+        if !is_uuid_v4(group_id) {
+            return Err(GROUP_ID);
         }
         let salt: [u8; 32] = salt.try_into().map_err(|_| SALT)?;
         if !(1..=MAX_REPOS).contains(&labels.len()) {
@@ -196,7 +196,7 @@ impl ReposDocument {
         let repos = keys_of(&labels)?;
         labels.sort_unstable();
         let bytes = jcs(&json!({
-            "v": VERSION, "project_id": project_id, "salt": b64u(&salt), "repos": labels,
+            "v": VERSION, "group_id": group_id, "salt": b64u(&salt), "repos": labels,
         }))
         .expect("strings and a small integer are in the canonical domain")
         .into_bytes();
@@ -204,7 +204,7 @@ impl ReposDocument {
             return Err(TOO_LARGE);
         }
         Ok(ReposDocument {
-            project_id: project_id.to_owned(),
+            group_id: group_id.to_owned(),
             salt,
             labels,
             repos,
@@ -228,14 +228,14 @@ impl ReposDocument {
             return Err(V);
         }
         let field = |name: &str| fields.get(name).ok_or(FIELDS);
-        let (project_id, salt, repos) = (field("project_id")?, field("salt")?, field("repos")?);
+        let (group_id, salt, repos) = (field("group_id")?, field("salt")?, field("repos")?);
         if fields.len() != 4 {
             return Err(FIELDS);
         }
-        let project_id = project_id
+        let group_id = group_id
             .as_str()
             .filter(|id| is_uuid_v4(id))
-            .ok_or(PROJECT_ID)?;
+            .ok_or(GROUP_ID)?;
         let salt = salt
             .as_str()
             .and_then(|text| b64u_decode_array::<32>(text).ok())
@@ -257,7 +257,7 @@ impl ReposDocument {
             return Err(ORDER);
         }
         Ok(ReposDocument {
-            project_id: project_id.to_owned(),
+            group_id: group_id.to_owned(),
             salt,
             labels,
             repos,
@@ -265,8 +265,8 @@ impl ReposDocument {
         })
     }
 
-    pub fn project_id(&self) -> &str {
-        &self.project_id
+    pub fn group_id(&self) -> &str {
+        &self.group_id
     }
 
     pub fn salt(&self) -> &[u8; 32] {
@@ -289,7 +289,7 @@ impl ReposDocument {
         &self.bytes
     }
 
-    /// The `repos_hash` its project's entry names.
+    /// The `repos_hash` its group's entry names.
     pub fn repos_hash(&self) -> Hash32 {
         repos_hash(&self.bytes)
     }
@@ -297,31 +297,31 @@ impl ReposDocument {
     /// The `e1.` text under `key`, the `K` generation `kid`: the bytes as
     /// they are, so a seal under a new key keeps `repos_hash`.
     pub fn seal(&self, kid: &str, key: &[u8; 32]) -> Result<String, FieldRefusal> {
-        seal_field(kid, key, &self.project_id, REPOS_FIELD, &self.bytes)
+        seal_field(kid, key, &self.group_id, REPOS_FIELD, &self.bytes)
     }
 }
 
-/// Opens the sealed copy of `project_id`'s document with the key `key_of`
+/// Opens the sealed copy of `group_id`'s document with the key `key_of`
 /// gives for its kid ([`open_field`]). A text over [`MAX_SEALED_BYTES`] is
 /// refused (`too_long`) before anything of it is read. What it gives is only what someone
-/// holding `K` sealed for that project: pass it to [`accept`].
+/// holding `K` sealed for that group: pass it to [`accept`].
 pub fn open<'a>(
     key_of: impl FnOnce(&str) -> Option<&'a [u8; 32]>,
-    project_id: &str,
+    group_id: &str,
     text: &str,
 ) -> Result<Zeroizing<Vec<u8>>, FieldRefusal> {
     if text.len() > MAX_SEALED_BYTES {
         return Err(FieldRefusal::TooLong);
     }
-    open_field(key_of, project_id, REPOS_FIELD, text)
+    open_field(key_of, group_id, REPOS_FIELD, text)
 }
 
-/// A host's acceptance of an opened document for a signed project entry
+/// A host's acceptance of an opened document for a signed group entry
 /// (`entry_hash` its `repos_hash`, `entry_id` its `id`), in the contract's
 /// order, the first failing step deciding: the bytes' SHA-256
 /// (`digest_mismatch`), strict JSON of at most 65,536 bytes with an integer
 /// `v` (`malformed`), `v` being 1 (`unsupported_version`), exactly the
-/// fields within their rules (`malformed`), the project (`wrong_project`).
+/// fields within their rules (`malformed`), the group (`wrong_group`).
 pub fn accept(
     bytes: &[u8],
     entry_hash: &Hash32,
@@ -331,8 +331,8 @@ pub fn accept(
         return Err(DIGEST);
     }
     let document = ReposDocument::read(bytes)?;
-    if document.project_id != entry_id {
-        return Err(PROJECT);
+    if document.group_id != entry_id {
+        return Err(GROUP);
     }
     Ok(document)
 }
@@ -380,7 +380,7 @@ mod tests {
             own(&v2_fields, ID),
             Err((ReposCode::UnsupportedVersion, V.reason))
         );
-        // 4 before 5: no salt, and another project.
+        // 4 before 5: no salt, and another group.
         let fields = v2_fields.replace("\"v\":2", "\"v\":1");
         assert_eq!(
             own(&fields, OTHER),
@@ -388,7 +388,7 @@ mod tests {
         );
         assert_eq!(
             code(good.bytes(), good.repos_hash(), OTHER),
-            Err(ReposCode::WrongProject)
+            Err(ReposCode::WrongGroup)
         );
         assert_eq!(code(good.bytes(), good.repos_hash(), ID), Ok(good));
     }
@@ -419,7 +419,7 @@ mod tests {
     }
 
     #[test]
-    fn a_seal_is_bound_to_its_project_and_keeps_the_digest() {
+    fn a_seal_is_bound_to_its_group_and_keeps_the_digest() {
         let document = document();
         for (kid, key) in [("0123abcd", [7u8; 32]), ("89abcdef", [8; 32])] {
             let text = document.seal(kid, &key).unwrap();

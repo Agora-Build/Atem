@@ -8,7 +8,7 @@ use crate::runtime::collab::results::{
     self, Binding, Origin, Reply, ReplyState, ResultRow, ReturnGrant, Submission,
 };
 use crate::runtime::collab::{
-    self, Answers, Directory, DirectoryAgent, DirectoryProject, ForGood, ItemView, Replied,
+    self, Answers, Directory, DirectoryAgent, DirectoryGroup, ForGood, ItemView, Replied,
     SendRequest, Sent, To,
 };
 use crate::runtime::collab_context::{self, ContextSpec, VaultRef};
@@ -341,7 +341,7 @@ impl HostBridge {
 
     /// The reply of `session` to the message `to`, which it took and which a
     /// session on a host sent: a new message to that session, with `reply_to`,
-    /// of the same workflow and project (designs/messages-and-tasks.md §8).
+    /// of the same workflow and group (designs/messages-and-tasks.md §8).
     /// Its id.
     fn message_back(
         &mut self,
@@ -351,8 +351,8 @@ impl HostBridge {
         specs: Vec<ContextSpec>,
     ) -> Result<String> {
         self.collab_ready()?;
-        let Aim::Project { project_id, .. } = to.task.target.aim() else {
-            bail!("message {} names no project to answer under", to.item_id());
+        let Aim::Group { group_id, .. } = to.task.target.aim() else {
+            bail!("message {} names no group to answer under", to.item_id());
         };
         let me = self.work_host();
         let host_id = match to.delegated.host_admitted() {
@@ -373,7 +373,7 @@ impl HostBridge {
             task_id: uuid::Uuid::new_v4().to_string(),
             workflow_id: to.task.workflow_id.clone(),
             to: To::Agents {
-                project_id: project_id.clone(),
+                group_id: group_id.clone(),
                 repo: None,
                 session: to.from_session.clone(),
             },
@@ -853,7 +853,7 @@ impl HostBridge {
         Ok(())
     }
 
-    /// `atem message directory`: this host's projects, with their hosts and
+    /// `atem message directory`: this host's groups, with their hosts and
     /// repos, and the agents on this host.
     pub fn collab_directory(
         &mut self,
@@ -862,10 +862,10 @@ impl HostBridge {
         let host_id = self.work_host().atem_device_id;
         let list = self.send_list().ok_or_else(|| anyhow!(NO_LIST))?;
         let repos = self.documents.held();
-        let projects = list
-            .host_projects(&host_id)
+        let groups = list
+            .host_groups(&host_id)
             .into_iter()
-            .map(|p| DirectoryProject {
+            .map(|p| DirectoryGroup {
                 address: p.address.clone(),
                 messaging: p.messaging,
                 hosts: p.hosts.clone(),
@@ -881,15 +881,15 @@ impl HostBridge {
             .filter(|s| s.is_live())
             .map(|s| DirectoryAgent {
                 session_id: s.id.to_string(),
-                project: self
-                    .project_of(s.id.as_str())
-                    .and_then(|id| Some(list.project(&id)?.address.clone())),
+                group: self
+                    .group_of(s.id.as_str())
+                    .and_then(|id| Some(list.group(&id)?.address.clone())),
                 repo: self.repos.key_of(s.id.as_str()).map(str::to_string),
             })
             .collect();
         Ok(Directory {
             host_id,
-            projects,
+            groups,
             agents,
         })
     }
@@ -930,7 +930,7 @@ impl HostBridge {
 
     /// `atem message send`: from the session `from`, or from the owner's
     /// terminal (none). The address is resolved once, here
-    /// ([`send_plan::plan`]). The item's id, and the hosts of the project it
+    /// ([`send_plan::plan`]). The item's id, and the hosts of the group it
     /// doesn't go to, for they have no encryption key.
     pub fn collab_send(
         &mut self,
@@ -971,10 +971,10 @@ impl HostBridge {
             .transpose()?;
         let (to, hosts, left_out) = match &address {
             Address::Astation => {
-                let project_id = from.and_then(|from| self.project_of(from.as_str()));
-                (To::Astation { project_id }, vec![], vec![])
+                let group_id = from.and_then(|from| self.group_of(from.as_str()));
+                (To::Astation { group_id }, vec![], vec![])
             }
-            Address::Project(address) => {
+            Address::Group(address) => {
                 let list = self.send_list().ok_or_else(|| anyhow!(NO_LIST))?;
                 let me = send_plan::Me {
                     host_id: &host.atem_device_id,
@@ -984,7 +984,7 @@ impl HostBridge {
                 let plan = send_plan::plan(&list, documents, me, address, request.kind)
                     .map_err(|why| anyhow!(why))?;
                 let to = To::Agents {
-                    project_id: plan.project_id,
+                    group_id: plan.group_id,
                     repo: plan.repo,
                     session: plan.session,
                 };
@@ -1051,7 +1051,7 @@ impl HostBridge {
         // Judged when it was addressed too; its context may have taken a
         // while.
         let list = self.send_list().ok_or_else(|| anyhow!(SEAL_UNAVAILABLE))?;
-        let project = sent.project_id().and_then(|id| list.project(id));
+        let group = sent.group_id().and_then(|id| list.group(id));
         let own = |host: &HostRef| host.host_id == me.atem_device_id;
         let store = self.work.store.as_ref().unwrap();
         let tx = store.db.unchecked_transaction()?;
@@ -1064,7 +1064,7 @@ impl HostBridge {
         }
         for host in hosts {
             let to = &host.host_id;
-            let gone = Reason::of_project(project, &me.atem_device_id, to).map(|reason| {
+            let gone = Reason::of_group(group, &me.atem_device_id, to).map(|reason| {
                 anyhow::Error::from(ForGood(format!("not sent: {}", reason.as_text()), reason))
             });
             let taken = match gone {

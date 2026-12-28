@@ -1,8 +1,8 @@
-# Projects and the device list
+# Groups and the device list
 
 The contract between Atem, Astation's apps and Station for v0.20.0: the
-account's signed device list, the project entry and its repos document,
-which project a session belongs to, the four scopes, what a project grants,
+account's signed device list, the group entry and its repos document,
+which group a session belongs to, the four scopes, what a group grants,
 service scopes, the hold at an unknown action, the device check, and
 removal. Items, addressing and statuses are `messages-and-tasks.md`'s;
 credential keys, lookup and what a removed host deletes are
@@ -13,7 +13,7 @@ credential keys, lookup and what a removed host deletes are
 | Word | Meaning |
 |---|---|
 | current host | A host an `add_host` named, with no `remove_host` since |
-| live project | A project a `project_set` set, with no `project_remove` since |
+| live group | A group a `group_set` set, with no `group_remove` since |
 | committed list | The entries a verifier has verified and stored, up to its head |
 
 ## 1. The device list
@@ -24,11 +24,11 @@ credential keys, lookup and what a removed host deletes are
 - The verifier is **version 3**. It knows exactly these fourteen actions and
   reports them as its inventory (R9.2, "How a verifier reports itself"):
 
-  `add`, `add_host`, `genesis`, `host_enc_key`, `k_backup`, `project_remove`,
-  `project_set`, `recovery_add`, `recovery_approve`, `recovery_veto`,
+  `add`, `add_host`, `genesis`, `group_remove`, `group_set`, `host_enc_key`,
+  `k_backup`, `recovery_add`, `recovery_approve`, `recovery_veto`,
   `remove`, `remove_host`, `set_recovery_key`, `set_roles`
 
-- `project_set` and `project_remove` are section 2's. An action a verifier
+- `group_set` and `group_remove` are section 2's. An action a verifier
   doesn't know holds it (section 8). Everything else is unchanged: the entry
   format, encodings and limits (R9.1, R9.2), the other twelve actions (R9.2,
   R9.5), storage and carriage (R9.3), conflicts (R9.4), recovery and the
@@ -39,72 +39,72 @@ credential keys, lookup and what a removed host deletes are
   The verifier checks its form only (exactly those members for the kind). What it is
   for and who checks it is `credentials.md`'s ("Unlock", "The machine proof").
 
-## 2. The project entry
+## 2. The group entry
 
-A project is the state its newest entry gives it. The body of a `project_set`:
+A group is the state its newest entry gives it. The body of a `group_set`:
 
 ```json
 {"type":"atem-membership-entry","v":1,"account_id":"…","genesis_hash":"…","seq":9,
- "prev_hash":"…","action":"project_set","signer":"dev-mac","signed_at":1798761600000,
- "project":{"id":"3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3","name":"Truck and Genie",
+ "prev_hash":"…","action":"group_set","signer":"dev-mac","signed_at":1798761600000,
+ "group":{"id":"3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3","name":"Truck and Genie",
    "address":"truck-genie","hosts":["Genie-dc1649f-956631ec","Truck-a81c3e0-4f2b9d17"],
    "messaging":true,"repos_hash":"<64 hex>"}}
 ```
 
-A `project_remove` carries `"project_id":"<id>"` in place of `project`.
+A `group_remove` carries `"group_id":"<id>"` in place of `group`.
 
 | Field | Rule |
 |---|---|
-| `id` | UUID v4, lowercase. It never changes. A `project_set` naming a live id replaces that project's whole state, a rename included. An id that was removed is never set again |
+| `id` | UUID v4, lowercase. It never changes. A `group_set` naming a live id replaces that group's whole state, a rename included. An id that was removed is never set again |
 | `name` | 1 to 256 bytes of UTF-8 (a JSON string, R9.1) with no control character (U+0000 to U+001F, U+007F to U+009F). The verifier checks nothing more: its verdict must not depend on a Unicode version. The apps apply the display-name rule ([atem-identity.md](atem-identity.md), "`display_name`: any script": 1 to 64 characters, any script) before they sign a name and when they show one |
-| `address` | 1 to 32 of `[A-Za-z0-9-]`. Unique among live projects, ignoring ASCII case. `astation` is reserved, in any case. Free again once its project is removed. The apps make it from the name; the verifier checks only this rule |
+| `address` | 1 to 32 of `[A-Za-z0-9-]`. Unique among live groups, ignoring ASCII case. `astation` is reserved, in any case. Free again once its group is removed. The apps make it from the name; the verifier checks only this rule |
 | `hosts` | 0 to 64 host ids, each a current host at `seq − 1`, each once, sorted by bytes |
 | `messaging` | `true` or `false` |
-| `repos_hash` | 64 lowercase hex characters: the SHA-256 of the repos document's exact bytes (section 3). Absent: the project has no repos |
+| `repos_hash` | 64 lowercase hex characters: the SHA-256 of the repos document's exact bytes (section 3). Absent: the group has no repos |
 
-`project` holds exactly these fields, and the body stays within R9.1's
-4,096-byte cap. A native member holding `manage`, in effect, signs a project
+`group` holds exactly these fields, and the body stays within R9.1's
+4,096-byte cap. A native member holding `manage`, in effect, signs a group
 entry, as it signs every manager action (R9.2). The verifier refuses an
 entry with `membership_invalid` and one of these details: the first row when
 it reads the entry, the others after R9.2's own checks, in this order:
 
 | Rule | Detail |
 |---|---|
-| Every field follows the table; `address` isn't `astation` | `bad_project` (`hosts` unsorted or repeated: `array_not_canonical`; a member `project` doesn't have: `unknown_field`, as for an extra member of any entry's object) |
-| `project_set`: `id` isn't a removed project's | `project_removed` |
-| `project_set`: every listed host is current | `not_a_host` |
-| `project_set`: no other live project has the address | `address_taken` |
-| `project_set`: at most 64 live projects after it | `too_many_projects` |
-| `project_remove`: `project_id` names a live project | `not_a_project` |
+| Every field follows the table; `address` isn't `astation` | `bad_group` (`hosts` unsorted or repeated: `array_not_canonical`; a member `group` doesn't have: `unknown_field`, as for an extra member of any entry's object) |
+| `group_set`: `id` isn't a removed group's | `group_removed` |
+| `group_set`: every listed host is current | `not_a_host` |
+| `group_set`: no other live group has the address | `address_taken` |
+| `group_set`: at most 64 live groups after it | `too_many_groups` |
+| `group_remove`: `group_id` names a live group | `not_a_group` |
 
-- `remove_host` takes the host out of `hosts` of every live project, at
-  once. No entry is signed for it. A project left with no hosts stays live.
+- `remove_host` takes the host out of `hosts` of every live group, at
+  once. No entry is signed for it. A group left with no hosts stays live.
 - An `add_host` of a current host at a higher generation (the host paired
-  again) changes no project. A host added after its `remove_host` is in no
-  project until a `project_set` lists it.
-- A project with `messaging: true` may list a host that has no current
+  again) changes no group. A host added after its `remove_host` is in no
+  group until a `group_set` lists it.
+- A group with `messaging: true` may list a host that has no current
   `host_enc_key`. The entry is valid; nothing can be sealed to that host
   until its key is set.
 - Signing needs a fresh owner confirmation bound to the body shown (R9.6,
   rule 4). One confirmation may cover one batch: the `host_enc_key` entries
-  the listed hosts lack, then the `project_set`, at consecutive `seq`s,
+  the listed hosts lack, then the `group_set`, at consecutive `seq`s,
   shown together.
-- A host receives project entries as any other entry (R9.3). The list a
+- A host receives group entries as any other entry (R9.3). The list a
   pairing pins is unchanged.
 
 ## 3. The repos document
 
-A project's repos are a document that only the account's devices can read.
+A group's repos are a document that only the account's devices can read.
 
 ```json
-{"v":1,"project_id":"3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3","salt":"<43 characters>",
+{"v":1,"group_id":"3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3","salt":"<43 characters>",
  "repos":["github.com/Agora-Build/Astation","github.com/Agora-Build/Atem"]}
 ```
 
 | Field | Rule |
 |---|---|
 | `v` | `1` |
-| `project_id` | The project's `id` |
+| `group_id` | The group's `id` |
 | `salt` | 32 random bytes, base64url without padding (R9.1), drawn again whenever `repos` changes |
 | `repos` | 1 to 256 repo labels, no two of one repo, sorted by bytes |
 
@@ -130,76 +130,76 @@ A project's repos are a document that only the account's devices can read.
 - It is sealed under the account key with the field seal of memory and vault
   fields ([e2e-encryption.md](e2e-encryption.md), "What gets encrypted"):
   `e1.<kid>.<base64(nonce ‖ ciphertext)>`. The associated data is the UTF-8
-  bytes of `<project_id>`, a newline, then `atem-project-repos-v1`.
+  bytes of `<group_id>`, a newline, then `atem-group-repos-v1`.
 - Station keeps one sealed copy per account and digest, serves it by the
   digest, and can't read or check it. It keeps a copy at least while a live
-  project names its digest.
+  group names its digest.
 
 | Call | Body | Answer |
 |---|---|---|
-| `PUT /api/project-repos/<repos_hash>` | The `e1.` text, at most 128 KiB | `204`. Stores the copy, or replaces the one stored for that digest |
-| `GET /api/project-repos/<repos_hash>` | none | `200` with the `e1.` text, or `404` |
+| `PUT /api/group-repos/<repos_hash>` | The `e1.` text, at most 128 KiB | `204`. Stores the copy, or replaces the one stored for that digest |
+| `GET /api/group-repos/<repos_hash>` | none | `200` with the `e1.` text, or `404` |
 
 - Any host or app of the account may `GET`. A host authenticates as its
   vault calls do ([memory-and-vault-scopes.md](memory-and-vault-scopes.md),
   "Who calls"), an app as its other
   Station calls do. Only a manager's app may `PUT`, and it does so before it
-  appends the `project_set` that names the digest.
+  appends the `group_set` that names the digest.
 - A host accepts a document it opened only when, in this order: the SHA-256
   of the plaintext equals the entry's `repos_hash`; it is strict JSON of at
   most 65,536 bytes; `v` is `1` (another integer is a later version, whatever
   the other fields; a missing `v`, or one that isn't an integer, is
-  malformed); it has exactly the fields, within their rules; `project_id`
+  malformed); it has exactly the fields, within their rules; `group_id`
   equals the entry's `id`. Otherwise, or
-  when it can't fetch or open the copy, the project has no repos on that
+  when it can't fetch or open the copy, the group has no repos on that
   host, `atem status` says so, and the host tries again. A host may keep a
   document it accepted: the digest fixes the plaintext.
-- **On a host** (`src/runtime/project_documents.rs`): the running cred agent
-  opens the copy (its `project_repos` request), so the account key never
+- **On a host** (`src/runtime/group_documents.rs`): the running cred agent
+  opens the copy (its `group_repos` request), so the account key never
   leaves it. An accepted plaintext is kept in
-  `<config>/runtime/project-repos/<repos_hash>` (0600), checked against its
-  name when read, never fetched again, and removed once no live project
+  `<config>/runtime/group-repos/<repos_hash>` (0600), checked against its
+  name when read, never fetched again, and removed once no live group
   names it. A missing one is tried again when the committed head
   moves, when the cred agent holds an account key it didn't (it is
   unlocked, or the key arrived), and every 10 minutes; none is fetched
   while the list is held at an unknown action (§8). Work whose sender's
-  `projects` scope may hold the session or launch once a missing document
+  `groups` scope may hold the session or launch once a missing document
   is read waits for it, within its own deadline, instead of being refused
   as out of scope (host-work-v1 §11.6). `atem
-  status`'s `Projects:` line lists the running runtime's projects:
+  status`'s `Groups:` line lists the running runtime's groups:
   `truck-genie (2 repos)`, `(no repos)` without a `repos_hash`, and `(no
   repos: <why>)`, why being `locked`, `not fetched: <reason>` or `refused:
-  <code>`; `none` for a host in no project.
+  <code>`; `none` for a host in no group.
 - **Changing the account key.** Before a manager signs the `on` of a new
   account key (e2e-encryption.md, "K rotation v2 (#234)"), it seals every
-  live project's document again under that key and `PUT`s it. The plaintext
+  live group's document again under that key and `PUT`s it. The plaintext
   and the digest don't change, so no entry is signed.
 
-## 4. Which project a session belongs to
+## 4. Which group a session belongs to
 
-One, or none. The host decides, against its committed list. A live project
+One, or none. The host decides, against its committed list. A live group
 **matches** a session when this host is in its `hosts` and the repo key of
 the session's workspace is the key of one of its repos.
 
-| Matches | The session's project |
+| Matches | The session's group |
 |---|---|
 | None, or the workspace has no repo key | None |
-| One | That project |
+| One | That group |
 | Several | The one its launch named |
 
-- A launch names a project with `host_launch`'s optional `project_id`
+- A launch names a group with `host_launch`'s optional `group_id`
   (host-work-v1 §3; it joins the request's digest), or in a terminal with
-  `atem agent launch --project <address>`.
-- `host_launch` is refused `forbidden` when several projects match and it
-  names none (detail `the workspace is in several projects; name one`), and
-  when the project it names doesn't match (detail `the workspace isn't in
-  that project`). The caller reads the choices from the list and the repos
+  `atem agent launch --group <address>`.
+- `host_launch` is refused `forbidden` when several groups match and it
+  names none (detail `the workspace is in several groups; name one`), and
+  when the group it names doesn't match (detail `the workspace isn't in
+  that group`). The caller reads the choices from the list and the repos
   documents; a terminal prints their addresses.
-- The host judges again at each use. A named project is kept while it still
+- The host judges again at each use. A named group is kept while it still
   matches; once it doesn't, the session is judged as if it had named none,
-  and with several matches it then has no project.
-- The session descriptor (session-v1 §4) carries the optional `project_id`:
-  the project's `id`, omitted when there is none, never `null`. A change is
+  and with several matches it then has no group.
+- The session descriptor (session-v1 §4) carries the optional `group_id`:
+  the group's `id`, omitted when there is none, never `null`. A change is
   a `session_changed`.
 
 ## 5. The four scopes
@@ -211,25 +211,25 @@ for all but `global`, an id.
 |---|---|---|---|
 | `global` | none | Every current host | Every current host |
 | `host` | A host id | That host | That host |
-| `project` | A project's `id` | The project's `hosts` | The project's `hosts` |
-| `repo` | A repo key | The hosts of every live project that has a repo of that key | Every current host; applied where that repo is checked out |
+| `group` | A group's `id` | The group's `hosts` | The group's `hosts` |
+| `repo` | A repo key | The hosts of every live group that has a repo of that key | Every current host; applied where that repo is checked out |
 
-- A `project` scope uses the project's `id`, so a rename changes nothing. A
-  host is in a project's scope whether `messaging` is `true` or `false`.
+- A `group` scope uses the group's `id`, so a rename changes nothing. A
+  host is in a group's scope whether `messaging` is `true` or `false`.
 - Where one name is looked up for an agent (credentials), the order is
-  `repo` (its workspace's repo key), `project` (its session's project),
+  `repo` (its workspace's repo key), `group` (its session's group),
   `host`, `global`.
 - What an agent or a person in a terminal adds goes by default to the
-  session's project when it has one, else to the host. Never to `global`.
+  session's group when it has one, else to the host. Never to `global`.
 - What memory, skills and vaults apply where is `memory-and-vault-scopes.md`'s;
   how a scope is keyed, sealed, routed and deleted is the other documents'.
 
-## 6. What a project grants
+## 6. What a group grants
 
 - **Messaging.** Two hosts may send each other messages and tasks when both
-  are current hosts in one live project whose `messaging` is `true`. Every
+  are current hosts in one live group whose `messaging` is `true`. Every
   side checks it against its own committed list (`messages-and-tasks.md`).
-- **The `project` scope** (section 5) and **a service's reach** (section 7).
+- **The `group` scope** (section 5) and **a service's reach** (section 7).
 - No setting on a host adds to this or takes from it: pairing is the host's
   consent.
 
@@ -239,15 +239,15 @@ Unchanged: the service member, its `add` and `set_roles`, its ops and expiry
 (R9.6), and the Station's control records (host-work-v1 §11.1, §11.4). The
 scope is:
 
-`{"hosts": [host id] (1–16), "projects"?: [project id] (1–64), "sessions"?: [session id] (1–64), "ops": […]}`
+`{"hosts": [host id] (1–16), "groups"?: [group id] (1–64), "sessions"?: [session id] (1–64), "ops": […]}`
 
-- `projects` holds project `id`s, a sorted set. The verifier checks their
-  form only; an id that names no live project reaches no session.
+- `groups` holds group `id`s, a sorted set. The verifier checks their
+  form only; an id that names no live group reaches no session.
 - A session is in scope when its host is listed, it belongs (section 4) to a
-  listed project when `projects` is present, and its id is listed when
+  listed group when `groups` is present, and its id is listed when
   `sessions` is present. The host judges at each use; a session that leaves
   the scope leaves the service's list as session-v1 §4 "Scope gap" says.
-- A service whose scope has `projects` launches only a session that belongs
+- A service whose scope has `groups` launches only a session that belongs
   to one of them.
 - Nothing in a scope depends on the account key or on the host being
   unlocked, and no setting on the host gates a service.
@@ -288,7 +288,7 @@ fenced for good. Any other entry is handled as R9.2 to R9.4 say, unchanged.
 
 ## 9. The device check
 
-Before an app signs a `project_set` or `project_remove` (with each
+Before an app signs a `group_set` or `group_remove` (with each
 `host_enc_key` of its batch), or a service's `add` or `set_roles` whose
 scope holds `launch`, `message` or `notify`, every verifier of the account
 must have confirmed that it knows the entry's action.
@@ -315,9 +315,9 @@ must have confirmed that it knows the entry's action.
 
 | Entry | Effect, once a verifier commits it |
 |---|---|
-| A `project_set` that leaves a host out | The host is out of that project |
-| `project_remove` | The project stops being live. Its address is free; its `id` is never set again |
-| `remove_host` | The host is out of every project and stops being a current host (R9.2) |
+| A `group_set` that leaves a host out | The host is out of that group |
+| `group_remove` | The group stops being live. Its address is free; its `id` is never set again |
+| `remove_host` | The host is out of every group and stops being a current host (R9.2) |
 
 Each host acts on what its own committed list says. What then happens to
 messages, credentials, memory and vaults is the other documents'.

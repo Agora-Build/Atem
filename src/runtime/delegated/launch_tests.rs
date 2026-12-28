@@ -54,7 +54,7 @@ fn launch_host(rig: &mut LocalRig, root: &Path, os: &ManualOs, gate: bool) -> (A
 fn phone_launch(rig: &mut LocalRig, phone: &Authority, ms: u64) -> String {
     let request_id = uuid::Uuid::new_v4().to_string();
     let req = hw::Request::Launch {
-        project_id: None,
+        group_id: None,
         v: 1,
         id: uuid::Uuid::new_v4().to_string(),
         host: rig.bridge.work_host(),
@@ -108,7 +108,7 @@ fn verdict(rig: &LocalRig, id: &str) -> LaunchVerdict {
 /// The worker request a launch is spawned with.
 fn spawn_request(launch: &RemoteLaunch) -> SpawnRequest {
     SpawnRequest {
-        project_id: None,
+        group_id: None,
         model: None,
         models: Vec::new(),
         session_id: SessionId::parse(&launch.session_id).unwrap(),
@@ -265,7 +265,7 @@ fn a_delegated_launch_is_checked_before_the_spawn() {
 
 /// Design I.4.3, "Launches" (VII.A test 19's launch half): a reason that
 /// can clear (the sender held, the gate closed, a deferred device-list
-/// entry, a project scope pending) makes a delegated launch wait at the
+/// entry, a group scope pending) makes a delegated launch wait at the
 /// spawn boundary while its expiry holds; once it clears, the launch is
 /// handed out to start. One still waiting when its expiry passes on the
 /// delegated clock ends `failed`, `expired before the spawn`: nothing
@@ -431,8 +431,8 @@ fn an_unclearable_reason_fails_at_once_never_outcome_unknown() {
         let launches = handed(&mut rig);
         assert_eq!(launches.len(), 1);
         assert_eq!(launches[0].check.as_ref().unwrap()(), PreSpawn::Go);
-        std::fs::rename(root.join("project"), root.join("project-moved")).unwrap();
-        std::fs::create_dir(root.join("project")).unwrap();
+        std::fs::rename(root.join("repo"), root.join("repo-moved")).unwrap();
+        std::fs::create_dir(root.join("repo")).unwrap();
         assert_eq!(
             launches[0].check.as_ref().unwrap()(),
             PreSpawn::Fail(details::PROFILE_CHANGED)
@@ -625,8 +625,8 @@ fn an_uncovered_services_launch_is_guarded_by_its_channel() {
             ]
         );
         // Its workspace (designs/agent-workspaces.md §5): the rig's
-        // project directory, recorded, of its project.
-        assert_eq!(stored["workspace"]["project"], "local:project");
+        // repo directory, recorded, of its repo.
+        assert_eq!(stored["workspace"]["repo"], "local:repo");
     });
 }
 
@@ -725,7 +725,7 @@ fn a_damaged_control_state_makes_a_services_launch_busy_storing_nothing() {
         let launch = |rig: &LocalRig| {
             let request_id = uuid::Uuid::new_v4().to_string();
             let req = hw::Request::Launch {
-                project_id: None,
+                group_id: None,
                 v: 1,
                 id: uuid::Uuid::new_v4().to_string(),
                 host: rig.bridge.work_host(),

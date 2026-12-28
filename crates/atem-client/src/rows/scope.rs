@@ -15,7 +15,7 @@ use crate::session::wire::is_uuid_v4;
 pub struct RowScope {
     scope: &'static str,
     host: String,
-    project: String,
+    group: String,
     repo: String,
 }
 
@@ -25,20 +25,20 @@ impl<'de> Deserialize<'de> for RowScope {
         struct Members {
             scope: String,
             host: String,
-            project: String,
+            group: String,
             repo: String,
         }
         let m = Members::deserialize(deserializer)?;
-        RowScope::read(&m.scope, &m.host, &m.project, &m.repo).map_err(D::Error::custom)
+        RowScope::read(&m.scope, &m.host, &m.group, &m.repo).map_err(D::Error::custom)
     }
 }
 
 impl RowScope {
-    fn with(scope: &'static str, host: &str, project: &str, repo: &str) -> Self {
+    fn with(scope: &'static str, host: &str, group: &str, repo: &str) -> Self {
         RowScope {
             scope,
             host: host.into(),
-            project: project.into(),
+            group: group.into(),
             repo: repo.into(),
         }
     }
@@ -55,14 +55,14 @@ impl RowScope {
         Ok(Self::with("host", atem_id, "", ""))
     }
 
-    /// A project's, by its id (a lowercase UUID v4, projects.md §2).
-    pub fn for_project(id: &str) -> Result<Self, RowRefusal> {
+    /// A group's, by its id (a lowercase UUID v4, groups.md §2).
+    pub fn for_group(id: &str) -> Result<Self, RowRefusal> {
         if !is_uuid_v4(id) {
             return Err(RowRefusal::BadRow(
-                "a project scope's project isn't a lowercase UUID v4",
+                "a group scope's group isn't a lowercase UUID v4",
             ));
         }
-        Ok(Self::with("project", "", id, ""))
+        Ok(Self::with("group", "", id, ""))
     }
 
     /// A repo's, by its repo key ([`is_repo_key`]: a `local:` key names no
@@ -76,27 +76,27 @@ impl RowScope {
     }
 
     /// The four members of a row, read strictly by the contract's table.
-    pub fn read(scope: &str, host: &str, project: &str, repo: &str) -> Result<Self, RowRefusal> {
-        match (scope, host, project, repo) {
+    pub fn read(scope: &str, host: &str, group: &str, repo: &str) -> Result<Self, RowRefusal> {
+        match (scope, host, group, repo) {
             ("global", "", "", "") => Ok(Self::global()),
             ("host", id, "", "") => Self::for_host(id),
-            ("project", "", id, "") => Self::for_project(id),
+            ("group", "", id, "") => Self::for_group(id),
             ("repo", "", "", hash) if is_repo_key_hash(hash) => {
                 Ok(Self::with("repo", "", "", hash))
             }
             ("repo", "", "", _) => Err(RowRefusal::BadRow(
                 "a repo scope's repo isn't h1.<kid>.<64 hex>",
             )),
-            ("global" | "host" | "project" | "repo", ..) => Err(RowRefusal::BadRow(
+            ("global" | "host" | "group" | "repo", ..) => Err(RowRefusal::BadRow(
                 "a row sets a field its scope doesn't name",
             )),
             _ => Err(RowRefusal::BadRow(
-                "a row's scope is global, host, project or repo",
+                "a row's scope is global, host, group or repo",
             )),
         }
     }
 
-    /// `global`, `host`, `project` or `repo`.
+    /// `global`, `host`, `group` or `repo`.
     pub fn scope(&self) -> &'static str {
         self.scope
     }
@@ -105,8 +105,8 @@ impl RowScope {
         &self.host
     }
 
-    pub fn project(&self) -> &str {
-        &self.project
+    pub fn group(&self) -> &str {
+        &self.group
     }
 
     pub fn repo(&self) -> &str {

@@ -57,11 +57,11 @@ unit_enum! {
         Roles,
         /// `add_host` / `remove_host`.
         Host,
-        /// `project_set` / `project_remove` (designs/projects.md §2): a
-        /// project's whole state (show its name, its address, its hosts,
+        /// `group_set` / `group_remove` (designs/groups.md §2): a
+        /// group's whole state (show its name, its address, its hosts,
         /// whether they may message each other and whether it has repos),
         /// or that it is removed.
-        Project,
+        Group,
         /// `host_enc_key`: install a host's encryption key, the one it
         /// vouched for itself (`enc_sig`), which other hosts seal mail to
         /// (show the host, its trust generation, the key's `enc_kid`, and
@@ -366,7 +366,7 @@ data_enum! {
         HostWaitsForRecovery { entry_hash: String, effective_at: u64 },
         /// `busy` carrying `unknown_action`: the host's device list is held
         /// at the entry `seq`, whose `action` its Atem doesn't know
-        /// (designs/projects.md §8). It serves no client until its Atem is
+        /// (designs/groups.md §8). It serves no client until its Atem is
         /// updated: say so, naming the host; don't retry on a timer.
         HostNeedsUpdate { seq: u64, action: String },
         /// `busy`: retry later.
@@ -492,7 +492,7 @@ record! {
     /// `verifier_inventory()` is this binding's own verifier;
     /// `WelcomeInfo.verifier` is the host's, when its welcome carried one.
     /// It is a claim, not a proof: an unknown, offline or unconfirmed
-    /// verifier still fails the device check (designs/projects.md §9).
+    /// verifier still fails the device check (designs/groups.md §9).
     pub struct VerifierInventory {
         pub version: u32,
         pub actions: Vec<String>,
@@ -828,9 +828,9 @@ data_enum! {
         /// service's last grant (its add, or a change that granted
         /// something new; signed at `last_signed_at`): retry at `retry_at`.
         ServiceChangeTooSoon { last_signed_at: u64, retry_at: u64 },
-        /// 64 live projects: no `project_set` of a new project until one
-        /// is removed (a live project's new state still fits).
-        ProjectsFull,
+        /// 64 live groups: no `group_set` of a new group until one
+        /// is removed (a live group's new state still fits).
+        GroupsFull,
         /// A `host_enc_key` of a key already set for that host since its
         /// newest `add_host` (current, previous, retired or no longer
         /// kept): ask the host for a new key.
@@ -917,14 +917,14 @@ record! {
 record! {
     /// A service scope (§R9.6) to build an `add` or `set_roles` from: the
     /// lists in any order (the builder sorts them and drops duplicates);
-    /// `view` is added to `ops`; `projects`/`sessions` absent don't
+    /// `view` is added to `ops`; `groups`/`sessions` absent don't
     /// restrict. Also what `MembershipLog::service_grant` returns
     /// (canonical order).
     pub struct ServiceScopeInfo {
         pub hosts: Vec<String>,
-        /// Project ids (lowercase UUID v4, 1 to 64): the service reaches the
-        /// sessions that belong to one of them (designs/projects.md §7).
-        pub projects: Option<Vec<String>>,
+        /// Group ids (lowercase UUID v4, 1 to 64): the service reaches the
+        /// sessions that belong to one of them (designs/groups.md §7).
+        pub groups: Option<Vec<String>>,
         /// `ses-…` session ids.
         pub sessions: Option<Vec<String>>,
         pub ops: Vec<String>,
@@ -940,9 +940,9 @@ record! {
 }
 
 record! {
-    /// A project (designs/projects.md §2): a live one as a log holds it, or
-    /// the whole state a `project_set` signs.
-    pub struct ProjectInfo {
+    /// A group (designs/groups.md §2): a live one as a log holds it, or
+    /// the whole state a `group_set` signs.
+    pub struct GroupInfo {
         /// A lowercase UUID v4. It never changes; a removed id never
         /// returns.
         pub id: String,
@@ -951,22 +951,22 @@ record! {
         /// when showing one.
         pub name: String,
         /// 1 to 32 of `[A-Za-z0-9-]`, never `astation`, unique among the
-        /// live projects ignoring ASCII case (`project_address_from_name`
+        /// live groups ignoring ASCII case (`group_address_from_name`
         /// makes one).
         pub address: String,
-        /// The hosts in the project (sorted). On a log: the hosts in it
+        /// The hosts in the group (sorted). On a log: the hosts in it
         /// now, a host a `remove_host` took out left out.
         pub hosts: Vec<String>,
-        /// Whether the project's hosts may message each other.
+        /// Whether the group's hosts may message each other.
         pub messaging: bool,
         /// The SHA-256 of the repos document's exact bytes (lowercase
-        /// hex); `None`: the project has no repos.
+        /// hex); `None`: the group has no repos.
         pub repos_hash: Option<String>,
     }
 }
 
 record! {
-    /// The entry a list is held at (designs/projects.md §8): its `seq` and
+    /// The entry a list is held at (designs/groups.md §8): its `seq` and
     /// its `action`, which this verifier doesn't know.
     pub struct UnknownActionInfo {
         pub seq: u64,
@@ -976,7 +976,7 @@ record! {
 
 record! {
     /// A host's machine proof as its `add_host` carries it
-    /// (designs/projects.md §1): `kind` is `secure_enclave` or `tpm2` with
+    /// (designs/groups.md §1): `kind` is `secure_enclave` or `tpm2` with
     /// a P-256 `key`, or `fingerprint` with `value` (64 lowercase hex).
     /// The verifier checks its form only.
     pub struct MachineInfo {
@@ -1035,8 +1035,8 @@ data_enum! {
         RecoveryCancelled { entry_hash: String, reason: String },
         RecoveryKeyReplaced,
         KBackupRecorded { blob_version: u64 },
-        ProjectSet { project_id: String },
-        ProjectRemoved { project_id: String },
+        GroupSet { group_id: String },
+        GroupRemoved { group_id: String },
         HostEncKeySet { host_id: String, retire_previous: bool },
         VetoReplaced { head: LogHead },
         Evidence { reason: String },
@@ -1058,7 +1058,7 @@ data_enum! {
         /// `replaced_veto`.
         Conflict { index: u64, outcome: String },
         /// The entry at `index` names an action this verifier doesn't know
-        /// and holds the list (designs/projects.md §8): the entries before
+        /// and holds the list (designs/groups.md §8): the entries before
         /// it apply, nothing from it on. Neither a conflict nor an invalid
         /// entry; nothing is frozen.
         UnknownAction { index: u64, seq: u64, action: String },
@@ -1440,9 +1440,9 @@ record! {
         /// The session's newest message as this attachment's chat history
         /// shows it (`session.last_message`); absent while it shows none.
         pub last_message: Option<LastMessageInfo>,
-        /// The id of the project the session belongs to
-        /// (designs/projects.md §4); absent when it belongs to none.
-        pub project_id: Option<String>,
+        /// The id of the group the session belongs to
+        /// (designs/groups.md §4); absent when it belongs to none.
+        pub group_id: Option<String>,
         pub json: String,
     }
 }

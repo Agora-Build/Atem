@@ -1201,7 +1201,7 @@ fn a_model_switch_going_holds_a_delegated_task() {
 
 /// A native's delegated task runs in any session, whatever `runtime.toml`
 /// holds: a session in no workspace, whose profile is another provider's. The
-/// process generation and the recorded project still count.
+/// process generation and the recorded repo still count.
 #[test]
 fn a_delegated_task_runs_in_any_session() {
     local_test(async |root| {
@@ -1219,7 +1219,7 @@ fn a_delegated_task_runs_in_any_session() {
         let task = enqueued(&req);
         as_phone(&mut rig, &phone, &req).unwrap();
         let record = stored_record(&rig, &task);
-        // Condition 6: its process and its recorded project still count.
+        // Condition 6: its process and its recorded repo still count.
         let blocker = |rig: &mut LocalRig, record: &WorkRecord| {
             let cx = Cx {
                 client: &rig.app.astation_client,
@@ -1233,7 +1233,7 @@ fn a_delegated_task_runs_in_any_session() {
         other.agent.as_mut().unwrap().process_gen = uuid::Uuid::new_v4().to_string();
         assert_eq!(blocker(&mut rig, &other), unavailable);
         let mut other = record.clone();
-        other.project = "local:elsewhere".into();
+        other.repo = "local:elsewhere".into();
         assert_eq!(blocker(&mut rig, &other), unavailable);
         // It runs.
         rig.bridge.start_view().gates.open_own_station(ORIGIN);

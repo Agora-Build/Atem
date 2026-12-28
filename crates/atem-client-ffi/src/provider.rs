@@ -263,11 +263,11 @@ pub fn describe(input: &SigningInput) -> (SigningPurpose, Option<String>) {
                 Some("remove") => SigningPurpose::Remove,
                 Some("set_roles") => SigningPurpose::Roles,
                 Some("add_host" | "remove_host") => SigningPurpose::Host,
-                // Projects (designs/projects.md §2) and a host's
+                // Groups (designs/groups.md §2) and a host's
                 // encryption key: each asks a fresh confirmation of the
                 // exact body, as every manager entry does (R9.6 rule 4),
                 // under a purpose that says what is being signed.
-                Some("project_set" | "project_remove") => SigningPurpose::Project,
+                Some("group_set" | "group_remove") => SigningPurpose::Group,
                 Some("host_enc_key") => SigningPurpose::HostEncKey,
                 Some("recovery_add" | "recovery_approve" | "recovery_veto") => {
                     SigningPurpose::Recovery
@@ -652,10 +652,10 @@ mod tests {
             ("set_roles", SigningPurpose::Roles),
             ("add_host", SigningPurpose::Host),
             ("remove_host", SigningPurpose::Host),
-            // Projects and a host's encryption key: each names what the
+            // Groups and a host's encryption key: each names what the
             // owner confirms, never `Enroll`.
-            ("project_set", SigningPurpose::Project),
-            ("project_remove", SigningPurpose::Project),
+            ("group_set", SigningPurpose::Group),
+            ("group_remove", SigningPurpose::Group),
             ("host_enc_key", SigningPurpose::HostEncKey),
             ("recovery_add", SigningPurpose::Recovery),
             ("recovery_approve", SigningPurpose::Recovery),

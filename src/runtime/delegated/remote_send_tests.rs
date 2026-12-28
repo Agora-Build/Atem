@@ -1,11 +1,11 @@
 // The sending host's envelopes (design II.4.4): a list of this host `a`
-// and host `b`, each with a key, and a project that lists both; an item's
+// and host `b`, each with a key, and a group that lists both; an item's
 // envelope sealed once at acceptance, put no more once settled.
 use super::*;
 use crate::runtime::collab::To;
 use crate::runtime::delegated::send_plan::Me;
 use crate::runtime::host_work::Store;
-use crate::session_protocol::membership::r9log::{MAC, TestLog, project_id, secret};
+use crate::session_protocol::membership::r9log::{MAC, TestLog, group_id, secret};
 use atem_client::host_mail::{VerifiedMail, unseal_envelope};
 use atem_client::session::host_work::{ContextKind, ContextSnapshot, digest};
 use atem_client::session::items::Kind;
@@ -23,7 +23,7 @@ fn list() -> TestLog {
         log.add_host(host, 1, &secret(host));
         crate::runtime::delegated::send_plan::tests::add_enc(&mut log, host);
     }
-    log.set_project("build", &["a", "b"], true);
+    log.set_group("build", &["a", "b"], true);
     log
 }
 
@@ -48,7 +48,7 @@ fn item(context: Vec<ContextSnapshot>) -> Sent {
         task_id: uuid::Uuid::new_v4().to_string(),
         workflow_id: uuid::Uuid::new_v4().to_string(),
         to: To::Agents {
-            project_id: project_id("build"),
+            group_id: group_id("build"),
             repo: Some("api".into()),
             session: None,
         },
@@ -111,7 +111,7 @@ fn commit(store: &Store, log: &TestLog, me: Me, sent: &Sent) -> Result<()> {
 
 /// The item's envelope is sealed once to its host's current key in the
 /// committed list, signed by this host at the committed head: its kind and
-/// project in the body, its text, target and frozen context sealed. Its exact
+/// group in the body, its text, target and frozen context sealed. Its exact
 /// bytes are the engine's.
 #[test]
 fn an_envelope_is_sealed_once_with_the_frozen_context() {
@@ -143,7 +143,7 @@ fn an_envelope_is_sealed_once_with_the_frozen_context() {
         body.item,
         Some(MailItem {
             kind: Kind::Task,
-            project_id: project_id("build"),
+            group_id: group_id("build"),
         })
     );
     let sender = log.log.host("a").unwrap().host_key.clone();

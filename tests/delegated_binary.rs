@@ -11,8 +11,8 @@ mod support;
 
 use atem_client::connect::Identity;
 use atem_client::control::{ControlAction, MembershipFetch, RelayError, ToStation};
+use atem_client::group_repos::ReposDocument;
 use atem_client::membership::ServiceScope;
-use atem_client::project_repos::ReposDocument;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -24,10 +24,10 @@ use support::delegated::{
     enqueue, enqueue_data, escs, host_db, hosting_toml, in_turn, input, intents, never_ran,
     private, record, refused_hello, replace, stored, task, task_until, uuid, wait_stored,
 };
+use support::group_repos::{checkout, keep};
 use support::host_clock::HostClock;
-use support::project_repos::{checkout, keep};
 use support::r9::{Router, write_pin};
-use support::r9log::{self, MAC, TestLog, auth, project_id, secret};
+use support::r9log::{self, MAC, TestLog, auth, group_id, secret};
 use support::station::{FakeStation, Pump};
 use support::{Sandbox, home_workspace, launch_answer, within};
 
@@ -82,7 +82,7 @@ impl Rig {
     /// A verified host with a pinned device list: the Mac, this host, the
     /// phone (`control`, `view`) and [`SVC`] (`launch`, `message`, `notify`,
     /// `prompt`, `view`, expiring `svc_expiry` ms from now); the profile
-    /// `backend` (the fake Claude); with `collab`, a project with messaging
+    /// `backend` (the fake Claude); with `collab`, a group with messaging
     /// whose repo the home is a checkout of, so agents may send
     /// ([`address`]). Not started: set the hooks, then `start`.
     fn prepared(svc_expiry: u64, collab: bool) -> Rig {
@@ -99,8 +99,8 @@ impl Rig {
         );
         if collab {
             let repo = checkout(&sandbox.home, "backend");
-            let document = ReposDocument::build(&project_id("dg"), &[&repo]).unwrap();
-            log.set_project_repos("dg", &[HOST], true, Some(document.repos_hash()));
+            let document = ReposDocument::build(&group_id("dg"), &[&repo]).unwrap();
+            log.set_group_repos("dg", &[HOST], true, Some(document.repos_hash()));
             keep(&sandbox.config(), &document);
         }
         write_pin(&sandbox.config(), &log, HOST, 1, &host_seed);
@@ -651,7 +651,7 @@ fn local_session(rig: &Rig, name: &str) -> PathBuf {
     fake
 }
 
-/// The address of `launch`'s session in the project of
+/// The address of `launch`'s session in the group of
 /// [`Rig::prepared`]'s `collab`.
 fn address(launch: &Value) -> String {
     format!("dg/{HOST}/{}", launch["session_id"].as_str().unwrap())

@@ -382,7 +382,7 @@ later `forbidden` from `work_query` as refused by the host (§4.3). The host's
 between the Station and its phones.
 
 A done means the host committed the object, not that it admitted it
-(§3.3): admission is a moment later, and longer while the target session's project
+(§3.3): admission is a moment later, and longer while the target session's repo
 is still being read. A `work_query` in that window is `forbidden` too, so the phone
 may ask again before it shows a task as refused.
 
@@ -445,7 +445,7 @@ admission time:
 4. **The target:** taken as it stands
    ([messages-and-tasks.md](messages-and-tasks.md) §2, §5): one whose session
    ended waits `no agent running` until it expires or is cancelled. While a
-   session's project is still being read, the row waits.
+   session's repo is still being read, the row waits.
 5. **Capacity:** the 256 unfinished tasks and the store's records: with no
    room the row waits in the inbox, and its sender's stops still reach it
    (host-work-v1 §11.6, "Capacity").
@@ -819,7 +819,7 @@ is for display: a host that opted out since leaves the object to expire.
 - **The host's `host_enc_key` on the device list** (Astation's): a phone
   can seal only to a key the device list holds. The pairing ceremony signs
   it right after the host's `add_host`, and pairing a host waits for no
-  device check ([projects.md](projects.md) §9). Production activation is the owner's
+  device check ([groups.md](groups.md) §9). Production activation is the owner's
   call.
 - **The task hint:** the relay's verifier and the app for `task_status` hints, on
   Astation's outcome-hint ingress (§4.4).

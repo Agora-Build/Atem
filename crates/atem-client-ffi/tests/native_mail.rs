@@ -535,12 +535,12 @@ fn the_phones_builders_seal_what_the_host_opens() {
         host_b_opens(&f, &phone, &task).to_bytes().unwrap().to_vec(),
         unpadded(&f.sealed("task")).into_bytes()
     );
-    // Each stop, a task to a project's address, and Ed25519.
+    // Each stop, a task to a group's address, and Ed25519.
     for label in [
         "cancel",
         "interrupt",
         "interrupt_rollback",
-        "task_to_a_project",
+        "task_to_a_group",
         "task_desk",
     ] {
         let sealed = f.sealed(label);

@@ -92,17 +92,17 @@ pub struct WorkerSpec {
     pub cols: u16,
     /// The worker's socket.
     pub socket: PathBuf,
-    /// The repo key of `cwd` (its workspace's, `workspaces::project_key`;
+    /// The repo key of `cwd` (its workspace's, `workspaces::repo_key`;
     /// outside every root `memory::repo::repo_key_for`), recorded at
-    /// launch: the project the session belongs to is decided from it
-    /// (`session_project`, designs/projects.md §4), and a scope's
-    /// `projects` are compared with that project's id; a later `cd` never
+    /// launch: the group the session belongs to is decided from it
+    /// (`session_group`, designs/groups.md §4), and a scope's
+    /// `groups` are compared with that group's id; a later `cd` never
     /// changes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub project_key: Option<String>,
-    /// The project the launch named (its id; designs/projects.md §4).
+    pub repo_key: Option<String>,
+    /// The group the launch named (its id; designs/groups.md §4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub project_id: Option<String>,
+    pub group_id: Option<String>,
     /// The workspace `cwd` is (designs/agent-workspaces.md §5): its
     /// record's id; none for a local launch outside every root.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -139,11 +139,11 @@ pub struct WorkerSpec {
 
 impl WorkerSpec {
     /// The spec of `request`'s worker, listening on `socket`, its launch
-    /// project `project_key`.
+    /// repo `repo_key`.
     pub fn of(
         request: &super::adopt::SpawnRequest,
         socket: PathBuf,
-        project_key: Option<String>,
+        repo_key: Option<String>,
     ) -> Self {
         Self {
             session_id: request.session_id.to_string(),
@@ -154,8 +154,8 @@ impl WorkerSpec {
             rows: request.rows,
             cols: request.cols,
             socket,
-            project_key,
-            project_id: request.project_id.clone(),
+            repo_key,
+            group_id: request.group_id.clone(),
             workspace_id: request.workspace.as_ref().map(|w| w.id.clone()),
             dir_id: request.workspace.as_ref().map(|w| w.dir_id),
             no_repo_config: request.no_repo_config,
@@ -186,13 +186,13 @@ pub struct WorkerRecord {
     /// The agent's exit status, once it exited (kept until a broker heard it).
     #[serde(default)]
     pub exited: Option<String>,
-    /// The launch project key from the spec (§R9.6), kept here because the
+    /// The launch repo key from the spec (§R9.6), kept here because the
     /// spec is removed once the worker read it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub project_key: Option<String>,
-    /// The spec's named project, which outlives a runtime restart with it.
+    pub repo_key: Option<String>,
+    /// The spec's named group, which outlives a runtime restart with it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub project_id: Option<String>,
+    pub group_id: Option<String>,
     /// The session's workspace from the spec (designs/agent-workspaces.md
     /// §5): what the runtime's session registry knows it by.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -208,7 +208,7 @@ pub struct WorkerRecord {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sign_in: bool,
     /// The spec's `credentials`: the worker runs the session's key proxy,
-    /// which a new broker refreshes for `project_key`.
+    /// which a new broker refreshes for `repo_key`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub credentials: bool,
     /// The spec's profile: a new broker's refreshes check it still lists

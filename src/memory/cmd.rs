@@ -1090,7 +1090,7 @@ mod tests {
         assert!(ok(&["atem", "memory", "search", "端口", "--repo", "github.com/a/b", "--history", "--limit", "5"]));
         assert!(!ok(&["atem", "memory", "search", "x", "--limit", "many"]));
         assert!(!ok(&["atem", "memory", "search", "x", "--scope", "machine"]));
-        assert!(!ok(&["atem", "memory", "search", "x", "--scope", "repo", "--project", "dialf"]));
+        assert!(!ok(&["atem", "memory", "search", "x", "--scope", "repo", "--group", "dialf"]));
     }
 
     #[test]
@@ -1134,7 +1134,7 @@ mod tests {
             labels: Default::default(),
             atem_id: "nixps-0001".into(),
             allow_tracked: false,
-            projects: Default::default(),
+            groups: Default::default(),
             applied: vec![dialf(), Scope::Host("nixps-0001".into()), Scope::Global],
         };
         (td, ctx)
@@ -1356,7 +1356,7 @@ mod tests {
         use clap::Parser;
         let ok = |args: &[&str]| crate::cli::Cli::try_parse_from(args).is_ok();
         assert!(ok(&["atem", "skill", "history", "demo"]));
-        assert!(ok(&["atem", "skill", "history", "demo", "--scope", "project"]));
+        assert!(ok(&["atem", "skill", "history", "demo", "--scope", "group"]));
         assert!(ok(&["atem", "skill", "restore", "demo", "--version", "4"]));
         assert!(!ok(&["atem", "skill", "restore", "demo"]));
     }
@@ -1376,7 +1376,7 @@ mod tests {
         let td = tempfile::tempdir().unwrap();
         let ctx = Ctx {
             home: td.path().to_path_buf(), repo: None, labels: Default::default(), atem_id: "m1".into(), allow_tracked: false,
-            projects: Default::default(), applied: vec![Scope::Host("m1".into()), Scope::Global],
+            groups: Default::default(), applied: vec![Scope::Host("m1".into()), Scope::Global],
         };
         let l = |target: &str, detail: &str| ReportLine { mark: Mark::Clash, target: target.into(), detail: detail.into() };
         let report = vec![

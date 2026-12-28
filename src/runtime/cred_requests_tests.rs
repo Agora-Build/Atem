@@ -119,7 +119,7 @@ fn the_first_answer_stays() {
         let mut rig = LocalRig::new(root).await;
         let (_, _, station) = lock_rig(&mut rig, root);
         let id = ask(&mut rig, true, FISH).unwrap();
-        let recorded = answered(&mut rig, &id, CredAnswer::Project);
+        let recorded = answered(&mut rig, &id, CredAnswer::Group);
         assert_eq!(recorded, CredAnswerOutcome::Recorded);
         pass_until(&mut rig, "the read after the approval", |_| {
             !station.read.lock().unwrap().is_empty()
@@ -136,7 +136,7 @@ fn the_first_answer_stays() {
         assert_eq!(recorded, CredAnswerOutcome::Recorded);
         assert_eq!(*station.read.lock().unwrap(), [FISH], "no read on a denial");
         let prompts: Vec<String> = lines(&rig).into_iter().map(|r| r.task.prompt).collect();
-        let approved = format!("{FISH}: approved for this project");
+        let approved = format!("{FISH}: approved for this group");
         assert_eq!(prompts, [approved], "one line, and a terminal gets none");
     });
 }
@@ -174,7 +174,7 @@ fn the_line_names_where_it_was_approved() {
     let approved = |given| format!("{FISH}: approved for {given}");
     assert_eq!(line(CredAnswer::Session), approved("this session"));
     assert_eq!(line(CredAnswer::Repo), approved("this repo"));
-    assert_eq!(line(CredAnswer::Project), approved("this project"));
+    assert_eq!(line(CredAnswer::Group), approved("this group"));
     assert_eq!(line(CredAnswer::Host), approved("this host"));
     assert_eq!(line(CredAnswer::Global), approved("every host"));
     assert_eq!(line(CredAnswer::Denied), format!("{FISH}: denied"));
@@ -241,7 +241,7 @@ fn made_at(created_at: u64) -> CredRequest {
         reference: "A_KEY".into(),
         why: WHY.into(),
         session_id: None,
-        project_id: None,
+        group_id: None,
         repo: None,
         created_at,
         expires_at: created_at + REQUEST_LIFETIME_MS,

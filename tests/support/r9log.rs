@@ -64,10 +64,10 @@ pub fn secret(label: &str) -> [u8; 32] {
     sha2::Sha256::digest(format!("atem-r9-test-log {label}")).into()
 }
 
-/// A project id for tests: the UUID v4 made from `label` (the same label,
+/// A group id for tests: the UUID v4 made from `label` (the same label,
 /// the same id).
-pub fn project_id(label: &str) -> String {
-    let b = secret(&format!("project {label}"));
+pub fn group_id(label: &str) -> String {
+    let b = secret(&format!("group {label}"));
     let hex: String = b[..16].iter().map(|x| format!("{x:02x}")).collect();
     format!(
         "{}-{}-4{}-8{}-{}",
@@ -249,23 +249,23 @@ impl TestLog {
         self.add_host_pub(host_id, host_trust_gen, &ed_pub(host_seed))
     }
 
-    /// A `project_set` by the Mac (designs/projects.md §2): the project
-    /// whose address and name are `address`, its id [`project_id`] of it,
+    /// A `group_set` by the Mac (designs/groups.md §2): the group
+    /// whose address and name are `address`, its id [`group_id`] of it,
     /// with `hosts` and `messaging`, no repos. Its id.
-    pub fn set_project(&mut self, address: &str, hosts: &[&str], messaging: bool) -> String {
-        self.set_project_repos(address, hosts, messaging, None)
+    pub fn set_group(&mut self, address: &str, hosts: &[&str], messaging: bool) -> String {
+        self.set_group_repos(address, hosts, messaging, None)
     }
 
-    /// [`TestLog::set_project`] naming the repos document `repos_hash`.
-    pub fn set_project_repos(
+    /// [`TestLog::set_group`] naming the repos document `repos_hash`.
+    pub fn set_group_repos(
         &mut self,
         address: &str,
         hosts: &[&str],
         messaging: bool,
         repos_hash: Option<atem_client::encoding::Hash32>,
     ) -> String {
-        let id = project_id(address);
-        let project = atem_client::membership::Project {
+        let id = group_id(address);
+        let group = atem_client::membership::Group {
             id: id.clone(),
             name: address.to_owned(),
             address: address.to_owned(),
@@ -275,27 +275,27 @@ impl TestLog {
         };
         self.append(
             MAC,
-            atem_client::membership::project_set(project, now_wall()).unwrap(),
+            atem_client::membership::group_set(group, now_wall()).unwrap(),
         );
         id
     }
 
-    /// A `project_remove` by the Mac of the project [`TestLog::set_project`]
+    /// A `group_remove` by the Mac of the group [`TestLog::set_group`]
     /// made for `address`.
-    pub fn remove_project(&mut self, address: &str) -> Value {
+    pub fn remove_group(&mut self, address: &str) -> Value {
         self.append(
             MAC,
-            atem_client::membership::project_remove(&project_id(address), now_wall()).unwrap(),
+            atem_client::membership::group_remove(&group_id(address), now_wall()).unwrap(),
         )
     }
 
     /// An entry by `signer` on the head whose action, `action`, no verifier
-    /// knows: a `project_remove`'s body under that name. Signed, never
-    /// appended to this log (a verifier holds at it, designs/projects.md
+    /// knows: a `group_remove`'s body under that name. Signed, never
+    /// appended to this log (a verifier holds at it, designs/groups.md
     /// §8); its wire form.
     pub fn unknown_action(&self, signer: &str, action: &str) -> Value {
         let removal =
-            atem_client::membership::project_remove(&project_id("unknown"), now_wall()).unwrap();
+            atem_client::membership::group_remove(&group_id("unknown"), now_wall()).unwrap();
         let mut body = self.log.draft(signer, now_wall(), &removal);
         body["action"] = action.into();
         SignedObject::sign(&self.keys, &auth(signer), body)
@@ -407,16 +407,16 @@ impl TestLog {
         ops: &[&str],
         expires_at: u64,
     ) -> Value {
-        self.add_service_projects(device, hosts, None, sessions, ops, expires_at)
+        self.add_service_groups(device, hosts, None, sessions, ops, expires_at)
     }
 
-    /// [`TestLog::add_service`] with a `projects` scope (project ids,
-    /// designs/projects.md §7).
-    pub fn add_service_projects(
+    /// [`TestLog::add_service`] with a `groups` scope (group ids,
+    /// designs/groups.md §7).
+    pub fn add_service_groups(
         &mut self,
         device: &str,
         hosts: &[&str],
-        projects: Option<&[&str]>,
+        groups: Option<&[&str]>,
         sessions: Option<&[&str]>,
         ops: &[&str],
         expires_at: u64,
@@ -431,7 +431,7 @@ impl TestLog {
             kind: MemberKind::Service {
                 scope: Scope {
                     hosts: hosts.iter().map(|h| h.to_string()).collect(),
-                    projects: projects.map(|p| {
+                    groups: groups.map(|p| {
                         let mut v: Vec<String> = p.iter().map(|x| x.to_string()).collect();
                         v.sort();
                         v
@@ -760,7 +760,7 @@ impl TestLog {
     }
 
     /// A service `svc-big-<n>` whose entry's body is as near the 4,096-byte
-    /// bound as its scope gets: sixteen 128-character hosts, then project
+    /// bound as its scope gets: sixteen 128-character hosts, then group
     /// ids, then session ids, each added while the body stays within it
     /// (more than 4,000 bytes).
     pub fn near_max_service(&self, head: Head, n: usize) -> Value {
@@ -770,7 +770,7 @@ impl TestLog {
             .map(|j| format!("{:x<128}", format!("h{n}-{j}-")))
             .collect();
         let fits = |scope: &ServiceScope| self.service_body(head, &id, scope);
-        let project = |k: usize| format!("0a0b0c0d-0000-4000-8000-{:012x}", n * 100 + k);
+        let group = |k: usize| format!("0a0b0c0d-0000-4000-8000-{:012x}", n * 100 + k);
         let session = |k: usize| {
             let digits = format!("{:012}", n * 100 + k);
             let base32: String = digits
@@ -779,24 +779,24 @@ impl TestLog {
                 .collect();
             format!("ses-{base32}")
         };
-        let scope_of = |projects: usize, sessions: usize| {
+        let scope_of = |groups: usize, sessions: usize| {
             let scope = ServiceScope::new(hosts.clone()).ops(["view"]);
-            let scope = scope.projects(Some((0..projects).map(project)));
+            let scope = scope.groups(Some((0..groups).map(group)));
             if sessions == 0 {
                 scope
             } else {
                 scope.sessions(Some((0..sessions).map(session)))
             }
         };
-        let mut projects = 0;
-        while projects < 64 && fits(&scope_of(projects + 1, 0)).is_some() {
-            projects += 1;
+        let mut groups = 0;
+        while groups < 64 && fits(&scope_of(groups + 1, 0)).is_some() {
+            groups += 1;
         }
         let mut sessions = 0;
-        while sessions < 64 && fits(&scope_of(projects, sessions + 1)).is_some() {
+        while sessions < 64 && fits(&scope_of(groups, sessions + 1)).is_some() {
             sessions += 1;
         }
-        let body = fits(&scope_of(projects, sessions)).unwrap();
+        let body = fits(&scope_of(groups, sessions)).unwrap();
         assert!(
             atem_client::canonical::jcs(&body).unwrap().len() > 4000,
             "a near-max entry"
@@ -905,13 +905,13 @@ pub fn reveal_host_enc_key(
     Ok((enc_pub, enc_sig))
 }
 
-/// The device-list entries about projects and a host's encryption key,
+/// The device-list entries about groups and a host's encryption key,
 /// for a list where `host_id` is a current host at `host_trust_gen` whose
 /// `host_key` is the Ed25519 key of `host_seed`, each valid after the one
-/// before it: an `add_host` of `other_host`, a `project_set` (twice: made,
-/// then changed) and a `project_remove` (designs/projects.md §2), and the
+/// before it: an `add_host` of `other_host`, a `group_set` (twice: made,
+/// then changed) and a `group_remove` (designs/groups.md §2), and the
 /// host's `host_enc_key` (the `enc_sig` signed with `host_seed`).
-pub fn project_actions(
+pub fn group_actions(
     account: &str,
     genesis: &Hash32,
     host_id: &str,
@@ -922,7 +922,7 @@ pub fn project_actions(
 ) -> Vec<Action> {
     use atem_client::KeyProvider;
     use atem_client::membership::{
-        Project, host_enc_key, project_remove, project_set, sign_host_enc_key,
+        Group, group_remove, group_set, host_enc_key, sign_host_enc_key,
     };
     let mut keys = SoftwareKeys::new();
     let host_key = KeyId::new("host key");
@@ -940,8 +940,8 @@ pub fn project_actions(
         enc_key.as_32().unwrap(),
     )
     .unwrap();
-    let demo = |messaging: bool| Project {
-        id: project_id("demo"),
+    let demo = |messaging: bool| Group {
+        id: group_id("demo"),
         name: "Demo".into(),
         address: "demo".into(),
         hosts: vec![host_id.into(), other_host.into()],
@@ -958,9 +958,9 @@ pub fn project_actions(
                 machine: None,
             },
         },
-        project_set(demo(false), signed_at).unwrap(),
-        project_set(demo(true), signed_at).unwrap(),
-        project_remove(&project_id("demo"), signed_at).unwrap(),
+        group_set(demo(false), signed_at).unwrap(),
+        group_set(demo(true), signed_at).unwrap(),
+        group_remove(&group_id("demo"), signed_at).unwrap(),
         host_enc_key(
             host_id,
             host_trust_gen,

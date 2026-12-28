@@ -399,7 +399,7 @@ fn make(keys: &Keys, spec: &Spec) -> SignedObject {
         signed_at_head: head(),
         item: (spec.label != "r1").then(|| MailItem {
             kind: Kind::Task,
-            project_id: uuid4("project"),
+            group_id: uuid4("group"),
         }),
     };
     (spec.edit)(&mut fields);

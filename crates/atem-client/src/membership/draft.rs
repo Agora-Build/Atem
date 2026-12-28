@@ -17,8 +17,8 @@ impl Scope {
     pub fn to_json(&self) -> Value {
         let mut object = Map::new();
         object.insert("hosts".into(), json!(self.hosts));
-        if let Some(projects) = &self.projects {
-            object.insert("projects".into(), json!(projects));
+        if let Some(groups) = &self.groups {
+            object.insert("groups".into(), json!(groups));
         }
         if let Some(sessions) = &self.sessions {
             object.insert("sessions".into(), json!(sessions));
@@ -123,8 +123,8 @@ impl Action {
                 json!({"target": target.to_hex()})
             }
             Action::KBackup(record) => json!({"k_backup": record.to_json()}),
-            Action::ProjectSet { project } => json!({"project": project.to_json()}),
-            Action::ProjectRemove { project_id } => json!({"project_id": project_id}),
+            Action::GroupSet { group } => json!({"group": group.to_json()}),
+            Action::GroupRemove { group_id } => json!({"group_id": group_id}),
             Action::HostEncKey {
                 host_id,
                 host_trust_gen,
@@ -216,7 +216,7 @@ pub fn sign_entry_cosigned(
 }
 
 /// The action as the verifier parses it, for the typed builders (services,
-/// projects, host encryption keys): drafted on a placeholder chain position
+/// groups, host encryption keys): drafted on a placeholder chain position
 /// (account, `seq`, hashes and signer don't affect the action's own rules)
 /// at `signed_at` (a service's expiry bound counts from it), then
 /// [`check_body`].

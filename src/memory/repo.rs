@@ -69,7 +69,7 @@ pub fn detect_repo(cwd: &Path) -> Option<RepoInfo> {
 
 /// The repo key of a working directory: its repository's (normalized
 /// remote), else `local:<folder>`. Also the repo an agent session is
-/// launched in (atem-session-v1.md §R9.6 service `projects` scopes).
+/// launched in (atem-session-v1.md §R9.6 service `groups` scopes).
 pub fn repo_key_for(cwd: &Path) -> String {
     detect_repo(cwd)
         .map(|r| r.key)
@@ -119,7 +119,7 @@ mod tests {
         assert_eq!(atem_client::repo::repo_key_of_remote("git@github.com:Agora-Build/Atem.git").as_deref(), Some("github.com/agora-build/atem"));
     }
 
-    /// A repo key holds none of `@`, `:`, `?` and `#` (designs/projects.md
+    /// A repo key holds none of `@`, `:`, `?` and `#` (designs/groups.md
     /// §3): an `origin` that would give one has no repo key, nothing of it
     /// is stripped or guessed, and its folder gets a `local:` key, as a
     /// repository with no usable `origin` is.

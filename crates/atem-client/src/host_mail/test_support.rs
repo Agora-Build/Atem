@@ -21,8 +21,8 @@ pub(crate) const ID2: &str = "7a2d3b5f-4c8e-4f9b-8d12-3e6a8b0c4d5f";
 /// A UUID v5, where a v4 belongs.
 pub(crate) const V5: &str = "9b1deb4d-3b7d-5bad-9bdd-2b0d7b3dcb6d";
 
-/// The project an envelope names.
-pub(crate) const PROJECT: &str = "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3";
+/// The group an envelope names.
+pub(crate) const GROUP: &str = "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3";
 
 pub(crate) const CREATED_AT: u64 = 1_793_620_800_000;
 pub(crate) const EXPIRES_AT: u64 = 1_793_707_200_000;
@@ -80,7 +80,7 @@ impl Rig {
             },
             item: Some(MailItem {
                 kind: Kind::Task,
-                project_id: PROJECT.into(),
+                group_id: GROUP.into(),
             }),
         }
     }
@@ -135,7 +135,7 @@ impl Rig {
     }
 }
 
-/// A task's request to any agent of the project on host B.
+/// A task's request to any agent of the group on host B.
 pub(crate) fn request() -> ItemRequest {
     ItemRequest {
         target: SealedTarget::default(),

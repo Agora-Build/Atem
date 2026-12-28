@@ -5,7 +5,7 @@
 //! the agent takes long over only delays the next one.
 //!
 //! The agent is the running one ([`RunningAgent`]: `running_agent()`,
-//! never started for this, as project scopes' hashes ask it): with none
+//! never started for this, as group scopes' hashes ask it): with none
 //! running the host is locked, and a look says so ([`Seen::Absent`]). A
 //! look also stats the plain `device_keys` file (custody pending whatever
 //! the agent says, row 9's review I2) and reads the Station origin the last

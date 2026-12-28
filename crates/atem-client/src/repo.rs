@@ -1,4 +1,4 @@
-//! The repo key (designs/projects.md §3) and its `h1.<kid>.<hash>` keyed
+//! The repo key (designs/groups.md §3) and its `h1.<kid>.<hash>` keyed
 //! hash, sans-I/O.
 //!
 //! A repo key is what a Git remote names: the normalized `origin` remote
@@ -8,7 +8,7 @@
 //! Atem's memory files it under `local:<folder name>` instead (the
 //! repository root's folder, or the working directory's when it isn't in a
 //! repository; case kept). These are the same functions the host uses
-//! (`memory::project` calls [`remote_label`] and [`repo_key_of_remote`]),
+//! (`memory::group` calls [`remote_label`] and [`repo_key_of_remote`]),
 //! so an app computes exactly the value the host compares.
 //!
 //! Memory rows name their repo by `h1.<kid>.<hex HMAC-SHA256(K, key)>`
@@ -26,15 +26,15 @@ use crate::error::{Error, Result};
 use crate::session::framing::is_white_space;
 
 /// Whether `key` is a repo key: exactly what [`repo_key_of_remote`] makes
-/// of some remote. The one rule a project's repos document is built and
-/// read by ([`crate::project_repos`]):
+/// of some remote. The one rule a group's repos document is built and
+/// read by ([`crate::group_repos`]):
 ///
 /// - the normalizer leaves it unchanged (`<host>/<path>`, `A`-`Z` lowercase,
 ///   no credentials, port, outer `/` or `.git` ending);
 /// - it holds no control or format character (Cc, Cf) and no White_Space
 ///   (Unicode 18.0.0, the data the framing and [`crate::identity`] use);
 /// - it holds none of `@`, `:`, `?` and `#` ([`REPO_KEY_EXCLUDED`];
-///   designs/projects.md §3), so no credential, port, query or fragment a
+///   designs/groups.md §3), so no credential, port, query or fragment a
 ///   remote was written with is ever part of a key;
 /// - it doesn't start with `local:` (a folder's key, [`local_folder_key`]).
 pub fn is_repo_key(key: &str) -> bool {
@@ -55,7 +55,7 @@ pub fn spells_better(label: &str, held: &str) -> bool {
     label < held
 }
 
-/// The four characters no repo key holds (designs/projects.md §3). A
+/// The four characters no repo key holds (designs/groups.md §3). A
 /// remote whose normalized form would hold one has no repo key: nothing is
 /// stripped or guessed.
 const REPO_KEY_EXCLUDED: [char; 4] = ['@', ':', '?', '#'];
@@ -289,10 +289,7 @@ mod tests {
         for (remote, want) in [
             ("ssh://nas/srv/app/.git", Some("nas/srv/app")),
             ("git@nas:srv/app/.git", Some("nas/srv/app")),
-            (
-                "https://example.com/project/.git",
-                Some("example.com/project"),
-            ),
+            ("https://example.com/group/.git", Some("example.com/group")),
             ("https://host/a.git.git", Some("host/a")),
             ("https://host/a.git/.git//.git/", Some("host/a")),
             ("https://host/A.GIT", Some("host/a")),

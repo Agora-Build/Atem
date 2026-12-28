@@ -184,24 +184,24 @@ fn a_browsers_task_ends_no_later_than_its_grant() {
     });
 }
 
-/// A service scoped to `projects` (designs/projects.md §4), on the pinned
-/// list: a session is in such a scope when it belongs to a listed project,
-/// and the rig's belongs to none (the project has no repos), so its
-/// `work_enqueue` is refused; one of a service with no `projects` is taken.
+/// A service scoped to `groups` (designs/groups.md §4), on the pinned
+/// list: a session is in such a scope when it belongs to a listed group,
+/// and the rig's belongs to none (the group has no repos), so its
+/// `work_enqueue` is refused; one of a service with no `groups` is taken.
 #[test]
-fn a_projects_scope_sends_no_task() {
+fn a_groups_scope_sends_no_task() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        // The list: a service scoped to a project and one to none, pinned.
+        // The list: a service scoped to a group and one to none, pinned.
         let mut log = TestLog::genesis("acct", &secret("senders astation"));
         log.add_host("host", 1, &secret("senders host"));
-        let project = log.set_project("build", &["host"], false);
+        let group = log.set_group("build", &["host"], false);
         let expires = now().wall_ms + 3_600_000;
         let ops = ["notify", "prompt", "view"];
-        log.add_service_projects(
+        log.add_service_groups(
             "svc-proj",
             &["host"],
-            Some(&[project.as_str()]),
+            Some(&[group.as_str()]),
             None,
             &ops,
             expires,
@@ -229,15 +229,15 @@ fn a_projects_scope_sends_no_task() {
 }
 
 /// The task of a native holding `control`, to a session no profile matches:
-/// its record keeps the session's project; a retry returns it.
+/// its record keeps the session's group; a retry returns it.
 #[test]
-fn a_natives_task_records_its_sessions_project() {
+fn a_natives_task_records_its_sessions_group() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let c = callers(&mut rig);
         let sid = rig.sid.to_string();
         rig.bridge.work.config.profile_mut("p").provider = "codex".into();
-        let project = rig.bridge.repos.key_of(&sid).unwrap().to_string();
+        let group = rig.bridge.repos.key_of(&sid).unwrap().to_string();
         let first = request(&rig, host_now().wall_ms + 60_000, "FIRST");
         let hw::Request::Enqueue { task, .. } = &first else {
             unreachable!()
@@ -245,7 +245,7 @@ fn a_natives_task_records_its_sessions_project() {
         let reply = ask(&mut rig, &c.phone, &first).unwrap();
         assert_eq!(answered(&reply), "delivered n 1");
         let record = stored_record(&rig, &task.task_id);
-        assert_eq!(record.project, project);
+        assert_eq!(record.repo, group);
         // A retry returns the task.
         assert_eq!(ask(&mut rig, &c.phone, &first), Ok(reply));
     });

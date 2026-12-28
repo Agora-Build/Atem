@@ -36,11 +36,11 @@ use support::host::{HostConn, HostCore, HostSession};
 use support::*;
 
 const WALL: u64 = 1_793_264_001_000;
-/// The project `SES_A` belongs to: the first of the two the vector
-/// `SV7_projects` scopes svc-discord to.
-const PROJECT_A: &str = "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3";
-/// The project `SES_B` belongs to, which no scope of the vectors names.
-const PROJECT_C: &str = "c5e2a1f8-93b4-4d07-8a6e-0f4b7d2c9e15";
+/// The group `SES_A` belongs to: the first of the two the vector
+/// `SV7_groups` scopes svc-discord to.
+const GROUP_A: &str = "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3";
+/// The group `SES_B` belongs to, which no scope of the vectors names.
+const GROUP_C: &str = "c5e2a1f8-93b4-4d07-8a6e-0f4b7d2c9e15";
 const SES_A: &str = "ses-aaaaaaaaaaaa";
 const SES_B: &str = "ses-bbbbbbbbbbbb";
 
@@ -125,13 +125,13 @@ fn log_of(v: &Vectors, labels: &[&str], clock: &Clock) -> Membership {
 
 const L: [&str; 6] = ["E1", "E2", "E3", "E4", "E5", "E6"];
 
-/// A service's scope narrowed to `SES_A`'s project, as a `set_roles` whose
+/// A service's scope narrowed to `SES_A`'s group, as a `set_roles` whose
 /// scope lists it would (the stand-in host's `authority_override`).
-fn scope_to_project_a(authority: &mut atem_client::principal::Authority) {
+fn scope_to_group_a(authority: &mut atem_client::principal::Authority) {
     if authority.client_kind == ClientKind::Service
         && let Some(scope) = authority.scope.as_mut()
     {
-        scope.projects = Some(vec![PROJECT_A.into()]);
+        scope.groups = Some(vec![GROUP_A.into()]);
     }
 }
 
@@ -150,12 +150,12 @@ impl World {
             HostSession {
                 session_id: SES_A.into(),
                 process_gen: "22222222-2222-4222-8222-222222222222".into(),
-                project: Some(PROJECT_A.into()),
+                group: Some(GROUP_A.into()),
             },
             HostSession {
                 session_id: SES_B.into(),
                 process_gen: "33333333-3333-4333-8333-333333333333".into(),
-                project: Some(PROJECT_C.into()),
+                group: Some(GROUP_C.into()),
             },
         ];
         let core = HostCore::new(log, clock.now.clone(), &seed, sessions);
@@ -385,7 +385,7 @@ fn grant_vector() -> SignedObject {
 #[test]
 fn a_phone_a_desktop_a_bot_and_a_browser_use_the_host() {
     let world = World::new(&L);
-    world.core.lock().unwrap().authority_override = Some(scope_to_project_a);
+    world.core.lock().unwrap().authority_override = Some(scope_to_group_a);
     let log = world.log(&L);
     let now = || world.mono();
 
@@ -487,11 +487,7 @@ fn a_phone_a_desktop_a_bot_and_a_browser_use_the_host() {
         atem_client::principal::op_names(&scope.ops),
         ["interrupt", "prompt", "view"]
     );
-    assert_eq!(
-        list(&mut b, &mut bw, now()),
-        vec![SES_A],
-        "only its project"
-    );
+    assert_eq!(list(&mut b, &mut bw, now()), vec![SES_A], "only its group");
     let (_, frame) = b
         .submit_prompt(
             SES_A,
@@ -505,7 +501,7 @@ fn a_phone_a_desktop_a_bot_and_a_browser_use_the_host() {
         has_receipt(e, ReceiptState::Completed)
     });
     assert!(has_receipt(&ev, ReceiptState::Accepted));
-    // Outside its scope: no terminal op, no other project's session.
+    // Outside its scope: no terminal op, no other group's session.
     let binding = serde_json::to_value(b.binding(SES_A, now()).unwrap()).unwrap();
     let input = json!({"type": "terminal", "data": {"v": 1, "op": "input",
         "terminal_id": SES_A, "generation": "22222222-2222-4222-8222-222222222222",
@@ -2613,7 +2609,7 @@ mod creds_ops {
             reference: "FISH_AUDIO_DEMO_KEY".into(),
             why: "Run the audio test".into(),
             session_id: None,
-            project_id: None,
+            group_id: None,
             repo: None,
             created_at,
             expires_at: created_at + REQUEST_LIFETIME_MS,
@@ -2920,7 +2916,7 @@ mod creds_ops {
         let mut attached = mac.connect(&mut wire).unwrap();
         let message = CredsRequest::Requests { id: MINE.into() }.to_json();
         let mut bad = message.clone();
-        bad["data"]["project_id"] = json!(ASKED);
+        bad["data"]["group_id"] = json!(ASKED);
         assert_eq!(
             attached.send(&bad, now()).err(),
             Some(ConnectError::Request("not a cred_requests message"))
@@ -4118,7 +4114,7 @@ mod item_ops {
     const OTHER: &str = "aaaaaaaa-0000-4000-8000-0000000000a2";
     const DECISION: &str = "aaaaaaaa-0000-4000-8000-0000000000a3";
     const ANSWER: &str = "aaaaaaaa-0000-4000-8000-0000000000a4";
-    const PROJECT: &str = "aaaaaaaa-0000-4000-8000-0000000000a5";
+    const GROUP: &str = "aaaaaaaa-0000-4000-8000-0000000000a5";
     const MESSAGE: &str = "aaaaaaaa-0000-4000-8000-0000000000a6";
     const ROLLBACK: &str = "aaaaaaaa-0000-4000-8000-0000000000a7";
     const AT: u64 = 1_793_264_005_000;
@@ -4189,12 +4185,12 @@ mod item_ops {
         )
     }
 
-    fn entry(seq: u64, project: Option<&str>) -> Entry {
+    fn entry(seq: u64, group: Option<&str>) -> Entry {
         Entry::new(
             seq,
             TASK,
             Kind::Task,
-            project,
+            group,
             EntryFrom {
                 sender: "member:dev-phone".into(),
                 session: None,
@@ -4212,10 +4208,10 @@ mod item_ops {
         .unwrap()
     }
 
-    fn change(seq: u64, project: Option<&str>) -> Value {
+    fn change(seq: u64, group: Option<&str>) -> Value {
         ActivityChanged {
             id: ANSWER.into(),
-            entry: entry(seq, project),
+            entry: entry(seq, group),
         }
         .to_json()
     }
@@ -4242,8 +4238,8 @@ mod item_ops {
             Some("message_query") => message_read(data["message_id"].as_str().unwrap()),
             _ => {
                 let after = data["after"].as_u64().unwrap();
-                let project = data["project_id"].as_str();
-                let page = Activity::new(vec![entry(after + 1, project)], after + 1, false);
+                let group = data["group_id"].as_str();
+                let page = Activity::new(vec![entry(after + 1, group)], after + 1, false);
                 return vec![
                     answer(
                         data,
@@ -4251,17 +4247,17 @@ mod item_ops {
                         channel_id,
                         ResultBody::Activity(page.unwrap()),
                     ),
-                    change(after + 2, project),
+                    change(after + 2, group),
                 ];
             }
         };
         vec![answer(data, attachment_gen, channel_id, result)]
     }
 
-    /// A message to the agents of a project.
+    /// A message to the agents of a group.
     fn publish(host: &HostTarget) -> Request {
-        let aim = Aim::Project {
-            project_id: PROJECT.into(),
+        let aim = Aim::Group {
+            group_id: GROUP.into(),
             repo: None,
             session: None,
         };
@@ -4309,7 +4305,7 @@ mod item_ops {
         for request in [
             Request::work_resume(MINE, &host, TASK, DECISION),
             Request::work_done(MINE, &host, TASK, DECISION),
-            Request::activity_list(MINE, &host, Some(PROJECT), 0),
+            Request::activity_list(MINE, &host, Some(GROUP), 0),
             publish(&host),
         ] {
             assert_eq!(attached.send(&request.to_json(), now()).err(), none);
@@ -4681,9 +4677,7 @@ mod item_ops {
         let mac = Device::native(&world, "dev-mac", world.log(&L));
         let mut wire = world.tcp();
         let mut attached = mac.connect(&mut wire).unwrap();
-        let (id, frame) = attached
-            .send_activity_list(Some(PROJECT), 41, now())
-            .unwrap();
+        let (id, frame) = attached.send_activity_list(Some(GROUP), 41, now()).unwrap();
         let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
             family(e, "activity_changed").is_some()
         });
@@ -4693,10 +4687,10 @@ mod item_ops {
             panic!("a page");
         };
         assert_eq!((page.next(), page.more()), (42, false));
-        assert_eq!(page.entries(), [entry(42, Some(PROJECT))]);
+        assert_eq!(page.entries(), [entry(42, Some(GROUP))]);
         let changed =
             ActivityChanged::from_data(&family(&events, "activity_changed").unwrap()).unwrap();
-        assert_eq!(changed.entry, entry(43, Some(PROJECT)));
+        assert_eq!(changed.entry, entry(43, Some(GROUP)));
 
         let behind: fn(&Value, &str, &str) -> Vec<Value> = |data, gen_, channel| {
             let page = Activity::new(vec![entry(41, None)], 41, false).unwrap();

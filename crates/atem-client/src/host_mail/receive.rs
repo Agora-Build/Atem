@@ -28,8 +28,8 @@
 //!    such a copy isn't the sender's (`sealed_hash_mismatch`, unauthenticated).
 //! 5. **The times.** `expires_at` after `created_at`, at most 24 h later, not
 //!    passed; `created_at` at most 60 s ahead of the caller's clock. Then
-//!    **the project**: at this list's head the envelope's `project_id`
-//!    names a live project with `messaging` that holds both hosts
+//!    **the group**: at this list's head the envelope's `group_id`
+//!    names a live group with `messaging` that holds both hosts
 //!    (designs/messages-and-tasks.md §4.1). The sender is authenticated by
 //!    then, so it is told why.
 //! 6. **The open and the plaintext's strict parse**, and for a request an
@@ -38,7 +38,7 @@
 //! **Pending.** A `signed_at_head.seq` beyond this host's head can't be
 //! judged yet, whatever the sender's standing in this list: entries this host
 //! hasn't seen may add the sender (unknown here), re-add it at a newer
-//! generation (removed), put it in a project with this host or bring its
+//! generation (removed), put it in a group with this host or bring its
 //! newer generation,
 //! and no sender can know the hash of an entry that doesn't exist; and they
 //! may hold this host's own new `host_enc_key`, so a key it made but doesn't
@@ -61,9 +61,9 @@
 //! accepts. An object that passes is [`EnvelopeVerdict::Pending`], to be
 //! judged again after each device-list advance. When the head is **not**
 //! beyond this list's, that head settles the standing and the generation: an unknown sender at or
-//! below it is `unknown_sender`, a removed one `removed_sender`, a project
+//! below it is `unknown_sender`, a removed one `removed_sender`, a group
 //! that doesn't let it message this host `messaging_off` or
-//! `sender_left_the_project`, and a claimed
+//! `sender_left_the_group`, and a claimed
 //! generation the list doesn't hold, or
 //! whose `add_host` comes after `signed_at_head.seq`, is `generation_ahead`:
 //! at a head this list holds it knows the list the sender signed at
@@ -118,7 +118,7 @@ use crate::signed::SignedObject;
 pub const MAX_CREATED_AHEAD_MS: u64 = 60_000;
 
 /// The reasons a verdict names: short, snake_case and stable, except
-/// [`NOT_DELIVERED_NO_MESSAGING_PROJECT`] and
+/// [`NOT_DELIVERED_NO_MESSAGING_GROUP`] and
 /// [`NOT_DELIVERED_SENDER_REMOVED`], which are the return grant's details,
 /// quoted. The design names no other. An authenticated refusal is reported
 /// to its sender as [`cancelled`](super::cancelled) says.
@@ -160,14 +160,14 @@ pub mod reason {
     /// `add_host` that comes after `signed_at_head.seq` (a sender signs at a
     /// head that includes its own `add_host`).
     pub const GENERATION_AHEAD: &str = "generation_ahead";
-    /// After check 5: at this list's head the envelope's `project_id` names
-    /// no live project, or one whose `messaging` is `false`, and
+    /// After check 5: at this list's head the envelope's `group_id` names
+    /// no live group, or one whose `messaging` is `false`, and
     /// `signed_at_head` is not beyond this head. Only an envelope: a result
-    /// of a host no messaging project holds with this one is kept as data.
+    /// of a host no messaging group holds with this one is kept as data.
     pub const MESSAGING_OFF: &str = "messaging_off";
-    /// After check 5, as [`MESSAGING_OFF`]: the project doesn't hold both
+    /// After check 5, as [`MESSAGING_OFF`]: the group doesn't hold both
     /// the sender and this host.
-    pub const SENDER_LEFT_THE_PROJECT: &str = "sender_left_the_project";
+    pub const SENDER_LEFT_THE_GROUP: &str = "sender_left_the_group";
     /// Check 3: this list's entry at `signed_at_head.seq` has another hash.
     pub const SIGNED_AT_HEAD_WRONG_HASH: &str = "signed_at_head_wrong_hash";
     /// A result's sender isn't the host (at the generation) the outbox row
@@ -200,10 +200,10 @@ pub mod reason {
     /// A result's plaintext doesn't answer the outbox row.
     pub const DOES_NOT_ANSWER_OUTBOX_ROW: &str = "does_not_answer_outbox_row";
     /// A verified result of a current host this host may not message (no
-    /// live project with `messaging` holds both): kept as data (the return
+    /// live group with `messaging` holds both): kept as data (the return
     /// grant's detail).
-    pub const NOT_DELIVERED_NO_MESSAGING_PROJECT: &str =
-        "result not delivered: no project with messaging holds both hosts";
+    pub const NOT_DELIVERED_NO_MESSAGING_GROUP: &str =
+        "result not delivered: no group with messaging holds both hosts";
     /// A verified result of a host this list has removed: kept as data
     /// (the return grant's detail).
     pub const NOT_DELIVERED_SENDER_REMOVED: &str = "result not delivered: sender removed";
@@ -221,7 +221,7 @@ pub mod reason {
         STALE_SENDER_GENERATION,
         GENERATION_AHEAD,
         MESSAGING_OFF,
-        SENDER_LEFT_THE_PROJECT,
+        SENDER_LEFT_THE_GROUP,
         SIGNED_AT_HEAD_WRONG_HASH,
         NOT_THE_RECIPIENT,
         BAD_SIGNATURE,
@@ -236,7 +236,7 @@ pub mod reason {
         PLAINTEXT_MALFORMED,
         INVALID_ITEM,
         DOES_NOT_ANSWER_OUTBOX_ROW,
-        NOT_DELIVERED_NO_MESSAGING_PROJECT,
+        NOT_DELIVERED_NO_MESSAGING_GROUP,
         NOT_DELIVERED_SENDER_REMOVED,
     ];
 }
@@ -364,7 +364,7 @@ pub enum ResultVerdict {
     /// with the outbox row, shown by `atem message status`, never prompted).
     /// `reason` is the return grant's detail:
     /// [`reason::NOT_DELIVERED_SENDER_REMOVED`] for a removed host, else
-    /// [`reason::NOT_DELIVERED_NO_MESSAGING_PROJECT`].
+    /// [`reason::NOT_DELIVERED_NO_MESSAGING_GROUP`].
     NotDelivered {
         receipt: Receipt,
         sender: String,
@@ -394,14 +394,14 @@ pub enum ResultVerdict {
 
 /// The reason of the Cancelled receipt that answers an envelope refused
 /// [`EnvelopeVerdict::RefusedAuthenticated`] for `refused` (`mod reason`;
-/// designs/messages-and-tasks.md §4.1, §6): it expired, its project doesn't
+/// designs/messages-and-tasks.md §4.1, §6): it expired, its group doesn't
 /// let the two hosts message each other, or else its content isn't one the
 /// host takes.
 pub fn cancelled(refused: &str) -> items::Reason {
     match refused {
         EXPIRED => items::Reason::Expired,
         MESSAGING_OFF => items::Reason::MessagingOff,
-        SENDER_LEFT_THE_PROJECT => items::Reason::SenderLeftTheProject,
+        SENDER_LEFT_THE_GROUP => items::Reason::SenderLeftTheGroup,
         _ => items::Reason::NotAccepted,
     }
 }
@@ -593,10 +593,10 @@ pub fn accept_result_among(
     // verified, but isn't delivered; it is kept as data.
     let verdict = match standing {
         Standing::Current => ResultVerdict::Accepted { receipt, sender },
-        Standing::NoMessagingProject => ResultVerdict::NotDelivered {
+        Standing::NoMessagingGroup => ResultVerdict::NotDelivered {
             receipt,
             sender,
-            reason: NOT_DELIVERED_NO_MESSAGING_PROJECT,
+            reason: NOT_DELIVERED_NO_MESSAGING_GROUP,
         },
         Standing::Removed => ResultVerdict::NotDelivered {
             receipt,
@@ -641,8 +641,8 @@ enum Admission {
 enum Standing {
     /// A current host that may message this host.
     Current,
-    /// A current host no live project with `messaging` holds with this host.
-    NoMessagingProject,
+    /// A current host no live group with `messaging` holds with this host.
+    NoMessagingGroup,
     /// Removed.
     Removed,
 }
@@ -713,7 +713,7 @@ fn admit(
     let signed_at = body.signed_at_head;
     // A head beyond this list's can't be judged yet: entries this host lacks
     // may add the sender, re-add it at a newer generation, put it in a
-    // project with this host or bring
+    // group with this host or bring
     // its newer generation, or bring this host's own new `host_enc_key` (the
     // key the object is sealed to), and no sender can know the hash of an
     // entry that doesn't exist. Such an object waits (after step 5 on the
@@ -811,13 +811,13 @@ fn admit(
     let Some(key) = key else {
         return refuse(ENC_KEY_NOT_ACCEPTED);
     };
-    // A result names no project.
+    // A result names no group.
     let standing = if removed {
         Standing::Removed
     } else if list.may_message(&sender.host_id, &me.host_id) {
         Standing::Current
     } else {
-        Standing::NoMessagingProject
+        Standing::NoMessagingGroup
     };
 
     // 4. The signature, with the key of the sender's newest `add_host`, and
@@ -830,17 +830,17 @@ fn admit(
         Err(reason) => return refuse(reason),
     };
 
-    // 5. The times, then the project the envelope is sent under; the sender
+    // 5. The times, then the group the envelope is sent under; the sender
     // is authenticated now.
-    let project = || {
+    let group = || {
         let item = body.item.as_ref()?;
-        items::Reason::of_project(list.project(&item.project_id), &sender.host_id, &me.host_id)
+        items::Reason::of_group(list.group(&item.group_id), &sender.host_id, &me.host_id)
     };
     let refused = match check_times(body.created_at, body.expires_at, now_ms) {
         Err(reason) => Some(reason),
-        Ok(()) => project().map(|reason| match reason {
+        Ok(()) => group().map(|reason| match reason {
             items::Reason::MessagingOff => MESSAGING_OFF,
-            _ => SENDER_LEFT_THE_PROJECT,
+            _ => SENDER_LEFT_THE_GROUP,
         }),
     };
     if let Some(reason) = refused {
@@ -993,7 +993,7 @@ mod tests {
     use super::*;
     use crate::encoding::{Hash32, b64u};
     use crate::host_mail::test_support::{
-        CREATED_AT, ID, ID2, PROJECT, completed, delivered, request, snapshot,
+        CREATED_AT, GROUP, ID, ID2, completed, delivered, request, snapshot,
     };
     use crate::host_mail::{
         EnvelopePlain, HostRef, ItemRequest, MailBody, MailFields, MailItem, MailKind,
@@ -1002,8 +1002,8 @@ mod tests {
     use crate::hpke;
     use crate::keys::{Alg, PublicKey, enc_kid_bytes};
     use crate::membership::{
-        Action, Head, HostNow, HostRecord, Member, MemberKind, Membership, Project, Role, draft_on,
-        host_enc_key, project_remove, project_set, sign_entry, sign_host_enc_key,
+        Action, Group, Head, HostNow, HostRecord, Member, MemberKind, Membership, Role, draft_on,
+        group_remove, group_set, host_enc_key, sign_entry, sign_host_enc_key,
     };
     use crate::provider::{KeyId, KeyProvider};
     use crate::session::items::Kind;
@@ -1012,8 +1012,8 @@ mod tests {
 
     const ACCOUNT: &str = "acct-receive";
     const NOW: u64 = CREATED_AT;
-    /// A project no new [`World`] has.
-    const OTHER_PROJECT: &str = "7c1d2e3f-4a5b-4c6d-8e7f-9a0b1c2d3e4f";
+    /// A group no new [`World`] has.
+    const OTHER_GROUP: &str = "7c1d2e3f-4a5b-4c6d-8e7f-9a0b1c2d3e4f";
 
     fn now(wall_ms: u64) -> HostNow {
         HostNow {
@@ -1036,8 +1036,8 @@ mod tests {
     }
 
     /// A device list on one verifier with hosts `host-a`, `host-b` and
-    /// `host-c`, each with an `enc_key`, in one project with messaging
-    /// ([`PROJECT`]);
+    /// `host-c`, each with an `enc_key`, in one group with messaging
+    /// ([`GROUP`]);
     /// `dev-mac`, a native manager, signs every entry. Every host's host
     /// keys (one per generation) are in `hosts` and every `enc_key` in
     /// `encs`.
@@ -1097,7 +1097,7 @@ mod tests {
             for host in ["host-a", "host-b", "host-c"] {
                 w.set_enc_key(host, 1, false);
             }
-            w.set_project(&["host-a", "host-b", "host-c"], true);
+            w.set_group(&["host-a", "host-b", "host-c"], true);
             w
         }
 
@@ -1138,40 +1138,40 @@ mod tests {
             });
         }
 
-        /// The project's next state: these hosts, messaging or not.
-        fn set_project(&mut self, hosts: &[&str], messaging: bool) {
-            let project = Project {
-                id: PROJECT.into(),
+        /// The group's next state: these hosts, messaging or not.
+        fn set_group(&mut self, hosts: &[&str], messaging: bool) {
+            let group = Group {
+                id: GROUP.into(),
                 name: "Team".into(),
                 address: "team".into(),
                 hosts: hosts.iter().map(|host| (*host).to_owned()).collect(),
                 messaging,
                 repos_hash: None,
             };
-            self.apply(project_set(project, NOW).unwrap());
+            self.apply(group_set(group, NOW).unwrap());
         }
 
-        fn project_hosts(&self) -> Vec<String> {
-            self.m.project(PROJECT).unwrap().hosts.clone()
+        fn group_hosts(&self) -> Vec<String> {
+            self.m.group(GROUP).unwrap().hosts.clone()
         }
 
-        /// A `project_set` that leaves the host out.
+        /// A `group_set` that leaves the host out.
         fn leave(&mut self, host_id: &str) {
-            let hosts = self.project_hosts();
+            let hosts = self.group_hosts();
             let rest: Vec<&str> = hosts
                 .iter()
                 .map(String::as_str)
                 .filter(|host| *host != host_id)
                 .collect();
-            self.set_project(&rest, true);
+            self.set_group(&rest, true);
         }
 
-        /// A `project_set` that puts the host (back) in.
+        /// A `group_set` that puts the host (back) in.
         fn join(&mut self, host_id: &str) {
-            let hosts = self.project_hosts();
+            let hosts = self.group_hosts();
             let mut all: Vec<&str> = hosts.iter().map(String::as_str).collect();
             all.push(host_id);
-            self.set_project(&all, true);
+            self.set_group(&all, true);
         }
 
         /// A new `enc_key` for the host, vouched for by its host key of
@@ -1266,7 +1266,7 @@ mod tests {
                 signed_at_head: self.head(),
                 item: Some(MailItem {
                     kind: Kind::Task,
-                    project_id: PROJECT.into(),
+                    group_id: GROUP.into(),
                 }),
             }
         }
@@ -1699,7 +1699,7 @@ mod tests {
             result_refused(GENERATION_AHEAD, &object)
         );
         // The generation is checked before the messaging rule: a claim of
-        // one it doesn't hold by a host that left the project.
+        // one it doesn't hold by a host that left the group.
         let mut w = World::new();
         let me = w.recipient("host-b", true);
         w.hosts
@@ -1812,7 +1812,7 @@ mod tests {
         let object = junk_sig(&w.envelope(&late, &asked()));
         assert_eq!(judge(&object), refused(EXPIRED, &object));
 
-        // A host out of the project, waiting for the entry that puts it
+        // A host out of the group, waiting for the entry that puts it
         // back.
         let mut w = World::new();
         let me = w.recipient("host-b", true);
@@ -1936,7 +1936,7 @@ mod tests {
 
     /// The messaging rule is judged at this list's head, whatever head the
     /// sender signed at (each side judges by its own committed list): the
-    /// same bytes are refused while no project with messaging holds both
+    /// same bytes are refused while no group with messaging holds both
     /// hosts and open once one does.
     #[test]
     fn the_messaging_rule_is_judged_at_this_head() {
@@ -1946,7 +1946,7 @@ mod tests {
         let object = w.envelope(&f, &asked());
         assert!(matches!(w.open(&object, &me), EnvelopeVerdict::Open { .. }));
         w.leave("host-a");
-        let left = refused_authenticated(SENDER_LEFT_THE_PROJECT);
+        let left = refused_authenticated(SENDER_LEFT_THE_GROUP);
         assert_eq!(w.open(&object, &me), left);
         // The times come first.
         assert_eq!(
@@ -1993,42 +1993,42 @@ mod tests {
         }
     }
 
-    /// designs/messages-and-tasks.md §4.1: an envelope whose project isn't a
+    /// designs/messages-and-tasks.md §4.1: an envelope whose group isn't a
     /// live one with messaging that holds both hosts is refused, signed
     /// before the entry or at it, and its sender is told which it is.
     #[test]
-    fn a_sender_with_no_messaging_project_is_refused() {
+    fn a_sender_with_no_messaging_group_is_refused() {
         type Change = fn(&mut World);
         let changes: [(&str, Change, &str); 5] = [
             (
                 "the sender left",
                 |w| w.leave("host-a"),
-                SENDER_LEFT_THE_PROJECT,
+                SENDER_LEFT_THE_GROUP,
             ),
             (
                 "this host left",
                 |w| w.leave("host-b"),
-                SENDER_LEFT_THE_PROJECT,
+                SENDER_LEFT_THE_GROUP,
             ),
             (
                 "messaging off",
-                |w| w.set_project(&["host-a", "host-b", "host-c"], false),
+                |w| w.set_group(&["host-a", "host-b", "host-c"], false),
                 MESSAGING_OFF,
             ),
             (
-                "the project removed",
-                |w| w.apply(project_remove(PROJECT, NOW).unwrap()),
+                "the group removed",
+                |w| w.apply(group_remove(GROUP, NOW).unwrap()),
                 MESSAGING_OFF,
             ),
-            // A host added again after its removal is in no project until a
-            // `project_set` lists it.
+            // A host added again after its removal is in no group until a
+            // `group_set` lists it.
             (
                 "removed and added again",
                 |w| {
                     w.remove_host("host-a");
                     w.add_host("host-a", 2);
                 },
-                SENDER_LEFT_THE_PROJECT,
+                SENDER_LEFT_THE_GROUP,
             ),
         ];
         for (case, change, why) in changes {
@@ -2052,38 +2052,38 @@ mod tests {
                 );
             }
         }
-        // It is the project the envelope names that must hold both: a second
+        // It is the group the envelope names that must hold both: a second
         // one that does is no answer for the first, and is for its own.
         let mut w = World::new();
         let me = w.recipient("host-b", true);
         let mut f = w.fields("host-a", "host-b");
-        f.item.as_mut().unwrap().project_id = OTHER_PROJECT.into();
+        f.item.as_mut().unwrap().group_id = OTHER_GROUP.into();
         let object = w.envelope(&f, &asked());
         assert_eq!(w.open(&object, &me), refused_authenticated(MESSAGING_OFF));
         w.leave("host-a");
-        let other = Project {
-            id: OTHER_PROJECT.into(),
+        let other = Group {
+            id: OTHER_GROUP.into(),
             name: "Other".into(),
             address: "other".into(),
             hosts: vec!["host-a".into(), "host-b".into()],
             messaging: true,
             repos_hash: None,
         };
-        w.apply(project_set(other, NOW).unwrap());
+        w.apply(group_set(other, NOW).unwrap());
         let mut f = w.fields("host-a", "host-b");
         let object = w.envelope(&f, &asked());
-        let left = refused_authenticated(SENDER_LEFT_THE_PROJECT);
+        let left = refused_authenticated(SENDER_LEFT_THE_GROUP);
         assert_eq!(w.open(&object, &me), left);
-        f.item.as_mut().unwrap().project_id = OTHER_PROJECT.into();
+        f.item.as_mut().unwrap().group_id = OTHER_GROUP.into();
         let object = w.envelope(&f, &asked());
         assert!(matches!(w.open(&object, &me), EnvelopeVerdict::Open { .. }));
     }
 
-    /// An entry this host hasn't got yet may put the sender in a project
-    /// with it, and a host out of the project may sign for a head that
+    /// An entry this host hasn't got yet may put the sender in a group
+    /// with it, and a host out of the group may sign for a head that
     /// doesn't exist yet.
     #[test]
-    fn a_sender_out_of_the_project_with_a_head_beyond_ours_is_pending() {
+    fn a_sender_out_of_the_group_with_a_head_beyond_ours_is_pending() {
         let mut w = World::new();
         let me = w.recipient("host-b", true);
         w.leave("host-a");
@@ -2141,7 +2141,7 @@ mod tests {
         let me = w.recipient("host-b", true);
         w.remove_host("host-a");
         let before = w.m.clone();
-        // Re-added at a new generation and put back in the project, then
+        // Re-added at a new generation and put back in the group, then
         // signs.
         w.add_host("host-a", 2);
         w.join("host-a");
@@ -2194,7 +2194,7 @@ mod tests {
         for (refused, reason) in [
             (EXPIRED, items::Reason::Expired),
             (MESSAGING_OFF, items::Reason::MessagingOff),
-            (SENDER_LEFT_THE_PROJECT, items::Reason::SenderLeftTheProject),
+            (SENDER_LEFT_THE_GROUP, items::Reason::SenderLeftTheGroup),
             (OPEN_FAILED, items::Reason::NotAccepted),
             (INVALID_ITEM, items::Reason::NotAccepted),
         ] {
@@ -2219,7 +2219,7 @@ mod tests {
             STALE_SENDER_GENERATION,
             GENERATION_AHEAD,
             MESSAGING_OFF,
-            SENDER_LEFT_THE_PROJECT,
+            SENDER_LEFT_THE_GROUP,
             SIGNED_AT_HEAD_WRONG_HASH,
             NOT_THE_RECIPIENT,
             BAD_SIGNATURE,
@@ -2234,7 +2234,7 @@ mod tests {
             PLAINTEXT_MALFORMED,
             INVALID_ITEM,
             DOES_NOT_ANSWER_OUTBOX_ROW,
-            NOT_DELIVERED_NO_MESSAGING_PROJECT,
+            NOT_DELIVERED_NO_MESSAGING_GROUP,
             NOT_DELIVERED_SENDER_REMOVED,
         ] {
             assert!(all.contains(reason), "{reason}");
@@ -3296,7 +3296,7 @@ mod tests {
     /// A result of a host this host may no longer message is not delivered
     /// but kept as data.
     #[test]
-    fn a_result_of_a_host_out_of_the_project_is_kept_as_data() {
+    fn a_result_of_a_host_out_of_the_group_is_kept_as_data() {
         let mut w = World::new();
         let outbox = expected(&w);
         w.leave("host-b");
@@ -3308,7 +3308,7 @@ mod tests {
                 ResultVerdict::NotDelivered {
                     receipt,
                     sender: "host:host-b".into(),
-                    reason: NOT_DELIVERED_NO_MESSAGING_PROJECT,
+                    reason: NOT_DELIVERED_NO_MESSAGING_GROUP,
                 }
             );
         }
@@ -3407,7 +3407,7 @@ mod tests {
             ),
             result_refused(REMOVED_SENDER, &object)
         );
-        // Out of the project and then removed: removed.
+        // Out of the group and then removed: removed.
         let mut w = World::new();
         let outbox = expected(&w);
         let f = w.fields("host-b", "host-a");

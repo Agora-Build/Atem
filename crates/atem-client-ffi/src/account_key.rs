@@ -149,8 +149,8 @@ io_record! {
     /// A host's migration report (`key_info.migration`): the kid, the
     /// `enabling` statement's hash and the proof of `K` (64 lowercase hex
     /// each), and the rows the pass left (`remaining`, 0 to 2^53−1: memory
-    /// rows and skill versions under a project the host can't name; a host
-    /// that can, or the project-name directory, finishes them). The proof
+    /// rows and skill versions under a group the host can't name; a host
+    /// that can, or the group-name directory, finishes them). The proof
     /// binds `remaining`; a custodian takes it as given.
     pub struct KeyMigrationReport {
         pub kid: String,

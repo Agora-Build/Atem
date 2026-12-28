@@ -91,17 +91,17 @@ fn a_scope_is_built_and_read_as_its_four_members() {
         let built = match field("scope") {
             "global" => RowScope::global(),
             "host" => RowScope::for_host(field("host")).unwrap(),
-            "project" => RowScope::for_project(field("project")).unwrap(),
+            "group" => RowScope::for_group(field("group")).unwrap(),
             _ => RowScope::for_repo(&kid, &key, s(&c["repo_key"])).unwrap(),
         };
         assert_eq!(serde_json::to_value(&built).unwrap(), *members);
         assert_eq!(scope(members), built, "{}", c["name"]);
-        let read = (built.scope(), built.host(), built.project(), built.repo());
+        let read = (built.scope(), built.host(), built.group(), built.repo());
         assert_eq!(
             RowScope::read(read.0, read.1, read.2, read.3),
             Ok(built.clone())
         );
-        for name in ["scope", "host", "project", "repo"] {
+        for name in ["scope", "host", "group", "repo"] {
             let mut short = members.clone();
             short.as_object_mut().unwrap().remove(name);
             assert!(serde_json::from_value::<RowScope>(short).is_err(), "{name}");
@@ -109,12 +109,7 @@ fn a_scope_is_built_and_read_as_its_four_members() {
     }
     for c in list(&file["scopes_refused"]) {
         let field = |name: &str| s(&c["scope"][name]);
-        let read = RowScope::read(
-            field("scope"),
-            field("host"),
-            field("project"),
-            field("repo"),
-        );
+        let read = RowScope::read(field("scope"), field("host"), field("group"), field("repo"));
         assert_refused(read, BAD_ROW, &c["name"]);
         assert!(serde_json::from_value::<RowScope>(c["scope"].clone()).is_err());
     }

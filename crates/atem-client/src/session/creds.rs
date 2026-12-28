@@ -40,7 +40,7 @@ use crate::canonical::{MAX_SAFE_INTEGER, jcs};
 use crate::credentials::names::service_ok;
 use crate::credentials::{CredRequest, RefKind, Reference};
 use crate::membership::entry::id_ok;
-use crate::membership::projects::project_id_ok;
+use crate::membership::groups::group_id_ok;
 use crate::session::r9::{SessionError, code};
 use crate::session::wire::{is_session_id, is_uuid_v4};
 
@@ -66,7 +66,7 @@ pub enum CredAnswer {
     /// A row in the host's scope for the asking session.
     Session,
     Repo,
-    Project,
+    Group,
     Host,
     /// Every host.
     Global,
@@ -77,7 +77,7 @@ impl CredAnswer {
     pub const ALL: [CredAnswer; 6] = [
         CredAnswer::Session,
         CredAnswer::Repo,
-        CredAnswer::Project,
+        CredAnswer::Group,
         CredAnswer::Host,
         CredAnswer::Global,
         CredAnswer::Denied,
@@ -87,7 +87,7 @@ impl CredAnswer {
         match self {
             CredAnswer::Session => "session",
             CredAnswer::Repo => "repo",
-            CredAnswer::Project => "project",
+            CredAnswer::Group => "group",
             CredAnswer::Host => "host",
             CredAnswer::Global => "global",
             CredAnswer::Denied => "denied",
@@ -529,8 +529,8 @@ impl CredCause {
 pub enum DefaultScope {
     /// The host's own.
     Host,
-    /// One project on this host.
-    Project { project_id: String },
+    /// One group on this host.
+    Group { group_id: String },
     /// One session.
     Session { session_id: String },
 }
@@ -546,12 +546,12 @@ pub struct HostDefault {
 
 impl HostDefault {
     /// Its place among the state's defaults: by `service` ignoring ASCII
-    /// case, as the list of names compares it, then by the project or session
+    /// case, as the list of names compares it, then by the group or session
     /// id (the host's own first).
     fn order(&self) -> (String, &str) {
         let id = match &self.scope {
             DefaultScope::Host => "",
-            DefaultScope::Project { project_id } => project_id,
+            DefaultScope::Group { group_id } => group_id,
             DefaultScope::Session { session_id } => session_id,
         };
         (self.service.to_ascii_lowercase(), id)
@@ -569,7 +569,7 @@ impl HostDefault {
             && Reference::parse(&self.reference).is_ok_and(of_service)
             && match &self.scope {
                 DefaultScope::Host => true,
-                DefaultScope::Project { project_id } => project_id_ok(project_id),
+                DefaultScope::Group { group_id } => group_id_ok(group_id),
                 DefaultScope::Session { session_id } => is_session_id(session_id),
             }
     }
@@ -578,7 +578,7 @@ impl HostDefault {
         let mut default = json!({"service": self.service, "ref": self.reference});
         match &self.scope {
             DefaultScope::Host => {}
-            DefaultScope::Project { project_id } => default["project_id"] = json!(project_id),
+            DefaultScope::Group { group_id } => default["group_id"] = json!(group_id),
             DefaultScope::Session { session_id } => default["session_id"] = json!(session_id),
         }
         default
@@ -590,8 +590,8 @@ impl HostDefault {
         let (service, reference) = (text("service")?, text("ref")?);
         let scope = match o.len() {
             2 => DefaultScope::Host,
-            3 if o.contains_key("project_id") => DefaultScope::Project {
-                project_id: text("project_id")?,
+            3 if o.contains_key("group_id") => DefaultScope::Group {
+                group_id: text("group_id")?,
             },
             3 => DefaultScope::Session {
                 session_id: text("session_id")?,
@@ -627,7 +627,7 @@ pub struct CredState {
     /// JSON integer, so at most 2^53−1.
     pub lock: u64,
     /// The defaults set on this host, sorted by `service` ignoring ASCII
-    /// case, then by the project or session id, the host's own first; one
+    /// case, then by the group or session id, the host's own first; one
     /// for each.
     pub defaults: Vec<HostDefault>,
 }

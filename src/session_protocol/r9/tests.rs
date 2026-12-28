@@ -298,8 +298,8 @@ impl Rig {
                         &attachment,
                         &message,
                         // As the runtime's bridge: the session host's own
-                        // copy of the launch projects.
-                        &HostProjects(&self.rt.host),
+                        // copy of the launch repos.
+                        &HostGroups(&self.rt.host),
                         &self.host_id,
                         self.now.host.mono_ms,
                     ),
@@ -885,8 +885,8 @@ fn welcome_names_the_display_name_to_native_members() {
     );
 }
 
-/// The host carries the project entries and a host encryption key
-/// (designs/projects.md §2) and advertises nothing for them: a
+/// The host carries the group entries and a host encryption key
+/// (designs/groups.md §2) and advertises nothing for them: a
 /// welcome after the host carried them lists the features it listed before,
 /// not `host.senders` with hosting off, and nobody is
 /// fenced (a host principal has no attachments; the host-work effects come
@@ -911,7 +911,7 @@ fn welcome_features_unchanged() {
     let host_head = rig.log.log.head();
     let signed_at = r9log::host_now().wall_ms;
     let genesis = rig.log.genesis_hash();
-    for action in r9log::project_actions(
+    for action in r9log::group_actions(
         ACCOUNT,
         &genesis,
         HOST,
@@ -2370,17 +2370,17 @@ fn a_removed_phones_queued_terminal_input_is_dropped_at_the_write_boundary() {
     assert_eq!(rig.rt.host.control_gen("member:dev-phone"), 2);
 }
 
-/// A `projects` scope (designs/projects.md §7): a bot scoped to a project
+/// A `groups` scope (designs/groups.md §7): a bot scoped to a group
 /// sees nothing while no session belongs to one; once the session host is
-/// told each session's project (`registry_rescope`) it gets
-/// `session_changed` for its project's session only, and its `list` then
+/// told each session's group (`registry_rescope`) it gets
+/// `session_changed` for its group's session only, and its `list` then
 /// shows exactly that session.
 #[test]
-fn a_project_scoped_bot_sees_only_the_sessions_of_its_projects() {
+fn a_group_scoped_bot_sees_only_the_sessions_of_its_groups() {
     let wall = r9log::host_now().wall_ms;
-    let (mine, other) = (r9log::project_id("mine"), r9log::project_id("other"));
+    let (mine, other) = (r9log::group_id("mine"), r9log::group_id("other"));
     let mut rig = Rig::with(|log| {
-        log.add_service_projects(
+        log.add_service_groups(
             "svc-proj",
             &[HOST],
             Some(&[mine.as_str()]),
@@ -2394,10 +2394,10 @@ fn a_project_scoped_bot_sees_only_the_sessions_of_its_projects() {
         "ch-proj",
         Identity::service("svc-proj", r9log::auth("svc-proj")),
     );
-    // No session belongs to a project: nothing is in scope.
+    // No session belongs to a group: nothing is in scope.
     assert!(rig.list("ch-proj").is_empty());
-    for (sid, project) in [(SID, &mine), (SID_B, &other)] {
-        rig.rt.host.registry_rescope(sid, Some(project.clone()));
+    for (sid, group) in [(SID, &mine), (SID_B, &other)] {
+        rig.rt.host.registry_rescope(sid, Some(group.clone()));
         let effects = rig.rt.host.take_effects();
         rig.run(|_, _| ((), effects));
     }
@@ -2413,31 +2413,31 @@ fn a_project_scoped_bot_sees_only_the_sessions_of_its_projects() {
             _ => None,
         })
         .collect();
-    assert_eq!(changed, vec![SID.to_string()], "only its project's session");
+    assert_eq!(changed, vec![SID.to_string()], "only its group's session");
     assert_eq!(rig.list("ch-proj"), vec![SID.to_string()]);
 }
 
-/// Several sessions' projects handed to the session host at once
-/// (`registry_rescope_all`; §4, §R9.6): a bot whose `projects` scope lost
+/// Several sessions' groups handed to the session host at once
+/// (`registry_rescope_all`; §4, §R9.6): a bot whose `groups` scope lost
 /// one of them and gained
 /// another is sent one `sessions` snapshot, unsolicited (no `re`), at its
 /// next `seq`, listing what it sees now, the gained one included with no
 /// change of its own (agreed with Astation, #120 7689564172); the phone,
 /// which sees every session, is sent each one's descriptor. A change that
 /// only brings a session into its scope, or moves it to another of its
-/// projects, sends that session's descriptor; one of a session it doesn't
+/// groups, sends that session's descriptor; one of a session it doesn't
 /// see sends nothing. Its registry client takes each in sequence and never
 /// wants a list.
 #[test]
 fn a_scope_change_of_several_sessions_sends_one_snapshot() {
     let (h1, h2, h3) = (
-        r9log::project_id("one"),
-        r9log::project_id("two"),
-        r9log::project_id("three"),
+        r9log::group_id("one"),
+        r9log::group_id("two"),
+        r9log::group_id("three"),
     );
     let wall = r9log::host_now().wall_ms;
     let mut rig = Rig::with(|log| {
-        log.add_service_projects(
+        log.add_service_groups(
             "svc-proj",
             &[HOST],
             Some(&[h1.as_str(), h2.as_str()]),
@@ -2456,7 +2456,7 @@ fn a_scope_change_of_several_sessions_sends_one_snapshot() {
     let rescope = |rig: &mut Rig, changes: Vec<(&str, &str)>| {
         let changes = changes
             .into_iter()
-            .map(|(sid, project)| (sid.to_string(), Some(project.to_string())))
+            .map(|(sid, group)| (sid.to_string(), Some(group.to_string())))
             .collect();
         rig.rt.host.registry_rescope_all(changes);
         let effects = rig.rt.host.take_effects();
@@ -2502,7 +2502,7 @@ fn a_scope_change_of_several_sessions_sends_one_snapshot() {
         )
     };
 
-    // `SID` leaves its scope (a project it doesn't name) as `SID_B` comes in:
+    // `SID` leaves its scope (a group it doesn't name) as `SID_B` comes in:
     // one snapshot, listing `SID_B`.
     rescope(&mut rig, vec![(SID, &h3), (SID_B, &h2)]);
     assert_eq!(
@@ -2520,7 +2520,7 @@ fn a_scope_change_of_several_sessions_sends_one_snapshot() {
         sent(&mut rig, "ch-proj"),
         vec![("session_changed", None, seq + 2, vec![SID.to_string()])]
     );
-    // `SID_B` stays in scope by another of its projects: its descriptor.
+    // `SID_B` stays in scope by another of its groups: its descriptor.
     rescope(&mut rig, vec![(SID_B, &h1)]);
     assert_eq!(sent(&mut rig, "ch-proj"), vec![changed(SID_B, seq + 3)]);
     assert_eq!(
@@ -2542,7 +2542,7 @@ fn a_scope_change_of_several_sessions_sends_one_snapshot() {
     );
 }
 
-/// A session that leaves a `projects` scope and comes back brings back
+/// A session that leaves a `groups` scope and comes back brings back
 /// its pending approvals and session rules (§4 "Scope gap"; a regression of
 /// the unsolicited snapshot, whose client drops a session's approvals with
 /// it, where the gap's `list` caught them up). A service holding
@@ -2559,10 +2559,10 @@ fn a_scope_change_of_several_sessions_sends_one_snapshot() {
 /// scope.
 #[test]
 fn a_session_back_in_sight_brings_back_its_pending_approvals() {
-    let (h1, h3) = (r9log::project_id("one"), r9log::project_id("three"));
+    let (h1, h3) = (r9log::group_id("one"), r9log::group_id("three"));
     let wall = r9log::host_now().wall_ms;
     let mut rig = Rig::with(|log| {
-        log.add_service_projects(
+        log.add_service_groups(
             "svc-appr",
             &[HOST],
             Some(&[h1.as_str()]),
@@ -2579,7 +2579,7 @@ fn a_session_back_in_sight_brings_back_its_pending_approvals() {
     let rescope = |rig: &mut Rig, changes: Vec<(&str, &str)>| {
         let changes = changes
             .into_iter()
-            .map(|(sid, project)| (sid.to_string(), Some(project.to_string())))
+            .map(|(sid, group)| (sid.to_string(), Some(group.to_string())))
             .collect();
         rig.rt.host.registry_rescope_all(changes);
         let effects = rig.rt.host.take_effects();
@@ -2699,30 +2699,30 @@ fn a_session_back_in_sight_brings_back_its_pending_approvals() {
     assert_eq!(pending(&mut rig), vec![other]);
 }
 
-/// A `projects` scope and the registry's `seq` (§4, §R9.6; r9's filter
-/// reads the session host's copy of each session's project): the bot's
-/// scope names `SID`'s project and `SID_B`'s.
-/// - While the sessions belong to no project, their changes spend no
+/// A `groups` scope and the registry's `seq` (§4, §R9.6; r9's filter
+/// reads the session host's copy of each session's group): the bot's
+/// scope names `SID`'s group and `SID_B`'s.
+/// - While the sessions belong to no group, their changes spend no
 ///   `seq` of the bot's.
-/// - Once each session's project is told, the bot gets each session once,
+/// - Once each session's group is told, the bot gets each session once,
 ///   as it comes into scope; the first change after its next snapshot
 ///   lands at that snapshot's `seq` + 1.
-/// - `SID` leaves its project: it leaves the bot's scope, and the bot is
+/// - `SID` leaves its group: it leaves the bot's scope, and the bot is
 ///   sent one unsolicited `sessions` snapshot (no `re`) at its next `seq`,
 ///   which leaves `SID` out: its registry client takes it with no list
 ///   wanted, and its next change applies (agreed with Astation, #120
 ///   7689564172). The phone, which sees every session, is sent `SID`'s
-///   descriptor, without a `project_id`.
-/// - `SID_B` moves to the scope's other project: the bot still sees it, and
-///   is sent its descriptor with the new `project_id`.
+///   descriptor, without a `group_id`.
+/// - `SID_B` moves to the scope's other group: the bot still sees it, and
+///   is sent its descriptor with the new `group_id`.
 /// - `SID_B`'s removal reaches it at its next `seq`, before the runtime
-///   forgets the session's project.
+///   forgets the session's group.
 #[test]
-fn a_projects_scope_spends_no_seq_out_of_scope_and_a_session_it_loses_leaves_its_list() {
-    let (mine, other) = (r9log::project_id("mine"), r9log::project_id("other"));
+fn a_groups_scope_spends_no_seq_out_of_scope_and_a_session_it_loses_leaves_its_list() {
+    let (mine, other) = (r9log::group_id("mine"), r9log::group_id("other"));
     let wall = r9log::host_now().wall_ms;
     let mut rig = Rig::with(|log| {
-        log.add_service_projects(
+        log.add_service_groups(
             "svc-proj",
             &[HOST],
             Some(&[mine.as_str(), other.as_str()]),
@@ -2743,8 +2743,8 @@ fn a_projects_scope_spends_no_seq_out_of_scope_and_a_session_it_loses_leaves_its
         rig.list("ch-phone"),
         vec![SID.to_string(), SID_B.to_string()]
     );
-    let rescope = |rig: &mut Rig, sid: &str, project: Option<&String>| {
-        rig.rt.host.registry_rescope(sid, project.cloned());
+    let rescope = |rig: &mut Rig, sid: &str, group: Option<&String>| {
+        rig.rt.host.registry_rescope(sid, group.cloned());
         let effects = rig.rt.host.take_effects();
         rig.run(|_, _| ((), effects));
     };
@@ -2786,7 +2786,7 @@ fn a_projects_scope_spends_no_seq_out_of_scope_and_a_session_it_loses_leaves_its
         rig.run(|_, _| ((), fx));
     };
 
-    // In no project: out of scope; the sessions' changes spend nothing.
+    // In no group: out of scope; the sessions' changes spend nothing.
     let (s0, listed) = snapshot(&mut rig);
     assert!(listed.is_empty());
     activity(&mut rig, SID, r8::Activity::Working);
@@ -2798,7 +2798,7 @@ fn a_projects_scope_spends_no_seq_out_of_scope_and_a_session_it_loses_leaves_its
     assert_eq!(changes(&mut rig), vec![]);
     assert_eq!(snapshot(&mut rig), (s0 + 1, vec![]));
 
-    // Each session's project told: each session once, as it comes into
+    // Each session's group told: each session once, as it comes into
     // scope.
     rescope(&mut rig, SID, Some(&mine));
     rescope(&mut rig, SID_B, Some(&other));
@@ -2814,7 +2814,7 @@ fn a_projects_scope_spends_no_seq_out_of_scope_and_a_session_it_loses_leaves_its
     activity(&mut rig, SID_B, r8::Activity::Ready);
     assert_eq!(changes(&mut rig), vec![(SID_B.to_string(), s1 + 1)]);
 
-    // `SID` leaves its project, so the scope. The bot is sent one
+    // `SID` leaves its group, so the scope. The bot is sent one
     // snapshot, unsolicited, at its next `seq`, without `SID`; `SID_B`,
     // still in scope, gets no change of its own, and the phone is told
     // `SID`'s descriptor.
@@ -2822,7 +2822,7 @@ fn a_projects_scope_spends_no_seq_out_of_scope_and_a_session_it_loses_leaves_its
     rig.events("ch-phone");
     let lists = rig.attached("ch-proj").registry().lists_requested();
     rescope(&mut rig, SID, None);
-    assert_eq!(rig.rt.host.session_project(SID), None);
+    assert_eq!(rig.rt.host.session_group(SID), None);
     assert!(
         !rig.rt
             .host
@@ -2851,13 +2851,13 @@ fn a_projects_scope_spends_no_seq_out_of_scope_and_a_session_it_loses_leaves_its
     assert_eq!(registry.seq(), Some(s1 + 2));
     assert_eq!(registry.lists_requested(), lists, "no gap: no list wanted");
     rig.pump();
-    let projects_told = |events: Vec<CEvent>| -> Vec<(String, Option<String>)> {
+    let groups_told = |events: Vec<CEvent>| -> Vec<(String, Option<String>)> {
         events
             .into_iter()
             .filter_map(|e| match e {
                 CEvent::Session(m) => match m.op {
                     R8Op::SessionChanged { descriptor, .. } => {
-                        Some((descriptor.session_id, descriptor.project_id))
+                        Some((descriptor.session_id, descriptor.group_id))
                     }
                     other => panic!("{other:?}"),
                 },
@@ -2865,7 +2865,7 @@ fn a_projects_scope_spends_no_seq_out_of_scope_and_a_session_it_loses_leaves_its
             })
             .collect()
     };
-    let phone = projects_told(rig.events("ch-phone"));
+    let phone = groups_told(rig.events("ch-phone"));
     assert_eq!(phone, vec![(SID.to_string(), None)]);
     activity(&mut rig, SID_B, r8::Activity::Working);
     assert_eq!(changes(&mut rig), vec![(SID_B.to_string(), s1 + 3)]);
@@ -2879,17 +2879,17 @@ fn a_projects_scope_spends_no_seq_out_of_scope_and_a_session_it_loses_leaves_its
     let (s2, listed) = snapshot(&mut rig);
     assert_eq!((s2, listed), (s1 + 4, vec![SID_B.to_string()]));
 
-    // `SID_B` in the scope's other project: its descriptor says so.
+    // `SID_B` in the scope's other group: its descriptor says so.
     rescope(&mut rig, SID_B, Some(&mine));
     rig.pump();
-    let told = projects_told(rig.events("ch-proj"));
+    let told = groups_told(rig.events("ch-proj"));
     assert_eq!(told, vec![(SID_B.to_string(), Some(mine.clone()))]);
     let s2 = s2 + 1;
 
-    // `SID_B` removed: at the bot's next `seq`, then its project forgotten.
+    // `SID_B` removed: at the bot's next `seq`, then its group forgotten.
     let fx = rig.rt.host.remove_session(SID_B);
     rig.run(|_, _| ((), fx));
-    rig.rt.host.forget_project(SID_B);
+    rig.rt.host.forget_group(SID_B);
     rig.pump();
     let removed: Vec<(String, u64, r8::SessionState)> = rig
         .events("ch-proj")
@@ -2908,7 +2908,7 @@ fn a_projects_scope_spends_no_seq_out_of_scope_and_a_session_it_loses_leaves_its
         removed,
         vec![(SID_B.to_string(), s2 + 1, r8::SessionState::Removed)]
     );
-    assert_eq!(rig.rt.host.session_project(SID_B), None);
+    assert_eq!(rig.rt.host.session_group(SID_B), None);
 }
 
 /// §R9.6 "fenced when the issuer is removed or loses `control`", with the
@@ -4432,7 +4432,7 @@ mod channel_end {
         let att = attachment_of(rig, handle);
         let mono = rig.now.host.mono_ms;
         rig.engine
-            .deliver_family(&att, SID, text, &NoProjects, HOST, mono);
+            .deliver_family(&att, SID, text, &NoGroups, HOST, mono);
         rig.pump();
     }
 
@@ -5002,10 +5002,7 @@ mod host_work_ops {
         let browse = json!({"root": "/r", "path": ""});
         for (op, fields) in [
             ("workspace_list", json!({})),
-            (
-                "workspace_list",
-                json!({"root": "/r", "project": "local:x"}),
-            ),
+            ("workspace_list", json!({"root": "/r", "repo": "local:x"})),
             ("workspace_browse", browse.clone()),
             ("workspace_delete", delete.clone()),
         ] {

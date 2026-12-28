@@ -1567,7 +1567,7 @@ mod ceremony_tests {
     #[test]
     fn a_first_verification_forgets_repo_names_stored_before_it() {
         let dir = tempfile::tempdir().unwrap();
-        // A project name stored for the account before any Astation
+        // A group name stored for the account before any Astation
         // verified it: not trusted, dropped by the first verification.
         let (paths, result) = first_verification_with(
             dir.path(),

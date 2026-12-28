@@ -379,8 +379,8 @@ fn the_menu_launches_and_attaches_through_the_runtime() {
 #[test]
 fn launch_runs_the_agent_in_the_launching_directory_and_never_logs_its_environment() {
     let sandbox = Sandbox::new();
-    let project = sandbox.dir.path().join("elsewhere project");
-    std::fs::create_dir_all(&project).unwrap();
+    let group = sandbox.dir.path().join("elsewhere group");
+    std::fs::create_dir_all(&group).unwrap();
     let agent = sandbox.script(
         "pwd-agent",
         "echo \"CWD=[$(pwd)]\"\nwhile IFS= read -r line; do echo \"got:$line\"; done",
@@ -388,19 +388,19 @@ fn launch_runs_the_agent_in_the_launching_directory_and_never_logs_its_environme
     let secret = "sk-launch-env-7f3a9c2e";
     let mut frontend = sandbox.spawn(
         &["agent", "launch", "codex"],
-        &project,
+        &group,
         &[
             ("CODEX_CLI_BIN", agent.to_str().unwrap()),
             ("ATEM_TEST_PROVIDER_KEY", secret),
             ("PROVIDER_API_KEY", secret),
         ],
     );
-    frontend.shows(&format!("CWD=[{}]", project.display()));
+    frontend.shows(&format!("CWD=[{}]", group.display()));
     let sid = frontend.detach();
     let rows = sandbox.list();
     assert!(
         rows.iter()
-            .any(|r| r[0] == sid && r[5..].join(" ") == project.display().to_string()),
+            .any(|r| r[0] == sid && r[5..].join(" ") == group.display().to_string()),
         "{rows:?}"
     );
     let (_, err, ok) = sandbox.atem(&["agent", "stop", &sid]);

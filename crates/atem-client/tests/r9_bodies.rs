@@ -382,8 +382,8 @@ fn one_authority_check_per_request() {
         mono_ms: 0,
         boot_id: "b".into(),
     };
-    // svc-discord scoped to two projects (the vectors' SV7_projects).
-    let scoped = log_l(&v).evaluate(&[strict(v.wire("SV7_projects"))], &now);
+    // svc-discord scoped to two groups (the vectors' SV7_groups).
+    let scoped = log_l(&v).evaluate(&[strict(v.wire("SV7_groups"))], &now);
     assert!(scoped.stop.is_none(), "{:?}", scoped.stop);
     let log = scoped.next;
     let bot = Authority::resolve(
@@ -500,22 +500,22 @@ fn one_authority_check_per_request() {
     let mine = SessionRef {
         host_id: "host-a",
         session_id: "ses-aaaaaaaaaaaa",
-        project_id: Some("3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3"),
+        group_id: Some("3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3"),
     };
     let theirs = SessionRef {
         host_id: "host-a",
         session_id: "ses-bbbbbbbbbbbb",
-        project_id: Some("c5e2a1f8-93b4-4d07-8a6e-0f4b7d2c9e15"),
+        group_id: Some("c5e2a1f8-93b4-4d07-8a6e-0f4b7d2c9e15"),
     };
-    let in_no_project = SessionRef {
+    let in_no_group = SessionRef {
         host_id: "host-a",
         session_id: "ses-cccccccccccc",
-        project_id: None,
+        group_id: None,
     };
     assert_eq!(
-        bot.authorize(Need::Lease, Some(Some(&in_no_project))),
+        bot.authorize(Need::Lease, Some(Some(&in_no_group))),
         Err(Denied::UnknownSession),
-        "a session in no project is in no projects scope"
+        "a session in no group is in no groups scope"
     );
     assert_eq!(bot.authorize(Need::Lease, Some(Some(&mine))), Ok(()));
     assert_eq!(

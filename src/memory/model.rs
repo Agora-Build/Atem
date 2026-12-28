@@ -15,8 +15,8 @@ pub enum Scope {
     Global,
     /// A host, by its `atem_id`.
     Host(String),
-    /// A project, by its id.
-    Project(String),
+    /// A group, by its id.
+    Group(String),
     /// A repo, by its repo key, or by the hash it was pulled under while
     /// this host can't name that ([`Scope::is_unnamed`]).
     Repo(String),
@@ -28,7 +28,7 @@ impl Scope {
         match self {
             Scope::Global => "global",
             Scope::Host(_) => "host",
-            Scope::Project(_) => "project",
+            Scope::Group(_) => "group",
             Scope::Repo(_) => "repo",
         }
     }
@@ -37,7 +37,7 @@ impl Scope {
     pub fn id(&self) -> &str {
         match self {
             Scope::Global => "",
-            Scope::Host(id) | Scope::Project(id) | Scope::Repo(id) => id,
+            Scope::Host(id) | Scope::Group(id) | Scope::Repo(id) => id,
         }
     }
 
@@ -46,7 +46,7 @@ impl Scope {
         match (name, id) {
             ("global", "") => Ok(Scope::Global),
             ("host", id) if !id.is_empty() => Ok(Scope::Host(id.into())),
-            ("project", id) if !id.is_empty() => Ok(Scope::Project(id.into())),
+            ("group", id) if !id.is_empty() => Ok(Scope::Group(id.into())),
             ("repo", id) if !id.is_empty() => Ok(Scope::Repo(id.into())),
             _ => Err(anyhow!("no scope {name:?} with id {id:?}")),
         }
@@ -68,13 +68,13 @@ impl Scope {
     }
 
     /// The options that name it in a command Atem prints, wherever that is
-    /// run (`--scope project` and `--scope repo` name what is there);
-    /// `address` gives a project's by its id. None for a project it doesn't
+    /// run (`--scope group` and `--scope repo` name what is there);
+    /// `address` gives a group's by its id. None for a group it doesn't
     /// know and for a repo this host can't name.
     pub fn flag(&self, address: impl FnOnce(&str) -> Option<String>) -> Option<String> {
         match self {
             Scope::Global | Scope::Host(_) => Some(format!("--scope {}", self.name())),
-            Scope::Project(id) => address(id).map(|address| format!("--project {address}")),
+            Scope::Group(id) => address(id).map(|address| format!("--group {address}")),
             Scope::Repo(repo) => (!self.is_unnamed()).then(|| format!("--repo {repo}")),
         }
     }
@@ -86,7 +86,7 @@ impl Scope {
             Scope::Repo(repo) if !self.is_unnamed() => hashed(repo),
             Scope::Global => Ok(RowScope::global()),
             Scope::Host(id) => Ok(RowScope::for_host(id)?),
-            Scope::Project(id) => Ok(RowScope::for_project(id)?),
+            Scope::Group(id) => Ok(RowScope::for_group(id)?),
             Scope::Repo(hash) => Ok(RowScope::read("repo", "", "", hash)?),
         }
     }
@@ -97,7 +97,7 @@ impl From<&RowScope> for Scope {
     fn from(row: &RowScope) -> Scope {
         match row.scope() {
             "host" => Scope::Host(row.host().into()),
-            "project" => Scope::Project(row.project().into()),
+            "group" => Scope::Group(row.group().into()),
             "repo" => Scope::Repo(row.repo().into()),
             _ => Scope::Global,
         }
@@ -438,18 +438,18 @@ mod tests {
 
     #[test]
     fn a_wire_row_reads_its_four_scope_fields_strictly() {
-        let row = |scope: &str, host: &str, project: &str, repo: &str| serde_json::json!({
-            "id": "mem_1", "scope": scope, "host": host, "project": project, "repo": repo,
+        let row = |scope: &str, host: &str, group: &str, repo: &str| serde_json::json!({
+            "id": "mem_1", "scope": scope, "host": host, "group": group, "repo": repo,
             "content": "e1.x", "content_hash": "h1.x", "confidence": "high", "source_agent": "cli",
             "source_machine": "m", "created_at": 5, "deleted_at": null, "valid_at": null,
             "invalid_at": null, "superseded_by": null, "seq": 2,
         });
-        let project = "3f2b1c9e-8a4d-4f6b-9c1e-2d3a4b5c6d7e";
+        let group = "3f2b1c9e-8a4d-4f6b-9c1e-2d3a4b5c6d7e";
         let hash = format!("h1.0123abcd.{}", "a".repeat(64));
         for (fields, scope) in [
             (("global", "", "", ""), Scope::Global),
             (("host", "atem-1", "", ""), Scope::Host("atem-1".into())),
-            (("project", "", project, ""), Scope::Project(project.into())),
+            (("group", "", group, ""), Scope::Group(group.into())),
             (("repo", "", "", hash.as_str()), Scope::Repo(hash.clone())),
         ] {
             let value = row(fields.0, fields.1, fields.2, fields.3);
@@ -478,7 +478,7 @@ mod tests {
 
     #[test]
     fn a_scope_is_its_name_and_id() {
-        for scope in [Scope::Global, Scope::Host("h".into()), Scope::Project("p".into()), Scope::Repo("github.com/a/b".into())] {
+        for scope in [Scope::Global, Scope::Host("h".into()), Scope::Group("p".into()), Scope::Repo("github.com/a/b".into())] {
             assert_eq!(Scope::of(scope.name(), scope.id()).unwrap(), scope);
             assert!(!scope.is_unnamed());
         }
@@ -488,16 +488,16 @@ mod tests {
         assert!(Scope::Repo(format!("h1.0123abcd.{}", "a".repeat(64))).is_unnamed());
     }
 
-    /// A printed command names its scope whole: what `--scope project` and
+    /// A printed command names its scope whole: what `--scope group` and
     /// `--scope repo` name depends on where it is run.
     #[test]
     fn a_printed_scope_is_the_same_wherever_it_is_run() {
         let flag = |scope: Scope| scope.flag(|id| (id == "p").then(|| "dialf".to_string()));
         assert_eq!(flag(Scope::Global).as_deref(), Some("--scope global"));
         assert_eq!(flag(Scope::Host("h".into())).as_deref(), Some("--scope host"));
-        assert_eq!(flag(Scope::Project("p".into())).as_deref(), Some("--project dialf"));
+        assert_eq!(flag(Scope::Group("p".into())).as_deref(), Some("--group dialf"));
         assert_eq!(flag(Scope::Repo("github.com/a/b".into())).as_deref(), Some("--repo github.com/a/b"));
-        assert_eq!(flag(Scope::Project("gone".into())), None);
+        assert_eq!(flag(Scope::Group("gone".into())), None);
         assert_eq!(flag(Scope::Repo(format!("h1.0123abcd.{}", "a".repeat(64)))), None);
     }
 

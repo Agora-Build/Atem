@@ -12,7 +12,7 @@
 //!   (`<Service>:<name>`) or the list of names (`atem.names`), matched
 //!   through `ascii_lowercase`;
 //! - [`index`]: the index subkeys `I_name` and `I_scope` (HKDF-SHA256 of
-//!   the index key), the four scopes (`global`, a host, a project, a repo)
+//!   the index key), the four scopes (`global`, a host, a group, a repo)
 //!   with the order a read looks them up in, and the `scope_hmac` and
 //!   `name_hmac`;
 //! - [`sealed`]: a row's sealed value, JSON of the kind its reference says
@@ -20,7 +20,7 @@
 //!   list of names; `sessions` in a host scope), sealed and opened strictly;
 //! - [`list`]: the list of names, global's `atem.names` row: every row of
 //!   the account that isn't for sessions, with its scopes, and the default
-//!   connection of a service per project;
+//!   connection of a service per group;
 //! - [`value`]: the `c1.` seal of a sealed value or a display name
 //!   (XChaCha20-Poly1305 under the scope key, its associated data binding
 //!   the account, scope, kid, name and version) and `ct_hash`;
@@ -91,7 +91,7 @@ pub use commit::{
 };
 pub use floor::Floor;
 pub use grant::{SealedGrant, grant_info};
-pub use holders::{HostKeys, KeyChanges, ListView, LiveProject, change_calls_for, keys_called_for};
+pub use holders::{HostKeys, KeyChanges, ListView, LiveGroup, change_calls_for, keys_called_for};
 pub use host_lock::{
     HostLock, HostLockRequest, host_lock_request, sign_host_lock, verify_host_lock,
     verify_host_lock_for_custodian, verify_host_lock_for_host,

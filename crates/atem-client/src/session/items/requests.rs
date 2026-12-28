@@ -69,14 +69,14 @@ pub enum Request {
     },
     /// One page of the host's activity list (§12), for a member device
     /// holding `manage`: the entries after `after`, the `seq` of the last
-    /// entry read (0 at first), of one project when `project_id` names it.
+    /// entry read (0 at first), of one group when `group_id` names it.
     #[serde(rename = "activity_list")]
     ActivityList {
         v: u8,
         id: String,
         host: HostTarget,
         #[serde(skip_serializing_if = "Option::is_none")]
-        project_id: Option<String>,
+        group_id: Option<String>,
         after: u64,
     },
     /// Send a message (§4.2), answered with its status: Delivered with `n`
@@ -153,14 +153,14 @@ impl Request {
     pub fn activity_list(
         id: &str,
         host: &HostTarget,
-        project_id: Option<&str>,
+        group_id: Option<&str>,
         after: u64,
     ) -> Request {
         Request::ActivityList {
             v: 1,
             id: id.to_owned(),
             host: host.clone(),
-            project_id: project_id.map(str::to_owned),
+            group_id: group_id.map(str::to_owned),
             after,
         }
     }
@@ -309,14 +309,9 @@ impl Request {
                 ..
             } => *v == 1 && is_uuid_v4(task_id) && is_uuid_v4(request_id),
             Self::ActivityList {
-                v,
-                project_id,
-                after,
-                ..
+                v, group_id, after, ..
             } => {
-                *v == 1
-                    && project_id.as_deref().is_none_or(is_uuid_v4)
-                    && *after <= MAX_SAFE_INTEGER
+                *v == 1 && group_id.as_deref().is_none_or(is_uuid_v4) && *after <= MAX_SAFE_INTEGER
             }
         };
         fields && is_uuid_v4(self.id()) && self.host().valid()
@@ -348,7 +343,7 @@ impl Request {
                 &["v", "op", "id", "host", "task_id", "request_id"],
                 &[],
             )?,
-            "activity_list" => object(value, &["v", "op", "id", "host", "after"], &["project_id"])?,
+            "activity_list" => object(value, &["v", "op", "id", "host", "after"], &["group_id"])?,
             "message_publish" => object(value, &["v", "op", "id", "host", "message"], &[])?,
             "message_query" => object(value, &["v", "op", "id", "host", "message_id"], &[])?,
             "work_interrupt" => {
@@ -371,9 +366,9 @@ impl Request {
             "activity_list" => Request::activity_list(
                 id,
                 &host,
-                match o.get("project_id") {
+                match o.get("group_id") {
                     None => None,
-                    Some(_) => Some(uuid("project_id")?),
+                    Some(_) => Some(uuid("group_id")?),
                 },
                 number(o, "after")?,
             ),
@@ -477,7 +472,7 @@ pub struct Entry {
     seq: u64,
     id: String,
     kind: Kind,
-    project_id: Option<String>,
+    group_id: Option<String>,
     from: EntryFrom,
     to: EntryTo,
     status: Status,
@@ -509,7 +504,7 @@ impl Entry {
         seq: u64,
         id: &str,
         kind: Kind,
-        project_id: Option<&str>,
+        group_id: Option<&str>,
         from: EntryFrom,
         to: EntryTo,
         status: Status,
@@ -522,7 +517,7 @@ impl Entry {
             seq,
             id: id.to_owned(),
             kind,
-            project_id: project_id.map(str::to_owned),
+            group_id: group_id.map(str::to_owned),
             from,
             to,
             status,
@@ -542,8 +537,8 @@ impl Entry {
         if !is_uuid_v4(&self.id) {
             return Err("id");
         }
-        if self.project_id.as_deref().is_some_and(|p| !is_uuid_v4(p)) {
-            return Err("project_id");
+        if self.group_id.as_deref().is_some_and(|p| !is_uuid_v4(p)) {
+            return Err("group_id");
         }
         if !principal_ok(&self.from.sender)
             || self
@@ -600,9 +595,9 @@ impl Entry {
     pub fn kind(&self) -> Kind {
         self.kind
     }
-    /// None for an item with no project.
-    pub fn project_id(&self) -> Option<&str> {
-        self.project_id.as_deref()
+    /// None for an item with no group.
+    pub fn group_id(&self) -> Option<&str> {
+        self.group_id.as_deref()
     }
     pub fn from(&self) -> &EntryFrom {
         &self.from
@@ -654,8 +649,8 @@ impl Entry {
             "created_at": self.created_at,
             "changed_at": self.changed_at,
         });
-        if let Some(project_id) = &self.project_id {
-            o["project_id"] = json!(project_id);
+        if let Some(group_id) = &self.group_id {
+            o["group_id"] = json!(group_id);
         }
         if let Some(reason) = &self.reason {
             o["reason"] = json!(reason.as_text());
@@ -679,7 +674,7 @@ impl Entry {
                 "created_at",
                 "changed_at",
             ],
-            &["project_id", "reason"],
+            &["group_id", "reason"],
         )?;
         let from = object(&o["from"], &["sender"], &["session"]).map_err(|_| "from")?;
         let from = EntryFrom {
@@ -719,9 +714,9 @@ impl Entry {
             seq: number(o, "seq")?,
             id: text(o, "id")?.to_owned(),
             kind: Kind::parse(text(o, "kind")?).ok_or("kind")?,
-            project_id: match o.get("project_id") {
+            group_id: match o.get("group_id") {
                 None => None,
-                Some(_) => Some(text(o, "project_id")?.to_owned()),
+                Some(_) => Some(text(o, "group_id")?.to_owned()),
             },
             from,
             to,
@@ -776,14 +771,14 @@ impl Activity {
     }
 
     /// Whether the page answers a list asked with `after` and
-    /// `project_id`: every entry after the cursor and of that project, the
+    /// `group_id`: every entry after the cursor and of that group, the
     /// next cursor never behind the one asked with, and ahead of it when
     /// more follows.
-    pub fn follows(&self, after: u64, project_id: Option<&str>) -> bool {
+    pub fn follows(&self, after: u64, group_id: Option<&str>) -> bool {
         self.entries.first().is_none_or(|first| first.seq > after)
             && self.next >= after
             && (!self.more || self.next > after)
-            && project_id.is_none_or(|p| self.entries.iter().all(|e| e.project_id() == Some(p)))
+            && group_id.is_none_or(|p| self.entries.iter().all(|e| e.group_id() == Some(p)))
     }
 
     /// The page as a result's members but its `kind`.
@@ -921,7 +916,7 @@ impl Response {
 
     /// Whether it answers `request`: its `re` and host; then the item the
     /// request names ([`Item::answers`]), or a page that follows the cursor
-    /// and the project asked for a list.
+    /// and the group asked for a list.
     pub fn answers(&self, request: &Request) -> bool {
         if self.re != request.id() || &self.host != request.host() {
             return false;
@@ -931,9 +926,9 @@ impl Response {
             (
                 ResultBody::Activity(page),
                 Request::ActivityList {
-                    project_id, after, ..
+                    group_id, after, ..
                 },
-            ) => page.follows(*after, project_id.as_deref()),
+            ) => page.follows(*after, group_id.as_deref()),
             _ => false,
         }
     }
@@ -955,7 +950,7 @@ impl Response {
 
 /// The unsolicited `activity_changed {entry}` (§12): after an
 /// `activity_list`, the host sends that channel one for every later change
-/// the request's `project_id` admits. A `session` message of exactly `v` 1,
+/// the request's `group_id` admits. A `session` message of exactly `v` 1,
 /// `op`, a fresh UUID v4 `id` and the entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActivityChanged {

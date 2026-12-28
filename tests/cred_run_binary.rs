@@ -16,7 +16,7 @@ use std::process::{Command, Stdio};
 use atem_client::credentials::Scope;
 use support::cred_station::fake_http::{Answer, FakeHttp};
 use support::cred_station::scenario::{entry, put_connection, put_names, put_value};
-use support::cred_station::{self as cs, Ran, project_host, station_over_http};
+use support::cred_station::{self as cs, Ran, group_host, station_over_http};
 use support::{Sandbox, within};
 
 const APP_ID: &str = "0123456789abcdef0123456789abcdef";
@@ -25,10 +25,10 @@ const API_KEY: &str = "sk-or-1";
 /// A value over two lines, as a key's file has.
 const PEM: &str = "-----BEGIN-----\nAAAA\n";
 
-/// A host in a project that holds the checkout's repo, and its Station:
+/// A host in a group that holds the checkout's repo, and its Station:
 /// `KEY` for the repo (`sk-repo`) and for every host (`sk-global`), `PEM`
 /// and `fish-key` for every host, `ELSEWHERE` for another; `Agora:dev` for
-/// the project, `Agora:prod` for every host and its default there;
+/// the group, `Agora:prod` for every host and its default there;
 /// `Open Router:team`, a service called from code; and `Slack:bot`, whose
 /// connection has nothing for a command.
 struct Host {
@@ -40,10 +40,10 @@ struct Host {
 impl Host {
     fn new() -> Self {
         let sandbox = Sandbox::new();
-        let (host, mut books) = project_host(&sandbox, true);
+        let (host, mut books) = group_host(&sandbox, true);
         let global = Scope::Global;
         let repo = Scope::repo("github.com/agora-build/dialf").unwrap();
-        let project = Scope::project(&support::r9log::project_id(cs::PROJECT)).unwrap();
+        let group = Scope::group(&support::r9log::group_id(cs::GROUP)).unwrap();
         let other = Scope::host("dev-2").unwrap();
         let certificate = [("certificate", "00112233445566778899aabbccddeeff")];
         let service = [("base_url", "https://openrouter.ai/api/v1")];
@@ -53,7 +53,7 @@ impl Host {
             put_value(&global, "PEM", PEM),
             put_value(&global, "fish-key", "fish-1"),
             put_value(&other, "ELSEWHERE", "sk-elsewhere"),
-            put_connection(&project, "Agora:dev", &[("app_id", APP_ID)], &certificate),
+            put_connection(&group, "Agora:dev", &[("app_id", APP_ID)], &certificate),
             put_connection(
                 &global,
                 "Agora:prod",
@@ -74,7 +74,7 @@ impl Host {
                     entry("PEM", None, "", &[&global]),
                     entry("fish-key", Some("Fish Audio"), "", &[&global]),
                     entry("ELSEWHERE", None, "", &[&other]),
-                    entry("Agora:dev", None, "", &[&project]),
+                    entry("Agora:dev", None, "", &[&group]),
                     entry("Agora:prod", None, "", &[&global]),
                     entry("Open Router:team", None, "", &[&global]),
                     entry("Slack:bot", None, "", &[&global]),
@@ -158,7 +158,7 @@ fn read(path: &Path) -> String {
 /// What each kind of credential gives a command: a named value the variable
 /// of its name, as `cred get` finds it from here and byte for byte; an
 /// Agora connection its App ID, by which `atem token` in the command signs
-/// for it, whatever project and certificate were set before; a connection
+/// for it, whatever group and certificate were set before; a connection
 /// to a service its two variables. The key itself is in none.
 #[test]
 fn a_command_gets_its_credentials() {

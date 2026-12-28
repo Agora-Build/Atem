@@ -40,8 +40,8 @@ use atem_client::hpke;
 use atem_client::keys::{Alg, PublicKey, ed25519_public_to_x25519, enc_kid};
 use atem_client::kit::{self, RecoveryKit};
 use atem_client::membership::{
-    Action, Admission, Check, Entry, Head, HostNow, HostRecord, Invalid, Member, MemberKind,
-    Membership, Project, RECOVERY_WAIT_MS, RecoveryState, Role, Stop, draft_on, sign_entry,
+    Action, Admission, Check, Entry, Group, Head, HostNow, HostRecord, Invalid, Member, MemberKind,
+    Membership, RECOVERY_WAIT_MS, RecoveryState, Role, Stop, draft_on, sign_entry,
 };
 use atem_client::principal::{Authority, BrowserGrant, Need, Op, Refusal as PrincipalRefusal};
 use atem_client::provider::sign;
@@ -533,7 +533,7 @@ struct Context {
 
 /// Verified lists kept by their entries' hashes. A chain of more than
 /// [`Lists::READ_ON_FROM`] entries that extends a kept one is read on from
-/// it as a carriage, not from its genesis again: the 64-project vectors
+/// it as a carriage, not from its genesis again: the 64-group vectors
 /// chain up to 64 entries each.
 #[derive(Default)]
 struct Lists(std::cell::RefCell<BTreeMap<Vec<[u8; 32]>, Membership>>);
@@ -990,7 +990,7 @@ fn membership_log() {
         let name = s(&case, "name");
         let address = atem_client::membership::address_from_name(name, taken);
         assert_eq!(address, s(&case, "address"), "{name:?}");
-        assert!(atem_client::membership::project_address_ok(&address));
+        assert!(atem_client::membership::group_address_ok(&address));
     }
     run.pass("addresses: the address made from a name beside the taken ones");
     run.finish();
@@ -2802,7 +2802,7 @@ fn host_route() {
         assert_eq!(refusal.code(), s(case, "code"), "{label}");
         run.pass(format!("{label}: refused {}", s(case, "code")));
     }
-    // A removed host's proof (designs/projects.md §10): the same proof
+    // A removed host's proof (designs/groups.md §10): the same proof
     // through `verify_removed_host_route`, which names the host, the trust
     // generation of the key that signed and the entry that removed it, and
     // gives no route.
@@ -3017,7 +3017,7 @@ fn host_route_file_is_its_own_form() {
 /// after its removal.
 const REMOVED_ROUTE_ENTRIES: [&str; 2] = ["H8_remove_rekeyed_host_a", "H8_readd_host_a"];
 
-/// `r9-vectors-host-route`'s removed-host part (`designs/projects.md` §10;
+/// `r9-vectors-host-route`'s removed-host part (`designs/groups.md` §10;
 /// `verify_removed_host_route`): the two entries it adds (dev-mac's, on the
 /// file's `H7_*` entries) and its `removed` section, made from the file's
 /// own cases (their messages verbatim) and two proofs host-a signs here.
@@ -3251,7 +3251,7 @@ fn removed_host_route_vectors(book: &Book, file: &Value) -> (Vec<Value>, Value) 
         ),
     ]);
     let section = json!({
-        "note": "A removed host's proof (designs/projects.md section 10; verify_removed_host_route): the same proof, challenge and atem_id, verified against log L followed by `chain`. Every check of the route proof in its order with its codes, except the host: host_id must be a host the list removed and hasn't added again (unknown_host for a current host and for one never added), and the signature must be by the key of its newest add_host before the removal (bad_signature). `expect`: the host, that add_host's host_trust_gen and the seq of the remove_host that removed it. It gives no route: the relay's verifier refuses every valid case unknown_host.",
+        "note": "A removed host's proof (designs/groups.md section 10; verify_removed_host_route): the same proof, challenge and atem_id, verified against log L followed by `chain`. Every check of the route proof in its order with its codes, except the host: host_id must be a host the list removed and hasn't added again (unknown_host for a current host and for one never added), and the signature must be by the key of its newest add_host before the removal (bad_signature). `expect`: the host, that add_host's host_trust_gen and the seq of the remove_host that removed it. It gives no route: the relay's verifier refuses every valid case unknown_host.",
         "valid": valid,
         "invalid": invalid,
     });
@@ -3277,13 +3277,13 @@ fn write_removed_host_route_vectors() {
 
 // ------------------------------------- the device list of v0.20.0: chained vectors
 
-// The entries designs/projects.md adds to the device list, and the host
+// The entries designs/groups.md adds to the device list, and the host
 // encryption key (delegated host-work II.4.1), as `others` of
 // `r9-vectors-membership-log`: every one chains on log L and the entries its
 // `chain` names. A valid one carries `expect`, the state a verifier derives
 // after it, or `valid: true` alone; a refused one `valid: false` and its
 // `reason`; one the verifier holds at carries `hold`, the `unknown_action`
-// it reports (designs/projects.md §8). They are made by
+// it reports (designs/groups.md §8). They are made by
 // `write_delegated_vectors` (ignored; run it to regenerate) from the test
 // keys it adds to `r9-vectors-keys`, and `membership_log` checks each of them
 // against the verifier and against what `delegated_vectors` makes now.
@@ -3291,12 +3291,12 @@ fn write_removed_host_route_vectors() {
 /// `signed_at` of the chained vectors: this plus `seq` seconds.
 const DELEGATED_T0: u64 = 1_793_620_800_000;
 
-/// The projects of the vectors (UUID v4, lowercase).
-const PROJECT_A: &str = "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3";
-const PROJECT_B: &str = "8b1d4c7e-2a6f-4e39-b05d-71c8e3f9a4d2";
-const PROJECT_C: &str = "c5e2a1f8-93b4-4d07-8a6e-0f4b7d2c9e15";
+/// The groups of the vectors (UUID v4, lowercase).
+const GROUP_A: &str = "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3";
+const GROUP_B: &str = "8b1d4c7e-2a6f-4e39-b05d-71c8e3f9a4d2";
+const GROUP_C: &str = "c5e2a1f8-93b4-4d07-8a6e-0f4b7d2c9e15";
 
-/// The id of the `n`th filler project of the 64-project vectors.
+/// The id of the `n`th filler group of the 64-group vectors.
 fn filler_id(n: usize) -> String {
     format!("00000000-0000-4000-8000-{n:012x}")
 }
@@ -3349,7 +3349,7 @@ const DELEGATED_KEYS: [(&str, &str, &str, &str); 9] = [
         "host-b",
         "host_key",
         "host-b host_channel_key",
-        "the second host of the project vectors, host_trust_gen 1 (label \"host-b host_channel_key\")",
+        "the second host of the group vectors, host_trust_gen 1 (label \"host-b host_channel_key\")",
     ),
     (
         "host-b-enc-1",
@@ -3412,44 +3412,44 @@ fn delegated_key_entries() -> Vec<(&'static str, Value)> {
         .collect()
 }
 
-/// A project as `expect` states it.
-fn project_json(project: &Project) -> Value {
+/// A group as `expect` states it.
+fn group_json(group: &Group) -> Value {
     let mut v = serde_json::json!({
-        "name": project.name,
-        "address": project.address,
-        "hosts": project.hosts,
-        "messaging": project.messaging,
+        "name": group.name,
+        "address": group.address,
+        "hosts": group.hosts,
+        "messaging": group.messaging,
     });
-    if let Some(hash) = &project.repos_hash {
+    if let Some(hash) = &group.repos_hash {
         v["repos_hash"] = hash.to_hex().into();
     }
     v
 }
 
 /// What a verifier derives after a vector: the current hosts and their
-/// generation, the live projects by id (each as it stands: without the
-/// hosts removed since), the ids a `project_remove` ended, the pairs of
-/// hosts that may message each other with the projects that grant it, and
+/// generation, the live groups by id (each as it stands: without the
+/// hosts removed since), the ids a `group_remove` ended, the pairs of
+/// hosts that may message each other with the groups that grant it, and
 /// the host encryption keys (hosts without keys are left out).
 fn expect(
     hosts: Value,
-    projects: &[&Project],
+    groups: &[&Group],
     removed: &[&str],
     messaging: &[(&str, &str, &[&str])],
     host_enc_keys: Value,
 ) -> Value {
-    let projects: serde_json::Map<String, Value> = projects
+    let groups: serde_json::Map<String, Value> = groups
         .iter()
-        .map(|p| (p.id.clone(), project_json(p)))
+        .map(|p| (p.id.clone(), group_json(p)))
         .collect();
     let messaging: Vec<Value> = messaging
         .iter()
-        .map(|(a, b, ids)| serde_json::json!({"hosts": [a, b], "projects": ids}))
+        .map(|(a, b, ids)| serde_json::json!({"hosts": [a, b], "groups": ids}))
         .collect();
     serde_json::json!({
         "hosts": hosts,
-        "projects": projects,
-        "removed_projects": removed,
+        "groups": groups,
+        "removed_groups": removed,
         "messaging": messaging,
         "host_enc_keys": host_enc_keys,
     })
@@ -3747,8 +3747,8 @@ impl<'a> Delegated<'a> {
     }
 }
 
-/// The file's `addresses`: the address an app gives a project named `name`
-/// beside the live projects' addresses `taken`, each written out by hand.
+/// The file's `addresses`: the address an app gives a group named `name`
+/// beside the live groups' addresses `taken`, each written out by hand.
 fn address_vectors() -> Vec<Value> {
     let x = |n: usize| "x".repeat(n);
     let taken_to_9: Vec<String> = std::iter::once(x(32))
@@ -3777,9 +3777,9 @@ fn address_vectors() -> Vec<Value> {
             vec!["ASTATION-2".into()],
             "astation-3".into(),
         ),
-        ("卡车".into(), vec![], "project".into()),
-        ("".into(), vec![], "project".into()),
-        ("卡车 🚚".into(), vec!["Project".into()], "project-2".into()),
+        ("卡车".into(), vec![], "group".into()),
+        ("".into(), vec![], "group".into()),
+        ("卡车 🚚".into(), vec!["Group".into()], "group-2".into()),
         (x(300), vec![], x(32)),
         (x(300), vec![x(32)], format!("{}-2", x(30))),
         (x(300), taken_to_9, format!("{}-10", x(29))),
@@ -3799,18 +3799,18 @@ fn address_vectors() -> Vec<Value> {
 /// The chained vectors, in file order. Each `expect` is written out by hand
 /// here; `membership_log` compares it with the verifier.
 fn delegated_vectors(book: &Book, file: &Value) -> Vec<Value> {
-    use atem_client::membership::{Machine, RolesChange, Scope, project_remove, project_set};
+    use atem_client::membership::{Machine, RolesChange, Scope, group_remove, group_set};
     let mut g = Delegated::new(book, file);
     let no_edit = |_: &mut Value| {};
     let none = serde_json::json!({});
     let a1 = serde_json::json!({"host-a": 1});
     let ab = serde_json::json!({"host-a": 1, "host-b": 1});
-    let project = |id: &str,
-                   name: &str,
-                   address: &str,
-                   hosts: &[&str],
-                   messaging: bool,
-                   repos: Option<Hash32>| Project {
+    let group = |id: &str,
+                 name: &str,
+                 address: &str,
+                 hosts: &[&str],
+                 messaging: bool,
+                 repos: Option<Hash32>| Group {
         id: id.into(),
         name: name.into(),
         address: address.into(),
@@ -3818,15 +3818,15 @@ fn delegated_vectors(book: &Book, file: &Value) -> Vec<Value> {
         messaging,
         repos_hash: repos,
     };
-    let set = |project: &Project| project_set(project.clone(), DELEGATED_T0).unwrap();
-    let remove_project = |id: &str| project_remove(id, DELEGATED_T0).unwrap();
+    let set = |group: &Group| group_set(group.clone(), DELEGATED_T0).unwrap();
+    let remove_group = |id: &str| group_remove(id, DELEGATED_T0).unwrap();
     let remove = |host_id: &str| Action::RemoveHost {
         host_id: host_id.into(),
     };
     let both = ["host-a", "host-b"];
-    // The project of most vectors, as P8_set signs it.
-    let atem = project(
-        PROJECT_A,
+    // The group of most vectors, as P8_set signs it.
+    let atem = group(
+        GROUP_A,
         "Atem",
         "atem",
         &both,
@@ -3834,7 +3834,7 @@ fn delegated_vectors(book: &Book, file: &Value) -> Vec<Value> {
         Some(repos_hash("repos document A")),
     );
 
-    // ---- projects (designs/projects.md §2, §6, §10)
+    // ---- groups (designs/groups.md §2, §6, §10)
     let p7 = ["P7_add_host_b"];
     let p8 = ["P7_add_host_b", "P8_set"];
     let p9_rb = ["P7_add_host_b", "P8_set", "P9_remove_host_b"];
@@ -3842,7 +3842,7 @@ fn delegated_vectors(book: &Book, file: &Value) -> Vec<Value> {
     g.push(
         "P7_add_host_b",
         &[],
-        "add_host host-b (host_trust_gen 1, key \"host-b host_channel_key\") on E6, signed by dev-mac: a second host for the project vectors; no project yet",
+        "add_host host-b (host_trust_gen 1, key \"host-b host_channel_key\") on E6, signed by dev-mac: a second host for the group vectors; no group yet",
         &g.add_host("host-b", 1),
         no_edit,
         Out::Expect(expect(ab.clone(), &[], &[], &[], none.clone())),
@@ -3850,16 +3850,16 @@ fn delegated_vectors(book: &Book, file: &Value) -> Vec<Value> {
     g.push(
         "P8_set",
         &p7,
-        "project_set on P7_add_host_b: project 3f0c9a52… \"Atem\", address atem, hosts host-a and host-b, messaging true, repos_hash the SHA-256 of the ASCII text \"repos document A\": live; host-a and host-b may message each other under it",
+        "group_set on P7_add_host_b: group 3f0c9a52… \"Atem\", address atem, hosts host-a and host-b, messaging true, repos_hash the SHA-256 of the ASCII text \"repos document A\": live; host-a and host-b may message each other under it",
         &set(&atem),
         no_edit,
-        Out::Expect(expect(ab.clone(), &[&atem], &[], &[("host-a", "host-b", &[PROJECT_A])], none.clone())),
+        Out::Expect(expect(ab.clone(), &[&atem], &[], &[("host-a", "host-b", &[GROUP_A])], none.clone())),
     );
-    let replaced = project(PROJECT_A, "Atem two", "Atem-2", &["host-a"], false, None);
+    let replaced = group(GROUP_A, "Atem two", "Atem-2", &["host-a"], false, None);
     g.push(
         "P9_replace",
         &p8,
-        "project_set of the live id on P8_set: name \"Atem two\", address Atem-2, hosts host-a only, messaging false, no repos_hash: the project's whole new state (a rename included); host-b is out of the project, nobody may message",
+        "group_set of the live id on P8_set: name \"Atem two\", address Atem-2, hosts host-a only, messaging false, no repos_hash: the group's whole new state (a rename included); host-b is out of the group, nobody may message",
         &set(&replaced),
         no_edit,
         Out::Expect(expect(ab.clone(), &[&replaced], &[], &[], none.clone())),
@@ -3867,40 +3867,40 @@ fn delegated_vectors(book: &Book, file: &Value) -> Vec<Value> {
     g.push(
         "P10_remove",
         &["P7_add_host_b", "P8_set", "P9_replace"],
-        "project_remove of 3f0c9a52… on P9_replace: no project is live; the id is a removed project's",
-        &remove_project(PROJECT_A),
+        "group_remove of 3f0c9a52… on P9_replace: no group is live; the id is a removed group's",
+        &remove_group(GROUP_A),
         no_edit,
-        Out::Expect(expect(ab.clone(), &[], &[PROJECT_A], &[], none.clone())),
+        Out::Expect(expect(ab.clone(), &[], &[GROUP_A], &[], none.clone())),
     );
     g.push(
         "P11_remove_again",
         &p10,
-        "project_remove of 3f0c9a52… on P10_remove: invalid (the id names no live project): not_a_project",
-        &remove_project(PROJECT_A),
+        "group_remove of 3f0c9a52… on P10_remove: invalid (the id names no live group): not_a_group",
+        &remove_group(GROUP_A),
         no_edit,
-        Out::Refused("not_a_project"),
+        Out::Refused("not_a_group"),
     );
     g.push(
         "P11_set_removed",
         &p10,
-        "project_set of 3f0c9a52… on P10_remove, which removed it: invalid (a removed id is never set again): project_removed",
+        "group_set of 3f0c9a52… on P10_remove, which removed it: invalid (a removed id is never set again): group_removed",
         &set(&atem),
         no_edit,
-        Out::Refused("project_removed"),
+        Out::Refused("group_removed"),
     );
-    let docs_freed = project(PROJECT_B, "Docs", "ATEM-2", &both, true, None);
+    let docs_freed = group(GROUP_B, "Docs", "ATEM-2", &both, true, None);
     g.push(
         "P11_address_free",
         &p10,
-        "project_set of 8b1d4c7e… \"Docs\" on P10_remove with the address ATEM-2, which the removed project had as Atem-2: valid (an address is free again once its project is removed)",
+        "group_set of 8b1d4c7e… \"Docs\" on P10_remove with the address ATEM-2, which the removed group had as Atem-2: valid (an address is free again once its group is removed)",
         &set(&docs_freed),
         no_edit,
-        Out::Expect(expect(ab.clone(), &[&docs_freed], &[PROJECT_A], &[("host-a", "host-b", &[PROJECT_B])], none.clone())),
+        Out::Expect(expect(ab.clone(), &[&docs_freed], &[GROUP_A], &[("host-a", "host-b", &[GROUP_B])], none.clone())),
     );
     g.push(
         "P7_not_a_host",
         &[],
-        "project_set listing host-a and host-b on E6, where host-b was never added: invalid (every listed host is a current host): not_a_host",
+        "group_set listing host-a and host-b on E6, where host-b was never added: invalid (every listed host is a current host): not_a_host",
         &set(&atem),
         no_edit,
         Out::Refused("not_a_host"),
@@ -3908,13 +3908,13 @@ fn delegated_vectors(book: &Book, file: &Value) -> Vec<Value> {
     g.push(
         "P7_remove_unknown",
         &[],
-        "project_remove of 3f0c9a52… on E6, where no project_set ever set it: invalid: not_a_project",
-        &remove_project(PROJECT_A),
+        "group_remove of 3f0c9a52… on E6, where no group_set ever set it: invalid: not_a_group",
+        &remove_group(GROUP_A),
         no_edit,
-        Out::Refused("not_a_project"),
+        Out::Refused("not_a_group"),
     );
-    let quiet = project(
-        PROJECT_A,
+    let quiet = group(
+        GROUP_A,
         "Atem",
         "atem",
         &both,
@@ -3924,51 +3924,51 @@ fn delegated_vectors(book: &Book, file: &Value) -> Vec<Value> {
     g.push(
         "P9_messaging_off",
         &p8,
-        "project_set of the live id on P8_set with messaging false, everything else as P8_set (its own address kept): valid; host-a and host-b are both in the project and may not message each other",
+        "group_set of the live id on P8_set with messaging false, everything else as P8_set (its own address kept): valid; host-a and host-b are both in the group and may not message each other",
         &set(&quiet),
         no_edit,
         Out::Expect(expect(ab.clone(), &[&quiet], &[], &[], none.clone())),
     );
-    let docs = project(PROJECT_B, "Docs", "docs", &both, true, None);
+    let docs = group(GROUP_B, "Docs", "docs", &both, true, None);
     g.push(
         "P9_second",
         &p8,
-        "project_set of a second project 8b1d4c7e… \"Docs\", address docs, hosts host-a and host-b, messaging true, on P8_set: two live projects; the two hosts may message each other under both",
+        "group_set of a second group 8b1d4c7e… \"Docs\", address docs, hosts host-a and host-b, messaging true, on P8_set: two live groups; the two hosts may message each other under both",
         &set(&docs),
         no_edit,
-        Out::Expect(expect(ab.clone(), &[&atem, &docs], &[], &[("host-a", "host-b", &[PROJECT_A, PROJECT_B])], none.clone())),
+        Out::Expect(expect(ab.clone(), &[&atem, &docs], &[], &[("host-a", "host-b", &[GROUP_A, GROUP_B])], none.clone())),
     );
-    let empty = project(PROJECT_B, "Docs", "docs", &[], true, None);
+    let empty = group(GROUP_B, "Docs", "docs", &[], true, None);
     g.push(
         "P9_no_hosts",
         &p8,
-        "project_set of 8b1d4c7e… with no hosts on P8_set: valid (0 to 64 hosts)",
+        "group_set of 8b1d4c7e… with no hosts on P8_set: valid (0 to 64 hosts)",
         &set(&empty),
         no_edit,
         Out::Expect(expect(
             ab.clone(),
             &[&atem, &empty],
             &[],
-            &[("host-a", "host-b", &[PROJECT_A])],
+            &[("host-a", "host-b", &[GROUP_A])],
             none.clone(),
         )),
     );
     g.push(
         "P9_address_taken",
         &p8,
-        "project_set of 8b1d4c7e… with the address ATEM on P8_set, where the live project 3f0c9a52… has atem: invalid (unique among live projects, ignoring ASCII case): address_taken",
-        &set(&project(PROJECT_B, "Docs", "ATEM", &both, true, None)),
+        "group_set of 8b1d4c7e… with the address ATEM on P8_set, where the live group 3f0c9a52… has atem: invalid (unique among live groups, ignoring ASCII case): address_taken",
+        &set(&group(GROUP_B, "Docs", "ATEM", &both, true, None)),
         no_edit,
         Out::Refused("address_taken"),
     );
-    let only_a = Project {
+    let only_a = Group {
         hosts: vec!["host-a".into()],
         ..atem.clone()
     };
     g.push(
         "P9_remove_host_b",
         &p8,
-        "remove_host host-b on P8_set: host-b is out of every live project at once, with no entry signed for it; the project stays live with host-a",
+        "remove_host host-b on P8_set: host-b is out of every live group at once, with no entry signed for it; the group stays live with host-a",
         &remove("host-b"),
         no_edit,
         Out::Expect(expect(a1.clone(), &[&only_a], &[], &[], none.clone())),
@@ -3976,7 +3976,7 @@ fn delegated_vectors(book: &Book, file: &Value) -> Vec<Value> {
     g.push(
         "P10_readd_host_b",
         &p9_rb,
-        "add_host host-b again (host_trust_gen 2, key \"host-b host_channel_key gen 2\") on P9_remove_host_b: current again, and in no project until a project_set lists it",
+        "add_host host-b again (host_trust_gen 2, key \"host-b host_channel_key gen 2\") on P9_remove_host_b: current again, and in no group until a group_set lists it",
         &g.add_host("host-b", 2),
         no_edit,
         Out::Expect(expect(serde_json::json!({"host-a": 1, "host-b": 2}), &[&only_a], &[], &[], none.clone())),
@@ -3984,25 +3984,25 @@ fn delegated_vectors(book: &Book, file: &Value) -> Vec<Value> {
     g.push(
         "P11_set_again",
         &["P7_add_host_b", "P8_set", "P9_remove_host_b", "P10_readd_host_b"],
-        "project_set of 3f0c9a52… listing host-a and host-b again on P10_readd_host_b: host-b is back in the project",
+        "group_set of 3f0c9a52… listing host-a and host-b again on P10_readd_host_b: host-b is back in the group",
         &set(&atem),
         no_edit,
         Out::Expect(expect(
             serde_json::json!({"host-a": 1, "host-b": 2}),
             &[&atem],
             &[],
-            &[("host-a", "host-b", &[PROJECT_A])],
+            &[("host-a", "host-b", &[GROUP_A])],
             none.clone(),
         )),
     );
-    let hostless = Project {
+    let hostless = Group {
         hosts: Vec::new(),
         ..atem.clone()
     };
     g.push(
         "P10_remove_host_a",
         &p9_rb,
-        "remove_host host-a on P9_remove_host_b: the project is left with no hosts and stays live",
+        "remove_host host-a on P9_remove_host_b: the group is left with no hosts and stays live",
         &remove("host-a"),
         no_edit,
         Out::Expect(expect(none.clone(), &[&hostless], &[], &[], none.clone())),
@@ -4015,50 +4015,50 @@ fn delegated_vectors(book: &Book, file: &Value) -> Vec<Value> {
             "P9_remove_host_b",
             "P10_remove_host_a",
         ],
-        "project_remove of the project with no hosts, on P10_remove_host_a: valid",
-        &remove_project(PROJECT_A),
+        "group_remove of the group with no hosts, on P10_remove_host_a: valid",
+        &remove_group(GROUP_A),
         no_edit,
-        Out::Expect(expect(none.clone(), &[], &[PROJECT_A], &[], none.clone())),
+        Out::Expect(expect(none.clone(), &[], &[GROUP_A], &[], none.clone())),
     );
     g.push(
         "P9_reverify_a",
         &p8,
-        "add_host host-a at host_trust_gen 2 (it paired again; key \"host-a host_channel_key gen 2\") on P8_set: a current host at a higher generation changes no project",
+        "add_host host-a at host_trust_gen 2 (it paired again; key \"host-a host_channel_key gen 2\") on P8_set: a current host at a higher generation changes no group",
         &g.add_host("host-a", 2),
         no_edit,
         Out::Expect(expect(
             serde_json::json!({"host-a": 2, "host-b": 1}),
             &[&atem],
             &[],
-            &[("host-a", "host-b", &[PROJECT_A])],
+            &[("host-a", "host-b", &[GROUP_A])],
             none.clone(),
         )),
     );
     g.push(
         "P10_set_removed_host",
         &p9_rb,
-        "project_set listing host-a and host-b on P9_remove_host_b, which removed host-b: invalid (host-b was added but isn't current): not_a_host",
+        "group_set listing host-a and host-b on P9_remove_host_b, which removed host-b: invalid (host-b was added but isn't current): not_a_host",
         &set(&atem),
         no_edit,
         Out::Refused("not_a_host"),
     );
 
-    // ---- the order of the refusals (designs/projects.md §2): each vector
+    // ---- the order of the refusals (designs/groups.md §2): each vector
     // breaks two rules next to each other and names the earlier one
     g.push_by(
         "svc-discord",
         "P9_bad_before_signer",
         &p8,
-        "project_set of 8b1d4c7e… with the address astation, signed by svc-discord (a service member): bad_project comes first, when the entry is read, before R9.2's own checks (signer_not_manager): bad_project",
+        "group_set of 8b1d4c7e… with the address astation, signed by svc-discord (a service member): bad_group comes first, when the entry is read, before R9.2's own checks (signer_not_manager): bad_group",
         &set(&docs),
-        |body: &mut Value| body["project"]["address"] = "astation".into(),
-        Out::Refused("bad_project"),
+        |body: &mut Value| body["group"]["address"] = "astation".into(),
+        Out::Refused("bad_group"),
     );
     g.push_by(
         "svc-discord",
         "P11_signer_before_removed",
         &p10,
-        "project_set of the removed 3f0c9a52… on P10_remove signed by svc-discord: R9.2's own checks come before the chain's project rules (project_removed): signer_not_manager",
+        "group_set of the removed 3f0c9a52… on P10_remove signed by svc-discord: R9.2's own checks come before the chain's group rules (group_removed): signer_not_manager",
         &set(&atem),
         no_edit,
         Out::Refused("signer_not_manager"),
@@ -4066,23 +4066,23 @@ fn delegated_vectors(book: &Book, file: &Value) -> Vec<Value> {
     g.push(
         "P11_removed_before_not_a_host",
         &p10,
-        "project_set of the removed 3f0c9a52… on P10_remove listing host-c, never added: project_removed comes before not_a_host: project_removed",
-        &set(&project(PROJECT_A, "Atem", "atem", &["host-a", "host-c"], true, None)),
+        "group_set of the removed 3f0c9a52… on P10_remove listing host-c, never added: group_removed comes before not_a_host: group_removed",
+        &set(&group(GROUP_A, "Atem", "atem", &["host-a", "host-c"], true, None)),
         no_edit,
-        Out::Refused("project_removed"),
+        Out::Refused("group_removed"),
     );
     g.push(
         "P9_not_a_host_before_address",
         &p8,
-        "project_set of 8b1d4c7e… on P8_set listing host-c, never added, with the taken address atem: not_a_host comes before address_taken: not_a_host",
-        &set(&project(PROJECT_B, "Docs", "atem", &["host-a", "host-c"], true, None)),
+        "group_set of 8b1d4c7e… on P8_set listing host-c, never added, with the taken address atem: not_a_host comes before address_taken: not_a_host",
+        &set(&group(GROUP_B, "Docs", "atem", &["host-a", "host-c"], true, None)),
         no_edit,
         Out::Refused("not_a_host"),
     );
 
-    // ---- 64 live projects
+    // ---- 64 live groups
     let filler = |n: usize| {
-        project(
+        group(
             &filler_id(n),
             &format!("Filler {n}"),
             &format!("f-{n}"),
@@ -4095,8 +4095,8 @@ fn delegated_vectors(book: &Book, file: &Value) -> Vec<Value> {
     for n in 1..=64 {
         let chain: Vec<&str> = fillers[..n - 1].iter().map(String::as_str).collect();
         let note = match n {
-            1 => "project_set of the first of 64 filler projects (00000000-0000-4000-8000-000000000001, \"Filler 1\", address f-1, no hosts, messaging false) on E6: F7 to F70 are one chain, each the same with its own number, giving 64 live projects".to_owned(),
-            n => format!("project_set of filler project {n} on {}", fillers[n - 2]),
+            1 => "group_set of the first of 64 filler groups (00000000-0000-4000-8000-000000000001, \"Filler 1\", address f-1, no hosts, messaging false) on E6: F7 to F70 are one chain, each the same with its own number, giving 64 live groups".to_owned(),
+            n => format!("group_set of filler group {n} on {}", fillers[n - 2]),
         };
         g.push(
             &fillers[n - 1],
@@ -4111,32 +4111,32 @@ fn delegated_vectors(book: &Book, file: &Value) -> Vec<Value> {
     g.push(
         "F71_too_many",
         &full,
-        "project_set of a 65th project (8b1d4c7e…) on F70, where 64 projects are live: invalid (at most 64 live projects after it): too_many_projects",
-        &set(&project(PROJECT_B, "Docs", "docs", &[], true, None)),
+        "group_set of a 65th group (8b1d4c7e…) on F70, where 64 groups are live: invalid (at most 64 live groups after it): too_many_groups",
+        &set(&group(GROUP_B, "Docs", "docs", &[], true, None)),
         no_edit,
-        Out::Refused("too_many_projects"),
+        Out::Refused("too_many_groups"),
     );
     g.push(
         "F71_address_before_too_many",
         &full,
-        "project_set of a 65th project on F70 with the taken address F-64: address_taken comes before too_many_projects: address_taken",
-        &set(&project(PROJECT_B, "Docs", "F-64", &[], true, None)),
+        "group_set of a 65th group on F70 with the taken address F-64: address_taken comes before too_many_groups: address_taken",
+        &set(&group(GROUP_B, "Docs", "F-64", &[], true, None)),
         no_edit,
         Out::Refused("address_taken"),
     );
     g.push(
         "F71_replace_at_64",
         &full,
-        "project_set of the live filler project 64 on F70 with a new name: valid (a replacement adds no project)",
-        &set(&project(&filler_id(64), "Filler 64 renamed", "f-64", &[], false, None)),
+        "group_set of the live filler group 64 on F70 with a new name: valid (a replacement adds no group)",
+        &set(&group(&filler_id(64), "Filler 64 renamed", "f-64", &[], false, None)),
         no_edit,
         Out::Valid,
     );
     g.push(
         "F71_remove_at_64",
         &full,
-        "project_remove of filler project 1 on F70: 63 live projects",
-        &remove_project(&filler_id(1)),
+        "group_remove of filler group 1 on F70: 63 live groups",
+        &remove_group(&filler_id(1)),
         no_edit,
         Out::Valid,
     );
@@ -4145,26 +4145,26 @@ fn delegated_vectors(book: &Book, file: &Value) -> Vec<Value> {
     g.push(
         "F72_set_after_remove",
         &freed,
-        "project_set of 8b1d4c7e… on F71_remove_at_64 with the address F-1 the removed project had: valid (64 live projects again)",
-        &set(&project(PROJECT_B, "Docs", "F-1", &[], true, None)),
+        "group_set of 8b1d4c7e… on F71_remove_at_64 with the address F-1 the removed group had: valid (64 live groups again)",
+        &set(&group(GROUP_B, "Docs", "F-1", &[], true, None)),
         no_edit,
         Out::Valid,
     );
 
-    // ---- the fields of `project` (designs/projects.md §2's table), each on
+    // ---- the fields of `group` (designs/groups.md §2's table), each on
     // P7_add_host_b at seq 8: P8_set's body with one thing changed
     let field =
-        |name: &'static str, value: Value| move |body: &mut Value| body["project"][name] = value;
+        |name: &'static str, value: Value| move |body: &mut Value| body["group"][name] = value;
     let without = |name: &'static str| {
         move |body: &mut Value| {
-            body["project"].as_object_mut().unwrap().remove(name);
+            body["group"].as_object_mut().unwrap().remove(name);
         }
     };
     let bad: Vec<(&str, &str, Box<dyn FnOnce(&mut Value)>)> = vec![
         (
             "P8_id_uppercase",
             "an id in uppercase",
-            Box::new(field("id", PROJECT_A.to_uppercase().into())),
+            Box::new(field("id", GROUP_A.to_uppercase().into())),
         ),
         (
             "P8_id_not_v4",
@@ -4284,25 +4284,25 @@ fn delegated_vectors(book: &Book, file: &Value) -> Vec<Value> {
             Box::new(field("repos_hash", "".into())),
         ),
         (
-            "P8_project_string",
-            "project as a string",
-            Box::new(|body: &mut Value| body["project"] = "atem".into()),
+            "P8_group_string",
+            "group as a string",
+            Box::new(|body: &mut Value| body["group"] = "atem".into()),
         ),
     ];
     for (label, what, edit) in bad {
         g.push(
             label,
             &p7,
-            &format!("P8_set's project_set with {what}: invalid: bad_project"),
+            &format!("P8_set's group_set with {what}: invalid: bad_group"),
             &set(&atem),
             edit,
-            Out::Refused("bad_project"),
+            Out::Refused("bad_group"),
         );
     }
     g.push(
         "P8_hosts_unsorted",
         &p7,
-        "P8_set's project_set whose hosts are [host-b, host-a]: invalid (a set is sorted by bytes): array_not_canonical",
+        "P8_set's group_set whose hosts are [host-b, host-a]: invalid (a set is sorted by bytes): array_not_canonical",
         &set(&atem),
         field("hosts", serde_json::json!(["host-b", "host-a"])),
         Out::Refused("array_not_canonical"),
@@ -4310,7 +4310,7 @@ fn delegated_vectors(book: &Book, file: &Value) -> Vec<Value> {
     g.push(
         "P8_hosts_duplicate",
         &p7,
-        "P8_set's project_set whose hosts are [host-a, host-a]: invalid (each host once): array_not_canonical",
+        "P8_set's group_set whose hosts are [host-a, host-a]: invalid (each host once): array_not_canonical",
         &set(&atem),
         field("hosts", serde_json::json!(["host-a", "host-a"])),
         Out::Refused("array_not_canonical"),
@@ -4318,7 +4318,7 @@ fn delegated_vectors(book: &Book, file: &Value) -> Vec<Value> {
     g.push(
         "P8_unknown_field",
         &p7,
-        "P8_set's project_set with a seventh field in project (archived): invalid (project holds exactly its fields): unknown_field",
+        "P8_set's group_set with a seventh field in group (archived): invalid (group holds exactly its fields): unknown_field",
         &set(&atem),
         field("archived", serde_json::json!(true)),
         Out::Refused("unknown_field"),
@@ -4326,13 +4326,13 @@ fn delegated_vectors(book: &Book, file: &Value) -> Vec<Value> {
     g.push(
         "P8_hosts_64_unknown",
         &p7,
-        "P8_set's project_set listing 64 hosts (h-01 to h-64), none added: the field rule holds (at most 64), so the chain's rule answers: not_a_host",
+        "P8_set's group_set listing 64 hosts (h-01 to h-64), none added: the field rule holds (at most 64), so the chain's rule answers: not_a_host",
         &set(&atem),
         field("hosts", (1..=64).map(|n| format!("h-{n:02}")).collect::<Vec<_>>().into()),
         Out::Refused("not_a_host"),
     );
-    let wide = project(
-        PROJECT_A,
+    let wide = group(
+        GROUP_A,
         &"\u{1f69a}".repeat(64),
         &format!("A{}z", "-".repeat(30)),
         &both,
@@ -4342,41 +4342,41 @@ fn delegated_vectors(book: &Book, file: &Value) -> Vec<Value> {
     g.push(
         "P8_bounds",
         &p7,
-        "project_set at the bounds on P7_add_host_b: a name of 256 bytes (64 times U+1F69A), an address of 32 characters (A, 30 hyphens, z): valid",
+        "group_set at the bounds on P7_add_host_b: a name of 256 bytes (64 times U+1F69A), an address of 32 characters (A, 30 hyphens, z): valid",
         &set(&wide),
         no_edit,
-        Out::Expect(expect(ab.clone(), &[&wide], &[], &[("host-a", "host-b", &[PROJECT_A])], none.clone())),
+        Out::Expect(expect(ab.clone(), &[&wide], &[], &[("host-a", "host-b", &[GROUP_A])], none.clone())),
     );
-    let nbsp = project(PROJECT_A, "At\u{a0}em", "atem", &both, true, None);
+    let nbsp = group(GROUP_A, "At\u{a0}em", "atem", &both, true, None);
     g.push(
         "P8_name_nbsp",
         &p7,
-        "project_set whose name holds U+00A0, the first character past the C1 controls: valid (the verifier checks nothing more of a name)",
+        "group_set whose name holds U+00A0, the first character past the C1 controls: valid (the verifier checks nothing more of a name)",
         &set(&nbsp),
         no_edit,
-        Out::Expect(expect(ab.clone(), &[&nbsp], &[], &[("host-a", "host-b", &[PROJECT_A])], none.clone())),
+        Out::Expect(expect(ab.clone(), &[&nbsp], &[], &[("host-a", "host-b", &[GROUP_A])], none.clone())),
     );
     g.push(
         "P9_remove_bad_id",
         &p8,
-        "project_remove on P8_set whose project_id is the live id in uppercase: invalid: bad_project",
-        &remove_project(PROJECT_A),
-        |body: &mut Value| body["project_id"] = PROJECT_A.to_uppercase().into(),
-        Out::Refused("bad_project"),
+        "group_remove on P8_set whose group_id is the live id in uppercase: invalid: bad_group",
+        &remove_group(GROUP_A),
+        |body: &mut Value| body["group_id"] = GROUP_A.to_uppercase().into(),
+        Out::Refused("bad_group"),
     );
     g.push(
-        "P9_remove_with_project",
+        "P9_remove_with_group",
         &p8,
-        "project_remove on P8_set carrying a project object beside project_id: invalid: unknown_field",
-        &remove_project(PROJECT_A),
-        |body: &mut Value| body["project"] = serde_json::json!({"id": PROJECT_A}),
+        "group_remove on P8_set carrying a group object beside group_id: invalid: unknown_field",
+        &remove_group(GROUP_A),
+        |body: &mut Value| body["group"] = serde_json::json!({"id": GROUP_A}),
         Out::Refused("unknown_field"),
     );
     g.push_by(
         "svc-discord",
         "P9_set_by_service",
         &p8,
-        "project_set of 8b1d4c7e… on P8_set signed by svc-discord, a service member in effect: invalid (a native manager signs a project entry): signer_not_manager",
+        "group_set of 8b1d4c7e… on P8_set signed by svc-discord, a service member in effect: invalid (a native manager signs a group entry): signer_not_manager",
         &set(&docs),
         no_edit,
         Out::Refused("signer_not_manager"),
@@ -4385,7 +4385,7 @@ fn delegated_vectors(book: &Book, file: &Value) -> Vec<Value> {
         "recovery",
         "P9_set_by_recovery",
         &p8,
-        "project_set of 8b1d4c7e… on P8_set signed by the recovery key (kit 1): invalid (the recovery key signs recovery_add only): recovery_signer_action",
+        "group_set of 8b1d4c7e… on P8_set signed by the recovery key (kit 1): invalid (the recovery key signs recovery_add only): recovery_signer_action",
         &set(&docs),
         no_edit,
         Out::Refused("recovery_signer_action"),
@@ -4394,13 +4394,13 @@ fn delegated_vectors(book: &Book, file: &Value) -> Vec<Value> {
         "dev-phone",
         "P9_set_by_phone",
         &p8,
-        "project_set of 8b1d4c7e… on P8_set signed by dev-phone, another native manager: valid (any native member holding manage, in effect, signs a project entry)",
+        "group_set of 8b1d4c7e… on P8_set signed by dev-phone, another native manager: valid (any native member holding manage, in effect, signs a group entry)",
         &set(&docs),
         no_edit,
-        Out::Expect(expect(ab.clone(), &[&atem, &docs], &[], &[("host-a", "host-b", &[PROJECT_A, PROJECT_B])], none.clone())),
+        Out::Expect(expect(ab.clone(), &[&atem, &docs], &[], &[("host-a", "host-b", &[GROUP_A, GROUP_B])], none.clone())),
     );
 
-    // ---- add_host's machine (designs/projects.md §1): its form only
+    // ---- add_host's machine (designs/groups.md §1): its form only
     let machine_key = book.public("dev-newmac/auth");
     let fingerprint = repos_hash("machine fingerprint of host-b");
     let host_b_key = g.host_key("host-b", 1);
@@ -4537,7 +4537,7 @@ fn delegated_vectors(book: &Book, file: &Value) -> Vec<Value> {
         );
     }
 
-    // ---- a service scope's projects (designs/projects.md §7): project ids,
+    // ---- a service scope's groups (designs/groups.md §7): group ids,
     // a sorted set, their form only
     let Action::Add { member: svc } = g.entries["E5"].action.clone() else {
         panic!("E5 adds svc-discord")
@@ -4548,22 +4548,22 @@ fn delegated_vectors(book: &Book, file: &Value) -> Vec<Value> {
     else {
         panic!("svc-discord is a service")
     };
-    let scoped = |projects: &[&str]| Action::SetRoles {
+    let scoped = |groups: &[&str]| Action::SetRoles {
         device_id: "svc-discord".into(),
         change: RolesChange::Service {
             scope: Scope {
-                projects: Some(projects.iter().map(|p| (*p).to_owned()).collect()),
+                groups: Some(groups.iter().map(|p| (*p).to_owned()).collect()),
                 ..svc_scope.clone()
             },
             expires_at: DELEGATED_T0 + 30 * 86_400_000,
         },
     };
-    let projects = |value: Value| move |body: &mut Value| body["scope"]["projects"] = value;
+    let groups = |value: Value| move |body: &mut Value| body["scope"]["groups"] = value;
     g.push(
-        "SV7_projects",
+        "SV7_groups",
         &[],
-        "set_roles of svc-discord on E6 whose scope lists the projects 3f0c9a52… and 8b1d4c7e…, neither live: valid (the verifier checks the ids' form only; an id that names no live project reaches no session)",
-        &scoped(&[PROJECT_A, PROJECT_B]),
+        "set_roles of svc-discord on E6 whose scope lists the groups 3f0c9a52… and 8b1d4c7e…, neither live: valid (the verifier checks the ids' form only; an id that names no live group reaches no session)",
+        &scoped(&[GROUP_A, GROUP_B]),
         no_edit,
         Out::Valid,
     );
@@ -4586,9 +4586,9 @@ fn delegated_vectors(book: &Book, file: &Value) -> Vec<Value> {
     );
     let sixty_four: Vec<String> = (1..=64).map(filler_id).collect();
     g.push(
-        "SV7_projects_64",
+        "SV7_groups_64",
         &[],
-        "set_roles of svc-discord on E6 whose scope lists 64 project ids: valid (1 to 64)",
+        "set_roles of svc-discord on E6 whose scope lists 64 group ids: valid (1 to 64)",
         &scoped(&sixty_four.iter().map(String::as_str).collect::<Vec<_>>()),
         no_edit,
         Out::Valid,
@@ -4596,44 +4596,44 @@ fn delegated_vectors(book: &Book, file: &Value) -> Vec<Value> {
     let sixty_five: Vec<String> = (1..=65).map(filler_id).collect();
     let bad_scope: Vec<(&str, &str, Value, &str)> = vec![
         (
-            "SV7_projects_unsorted",
-            "lists its projects out of order",
-            serde_json::json!([PROJECT_B, PROJECT_A]),
+            "SV7_groups_unsorted",
+            "lists its groups out of order",
+            serde_json::json!([GROUP_B, GROUP_A]),
             "array_not_canonical",
         ),
         (
-            "SV7_projects_duplicate",
-            "lists a project twice",
-            serde_json::json!([PROJECT_A, PROJECT_A]),
+            "SV7_groups_duplicate",
+            "lists a group twice",
+            serde_json::json!([GROUP_A, GROUP_A]),
             "array_not_canonical",
         ),
         (
-            "SV7_projects_empty",
-            "has an empty projects",
+            "SV7_groups_empty",
+            "has an empty groups",
             serde_json::json!([]),
             "bad_scope",
         ),
         (
-            "SV7_projects_65",
-            "lists 65 project ids",
+            "SV7_groups_65",
+            "lists 65 group ids",
             sixty_five.into(),
             "bad_scope",
         ),
         (
-            "SV7_project_keyed_hash",
-            "lists a keyed hash (h1.b982533d.…) for a project",
+            "SV7_group_keyed_hash",
+            "lists a keyed hash (h1.b982533d.…) for a group",
             serde_json::json!([format!("h1.b982533d.{}", "ab".repeat(32))]),
             "bad_scope",
         ),
         (
-            "SV7_project_uppercase",
-            "lists a project id in uppercase",
-            serde_json::json!([PROJECT_A.to_uppercase()]),
+            "SV7_group_uppercase",
+            "lists a group id in uppercase",
+            serde_json::json!([GROUP_A.to_uppercase()]),
             "bad_scope",
         ),
         (
-            "SV7_project_address",
-            "lists a project by its address",
+            "SV7_group_address",
+            "lists a group by its address",
             serde_json::json!(["atem"]),
             "bad_scope",
         ),
@@ -4643,26 +4643,26 @@ fn delegated_vectors(book: &Book, file: &Value) -> Vec<Value> {
             label,
             &[],
             &format!("set_roles of svc-discord on E6 whose scope {what}: invalid: {reason}"),
-            &scoped(&[PROJECT_A]),
-            projects(value),
+            &scoped(&[GROUP_A]),
+            groups(value),
             Out::Refused(reason),
         );
     }
 
-    // ---- the hold at an unknown action (designs/projects.md §8). Each is
-    // a project_remove's body with the action `project_archive`, which no
+    // ---- the hold at an unknown action (designs/groups.md §8). Each is
+    // a group_remove's body with the action `group_archive`, which no
     // verifier knows, and fields no rule names; the first three hold (an
     // array out of order among their fields: a held entry's other fields
     // aren't read), and every other breaks one condition and gets the
     // verdict it had before: R9.2's reader refuses it, `malformed` at its
     // action when nothing before the action refuses it.
     let archive = |body: &mut Value| {
-        body["action"] = "project_archive".into();
+        body["action"] = "group_archive".into();
         body["labels"] = serde_json::json!(["b", "a", "a"]);
         body["until"] = serde_json::json!({"at": 1});
     };
     let plain = |body: &mut Value| {
-        body["action"] = "project_archive".into();
+        body["action"] = "group_archive".into();
         body["until"] = serde_json::json!({"at": 1});
     };
     let plain_and = |more: Box<dyn FnOnce(&mut Value)>| {
@@ -4671,14 +4671,14 @@ fn delegated_vectors(book: &Book, file: &Value) -> Vec<Value> {
             more(body);
         }
     };
-    let unknown = remove_project(PROJECT_A);
+    let unknown = remove_group(GROUP_A);
     g.push(
         "U7_hold",
         &[],
-        "an entry on E6 signed by dev-mac whose action is project_archive, with a project_id, an array out of order (labels) and an object (until): the verifier reads none of them and holds: unknown_action {seq 7, action project_archive}",
+        "an entry on E6 signed by dev-mac whose action is group_archive, with a group_id, an array out of order (labels) and an object (until): the verifier reads none of them and holds: unknown_action {seq 7, action group_archive}",
         &unknown,
         archive,
-        Out::Hold("project_archive"),
+        Out::Hold("group_archive"),
     );
     g.push_by(
         "dev-phone",
@@ -4687,22 +4687,22 @@ fn delegated_vectors(book: &Book, file: &Value) -> Vec<Value> {
         "the same on E6 signed by dev-phone, another native manager in effect: holds",
         &unknown,
         archive,
-        Out::Hold("project_archive"),
+        Out::Hold("group_archive"),
     );
     g.push(
         "U9_hold",
         &p8,
-        "the same on P8_set: the verifier commits the entries before it (the project of P8_set is live) and holds at seq 9",
+        "the same on P8_set: the verifier commits the entries before it (the group of P8_set is live) and holds at seq 9",
         &unknown,
         archive,
-        Out::Hold("project_archive"),
+        Out::Hold("group_archive"),
     );
     let not_held: Vec<(&str, &str, &str, Box<dyn FnOnce(&mut Value)>)> = vec![
         (
             "U7_action_not_well_formed",
             "dev-mac",
-            "whose action is Project-Archive, not well formed (1 to 32 of [a-z0-9_], the first a letter)",
-            Box::new(|body: &mut Value| body["action"] = "Project-Archive".into()),
+            "whose action is Group-Archive, not well formed (1 to 32 of [a-z0-9_], the first a letter)",
+            Box::new(|body: &mut Value| body["action"] = "Group-Archive".into()),
         ),
         (
             "U7_wrong_account",
@@ -4762,7 +4762,7 @@ fn delegated_vectors(book: &Book, file: &Value) -> Vec<Value> {
             signer,
             label,
             &[],
-            &format!("an unknown-action entry on E6 (project_archive, with a project_id and an object, until) {what}: no hold; the verdict it had before: malformed"),
+            &format!("an unknown-action entry on E6 (group_archive, with a group_id and an object, until) {what}: no hold; the verdict it had before: malformed"),
             &unknown,
             plain_and(edit),
             Out::Refused("malformed"),
@@ -5082,7 +5082,7 @@ fn chain_labels(vector: &Value) -> Vec<&str> {
 }
 
 /// The state `expect` describes, read from a verifier (the two hosts and
-/// the three projects the vectors use).
+/// the three groups the vectors use).
 fn derived_state(m: &Membership) -> Value {
     use atem_client::membership::Machine;
     let mut hosts = serde_json::Map::new();
@@ -5124,13 +5124,13 @@ fn derived_state(m: &Membership) -> Value {
             keys.insert(host_id.into(), v);
         }
     }
-    let projects: Vec<&Project> = m.projects().collect();
-    let removed: Vec<&str> = [PROJECT_A, PROJECT_B, PROJECT_C]
+    let groups: Vec<&Group> = m.groups().collect();
+    let removed: Vec<&str> = [GROUP_A, GROUP_B, GROUP_C]
         .into_iter()
-        .filter(|id| m.project_removed(id))
+        .filter(|id| m.group_removed(id))
         .collect();
     let granted: Vec<&str> = m
-        .messaging_projects("host-a", "host-b")
+        .messaging_groups("host-a", "host-b")
         .iter()
         .map(|p| p.id.as_str())
         .collect();
@@ -5138,7 +5138,7 @@ fn derived_state(m: &Membership) -> Value {
     let messaging: &[(&str, &str, &[&str])] = if granted.is_empty() { &[] } else { &pair };
     let mut state = expect(
         Value::Object(hosts),
-        &projects,
+        &groups,
         &removed,
         messaging,
         Value::Object(keys),
@@ -5262,28 +5262,24 @@ fn delegated_in_context(run: &mut Run, ctx: &Context, book: &Book, file: &Value)
             assert_eq!(m.may_message("host-a", "host-b"), granted, "{label}");
             assert_eq!(m.may_message("host-b", "host-a"), granted, "{label}");
             assert!(!m.may_message("host-a", "host-a"), "{label}");
-            // A host's projects are the live ones that list it.
+            // A host's groups are the live ones that list it.
             for host in ["host-a", "host-b"] {
-                let want: Vec<&str> = expected["projects"]
+                let want: Vec<&str> = expected["groups"]
                     .as_object()
                     .unwrap()
                     .iter()
                     .filter(|(_, p)| p["hosts"].as_array().unwrap().iter().any(|h| h == host))
                     .map(|(id, _)| id.as_str())
                     .collect();
-                let got: Vec<&str> = m
-                    .host_projects(host)
-                    .iter()
-                    .map(|p| p.id.as_str())
-                    .collect();
-                assert_eq!(got, want, "{label}: projects of {host}");
+                let got: Vec<&str> = m.host_groups(host).iter().map(|p| p.id.as_str()).collect();
+                assert_eq!(got, want, "{label}: groups of {host}");
             }
             // By address, ignoring ASCII case.
-            for (id, p) in expected["projects"].as_object().unwrap() {
+            for (id, p) in expected["groups"].as_object().unwrap() {
                 let address = s(p, "address");
                 for spelling in [address.to_ascii_lowercase(), address.to_ascii_uppercase()] {
                     assert_eq!(
-                        m.project_by_address(&spelling).map(|p| p.id.as_str()),
+                        m.group_by_address(&spelling).map(|p| p.id.as_str()),
                         Some(id.as_str()),
                         "{label}"
                     );
@@ -5293,12 +5289,8 @@ fn delegated_in_context(run: &mut Run, ctx: &Context, book: &Book, file: &Value)
             let seq = m.head().seq;
             let mut prefixes = m.prefixes();
             let as_of = prefixes.as_of(seq).unwrap();
-            let live: Vec<&Project> = as_of.projects().collect();
-            assert_eq!(
-                live,
-                m.projects().collect::<Vec<_>>(),
-                "{label}: as of {seq}"
-            );
+            let live: Vec<&Group> = as_of.groups().collect();
+            assert_eq!(live, m.groups().collect::<Vec<_>>(), "{label}: as of {seq}");
             assert_eq!(as_of.may_message("host-a", "host-b"), granted, "{label}");
             run.pass(format!("{label}: valid on L + {chain:?}, expect matches"));
         }
@@ -5360,15 +5352,13 @@ fn delegated_in_context(run: &mut Run, ctx: &Context, book: &Book, file: &Value)
     let p8 = ["P7_add_host_b", "P8_set"];
     let p9 = ["P7_add_host_b", "P8_set", "P9_replace"];
     assert!(
-        effects(&["P7_add_host_b"], "P8_set").contains(&Effect::ProjectSet {
-            project_id: PROJECT_A.into()
+        effects(&["P7_add_host_b"], "P8_set").contains(&Effect::GroupSet {
+            group_id: GROUP_A.into()
         })
     );
-    assert!(
-        effects(&p9, "P10_remove").contains(&Effect::ProjectRemoved {
-            project_id: PROJECT_A.into()
-        })
-    );
+    assert!(effects(&p9, "P10_remove").contains(&Effect::GroupRemoved {
+        group_id: GROUP_A.into()
+    }));
     assert!(
         effects(&p8, "P9_remove_host_b").contains(&Effect::HostRemoved {
             host_id: "host-b".into()
@@ -5380,11 +5370,11 @@ fn delegated_in_context(run: &mut Run, ctx: &Context, book: &Book, file: &Value)
             retire_previous: true,
         })
     );
-    run.pass("effects: ProjectSet/Removed name the project id, HostRemoved, HostEncKeySet");
+    run.pass("effects: GroupSet/Removed name the group id, HostRemoved, HostEncKeySet");
 
-    // The projects of a list as of each of its entries: a host out of a
-    // project at one entry is in it at the entries before, and back only
-    // from the project_set that lists it again.
+    // The groups of a list as of each of its entries: a host out of a
+    // group at one entry is in it at the entries before, and back only
+    // from the group_set that lists it again.
     let m = ctx.chain(&[
         "P7_add_host_b",
         "P8_set",
@@ -5409,24 +5399,24 @@ fn delegated_in_context(run: &mut Run, ctx: &Context, book: &Book, file: &Value)
         assert_eq!(m.entry_hash_at(seq), Some(ctx.hash(&label)), "{label}");
     }
     assert_eq!(m.entry_hash_at(12), None);
-    run.pass("the projects as of each entry; entry_hash_at names each entry");
+    run.pass("the groups as of each entry; entry_hash_at names each entry");
 
-    // 64 live projects: the count, and the address a removal frees.
+    // 64 live groups: the count, and the address a removal frees.
     let full: Vec<String> = (1..=64).map(filler_label).collect();
     let mut full: Vec<&str> = full.iter().map(String::as_str).collect();
     let m = ctx.chain(&full);
-    assert_eq!(m.projects().count(), 64);
+    assert_eq!(m.groups().count(), 64);
     full.push("F71_remove_at_64");
     let m = ctx.chain(&full);
-    assert_eq!(m.projects().count(), 63);
-    assert!(m.project_removed(&filler_id(1)));
-    assert!(m.project_by_address("f-1").is_none());
+    assert_eq!(m.groups().count(), 63);
+    assert!(m.group_removed(&filler_id(1)));
+    assert!(m.group_by_address("f-1").is_none());
     full.push("F72_set_after_remove");
     let m = ctx.chain(&full);
-    assert_eq!(m.projects().count(), 64);
+    assert_eq!(m.groups().count(), 64);
     assert_eq!(
-        m.project_by_address("f-1").map(|p| p.id.as_str()),
-        Some(PROJECT_B)
+        m.group_by_address("f-1").map(|p| p.id.as_str()),
+        Some(GROUP_B)
     );
     // The list these chains were read on to is the one a read from the
     // genesis gives.
@@ -5438,25 +5428,25 @@ fn delegated_in_context(run: &mut Run, ctx: &Context, book: &Book, file: &Value)
     let from_genesis =
         Membership::verify_chain("acct-test-1", &ctx.genesis, &entries, &ctx.now).unwrap();
     assert_eq!(m, from_genesis.membership);
-    run.pass("64 live projects: a removal frees a place and its address");
+    run.pass("64 live groups: a removal frees a place and its address");
 
-    // A service scope's projects are read as written (their form only).
+    // A service scope's groups are read as written (their form only).
     let Action::SetRoles {
         change: RolesChange::Service { scope, .. },
         ..
-    } = ctx.entry("SV7_projects").action
+    } = ctx.entry("SV7_groups").action
     else {
-        panic!("SV7_projects sets svc-discord's scope")
+        panic!("SV7_groups sets svc-discord's scope")
     };
     assert_eq!(
-        scope.projects.as_deref(),
-        Some(&[PROJECT_A.to_owned(), PROJECT_B.to_owned()][..])
+        scope.groups.as_deref(),
+        Some(&[GROUP_A.to_owned(), GROUP_B.to_owned()][..])
     );
-    let m = ctx.chain(&["SV7_projects"]);
+    let m = ctx.chain(&["SV7_groups"]);
     let svc = &m.member("svc-discord").unwrap().member;
     assert!(matches!(&svc.kind, MemberKind::Service { scope: held, .. } if *held == scope));
-    assert!(m.project(PROJECT_A).is_none());
-    run.pass("SV7_projects: the scope's project ids as signed, none of them live");
+    assert!(m.group(GROUP_A).is_none());
+    run.pass("SV7_groups: the scope's group ids as signed, none of them live");
 
     // A removal voids the keys and a re-add carries none over; "current"
     // means no later remove_host, not "ever added" (`EK9_removed_host`,
@@ -5491,7 +5481,7 @@ fn delegated_in_context(run: &mut Run, ctx: &Context, book: &Book, file: &Value)
     run.pass("remove_host voids keys, a re-add carries none; not_a_host for removed (added) hosts");
 
     // §R9.4 with these actions: an alternative at `seq` is judged against
-    // C[..seq-1], replayed with the projects and keys.
+    // C[..seq-1], replayed with the groups and keys.
     let conflict = |base: &[&str], label: &str| {
         let m = ctx.chain(base);
         let eval = m.evaluate(&[strict(&ctx.vectors[label]["entry"])], &ctx.now);
@@ -5502,7 +5492,7 @@ fn delegated_in_context(run: &mut Run, ctx: &Context, book: &Book, file: &Value)
     };
     let invalid = Conflict::Ignored(EvidenceReason::Invalid);
     // Against P9_replace at seq 9: a removal on another branch is valid at
-    // seq 9 (freeze); a project_set that takes a live address is invalid
+    // seq 9 (freeze); a group_set that takes a live address is invalid
     // there (ignored).
     assert_eq!(conflict(&p9, "P9_remove_host_b"), Conflict::Freeze);
     assert_eq!(conflict(&p9, "P9_address_taken"), invalid);
@@ -5527,7 +5517,7 @@ fn delegated_in_context(run: &mut Run, ctx: &Context, book: &Book, file: &Value)
         "{:?}",
         behind.stop
     );
-    run.pass("conflicts (§R9.4): project and key entries judged against C[..seq-1]; an unknown action behind the head doesn't hold");
+    run.pass("conflicts (§R9.4): group and key entries judged against C[..seq-1]; an unknown action behind the head doesn't hold");
 }
 
 /// Writes the chained vectors' keys into `r9-vectors-keys` (between host-a
@@ -8966,7 +8956,7 @@ fn delegated_wire_vectors(book: &Book) -> Value {
         "name": "r9-vectors-delegated-wire",
         "kind": "vectors",
         "requires": "r9",
-        "note": "Delegated host work's session-v1 shapes (R9.14): host_enc_key_get (exactly v, op and a UUID v4 id), its answer host_enc_key (exactly v, op, id, re, host_id, host_trust_gen, enc_key {alg: x25519, pub: 32 bytes}, enc_sig: 64 bytes), and receipts with provenance (task_id a UUID v4, and sender member:/service:/browser:/host: with a 1-128 byte id, both or neither, on a prompt receipt only; absent, never null) and without; and the r9 welcome's optional verifier (R9.2 \"How a verifier reports itself\", R9.8; Atem's proposal, for Astation's agreement): absent, or exactly version (an integer from 1 to 2^32 - 1) and actions (1-64 names, sorted by bytes, each once, each 1-32 bytes of [a-z0-9_] starting with a letter; a name the reader doesn't know is read, never refused); `verifier` is this release's own (version 3: the fourteen actions of designs/projects.md section 1); and the welcome's optional display_name (designs/atem-identity.md; Atem's proposal, for Astation's agreement): absent, or a string exactly in its canonical form (session/identity-v1's rule: NFC, trimmed, 1-64 scalar values, no Cc, Cf, Zl, Zp or Co character), else the welcome is refused. Each case is valid or refused as a whole; a `raw` case is read as its exact text. The valid answer's enc_key and enc_sig are r9-vectors-membership-log's first host_enc_key pair: enc_sig verifies with host-a's host_key of log L over enc_sig_input_hex. host_enc_key_new (the routine rotation, agreed with Astation on 2026-11-23, #120 comment 7089435308): exactly v, op, a UUID v4 id and a UUID v4 request_id; its answer (host_enc_key_pending) is a host_enc_key with that request's request_id and state \"pending\", both or neither (a get's answer has neither), its key log L's second host-a key (host_enc_key_pending_binding). host_enc_key_new_exchanges: one pending key per generation, so two managers' requests and a retry after a lost answer (the same request_id, a fresh id) get the same key, each answer echoing its own request's id (re) and request_id and answering no other.",
+        "note": "Delegated host work's session-v1 shapes (R9.14): host_enc_key_get (exactly v, op and a UUID v4 id), its answer host_enc_key (exactly v, op, id, re, host_id, host_trust_gen, enc_key {alg: x25519, pub: 32 bytes}, enc_sig: 64 bytes), and receipts with provenance (task_id a UUID v4, and sender member:/service:/browser:/host: with a 1-128 byte id, both or neither, on a prompt receipt only; absent, never null) and without; and the r9 welcome's optional verifier (R9.2 \"How a verifier reports itself\", R9.8; Atem's proposal, for Astation's agreement): absent, or exactly version (an integer from 1 to 2^32 - 1) and actions (1-64 names, sorted by bytes, each once, each 1-32 bytes of [a-z0-9_] starting with a letter; a name the reader doesn't know is read, never refused); `verifier` is this release's own (version 3: the fourteen actions of designs/groups.md section 1); and the welcome's optional display_name (designs/atem-identity.md; Atem's proposal, for Astation's agreement): absent, or a string exactly in its canonical form (session/identity-v1's rule: NFC, trimmed, 1-64 scalar values, no Cc, Cf, Zl, Zp or Co character), else the welcome is refused. Each case is valid or refused as a whole; a `raw` case is read as its exact text. The valid answer's enc_key and enc_sig are r9-vectors-membership-log's first host_enc_key pair: enc_sig verifies with host-a's host_key of log L over enc_sig_input_hex. host_enc_key_new (the routine rotation, agreed with Astation on 2026-11-23, #120 comment 7089435308): exactly v, op, a UUID v4 id and a UUID v4 request_id; its answer (host_enc_key_pending) is a host_enc_key with that request's request_id and state \"pending\", both or neither (a get's answer has neither), its key log L's second host-a key (host_enc_key_pending_binding). host_enc_key_new_exchanges: one pending key per generation, so two managers' requests and a retry after a lost answer (the same request_id, a fresh id) get the same key, each answer echoing its own request's id (re) and request_id and answering no other.",
         "host_enc_key_binding": {
             "account_id": log.account_id(),
             "genesis_hash": genesis.to_hex(),
@@ -9481,7 +9471,7 @@ fn delegated_wire() {
             }
         ));
     }
-    // This build's verifier, pinned (version 3: designs/projects.md
+    // This build's verifier, pinned (version 3: designs/groups.md
     // section 1's fourteen actions).
     let ours = atem_client::membership::VerifierInventory::ours();
     assert_eq!(run.get("verifier"), ours.to_json());
@@ -12439,11 +12429,11 @@ const MAIL_B: [&str; 5] = [
     "M8_enc_a",
     "M9_enc_b",
     "M10_add_host_evil",
-    "M11_project",
+    "M11_group",
 ];
-/// The project of the file's lists: its `messaging` is what lets the three
-/// hosts send each other mail (designs/projects.md section 6).
-const MAIL_PROJECT: &str = "5d2a7c14-9e3b-4f68-a1c0-6b8e4d2f7a93";
+/// The group of the file's lists: its `messaging` is what lets the three
+/// hosts send each other mail (designs/groups.md section 6).
+const MAIL_GROUP: &str = "5d2a7c14-9e3b-4f68-a1c0-6b8e4d2f7a93";
 
 /// A test id: the first 16 bytes of SHA-256(enc(["atem-r9-test-id", label]))
 /// as a UUID of `version`.
@@ -12598,11 +12588,11 @@ impl<'a> MailVectors<'a> {
         host_enc_key(host.0, host.1, &key, &sig, retire_previous, MAIL_ENTRY_T0).unwrap()
     }
 
-    /// A `project_set` of the file's project with `hosts`.
-    fn project(&self, hosts: &[&str], messaging: bool) -> Action {
-        atem_client::membership::project_set(
-            Project {
-                id: MAIL_PROJECT.into(),
+    /// A `group_set` of the file's group with `hosts`.
+    fn group(&self, hosts: &[&str], messaging: bool) -> Action {
+        atem_client::membership::group_set(
+            Group {
+                id: MAIL_GROUP.into(),
                 name: "Mail".into(),
                 address: "mail".into(),
                 hosts: hosts.iter().map(|host| (*host).to_owned()).collect(),
@@ -12635,7 +12625,7 @@ impl<'a> MailVectors<'a> {
 
     /// The body before the seal: `sender` to `recipient`, sealed to its key
     /// `enc_name`, the id of `id_label`, signed at the head of L + `head`; an
-    /// envelope's, of a task of the file's project (a result's names no
+    /// envelope's, of a task of the file's group (a result's names no
     /// item: [`Self::seal`] and [`Self::seal_raw`] take it out).
     fn fields(
         &self,
@@ -12657,7 +12647,7 @@ impl<'a> MailVectors<'a> {
             signed_at_head: self.list(head).head(),
             item: Some(MailItem {
                 kind: Kind::Task,
-                project_id: MAIL_PROJECT.into(),
+                group_id: MAIL_GROUP.into(),
             }),
         }
     }
@@ -12922,7 +12912,7 @@ fn mail_pending(host: MailHost) -> Value {
     serde_json::json!({"verdict": "pending", "host_id": host.0, "host_trust_gen": host.1})
 }
 
-/// A request of an item for any agent of the project on the recipient host.
+/// A request of an item for any agent of the group on the recipient host.
 fn mail_request() -> ItemRequest {
     ItemRequest {
         target: SealedTarget::default(),
@@ -12993,7 +12983,7 @@ fn host_envelope_vectors(book: &Book) -> Value {
         |more: &[&'static str]| -> Vec<&'static str> { b.iter().chain(more).copied().collect() };
 
     // The device list: log L, host-b, both hosts' encryption keys, a third
-    // host and the project that holds the three with messaging on (B, head
+    // host and the group that holds the three with messaging on (B, head
     // 11), then one change at a time on B.
     let add_b = g.add_host(MAIL_B1);
     g.entry(
@@ -13023,11 +13013,11 @@ fn host_envelope_vectors(book: &Book) -> Value {
         "add_host host-evil (the test key host-evil, a third host of the account, with no encryption key)",
         add_evil,
     );
-    let everyone = g.project(&["host-a", "host-b", "host-evil"], true);
+    let everyone = g.group(&["host-a", "host-b", "host-evil"], true);
     g.entry(
-        "M11_project",
+        "M11_group",
         &b[..4],
-        "project_set: the project Mail with host-a, host-b and host-evil, messaging on: list B, head 11",
+        "group_set: the group Mail with host-a, host-b and host-evil, messaging on: list B, head 11",
         everyone,
     );
     let reverify_a = g.add_host(MAIL_A2);
@@ -13037,32 +13027,32 @@ fn host_envelope_vectors(book: &Book) -> Value {
         "host-a re-verified on B: add_host at generation 2 (its key host-a-gen-2)",
         reverify_a,
     );
-    let without_a = g.project(&["host-b", "host-evil"], true);
+    let without_a = g.group(&["host-b", "host-evil"], true);
     g.entry(
         "M12_leave_a",
         &b,
-        "project_set: Mail without host-a",
+        "group_set: Mail without host-a",
         without_a,
     );
-    let everyone = g.project(&["host-a", "host-b", "host-evil"], true);
+    let everyone = g.group(&["host-a", "host-b", "host-evil"], true);
     g.entry(
         "M13_rejoin_a",
         &on_b(&["M12_leave_a"]),
-        "project_set: Mail with host-a again",
+        "group_set: Mail with host-a again",
         everyone,
     );
-    let messaging_off = g.project(&["host-a", "host-b", "host-evil"], false);
+    let messaging_off = g.group(&["host-a", "host-b", "host-evil"], false);
     g.entry(
         "M12_messaging_off",
         &b,
-        "project_set: Mail with messaging off",
+        "group_set: Mail with messaging off",
         messaging_off,
     );
     g.entry(
-        "M12_remove_project",
+        "M12_remove_group",
         &b,
-        "project_remove: Mail removed",
-        atem_client::membership::project_remove(MAIL_PROJECT, MAIL_ENTRY_T0).unwrap(),
+        "group_remove: Mail removed",
+        atem_client::membership::group_remove(MAIL_GROUP, MAIL_ENTRY_T0).unwrap(),
     );
     g.entry(
         "M12_remove_a",
@@ -13093,11 +13083,11 @@ fn host_envelope_vectors(book: &Book) -> Value {
         "host-b re-verified on B: add_host at generation 2 (its key host-b-gen-2)",
         reverify_b,
     );
-    let without_b = g.project(&["host-a", "host-evil"], true);
+    let without_b = g.group(&["host-a", "host-evil"], true);
     g.entry(
         "M12_leave_b",
         &b,
-        "project_set: Mail without host-b",
+        "group_set: Mail without host-b",
         without_b,
     );
     g.entry(
@@ -13124,7 +13114,7 @@ fn host_envelope_vectors(book: &Book) -> Value {
     let f = ab(&g, "request");
     g.seal(
         "request",
-        "a request: a task of host-a's for any agent of the project on host-b",
+        "a request: a task of host-a's for any agent of the group on host-b",
         f,
         MailPlain::Envelope(EnvelopePlain::Request(mail_request())),
         "host-b-enc-1",
@@ -13163,7 +13153,7 @@ fn host_envelope_vectors(book: &Book) -> Value {
     let f = ab(&g, "cancel");
     g.seal(
         "cancel",
-        "a cancel of the request's task: a fresh id of its own, the task's kind and project",
+        "a cancel of the request's task: a fresh id of its own, the task's kind and group",
         f,
         MailPlain::Envelope(cancel(&task)),
         "host-b-enc-1",
@@ -13202,11 +13192,11 @@ fn host_envelope_vectors(book: &Book) -> Value {
         text.as_bytes(),
         "host-b-enc-1",
     );
-    let mut f = ab(&g, "another_project");
-    f.item.as_mut().unwrap().project_id = mail_id("another project");
+    let mut f = ab(&g, "another_group");
+    f.item.as_mut().unwrap().group_id = mail_id("another group");
     g.seal(
-        "another_project",
-        "a request naming a project the list hasn't: that another project holds both hosts isn't enough",
+        "another_group",
+        "a request naming a group the list hasn't: that another group holds both hosts isn't enough",
         f,
         MailPlain::Envelope(EnvelopePlain::Request(mail_request())),
         "host-b-enc-1",
@@ -13309,7 +13299,7 @@ fn host_envelope_vectors(book: &Book) -> Value {
     let text = jcs(&request).unwrap();
     g.seal_raw(
         "target_with_a_host",
-        "a request whose target names a host: the body's recipient and project say those; no builder seals it",
+        "a request whose target names a host: the body's recipient and group say those; no builder seals it",
         MailKind::Envelope,
         f,
         text.as_bytes(),
@@ -13829,7 +13819,7 @@ fn host_envelope_vectors(book: &Book) -> Value {
         "request",
         &on_b(&["M12_leave_a", "M13_rejoin_a"]),
         mail_open("host-a"),
-        "signed at seq 11, before host-a left the project and came back: the receiver judges messaging at its own head, where the project holds both hosts",
+        "signed at seq 11, before host-a left the group and came back: the receiver judges messaging at its own head, where the group holds both hosts",
     );
     let e = g.refused("evil_at_head_9", "generation_ahead");
     at(
@@ -13851,46 +13841,46 @@ fn host_envelope_vectors(book: &Book) -> Value {
     );
     for (label, entry, reason, note) in [
         (
-            "sender_left_the_project",
+            "sender_left_the_group",
             "M12_leave_a",
-            "sender_left_the_project",
-            "the request that opened at B, once host-a is out of the project",
+            "sender_left_the_group",
+            "the request that opened at B, once host-a is out of the group",
         ),
         (
-            "receiver_left_the_project",
+            "receiver_left_the_group",
             "M12_leave_b",
-            "sender_left_the_project",
-            "the same, once host-b itself is out of the project: it doesn't hold both hosts",
+            "sender_left_the_group",
+            "the same, once host-b itself is out of the group: it doesn't hold both hosts",
         ),
         (
             "messaging_off",
             "M12_messaging_off",
             "messaging_off",
-            "the same, once the project's messaging is off",
+            "the same, once the group's messaging is off",
         ),
         (
-            "project_removed",
-            "M12_remove_project",
+            "group_removed",
+            "M12_remove_group",
             "messaging_off",
-            "the same, once the project is removed",
+            "the same, once the group is removed",
         ),
     ] {
         let e = g.refused_authenticated("request", reason);
         at(&mut g, label, "request", &on_b(&[entry]), e, note);
     }
-    let e = g.refused_authenticated("another_project", "messaging_off");
+    let e = g.refused_authenticated("another_group", "messaging_off");
     at(
         &mut g,
-        "another_project",
-        "another_project",
+        "another_group",
+        "another_group",
         &b,
         e,
-        "the project the envelope names isn't one of the list's, though Mail holds both hosts",
+        "the group the envelope names isn't one of the list's, though Mail holds both hosts",
     );
     let e = g.refused_authenticated("request", "expired");
     g.check(
         "messaging_off_times_first",
-        "the request at its expires_at, once the project's messaging is off: the times come before the project",
+        "the request at its expires_at, once the group's messaging is off: the times come before the group",
         "request",
         &on_b(&["M12_messaging_off"]),
         to_b,
@@ -13929,11 +13919,11 @@ fn host_envelope_vectors(book: &Book) -> Value {
     );
     at(
         &mut g,
-        "project_left_head_ahead_pending",
+        "group_left_head_ahead_pending",
         "removed_head_ahead",
         &on_b(&["M12_leave_a"]),
         mail_pending(MAIL_A1),
-        "an envelope of a host out of the project, signed beyond the receiver's head, waits: an entry it lacks may put the host back",
+        "an envelope of a host out of the group, signed beyond the receiver's head, waits: an entry it lacks may put the host back",
     );
     at(
         &mut g,
@@ -13941,7 +13931,7 @@ fn host_envelope_vectors(book: &Book) -> Value {
         "removed_head_ahead",
         &on_b(&["M12_leave_a", "M13_rejoin_a"]),
         mail_open("host-a"),
-        "the same object once the list has the project_set it was signed after",
+        "the same object once the list has the group_set it was signed after",
     );
     at(
         &mut g,
@@ -14341,10 +14331,10 @@ fn host_envelope_vectors(book: &Book) -> Value {
     );
     for (label, chain, detail, note) in [
         (
-            "result_no_messaging_project",
+            "result_no_messaging_group",
             on_b(&["M12_leave_b"]),
-            "result not delivered: no project with messaging holds both hosts",
-            "host-b out of the project: verified with its key, kept as data",
+            "result not delivered: no group with messaging holds both hosts",
+            "host-b out of the group: verified with its key, kept as data",
         ),
         (
             "result_sender_removed",
@@ -14412,7 +14402,7 @@ fn host_envelope_vectors(book: &Book) -> Value {
         "name": "r9-vectors-host-envelope",
         "kind": "vectors",
         "requires": "r9",
-        "note": "Envelopes and results between hosts (delegated host-work II.4.2, II.4.4; host-work-v1 §11.5). Each object is {body, sig, enc, ct}: the body signed by the sender's host_key (Ed25519) over enc([\"atem-envelope-v1\" or \"atem-result-v1\", jcs(body)]); the plaintext sealed with RFC 9180 base mode, DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20-Poly1305, empty AAD, to the recipient's host encryption key, info = enc([\"atem-envelope-seal-v1\" or \"atem-result-seal-v1\", account_id, genesis_hash (32 bytes), sender.host_id, u64(sender.host_trust_gen), recipient.host_id, u64(recipient.host_trust_gen), enc_kid, id, u64(created_at), u64(expires_at)]); sealed_hash = SHA-256(enc([enc, ct])). The sender's ephemeral is DeriveKeyPair(ikmE), ikmE = SHA-256(enc([\"atem-r9-test-ikm\", ikm_label])). Device lists: log L of r9-vectors-membership-log followed by `chain`, labels of `entries` (signed by dev-mac); the objects are signed at B = L + M7..M11 (head 11; M11 is the project that holds the three hosts with messaging on) unless their signed_at_head says otherwise. An envelope's project_id must name a live project with messaging that holds both hosts at the receiver's own head, and a result's hosts share one (designs/projects.md section 6): else an envelope is refused authenticated, messaging_off (no such project, or its messaging is off) or sender_left_the_project (it doesn't hold both hosts), and a result kept as data. Objects: `signed_with` names the r9-vectors-keys host key whose signature `sig` is; `built` objects are what seal_envelope / seal_result make from the body's fields, `sealed.plaintext` and ikmE; `sealed` gives the seal's inputs and outputs (`plaintext`, or `plaintext_bytes` and `plaintext_sha256` over 4 KiB); `sealed_from` names the object whose sealed part it carries, `edited_from` the object it is after a change made after signing. Checks: `call` (open_envelope, or accept_result with `outbox`, the sending host's row) on L + `chain`, by `receiver` (its host_id, current host_trust_gen, the keys it accepts and every key it made at that generation, `generated`; r9-vectors-keys names), at `now`; `expect` is the verdict: open or accepted (with `sender`; the plaintext is the object's), not_delivered (with `sender` and the return grant's detail as `reason`), pending (the claimed host_id and host_trust_gen), refused (before the copy is shown to be the sender's, signed and intact (step 4): `reason` and `evidence` = SHA-256(enc([jcs(body), sig, enc, ct])), enc and ct empty when absent; it claims no id) or refused_authenticated (after it: the object's id, `reason` and `sender`, the {host_id, host_trust_gen} whose key verified it; it claims the id for that sender, (sender.host_id, id)). A key in neither `keys` nor `generated` is refused enc_key_not_accepted even beyond the receiver's head, after the checks that settle at any head, the times and a known generation's signature; one in `generated` only waits there. An envelope's body also names its item's kind (task or message) and project_id; its plaintext is {kind: request, target: {repo?, session?}, workflow_id, from_session?, text, context, reply_to?} or {kind: cancel, id} (designs/messages-and-tasks.md §4.1), at most 245,760 bytes: a request's body id is the item's, a cancel's its own. A result's plaintext is the item's receipt, {kind: receipt, id, status, reason?, at, n, answer?} (designs/messages-and-tasks.md §7; items-v1.json holds the receipt's own vectors): `outbox.item_id` names the item it must be for.",
+        "note": "Envelopes and results between hosts (delegated host-work II.4.2, II.4.4; host-work-v1 §11.5). Each object is {body, sig, enc, ct}: the body signed by the sender's host_key (Ed25519) over enc([\"atem-envelope-v1\" or \"atem-result-v1\", jcs(body)]); the plaintext sealed with RFC 9180 base mode, DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20-Poly1305, empty AAD, to the recipient's host encryption key, info = enc([\"atem-envelope-seal-v1\" or \"atem-result-seal-v1\", account_id, genesis_hash (32 bytes), sender.host_id, u64(sender.host_trust_gen), recipient.host_id, u64(recipient.host_trust_gen), enc_kid, id, u64(created_at), u64(expires_at)]); sealed_hash = SHA-256(enc([enc, ct])). The sender's ephemeral is DeriveKeyPair(ikmE), ikmE = SHA-256(enc([\"atem-r9-test-ikm\", ikm_label])). Device lists: log L of r9-vectors-membership-log followed by `chain`, labels of `entries` (signed by dev-mac); the objects are signed at B = L + M7..M11 (head 11; M11 is the group that holds the three hosts with messaging on) unless their signed_at_head says otherwise. An envelope's group_id must name a live group with messaging that holds both hosts at the receiver's own head, and a result's hosts share one (designs/groups.md section 6): else an envelope is refused authenticated, messaging_off (no such group, or its messaging is off) or sender_left_the_group (it doesn't hold both hosts), and a result kept as data. Objects: `signed_with` names the r9-vectors-keys host key whose signature `sig` is; `built` objects are what seal_envelope / seal_result make from the body's fields, `sealed.plaintext` and ikmE; `sealed` gives the seal's inputs and outputs (`plaintext`, or `plaintext_bytes` and `plaintext_sha256` over 4 KiB); `sealed_from` names the object whose sealed part it carries, `edited_from` the object it is after a change made after signing. Checks: `call` (open_envelope, or accept_result with `outbox`, the sending host's row) on L + `chain`, by `receiver` (its host_id, current host_trust_gen, the keys it accepts and every key it made at that generation, `generated`; r9-vectors-keys names), at `now`; `expect` is the verdict: open or accepted (with `sender`; the plaintext is the object's), not_delivered (with `sender` and the return grant's detail as `reason`), pending (the claimed host_id and host_trust_gen), refused (before the copy is shown to be the sender's, signed and intact (step 4): `reason` and `evidence` = SHA-256(enc([jcs(body), sig, enc, ct])), enc and ct empty when absent; it claims no id) or refused_authenticated (after it: the object's id, `reason` and `sender`, the {host_id, host_trust_gen} whose key verified it; it claims the id for that sender, (sender.host_id, id)). A key in neither `keys` nor `generated` is refused enc_key_not_accepted even beyond the receiver's head, after the checks that settle at any head, the times and a known generation's signature; one in `generated` only waits there. An envelope's body also names its item's kind (task or message) and group_id; its plaintext is {kind: request, target: {repo?, session?}, workflow_id, from_session?, text, context, reply_to?} or {kind: cancel, id} (designs/messages-and-tasks.md §4.1), at most 245,760 bytes: a request's body id is the item's, a cancel's its own. A result's plaintext is the item's receipt, {kind: receipt, id, status, reason?, at, n, answer?} (designs/messages-and-tasks.md §7; items-v1.json holds the receipt's own vectors): `outbox.item_id` names the item it must be for.",
         "account_id": "acct-test-1",
         "genesis_hash": g.genesis.to_hex(),
         "now": MAIL_NOW,

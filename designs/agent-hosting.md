@@ -144,8 +144,8 @@ problem when it first appears (`atem runtime: runtime.toml: …`).
 | `model` | Optional default model, passed as `--model` (Claude) or `-m` (Codex) after `args`; in `models` when both are set |
 | `models` | Optional models a launch may pick and a session may switch to (1–32); absent with `model` set: `[model]`. With `model` or `models`, `args` may not choose a model |
 
-A profile names no directory and no project: a launch names its workspace,
-and the session's project key is the workspace directory's (its normalized
+A profile names no directory and no repo: a launch names its workspace,
+and the session's repo key is the workspace directory's (its normalized
 Git `origin`, else `local:<the checkout's folder>`, else `local:<its
 name>`), read from the directory at each use.
 
@@ -166,7 +166,7 @@ created non-Git directory never does, and `workspace_delete` removes
 either); a `host_launch` that would make more than `max` is `busy`; a
 launch whose workspace would go where less than `min_free_gb` is free
 fails with that reason. `[[repos]]` (at most 64) bounds what Atem may
-clone: `repo` is the project key of its `origin`, `url` how to clone it
+clone: `repo` is the repo key of its `origin`, `url` how to clone it
 (never sent to a client), `refs` its branch and tag patterns (1 to 64, each
 once; `main` exact, `release/*` any name under it, `*` every name; default
 `["*"]`), and `agent_config` whether a clone's own agent configuration
@@ -197,9 +197,9 @@ lists `host.interrupt_rollback`, `host.native_mail`, `host.task_hints` and
 `host.senders`.
 
 Other Atem hosts of the account send this host tasks under one
-rule, the device list's ([projects.md](projects.md) §6): both are current
-hosts, and a live project whose `messaging` is `true` lists both (a
-manager's entry, projects.md §2).
+rule, the device list's ([groups.md](groups.md) §6): both are current
+hosts, and a live group whose `messaging` is `true` lists both (a
+manager's entry, groups.md §2).
 Host senders' work travels through each receiving host's mailbox on the Station, sealed end to end.
 A `runtime/host-work.sqlite` that can't be opened (damaged, not private,
 held locked) holds host work until it opens: services are refused (`busy`,
@@ -352,9 +352,9 @@ use any profile.
   its scope covers ([messages-and-tasks.md](messages-and-tasks.md) §2).
 - `launch` and `notify` are control ops: a service holding one has `control`.
   `message` is not and grants no agent input.
-- A service restricted to `projects` (project ids, [projects.md](projects.md)
-  §7) launches only a session that belongs to a listed project (§4), and
-  lists, browses and deletes only workspaces and repos a listed project
+- A service restricted to `groups` (group ids, [groups.md](groups.md)
+  §7) launches only a session that belongs to a listed group (§4), and
+  lists, browses and deletes only workspaces and repos a listed group
   holds. One restricted to `sessions` can't launch at all.
 - Before a launch the runtime checks again: membership not held, frozen or
   faulted, journal healthy, channel not expired, the caller's key unchanged,
@@ -449,19 +449,19 @@ use any profile.
    [agent-auth.md](agent-auth.md) §3).
 2. The runtime checks the workspace on disk (protocol host-work-v1 §3,
    "Workspaces": a fixed detail for each refusal, naming no path) and reads
-   its project off its pass: a directory not read in the last minute answers
-   `busy`, "reading the workspace's project", first, and the client asks
-   again. It judges the project the session would belong to
-   ([projects.md](projects.md) §4): with several matches the launch names
-   one (`project_id`), and a scoped caller's `projects` must list it. It records
+   its repo key off its pass: a directory not read in the last minute answers
+   `busy`, "reading the workspace's repo", first, and the client asks
+   again. It judges the group the session would belong to
+   ([groups.md](groups.md) §4): with several matches the launch names
+   one (`group_id`), and a scoped caller's `groups` must list it. It records
    the directory as a workspace the first time, reserves the request id, a
    new session id and a process generation in its database, then replies
    `starting`.
 3. It prepares the launch: the workspace's directory still there (the same
-   identity) and of the same project, environment built. It checks
+   identity) and of the same repo, environment built. It checks
    authorization and the workspace again just before spawning the worker and
    before telling it to start the agent (the same directory at the same
-   place, of the same project, with the same decision on a clone's own
+   place, of the same repo, with the same decision on a clone's own
    agent configuration; the worker refuses another directory).
 4. The worker runs the CLI in a PTY (24×100 until a frontend resizes it) with
    the profile's arguments, Claude's chat and approval hooks, and Codex's hooks
@@ -481,7 +481,7 @@ ready`).
 
 The live-session limit (16) is checked when the request arrives (`busy`) and
 again at spawn. A failed preparation (the workspace's directory gone or
-changed, its project changed, a bad env file), a runtime that is restarting,
+changed, its repo changed, a bad env file), a runtime that is restarting,
 or a full session table at spawn gives `failed`. Any failure after preparation, including a refusal at the spawn
 boundary, is `outcome_unknown`. Nothing is retried. Retrying with the same
 request id returns the recorded status; the same id with other content or from
@@ -535,9 +535,9 @@ read), or an address, whose one agent the host finds when the task is looked
 at ([protocol/atem-host-work-v1.md](protocol/atem-host-work-v1.md) §4
 "Enqueue"). A session
 outside every root, or in a root itself, has no workspace; one whose
-workspace's project couldn't be read (a native's launch there; host-work-v1
-§3, "Workspaces") belongs to no project, so no address leads to it and it
-is in no `projects` scope. The runtime renders the prompt with the task and workflow ids and each
+workspace's repo couldn't be read (a native's launch there; host-work-v1
+§3, "Workspaces") belongs to no group, so no address leads to it and it
+is in no `groups` scope. The runtime renders the prompt with the task and workflow ids and each
 context snapshot (version and digest), and adds verified screenshot paths.
 
 **Scheduling.** The runtime looks at the tasks every 100 ms; no model call or
@@ -788,7 +788,7 @@ Host senders run the same way:
 admission against the fake Station's mailbox (the sending host played by the
 test), `tests/host_senders_binary.rs` two real hosts end to end (sends,
 replies delivered as data, cancel, lost
-answers, a kill, a project whose messaging stops, the limits). The delegated design's
+answers, a kill, a group whose messaging stops, the limits). The delegated design's
 VII.B, "Covered by Atem's tests (fake Station)", maps them onto its joint
 tests. In every build `tests/host_features_binary.rs` covers what a paired
 host runs from its start and across a restart, and
@@ -878,21 +878,21 @@ host-work-v1 §11.5). Each host is set up as above, plus:
    verification ceremony and kept with the pin; at its start a pinned host
    that holds none for its trust generation makes one.
 2. **`runtime.toml`.** It says nothing of other hosts: which hosts may send
-   this one work is the device list's (item 3; [projects.md](projects.md)
+   this one work is the device list's (item 3; [groups.md](groups.md)
    §6).
 3. **The device list** (Astation signs these; Atem signs none):
    - each host's `host_enc_key` entry: signed in the verification ceremony
      right after its `add_host` (host-work-v1 §11.5; Astation #310), which
-     waits for no device check ([projects.md](projects.md) §9), or a native manager reads the key with
+     waits for no device check ([groups.md](groups.md) §9), or a native manager reads the key with
      `host_enc_key_get` over its channel (the ceremony's key, with the same
      `enc_sig`) and signs the entry with a fresh confirmation, as on the
      physical Truck → Genie → Truck run (#120 comment 7433924199);
-   - a `project_set` listing both hosts with `messaging: true`
-     ([projects.md](projects.md) §2), signed once every verifier of the
+   - a `group_set` listing both hosts with `messaging: true`
+     ([groups.md](groups.md) §2), signed once every verifier of the
      account confirmed that it knows the action (the device check, §9).
 
    A sending host sends only to a host its own list gives a current key, under
-   a live project with `messaging` on that holds both, and only while its list
+   a live group with `messaging` on that holds both, and only while its list
    shows it a current host at its trust generation.
 4. **The Station.** Both hosts use the same one. It adds `mailbox` to the
    `heads` of a connection whose host announced `host.senders`

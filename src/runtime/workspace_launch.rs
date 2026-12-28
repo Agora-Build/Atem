@@ -2,16 +2,16 @@
 //! launch resolved it, what its directory's content says, and the
 //! directory a local launch belongs to.
 //!
-//! - [`DirFacts`]: a directory's project key (Git, bounded; none when it
+//! - [`DirFacts`]: a directory's repo key (Git, bounded; none when it
 //!   couldn't be read, never a guess: ruling R10) and Atem's clones on its
 //!   way down from `/`, read off the async pass ([`DirFactsCache`]: one
-//!   job per directory, the answer kept 60 s, 10 s without a project,
+//!   job per directory, the answer kept 60 s, 10 s without a repo,
 //!   keyed by the directory's identity); [`GitWork`], what a list shows of a
 //!   checkout's work; [`JobBudget`], the deadline and the bound every
 //!   background read of the workspaces shares;
 //! - [`ResolvedWorkspace`]: a launch's workspace as resolved from those
 //!   facts, checked again at the spawn boundary from fresh content
-//!   ([`ResolvedWorkspace::still`]: the same directory, project and agent
+//!   ([`ResolvedWorkspace::still`]: the same directory, repo and agent
 //!   configuration decision);
 //! - [`local_launch`]: the workspace a local launch's directory is in, and
 //!   whether a clone's own agent configuration loads there (blocking, off
@@ -22,8 +22,8 @@
 use super::host_work::Config;
 use super::workspaces::git::{Groups, Slots};
 use super::workspaces::{
-    DirId, KeyRead, PROJECT_KEY_TIMEOUT, Resolved, Roots, bare_name, created_clones_on,
-    git_on_the_way, project_key, project_key_in,
+    DirId, KeyRead, REPO_KEY_TIMEOUT, Resolved, Roots, bare_name, created_clones_on,
+    git_on_the_way, repo_key, repo_key_in,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -31,25 +31,25 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// What a directory's content says, read off the async pass
-/// ([`DirFacts::read`]): its project key (none when it couldn't be read,
+/// ([`DirFacts::read`]): its repo key (none when it couldn't be read,
 /// ruling R10: never guessed), and each of Atem's clones from `/` down to
 /// it (the bare clone's `<slug>-<8 hex>.git`; none for a `.git` file
 /// another user owns, whose repo can't be told). A list reads its
 /// workspaces' Git work on its own ([`GitWork`], `workspace_requests.rs`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DirFacts {
-    pub project: Option<String>,
+    pub repo: Option<String>,
     clones: Vec<Option<String>>,
 }
 
 impl DirFacts {
-    /// `at`'s, read now: its project key ([`project_key`]: Git, bounded;
+    /// `at`'s, read now: its repo key ([`repo_key`]: Git, bounded;
     /// none for [`KeyRead::Unknown`]) and the clones on its way down
     /// ([`created_clones_on`](super::workspaces::created_clones_on), Atem's
     /// in `repos_dir`). Blocking (Git and the disk).
     pub fn read(at: &Resolved, repos_dir: &Path) -> DirFacts {
         DirFacts {
-            project: project_key(at).into_key(),
+            repo: repo_key(at).into_key(),
             clones: clones_of(at, repos_dir),
         }
     }
@@ -63,9 +63,9 @@ impl DirFacts {
 
     /// Facts given as they are (tests).
     #[cfg(test)]
-    pub fn of(project: &str, clones: &[Option<&str>]) -> DirFacts {
+    pub fn of(repo: &str, clones: &[Option<&str>]) -> DirFacts {
         DirFacts {
-            project: Some(project.into()),
+            repo: Some(repo.into()),
             clones: clones.iter().map(|c| c.map(str::to_string)).collect(),
         }
     }
@@ -482,16 +482,16 @@ pub fn codex_refused(provider: &str, no_repo_config: bool) -> bool {
 
 /// How long a directory's facts are taken as read (ruling R7).
 pub const FACTS_TTL: Duration = Duration::from_secs(60);
-/// How long facts whose project couldn't be read are kept (ruling R10):
+/// How long facts whose repo couldn't be read are kept (ruling R10):
 /// a launch they hold back (a scoped caller's, `busy`) reads them again
 /// soon.
 pub const UNREAD_FACTS_TTL: Duration = Duration::from_secs(10);
 
 impl DirFacts {
     /// How long these are taken as read: [`FACTS_TTL`], or
-    /// [`UNREAD_FACTS_TTL`] when the project couldn't be read.
+    /// [`UNREAD_FACTS_TTL`] when the repo couldn't be read.
     fn ttl(&self) -> Duration {
-        match self.project {
+        match self.repo {
             Some(_) => FACTS_TTL,
             None => UNREAD_FACTS_TTL,
         }
@@ -687,12 +687,12 @@ impl<T> Job<T> {
 /// under the directory's identity ([`DirId`], its birth time included),
 /// and dropped when the directory at its path is another by the time the
 /// read ends. The pass collects finished jobs ([`DirFactsCache::pass`]) and
-/// the projects read since, for the records ([`DirFactsCache::take_read`]).
+/// the repos read since, for the records ([`DirFactsCache::take_read`]).
 pub struct DirFactsCache {
     read: HashMap<DirId, (Instant, DirFacts)>,
     jobs: HashMap<DirId, Job<Option<DirFacts>>>,
     budget: JobBudget,
-    /// The projects read since the bridge last took them (at most
+    /// The repos read since the bridge last took them (at most
     /// [`MAX_FACTS`], the oldest dropped; none that couldn't be read).
     fresh: Vec<(DirId, String)>,
     /// Tests: a miss is read at once, on the caller's thread (the bridge's
@@ -771,19 +771,19 @@ impl DirFactsCache {
         }
     }
 
-    /// The projects read since the last call, by directory: what the
-    /// records of those directories take (`WorkspaceStore::set_project`).
+    /// The repos read since the last call, by directory: what the
+    /// records of those directories take (`WorkspaceStore::set_repo_key`).
     pub fn take_read(&mut self) -> Vec<(DirId, String)> {
         std::mem::take(&mut self.fresh)
     }
 
     /// `facts`, just read for `id`, kept.
     fn keep(&mut self, id: DirId, facts: DirFacts) {
-        if let Some(project) = &facts.project {
+        if let Some(repo) = &facts.repo {
             if self.fresh.len() >= MAX_FACTS {
                 self.fresh.remove(0);
             }
-            self.fresh.push((id, project.clone()));
+            self.fresh.push((id, repo.clone()));
         }
         self.read.insert(id, (Instant::now(), facts));
     }
@@ -815,9 +815,9 @@ impl DirFactsCache {
 
 /// A launch's workspace, resolved (designs/agent-workspaces.md §5): its
 /// record's id, the directory it runs in (as `{root, path}` names it, and
-/// its identity on disk), the directory's project key (read from it, never
+/// its identity on disk), the directory's repo key (read from it, never
 /// from a record; none when it couldn't be read, ruling R10: only a launch
-/// outside every `projects` scope goes ahead so, and its session is in
+/// outside every `groups` scope goes ahead so, and its session is in
 /// none) and whether the repo's own agent configuration stays out
 /// (decided by the directory's content: an Atem-made clone of a repo
 /// without `agent_config`). Checked again at the spawn boundary
@@ -826,7 +826,7 @@ impl DirFactsCache {
 pub struct ResolvedWorkspace {
     pub id: String,
     pub dir: PathBuf,
-    pub project: Option<String>,
+    pub repo: Option<String>,
     pub no_repo_config: bool,
     /// The root as configured.
     pub root: String,
@@ -841,7 +841,7 @@ pub struct ResolvedWorkspace {
 
 impl ResolvedWorkspace {
     /// `at` (a directory under the roots), its record `id`, what its
-    /// content says (`facts`: its project, and whether the repo's agent
+    /// content says (`facts`: its repo, and whether the repo's agent
     /// configuration stays out under `config`), Atem's clones in
     /// `repos_dir`. Reads nothing.
     pub fn of(
@@ -854,7 +854,7 @@ impl ResolvedWorkspace {
         Self {
             id,
             dir: at.dir().to_path_buf(),
-            project: facts.project.clone(),
+            repo: facts.repo.clone(),
             no_repo_config: facts.repo_config_off(config),
             root: at.root().to_string(),
             path: at.path().to_string(),
@@ -867,7 +867,7 @@ impl ResolvedWorkspace {
     /// the spawn boundary), from the directory's content now (never the
     /// facts' cache): its `{root, path}` under the folders in use now,
     /// the same directory (by identity) at the same place, of the same
-    /// project ([`ResolvedWorkspace::same_project`]), and the same decision
+    /// repo ([`ResolvedWorkspace::same_repo`]), and the same decision
     /// on the repo's agent configuration (`config`'s repos as re-read,
     /// every clone on the way down: ruling R6). Blocking (the disk and
     /// Git).
@@ -876,26 +876,26 @@ impl ResolvedWorkspace {
         roots.recorded(&self.root, &self.path).is_ok_and(|at| {
             at.dir() == self.dir
                 && at.id().same(&self.dir_id)
-                && self.same_project(&project_key(&at))
+                && self.same_repo(&repo_key(&at))
                 && repo_config_off(config, &at, &self.repos_dir) == self.no_repo_config
         })
     }
 
-    /// Whether its project, read again (`now`), is still the one resolved
+    /// Whether its repo, read again (`now`), is still the one resolved
     /// (ruling R10): the same key, never one that couldn't be read. A
     /// launch resolved with none (a native's, where it couldn't be read:
-    /// its session is in no `projects` scope) takes whatever reads now,
+    /// its session is in no `groups` scope) takes whatever reads now,
     /// its session still in none.
-    fn same_project(&self, now: &KeyRead) -> bool {
-        match &self.project {
-            Some(project) => now.key() == Some(project.as_str()),
+    fn same_repo(&self, now: &KeyRead) -> bool {
+        match &self.repo {
+            Some(repo) => now.key() == Some(repo.as_str()),
             None => true,
         }
     }
 
     /// Before a launch is prepared (its spawn boundary checks
     /// [`Self::still`] again, against `runtime.toml` as re-read then): its
-    /// directory is still there, the same one, of the same project. An
+    /// directory is still there, the same one, of the same repo. An
     /// error means nothing started, so the launch fails (never
     /// `outcome_unknown`), as a missing approved directory did before
     /// workspaces. Blocking (the disk and Git).
@@ -906,13 +906,13 @@ impl ResolvedWorkspace {
         if !meta.is_dir() || !DirId::of(&meta).same(&self.dir_id) {
             anyhow::bail!("the launch's workspace changed");
         }
-        let now = project_key_in(&self.dir, &self.path, PROJECT_KEY_TIMEOUT, None, None);
-        if !self.same_project(&now) {
+        let now = repo_key_in(&self.dir, &self.path, REPO_KEY_TIMEOUT, None, None);
+        if !self.same_repo(&now) {
             match now {
                 KeyRead::Unknown => {
-                    anyhow::bail!("the launch's workspace's Git project couldn't be read")
+                    anyhow::bail!("the launch's workspace's Git repo couldn't be read")
                 }
-                _ => anyhow::bail!("the launch's workspace's Git project changed"),
+                _ => anyhow::bail!("the launch's workspace's Git repo changed"),
             }
         }
         Ok(())
@@ -923,7 +923,7 @@ impl ResolvedWorkspace {
     pub fn launched(&self) -> LaunchedWorkspace {
         LaunchedWorkspace {
             id: self.id.clone(),
-            project: self.project.clone(),
+            repo: self.repo.clone(),
             created: false,
             handed: false,
         }
@@ -949,8 +949,8 @@ pub fn still_approved(
 }
 
 /// The workspace a launch runs in, as its record keeps it: the workspace's
-/// id and project key, as resolved when the launch was reserved (the
-/// project of the tasks waiting for its session; none when it couldn't be
+/// id and repo key, as resolved when the launch was reserved (the
+/// repo of the tasks waiting for its session; none when it couldn't be
 /// read, ruling R10), whether the launch created it (`{create}`: only such
 /// a launch's workspace can prove, at a start, that it never got ready and
 /// so that the launch never spawned), and whether such a launch was handed
@@ -960,7 +960,7 @@ pub fn still_approved(
 pub struct LaunchedWorkspace {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub project: Option<String>,
+    pub repo: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub created: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1042,7 +1042,7 @@ pub fn workspace_in(config: &Config, state: &Path, cwd: &Path) -> Option<Resolve
         .record_existing(
             &roots,
             &at,
-            facts.project.as_deref(),
+            facts.repo.as_deref(),
             crate::session_protocol::membership::host_now().wall_ms,
         )
         .map_err(|error| log_once(&format!("{error}")))

@@ -266,13 +266,13 @@ impl Denied {
 }
 
 /// The session a request names, as the host knows it: `None` when the
-/// host has no such session; else its host id and the project it belongs
-/// to, if any (designs/projects.md §4; see
+/// host has no such session; else its host id and the group it belongs
+/// to, if any (designs/groups.md §4; see
 /// [`Authority::session_in_scope`]).
 pub struct SessionRef<'a> {
     pub host_id: &'a str,
     pub session_id: &'a str,
-    pub project_id: Option<&'a str>,
+    pub group_id: Option<&'a str>,
 }
 
 /// `view` and `control`, as `welcome.permissions` lists them.
@@ -598,13 +598,13 @@ impl BrowserGrant {
 // -------------------------------------------------------------- authority
 
 /// A service's or browser's restriction, as `welcome.scope` shows it:
-/// `{ops, sessions?, projects?}` (and the hosts, for the host's checks).
+/// `{ops, sessions?, groups?}` (and the hosts, for the host's checks).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScopeView {
     pub ops: BTreeSet<Op>,
     pub hosts: Option<Vec<String>>,
     pub sessions: Option<Vec<String>>,
-    pub projects: Option<Vec<String>>,
+    pub groups: Option<Vec<String>>,
 }
 
 impl ScopeView {
@@ -614,8 +614,8 @@ impl ScopeView {
         if let Some(sessions) = &self.sessions {
             out["sessions"] = json!(sessions);
         }
-        if let Some(projects) = &self.projects {
-            out["projects"] = json!(projects);
+        if let Some(groups) = &self.groups {
+            out["groups"] = json!(groups);
         }
         out
     }
@@ -638,7 +638,7 @@ impl ScopeView {
             ops: ops(Some(object.get("ops")?)).ok()?,
             hosts: None,
             sessions: list("sessions")?,
-            projects: list("projects")?,
+            groups: list("groups")?,
         })
     }
 
@@ -647,7 +647,7 @@ impl ScopeView {
             ops: ops(Some(&json!(scope.ops))).ok()?,
             hosts: Some(scope.hosts.clone()),
             sessions: scope.sessions.clone(),
-            projects: scope.projects.clone(),
+            groups: scope.groups.clone(),
         })
     }
 }
@@ -754,7 +754,7 @@ impl Authority {
                 ops: grant.ops.clone(),
                 hosts: Some(vec![grant.host_id.clone()]),
                 sessions: grant.session_id.clone().map(|s| vec![s]),
-                projects: None,
+                groups: None,
             }),
             expires_at: Some(grant.expires_at),
             issuer: Some(grant.issuer.clone()),
@@ -832,7 +832,7 @@ impl Authority {
     ) -> std::result::Result<(), Denied> {
         match session {
             Some(None) => return Err(Denied::UnknownSession),
-            Some(Some(s)) if !self.session_in_scope(s.host_id, s.session_id, s.project_id) => {
+            Some(Some(s)) if !self.session_in_scope(s.host_id, s.session_id, s.group_id) => {
                 return Err(Denied::UnknownSession);
             }
             _ => {}
@@ -845,16 +845,16 @@ impl Authority {
     }
 
     /// Whether a session is in scope (`unknown_session` otherwise;
-    /// designs/projects.md §7): its host is listed, its id (when `sessions`
-    /// is present), and the project it belongs to (when `projects` is
-    /// present). `project_id` is that project's id as the host judges it
+    /// designs/groups.md §7): its host is listed, its id (when `sessions`
+    /// is present), and the group it belongs to (when `groups` is
+    /// present). `group_id` is that group's id as the host judges it
     /// now, `None` for a session that belongs to none, which a scope with
-    /// `projects` leaves out.
+    /// `groups` leaves out.
     pub fn session_in_scope(
         &self,
         host_id: &str,
         session_id: &str,
-        project_id: Option<&str>,
+        group_id: Option<&str>,
     ) -> bool {
         let Some(scope) = &self.scope else {
             return true;
@@ -869,8 +869,8 @@ impl Authority {
         {
             return false;
         }
-        if let Some(projects) = &scope.projects {
-            return project_id.is_some_and(|id| projects.iter().any(|p| p == id));
+        if let Some(groups) = &scope.groups {
+            return group_id.is_some_and(|id| groups.iter().any(|p| p == id));
         }
         true
     }

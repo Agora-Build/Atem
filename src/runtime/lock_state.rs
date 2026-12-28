@@ -213,7 +213,7 @@ impl Holder {
         self.look_now();
     }
 
-    /// The credential keys opened here go: this host left a project, or a
+    /// The credential keys opened here go: this host left a group, or a
     /// session ended.
     pub fn forget(&mut self) {
         self.wants.forget = true;
@@ -260,7 +260,7 @@ impl Holder {
                 reference: d.reference.clone(),
                 scope: match d.target() {
                     names::Target::Host => DefaultScope::Host,
-                    names::Target::Project(project_id) => DefaultScope::Project { project_id },
+                    names::Target::Group(group_id) => DefaultScope::Group { group_id },
                     names::Target::Session(session_id) => DefaultScope::Session { session_id },
                 },
             })
@@ -268,8 +268,9 @@ impl Holder {
         defaults.sort_by_cached_key(|d| {
             let id = match &d.scope {
                 DefaultScope::Host => String::new(),
-                DefaultScope::Project { project_id: id }
-                | DefaultScope::Session { session_id: id } => id.clone(),
+                DefaultScope::Group { group_id: id } | DefaultScope::Session { session_id: id } => {
+                    id.clone()
+                }
             };
             (d.service.to_ascii_lowercase(), id)
         });

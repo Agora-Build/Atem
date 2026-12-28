@@ -1,4 +1,4 @@
-// A host held at an action its build doesn't know (designs/projects.md
+// A host held at an action its build doesn't know (designs/groups.md
 // §8), in the bridge: on its Station link it makes only the device list's
 // fetch (no feed read, no acknowledgment, no mailbox put); the entries it
 // committed before the held one still reach host senders' tasks; a send
@@ -7,7 +7,7 @@
 // with `nu_`.
 
 /// The action no build knows.
-const NU_ARCHIVE: &str = "project_archive";
+const NU_ARCHIVE: &str = "group_archive";
 
 /// Where the rig's host is held, if it is.
 fn nu_held(rig: &LocalRig) -> Option<atem_client::membership::UnknownAction> {
@@ -102,7 +102,7 @@ fn a_held_host_makes_only_the_device_list_fetch() {
     });
 }
 
-/// One carriage changes a project's repos and then has an entry this build
+/// One carriage changes a group's repos and then has an entry this build
 /// doesn't know: the host commits the first and asks its Station for no
 /// document while it is held, whatever makes one due; one it kept is read.
 #[test]
@@ -113,7 +113,7 @@ fn a_held_host_fetches_no_repos_document() {
         let mut s = fed_host(&mut rig, root, &os);
         let station = document_station(&mut rig, root);
         station.serve(&build_repos(&mut rig, &mut s, "kept", &["github.com/a/b"]));
-        rig.until(|r| !r.bridge.projects().matching("github.com/a/b").is_empty())
+        rig.until(|r| !r.bridge.groups().matching("github.com/a/b").is_empty())
             .await;
         let asked = station.asked.load(Ordering::SeqCst);
         station.serve(&build_repos(&mut rig, &mut s, "build", &[BUILD_REPO]));
@@ -123,8 +123,8 @@ fn a_held_host_fetches_no_repos_document() {
         idle(&mut rig, 300).await;
         assert_eq!(station.asked.load(Ordering::SeqCst), asked);
         assert_eq!(again.asked.load(Ordering::SeqCst), 0);
-        assert!(!rig.bridge.projects().matching("github.com/a/b").is_empty());
-        let status = rig.bridge.projects_status().unwrap();
+        assert!(!rig.bridge.groups().matching("github.com/a/b").is_empty());
+        let status = rig.bridge.groups_status().unwrap();
         assert!(
             status.contains("build (no repos: not fetched: being read)"),
             "{status}"

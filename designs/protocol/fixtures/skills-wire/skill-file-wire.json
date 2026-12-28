@@ -4,7 +4,7 @@
     {
       "wire_skill": {
         "scope": "global",
-        "project": "",
+        "group": "",
         "name": "demo",
         "version": 1,
         "files": {
@@ -20,7 +20,7 @@
       },
       "stored_skill": {
         "scope": "global",
-        "project": "",
+        "group": "",
         "name": "demo",
         "version": 1,
         "files": {
@@ -37,7 +37,7 @@
     {
       "wire_skill": {
         "scope": "global",
-        "project": "",
+        "group": "",
         "name": "demo",
         "version": 1,
         "files": {
@@ -54,7 +54,7 @@
       },
       "stored_skill": {
         "scope": "global",
-        "project": "",
+        "group": "",
         "name": "demo",
         "version": 1,
         "files": {

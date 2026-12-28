@@ -1,7 +1,7 @@
 //! The `e1.` field seal under the account key `K` (e2e-encryption.md "What
 //! gets encrypted"): the one definition, which the host's cred agent seals
 //! and opens memory, skill and vault fields with, and the apps and the host
-//! a project's repos document ([`crate::project_repos`]).
+//! a group's repos document ([`crate::group_repos`]).
 //!
 //! ```text
 //! e1.<kid>.<base64(nonce ‖ ciphertext ‖ tag)>
@@ -45,7 +45,7 @@ pub enum FieldRefusal {
     /// text.
     AuthFailed,
     /// A repos document's text longer than the Station keeps
-    /// ([`crate::project_repos::open`]; [`open_field`] has no bound).
+    /// ([`crate::group_repos::open`]; [`open_field`] has no bound).
     TooLong,
     /// The cipher refused the plain text (longer than it can seal).
     SealFailed,

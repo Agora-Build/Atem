@@ -10,10 +10,10 @@
 //! the verifier's own counters against its own limits, so the two can't
 //! drift; [`check_change`] is what a managing device asks before it drafts
 //! an entry, so a bot's renewals can't use up the list, and a 65th
-//! project, a host encryption key set before, or a `k_backup` that drops a
+//! group, a host encryption key set before, or a `k_backup` that drops a
 //! key the account still lists, isn't drafted at all.
 use super::entry::{Action, MemberKind, RolesChange, Scope};
-use super::{MAX_ENTRIES, MAX_HOSTS, MAX_MEMBERS, MAX_PROJECTS, MemberStatus, Membership};
+use super::{MAX_ENTRIES, MAX_GROUPS, MAX_HOSTS, MAX_MEMBERS, MemberStatus, Membership};
 
 /// A limit counts as nearly full from this share of it (%), for each
 /// limit: 922 of 1024 entries, 231 of 256 members, 58 of 64 hosts.
@@ -149,10 +149,10 @@ pub enum ChangeRefusal {
     /// that grants anything new waits until `retry_at`
     /// ([`SERVICE_CHANGE_MIN_INTERVAL_MS`]).
     ServiceChangeTooSoon { last_signed_at: u64, retry_at: u64 },
-    /// [`MAX_PROJECTS`] live projects: no `project_set` of an id that isn't
+    /// [`MAX_GROUPS`] live groups: no `group_set` of an id that isn't
     /// live until one is removed (the verifier would refuse it,
-    /// `too_many_projects`; a live project's change still fits).
-    ProjectsFull,
+    /// `too_many_groups`; a live group's change still fits).
+    GroupsFull,
     /// A `host_enc_key` of a key already set for that host since its newest
     /// `add_host` (the verifier would refuse it, `enc_key_reused`; II.4.1):
     /// e.g. two managers handed the same key, the second redrafting after
@@ -191,7 +191,7 @@ impl ChangeRefusal {
             ChangeRefusal::MembersFull => "members_full",
             ChangeRefusal::HostsFull => "hosts_full",
             ChangeRefusal::ServiceChangeTooSoon { .. } => "service_change_too_soon",
-            ChangeRefusal::ProjectsFull => "projects_full",
+            ChangeRefusal::GroupsFull => "groups_full",
             ChangeRefusal::EncKeyReused => "enc_key_reused",
             ChangeRefusal::KBackupDropsKid { .. } => "k_backup_drops_kid",
             ChangeRefusal::KBackupOlderKidFirst { .. } => "k_backup_older_kid_first",
@@ -218,18 +218,18 @@ impl std::error::Error for ChangeRefusal {}
 /// - full members refuse `add` and `recovery_add`;
 /// - full hosts refuse an `add_host` of a host that isn't current;
 /// - a service's `set_roles` that grants anything new (a later
-///   `expires_at`, a host, op, project or session it didn't have, or a
+///   `expires_at`, a host, op, group or session it didn't have, or a
 ///   list it was restricted by dropped) within
 ///   [`SERVICE_CHANGE_MIN_INTERVAL_MS`] of that service's last grant (its
 ///   `add` or a `set_roles` that granted something new) is refused; one
 ///   that only narrows is never rate-limited, nor is `remove`. A last grant
 ///   signed after `now_ms` counts as within the interval;
-/// - project entries (`project_set`, `project_remove`,
-///   designs/projects.md §2) take one entry each and are never paced: a
-///   project adds no member or host. With [`MAX_PROJECTS`] live, a
-///   `project_set` of an id that isn't live is refused
-///   ([`ChangeRefusal::ProjectsFull`]): the drafting guard for the
-///   verifier's `too_many_projects`. The entry's other rules (a removed
+/// - group entries (`group_set`, `group_remove`,
+///   designs/groups.md §2) take one entry each and are never paced: a
+///   group adds no member or host. With [`MAX_GROUPS`] live, a
+///   `group_set` of an id that isn't live is refused
+///   ([`ChangeRefusal::GroupsFull`]): the drafting guard for the
+///   verifier's `too_many_groups`. The entry's other rules (a removed
 ///   id, a host that isn't current, an address taken) are the verifier's
 ///   to judge;
 /// - a host's encryption key (`host_enc_key`, II.4.1) takes one entry per
@@ -325,14 +325,14 @@ pub fn check_change(log: &Membership, action: &Action, now_ms: u64) -> Result<()
         | Action::RecoveryApprove { .. }
         | Action::RecoveryVeto { .. } => Ok(()),
         Action::KBackup(record) => k_backup_order(log, &record.kids, &[]),
-        Action::ProjectSet { project } => {
-            if log.project(&project.id).is_none() && log.projects().count() >= MAX_PROJECTS {
-                Err(ChangeRefusal::ProjectsFull)
+        Action::GroupSet { group } => {
+            if log.group(&group.id).is_none() && log.groups().count() >= MAX_GROUPS {
+                Err(ChangeRefusal::GroupsFull)
             } else {
                 Ok(())
             }
         }
-        Action::ProjectRemove { .. } => Ok(()),
+        Action::GroupRemove { .. } => Ok(()),
         Action::HostEncKey {
             host_id, enc_key, ..
         } => {
@@ -448,7 +448,7 @@ pub const PREVIOUS_KEY_WINDOW_MS: u64 = 24 * 3_600_000;
 /// What a signer should be told about a change [`check_change`] lets
 /// through ([`check_change_advisories`]): never a refusal. The signer
 /// shows it and asks for an explicit confirmation; it bypasses neither
-/// `check_change`'s refusals nor the device check (designs/projects.md §9).
+/// `check_change`'s refusals nor the device check (designs/groups.md §9).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChangeAdvisory {
     /// A `host_enc_key` for a host whose previous key isn't retired in the
@@ -560,7 +560,7 @@ pub(crate) fn narrows(scope: &Scope, expires_at: u64, new: &Scope, new_expiry: u
     let grants_nothing_new = new_expiry <= expires_at
         && within(&new.hosts, &scope.hosts)
         && within(&new.ops, &scope.ops)
-        && list_within(&new.projects, &scope.projects)
+        && list_within(&new.groups, &scope.groups)
         && list_within(&new.sessions, &scope.sessions);
     grants_nothing_new && (new != scope || new_expiry != expires_at)
 }
@@ -594,10 +594,10 @@ mod tests {
         }
     }
 
-    fn scope(ops: &[&str], projects: Option<&[&str]>) -> Scope {
+    fn scope(ops: &[&str], groups: Option<&[&str]>) -> Scope {
         Scope {
             hosts: vec!["host-a".into()],
-            projects: projects.map(|p| p.iter().map(|s| s.to_string()).collect()),
+            groups: groups.map(|p| p.iter().map(|s| s.to_string()).collect()),
             sessions: None,
             ops: ops.iter().map(|s| s.to_string()).collect(),
         }
@@ -983,22 +983,18 @@ mod tests {
         let mut log = Log::new();
         log.push(add_service("svc"), T0);
         let soon = T0 + 60_000;
-        let narrow = |ops: &[&str], projects: Option<&[&str]>, expires_at: u64| Action::SetRoles {
+        let narrow = |ops: &[&str], groups: Option<&[&str]>, expires_at: u64| Action::SetRoles {
             device_id: "svc".into(),
             change: RolesChange::Service {
-                scope: scope(ops, projects),
+                scope: scope(ops, groups),
                 expires_at,
             },
         };
-        let project = "11111111-1111-4111-8111-111111111111".to_string();
+        let group = "11111111-1111-4111-8111-111111111111".to_string();
         for action in [
             narrow(&["view"], None, T0 + 30 * DAY),
             narrow(&["prompt", "view"], None, T0 + DAY),
-            narrow(
-                &["prompt", "view"],
-                Some(&[project.as_str()]),
-                T0 + 30 * DAY,
-            ),
+            narrow(&["prompt", "view"], Some(&[group.as_str()]), T0 + 30 * DAY),
             Action::Remove {
                 device_id: "svc".into(),
             },
@@ -1009,13 +1005,9 @@ mod tests {
         assert!(
             check_change(&log.m, &narrow(&["prompt", "stop", "view"], None, T0), soon).is_err()
         );
-        // Once restricted to a project, dropping the restriction widens.
+        // Once restricted to a group, dropping the restriction widens.
         log.push(
-            narrow(
-                &["prompt", "view"],
-                Some(&[project.as_str()]),
-                T0 + 30 * DAY,
-            ),
+            narrow(&["prompt", "view"], Some(&[group.as_str()]), T0 + 30 * DAY),
             soon,
         );
         assert!(check_change(&log.m, &narrow(&["prompt", "view"], None, T0), soon + 1).is_err());

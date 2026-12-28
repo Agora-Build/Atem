@@ -60,7 +60,7 @@ pub struct NoteScopes {
     /// Of `project` and `reference` notes: the checkout's repo, if it has a
     /// repo key.
     pub repo: Option<Scope>,
-    /// Of `user` and `feedback` notes: the checkout's project, else this
+    /// Of `user` and `feedback` notes: the checkout's group, else this
     /// host; or why that can't be told yet.
     pub default: Result<Scope, String>,
 }

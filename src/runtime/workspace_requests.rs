@@ -9,7 +9,7 @@
 //!   cadence. A background job (its own connection to the records) checks
 //!   each record on disk (`WorkspaceStore::validated`: a gone one retired,
 //!   one that can't be checked now left out) and reads each directory's
-//!   project key (never the record's stored key, which takes the one
+//!   repo key (never the record's stored key, which takes the one
 //!   read); a record whose key couldn't be read (a `.git` on the way and
 //!   Git failed or ran out of time: ruling R10) is left out of the answer
 //!   for every caller, with a `runtime.log` line, and read again by the
@@ -24,14 +24,14 @@
 //!   a session the caller may see runs there, when it answers. A checkout
 //!   whose key couldn't be read is left out; a plain directory whose
 //!   launch key couldn't be read is left out for a caller scoped to
-//!   `projects`.
+//!   `groups`.
 //!
 //! One ask drives a read to its end (the pass), and its answer is kept for
 //! the client's retries whatever their cadence: a list's [`LIST_KEPT`]
 //! after it was first given, a browse's [`BROWSE_TTL`]; either [`LIST_UNASKED`]
 //! / [`BROWSE_UNASKED`] after it was read when it never was. Atem's reading,
 //! for Astation: an answer nobody asked for meanwhile may be given up to
-//! that long after its read began, with project keys that old (a launch
+//! that long after its read began, with repo keys that old (a launch
 //! reads fresh facts and checks them again at the spawn). A read nobody
 //! asked about within [`LIST_UNASKED`] is dropped, in any stage, and a
 //! caller holds at most [`MAX_READS_PER_CALLER`] of them.
@@ -39,8 +39,8 @@
 //! Until a read ends, the request is `busy` with its own detail; the
 //! client asks again. Every background read shares the job budget
 //! ([`JobBudget`]: given up past its deadline, a bound on those given up).
-//! A caller scoped to `projects` sees only what its scope holds, by the
-//! project a session launched there belongs to (designs/projects.md §4;
+//! A caller scoped to `groups` sees only what its scope holds, by the
+//! group a session launched there belongs to (designs/groups.md §4;
 //! from the repo key a launch there takes, `local:<name>` for a plain
 //! directory): the workspaces, the repos, a browse's subdirectories
 //! (compared before the first [`MAX_BROWSE`] are cut). Every answer is built by the shared core's
@@ -52,16 +52,16 @@ use crate::runtime::workspace_launch::{GitWork, Job, JobBudget, Polled, read_all
 use crate::runtime::workspaces::browse::{Scan, scan};
 use crate::runtime::workspaces::git::Slots;
 use crate::runtime::workspaces::{
-    DirId, PathRefusal, Resolved, Roots, Validity, WorkspaceDb, WorkspaceRow, project_key_until,
+    DirId, PathRefusal, Resolved, Roots, Validity, WorkspaceDb, WorkspaceRow, repo_key_until,
 };
 use atem_client::session::workspace::{
     BrowseEntry, MAX_BROWSE, MAX_LIST, MAX_SESSIONS, RepoBound, RootPath, WorkspaceInfo,
 };
 use std::sync::Arc;
 
-/// A list being read off the pass (its records checked, their projects
+/// A list being read off the pass (its records checked, their repos
 /// and Git work read): asked again shortly, it answers.
-pub(in crate::runtime) const READING_PROJECTS: &str = "reading the workspaces' projects";
+pub(in crate::runtime) const READING_REPOS: &str = "reading the workspaces' repos";
 /// The directory browsed being read off the pass: asked again shortly, the
 /// browse answers.
 pub(in crate::runtime) const READING_DIRECTORY: &str = "reading the directory";
@@ -292,18 +292,18 @@ impl BrowseCache {
 }
 
 /// One record as a list's background read found it: checked on disk (its
-/// row as it is now, its directory resolved) and its directory's project
+/// row as it is now, its directory resolved) and its directory's repo
 /// key.
 #[derive(Clone)]
 struct Listed {
     row: WorkspaceRow,
     at: Resolved,
-    project: String,
+    repo: String,
 }
 
 /// The records as one background read found them, the most recently used
 /// first, and whether more were left unread ([`MAX_LIST_SCAN`]). A record
-/// whose directory's project couldn't be read isn't in it (ruling R10).
+/// whose directory's repo couldn't be read isn't in it (ruling R10).
 struct Snapshot {
     began: Instant,
     rows: Vec<Listed>,
@@ -315,7 +315,7 @@ struct Snapshot {
 struct ListKey {
     caller: String,
     root: Option<String>,
-    project: Option<String>,
+    repo: Option<String>,
 }
 
 /// Where a list read is.
@@ -402,12 +402,12 @@ impl ListReads {
         &self,
         caller: &str,
         root: Option<&str>,
-        project: Option<&str>,
+        repo: Option<&str>,
     ) -> bool {
         self.reads.iter().any(|r| {
             r.key.caller == caller
                 && r.key.root.as_deref() == root
-                && r.key.project.as_deref() == project
+                && r.key.repo.as_deref() == repo
                 && matches!(r.stage, ListStage::Done { .. })
         })
     }
@@ -543,7 +543,7 @@ impl ListReads {
 /// recently used: each checked on disk (`validated`, in this connection's
 /// own short transactions: a gone one retired, one moved under another
 /// spelling of its root followed, one that can't be checked now left out),
-/// each directory's project key read ([`LIST_READERS`] at a time, in
+/// each directory's repo key read ([`LIST_READERS`] at a time, in
 /// `slots` all together, Git within [`LIST_GIT_PER_CALL`] and until
 /// [`LIST_GIT_OVERALL`] from the job's start) and written to its record
 /// (only a key that was read, ruling R10). A record whose key couldn't be
@@ -566,18 +566,18 @@ fn read_records(state: &Path, roots: &Roots, slots: &Slots) -> Result<Snapshot, 
         }
     }
     let read = read_all(&current, LIST_READERS, |(_, at)| {
-        project_key_until(at, LIST_GIT_PER_CALL, Some(deadline), Some(slots))
+        repo_key_until(at, LIST_GIT_PER_CALL, Some(deadline), Some(slots))
     });
     let mut listed = Vec::with_capacity(current.len());
     for ((row, at), key) in current.into_iter().zip(read) {
-        let Some(project) = key.into_key() else {
+        let Some(repo) = key.into_key() else {
             log_unread(&row.id);
             continue;
         };
-        if row.project != project {
-            let _ = store.set_project(at.id(), &project);
+        if row.repo_key != repo {
+            let _ = store.set_repo_key(at.id(), &repo);
         }
-        listed.push(Listed { row, at, project });
+        listed.push(Listed { row, at, repo });
     }
     Ok(Snapshot {
         began,
@@ -586,7 +586,7 @@ fn read_records(state: &Path, roots: &Roots, slots: &Slots) -> Result<Snapshot, 
     })
 }
 
-/// A record left out of a list for want of its project: one runtime.log
+/// A record left out of a list for want of its repo: one runtime.log
 /// line per record an hour, at most 1,024 records remembered.
 fn log_unread(id: &str) {
     use std::sync::{Mutex, OnceLock};
@@ -601,7 +601,7 @@ fn log_unread(id: &str) {
         return;
     }
     eprintln!(
-        "atem runtime: workspace_list: record {id:?} left out: its project couldn't be read (Git failed, ran out of time or was cut short); read again with the next snapshot"
+        "atem runtime: workspace_list: record {id:?} left out: its repo couldn't be read (Git failed, ran out of time or was cut short); read again with the next snapshot"
     );
     logged.insert(id.to_string(), now);
 }
@@ -636,7 +636,7 @@ impl HostBridge {
     }
 
     /// The live sessions `a` may see (`list`'s rule: in
-    /// its scope, a `projects` scope by the project the session belongs
+    /// its scope, a `groups` scope by the group the session belongs
     /// to).
     fn sessions_seen<'s>(
         &self,
@@ -657,7 +657,7 @@ impl HostBridge {
     ///
     /// The ask starts a read the pass drives to its end
     /// ([`HostBridge::list_reads_pass`]): `busy`, "reading the workspaces'
-    /// projects", until it is done; then its answer, kept for retries. Its
+    /// repos", until it is done; then its answer, kept for retries. Its
     /// rows are checked again for `a`'s scope as it is now (one no longer
     /// in it left out), and its
     /// sessions are those live now that `a` may see.
@@ -665,7 +665,7 @@ impl HostBridge {
         &mut self,
         a: &Sender,
         root: Option<&str>,
-        project: Option<&str>,
+        repo: Option<&str>,
         sessions: &BTreeMap<SessionId, BrokerSession>,
     ) -> Result<ResultBody, HostWorkError> {
         if !self.may_launch_any(a) {
@@ -674,7 +674,7 @@ impl HostBridge {
         let key = ListKey {
             caller: a.name(),
             root: root.map(str::to_string),
-            project: project.map(str::to_string),
+            repo: repo.map(str::to_string),
         };
         if let Some(read) = self.work.lists.reads.iter_mut().find(|r| r.key == key) {
             read.asked = Instant::now();
@@ -686,10 +686,10 @@ impl HostBridge {
             if mine >= MAX_READS_PER_CALLER
                 && !drop_oldest_done(reads, |r| r.key.caller == key.caller)
             {
-                return Err(busy(READING_PROJECTS));
+                return Err(busy(READING_REPOS));
             }
             if reads.len() >= MAX_LIST_READS && !drop_oldest_done(reads, |_| true) {
-                return Err(busy(READING_PROJECTS));
+                return Err(busy(READING_REPOS));
             }
             reads.push(ListRead {
                 key: key.clone(),
@@ -702,7 +702,7 @@ impl HostBridge {
             self.list_reads_pass();
         }
         let Some(read) = self.work.lists.reads.iter_mut().find(|r| r.key == key) else {
-            return Err(busy(READING_PROJECTS));
+            return Err(busy(READING_REPOS));
         };
         let ListStage::Done {
             rows,
@@ -712,7 +712,7 @@ impl HostBridge {
             ..
         } = &mut read.stage
         else {
-            return Err(busy(READING_PROJECTS));
+            return Err(busy(READING_REPOS));
         };
         given.get_or_insert_with(Instant::now);
         let (rows, repos, more) = (rows.clone(), repos.clone(), *more);
@@ -737,7 +737,7 @@ impl HostBridge {
         }
         let mut listed = Vec::with_capacity(rows.len());
         for (l, work) in rows {
-            if !self.project_scope(a, &l.project) {
+            if !self.group_scope(a, &l.repo) {
                 continue;
             }
             let mut ids = seen.get(&l.row.id).cloned().unwrap_or_default();
@@ -749,7 +749,7 @@ impl HostBridge {
                 root: row.root,
                 path: row.path,
                 kind: row.kind,
-                project: l.project,
+                repo: l.repo,
                 state: row.state,
                 git_ref: row.git_ref,
                 branch: row.branch,
@@ -774,13 +774,13 @@ impl HostBridge {
     }
 
     /// `repos` a caller may see: every one to a caller not scoped to
-    /// `projects` (the host's bounds), else only those whose key (a repo
-    /// key) names a project its scope holds (Atem's reading, for
+    /// `groups` (the host's bounds), else only those whose key (a repo
+    /// key) names a group its scope holds (Atem's reading, for
     /// Astation).
     fn repos_in_scope(&self, a: &Sender, repos: Vec<RepoBound>) -> Vec<RepoBound> {
         repos
             .into_iter()
-            .filter(|repo| self.project_scope(a, &repo.repo))
+            .filter(|repo| self.group_scope(a, &repo.repo))
             .collect()
     }
 
@@ -848,7 +848,7 @@ impl HostBridge {
     }
 
     /// `read`'s rows chosen from `snapshot` on the pass: the caller's
-    /// scope first, then the root and project filters, the first
+    /// scope first, then the root and repo filters, the first
     /// [`MAX_LIST`], `more` when another followed (or the snapshot left
     /// records unread); its repos in the caller's scope.
     fn list_select(
@@ -868,10 +868,10 @@ impl HostBridge {
             {
                 continue;
             }
-            if !self.project_scope(a, &l.project) {
+            if !self.group_scope(a, &l.repo) {
                 continue;
             }
-            if read.key.project.as_ref().is_some_and(|p| &l.project != p) {
+            if read.key.repo.as_ref().is_some_and(|p| &l.repo != p) {
                 continue;
             }
             if rows.len() == MAX_LIST {
@@ -957,11 +957,11 @@ impl HostBridge {
     /// path}` is: `forbidden` with its fixed detail, a path outside the
     /// roots or no directory included), the first [`MAX_BROWSE`] by name,
     /// `more` when it left others out (no cursor). Each says whether it is
-    /// a Git checkout with its project key, the workspace it is (by its
+    /// a Git checkout with its repo key, the workspace it is (by its
     /// record's directory identity) and whether a session `a` may see runs
-    /// there. A caller scoped to `projects` sees only the subdirectories
+    /// there. A caller scoped to `groups` sees only the subdirectories
     /// whose key (the one a launch there takes: `local:<name>` for a plain
-    /// directory) names a project its scope holds, compared before the cut
+    /// directory) names a group its scope holds, compared before the cut
     /// among the first [`MAX_SCOPED_SCAN`] by name.
     ///
     /// `busy`, "reading the directory", while it is scanned off the pass.
@@ -983,7 +983,7 @@ impl HostBridge {
         let at = roots
             .existing(&rp)
             .map_err(|refusal| forbidden(refusal.detail()))?;
-        let scoped = projects_scoped(a);
+        let scoped = groups_scoped(a);
         let limit = if scoped { MAX_SCOPED_SCAN } else { MAX_BROWSE };
         let scanned = self
             .work
@@ -1018,13 +1018,13 @@ impl HostBridge {
                 let Some(key) = &subdir.key else {
                     continue;
                 };
-                if !self.project_scope(a, key) {
+                if !self.group_scope(a, key) {
                     continue;
                 }
             }
             entries.push(BrowseEntry {
-                git: subdir.project.is_some(),
-                project: subdir.project,
+                git: subdir.repo.is_some(),
+                repo: subdir.repo,
                 workspace_id: known
                     .get(&(subdir.id.dev, subdir.id.ino))
                     .filter(|(id, _)| id.same(&subdir.id))

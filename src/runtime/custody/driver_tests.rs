@@ -814,7 +814,7 @@ fn a_rotation_waits_for_what_it_needs() {
         status(5, &[MAC], None),
         "the device list is frozen",
     );
-    // Held at an action this build doesn't know (designs/projects.md §8):
+    // Held at an action this build doesn't know (designs/groups.md §8):
     // no rotation starts, and the line says to update Atem.
     let mut needs_update = f.clone();
     needs_update.list.as_mut().unwrap().unreconciled = Some(NEEDS_UPDATE.into());

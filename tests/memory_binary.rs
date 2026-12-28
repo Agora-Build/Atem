@@ -3,7 +3,7 @@
 //! first, naming the id and scope only; `atem sync` applies the local store
 //! even when it refuses to sync, and reports credentials in the agents'
 //! files; `atem status` shows the store and writes nothing. On a host in a
-//! project: the scope of what is added, in a terminal and in an agent's
+//! group: the scope of what is added, in a terminal and in an agent's
 //! session, and of what Claude saved by itself, and what applies where.
 #![cfg(target_os = "linux")]
 
@@ -11,26 +11,26 @@ mod support;
 
 use std::path::Path;
 use support::Sandbox;
-use support::cred_station::{CHECKOUT, project_host, run};
+use support::cred_station::{CHECKOUT, group_host, run};
 
 const FACT: &str = "the relay tests need port 56379";
-const NO_PROJECT: &str =
-    "This host isn't in a project. Add it in Astation › Settings › Projects, or use --scope host.";
+const NO_GROUP: &str =
+    "This host isn't in a group. Add it to one in Astation › Agents, or use --scope host.";
 
 #[test]
 fn purge_asks_first_and_status_shows_the_store() {
     let sandbox = Sandbox::new();
     support::profile::write_pairing(&sandbox.config(), "astation-1", 1);
     std::fs::create_dir_all(sandbox.home.join(".claude")).unwrap();
-    // In no project, and the home is no checkout.
+    // In no group, and the home is no checkout.
     for (flag, value, why) in [
-        ("--scope", "project", NO_PROJECT),
+        ("--scope", "group", NO_GROUP),
         (
             "--scope",
             "repo",
             "This folder has no Git remote, so it has no repo scope.",
         ),
-        ("--project", "demo", "This host is in no project demo."),
+        ("--group", "demo", "This host is in no group demo."),
     ] {
         let (out, err, ok) = sandbox.atem(&["memory", "add", FACT, flag, value]);
         assert!(!ok && err.contains(why), "{flag} {value}: {out}{err}");
@@ -115,15 +115,15 @@ fn purge_asks_first_and_status_shows_the_store() {
     );
 }
 
-/// What is added with no scope named goes to the project of the checkout it
+/// What is added with no scope named goes to the group of the checkout it
 /// is added in, else to this host; in an agent's session, to the session's
-/// project, whatever folder it is in. `--scope project` where no project
+/// group, whatever folder it is in. `--scope group` where no group
 /// matches names those to pick from. What Claude saved by itself in a folder
 /// goes where that folder is, whatever session syncs it, and the sync says
 /// once what it can't save. A list and the agents' files have what applies
 /// where it runs, each with its scope.
 #[test]
-fn what_is_added_in_a_project_goes_to_it() {
+fn what_is_added_in_a_group_goes_to_it() {
     let sandbox = Sandbox::new();
     let config = sandbox.config();
     let folders = support::folders_toml(&sandbox.home);
@@ -132,7 +132,7 @@ fn what_is_added_in_a_project_goes_to_it() {
     let toml = std::fs::read_to_string(config.join("config.toml")).unwrap();
     let toml = format!("atem_id = \"dev-1\"\n{toml}");
     std::fs::write(config.join("config.toml"), toml).unwrap();
-    let (_host, _books) = project_host(&sandbox, true);
+    let (_host, _books) = group_host(&sandbox, true);
     std::fs::create_dir_all(sandbox.home.join(".claude")).unwrap();
     let checkout = sandbox.home.join(CHECKOUT);
     let add = |cwd: &Path, args: &[&str]| {
@@ -141,15 +141,15 @@ fn what_is_added_in_a_project_goes_to_it() {
         let (_, scope) = ran.stdout.lines().next().unwrap().split_once(" (").unwrap();
         scope.trim_end_matches(')').to_owned()
     };
-    assert_eq!(add(&checkout, &["Release on Tuesdays"]), "project dialf");
+    assert_eq!(add(&checkout, &["Release on Tuesdays"]), "group dialf");
     let repo = add(&checkout, &["The tests need Valkey", "--scope", "repo"]);
     assert_eq!(repo, "repo dialf");
     assert_eq!(add(&sandbox.home, &["The fan is loud"]), "host");
-    let elsewhere = ["Ask before a release", "--project", "dialf"];
-    assert_eq!(add(&sandbox.home, &elsewhere), "project dialf");
-    let args = ["memory", "add", "x", "--scope", "project"];
+    let elsewhere = ["Ask before a release", "--group", "dialf"];
+    assert_eq!(add(&sandbox.home, &elsewhere), "group dialf");
+    let args = ["memory", "add", "x", "--scope", "group"];
     let ran = run(&sandbox, &args, &sandbox.home, None).0;
-    let why = "Error: No single project matches here. Pick one with --project: dialf.\n";
+    let why = "Error: No single group matches here. Pick one with --group: dialf.\n";
     assert_eq!((ran.code, ran.stderr.as_str()), (1, why), "{ran:?}");
 
     // An agent of the checkout's session, in another folder; and then in a
@@ -198,7 +198,7 @@ while IFS= read -r line; do :; done",
     support::within("the agent's `atem` commands", || done.exists());
     let said = std::fs::read_to_string(sandbox.dir.path().join("done.out")).unwrap();
     assert!(
-        said.lines().next().unwrap().ends_with(" (project dialf)"),
+        said.lines().next().unwrap().ends_with(" (group dialf)"),
         "{said}"
     );
     let synced = std::fs::read_to_string(sandbox.dir.path().join("done.sync")).unwrap();
@@ -213,26 +213,26 @@ while IFS= read -r line; do :; done",
 
     let (here, everywhere) = (
         [
-            "(project dialf) Release on Tuesdays",
-            "(project dialf) Ask before a release",
-            "(project dialf) Page the ops channel",
+            "(group dialf) Release on Tuesdays",
+            "(group dialf) Ask before a release",
+            "(group dialf) Page the ops channel",
             "(repo dialf) The tests need Valkey",
         ],
         ["(host) The fan is loud", "(host) Prefers ripgrep"],
     );
     let sync = run(&sandbox, &["sync"], &checkout, None).0;
     let read = |path: std::path::PathBuf| std::fs::read_to_string(path).unwrap();
-    let project = read(checkout.join("CLAUDE.local.md"));
+    let group = read(checkout.join("CLAUDE.local.md"));
     let user = read(sandbox.home.join(".claude/CLAUDE.md"));
     for fact in here {
         assert!(
-            project.contains(fact) && !user.contains(fact),
-            "{fact}: {sync:?} {project}"
+            group.contains(fact) && !user.contains(fact),
+            "{fact}: {sync:?} {group}"
         );
     }
     for fact in everywhere {
         assert!(
-            user.contains(fact) && !project.contains(fact),
+            user.contains(fact) && !group.contains(fact),
             "{fact}: {sync:?} {user}"
         );
     }

@@ -21,7 +21,7 @@ pub const PAUSED: &str = "paused";
 pub const REVOCATIONS_NOT_YET_CHECKED: &str = "revocations not yet checked";
 /// It waits: the last carriage or fetch stopped at a deferred entry, or
 /// the list is held at an action this build doesn't know
-/// (designs/projects.md §8); `atem status` shows it too.
+/// (designs/groups.md §8); `atem status` shows it too.
 pub const DEVICE_LIST_UPDATE_PENDING: &str = "device list update pending";
 /// It waits: the session journal halted with the device list usable; the
 /// session host's own text (session-v1 §I), until the restart.

@@ -9,8 +9,8 @@ use atem_client::session::items::Entry;
 
 /// A channel after an answered `activity_list`.
 pub(super) struct Follower {
-    /// That request's `project_id`.
-    project_id: Option<String>,
+    /// That request's `group_id`.
+    group_id: Option<String>,
     /// The number of the last change it was told of, or needn't be: the
     /// list's last when the request was answered.
     told: u64,
@@ -23,7 +23,7 @@ impl HostBridge {
         &mut self,
         attachment: &str,
         a: &Sender,
-        project_id: Option<&str>,
+        group_id: Option<&str>,
         after: u64,
     ) -> Result<ResultBody, HostWorkError> {
         if !self.holds(a, authority::manager) {
@@ -35,12 +35,12 @@ impl HostBridge {
             return Err("stale_target".into());
         }
         let page = store
-            .activity(&self.work_host().atem_device_id, project_id, after)
+            .activity(&self.work_host().atem_device_id, group_id, after)
             .map_err(store_busy("activity"))?;
         self.work.followers.insert(
             attachment.to_owned(),
             Follower {
-                project_id: project_id.map(str::to_owned),
+                group_id: group_id.map(str::to_owned),
                 told,
             },
         );
@@ -89,7 +89,7 @@ impl HostBridge {
             ) else {
                 continue;
             };
-            let Ok(page) = store.activity(&me, f.project_id.as_deref(), f.told) else {
+            let Ok(page) = store.activity(&me, f.group_id.as_deref(), f.told) else {
                 continue;
             };
             f.told = if page.more() { page.next() } else { last };

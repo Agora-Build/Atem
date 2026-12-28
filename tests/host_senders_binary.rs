@@ -1,8 +1,8 @@
 //! Two real Atem hosts talking as host senders (the delegated host-work
 //! design Part II; host-work-v1 §11.5), end to end: host A and host B, each
 //! a real runtime on its own temp profile whose pinned device list gives
-//! each an encryption key and a shared project (`pair`, messaging on), each
-//! with a fake agent in a checkout of that project's repo and its relay
+//! each an encryption key and a shared group (`pair`, messaging on), each
+//! with a fake agent in a checkout of that group's repo and its relay
 //! link (Astation in the room) to a fake Station of its own; the two fake
 //! Stations are one Station (the same account; each reached at its own
 //! fake's address), what one host puts for the other moved between them
@@ -14,7 +14,7 @@
 #![cfg(target_os = "linux")]
 mod support;
 
-use atem_client::project_repos::ReposDocument;
+use atem_client::group_repos::ReposDocument;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -22,10 +22,10 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::Duration;
 use support::astation::{ASTATION, Event, FakeAstation, write_verified_pairing};
 use support::delegated::{HostRig, WAIT, hosting_toml, private};
+use support::group_repos::{checkout, keep};
 use support::host_clock::HostClock;
-use support::project_repos::{checkout, keep};
 use support::r9::write_pin;
-use support::r9log::{MAC, TestLog, project_id, secret};
+use support::r9log::{MAC, TestLog, group_id, secret};
 use support::sender::SenderHost;
 use support::station::{Courier, FakeStation, Pump};
 use support::{Sandbox, within};
@@ -33,8 +33,8 @@ use support::{Sandbox, within};
 const ACCOUNT: &str = "acct-host-senders";
 const A: &str = "host-a";
 const B: &str = "host-b";
-/// The project both hosts share, its messaging on.
-const PROJECT: &str = "pair";
+/// The group both hosts share, its messaging on.
+const GROUP: &str = "pair";
 /// Its one repo.
 const REPO: &str = "github.com/agora-build/backend";
 /// Host B's agent, as host A addresses it.
@@ -70,7 +70,7 @@ impl Host {
     /// Host `id` (its `host_key` from `seed`, its encryption key from
     /// `enc`) on `log`'s account: its pairing verified, the list pinned,
     /// its encryption key made (the one `log` signs), and its home a
-    /// checkout of [`REPO`], [`PROJECT`]'s repo.
+    /// checkout of [`REPO`], [`GROUP`]'s repo.
     fn new(id: &'static str, seed: &str, enc: &str, log: &TestLog) -> Host {
         let sandbox = Sandbox::new();
         let config = sandbox.config();
@@ -344,11 +344,11 @@ impl Drop for Host {
     }
 }
 
-/// [`PROJECT`]'s repos document: the same at every call (one build draws one
+/// [`GROUP`]'s repos document: the same at every call (one build draws one
 /// salt).
 fn repos() -> &'static ReposDocument {
     static DOCUMENT: LazyLock<ReposDocument> =
-        LazyLock::new(|| ReposDocument::build(&project_id(PROJECT), &[REPO]).unwrap());
+        LazyLock::new(|| ReposDocument::build(&group_id(GROUP), &[REPO]).unwrap());
     &DOCUMENT
 }
 
@@ -374,7 +374,7 @@ impl Pair {
             let host = SenderHost::new(&log, id, 1, &secret(seed)).with_enc(&secret(enc));
             log.append(MAC, host.enc_key_action());
         }
-        log.set_project_repos(PROJECT, &[A, B], true, Some(repos().repos_hash()));
+        log.set_group_repos(GROUP, &[A, B], true, Some(repos().repos_hash()));
         let a = Host::new(A, "host senders a", "host senders a enc", &log);
         let b = Host::new(B, "host senders b", "host senders b enc", &log);
         let courier = Courier::start(a.station.clone(), b.station.clone());
@@ -691,8 +691,8 @@ fn a_kill_of_the_receiving_host_after_admission_applies_once() {
     support::delegated::complete_turn(&pair.b, &task);
 }
 
-/// B's device list turns the shared project's `messaging` off (A's own
-/// list doesn't have the entry yet; designs/projects.md §6): A's unstarted
+/// B's device list turns the shared group's `messaging` off (A's own
+/// list doesn't have the entry yet; designs/groups.md §6): A's unstarted
 /// task on B is Cancelled, `messaging off`, the one in its turn once its
 /// turn is interrupted, and so is A's later envelope, never admitted
 /// (`messaging_off`). The receipts are signed at a head A doesn't have: A
@@ -702,7 +702,7 @@ fn a_kill_of_the_receiving_host_after_admission_applies_once() {
     not(debug_assertions),
     ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_HOST_CLOCK hooks"
 )]
-fn a_sender_whose_project_stops_messaging_is_refused_and_its_tasks_stopped() {
+fn a_sender_whose_group_stops_messaging_is_refused_and_its_tasks_stopped() {
     let mut pair = Pair::start();
     let first = pair.send(1, TO_B, "HS_RUNNING");
     let t1 = pair.b.task_of(&first);
@@ -711,7 +711,7 @@ fn a_sender_whose_project_stops_messaging_is_refused_and_its_tasks_stopped() {
     let t2 = pair.b.task_of(&second);
     assert_eq!(support::delegated::escs(&pair.b), 0);
     pair.log
-        .set_project_repos(PROJECT, &[A, B], false, Some(repos().repos_hash()));
+        .set_group_repos(GROUP, &[A, B], false, Some(repos().repos_hash()));
     pair.b.station().set_log(&pair.log);
     support::delegated::wait_stored(&pair.b, &t2, "cancelled", "messaging off");
     pair.b.within("the running turn's Esc", || {
@@ -736,14 +736,14 @@ fn a_sender_whose_project_stops_messaging_is_refused_and_its_tasks_stopped() {
     pair.b.gone();
 }
 
-/// A message with no host part goes to the project's other hosts
+/// A message with no host part goes to the group's other hosts
 /// (designs/messages-and-tasks.md §3): B's agent takes it, which A's status
 /// shows, never A's own. Its reply comes back as B's message to the session
 /// that sent the first (§8).
 #[test]
 fn a_message_reaches_the_other_host_and_its_reply_comes_back() {
     let pair = Pair::start();
-    let send = ["message", "send", "--to", PROJECT, "HS_NOTE"];
+    let send = ["message", "send", "--to", GROUP, "HS_NOTE"];
     let out = pair.a.agent(1, &send);
     assert_eq!(out["code"], 0, "{out}");
     let id = out["stdout"].as_str().unwrap().trim();

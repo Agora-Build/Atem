@@ -577,7 +577,7 @@ fn a_resumed_task_never_goes_to_another_agent() {
         let task = enqueued(&request);
         pd_interrupted(&mut rig, &task, "PD_GONE").await;
         let agent = stored_record(&rig, &task).agent;
-        let other = start_session(&mut rig, &root.join("project")).await;
+        let other = start_session(&mut rig, &root.join("repo")).await;
         rig.joins(&other).await;
         rig.sessions[&sid].stop().unwrap();
         rig.until(|r| r.sessions[&sid].exited_at.is_some()).await;

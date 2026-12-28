@@ -159,7 +159,7 @@ fn reason(prepared: Prepared) -> &'static str {
 
 /// An empty directory: made at the default spot (its id), at a name, or
 /// where `{root, path}` says, holding its marker, its record `ready` with
-/// its project read (`local:<its name>`) and its creator.
+/// its repo read (`local:<its name>`) and its creator.
 #[test]
 fn an_empty_directory_is_made_with_its_marker_and_record() {
     let rig = Rig::new();
@@ -168,14 +168,14 @@ fn an_empty_directory_is_made_with_its_marker_and_record() {
     assert_eq!(id, plan.id);
     assert_eq!(at.dir(), rig.fx.base.join("r").join(&id));
     assert_eq!(marker_id(at.dir()).as_deref(), Some(id.as_str()));
-    assert_eq!(facts.project, Some(format!("local:{id}")));
+    assert_eq!(facts.repo, Some(format!("local:{id}")));
     let row = rig.record(&id).unwrap();
     assert_eq!(
         (row.kind, row.state, row.path.as_str()),
         (WorkspaceKind::Created, WorkspaceState::Ready, id.as_str())
     );
     assert_eq!(row.created_by.as_deref(), Some("member:owner"));
-    assert_eq!(row.project, format!("local:{id}"));
+    assert_eq!(row.repo_key, format!("local:{id}"));
     assert_eq!(row.dir_id, at.id());
     assert!(row.agent_config && row.repo.is_none() && row.clone.is_none());
 
@@ -188,7 +188,7 @@ fn an_empty_directory_is_made_with_its_marker_and_record() {
     placed.at = Some(rp(&rig.root(), "a/new"));
     let (_, at, facts) = ready(&placed);
     assert_eq!(at.dir(), rig.fx.base.join("r/a/new"));
-    assert_eq!(facts.project.as_deref(), Some("local:new"));
+    assert_eq!(facts.repo.as_deref(), Some("local:new"));
 }
 
 /// A Git workspace: Atem's clone of the repo made once (`<slug>-<hash>.git`

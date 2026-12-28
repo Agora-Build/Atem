@@ -72,13 +72,13 @@ pub fn rollback_refusal(why: &str) -> String {
     format!("{ROLLBACK_REFUSED_PREFIX}{why}")
 }
 /// The `detail` of a `host_launch` refused `forbidden` (contract text,
-/// designs/projects.md §4): several projects match the workspace and the
+/// designs/groups.md §4): several groups match the workspace and the
 /// launch names none.
-pub const NAME_A_PROJECT: &str = "the workspace is in several projects; name one";
+pub const NAME_A_GROUP: &str = "the workspace is in several groups; name one";
 /// The `detail` of a `host_launch` refused `forbidden` (contract text,
-/// designs/projects.md §4): the project it names doesn't match the
+/// designs/groups.md §4): the group it names doesn't match the
 /// workspace.
-pub const NOT_IN_THAT_PROJECT: &str = "the workspace isn't in that project";
+pub const NOT_IN_THAT_GROUP: &str = "the workspace isn't in that group";
 
 /// Host senders (with `host_enc_key_get` and `host_enc_key_new`, which
 /// [`NATIVE_MAIL_FEATURE`] serves too). A client sends neither key op to a
@@ -264,8 +264,8 @@ pub enum Request {
     /// directory under a root, or one to create. `workspace` is required.
     /// `auth` and `model` (designs/agent-auth.md §3) are omitted when
     /// absent; a launch carrying either also needs `host.agent_options`
-    /// ([`launch_options_allowed`]). `project_id` names the session's
-    /// project (designs/projects.md §4), omitted when absent.
+    /// ([`launch_options_allowed`]). `group_id` names the session's
+    /// group (designs/groups.md §4), omitted when absent.
     #[serde(rename = "host_launch")]
     Launch {
         v: u8,
@@ -281,7 +281,7 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        project_id: Option<String>,
+        group_id: Option<String>,
     },
     /// Each launchable profile's modes and models (`host.agent_options`). A
     /// read under the `launch` op.
@@ -315,7 +315,7 @@ pub enum Request {
     /// patterns) and the workspaces it knows that the caller may use
     /// (`host.workspaces`). A read under the `launch` op. Each filter named
     /// applies, both together when both are named (AND), and matches the
-    /// workspace's `root` or `project` as an exact string (**Atem's
+    /// workspace's `root` or `repo` as an exact string (**Atem's
     /// reading**; [`Response::answers`] holds a result to it).
     #[serde(rename = "workspace_list")]
     WorkspaceList {
@@ -325,7 +325,7 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         root: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        project: Option<String>,
+        repo: Option<String>,
     },
     /// The subdirectories of one directory under a root, `path` `""` for
     /// the root itself (`host.workspaces`). A read under the `launch` op.
@@ -580,11 +580,11 @@ impl Request {
                     expires_at,
                     workspace,
                     model,
-                    project_id,
+                    group_id,
                     ..
                 } => {
                     is_uuid_v4(request_id)
-                        && project_id.as_deref().is_none_or(is_uuid_v4)
+                        && group_id.as_deref().is_none_or(is_uuid_v4)
                         && is_opaque_id(profile_id)
                         && *profile_revision > 0
                         && *profile_revision <= MAX_SAFE_INTEGER
@@ -604,9 +604,9 @@ impl Request {
                     is_uuid_v4(request_id)
                         && agent_options::sign_in_action_valid(*action, *kind, code.as_ref())
                 }
-                Self::WorkspaceList { root, project, .. } => {
+                Self::WorkspaceList { root, repo, .. } => {
                     root.as_deref().is_none_or(workspace::root_ok)
-                        && project.as_deref().is_none_or(workspace::is_project_key)
+                        && repo.as_deref().is_none_or(workspace::is_workspace_repo)
                 }
                 Self::WorkspaceBrowse { root, path, .. } => {
                     workspace::root_ok(root) && workspace::request_path_ok(path, true)
@@ -1018,15 +1018,15 @@ impl Response {
                 ResultBody::LaunchReport { report },
                 Request::LaunchReport { request_id, .. } | Request::LaunchSignIn { request_id, .. },
             ) => &report.request_id == request_id,
-            // `workspace_list`: asked for one root or project, every
-            // workspace listed is under that root or of that project
+            // `workspace_list`: asked for one root or repo, every
+            // workspace listed is under that root or of that repo
             // (**Atem's reading**).
             (
                 ResultBody::Workspaces { workspaces, .. },
-                Request::WorkspaceList { root, project, .. },
+                Request::WorkspaceList { root, repo, .. },
             ) => workspaces.iter().all(|w| {
                 root.as_ref().is_none_or(|root| &w.root == root)
-                    && project.as_ref().is_none_or(|project| &w.project == project)
+                    && repo.as_ref().is_none_or(|repo| &w.repo == repo)
             }),
             // `workspace_browse`: the directory asked about.
             (
@@ -1133,13 +1133,13 @@ mod tests {
             );
         }
         // A task's target (designs/messages-and-tasks.md §4.2): one session,
-        // or a project with an optional repo and session; and its mark.
+        // or a group with an optional repo and session; and its mark.
         for (name, valid) in [
-            ("enqueue_to_a_project", true),
-            ("enqueue_to_a_project_repo_and_session", true),
-            ("enqueue_to_a_session_and_a_project", false),
+            ("enqueue_to_a_group", true),
+            ("enqueue_to_a_group_repo_and_session", true),
+            ("enqueue_to_a_session_and_a_group", false),
             ("enqueue_to_neither", false),
-            ("enqueue_to_a_repo_without_its_project", false),
+            ("enqueue_to_a_repo_without_its_group", false),
             ("enqueue_with_a_blank_prompt", false),
             ("enqueue_with_a_mark", true),
             ("enqueue_with_a_mark_null", false),
@@ -1198,7 +1198,7 @@ mod tests {
             ("launch_create_ref_name_leading_dash", false),
             ("launch_create_url", false),
             ("workspace_list", true),
-            ("workspace_list_of_a_root_and_a_project", true),
+            ("workspace_list_of_a_root_and_a_repo", true),
             ("workspace_list_root_null", false),
             ("workspace_browse_root", true),
             ("workspace_browse_subdirectory", true),
@@ -1254,10 +1254,10 @@ mod tests {
             ("launch_auth_null", false),
             ("launch_auth_native", false),
             ("launch_auth_default", false),
-            ("launch_naming_a_project", true),
-            ("launch_naming_a_project_with_auth_and_model", true),
-            ("launch_project_id_null", false),
-            ("launch_project_id_version_5", false),
+            ("launch_naming_a_group", true),
+            ("launch_naming_a_group_with_auth_and_model", true),
+            ("launch_group_id_null", false),
+            ("launch_group_id_version_5", false),
             ("launch_model_null", false),
             ("launch_model_empty", false),
             ("launch_model_bad_character", false),
@@ -1369,8 +1369,8 @@ mod tests {
             ("browse_by_bytes_not_by_case", false),
             ("browse_each_once", false),
             ("browse_hidden_entry", false),
-            ("browse_project_null", false),
-            ("browse_git_needs_its_project", false),
+            ("browse_repo_null", false),
+            ("browse_git_needs_its_repo", false),
             ("workspace_deleted", true),
             ("workspace_deleted_workspace_null", false),
             // `more`, required, only with a full list.
@@ -1504,7 +1504,7 @@ mod tests {
             ("reply_dropped_answers_its_task", true),
             ("a_reply_does_not_answer_a_work_query", false),
             ("an_item_does_not_answer_a_reply_query", false),
-            // Agent workspaces: a list asked for a root or a project lists
+            // Agent workspaces: a list asked for a root or a repo lists
             // only those; a browse result its directory; a deletion its
             // request and workspace; a launch into a workspace by its
             // `request_id`.
@@ -1513,8 +1513,8 @@ mod tests {
             ("a_cut_browse_answers_its_directory", true),
             ("workspaces_of_a_root_answer_it", true),
             ("a_workspace_under_another_root_does_not_answer", false),
-            ("workspaces_of_a_project_answer_it", true),
-            ("a_workspace_of_another_project_does_not_answer", false),
+            ("workspaces_of_a_repo_answer_it", true),
+            ("a_workspace_of_another_repo_does_not_answer", false),
             ("browse_answers_its_directory", true),
             ("browse_answers_the_root_itself", true),
             ("browse_of_another_path_does_not_answer", false),
@@ -2132,7 +2132,7 @@ mod tests {
             },
             auth: None,
             model: None,
-            project_id: None,
+            group_id: None,
         };
         let mut data = request.to_json()["data"].clone();
         assert_eq!(Request::from_data(&data), Ok(request));
@@ -2179,8 +2179,8 @@ mod tests {
             workflow_id: super::super::new_id(),
             target: items::Target::new(
                 host.clone(),
-                items::Aim::Project {
-                    project_id: super::super::new_id(),
+                items::Aim::Group {
+                    group_id: super::super::new_id(),
                     repo: None,
                     session: None,
                 },
@@ -2326,17 +2326,17 @@ mod tests {
             workspace,
             auth: None,
             model: None,
-            project_id: None,
+            group_id: None,
         }
     }
 
-    fn workspace_list(root: Option<&str>, project: Option<&str>) -> Request {
+    fn workspace_list(root: Option<&str>, repo: Option<&str>) -> Request {
         Request::WorkspaceList {
             v: 1,
             id: super::super::new_id(),
             host: reply_host(),
             root: root.map(str::to_owned),
-            project: project.map(str::to_owned),
+            repo: repo.map(str::to_owned),
         }
     }
 
@@ -2373,13 +2373,13 @@ mod tests {
         Response::from_data(&json["data"])
     }
 
-    fn info(id: &str, root: &str, project: &str) -> WorkspaceInfo {
+    fn info(id: &str, root: &str, repo: &str) -> WorkspaceInfo {
         WorkspaceInfo {
             id: id.into(),
             root: root.into(),
             path: "atem".into(),
             kind: workspace::WorkspaceKind::Existing,
-            project: project.into(),
+            repo: repo.into(),
             state: workspace::WorkspaceState::Ready,
             git_ref: None,
             branch: None,
@@ -2395,7 +2395,7 @@ mod tests {
         BrowseEntry {
             name: name.into(),
             git: false,
-            project: None,
+            repo: None,
             workspace_id: None,
             in_use: false,
         }
@@ -2424,7 +2424,7 @@ mod tests {
             workspace_list(None, None),
             workspace_list(Some("~/Dev"), Some(REPO)),
             workspace_browse("~/Dev", ""),
-            workspace_browse("~/Dev", "projects/agora"),
+            workspace_browse("~/Dev", "repos/agora"),
             workspace_delete(WS_B, None),
             workspace_delete(WS_B, Some(true)),
         ];
@@ -2526,8 +2526,8 @@ mod tests {
                 workspace_list(None, None),
                 (|d: &mut Value| d["root"] = Value::Null) as fn(&mut Value),
             ),
-            ("an empty project", workspace_list(None, None), |d| {
-                d["project"] = json!("")
+            ("an empty repo", workspace_list(None, None), |d| {
+                d["repo"] = json!("")
             }),
             ("a path to list", workspace_list(None, None), |d| {
                 d["path"] = json!("a")
@@ -2549,7 +2549,7 @@ mod tests {
                 |d| d["path"] = json!("."),
             ),
             ("a hidden directory", workspace_browse("~/Dev", ""), |d| {
-                d["path"] = json!("projects/.git")
+                d["path"] = json!("repos/.git")
             }),
             ("a control character", workspace_browse("~/Dev", ""), |d| {
                 d["path"] = json!("a\nb")
@@ -2575,7 +2575,7 @@ mod tests {
     }
 
     /// The workspace results read only as their shapes, and answer only
-    /// their own request: a list asked for a root or a project lists only
+    /// their own request: a list asked for a root or a repo lists only
     /// those (Atem's reading); a browse result names the directory asked; a
     /// deletion the request and workspace asked.
     #[test]
@@ -2616,22 +2616,18 @@ mod tests {
                 .unwrap()
                 .answers(&by_root)
         );
-        let by_project = workspace_list(None, Some("local:notes"));
+        let by_repo = workspace_list(None, Some("local:notes"));
         assert!(
-            answer(&by_project, body(vec![b.clone()]))
+            answer(&by_repo, body(vec![b.clone()]))
                 .unwrap()
-                .answers(&by_project)
+                .answers(&by_repo)
         );
         assert!(
-            !answer(&by_project, body(vec![a.clone()]))
+            !answer(&by_repo, body(vec![a.clone()]))
                 .unwrap()
-                .answers(&by_project)
+                .answers(&by_repo)
         );
-        assert!(
-            answer(&by_project, body(vec![]))
-                .unwrap()
-                .answers(&by_project)
-        );
+        assert!(answer(&by_repo, body(vec![])).unwrap().answers(&by_repo));
         // Out of order or twice: no result.
         assert!(answer(&all, body(vec![b.clone(), a.clone()])).is_err());
         assert!(answer(&all, body(vec![a.clone(), a.clone()])).is_err());
@@ -2663,7 +2659,7 @@ mod tests {
             assert!(Response::from_data(&wire["data"]).is_err());
         }
 
-        let browse = workspace_browse("~/Dev", "projects");
+        let browse = workspace_browse("~/Dev", "repos");
         let entries = vec![browse_entry("Notes"), browse_entry("atem")];
         let listing = |root: &str, path: &str| ResultBody::Browse {
             root: root.into(),
@@ -2671,10 +2667,10 @@ mod tests {
             entries: entries.clone(),
             more: false,
         };
-        let wire = serde_json::to_value(listing("~/Dev", "projects")).unwrap();
+        let wire = serde_json::to_value(listing("~/Dev", "repos")).unwrap();
         assert_eq!(
             wire,
-            json!({"kind": "browse", "root": "~/Dev", "path": "projects", "entries": [
+            json!({"kind": "browse", "root": "~/Dev", "path": "repos", "entries": [
                 {"name": "Notes", "git": false, "in_use": false},
                 {"name": "atem", "git": false, "in_use": false}], "more": false})
         );
@@ -2683,7 +2679,7 @@ mod tests {
                 &browse,
                 ResultBody::Browse {
                     root: "~/Dev".into(),
-                    path: "projects".into(),
+                    path: "repos".into(),
                     entries: entries.clone(),
                     more: true,
                 }
@@ -2693,10 +2689,10 @@ mod tests {
         );
         // The browse result echoes a request's path: no hidden or `.`
         // component.
-        assert!(answer(&browse, listing("~/Dev", "projects/.git")).is_err());
+        assert!(answer(&browse, listing("~/Dev", "repos/.git")).is_err());
         assert!(answer(&browse, listing("~/Dev", ".")).is_err());
         assert!(
-            answer(&browse, listing("~/Dev", "projects"))
+            answer(&browse, listing("~/Dev", "repos"))
                 .unwrap()
                 .answers(&browse)
         );
@@ -2706,7 +2702,7 @@ mod tests {
                 .answers(&browse)
         );
         assert!(
-            !answer(&browse, listing("/srv", "projects"))
+            !answer(&browse, listing("/srv", "repos"))
                 .unwrap()
                 .answers(&browse)
         );
@@ -2762,7 +2758,7 @@ mod tests {
 
         // Each answers nothing else.
         let listed = answer(&all, body(vec![])).unwrap();
-        let browsed = answer(&browse, listing("~/Dev", "projects")).unwrap();
+        let browsed = answer(&browse, listing("~/Dev", "repos")).unwrap();
         for (response, request) in [
             (&listed, &browse),
             (&listed, &delete),

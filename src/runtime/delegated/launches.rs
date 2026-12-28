@@ -24,7 +24,7 @@
 //! - **At the spawn boundary** ([`PreSpawnCheck`], before anything is
 //!   written or spawned) the check runs again, with the fences, the file
 //!   re-read (a profile it no longer holds as approved, or a workspace no
-//!   longer the same directory at the same place of the same project and
+//!   longer the same directory at the same place of the same repo and
 //!   agent configuration decision, is `profile changed`) and the pass's `D`
 //!   from the start view: a wait hands the
 //!   launch back to the queue, a refusal fails it. That is the launch's
@@ -204,7 +204,7 @@ impl HostBridge {
                 LaunchVerdict::Fail(detail) => PreSpawn::Fail(detail),
                 // The file as re-read here, and its workspace now: the
                 // profile it was approved under (condition 4), the same
-                // directory at the same place, of the same project and
+                // directory at the same place, of the same repo and
                 // agent configuration decision.
                 LaunchVerdict::Go
                     if config.profile(&start.profile.id) != Some(&start.profile)

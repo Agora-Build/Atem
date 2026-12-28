@@ -31,8 +31,8 @@ mod requests;
 mod target;
 
 pub use address::{
-    Address, MAX_ADDRESS_BYTES, MAX_PROJECT_ADDRESS_BYTES, MAX_REPO_PART_BYTES, ProjectAddress,
-    project_address_ok, repo_part_ok,
+    Address, GroupAddress, MAX_ADDRESS_BYTES, MAX_GROUP_ADDRESS_BYTES, MAX_REPO_PART_BYTES,
+    group_address_ok, repo_part_ok,
 };
 pub use message::Message;
 pub use reason::{MAX_REASON_BYTES, Reason};
@@ -74,7 +74,7 @@ pub enum Status {
     Sent,
     /// Station holds the envelope in the target host's mailbox.
     Relayed,
-    /// The target host opened it and checked the sender and the project.
+    /// The target host opened it and checked the sender and the group.
     Delivered,
     /// An agent took it as its next prompt. A message ends here.
     Consumed,

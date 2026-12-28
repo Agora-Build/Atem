@@ -161,7 +161,7 @@ impl HostBridge {
             } else if m.faulted().is_some() {
                 Some("faulted")
             } else if m.needs_update().is_some() {
-                // designs/projects.md §8: no rotation starts, no copy goes.
+                // designs/groups.md §8: no rotation starts, no copy goes.
                 Some(NEEDS_UPDATE)
             } else if m.deferred_stop().is_some() {
                 Some(DEFERRED_STOP)

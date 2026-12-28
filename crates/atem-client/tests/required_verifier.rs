@@ -1,6 +1,6 @@
 //! `designs/protocol/fixtures/r9-vectors-required-verifier.json`: unsigned
 //! membership-entry bodies and what `membership::required_version` gives
-//! each (designs/projects.md §9, the device check): no requirement,
+//! each (designs/groups.md §9, the device check): no requirement,
 //! `{action, minimum_version}`, or a refusal with its reason (the
 //! `Invalid` code).
 //!
@@ -25,10 +25,10 @@ use support::{Vectors, fixtures_dir, load};
 
 const FILE: &str = "r9-vectors-required-verifier";
 
-const NOTE: &str = "Unsigned membership-entry bodies (body_json, the exact text passed) and what the shared core's membership::required_version gives each (designs/projects.md §9, the device check): requirement null (an entry that doesn't wait for the check), {action, minimum_version} (an entry every verifier of the account must have confirmed first: a project_set, a project_remove, or a service's add or set_roles whose scope holds launch, message or notify; the first verifier version that accepts it, 3 for each), or reject: true with reason, the Invalid code a verifier gives that shape (bindings: Membership{code: membership_invalid, detail: reason}). A label starting with a capital letter is that entry of r9-vectors-membership-log (its jcs); the others are E5 (svc-discord's service add) changed as the label says: add-<ops> and set_roles-<ops> with those scope ops (set_roles-*: the same member as a set_roles), the rest as the case's note says. Only each body's shape is checked: no signature, chain, membership authority or participant authentication is established.";
+const NOTE: &str = "Unsigned membership-entry bodies (body_json, the exact text passed) and what the shared core's membership::required_version gives each (designs/groups.md §9, the device check): requirement null (an entry that doesn't wait for the check), {action, minimum_version} (an entry every verifier of the account must have confirmed first: a group_set, a group_remove, or a service's add or set_roles whose scope holds launch, message or notify; the first verifier version that accepts it, 3 for each), or reject: true with reason, the Invalid code a verifier gives that shape (bindings: Membership{code: membership_invalid, detail: reason}). A label starting with a capital letter is that entry of r9-vectors-membership-log (its jcs); the others are E5 (svc-discord's service add) changed as the label says: add-<ops> and set_roles-<ops> with those scope ops (set_roles-*: the same member as a set_roles), the rest as the case's note says. Only each body's shape is checked: no signature, chain, membership authority or participant authentication is established.";
 
-/// The project actions: each has a refused body among the cases too.
-const PROJECT_ACTIONS: [&str; 2] = ["project_remove", "project_set"];
+/// The group actions: each has a refused body among the cases too.
+const GROUP_ACTIONS: [&str; 2] = ["group_remove", "group_set"];
 
 /// What `required_version` gives a case.
 #[derive(Debug)]
@@ -108,11 +108,11 @@ fn service_set_roles(log: &Vectors, ops: &[&str]) -> Value {
     body
 }
 
-/// E5 with ops `launch` and `view`, 64 project ids, as many session ids as
+/// E5 with ops `launch` and `view`, 64 group ids, as many session ids as
 /// fit and a longer device id: a body of exactly `len` bytes.
 fn sized(log: &Vectors, len: usize) -> String {
     let mut body = service_add(log, &["launch", "view"]);
-    body["member"]["scope"]["projects"] = json!(
+    body["member"]["scope"]["groups"] = json!(
         (0..64u32)
             .map(|i| format!("00000000-0000-4000-8000-{i:012}"))
             .collect::<Vec<_>>()
@@ -150,8 +150,8 @@ fn cases() -> Vec<Case> {
     let mut cases = Vec::new();
 
     // Every action but `add` and `set_roles` of services: version 3 for a
-    // project entry, no requirement for any other (a `host_enc_key` waits
-    // only with the project entry of its batch, on that entry's).
+    // group entry, no requirement for any other (a `host_enc_key` waits
+    // only with the group entry of its batch, on that entry's).
     for label in [
         "E1",
         "E2",
@@ -170,9 +170,9 @@ fn cases() -> Vec<Case> {
         cases.push(case(label, from_log(label), NONE));
     }
     for (label, action) in [
-        ("P8_set", "project_set"),
-        ("P9_messaging_off", "project_set"),
-        ("P10_remove", "project_remove"),
+        ("P8_set", "group_set"),
+        ("P9_messaging_off", "group_set"),
+        ("P10_remove", "group_remove"),
     ] {
         cases.push(case(label, from_log(label), needs(action, 3)));
     }
@@ -325,7 +325,7 @@ fn cases() -> Vec<Case> {
         "body-of-4096-bytes",
         sized(&log, 4096),
         needs("add", 3),
-        "E5 with ops launch and view, 64 project ids, as many session ids as fit and a longer device id: exactly 4,096 bytes of JCS, the body bound",
+        "E5 with ops launch and view, 64 group ids, as many session ids as fit and a longer device id: exactly 4,096 bytes of JCS, the body bound",
     ));
     cases.push(noted(
         "body-of-4097-bytes",
@@ -334,15 +334,15 @@ fn cases() -> Vec<Case> {
         "the same with one byte more of device id: over the body bound (within the 16 KiB input bound): too_large",
     ));
 
-    // Refused bodies of the project actions and of the entries beside
+    // Refused bodies of the group actions and of the entries beside
     // them: the device list's own refusals of their shape, for the same
     // reason as the chain's.
     for (label, reason) in [
-        ("P8_address_astation", Invalid::BadProject),
+        ("P8_address_astation", Invalid::BadGroup),
         ("P8_hosts_unsorted", Invalid::ArrayNotCanonical),
         ("P8_unknown_field", Invalid::UnknownField),
-        ("P9_remove_bad_id", Invalid::BadProject),
-        ("SV7_project_keyed_hash", Invalid::BadScope),
+        ("P9_remove_bad_id", Invalid::BadGroup),
+        ("SV7_group_keyed_hash", Invalid::BadScope),
         ("H7_machine_ed25519_key", Invalid::WrongAlg),
         ("EK7_ed25519_enc_key", Invalid::WrongAlg),
     ] {
@@ -425,7 +425,7 @@ fn required_verifier_file_is_what_the_generator_makes() {
 
 /// Every case as the file says: its requirement, or its refusal's reason.
 /// The accepted bodies name every action and every scope op this verifier
-/// knows, and each project action has a refused body too.
+/// knows, and each group action has a refused body too.
 #[test]
 fn signing_requirements_use_the_strict_membership_parser_and_shared_vectors() {
     let file = load(FILE);
@@ -467,7 +467,7 @@ fn signing_requirements_use_the_strict_membership_parser_and_shared_vectors() {
         known_actions().iter().map(|a| (*a).to_owned()).collect()
     );
     assert_eq!(ops, OPS.iter().map(|op| (*op).to_owned()).collect());
-    for action in PROJECT_ACTIONS {
+    for action in GROUP_ACTIONS {
         assert!(refused_actions.contains(action), "{action}");
     }
 }

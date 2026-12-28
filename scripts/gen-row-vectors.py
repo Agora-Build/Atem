@@ -126,7 +126,7 @@ def open_field(kid, key, record, field, text):
 # ---------------------------------------------------------------- the rows
 
 WHITE_SPACE = "\t\n\x0b\x0c\r \x85\xa0\u1680" + "".join(map(chr, range(0x2000, 0x200B))) + "\u2028\u2029\u202f\u205f\u3000"
-# What no repo key holds (projects.md section 3).
+# What no repo key holds (groups.md section 3).
 EXCLUDED = "@:?#"
 UUID4 = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
 ATEM_ID = re.compile(r"[A-Za-z0-9-]{1,128}")
@@ -147,7 +147,7 @@ def ascii_lower(text):
 
 
 def repo_key_of_remote(url):
-    """The repo key of a Git remote, or None (projects.md section 3)."""
+    """The repo key of a Git remote, or None (groups.md section 3)."""
     url = url.strip(WHITE_SPACE)
     if "://" in url:
         host, _, path = url.split("://", 1)[1].partition("/")
@@ -180,7 +180,7 @@ def label_ok(label):
 
 
 def scope_of(kind, ident=""):
-    fields = {"scope": kind, "host": "", "project": "", "repo": ""}
+    fields = {"scope": kind, "host": "", "group": "", "repo": ""}
     if kind != "global":
         fields[kind] = ident
     return fields
@@ -189,10 +189,10 @@ def scope_of(kind, ident=""):
 def read_scope(fields):
     """A row's four scope fields: the one the scope names, by its rule."""
     kind = fields["scope"]
-    rules = {"global": None, "host": ATEM_ID, "project": UUID4, "repo": KEYED_HASH}
+    rules = {"global": None, "host": ATEM_ID, "group": UUID4, "repo": KEYED_HASH}
     if kind not in rules:
         raise bad_row()
-    for name in ("host", "project", "repo"):
+    for name in ("host", "group", "repo"):
         if name != kind and fields[name] != "":
             raise bad_row()
     if kind != "global" and not rules[kind].fullmatch(fields[kind]):
@@ -382,7 +382,7 @@ OLD_KID, OLDEST_KID, LOST_KID = OTHER_KID, "5d1f0c24", "0123abcd"
 HELD_KIDS = [OLDEST_KID, OLD_KID, KID]
 
 HOST = "Genie-dc1649f-956631ec"
-PROJECT = "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3"
+GROUP = "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3"
 ATEM = "github.com/agora-build/atem"
 ATEM_LABEL = "github.com/Agora-Build/Atem"
 FACT, OTHER_FACT = "mem_5b1e0c7a9d2f4e3688a1c4f07be9d215", "mem_e07c2a1b4d5f46988b3d6a9f10c2e574"
@@ -436,7 +436,7 @@ def reseal_cases():
     oldest_repo = repo_scope(OLDEST_KID, K[OLDEST_KID], ATEM)
     the_repo = repo_scope(KID, KEY, ATEM)
     unnamed = repo_scope(OLD_KID, old, "github.com/agora-build/astation")
-    a_project, everywhere = scope_of("project", PROJECT), scope_of("global")
+    a_group, everywhere = scope_of("group", GROUP), scope_of("global")
 
     def under_lost(text):
         return text.replace(OLD_KID, LOST_KID)
@@ -452,9 +452,9 @@ def reseal_cases():
 
     facts = [
         ("of_a_repo", "rewrite", fact("fact/1", a_repo)),
-        ("of_a_project", "rewrite", fact("fact/2", a_project)),
+        ("of_a_group", "rewrite", fact("fact/2", a_group)),
         ("deleted_of_a_repo", "rewrite", fact("fact/3", a_repo, "")),
-        ("deleted_of_a_project", "unchanged", fact("fact/4", a_project, "")),
+        ("deleted_of_a_group", "unchanged", fact("fact/4", a_group, "")),
         ("under_the_new_key", "unchanged", fact("fact/5", the_repo, kid=KID)),
         ("of_a_repo_no_key_names", "unnamed_repo", fact("fact/6", unnamed)),
         ("under_a_key_not_held", "unavailable_kid", {**fact("fact/7", everywhere), "content": under_lost(fact("fact/7", everywhere)["content"])}),
@@ -476,7 +476,7 @@ def reseal_cases():
         ("of_a_repo", "rewrite", skill("skill/1", a_repo, plain_files)),
         ("of_a_host", "rewrite", skill("skill/2", scope_of("host", HOST), plain_files)),
         ("deleted_of_a_repo", "rewrite", skill("skill/3", a_repo, [])),
-        ("deleted_of_a_project", "unchanged", skill("skill/4", a_project, [])),
+        ("deleted_of_a_group", "unchanged", skill("skill/4", a_group, [])),
         ("under_the_new_key", "unchanged", skill("skill/5", the_repo, plain_files, KID)),
         ("of_a_repo_no_key_names", "unnamed_repo", skill("skill/6", unnamed, plain_files)),
         ("of_another_version", "auth_failed", {**skill("skill/7", everywhere, plain_files), "version": 3}),
@@ -492,7 +492,7 @@ def reseal_cases():
     history = [(1, 1, "First: update the Station.", OLD_KID), (2, 1, "Then the hosts.", OLD_KID), (1, 2, "First: the Station and the apps.", OLD_KID)]
     vaults = [
         ("of_a_repo", "rewrite", vault("vault/1", a_repo, "Release notes", history)),
-        ("of_a_project", "rewrite", vault("vault/2", a_project, "Release notes", history)),
+        ("of_a_group", "rewrite", vault("vault/2", a_group, "Release notes", history)),
         # A call before this one was the last that went through, or a host
         # wrote since: what is under the new key already isn't sent again.
         ("in_part_under_the_new_key", "rewrite", vault("vault/3", the_repo, "Release notes", [*history[:2], (1, 2, "New.", KID)], summary_kid=KID)),
@@ -522,7 +522,7 @@ def make(out):
     scopes = [
         {"name": "global", "scope": scope_of("global")},
         {"name": "a_host", "scope": scope_of("host", HOST)},
-        {"name": "a_project", "scope": scope_of("project", PROJECT)},
+        {"name": "a_group", "scope": scope_of("group", GROUP)},
         {"name": "a_repo", "scope": repo_scope(KID, KEY, ATEM), "repo_key": ATEM},
     ]
     for c in scopes:
@@ -533,17 +533,17 @@ def make(out):
         ("a_scope_the_table_doesnt_have", "machine", {}),
         ("a_capital", "Global", {}),
         ("global_with_a_host", "global", {"host": HOST}),
-        ("global_with_a_project", "global", {"project": PROJECT}),
+        ("global_with_a_group", "global", {"group": GROUP}),
         ("global_with_a_repo", "global", {"repo": a_hash}),
         ("a_host_scope_with_no_host", "host", {}),
         ("a_host_that_isnt_an_atem_id", "host", {"host": "Genie_1"}),
         ("a_host_of_129_bytes", "host", {"host": "g" * 129}),
-        ("a_host_and_a_project", "host", {"host": HOST, "project": PROJECT}),
-        ("a_host_scope_with_only_a_project", "host", {"project": PROJECT}),
-        ("a_project_scope_with_no_project", "project", {}),
-        ("a_project_by_its_address", "project", {"project": "truck-genie"}),
-        ("a_project_in_capitals", "project", {"project": PROJECT.upper()}),
-        ("a_project_and_a_repo", "project", {"project": PROJECT, "repo": a_hash}),
+        ("a_host_and_a_group", "host", {"host": HOST, "group": GROUP}),
+        ("a_host_scope_with_only_a_group", "host", {"group": GROUP}),
+        ("a_group_scope_with_no_group", "group", {}),
+        ("a_group_by_its_address", "group", {"group": "truck-genie"}),
+        ("a_group_in_capitals", "group", {"group": GROUP.upper()}),
+        ("a_group_and_a_repo", "group", {"group": GROUP, "repo": a_hash}),
         ("a_repo_scope_with_no_repo", "repo", {}),
         ("a_repo_by_its_key", "repo", {"repo": ATEM}),
         ("a_repo_hash_with_no_kid", "repo", {"repo": f"h1..{hash_hex}"}),

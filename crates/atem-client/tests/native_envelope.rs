@@ -1076,12 +1076,12 @@ fn native_envelope_vectors() -> Value {
         },
         "host-b-enc-1",
     );
-    let f = to_b(&g, "task_to_a_project", "dev-phone");
-    let to_a_project = with_task(&task_plain(&f), |task, host| {
+    let f = to_b(&g, "task_to_a_group", "dev-phone");
+    let to_a_group = with_task(&task_plain(&f), |task, host| {
         task.target = Target::new(
             host.clone(),
-            Aim::Project {
-                project_id: id("project"),
+            Aim::Group {
+                group_id: id("group"),
                 repo: Some("api".into()),
                 session: None,
             },
@@ -1089,10 +1089,10 @@ fn native_envelope_vectors() -> Value {
         .unwrap()
     });
     g.seal(
-        "task_to_a_project",
-        "a task to an address: a project of host-b's, narrowed to one repo",
+        "task_to_a_group",
+        "a task to an address: a group of host-b's, narrowed to one repo",
         f,
-        to_a_project,
+        to_a_group,
         "host-b-enc-1",
     );
     for (label, note, bytes) in [
@@ -1492,7 +1492,7 @@ fn native_envelope_vectors() -> Value {
         signed_at_head: g.list(&B).head(),
         item: Some(MailItem {
             kind: Kind::Task,
-            project_id: id("project"),
+            group_id: id("group"),
         }),
     };
     let ikm_label = "native-envelope host_cancel".to_owned();
@@ -1596,8 +1596,8 @@ fn native_envelope_vectors() -> Value {
             "an interrupt with a rollback",
         ),
         (
-            "task_to_a_project_opens",
-            "task_to_a_project",
+            "task_to_a_group_opens",
+            "task_to_a_group",
             "dev-phone",
             "a task to an address",
         ),

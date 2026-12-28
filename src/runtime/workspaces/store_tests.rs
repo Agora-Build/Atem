@@ -233,7 +233,7 @@ fn a_repos_agent_configuration_loads_only_where_every_clone_allows_it() {
     let owners = fx.dir("r/owners");
     std::fs::write(
         owners.join(".git"),
-        b"gitdir: /elsewhere/project/.git/worktrees/w\n",
+        b"gitdir: /elsewhere/repo/.git/worktrees/w\n",
     )
     .unwrap();
     let roots = fx.roots(&["r"]);
@@ -389,7 +389,7 @@ impl Disk {
             path: rel.to_string(),
             dir_id: self.at(rel).id(),
             kind: WorkspaceKind::Created,
-            project: "local:x".to_string(),
+            repo_key: "local:x".to_string(),
             state: WorkspaceState::Ready,
             git_ref: git.then(|| RefName::Branch("main".to_string())),
             branch: None,
@@ -440,7 +440,7 @@ fn a_directory_is_recorded_once_whatever_spells_it() {
             path: "proj".to_string(),
             dir_id: id_of(&disk.path("proj")),
             kind: WorkspaceKind::Existing,
-            project: "local:proj".to_string(),
+            repo_key: "local:proj".to_string(),
             state: WorkspaceState::Ready,
             git_ref: None,
             branch: None,
@@ -609,18 +609,18 @@ fn a_record_this_build_cannot_read_is_left_out() {
         .insert_created(&disk.roots, &good, usize::MAX)
         .unwrap();
     // Rows the schema takes but this build doesn't: an id, a path and a
-    // project of no form.
-    for (id, path, project, ino) in [
+    // repo of no form.
+    for (id, path, repo_key, ino) in [
         ("ws-NOTANID0000", "b", "local:b", 2),
         ("ws-bbbbbbbbbbbb", "../b", "local:b", 3),
         ("ws-cccccccccccc", "c", "local:\nc", 4),
     ] {
         disk.db
             .execute(
-                "INSERT INTO workspaces(id, root, path, dev, ino, kind, project, state,
+                "INSERT INTO workspaces(id, root, path, dev, ino, kind, repo_key, state,
                     created_at, last_used, agent_config)
                 VALUES(?1, '~/Dev', ?2, 7, ?3, 'existing', ?4, 'ready', 1, 1, 1)",
-                rusqlite::params![id, path, ino, project],
+                rusqlite::params![id, path, ino, repo_key],
             )
             .unwrap();
     }
@@ -743,7 +743,7 @@ fn recording_after_an_inode_is_reused_retires_the_stale_record() {
     let row = disk.record("new");
     assert_ne!(row.id, old.id);
     assert_eq!(
-        (row.path.as_str(), row.project.as_str()),
+        (row.path.as_str(), row.repo_key.as_str()),
         ("new", "local:new")
     );
     let old = disk.store().by_id(&old.id).unwrap().unwrap();
@@ -1360,7 +1360,7 @@ fn an_unreadable_record_on_the_way_down_blocks_nothing() {
     let a = disk.at("a").id();
     disk.db
         .execute(
-            "INSERT INTO workspaces(id, root, path, dev, ino, kind, project, state,
+            "INSERT INTO workspaces(id, root, path, dev, ino, kind, repo_key, state,
                 created_at, last_used, agent_config)
             VALUES('ws-BAD', ?1, 'a', ?2, ?3, 'created', 'local:a', 'ready', 1, 1, 1)",
             rusqlite::params![disk.root, a.dev as i64, a.ino as i64],
@@ -1914,7 +1914,7 @@ fn a_restamp_onto_an_unreadable_rows_directory_retires_instead() {
     disk.renumber("a", renumbered(42, Some(20)));
     disk.db
         .execute(
-            "INSERT INTO workspaces(id, root, path, dev, ino, kind, project, state,
+            "INSERT INTO workspaces(id, root, path, dev, ino, kind, repo_key, state,
                 created_at, last_used, agent_config)
             VALUES('ws-BAD', ?1, 'z', ?2, 42, 'existing', 'local:z', 'ready', 1, 1, 1)",
             rusqlite::params![disk.root, renumbered(42, None).dev as i64],

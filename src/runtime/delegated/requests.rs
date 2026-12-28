@@ -79,7 +79,7 @@ impl HostBridge {
         let now_d = self.start_view().now_d_ms.unwrap_or(0);
         let host_id = self.host.context().atem_device_id.clone();
         let task = StartTask::of(r);
-        let (session, project) = task.reaches(&self.projects());
+        let (session, group) = task.reaches(&self.groups());
         rule(
             &authority.name(),
             authority.key.as_bytes(),
@@ -92,7 +92,7 @@ impl HostBridge {
                 unchecked: self.controls_unchecked(),
                 host_id: &host_id,
                 now_ms: host_now().wall_ms.max(now_d),
-                project: project.as_deref(),
+                group: group.as_deref(),
             },
         )
     }

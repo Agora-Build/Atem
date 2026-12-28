@@ -470,7 +470,7 @@ mod tests {
     use super::super::tests::Host;
     use super::*;
     use crate::memory::statements::SignedWire;
-    use crate::runtime::session_project::Place;
+    use crate::runtime::session_group::Place;
 
     #[test]
     fn a_services_variables() {

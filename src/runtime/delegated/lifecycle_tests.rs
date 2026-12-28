@@ -35,11 +35,11 @@ fn resolve(log: &TestLog, principal: atem_client::channel::Principal) -> Authori
 }
 
 /// How the bot's grant is scoped: the rig's session and [`OTHER_SESSION`],
-/// the project `build` (set in the list, this host in it), or the whole
+/// the group `build` (set in the list, this host in it), or the whole
 /// host (what a launch needs: no `sessions`).
 enum BotScope {
     Sessions,
-    Projects,
+    Groups,
     Host,
 }
 
@@ -88,12 +88,12 @@ fn delegated_host(
             ops,
             bot_expiry,
         ),
-        BotScope::Projects => {
-            let project = log.set_project("build", &["host"], false);
-            log.add_service_projects(
+        BotScope::Groups => {
+            let group = log.set_group("build", &["host"], false);
+            log.add_service_groups(
                 "svc-bot",
                 &["host"],
-                Some(&[project.as_str()]),
+                Some(&[group.as_str()]),
                 None,
                 ops,
                 bot_expiry,
@@ -255,7 +255,7 @@ fn bot_task(rig: &mut LocalRig, s: &Senders, prompt: &str, expires_at: u64) -> S
     enqueued(&req)
 }
 
-/// A `work_enqueue` of `prompt` to the project `build` on this host (its
+/// A `work_enqueue` of `prompt` to the group `build` on this host (its
 /// session part `session`), its deadline `expires_at`.
 fn build_enqueue(
     rig: &LocalRig,
@@ -263,8 +263,8 @@ fn build_enqueue(
     prompt: &str,
     expires_at: u64,
 ) -> hw::Request {
-    let aim = Aim::Project {
-        project_id: crate::session_protocol::membership::r9log::project_id(PROJECT),
+    let aim = Aim::Group {
+        group_id: crate::session_protocol::membership::r9log::group_id(GROUP),
         repo: None,
         session: session.map(String::from),
     };
@@ -604,7 +604,7 @@ fn narrowing_ends_only_what_it_no_longer_covers() {
 
 /// designs/messages-and-tasks.md §2, §4.2, §10: while a service's task has no
 /// agent, its scope is asked about the address, as at the enqueue: a service
-/// scoped to the project, or to the session the address names, has its task
+/// scoped to the group, or to the session the address names, has its task
 /// back for the same enqueue, queries it and its reply, interrupts it (nothing
 /// runs) and cancels it. Once its grant no longer covers the address, each of
 /// these is `forbidden`, and so is a new task there.
@@ -613,7 +613,7 @@ fn a_task_with_no_agent_is_judged_by_its_address() {
     use atem_client::channel::Principal;
     const OPS: [&str; 4] = ["interrupt", "notify", "prompt", "view"];
     for (scope, session) in [
-        (BotScope::Projects, None),
+        (BotScope::Groups, None),
         (BotScope::Sessions, Some(OTHER_SESSION)),
     ] {
         local_test(async |root| {
@@ -1223,12 +1223,12 @@ fn a_cancel_whose_withdrawal_halts_the_journal_is_kept() {
     });
 }
 
-// ── A bot scoped to `projects` (designs/projects.md §4) ──
+// ── A bot scoped to `groups` (designs/groups.md §4) ──
 
-/// A bot whose grant has `projects` reaches no session of no project (the
-/// rig's; the project has no repos): its `work_enqueue` is `forbidden`, nothing stored.
+/// A bot whose grant has `groups` reaches no session of no group (the
+/// rig's; the group has no repos): its `work_enqueue` is `forbidden`, nothing stored.
 #[test]
-fn a_projects_scoped_bots_enqueue_is_forbidden() {
+fn a_groups_scoped_bots_enqueue_is_forbidden() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
@@ -1238,10 +1238,10 @@ fn a_projects_scoped_bots_enqueue_is_forbidden() {
             root,
             &os,
             start + 3 * HOUR,
-            BotScope::Projects,
+            BotScope::Groups,
             &BOT_OPS,
         );
-        let req = phone_enqueue(&rig, "PROJECTS_ENQUEUE");
+        let req = phone_enqueue(&rig, "GROUPS_ENQUEUE");
         let bot = s.bot.clone();
         assert_eq!(ask_req(&mut rig, &bot, &req), forbidden());
         let store = rig.bridge.work.store.as_ref().unwrap();
@@ -1252,46 +1252,46 @@ fn a_projects_scoped_bots_enqueue_is_forbidden() {
 /// The repo the scoped bot's tests put the rig's session in.
 const BUILD_REPO: &str = "github.com/agora-build/atem";
 
-/// `s`'s project `address` given `repos` on the rig's host, carried there;
+/// `s`'s group `address` given `repos` on the rig's host, carried there;
 /// its document.
 fn build_repos(
     rig: &mut LocalRig,
     s: &mut Senders,
     address: &str,
     repos: &[&str],
-) -> atem_client::project_repos::ReposDocument {
-    use crate::session_protocol::membership::r9log::project_id;
+) -> atem_client::group_repos::ReposDocument {
+    use crate::session_protocol::membership::r9log::group_id;
     let document =
-        atem_client::project_repos::ReposDocument::build(&project_id(address), repos).unwrap();
+        atem_client::group_repos::ReposDocument::build(&group_id(address), repos).unwrap();
     s.log
-        .set_project_repos(address, &["host"], false, Some(document.repos_hash()));
+        .set_group_repos(address, &["host"], false, Some(document.repos_hash()));
     let entry = s.log.entries.last().unwrap().object().to_json();
     carry(rig, &s.log, entry);
     document
 }
 
-/// Passes until the rig's session belongs to `address`'s project.
+/// Passes until the rig's session belongs to `address`'s group.
 async fn session_in(rig: &mut LocalRig, address: &str) {
-    let id = crate::session_protocol::membership::r9log::project_id(address);
+    let id = crate::session_protocol::membership::r9log::group_id(address);
     let sid = rig.sid.to_string();
-    rig.until(|r| r.bridge.project_of(&sid).as_ref() == Some(&id))
+    rig.until(|r| r.bridge.group_of(&sid).as_ref() == Some(&id))
         .await;
 }
 
-/// designs/projects.md §3, §4, §7: the bot's `work_enqueue` is taken on a
-/// session of its project and refused on another's. The owner then changes
-/// the project's repos: until the new document is read the waiting task
+/// designs/groups.md §3, §4, §7: the bot's `work_enqueue` is taken on a
+/// session of its group and refused on another's. The owner then changes
+/// the group's repos: until the new document is read the waiting task
 /// waits, `host not ready`, and starts once the document has
 /// the session's repo; a second one, waiting while the document read lacks
 /// it, is Cancelled, `sender removed`.
 #[test]
-fn a_projects_scoped_bots_task_waits_for_the_projects_document() {
+fn a_groups_scoped_bots_task_waits_for_the_groups_document() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
         let bot_expiry = start + 3 * HOUR;
-        let scope = BotScope::Projects;
+        let scope = BotScope::Groups;
         let mut s = delegated_host(&mut rig, root, &os, bot_expiry, scope, &BOT_OPS);
         let station = document_station(&mut rig, root);
         let sid = rig.sid.to_string();
@@ -1302,7 +1302,7 @@ fn a_projects_scoped_bots_task_waits_for_the_projects_document() {
         rig.bridge
             .repos
             .session(&sid, Some("github.com/a/b".into()), None);
-        let theirs = phone_enqueue(&rig, "ANOTHER_PROJECTS");
+        let theirs = phone_enqueue(&rig, "ANOTHER_GROUPS");
         let bot = s.bot.clone();
         assert_eq!(ask_req(&mut rig, &bot, &theirs), forbidden());
         rig.bridge.repos.session(&sid, key, None);
@@ -1323,7 +1323,7 @@ fn a_projects_scoped_bots_task_waits_for_the_projects_document() {
         carry(&mut rig, &s.log, moved);
         run_awaiting(&mut rig, &first, "DOCUMENT_WAIT", "DOCUMENT_REPLY").await;
 
-        // The project really loses the repo.
+        // The group really loses the repo.
         rig.bridge.start_view().gates = Gates::default();
         let second = bot_task(&mut rig, &s, "DOCUMENT_LOST", start + HOUR);
         waits(&mut rig, &second, "host not ready").await;
@@ -1339,29 +1339,29 @@ fn a_projects_scoped_bots_task_waits_for_the_projects_document() {
     });
 }
 
-/// A task keeps the project its session's launch named beside the repo
-/// key: with two projects matching, its bot reads it after the session and
+/// A task keeps the group its session's launch named beside the repo
+/// key: with two groups matching, its bot reads it after the session and
 /// all the host kept of it are gone.
 #[test]
-fn a_task_keeps_the_project_its_session_named() {
-    use crate::session_protocol::membership::r9log::project_id;
+fn a_task_keeps_the_group_its_session_named() {
+    use crate::session_protocol::membership::r9log::group_id;
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
         let bot_expiry = start + 3 * HOUR;
-        let scope = BotScope::Projects;
+        let scope = BotScope::Groups;
         let mut s = delegated_host(&mut rig, root, &os, bot_expiry, scope, &BOT_OPS);
         let station = document_station(&mut rig, root);
         let sid = rig.sid.to_string();
-        let build = project_id("build");
+        let build = group_id("build");
         rig.bridge
             .repos
             .session(&sid, Some(BUILD_REPO.into()), Some(build.clone()));
         for address in ["build", "other"] {
             station.serve(&build_repos(&mut rig, &mut s, address, &[BUILD_REPO]));
         }
-        rig.until(|r| r.bridge.projects().matching(BUILD_REPO).len() == 2)
+        rig.until(|r| r.bridge.groups().matching(BUILD_REPO).len() == 2)
             .await;
         let task = bot_task(&mut rig, &s, "NAMED_TASK", start + HOUR);
         run_awaiting(&mut rig, &task, "NAMED_TASK", "NAMED_REPLY").await;
@@ -1376,28 +1376,28 @@ fn a_task_keeps_the_project_its_session_named() {
 }
 
 /// designs/messages-and-tasks.md §10: the bot's grant re-issued with
-/// `projects` no longer covers its tasks (their session belongs to no
-/// project): both end, `sender removed`; the bot may ask about neither, and
+/// `groups` no longer covers its tasks (their session belongs to no
+/// group): both end, `sender removed`; the bot may ask about neither, and
 /// the owner reads them.
 #[test]
-fn a_grant_narrowed_to_projects_ends_its_tasks() {
+fn a_grant_narrowed_to_groups_ends_its_tasks() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
         let mut s = with_bot(&mut rig, root, &os, start + 3 * HOUR);
-        let first = bot_task(&mut rig, &s, "PROJECTS_FIRST", start + HOUR);
-        run_awaiting(&mut rig, &first, "PROJECTS_FIRST", "PROJECTS_FIRST_REPLY").await;
+        let first = bot_task(&mut rig, &s, "GROUPS_FIRST", start + HOUR);
+        run_awaiting(&mut rig, &first, "GROUPS_FIRST", "GROUPS_FIRST_REPLY").await;
         rig.bridge.start_view().gates = Gates::default();
-        let second = bot_task(&mut rig, &s, "PROJECTS_SECOND", start + HOUR);
+        let second = bot_task(&mut rig, &s, "GROUPS_SECOND", start + HOUR);
         waits(&mut rig, &second, "host not ready").await;
-        let project = s.log.set_project("build", &["host"], false);
+        let group = s.log.set_group("build", &["host"], false);
         let entry = s.log.entries.last().unwrap().object().to_json();
         carry(&mut rig, &s.log, entry);
         let out = s.log.set_service(
             "svc-bot",
             &ServiceScope::new(["host"])
-                .projects(Some([project]))
+                .groups(Some([group]))
                 .ops(BOT_OPS),
             start + 3 * HOUR,
         );
@@ -1417,18 +1417,18 @@ fn a_grant_narrowed_to_projects_ends_its_tasks() {
     });
 }
 
-/// designs/messages-and-tasks.md §10: a project entry after which the bot's
-/// scope covers its tasks' session no more (its project removed) ends the
+/// designs/messages-and-tasks.md §10: a group entry after which the bot's
+/// scope covers its tasks' session no more (its group removed) ends the
 /// running one, its turn interrupted, and the waiting one, `sender removed`.
-/// An entry of another project ends nothing.
+/// An entry of another group ends nothing.
 #[test]
-fn removing_a_services_project_ends_its_tasks() {
+fn removing_a_services_group_ends_its_tasks() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
         let bot_expiry = start + 3 * HOUR;
-        let scope = BotScope::Projects;
+        let scope = BotScope::Groups;
         let mut s = delegated_host(&mut rig, root, &os, bot_expiry, scope, &BOT_OPS);
         let station = document_station(&mut rig, root);
         let sid = rig.sid.to_string();
@@ -1437,12 +1437,12 @@ fn removing_a_services_project_ends_its_tasks() {
             .session(&sid, Some(BUILD_REPO.into()), None);
         station.serve(&build_repos(&mut rig, &mut s, "build", &[BUILD_REPO]));
         session_in(&mut rig, "build").await;
-        let running = bot_task(&mut rig, &s, "PROJECT_RUNNING", start + HOUR);
-        turn_journaled(&mut rig, &running, "PROJECT_RUNNING").await;
-        let waiting = bot_task(&mut rig, &s, "PROJECT_WAITING", start + HOUR);
+        let running = bot_task(&mut rig, &s, "GROUP_RUNNING", start + HOUR);
+        turn_journaled(&mut rig, &running, "GROUP_RUNNING").await;
+        let waiting = bot_task(&mut rig, &s, "GROUP_WAITING", start + HOUR);
         waits(&mut rig, &waiting, "agent working").await;
 
-        s.log.set_project("other", &["host"], false);
+        s.log.set_group("other", &["host"], false);
         let other = s.log.entries.last().unwrap().object().to_json();
         carry(&mut rig, &s.log, other);
         passes(&mut rig, 3);
@@ -1461,7 +1461,7 @@ fn removing_a_services_project_ends_its_tasks() {
         passes(&mut rig, 3);
         settle(&mut rig).await;
         assert_eq!(escs(&rig), 1);
-        assert!(!input(&rig).contains("PROJECT_WAITING"));
+        assert!(!input(&rig).contains("GROUP_WAITING"));
     });
 }
 

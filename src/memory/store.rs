@@ -21,11 +21,11 @@ fn listed_kid_key(account: &str, kid: &str) -> String {
     format!("listed_kid:{account}:{kid}")
 }
 
-/// The same for the list having this host in the project `id`: the `seq` of
-/// the entry that put it there. It goes with the project's rows
-/// (`Store::leave_projects`).
-fn listed_project_key(account: &str, id: &str) -> String {
-    format!("listed_project:{account}:{id}")
+/// The same for the list having this host in the group `id`: the `seq` of
+/// the entry that put it there. It goes with the group's rows
+/// (`Store::leave_groups`).
+fn listed_group_key(account: &str, id: &str) -> String {
+    format!("listed_group:{account}:{id}")
 }
 
 /// The `sync_state` key that holds the `seq` of this host's own
@@ -259,10 +259,10 @@ impl Store {
 
     /// A pull's start for `account`, in its transaction: the cursor passes
     /// what an earlier pull wasn't sent or dropped unread, which are the rows
-    /// of a project this host wasn't in, and those sealed under a kid its
+    /// of a group this host wasn't in, and those sealed under a kid its
     /// list didn't name yet (a list that lagged behind a rotation). When the
     /// committed list now names a kid of `kids` no earlier pull saw, or has
-    /// put this host in a project since (`joined`: by which entry), both pull
+    /// put this host in a group since (`joined`: by which entry), both pull
     /// cursors start over. Returns whether they did. Nothing with no kid
     /// listed (no key yet).
     pub fn cursors_for_listed<'a>(&self, account: &str, kids: &[String], joined: impl Iterator<Item = (&'a String, &'a u64)>) -> Result<bool> {
@@ -271,7 +271,7 @@ impl Store {
         }
         let mut new = false;
         let kids = kids.iter().map(|kid| (listed_kid_key(account, kid), 1));
-        for (key, by) in kids.chain(joined.map(|(id, seq)| (listed_project_key(account, id), *seq))) {
+        for (key, by) in kids.chain(joined.map(|(id, seq)| (listed_group_key(account, id), *seq))) {
             let by = i64::try_from(by)?;
             if self.get_state(&key)? != by {
                 self.set_state(&key, by)?;
@@ -306,14 +306,14 @@ impl Store {
         Ok(deleted > 0)
     }
 
-    /// Deletes every row of a project outside `stay`, with its unsent
+    /// Deletes every row of a group outside `stay`, with its unsent
     /// changes: those in its scope, and those that name one of its facts by
-    /// id. Returns whether a row went. Its next pull in such a project starts
+    /// id. Returns whether a row went. Its next pull in such a group starts
     /// over (`Store::cursors_for_listed`). In the caller's transaction
     /// (`may_hold::compare`).
-    pub fn leave_projects<'a>(&self, stay: impl Iterator<Item = &'a String>) -> Result<bool> {
+    pub fn leave_groups<'a>(&self, stay: impl Iterator<Item = &'a String>) -> Result<bool> {
         let stay = serde_json::to_string(&stay.collect::<Vec<_>>())?;
-        let left = "scope = 'project' AND scope_id NOT IN (SELECT value FROM json_each(?1))";
+        let left = "scope = 'group' AND scope_id NOT IN (SELECT value FROM json_each(?1))";
         let of = |field: &str| {
             let places = ["$", "$.memory", "$.skill"].map(|at| format!("json_extract(payload, '{at}.{field}')"));
             format!("COALESCE({}) AS {field}", places.join(", "))
@@ -330,7 +330,7 @@ impl Store {
             deleted += self.conn.execute(&format!("DELETE FROM {rows}"), params![stay])?;
         }
         self.conn.execute(
-            "DELETE FROM sync_state WHERE key LIKE 'listed_project:%' AND NOT EXISTS
+            "DELETE FROM sync_state WHERE key LIKE 'listed_group:%' AND NOT EXISTS
                (SELECT 1 FROM json_each(?1) WHERE sync_state.key LIKE '%:' || json_each.value)",
             params![stay],
         )?;
@@ -1088,10 +1088,10 @@ mod tests {
         assert_eq!(s.refused_for_now(n).unwrap(), RefusedRun::default());
     }
 
-    /// A pull's start: a kid, or a project of this host, the list names for
+    /// A pull's start: a kid, or a group of this host, the list names for
     /// the first time for an account starts both its cursors over; one seen
     /// before, another account's, or no kid at all changes nothing. A
-    /// project it left meanwhile counts as new, and so does one it is in by a
+    /// group it left meanwhile counts as new, and so does one it is in by a
     /// later entry.
     #[test]
     fn what_the_list_newly_names_starts_the_pull_cursors_over() {
@@ -1122,7 +1122,7 @@ mod tests {
         assert!(started_over(&["89abcdef", "0123abcd"], &[]));
         assert!(started_over(&["0123abcd"], &[("p-1", 4), ("p-2", 5)]));
         assert!(!started_over(&["0123abcd"], &[("p-2", 5), ("p-1", 4)]));
-        s.leave_projects(["p-1".to_string()].iter()).unwrap();
+        s.leave_groups(["p-1".to_string()].iter()).unwrap();
         assert!(!started_over(&["0123abcd"], &[("p-1", 4)]));
         assert!(started_over(&["0123abcd"], &[("p-1", 4), ("p-2", 5)]));
         assert!(started_over(&["0123abcd"], &[("p-1", 7), ("p-2", 5)]));
@@ -1520,8 +1520,8 @@ mod tests {
     #[test]
     fn every_scope_is_kept_with_its_id() {
         let s = Store::open_in_memory().unwrap();
-        let project = Scope::Project("3f2b1c9e-8a4d-4f6b-9c1e-2d3a4b5c6d7e".into());
-        for (i, scope) in [Scope::Global, Scope::Host("m1".into()), project, repo("github.com/a/b")].into_iter().enumerate() {
+        let group = Scope::Group("3f2b1c9e-8a4d-4f6b-9c1e-2d3a4b5c6d7e".into());
+        for (i, scope) in [Scope::Global, Scope::Host("m1".into()), group, repo("github.com/a/b")].into_iter().enumerate() {
             let fact = Memory { scope: scope.clone(), ..mem(&format!("mem_{i}"), "A") };
             s.upsert_memory(&fact).unwrap();
             assert_eq!(s.get_memory(&fact.id).unwrap().unwrap(), fact);

@@ -100,7 +100,7 @@ impl Coded {
     }
 }
 
-/// A scope as an op names it: its kind (`global`, `host`, `project` or
+/// A scope as an op names it: its kind (`global`, `host`, `group` or
 /// `repo`) and, for all but global, its id. One the shared core's
 /// `Scope::of` refuses is refused `malformed` (a repo key that is a
 /// `local:` key, empty or not its own lowercase among them).

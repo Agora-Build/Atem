@@ -1728,7 +1728,7 @@ fn host_features_vectors_through_the_bindings() {
 }
 
 /// `r9-vectors-host-route`'s `removed` section through the bindings
-/// (`designs/projects.md` §10): each valid case names its host, the trust
+/// (`designs/groups.md` §10): each valid case names its host, the trust
 /// generation of the key that signed and the entry that removed it; each
 /// invalid one is refused `Invalid` with the route proof's code; a nonce
 /// that isn't 32 bytes is refused before the proof is read.

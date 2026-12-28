@@ -8,8 +8,8 @@
 //! deadline, answering `busy` (`workspace_requests.rs`, the job budget of
 //! `workspace_launch.rs`).
 use super::{
-    DirId, KeyRead, Own, PathRefusal, Roots, git_on_the_way, io_refusal, project_key_in,
-    project_key_until,
+    DirId, KeyRead, Own, PathRefusal, Roots, git_on_the_way, io_refusal, repo_key_in,
+    repo_key_until,
 };
 #[cfg(test)]
 use atem_client::session::workspace::{BrowseEntry, MAX_BROWSE, is_workspace_id};
@@ -40,8 +40,8 @@ pub(super) const LIMITS: Limits = Limits {
     workers: 8,
 };
 
-/// One subdirectory a [`scan`] found: its name, its identity, its project
-/// key when it is a Git checkout (what a browse shows), and the project key
+/// One subdirectory a [`scan`] found: its name, its identity, its repo
+/// key when it is a Git checkout (what a browse shows), and the repo key
 /// a launch there takes (`key`), what a scoped caller's scope is compared
 /// with: a checkout's own; else `local:<name>` when no `.git` is on the
 /// browsed directory's way up to its root; else the browsed directory's,
@@ -51,7 +51,7 @@ pub(super) const LIMITS: Limits = Limits {
 pub struct Subdir {
     pub name: String,
     pub id: DirId,
-    pub project: Option<String>,
+    pub repo: Option<String>,
     pub key: Option<String>,
 }
 
@@ -71,9 +71,9 @@ pub struct Scan {
 /// user's, or writable by others and not sticky), and one whose name a
 /// request couldn't name ([`browse_name_ok`]: hidden, a control character,
 /// not UTF-8). Each Git checkout (a `.git` directory or file in it) with
-/// its project key (Git bounded: 2 s a call, 8 at once, 10 s in all); one
+/// its repo key (Git bounded: 2 s a call, 8 at once, 10 s in all); one
 /// whose key couldn't be read in that time is left out too (ruling R10:
-/// the answer names a checkout's project, and none is guessed). Every
+/// the answer names a checkout's repo, and none is guessed). Every
 /// subdirectory with the key a launch there takes ([`Subdir::key`]; the
 /// browsed directory's Git asked only with `keys`, for a scoped caller).
 /// `workspace_browse` marks the workspaces and the directories agents run
@@ -108,17 +108,13 @@ pub(super) fn browse_limited(
     let entries = scan
         .subdirs
         .into_iter()
-        .map(
-            |Subdir {
-                 name, id, project, ..
-             }| BrowseEntry {
-                git: project.is_some(),
-                project,
-                workspace_id: known.get(&id).filter(|ws| is_workspace_id(ws)).cloned(),
-                in_use: live.contains(&id),
-                name,
-            },
-        )
+        .map(|Subdir { name, id, repo, .. }| BrowseEntry {
+            git: repo.is_some(),
+            repo,
+            workspace_id: known.get(&id).filter(|ws| is_workspace_id(ws)).cloned(),
+            in_use: live.contains(&id),
+            name,
+        })
         .collect();
     Ok((entries, scan.more))
 }
@@ -172,7 +168,7 @@ pub(super) fn scan_limited(
     // key): read only for a scoped caller's scan.
     let in_git = git_on_the_way(&at);
     let enclosing = (keys && in_git)
-        .then(|| project_key_until(&at, limits.per_call, Some(deadline), None).into_key())
+        .then(|| repo_key_until(&at, limits.per_call, Some(deadline), None).into_key())
         .flatten();
     let checkouts: Vec<(PathBuf, String)> = eligible
         .iter()
@@ -182,23 +178,23 @@ pub(super) fn scan_limited(
     let mut read: HashMap<PathBuf, KeyRead> = checkouts
         .iter()
         .map(|(dir, _)| dir.clone())
-        .zip(project_keys(&checkouts, limits, deadline))
+        .zip(repo_keys(&checkouts, limits, deadline))
         .collect();
     let subdirs = eligible
         .into_iter()
         .filter_map(|(name, id)| {
-            let (project, key) = match read.remove(&dir.join(&name)) {
+            let (repo, key) = match read.remove(&dir.join(&name)) {
                 // A checkout whose key couldn't be read: left out.
                 Some(KeyRead::Unknown) => return None,
                 Some(read) => {
-                    let project = read.into_key();
-                    (project.clone(), project)
+                    let repo = read.into_key();
+                    (repo.clone(), repo)
                 }
                 None if in_git => (None, enclosing.clone()),
                 None => (None, Some(atem_client::repo::local_folder_key(&name))),
             };
             Some(Subdir {
-                project,
+                repo,
                 key,
                 id,
                 name,
@@ -251,11 +247,11 @@ fn sub_path(path: &str, name: &str) -> String {
     }
 }
 
-/// Each of `dirs`' project key (a directory and its path under its root),
+/// Each of `dirs`' repo key (a directory and its path under its root),
 /// in order, read `limits.workers` at a time, each Git call within
 /// `limits.per_call` and none past `deadline` (the rest:
 /// [`KeyRead::Unknown`]).
-fn project_keys(dirs: &[(PathBuf, String)], limits: Limits, deadline: Instant) -> Vec<KeyRead> {
+fn repo_keys(dirs: &[(PathBuf, String)], limits: Limits, deadline: Instant) -> Vec<KeyRead> {
     let next = AtomicUsize::new(0);
     let keys: Vec<Mutex<Option<KeyRead>>> = dirs.iter().map(|_| Mutex::new(None)).collect();
     std::thread::scope(|s| {
@@ -266,7 +262,7 @@ fn project_keys(dirs: &[(PathBuf, String)], limits: Limits, deadline: Instant) -
                     let Some((dir, path)) = dirs.get(i) else {
                         break;
                     };
-                    let key = project_key_in(dir, path, limits.per_call, Some(deadline), None);
+                    let key = repo_key_in(dir, path, limits.per_call, Some(deadline), None);
                     *keys[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(key);
                 }
             });

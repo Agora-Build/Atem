@@ -61,7 +61,7 @@ pub(crate) fn envelope(to: &str, id: &str, expires_at: u64) -> Vec<u8> {
     let fields = MailFields {
         item: Some(MailItem {
             kind: Kind::Task,
-            project_id: uuid(),
+            group_id: uuid(),
         }),
         ..fields(to, id, expires_at)
     };

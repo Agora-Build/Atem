@@ -36,7 +36,7 @@ fn asked(created_at: u64) -> CredRequest {
         reference: "FISH_AUDIO_DEMO_KEY".into(),
         why: "Run the audio test".into(),
         session_id: None,
-        project_id: None,
+        group_id: None,
         repo: None,
         created_at,
         expires_at: created_at + REQUEST_LIFETIME_MS,
@@ -230,13 +230,13 @@ fn the_errors_are_unlock_gets() {
 
 // ------------------------------------------------------------- the lock state
 
-const PROJECT: &str = "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b";
+const GROUP: &str = "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b";
 
 /// The contract's own example of a `cred` state.
 fn example() -> Value {
     json!({"state": "locked", "since": 1_793_264_007_000u64, "cause": "manager",
         "by": "dev-phone", "lock": 3,
-        "defaults": [{"service": "Agora", "ref": "Agora:Playground", "project_id": PROJECT}]})
+        "defaults": [{"service": "Agora", "ref": "Agora:Playground", "group_id": GROUP}]})
 }
 
 fn default(service: &str, scope: DefaultScope) -> HostDefault {
@@ -257,8 +257,8 @@ fn a_cred_state_is_written_and_read() {
         state.defaults,
         vec![default(
             "Agora",
-            DefaultScope::Project {
-                project_id: PROJECT.into()
+            DefaultScope::Group {
+                group_id: GROUP.into()
             }
         )]
     );

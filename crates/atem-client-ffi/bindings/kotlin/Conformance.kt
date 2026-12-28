@@ -10,8 +10,8 @@
 // (fixtures/credentials/host-lock-v1.json), the credential request vectors
 // (fixtures/credentials/cred-requests-v1.json), the unlock custody vectors
 // (fixtures/custody/custody-v1.json), the K rotation v2 vectors
-// (fixtures/keys/keys-v1.json), the project repos document vectors
-// (fixtures/projects/project-repos-v1.json) and the memory, skill and vault
+// (fixtures/keys/keys-v1.json), the group repos document vectors
+// (fixtures/groups/group-repos-v1.json) and the memory, skill and vault
 // row vectors (fixtures/rows/rows-v1.json) run through the Kotlin binding
 // (UniFFI + JNA), the same checks as the WASM
 // (bindings/js/conformance.mjs) and Swift runs. Usage:
@@ -193,7 +193,7 @@ fun main(args: Array<String>) {
                 continue
             }
             // An entry of an action this verifier doesn't know is read by the
-            // log alone (designs/projects.md §8).
+            // log alone (designs/groups.md §8).
             if (v.obj().containsKey("hold")) continue
             val info = signedObjectInfo(Json.write(v["entry"]))
             v.obj()["jcs"]?.let { eq(info.bodyJcs, it, "$label jcs") }
@@ -249,7 +249,7 @@ fun main(args: Array<String>) {
     // HostWaitsForRecovery(entryHash, effectiveAt on the host's clock), apart
     // from this device's own WaitForRecovery; a busy carrying unknown_action
     // is a host held at an entry of an action its verifier doesn't know
-    // (designs/projects.md §8), HostNeedsUpdate(seq, action); a record the
+    // (designs/groups.md §8), HostNeedsUpdate(seq, action); a record the
     // connection wouldn't read throws malformed.
     check("hello refusals: the next step, a waiting host's recovery and a host that needs an update among them") {
         val refusals = load("r9-vectors-held-tail")["hello_refusals"].arr()
@@ -471,24 +471,24 @@ fun main(args: Array<String>) {
         eq(isRepoKeyHash("h1.0123abcd.zz"), false)
     }
 
-    // --------------------- the device list: projects, a host's encryption key
+    // --------------------- the device list: groups, a host's encryption key
     // The vectors of `others` that follow a `chain` on log L (P*, F*, H*,
-    // SV*, U*, EK*; designs/projects.md): a valid one may carry `expect`, the
+    // SV*, U*, EK*; designs/groups.md): a valid one may carry `expect`, the
     // state a verifier derives after it (read here through the log's
-    // queries: the live projects, the removed ones, the hosts that may
+    // queries: the live groups, the removed ones, the hosts that may
     // message each other, a host's machine proof and its encryption keys); a
     // held one `hold`, the entry of an action this verifier doesn't know that
     // the list is held at (`evaluate` and `extend` stop there,
     // `unknownAction` says where); a refused one `valid: false` and `reason`
     // (`evaluate` stops with it at index 0; a body the signed-object parse
     // refuses, `array_not_canonical` or `too_large`, never reaches the log:
-    // `evaluate` throws). `project_set`, `project_remove` and `host_enc_key`
+    // `evaluate` throws). `group_set`, `group_remove` and `host_enc_key`
     // are also rebuilt by their builders, byte for byte, where a builder can
     // write the body, and a manager signs them through the foreign provider
     // under purposes that name them.
-    val builtActions = setOf("project_set", "project_remove", "host_enc_key")
-    // The projects the P* vectors use.
-    val projectIds = listOf("3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3", "8b1d4c7e-2a6f-4e39-b05d-71c8e3f9a4d2", "c5e2a1f8-93b4-4d07-8a6e-0f4b7d2c9e15")
+    val builtActions = setOf("group_set", "group_remove", "host_enc_key")
+    // The groups the P* vectors use.
+    val groupIds = listOf("3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3", "8b1d4c7e-2a6f-4e39-b05d-71c8e3f9a4d2", "c5e2a1f8-93b4-4d07-8a6e-0f4b7d2c9e15")
     val chained = mlog["others"].arr().filter { it.obj().containsKey("chain") }
     fun strs(v: Any?) = v.arr().map { it.s() }
     fun logAfter(chain: List<String>): MembershipLog {
@@ -514,9 +514,9 @@ fun main(args: Array<String>) {
         KeyAlg.ED25519 -> "ed25519"
         KeyAlg.X25519 -> "x25519"
     }
-    fun idsOf(projects: List<ProjectInfo>) = projects.map { it.id }
-    // A project as the vectors' `expect` states it.
-    fun projectOut(p: ProjectInfo): Map<String, Any?> {
+    fun idsOf(groups: List<GroupInfo>) = groups.map { it.id }
+    // A group as the vectors' `expect` states it.
+    fun groupOut(p: GroupInfo): Map<String, Any?> {
         val out = linkedMapOf<String, Any?>("name" to p.name, "address" to p.address, "hosts" to p.hosts, "messaging" to p.messaging)
         p.reposHash?.let { out["repos_hash"] = it }
         return out
@@ -554,14 +554,14 @@ fun main(args: Array<String>) {
                 encKeys[id] = entry
             }
         }
-        val projects = LinkedHashMap<String, Any?>()
-        for (p in log.projects()) projects[p.id] = projectOut(p)
-        val granted = idsOf(log.messagingProjects("host-a", "host-b"))
-        val messaging = if (granted.isEmpty()) emptyList<Any?>() else listOf(mapOf("hosts" to listOf("host-a", "host-b"), "projects" to granted))
+        val groups = LinkedHashMap<String, Any?>()
+        for (p in log.groups()) groups[p.id] = groupOut(p)
+        val granted = idsOf(log.messagingGroups("host-a", "host-b"))
+        val messaging = if (granted.isEmpty()) emptyList<Any?>() else listOf(mapOf("hosts" to listOf("host-a", "host-b"), "groups" to granted))
         val state = linkedMapOf<String, Any?>(
             "hosts" to hosts,
-            "projects" to projects,
-            "removed_projects" to projectIds.filter { log.projectRemoved(it) },
+            "groups" to groups,
+            "removed_groups" to groupIds.filter { log.groupRemoved(it) },
             "messaging" to messaging,
             "host_enc_keys" to encKeys)
         if (machines.isNotEmpty()) state["machines"] = machines
@@ -628,24 +628,24 @@ fun main(args: Array<String>) {
             val expect = v.obj()["expect"] ?: continue
             stated++
             eq(stateOf(log), expect.obj(), label)
-            val granted = expect["messaging"].arr().firstOrNull()?.let { strs(it["projects"]) } ?: emptyList()
+            val granted = expect["messaging"].arr().firstOrNull()?.let { strs(it["groups"]) } ?: emptyList()
             for ((a, b) in listOf("host-a" to "host-b", "host-b" to "host-a")) {
-                eq(idsOf(log.messagingProjects(a, b)), granted, "$label $a $b")
+                eq(idsOf(log.messagingGroups(a, b)), granted, "$label $a $b")
                 eq(log.mayMessage(a, b), granted.isNotEmpty(), "$label $a $b")
             }
             // A host and itself are not two hosts.
             eq(log.mayMessage("host-a", "host-a"), false, label)
-            eq(log.messagingProjects("host-a", "host-a"), emptyList<ProjectInfo>(), label)
+            eq(log.messagingGroups("host-a", "host-a"), emptyList<GroupInfo>(), label)
             for (id in listOf("host-a", "host-b")) {
-                val ofHost = expect["projects"].obj().filter { strs(it.value["hosts"]).contains(id) }.keys.sorted()
-                eq(idsOf(log.hostProjects(id)), ofHost, "$label $id")
+                val ofHost = expect["groups"].obj().filter { strs(it.value["hosts"]).contains(id) }.keys.sorted()
+                eq(idsOf(log.hostGroups(id)), ofHost, "$label $id")
             }
-            for (p in log.projects()) {
-                eq(log.project(p.id), p, label)
-                eq(log.projectByAddress(p.address.uppercase()), p, "$label: an address is compared ignoring ASCII case")
-                eq(log.projectRemoved(p.id), false, label)
+            for (p in log.groups()) {
+                eq(log.group(p.id), p, label)
+                eq(log.groupByAddress(p.address.uppercase()), p, "$label: an address is compared ignoring ASCII case")
+                eq(log.groupRemoved(p.id), false, label)
             }
-            for (id in strs(expect["removed_projects"])) eq(log.project(id), null, label)
+            for (id in strs(expect["removed_groups"])) eq(log.group(id), null, label)
         }
         eq(held, 3)
         // The sets out of order of the actions this verifier knows, and the
@@ -657,11 +657,11 @@ fun main(args: Array<String>) {
         val log = logL()
         val r = log.extend(listOf("P7_add_host_b", "P8_set", "U9_hold").map(::entry), now)
         eq(r.appended, 2uL)
-        eq(r.stop, CarriageStop.UnknownAction(2uL, 9uL, "project_archive"))
+        eq(r.stop, CarriageStop.UnknownAction(2uL, 9uL, "group_archive"))
         eq(log.head().seq, 8uL)
-        eq(log.unknownAction(), UnknownActionInfo(9uL, "project_archive"))
-        // The entries before it count: the project is live.
-        eq(log.projects().size, 1)
+        eq(log.unknownAction(), UnknownActionInfo(9uL, "group_archive"))
+        // The entries before it count: the group is live.
+        eq(log.groups().size, 1)
         // Nothing behind the held entry is read.
         val again = log.extend(listOf("U9_hold", "P9_second").map(::entry), now)
         eq(again.appended, 0uL)
@@ -688,14 +688,14 @@ fun main(args: Array<String>) {
         eq(fresh.head().seq, 6uL)
         eq(fresh.unknownAction(), null)
     }
-    // The project a `project_set` body carries, when every field has the
+    // The group a `group_set` body carries, when every field has the
     // type the builder takes (null for a body no caller of the builder can
     // express: a field missing or of another type).
-    fun projectOf(project: Any?): ProjectInfo? {
-        val o = project as? Map<*, *> ?: return null
+    fun groupOf(group: Any?): GroupInfo? {
+        val o = group as? Map<*, *> ?: return null
         val hosts = (o["hosts"] as? List<*> ?: return null).map { it as? String ?: return null }
         val reposHash = if (o.containsKey("repos_hash")) (o["repos_hash"] as? String ?: return null) else null
-        return ProjectInfo(
+        return GroupInfo(
             o["id"] as? String ?: return null,
             o["name"] as? String ?: return null,
             o["address"] as? String ?: return null,
@@ -706,8 +706,8 @@ fun main(args: Array<String>) {
     fun buildAction(body: Any?): String {
         val at = body["signed_at"].l().toULong()
         return when (val action = body["action"].s()) {
-            "project_set" -> projectSetAction(projectOf(body["project"])!!, at)
-            "project_remove" -> projectRemoveAction(body["project_id"].s(), at)
+            "group_set" -> groupSetAction(groupOf(body["group"])!!, at)
+            "group_remove" -> groupRemoveAction(body["group_id"].s(), at)
             "host_enc_key" -> hostEncKeyAction(body["host_id"].s(), body["host_trust_gen"].l().toULong(), keyOf(body["enc_key"]), body["enc_sig"].s(), body["retire_previous"] == true, at)
             else -> error(action)
         }
@@ -720,15 +720,15 @@ fun main(args: Array<String>) {
         val body = v["entry"]["body"]
         return body["signer"] != "dev-mac" ||
             body["retire_previous"] == false ||
-            (body["action"] == "project_set" && projectOf(body["project"]) == null) ||
-            (body["action"] == "project_remove" && body["project_id"] !is String) ||
+            (body["action"] == "group_set" && groupOf(body["group"]) == null) ||
+            (body["action"] == "group_remove" && body["group_id"] !is String) ||
             v.obj()["reason"] in setOf<Any?>("unknown_field", "array_not_canonical")
     }
     val unbuiltWant = listOf(
         "P9_bad_before_signer", "P11_signer_before_removed", "P8_id_missing", "P8_name_number", "P8_hosts_missing", "P8_messaging_missing",
-        "P8_messaging_string", "P8_project_string", "P8_hosts_unsorted", "P8_hosts_duplicate", "P8_unknown_field", "P9_remove_with_project",
+        "P8_messaging_string", "P8_group_string", "P8_hosts_unsorted", "P8_hosts_duplicate", "P8_unknown_field", "P9_remove_with_group",
         "P9_set_by_service", "P9_set_by_recovery", "P9_set_by_phone", "EK8_retire_false")
-    check("device list: the builders reproduce the vectors; check_change advises on a new project beside 64 live ones and a reused key; change_advisories on an early second rotation") {
+    check("device list: the builders reproduce the vectors; check_change advises on a new group beside 64 live ones and a reused key; change_advisories on an early second rotation") {
         var built = 0
         var refusedByBuilder = 0
         var full = 0
@@ -743,7 +743,7 @@ fun main(args: Array<String>) {
             }
             // A shape the verifier refuses by itself is the builder's refusal too.
             val reason = v.obj()["reason"]
-            if (reason in setOf<Any?>("bad_project", "malformed", "wrong_alg")) {
+            if (reason in setOf<Any?>("bad_group", "malformed", "wrong_alg")) {
                 throwsCode(reason as String) { buildAction(body) }
                 refusedByBuilder++
                 continue
@@ -753,16 +753,16 @@ fun main(args: Array<String>) {
             built++
             val signedAt = body["signed_at"].l().toULong()
             eq(log.draftEntry("dev-mac", signedAt, action), v["jcs"], label)
-            // A project that isn't live, beside 64 live ones.
-            val newAtTheLimit = body["action"] == "project_set" && log.projects().size == 64 && log.project(body["project"]["id"].s()) == null
+            // A group that isn't live, beside 64 live ones.
+            val newAtTheLimit = body["action"] == "group_set" && log.groups().size == 64 && log.group(body["group"]["id"].s()) == null
             if (newAtTheLimit) full++
             val want = when {
-                newAtTheLimit -> ChangeRefusalInfo.ProjectsFull
+                newAtTheLimit -> ChangeRefusalInfo.GroupsFull
                 reason == "enc_key_reused" -> ChangeRefusalInfo.EncKeyReused
                 else -> null
             }
             eq(log.checkChange(action, signedAt), want, "$label check_change")
-            if (reason == "too_many_projects") eq(want, ChangeRefusalInfo.ProjectsFull, label)
+            if (reason == "too_many_groups") eq(want, ChangeRefusalInfo.GroupsFull, label)
             // change_advisories: check_change's refusal, else
             // previous_key_window for a host_enc_key of a host whose previous
             // key isn't retired and was replaced by an entry signed less
@@ -774,7 +774,7 @@ fun main(args: Array<String>) {
             eq(log.changeAdvisories(action, signedAt), ChangeReviewInfo(want, window), "$label change_advisories")
             advised += window.size
         }
-        // A new project beside 64: the one the verifier refuses for it, and
+        // A new group beside 64: the one the verifier refuses for it, and
         // the one it refuses for its address first; one that follows a
         // removal is let through.
         eq(full, 2)
@@ -786,11 +786,11 @@ fun main(args: Array<String>) {
         check(advised >= 1) { "$advised advised" }
     }
     check("device list: shapes the verifier refuses by itself") {
-        fun good() = ProjectInfo(projectIds[0], "Atem", "atem", listOf("host-b", "host-a", "host-b"), true, null)
-        // A project's hosts are a set, in any order.
-        eq(projectSetAction(good(), 1uL),
-            "{\"action\":\"project_set\",\"project\":{\"address\":\"atem\",\"hosts\":[\"host-a\",\"host-b\"],\"id\":\"${projectIds[0]}\",\"messaging\":true,\"name\":\"Atem\"}}")
-        val edits = listOf<(ProjectInfo) -> ProjectInfo>(
+        fun good() = GroupInfo(groupIds[0], "Atem", "atem", listOf("host-b", "host-a", "host-b"), true, null)
+        // A group's hosts are a set, in any order.
+        eq(groupSetAction(good(), 1uL),
+            "{\"action\":\"group_set\",\"group\":{\"address\":\"atem\",\"hosts\":[\"host-a\",\"host-b\"],\"id\":\"${groupIds[0]}\",\"messaging\":true,\"name\":\"Atem\"}}")
+        val edits = listOf<(GroupInfo) -> GroupInfo>(
             { it.copy(id = it.id.uppercase()) },
             { it.copy(id = "atem") },
             { it.copy(name = "") },
@@ -803,39 +803,39 @@ fun main(args: Array<String>) {
             { it.copy(reposHash = "ab".repeat(31)) })
         for ((i, edit) in edits.withIndex()) {
             try {
-                projectSetAction(edit(good()), 1uL)
+                groupSetAction(edit(good()), 1uL)
                 throw AssertionError("edit $i built")
             } catch (e: AtemException.Membership) {
                 eq(e.code, "membership_invalid", "edit $i")
-                eq(e.detail, "bad_project", "edit $i")
+                eq(e.detail, "bad_group", "edit $i")
             }
         }
-        throwsCode("bad_project") { projectRemoveAction("atem", 1uL) }
-        throwsCode("bad_project") { projectRemoveAction(projectIds[0].uppercase(), 1uL) }
-        eq(projectRemoveAction(projectIds[0], 1uL), "{\"action\":\"project_remove\",\"project_id\":\"${projectIds[0]}\"}")
+        throwsCode("bad_group") { groupRemoveAction("atem", 1uL) }
+        throwsCode("bad_group") { groupRemoveAction(groupIds[0].uppercase(), 1uL) }
+        eq(groupRemoveAction(groupIds[0], 1uL), "{\"action\":\"group_remove\",\"group_id\":\"${groupIds[0]}\"}")
         val ek = byLabel.getValue("EK7_set")["entry"]["body"]
         val hostA = PublicKeyData(KeyAlg.ED25519, unhex(keys["host-a"]["host_key"]["pub_hex"].s()))
         throwsCode("wrong_alg") { hostEncKeyAction("host-a", 1uL, hostA, ek["enc_sig"].s(), false, 1uL) }
         throwsCode("malformed") { hostEncKeyAction("host-a", 1uL, encKeyOf(ek["enc_key"]), "AAAA", false, 1uL) }
         throwsCode("malformed") { hostEncKeyAction("host-a", 1uL, encKeyOf(ek["enc_key"]), ek["enc_sig"].s() + "=", false, 1uL) }
     }
-    // The address an app gives a project (designs/projects.md §2; the
+    // The address an app gives a group (designs/groups.md §2; the
     // vectors' `addresses`): through the export, and the log's own form,
-    // which passes its live projects' addresses.
+    // which passes its live groups' addresses.
     check("device list: an address is made from a name") {
         val cases = mlog["addresses"].arr()
         check(cases.size >= 18) { "${cases.size} cases" }
-        for (c in cases) eq(projectAddressFromName(c["name"].s(), strs(c["taken"])), c["address"].s(), c["name"].s())
-        // P8_set's project has the address `atem`.
+        for (c in cases) eq(groupAddressFromName(c["name"].s(), strs(c["taken"])), c["address"].s(), c["name"].s())
+        // P8_set's group has the address `atem`.
         val log = logAfter(listOf("P7_add_host_b", "P8_set"))
-        eq(log.projectAddress("Atem"), "Atem-2")
-        eq(log.projectAddress("Truck and Genie"), "Truck-and-Genie")
-        eq(log.projectAddress("Atem"), projectAddressFromName("Atem", listOf("atem")))
+        eq(log.groupAddress("Atem"), "Atem-2")
+        eq(log.groupAddress("Truck and Genie"), "Truck-and-Genie")
+        eq(log.groupAddress("Atem"), groupAddressFromName("Atem", listOf("atem")))
     }
-    // A service scope's `projects` are project ids (the SV7* vectors): the
+    // A service scope's `groups` are group ids (the SV7* vectors): the
     // builder writes their bodies and refuses what the verifier refuses, and
     // the log reads the grant back.
-    check("device list: a service scope lists project ids") {
+    check("device list: a service scope lists group ids") {
         var built = 0
         var refused = 0
         for (v in chained.filter { it["label"].s().startsWith("SV7_") }) {
@@ -845,7 +845,7 @@ fun main(args: Array<String>) {
             if (reason == "array_not_canonical") continue
             val body = v["entry"]["body"]
             val scope = body["scope"].obj()
-            val info = ServiceScopeInfo(strs(scope["hosts"]), scope["projects"]?.let { strs(it) }, scope["sessions"]?.let { strs(it) }, strs(scope["ops"]))
+            val info = ServiceScopeInfo(strs(scope["hosts"]), scope["groups"]?.let { strs(it) }, scope["sessions"]?.let { strs(it) }, strs(scope["ops"]))
             val signedAt = body["signed_at"].l().toULong()
             fun action() = serviceSetRolesAction(body["device_id"].s(), info, body["expires_at"].l().toULong(), signedAt)
             if (reason != null) {
@@ -862,14 +862,14 @@ fun main(args: Array<String>) {
         eq(built to refused, 3 to 5)
     }
     // What a host replays from an entry: its effects.
-    check("device list: the effects name a project set or removed and a host's key") {
+    check("device list: the effects name a group set or removed and a host's key") {
         fun effects(label: String): List<MembershipEffect> {
             val r = logAfter(strs(byLabel.getValue(label)["chain"])).evaluate(listOf(entry(label)), now)
             eq(r.stop, null, label)
             return r.effects
         }
-        eq(effects("P8_set").contains(MembershipEffect.ProjectSet(projectIds[0])), true, "P8_set")
-        eq(effects("P10_remove").contains(MembershipEffect.ProjectRemoved(projectIds[0])), true, "P10_remove")
+        eq(effects("P8_set").contains(MembershipEffect.GroupSet(groupIds[0])), true, "P8_set")
+        eq(effects("P10_remove").contains(MembershipEffect.GroupRemoved(groupIds[0])), true, "P10_remove")
         eq(effects("EK9_rotate_retire").contains(MembershipEffect.HostEncKeySet("host-a", true)), true, "EK9_rotate_retire")
     }
     check("device list: verifyHostEncSig binds every field of a host's enc_sig") {
@@ -914,7 +914,7 @@ fun main(args: Array<String>) {
         eq(ours.version, 3u)
         eq(ours.actions.size, 14)
         for ((a, b) in ours.actions.zipWithNext()) if (a >= b) throw AssertionError("not sorted at $b")
-        val unknown = setOf("project_archive", "Project-Archive")
+        val unknown = setOf("group_archive", "Group-Archive")
         for (v in vectors) {
             val action = v["entry"]["body"]["action"].s()
             if ((action in ours.actions) == (action in unknown)) throw AssertionError("${v["label"].s()}: $action")
@@ -922,7 +922,7 @@ fun main(args: Array<String>) {
         for (a in builtActions) if (a !in ours.actions) throw AssertionError("$a isn't listed")
     }
     // The device check's requirement of each unsigned body (session-v1 R9.2
-    // "The device check's helper"; designs/projects.md §9):
+    // "The device check's helper"; designs/groups.md §9):
     // r9-vectors-required-verifier's requirement, or its refusal as
     // Membership(membership_invalid, the case's reason).
     val requirements = load("r9-vectors-required-verifier")["cases"].arr()
@@ -1463,15 +1463,15 @@ fun main(args: Array<String>) {
     check("device list: a manager signs each action under a purpose that names it (R9.6 rule 4)") {
         val mac = JdkKeys()
         mac.addP256("dev-mac/auth", unhex(keys["dev-mac"]["auth"]["secret_hex"].s()), unhex(keys["dev-mac"]["auth"]["pub_hex"].s()))
-        // L plus host-b (P7_add_host_b), so a project can hold two hosts.
+        // L plus host-b (P7_add_host_b), so a group can hold two hosts.
         val log = logAfter(listOf("P7_add_host_b"))
         val ek = byLabel.getValue("EK7_set")["entry"]["body"]
         val at = 1_793_620_800_000uL
-        val project = ProjectInfo(projectIds[1], "Truck and Genie", log.projectAddress("Truck and Genie"), listOf("host-b", "host-a"), true, null)
+        val group = GroupInfo(groupIds[1], "Truck and Genie", log.groupAddress("Truck and Genie"), listOf("host-b", "host-a"), true, null)
         val steps = listOf(
-            Triple(projectSetAction(project, at + 8000uL), SigningPurpose.PROJECT, "project_set"),
+            Triple(groupSetAction(group, at + 8000uL), SigningPurpose.GROUP, "group_set"),
             Triple(hostEncKeyAction("host-a", 1uL, encKeyOf(ek["enc_key"]), ek["enc_sig"].s(), false, at + 9000uL), SigningPurpose.HOST_ENC_KEY, "host_enc_key"),
-            Triple(projectRemoveAction(project.id, at + 10000uL), SigningPurpose.PROJECT, "project_remove"))
+            Triple(groupRemoveAction(group.id, at + 10000uL), SigningPurpose.GROUP, "group_remove"))
         for ((action, purpose, name) in steps) {
             eq(log.checkChange(action, at), null, name)
             val body = log.draftEntry("dev-mac", at, action)
@@ -1485,18 +1485,18 @@ fun main(args: Array<String>) {
             eq(sent.label, "atem-membership-entry-v1", name)
             eq(p.replyStored(log, now) is PublishOutcome.Committed, true, name)
             p.destroy()
-            if (name == "project_set") {
-                // The two hosts are in one live project whose messaging is on.
+            if (name == "group_set") {
+                // The two hosts are in one live group whose messaging is on.
                 eq(log.mayMessage("host-a", "host-b"), true, name)
-                eq(log.projectAddress("Truck and Genie"), "Truck-and-Genie-2", name)
+                eq(log.groupAddress("Truck and Genie"), "Truck-and-Genie-2", name)
             }
         }
         eq(log.head().seq, 10uL)
-        // The project is gone for good; host-a has its key.
-        eq(log.projects().isEmpty(), true)
-        eq(log.projectRemoved(project.id), true)
+        // The group is gone for good; host-a has its key.
+        eq(log.groups().isEmpty(), true)
+        eq(log.groupRemoved(group.id), true)
         eq(log.mayMessage("host-a", "host-b"), false)
-        eq(log.projectAddress("Truck and Genie"), "Truck-and-Genie")
+        eq(log.groupAddress("Truck and Genie"), "Truck-and-Genie")
         val keysOf = log.hostEncKey("host-a")!!
         eq(keysOf.current.encKid, encKid(encKeyOf(ek["enc_key"])))
         eq(keysOf.previous, null)
@@ -2138,9 +2138,9 @@ fun main(args: Array<String>) {
         throwsCode("not_strict") { relayDecodeToStation("{") }
     }
     // designs/protocol/fixtures/r9-vectors-host-route.json's `removed`
-    // section (designs/projects.md §10): a route proof checked as a removed
+    // section (designs/groups.md §10): a route proof checked as a removed
     // host's.
-    check("host route: a removed host's proof names its host, the trust generation of its key and the entry that removed it (projects.md §10)") {
+    check("host route: a removed host's proof names its host, the trust generation of its key and the entry that removed it (groups.md §10)") {
         val route = load("r9-vectors-host-route")
         val own = route["entries"].arr().associate { it["label"].s() to Json.write(it["entry"]) }
         fun logOf(chain: Any?) = MembershipLog.verify(account, genesis, l + chain.arr().map { own.getValue(it.s()) }, now)
@@ -2418,7 +2418,7 @@ fun main(args: Array<String>) {
         b["recipient"]["enc_kid"].s(), b["id"].s(), b["created_at"].l().toULong(), b["expires_at"].l().toULong(),
         LogHead(b["signed_at_head"]["seq"].l().toULong(), b["signed_at_head"]["hash"].s()),
         // An envelope's item; a result has none.
-        b["kind"]?.let { MailItemData(if (it == "task") ItemKind.TASK else ItemKind.MESSAGE, b["project_id"].s()) })
+        b["kind"]?.let { MailItemData(if (it == "task") ItemKind.TASK else ItemKind.MESSAGE, b["group_id"].s()) })
     // The keys it accepts, and every key it made (`generated`), by their key ids.
     fun mailRecipient(r: Any?) = MailRecipientData(
         r["host_id"].s(), r["host_trust_gen"].l().toULong(), r["keys"].arr().map { MailKeyData(it.s(), encKid(encKey(it.s()))) },
@@ -2475,7 +2475,7 @@ fun main(args: Array<String>) {
             built++
         }
         check(built >= 20) { "$built built" }
-        val b = listOf("M7_add_host_b", "M8_enc_a", "M9_enc_b", "M10_add_host_evil", "M11_project")
+        val b = listOf("M7_add_host_b", "M8_enc_a", "M9_enc_b", "M10_add_host_evil", "M11_group")
         val toB = MailRecipientData("host-b", 1uL, listOf(MailKeyData("host-b-enc-1", encKid(encKey("host-b-enc-1")))), listOf(encKid(encKey("host-b-enc-1"))))
         val req = mailObject.getValue("request")
         val plain = req["sealed"]["plaintext"].s()
@@ -3366,7 +3366,7 @@ fun main(args: Array<String>) {
             val text = if (c.obj().containsKey("raw")) c["raw"].s() else Json.write(c["message"])
             eq(hostWorkRequestValid(text), c["valid"] as Boolean, c["name"].s())
         }
-        for (name in listOf("enqueue_to_a_project", "enqueue_with_a_mark", "approved_profile_launch_workspace_id", "approved_profile_launch_workspace_path", "approved_profile_launch_workspace_create", "workspace_list", "workspace_browse_root", "workspace_delete", "agent_options", "launch_report", "launch_sign_in_code", "launch_with_auth_none", "launch_with_auth_and_model")) {
+        for (name in listOf("enqueue_to_a_group", "enqueue_with_a_mark", "approved_profile_launch_workspace_id", "approved_profile_launch_workspace_path", "approved_profile_launch_workspace_create", "workspace_list", "workspace_browse_root", "workspace_delete", "agent_options", "launch_report", "launch_sign_in_code", "launch_with_auth_none", "launch_with_auth_and_model")) {
             eq(cases.any { it["name"] == name && it["valid"] == true }, true, name)
         }
         // A launch without its workspace isn't sealed any more (host.workspaces).
@@ -3623,7 +3623,7 @@ fun main(args: Array<String>) {
         out["n"] = e.n.toLong()
         out["created_at"] = e.createdAt.toLong()
         out["changed_at"] = e.changedAt.toLong()
-        e.projectId?.let { out["project_id"] = it }
+        e.groupId?.let { out["group_id"] = it }
         val from = LinkedHashMap<String, Any?>()
         from["sender"] = e.from.sender
         e.from.session?.let { from["session"] = it }
@@ -3646,22 +3646,22 @@ fun main(args: Array<String>) {
     fun targetBuilder(target: Any?): (() -> String)? {
         if (target !is Map<*, *>) return null
         val t = target.obj()
-        val known = listOf("account_id", "atem_device_id", "host_trust_gen", "session_id", "process_gen", "project_id", "repo", "session")
+        val known = listOf("account_id", "atem_device_id", "host_trust_gen", "session_id", "process_gen", "group_id", "repo", "session")
         if (t.keys.any { !known.contains(it) }) return null
         fun text(k: String) = t[k] as? String
         val account = text("account_id") ?: return null
         val device = text("atem_device_id") ?: return null
         val generation = (t["host_trust_gen"] as? Long)?.takeIf { it >= 0 }?.toULong() ?: return null
-        val aimed = listOf("session_id", "process_gen", "project_id", "repo", "session").filter { t.containsKey(it) }
+        val aimed = listOf("session_id", "process_gen", "group_id", "repo", "session").filter { t.containsKey(it) }
         if (t.containsKey("session_id") || t.containsKey("process_gen")) {
             val sessionId = text("session_id") ?: return null
             val processGen = text("process_gen") ?: return null
             if (aimed.size != 2) return null
             return { itemTargetSession(account, device, generation, sessionId, processGen) }
         }
-        val project = text("project_id") ?: return null
+        val group = text("group_id") ?: return null
         if (aimed.any { text(it) == null }) return null
-        return { itemTargetProject(account, device, generation, project, text("repo"), text("session")) }
+        return { itemTargetGroup(account, device, generation, group, text("repo"), text("session")) }
     }
     check("items: every status and reason reads as the vectors say (§5, §6)") {
         val statuses = items["statuses"].arr()
@@ -3729,16 +3729,16 @@ fun main(args: Array<String>) {
                 continue
             }
             val parts = c.obj()
-            val want = ItemAddress.Project(c["project"].s(), parts["host"] as String?, parts["repo"] as String?, parts["session"] as String?)
+            val want = ItemAddress.Group(c["group"].s(), parts["host"] as String?, parts["repo"] as String?, parts["session"] as String?)
             eq(address, want, text)
-            eq(itemAddressFormat(want.project, want.host, want.repo, want.session), text, "$text: formatted")
+            eq(itemAddressFormat(want.group, want.host, want.repo, want.session), text, "$text: formatted")
         }
         eq(itemAddressParse("Astation"), ItemAddress.Astation, "the word in any case")
         val addressesRefused = items["addresses_refused"].arr()
         eq(addressesRefused.size, 27)
         for (c in addressesRefused) refusedFor(c["why"].s(), c["text"].s()) { itemAddressParse(c["text"].s()) }
         refusedFor("host", "a repo part with no host part") { itemAddressFormat("atem", null, "atem", null) }
-        refusedFor("project", "the word is no project") { itemAddressFormat("astation", null, null, null) }
+        refusedFor("group", "the word is no group") { itemAddressFormat("astation", null, null, null) }
         val targets = items["targets"].arr()
         eq(targets.size, 6)
         for (c in targets) eq(targetBuilder(c["target"])!!(), canonicalJson(Json.write(c["target"])), c["name"].s())
@@ -3885,7 +3885,7 @@ fun main(args: Array<String>) {
     // each descriptor refused (null), or read with its optional fields as
     // the case says (model, models, signIn and lastMessage,
     // session.last_message): a value the core doesn't know reads as absent,
-    // never a refused descriptor; projectId (projects.md §4) in another form
+    // never a refused descriptor; groupId (groups.md §4) in another form
     // than a UUID v4 refuses it.
     val descriptors = Json.parse(File(File(dir, "session"), "descriptors-v1.json").readText())
     check("session descriptors: each read as the vectors say") {
@@ -3912,7 +3912,7 @@ fun main(args: Array<String>) {
                 mapOf("message_id" to it.messageId, "role" to it.role, "at" to it.at.toLong(), "preview" to it.preview)
             }
             eq(last, read["last_message"], "$name: last_message")
-            eq(info.projectId, read["project_id"], "$name: project_id")
+            eq(info.groupId, read["group_id"], "$name: group_id")
         }
     }
 
@@ -3987,7 +3987,7 @@ fun main(args: Array<String>) {
     fun credScopeKind(k: String) = when (k) {
         "global" -> CredScopeKind.GLOBAL
         "host" -> CredScopeKind.HOST
-        "project" -> CredScopeKind.PROJECT
+        "group" -> CredScopeKind.GROUP
         "repo" -> CredScopeKind.REPO
         else -> null
     }
@@ -3995,14 +3995,14 @@ fun main(args: Array<String>) {
     fun credScopesOf(a: Any?) = a.arr().map { credScopeOf(it) }
     fun credScopeNamed(kind: String) = CredScope(credScopeKind(kind)!!, when (kind) {
         "host" -> cred["inputs"]["host_id"].s()
-        "project" -> cred["inputs"]["project_id"].s()
+        "group" -> cred["inputs"]["group_id"].s()
         "repo" -> cred["inputs"]["repo_key"].s()
         else -> null
     })
     fun credStrings(a: Any?) = (a as List<Any?>?)?.map { it.s() } ?: emptyList()
     fun credListOf(j: Any?) = CredNamesList(
         j["entries"].arr().map { CredListEntry(it["ref"].s(), it["service"] as String?, it["description"].s(), credScopesOf(it["scopes"])) },
-        j["defaults"].arr().map { CredListDefault(it["service"].s(), it["ref"].s(), it["project_id"] as String?) })
+        j["defaults"].arr().map { CredListDefault(it["service"].s(), it["ref"].s(), it["group_id"] as String?) })
     fun credFieldsOf(o: Any?) = o.obj().entries.sortedBy { it.key }.map { CredField(it.key, it.value.s()) }
     fun credContentOf(j: Any?): CredContent = when (j["kind"].s()) {
         "value" -> CredContent.Value(j["value"].s(), credStrings(j["sessions"]))
@@ -4027,7 +4027,7 @@ fun main(args: Array<String>) {
         }
     }
     check("credentials: derivations, remotes and names") {
-        for (kind in listOf("global", "host", "project", "repo")) eq(credScopeHmac(credIndex, credScopeNamed(kind)), credScope(kind), kind)
+        for (kind in listOf("global", "host", "group", "repo")) eq(credScopeHmac(credIndex, credScopeNamed(kind)), credScope(kind), kind)
         fun repo(id: String) = CredScope(CredScopeKind.REPO, id)
         for (c in cred["remotes"]["same_scope"].arr()) {
             eq(repoKeyOfRemote(c["remote"].s()), c["repo_key"].s(), c["remote"].s())
@@ -4065,7 +4065,7 @@ fun main(args: Array<String>) {
         val order = cred["scopes"]["order"].arr()
         eq(order.size, 6)
         for (c in order) {
-            eq(credReadOrder(c["repo"] as String?, c["project"] as String?, c["host"] as String?), credScopesOf(c["order"]), Json.write(c))
+            eq(credReadOrder(c["repo"] as String?, c["group"] as String?, c["host"] as String?), credScopesOf(c["order"]), Json.write(c))
         }
         eq(credCode { credReadOrder(null, "not-a-uuid", null) }.first, "malformed")
         val repo = credScope("repo")
@@ -4149,8 +4149,8 @@ fun main(args: Array<String>) {
         val list = (credContentParse(lookup["json"].s()) as CredContent.Names).list
         eq(lookup["service_alone"].arr().size, 9)
         for (c in lookup["service_alone"].arr()) {
-            eq(credNamesServiceAlone(list, c["service"].s(), c["project_id"] as String?),
-                CredServiceAlone(c["project_default"] as String?, c["default"] as String?, credStrings(c["credentials"]), c["only"] as String?),
+            eq(credNamesServiceAlone(list, c["service"].s(), c["group_id"] as String?),
+                CredServiceAlone(c["group_default"] as String?, c["default"] as String?, credStrings(c["credentials"]), c["only"] as String?),
                 Json.write(c))
         }
         eq(lookup["has_name"].arr().size, 9)
@@ -4604,7 +4604,7 @@ fun main(args: Array<String>) {
     check("credentials: who holds which key, and what a list's change calls for") {
         val h = cred["holders"]
         fun view(j: Any?) = CredListView(credStrings(j["hosts"]),
-            j["projects"].arr().map { CredLiveProject(it["project_id"].s(), credStrings(it["hosts"]), credStrings(it["repos"])) })
+            j["groups"].arr().map { CredLiveGroup(it["group_id"].s(), credStrings(it["hosts"]), credStrings(it["repos"])) })
         val good = view(h["called_for"][0]["view"])
         eq(h["invalid"].arr().size, 10)
         for (c in h["invalid"].arr()) {
@@ -5618,8 +5618,8 @@ fun main(args: Array<String>) {
                 listOf(wire["cause"], wire["since"], wire["by"], wire["lock"]), c["name"].s())
             eq(state.defaults.map {
                 val scope = it.scope
-                listOf(it.service, it.reference, (scope as? DefaultScope.Project)?.projectId, (scope as? DefaultScope.Session)?.sessionId)
-            }, wire["defaults"].arr().map { listOf(it["service"], it["ref"], it.obj()["project_id"], it.obj()["session_id"]) }, c["name"].s())
+                listOf(it.service, it.reference, (scope as? DefaultScope.Group)?.groupId, (scope as? DefaultScope.Session)?.sessionId)
+            }, wire["defaults"].arr().map { listOf(it["service"], it["ref"], it.obj()["group_id"], it.obj()["session_id"]) }, c["name"].s())
             eq(credStateJson(state), c["json"], c["name"].s())
         }
     }
@@ -5680,8 +5680,8 @@ fun main(args: Array<String>) {
         eq(book.offerCredRequest(read(hints[1])), HintOffer.IGNORED_AFTER_RESOLVED)
     }
 
-    // --------------------------- the field seal and a project's repos document
-    val pr = Json.parse(File(File(dir, "projects"), "project-repos-v1.json").readText())
+    // --------------------------- the field seal and a group's repos document
+    val pr = Json.parse(File(File(dir, "groups"), "group-repos-v1.json").readText())
     fun prK(kid: String) = unhex(pr["inputs"]["k"][kid]["secret"].s())
     fun prStrings(v: Any?) = v.arr().map { it.s() }
     fun fieldCode(f: () -> Unit): String {
@@ -5700,7 +5700,7 @@ fun main(args: Array<String>) {
         }
         throw AssertionError("expected a repos refusal")
     }
-    check("project repos: the field seals, both ways") {
+    check("group repos: the field seals, both ways") {
         for (c in pr["field_seals"].arr()) {
             val (kid, record, field) = listOf(c["kid"].s(), c["record"].s(), c["field"].s())
             val plain = unhex(c["plain"].s())
@@ -5712,7 +5712,7 @@ fun main(args: Array<String>) {
             }
         }
     }
-    check("project repos: a field that doesn't open") {
+    check("group repos: a field that doesn't open") {
         for (c in pr["field_open_refused"].arr()) {
             val kid = c["kid"].s()
             eq(fieldCode { fieldOpen(kid, prK(kid), c["record"].s(), c["field"].s(), c["text"].s()) }, c["code"], c["name"].s())
@@ -5720,88 +5720,88 @@ fun main(args: Array<String>) {
         eq(fieldCode { fieldSeal("0123abcd", ByteArray(31), "r", "f", utf8("x")) }, "bad_key")
         eq(fieldCode { fieldSeal("0123ABCD", ByteArray(32), "r", "f", utf8("x")) }, "bad_kid")
     }
-    check("project repos: documents built, read, hashed, sealed and opened") {
+    check("group repos: documents built, read, hashed, sealed and opened") {
         for (c in pr["documents"].arr()) {
-            val id = c["project_id"].s()
+            val id = c["group_id"].s()
             val bytes = utf8(c["document"].s())
-            val made = projectReposBuildWithSalt(id, unhex(c["salt"].s()), prStrings(c["repos"]))
+            val made = groupReposBuildWithSalt(id, unhex(c["salt"].s()), prStrings(c["repos"]))
             eq(hex(made.document), hex(bytes), c["name"].s())
-            eq(Triple(made.projectId, made.repos, made.reposHash), Triple(id, prStrings(c["keys"]), c["repos_hash"].s()))
+            eq(Triple(made.groupId, made.repos, made.reposHash), Triple(id, prStrings(c["keys"]), c["repos_hash"].s()))
             eq(made.labels, prStrings(c["labels"]))
-            eq(projectReposHash(bytes), c["repos_hash"])
-            val built = projectReposBuild(id, prStrings(c["repos"]))
+            eq(groupReposHash(bytes), c["repos_hash"])
+            val built = groupReposBuild(id, prStrings(c["repos"]))
             eq(built.repos to built.labels, prStrings(c["keys"]) to prStrings(c["labels"]))
             eq(built.reposHash != c["repos_hash"].s(), true, "a fresh salt")
             for ((kid, sealed) in c["sealed"].obj()) {
-                eq(projectReposSealWithNonce(kid, prK(kid), bytes, unhex(sealed["nonce"].s())), sealed["text"], c["name"].s())
-                for (text in listOf(sealed["text"].s(), projectReposSeal(kid, prK(kid), bytes))) {
-                    eq(hex(projectReposOpen(kid, prK(kid), id, text)), hex(bytes))
+                eq(groupReposSealWithNonce(kid, prK(kid), bytes, unhex(sealed["nonce"].s())), sealed["text"], c["name"].s())
+                for (text in listOf(sealed["text"].s(), groupReposSeal(kid, prK(kid), bytes))) {
+                    eq(hex(groupReposOpen(kid, prK(kid), id, text)), hex(bytes))
                 }
             }
         }
         for (c in pr["remotes"].arr()) {
             val key = repoKeyOfRemote(c["remote"].s())
             eq(key, c["key"], c["remote"].s())
-            if (key != null) eq(projectReposBuild(pr["documents"][0]["project_id"].s(), listOf(key)).repos, listOf(key))
+            if (key != null) eq(groupReposBuild(pr["documents"][0]["group_id"].s(), listOf(key)).repos, listOf(key))
         }
         for (c in pr["reads"].arr()) {
-            val got = projectReposRead(utf8(c["document"].s()))
+            val got = groupReposRead(utf8(c["document"].s()))
             eq(hex(got.document), hex(utf8(c["document"].s())), c["name"].s())
-            eq(Triple(got.projectId, got.repos, got.reposHash), Triple(c["project_id"].s(), prStrings(c["keys"]), c["repos_hash"].s()))
+            eq(Triple(got.groupId, got.repos, got.reposHash), Triple(c["group_id"].s(), prStrings(c["keys"]), c["repos_hash"].s()))
             eq(got.labels, prStrings(c["labels"]))
         }
     }
-    check("project repos: documents the builder and the reader refuse") {
+    check("group repos: documents the builder and the reader refuse") {
         for (c in pr["build_refused"].arr()) {
-            val got = reposRefusal { projectReposBuildWithSalt(c["project_id"].s(), unhex(c["salt"].s()), prStrings(c["repos"])) }
+            val got = reposRefusal { groupReposBuildWithSalt(c["group_id"].s(), unhex(c["salt"].s()), prStrings(c["repos"])) }
             eq(got, c["code"].s() to c["reason"].s(), c["name"].s())
         }
         for (c in pr["read_refused"].arr()) {
-            eq(reposRefusal { projectReposRead(utf8(c["document"].s())) }, c["code"].s() to c["reason"].s(), c["name"].s())
+            eq(reposRefusal { groupReposRead(utf8(c["document"].s())) }, c["code"].s() to c["reason"].s(), c["name"].s())
         }
         for (c in pr["read_refused_bytes"].arr()) {
-            eq(reposRefusal { projectReposRead(unhex(c["document_hex"].s())) }, c["code"].s() to c["reason"].s(), c["name"].s())
+            eq(reposRefusal { groupReposRead(unhex(c["document_hex"].s())) }, c["code"].s() to c["reason"].s(), c["name"].s())
         }
         for (c in pr["padded"]["cases"].arr()) {
             val bytes = utf8(pr["padded"]["document"].s().padEnd(c["bytes"].l().toInt(), ' '))
-            eq(projectReposHash(bytes), c["repos_hash"])
-            if (c["code"] == null) eq(projectReposRead(bytes).reposHash, c["repos_hash"])
-            else eq(reposRefusal { projectReposRead(bytes) }, c["code"].s() to c["reason"].s())
+            eq(groupReposHash(bytes), c["repos_hash"])
+            if (c["code"] == null) eq(groupReposRead(bytes).reposHash, c["repos_hash"])
+            else eq(reposRefusal { groupReposRead(bytes) }, c["code"].s() to c["reason"].s())
         }
     }
-    check("project repos: an opened document accepted for its entry, in order") {
+    check("group repos: an opened document accepted for its entry, in order") {
         for (c in pr["acceptance"].arr()) {
             val entry = c["entry"]
-            val accept = { projectReposAccept(utf8(c["document"].s()), entry["repos_hash"].s(), entry["id"].s()) }
+            val accept = { groupReposAccept(utf8(c["document"].s()), entry["repos_hash"].s(), entry["id"].s()) }
             if (c["code"] == null) eq(accept().reposHash, entry["repos_hash"], c["name"].s())
             else eq(reposRefusal { accept() }, c["code"].s() to c["reason"].s(), c["name"].s())
         }
-        throwsCode("malformed") { projectReposAccept(utf8("{}"), "AB", "") }
+        throwsCode("malformed") { groupReposAccept(utf8("{}"), "AB", "") }
     }
 
-    // session_projects of host-work/requests-v1.json (projects.md §4): which
-    // projects match a session, and which one it belongs to.
-    check("session projects: the matches and the session's project") {
-        val group = requests["session_projects"]
-        val projects = group["projects"].arr().map { p ->
-            ProjectInfo(p["id"].s(), p["name"].s(), p["address"].s(), prStrings(p["hosts"]), p["messaging"] == true, p.obj()["repos_hash"]?.s())
+    // session_groups of host-work/requests-v1.json (groups.md §4): which
+    // groups match a session, and which one it belongs to.
+    check("session groups: the matches and the session's group") {
+        val section = requests["session_groups"]
+        val groups = section["groups"].arr().map { p ->
+            GroupInfo(p["id"].s(), p["name"].s(), p["address"].s(), prStrings(p["hosts"]), p["messaging"] == true, p.obj()["repos_hash"]?.s())
         }
-        val documents = prStrings(group["documents"]).map { utf8(it) }
-        val cases = group["cases"].arr()
+        val documents = prStrings(section["documents"]).map { utf8(it) }
+        val cases = section["cases"].arr()
         eq(cases.size, 17)
         for (c in cases) {
-            val matches = matchingProjects(projects, documents, c["host_id"].s(), c["repo_key"]?.s())
+            val matches = matchingGroups(groups, documents, c["host_id"].s(), c["repo_key"]?.s())
             eq(matches.map { it.id }, prStrings(c["matches"]), c["name"].s())
-            eq(sessionProject(matches, c["named"]?.s())?.id, c["project_id"], c["name"].s())
+            eq(sessionGroup(matches, c["named"]?.s())?.id, c["group_id"], c["name"].s())
         }
-        eq(reposRefusal { matchingProjects(projects, listOf(utf8("{}")), "h", null) }.first, "malformed")
+        eq(reposRefusal { matchingGroups(groups, listOf(utf8("{}")), "h", null) }.first, "malformed")
     }
 
     // ------------------------------------------ memory, skill and vault rows
     val rw = Json.parse(File(File(dir, "rows"), "rows-v1.json").readText())
     val rwKid = rw["inputs"]["kid"].s()
     fun rwK(kid: String = rwKid) = unhex(rw["inputs"]["k"][kid]["secret"].s())
-    fun rowScope(v: Any?) = RowScopeData(v["scope"].s(), v["host"].s(), v["project"].s(), v["repo"].s())
+    fun rowScope(v: Any?) = RowScopeData(v["scope"].s(), v["host"].s(), v["group"].s(), v["repo"].s())
     fun textMap(v: Any?) = v.obj().entries.associate { (key, value) -> key to value.s() }
     // A freshly sealed text, opened as the record and field of a listed one.
     fun boundAs(text: String, listed: Any?) =
@@ -5812,7 +5812,7 @@ fun main(args: Array<String>) {
             val built = when (want.scope) {
                 "global" -> rowScopeGlobal()
                 "host" -> rowScopeHost(want.host)
-                "project" -> rowScopeProject(want.project)
+                "group" -> rowScopeGroup(want.group)
                 else -> rowScopeRepo(rwKid, rwK(), c["repo_key"].s())
             }
             eq(built, want, c["name"].s())

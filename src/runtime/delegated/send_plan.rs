@@ -1,14 +1,14 @@
 //! Where an address leads, on the host that sends (designs/messages-and-tasks.md
 //! §3). Pure: it reads this host's committed device list and the repos
-//! documents it holds (`project_documents.rs`).
+//! documents it holds (`group_documents.rs`).
 //!
-//! - **project**: a live project by its address, ASCII case ignored, that
+//! - **group**: a live group by its address, ASCII case ignored, that
 //!   holds this host and has `messaging` on.
-//! - **host**: a host of the project by its id, or by a start of it that no
-//!   other host of the project has. With no host part, every host of the
-//!   project but this one: a message goes to each that has an encryption key,
+//! - **host**: a host of the group by its id, or by a start of it that no
+//!   other host of the group has. With no host part, every host of the
+//!   group but this one: a message goes to each that has an encryption key,
 //!   the others named as left out; a task goes to one, so there must be one.
-//! - **repo**: a repo of the project's document by its short name (the last
+//! - **repo**: a repo of the group's document by its short name (the last
 //!   part of it), or in full, ASCII case ignored. The host that takes the item finds
 //!   its sessions there (`delegated_target.rs`).
 //! - **session**: by its form only; that host knows its sessions.
@@ -17,9 +17,9 @@
 //! choices.
 use atem_client::host_mail::HostRef;
 use atem_client::membership::Membership;
-use atem_client::membership::projects::Project;
-use atem_client::session::items::{Kind, ProjectAddress};
-use atem_client::session_project::ProjectRepos;
+use atem_client::membership::groups::Group;
+use atem_client::session::items::{GroupAddress, Kind};
+use atem_client::session_group::GroupRepos;
 
 /// This host as the plan reads it.
 #[derive(Debug, Clone, Copy)]
@@ -32,12 +32,12 @@ pub struct Me<'a> {
 /// Where a send goes: its hosts, and what narrows the agents there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
-    /// The project it is sent under.
-    pub project_id: String,
+    /// The group it is sent under.
+    pub group_id: String,
     /// Its hosts at their current generation: other hosts, which have an
     /// encryption key, or this one alone. One for a task.
     pub hosts: Vec<HostRef>,
-    /// The hosts of the project left out, for they have no encryption key.
+    /// The hosts of the group left out, for they have no encryption key.
     pub left_out: Vec<String>,
     pub repo: Option<String>,
     pub session: Option<String>,
@@ -47,14 +47,14 @@ pub struct Plan {
 /// otherwise.
 pub fn plan(
     list: &Membership,
-    repos: &ProjectRepos,
+    repos: &GroupRepos,
     me: Me<'_>,
-    address: &ProjectAddress,
+    address: &GroupAddress,
     kind: Kind,
 ) -> Result<Plan, String> {
-    let project = project(list, me, address.project())?;
+    let group = group(list, me, address.group())?;
     let (mut hosts, mut left_out) = (Vec::new(), Vec::new());
-    for host_id in to_hosts(project, me, address.host(), kind)? {
+    for host_id in to_hosts(group, me, address.host(), kind)? {
         let entry = list
             .host(host_id)
             .ok_or_else(|| format!("{host_id} isn't a current host of the device list"))?;
@@ -81,10 +81,10 @@ pub fn plan(
         _ => signs(list, me)?,
     }
     if let Some(part) = address.repo() {
-        repo(project, repos, part)?;
+        repo(group, repos, part)?;
     }
     Ok(Plan {
-        project_id: project.id.clone(),
+        group_id: group.id.clone(),
         hosts,
         left_out,
         repo: address.repo().map(str::to_owned),
@@ -92,32 +92,32 @@ pub fn plan(
     })
 }
 
-fn project<'a>(list: &'a Membership, me: Me<'_>, address: &str) -> Result<&'a Project, String> {
-    let holds_me = |p: &&Project| p.hosts.iter().any(|h| h == me.host_id);
-    let project = list
-        .project_by_address(address)
+fn group<'a>(list: &'a Membership, me: Me<'_>, address: &str) -> Result<&'a Group, String> {
+    let holds_me = |p: &&Group| p.hosts.iter().any(|h| h == me.host_id);
+    let group = list
+        .group_by_address(address)
         .filter(holds_me)
         .ok_or_else(|| {
-            let mine = list.host_projects(me.host_id);
+            let mine = list.host_groups(me.host_id);
             format!(
-                "no project {address} of this host; {}",
-                choices("its projects", mine.iter().map(|p| p.address.as_str()))
+                "no group {address} of this host; {}",
+                choices("its groups", mine.iter().map(|p| p.address.as_str()))
             )
         })?;
-    if !project.messaging {
-        return Err(format!("messaging is off in project {}", project.address));
+    if !group.messaging {
+        return Err(format!("messaging is off in group {}", group.address));
     }
-    Ok(project)
+    Ok(group)
 }
 
-/// The hosts of `project` that `part` names, for an item of `kind`.
+/// The hosts of `group` that `part` names, for an item of `kind`.
 fn to_hosts<'a>(
-    project: &'a Project,
+    group: &'a Group,
     me: Me<'_>,
     part: Option<&str>,
     kind: Kind,
 ) -> Result<Vec<&'a str>, String> {
-    let ids = || project.hosts.iter().map(String::as_str);
+    let ids = || group.hosts.iter().map(String::as_str);
     if let Some(host) = ids().find(|h| Some(*h) == part) {
         return Ok(vec![host]);
     }
@@ -125,38 +125,38 @@ fn to_hosts<'a>(
         Some(part) => ids().filter(|h| h.starts_with(part)).collect(),
         None => ids().filter(|h| *h != me.host_id).collect(),
     };
-    let address = &project.address;
+    let address = &group.address;
     match (found.as_slice(), part) {
         ([one], _) => Ok(vec![one]),
         ([], Some(part)) => Err(format!(
-            "no host {part} in project {address}; {}",
+            "no host {part} in group {address}; {}",
             choices("its hosts", ids())
         )),
         ([], None) => Err(format!(
-            "project {address} has no other host; name this one: {address}/{}",
+            "group {address} has no other host; name this one: {address}/{}",
             me.host_id
         )),
         (_, Some(part)) => Err(format!(
-            "{part} is the start of several hosts of project {address}: {}",
+            "{part} is the start of several hosts of group {address}: {}",
             found.join(", ")
         )),
         (_, None) if kind == Kind::Message => Ok(found),
         (_, None) => Err(format!(
-            "a task goes to one host; name one of project {address}'s: {}",
+            "a task goes to one host; name one of group {address}'s: {}",
             found.join(", ")
         )),
     }
 }
 
-/// Checks that `part` names one repo of `project`.
-fn repo(project: &Project, repos: &ProjectRepos, part: &str) -> Result<(), String> {
-    let address = &project.address;
-    let labels: &[String] = match (repos.of(project), project.repos_hash) {
+/// Checks that `part` names one repo of `group`.
+fn repo(group: &Group, repos: &GroupRepos, part: &str) -> Result<(), String> {
+    let address = &group.address;
+    let labels: &[String] = match (repos.of(group), group.repos_hash) {
         (Some(document), _) => document.labels(),
         (None, None) => &[],
         (None, Some(_)) => {
             return Err(format!(
-                "the repos of project {address} aren't read on this host yet; `atem status` says why"
+                "the repos of group {address} aren't read on this host yet; `atem status` says why"
             ));
         }
     };
@@ -168,12 +168,12 @@ fn repo(project: &Project, repos: &ProjectRepos, part: &str) -> Result<(), Strin
     match found.as_slice() {
         [_] => Ok(()),
         [] => Err(format!(
-            "no repo {part} in project {address}; {}",
+            "no repo {part} in group {address}; {}",
             choices("its repos", labels.iter().map(String::as_str))
         )),
         several if several.iter().any(|label| part.eq_ignore_ascii_case(label)) => Ok(()),
         several => Err(format!(
-            "{part} names several repos of project {address}; use a full name: {}",
+            "{part} names several repos of group {address}; use a full name: {}",
             several.join(", ")
         )),
     }

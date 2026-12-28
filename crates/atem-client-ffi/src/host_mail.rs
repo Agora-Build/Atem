@@ -145,7 +145,7 @@ data_enum! {
         /// Refused after the signature verified and the sealed part matched:
         /// the host tells the sender with a receipt of `object_id`,
         /// Cancelled with the reason of `reason` (`messaging off`, `sender
-        /// left the project`, `expired`, else `not accepted`), and it claims `(sender_host.host_id,
+        /// left the group`, `expired`, else `not accepted`), and it claims `(sender_host.host_id,
         /// object_id)`; `sender_host.host_trust_gen` says which `add_host`
         /// key verified the copy.
         RefusedAuthenticated {
@@ -168,10 +168,10 @@ data_enum! {
         /// message: the receipt, its canonical JSON.
         Accepted { plain_json: String, sender: String },
         /// It verified and answers the row, but its sender is a host the
-        /// list removed, or one no live project with `messaging` holds with
+        /// list removed, or one no live group with `messaging` holds with
         /// this host: kept as data, never delivered; `reason` is the return
         /// grant's detail (`result not delivered: sender removed` or
-        /// `… no project with messaging holds both hosts`).
+        /// `… no group with messaging holds both hosts`).
         NotDelivered {
             plain_json: String,
             sender: String,
@@ -227,7 +227,7 @@ impl MailFieldsData {
             },
             item: self.item.as_ref().map(|item| MailItem {
                 kind: kind_of(item.kind),
-                project_id: item.project_id.clone(),
+                group_id: item.group_id.clone(),
             }),
         })
     }

@@ -44,7 +44,7 @@ pub const MAX_BACKUP_KEYS: usize = 8;
 /// Where arrays may appear in a body of each signed type. `*` matches any
 /// one object key. Anything else that is an array is invalid.
 fn array_rule(label: SignLabel, path: &[&str]) -> Option<ArrayKind> {
-    const SCOPE_SETS: [&str; 4] = ["hosts", "projects", "sessions", "ops"];
+    const SCOPE_SETS: [&str; 4] = ["hosts", "groups", "sessions", "ops"];
     match (label, path) {
         (SignLabel::MembershipEntry, ["member", "roles"] | ["roles"]) => Some(ArrayKind::Set),
         (SignLabel::MembershipEntry, ["member", "scope", field] | ["scope", field])
@@ -55,8 +55,8 @@ fn array_rule(label: SignLabel, path: &[&str]) -> Option<ArrayKind> {
         (SignLabel::MembershipEntry, ["k_backup", "kids"]) => Some(ArrayKind::Sequence {
             max: MAX_BACKUP_KEYS,
         }),
-        // A project's hosts (designs/projects.md §2).
-        (SignLabel::MembershipEntry, ["project", "hosts"]) => Some(ArrayKind::Set),
+        // A group's hosts (designs/groups.md §2).
+        (SignLabel::MembershipEntry, ["group", "hosts"]) => Some(ArrayKind::Set),
         (SignLabel::BrowserGrant, ["ops"]) => Some(ArrayKind::Set),
         // A verifier report's inventory (`member_report`, R9.2).
         (SignLabel::VerifierReport, ["verifier", "actions"]) => Some(ArrayKind::Set),

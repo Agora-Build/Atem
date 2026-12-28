@@ -162,12 +162,12 @@ pub enum Request {
         astation_id: String,
         ops: Vec<CryptOp>,
     },
-    /// Project `project_id`'s repos document (designs/projects.md §3), opened
+    /// Group `group_id`'s repos document (designs/groups.md §3), opened
     /// from its sealed `e1.` text with the account's `K` under what counts
     /// at the committed head (`KeyStatus::may_open`): its plaintext, which
     /// the caller accepts or refuses. No reply carries `K`.
-    ProjectRepos {
-        project_id: String,
+    GroupRepos {
+        group_id: String,
         text: String,
     },
     /// This host's migration report under the counting `enabling` state of
@@ -274,7 +274,7 @@ pub enum Request {
     SessionEnded {
         session: String,
     },
-    /// Drops every credential key it opened (this host left a project):
+    /// Drops every credential key it opened (this host left a group):
     /// each opens again from the grant a read brings.
     CredForget,
     /// Wipes the keys. With `stop` (`atem cred lock`), the agent then stops
@@ -350,7 +350,7 @@ pub enum Reply {
         sessions: Vec<String>,
     },
     /// An opened repos document's bytes, base64.
-    ProjectRepos {
+    GroupRepos {
         document: String,
     },
     CustodyCopies(custody::Copies),
@@ -1635,7 +1635,7 @@ impl CredAgent {
                 Ok(Reply::KeyStatus(Box::new(self.report_of(&now).to_wire())))
             }
             Request::Crypt { astation_id, ops } => self.crypt(&astation_id, ops),
-            Request::ProjectRepos { project_id, text } => self.project_repos(&project_id, &text),
+            Request::GroupRepos { group_id, text } => self.group_repos(&group_id, &text),
             Request::MigrationReport { kid, remaining } => self.migration_report(&kid, remaining),
             Request::CredHmacs {
                 session,
@@ -1956,10 +1956,10 @@ impl CredAgent {
         Ok(Reply::Crypted { results })
     }
 
-    /// `ProjectRepos`: the document `text` seals for `project_id`, opened
-    /// (`atem_client::project_repos::open`) with the key of its kid while
+    /// `GroupRepos`: the document `text` seals for `group_id`, opened
+    /// (`atem_client::group_repos::open`) with the key of its kid while
     /// that may open; `cred_locked`, or the core's refusal by its code.
-    fn project_repos(&mut self, project_id: &str, text: &str) -> Result<Reply> {
+    fn group_repos(&mut self, group_id: &str, text: &str) -> Result<Reply> {
         if self.unlocked.is_none() {
             return Err(Coded::locked());
         }
@@ -1970,9 +1970,9 @@ impl CredAgent {
             let key = accounts.key(now.list().account_id(), kid)?;
             status.may_open(kid).then_some(&*key.key)
         };
-        let document = atem_client::project_repos::open(key_of, project_id, text)
+        let document = atem_client::group_repos::open(key_of, group_id, text)
             .map_err(|refusal| Coded::error(refusal.code(), refusal.to_string()))?;
-        Ok(Reply::ProjectRepos {
+        Ok(Reply::GroupRepos {
             document: STANDARD.encode(&*document),
         })
     }
@@ -2363,14 +2363,14 @@ pub trait CredAgentApi: Send + Sync {
         Ok(Opened { content, sessions })
     }
 
-    /// Project `project_id`'s repos document, opened from its sealed text
-    /// (`Request::ProjectRepos`): its bytes, not yet accepted.
-    fn project_repos(&self, project_id: &str, text: &str) -> Result<Vec<u8>> {
-        match self.call(Request::ProjectRepos {
-            project_id: project_id.into(),
+    /// Group `group_id`'s repos document, opened from its sealed text
+    /// (`Request::GroupRepos`): its bytes, not yet accepted.
+    fn group_repos(&self, group_id: &str, text: &str) -> Result<Vec<u8>> {
+        match self.call(Request::GroupRepos {
+            group_id: group_id.into(),
             text: text.into(),
         })? {
-            Reply::ProjectRepos { document } => STANDARD
+            Reply::GroupRepos { document } => STANDARD
                 .decode(document)
                 .map_err(|_| anyhow!("the cred agent sent a document that isn't base64")),
             _ => unexpected(),

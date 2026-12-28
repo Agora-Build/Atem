@@ -831,19 +831,19 @@ fn the_macs_link_drops_and_the_phone_goes_on_over_the_relay() {
     );
 }
 
-/// §R9.6 in the real runtime (designs/projects.md §7): a service whose
-/// scope names a project, one that holds this host and no repo, sees no
+/// §R9.6 in the real runtime (designs/groups.md §7): a service whose
+/// scope names a group, one that holds this host and no repo, sees no
 /// session (none belongs to it), and its requests about the session are
 /// `unknown_session`, while an unscoped service sees the session.
 #[test]
-fn a_project_scoped_bot_sees_no_session() {
+fn a_group_scoped_bot_sees_no_session() {
     let wall = r9log::host_now().wall_ms;
     let rig = Rig::with(|log| {
-        let project = log.set_project("build", &[HOST], false);
-        log.add_service_projects(
+        let group = log.set_group("build", &[HOST], false);
+        log.add_service_groups(
             "svc-proj",
             &[HOST],
-            Some(&[project.as_str()]),
+            Some(&[group.as_str()]),
             None,
             &["prompt", "view"],
             wall + 3_600_000,

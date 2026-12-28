@@ -327,9 +327,9 @@ impl Commit {
     /// `c1.` text as it is; and, for each key to grant, the grant of every
     /// host it may go to: its statement and signature, and the base64 of
     /// its two sealed parts (44 and 64 characters). Those hosts are the
-    /// device list's: a `host` scope's one, a project's own, every current
+    /// device list's: a `host` scope's one, a group's own, every current
     /// host for the index key, `global` and a repo (the list doesn't say
-    /// which projects hold a repo, so a repo's count is the most it can
+    /// which groups hold a repo, so a repo's count is the most it can
     /// be). At most [`MAX_COMMIT_SIZE`].
     pub fn size(&self) -> usize {
         self.size
@@ -1278,7 +1278,7 @@ fn check_list(
 /// authenticated device key (`mismatch` for a host the list doesn't hold
 /// or removed: a removed host gets no grant). A `host` scope's key goes
 /// only to that host (`mismatch` for any other device); which hosts get a
-/// project's or a repo's key is [`super::holders`]'s to say, the app's to
+/// group's or a repo's key is [`super::holders`]'s to say, the app's to
 /// follow. Before this, the manager authenticates the host's device key
 /// (e2e-encryption.md "Before a manager seals a grant to a host"): that
 /// check is the app's.

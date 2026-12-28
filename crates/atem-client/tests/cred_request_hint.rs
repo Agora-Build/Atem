@@ -75,7 +75,7 @@ fn request() -> CredRequest {
         reference: "FISH_AUDIO_DEMO_KEY".into(),
         why: "Run the audio test".into(),
         session_id: Some("ses-abcdefgh2345".into()),
-        project_id: None,
+        group_id: None,
         repo: Some("github.com/agora-build/atem".into()),
         created_at: NOW,
         expires_at: NOW + DAY,
@@ -885,7 +885,7 @@ fn push_ikm(label: &str) -> [u8; 32] {
 }
 
 /// The push vectors' two requests: R1 as an agent's session asks, hinted at
-/// once; R2 from a terminal in no project, hinted six hours into its day to
+/// once; R2 from a terminal in no group, hinted six hours into its day to
 /// a custodian promoted since.
 fn vec_requests(now: u64) -> [CredRequest; 2] {
     let asked = now + 5_000 - 6 * 3_600_000;
@@ -900,7 +900,7 @@ fn vec_requests(now: u64) -> [CredRequest; 2] {
             reference: "fish.audio".into(),
             why: "Den Audiotest ausführen".into(),
             session_id: None,
-            project_id: None,
+            group_id: None,
             repo: None,
             created_at: asked,
             expires_at: asked + DAY,
