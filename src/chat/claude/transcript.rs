@@ -199,7 +199,7 @@ impl TranscriptReader {
             out.push(LogItem::UserMessage {
                 id: uuid.to_string(),
                 turn_id: self.turn_id.clone(),
-                text,
+                text: without_paste_tags(&text),
                 created_at_ms: ts,
             });
             return;
@@ -301,7 +301,7 @@ impl TranscriptReader {
         out.push(LogItem::UserMessage {
             id: uuid.to_string(),
             turn_id: self.turn_id.clone(),
-            text: text.to_string(),
+            text: without_paste_tags(text),
             created_at_ms: created_at_ms(v),
         });
     }
@@ -363,6 +363,32 @@ impl TranscriptReader {
             });
         }
     }
+}
+
+/// A prompt's text without the tags Claude Code (seen in 2.1.354 to 2.1.358)
+/// records around each paste of several lines: `<pasted_content id="9957">`
+/// on the line before it and `</pasted_content id="9957">` on the line after
+/// it, blank lines around both. A paste can stand between typed text or
+/// other pastes; what it holds stays as it is, tags included.
+pub(super) fn without_paste_tags(text: &str) -> String {
+    const OPEN: &str = "<pasted_content id=\"";
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some((before, tagged)) = rest.split_once(OPEN)
+        && let Some((id, body)) = tagged.split_once("\">\n")
+        && !id.is_empty()
+        && id.bytes().all(|b| b.is_ascii_hexdigit())
+        && let Some((paste, after)) = body.split_once(&format!("\n</pasted_content id=\"{id}\">"))
+    {
+        out.push_str(before);
+        out.push_str(paste);
+        rest = after;
+    }
+    if rest.len() == text.len() {
+        return text.to_string();
+    }
+    out.push_str(rest);
+    out.trim_matches('\n').to_string()
 }
 
 fn created_at_ms(v: &Value) -> i64 {
@@ -482,6 +508,43 @@ mod tests {
         format!(
             r#"{{"type":"user","uuid":"{uuid}","timestamp":"2026-10-15T01:02:03.456Z",{extra}"message":{{"role":"user","content":{content}}}}}"#
         ) + "\n"
+    }
+
+    /// The shapes Claude Code 2.1.358 records for pasted text.
+    #[test]
+    fn a_pasted_prompt_reads_as_it_was_sent() {
+        let tag = |id: &str, text: &str| {
+            format!("<pasted_content id=\"{id}\">\n{text}\n</pasted_content id=\"{id}\">")
+        };
+        let task = "[atem H1QC] Atem task\n\nWhat is 3 x 17?\n[atem H1QC] end prompt";
+        // The paste alone: as a prompt, and as one queued during a tool.
+        assert_eq!(
+            without_paste_tags(&format!("\n\n{}\n", tag("9957", task))),
+            task
+        );
+        assert_eq!(without_paste_tags(&tag("9957", task)), task);
+        // Between typed text, and two of them.
+        assert_eq!(
+            without_paste_tags(&format!("Look:\n\n{}\n\nThanks", tag("fc3a", "a\nb"))),
+            "Look:\n\na\nb\n\nThanks"
+        );
+        assert_eq!(
+            without_paste_tags(&format!("{}\n{}", tag("fc3a", "a\nb"), tag("0b1d", "c\nd"))),
+            "a\nb\nc\nd"
+        );
+        // Tags in the paste are part of it.
+        let quoted = format!("See\n{}", tag("fc3a", "a\nb"));
+        assert_eq!(without_paste_tags(&tag("9957", &quoted)), quoted);
+        // No such pair: nothing is taken.
+        for text in [
+            "",
+            "\nplain\n",
+            "<pasted_content id=\"9957\">\nno end",
+            "<pasted_content id=\"9957\">\nx\n</pasted_content id=\"fc3a\">",
+            "<pasted_content id=\"\">\nx\n</pasted_content id=\"\">",
+        ] {
+            assert_eq!(without_paste_tags(text), text);
+        }
     }
 
     /// Claude Code 2.1.302's record of input taken into a running turn at

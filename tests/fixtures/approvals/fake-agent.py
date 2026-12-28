@@ -289,6 +289,12 @@ asked, questions = set(), set()
 def stamp_now():
     now = time.time()
     return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(now)) + ".%03dZ" % (int(now * 1000) % 1000)
+def tagged(text):
+    """A prompt as Claude Code 2.1.358 records it: a paste of several lines
+    stands between tags of its own."""
+    if "\n" not in text:
+        return text
+    return '\n\n<pasted_content id="9957">\n%s\n</pasted_content id="9957">\n' % text
 START, END = b"\x1b[200~", b"\x1b[201~\r"
 buf = b""
 while True:
@@ -322,17 +328,17 @@ while True:
                 # Claude Code 2.1.302 queues input written during a turn.
                 mode = open(queue).read().strip() or "tool"
                 stamp = stamp_now()
-                fire("UserPromptSubmit", {"prompt": text, "prompt_id": turns[0]})
+                fire("UserPromptSubmit", {"prompt": tagged(text), "prompt_id": turns[0]})
                 log({"type": "queue-operation", "operation": "enqueue", "timestamp": stamp,
-                     "content": text})
+                     "content": tagged(text).strip()})
                 queued.append((text, stamp, mode))
                 events.write("queued %s\n" % text)
                 continue
             n_turns += 1
             turn = "turn-%d" % n_turns
-            fire("UserPromptSubmit", {"prompt": text, "prompt_id": turn})
+            fire("UserPromptSubmit", {"prompt": tagged(text), "prompt_id": turn})
             log({"type": "user", "uuid": "u-%d" % n_turns, "promptId": turn,
-                 "message": {"role": "user", "content": text}})
+                 "message": {"role": "user", "content": tagged(text)}})
             if os.environ.get("FAKE_AUTH_STATUS") == "signed_out":
                 signed_out(turn)
                 continue
@@ -395,10 +401,10 @@ while True:
         later = [q for q in queued if q[2] == "text"]
         for k, (text, stamp, _) in enumerate([q for q in queued if q[2] != "text"]):
             # Taken at a tool boundary, inside the turn: no user entry.
-            log({"type": "queue-operation", "operation": "remove", "content": text,
+            log({"type": "queue-operation", "operation": "remove", "content": tagged(text).strip(),
                  "reason": "absorbed_mid_turn"})
             log({"type": "attachment", "uuid": "q-%s-%d" % (turn, k), "timestamp": stamp,
-                 "attachment": {"type": "queued_command", "prompt": text, "commandMode": "prompt",
+                 "attachment": {"type": "queued_command", "prompt": tagged(text).strip(), "commandMode": "prompt",
                                 "timestamp": stamp, "humanTurn": True}})
         queued = []
         if error is None:
@@ -415,7 +421,7 @@ while True:
             n_turns += 1
             turn = "turn-%d" % n_turns
             log({"type": "user", "uuid": "u-%d" % n_turns, "promptId": turn, "promptSource": "queued",
-                 "message": {"role": "user", "content": text}})
+                 "message": {"role": "user", "content": tagged(text)}})
             turns.append(turn)
             events.write("dequeued %s %s\n" % (turn, text))
     for name in sorted(os.listdir(ctl)):

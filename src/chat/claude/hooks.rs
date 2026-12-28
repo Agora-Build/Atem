@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use crate::chat::adapter::AgentEvent;
+use crate::chat::claude::transcript::without_paste_tags;
 
 pub const HOOK_EVENTS: [&str; 7] = [
     "SessionStart",
@@ -227,7 +228,7 @@ pub fn map_hook(json: &Value) -> Option<AgentEvent> {
             same_log: false,
         }),
         "UserPromptSubmit" => Some(AgentEvent::PromptSubmitted {
-            text: s("prompt")?.to_string(),
+            text: without_paste_tags(s("prompt")?),
             turn_id: None,
             at_ms: None,
         }),
