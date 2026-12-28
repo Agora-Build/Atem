@@ -183,9 +183,8 @@ the host's human-readable name travels:
   them. The rule, and the Unicode data under it, change only with Atem and
   Astation upgraded together (the owner's condition of 2026-12-16), or
   behind a welcome feature name; SDK pins are taken only from merged main.
-- **The pairing `auth`** (the pairing code's, and the loopback
-  `local_proof`'s), **the relay identity link's `hello`** and **the relay's
-  `POST /api/pair`**: a `display_name` key beside `hostname`. Astation's
+- **The pairing `auth`** (the pairing code's), **the identity link's
+  `hello`** and **the Station's `POST /api/pair`**: a `display_name` key beside `hostname`. Astation's
   readers take these as string maps (`[String: String]`) and look keys up
   by name, so the key is read once Astation's apps show it; `hostname`
   stays the raw hostname, which they require today.
@@ -197,8 +196,8 @@ apps (**Atem's proposal, for Astation's agreement**):
 
 1. **Read every `display_name` with the core's rule, on every path**
    (`DisplayName::read`, the bindings' `display_name_check`), the
-   unauthenticated pairing paths included (the LAN pairing-code `auth`,
-   the relay `hello`, `POST /api/pair`), where a hostile peer isn't bound
+   unauthenticated pairing paths included (the pairing-code `auth`,
+   the `hello`, `POST /api/pair`), where a hostile peer isn't bound
    by the host's guarantee: a name that fails it is no name, and the app
    shows the `atem_id` instead.
 2. **Show the `atem_id` beside the name wherever a host is chosen** (a

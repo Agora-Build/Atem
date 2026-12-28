@@ -403,7 +403,7 @@ struct Rt {
     /// A `disk` mode's undo: the file's bytes before the faulted write.
     snapshot: Option<(PathBuf, Option<Vec<u8>>)>,
     restarts: u32,
-    /// The runtime's reconnects of its local link to prove its route
+    /// The runtime's reconnects of its link to prove its route
     /// ([`ROUTE_RECONNECT`]) this harness followed, over all its runs.
     reconnects: usize,
     /// When the last `welcome` that reconciled a held list came (the
@@ -413,10 +413,7 @@ struct Rt {
 
 /// The runtime.log line of the link's reconnect to prove its route (once a
 /// held list is reconciled or a list pinned, a link that proved no route
-/// reconnects once; `App::route_reconnect_due`): the relay link's, since a
-/// paired host connects only through the relay (the owner's decision of
-/// 2026-12-20), or the local link's (unlock custody's proxied proof, kept
-/// for its follow-up).
+/// reconnects once; `App::route_reconnect_due`).
 const ROUTE_RECONNECT: &str = "link reconnecting to prove its route";
 
 /// How long a connect after a reconciling `welcome` waits for the route
@@ -524,10 +521,6 @@ impl Rt {
         .unwrap();
         self.restarts += 1;
         self.sandbox.restarts = self.restarts;
-        // A paired host connects only through the relay (the owner's
-        // decision of 2026-12-20): the fake Astation is its relay too, and
-        // its local endpoint only pairs.
-        let (local, relay) = (self.astation.url.clone(), self.astation.relay_base());
         let mut command = Command::new(env!("CARGO_BIN_EXE_atem"));
         command
             .arg("runtime")
@@ -536,8 +529,7 @@ impl Rt {
             .env("HOME", &self.sandbox.home)
             .env("ATEM_SERVICE", "off")
             .env("XDG_RUNTIME_DIR", &self.sandbox.run)
-            .env("ASTATION_WS", local)
-            .env("ASTATION_RELAY_URL", relay)
+            .env("ASTATION_RELAY_URL", &self.astation.url)
             .env("ATEM_TEST_CLOCK_FILE", &self.sandbox.clock)
             .env("ATEM_TEST_PTY_FAULTS", &self.sandbox.faults)
             .env("ATEM_TEST_HOST_CLOCK", &self.host_clock)

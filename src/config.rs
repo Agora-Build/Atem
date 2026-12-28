@@ -8,7 +8,6 @@ use std::path::{Path, PathBuf};
 pub struct AtemConfig {
     pub rtm_channel: Option<String>,
     pub rtm_account: Option<String>,
-    pub astation_ws: Option<String>,
     pub astation_relay_url: Option<String>,
 
     /// Stable per-install identifier (UUID v4), generated once by
@@ -84,9 +83,6 @@ impl AtemConfig {
         }
         if let Ok(val) = std::env::var("ATEM_RTM_ACCOUNT") {
             config.rtm_account = Some(val);
-        }
-        if let Ok(val) = std::env::var("ASTATION_WS") {
-            config.astation_ws = Some(val);
         }
         if let Ok(val) = std::env::var("ASTATION_RELAY_URL") {
             config.astation_relay_url = Some(val);
@@ -256,9 +252,6 @@ impl AtemConfig {
             if let Some(acc) = &self.rtm_account {
                 table.insert("rtm_account".into(), toml::Value::String(acc.clone()));
             }
-            if let Some(ws) = &self.astation_ws {
-                table.insert("astation_ws".into(), toml::Value::String(ws.clone()));
-            }
             if let Some(relay) = &self.astation_relay_url {
                 table.insert("astation_relay_url".into(), toml::Value::String(relay.clone()));
             }
@@ -304,10 +297,6 @@ impl AtemConfig {
         lines.push(format!(
             "rtm_account: {}",
             self.rtm_account.as_deref().unwrap_or("(not set)")
-        ));
-        lines.push(format!(
-            "astation_ws: {}",
-            self.astation_ws.as_deref().unwrap_or("(not set)")
         ));
         lines.push(format!(
             "astation_relay_url: {}",
@@ -366,13 +355,6 @@ impl AtemConfig {
     #[allow(dead_code, reason = "RTM is kept but unused for now")]
     pub fn rtm_account(&self) -> &str {
         self.rtm_account.as_deref().unwrap_or("atem01")
-    }
-
-    /// Get Astation URL with fallback default
-    pub fn astation_ws(&self) -> &str {
-        self.astation_ws
-            .as_deref()
-            .unwrap_or("ws://127.0.0.1:8080/ws")
     }
 
     /// Get Station relay URL with fallback default
@@ -604,7 +586,6 @@ mod tests {
         let config = AtemConfig::default();
         assert!(config.rtm_channel.is_none());
         assert!(config.rtm_account.is_none());
-        assert!(config.astation_ws.is_none());
         assert!(config.astation_relay_url.is_none());
     }
 
@@ -613,7 +594,6 @@ mod tests {
         let config = AtemConfig::default();
         assert_eq!(config.rtm_channel(), "atem_channel");
         assert_eq!(config.rtm_account(), "atem01");
-        assert_eq!(config.astation_ws(), "ws://127.0.0.1:8080/ws");
         assert_eq!(config.astation_relay_url(), "https://station.agora.build");
     }
 

@@ -4,7 +4,7 @@
 //! (`tests/fixtures/approvals/fake-agent.py`: chat hooks, a transcript and
 //! the real PermissionRequest hook), and clients that are the shared core
 //! (`atem_client::connect`) in the channel envelope on that link: the Mac
-//! (the genesis member, through Astation's :8080, `direct`), a phone
+//! (the genesis member, labelled `direct`), a phone
 //! (native, through the relay), a bot (a service with `prompt` and `view`
 //! only) and a browser (a phone-issued `view` grant).
 #![cfg(target_os = "linux")]
@@ -94,8 +94,7 @@ impl Rig {
             .env("HOME", &self.sandbox.home)
             .env("ATEM_SERVICE", "off")
             .env("XDG_RUNTIME_DIR", &self.sandbox.run)
-            .env("ASTATION_WS", &self.astation.url)
-            .env("ASTATION_RELAY_URL", self.astation.relay_base())
+            .env("ASTATION_RELAY_URL", &self.astation.url)
             .env("ATEM_TEST_PTY_FAULTS", &self.faults)
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
@@ -750,13 +749,12 @@ fn a_removal_carried_by_one_device_fences_anothers_attachments_and_drops_its_que
     );
 }
 
-/// R9.10 Mac off: Atem's link went to the Mac's Astation (:8080); it drops.
-/// Every channel on it ends and nothing is carried: the link comes back
-/// (here as the relay), the Mac's old lease is left to expire (no restore),
-/// a frame for an old handle gets `unknown_channel`, and the phone,
-/// connecting over the relay on its own (host key, head and fences need
-/// neither the Mac nor the cred agent), takes the lease once it expired and
-/// types into the session.
+/// R9.10 Mac off: Atem's link drops. Every channel on it ends and nothing
+/// is carried: the link comes back, the Mac's old lease is left to expire
+/// (no restore), a frame for an old handle gets `unknown_channel`, and the
+/// phone, connecting over the relay on its own (host key, head and fences
+/// need neither the Mac nor the cred agent), takes the lease once it
+/// expired and types into the session.
 #[test]
 fn the_macs_link_drops_and_the_phone_goes_on_over_the_relay() {
     let rig = Rig::new();

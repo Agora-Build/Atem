@@ -853,7 +853,6 @@ build: nothing turns it on.
        - the real Station ending the old association (its jobs cancelled,
          its acks refused metadata-free) and checking the new route proof
          against its applied device list;
-       - the same over Astation's `:8080`;
        - the relay's handling of a host connection's route binding once
          the device list grows with the host's new `add_host`. Astation
          confirmed what is deployed (#120 comment

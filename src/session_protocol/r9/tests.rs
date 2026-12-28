@@ -54,9 +54,6 @@ pub(super) struct Rig {
     pub host_id: String,
     /// What Atem sent the relay (§R9.9), in order, not taken yet.
     pub relay: std::collections::VecDeque<Value>,
-    /// A local link waits to close (a paired host is relay only): as the
-    /// runtime's pass, the engine refuses new channels while it does.
-    pub local_closing: bool,
     /// The relay takes nothing (its messages are lost).
     pub relay_down: bool,
     /// The next step each refused client's connection gives
@@ -250,7 +247,6 @@ impl Rig {
             host_id: host_id.to_string(),
             relay: Default::default(),
             relay_down: false,
-            local_closing: false,
             next_steps: BTreeMap::new(),
         }
     }
@@ -265,7 +261,6 @@ impl Rig {
         self.rt.apply(effects);
         self.route();
         self.engine.end_pass();
-        self.engine.set_refuse_opens(self.local_closing);
         out
     }
 
@@ -950,7 +945,7 @@ fn welcome_features_unchanged() {
     assert_eq!(rig.list("ch-bot"), vec![SID.to_string()]);
 }
 
-/// The host policy (session-v1 §R9.8a) is removed: no welcome lists
+/// The host policy is removed: no welcome lists
 /// `host.policy`, and a native manager's `host_policy_get` or
 /// `host_policy_set` is an op this host doesn't know (`invalid_request`,
 /// as any unknown op), with no effect.
@@ -988,30 +983,6 @@ fn the_removed_host_policy_ops_are_unknown() {
         assert_eq!(codes, ["invalid_request"], "{request}");
     }
     assert!(!rig.pairing.dir().join("host_policy.json").exists());
-}
-
-/// While the local link waits to close (a paired host is relay only), new
-/// channels are refused with `close{closed}`; once it no longer waits,
-/// they are admitted again.
-#[test]
-fn new_channels_are_refused_while_the_local_link_closes() {
-    let mac = || Identity::native(r9log::MAC, r9log::auth(r9log::MAC));
-    let mut rig = Rig::new();
-    rig.link_up();
-    rig.local_closing = true;
-    rig.advance(1000);
-    rig.connect("ch-new", mac());
-    assert!(
-        rig.closes
-            .iter()
-            .any(|(h, r)| h == "ch-new" && r.as_deref() == Some("closed")),
-        "{:?}",
-        rig.closes
-    );
-    rig.local_closing = false;
-    rig.advance(1000);
-    rig.connect("ch-new-2", mac());
-    rig.attached("ch-new-2");
 }
 
 /// Out of scope and nonexistent are both `unknown_session`; an op outside

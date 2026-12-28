@@ -72,7 +72,7 @@ The repository is a Cargo workspace: the `atem` binary at the root and four libr
 | The per-user service that starts the runtime with the machine | `src/service.rs` | `agent-hosting.md` |
 | Session host: sessions, leases, receipts, journal | `src/session_protocol/`, `src/runtime/host_bridge.rs` | `protocol/atem-session-v1.md` |
 | Device list, projects, r9 channel admission, push hints, host route | `src/session_protocol/{membership,r9}/`, `src/runtime/session_project.rs` | `projects.md`, `account-trust.md`, the r9 appendix of `protocol/atem-session-v1.md` |
-| Astation link: connect, authentication, relay only, the selected Station | `src/app.rs`, `app/`, `websocket_client.rs`, `station_route.rs` | `astation-connection.md`, `protocol/station-route-v1.md` |
+| Astation link: connect, authentication, the selected Station | `src/app.rs`, `app/`, `websocket_client.rs`, `station_route.rs` | `astation-connection.md`, `protocol/station-route-v1.md` |
 | Pairing and device verification | `src/pairing.rs`, `pairing_wire.rs`, `pair_verify.rs`, `pair_folders.rs`, `memory/verification.rs`, `runtime/ops.rs` | `astation-connection.md`, `e2e-encryption.md` |
 | Agent PTY and the shared terminal | `src/pty_session.rs`, `pty_open.rs`, `terminal_share.rs`, `tui/` | `shared-terminal.md` |
 | Agent chat and approvals (Claude and Codex adapters, the hook script) | `src/chat/`, `runtime/worker_chat.rs`, `runtime/worker_approvals.rs` | `agent-chat-host.md`, `agent-chat-api.md` |
@@ -103,7 +103,7 @@ Kept but unused, don't build on it: the Agora RTM wrapper (`src/rtm_client.rs`, 
 - **One runtime per profile.** `atem runtime` is the broker: it holds the machine's one link to Astation and the session host, and serves local frontends over a same-user Unix socket. The commands that need it start it on demand. Bare `atem` (the TUI) and `atem agent …` are its clients.
 - **One worker per session.** Each agent runs in its own detached `atem worker`, which owns the agent's PTY, screen and chat adapter and outlives the broker. A new broker adopts the workers it finds.
 - **Remote clients come in only over r9.** Each client (an Astation app, a service, a browser grant) has its own end-to-end `atem-ch1` channel, authorized by the account's signed device list. `atem pair` pins that list. A host without a pinned list serves no remote client.
-- **A paired host reaches Astation only through the relay** (the Station). The local link is for pairing.
+- **Atem reaches Astation only through the relay** (the Station), pairing included.
 - **Keys stay in the cred agent.** The hidden `atem cred-agent` holds this device's unlocked keys and does every seal and open; no reply carries a key. Memory, skills and the vault are always encrypted.
 - **Hosting follows the device list.** A paired host serves whoever the device list lets launch and send work. The private `runtime.toml` is optional: it lists the folders agents may start in, and may replace the built-in `claude` and `codex` profiles.
 

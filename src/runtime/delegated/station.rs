@@ -4,17 +4,14 @@
 //! and the calls the host makes. Only on a host with a pinned device list
 //! (`HostBridge::custody_runs`).
 //!
-//! The link is the host's relay link: Astation authenticating it, or
-//! routed with no Astation (§R9.7b). A local link (Astation's `:8080`,
-//! for pairing only since the owner's decision of 2026-12-20) carries no
-//! Station link: Astation no longer proxies the Station's calls. Its
-//! Station is the
-//! selected Station ([`StationLink::origin`]). A new link generation starts
-//! afresh: the fetch in flight doesn't carry over, a refusal's backoff
-//! ends, and the live `control_sync` is retired by its id (a page that
-//! still carries it is drained: [`FeedSync::on_link`], ruling C1b-a); the
-//! fetch's pacing carries over ([`DeviceListFetch::next_generation`]), and
-//! so does the sync's.
+//! The link is the host's relay link: Astation authenticating it, or routed
+//! with no Astation (§R9.7b). Its Station is the selected Station
+//! ([`StationLink::origin`]). A new link generation starts afresh: the
+//! fetch in flight doesn't carry over, a refusal's backoff ends, and the
+//! live `control_sync` is retired by its id (a page that still carries it
+//! is drained: [`FeedSync::on_link`], ruling C1b-a); the fetch's pacing
+//! carries over ([`DeviceListFetch::next_generation`]), and so does the
+//! sync's.
 //!
 //! The host's identity changing while the link is up (a re-verify on the
 //! live link: host-work-v1 §11.4, "An identity change"), or while Astation

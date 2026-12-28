@@ -1,16 +1,14 @@
 //! Host senders' mailbox in the real runtime (host-work-v1 §11.5, "The
 //! mailbox calls" and "On the receiving host"; the delegated host-work
 //! design II.4.2 to II.5): the receiving host's mailbox client end to end,
-//! against the fake Station's mailbox (tests/support/station.rs). A temp profile with a
-//! pinned device list (this host, a sending host and another host) and
-//! agent hosting on (the host-work store, where the mailbox commits, opens
-//! only then); the fake Astation as the relay with Astation in the room
-//! (a paired host connects only through the relay since the owner's
-//! decision of 2026-12-20), or as the relay routing the link on its host
-//! route proof (§R9.7b); the fake Station requires the host's route proof
-//! on each link (the relay's at connect, its verdict the Station's) and
-//! serves the host's
-//! mailbox only on a link that announced `host.senders` after it
+//! against the fake Station's mailbox (tests/support/station.rs). A temp
+//! profile with a pinned device list (this host, a sending host and another
+//! host) and agent hosting on (the host-work store, where the mailbox
+//! commits, opens only then); the fake Astation as the relay with Astation
+//! in the room, or as the relay routing the link on its host route proof
+//! (§R9.7b); the fake Station requires the host's route proof on each link
+//! (the relay's at connect, its verdict the Station's) and serves the
+//! host's mailbox only on a link that announced `host.senders` after it
 //! (`host_features`, #120 7428460136). The sending host is the test's
 //! (tests/support/sender.rs): it seals with the shared core and puts
 //! through the fake Station. The host's state is read from the debug state
@@ -263,8 +261,6 @@ impl Rig {
             .unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_atem"));
         command.env_clear();
-        // A paired host never connects locally: no local Astation.
-        let local = "ws://127.0.0.1:1/ws";
         // A killed runtime's socket file and state dump aren't the new one's.
         let _ = std::fs::remove_file(self.sandbox.config().join("runtime.socket"));
         let _ = std::fs::remove_file(self.dump_file());
@@ -278,7 +274,6 @@ impl Rig {
             .env("HOME", &self.sandbox.home)
             .env("ATEM_SERVICE", "off")
             .env("XDG_RUNTIME_DIR", &self.sandbox.run)
-            .env("ASTATION_WS", local)
             .env("ASTATION_RELAY_URL", &self.relay_url)
             .env("ATEM_TEST_STATE_DUMP", self.dump_file())
             .env("ATEM_TEST_HOST_CLOCK", &self.clock.path)
@@ -1067,8 +1062,7 @@ fn the_fake_mailbox_charges_the_wire_bytes_and_limits_the_account() {
 /// opened request holds host senders' gate until admission takes it. An
 /// object addressed to another host is stored in that host's mailbox and
 /// never reaches this one. On the relay with Astation in the room and on a
-/// routed link (a paired host has no local link since the owner's decision
-/// of 2026-12-20).
+/// routed link.
 #[test]
 #[cfg_attr(
     not(debug_assertions),

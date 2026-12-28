@@ -1,17 +1,16 @@
 //! Two real Atem hosts talking as host senders (the delegated host-work
-//! design Part II; host-work-v1 §11.5), end to end: host A and host B, each a real
-//! runtime on its own temp profile whose pinned device list gives each an
-//! encryption key and a shared project (`pair`, messaging on), each with a fake
-//! agent in a checkout of that project's repo and its relay link (Astation in
-//! the room: a paired host connects only through the relay since the owner's
-//! decision of 2026-12-20) to a fake Station of its own; the two fake Stations are one
-//! Station (the same account; each reached at its own fake's address),
-//! what one host puts for the other moved between them ([`Courier`]). Both
-//! Stations are online ([`Pump`]) and require each host's relay route
-//! proof at connect: a host announces
-//! `host.senders` after it (`host_features`, #120 7428460136), and only
-//! then do its Station's `heads` carry its mailbox. The hosts' clocks
-//! are the real ones, moved only where a test says (its 35 s retries).
+//! design Part II; host-work-v1 §11.5), end to end: host A and host B, each
+//! a real runtime on its own temp profile whose pinned device list gives
+//! each an encryption key and a shared project (`pair`, messaging on), each
+//! with a fake agent in a checkout of that project's repo and its relay
+//! link (Astation in the room) to a fake Station of its own; the two fake
+//! Stations are one Station (the same account; each reached at its own
+//! fake's address), what one host puts for the other moved between them
+//! ([`Courier`]). Both Stations are online ([`Pump`]) and require each
+//! host's relay route proof at connect: a host announces `host.senders`
+//! after it (`host_features`, #120 7428460136), and only then do its
+//! Station's `heads` carry its mailbox. The hosts' clocks are the real
+//! ones, moved only where a test says (its 35 s retries).
 #![cfg(target_os = "linux")]
 mod support;
 
@@ -93,7 +92,7 @@ impl Host {
         private(&config.join("runtime.toml"), &toml);
         std::fs::create_dir_all(sandbox.dir.path().join("faults")).unwrap();
         let astation = FakeAstation::start_with_relay();
-        let station = FakeStation::new(&astation, &astation.relay_base(), log, id, 1);
+        let station = FakeStation::new(&astation, &astation.url, log, id, 1);
         let clock = HostClock::start(sandbox.dir.path(), "host-clock");
         let mut host = Host {
             id,
@@ -141,8 +140,7 @@ impl Host {
             .env("HOME", &self.sandbox.home)
             .env("ATEM_SERVICE", "off")
             .env("XDG_RUNTIME_DIR", &self.sandbox.run)
-            .env("ASTATION_WS", &self.astation.url)
-            .env("ASTATION_RELAY_URL", self.astation.relay_base())
+            .env("ASTATION_RELAY_URL", &self.astation.url)
             .env(
                 "ATEM_TEST_STATE_DUMP",
                 self.sandbox.dir.path().join("state.json"),
@@ -427,8 +425,7 @@ fn a_task_to_another_host_runs_there_and_its_reply_comes_back() {
         .args(["runtime", "restart"])
         .env_clear()
         .envs(host.sandbox.env())
-        .env("ASTATION_WS", &host.astation.url)
-        .env("ASTATION_RELAY_URL", host.astation.relay_base())
+        .env("ASTATION_RELAY_URL", &host.astation.url)
         .output()
         .unwrap();
     host.sandbox.track();

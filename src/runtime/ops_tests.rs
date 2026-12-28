@@ -90,6 +90,15 @@ fn record(dir: &Path) -> crate::records::PairingRecord {
         .unwrap()
 }
 
+/// The profile's config.toml names the Station at `url`.
+fn station_at(profile: &Path, url: &str) {
+    std::fs::write(
+        profile.join("config.toml"),
+        format!("astation_relay_url = \"{url}\"\natem_id = \"{ATEM_ID}\"\n"),
+    )
+    .unwrap();
+}
+
 /// The Astation end of a link.
 struct Peer {
     to_atem: mpsc::UnboundedSender<String>,
@@ -101,11 +110,28 @@ struct Peer {
 impl Peer {
     /// A WebSocket listener for one connection; its URL.
     async fn listen() -> (String, Self) {
+        let (address, peer) = Self::start(false).await;
+        (format!("ws://{address}/ws"), peer)
+    }
+
+    /// The Station a first `atem pair` runs through, Astation behind it: a
+    /// room code for `POST /api/pair`, the introduction in that room, then
+    /// the identity link, which is the peer's. Its URL.
+    async fn station() -> (String, Self) {
+        let (address, peer) = Self::start(true).await;
+        (format!("http://{address}"), peer)
+    }
+
+    async fn start(pairs: bool) -> (std::net::SocketAddr, Self) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (to_atem, mut outgoing) = mpsc::unbounded_channel::<String>();
         let (incoming, from_atem) = mpsc::unbounded_channel::<Value>();
         tokio::task::spawn_local(async move {
+            if pairs {
+                hand_out_a_code(&listener).await;
+                introduce(&listener).await;
+            }
             let Ok((stream, _)) = listener.accept().await else {
                 return;
             };
@@ -148,7 +174,7 @@ impl Peer {
             seen: Vec::new(),
             closed: false,
         };
-        (format!("ws://{address}/ws"), peer)
+        (address, peer)
     }
 
     fn send(&self, message: &AstationMessage) {
@@ -159,6 +185,30 @@ impl Peer {
 
     fn send_json(&self, message: Value) {
         self.to_atem.send(message.to_string()).unwrap();
+    }
+
+    fn send_status(&self, status: &str, data: &[(&str, &str)]) {
+        let pairs = data.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+        self.send(&AstationMessage::StatusUpdate {
+            status: status.into(),
+            data: pairs.collect(),
+        });
+    }
+
+    /// Challenges the identity link; Atem's `auth`.
+    async fn challenged(&mut self) -> Value {
+        let challenge = "a".repeat(64);
+        self.send_status(
+            "auth_required",
+            &[
+                ("astation_id", ASTATION),
+                ("challenge", &challenge),
+                ("transport", "relay"),
+                ("protocol", "2"),
+            ],
+        );
+        let at = self.wait_from(0, |v| v["data"]["status"] == "auth").await;
+        self.seen[at]["data"]["data"].clone()
     }
 
     fn close(&self) {
@@ -219,6 +269,40 @@ impl Peer {
         self.send_json(channel_frame(&handle));
         let at = self.wait_from(0, |v| v["channel"] == handle.as_str()).await;
         assert_eq!(self.seen[at]["reason"], "unknown_channel");
+    }
+}
+
+/// The room code [`Peer::station`] hands out.
+const PAIR_CODE: &str = "12345678";
+
+/// Answers the next connection's `POST /api/pair` with [`PAIR_CODE`].
+async fn hand_out_a_code(listener: &tokio::net::TcpListener) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (mut stream, _) = listener.accept().await.unwrap();
+    // The JSON body ends the request.
+    let mut request = Vec::new();
+    while !request.ends_with(b"}") {
+        assert!(stream.read_buf(&mut request).await.unwrap() > 0);
+    }
+    assert!(request.starts_with(b"POST /api/pair "));
+    let body = json!({ "code": PAIR_CODE }).to_string();
+    let head = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close";
+    let response = format!("{head}\r\ncontent-length: {}\r\n\r\n{body}", body.len());
+    stream.write_all(response.as_bytes()).await.unwrap();
+}
+
+/// Astation in the pairing room (the next connection): its introduction
+/// for Atem's hello, until Atem leaves.
+async fn introduce(listener: &tokio::net::TcpListener) {
+    let (stream, _) = listener.accept().await.unwrap();
+    let mut room = tokio_tungstenite::accept_async(stream).await.unwrap();
+    while let Some(Ok(WsMessage::Text(text))) = room.next().await {
+        let hello: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(hello["data"]["op"], "hello", "{hello}");
+        let introduction = json!({"type": "pairing", "data": {"v": 1,
+            "op": "introduction", "id": hello["data"]["id"], "astation_id": ASTATION}});
+        let reply = WsMessage::Text(introduction.to_string());
+        room.send(reply).await.unwrap();
     }
 }
 
@@ -638,6 +722,20 @@ impl Runtime {
         Self::start_with(dir, peer_url, agent, |_| {}).await
     }
 
+    /// [`Runtime::start`] on a link that reconnects as in production, to
+    /// the second peer.
+    async fn start_reconnecting(
+        dir: Rc<tempfile::TempDir>,
+        peer_url: &str,
+        agent: Arc<dyn CredAgentApi>,
+    ) -> (Self, Peer) {
+        let (address, next) = Peer::start(false).await;
+        station_at(&dir.path().join("profile"), &format!("http://{address}"));
+        let reconnect = |app: &mut App| app.astation_reconnect = true;
+        let rt = Self::start_with(dir, Some(peer_url), agent, reconnect).await;
+        (rt, next)
+    }
+
     /// [`Runtime::start`], with `configure` applied to the App before it is
     /// served.
     async fn start_with(
@@ -953,7 +1051,8 @@ fn verifying_a_pairing_runs_on_the_runtimes_link_and_sessions_stay_attached() {
         paired(&dir.path().join("profile"));
         let (url, mut peer) = Peer::listen().await;
         let keys = CredPaths::in_dir(&dir.path().join("profile"));
-        let rt = Runtime::start(dir, Some(&url), Arc::new(test_agent(&keys))).await;
+        let agent = Arc::new(test_agent(&keys));
+        let (rt, mut next) = Runtime::start_reconnecting(dir, &url, agent).await;
         let mut frontend = rt.client().await;
         let session = rt.attached_session(&mut frontend).await;
         let (mut op, question, certificate, verifier) =
@@ -977,14 +1076,11 @@ fn verifying_a_pairing_runs_on_the_runtimes_link_and_sessions_stay_attached() {
             "with the host channel key"
         );
 
-        // The same link (never reconnected) carries r9 now: the device
-        // list pinned while the runtime ran is picked up and the Mac, the
-        // list's genesis member, is admitted through the channel envelope on
-        // that link.
-        assert!(
-            !peer.drain(Duration::from_millis(200)).await,
-            "the link closed"
-        );
+        // The link that proves the route carries r9: the device list pinned
+        // while the runtime ran is picked up and the Mac, the list's genesis
+        // member, is admitted through the channel envelope on it.
+        reconnected(&mut peer, &mut next).await;
+        let mut peer = next;
         let mac = atem_client::connect::Identity::native(
             MAC,
             crate::session_protocol::membership::r9log::auth(MAC),
@@ -1199,7 +1295,7 @@ fn the_pump_routes_a_certificate_queued_behind_a_backlog() {
     local(async {
         let profile = crate::config::AtemConfig::config_dir();
         paired(&profile);
-        let (mut app, peer) = linked_app(&profile, relay()).await;
+        let (mut app, peer) = linked_app(&profile).await;
         let mut op = op_on_link(&mut app);
         for n in 0..40 {
             peer.send(&noise(n));
@@ -1357,22 +1453,15 @@ fn the_reconnect_after_a_reverify_proves_its_route_with_the_new_key() {
         rt.shutdown().await;
         let _ = std::fs::remove_file(dir.path().join("rt.sock"));
         unverify(&keys);
-        // No local Astation; the relay challenges every connection at once
+        // The relay challenges every connection at once
         // and routes a host whose proof its log verifies.
         let relay_log = Rc::new(std::cell::RefCell::new(None));
         let (relay_url, mut seen) = challenging_relay(relay_log.clone()).await;
-        std::fs::write(
-            profile.join("config.toml"),
-            format!(
-                "astation_ws = \"ws://127.0.0.1:1/ws\"\nastation_relay_url = \"{relay_url}\"\natem_id = \"{ATEM_ID}\"\n"
-            ),
-        )
-        .unwrap();
+        station_at(&profile, &relay_url);
         // The runtime on a relay link that reconnects as in production.
         let (url, mut peer) = Peer::listen().await;
         let rt = Runtime::start_with(dir, Some(&url), agent, |app| {
             app.astation_reconnect = true;
-            app.astation_client.set_via_for_test(relay());
         })
         .await;
         let mut op = Op::start(rt.client().await, OpKind::Pair).await;
@@ -1763,7 +1852,7 @@ fn pairing_frames_are_read_strictly_on_the_receive_path() {
         let profile = dir.path().join("profile");
         paired(&profile);
         let (url, peer) = Peer::listen().await;
-        let mut client = link_to(&profile, &url, relay()).await;
+        let mut client = link_to(&profile, &url).await;
         const ID: &str = "1dc7bd24-391c-4d16-8b6e-1121e75a2af8";
         let intro = format!(
             r#"{{"type":"pairing","data":{{"v":1,"op":"introduction","id":"{ID}","astation_id":"{ASTATION}"}}}}"#
@@ -1818,40 +1907,20 @@ fn pair_replaces_a_record_without_a_binding() {
     first_pairing(Some("astation-other"));
 }
 
-/// Astation's side of a first local pairing up to the granted session: the
-/// authenticated loopback challenge, the pairing code `atem pair` shows, and
-/// the grant. The verification follows on the same connection.
-async fn grant_a_local_pairing(peer: &mut Peer, op: &mut Op) {
-    // Astation challenges; atem answers with a pairing code shown by the CLI.
-    peer.send(&AstationMessage::StatusUpdate {
-        status: "auth_required".into(),
-        data: [
-            ("astation_id", ASTATION),
-            ("challenge", &"a".repeat(64)),
-            ("transport", "lan"),
-            ("protocol", "2"),
-        ]
-        .into_iter()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect(),
-    });
-    let auth = peer.next("statusUpdate").await;
-    let code = auth["data"]["data"]["pairing_code"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    op.printed(&code).await;
-    peer.send(&AstationMessage::StatusUpdate {
-        status: "auth".into(),
-        data: [
+/// Astation's side of a first pairing's identity link up to the granted
+/// session: its challenge, and the grant of the attempt `atem pair` showed
+/// the room code of. The verification follows on the same connection.
+async fn grant_a_pairing(peer: &mut Peer, op: &mut Op) {
+    assert_eq!(peer.challenged().await["pairing_code"], PAIR_CODE);
+    op.printed(PAIR_CODE).await;
+    peer.send_status(
+        "auth",
+        &[
             ("status", "granted"),
             ("session_id", "session-new"),
             ("token", "token-new"),
-        ]
-        .into_iter()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect(),
-    });
+        ],
+    );
 }
 
 fn first_pairing(leftover: Option<&str>) {
@@ -1862,23 +1931,13 @@ fn first_pairing(leftover: Option<&str>) {
         if let Some(astation_id) = leftover {
             crate::pairing::tests::set_session(&profile, astation_id, "leftover", "leftover-token");
         }
-        let (url, mut peer) = Peer::listen().await;
-        // Local first: the fake is the local Astation; the relay is unreachable.
-        std::fs::write(
-            profile.join("config.toml"),
-            format!(
-                "astation_ws = \"{url}\"\nastation_relay_url = \"http://127.0.0.1:1\"\natem_id = \"{ATEM_ID}\"\n"
-            ),
-        )
-        .unwrap();
+        let (url, mut peer) = Peer::station().await;
+        station_at(&profile, &url);
         let keys = CredPaths::in_dir(&profile);
         let rt = Runtime::start(dir, None, Arc::new(test_agent(&keys))).await;
         let mut op = Op::start(rt.client().await, OpKind::Pair).await;
 
-        grant_a_local_pairing(&mut peer, &mut op).await;
-        // Local pairing: the authenticated loopback challenge named
-        // Astation, so no bootstrap hello and no credentials (the
-        // token-free design); the verification below establishes trust.
+        grant_a_pairing(&mut peer, &mut op).await;
         // Verification on the same connection, now the runtime's link.
         let verifier = Verifier::keys(&mut peer, "acct-new").await;
         let generation = trust_gen(&rt.profile);
@@ -1891,10 +1950,6 @@ fn first_pairing(leftover: Option<&str>) {
         // Custody in every build: the CLI waits for the first rotation.
         assert_eq!(op.custody_gen, Some(generation), "{:?}", op.printed);
         assert!(op.printed.iter().any(|l| l == "Paired with Astation."));
-        assert!(
-            !peer.seen.iter().any(|m| m["type"] == "pairing"),
-            "no bootstrap on a local link"
-        );
 
         let src = crate::profile::Sources::in_dir(&rt.profile);
         let binding = crate::pairing::load(&src).unwrap().binding.unwrap();
@@ -1906,10 +1961,9 @@ fn first_pairing(leftover: Option<&str>) {
             "the pairing saved the granted session"
         );
         assert!(verified_as(&rt.keys(), "acct-new"));
-        // The pairing pinned a device list: the host is paired now, so the
-        // local link is dropped once the operation ended (relay only, the
-        // owner's decision of 2026-12-20).
-        assert!(peer.drain(WAIT).await, "the local link is dropped");
+        // The pairing pinned a device list: its link proved no route, so
+        // it is dropped, once the operation ended, for one that does (§R9.7b).
+        assert!(peer.drain(WAIT).await, "the pairing's link is dropped");
         rt.shutdown().await;
     });
 }
@@ -1918,60 +1972,16 @@ fn first_pairing(leftover: Option<&str>) {
 /// ceremony in the tests that widen that window: several broker passes.
 const INSTALL_SETTLE: Duration = Duration::from_millis(400);
 
-/// A profile with no pairing whose local Astation is the fake `Peer` (the
-/// relay unreachable); its key paths.
-async fn unpaired_local_profile() -> (Rc<tempfile::TempDir>, Peer, CredPaths) {
+/// A profile with no pairing whose Station is the fake [`Peer::station`];
+/// its key paths.
+async fn unpaired_profile() -> (Rc<tempfile::TempDir>, Peer, CredPaths) {
     let dir = Rc::new(short_dir());
     let profile = dir.path().join("profile");
     std::fs::create_dir_all(&profile).unwrap();
-    let (url, peer) = Peer::listen().await;
-    std::fs::write(
-        profile.join("config.toml"),
-        format!(
-            "astation_ws = \"{url}\"\nastation_relay_url = \"http://127.0.0.1:1\"\natem_id = \"{ATEM_ID}\"\n"
-        ),
-    )
-    .unwrap();
+    let (url, peer) = Peer::station().await;
+    station_at(&profile, &url);
     let keys = CredPaths::in_dir(&profile);
     (dir, peer, keys)
-}
-
-/// `atem pair` on a host that counts as paired from the start
-/// (`App::paired_host`), so a broker pass drops a local link no
-/// operation runs on. The pairing's link is the operation's from its
-/// install (`OpCall::Install` hands it the link in the same step), so
-/// passes between the install and the ceremony (widened here) keep it, and
-/// the ceremony ends; the link is dropped only once the operation ended.
-/// Before, a pass between the install and the operation's `Link` dropped
-/// it and the verification never began (#292's CI failure).
-#[test]
-fn a_first_pairing_keeps_its_local_link_on_a_paired_host() {
-    local(async {
-        let (dir, mut peer, keys) = unpaired_local_profile().await;
-        let rt = Runtime::start_full(
-            dir,
-            None,
-            Arc::new(test_agent(&keys)),
-            |app| app.paired_host = true,
-            |env| env.with_install_settle(INSTALL_SETTLE),
-        )
-        .await;
-        let mut op = Op::start(rt.client().await, OpKind::Pair).await;
-        grant_a_local_pairing(&mut peer, &mut op).await;
-        let verifier = Verifier::keys(&mut peer, "acct-new").await;
-        let generation = trust_gen(&rt.profile);
-        let certificate = verifier.certificate(&mut peer, generation).await;
-        let (question, _) = op.ask().await;
-        op.answer(question, AnswerValue::Yes).await;
-        op.printed("Waiting for your Astation device").await;
-        peer.send(&certificate);
-        op.done().await.unwrap();
-        assert_eq!(op.custody_gen, Some(generation), "{:?}", op.printed);
-        assert!(verified_as(&rt.keys(), "acct-new"));
-        // Relay only from here on.
-        assert!(peer.drain(WAIT).await, "the local link is dropped");
-        rt.shutdown().await;
-    });
 }
 
 /// Whether `agent` holds the account key `kid` (its `KeyStatus`).
@@ -1992,11 +2002,11 @@ fn holds(agent: &dyn CredAgentApi, kid: &str) -> bool {
 #[test]
 fn a_pairing_installs_the_grant_its_certificate_carries() {
     local(async {
-        let (dir, mut peer, keys) = unpaired_local_profile().await;
+        let (dir, mut peer, keys) = unpaired_profile().await;
         let agent: Arc<dyn CredAgentApi> = Arc::new(test_agent(&keys));
         let rt = Runtime::start(dir, None, agent.clone()).await;
         let mut op = Op::start(rt.client().await, OpKind::Pair).await;
-        grant_a_local_pairing(&mut peer, &mut op).await;
+        grant_a_pairing(&mut peer, &mut op).await;
         let mut verifier = Verifier::keys(&mut peer, "acct-new").await;
         verifier.encryption_on = true;
         verifier.grant = Some([9u8; 32]);
@@ -2029,11 +2039,11 @@ fn a_pairing_installs_the_grant_its_certificate_carries() {
 #[test]
 fn a_pairing_without_the_key_says_the_host_asks_the_managers() {
     local(async {
-        let (dir, mut peer, keys) = unpaired_local_profile().await;
+        let (dir, mut peer, keys) = unpaired_profile().await;
         let agent: Arc<dyn CredAgentApi> = Arc::new(test_agent(&keys));
         let rt = Runtime::start(dir, None, agent.clone()).await;
         let mut op = Op::start(rt.client().await, OpKind::Pair).await;
-        grant_a_local_pairing(&mut peer, &mut op).await;
+        grant_a_pairing(&mut peer, &mut op).await;
         let mut verifier = Verifier::keys(&mut peer, "acct-new").await;
         verifier.encryption_on = true;
         let generation = trust_gen(&rt.profile);
@@ -2081,18 +2091,12 @@ fn atem_pair_draws_fresh_keys_and_escrows_nothing() {
         std::fs::create_dir_all(&profile).unwrap();
         let (keys, _, old) = sealed_device(&profile, "0a1b2c3d");
         let old_sealed = std::fs::read(&keys.device_keys_sealed).unwrap();
-        let (url, mut peer) = Peer::listen().await;
-        std::fs::write(
-            profile.join("config.toml"),
-            format!(
-                "astation_ws = \"{url}\"\nastation_relay_url = \"http://127.0.0.1:1\"\natem_id = \"{ATEM_ID}\"\n"
-            ),
-        )
-        .unwrap();
+        let (url, mut peer) = Peer::station().await;
+        station_at(&profile, &url);
         let agent: Arc<dyn CredAgentApi> = Arc::new(test_agent(&keys));
         assert!(!agent.status().unwrap().unlocked, "the old keys, locked");
         // A broker pass between the install and the ceremony (#292's CI
-        // failure on a slow runner): the stale list makes the host paired.
+        // failure on a slow runner): the link stays the operation's.
         let rt = Runtime::start_full(
             dir,
             None,
@@ -2102,7 +2106,7 @@ fn atem_pair_draws_fresh_keys_and_escrows_nothing() {
         )
         .await;
         let mut op = Op::start(rt.client().await, OpKind::Pair).await;
-        grant_a_local_pairing(&mut peer, &mut op).await;
+        grant_a_pairing(&mut peer, &mut op).await;
         let verifier = Verifier::keys(&mut peer, "acct-new").await;
         let generation = trust_gen(&rt.profile);
         let reveal = peer.next("verifyReveal").await;
@@ -2162,8 +2166,8 @@ fn atem_pair_draws_fresh_keys_and_escrows_nothing() {
 /// A profile whose earlier pairing with `ASTATION` left its keys: sealed,
 /// pinned by `ASTATION` in cred/state.json (`atem unpair` keeps it), a plain
 /// file of them too, and the agent unlocked with them (it sealed the plain
-/// file at its start); no pairing record and no device list. The local
-/// Astation the peer. The old keys.
+/// file at its start); no pairing record and no device list. Its
+/// Station the peer's. The old keys.
 async fn custody_re_pair_profile() -> (
     Runtime,
     Peer,
@@ -2183,14 +2187,8 @@ async fn custody_re_pair_profile() -> (
             .membership,
     )
     .unwrap();
-    let (url, peer) = Peer::listen().await;
-    std::fs::write(
-        profile.join("config.toml"),
-        format!(
-            "astation_ws = \"{url}\"\nastation_relay_url = \"http://127.0.0.1:1\"\natem_id = \"{ATEM_ID}\"\n"
-        ),
-    )
-    .unwrap();
+    let (url, peer) = Peer::station().await;
+    station_at(&profile, &url);
     let agent: Arc<dyn CredAgentApi> = Arc::new(test_agent(&keys));
     agent
         .load_unlocked(
@@ -2229,7 +2227,7 @@ fn a_cancelled_re_pair_then_pair_draws_fresh_keys() {
         let (rt, mut peer, agent, keys, old) = custody_re_pair_profile().await;
         let old_sealed = std::fs::read(&keys.device_keys_sealed).unwrap();
         let mut op = Op::start(rt.client().await, OpKind::Pair).await;
-        grant_a_local_pairing(&mut peer, &mut op).await;
+        grant_a_pairing(&mut peer, &mut op).await;
         let _cancelled = Verifier::keys(&mut peer, "acct-new").await;
         let reveal = peer.next("verifyReveal").await;
         assert_ne!(
@@ -2355,7 +2353,7 @@ fn a_crash_after_the_pin_leaves_no_old_key_pinned() {
         let (rt, mut peer, agent, keys, old) = custody_re_pair_profile().await;
         crate::memory::verification::crash_at(&keys, "after_pin");
         let mut op = Op::start(rt.client().await, OpKind::Pair).await;
-        grant_a_local_pairing(&mut peer, &mut op).await;
+        grant_a_pairing(&mut peer, &mut op).await;
         let verifier = Verifier::keys(&mut peer, "acct-new").await;
         let generation = trust_gen(&rt.profile);
         let certificate = verifier.certificate(&mut peer, generation).await;
@@ -2491,18 +2489,12 @@ fn a_stopped_verification_ends_atem_pair_with_one_clear_message() {
         let dir = Rc::new(short_dir());
         let profile = dir.path().join("profile");
         std::fs::create_dir_all(&profile).unwrap();
-        let (url, mut peer) = Peer::listen().await;
-        std::fs::write(
-            profile.join("config.toml"),
-            format!(
-                "astation_ws = \"{url}\"\nastation_relay_url = \"http://127.0.0.1:1\"\natem_id = \"{ATEM_ID}\"\n"
-            ),
-        )
-        .unwrap();
+        let (url, mut peer) = Peer::station().await;
+        station_at(&profile, &url);
         let keys = CredPaths::in_dir(&profile);
         let rt = Runtime::start(dir, None, Arc::new(test_agent(&keys))).await;
         let mut op = Op::start(rt.client().await, OpKind::Pair).await;
-        grant_a_local_pairing(&mut peer, &mut op).await;
+        grant_a_pairing(&mut peer, &mut op).await;
         peer.next("verifyCommit").await;
         // A retired encryption message during the ceremony (K rotation v2):
         // dropped, nothing said about it.
@@ -3483,7 +3475,7 @@ fn a_message_of_an_unknown_type_has_no_effect() {
         let dir = short_dir();
         let profile = dir.path().join("profile");
         paired(&profile);
-        let (mut app, mut peer) = linked_app(&profile, relay()).await;
+        let (mut app, mut peer) = linked_app(&profile).await;
         app.hosted = Some(Default::default());
         let before = crate::status::tests::snapshot(&profile);
         peer.send_json(json!({"type": "credentialSync", "data": {
@@ -3524,68 +3516,24 @@ fn a_message_of_an_unknown_type_has_no_effect() {
     });
 }
 
-/// An App on a link to the fake Astation for the bound profile at `profile`,
-/// reached `via`.
-async fn linked_app(profile: &Path, via: crate::websocket_client::LinkVia) -> (App, Peer) {
+/// An App on a link to the fake Astation for the bound profile at `profile`.
+async fn linked_app(profile: &Path) -> (App, Peer) {
     let (url, peer) = Peer::listen().await;
     let mut app = App::new();
     app.last_session_refresh = Some(Instant::now());
     app.astation_reconnect = false;
-    app.astation_client = link_to(profile, &url, via).await;
+    app.astation_client = link_to(profile, &url).await;
     app.astation_connected = true;
     (app, peer)
 }
 
 /// A client authenticated (pinned) with `ASTATION` over `url`.
-async fn link_to(
-    profile: &Path,
-    url: &str,
-    via: crate::websocket_client::LinkVia,
-) -> AstationClient {
+async fn link_to(profile: &Path, url: &str) -> AstationClient {
     let mut client = AstationClient::new_with_test_state(ATEM_ID, profile);
     client.connect_raw(url).await.unwrap();
     client.pin_astation_for_test(ASTATION);
-    client.set_via_for_test(via);
     client
 }
-
-fn relay() -> crate::websocket_client::LinkVia {
-    crate::websocket_client::LinkVia::Relay {
-        label: "relay".into(),
-    }
-}
-
-fn local_via() -> crate::websocket_client::LinkVia {
-    crate::websocket_client::LinkVia::Local
-}
-
-/// While an Astation operation runs on the local link, a paired host's
-/// drop waits until it ends; then the link is dropped, once, and the next
-/// connect goes through the relay.
-#[test]
-fn relay_only_waits_for_the_operation_on_the_local_link() {
-    local(async {
-        // The runtime's own profile: relay-only decisions read it.
-        let profile = crate::config::AtemConfig::config_dir();
-        paired(&profile);
-        let (mut app, mut peer) = linked_app(&profile, local_via()).await;
-        let _op = op_on_link(&mut app);
-        app.set_paired_host(true);
-        app.set_paired_host(true);
-        app.process_astation_messages().await;
-        assert!(app.astation_connected, "the operation keeps its link");
-        assert!(app.relay_only_drop_pending());
-        assert!(!peer.drain(Duration::from_millis(200)).await);
-        app.close_op_route();
-        pass_until_dropped(&mut app, WAIT).await;
-        assert_eq!(app.status_message.as_deref(), Some(RELAY_ONLY_RECONNECT));
-        assert!(app.astation_reconnect_at.is_some(), "the normal reconnect");
-        assert!(peer.drain(WAIT).await, "the local socket closed");
-    });
-}
-
-/// The status after relay only dropped a local link.
-const RELAY_ONLY_RECONNECT: &str = "Astation allows only the relay; reconnecting through it";
 
 /// Runs passes until the Astation link is dropped, within `limit`.
 async fn pass_until_dropped(app: &mut App, limit: Duration) {
@@ -3595,7 +3543,6 @@ async fn pass_until_dropped(app: &mut App, limit: Duration) {
         pass(app).await;
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(app.relay_only_drop.is_none());
 }
 
 /// One pass. No time bound on the pass itself: it reads the profile's
@@ -3606,74 +3553,6 @@ async fn pass(app: &mut App) {
     tokio::time::timeout(WAIT, app.process_astation_messages())
         .await
         .expect("the pass never waits");
-}
-
-/// Astation re-checks `app`'s link (`auth_required` on the open socket)
-/// and holds its answer: the re-authentication window, in which the link's
-/// r9 channels are served (session-v1 R9.7a item 6).
-async fn re_check(app: &mut App, peer: &Peer) {
-    peer.send_json(
-        json!({"type": "statusUpdate", "data": {"status": "auth_required",
-        "data": {"astation_id": ASTATION, "challenge": "c".repeat(64),
-                 "transport": "relay", "protocol": "2"}}}),
-    );
-    tokio::time::timeout(WAIT, async {
-        while app.astation_reauth.is_none() {
-            pass(app).await;
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the window began");
-    assert!(!app.astation_connected && app.r9_channels_up());
-}
-
-/// Relay only in the re-authentication window: a paired host's drop of its
-/// local link, scheduled before Astation re-checks it or in the window,
-/// holds through the window while an operation runs on the link, so no new
-/// channel is admitted on it (`relay_only_drop_pending`, which the
-/// bridge's `set_refuse_opens` reads); once the operation ends the link is
-/// dropped in the window, never at the window's 15 s, and the window ends
-/// with the link.
-#[test]
-fn relay_only_holds_and_drops_across_a_re_check() {
-    for during in [false, true] {
-        local(async move {
-            let profile = crate::config::AtemConfig::config_dir();
-            paired(&profile);
-            let (mut app, mut peer) = linked_app(&profile, local_via()).await;
-            if during {
-                re_check(&mut app, &peer).await;
-            }
-            let _op = op_on_link(&mut app);
-            app.set_paired_host(true);
-            if !during {
-                re_check(&mut app, &peer).await;
-            }
-            for _ in 0..10 {
-                pass(&mut app).await;
-                assert!(
-                    app.relay_only_drop_pending(),
-                    "no channel opens: during {during}"
-                );
-                assert!(app.astation_reauth.is_some(), "during {during}");
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            app.close_op_route();
-            tokio::time::timeout(WAIT, async {
-                while app.relay_only_drop.is_some() {
-                    pass(&mut app).await;
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .expect("dropped");
-            assert_eq!(app.status_message.as_deref(), Some(RELAY_ONLY_RECONNECT));
-            assert!(!app.astation_connected && app.astation_reauth.is_none());
-            assert!(!app.r9_channels_up());
-            assert!(peer.drain(WAIT).await, "the local socket closed");
-        });
-    }
 }
 
 /// An operation running on `app`'s current link.
@@ -3698,38 +3577,22 @@ fn any_certificate() -> AstationMessage {
     }
 }
 
-/// The profile's config.toml names no reachable Astation (local or relay),
-/// so a reconnect the App starts goes nowhere.
-fn nothing_reachable(profile: &Path) {
-    std::fs::write(
-        profile.join("config.toml"),
-        format!(
-            "astation_ws = \"ws://127.0.0.1:1/ws\"\nastation_relay_url = \"http://127.0.0.1:1\"\natem_id = \"{ATEM_ID}\"\n"
-        ),
-    )
-    .unwrap();
-}
-
-/// A verification's certificate went to its operation over a relay link:
-/// when that link drops (the Station's 1013 close), its reconnect waits
-/// until the operation ended and, when it ended ok, until the host's next
-/// pass (which reads the list it pinned); a failed operation releases it
-/// at once, and so does the hold's bound when the operation doesn't end. A
-/// local link, or a drop with no certificate routed (nothing finishing, or
-/// an operation that waits for a link), reconnects at once as before.
+/// A verification's certificate went to its operation: when the link drops
+/// (the Station's 1013 close), its reconnect waits until the operation
+/// ended and, when it ended ok, until the host's next pass (which reads the
+/// list it pinned); a failed operation releases it at once, and so does the
+/// hold's bound when the operation doesn't end. A drop with no certificate
+/// routed (nothing finishing, or an operation that waits for a link)
+/// reconnects at once.
 #[test]
-fn a_verifications_relay_reconnect_waits_for_the_operation() {
-    for case in ["ok", "failed", "never ends", "local", "no certificate"] {
+fn a_verifications_reconnect_waits_for_the_operation() {
+    for case in ["ok", "failed", "never ends", "no certificate"] {
         local(async {
             let profile = crate::config::AtemConfig::config_dir();
             paired(&profile);
-            nothing_reachable(&profile);
-            let via = if case == "local" {
-                local_via()
-            } else {
-                relay()
-            };
-            let (mut app, peer) = linked_app(&profile, via).await;
+            // Nothing reachable: a reconnect the App starts goes nowhere.
+            station_at(&profile, "http://127.0.0.1:1");
+            let (mut app, peer) = linked_app(&profile).await;
             app.astation_reconnect = true;
             let mut op = op_on_link(&mut app);
             if case != "no certificate" {
@@ -3745,7 +3608,7 @@ fn a_verifications_relay_reconnect_waits_for_the_operation() {
             }
             app.close_op_route();
             app.check_astation_reconnect();
-            let held = matches!(case, "ok" | "failed" | "never ends");
+            let held = case != "no certificate";
             assert_eq!(app.astation_connect_rx.is_none(), held, "{case}");
             if !held {
                 return;
@@ -3770,8 +3633,8 @@ fn a_verifications_relay_reconnect_waits_for_the_operation() {
     }
 }
 
-/// The Station's 1013 close right after a verification's certificate on a
-/// relay link (it asks the host to prove its route under the new device
+/// The Station's 1013 close right after a verification's certificate
+/// (it asks the host to prove its route under the new device
 /// list) reconnects at once, even when the link was up less than 10 s; any
 /// other short-lived link still backs off 30 s: a 1013 with no certificate,
 /// a plain close after one.
@@ -3781,7 +3644,7 @@ fn a_reproof_close_skips_the_short_link_backoff() {
         local(async {
             let profile = crate::config::AtemConfig::config_dir();
             paired(&profile);
-            let (mut app, peer) = linked_app(&profile, relay()).await;
+            let (mut app, peer) = linked_app(&profile).await;
             app.astation_connected_at = Some(Instant::now());
             let _op = op_on_link(&mut app);
             if case != "1013 alone" {
@@ -3803,157 +3666,15 @@ fn a_reproof_close_skips_the_short_link_backoff() {
     }
 }
 
-/// A result never written (the writer holds it), or never even handed to
-/// the writer (its channel's queue is behind): the drop still happens, 5 s
-/// A paired host's drop is checked again at the close (a host no longer
-/// paired by then, an unpair meanwhile, keeps its link) and forgotten when
-/// its link is replaced.
-#[test]
-fn relay_only_drop_is_checked_at_the_close_and_fenced_by_a_new_link() {
-    local(async {
-        // The runtime's own profile: relay-only decisions read it.
-        let profile = crate::config::AtemConfig::config_dir();
-        paired(&profile);
-        // No longer paired by the close: the close is skipped.
-        let (mut app, mut peer) = linked_app(&profile, local_via()).await;
-        let _op = op_on_link(&mut app);
-        app.set_paired_host(true);
-        assert!(app.relay_only_drop.is_some());
-        app.paired_host = false;
-        app.close_op_route();
-        for _ in 0..20 {
-            app.process_astation_messages().await;
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(app.astation_connected, "checked again at the close");
-        assert!(app.relay_only_drop.is_none());
-        assert!(!peer.drain(Duration::from_millis(100)).await);
-        // Fenced: the link is replaced before the operation ends.
-        let (mut app, _old) = linked_app(&profile, local_via()).await;
-        let _op = op_on_link(&mut app);
-        app.set_paired_host(true);
-        assert!(app.relay_only_drop.is_some());
-        let (url, mut new) = Peer::listen().await;
-        app.astation_client = link_to(&profile, &url, local_via()).await;
-        app.astation_link_gen += 1;
-        app.close_op_route();
-        app.process_astation_messages().await;
-        assert!(app.relay_only_drop.is_none(), "forgotten with its link");
-        assert!(
-            app.astation_connected,
-            "the old drop never closes the new link"
-        );
-        assert!(!new.drain(Duration::from_millis(200)).await);
-    });
-}
-
-/// A link the connect loop hands over (`poll_astation_connect`) like a
-/// runtime's, authenticated with `ASTATION` over `url`, reached locally.
-/// Its profile is then forgotten: `profile()` fails, as a runtime client's
-/// does when config.toml doesn't load; relay-only decisions never need it.
-async fn land_local_link(app: &mut App, url: &str) {
-    let config = crate::config::AtemConfig::config_dir();
-    let mut client = link_to(&config, url, local_via()).await;
-    client.forget_profile_for_test();
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    tx.send(Ok((client, Some("local".to_string()))))
-        .ok()
-        .unwrap();
-    app.astation_connect_rx = Some(rx);
-}
-
-/// A local link landing once the host is paired (it became paired after
-/// the connect loop read it), or once its pairing record can't be read, is
-/// dropped by the next pass.
-#[test]
-fn a_local_link_landing_under_relay_only_is_dropped() {
-    for damaged in [false, true] {
-        local(async move {
-            let config = crate::config::AtemConfig::config_dir();
-            paired(&config);
-            let (url, mut peer) = Peer::listen().await;
-            let mut app = App::new();
-            app.last_session_refresh = Some(Instant::now());
-            app.astation_reconnect = false;
-            land_local_link(&mut app, &url).await;
-            if damaged {
-                let paths = crate::paths::ProfilePaths::in_dir(&config).pairing;
-                std::fs::write(&paths.record, b"not a sealed record").unwrap();
-            } else {
-                app.paired_host = true;
-            }
-            app.poll_astation_connect();
-            assert!(app.astation_connected);
-            assert!(app.relay_only_drop_pending());
-            pass_until_dropped(&mut app, WAIT).await;
-            assert_eq!(app.status_message.as_deref(), Some(RELAY_ONLY_RECONNECT));
-            assert!(peer.drain(WAIT).await, "the local socket closed");
-        });
-    }
-}
-
-/// A config.toml that doesn't parse is not a damaged pairing record: a
-/// local link landing under a readable record on a host that isn't paired
-/// stays (no drop, so no reconnect loop).
-#[test]
-fn a_broken_config_toml_never_drops_a_local_link() {
-    local(async {
-        let config = crate::config::AtemConfig::config_dir();
-        paired(&config);
-        let (url, mut peer) = Peer::listen().await;
-        let mut app = App::new();
-        app.last_session_refresh = Some(Instant::now());
-        app.astation_reconnect = false;
-        land_local_link(&mut app, &url).await;
-        std::fs::write(config.join("config.toml"), "astation_ws = [not toml").unwrap();
-        assert!(
-            crate::profile::Sources::current().is_err(),
-            "the profile can't load"
-        );
-        app.poll_astation_connect();
-        assert!(app.astation_connected);
-        assert!(!app.relay_only_drop_pending());
-        for _ in 0..10 {
-            app.process_astation_messages().await;
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(app.astation_connected, "kept");
-        assert!(app.astation_reconnect_at.is_none(), "no reconnect");
-        assert!(!peer.drain(Duration::from_millis(200)).await);
-    });
-}
-
-/// No Astation operation is handed a local link relay only is about to
-/// drop: it waits for the next link.
-#[test]
-fn no_operation_gets_a_link_relay_only_is_dropping() {
-    local(async {
-        // The runtime's own profile: relay-only decisions read it.
-        let profile = crate::config::AtemConfig::config_dir();
-        paired(&profile);
-        let (mut app, _peer) = linked_app(&profile, local_via()).await;
-        app.set_paired_host(true);
-        assert!(app.relay_only_drop_pending());
-        assert!(app.open_op_route().is_none());
-        assert!(app.op_route.is_none());
-        // A relay link (the next one) is handed out.
-        let (mut app, _peer) = linked_app(&profile, relay()).await;
-        app.set_paired_host(true);
-        assert!(!app.relay_only_drop_pending());
-        assert!(app.open_op_route().is_some());
-    });
-}
-
 /// The plaintext policy of earlier builds went with the host policy
-/// (session-v1 §R9.8a, removed; no compatibility): an unknown message the
-/// reader drops, unanswered, with no effect; the local link stays.
+/// (no compatibility): an unknown message the reader drops, unanswered,
+/// with no effect; the link stays.
 #[test]
 fn the_plaintext_transport_policy_has_no_effect() {
     local(async {
-        // The runtime's own profile: relay-only decisions read it.
         let profile = crate::config::AtemConfig::config_dir();
         paired(&profile);
-        let (mut app, mut peer) = linked_app(&profile, local_via()).await;
+        let (mut app, mut peer) = linked_app(&profile).await;
         peer.to_atem
             .send(r#"{"type":"transportPolicy","data":{"relay_only":true}}"#.into())
             .unwrap();
@@ -3972,7 +3693,7 @@ fn the_plaintext_transport_policy_has_no_effect() {
             !pairing.dir().join("host_policy.json").exists(),
             "nothing stored"
         );
-        assert!(app.astation_connected && app.relay_only_drop.is_none());
+        assert!(app.astation_connected);
     });
 }
 
@@ -3997,7 +3718,7 @@ fn the_storage_key_messages_have_no_effect() {
             files.sort();
             files
         };
-        let (mut app, mut peer) = linked_app(&profile, local_via()).await;
+        let (mut app, mut peer) = linked_app(&profile).await;
         let before = files(&keys.dir);
         let signed = json!({"statement": "AA==", "signature": "AA=="});
         let messages = [
@@ -4025,134 +3746,37 @@ fn the_storage_key_messages_have_no_effect() {
     });
 }
 
-/// The owner's decision of 2026-12-20 (Astation dropped its local Station
-/// proxy, #234 7879564098): a paired host (`paired_host`: a device list
-/// pinned, device-list files that don't open) connects only through the relay:
-/// the connect loop never tries the local `astation_ws`, even with a local
-/// Astation answering, also in a new App (a restarted runtime); with the relay
-/// unreachable it fails without trying local and retries in 30 s (no spin). A
-/// host that isn't paired so tries local first, as for its first pairing.
+/// The connect loop joins the paired Astation's room, so it needs the
+/// pairing record. With none there is nothing to connect to: no attempt and
+/// no retry. An unreadable one is not "no pairing": no attempt either, the
+/// reason (to a waiting operation and in the status) and a retry in 30 s; a
+/// new App (a restarted runtime) does the same. With a readable record it
+/// tries the relay (the listener does see attempts), and retries in 30 s
+/// when that fails.
 #[test]
-fn a_paired_host_never_connects_locally() {
-    for paired_host in [true, false] {
-        local(async move {
-            let config = crate::config::AtemConfig::config_dir();
-            paired(&config);
-            let local = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            std::fs::write(
-                config.join("config.toml"),
-                format!(
-                    "astation_ws = \"ws://{}/ws\"\nastation_relay_url = \"http://127.0.0.1:1\"\natem_id = \"{ATEM_ID}\"\n",
-                    local.local_addr().unwrap()
-                ),
-            )
-            .unwrap();
-            let mut app = App::new();
-            app.paired_host = paired_host;
-            app.spawn_astation_connect();
-            // Long enough for a slow runner's local attempt; a paired host's
-            // never comes, so its wait is short.
-            let wait = if paired_host {
-                Duration::from_secs(1)
-            } else {
-                WAIT
-            };
-            let tried = tokio::time::timeout(wait, local.accept()).await.is_ok();
-            assert_eq!(tried, !paired_host, "paired {paired_host}");
-            if paired_host {
-                let started = Instant::now();
-                while app.astation_connect_rx.is_some() {
-                    assert!(started.elapsed() < WAIT);
-                    app.poll_astation_connect();
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-                assert!(!app.astation_connected);
-                let retry = app.astation_reconnect_at.expect("a retry");
-                assert!(retry >= Instant::now() + Duration::from_secs(25), "no spin");
-            }
-        });
-    }
-}
-
-/// The same rule on a live link: a local link up when the host becomes
-/// paired (the verification of `atem pair` pinned its list) is dropped once
-/// no Astation operation runs on it, and the next connect goes through the
-/// relay; an unpaired host's local link stays.
-#[test]
-fn a_live_local_link_is_dropped_once_the_host_is_paired() {
-    local(async {
-        let profile = crate::config::AtemConfig::config_dir();
-        paired(&profile);
-        let (mut app, _peer) = linked_app(&profile, local_via()).await;
-        app.set_paired_host(false);
-        app.check_relay_only_drop();
-        assert!(app.astation_connected, "unpaired: kept");
-        app.set_paired_host(true);
-        app.check_relay_only_drop();
-        // Dropped by the check (no operation runs on it).
-        let started = Instant::now();
-        while app.astation_connected {
-            assert!(started.elapsed() < WAIT, "never dropped");
-            app.check_relay_only_drop();
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert_eq!(
-            app.status_message.as_deref(),
-            Some("Astation allows only the relay; reconnecting through it")
-        );
-        // A relay link is never dropped for it.
-        let (mut app, _peer) = linked_app(&profile, relay()).await;
-        app.set_paired_host(true);
-        app.check_relay_only_drop();
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        app.check_relay_only_drop();
-        assert!(app.astation_connected, "a relay link stays");
-    });
-}
-
-/// An unreadable pairing record is not "no pairing": the connect loop
-/// tries neither the local `astation_ws` nor the relay (no Astation id),
-/// says why (to a waiting operation and in the status) and retries in 30 s;
-/// a new App (a restarted runtime) does the same. A missing record tries
-/// local (first pairing); a readable record on a paired host (relay only)
-/// tries only the relay (the listeners do see attempts).
-#[test]
-fn the_connect_loop_never_tries_local_with_an_unreadable_record() {
-    for case in ["damaged", "missing", "paired_host"] {
+fn the_connect_loop_tries_nothing_without_a_readable_record() {
+    for case in ["damaged", "missing", "readable"] {
         local(async {
             let config = crate::config::AtemConfig::config_dir();
             std::fs::create_dir_all(&config).unwrap();
             let paths = crate::paths::ProfilePaths::in_dir(&config).pairing;
-            match case {
-                "damaged" => {
-                    paired(&config);
-                    std::fs::write(&paths.record, b"not a sealed record").unwrap();
-                }
-                "paired_host" => paired(&config),
-                _ => {}
+            if case != "missing" {
+                paired(&config);
             }
-            let local = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            if case == "damaged" {
+                std::fs::write(&paths.record, b"not a sealed record").unwrap();
+            }
             let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            std::fs::write(
-                config.join("config.toml"),
-                format!(
-                    "astation_ws = \"ws://{}/ws\"\nastation_relay_url = \"http://{}\"\natem_id = \"{ATEM_ID}\"\n",
-                    local.local_addr().unwrap(),
-                    relay.local_addr().unwrap()
-                ),
-            )
-            .unwrap();
+            station_at(&config, &format!("http://{}", relay.local_addr().unwrap()));
             for _restart in 0..2 {
                 let mut app = App::new();
-                app.paired_host = case == "paired_host";
                 app.spawn_astation_connect();
-                let tried_local = accepted(&local).await;
-                assert_eq!(tried_local, case == "missing", "{case}: local");
-                if case != "damaged" {
-                    if case == "paired_host" {
-                        assert!(accepted(&relay).await, "{case}: the relay is tried");
-                    }
-                    break;
+                assert_eq!(app.astation_connect_rx.is_some(), case != "missing");
+                assert_eq!(accepted(&relay).await, case == "readable", "{case}");
+                if case == "missing" {
+                    assert!(app.astation_reconnect_at.is_none(), "no retry");
+                    assert_eq!(app.status_message, None);
+                    continue;
                 }
                 let started = Instant::now();
                 while app.astation_connect_rx.is_some() {
@@ -4160,10 +3784,13 @@ fn the_connect_loop_never_tries_local_with_an_unreadable_record() {
                     app.poll_astation_connect();
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
-                assert!(!accepted(&relay).await, "no relay attempt either");
                 assert!(!app.astation_connected);
                 let retry = app.astation_reconnect_at.expect("a retry");
                 assert!(retry >= Instant::now() + Duration::from_secs(25), "no spin");
+                if case == "readable" {
+                    assert_eq!(app.astation_connect_error, None);
+                    continue;
+                }
                 let error = app
                     .astation_connect_error
                     .clone()
@@ -5085,6 +4712,15 @@ async fn verified_without_a_list(dir: &Rc<tempfile::TempDir>) -> (Arc<dyn CredAg
     (agent, verifier)
 }
 
+/// The device list was pinned over `peer`'s link, which proved no route: it
+/// reconnects once to prove one (session-v1 §R9.7b), and Astation
+/// authenticates the new link, `next`'s, with the saved session.
+async fn reconnected(peer: &mut Peer, next: &mut Peer) {
+    assert!(peer.drain(WAIT).await, "the link reconnects");
+    assert!(next.challenged().await["proof"].is_string());
+    next.send_status("authenticated", &[]);
+}
+
 /// A paired profile's offline decision for the profile at `profile`.
 fn pair_start_of(profile: &Path) -> crate::status::PairStart {
     crate::status::pair_start(&crate::profile::Sources::in_dir(profile)).unwrap()
@@ -5096,7 +4732,7 @@ fn pair_start_of(profile: &Path) -> crate::status::PairStart {
 /// carries. Like every verification it draws fresh device keys, with no note
 /// or question first. The same Astation's pin is updated (a new safety code)
 /// over the fresh keys, the pairing and its session stay, and the Mac is
-/// admitted through an r9 channel on the same link once the list is pinned.
+/// admitted through an r9 channel on the link that proves the route.
 #[test]
 fn a_verified_host_without_a_device_list_verifies_again_and_pins_one() {
     local(async {
@@ -5114,7 +4750,7 @@ fn a_verified_host_without_a_device_list_verifies_again_and_pins_one() {
             }
         );
         let (url, mut peer) = Peer::listen().await;
-        let rt = Runtime::start(dir.clone(), Some(&url), agent).await;
+        let (rt, mut next) = Runtime::start_reconnecting(dir.clone(), &url, agent).await;
         let mut frontend = rt.client().await;
         let agent_session = rt.attached_session(&mut frontend).await;
 
@@ -5168,12 +4804,11 @@ fn a_verified_host_without_a_device_list_verifies_again_and_pins_one() {
             !notes.iter().any(|n| n.contains("to pin a device list")),
             "{notes:?}"
         );
-        // Pinned: the link stays, and the Mac is admitted through a channel
-        // on it and sees the session in the host's new trust generation.
-        assert!(
-            !peer.drain(Duration::from_millis(300)).await,
-            "the link stays"
-        );
+        // Pinned: the Mac is admitted through a channel on the link that
+        // proves the route, and sees the session in the host's new trust
+        // generation.
+        reconnected(&mut peer, &mut next).await;
+        let mut peer = next;
         let log = verifier.log.into_inner();
         let mut viewer = Viewer::open(&mut peer, &log, ATEM_ID, "mac-1").await;
         assert_eq!(viewer.attached.welcome().host_trust_gen, start + 1);

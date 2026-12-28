@@ -77,7 +77,7 @@
     <div class="rules">
       <div class="rule"><b>Pair</b>once per Atem, with any one trusted Astation (today's safety-code ceremony).</div>
       <div class="rule"><b>Add a device</b>once per device: an already-trusted device approves it with Touch ID / password.</div>
-      <div class="rule"><b>Connect</b>any listed device reaches every Atem of the account, over relay or direct :8080.</div>
+      <div class="rule"><b>Connect</b>any listed device reaches every Atem of the account, over the relay.</div>
       <div class="rule"><b>Remove</b>Settings → Devices → Remove. Atem fences it as soon as any device next connects and brings the signed removal.</div>
       <div class="rule"><b>Reset</b>after a stolen device is removed, nothing more is needed. After a compromised manager or a security freeze, re-pair each affected host from a trusted device: <code>atem unpair</code>, then <code>atem pair</code>. The Recovery Kit is Astation account recovery, only when every Astation device is lost.</div>
       <div class="rule no"><b>Not trusted</b>the account login, the relay, presence, or a device's own claims.</div>
@@ -108,7 +108,7 @@ flowchart LR
   LOG --- RELAY
   PHONE <-- "session channel" --> RELAY
   RELAY <-- "session channel" --> A1
-  IPAD <-. "direct :8080 (LAN)" .-> A2
+  IPAD <-- "session channel" --> RELAY
   RELAY <--> A2
   A1 -. "verifies chain back to its pin" .-> LOG
     </pre></div></div>
@@ -148,7 +148,7 @@ sequenceDiagram
   participant P as iPhone Astation
   participant R as Relay
   participant A as Atem
-  P->>A: hello (via relay or direct :8080)
+  P->>A: hello (via the relay)
   A->>P: challenge nonce + Atem's head (seq 2, hash)
   P->>A: entry 3 + signature over (nonce, head, atem id, trust gen, ephemeral keys)
   A->>A: entry 3 chains from head 2, signed by a manager at seq 2?

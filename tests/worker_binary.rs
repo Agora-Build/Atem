@@ -108,7 +108,7 @@ impl Env {
             .env("ATEM_SERVICE", "off")
             .env("XDG_RUNTIME_DIR", &self.run)
             // Never reach a real Astation from a test.
-            .env("ASTATION_WS", "ws://127.0.0.1:1/ws")
+            .env("ASTATION_RELAY_URL", "http://127.0.0.1:1")
             .stdin(Stdio::null())
             .stdout(Stdio::null());
         command

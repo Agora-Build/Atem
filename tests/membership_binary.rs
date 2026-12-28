@@ -279,7 +279,6 @@ impl Box_ {
             .env("HOME", &self.sandbox.home)
             .env("ATEM_SERVICE", "off")
             .env("XDG_RUNTIME_DIR", &self.sandbox.run)
-            .env("ASTATION_WS", "ws://127.0.0.1:1/ws")
             .env("ASTATION_RELAY_URL", "http://127.0.0.1:1")
             .env("ATEM_TEST_MEMBERSHIP_FAULTS", &self.faults);
         if host_clock {
@@ -645,7 +644,6 @@ fn a_pin_read_mid_write_still_moves_the_host_to_its_identity() {
             .env("HOME", &sandbox.home)
             .env("ATEM_SERVICE", "off")
             .env("XDG_RUNTIME_DIR", &sandbox.run)
-            .env("ASTATION_WS", "ws://127.0.0.1:1/ws")
             .env("ASTATION_RELAY_URL", "http://127.0.0.1:1")
             .env("ATEM_TEST_PTY_FAULTS", &faults)
             .env("ATEM_TEST_STATE_DUMP", &dump)

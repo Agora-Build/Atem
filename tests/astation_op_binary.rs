@@ -38,9 +38,10 @@ fn paired(config: &std::path::Path) {
     support::profile::write_pairing(config, ASTATION, 1);
 }
 
-/// A fake local Astation on its own thread: authenticates the runtime's
-/// connection, answers `verifyCommit` with its keys, and reports every
-/// message type atem sends (with the `verifyAbort` reason).
+/// A fake Station with Astation in its room, on its own thread:
+/// authenticates the runtime's connection, answers `verifyCommit` with its
+/// keys, and reports every message type atem sends (with the `verifyAbort`
+/// reason).
 fn fake_astation() -> (String, mpsc::Receiver<(String, Value)>) {
     let (url_tx, url_rx) = mpsc::channel();
     let (seen_tx, seen_rx) = mpsc::channel();
@@ -52,7 +53,7 @@ fn fake_astation() -> (String, mpsc::Receiver<(String, Value)>) {
         runtime.block_on(async move {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             url_tx
-                .send(format!("ws://{}/ws", listener.local_addr().unwrap()))
+                .send(format!("http://{}", listener.local_addr().unwrap()))
                 .unwrap();
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
@@ -63,7 +64,7 @@ fn fake_astation() -> (String, mpsc::Receiver<(String, Value)>) {
                 };
                 let challenge = json!({"type": "statusUpdate", "data": {"status": "auth_required",
                     "data": {"astation_id": ASTATION, "challenge": "b".repeat(64),
-                             "transport": "lan", "protocol": "2"}}});
+                             "transport": "relay", "protocol": "2"}}});
                 let _ = socket.send(Message::Text(challenge.to_string())).await;
                 while let Some(Ok(frame)) = socket.next().await {
                     let Message::Text(text) = frame else { continue };
@@ -115,7 +116,7 @@ fn a_verification_runs_through_the_auto_started_runtime() {
     let sandbox = Sandbox::new();
     paired(&sandbox.config());
     let (url, seen) = fake_astation();
-    let mut cli = sandbox.spawn(&["pair"], &sandbox.home, &[("ASTATION_WS", &url)]);
+    let mut cli = sandbox.spawn(&["pair"], &sandbox.home, &[("ASTATION_RELAY_URL", &url)]);
     // The runtime (started by the CLI) authenticates its link and verifies on it.
     let commit = saw(&seen, "verifyCommit");
     // r9: the binding's generation, public (§R9.2): the verification runs in
@@ -204,7 +205,11 @@ fn a_key_whose_id_cant_be_recorded_is_never_revealed() {
     std::fs::create_dir_all(pairing.host_enc_generated.join("in-the-way")).unwrap();
     let astation = support::astation::FakeAstation::start();
     let mut ceremony = support::astation::Ceremony::new("acct-bin");
-    let mut cli = sandbox.spawn(&["pair"], &sandbox.home, &[("ASTATION_WS", &astation.url)]);
+    let mut cli = sandbox.spawn(
+        &["pair"],
+        &sandbox.home,
+        &[("ASTATION_RELAY_URL", &astation.url)],
+    );
     let (link, commit) = astation_saw(&astation, "verifyCommit");
     astation.send(link, ceremony.verify_keys(&commit["data"]).to_string());
     let (before, _, abort) = astation_until(&astation, "verifyAbort");
@@ -236,7 +241,11 @@ fn a_certificate_for_another_account_than_verify_keys_named_is_refused() {
     let astation = support::astation::FakeAstation::start();
     let mut ceremony = support::astation::Ceremony::new("acct-bin");
     ceremony.keys_account = Some("acct-other".into());
-    let mut cli = sandbox.spawn(&["pair"], &sandbox.home, &[("ASTATION_WS", &astation.url)]);
+    let mut cli = sandbox.spawn(
+        &["pair"],
+        &sandbox.home,
+        &[("ASTATION_RELAY_URL", &astation.url)],
+    );
     let (link, commit) = astation_saw(&astation, "verifyCommit");
     astation.send(link, ceremony.verify_keys(&commit["data"]).to_string());
     let (_, reveal) = astation_saw(&astation, "verifyReveal");
@@ -276,7 +285,11 @@ fn a_verification_keeps_the_encryption_key_it_revealed() {
         support::profile::write_pairing(&config, support::astation::ASTATION, 1);
         let astation = support::astation::FakeAstation::start();
         let mut ceremony = support::astation::Ceremony::new("acct-bin");
-        let mut cli = sandbox.spawn(&["pair"], &sandbox.home, &[("ASTATION_WS", &astation.url)]);
+        let mut cli = sandbox.spawn(
+            &["pair"],
+            &sandbox.home,
+            &[("ASTATION_RELAY_URL", &astation.url)],
+        );
         let (link, commit) = astation_saw(&astation, "verifyCommit");
         astation.send(link, ceremony.verify_keys(&commit["data"]).to_string());
         let (_, reveal) = astation_saw(&astation, "verifyReveal");
@@ -431,7 +444,7 @@ fn a_verification_with_no_device_list_verifies_again_with_fresh_keys() {
     let keys = device_keys(&sandbox.config());
     verified_before_lists(&sandbox.config(), "MN3H-A74N-FJE4", Some(&keys), false);
     let (url, seen) = fake_astation();
-    let mut cli = sandbox.spawn(&["pair"], &sandbox.home, &[("ASTATION_WS", &url)]);
+    let mut cli = sandbox.spawn(&["pair"], &sandbox.home, &[("ASTATION_RELAY_URL", &url)]);
     let commit = saw(&seen, "verifyCommit");
     assert_eq!(commit["host_trust_gen"], 2, "{commit}");
     let reveal = saw(&seen, "verifyReveal");
@@ -480,7 +493,7 @@ fn pair_asks_once_where_agents_may_start_before_it_connects() {
     std::fs::remove_file(&file).unwrap();
     paired(&sandbox.config());
     let (url, seen) = fake_astation();
-    let mut cli = sandbox.spawn(&["pair"], &sandbox.home, &[("ASTATION_WS", &url)]);
+    let mut cli = sandbox.spawn(&["pair"], &sandbox.home, &[("ASTATION_RELAY_URL", &url)]);
     cli.shows(
         "Pairing lets every manager device of your account start agents on this machine, as this \
          user.",
@@ -515,7 +528,7 @@ fn pair_asks_once_where_agents_may_start_before_it_connects() {
     cli.send(b"n\r");
     assert!(!cli.exits(), "a refused code fails the command");
     // Asked once: the next run goes straight to the verification.
-    let mut cli = sandbox.spawn(&["pair"], &sandbox.home, &[("ASTATION_WS", &url)]);
+    let mut cli = sandbox.spawn(&["pair"], &sandbox.home, &[("ASTATION_RELAY_URL", &url)]);
     saw(&seen, "verifyCommit");
     cli.shows("Does the code on your Astation device match? Type y or n:");
     assert!(
@@ -540,7 +553,7 @@ fn a_verification_needs_no_old_key_files() {
     paired(&sandbox.config());
     verified_before_lists(&sandbox.config(), "MN3H-A74N-FJE4", None, false);
     let (url, seen) = fake_astation();
-    let cli = sandbox.spawn(&["pair"], &sandbox.home, &[("ASTATION_WS", &url)]);
+    let cli = sandbox.spawn(&["pair"], &sandbox.home, &[("ASTATION_RELAY_URL", &url)]);
     let commit = saw(&seen, "verifyCommit");
     assert_eq!(commit["host_trust_gen"], 2, "{commit}");
     assert!(!cli.written().contains("no key files on disk"));

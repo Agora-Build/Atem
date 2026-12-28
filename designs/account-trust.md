@@ -63,7 +63,7 @@ the genesis hash (so a relay can't swap in another account's log).
 
 ### 3.3 A device connects to Atem
 
-1. Device ↔ Atem over relay or direct :8080 (same messages).
+1. Device ↔ Atem over the relay.
 2. Atem sends its challenge: a nonce and its head `(seq, hash)`.
 3. Device answers with: its device id, the log entries from Atem's head to its
    own head (none if equal or behind; its whole log if it doesn't contain
@@ -453,9 +453,8 @@ terminal session with an app-server conversation.
    (`atem pair`, with its own biometric confirmation),
    signs device-list entries and makes Station binding proofs. A phone-only
    account can do everything a Mac-managed one can. Atem's protocol has no Mac
-   dependency: pairing and verification also run over the relay. Only the
-   Mac's local `:8080` link is desktop-specific, and a phone reaches hosts
-   through the relay. Building this in the mobile apps is Astation's.
+   dependency: pairing, verification and every channel run over the relay.
+   Building this in the mobile apps is Astation's.
 2. **Freshness (replaced 2026-10-19):** the 6 h heartbeat, head attestations
    and the 24 h window are dropped. The log suffix travels with every
    connection; a conflict signed by a current manager freezes remote access

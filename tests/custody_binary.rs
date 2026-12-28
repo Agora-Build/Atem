@@ -1,23 +1,22 @@
 //! Unlock custody's rotation driver in the real runtime (#234), with the
 //! real cred agent unlocked on a verified host with a pinned device list,
 //! against the fake Station's custody slots (the shared core's reference
-//! store):
-//! the first rotation through the relay link with Astation in the room
-//! and the route proof required (a paired host's only link since the
-//! owner's decision of 2026-12-20), and on a routed relay link; a lost answer, then
-//! `unchanged`; the 24-hour keep-alive on `D`; a Station restored from a
-//! backup; a restored `cred/state.json` (`custody_superseded`, then the
-//! next epoch); a forged copy (the alarm, and no copies after it); a
-//! demotion and a removal (a rotation at once, the previous sealed file
-//! deleted); a Recovery Kit manager becoming a custodian on the host's
-//! clock (the Station's `not_a_custodian`, excused after a fresh fetch);
-//! the runtime killed at each crash point (the agent's live rotation taken
-//! up and finished); a frozen list (no copies). `atem status`'s `Custody:`
-//! line at each step. And `atem pair` itself through the real binary on an
-//! unpaired profile, the fake Astation running the ceremony: fresh device
-//! keys (an earlier pairing's key files retired, its custody alarm
-//! cleared), and the CLI's wait for the first rotation, complete or custody
-//! pending. The host's clocks are the debug host clock, moved by the tests.
+//! store): the first rotation through the relay link with Astation in the
+//! room and the route proof required, and on a routed relay link; a lost
+//! answer, then `unchanged`; the 24-hour keep-alive on `D`; a Station
+//! restored from a backup; a restored `cred/state.json`
+//! (`custody_superseded`, then the next epoch); a forged copy (the alarm,
+//! and no copies after it); a demotion and a removal (a rotation at once,
+//! the previous sealed file deleted); a Recovery Kit manager becoming a
+//! custodian on the host's clock (the Station's `not_a_custodian`, excused
+//! after a fresh fetch); the runtime killed at each crash point (the
+//! agent's live rotation taken up and finished); a frozen list (no copies).
+//! `atem status`'s `Custody:` line at each step. And `atem pair` itself
+//! through the real binary on an unpaired profile, the fake Astation
+//! running the ceremony: fresh device keys (an earlier pairing's key files
+//! retired, its custody alarm cleared), and the CLI's wait for the first
+//! rotation, complete or custody pending. The host's clocks are the debug
+//! host clock, moved by the tests.
 #![cfg(target_os = "linux")]
 mod support;
 
@@ -1002,8 +1001,8 @@ fn atem_pair_stops_another_builds_agent_and_completes() {
 /// ceremony is unchanged: the list is pinned up to the recovery with the
 /// rest held, and `atem pair` ends saying the account is recovering and
 /// when the host is usable (on its own clock), waiting for no custody
-/// rotation. Meanwhile the host proves no route (none of its relay links'
-/// challenges answered) and begins no rotation; `atem status` says it
+/// rotation. Meanwhile the host proves no route (the pairing's link
+/// stays) and begins no rotation; `atem status` says it
 /// waits. 24 hours later on the debug host clock the held entries apply,
 /// the relay link reconnects and proves its route, and the first rotation
 /// (`pairing`) seals the storage key for both custodians at the head (the
@@ -1016,7 +1015,7 @@ fn atem_pair_stops_another_builds_agent_and_completes() {
 fn atem_pair_during_the_accounts_recovery_waits_its_own_24_h_then_proves_and_rotates() {
     let mut rig = Rig::start(Setup::pairing(1));
     let mut ceremony = Ceremony::recovering(ACCOUNT, KIT);
-    let (mut cli, _, seen) = pair(&mut rig, &mut ceremony, &[]);
+    let (mut cli, _, mut seen) = pair(&mut rig, &mut ceremony, &[]);
     cli_wrote(&cli, "This account is recovering");
     assert!(cli.exits(), "the pairing succeeded: {}", cli.written());
     let written = cli.written();
@@ -1031,16 +1030,23 @@ fn atem_pair_during_the_accounts_recovery_waits_its_own_24_h_then_proves_and_rot
         !written.contains("Waiting up to"),
         "no custody wait: {written}"
     );
-    assert!(
-        !seen.iter().any(|kind| kind == "storageKeyRotate"),
-        "{seen:?}"
-    );
     // Pinned up to the recovery, the rest held.
     assert_eq!(rig.head(), 2, "genesis and the kit manager's recovery_add");
     // Waiting: no proof, nothing put; atem status says so.
     rig.serve_for(3_000);
     assert!(rig.station().proofs().is_empty(), "no route proof");
     assert_eq!(rig.puts(), 0);
+    // On the pairing's own link, which stays.
+    for event in rig.astation.events.try_iter() {
+        match event {
+            Event::Authenticated(link) => panic!("reconnected: {link}"),
+            Event::Message(_, value) => seen.push(value["type"].to_string()),
+        }
+    }
+    assert!(
+        !seen.iter().any(|kind| kind.contains("storageKeyRotate")),
+        "{seen:?}"
+    );
     rig.custody_line("waiting for the account's recovery", |l| {
         l.starts_with(
             "waits for the account's recovery (usable after about 24 h more of this host running)",

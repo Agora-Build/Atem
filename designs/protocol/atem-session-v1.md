@@ -3319,7 +3319,7 @@ other field: `open` carries no client address, device identity, roles
 or other metadata; routing hints never grant membership, host identity
 or authorization). `channel` (the handle): 1–64 characters of
 `[A-Za-z0-9_-]`, assigned by the router. `transport` is the router's
-label (`relay` for the relay room; a host reads `direct` too, a local link's);
+label (the relay's is `relay`; a host also reads `direct`);
 Atem logs it and never trusts it. `reason`: 1–32 characters of `[a-z_]`. `frame`
 is the `atem-ch1` frame object itself (not a string). Non-compact JSON is
 accepted; every bound below applies to the bytes as received.
@@ -3382,10 +3382,7 @@ entirely `atem-ch1` (R9.7) and the principal checks (R9.6).
    `atem-ch1` state, attachment, lease, queued and in-flight work, approvals and
    subscriptions. So does the link generation its handles are scoped to, and
    clients see nothing (no `close`, no fence). Meanwhile its envelopes are
-   served as before, demultiplexed first (item 7), and what the host enforces on
-   the link holds there too: a paired host's local link (it is relay only)
-   refuses new `open`s and is closed once no Astation operation runs on it,
-   never waiting for Astation's answer. An authenticated link's channels end
+   served as before, demultiplexed first (item 7). An authenticated link's channels end
    only:
    - when its re-authentication fails (denied, expired, no answer within
      15 s, or a challenge from another `astation_id`): the socket closes,
@@ -3765,7 +3762,6 @@ What the host does:
 |---|---|
 | B-1 on a relay link (its own proof's verdict, once, as above) | the connect fails: no route, no Astation authentication on that socket (an authentication waiting for Astation's reply ends there); the text recorded; the next attempt 30 s after it, the normal connect loop's pace after a suspension, never at once; one runtime.log line per text an hour (`relay: service suspended: <text>; retrying`), at most 4 such lines an hour in all |
 | B-2 on a relay or routed link | the text recorded with its socket; with the control feeds on, every live Station call on that socket retired (the control sync, the device-list fetch, the mailbox's syncs and dones, the puts; the acknowledgments sent on any connection of that socket go again on the next link), the origin's gate closed at once, nothing more asked on that socket and nothing read on it reopening the gate; if the Station hasn't closed the socket within 10 s the host drops it; the next attempt 30 s later, the normal connect loop's pace after a suspension (even when the link had been up for more than 10 s), never at once |
-| B-2 on Astation's local link | none comes: that link is for pairing only. One read there is ignored with a runtime.log line, nothing recorded, and the link carries no Station link |
 | B-3 | as any router close: only that channel's attachment fenced, a runtime.log line naming the reason |
 
 It is a service outage, never a revocation: no fence, revoke, unpair,
@@ -3801,9 +3797,6 @@ the link the suspension came on (never another socket's reason).
 - also once the Station serves the host again: its
   feed gate open.
 
-While Astation's local link is up (pairing only), a relay's text is shown
-as history, `Relay: connected locally (the relay last answered: service
-suspended: <text>)`: a local link says nothing of the relay's service.
 When service returns, the next attempt (within 30 s of the last refusal)
 gets a challenge, proves its route and is routed or authenticated, reads
 `heads`, and the gate opens only after the full sync (the feeds from their
@@ -3877,11 +3870,6 @@ relay that sends no challenge changes nothing.
   proof), so lost verdicts at the Station's pace, or challenges while the device
   list can't serve, spend no lines.
 
-A local (loopback/LAN) link never answers a challenge (one that comes
-there is ignored with one runtime.log line): a paired host connects only
-through the relay (designs/astation-connection.md, "Connection order"), its
-local link for pairing only.
-
 A held, frozen or faulted host answers no challenge, so it proves no
 route and only has carrier (A): reconciling a held host (R9.3, a
 managing device's `hello` in a channel) runs over its relay link once
@@ -3912,9 +3900,7 @@ reopened on the new one). When it fires, the host must still be able to
 answer a challenge; if the list was held, frozen or faulted meanwhile,
 or its key is gone, the reconnect is dropped (logged once). runtime.log:
 `relay link reconnecting to prove its route`. At most one reconnect per pin or reconciliation, and
-no loop: a new link that still gets no challenge stays as it is. A local
-(loopback/LAN) link, which never sees the relay's challenge, never reconnects
-for this.
+no loop: a new link that still gets no challenge stays as it is.
 
 Vectors: `r9-vectors-host-route` (proofs at the head, at an ancestor, on
 a verifier ahead, after a key rotation; refused: extra fields in the
@@ -3984,12 +3970,6 @@ readers of its own.
 - One principal may have several attachments (a phone and its widget);
   each is fenced separately by `attachment_gen`, together by the
   principal's `control_gen`.
-
-### R9.8a Host policy: relay only
-
-A paired host reaches Astation only through its relay identity room (its
-local link is for pairing only; why: #120 7899359367). No feature, op or
-setting changes that.
 
 ### R9.9 Push hints, seen, and the relay's schedule
 

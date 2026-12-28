@@ -531,28 +531,6 @@ impl Runtime {
     /// `profile_at_start`: the broker reads the profile's identity at start
     /// (else it starts unpaired and takes it from the first verified link).
     async fn start_with(dir: Rc<tempfile::TempDir>, socket: &str, profile_at_start: bool) -> Self {
-        Self::start_tweaked(dir, socket, profile_at_start, |_| {}).await
-    }
-
-    /// `start_pinned`, the App's link set up by `tweak` before the broker
-    /// takes it (`set_via_for_test`, say).
-    async fn start_pinned_tweaked(tweak: impl FnOnce(&mut App)) -> Self {
-        let dir = short_dir();
-        profile(&dir.path().join("profile"), true);
-        let paths = crate::paths::ProfilePaths::in_dir(&dir.path().join("profile"));
-        let pinned = test_r9::pin_list(&paths, ACCOUNT, DEVICE, TRUST_GEN);
-        let mut rt = Self::start_tweaked(dir, "rt.sock", true, tweak).await;
-        rt.peer.pinned = Some(pinned);
-        rt
-    }
-
-    /// `start_with`, then `tweak` on the App before the broker takes it.
-    async fn start_tweaked(
-        dir: Rc<tempfile::TempDir>,
-        socket: &str,
-        profile_at_start: bool,
-        tweak: impl FnOnce(&mut App),
-    ) -> Self {
         let root = dir.path();
         let profile_dir = root.join("profile");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -593,7 +571,6 @@ impl Runtime {
         app.astation_link_gen = 1;
         // Never reconnect to a real Astation from a test.
         app.astation_reconnect = false;
-        tweak(&mut app);
         let socket = root.join(socket);
         let _ = std::fs::remove_file(&socket);
         let unix = tokio::net::UnixListener::bind(&socket).unwrap();
@@ -1631,54 +1608,6 @@ fn an_invalid_configured_display_name_is_ignored_and_logged_once() {
     assert_eq!(bridge.display_name_line(&host), None);
 }
 
-/// The link rules' paired host on the broker's pass (the owner's decision of
-/// 2026-12-20): a device list that fails to open pairs the host while a
-/// pairing record exists (fail closed: no local link), and doesn't without one
-/// (the local link is for pairing, whose ceremony replaces the files). With no
-/// profile (config.toml doesn't load), the default profile's files decide the
-/// same way (`App::link_pairing`).
-#[test]
-fn a_device_list_that_fails_to_open_pairs_the_host_only_with_a_record() {
-    for record in [true, false] {
-        let dir = short_dir();
-        let profile = dir.path().join("profile");
-        let _scope = crate::test_profile::use_dir(&profile);
-        let pairing = crate::paths::ProfilePaths::in_dir(&profile).pairing;
-        if record {
-            crate::pairing::tests::write_bound(
-                &profile,
-                "astation-1",
-                1,
-                "binding-1",
-                ("session-1", "token-1"),
-            );
-        } else {
-            std::fs::create_dir_all(pairing.dir()).unwrap();
-        }
-        std::fs::write(&pairing.membership, b"not a device list").unwrap();
-        let sources = crate::profile::Sources::in_dir(&profile);
-        let mut bridge = super::HostBridge::open(
-            &dir.path().join("journal"),
-            Some(&sources),
-            Clock::default(),
-        )
-        .unwrap();
-        assert!(bridge.membership_error.is_some(), "the list doesn't open");
-        let mut app = App::new();
-        bridge.tick(&mut app, &mut std::collections::BTreeMap::new(), false);
-        assert_eq!(app.paired_host, record, "record {record}");
-        // No profile: the default profile's files, read at each pass.
-        let mut bridge =
-            super::HostBridge::open(&dir.path().join("journal-2"), None, Clock::default()).unwrap();
-        let mut app = App::new();
-        bridge.tick(&mut app, &mut std::collections::BTreeMap::new(), false);
-        assert!(!app.paired_host, "nothing to read: record {record}");
-        app.link_pairing = Some(pairing.clone());
-        bridge.tick(&mut app, &mut std::collections::BTreeMap::new(), false);
-        assert_eq!(app.paired_host, record, "no profile, record {record}");
-    }
-}
-
 /// r8 §H: an orderly stop writes the journal's clean close for its runtime
 /// epoch, and the next start (reading the previous epoch before taking the
 /// next) finds it; a run that just ends (a crash) leaves none.
@@ -2067,15 +1996,7 @@ async fn until_link_closed(peer: &mut Peer) {
 #[test]
 fn an_unchanged_re_authentication_keeps_the_links_channels() {
     local(async {
-        // The relay link (a paired host's only link since the owner's
-        // decision of 2026-12-20), as the Mac's re-check comes on.
-        let mut rt = Runtime::start_pinned_tweaked(|app| {
-            app.astation_client
-                .set_via_for_test(crate::websocket_client::LinkVia::Relay {
-                    label: "relay".into(),
-                })
-        })
-        .await;
+        let mut rt = Runtime::start_pinned().await;
         let mut client = rt.client().await;
         let agent = echo_agent(rt.dir.path());
         let session = rt.launch(&mut client, "codex", &agent, None).await;
@@ -2121,11 +2042,6 @@ fn an_unchanged_re_authentication_keeps_the_links_channels() {
         assert_eq!(listed(peer, &sid).await["controller"]["lease_epoch"], epoch);
         let status = runtime_status(&mut client).await;
         assert!(status.reauthenticating && !status.astation, "{status:?}");
-        assert_eq!(
-            status.transport,
-            Some(crate::runtime::protocol::Transport::Relay),
-            "{status:?}"
-        );
         assert!(!status.retrying, "{status:?}");
         // Astation accepts the proof: the same channel goes on.
         let peer = &mut rt.peer;

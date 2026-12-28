@@ -149,57 +149,6 @@ fn the_station_link_carries_custodys_puts() {
     });
 }
 
-/// #296's review, finding 6: a paired host's local link (Astation's
-/// `:8080`, for pairing only since the owner's decision of 2026-12-20)
-/// carries no Station link: a `heads` naming a newer list head read on it
-/// asks nothing. The same link as the relay's asks the fetch.
-#[test]
-fn a_local_link_carries_no_station_link() {
-    use crate::websocket_client::LinkVia;
-    use atem_client::control::Heads;
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let (mut log, _) = pin_phone_log(&mut rig, root);
-        let mut sent = rig.app.astation_client.capture_sent_for_test();
-        rig.app.astation_connected = true;
-        rig.app.astation_link_gen = 7;
-        rig.app.astation_client.socket_id_for_test(41);
-        rig.app.astation_client.set_via_for_test(LinkVia::Local);
-        pass(&mut rig);
-        assert_eq!(rig.bridge.r9_link, Some(7));
-        let station = rig.bridge.station.as_ref().expect("a Station part");
-        assert!(station.link().is_none(), "no Station link");
-        log.add_native("dev-tablet", &["view"]);
-        let heads = Heads {
-            feeds: Vec::new(),
-            membership: log.log.head(),
-        }
-        .to_json()
-        .unwrap()
-        .to_string();
-        from_station(&mut rig, heads.clone());
-        pass(&mut rig);
-        assert!(
-            calls(&mut sent).is_empty(),
-            "nothing asked on the local link"
-        );
-        // The same link, the relay's: its Station link asks the fetch.
-        rig.app
-            .astation_client
-            .set_via_for_test(LinkVia::Relay { label: "r".into() });
-        pass(&mut rig);
-        let link = rig.bridge.station.as_ref().unwrap().link().cloned();
-        assert_eq!(link.map(|l| l.link_gen), Some(7));
-        from_station(&mut rig, heads);
-        pass(&mut rig);
-        let ops: Vec<String> = calls(&mut sent)
-            .iter()
-            .filter_map(|c| c["op"].as_str().map(str::to_string))
-            .collect();
-        assert!(ops.iter().any(|op| op == "membership_fetch"), "{ops:?}");
-    });
-}
-
 /// #296's review, findings 2 and 3: a pin read while it was still being
 /// written (its key first, the list last), its list landing between the
 /// reopen's read of the pin and its open (`BEFORE_OPEN`, where debug

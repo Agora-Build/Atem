@@ -749,9 +749,7 @@ fn a_suspension_resets_every_connection_on_its_socket() {
 /// #296's review, finding 5: a suspension leaves no hold of its own
 /// behind. A `control_ack_refused` on a later connection (another socket)
 /// holds that connection as any refusal does: nothing more goes on it, and
-/// what went on it goes on the next one. (A suspension's hold once lasted
-/// until a local link's resumption, so such a refusal held nothing and its
-/// rows went again on the refused connection.)
+/// what went on it goes on the next one.
 #[test]
 fn a_refusal_after_a_suspension_holds_its_own_connection() {
     let (db, mut book) = fresh();

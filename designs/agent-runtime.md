@@ -116,7 +116,7 @@ atem pair / cred / list  ─┘  (same user)    └─ one authenticated Astatio
   another protocol version may restart a runtime that has no live sessions;
   with live sessions it refuses with "stop your sessions (`atem agent list`)
   or use the atem that started them".
-- The runtime owns the Astation connection (relay or, for pairing, local;
+- The runtime owns the Astation connection (through the relay;
   re-authentication, encryption messages), the session registry (session-v1),
   every session's canonical screen and terminal-v1 sharing, chat-v1, and the tasks
   and messages. It asks the cred agent for everything that needs a key.
@@ -245,7 +245,7 @@ JSON lines, `{"v":1,"op":…,"request_id"?:…}`. Terminal bytes are base64.
 | `astation` | runtime | `connected`, on every change of the Astation link |
 | `reclaim` | client | `session_id`: take control back from a remote lease holder (prefix `g`) |
 | `reload` | client | sent by `atem unpair`: re-read the pairing; a link whose pairing is gone is dropped with its channels |
-| `status` | client / runtime | read-only → `status {status}`: the link (`astation`, `transport` local/relay, `relay` label `<host> as <atem_id>`, `retrying`, `reauthenticating`), `list_pinned` (a device list is pinned and opened), `journal_halted`, `host_error`, `adopting`, `sessions` (each with its worker's `worker_build`); never a secret |
+| `status` | client / runtime | read-only → `status {status}`: the link (`astation`, `relay` label `<host> as <atem_id>`, `retrying`, `reauthenticating`), `list_pinned` (a device list is pinned and opened), `journal_halted`, `host_error`, `adopting`, `sessions` (each with its worker's `worker_build`); never a secret |
 | `caller` | client / runtime | which session the client runs in, by its verified process ancestry (every request judged by that waits while the client's agent is still being launched or adopted) → `caller {place?: {session, repo?, project?}, untold?}`: where its credentials are looked up from and what it saves goes, or `untold`, why its repo and project can't be told yet; nothing in no session |
 | `restart` / `restarting` | client / runtime | the runtime exits after this pass so the client can start its own build, which adopts the workers; refused (`error`, "An Astation operation is running…") while an operation runs |
 | `astation_op` | client | `request_id`, `kind` (`pair`, `cred_unlock`: from an agent session, by the client's verified process ancestry, the unlock is that session's; else the whole host's) |
@@ -297,10 +297,9 @@ reads `ask` answers from `/dev/tty`, and exits with `done`.
   a `deviceVerified` followed by the Station's 1013 close (it asks a
   re-verified host to prove its route under the new device list) is applied
   and the verification succeeds (it has no tail on the link; a host lacking `K`
-  asks the managers with its `key_needed` hint). When that certificate came over
-  the relay, the next connect attempt (its local step too) waits until the
-  operation ended and the next pass read the list it pinned, at most 10 s, and
-  that 1013 close skips the 30 s short-link backoff.
+  asks the managers with its `key_needed` hint). The next connect attempt then
+  waits until the operation ended and the next pass read the list it pinned, at
+  most 10 s, and that 1013 close skips the 30 s short-link backoff.
 - **`atem pair` cases**, by the profile's state when the operation runs
   (`status::pair_start`). A paired and verified profile only gets its status.
   1. Paired, and this pairing isn't verified with its device list pinned: the
@@ -311,7 +310,6 @@ reads `ask` answers from `/dev/tty`, and exits with `done`.
      appear in that Astation's list. Another Astation takes this path after
      `atem unpair`, which closed the old connection with its viewers and
      chats.
-  3. Local Astation (loopback): same as 1/2 over the local connection.
 
 `atem sync`, `memory`, `skill` and `vault` call the Station over HTTP themselves.
 

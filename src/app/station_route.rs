@@ -52,9 +52,10 @@ pub(super) struct Routing {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::websocket_client::{AstationClient, LinkVia};
+    use crate::websocket_client::AstationClient;
     use atem_client::station_route::Offer;
 
+    /// An App on a link to another Station than the one [`offer`] selects.
     async fn connected() -> (App, tempfile::TempDir, crate::test_profile::Scope) {
         let (dir, scope) = crate::test_profile::temp();
         crate::pairing::tests::write_bound(
@@ -79,20 +80,9 @@ mod tests {
             .await
             .unwrap();
         app.astation_client.pin_astation_for_test("native-test");
-        app.astation_client.set_via_for_test(LinkVia::Local);
         app.astation_connected = true;
         app.astation_link_gen = 1;
         app.poll_station_route();
-        (app, dir, scope)
-    }
-
-    /// [`connected`], on a relay link to another Station than the one
-    /// [`offer`] selects.
-    async fn connected_relay() -> (App, tempfile::TempDir, crate::test_profile::Scope) {
-        let (mut app, dir, scope) = connected().await;
-        app.astation_client.set_via_for_test(LinkVia::Relay {
-            label: "test relay".into(),
-        });
         (app, dir, scope)
     }
 
@@ -107,7 +97,7 @@ mod tests {
 
     #[tokio::test]
     async fn station_route_nonce_is_single_use_expiring_and_bound_to_its_link() {
-        let (mut app, dir, _scope) = connected_relay().await;
+        let (mut app, dir, _scope) = connected().await;
         let text = offer(&app);
         let pending = app.station_routing.pending.clone();
         app.station_routing.pending.as_mut().unwrap().1 = Instant::now() - Duration::from_secs(1);
@@ -154,7 +144,7 @@ mod tests {
 
     #[tokio::test]
     async fn station_route_migration_survives_reauthentication_and_waits_for_an_operation() {
-        let (mut app, _dir, _scope) = connected_relay().await;
+        let (mut app, _dir, _scope) = connected().await;
         let operation = app.open_op_route().unwrap();
         app.receive_station_route(&offer(&app));
         app.check_station_switch();
@@ -191,7 +181,7 @@ mod tests {
     /// per reason.
     #[tokio::test]
     async fn an_offer_that_does_not_read_is_ignored_and_logged_hourly() {
-        let (mut app, dir, _scope) = connected_relay().await;
+        let (mut app, dir, _scope) = connected().await;
         let mut old: serde_json::Value = serde_json::from_str(&offer(&app)).unwrap();
         old["data"]["offer"]["relay_only"] = true.into();
         let text = old.to_string();
@@ -211,18 +201,6 @@ mod tests {
         // The offer this build reads still applies.
         app.receive_station_route(&offer(&app));
         assert!(dir.path().join("pairing/station_route.json").exists());
-    }
-
-    /// A local link (pairing's) reaches no Station: a selection is saved
-    /// and acknowledged, and the link stays.
-    #[tokio::test]
-    async fn a_local_link_saves_a_selection_and_stays() {
-        let (mut app, dir, _scope) = connected().await;
-        app.receive_station_route(&offer(&app));
-        assert!(dir.path().join("pairing/station_route.json").exists());
-        assert!(app.station_routing.switch.is_none());
-        app.check_station_switch();
-        assert!(app.astation_connected);
     }
 
     #[tokio::test]
@@ -363,14 +341,10 @@ impl App {
         }
     }
 
-    /// A relay link to another Station than the selected one switches to
-    /// it. A local link never does: it reaches no Station (a paired host's
-    /// local link is dropped by relay only, and its reconnect uses the
-    /// selection).
+    /// A link to another Station than the selected one switches to it.
     fn plan_station_switch(&mut self, relay: &str) {
-        let is_local = self.astation_client.via() == Some(&crate::websocket_client::LinkVia::Local);
         let same_relay = self.astation_client.relay_origin() == Some(relay);
-        self.station_routing.switch = (!same_relay && !is_local).then_some(self.astation_link_gen);
+        self.station_routing.switch = (!same_relay).then_some(self.astation_link_gen);
     }
 
     pub(super) fn check_station_switch(&mut self) {
@@ -386,7 +360,6 @@ impl App {
             .op_route
             .as_ref()
             .is_some_and(|r| r.link_gen == generation && r.is_open())
-            || self.relay_only_drop.is_some()
         {
             return;
         }

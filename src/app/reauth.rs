@@ -199,9 +199,6 @@ impl App {
         }
         self.rebuild_menu();
         self.status_message = Some("Astation reconnected".to_string());
-        // A local link stays local only while the host isn't paired and its
-        // record reads.
-        self.drop_local_link_if_relay_only();
     }
 }
 
@@ -467,36 +464,6 @@ mod tests {
         );
     }
 
-    /// A local link that re-authenticates while the host is paired (relay
-    /// only, the owner's decision of 2026-12-20) is dropped and reconnects;
-    /// one that may stay local (no list pinned yet) stays.
-    #[tokio::test]
-    async fn a_local_link_re_authenticated_while_paired_is_dropped() {
-        for paired in [true, false] {
-            let (mut app, mut peer) = connected_app().await;
-            app.astation_client
-                .set_via_for_test(crate::websocket_client::LinkVia::Local);
-            app.paired_host = paired;
-            peer.send
-                .send(auth_required(ASTATION, &"c".repeat(64)))
-                .unwrap();
-            next_auth(&mut app, &mut peer).await;
-            peer.send
-                .send(status("authenticated", &[("method", "session_proof")]))
-                .unwrap();
-            if paired {
-                until_closed(&mut app, &mut peer).await;
-                assert!(!app.astation_connected);
-                assert!(app.relay_only_drop.is_none());
-                assert!(app.astation_reconnect_at.is_some(), "the normal reconnect");
-            } else {
-                pump(&mut app, &mut peer).await;
-                assert!(app.astation_connected, "local allowed: kept");
-                assert!(app.relay_only_drop.is_none());
-            }
-        }
-    }
-
     async fn assert_fails_closed(app: &mut App, peer: &mut Peer, notice: &str) {
         until_closed(app, peer).await;
         assert!(!app.astation_connected);
@@ -612,7 +579,10 @@ mod tests {
         peer.send
             .send(status("authenticated", &[("method", "session_proof")]))
             .unwrap();
-        app.astation_client.authenticate_for_test().await.unwrap();
+        app.astation_client
+            .authenticate_or_route(ASTATION, REAUTH_TIMEOUT, REAUTH_TIMEOUT)
+            .await
+            .unwrap();
         app.astation_connected = true;
         let connect_proof = next_auth(&mut app, &mut peer).await;
         assert_eq!(
@@ -879,8 +849,8 @@ mod tests {
         assert!(app.astation_reconnect_at.is_some(), "the normal reconnect");
     }
 
-    /// A link dropped in the window (relay only, a pairing change) takes
-    /// the window with it: a later client starts with none.
+    /// A link dropped in the window (a pairing change, say) takes the
+    /// window with it: a later client starts with none.
     #[tokio::test]
     async fn a_link_dropped_in_the_window_ends_it() {
         let (mut app, mut peer) = connected_app().await;

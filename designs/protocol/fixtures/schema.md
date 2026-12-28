@@ -500,7 +500,7 @@ and wall clocks together, and `set_wall_clock` the wall clock only.
 absolute) and optional `replica`; setup `immediate_mobile` lists the
 devices opted in to immediate mobile pushes (default: none),
 `replicas` the relay replicas. `connect` also takes `"transport":
-"direct"` (:8080).
+"direct"` (the `open` envelope's other label).
 
 New `assert` keys: `head` (label), `membership_applied` (label),
 `frozen`, `frozen_genesis`, `evidence_count`, `evidence_reason`,

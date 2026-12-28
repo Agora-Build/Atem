@@ -444,9 +444,7 @@ pub(super) enum OpCall {
     },
     /// A first pairing's authenticated client becomes the broker's link,
     /// and the operation's handle on it (its replies routed to it) in the
-    /// same step: no broker pass runs
-    /// between the two, so a paired host's local link, which a pass drops
-    /// unless an operation runs on it (relay only), carries the ceremony.
+    /// same step, so every reply on it reaches the operation.
     Install {
         client: Box<AstationClient>,
         reply: oneshot::Sender<Option<AstationClient>>,
@@ -1106,60 +1104,37 @@ async fn pair<U: OpUi>(ui: &U, calls: &OpCalls, env: &OpEnv) -> Result<()> {
     let config = src.config.clone();
     ui.print(PrintLevel::Info, "Connecting to Astation...");
     let mut client = env.new_client(&src)?.with_pairing_notice(ui.printer());
-    // Local first, then a relay pairing code. Returns the code (or "local").
-    let result = guard(ui, client.connect_with_pairing(&config)).await?;
-    if result == "local" {
-        ui.print(PrintLevel::Info, "Connected to local Astation.");
-    } else {
-        ui.print(PrintLevel::Info, &format!("Pairing code: {result}"));
-        ui.print(
-            PrintLevel::Info,
-            "Approve the pairing in your Astation app.",
-        );
-    }
+    let station_url = config.astation_relay_url();
+    let code = guard(ui, client.open_pairing_room(station_url)).await?;
+    ui.print(PrintLevel::Info, &format!("Pairing code: {code}"));
+    ui.print(
+        PrintLevel::Info,
+        "Approve the pairing in your Astation app.",
+    );
     // Astation's routing id, nothing else (no credentials, no account);
-    // trust comes from the verification below. Locally the authenticated
-    // loopback challenge named it; over the relay the token-free bootstrap
-    // asks for it.
-    let (astation_id, attempt_id) = if result == "local" {
-        let astation_id = client
-            .connected_astation_id()
-            .filter(|id| valid_astation_id(id))
-            .ok_or_else(|| anyhow!("The local Astation didn't name itself; update Astation."))?
-            .to_string();
-        (astation_id, String::new())
-    } else {
-        guard(ui, async {
-            tokio::time::timeout(PAIR_INTRODUCTION_WAIT, introduction_from(&mut client))
-                .await
-                .map_err(|_| anyhow!(PAIRING_EXPIRED))?
-        })
-        .await?
-    };
-    let mut active = if result != "local" {
-        ui.print(
-            PrintLevel::Info,
-            "Establishing an authenticated relay session...",
-        );
-        drop(client);
-        // The same attempt: the room's code and the hello's id, so
-        // Astation attaches this link to it (never a second code).
-        let mut identity = env
-            .new_client(&src)?
-            .with_pairing_notice(ui.printer())
-            .with_pairing_attempt(&result, &attempt_id);
-        guard(
-            ui,
-            identity.connect_relay_identity(config.astation_relay_url(), &astation_id),
-        )
+    // trust comes from the verification below.
+    let (astation_id, attempt_id) = guard(ui, async {
+        tokio::time::timeout(PAIR_INTRODUCTION_WAIT, introduction_from(&mut client))
+            .await
+            .map_err(|_| anyhow!(PAIRING_EXPIRED))?
+    })
+    .await?;
+    ui.print(
+        PrintLevel::Info,
+        "Establishing an authenticated relay session...",
+    );
+    drop(client);
+    // The same attempt: the room's code and the hello's id, so Astation
+    // attaches this link to it.
+    let mut active = env
+        .new_client(&src)?
+        .with_pairing_notice(ui.printer())
+        .with_pairing_attempt(&code, &attempt_id);
+    guard(ui, active.connect_relay_identity(station_url, &astation_id))
         .await
         .map_err(|error| {
             anyhow!("Relay room paired, but device authentication failed: {error:#}")
         })?;
-        identity
-    } else {
-        client
-    };
     // The new pairing's binding, in the next host trust generation; the
     // connection goes on under it.
     let after = crate::pairing::bind_new(&src, &before, &astation_id)?;

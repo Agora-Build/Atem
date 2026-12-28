@@ -83,8 +83,7 @@ impl Rig {
             .env("HOME", &self.sandbox.home)
             .env("ATEM_SERVICE", "off")
             .env("XDG_RUNTIME_DIR", &self.sandbox.run)
-            .env("ASTATION_WS", &self.astation.url)
-            .env("ASTATION_RELAY_URL", self.astation.relay_base())
+            .env("ASTATION_RELAY_URL", &self.astation.url)
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
             .stderr(log)
@@ -602,8 +601,7 @@ fn a_pending_recovery_shows_in_the_welcome_and_atem_status() {
 
 /// A device list pinned while the runtime runs is picked up: before it,
 /// r9 is refused (`stale_target`: nothing pinned; runtime.log said so at
-/// the start); after it (and the link's reconnect: the local link a paired
-/// host no longer keeps, the owner's decision of 2026-12-20), the phone is
+/// the start); after it (and the link's reconnect, to prove its route), the phone is
 /// admitted; a re-pin ends the channel and the link.
 #[test]
 fn a_pin_while_the_runtime_runs_is_picked_up() {
@@ -621,9 +619,8 @@ fn a_pin_while_the_runtime_runs_is_picked_up() {
     let log = rig.runtime_log();
     assert_eq!(log.matches(NO_PIN_LINE).count(), 1, "{log}");
     write_pin(&rig.sandbox.config(), &rig.log, HOST, 1, &rig.host_seed);
-    // The pinned list serves: the host is paired now, so its local link is
-    // dropped (the owner's decision of 2026-12-20: a paired host connects
-    // only through the relay). The very first connect on the new relay
+    // The pinned list serves: the link, which proved no route, is dropped
+    // for one that does. The very first connect on the new
     // link is served: the pin is seen before the envelopes of that
     // pass, which are never dropped. (Spaced a second from the last init:
     // one init a second per link.)

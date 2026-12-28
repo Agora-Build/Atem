@@ -211,11 +211,10 @@ impl App {
         stale
     }
 
-    /// The runtime's `reload` (`atem unpair`): a link whose pairing changed
-    /// is dropped; with no link at all, a connect is tried now (the pairing
-    /// may have changed). A live link, the
-    /// one Astation authenticates again included, is kept: no parallel
-    /// connect replaces it.
+    /// The runtime's `reload` (`atem unpair`): a link whose pairing changed is
+    /// dropped; with no link at all, a connect is tried now (the pairing may
+    /// have changed). A live link, the one Astation authenticates again
+    /// included, is kept: no parallel connect replaces it.
     pub fn reload_link(&mut self) {
         self.drop_link_if_pairing_changed();
         if !self.astation_link_live() {
@@ -230,27 +229,17 @@ impl App {
     /// [`ROUTE_RECONNECT_ADMISSION`] no r9 channel mid-admission
     /// (`admitting`), and for up to [`ROUTE_RECONNECT_FLUSH`] no channel
     /// envelope still unwritten, e.g. the welcome of the channel that
-    /// reconciled the list), a relay link that proved no route (it answered
+    /// reconciled the list), a link that proved no route (it answered
     /// no challenge then, or it is an operation's link, which never does)
     /// is dropped and reconnected at once, so the new link answers the
     /// relay's challenge and is routed. Only while the host can still
     /// answer one (else the event is dropped, logged). Once per event: a
-    /// local link, a link that already proved, or no link at all (the next
-    /// connect proves) ends it too. A paired host's local link (`atem
-    /// pair`'s own, once its ceremony pinned the list) is relay only's to
-    /// drop (the owner's decision of 2026-12-20), which reconnects through
-    /// the relay, where the new link proves at connect.
+    /// link that already proved, or no link at all (the next connect
+    /// proves), ends it too.
     pub fn route_reconnect_due(&mut self, op_running: bool, admitting: bool) -> bool {
         let Some(since) = self.route_reconnect else {
             return false;
         };
-        // A paired host's local link is dropped by relay only (the owner's
-        // decision of 2026-12-20), which reconnects through the relay, where
-        // the new link proves its route at connect: no reconnect of its own.
-        if self.drop_waits() {
-            self.route_reconnect = None;
-            return false;
-        }
         if self.reconnect_waits(since, op_running, admitting) {
             return false;
         }
@@ -313,8 +302,7 @@ impl App {
     /// Astation authenticates and whose challenge the host answers under the
     /// new identity; its Station link then reads the feed from 0. Once per
     /// event: no link, or a link on another socket already (a reconnect came
-    /// first), ends it unused. Any link kind: a local link's (`:8080`)
-    /// authentication is the socket's too.
+    /// first), ends it unused.
     pub fn identity_reconnect_due(&mut self, op_running: bool, admitting: bool) -> bool {
         let Some((since, socket)) = self.identity_reconnect else {
             return false;
@@ -483,7 +471,6 @@ mod tests {
         let linked = |socket: u64| {
             let mut app = App::new();
             app.hosted = Some(Hosted::default());
-            app.astation_client.relay_link_for_test();
             app.astation_client.socket_id_for_test(socket);
             app.astation_connected = true;
             app
@@ -525,64 +512,6 @@ mod tests {
         assert!(app.astation_reconnect_at.is_none());
     }
 
-    /// A local link proves no route (the owner's decision of 2026-12-20: a
-    /// paired host connects only through the relay; Astation dropped its
-    /// Station proxy, #234 7879564098), so the route reconnect, once a list
-    /// is pinned (the route state serving), never drops one: a host that
-    /// isn't paired keeps its local link (the event consumed), and a paired
-    /// host's (the broker sets it paired, `set_paired_host`, as the list is
-    /// pinned) is left to relay only's drop, which reconnects through the
-    /// relay, where the new link proves at connect (the event consumed, the
-    /// link kept until the drop's own check).
-    #[test]
-    fn a_local_link_is_left_to_relay_only_not_the_route_reconnect() {
-        use crate::session_protocol::membership::r9log::{TestLog, secret};
-        use crate::session_protocol::r9::route::{self, RouteIdentity, RouteState};
-        use crate::websocket_client::LinkVia;
-        let _profile = crate::test_profile::temp();
-        let mut log = TestLog::genesis("acct-1", &secret("custody route astation"));
-        log.add_host("host-1", 1, &secret("custody route host"));
-        let ready = RouteState::Ready {
-            held: false,
-            id: RouteIdentity {
-                account_id: "acct-1".into(),
-                genesis_hash: log.log.genesis_hash(),
-                host_id: "host-1".into(),
-                head: log.log.head(),
-                chain: std::sync::Arc::new(log.log.entries().iter().map(|e| e.hash()).collect()),
-            },
-            key: std::sync::Arc::new(crate::session_protocol::r9::HostKey::new(&secret(
-                "custody route host",
-            ))),
-        };
-        let linked = || {
-            let mut app = App::new();
-            app.hosted = Some(Hosted::default());
-            app.astation_client.set_via_for_test(LinkVia::Local);
-            app.astation_connected = true;
-            route::set(&app.host_route, ready.clone());
-            app.route_reconnect = Some(Instant::now());
-            app
-        };
-        // Not paired: nothing to prove on it, the link kept.
-        let mut app = linked();
-        assert!(!app.route_reconnect_due(false, false));
-        assert!(app.route_reconnect.is_none(), "consumed");
-        assert!(app.astation_connected);
-        // Paired as the broker sets it: relay only's drop.
-        let mut app = linked();
-        app.set_paired_host(true);
-        assert!(!app.route_reconnect_due(false, false));
-        assert!(app.route_reconnect.is_none(), "consumed");
-        assert!(app.astation_connected, "the drop's, not the reconnect's");
-        app.check_relay_only_drop();
-        assert!(!app.astation_connected, "relay only dropped it");
-        assert_eq!(
-            app.status_message.as_deref(),
-            Some(super::super::relay_only::RELAY_ONLY_RECONNECT)
-        );
-    }
-
     /// §R9.7b review: an operation's relay link (no challenge state) counts
     /// as unproved; the reconnect fires only while the host can still
     /// answer a challenge (else the event is dropped); a channel still
@@ -611,7 +540,6 @@ mod tests {
         let linked = || {
             let mut app = App::new();
             app.hosted = Some(Hosted::default());
-            app.astation_client.relay_link_for_test();
             app.astation_connected = true;
             app
         };

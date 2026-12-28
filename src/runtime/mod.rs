@@ -179,23 +179,9 @@ pub async fn run_runtime(config_dir: PathBuf) -> Result<()> {
     // starts writing to the profile (`instance_id`, `atem_id`).
     let profile = crate::profile::Sources::current().ok();
     let mut app = crate::app::App::new();
-    // With a pinned list the host is paired and connects only through the relay (the owner's decision of 2026-12-20), this
-    // first connect too; a local link is for `atem pair` alone, which
-    // holds it as its operation's from the install. Device-list files that
-    // don't open count too while a pairing record exists (fail closed). The
-    // broker sets it again at every pass, from the list as it opened
-    // (`HostBridge::custody_list`, or its open's error): only this first
-    // connect reads the files alone. With no profile (config.toml doesn't
-    // load) the default profile's files are read, then and at every pass.
-    let pairing = match &profile {
-        Some(profile) => profile.paths.pairing.clone(),
-        None => {
-            let pairing = crate::paths::ProfilePaths::default_paths().pairing;
-            app.link_pairing = Some(pairing.clone());
-            pairing
-        }
-    };
-    app.paired_host = crate::app::device_list_files_pair(&pairing);
+    if profile.is_none() {
+        app.default_pairing = Some(crate::paths::ProfilePaths::default_paths().pairing);
+    }
     app.spawn_astation_connect();
     let options = server::Options {
         idle: idle_timeout(),

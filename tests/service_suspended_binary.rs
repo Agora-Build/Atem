@@ -2,18 +2,17 @@
 //! host-work design III.5; session-v1 R9.7b and R9.7a; the `text`, the
 //! disclosure order and the host's 10 s drop are Atem's proposal (#120
 //! 7207832274), agreed with Astation (#120 7212501350 and 7213560895)): the
-//! built-in Station refuses relay service to a disabled or unowned account's
-//! hosts. A temp profile with a pinned device list and agent hosting on; the
-//! fake Astation as a relay that routes the host on its proof (a paired
-//! host connects only through the relay); the fake Station's `suspend` and
-//! `restore`
+//! built-in Station refuses relay service to a disabled or unowned
+//! account's hosts. A temp profile with a pinned device list and agent
+//! hosting on; the fake Astation as a relay that routes the host on its
+//! proof; the fake Station's `suspend` and `restore`
 //! (tests/support/station.rs), which close the host's channels (B-3), send
 //! the open link's notice (B-2) and refuse the next connections' proofs
 //! (B-1). The host reads it, shows it and retries at the normal pace;
-//! nothing of its trust or state moves. The fake Station requires
-//! the host's route proof on each link (the relay's at connect, its verdict
-//! the Station's), and the host announces what it runs there
-//! (`host_features`, #120 7428460136).
+//! nothing of its trust or state moves. The fake Station requires the
+//! host's route proof on each link (the relay's at connect, its verdict the
+//! Station's), and the host announces what it runs there (`host_features`,
+//! #120 7428460136).
 #![cfg(target_os = "linux")]
 mod support;
 
@@ -160,8 +159,6 @@ impl Rig {
             .unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_atem"));
         command.env_clear();
-        // A paired host never connects locally: no local Astation.
-        let local = "ws://127.0.0.1:1/ws";
         let faults = self.sandbox.dir.path().join("faults");
         std::fs::create_dir_all(&faults).unwrap();
         command
@@ -171,7 +168,6 @@ impl Rig {
             .env("HOME", &self.sandbox.home)
             .env("ATEM_SERVICE", "off")
             .env("XDG_RUNTIME_DIR", &self.sandbox.run)
-            .env("ASTATION_WS", local)
             .env("ASTATION_RELAY_URL", &self.relay_url)
             .env("ATEM_TEST_STATE_DUMP", self.dump_file())
             .env("ATEM_TEST_HOST_CLOCK", &self.clock.path)

@@ -311,7 +311,7 @@ impl<'a> Router<'a> {
     }
 
     /// [`Router::connect`] with the router's `transport` label (`relay` or
-    /// `direct`, Astation's :8080).
+    /// `direct`).
     pub fn connect_via(
         &mut self,
         handle: &str,

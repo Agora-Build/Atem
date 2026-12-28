@@ -1,7 +1,6 @@
 //! Unlock custody's plumbing in the real runtime (#234) on a verified host
 //! with a pinned device list: the relay link's route proof with Astation in
-//! the room (the fake Station requires it; a paired host connects only
-//! through the relay since the owner's decision of 2026-12-20), the
+//! the room (the fake Station requires it), the
 //! delegated clock, the Station link's device-list fetch and custody puts,
 //! answered by the fake Station's custody slots (tests/support/station.rs,
 //! the shared core's reference store), with no `runtime.toml`, on a routed
@@ -42,10 +41,9 @@ fn grow_and_announce(rig: &mut Rig) {
     rig.heads();
 }
 
-/// The Station's challenge on the host's local link (a local link proves
-/// no route: a paired host connects only through the relay, and Astation
-/// forwards no Station challenge there) and the link's next round trip
-/// shows what the host answered: here, nothing.
+/// The Station challenges the host's link again (after the challenge at
+/// connect) and the link's next round trip shows what the host answered:
+/// here, nothing to either.
 #[track_caller]
 fn challenge_unanswered(rig: &Rig) {
     let atem_id = support::station::atem_id(&rig.sandbox.config());
@@ -57,9 +55,9 @@ fn challenge_unanswered(rig: &Rig) {
     round_trip(rig);
     rig.station().serve(rig.link);
     assert!(rig.station().proofs().is_empty(), "no proof");
-    within("the ignored challenge's line", || {
+    within("the unanswered challenge's line", || {
         rig.runtime_log()
-            .contains("a host_challenge on a link that isn't a relay identity link was ignored")
+            .contains("host_challenge not answered: no device list")
     });
 }
 
@@ -185,9 +183,8 @@ fn custody_puts_go_beside_delegated_work() {
     rig.until_complete(1);
 }
 
-/// What a host where custody doesn't run does on its local link (no list
-/// pinned: not paired as the link rules read it, so it still connects
-/// locally): a challenge ignored, a `heads` naming a newer list head
+/// What a host where custody doesn't run does on its link (no list
+/// pinned): a challenge unanswered, a `heads` naming a newer list head
 /// fetching nothing, no Station link, no store, no rotation in the agent.
 fn nothing_of_custody(rig: &mut Rig) {
     challenge_unanswered(rig);
@@ -205,7 +202,7 @@ fn nothing_of_custody(rig: &mut Rig) {
 }
 
 /// No device list pinned: custody doesn't run (it is a pinned host's):
-/// the local link has no route, so a challenge there is ignored and
+/// the host has no route, so a challenge is unanswered and
 /// nothing is proved; no Station call, link, store or clock; no rotation.
 #[test]
 #[cfg_attr(
@@ -220,11 +217,9 @@ fn custody_needs_a_pinned_list() {
 }
 
 /// The custody plan's row 7(a), "re-evaluated when a list is pinned": a
-/// local link that connected before its host pinned a list has no route,
-/// so it ignores a challenge; once the list is pinned (as a
-/// verification does, mid-run) the host is paired, so the local link is
-/// dropped (the owner's decision of 2026-12-20: a paired host connects
-/// only through the relay) and the relay link proves its route at
+/// link that connected before its host pinned a list proved no route;
+/// once the list is pinned (as a verification does, mid-run) the link
+/// is dropped and the next one proves its route at
 /// connect, the Station link runs and the first rotation's copy is put and
 /// stored.
 #[test]
@@ -232,13 +227,13 @@ fn custody_needs_a_pinned_list() {
     not(debug_assertions),
     ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
-fn a_local_link_from_before_a_pin_gives_way_to_the_relay_which_proves() {
+fn a_link_from_before_a_pin_gives_way_to_one_that_proves() {
     let mut setup = Setup::custody(Via::Astation);
     setup.pinned = false;
     let mut rig = Rig::start(setup);
     challenge_unanswered(&rig);
     let before = rig.link;
-    // The relay link's proof at connect is judged as a relay proof.
+    // The next link's proof at connect is judged.
     let atem_id = support::station::atem_id(&rig.sandbox.config());
     rig.station().require_relay_proof(ASTATION, &atem_id);
     rig.pin();
@@ -253,6 +248,6 @@ fn a_local_link_from_before_a_pin_gives_way_to_the_relay_which_proves() {
     assert_eq!(rig.station().sent_on(before), Vec::<String>::new());
     assert!(
         rig.astation.sender().ended(before),
-        "the local link dropped"
+        "the first link dropped"
     );
 }

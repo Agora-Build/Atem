@@ -1349,9 +1349,8 @@ fn a_notice_read_as_a_link_is_installed_or_authenticated_again_still_applies() {
 }
 
 /// Review M3: a relay's record of a suspension (a connect refused at its
-/// proof) is lifted once the Station serves this host again on whatever
-/// link (here a routed one standing in for Astation's local link): its
-/// feed gate open. While the gate is closed it stays.
+/// proof) is lifted once the Station serves this host again on another
+/// link: its feed gate open. While the gate is closed it stays.
 #[test]
 fn a_relay_suspension_is_lifted_once_the_gate_opens_on_any_link() {
     use crate::app::suspension::{SuspendedOn, Suspension};
@@ -1504,9 +1503,8 @@ fn a_notice_dropped_with_its_socket_resets_the_acks_sent_there() {
 
 /// Review N3: the `Control feeds:` line names a suspension as the gate's
 /// reason only for its own link: a relay's (a connect refused at its proof,
-/// no socket) while another link is up (here standing in for Astation's
-/// local link) leaves the gate's own reason; with no link up it names the
-/// relay's; one read on the link up now names it.
+/// no socket) while another link is up leaves the gate's own reason; with
+/// no link up it names the relay's; one read on the link up now names it.
 #[test]
 fn the_control_feeds_line_names_a_suspension_only_for_its_own_link() {
     use crate::runtime::delegated::station::LinkKind;

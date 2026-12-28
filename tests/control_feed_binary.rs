@@ -2,17 +2,15 @@
 //! delegated host-work design I.5.2, I.5.8, I.6.5; session-v1 R9.3): its
 //! own device-list fetch and the sync of its own Station's control feed
 //! over its one link, and the revocation gate they open, against the fake
-//! Station (tests/support/station.rs). A temp profile with a
-//! pinned device list (`runtime.toml`: a profile,
-//! the phone and the service, the fake Claude); the
-//! fake Astation as the relay with Astation in the room (a paired host
-//! connects only through the relay), or routing the link on its host route
-//! proof (§R9.7b); encrypted r9
-//! clients through `atem-client`; the host's state read from the debug
-//! state dump, its store and `atem status`; its clocks moved on the debug
-//! host clock, never by waiting. The fake Station answers only when a test
-//! says (its own `heads` silenced), so every call and page is the test's,
-//! unless the test puts it online as a Station is ([`Rig::online`]).
+//! Station (tests/support/station.rs). A temp profile with a pinned device
+//! list (`runtime.toml`: a profile, the phone and the service, the fake
+//! Claude); the fake Astation as the relay with Astation in the room, or
+//! routing the link on its host route proof (§R9.7b); encrypted r9 clients
+//! through `atem-client`; the host's state read from the debug state dump,
+//! its store and `atem status`; its clocks moved on the debug host clock,
+//! never by waiting. The fake Station answers only when a test says (its
+//! own `heads` silenced), so every call and page is the test's, unless the
+//! test puts it online as a Station is ([`Rig::online`]).
 #![cfg(target_os = "linux")]
 mod support;
 
@@ -205,10 +203,7 @@ impl Rig {
                 (relay, Some(events))
             }
         };
-        let relay_url = match via {
-            Via::Astation => astation.relay_base(),
-            Via::Relay | Via::Routed => astation.url.clone(),
-        };
+        let relay_url = astation.url.clone();
         // Made before the runtime: it takes the host's calls from the start.
         // Its heads only when a test says ([`Rig::announce`]): its heartbeat
         // (30 s, on the real clock) would ask for the host.
@@ -244,10 +239,6 @@ impl Rig {
             .unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_atem"));
         command.env_clear();
-        let local = match self.via {
-            Via::Astation => self.astation.url.clone(),
-            Via::Relay | Via::Routed => "ws://127.0.0.1:1/ws".into(),
-        };
         // A killed runtime's socket file and state dump aren't the new one's.
         let _ = std::fs::remove_file(self.sandbox.config().join("runtime.socket"));
         let _ = std::fs::remove_file(self.dump_file());
@@ -261,7 +252,6 @@ impl Rig {
             .env("HOME", &self.sandbox.home)
             .env("ATEM_SERVICE", "off")
             .env("XDG_RUNTIME_DIR", &self.sandbox.run)
-            .env("ASTATION_WS", local)
             .env("ASTATION_RELAY_URL", &self.relay_url)
             .env("ATEM_TEST_STATE_DUMP", self.dump_file())
             .env("ATEM_TEST_HOST_CLOCK", &self.clock.path)
@@ -3877,10 +3867,9 @@ fn relay_switch_waits_for_the_new_feed() {
     );
     // The switch: Station B, its feed the account's snapshot there.
     rig.kill();
-    // Station B: another relay (a paired host connects only through the
-    // relay since the owner's decision of 2026-12-20), Astation in its room.
+    // Station B: another relay, Astation in its room.
     let b_astation = FakeAstation::start_with_relay();
-    let other = b_astation.relay_base();
+    let other = b_astation.url.clone();
     let mut b = FakeStation::new(&b_astation, &other, &rig.log, HOST, 1);
     b.silence_heads(true);
     for action in [ControlAction::Cover, ControlAction::Hold] {

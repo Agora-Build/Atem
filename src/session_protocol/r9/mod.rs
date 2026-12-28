@@ -591,9 +591,6 @@ pub struct R9Host {
     /// Where the device-list store lives (the host encryption key's ops
     /// write there): the pairing paths and the journal directory.
     store_paths: Option<(PairingPaths, PathBuf)>,
-    /// The local link is about to close (a paired host is relay only): new
-    /// channels are refused (`close{closed}`), never admitted on it.
-    refuse_opens: bool,
     /// This host's display name, in every welcome that follows
     /// (designs/atem-identity.md; Atem's proposal, for Astation's
     /// agreement): set by the runtime at its start and at a `reload`.
@@ -1164,7 +1161,6 @@ impl R9Host {
             input_log: LineLimit::default(),
             last_mono: 0,
             store_paths: None,
-            refuse_opens: false,
             display_name: None,
             #[cfg(test)]
             revoked_crash: None,
@@ -1199,12 +1195,6 @@ impl R9Host {
     #[cfg(test)]
     pub fn inject_enc_fault(&mut self, fault: store::Injected) {
         self.enc_fault = Some(fault);
-    }
-
-    /// While the local link waits to close (a paired host is relay only),
-    /// new channels are refused.
-    pub fn set_refuse_opens(&mut self, refuse: bool) {
-        self.refuse_opens = refuse;
     }
 
     /// Input-driven runtime.log lines written so far (tests: the rate
@@ -1432,10 +1422,6 @@ impl R9Host {
                     transport.as_str()
                 )
             });
-            return;
-        }
-        if self.refuse_opens {
-            self.refuse_outside(&handle, reason::CLOSED, parts.now.host.mono_ms);
             return;
         }
         let handshakes = self.chans.values().filter(|c| c.handshaking()).count();

@@ -7,8 +7,6 @@ use tokio::sync::mpsc;
 use tokio::time::Duration;
 use tokio_tungstenite::{connect_async_with_config, tungstenite::Message};
 
-use crate::config::AtemConfig;
-
 /// Authentication response from Astation
 #[derive(Debug, PartialEq)]
 pub(crate) enum AuthResponse {
@@ -34,51 +32,10 @@ pub(crate) enum GrantSave {
     UpdateBound,
 }
 
-/// One runtime.log line per text an hour: the connect loop retries every
-/// 30 s, so a local Astation other than the paired one would otherwise
-/// write a line each time.
-const OTHER_LOCAL_LINE_EVERY: Duration = Duration::from_secs(60 * 60);
-
-/// The runtime.log line of a local Astation other than the paired one,
-/// which the connect path refuses for the relay ([`OTHER_LOCAL_LINE_EVERY`]).
-/// The local id is the peer's, so it is written bounded and escaped.
-fn note_other_local_astation(local: &str, paired: &str) {
-    static LAST: std::sync::Mutex<Option<(String, std::time::Instant)>> =
-        std::sync::Mutex::new(None);
-    let local: String = local.chars().take(128).collect();
-    let line = format!(
-        "atem runtime: the local Astation is {}, not the paired {}: using the relay",
-        local.escape_debug(),
-        paired.escape_debug()
-    );
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    if line_due(&mut last, &line, std::time::Instant::now()) {
-        eprintln!("{line}");
-    }
-}
-
-/// Whether `line` is due at `now` after `last` (the last line written and
-/// when): another text at once, the same one again an hour later.
-fn line_due(
-    last: &mut Option<(String, std::time::Instant)>,
-    line: &str,
-    now: std::time::Instant,
-) -> bool {
-    if let Some((text, at)) = last.as_ref()
-        && text == line
-        && now.saturating_duration_since(*at) < OTHER_LOCAL_LINE_EVERY
-    {
-        return false;
-    }
-    *last = Some((line.to_owned(), now));
-    true
-}
-
 /// A validated `auth_required` challenge (protocol v2).
 struct AuthChallenge {
     astation_id: String,
     challenge: String,
-    transport: String,
 }
 
 impl AuthChallenge {
@@ -103,12 +60,10 @@ impl AuthChallenge {
             })
             .ok_or_else(|| anyhow!("Invalid Astation authentication challenge"))?
             .clone();
-        let transport = data
-            .get("transport")
-            .filter(|value| matches!(value.as_str(), "loopback" | "lan" | "relay"))
-            .ok_or_else(|| anyhow!("Invalid Astation authentication transport"))?
-            .clone();
-        Ok(Self { astation_id, challenge, transport })
+        if data.get("transport").map(String::as_str) != Some("relay") {
+            return Err(anyhow!("Invalid Astation authentication transport"));
+        }
+        Ok(Self { astation_id, challenge })
     }
 }
 
@@ -194,11 +149,9 @@ pub enum AstationMessage {
 
     /// A relay message for Atem (`{"type":"relay",…}`, §R9.9: `push_ack`)
     /// as its raw JSON text, for the runtime's r9 push; with the route
-    /// counts on its socket when the link's reader read it (a relay or
-    /// routed link's, whose route lives in the reader; none for Astation's
-    /// local link, whose route the App moves in its drain and which the App
-    /// stamps as it queues it): the host's Station link judges a `heads` at
-    /// its place on the socket (designs/offline-tasks.md §3.7).
+    /// counts on its socket when the link's reader read it (none on a link
+    /// that answers no challenge): the host's Station link judges a `heads`
+    /// at its place on the socket (designs/offline-tasks.md §3.7).
     #[serde(skip)]
     Relay(String, Option<crate::session_protocol::r9::route::RouteContact>),
     /// A relay message over 256 KiB (§R9.9, host-work-v1 §11.4), dropped by
@@ -231,8 +184,7 @@ pub enum AstationMessage {
     /// The Station's `service_suspended` notice on the open link (the
     /// delegated host-work design III.5,
     /// `atem_client::station_notice::ServiceSuspended`, read strictly by the
-    /// link's reader): its text. On a relay or routed link the Station
-    /// closes the socket after it.
+    /// link's reader): its text. The Station closes the socket after it.
     #[serde(skip)]
     ServiceSuspended(String),
 
@@ -411,9 +363,6 @@ pub struct AstationClient {
     receiver: Option<mpsc::Receiver<AstationMessage>>,
     transport_tasks: Vec<tokio::task::JoinHandle<()>>,
     atem_id_override: Option<String>,
-    #[cfg(test)]
-    #[cfg(test)]
-    local_token_path_override: Option<std::path::PathBuf>,
     /// Set to true when the WebSocket reader task exits (connection dropped).
     ws_closed: bool,
     /// The current socket's peer close code (0 until its reader read a
@@ -440,13 +389,13 @@ pub struct AstationClient {
     pairing_notice: Option<std::sync::Arc<dyn Fn(&str) + Send + Sync>>,
     /// The pairing attempt this identity link continues (`atem pair`): the
     /// room's code and the bootstrap hello's id, sent as `pairing_code` and
-    /// `pairing_attempt_id` instead of a new code (`with_pairing_attempt`).
+    /// `pairing_attempt_id` (`with_pairing_attempt`).
     pairing_attempt: Option<(String, String)>,
     /// The cred agent encryption messages and reports use (`with_agent`);
     /// `None` is this user's agent.
     agent: Option<std::sync::Arc<dyn crate::memory::cred_agent::CredAgentApi>>,
-    /// How this client reached Astation, once connected (`atem status`).
-    via: Option<LinkVia>,
+    /// The identity link's relay, once connected ([`relay_label`]).
+    relay_label: Option<String>,
     relay_origin: Option<String>,
     /// The runtime's host route state (§R9.7b): a relay link answers the
     /// relay's `host_challenge` from it (`with_host_route`).
@@ -469,7 +418,7 @@ pub struct AstationClient {
     route_proved: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// The link's "the relay's `host_route_ok` for its latest proof came"
     /// flag, shared with its reader's `LinkRoute` (§R9.7b): `None` on a
-    /// link that answers no challenge (local, or not the runtime's).
+    /// link that answers no challenge (not the runtime's).
     route_ok: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// What the host's Station link reads of the link's route (a Station's
     /// sign, the proofs, the `host_features` announcements handed to the
@@ -490,14 +439,8 @@ pub struct AstationClient {
     routed_auth: Option<RoutedAuth>,
     /// A Station's `service_suspended` (its proof's refusal, or the open
     /// link's notice) read while the connect path authenticated the link
-    /// (the delegated host-work design III.5): its text. Recorded on any
-    /// link before `auth_required` (`wait_for_message`), and after it only
-    /// on a relay identity link (`route_wait`). Only a relay identity
-    /// link's connect takes it (`connect_relay_identity_with_mode`), which
-    /// then fails ([`ServiceSuspendedError`]); a local link's connect
-    /// (Astation's `:8080`, which no longer proxies the Station) never
-    /// does, so one recorded there is never read and goes with its client
-    /// (each connect has a fresh one).
+    /// (the delegated host-work design III.5): its text, which that connect
+    /// then fails with ([`ServiceSuspendedError`]).
     connect_suspension: Option<String>,
     /// The relay's `host_route_refused` code read while a relay identity
     /// link's connect waited for Astation (`route_wait`): a connect that
@@ -598,15 +541,6 @@ pub(crate) enum RoutedAuth {
     Failed(anyhow::Error),
 }
 
-/// How a link reached Astation, for `atem status`: never a secret (no
-/// session, token or relay room code).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum LinkVia {
-    Local,
-    /// The relay's host and this Atem's id in the room.
-    Relay { label: String },
-}
-
 /// `<relay host> as <atem_id>`: what `atem status` shows for a relay link.
 pub(crate) fn relay_label(relay_url: &str, atem_id: &str) -> String {
     let host = relay_url
@@ -618,11 +552,7 @@ pub(crate) fn relay_label(relay_url: &str, atem_id: &str) -> String {
         .rsplit('@')
         .next()
         .unwrap_or_default();
-    if atem_id.is_empty() {
-        host.to_string()
-    } else {
-        format!("{host} as {atem_id}")
-    }
+    format!("{host} as {atem_id}")
 }
 
 /// Why a connection couldn't authenticate with the saved session.
@@ -667,9 +597,6 @@ impl AstationClient {
             receiver: None,
             transport_tasks: Vec::new(),
             atem_id_override: None,
-            #[cfg(test)]
-            #[cfg(test)]
-            local_token_path_override: None,
             ws_closed: false,
             peer_close: None,
             socket_id: 0,
@@ -680,7 +607,7 @@ impl AstationClient {
             pairing_notice: None,
             pairing_attempt: None,
             agent: None,
-            via: None,
+            relay_label: None,
             relay_origin: None,
             host_route: None,
             route_link: None,
@@ -735,8 +662,7 @@ impl AstationClient {
     }
 
     /// The hostname and `atem_id` a link of this client is opened with: the
-    /// relay link's URL and the route proof of both the relay link and a
-    /// local link (one source).
+    /// relay link's URL and its route proof (one source).
     fn link_identity(&self) -> (String, String) {
         let hostname = hostname::get()
             .map(|h| h.to_string_lossy().to_string())
@@ -766,7 +692,7 @@ impl AstationClient {
     /// The identity link of an explicit `atem pair` continues that attempt:
     /// its pairing-code authentication sends the room's `code` and the
     /// bootstrap hello's `attempt_id` (Astation matches both, and the same
-    /// `atem_id`, before it prompts the owner), never a second code.
+    /// `atem_id`, before it prompts the owner).
     pub(crate) fn with_pairing_attempt(mut self, code: &str, attempt_id: &str) -> Self {
         self.pairing_attempt = Some((code.to_string(), attempt_id.to_string()));
         self
@@ -791,10 +717,6 @@ impl AstationClient {
         view.channel_inflight = self.channel_inflight.clone();
         view.receiver = Some(rx);
         view.atem_id_override = self.atem_id_override.clone();
-        #[cfg(test)]
-        {
-            view.local_token_path_override = self.local_token_path_override.clone();
-        }
         view.connected_astation_id = self.connected_astation_id.clone();
         view.profile = self.profile.clone();
         view.capture = self.capture.clone();
@@ -947,9 +869,10 @@ impl AstationClient {
         self.connected_astation_id.as_deref()
     }
 
-    /// How this client reached Astation (`None`: not connected yet).
-    pub fn via(&self) -> Option<&LinkVia> {
-        self.via.as_ref()
+    /// The relay's host and this Atem's id in the room, for `atem status`
+    /// (`None`: not connected yet).
+    pub fn relay_label(&self) -> Option<&str> {
+        self.relay_label.as_deref()
     }
 
     pub(crate) fn relay_origin(&self) -> Option<&str> {
@@ -957,7 +880,7 @@ impl AstationClient {
     }
 
     /// The selected Station's origin (`station_route::destination`,
-    /// normalized by `normalize_relay`), whatever the link: the host's own
+    /// normalized by `normalize_relay`): the host's own
     /// Station (the delegated host-work design I.5.8). `None` when the
     /// selection can't be read.
     pub(crate) fn selected_station_origin(&self) -> Option<String> {
@@ -969,13 +892,8 @@ impl AstationClient {
     pub(crate) fn selected_destination_current(&self) -> bool {
         self.profile_sources().and_then(|src| {
             let origin = crate::station_route::destination(&src, &self.device_atem_id())?;
-            Ok(match self.via() {
-                // A local link reaches no Station: whatever is selected.
-                Some(LinkVia::Local) => true,
-                Some(LinkVia::Relay { .. }) => self.relay_origin() == Some(
-                    atem_client::station_route::normalize_relay(&origin).unwrap_or(origin).as_str()),
-                None => false,
-            })
+            Ok(self.relay_origin() == Some(
+                atem_client::station_route::normalize_relay(&origin).unwrap_or(origin).as_str()))
         }).unwrap_or(false)
     }
 
@@ -985,16 +903,6 @@ impl AstationClient {
         client.atem_id_override = Some(atem_id.to_string());
         client.profile = Some(crate::profile::Sources::in_dir(profile));
         client
-    }
-
-    /// The connect-time challenge/response alone (no credential report).
-    #[cfg(test)]
-    pub(crate) async fn authenticate_for_test(&mut self) -> Result<()> {
-        let auth_required = self
-            .wait_for_message(is_auth_required)
-            .await
-            .ok_or_else(|| anyhow!("Connection closed before auth_required"))?;
-        self.authenticate_after_challenge(auth_required, false).await
     }
 
     /// Pretend this socket is a relay identity link whose reader answers
@@ -1023,13 +931,6 @@ impl AstationClient {
         self.socket_id = socket_id;
     }
 
-    /// Pretend this is a relay link that answered no challenge (an
-    /// operation's link, §R9.7b).
-    #[cfg(test)]
-    pub(crate) fn relay_link_for_test(&mut self) {
-        self.via = Some(LinkVia::Relay { label: "relay.test as atem-x".into() });
-    }
-
     /// Pretend the relay routed this link (§R9.7b) for `room` and its proof
     /// for `auth_required` used the saved session.
     #[cfg(test)]
@@ -1044,13 +945,6 @@ impl AstationClient {
         self.capture = Some(capture);
     }
 
-    /// Drops the injected profile: `profile()` then fails, as a runtime
-    /// client's does when config.toml can't be loaded.
-    #[cfg(test)]
-    pub(crate) fn forget_profile_for_test(&mut self) {
-        self.profile = None;
-    }
-
     /// Tests: every message handed to the link from now on, kept for the
     /// test to read ([`SentForTest::texts`]) instead of written: as if
     /// connected, whether or not the client is.
@@ -1059,12 +953,6 @@ impl AstationClient {
         let (tx, rx) = mpsc::unbounded_channel::<OutboundMessage>();
         self.sender = Some(tx);
         SentForTest { rx }
-    }
-
-    /// Pretend the link reached Astation `via`.
-    #[cfg(test)]
-    pub(crate) fn set_via_for_test(&mut self, via: LinkVia) {
-        self.via = Some(via);
     }
 
     /// Pretend the connect-time authentication pinned `astation_id`.
@@ -1156,36 +1044,7 @@ impl AstationClient {
         self.relay_origin = None;
     }
 
-    /// Connect WebSocket and authenticate (local Astation connections).
-    pub async fn connect(&mut self, url: &str) -> Result<()> {
-        self.connect_with_auth_mode(url, true).await
-    }
-
-    /// Connect using an existing proof or same-user bootstrap without prompting.
-    pub async fn connect_without_pairing(&mut self, url: &str) -> Result<()> {
-        self.connect_with_auth_mode(url, false).await
-    }
-
-    async fn connect_with_auth_mode(&mut self, url: &str, allow_pairing: bool) -> Result<()> {
-        self.connect_raw(url).await?;
-        let result = self
-            .authenticate(
-                Duration::from_secs(5),
-                Duration::from_secs(300),
-                allow_pairing,
-            )
-            .await;
-        if result.is_err() {
-            self.abort_transport();
-        } else {
-            self.via = Some(LinkVia::Local);
-            self.mark_route_authenticated();
-        }
-        result
-    }
-
     /// Connect WebSocket transport only, without authentication.
-    /// Used by relay flow where auth happens separately after code exchange.
     pub async fn connect_raw(&mut self, url: &str) -> Result<()> {
         // §R9.7b: a relay identity link answers the relay's challenge in its
         // reader, as it arrives (the authentication reads nothing else).
@@ -1330,7 +1189,7 @@ impl AstationClient {
                                 }
                                 None if !route_ignored => {
                                     route_ignored = true;
-                                    eprintln!("atem: r9: a host_challenge on a link that isn't a relay identity link was ignored");
+                                    eprintln!("atem: r9: a host_challenge on a pairing's own link was ignored");
                                 }
                                 None => {}
                             }
@@ -1451,38 +1310,10 @@ impl AstationClient {
         self.socket_id
     }
 
-    /// Authenticate with Astation after WebSocket connection.
-    /// Waits for auth_required, then sends session ID or pairing code.
-    /// `challenge_timeout` controls how long to wait for `auth_required`.
-    /// `completion_timeout` bounds everything after the challenge, including
-    /// session proof and interactive pairing.
-    async fn authenticate(
-        &mut self,
-        challenge_timeout: Duration,
-        completion_timeout: Duration,
-        allow_pairing: bool,
-    ) -> Result<()> {
-        // Wait for auth_required message (with timeout)
-        let auth_required = tokio::time::timeout(
-            challenge_timeout,
-            self.wait_for_message(is_auth_required)
-        )
-        .await
-        .map_err(|_| anyhow!("Timeout waiting for auth_required"))?
-        .ok_or_else(|| anyhow!("Connection closed before auth_required"))?;
-
-        tokio::time::timeout(
-            completion_timeout,
-            self.authenticate_after_challenge(auth_required, allow_pairing),
-        )
-        .await
-        .map_err(|_| anyhow!("Authentication timed out"))?
-    }
-
-    /// A relay identity link: Astation's `auth_required` (authenticated as
-    /// [`Self::authenticate`] does), or the relay's verdict on this host's
-    /// route proof (§R9.7b), whichever comes first within
-    /// `challenge_timeout`. `host_route_ok` leaves the link routed for r9
+    /// A relay identity link: Astation's `auth_required`, or the relay's
+    /// verdict on this host's route proof (§R9.7b), whichever comes first
+    /// within `challenge_timeout`; `completion_timeout` bounds everything
+    /// after Astation's challenge. `host_route_ok` leaves the link routed for r9
     /// only (`routed`), pinned to the pairing's Astation `room` for a later
     /// `auth_required`; `host_route_refused` fails the connect.
     ///
@@ -1492,12 +1323,11 @@ impl AstationClient {
     /// out) routes the link; Astation's reply then goes to the routed link
     /// (`RoutedAuth::Pending`), and a denial, expiry or timeout leaves it
     /// routed (`RoutedAuth::Failed`), as on a link routed first.
-    async fn authenticate_or_route(
+    pub(crate) async fn authenticate_or_route(
         &mut self,
         room: &str,
         challenge_timeout: Duration,
         completion_timeout: Duration,
-        allow_pairing: bool,
     ) -> Result<()> {
         let first = tokio::time::timeout(
             challenge_timeout,
@@ -1518,7 +1348,7 @@ impl AstationClient {
         match first {
             // The delegated host-work design III.5: the connect fails (no
             // route, no Astation authentication on this socket); the text
-            // is the connect's (`connect_relay_identity_with_mode`).
+            // is the connect's (`connect_relay_identity`).
             AstationMessage::HostRouteSuspended(text) | AstationMessage::ServiceSuspended(text) => {
                 self.connect_suspension = Some(text.clone());
                 Err(anyhow!("the Station suspended this host's service ({text})"))
@@ -1535,12 +1365,12 @@ impl AstationClient {
             }
             auth_required => {
                 self.route_wait = Some(RouteWait {
-                    hand_over: !allow_pairing,
+                    hand_over: self.pairing_attempt.is_none(),
                     verdict: None,
                 });
                 let result = tokio::time::timeout(
                     completion_timeout,
-                    self.authenticate_after_challenge(auth_required, allow_pairing),
+                    self.authenticate_after_challenge(auth_required),
                 )
                 .await
                 .unwrap_or_else(|_| Err(anyhow!("Authentication timed out")));
@@ -1673,13 +1503,9 @@ impl AstationClient {
     /// A relay link that has not proved its route (§R9.7b): it sent no
     /// proof and got no `host_route_ok`. A relay link with no challenge
     /// state (one an Astation operation made, e.g. `atem pair`'s) never
-    /// proves, so it counts as unproved. `false` for a local link, which
-    /// never answers a challenge.
+    /// proves, so it counts as unproved.
     pub(crate) fn route_unproved(&self) -> bool {
         use std::sync::atomic::Ordering;
-        if !matches!(self.via, Some(LinkVia::Relay { .. })) {
-            return false;
-        }
         let set = |flag: &Option<std::sync::Arc<std::sync::atomic::AtomicBool>>| {
             flag.as_ref().is_some_and(|f| f.load(Ordering::SeqCst))
         };
@@ -1732,11 +1558,10 @@ impl AstationClient {
         self.mark_route_authenticated();
     }
 
-    async fn authenticate_after_challenge(
-        &mut self,
-        auth_required: AstationMessage,
-        allow_pairing: bool,
-    ) -> Result<()> {
+    /// Answers Astation's challenge with the saved session's proof; without
+    /// a session Astation accepts, only a client that continues a pairing
+    /// attempt (`with_pairing_attempt`) goes on, by pairing.
+    async fn authenticate_after_challenge(&mut self, auth_required: AstationMessage) -> Result<()> {
         // Remember who answered, even when the rest of the challenge is invalid.
         if let AstationMessage::StatusUpdate { data, .. } = &auth_required
             && let Some(astation_id) = data.get("astation_id")
@@ -1749,34 +1574,13 @@ impl AstationClient {
         // goes out: a reply that arrives after `atem unpair`/`atem pair`
         // can't adopt the later binding or refresh its session.
         self.capture = Some(crate::pairing::Captured::now(&self.profile_sources()?)?);
-        // A loopback challenge is answered with the same-user bootstrap
-        // proof, which names no pairing: a host paired with another Astation
-        // (a phone's pairing, on a machine that runs the Mac app) takes no
-        // local link from this one, before any proof goes out, so its
-        // connect goes on to its paired Astation's relay room in the same
-        // attempt (found answering Astation, #120 7808168234). First pairing
-        // (no binding) is unchanged: `atem pair` needs the local Astation.
-        if challenge.transport == "loopback"
-            && let Some(paired) = self
-                .capture
-                .as_ref()
-                .and_then(|capture| capture.state.binding.as_ref())
-                .map(|binding| binding.astation_id.clone())
-            && paired != astation_id
-        {
-            note_other_local_astation(&astation_id, &paired);
-            return Err(anyhow!(
-                "the local Astation is not the paired one ({paired}): using the relay"
-            ));
-        }
-
         if let Some((proof, session)) = self.auth_proof(&challenge)? {
             if let Some(capture) = self.capture.as_mut() {
-                capture.session = session;
+                capture.session = Some(session);
             }
             self.send_message(proof).await?;
             self.answered_challenge = Some((astation_id.clone(), challenge.challenge.clone()));
-            let save = if allow_pairing { GrantSave::Pairing } else { GrantSave::UpdateBound };
+            let save = if self.pairing_attempt.is_some() { GrantSave::Pairing } else { GrantSave::UpdateBound };
             let response = self.wait_for_auth_response(&astation_id, save).await?;
             // §R9.7b: the relay routed the link meanwhile; Astation's reply
             // goes to the routed link (`authenticate_or_route`).
@@ -1785,22 +1589,8 @@ impl AstationClient {
             }
             // III.5: the Station suspended this host's service meanwhile: a
             // relay link's connect fails (never a pairing on that socket).
-            if self.route_wait.is_some()
-                && let Some(text) = &self.connect_suspension
-            {
+            if let Some(text) = &self.connect_suspension {
                 return Err(anyhow!("the Station suspended this host's service ({text})"));
-            }
-            if challenge.transport == "loopback" {
-                return match response {
-                    Some(AuthResponse::Authenticated) => self.guarded(|| Ok(())),
-                    Some(AuthResponse::Denied(message)) => {
-                        Err(anyhow!("Local authentication denied: {}", message))
-                    }
-                    Some(AuthResponse::SessionExpired) => {
-                        Err(anyhow!("Unexpected local session expiry"))
-                    }
-                    None => Err(anyhow!("Connection closed during local authentication")),
-                };
             }
             match response {
                 Some(AuthResponse::Authenticated) => {
@@ -1818,21 +1608,19 @@ impl AstationClient {
             }
         }
 
-        let hostname = crate::auth::get_hostname();
-        let atem_id = self.resolved_atem_id(&hostname);
-        if !allow_pairing {
+        let Some(attempt) = self.pairing_attempt.clone() else {
             return Err(self.no_session(
                 SessionProblem::PairingRequired,
                 "Pairing required",
                 "Pairing required; run 'atem pair'",
             ));
-        }
+        };
 
         // Session auth failed or no session - use explicit pairing.
         if let Some(capture) = self.capture.as_mut() {
             capture.session = None;
         }
-        self.authenticate_with_pairing(&astation_id, &atem_id).await?;
+        self.authenticate_with_pairing(&astation_id, attempt).await?;
         // Later checks compare against the session the grant saved.
         let granted = self
             .saved_session(&astation_id)?
@@ -1843,32 +1631,24 @@ impl AstationClient {
         Ok(())
     }
 
-    /// Authenticate using pairing code (fallback when session invalid/missing)
-    async fn authenticate_with_pairing(&mut self, astation_id: &str, atem_id: &str) -> Result<()> {
-        // The attempt `atem pair` started (its room code and hello id), else
-        // a new code.
-        let attempt = self.pairing_attempt.clone();
-        let pairing_code = match &attempt {
-            Some((code, _)) => code.clone(),
-            None => crate::auth::generate_otp(),
-        };
+    /// Authenticates with the pairing attempt `atem pair` started: its
+    /// room's code and its hello's id.
+    async fn authenticate_with_pairing(
+        &mut self,
+        astation_id: &str,
+        (pairing_code, attempt_id): (String, String),
+    ) -> Result<()> {
         let hostname = crate::auth::get_hostname();
-
-        if attempt.is_none() {
-            self.pairing_line("🔐 Pairing with Astation...");
-            self.pairing_line(&format!("   Code: {}", pairing_code));
-        }
+        let atem_id = self.resolved_atem_id(&hostname);
         self.pairing_line("   Waiting for approval...");
 
         // Send pairing auth
         let mut auth_data = std::collections::HashMap::new();
-        auth_data.insert("pairing_code".to_string(), pairing_code.clone());
-        if let Some((_, attempt_id)) = &attempt {
-            auth_data.insert("pairing_attempt_id".to_string(), attempt_id.clone());
-        }
-        auth_data.insert("hostname".to_string(), hostname.clone());
+        auth_data.insert("pairing_code".to_string(), pairing_code);
+        auth_data.insert("pairing_attempt_id".to_string(), attempt_id);
+        auth_data.insert("hostname".to_string(), hostname);
         auth_data.insert("display_name".to_string(), self.display_name());
-        auth_data.insert("atem_id".to_string(), atem_id.to_string());
+        auth_data.insert("atem_id".to_string(), atem_id);
 
         let auth_msg = AstationMessage::StatusUpdate {
             status: "auth".to_string(),
@@ -1902,67 +1682,39 @@ impl AstationClient {
         }
     }
 
-    /// Build the non-interactive proof answering `challenge`: the local
-    /// bootstrap proof on loopback, else the saved session's proof. `None` when
-    /// there is no saved session for that Astation. Shared by the connect path
-    /// and re-authentication over an open socket so the two can't drift.
-    /// Also returns the saved session the proof used (`None` on loopback).
+    /// Build the non-interactive proof answering `challenge` with the saved
+    /// session, and that session (`(session_id, token)`). `None` when there
+    /// is no saved session for that Astation. Shared by the connect path and
+    /// re-authentication over an open socket so the two can't drift.
     #[allow(clippy::type_complexity)]
     fn auth_proof(
         &self,
         challenge: &AuthChallenge,
-    ) -> Result<Option<(AstationMessage, Option<(String, String)>)>> {
-        let hostname = crate::auth::get_hostname();
-        let atem_id = self.resolved_atem_id(&hostname);
+    ) -> Result<Option<(AstationMessage, (String, String))>> {
         let astation_id = &challenge.astation_id;
-        let mut auth_data = std::collections::HashMap::new();
-        let mut used = None;
-        if challenge.transport == "loopback" {
-            let token = self
-                .local_bootstrap_token()
-                .ok_or_else(|| anyhow!("Astation local bootstrap token is unavailable"))?;
-            auth_data.insert("method".to_string(), "local_proof".to_string());
-            auth_data.insert("atem_id".to_string(), atem_id.clone());
-            auth_data.insert("hostname".to_string(), hostname);
-            auth_data.insert("display_name".to_string(), self.display_name());
-            auth_data.insert(
-                "proof".to_string(),
-                device_auth_proof(&token, &challenge.challenge, astation_id, &atem_id, "local")?,
-            );
-        } else {
-            if !self.session_usable(astation_id) {
-                return Ok(None);
-            }
-            let Some(session) = self.saved_session(astation_id)? else {
-                return Ok(None);
-            };
-            used = Some((session.session_id.clone(), session.token.clone()));
-            auth_data.insert("session_id".to_string(), session.session_id.clone());
-            auth_data.insert("atem_id".to_string(), atem_id.clone());
-            auth_data.insert(
-                "proof".to_string(),
-                device_auth_proof(
-                    &session.token,
-                    &challenge.challenge,
-                    astation_id,
-                    &atem_id,
-                    &session.session_id,
-                )?,
-            );
+        if !self.session_usable(astation_id) {
+            return Ok(None);
         }
+        let Some(session) = self.saved_session(astation_id)? else {
+            return Ok(None);
+        };
+        let atem_id = self.device_atem_id();
+        let proof = device_auth_proof(
+            &session.token,
+            &challenge.challenge,
+            astation_id,
+            &atem_id,
+            &session.session_id,
+        )?;
         let proof = AstationMessage::StatusUpdate {
             status: "auth".to_string(),
-            data: auth_data,
+            data: std::collections::HashMap::from([
+                ("session_id".to_string(), session.session_id.clone()),
+                ("atem_id".to_string(), atem_id),
+                ("proof".to_string(), proof),
+            ]),
         };
-        Ok(Some((proof, used)))
-    }
-
-    fn local_bootstrap_token(&self) -> Option<String> {
-        #[cfg(all(test, unix))]
-        if let Some(path) = self.local_token_path_override.as_deref() {
-            return read_local_bootstrap_token_from(path);
-        }
-        read_local_bootstrap_token()
+        Ok(Some((proof, (session.session_id, session.token))))
     }
 
     /// Refresh the saved session's activity after a successful session proof.
@@ -2013,7 +1765,7 @@ impl AstationClient {
         if self.routed()
             && let Some(capture) = self.capture.as_mut()
         {
-            capture.session = used;
+            capture.session = Some(used);
         }
         self.send_message(proof).await?;
         self.answered_challenge = Some((challenge.astation_id, challenge.challenge));
@@ -2133,15 +1885,11 @@ impl AstationClient {
                 }
             }
             // The delegated host-work design III.5: the Station's notice
-            // while Astation authenticates a relay link is the connect's,
-            // and ends its wait. A local link carries none (Astation no
-            // longer proxies the Station): ignored there.
-            if let AstationMessage::ServiceSuspended(text) = &msg {
-                if self.route_wait.is_some() {
-                    self.connect_suspension = Some(text.clone());
-                    return Ok(None);
-                }
-                continue;
+            // while Astation authenticates the link is the connect's, and
+            // ends its wait.
+            if let AstationMessage::ServiceSuspended(text) = msg {
+                self.connect_suspension = Some(text);
+                return Ok(None);
             }
             if let Some((response, saved)) = self.auth_response_saving(&msg, astation_id, save)? {
                 // A grant saved a new session (under the captured pairing):
@@ -2296,33 +2044,18 @@ impl AstationClient {
         }
     }
 
-    /// Connect to Astation for pairing.
-    ///
-    /// Flow:
-    /// 1. Try local Astation (`astation_ws`, default ws://127.0.0.1:8080/ws)
-    /// 2. If local fails → POST to relay /api/pair → get pairing code
-    /// 3. Connect the relay WebSocket with that code (no auth yet)
-    ///
-    /// Returns the pairing code on success ("local" for a local connection).
-    pub async fn connect_with_pairing(&mut self, config: &AtemConfig) -> Result<String> {
-        // 1. Try local Astation first (fast, no relay needed)
-        let local_url = config.astation_ws().to_string();
-        if self.connect(&local_url).await.is_ok() {
-            return Ok("local".to_string());
-        }
-
-        // 2. Local failed - fall back to relay
-        let station_url = config.astation_relay_url().to_string();
-
+    /// `atem pair`'s room: registers with the Station (`POST /api/pair`) and
+    /// joins the room of the code it hands out (no authentication there).
+    /// Returns the code, which the caller shows.
+    pub async fn open_pairing_room(&mut self, station_url: &str) -> Result<String> {
         // Register with relay → get pairing code (5s timeout)
         let code = tokio::time::timeout(
             Duration::from_secs(5),
-            self.register_pair(&station_url),
+            self.register_pair(station_url),
         )
         .await
         .map_err(|_| anyhow!("Relay registration timed out"))??;
 
-        // Connect WebSocket to relay (raw, no auth yet)
         let ws_scheme = if station_url.starts_with("https://") {
             station_url.replace("https://", "wss://")
         } else {
@@ -2336,47 +2069,18 @@ impl AstationClient {
         let atem_id = self.resolved_atem_id(&hostname);
         let ws_url = relay_ws_url(&ws_scheme, &code, &atem_id);
         self.connect_raw(&ws_url).await?;
-        // A pairing room: its code is a secret until the pairing ends.
-        self.via = Some(LinkVia::Relay {
-            label: relay_label(&station_url, ""),
-        });
-
-        // Return the code — caller is responsible for any UI (println!, open_browser, etc.)
-        // so this function stays silent and TUI-safe.
         Ok(code)
     }
 
-    /// Connect to Astation's persistent identity relay room for TUI auto-reconnect.
-    ///
-    /// Astation registers its identity UUID as a permanent relay room on startup.
-    /// After `atem pair`, the pairing names the identity (`PairingRecord::astation_id`).
-    /// The TUI calls this to auto-connect without a new `atem pair`.
-    ///
-    /// Flow: connect_raw → hello → challenge/response authentication.
+    /// Connects to the paired Astation's identity room on the Station at
+    /// `relay_url`: `hello`, then Astation's authentication with the saved
+    /// session, or the relay's route ([`Self::authenticate_or_route`]). Only
+    /// a client that continues a pairing attempt (`with_pairing_attempt`)
+    /// pairs.
     pub async fn connect_relay_identity(
         &mut self,
         relay_url: &str,
         identity_code: &str,
-    ) -> Result<()> {
-        self.connect_relay_identity_with_mode(relay_url, identity_code, true)
-            .await
-    }
-
-    /// Reconnect to an identity room using existing credentials only.
-    pub async fn connect_relay_identity_without_pairing(
-        &mut self,
-        relay_url: &str,
-        identity_code: &str,
-    ) -> Result<()> {
-        self.connect_relay_identity_with_mode(relay_url, identity_code, false)
-            .await
-    }
-
-    async fn connect_relay_identity_with_mode(
-        &mut self,
-        relay_url: &str,
-        identity_code: &str,
-        allow_pairing: bool,
     ) -> Result<()> {
         let ws_scheme = if relay_url.starts_with("https://") {
             relay_url.replace("https://", "wss://")
@@ -2412,7 +2116,6 @@ impl AstationClient {
                 identity_code,
                 Duration::from_secs(10),
                 Duration::from_secs(300),
-                allow_pairing,
             )
             .await
         }
@@ -2448,9 +2151,7 @@ impl AstationClient {
         if result.is_err() {
             self.abort_transport();
         } else {
-            self.via = Some(LinkVia::Relay {
-                label: relay_label(relay_url, &atem_id),
-            });
+            self.relay_label = Some(relay_label(relay_url, &atem_id));
             self.relay_origin = Some(atem_client::station_route::normalize_relay(relay_url)
                 .unwrap_or_else(|_| relay_url.trim_end_matches('/').to_owned()));
         }
@@ -2607,43 +2308,6 @@ pub(crate) fn device_auth_proof(
         .iter()
         .map(|byte| format!("{:02x}", byte))
         .collect())
-}
-
-fn read_local_bootstrap_token() -> Option<String> {
-    #[cfg(target_os = "macos")]
-    let path = dirs::data_dir()?
-        .join("Astation")
-        .join("local-bootstrap-token");
-
-    #[cfg(not(target_os = "macos"))]
-    return None;
-
-    #[cfg(target_os = "macos")]
-    read_local_bootstrap_token_from(&path)
-}
-
-/// Used on macOS (the only Astation platform) and by tests.
-#[cfg(all(unix, any(target_os = "macos", test)))]
-fn read_local_bootstrap_token_from(path: &std::path::Path) -> Option<String> {
-    use std::io::Read;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-        .ok()?;
-    let metadata = file.metadata().ok()?;
-    if !metadata.is_file()
-        || metadata.uid() != unsafe { libc::geteuid() }
-        || metadata.permissions().mode() & 0o077 != 0
-    {
-        return None;
-    }
-    let mut token = String::new();
-    file.read_to_string(&mut token).ok()?;
-    let token = token.trim().to_string();
-    (!token.is_empty()).then_some(token)
 }
 
 /// Build the relay WebSocket URL. `relay_base` is the ws/wss scheme + host
@@ -2843,7 +2507,7 @@ mod tests {
             let _profile = crate::test_profile::use_dir(state.path());
             let mut client = client.with_host_route(ready_route());
             let error = client
-                .connect_relay_identity_without_pairing(&base, "mac-room")
+                .connect_relay_identity(&base, "mac-room")
                 .await
                 .expect_err("refused");
             let refused = error.downcast_ref::<RouteRefusedError>().unwrap();
@@ -2900,7 +2564,7 @@ mod tests {
         let (state, client) = isolated_client("hosta-0000000-1a2b3c4d");
         let _profile = crate::test_profile::use_dir(state.path());
         let mut client = client.with_host_route(handle);
-        client.connect_relay_identity_without_pairing(&base, "mac-room").await.unwrap();
+        client.connect_relay_identity(&base, "mac-room").await.unwrap();
         // More than one page takes, and less than all of them.
         let pages = client.read_removal(EACH * 3).await;
         assert!(pages.len() < PAGES, "{}", pages.len());
@@ -2929,7 +2593,7 @@ mod tests {
         ] {
             let (base, server) = answering_relay("mac-room", reply.clone()).await;
             let error = client
-                .connect_relay_identity_without_pairing(&base, "mac-room")
+                .connect_relay_identity(&base, "mac-room")
                 .await
                 .expect_err("refused");
             assert!(server.await.unwrap(), "the proof went out");
@@ -2953,7 +2617,7 @@ mod tests {
         ] {
             let (base, server) = answering_relay("mac-room", reply.clone()).await;
             let error = client
-                .connect_relay_identity_without_pairing(&base, "mac-room")
+                .connect_relay_identity(&base, "mac-room")
                 .await
                 .expect_err("not connected");
             server.await.unwrap();
@@ -3038,7 +2702,7 @@ mod tests {
         // Verified: routed, and announced once on that socket.
         let (base, server) = announcement_relay("mac-room", ok.clone()).await;
         client
-            .connect_relay_identity_without_pairing(&base, "mac-room")
+            .connect_relay_identity(&base, "mac-room")
             .await
             .unwrap();
         assert!(client.routed());
@@ -3070,7 +2734,7 @@ mod tests {
             let (base, server) = announcement_relay("mac-room", reply.clone()).await;
             assert!(
                 client
-                    .connect_relay_identity_without_pairing(&base, "mac-room")
+                    .connect_relay_identity(&base, "mac-room")
                     .await
                     .is_err()
             );
@@ -3112,7 +2776,7 @@ mod tests {
         let mut client = client.with_host_route(handle.clone());
         let (base, server) = challenging_relay("mac-room").await;
         // No Astation answers: the connect fails, the proof went out.
-        assert!(client.connect_relay_identity_without_pairing(&base, "mac-room").await.is_err());
+        assert!(client.connect_relay_identity(&base, "mac-room").await.is_err());
         let (challenge, answer) = server.await.unwrap();
         let answer = answer.expect("the host answered the challenge");
         let route = verify_host_route_message(
@@ -3128,13 +2792,13 @@ mod tests {
 
         // Another room than the link's: no answer.
         let (base, server) = challenging_relay("another-room").await;
-        assert!(client.connect_relay_identity_without_pairing(&base, "mac-room").await.is_err());
+        assert!(client.connect_relay_identity(&base, "mac-room").await.is_err());
         assert_eq!(server.await.unwrap().1, None);
 
         // No device list: no answer.
         route::set(&handle, RouteState::Off("no device list"));
         let (base, server) = challenging_relay("mac-room").await;
-        assert!(client.connect_relay_identity_without_pairing(&base, "mac-room").await.is_err());
+        assert!(client.connect_relay_identity(&base, "mac-room").await.is_err());
         assert_eq!(server.await.unwrap().1, None);
 
         // A link that isn't a relay identity link (connect_raw alone) never
@@ -3217,7 +2881,7 @@ mod tests {
             let _ = socket.close(None).await;
         });
         client
-            .connect_relay_identity_without_pairing(&format!("http://{address}"), "mac-room")
+            .connect_relay_identity(&format!("http://{address}"), "mac-room")
             .await
             .unwrap();
         assert!(client.routed());
@@ -3249,77 +2913,6 @@ mod tests {
         server.await.unwrap();
     }
 
-    /// What the test local Astation does, in order ([`scripted_astation`]).
-    enum Step {
-        /// Sends this text.
-        Send(String),
-        /// Waits for Atem's `auth`.
-        Auth,
-    }
-
-    /// A test local Astation (`:8080`): it runs `steps`, then waits 300 ms
-    /// more, and returns every `host_route` Atem sent, in order (it then
-    /// closes the socket).
-    async fn scripted_astation(
-        steps: Vec<Step>,
-    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
-            let mut routes = Vec::new();
-            use serde_json::Value;
-            // The next frame Atem sent (a `host_route` kept), or `None`.
-            async fn next(
-                socket: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
-                routes: &mut Vec<String>,
-                within: Duration,
-            ) -> Option<Value> {
-                let frame = tokio::time::timeout(within, socket.next()).await.ok()??;
-                let Ok(Message::Text(text)) = frame else { return Some(Value::Null) };
-                let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-                if value["op"] == "host_route" {
-                    routes.push(text);
-                }
-                Some(value)
-            }
-            for step in steps {
-                match step {
-                    Step::Send(text) => socket.send(Message::Text(text)).await.unwrap(),
-                    Step::Auth => loop {
-                        let value = next(&mut socket, &mut routes, WAIT).await.expect("an auth");
-                        if value["type"] == "statusUpdate" && value["data"]["status"] == "auth" {
-                            break;
-                        }
-                    },
-                }
-            }
-            while next(&mut socket, &mut routes, Duration::from_millis(300)).await.is_some() {}
-            let _ = socket.close(None).await;
-            routes
-        });
-        (format!("ws://{address}"), server)
-    }
-
-    fn auth_required_text(astation_id: &str, challenge: &str) -> String {
-        auth_required_over(astation_id, challenge, "lan")
-    }
-
-    /// Astation's `auth_required` over `transport` (`loopback`: answered
-    /// with the local bootstrap proof, which any Astation id may ask for).
-    fn auth_required_over(astation_id: &str, challenge: &str, transport: &str) -> String {
-        serde_json::json!({"type": "statusUpdate", "data": {"status": "auth_required",
-            "data": {"astation_id": astation_id, "challenge": challenge,
-                     "transport": transport, "protocol": "2"}}})
-        .to_string()
-    }
-
-    fn authenticated_text() -> String {
-        serde_json::json!({"type": "statusUpdate", "data": {"status": "authenticated", "data": {}}})
-            .to_string()
-    }
-
     /// A host route state at `log`'s head for `host-1`.
     fn route_ready(
         log: &crate::session_protocol::membership::r9log::TestLog,
@@ -3338,229 +2931,6 @@ mod tests {
             },
             key: std::sync::Arc::new(crate::session_protocol::r9::HostKey::new(&secret(seed))),
         }
-    }
-
-    /// A test client of the profile in `state`, paired with `mac-local`
-    /// (a saved session), its cred agent a locked one of that profile.
-    fn local_client(state: &std::path::Path) -> AstationClient {
-        crate::pairing::tests::write_bound(state, "mac-local", 1, "binding-1", ("session-1", "token-1"));
-        let paths = crate::paths::ProfilePaths::in_dir(state).cred;
-        AstationClient::new_with_test_state("hosta-0000000-1a2b3c4d", state)
-            .with_agent(std::sync::Arc::new(crate::memory::cred_agent::test_agent(&paths)))
-    }
-
-    /// The client's next message, until `server` ended and nothing it sent
-    /// before is left unread (`None`): a slow client still handles all of
-    /// it, never only what it read in time.
-    async fn next_message(
-        client: &mut AstationClient,
-        server: &tokio::task::JoinHandle<Vec<String>>,
-    ) -> Option<AstationMessage> {
-        loop {
-            let finished = server.is_finished();
-            let next = tokio::time::timeout(Duration::from_millis(50), client.recv_message_async()).await;
-            if let Ok(Some(message)) = next {
-                return Some(message);
-            }
-            if finished {
-                return None;
-            }
-            if matches!(next, Ok(None)) {
-                // The socket closed: the server ends soon.
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        }
-    }
-
-    /// Plays the App's part on `client`'s link until `server` ends and
-    /// every message it sent was handled: Astation's `auth_required`
-    /// answered and its `authenticated` taken as the App's
-    /// re-authentication does (`upgrade_routed`); every message the client
-    /// read returned.
-    async fn play_app(
-        client: &mut AstationClient,
-        server: &tokio::task::JoinHandle<Vec<String>>,
-    ) -> Vec<AstationMessage> {
-        let mut others = Vec::new();
-        while let Some(message) = next_message(client, server).await {
-            match &message {
-                AstationMessage::StatusUpdate { status, .. } if status == "auth_required" => {
-                    client.answer_auth_required(&message).await.unwrap();
-                }
-                AstationMessage::StatusUpdate { status, .. } if status == "authenticated" => {
-                    client.upgrade_routed();
-                }
-                _ => {}
-            }
-            others.push(message);
-        }
-        others
-    }
-
-    /// A local link answers no challenge (a paired host connects only
-    /// through the relay, owner decision 2026-12-20: the local link is for
-    /// pairing, and Astation dropped its Station proxy, #234 7879564098):
-    /// nothing is sent, and it never reaches the App.
-    #[tokio::test]
-    async fn a_local_link_ignores_the_stations_challenge() {
-        let state = tempfile::tempdir().unwrap();
-        let _profile = crate::test_profile::use_dir(state.path());
-        let mut client = local_client(state.path());
-        let challenge = atem_client::host_route::HostChallenge::new("mac-local")
-            .to_json()
-            .to_string();
-        let (url, server) = scripted_astation(vec![
-            Step::Send(auth_required_text("mac-local", &"a".repeat(64))),
-            Step::Auth,
-            Step::Send(authenticated_text()),
-            Step::Send(challenge),
-        ])
-        .await;
-        client.connect_without_pairing(&url).await.unwrap();
-        let others = play_app(&mut client, &server).await;
-        assert_eq!(server.await.unwrap(), Vec::<String>::new(), "no answer");
-        assert!(
-            !others
-                .iter()
-                .any(|m| matches!(m, AstationMessage::Relay(..))),
-            "never passed on"
-        );
-    }
-
-    /// A test local Astation that sends `texts`, then returns every frame
-    /// Atem sent (JSON, `null` for one that isn't) until the socket closed.
-    async fn frames_peer(
-        texts: Vec<String>,
-    ) -> (String, tokio::task::JoinHandle<Vec<serde_json::Value>>) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
-            for text in texts {
-                if socket.send(Message::Text(text)).await.is_err() {
-                    break;
-                }
-            }
-            let mut frames = Vec::new();
-            while let Ok(Some(Ok(frame))) = tokio::time::timeout(WAIT, socket.next()).await {
-                match frame {
-                    Message::Text(text) => {
-                        frames.push(serde_json::from_str(&text).unwrap_or_default())
-                    }
-                    Message::Close(_) => break,
-                    _ => {}
-                }
-            }
-            frames
-        });
-        (format!("ws://{address}"), server)
-    }
-
-    /// A paired host's local step takes only its paired Astation (found
-    /// answering Astation, #120 7808168234): a loopback challenge from
-    /// another one (the Mac app, on a host a phone paired) is refused before
-    /// any proof, though the loopback bootstrap proof names any Astation id
-    /// and a token is there, so the connect loop goes on to the paired
-    /// Astation's relay room; the error carries no session advice. Nothing
-    /// is answered on that socket: no `auth`, and no route proof. A
-    /// background connect and a pairing one alike.
-    #[tokio::test]
-    async fn a_paired_hosts_local_step_refuses_another_astation() {
-        for pairing in [false, true] {
-            let state = tempfile::tempdir().unwrap();
-            let _profile = crate::test_profile::use_dir(state.path());
-            let mut client = local_client(state.path());
-            with_bootstrap_token(state.path(), &mut client);
-            let challenge = atem_client::host_route::HostChallenge::new("mac-local")
-                .to_json()
-                .to_string();
-            let (url, server) = frames_peer(vec![
-                auth_required_over("mac-other", &"a".repeat(64), "loopback"),
-                authenticated_text(),
-                challenge,
-            ])
-            .await;
-            let result = if pairing {
-                client.connect(&url).await
-            } else {
-                client.connect_without_pairing(&url).await
-            };
-            let error = result.expect_err("refused");
-            assert!(error.to_string().contains("mac-local"), "{error}");
-            assert!(
-                error.downcast_ref::<SessionError>().is_none(),
-                "no advice: {error}"
-            );
-            let frames = server.await.unwrap();
-            assert!(
-                frames
-                    .iter()
-                    .all(|f| f["data"]["status"] != "auth" && f["op"] != "host_route"),
-                "pairing {pairing}: {frames:?}"
-            );
-        }
-    }
-
-    /// The paired Astation's loopback challenge is answered as before, and
-    /// a profile with no binding (first pairing, an unfinished one) still
-    /// takes any local Astation: `atem pair` needs it.
-    #[tokio::test]
-    async fn the_local_step_takes_the_paired_astation_or_any_before_pairing() {
-        let (state, mut client) = isolated_client("atem-test-local-paired");
-        let _profile = crate::test_profile::use_dir(state.path());
-        with_bootstrap_token(state.path(), &mut client);
-        crate::pairing::tests::bound_profile(state.path(), "mac-local");
-        let (url, server) = granting_peer("mac-local", "loopback").await;
-        client.connect_without_pairing(&url).await.unwrap();
-        assert_eq!(client.connected_astation_id(), Some("mac-local"));
-        drop(client);
-        server.await.unwrap();
-        for unbound in [false, true] {
-            let (state, mut client) = isolated_client("atem-test-local-unpaired");
-            let _profile = crate::test_profile::use_dir(state.path());
-            with_bootstrap_token(state.path(), &mut client);
-            if unbound {
-                crate::pairing::tests::set_session(
-                    state.path(),
-                    "mac-local",
-                    "stale",
-                    "stale-token",
-                );
-            }
-            let (url, server) = granting_peer("mac-other", "loopback").await;
-            client.connect_without_pairing(&url).await.unwrap();
-            assert_eq!(
-                client.connected_astation_id(),
-                Some("mac-other"),
-                "unbound {unbound}"
-            );
-            drop(client);
-            server.await.unwrap();
-        }
-    }
-
-    /// The refusal's runtime.log line: once per text an hour (the connect
-    /// loop retries every 30 s), another text at once.
-    #[test]
-    fn the_other_local_astation_line_is_rate_limited() {
-        let start = std::time::Instant::now();
-        let mut last = None;
-        assert!(line_due(&mut last, "a", start));
-        assert!(!line_due(&mut last, "a", start + Duration::from_secs(30)));
-        assert!(!line_due(
-            &mut last,
-            "a",
-            start + OTHER_LOCAL_LINE_EVERY - Duration::from_secs(1)
-        ));
-        assert!(line_due(&mut last, "b", start + Duration::from_secs(60)));
-        assert!(line_due(&mut last, "a", start + Duration::from_secs(90)));
-        assert!(!line_due(&mut last, "a", start + Duration::from_secs(120)));
-        assert!(line_due(
-            &mut last,
-            "a",
-            start + Duration::from_secs(90) + OTHER_LOCAL_LINE_EVERY
-        ));
     }
 
     /// §R9.7b (N1): the upgrade of a routed link saves a granted session
@@ -3610,60 +2980,31 @@ mod tests {
     /// session refresh, no relay code, no connection.
     #[tokio::test]
     async fn delayed_authentication_cannot_adopt_a_later_binding() {
-        use std::os::unix::fs::PermissionsExt;
-        for transport in ["relay", "loopback"] {
-            let state = tempfile::tempdir().unwrap();
-            crate::pairing::tests::bound_profile(state.path(), "mac-a");
-            crate::pairing::tests::set_session(state.path(), "mac-a", "old-session", "old-token");
-            let token_path = state.path().join("local-bootstrap-token");
-            fs::write(&token_path, "bootstrap-secret\n").unwrap();
-            fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).unwrap();
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let address = listener.local_addr().unwrap();
-            let dir = state.path().to_path_buf();
-            let server = tokio::spawn(async move {
-                let (stream, _) = listener.accept().await.unwrap();
-                let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
-                let challenge = reauth_challenge("mac-a", transport);
-                socket
-                    .send(Message::Text(serde_json::to_string(&challenge).unwrap()))
-                    .await
-                    .unwrap();
-                // The proof is out; meanwhile the profile is unpaired and
-                // paired again, with a new session.
-                socket.next().await.unwrap().unwrap();
-                let src = crate::profile::Sources::in_dir(&dir);
-                crate::pairing::unpair(&src).unwrap();
-                let before = crate::pairing::capture(&src).unwrap();
-                crate::pairing::bind_new(&src, &before, "mac-a").unwrap();
-                crate::pairing::tests::set_session(&dir, "mac-a", "new-session", "new-token");
-                let reply = AstationMessage::StatusUpdate {
-                    status: "authenticated".into(),
-                    data: std::collections::HashMap::new(),
-                };
-                socket
-                    .send(Message::Text(serde_json::to_string(&reply).unwrap()))
-                    .await
-                    .unwrap();
-                let _ = socket.next().await;
-            });
-            let mut client = AstationClient::new_with_test_state("atem-test", state.path());
-            client.local_token_path_override = Some(token_path);
-            let error = client
-                .connect_without_pairing(&format!("ws://{address}"))
-                .await
-                .unwrap_err();
-            assert!(
-                format!("{error:#}").contains(crate::pairing::CHANGED),
-                "{transport}: {error:#}"
-            );
-            assert!(client.capture().is_none());
-            assert_eq!(
-                crate::pairing::tests::session_id(state.path()).as_deref(),
-                Some("new-session")
-            );
-            server.await.unwrap();
-        }
+        let (state, mut client) = isolated_client("atem-test");
+        crate::pairing::tests::bound_profile(state.path(), "mac-a");
+        crate::pairing::tests::set_session(state.path(), "mac-a", "old-session", "old-token");
+        let dir = state.path().to_path_buf();
+        let (base, server) = room("mac-a", async move |mut socket| {
+            // The proof is out; meanwhile the profile is unpaired and
+            // paired again, with a new session.
+            next_auth(&mut socket).await.expect("the proof");
+            let src = crate::profile::Sources::in_dir(&dir);
+            crate::pairing::unpair(&src).unwrap();
+            let before = crate::pairing::capture(&src).unwrap();
+            crate::pairing::bind_new(&src, &before, "mac-a").unwrap();
+            crate::pairing::tests::set_session(&dir, "mac-a", "new-session", "new-token");
+            send_status(&mut socket, "authenticated", &[]).await;
+            let _ = socket.next().await;
+        })
+        .await;
+        let error = client.connect_relay_identity(&base, "mac-a").await.unwrap_err();
+        assert!(format!("{error:#}").contains(crate::pairing::CHANGED), "{error:#}");
+        assert!(client.capture().is_none());
+        assert_eq!(
+            crate::pairing::tests::session_id(state.path()).as_deref(),
+            Some("new-session")
+        );
+        server.await.unwrap();
     }
 
     /// N10 and the reader's cap: over the 2 MiB envelope bound nothing is
@@ -3941,110 +3282,101 @@ mod tests {
         (format!("ws://{address}"), server)
     }
 
-    fn reauth_challenge(astation_id: &str, transport: &str) -> AstationMessage {
+    fn reauth_challenge(astation_id: &str) -> AstationMessage {
         AstationMessage::StatusUpdate {
             status: "auth_required".to_string(),
             data: std::collections::HashMap::from([
                 ("astation_id".to_string(), astation_id.to_string()),
                 ("challenge".to_string(), "d".repeat(64)),
-                ("transport".to_string(), transport.to_string()),
+                ("transport".to_string(), "relay".to_string()),
                 ("protocol".to_string(), "2".to_string()),
             ]),
         }
     }
 
-    /// A test Astation that challenges over `transport`, grants the session
-    /// `granted-session` to the first `auth` it gets, then keeps the socket
-    /// open until Atem closes it.
-    async fn granting_peer(astation_id: &str, transport: &str) -> (String, tokio::task::JoinHandle<()>) {
+    type Socket = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
+
+    /// A test Station with Astation `astation_id` in its room: the first
+    /// connection gets Astation's challenge, then `serve` runs on it. The
+    /// Station's base URL.
+    async fn room<T: Send + 'static, F: Future<Output = T> + Send + 'static>(
+        astation_id: &str,
+        serve: impl FnOnce(Socket) -> F + Send + 'static,
+    ) -> (String, tokio::task::JoinHandle<T>) {
+        challenged_room(reauth_challenge(astation_id), serve).await
+    }
+
+    /// [`room`], with the challenge as given.
+    async fn challenged_room<T: Send + 'static, F: Future<Output = T> + Send + 'static>(
+        challenge: AstationMessage,
+        serve: impl FnOnce(Socket) -> F + Send + 'static,
+    ) -> (String, tokio::task::JoinHandle<T>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let challenge = reauth_challenge(astation_id, transport);
+        let challenge = serde_json::to_string(&challenge).unwrap();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
-            socket
-                .send(Message::Text(serde_json::to_string(&challenge).unwrap()))
-                .await
-                .unwrap();
-            while let Some(Ok(frame)) = socket.next().await {
-                let Message::Text(text) = frame else { continue };
-                let Ok(AstationMessage::StatusUpdate { status, .. }) = serde_json::from_str(&text) else {
-                    continue;
-                };
-                if status != "auth" {
-                    continue;
-                }
-                let granted = AstationMessage::StatusUpdate {
-                    status: "auth".into(),
-                    data: std::collections::HashMap::from([
-                        ("status".to_string(), "granted".to_string()),
-                        ("session_id".to_string(), "granted-session".to_string()),
-                        ("token".to_string(), "granted-token".to_string()),
-                    ]),
-                };
-                socket
-                    .send(Message::Text(serde_json::to_string(&granted).unwrap()))
-                    .await
-                    .unwrap();
-                break;
-            }
-            while let Some(Ok(_)) = socket.next().await {}
+            socket.send(Message::Text(challenge)).await.unwrap();
+            serve(socket).await
         });
-        (format!("ws://{address}"), server)
+        (format!("http://{address}"), server)
     }
 
-    fn with_bootstrap_token(state: &std::path::Path, client: &mut AstationClient) {
-        use std::os::unix::fs::PermissionsExt;
-        let token_path = state.join("local-bootstrap-token");
-        fs::write(&token_path, "bootstrap-secret\n").unwrap();
-        fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).unwrap();
-        client.local_token_path_override = Some(token_path);
-    }
-
-    /// After `atem unpair` (or on a profile never paired), the runtime's
-    /// background reconnect to the local Astation authenticates with the
-    /// loopback proof; the session Astation grants stays in memory: no
-    /// pairing record appears, and the profile stays not paired.
-    #[tokio::test]
-    async fn a_background_local_grant_never_creates_a_pairing() {
-        for unpaired in [true, false] {
-            let (state, mut client) = isolated_client("atem-test-local-grant");
-            let _profile = crate::test_profile::use_dir(state.path());
-            with_bootstrap_token(state.path(), &mut client);
-            let src = crate::profile::Sources::in_dir(state.path());
-            if unpaired {
-                crate::pairing::tests::bound_profile(state.path(), "mac-local");
-                crate::pairing::unpair(&src).unwrap();
+    /// The next `auth` Atem sends (its `hello` skipped); `None` once it
+    /// closed the socket.
+    async fn next_auth(socket: &mut Socket) -> Option<std::collections::HashMap<String, String>> {
+        let auth = async {
+            while let Some(Ok(frame)) = socket.next().await {
+                if let Message::Text(text) = frame
+                    && let Ok(AstationMessage::StatusUpdate { status, data }) = serde_json::from_str(&text)
+                    && status == "auth"
+                {
+                    return Some(data);
+                }
             }
-            let (url, server) = granting_peer("mac-local", "loopback").await;
-            client.connect_without_pairing(&url).await.unwrap();
-            assert_eq!(client.connected_astation_id(), Some("mac-local"));
-            assert!(!src.paths.pairing.record.exists(), "unpaired {unpaired}: a record appeared");
-            assert!(!crate::status::profile_paired(&src));
-            assert_eq!(crate::status::pair_start(&src).unwrap(), crate::status::PairStart::Pair);
-            let report = crate::status::gather_with(&src, None);
-            assert_eq!(report.pairing.value, "not paired");
-            // Still usable: the guard compares against no saved session.
-            client.refresh_session().unwrap();
-            assert!(!src.paths.pairing.record.exists());
-            drop(client);
-            server.await.unwrap();
-        }
+            None
+        };
+        tokio::time::timeout(WAIT, auth).await.expect("an auth, or the end of the link")
     }
 
-    /// The background reconnect of a pairing (bound) still keeps the session
-    /// Astation grants on the loopback, in the existing record.
+    async fn send_status(socket: &mut Socket, status: &str, data: &[(&str, &str)]) {
+        let message = AstationMessage::StatusUpdate {
+            status: status.into(),
+            data: data.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+        };
+        let text = serde_json::to_string(&message).unwrap();
+        socket.send(Message::Text(text)).await.unwrap();
+    }
+
+    const GRANTED: &[(&str, &str)] = &[
+        ("status", "granted"),
+        ("session_id", "granted-session"),
+        ("token", "granted-token"),
+    ];
+
+    /// A [`room`] that grants the session `granted-session` to the first
+    /// `auth` it gets, then keeps the socket open until Atem closes it.
+    async fn granting_room(astation_id: &str) -> (String, tokio::task::JoinHandle<()>) {
+        room(astation_id, async |mut socket| {
+            next_auth(&mut socket).await.expect("an auth");
+            send_status(&mut socket, "auth", GRANTED).await;
+            while let Some(Ok(_)) = socket.next().await {}
+        })
+        .await
+    }
+
+    /// The background reconnect of a pairing (bound) keeps the session
+    /// Astation grants, in the existing record.
     #[tokio::test]
-    async fn a_background_local_grant_updates_the_bound_pairings_session() {
-        let (state, mut client) = isolated_client("atem-test-local-bound");
+    async fn a_background_grant_updates_the_bound_pairings_session() {
+        let (state, mut client) = isolated_client("atem-test-bound");
         let _profile = crate::test_profile::use_dir(state.path());
-        with_bootstrap_token(state.path(), &mut client);
-        crate::pairing::tests::bound_profile(state.path(), "mac-local");
+        crate::pairing::tests::bound_profile(state.path(), "mac-bound");
         let src = crate::profile::Sources::in_dir(state.path());
         let before = crate::pairing::load(&src).unwrap();
-        let (url, server) = granting_peer("mac-local", "loopback").await;
-        client.connect_without_pairing(&url).await.unwrap();
+        let (base, server) = granting_room("mac-bound").await;
+        client.connect_relay_identity(&base, "mac-bound").await.unwrap();
         assert_eq!(
             crate::pairing::tests::session_id(state.path()).as_deref(),
             Some("granted-session")
@@ -4056,86 +3388,32 @@ mod tests {
         server.await.unwrap();
     }
 
-    /// A record without a binding (a pairing that stopped before it) is not
-    /// updated by a background grant, and is not a pairing.
+    /// `atem pair`'s identity link starts the record with the granted
+    /// session; `bind_new` then binds it.
     #[tokio::test]
-    async fn a_background_local_grant_leaves_a_record_without_a_binding_alone() {
-        let (state, mut client) = isolated_client("atem-test-local-unbound");
+    async fn a_pairing_connection_saves_the_granted_session_and_binds() {
+        let (state, client) = isolated_client("atem-test-pair-grant");
         let _profile = crate::test_profile::use_dir(state.path());
-        with_bootstrap_token(state.path(), &mut client);
-        crate::pairing::tests::set_session(state.path(), "mac-local", "stale", "stale-token");
+        let mut client = client.with_pairing_attempt("PAIRCODE", "attempt-1");
         let src = crate::profile::Sources::in_dir(state.path());
-        let (url, server) = granting_peer("mac-local", "loopback").await;
-        client.connect_without_pairing(&url).await.unwrap();
-        assert_eq!(crate::pairing::tests::session_id(state.path()).as_deref(), Some("stale"));
-        assert_eq!(crate::status::pair_start(&src).unwrap(), crate::status::PairStart::Pair);
+        let before = crate::pairing::capture(&src).unwrap();
+        let (base, server) = granting_room("mac-pair").await;
+        client.connect_relay_identity(&base, "mac-pair").await.unwrap();
+        assert_eq!(
+            crate::pairing::tests::session_id(state.path()).as_deref(),
+            Some("granted-session")
+        );
+        let after = crate::pairing::bind_new(&src, &before, "mac-pair").unwrap();
+        client.adopt_binding(&before, &after).unwrap();
+        client.refresh_session().unwrap();
+        assert_eq!(crate::status::pairing(&src).unwrap().astation_id, "mac-pair");
+        assert_ne!(crate::status::pair_start(&src).unwrap(), crate::status::PairStart::Pair);
+        assert_eq!(
+            crate::pairing::tests::session_id(state.path()).as_deref(),
+            Some("granted-session")
+        );
         drop(client);
         server.await.unwrap();
-    }
-
-    /// `atem pair`'s connections (local and relay) still start the record
-    /// with the granted session; `bind_new` then binds it.
-    #[tokio::test]
-    async fn pairing_connections_save_the_granted_session_and_bind() {
-        for transport in ["loopback", "relay"] {
-            let (state, mut client) = isolated_client("atem-test-pair-grant");
-            let _profile = crate::test_profile::use_dir(state.path());
-            with_bootstrap_token(state.path(), &mut client);
-            let src = crate::profile::Sources::in_dir(state.path());
-            let before = crate::pairing::capture(&src).unwrap();
-            let (url, server) = granting_peer("mac-pair", transport).await;
-            if transport == "relay" {
-                let base = url.replace("ws://", "http://");
-                client.connect_relay_identity(&base, "mac-pair").await.unwrap();
-            } else {
-                client.connect(&url).await.unwrap();
-            }
-            assert_eq!(
-                crate::pairing::tests::session_id(state.path()).as_deref(),
-                Some("granted-session"),
-                "{transport}"
-            );
-            let after = crate::pairing::bind_new(&src, &before, "mac-pair").unwrap();
-            client.adopt_binding(&before, &after).unwrap();
-            client.refresh_session().unwrap();
-            assert_eq!(crate::status::pairing(&src).unwrap().astation_id, "mac-pair");
-            assert_ne!(crate::status::pair_start(&src).unwrap(), crate::status::PairStart::Pair, "{transport}");
-            assert_eq!(
-                crate::pairing::tests::session_id(state.path()).as_deref(),
-                Some("granted-session")
-            );
-            drop(client);
-            server.await.unwrap();
-        }
-    }
-
-    #[tokio::test]
-    async fn reauth_over_loopback_answers_with_the_local_proof() {
-        use std::os::unix::fs::PermissionsExt;
-        let (state, mut client) = isolated_client("atem-test-loopback");
-        let token_path = state.path().join("local-bootstrap-token");
-        fs::write(&token_path, "bootstrap-secret\n").unwrap();
-        fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).unwrap();
-        client.local_token_path_override = Some(token_path);
-        let (url, server) = recording_peer().await;
-        client.connect_raw(&url).await.unwrap();
-        client.pin_astation_for_test("astation-local");
-
-        let challenge = reauth_challenge("astation-local", "loopback");
-        client.answer_auth_required(&challenge).await.unwrap();
-        assert!(client.is_answered_challenge(&challenge));
-        let Some(AstationMessage::StatusUpdate { status, data }) = server.await.unwrap() else {
-            panic!("no proof reached Astation");
-        };
-        assert_eq!(status, "auth");
-        assert_eq!(data["method"], "local_proof");
-        assert_eq!(data["atem_id"], "atem-test-loopback");
-        assert_eq!(data["display_name"], client.display_name());
-        assert_eq!(
-            data["proof"],
-            device_auth_proof("bootstrap-secret", &"d".repeat(64), "astation-local", "atem-test-loopback", "local").unwrap()
-        );
-        assert!(!data.contains_key("session_id"));
     }
 
     #[tokio::test]
@@ -4146,7 +3424,7 @@ mod tests {
         client.pin_astation_for_test("astation-unknown");
 
         let error = client
-            .answer_auth_required(&reauth_challenge("astation-unknown", "relay"))
+            .answer_auth_required(&reauth_challenge("astation-unknown"))
             .await
             .expect_err("answered without a saved session");
         assert!(error.to_string().contains("atem pair"), "{error}");
@@ -4166,36 +3444,15 @@ mod tests {
     #[tokio::test]
     async fn an_interrupted_unpair_never_authenticates_with_the_leftover_session() {
         let (state, mut client) = isolated_client("atem-test-leftover");
+        let _profile = crate::test_profile::use_dir(state.path());
         interrupted_unpair(state.path(), "astation-a");
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
-            let challenge = reauth_challenge("astation-a", "relay");
-            socket
-                .send(Message::Text(serde_json::to_string(&challenge).unwrap()))
-                .await
-                .unwrap();
-            // Whatever Atem sends before it gives up (nothing, it should be).
-            let mut frames = Vec::new();
-            while let Ok(Some(Ok(Message::Text(text)))) =
-                tokio::time::timeout(Duration::from_secs(2), socket.next()).await
-            {
-                frames.push(text);
-            }
-            frames
-        });
+        let (base, server) = room("astation-a", async |mut socket| next_auth(&mut socket).await).await;
         let error = client
-            .connect_without_pairing(&format!("ws://{address}"))
+            .connect_relay_identity(&base, "astation-a")
             .await
             .expect_err("authenticated with a leftover session");
         assert!(format!("{error:#}").contains(crate::pairing::NO_BINDING), "{error:#}");
-        let frames = server.await.unwrap();
-        assert!(
-            !frames.iter().any(|frame| frame.contains("leftover-session")),
-            "{frames:?}"
-        );
+        assert_eq!(server.await.unwrap(), None);
     }
 
     #[tokio::test]
@@ -4206,7 +3463,7 @@ mod tests {
         client.connect_raw(&url).await.unwrap();
         client.pin_astation_for_test("astation-a");
         let error = client
-            .answer_auth_required(&reauth_challenge("astation-a", "relay"))
+            .answer_auth_required(&reauth_challenge("astation-a"))
             .await
             .expect_err("answered with a leftover session");
         assert!(error.to_string().contains(crate::pairing::NO_BINDING), "{error}");
@@ -4222,7 +3479,7 @@ mod tests {
         client.pin_astation_for_test("astation-pinned");
 
         let error = client
-            .answer_auth_required(&reauth_challenge("astation-other", "relay"))
+            .answer_auth_required(&reauth_challenge("astation-other"))
             .await
             .expect_err("answered a different Astation");
         assert!(error.to_string().contains("astation-other"), "{error}");
@@ -4247,427 +3504,138 @@ mod tests {
         );
     }
 
-    #[test]
-    fn local_bootstrap_token_requires_private_permissions() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("local-bootstrap-token");
-        fs::write(&path, "bootstrap-secret\n").unwrap();
-
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        assert_eq!(
-            read_local_bootstrap_token_from(&path).as_deref(),
-            Some("bootstrap-secret")
-        );
-
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
-        assert_eq!(read_local_bootstrap_token_from(&path), None);
-    }
-
-    #[test]
-    fn local_bootstrap_token_refuses_symlink() {
-        use std::os::unix::fs::{PermissionsExt, symlink};
-
-        let directory = tempfile::tempdir().unwrap();
-        let target = directory.path().join("bootstrap-target");
-        let link = directory.path().join("local-bootstrap-token");
-        fs::write(&target, "bootstrap-secret\n").unwrap();
-        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
-        symlink(&target, &link).unwrap();
-
-        assert_eq!(read_local_bootstrap_token_from(&link), None);
-        assert_eq!(fs::read_to_string(&target).unwrap(), "bootstrap-secret\n");
-    }
-
+    /// `atem pair`'s identity link continues its attempt (the room's code,
+    /// the hello's id), names this host, and ends at Astation's denial.
     #[tokio::test]
-    async fn practical_websocket_v2_pairing_sends_identity_and_handles_denial() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("failed to bind test Astation");
-        let address = listener.local_addr().unwrap();
-        let astation_id = format!("astation-integration-{}", uuid::Uuid::new_v4());
-        let expected_astation_id = astation_id.clone();
-
-        let server = tokio::spawn(async move {
-            let (stream, _) = listener
-                .accept()
-                .await
-                .expect("test Astation did not accept");
-            let mut socket = tokio_tungstenite::accept_async(stream)
-                .await
-                .expect("WebSocket handshake failed");
-            let auth_required = AstationMessage::StatusUpdate {
-                status: "auth_required".to_string(),
-                data: std::collections::HashMap::from([
-                    ("astation_id".to_string(), expected_astation_id),
-                    ("challenge".to_string(), "a".repeat(64)),
-                    ("transport".to_string(), "lan".to_string()),
-                    ("protocol".to_string(), "2".to_string()),
-                ]),
-            };
-            socket
-                .send(Message::Text(
-                    serde_json::to_string(&auth_required).unwrap(),
-                ))
-                .await
-                .unwrap();
-
-            let frame = tokio::time::timeout(WAIT, socket.next())
-                .await
-                .expect("timed out waiting for pairing request")
-                .expect("Atem closed before pairing request")
-                .expect("failed to read pairing request");
-            let Message::Text(text) = frame else {
-                panic!("expected text pairing request");
-            };
-            let request: AstationMessage = serde_json::from_str(&text).unwrap();
-            let AstationMessage::StatusUpdate { status, data } = request else {
-                panic!("expected authentication status update");
-            };
-            assert_eq!(status, "auth");
-            assert!(!data["atem_id"].is_empty());
-            assert!(!data["hostname"].is_empty());
-            assert_eq!(data["display_name"], "私のパソコン 🚀");
-            assert_eq!(data["pairing_code"].len(), 8);
-            assert!(
-                data["pairing_code"]
-                    .chars()
-                    .all(|value| value.is_ascii_digit())
-            );
-            assert!(!data.contains_key("session_id"));
-            assert!(!data.contains_key("proof"));
-
-            let denied = AstationMessage::StatusUpdate {
-                status: "auth".to_string(),
-                data: std::collections::HashMap::from([
-                    ("status".to_string(), "denied".to_string()),
-                    ("message".to_string(), "integration denial".to_string()),
-                ]),
-            };
-            socket
-                .send(Message::Text(serde_json::to_string(&denied).unwrap()))
-                .await
-                .unwrap();
-        });
-
-        let (_state, mut client) = named_client("atem-test-denial", "私のパソコン 🚀");
+    async fn a_pairing_sends_its_attempt_and_identity_and_handles_denial() {
+        let (base, server) = room("astation-denies", async |mut socket| {
+            let auth = next_auth(&mut socket).await.expect("a pairing request");
+            let denied = [("status", "denied"), ("message", "integration denial")];
+            send_status(&mut socket, "auth", &denied).await;
+            auth
+        })
+        .await;
+        let (_state, client) = named_client("atem-test-denial", "私のパソコン 🚀");
         let error = client
-            .connect(&format!("ws://{address}"))
+            .with_pairing_attempt("PAIRCODE", "attempt-1")
+            .connect_relay_identity(&base, "astation-denies")
             .await
             .expect_err("denied pairing unexpectedly authenticated");
-        assert!(
-            error
-                .to_string()
-                .contains("Pairing denied: integration denial")
-        );
-        server.await.unwrap();
+        assert!(error.to_string().contains("Pairing denied: integration denial"), "{error}");
+        let auth = server.await.unwrap();
+        assert_eq!(auth["atem_id"], "atem-test-denial");
+        assert!(!auth["hostname"].is_empty());
+        assert_eq!(auth["display_name"], "私のパソコン 🚀");
+        assert_eq!(auth["pairing_code"], "PAIRCODE");
+        assert_eq!(auth["pairing_attempt_id"], "attempt-1");
+        assert!(!auth.contains_key("session_id") && !auth.contains_key("proof"));
     }
 
     #[tokio::test]
-    async fn practical_websocket_pairing_fails_when_session_cannot_be_persisted() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("failed to bind test Astation");
-        let address = listener.local_addr().unwrap();
-        let directory = tempfile::tempdir().unwrap();
+    async fn a_pairing_fails_when_its_session_cannot_be_persisted() {
+        let (state, client) = isolated_client("atem-test-persist-failure");
         // The record can't be written: a directory (not empty) is in its place.
-        let record = crate::paths::ProfilePaths::in_dir(directory.path()).pairing.record;
-        let server_record = record.clone();
-
-        let server = tokio::spawn(async move {
-            let (stream, _) = listener
-                .accept()
-                .await
-                .expect("test Astation did not accept");
-            let mut socket = tokio_tungstenite::accept_async(stream)
-                .await
-                .expect("WebSocket handshake failed");
-            let auth_required = AstationMessage::StatusUpdate {
-                status: "auth_required".to_string(),
-                data: std::collections::HashMap::from([
-                    (
-                        "astation_id".to_string(),
-                        "astation-persist-failure".to_string(),
-                    ),
-                    ("challenge".to_string(), "e".repeat(64)),
-                    ("transport".to_string(), "lan".to_string()),
-                    ("protocol".to_string(), "2".to_string()),
-                ]),
-            };
-            socket
-                .send(Message::Text(
-                    serde_json::to_string(&auth_required).unwrap(),
-                ))
-                .await
-                .unwrap();
-
-            tokio::time::timeout(WAIT, socket.next())
-                .await
-                .expect("timed out waiting for pairing request")
-                .expect("Atem closed before pairing request")
-                .expect("failed to read pairing request");
-
-            fs::create_dir_all(server_record.join("occupied")).unwrap();
-            let granted = AstationMessage::StatusUpdate {
-                status: "auth".to_string(),
-                data: std::collections::HashMap::from([
-                    ("status".to_string(), "granted".to_string()),
-                    ("session_id".to_string(), "session-new".to_string()),
-                    ("token".to_string(), "token-new".to_string()),
-                ]),
-            };
-            socket
-                .send(Message::Text(serde_json::to_string(&granted).unwrap()))
-                .await
-                .unwrap();
-        });
-
-        let mut client =
-            AstationClient::new_with_test_state("atem-test-persist-failure", directory.path());
+        let record = crate::paths::ProfilePaths::in_dir(state.path()).pairing.record;
+        let occupied = record.join("occupied");
+        let in_the_way = occupied.clone();
+        let (base, server) = room("astation-persist-failure", async move |mut socket| {
+            next_auth(&mut socket).await.expect("a pairing request");
+            fs::create_dir_all(in_the_way).unwrap();
+            send_status(&mut socket, "auth", GRANTED).await;
+        })
+        .await;
         client
-            .connect(&format!("ws://{address}"))
+            .with_pairing_attempt("PAIRCODE", "attempt-1")
+            .connect_relay_identity(&base, "astation-persist-failure")
             .await
             .expect_err("pairing unexpectedly ignored session persistence failure");
-        assert!(record.join("occupied").is_dir(), "left alone");
+        assert!(occupied.is_dir(), "left alone");
         server.await.unwrap();
     }
 
     #[tokio::test]
-    async fn practical_websocket_reconnect_fails_closed_when_the_session_cant_be_rechecked() {
-        use std::os::unix::fs::symlink;
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("failed to bind test Astation");
-        let address = listener.local_addr().unwrap();
-        let directory = tempfile::tempdir().unwrap();
-        let target_path = directory.path().join("protected-target");
-        let astation_id = "astation-refresh-failure".to_string();
-
-        crate::pairing::tests::bound_profile(directory.path(), &astation_id);
-        crate::pairing::tests::set_session(directory.path(), &astation_id, "session-existing", "token-existing");
-        let session_path = crate::paths::ProfilePaths::in_dir(directory.path()).pairing.record;
-
-        let server_session_path = session_path.clone();
-        let server_target_path = target_path.clone();
-        let server = tokio::spawn(async move {
-            let (stream, _) = listener
-                .accept()
-                .await
-                .expect("test Astation did not accept");
-            let mut socket = tokio_tungstenite::accept_async(stream)
-                .await
-                .expect("WebSocket handshake failed");
-            let auth_required = AstationMessage::StatusUpdate {
-                status: "auth_required".to_string(),
-                data: std::collections::HashMap::from([
-                    ("astation_id".to_string(), astation_id),
-                    ("challenge".to_string(), "f".repeat(64)),
-                    ("transport".to_string(), "lan".to_string()),
-                    ("protocol".to_string(), "2".to_string()),
-                ]),
-            };
-            socket
-                .send(Message::Text(
-                    serde_json::to_string(&auth_required).unwrap(),
-                ))
-                .await
-                .unwrap();
-
-            let request = tokio::time::timeout(WAIT, socket.next())
-                .await
-                .expect("timed out waiting for session proof")
-                .expect("Atem closed before session proof")
-                .expect("failed to read session proof");
-            assert!(matches!(request, Message::Text(_)));
-
-            fs::remove_file(&server_session_path).unwrap();
-            fs::write(&server_target_path, "must remain unchanged").unwrap();
-            symlink(&server_target_path, &server_session_path).unwrap();
-            let authenticated = AstationMessage::StatusUpdate {
-                status: "authenticated".to_string(),
-                data: std::collections::HashMap::from([(
-                    "method".to_string(),
-                    "session_proof".to_string(),
-                )]),
-            };
-            socket
-                .send(Message::Text(
-                    serde_json::to_string(&authenticated).unwrap(),
-                ))
-                .await
-                .unwrap();
-        });
-
-        let mut client =
-            AstationClient::new_with_test_state("atem-test-refresh-failure", directory.path());
+    async fn a_reconnect_fails_closed_when_the_session_cant_be_rechecked() {
+        const ROOM: &str = "astation-refresh-failure";
+        let (state, mut client) = isolated_client("atem-test-refresh-failure");
+        crate::pairing::tests::bound_profile(state.path(), ROOM);
+        crate::pairing::tests::set_session(state.path(), ROOM, "session-existing", "token-existing");
+        let record = crate::paths::ProfilePaths::in_dir(state.path()).pairing.record;
+        let target = state.path().join("protected-target");
+        let link_to = target.clone();
+        let (base, server) = room(ROOM, async move |mut socket| {
+            next_auth(&mut socket).await.expect("the session proof");
+            fs::remove_file(&record).unwrap();
+            fs::write(&link_to, "must remain unchanged").unwrap();
+            std::os::unix::fs::symlink(&link_to, &record).unwrap();
+            send_status(&mut socket, "authenticated", &[("method", "session_proof")]).await;
+        })
+        .await;
         // The saved session the proof used can't be read back (a symlink is
         // refused), so the success can't be tied to it: nothing is adopted.
         let error = client
-            .connect_without_pairing(&format!("ws://{address}"))
+            .connect_relay_identity(&base, ROOM)
             .await
             .expect_err("an unverifiable session authorized the connection");
         assert!(format!("{error:#}").contains("could not read"), "{error:#}");
         assert!(client.sender.is_none());
         assert!(client.capture().is_none());
-        assert_eq!(
-            fs::read_to_string(target_path).unwrap(),
-            "must remain unchanged"
-        );
+        assert_eq!(fs::read_to_string(target).unwrap(), "must remain unchanged");
         server.await.unwrap();
     }
 
+    /// A challenge without `protocol: "2"`, or over another transport than
+    /// the relay, is refused, and nothing answers it.
     #[tokio::test]
-    async fn practical_websocket_rejects_protocol_downgrade_without_credentials() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("failed to bind test Astation");
-        let address = listener.local_addr().unwrap();
-
-        let server = tokio::spawn(async move {
-            let (stream, _) = listener
-                .accept()
-                .await
-                .expect("test Astation did not accept");
-            let mut socket = tokio_tungstenite::accept_async(stream)
-                .await
-                .expect("WebSocket handshake failed");
-            let auth_required = AstationMessage::StatusUpdate {
-                status: "auth_required".to_string(),
-                data: std::collections::HashMap::from([
-                    ("astation_id".to_string(), "astation-downgrade".to_string()),
-                    ("challenge".to_string(), "b".repeat(64)),
-                    ("transport".to_string(), "lan".to_string()),
-                ]),
+    async fn a_challenge_of_another_protocol_or_transport_gets_no_answer() {
+        for (key, value, says) in [
+            ("protocol", None, "protocol v2 is required"),
+            ("protocol", Some("1"), "protocol v2 is required"),
+            ("transport", Some("loopback"), "authentication transport"),
+            ("transport", Some("lan"), "authentication transport"),
+        ] {
+            let mut challenge = reauth_challenge("astation-other");
+            let AstationMessage::StatusUpdate { data, .. } = &mut challenge else { unreachable!() };
+            match value {
+                Some(value) => data.insert(key.into(), value.into()),
+                None => data.remove(key),
             };
-            socket
-                .send(Message::Text(
-                    serde_json::to_string(&auth_required).unwrap(),
-                ))
+            let (base, server) =
+                challenged_room(challenge, async |mut socket| next_auth(&mut socket).await).await;
+            let (_state, client) = isolated_client("atem-test-downgrade");
+            let error = client
+                .with_pairing_attempt("PAIRCODE", "attempt-1")
+                .connect_relay_identity(&base, "astation-other")
                 .await
-                .unwrap();
-
-            match tokio::time::timeout(Duration::from_millis(250), socket.next()).await {
-                Err(_) | Ok(None) | Ok(Some(Err(_))) | Ok(Some(Ok(Message::Close(_)))) => {}
-                Ok(Some(Ok(Message::Text(text)))) => {
-                    panic!("Atem leaked an authentication message after downgrade: {text}")
-                }
-                Ok(Some(other)) => panic!("unexpected WebSocket frame: {other:?}"),
-            }
-        });
-
-        let (_state, mut client) = isolated_client("atem-test-downgrade");
-        client
-            .connect_raw(&format!("ws://{address}"))
-            .await
-            .unwrap();
-        let error = client
-            .authenticate(Duration::from_secs(1), Duration::from_secs(1), true)
-            .await
-            .expect_err("protocol downgrade unexpectedly authenticated");
-        assert!(error.to_string().contains("protocol v2 is required"));
-        drop(client);
-        server.await.unwrap();
+                .expect_err("another protocol or transport authenticated");
+            assert!(error.to_string().contains(says), "{key} {value:?}: {error}");
+            assert_eq!(server.await.unwrap(), None, "{key} {value:?}");
+        }
     }
 
+    /// A background connect never pairs: with no saved session it sends no
+    /// `auth`, and no pairing record appears.
     #[tokio::test]
-    async fn practical_websocket_background_connect_never_starts_pairing() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("failed to bind test Astation");
-        let address = listener.local_addr().unwrap();
-        let astation_id = format!("astation-proof-only-{}", uuid::Uuid::new_v4());
-
-        let server = tokio::spawn(async move {
-            let (stream, _) = listener
-                .accept()
-                .await
-                .expect("test Astation did not accept");
-            let mut socket = tokio_tungstenite::accept_async(stream)
-                .await
-                .expect("WebSocket handshake failed");
-            let auth_required = AstationMessage::StatusUpdate {
-                status: "auth_required".to_string(),
-                data: std::collections::HashMap::from([
-                    ("astation_id".to_string(), astation_id),
-                    ("challenge".to_string(), "d".repeat(64)),
-                    ("transport".to_string(), "lan".to_string()),
-                    ("protocol".to_string(), "2".to_string()),
-                ]),
-            };
-            socket
-                .send(Message::Text(
-                    serde_json::to_string(&auth_required).unwrap(),
-                ))
-                .await
-                .unwrap();
-
-            match tokio::time::timeout(Duration::from_millis(250), socket.next()).await {
-                Err(_) | Ok(None) | Ok(Some(Err(_))) | Ok(Some(Ok(Message::Close(_)))) => {}
-                Ok(Some(Ok(Message::Text(text)))) => {
-                    panic!("background reconnect unexpectedly sent pairing data: {text}")
-                }
-                Ok(Some(other)) => panic!("unexpected WebSocket frame: {other:?}"),
-            }
-        });
-
-        let (_state, mut client) = isolated_client("atem-test-proof-only");
+    async fn a_background_connect_never_starts_pairing() {
+        let (base, server) = room("astation-x", async |mut socket| next_auth(&mut socket).await).await;
+        let (state, mut client) = isolated_client("atem-test-proof-only");
         let error = client
-            .connect_without_pairing(&format!("ws://{address}"))
+            .connect_relay_identity(&base, "astation-x")
             .await
             .expect_err("proof-only connection unexpectedly started pairing");
         assert_eq!(error.to_string(), "Pairing required; run 'atem pair'");
-        server.await.unwrap();
+        assert_eq!(server.await.unwrap(), None);
+        assert!(!crate::paths::ProfilePaths::in_dir(state.path()).pairing.record.exists());
     }
 
     #[tokio::test]
     async fn a_paired_profile_without_a_usable_session_is_told_to_unpair_then_pair() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("failed to bind test Astation");
-        let address = listener.local_addr().unwrap();
-        let astation_id = format!("astation-proof-only-{}", uuid::Uuid::new_v4());
-
-        let server = tokio::spawn(async move {
-            let (stream, _) = listener
-                .accept()
-                .await
-                .expect("test Astation did not accept");
-            let mut socket = tokio_tungstenite::accept_async(stream)
-                .await
-                .expect("WebSocket handshake failed");
-            let auth_required = AstationMessage::StatusUpdate {
-                status: "auth_required".to_string(),
-                data: std::collections::HashMap::from([
-                    ("astation_id".to_string(), astation_id),
-                    ("challenge".to_string(), "d".repeat(64)),
-                    ("transport".to_string(), "lan".to_string()),
-                    ("protocol".to_string(), "2".to_string()),
-                ]),
-            };
-            socket
-                .send(Message::Text(
-                    serde_json::to_string(&auth_required).unwrap(),
-                ))
-                .await
-                .unwrap();
-
-            match tokio::time::timeout(Duration::from_millis(250), socket.next()).await {
-                Err(_) | Ok(None) | Ok(Some(Err(_))) | Ok(Some(Ok(Message::Close(_)))) => {}
-                Ok(Some(Ok(Message::Text(text)))) => {
-                    panic!("background reconnect unexpectedly sent pairing data: {text}")
-                }
-                Ok(Some(other)) => panic!("unexpected WebSocket frame: {other:?}"),
-            }
-        });
-
+        let (base, server) = room("astation-x", async |mut socket| next_auth(&mut socket).await).await;
         let (state, mut client) = isolated_client("atem-test-proof-only");
         // A pairing without a saved session in the client's profile (a temp dir).
         crate::pairing::tests::bound_profile(state.path(), "astation-x");
         crate::pairing::tests::edit(state.path(), |record| record.session = None);
         let error = client
-            .connect_without_pairing(&format!("ws://{address}"))
+            .connect_relay_identity(&base, "astation-x")
             .await
             .expect_err("proof-only connection unexpectedly started pairing");
         assert_eq!(
@@ -4677,57 +3645,21 @@ mod tests {
         let session = error.downcast_ref::<SessionError>().expect("typed session error");
         assert_eq!(session.problem, SessionProblem::PairingRequired);
         assert!(session.advised);
-        server.await.unwrap();
+        assert_eq!(server.await.unwrap(), None);
     }
 
     #[tokio::test]
-    async fn practical_websocket_bounds_authentication_after_challenge() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("failed to bind test Astation");
-        let address = listener.local_addr().unwrap();
-        let astation_id = format!("astation-timeout-{}", uuid::Uuid::new_v4());
-
-        let server = tokio::spawn(async move {
-            let (stream, _) = listener
-                .accept()
-                .await
-                .expect("test Astation did not accept");
-            let mut socket = tokio_tungstenite::accept_async(stream)
-                .await
-                .expect("WebSocket handshake failed");
-            let auth_required = AstationMessage::StatusUpdate {
-                status: "auth_required".to_string(),
-                data: std::collections::HashMap::from([
-                    ("astation_id".to_string(), astation_id),
-                    ("challenge".to_string(), "c".repeat(64)),
-                    ("transport".to_string(), "lan".to_string()),
-                    ("protocol".to_string(), "2".to_string()),
-                ]),
-            };
-            socket
-                .send(Message::Text(
-                    serde_json::to_string(&auth_required).unwrap(),
-                ))
-                .await
-                .unwrap();
-
-            let request = tokio::time::timeout(WAIT, socket.next())
-                .await
-                .expect("timed out waiting for authentication request")
-                .expect("Atem closed before authentication request")
-                .expect("failed to read authentication request");
-            assert!(matches!(request, Message::Text(_)));
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        });
-
-        let (_state, mut client) = isolated_client("atem-test-timeout");
-        client
-            .connect_raw(&format!("ws://{address}"))
-            .await
-            .unwrap();
+    async fn authentication_is_bounded_after_the_challenge() {
+        let (base, server) = room("astation-silent", async |mut socket| {
+            next_auth(&mut socket).await.expect("a pairing request");
+            while let Some(Ok(_)) = socket.next().await {}
+        })
+        .await;
+        let (_state, client) = isolated_client("atem-test-timeout");
+        let mut client = client.with_pairing_attempt("PAIRCODE", "attempt-1");
+        client.connect_raw(&base.replace("http://", "ws://")).await.unwrap();
         let error = client
-            .authenticate(Duration::from_secs(1), Duration::from_millis(50), true)
+            .authenticate_or_route("astation-silent", WAIT, Duration::from_millis(50))
             .await
             .expect_err("silent Astation unexpectedly authenticated");
         assert_eq!(error.to_string(), "Authentication timed out");
@@ -4813,7 +3745,7 @@ mod tests {
     }
 
     /// The plaintext relay-only messages went with the host policy
-    /// (session-v1 §R9.8a, removed; no compatibility): unknown messages,
+    /// (no compatibility): unknown messages,
     /// read by no type, so the reader drops them.
     #[test]
     fn the_plaintext_transport_policy_is_an_unknown_message() {

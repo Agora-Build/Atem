@@ -1,5 +1,6 @@
-//! A fake Astation WebSocket peer that authenticates any runtime link, and
-//! the profile files of a paired, verified device for it.
+//! A fake Station with Astation in its rooms, which authenticates any
+//! runtime link and introduces itself to `atem pair`, and the profile files
+//! of a paired, verified device for it.
 #![allow(dead_code)]
 
 use futures_util::{SinkExt, StreamExt};
@@ -14,7 +15,7 @@ use tokio_tungstenite::tungstenite::Message;
 /// The Astation id the fake peer announces.
 pub const ASTATION: &str = "astation-fixtures";
 
-/// The pairing code the fake relay's `POST /api/pair` hands out.
+/// The room code the fake Station's `POST /api/pair` hands out.
 pub const PAIR_CODE: &str = "PAIRCODE";
 
 pub enum Event {
@@ -46,19 +47,13 @@ pub enum AuthReply {
     Withhold,
 }
 
-/// The relay base URL (`http://host:port`) of a fake Astation's local URL
-/// (`ws://host:port/ws`): the fake takes a host's relay connection too.
-pub fn relay_base(url: &str) -> String {
-    let base = url.replacen("ws://", "http://", 1);
-    base.strip_suffix("/ws").unwrap_or(&base).to_owned()
-}
-
 /// Astation's `authenticated`, as the fake answers an accepted `auth`.
 pub fn authenticated() -> Value {
     json!({"type": "statusUpdate", "data": {"status": "authenticated", "data": {}}})
 }
 
 pub struct FakeAstation {
+    /// The fake Station's base URL (`ASTATION_RELAY_URL`).
     pub url: String,
     pub events: mpsc::Receiver<Event>,
     /// How every link answers an `auth` from now on.
@@ -73,8 +68,7 @@ pub struct FakeAstation {
     /// The nonce of each connection's challenge at connect that is the
     /// Station's ([`Reply::Station`]), until the fake Station takes it.
     relay_nonces: RelayNonces,
-    /// A relay fake ([`FakeAstation::start_relay`]), not Astation's local
-    /// link.
+    /// A relay fake ([`FakeAstation::start_relay`]).
     relay: bool,
     /// While set (a fake Station's `suspend`), every new host connection
     /// of a relay fake gets `host_challenge` and, for its proof,
@@ -82,8 +76,8 @@ pub struct FakeAstation {
     /// the close (the delegated host-work design III.5, B-1).
     suspension: Suspension,
     /// Where an HTTP request for the Station's API (`GET /api/…`, `POST
-    /// /api/…`) on Astation's own port goes, byte for byte, once a test
-    /// set it ([`FakeAstation::forward_api`]): a fake HTTP Station.
+    /// /api/…`) goes, byte for byte, once a test set it
+    /// ([`FakeAstation::forward_api`]): a fake HTTP Station.
     api: Arc<Mutex<Option<String>>>,
     /// While clear, a new connection waits unanswered
     /// ([`FakeAstation::reachable`]).
@@ -194,7 +188,7 @@ async fn api_request(stream: &tokio::net::TcpStream) -> bool {
 
 impl FakeAstation {
     /// Sends every HTTP request for the Station's API (`/api/…`) that
-    /// reaches Astation's port to the fake HTTP server at `base`
+    /// reaches this fake to the fake HTTP server at `base`
     /// (`http://127.0.0.1:<port>`): a host's relay base and its Station's
     /// HTTP origin are one, as on station-dev.
     pub fn forward_api(&self, base: &str) {
@@ -208,22 +202,18 @@ impl FakeAstation {
         self.up.store(up, Ordering::SeqCst);
     }
 
-    /// Astation's local link (`ASTATION_WS`, [`FakeAstation::url`]); also
-    /// reached as a relay with no challenge ([`FakeAstation::relay_base`]).
+    /// Astation in its room on a relay that challenges no host. It pairs
+    /// too: a room code for `POST /api/pair`, and Astation's introduction
+    /// in that room.
     pub fn start() -> Self {
         Self::start_inner(false)
     }
 
-    /// Astation as a paired host meets it (the owner's decision of
-    /// 2026-12-20: a paired host connects only through the relay, the
-    /// local link pairs): its local link (`ASTATION_WS`,
-    /// [`FakeAstation::url`]) for `atem pair`, and the relay identity room
-    /// (`ASTATION_RELAY_URL`, [`FakeAstation::relay_base`]) with Astation
-    /// in it: a host connection there (`/ws?role=atem&code=…`) gets the
-    /// Station's `host_challenge` for its `code` at connect, its nonce
-    /// handed to the fake Station (as [`Reply::Station`] does; the fake
-    /// Station's `require_relay_proof` checks the proof), then Astation's
-    /// `auth_required` at once.
+    /// [`FakeAstation::start`] on a relay that challenges: a host
+    /// connection to Astation's room gets the Station's `host_challenge`
+    /// for its `code` at connect, its nonce handed to the fake Station (as
+    /// [`Reply::Station`] does; the fake Station's `require_relay_proof`
+    /// checks the proof), then Astation's `auth_required` at once.
     pub fn start_with_relay() -> Self {
         Self::start_inner(true)
     }
@@ -254,7 +244,7 @@ impl FakeAstation {
             runtime.block_on(async move {
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 url_tx
-                    .send(format!("ws://{}/ws", listener.local_addr().unwrap()))
+                    .send(format!("http://{}", listener.local_addr().unwrap()))
                     .unwrap();
                 let mut next = 0u64;
                 loop {
@@ -264,11 +254,13 @@ impl FakeAstation {
                     while !reachable.load(Ordering::SeqCst) {
                         tokio::time::sleep(Duration::from_millis(10)).await;
                     }
-                    // The Station's API over HTTP, when a test set where.
-                    let to = forward.lock().unwrap().clone();
-                    if let Some(to) = to
-                        && api_request(&stream).await
-                    {
+                    // The Station's API over HTTP: where a test set, else
+                    // `atem pair`'s registration.
+                    if api_request(&stream).await {
+                        let Some(to) = forward.lock().unwrap().clone() else {
+                            tokio::spawn(pair_registration(stream));
+                            continue;
+                        };
                         tokio::spawn(async move {
                             if let Ok(mut out) = tokio::net::TcpStream::connect(&to).await {
                                 let mut stream = stream;
@@ -317,17 +309,6 @@ impl FakeAstation {
     /// A relay fake ([`FakeAstation::start_relay`]).
     pub fn is_relay(&self) -> bool {
         self.relay
-    }
-
-    /// The relay base URL that reaches this fake (`ASTATION_RELAY_URL`): a
-    /// paired host connects only through the relay (the owner's decision of
-    /// 2026-12-20), so a test's paired host reaches Astation's fake there,
-    /// and the local link (`ASTATION_WS`, [`FakeAstation::url`]) only pairs.
-    pub fn relay_base(&self) -> String {
-        if self.relay {
-            return self.url.clone();
-        }
-        relay_base(&self.url)
     }
 
     /// The relay's suspension of new host connections (III.5's B-1), which
@@ -398,32 +379,25 @@ async fn link(
         .filter_map(|kv| kv.split_once('='))
         .map(|(k, v)| (k.to_owned(), urlencoding::decode(v).unwrap().into_owned()))
         .collect();
-    let room_link = query.iter().any(|(k, v)| k == "role" && v == "atem");
-    // The relay identity room ([`FakeAstation::start_with_relay`]): the
-    // Station's challenge at connect, then Astation's `auth_required`.
-    if let Some(nonces) = rooms.filter(|_| room_link) {
-        let room = query
-            .iter()
-            .find(|(k, _)| k == "code")
-            .map(|(_, v)| v.clone())
-            .unwrap_or_default();
-        QUERIES.lock().unwrap().push(query);
+    let room = query
+        .iter()
+        .find(|(k, _)| k == "code")
+        .map(|(_, v)| v.clone());
+    if room.as_deref() == Some(PAIR_CODE) {
+        return introduce(socket).await;
+    }
+    QUERIES.lock().unwrap().push(query);
+    // A relay that challenges ([`FakeAstation::start_with_relay`]).
+    if let (Some(nonces), Some(room)) = (rooms, room) {
         let challenge = atem_client::host_route::HostChallenge::new(&room);
         nonces.lock().unwrap().insert(n, challenge.nonce);
-        for message in [challenge.to_json(), auth_required("relay")] {
-            if socket
-                .send(Message::Text(message.to_string()))
-                .await
-                .is_err()
-            {
-                return;
-            }
+        let text = challenge.to_json().to_string();
+        if socket.send(Message::Text(text)).await.is_err() {
+            return;
         }
-        serve(n, socket, events, commands, auth, tap).await;
-        return;
     }
     if socket
-        .send(Message::Text(auth_required("lan").to_string()))
+        .send(Message::Text(auth_required().to_string()))
         .await
         .is_err()
     {
@@ -432,11 +406,25 @@ async fn link(
     serve(n, socket, events, commands, auth, tap).await;
 }
 
-/// Astation's `auth_required` for a link over `transport`.
-pub fn auth_required(transport: &str) -> Value {
+/// Astation in a pairing room: its introduction for each of `atem pair`'s
+/// hellos, until Atem leaves.
+async fn introduce(mut room: tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>) {
+    while let Some(Ok(Message::Text(text))) = room.next().await {
+        let hello: Value = serde_json::from_str(&text).unwrap();
+        let introduction = json!({"type": "pairing", "data": {"v": 1, "op": "introduction",
+            "id": hello["data"]["id"], "astation_id": ASTATION}});
+        let reply = Message::Text(introduction.to_string());
+        if room.send(reply).await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Astation's `auth_required`.
+pub fn auth_required() -> Value {
     json!({"type": "statusUpdate", "data": {"status": "auth_required",
         "data": {"astation_id": ASTATION, "challenge": "b".repeat(64),
-                 "transport": transport, "protocol": "2"}}})
+                 "transport": "relay", "protocol": "2"}}})
 }
 
 /// The rest of a link: Atem's messages as events (an `auth` answered
@@ -555,11 +543,10 @@ fn deliver(
         op::CUSTODY_PUT,
     ];
     let call = match &value {
-        // A `host_route` past the relay's own challenge too: the proof a
-        // Station's challenge got through Astation's local proxy (design
-        // I.5.8), for the fake Station to verify; and `host_features`, the
-        // host's announcement after a verified proof (#120 7428460136),
-        // for the fake Station to take or ignore.
+        // A `host_route` past the relay's own challenge too, for the fake
+        // Station to verify; and `host_features`, the host's announcement
+        // after a verified proof (#120 7428460136), for the fake Station to
+        // take or ignore.
         Some(value) => {
             value["type"] == "relay"
                 && value["op"].as_str().is_some_and(|op| {
@@ -777,6 +764,11 @@ impl Ceremony {
             commit: None,
             signer: kit_device.into(),
         }
+    }
+
+    /// Whether the account is recovering ([`Ceremony::recovering`]).
+    pub fn recovers(&self) -> bool {
+        self.signer != super::r9log::MAC
     }
 
     /// The `verifyKeys` message answering `commit` (a `verifyCommit`'s
@@ -1163,7 +1155,7 @@ async fn relay_link(
     if let Reply::Station { astation } = reply {
         if astation
             && socket
-                .send(Message::Text(auth_required("relay").to_string()))
+                .send(Message::Text(auth_required().to_string()))
                 .await
                 .is_err()
         {
@@ -1187,7 +1179,7 @@ async fn relay_link(
     }
     if let Reply::AstationFirstRefused(code) = reply {
         let _ = socket
-            .send(Message::Text(auth_required("relay").to_string()))
+            .send(Message::Text(auth_required().to_string()))
             .await;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         let (mut proof, mut asked) = (None, false);
@@ -1324,7 +1316,7 @@ async fn astation_first(
     ),
 ) {
     if socket
-        .send(Message::Text(auth_required("relay").to_string()))
+        .send(Message::Text(auth_required().to_string()))
         .await
         .is_err()
     {

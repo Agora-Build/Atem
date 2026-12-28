@@ -114,7 +114,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
-use support::astation::{Event, FakeAstation, relay_base, write_verified_pairing};
+use support::astation::{Event, FakeAstation, write_verified_pairing};
 use support::r9::{Router, client_ms, write_pin};
 use support::r9log::{TestLog, auth, secret};
 
@@ -336,10 +336,7 @@ impl Sandbox {
             .env("HOME", &self.home)
             .env("ATEM_SERVICE", "off")
             .env("XDG_RUNTIME_DIR", &self.run)
-            .env("ASTATION_WS", astation)
-            // A paired host connects only through the relay (the owner's
-            // decision of 2026-12-20): the fake Astation is its relay too.
-            .env("ASTATION_RELAY_URL", relay_base(astation))
+            .env("ASTATION_RELAY_URL", astation)
             .env("ATEM_TEST_CLOCK_FILE", &self.clock)
             .env("ATEM_TEST_PTY_FAULTS", &self.faults)
             .stdin(Stdio::null())
@@ -2451,7 +2448,7 @@ fn r9_fixtures_run_against_the_real_runtime() {
     // host's native mailbox, designs/offline-tasks.md §1); 112 with
     // `r9-vectors-held-tail` (a pairing's list held behind a pending
     // recovery, #234 item 2); 104 without the eight `r9-host-policy-*`
-    // (the host policy, session-v1 §R9.8a, is removed); 102 without the two
+    // (the host policy is removed); 102 without the two
     // chain conflicts over a host sender entry (the device list has none,
     // designs/projects.md §1).
     assert_eq!(files.len(), 102, "the r9 fixture files");

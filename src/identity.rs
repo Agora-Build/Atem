@@ -331,7 +331,7 @@ mod tests {
                 format!(
                     "instance_id = \"550e8400-e29b-41d4-a716-446655440000\"\n\
                      atem_id = \"{old}\"\n\
-                     astation_ws = \"ws://127.0.0.1:8080/ws\"\n"
+                     astation_relay_url = \"https://station.test\"\n"
                 ),
             );
             assert_eq!(AtemConfig::stored_atem_id(), None, "{old}");
@@ -347,7 +347,10 @@ mod tests {
                 !text.contains("display_name"),
                 "no display name made: {text}"
             );
-            assert!(text.contains("astation_ws"), "other keys kept: {text}");
+            assert!(
+                text.contains("astation_relay_url"),
+                "other keys kept: {text}"
+            );
         }
     }
 

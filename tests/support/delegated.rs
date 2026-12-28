@@ -99,8 +99,8 @@ impl Dev {
         Dev::new_via(r, "relay", ids, log, id, service)
     }
 
-    /// Admitted on a channel the router labels `transport` (`relay`, or
-    /// `direct`: Astation's :8080 on the local network).
+    /// Admitted on a channel the router labels `transport` (`relay` or
+    /// `direct`).
     pub fn new_via(
         r: &mut Router,
         transport: &str,

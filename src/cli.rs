@@ -247,7 +247,7 @@ pub enum ConfigCommands {
     Show,
     /// Set a configuration value
     Set {
-        /// Config key (astation_ws, astation_relay_url, display_name)
+        /// Config key (astation_relay_url, display_name)
         key: String,
         /// Config value
         value: String,
@@ -948,11 +948,6 @@ pub async fn handle_cli_command(command: Commands) -> Result<()> {
             ConfigCommands::Set { key, value } => {
                 let mut config = crate::config::AtemConfig::load()?;
                 match key.as_str() {
-                    "astation_ws" => {
-                        config.astation_ws = Some(value.clone());
-                        config.save_to_disk()?;
-                        println!("astation_ws = {}", value);
-                    }
                     "astation_relay_url" => {
                         config.astation_relay_url = Some(value.clone());
                         config.save_to_disk()?;
@@ -971,7 +966,7 @@ pub async fn handle_cli_command(command: Commands) -> Result<()> {
                     }
                     _ => {
                         anyhow::bail!(
-                            "Unknown config key '{}'. Available keys: astation_ws, astation_relay_url, display_name",
+                            "Unknown config key '{}'. Available keys: astation_relay_url, display_name",
                             key
                         );
                     }
@@ -1917,23 +1912,6 @@ mod tests {
     // ── config set ────────────────────────────────────────────────
 
     #[test]
-    fn cli_config_set_astation_ws() {
-        let cli = Cli::try_parse_from([
-            "atem", "config", "set", "astation_ws", "ws://10.0.0.5:8080/ws",
-        ])
-        .unwrap();
-        match cli.command {
-            Some(Commands::Config {
-                config_command: ConfigCommands::Set { key, value },
-            }) => {
-                assert_eq!(key, "astation_ws");
-                assert_eq!(value, "ws://10.0.0.5:8080/ws");
-            }
-            _ => panic!("Expected Config Set command"),
-        }
-    }
-
-    #[test]
     fn cli_config_set_astation_relay_url() {
         let cli = Cli::try_parse_from([
             "atem", "config", "set", "astation_relay_url", "https://custom.relay.example.com",
@@ -2429,13 +2407,12 @@ mod tests {
         assert!(Cli::try_parse_from(["atem", "pair", "verify"]).is_err());
     }
 
-    /// A local listener every Astation URL of the profile points at: a test
+    /// A local listener the profile's Station URL points at: a test
     /// fails if anything connects to it (`assert_never_dialed`).
     fn trap(src: &mut crate::profile::Sources) -> std::net::TcpListener {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
-        src.config.astation_ws = Some(format!("ws://127.0.0.1:{port}/ws"));
         src.config.astation_relay_url = Some(format!("http://127.0.0.1:{port}"));
         listener
     }
