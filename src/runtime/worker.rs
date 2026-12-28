@@ -648,6 +648,9 @@ struct Worker {
     ready_question_on_screen: bool,
     /// What the keys typed left in the agent's input.
     typed: Typed,
+    /// The last key went into its input: no mouse, no scrolling, no other
+    /// view (Ctrl+O, Ctrl+R).
+    typing: bool,
     /// Why chat prompts are held, and whether every one is, as last told to
     /// the broker (`WorkerMsg::PromptsHeld`).
     held: (Option<Held>, bool),
@@ -881,6 +884,7 @@ pub async fn serve(spec: WorkerSpec, listener: UnixListener, options: WorkerOpti
         question_on_screen: false,
         ready_question_on_screen: false,
         typed: Typed::default(),
+        typing: false,
         held: (None, false),
         force_pastes: Default::default(),
         offset: 0,
@@ -1644,17 +1648,24 @@ impl Worker {
 
     /// Terminal input on its way to the agent, counted already: whether it
     /// leaves a draft. Not before the session starts (`ChatSession::on_input`
-    /// tells then), nor while a dialog or a question takes it.
+    /// tells then), nor while a dialog or a question on the screen takes it.
     fn typed_at_the_terminal(&mut self, bytes: &[u8]) {
         let state = self.chat.status().state;
-        if state == State::Unknown || self.dialog_on_screen || self.question_open() {
+        if state == State::Unknown
+            || self.dialog_on_screen
+            || self.question_on_screen
+            || self.ready_question_on_screen
+        {
             return;
         }
         let input_count = self.input.input_count();
+        let counts = crate::pty_session::may_leave_a_draft(bytes);
+        let typing = std::mem::replace(&mut self.typing, counts && bytes != b"\x12");
         let emptied = if bytes == b"\x03" {
-            // Between turns it empties the input, whatever that held.
-            state == State::Ready
-        } else if crate::pty_session::may_leave_a_draft(bytes) {
+            // Between turns it empties the input, whatever that held; else it
+            // may copy a selection or leave a view.
+            state == State::Ready && typing
+        } else if counts {
             let tab_sends =
                 state != State::Ready && matches!(self.adapter, Some(ChatAdapter::Codex(_)));
             let since = self.typed.on_input(bytes, input_count, tab_sends);
@@ -1717,20 +1728,16 @@ impl Worker {
                 Some(ChatAdapter::Claude(_)) => !self.open_approvals.is_empty(),
                 None => false,
             };
+        let question = self.question_on_screen
+            || self.ready_question_on_screen
+            || matches!(&self.adapter, Some(ChatAdapter::Claude(claude)) if claude.question_open());
         if approval {
             Some(Held::Approval)
-        } else if self.question_open() {
+        } else if question {
             Some(Held::Question)
         } else {
             None
         }
-    }
-
-    /// The agent asks a question now, on its screen or by its tool call.
-    fn question_open(&self) -> bool {
-        self.question_on_screen
-            || self.ready_question_on_screen
-            || matches!(&self.adapter, Some(ChatAdapter::Claude(claude)) if claude.question_open())
     }
 
     /// Every waiting hook gets "no decision"; the ones released now.

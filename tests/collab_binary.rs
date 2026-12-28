@@ -872,6 +872,14 @@ fn a_task_is_not_joined_to_what_a_person_typed_during_a_turn() {
     // Held a little longer than the text.
     terminal.send(b"\x7f\x7f\x7f");
     within("nothing left", || status() == "ready");
+    // After Ctrl+O, a Ctrl+C only leaves that view.
+    terminal.send(b"n");
+    terminal.send(b"\x0f");
+    terminal.send(b"\x03");
+    within("the keys", || input().ends_with("n\x0f\x03"));
+    assert_eq!(status(), "unsent input");
+    terminal.send(b"\x7f");
+    within("nothing left", || status() == "ready");
     // An arrow may have brought an earlier prompt back; Ctrl+C ends it.
     terminal.send(b"\x1b[A");
     within("perhaps a prompt", || status() == "unsent input");
