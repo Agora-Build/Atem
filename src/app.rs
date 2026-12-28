@@ -64,7 +64,7 @@ async fn join_room(
     src: crate::profile::Sources,
     room: String,
     host_route: crate::session_protocol::r9::route::RouteHandle,
-) -> Result<(AstationClient, Option<String>)> {
+) -> Result<AstationClient> {
     use crate::runtime::ops::{SessionAdvice, session_advice};
     let mut client = AstationClient::new()
         .with_profile(src.clone())
@@ -78,7 +78,7 @@ async fn join_room(
         .connect_relay_identity(&relay_url, &room)
         .await
         .map_err(session_advice)?;
-    Ok((client, Some(room)))
+    Ok(client)
 }
 
 pub struct App {
@@ -155,7 +155,6 @@ pub struct App {
     pub verify_hold: Option<op_route::VerifyHold>,
     pub force_terminal_redraw: bool,
     pub config: AtemConfig,
-    pub pairing_code: Option<String>,
     /// The menu: the runtime's sessions as its last `list` gave them (the
     /// agent panel), or why it couldn't be asked.
     pub runtime_sessions: Vec<SessionSummary>,
@@ -165,9 +164,7 @@ pub struct App {
     /// The Credentials page.
     pub credentials: crate::tui::credentials::Page,
     /// Background Astation connection result channel (set up at startup).
-    pub astation_connect_rx: Option<tokio::sync::oneshot::Receiver<
-        Result<(crate::websocket_client::AstationClient, Option<String>)>
-    >>,
+    pub astation_connect_rx: Option<tokio::sync::oneshot::Receiver<Result<AstationClient>>>,
     /// When to next retry the Astation connection.
     /// Uses `Instant` (monotonic clock — pauses during system sleep on both Linux and macOS),
     /// so retries only fire when the device is actively awake. No battery drain while sleeping.
@@ -238,7 +235,6 @@ impl App {
             verify_hold: None,
             force_terminal_redraw: false,
             config,
-            pairing_code: None,
             runtime_sessions: Vec::new(),
             runtime_note: None,
             agent_panel_selected: 0,
@@ -513,14 +509,14 @@ impl App {
     pub fn poll_astation_connect(&mut self) {
         if let Some(rx) = &mut self.astation_connect_rx {
             match rx.try_recv() {
-                Ok(Ok((client, _))) if crate::session_protocol::membership::store::present(
+                Ok(Ok(client)) if crate::session_protocol::membership::store::present(
                     &crate::paths::ProfilePaths::default_paths().pairing.station_route,
                 ) && !client.selected_destination_current() => {
                     self.astation_connect_rx = None;
                     self.astation_reconnect_at = Some(Instant::now());
                     self.status_message = Some("The selected Station changed while connecting; retrying".into());
                 }
-                Ok(Ok((client, code))) if client.routed() => {
+                Ok(Ok(client)) if client.routed() => {
                     // §R9.7b: the relay routed this host on its proof; no
                     // Astation authenticated the link (r9 traffic only).
                     self.astation_connect_rx = None;
@@ -536,7 +532,6 @@ impl App {
                     self.astation_connect_error = None;
                     // `host_route_ok` on a relay link (III.5).
                     self.suspension_lifted();
-                    self.pairing_code = code;
                     self.rebuild_menu();
                     eprintln!("atem runtime: r9: relay route held (no Astation)");
                     self.status_message = Some("Relay route held (no Astation)".to_string());
@@ -556,7 +551,7 @@ impl App {
                         None => {}
                     }
                 }
-                Ok(Ok((client, code))) => {
+                Ok(Ok(client)) => {
                     self.astation_connect_rx = None;
                     self.astation_reconnect_at = None; // Clear any pending retry
                     // Nothing of a replaced client's window outlives it.
@@ -572,7 +567,6 @@ impl App {
                     // Astation authenticated the link: a suspension is
                     // lifted (III.5).
                     self.suspension_lifted();
-                    self.pairing_code = code;
                     self.rebuild_menu();
                     self.status_message = Some("Connected to Astation".to_string());
                 }
@@ -853,13 +847,6 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_pairing_code_default_is_none() {
-        let _profile = crate::test_profile::temp();
-        let app = App::new();
-        assert!(app.pairing_code.is_none());
-    }
 
     // ── Menu tests ──────────────────────────────────────────────────────
 

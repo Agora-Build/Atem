@@ -219,7 +219,6 @@ impl App {
         self.astation_routed = false;
         self.astation_link_gen += 1;
         self.r9_channel_gen += 1;
-        self.pairing_code = None;
         self.last_session_refresh = Some(Instant::now());
         self.rebuild_menu();
         self.status_message = Some("Connected to Astation".to_string());

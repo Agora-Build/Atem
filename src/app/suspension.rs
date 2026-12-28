@@ -475,7 +475,7 @@ mod tests {
         let (tx, rx) = tokio::sync::oneshot::channel();
         app.astation_connect_rx = Some(rx);
         let client = crate::websocket_client::AstationClient::new();
-        tx.send(Ok((client, None))).ok().unwrap();
+        tx.send(Ok(client)).ok().unwrap();
         app.poll_astation_connect();
         assert!(app.astation_connected);
         assert!(app.service_suspension.is_none());
