@@ -42,15 +42,17 @@ fn a_new_user_gets_a_private_profile_with_the_mark() {
     assert_eq!(files(&dir), before);
 }
 
-/// A mounted volume, empty or with its own `lost+found`, and what a first
-/// command that was killed left.
+/// A mounted volume, empty or with its own `lost+found`; what a first command
+/// that was killed left; and the log of a boot service that starts first.
 #[test]
 fn a_directory_without_a_profile_gets_the_mark_where_it_is() {
     let nothing = |_: &Path| {};
     let volume = |dir: &Path| std::fs::create_dir(dir.join("lost+found")).unwrap();
     let cut_short = |dir: &Path| std::fs::write(dir.join("layout.tmp123"), "").unwrap();
+    let service = |dir: &Path| std::fs::write(dir.join("runtime.log"), "").unwrap();
     for left in [
         &nothing as &dyn Fn(&Path),
+        &service as &dyn Fn(&Path),
         &volume as &dyn Fn(&Path),
         &cut_short as &dyn Fn(&Path),
     ] {

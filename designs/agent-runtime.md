@@ -53,7 +53,7 @@ launches and work from other devices.
   stops; with `control` alone it answers approvals and revokes session rules;
   it publishes Chisel/mark through the shared authenticated task queue.
 - **CLI.** `atem status` is the one status command, offline; it changes
-  nothing. `atem pair` on a paired, verified profile only reports; replacing a
+  nothing in a profile. `atem pair` on a paired, verified profile only reports; replacing a
   pairing is `atem unpair`, then `atem pair`. On a paired profile that isn't
   verified with its device list pinned, `atem pair` verifies the existing
   pairing and keeps it on failure. `atem cred unlock|lock` never start pairing
@@ -186,9 +186,9 @@ A profile's first file is its mark, `layout`, with this layout's number in it
 (`src/paths.rs`). Every command that reads or writes the profile first looks
 at it (`profile::ready`, called by `main`; so do the runtime, the workers and
 the cred agent as they start). Without a profile, or with an empty directory (a
-mounted volume's own `lost+found` doesn't count), it makes one. Files without
-the mark are an error, and so is a mark with a higher number, a newer Atem's;
-nothing changes then.
+mounted volume's own `lost+found` and the boot service's `runtime.log` don't
+count), it makes one. Files without the mark are an error, and so is a mark
+with a higher number, a newer Atem's; nothing changes then.
 
 Commands that leave the profile alone: `--help`, `token … decode`, `token …
 create` with App ID and certificate in the environment, `serv convo --setup

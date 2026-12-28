@@ -1,7 +1,8 @@
 # atem config examples
 
 Annotated copies of the TOML files atem reads from `~/.config/atem/`.
-Copy the one you need, edit, drop it into the config dir.
+Run `atem status` once, which makes that directory, then copy the one you
+need into it and edit it.
 
 | File | Where it goes | What it's for |
 |------|---------------|---------------|

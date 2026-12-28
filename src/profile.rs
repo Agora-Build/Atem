@@ -90,13 +90,13 @@ pub fn is_ready() -> bool {
 
 /// [`ready`] for the profile at `dir`.
 fn ready_in(dir: &Path) -> Result<()> {
+    // Before the mark is looked for: it is a profile's first file, so whoever
+    // sees another one, of a first command at the same time, sees it too.
+    let held = holds_files(dir).with_context(|| format!("couldn't read {}", dir.display()))?;
     if is_current(dir)? {
         return Ok(());
     }
-    // Another first command may have made it meanwhile: the mark is the first
-    // file of a profile, so whoever sees another one sees the mark too.
-    let held = holds_files(dir).with_context(|| format!("couldn't read {}", dir.display()))?;
-    if held && !is_current(dir)? {
+    if held {
         bail!(
             "{} holds files but no `layout` file of this version of Atem, so nothing was changed; move them elsewhere, then run this command again",
             dir.display()
@@ -137,8 +137,9 @@ pub(crate) fn make(dir: &Path) -> io::Result<()> {
 }
 
 /// Whether `dir` holds files: anything but what a [`make`] that was cut short
-/// leaves (`daemon::write_private`'s temporary file) and a mounted volume's
-/// own `lost+found`.
+/// leaves (`daemon::write_private`'s temporary file), the boot service's log,
+/// which is opened before its runtime runs, and a mounted volume's own
+/// `lost+found`.
 fn holds_files(dir: &Path) -> io::Result<bool> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -148,7 +149,9 @@ fn holds_files(dir: &Path) -> io::Result<bool> {
     for entry in entries {
         let name = entry?.file_name();
         let name = name.as_encoded_bytes();
-        if !name.starts_with(b"layout.tmp") && name != b"lost+found" {
+        let none =
+            name.starts_with(b"layout.tmp") || matches!(name, b"runtime.log" | b"lost+found");
+        if !none {
             return Ok(true);
         }
     }
