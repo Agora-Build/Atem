@@ -263,6 +263,21 @@
     "github.com/a​b",
     "h1.7a3c9e10.46da04e7d0dae4d2b3cd78ba756f5538e3d5621b2307123ca9d22b283c3588cf"
   ],
+  "labels_refused": [
+    "",
+    "atem",
+    "a sentence",
+    "local:atem",
+    "github.com//agora-build/atem",
+    "github.com/agora-build/atem.git",
+    "github.com:22/agora-build/atem",
+    "user:token@github.com/agora-build/atem",
+    "git@github.com:agora-build/atem.git",
+    "github.com/a b",
+    "github.com/a​b",
+    "h1.7a3c9e10.46da04e7d0dae4d2b3cd78ba756f5538e3d5621b2307123ca9d22b283c3588cf",
+    "github.com/Agora-Build/atem.GIT"
+  ],
   "fact": {
     "id": "mem_5b1e0c7a9d2f4e3688a1c4f07be9d215",
     "scope": {
@@ -615,13 +630,13 @@
     },
     "entries": [
       {
-        "plain": "github.com/agora-build/atem",
+        "plain": "github.com/Agora-Build/Atem",
         "sealed": {
           "record": "v-r3p0sDir",
           "field": "content",
-          "plain_hex": "6769746875622e636f6d2f61676f72612d6275696c642f6174656d",
+          "plain_hex": "6769746875622e636f6d2f41676f72612d4275696c642f4174656d",
           "nonce": "7a066a99edaece0f73d6a9499199124e9ad51052eba383e8",
-          "text": "e1.7a3c9e10.egZqme2uzg9z1qlJkZkSTprVEFLro4Po3rmyN1O2g7QbuINH8udkx86YURUERRQCVEQq0VNAhWfUkAx2cAQFl7eEPQ=="
+          "text": "e1.7a3c9e10.egZqme2uzg9z1qlJkZkSTprVEFLro4Po3rmyN1O2g7QbuINn8udkx864URUERRQiVEQqE0DHA5MwbCnHSnoikK0P1g=="
         }
       },
       {
@@ -637,9 +652,10 @@
     ],
     "read": {
       "entries": [
-        "e1.7a3c9e10.egZqme2uzg9z1qlJkZkSTprVEFLro4Po3rmyN1O2g7QbuINH8udkx86YURUERRQCVEQq0VNAhWfUkAx2cAQFl7eEPQ==",
+        "e1.7a3c9e10.egZqme2uzg9z1qlJkZkSTprVEFLro4Po3rmyN1O2g7QbuINn8udkx864URUERRQiVEQqE0DHA5MwbCnHSnoikK0P1g==",
         "e1.7a3c9e10.oC+rON8BMqMMDDNVXUJjhb7JGa6sSmXi20cKwSsbjfhessNZsGHWxQINwmpLe1R43zuUCv6inhIDpZT7gGHPQxih",
         "e1.7a3c9e10.PQ9UIFlEzwn2FZfJ7P71pZ88rSOeFZE8MjpG15z1TwCDnP/458k8awySVT6IGnCLKLwITm1LeiftKhnQIDOo2DQH+w==",
+        "e1.7a3c9e10.rd4tP1kD3TdjybeSwTpQMBxKpTsK4g1EcWGFnr3dAeBqzNFmvFGluoB2YZ/L+v7eJqfBw/IVtYNoc1MfiOdslRKh",
         "e1.7a3c9e10.OS6zUsx9AHJPCxGDb9uY8AgJRpwaVltpV5YFEpp7PZHphcBgzOt+H40dC3lWhMvPFDg=",
         "e1.b982533d.VLden9cnfiluUHfLEPK1wbfb5cRD53Lld8s85U/w/Yi1yjVMIh5AZqk+aSESJL09PKXj9V1thE9XHu9GXj79Qz5NpQ==",
         "e1.7a3c9e10.P0G55MChvb/rwwR/361Z0mEMBuqDiSY8Nux14aggREAA0ymLad0X2PHO8w860DloGUY=",
@@ -648,11 +664,11 @@
       "names": [
         {
           "repo": "h1.7a3c9e10.1dbb5e114ae262df4e29ed768259c9d1eea0dc6369dbf2a69ea30c9b597a8f56",
-          "name": "gitlab.example/tools/build"
+          "name": "gitlab.example/Tools/build"
         },
         {
           "repo": "h1.7a3c9e10.46da04e7d0dae4d2b3cd78ba756f5538e3d5621b2307123ca9d22b283c3588cf",
-          "name": "github.com/agora-build/atem"
+          "name": "github.com/Agora-Build/Atem"
         }
       ],
       "skipped": 4
@@ -748,7 +764,7 @@
     ],
     "repo_keys": [
       "gitlab.example/tools/build",
-      "github.com/agora-build/atem"
+      "github.com/Agora-Build/Atem"
     ],
     "facts": [
       {
@@ -1349,7 +1365,7 @@
             {
               "entry_no": 2,
               "version": 1,
-              "content": "e1.7a3c9e10.Rre1CZC9lgFB05DI5wCx95VhX3l6QXBlHpyQOf4egOD2VnqtNiYiREojeO1utyvqx4OFEaAwZky5IfEqwBHrPnUF3A=="
+              "content": "e1.7a3c9e10.Rre1CZC9lgFB05DI5wCx95VhX3l6QXBlHpyQOf4egOD2VnqNNiYiREoDeO1utyvKx4OF9yKduc6s0VdzNPoNwnz+QA=="
             }
           ]
         },

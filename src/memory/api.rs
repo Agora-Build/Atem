@@ -743,12 +743,17 @@ impl KnowledgeClient {
     }
 
     /// Names what it can of the pulled repo hashes `hashes`, hashing and
-    /// recording `current` (the checkout a sync runs in), the repos it
-    /// knows and those of the directory of repo names (`known`) first. See
-    /// `EncryptionContext::learn_repos`.
-    pub async fn learn_repos(&self, hashes: Vec<String>, current: Option<String>, known: Vec<String>) -> Result<RepoNaming, ApiError> {
+    /// recording the repos it knows and those of the directory of repo names
+    /// (`known`) first. See `EncryptionContext::learn_repos`.
+    pub async fn learn_repos(&self, hashes: Vec<String>, known: Vec<String>) -> Result<RepoNaming, ApiError> {
         let encryption = self.encryption().await?;
-        encryption.blocking(move |encryption| encryption.learn_repos(&hashes, current.as_deref(), &known)).await.map_err(ApiError::from)
+        encryption.blocking(move |encryption| encryption.learn_repos(&hashes, &known)).await.map_err(ApiError::from)
+    }
+
+    /// Records the label of the checkout a sync runs in.
+    pub async fn record_label(&self, label: String) -> Result<(), ApiError> {
+        let encryption = self.encryption().await?;
+        encryption.blocking(move |encryption| encryption.record_labels(vec![label])).await.map_err(ApiError::from)
     }
 
     /// The vault client of this client's account and profile, for the

@@ -6950,7 +6950,7 @@ final class ConformanceTests: XCTestCase {
                     let plain = s(entry["plain"])
                     try eq(try vaultEntryOpen(kid: rwKid, accountKey: rwKey, id: id, text: sealedText(entry["sealed"])), plain)
                     let fresh = try directory
-                        ? repoDirectoryEntrySeal(kid: rwKid, accountKey: rwKey, id: id, repoKey: plain)
+                        ? repoDirectoryEntrySeal(kid: rwKid, accountKey: rwKey, id: id, label: plain)
                         : vaultEntrySeal(kid: rwKid, accountKey: rwKey, id: id, content: plain)
                     try boundAs(fresh, entry["sealed"])
                 }
@@ -6962,8 +6962,8 @@ final class ConformanceTests: XCTestCase {
             for n in a(read["names"]).map(o) { names[s(n["repo"])] = s(n["name"]) }
             try eq(got.names, names)
             try eq(UInt64(got.skipped), u(read["skipped"]))
-            for key in a(rw["repo_keys_refused"]).map({ s($0) }) {
-                try eq(try fieldCode { _ = try repoDirectoryEntrySeal(kid: rwKid, accountKey: rwKey, id: id, repoKey: key) }, "bad_row", key)
+            for label in a(rw["labels_refused"]).map({ s($0) }) {
+                try eq(try fieldCode { _ = try repoDirectoryEntrySeal(kid: rwKid, accountKey: rwKey, id: id, label: label) }, "bad_row", label)
             }
             for c in a(rw["texts_refused"]).map(o) {
                 let (kid, record, text) = (s(c["kid"]), s(c["id"]), s(c["text"]))

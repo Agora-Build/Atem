@@ -5091,7 +5091,7 @@ check("rows: a vault and the directory of repo names", () => {
   const got = m.repoDirectoryRead(rwKid, rwK(), id, read.entries);
   same(got.names, Object.fromEntries(read.names.map((n) => [n.repo, n.name])));
   eq(got.skipped, read.skipped);
-  for (const key of rw.repo_keys_refused) rowRefused(() => m.repoDirectoryEntrySeal(rwKid, rwK(), id, key), "bad_row", key);
+  for (const label of rw.labels_refused) rowRefused(() => m.repoDirectoryEntrySeal(rwKid, rwK(), id, label), "bad_row", label);
   const open = { fact: m.factOpen, summary: m.vaultSummaryOpen, entry: m.vaultEntryOpen };
   for (const c of rw.texts_refused) rowRefused(() => open[c.row](c.kid, rwK(c.kid), c.id, c.text), c.code, c.name);
 });

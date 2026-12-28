@@ -5880,8 +5880,8 @@ fun main(args: Array<String>) {
         val got = repoDirectoryRead(rwKid, rwK(), id, read["entries"].arr().map { it.s() })
         eq(got.names, read["names"].arr().associate { it["repo"].s() to it["name"].s() })
         eq(got.skipped, read["skipped"].l().toUInt())
-        for (key in rw["repo_keys_refused"].arr()) {
-            eq(fieldCode { repoDirectoryEntrySeal(rwKid, rwK(), id, key.s()) }, "bad_row", key.s())
+        for (label in rw["labels_refused"].arr()) {
+            eq(fieldCode { repoDirectoryEntrySeal(rwKid, rwK(), id, label.s()) }, "bad_row", label.s())
         }
         for (c in rw["texts_refused"].arr()) {
             val (kid, record, text) = listOf(c["kid"].s(), c["id"].s(), c["text"].s())

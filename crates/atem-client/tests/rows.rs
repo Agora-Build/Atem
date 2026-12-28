@@ -260,7 +260,7 @@ fn a_vault_and_the_directory_are_sealed_and_opened() {
         .map(|n| (s(&n["repo"]), s(&n["name"])))
         .collect();
     assert_eq!(names, listed);
-    for text in list(&file["repo_keys_refused"]) {
+    for text in list(&file["labels_refused"]) {
         assert_refused(directory::seal_name(&kid, &key, id, s(text)), BAD_ROW, text);
     }
 }

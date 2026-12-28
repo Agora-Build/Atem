@@ -808,7 +808,7 @@ fn skill_with(name: &str, scope: Scope, files: &[(&str, &[u8])], seq: i64) -> Sk
 /// This host in `repo`'s checkout (or outside any), in no project.
 fn ctx(home: std::path::PathBuf, repo: Option<crate::memory::repo::RepoInfo>) -> Ctx {
     let applied = repo.iter().map(|repo| Scope::Repo(repo.key.clone())).chain([Scope::Host("atem-1".into()), Scope::Global]).collect();
-    Ctx { home, repo, atem_id: "atem-1".into(), allow_tracked: false, projects: BTreeMap::new(), applied }
+    Ctx { home, repo, labels: BTreeMap::new(), atem_id: "atem-1".into(), allow_tracked: false, projects: BTreeMap::new(), applied }
 }
 
 /// Two devices of one account (encryption on, the same `K`) and a relay
@@ -1277,6 +1277,42 @@ async fn the_directory_dedupes() {
     assert_eq!(directory.add(&vault, ["github.com/agora/fourth".to_string(), ATEM_REPO.into()]).await.unwrap(), 1);
     let after = world.directories();
     assert_eq!((after[0].1.len(), after[1].1.len()), (3, 2), "appended to the first by id");
+}
+
+/// The directory holds each repo as Git spells it. A name it has only in
+/// lowercase gets a second entry from the next sync in a checkout that
+/// spells it with capitals, once; a checkout no row is of is named too; and
+/// another host that uses the repo then shows that spelling. Every row's
+/// repo stays the lowercase key.
+#[tokio::test]
+async fn the_next_sync_in_a_checkout_corrects_a_name_in_lowercase() {
+    use crate::memory::repo_directory::Directory;
+    let world = Elsewhere::new().await;
+    world.sync_with_directory(&world.other, &Store::open_in_memory().unwrap(), "other-home", None).await;
+    let vault = world.vault(&world.device);
+    let labels = || async { Directory::load(&vault).await.unwrap().labels().values().cloned().collect::<Vec<_>>() };
+    assert_eq!(labels().await, [ATEM_REPO, ELSEWHERE], "recorded before this host knew a label");
+
+    let spelled = |label: &str| crate::memory::repo::RepoInfo { label: label.into(), ..world.checkout(&label.to_ascii_lowercase()) };
+    let atem = "github.com/Agora/Atem";
+    for _ in 0..2 {
+        world.sync_with_directory(&world.device, &world.store, "home", Some(spelled(atem))).await;
+        assert_eq!(labels().await, [atem, ELSEWHERE]);
+        assert_eq!(world.directories()[0].1.len(), 3, "one entry more, once");
+    }
+    assert_eq!(world.store.get_memory("mem-atem").unwrap().unwrap().scope, Scope::Repo(ATEM_REPO.into()));
+    world.sync_with_directory(&world.device, &world.store, "home", Some(spelled("github.com/Agora/New"))).await;
+    assert_eq!(labels().await, [atem, ELSEWHERE, "github.com/Agora/New"]);
+
+    let shown = |device: &UnlockedDevice| {
+        let context = world.context(device);
+        context.repo_names().unwrap().into_labels(&context.data_account)
+    };
+    world.sync_with_directory(&world.other, &Store::open_in_memory().unwrap(), "other-home", None).await;
+    let theirs = shown(&world.other);
+    assert_eq!(theirs.get(ATEM_REPO).map(String::as_str), Some(atem));
+    assert!(!theirs.contains_key("github.com/agora/new"), "a repo it doesn't use: {theirs:?}");
+    assert_eq!(world.directories()[0].1.len(), 4);
 }
 
 /// A sync reads the directory only when it can serve it (review of #312,

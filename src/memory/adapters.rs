@@ -7,7 +7,7 @@ use atem_client::rows::scope::RowScope;
 use crate::memory::block::{self, CODEX_CAPTURE_INSTRUCTION, CODEX_REPLACE_INSTRUCTION, CRED_REQUEST_INSTRUCTION, CRED_RUN_INSTRUCTION, CREDENTIAL_INSTRUCTION};
 use crate::memory::gitguard;
 use crate::memory::model::{Memory, Scope, Skill};
-use crate::memory::repo::{repo_name, RepoInfo};
+use crate::memory::repo::{display_name, RepoInfo};
 use crate::memory::skills_fs::{self, DirState, SkillMarker};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +48,8 @@ pub struct Ctx {
     pub home: PathBuf,
     /// The checkout it runs in.
     pub repo: Option<RepoInfo>,
+    /// The labels this host records, by repo key: how other repos are shown.
+    pub labels: BTreeMap<String, String>,
     /// This host's `atem_id`.
     pub atem_id: String,
     pub allow_tracked: bool,
@@ -73,20 +75,33 @@ impl Ctx {
         self.applied.contains(scope)
     }
 
-    /// `scope` as it is shown: a project by its address.
+    /// The repo `key` names, as Git spells it: the checkout's own spelling,
+    /// a recorded label, else the key.
+    pub fn repo_label<'a>(&'a self, key: &'a str) -> &'a str {
+        match &self.repo {
+            Some(repo) if repo.key == key => &repo.label,
+            _ => self.labels.get(key).map_or(key, String::as_str),
+        }
+    }
+
+    /// `scope` as it is shown: a project by its address, a repo by its name.
     pub fn label(&self, scope: &Scope) -> String {
         match scope {
             Scope::Global => "global".into(),
             Scope::Host(id) if *id == self.atem_id => "host".into(),
             Scope::Host(id) => format!("host {id}"),
             Scope::Project(id) => format!("project {}", self.projects.get(id).unwrap_or(id)),
-            Scope::Repo(repo) => format!("repo {}", repo_name(repo, self.repo.as_ref())),
+            Scope::Repo(repo) => format!("repo {}", display_name(self.repo_label(repo))),
         }
     }
 
     /// The options that name `scope` in a command shown here ([`Scope::flag`]).
     pub fn flag(&self, scope: &Scope) -> Option<String> {
-        scope.flag(|id| self.projects.get(id).cloned())
+        let address = |id: &str| self.projects.get(id).cloned();
+        match scope {
+            Scope::Repo(repo) => Scope::Repo(self.repo_label(repo).into()).flag(address),
+            _ => scope.flag(address),
+        }
     }
 }
 
@@ -483,6 +498,7 @@ mod tests {
         let ctx = Ctx {
             home,
             repo: Some(RepoInfo { root, key: "github.com/acme/dialf".into(), label: "github.com/acme/dialf".into() }),
+            labels: Default::default(),
             atem_id: "nixps-0001".into(),
             allow_tracked: false,
             projects: [(DIALF, "dialf"), (OPS, "ops"), (WEB, "web")]
@@ -528,6 +544,30 @@ mod tests {
 
     fn read(p: PathBuf) -> String {
         std::fs::read_to_string(p).unwrap_or_default()
+    }
+
+    /// A repo is shown as Git spells it: the checkout's own spelling, then a
+    /// recorded one, then its key.
+    #[test]
+    fn a_repo_is_shown_as_git_spells_it() {
+        let (_td, mut ctx) = setup();
+        ctx.repo.as_mut().unwrap().label = "github.com/Acme/DialF".into();
+        ctx.labels = [("github.com/acme/hal", "github.com/Acme/HAL"), ("github.com/acme/dialf", "github.com/ACME/dialf")]
+            .map(|(key, label)| (key.to_string(), label.to_string()))
+            .into();
+        let shown = |key: &str| {
+            let scope = Scope::Repo(key.into());
+            (ctx.label(&scope), ctx.flag(&scope).unwrap_or_default())
+        };
+        for (key, name, flag) in [
+            ("github.com/acme/dialf", "repo DialF", "--repo github.com/Acme/DialF"),
+            ("github.com/acme/hal", "repo HAL", "--repo github.com/Acme/HAL"),
+            ("github.com/acme/other", "repo other", "--repo github.com/acme/other"),
+        ] {
+            assert_eq!(shown(key), (name.to_string(), flag.to_string()));
+        }
+        let unnamed = format!("h1.0123abcd.{}", "a".repeat(64));
+        assert_eq!(shown(&unnamed), ("repo (not known here yet)".into(), String::new()));
     }
 
     #[test]

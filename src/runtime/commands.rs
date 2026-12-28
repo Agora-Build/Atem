@@ -7,6 +7,7 @@ use super::collab::results::ReplyState;
 use super::delegated::decisions::Decision;
 use super::protocol::{ClientMsg, LaunchEnv, RuntimeMsg, SessionSummary};
 use super::session_project::Caller;
+use crate::memory::adapters::Ctx;
 use anyhow::{Context, Result, anyhow, bail};
 use atem_client::session::items::{Entry, EntryTo, Kind, Reason};
 use std::io::IsTerminal;
@@ -162,7 +163,8 @@ pub async fn message(command: crate::cli::MessageCommands) -> Result<()> {
             }
         }
         RuntimeMsg::MessageDirectory { directory } => {
-            for line in directory_lines(directory) {
+            let here = crate::memory::place::Here::current(false)?;
+            for line in directory_lines(directory, &here.ctx) {
                 println!("{line}");
             }
         }
@@ -258,7 +260,7 @@ fn host_lines(host: &super::collab::HostView) -> Vec<String> {
 
 /// What `atem message directory` prints: each project with its hosts and
 /// repos, then the agents on this host.
-fn directory_lines(directory: super::collab::Directory) -> Vec<String> {
+fn directory_lines(directory: super::collab::Directory, ctx: &Ctx) -> Vec<String> {
     let mut lines = Vec::new();
     for project in directory.projects {
         let messaging = if project.messaging { "on" } else { "off" };
@@ -275,7 +277,11 @@ fn directory_lines(directory: super::collab::Directory) -> Vec<String> {
             lines.push(format!("  host {host}{own}"));
         }
         match project.repos {
-            Some(repos) => lines.extend(repos.iter().map(|key| format!("  repo {key}"))),
+            Some(repos) => lines.extend(
+                repos
+                    .iter()
+                    .map(|key| format!("  repo {}", ctx.repo_label(key))),
+            ),
             None => lines.push("  repos not read yet; see `atem status`".into()),
         }
     }
@@ -284,7 +290,10 @@ fn directory_lines(directory: super::collab::Directory) -> Vec<String> {
             "agent {}  {}  {}",
             agent.session_id,
             agent.project.as_deref().unwrap_or("(no project)"),
-            agent.repo.as_deref().unwrap_or("(no repo)")
+            agent
+                .repo
+                .as_deref()
+                .map_or("(no repo)", |key| ctx.repo_label(key))
         ));
     }
     lines
@@ -700,7 +709,7 @@ mod tests {
     }
 
     /// `atem message directory`: each project with its hosts (this one
-    /// marked) and its repos, then the agents on this host.
+    /// marked) and its repos as Git spells them, then the agents on this host.
     #[test]
     fn the_directory_shows_projects_and_this_hosts_agents() {
         use super::super::collab::{Directory, DirectoryAgent, DirectoryProject};
@@ -715,7 +724,20 @@ mod tests {
             project: project.map(str::to_string),
             repo: repo.map(str::to_string),
         };
-        let lines = directory_lines(Directory {
+        let ctx = Ctx {
+            home: "/home/me".into(),
+            repo: None,
+            labels: [(
+                "example.com/a/app".to_string(),
+                "example.com/A/App".to_string(),
+            )]
+            .into(),
+            atem_id: "host-a".into(),
+            allow_tracked: false,
+            projects: Default::default(),
+            applied: Vec::new(),
+        };
+        let directory = Directory {
             host_id: "host-a".into(),
             projects: vec![
                 project("build", true, Some(vec!["example.com/a/app".into()])),
@@ -725,19 +747,20 @@ mod tests {
                 agent("ses-aaaaaaaaaaaa", Some("build"), Some("example.com/a/app")),
                 agent("ses-bbbbbbbbbbbb", None, None),
             ],
-        });
+        };
+        let lines = directory_lines(directory, &ctx);
         assert_eq!(
             lines,
             [
                 "project build  messaging on",
                 "  host host-a (this host)",
                 "  host host-b",
-                "  repo example.com/a/app",
+                "  repo example.com/A/App",
                 "project docs  messaging off",
                 "  host host-a (this host)",
                 "  host host-b",
                 "  repos not read yet; see `atem status`",
-                "agent ses-aaaaaaaaaaaa  build  example.com/a/app",
+                "agent ses-aaaaaaaaaaaa  build  example.com/A/App",
                 "agent ses-bbbbbbbbbbbb  (no project)  (no repo)",
             ]
         );

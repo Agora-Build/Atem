@@ -52,13 +52,14 @@ Memory never starts an agent's turn: work for an agent is a message or a task
 
 A `repo` scope is on the wire as the keyed hash of the repo key
 (`h1.<kid>.<hex>`). Each host keeps the hash → key names it computed itself
-in `cred/repo_names.json`, and learns others from the account's directory of
-repo names ([e2e-encryption.md](e2e-encryption.md), "The directory of repo
-names").
+in `cred/repo_names.json`, with each repo's label, and learns others from the
+account's directory of repo names ([e2e-encryption.md](e2e-encryption.md),
+"The directory of repo names").
 
-A repo key is lowercase ([projects.md](projects.md), section 5). What atem
-**shows** keeps the spelling of the remote it runs in: `repo Atem`. Another
-repo shows its key's last segment.
+A repo key is lowercase ([projects.md](projects.md), section 3), and repos are
+compared by it. What atem **shows** is the last part of the label, the repo as
+Git spells it: `repo Atem`. A sync records the label of the checkout it runs
+in and takes the others from the directory; a repo with none shows its key's.
 
 ### Repos not known here yet
 
@@ -71,9 +72,9 @@ skill of that repo is **unnamed**:
   show it as `repo (not known here yet)`, and `atem status` counts these.
 - Once this machine has the name, the next sync resolves it: the row moves to
   the repo key and is applied like any other. When a hash under the current
-  key has no name, the sync first hashes, and records, the checkout it runs
-  in and every repo this machine knows only under an earlier key (after a
-  rotation). So `atem sync` in that checkout is enough. A sync that pulled
+  key has no name, the sync first hashes, and records, every repo this machine
+  knows by its label (the checkout it runs in too) or only under an earlier
+  key (after a rotation). So `atem sync` in that checkout is enough. A sync that pulled
   such a row also reads the directory, which names it with no sync there. A
   sync with no such row and nothing to publish makes no directory request.
 - A skill already stored under the repo key stays unless the resolved one is
