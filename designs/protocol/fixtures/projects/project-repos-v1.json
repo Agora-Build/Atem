@@ -229,7 +229,11 @@
         "github.com/agora-build/atem",
         "github.com/agora-build/astation"
       ],
-      "sorted": [
+      "labels": [
+        "github.com/agora-build/astation",
+        "github.com/agora-build/atem"
+      ],
+      "keys": [
         "github.com/agora-build/astation",
         "github.com/agora-build/atem"
       ],
@@ -253,7 +257,10 @@
       "repos": [
         "github.com/agora-build/atem"
       ],
-      "sorted": [
+      "labels": [
+        "github.com/agora-build/atem"
+      ],
+      "keys": [
         "github.com/agora-build/atem"
       ],
       "document": "{\"project_id\":\"9b1d6c04-52af-4e37-8d20-c7f3a86e4b15\",\"repos\":[\"github.com/agora-build/atem\"],\"salt\":\"8C2uT_BkCYYd5b9_yurW6HwlY-lN4r46b6XQC0I0Db8\",\"v\":1}",
@@ -280,7 +287,14 @@
         "git.example.com/a/b",
         "git.example.com/a+b"
       ],
-      "sorted": [
+      "labels": [
+        "git.example.com/a+b",
+        "git.example.com/a-b",
+        "git.example.com/a/b",
+        "git.example.com/z",
+        "git.example.com/é"
+      ],
+      "keys": [
         "git.example.com/a+b",
         "git.example.com/a-b",
         "git.example.com/a/b",
@@ -308,7 +322,11 @@
         "git.example.com/😀",
         "git.example.com/～"
       ],
-      "sorted": [
+      "labels": [
+        "git.example.com/～",
+        "git.example.com/😀"
+      ],
+      "keys": [
         "git.example.com/～",
         "git.example.com/😀"
       ],
@@ -332,7 +350,10 @@
       "repos": [
         "git.example.com/École"
       ],
-      "sorted": [
+      "labels": [
+        "git.example.com/École"
+      ],
+      "keys": [
         "git.example.com/École"
       ],
       "document": "{\"project_id\":\"3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3\",\"repos\":[\"git.example.com/École\"],\"salt\":\"t4gF179wTZCUpa7tuOzHrs0MBHIRMs_qUEQ0RetWuLU\",\"v\":1}",
@@ -345,6 +366,38 @@
         "7a3c9e10": {
           "nonce": "d59acf6ee437f1b4e8fdd4027916df376c4bb6a1d7e7c612",
           "text": "e1.7a3c9e10.1ZrPbuQ38bTo/dQCeRbfN2xLtqHX58YSZ9GqpwdyV+BZqkBolzadaONuNzp1iHkq8QJfcNbFBRiKvAWLKSLkRr8U6XFhpISQF2NsjWI2w5BKFBxCeChFcTHGqWL/otwZqj9sBQTcEdJLegO3c/rUVVnlDbLt5IBvQhvQNy6KiDMmK4Qg7qSBv+nDEHD2nZ9Vo7tUsIH/xxnNEUw4xgbDiJDktCxB1uLIxdLixDHsAlECMXLtaGH7PJB3pg=="
+        }
+      }
+    },
+    {
+      "name": "labels",
+      "project_id": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+      "salt": "0197199c331a4f5bcde89817e91839b95146046e6cedd14b17a9a4fbaf73153c",
+      "repos": [
+        "github.com/agora-build/atem",
+        "github.com/Zed/Editor",
+        "GitHub.com/Agora-Build/Astation"
+      ],
+      "labels": [
+        "GitHub.com/Agora-Build/Astation",
+        "github.com/Zed/Editor",
+        "github.com/agora-build/atem"
+      ],
+      "keys": [
+        "github.com/agora-build/astation",
+        "github.com/agora-build/atem",
+        "github.com/zed/editor"
+      ],
+      "document": "{\"project_id\":\"3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3\",\"repos\":[\"GitHub.com/Agora-Build/Astation\",\"github.com/Zed/Editor\",\"github.com/agora-build/atem\"],\"salt\":\"AZcZnDMaT1vN6JgX6Rg5uVFGBG5s7dFLF6mk-69zFTw\",\"v\":1}",
+      "repos_hash": "2ecc71ce37ff7cc83e42b5cf0ad45169f791366871d9e5c222caee3382181231",
+      "sealed": {
+        "b982533d": {
+          "nonce": "d316708ffb17485b7ac97d20a85a0f2d089883e986f2f14d",
+          "text": "e1.b982533d.0xZwj/sXSFt6yX0gqFoPLQiYg+mG8vFNznyibZRf1qmqau3SydSwB2t2MQ1BQvANldhEz3R7mjikHvrTr2jvi/1NNxVuJdq5S0tsgzZ0kJOimA9FHac//LzFVrE/NbBgT6HlcK4AO3e2z2yJOrdGwdUXi6xg/RWmkTCKtf8My+Y03EV1j4a9hu3UTRFFx0aAmTpSBOpLJB2gzR9PSQzYtONGpSOaSwU1D8MXIY8NLCpfG2m06xVkvqEe4upOHv20r0Eg6Lq7QZrEtIgQiXkZS0nsQuG1nPNBKVm7d3OyM/RctX7iSNZf0TLxu8dwUeDl1Po9eldVZm+Mdw=="
+        },
+        "7a3c9e10": {
+          "nonce": "b6ad0156a40b4a887bccf6d5d980e0250cea739961d9885a",
+          "text": "e1.7a3c9e10.tq0BVqQLSoh7zPbV2YDgJQzqc5lh2YhaDxr50TCKQNOiFU2cBScFMoEZCMtN8VnhboggywhobvpLvDiqX/2CTq8wsbgG/G1n5aUZ/GTqscwJxUWrcag2PPU29HaeGBzH07uIfR7iYdS7qKaG2TDcuVKotZpr0XPNuRWgm4YWj7LwWXHEMw2vNbF8Lv6QzXjD2o7S50W355BW7K5nuDLtfZXMLtpCn17lVF+4LeoIC6Z0k1fnGERti3mjw7jiGs3Cz9Fskpyzo+rxVw6r4UdmDRZwIAVd6WR4pTISsaV8v7IXiEXELhC85OLr4yaMJhq2uHqAzajCyHfivw=="
         }
       }
     },
@@ -610,7 +663,265 @@
         "git.example.com/team/repo-001",
         "git.example.com/team/repo-000"
       ],
-      "sorted": [
+      "labels": [
+        "git.example.com/team/repo-000",
+        "git.example.com/team/repo-001",
+        "git.example.com/team/repo-002",
+        "git.example.com/team/repo-003",
+        "git.example.com/team/repo-004",
+        "git.example.com/team/repo-005",
+        "git.example.com/team/repo-006",
+        "git.example.com/team/repo-007",
+        "git.example.com/team/repo-008",
+        "git.example.com/team/repo-009",
+        "git.example.com/team/repo-010",
+        "git.example.com/team/repo-011",
+        "git.example.com/team/repo-012",
+        "git.example.com/team/repo-013",
+        "git.example.com/team/repo-014",
+        "git.example.com/team/repo-015",
+        "git.example.com/team/repo-016",
+        "git.example.com/team/repo-017",
+        "git.example.com/team/repo-018",
+        "git.example.com/team/repo-019",
+        "git.example.com/team/repo-020",
+        "git.example.com/team/repo-021",
+        "git.example.com/team/repo-022",
+        "git.example.com/team/repo-023",
+        "git.example.com/team/repo-024",
+        "git.example.com/team/repo-025",
+        "git.example.com/team/repo-026",
+        "git.example.com/team/repo-027",
+        "git.example.com/team/repo-028",
+        "git.example.com/team/repo-029",
+        "git.example.com/team/repo-030",
+        "git.example.com/team/repo-031",
+        "git.example.com/team/repo-032",
+        "git.example.com/team/repo-033",
+        "git.example.com/team/repo-034",
+        "git.example.com/team/repo-035",
+        "git.example.com/team/repo-036",
+        "git.example.com/team/repo-037",
+        "git.example.com/team/repo-038",
+        "git.example.com/team/repo-039",
+        "git.example.com/team/repo-040",
+        "git.example.com/team/repo-041",
+        "git.example.com/team/repo-042",
+        "git.example.com/team/repo-043",
+        "git.example.com/team/repo-044",
+        "git.example.com/team/repo-045",
+        "git.example.com/team/repo-046",
+        "git.example.com/team/repo-047",
+        "git.example.com/team/repo-048",
+        "git.example.com/team/repo-049",
+        "git.example.com/team/repo-050",
+        "git.example.com/team/repo-051",
+        "git.example.com/team/repo-052",
+        "git.example.com/team/repo-053",
+        "git.example.com/team/repo-054",
+        "git.example.com/team/repo-055",
+        "git.example.com/team/repo-056",
+        "git.example.com/team/repo-057",
+        "git.example.com/team/repo-058",
+        "git.example.com/team/repo-059",
+        "git.example.com/team/repo-060",
+        "git.example.com/team/repo-061",
+        "git.example.com/team/repo-062",
+        "git.example.com/team/repo-063",
+        "git.example.com/team/repo-064",
+        "git.example.com/team/repo-065",
+        "git.example.com/team/repo-066",
+        "git.example.com/team/repo-067",
+        "git.example.com/team/repo-068",
+        "git.example.com/team/repo-069",
+        "git.example.com/team/repo-070",
+        "git.example.com/team/repo-071",
+        "git.example.com/team/repo-072",
+        "git.example.com/team/repo-073",
+        "git.example.com/team/repo-074",
+        "git.example.com/team/repo-075",
+        "git.example.com/team/repo-076",
+        "git.example.com/team/repo-077",
+        "git.example.com/team/repo-078",
+        "git.example.com/team/repo-079",
+        "git.example.com/team/repo-080",
+        "git.example.com/team/repo-081",
+        "git.example.com/team/repo-082",
+        "git.example.com/team/repo-083",
+        "git.example.com/team/repo-084",
+        "git.example.com/team/repo-085",
+        "git.example.com/team/repo-086",
+        "git.example.com/team/repo-087",
+        "git.example.com/team/repo-088",
+        "git.example.com/team/repo-089",
+        "git.example.com/team/repo-090",
+        "git.example.com/team/repo-091",
+        "git.example.com/team/repo-092",
+        "git.example.com/team/repo-093",
+        "git.example.com/team/repo-094",
+        "git.example.com/team/repo-095",
+        "git.example.com/team/repo-096",
+        "git.example.com/team/repo-097",
+        "git.example.com/team/repo-098",
+        "git.example.com/team/repo-099",
+        "git.example.com/team/repo-100",
+        "git.example.com/team/repo-101",
+        "git.example.com/team/repo-102",
+        "git.example.com/team/repo-103",
+        "git.example.com/team/repo-104",
+        "git.example.com/team/repo-105",
+        "git.example.com/team/repo-106",
+        "git.example.com/team/repo-107",
+        "git.example.com/team/repo-108",
+        "git.example.com/team/repo-109",
+        "git.example.com/team/repo-110",
+        "git.example.com/team/repo-111",
+        "git.example.com/team/repo-112",
+        "git.example.com/team/repo-113",
+        "git.example.com/team/repo-114",
+        "git.example.com/team/repo-115",
+        "git.example.com/team/repo-116",
+        "git.example.com/team/repo-117",
+        "git.example.com/team/repo-118",
+        "git.example.com/team/repo-119",
+        "git.example.com/team/repo-120",
+        "git.example.com/team/repo-121",
+        "git.example.com/team/repo-122",
+        "git.example.com/team/repo-123",
+        "git.example.com/team/repo-124",
+        "git.example.com/team/repo-125",
+        "git.example.com/team/repo-126",
+        "git.example.com/team/repo-127",
+        "git.example.com/team/repo-128",
+        "git.example.com/team/repo-129",
+        "git.example.com/team/repo-130",
+        "git.example.com/team/repo-131",
+        "git.example.com/team/repo-132",
+        "git.example.com/team/repo-133",
+        "git.example.com/team/repo-134",
+        "git.example.com/team/repo-135",
+        "git.example.com/team/repo-136",
+        "git.example.com/team/repo-137",
+        "git.example.com/team/repo-138",
+        "git.example.com/team/repo-139",
+        "git.example.com/team/repo-140",
+        "git.example.com/team/repo-141",
+        "git.example.com/team/repo-142",
+        "git.example.com/team/repo-143",
+        "git.example.com/team/repo-144",
+        "git.example.com/team/repo-145",
+        "git.example.com/team/repo-146",
+        "git.example.com/team/repo-147",
+        "git.example.com/team/repo-148",
+        "git.example.com/team/repo-149",
+        "git.example.com/team/repo-150",
+        "git.example.com/team/repo-151",
+        "git.example.com/team/repo-152",
+        "git.example.com/team/repo-153",
+        "git.example.com/team/repo-154",
+        "git.example.com/team/repo-155",
+        "git.example.com/team/repo-156",
+        "git.example.com/team/repo-157",
+        "git.example.com/team/repo-158",
+        "git.example.com/team/repo-159",
+        "git.example.com/team/repo-160",
+        "git.example.com/team/repo-161",
+        "git.example.com/team/repo-162",
+        "git.example.com/team/repo-163",
+        "git.example.com/team/repo-164",
+        "git.example.com/team/repo-165",
+        "git.example.com/team/repo-166",
+        "git.example.com/team/repo-167",
+        "git.example.com/team/repo-168",
+        "git.example.com/team/repo-169",
+        "git.example.com/team/repo-170",
+        "git.example.com/team/repo-171",
+        "git.example.com/team/repo-172",
+        "git.example.com/team/repo-173",
+        "git.example.com/team/repo-174",
+        "git.example.com/team/repo-175",
+        "git.example.com/team/repo-176",
+        "git.example.com/team/repo-177",
+        "git.example.com/team/repo-178",
+        "git.example.com/team/repo-179",
+        "git.example.com/team/repo-180",
+        "git.example.com/team/repo-181",
+        "git.example.com/team/repo-182",
+        "git.example.com/team/repo-183",
+        "git.example.com/team/repo-184",
+        "git.example.com/team/repo-185",
+        "git.example.com/team/repo-186",
+        "git.example.com/team/repo-187",
+        "git.example.com/team/repo-188",
+        "git.example.com/team/repo-189",
+        "git.example.com/team/repo-190",
+        "git.example.com/team/repo-191",
+        "git.example.com/team/repo-192",
+        "git.example.com/team/repo-193",
+        "git.example.com/team/repo-194",
+        "git.example.com/team/repo-195",
+        "git.example.com/team/repo-196",
+        "git.example.com/team/repo-197",
+        "git.example.com/team/repo-198",
+        "git.example.com/team/repo-199",
+        "git.example.com/team/repo-200",
+        "git.example.com/team/repo-201",
+        "git.example.com/team/repo-202",
+        "git.example.com/team/repo-203",
+        "git.example.com/team/repo-204",
+        "git.example.com/team/repo-205",
+        "git.example.com/team/repo-206",
+        "git.example.com/team/repo-207",
+        "git.example.com/team/repo-208",
+        "git.example.com/team/repo-209",
+        "git.example.com/team/repo-210",
+        "git.example.com/team/repo-211",
+        "git.example.com/team/repo-212",
+        "git.example.com/team/repo-213",
+        "git.example.com/team/repo-214",
+        "git.example.com/team/repo-215",
+        "git.example.com/team/repo-216",
+        "git.example.com/team/repo-217",
+        "git.example.com/team/repo-218",
+        "git.example.com/team/repo-219",
+        "git.example.com/team/repo-220",
+        "git.example.com/team/repo-221",
+        "git.example.com/team/repo-222",
+        "git.example.com/team/repo-223",
+        "git.example.com/team/repo-224",
+        "git.example.com/team/repo-225",
+        "git.example.com/team/repo-226",
+        "git.example.com/team/repo-227",
+        "git.example.com/team/repo-228",
+        "git.example.com/team/repo-229",
+        "git.example.com/team/repo-230",
+        "git.example.com/team/repo-231",
+        "git.example.com/team/repo-232",
+        "git.example.com/team/repo-233",
+        "git.example.com/team/repo-234",
+        "git.example.com/team/repo-235",
+        "git.example.com/team/repo-236",
+        "git.example.com/team/repo-237",
+        "git.example.com/team/repo-238",
+        "git.example.com/team/repo-239",
+        "git.example.com/team/repo-240",
+        "git.example.com/team/repo-241",
+        "git.example.com/team/repo-242",
+        "git.example.com/team/repo-243",
+        "git.example.com/team/repo-244",
+        "git.example.com/team/repo-245",
+        "git.example.com/team/repo-246",
+        "git.example.com/team/repo-247",
+        "git.example.com/team/repo-248",
+        "git.example.com/team/repo-249",
+        "git.example.com/team/repo-250",
+        "git.example.com/team/repo-251",
+        "git.example.com/team/repo-252",
+        "git.example.com/team/repo-253",
+        "git.example.com/team/repo-254",
+        "git.example.com/team/repo-255"
+      ],
+      "keys": [
         "git.example.com/team/repo-000",
         "git.example.com/team/repo-001",
         "git.example.com/team/repo-002",
@@ -1207,17 +1518,38 @@
         "github.com/agora-build/atem"
       ],
       "code": "malformed",
-      "reason": "a repo key is repeated"
+      "reason": "a repo is repeated"
     },
     {
-      "name": "uppercase_key",
+      "name": "two_labels_of_one_repo",
       "project_id": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
       "salt": "56950376de6bd5fcd7d3e0f8bc025475a544ed997728ec998d867f951f0c45c5",
       "repos": [
-        "github.com/Agora-Build/atem"
+        "github.com/agora-build/atem",
+        "github.com/Agora-Build/Atem"
       ],
       "code": "malformed",
-      "reason": "a repo key isn't canonical"
+      "reason": "a repo is repeated"
+    },
+    {
+      "name": "a_git_suffix_in_capitals",
+      "project_id": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+      "salt": "56950376de6bd5fcd7d3e0f8bc025475a544ed997728ec998d867f951f0c45c5",
+      "repos": [
+        "github.com/Agora-Build/Atem.GIT"
+      ],
+      "code": "malformed",
+      "reason": "a repo isn't canonical"
+    },
+    {
+      "name": "a_folder_key_in_capitals",
+      "project_id": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+      "salt": "56950376de6bd5fcd7d3e0f8bc025475a544ed997728ec998d867f951f0c45c5",
+      "repos": [
+        "Local:x/y"
+      ],
+      "code": "malformed",
+      "reason": "a repo isn't canonical"
     },
     {
       "name": "a_remote_not_a_key",
@@ -1227,7 +1559,7 @@
         "git@github.com:agora-build/atem.git"
       ],
       "code": "malformed",
-      "reason": "a repo key isn't canonical"
+      "reason": "a repo isn't canonical"
     },
     {
       "name": "a_git_suffix",
@@ -1237,7 +1569,7 @@
         "github.com/agora-build/atem.git"
       ],
       "code": "malformed",
-      "reason": "a repo key isn't canonical"
+      "reason": "a repo isn't canonical"
     },
     {
       "name": "a_port",
@@ -1247,7 +1579,7 @@
         "github.com:22/agora-build/atem"
       ],
       "code": "malformed",
-      "reason": "a repo key isn't canonical"
+      "reason": "a repo isn't canonical"
     },
     {
       "name": "credentials",
@@ -1257,7 +1589,7 @@
         "git@github.com/agora-build/atem"
       ],
       "code": "malformed",
-      "reason": "a repo key isn't canonical"
+      "reason": "a repo isn't canonical"
     },
     {
       "name": "a_folder_key",
@@ -1267,7 +1599,7 @@
         "local:atem"
       ],
       "code": "malformed",
-      "reason": "a repo key isn't canonical"
+      "reason": "a repo isn't canonical"
     },
     {
       "name": "a_trailing_slash",
@@ -1277,7 +1609,7 @@
         "github.com/agora-build/atem/"
       ],
       "code": "malformed",
-      "reason": "a repo key isn't canonical"
+      "reason": "a repo isn't canonical"
     },
     {
       "name": "a_git_suffix_and_a_slash",
@@ -1287,7 +1619,7 @@
         "github.com/agora-build/atem/.git/"
       ],
       "code": "malformed",
-      "reason": "a repo key isn't canonical"
+      "reason": "a repo isn't canonical"
     },
     {
       "name": "a_folder_key_with_a_path",
@@ -1297,7 +1629,7 @@
         "local:x/y"
       ],
       "code": "malformed",
-      "reason": "a repo key isn't canonical"
+      "reason": "a repo isn't canonical"
     },
     {
       "name": "an_at_sign",
@@ -1307,7 +1639,7 @@
         "github.com/agora-build/atem@v1"
       ],
       "code": "malformed",
-      "reason": "a repo key isn't canonical"
+      "reason": "a repo isn't canonical"
     },
     {
       "name": "a_colon",
@@ -1317,7 +1649,7 @@
         "github.com/agora-build/a:tem"
       ],
       "code": "malformed",
-      "reason": "a repo key isn't canonical"
+      "reason": "a repo isn't canonical"
     },
     {
       "name": "a_question_mark",
@@ -1327,7 +1659,7 @@
         "github.com/agora-build/atem?x=1"
       ],
       "code": "malformed",
-      "reason": "a repo key isn't canonical"
+      "reason": "a repo isn't canonical"
     },
     {
       "name": "a_number_sign",
@@ -1337,7 +1669,7 @@
         "github.com/agora-build/atem#frag"
       ],
       "code": "malformed",
-      "reason": "a repo key isn't canonical"
+      "reason": "a repo isn't canonical"
     },
     {
       "name": "white_space",
@@ -1347,7 +1679,7 @@
         "github.com/agora-build/a tem"
       ],
       "code": "malformed",
-      "reason": "a repo key isn't canonical"
+      "reason": "a repo isn't canonical"
     },
     {
       "name": "a_control_character",
@@ -1357,7 +1689,7 @@
         "github.com/agora-build/a\u0000tem"
       ],
       "code": "malformed",
-      "reason": "a repo key isn't canonical"
+      "reason": "a repo isn't canonical"
     },
     {
       "name": "a_format_character",
@@ -1367,7 +1699,7 @@
         "github.com/agora-build/a​tem"
       ],
       "code": "malformed",
-      "reason": "a repo key isn't canonical"
+      "reason": "a repo isn't canonical"
     },
     {
       "name": "no_path",
@@ -1377,7 +1709,7 @@
         "github.com"
       ],
       "code": "malformed",
-      "reason": "a repo key isn't canonical"
+      "reason": "a repo isn't canonical"
     },
     {
       "name": "too_large",
@@ -1652,7 +1984,11 @@
       "repos_hash": "0d63c53d6caf3ca062e074dfb2aff2138310cacc5aaaac174997e0931c9cf4ec",
       "project_id": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
       "salt": "64e0d90d88ba39ced86f9262d9c672ef77ffe141c010b35a9ef30b9b73f9d4c1",
-      "repos": [
+      "labels": [
+        "github.com/agora-build/astation",
+        "github.com/agora-build/atem"
+      ],
+      "keys": [
         "github.com/agora-build/astation",
         "github.com/agora-build/atem"
       ]
@@ -1663,7 +1999,11 @@
       "repos_hash": "abfc846986552f213648dc357a220db64913e2f728968c51ba3c63e7984dede2",
       "project_id": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
       "salt": "64e0d90d88ba39ced86f9262d9c672ef77ffe141c010b35a9ef30b9b73f9d4c1",
-      "repos": [
+      "labels": [
+        "github.com/agora-build/astation",
+        "github.com/agora-build/atem"
+      ],
+      "keys": [
         "github.com/agora-build/astation",
         "github.com/agora-build/atem"
       ]
@@ -1821,22 +2161,28 @@
       "reason": "a project has 1 to 256 repos"
     },
     {
-      "name": "a_key_not_canonical",
-      "document": "{\"project_id\":\"3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3\",\"repos\":[\"github.com/agora-build/astation\",\"github.com/Agora-Build/atem\"],\"salt\":\"ZODZDYi6Oc7Yb5Ji2cZy73f_4UHAELNanvMLm3P51ME\",\"v\":1}",
+      "name": "two_labels_of_one_repo",
+      "document": "{\"project_id\":\"3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3\",\"repos\":[\"github.com/Agora-Build/Atem\",\"github.com/agora-build/atem\"],\"salt\":\"ZODZDYi6Oc7Yb5Ji2cZy73f_4UHAELNanvMLm3P51ME\",\"v\":1}",
       "code": "malformed",
-      "reason": "a repo key isn't canonical"
+      "reason": "a repo is repeated"
+    },
+    {
+      "name": "labels_sorted_as_their_keys",
+      "document": "{\"project_id\":\"3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3\",\"repos\":[\"github.com/agora-build/atem\",\"github.com/Zed/Editor\"],\"salt\":\"ZODZDYi6Oc7Yb5Ji2cZy73f_4UHAELNanvMLm3P51ME\",\"v\":1}",
+      "code": "malformed",
+      "reason": "repos aren't sorted by bytes, each once"
     },
     {
       "name": "a_git_suffix",
       "document": "{\"project_id\":\"3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3\",\"repos\":[\"github.com/agora-build/astation\",\"github.com/agora-build/atem.git\"],\"salt\":\"ZODZDYi6Oc7Yb5Ji2cZy73f_4UHAELNanvMLm3P51ME\",\"v\":1}",
       "code": "malformed",
-      "reason": "a repo key isn't canonical"
+      "reason": "a repo isn't canonical"
     },
     {
       "name": "a_folder_key",
       "document": "{\"project_id\":\"3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3\",\"repos\":[\"github.com/agora-build/astation\",\"local:x/y\"],\"salt\":\"ZODZDYi6Oc7Yb5Ji2cZy73f_4UHAELNanvMLm3P51ME\",\"v\":1}",
       "code": "malformed",
-      "reason": "a repo key isn't canonical"
+      "reason": "a repo isn't canonical"
     },
     {
       "name": "sorted_by_utf16",
@@ -1854,7 +2200,7 @@
       "name": "a_repeated_key",
       "document": "{\"project_id\":\"3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3\",\"repos\":[\"github.com/agora-build/atem\",\"github.com/agora-build/atem\"],\"salt\":\"ZODZDYi6Oc7Yb5Ji2cZy73f_4UHAELNanvMLm3P51ME\",\"v\":1}",
       "code": "malformed",
-      "reason": "repos aren't sorted by bytes, each once"
+      "reason": "a repo is repeated"
     },
     {
       "name": "version_2",

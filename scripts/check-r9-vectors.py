@@ -11033,12 +11033,14 @@ def check_session_projects(file, data, report):
         for text in group["documents"]:
             document = json.loads(text, object_pairs_hook=_no_duplicates)
             case.equal(sorted(document), ["project_id", "repos", "salt", "v"], "a document's fields")
-            case.equal(document["repos"], sorted(set(document["repos"])), "its repos sorted, each once")
+            labels = document["repos"]
+            case.equal(labels, sorted(labels), "its repos sorted")
+            case.equal(len({ascii_lower(label) for label in labels}), len(labels), "each repo once")
             documents[hashlib.sha256(text.encode()).hexdigest()] = document
 
         def repos_of(project):
             document = documents.get(project.get("repos_hash"))
-            return document["repos"] if document and document["project_id"] == project["id"] else []
+            return [ascii_lower(label) for label in document["repos"]] if document and document["project_id"] == project["id"] else []
 
         seen = set()
         for c in group["cases"]:

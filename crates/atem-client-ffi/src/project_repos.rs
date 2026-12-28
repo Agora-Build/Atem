@@ -39,8 +39,14 @@ record! {
     pub struct ProjectReposData {
         /// The project's id (a lowercase UUID v4).
         pub project_id: String,
-        /// The repo keys (`github.com/agora-build/atem`), sorted by bytes.
+        /// The repo keys (`github.com/agora-build/atem`), sorted by bytes:
+        /// compare with these.
         pub repos: Vec<String>,
+        /// The repos as the document spells them
+        /// (`github.com/Agora-Build/Atem`), sorted by bytes: show these. The
+        /// order can differ from `repos`'s; a label's key is the label in
+        /// ASCII lowercase.
+        pub labels: Vec<String>,
         /// The exact bytes, as built or read: what is hashed and sealed.
         #[cfg_attr(feature = "wasm", serde(with = "serde_bytes"))]
         pub document: Vec<u8>,
@@ -54,18 +60,19 @@ impl From<ReposDocument> for ProjectReposData {
         ProjectReposData {
             project_id: document.project_id().to_owned(),
             repos: document.repos().to_vec(),
+            labels: document.labels().to_vec(),
             repos_hash: document.repos_hash().to_hex(),
             document: document.bytes().to_vec(),
         }
     }
 }
 
-/// A new document of `project_id` with `repos` (canonical repo keys, none
-/// holding `@`, `:`, `?` or `#`, any order, each once, 1 to 256) and a
-/// fresh random salt.
+/// A new document of `project_id` with `labels` (repos as their remotes
+/// spell them, or repo keys; none holding `@`, `:`, `?` or `#`, any order,
+/// each repo once, 1 to 256) and a fresh random salt.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
-pub fn project_repos_build(project_id: String, repos: Vec<String>) -> Result<ProjectReposData> {
-    Ok(ReposDocument::build(&project_id, &repos)?.into())
+pub fn project_repos_build(project_id: String, labels: Vec<String>) -> Result<ProjectReposData> {
+    Ok(ReposDocument::build(&project_id, &labels)?.into())
 }
 
 /// `project_repos_build` with a given salt (known-answer vectors only).
@@ -74,9 +81,9 @@ pub fn project_repos_build(project_id: String, repos: Vec<String>) -> Result<Pro
 pub fn project_repos_build_with_salt(
     project_id: String,
     salt: Vec<u8>,
-    repos: Vec<String>,
+    labels: Vec<String>,
 ) -> Result<ProjectReposData> {
-    Ok(ReposDocument::build_with_salt(&project_id, &salt, &repos)?.into())
+    Ok(ReposDocument::build_with_salt(&project_id, &salt, &labels)?.into())
 }
 
 /// Reads a document's bytes strictly and keeps them as they are.

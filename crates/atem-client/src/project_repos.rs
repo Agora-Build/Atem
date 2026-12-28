@@ -3,7 +3,7 @@
 //! holding only the SHA-256 of its bytes (`repos_hash`).
 //!
 //! ```json
-//! {"project_id":"<UUID v4>","repos":["github.com/agora-build/atem"],"salt":"<43 characters>","v":1}
+//! {"project_id":"<UUID v4>","repos":["github.com/Agora-Build/Atem"],"salt":"<43 characters>","v":1}
 //! ```
 //!
 //! - [`ReposDocument::build`] and [`ReposDocument::build_with_salt`]: a
@@ -18,8 +18,12 @@
 //! - [`accept`]: a host's acceptance of an opened document for a signed
 //!   entry, in the contract's order.
 //!
-//! The repos are the account's, not keys: a document isn't wiped, but its
-//! `Debug` names no repo. The salt keeps a holder of the signed list from
+//! A document holds each repo's label, its remote's spelling
+//! ([`crate::repo::is_repo_label`]): [`ReposDocument::labels`] is what is
+//! shown, and [`ReposDocument::repos`], the repo keys, is what is compared.
+//!
+//! The repos are the account's, not secret keys: a document isn't wiped, but
+//! its `Debug` names no repo. The salt keeps a holder of the signed list from
 //! testing a guess of the repos against `repos_hash`.
 use rand_core::{OsRng, RngCore};
 use serde_json::{Value, json};
@@ -28,7 +32,7 @@ use zeroize::Zeroizing;
 use crate::canonical::{Numbers, jcs, parse_strict};
 use crate::encoding::{Hash32, b64u, b64u_decode_array};
 use crate::field_seal::{FieldRefusal, open_field, seal_field};
-use crate::repo::is_repo_key;
+use crate::repo::is_repo_label;
 use crate::session::wire::is_uuid_v4;
 
 /// The field a document is sealed as (its record is the project's id).
@@ -107,8 +111,8 @@ const SALT: ReposRefusal =
     ReposRefusal::malformed("salt isn't 32 bytes (base64url without padding)");
 const REPOS: ReposRefusal = ReposRefusal::malformed("repos isn't an array of strings");
 const COUNT: ReposRefusal = ReposRefusal::malformed("a project has 1 to 256 repos");
-const REPO_KEY: ReposRefusal = ReposRefusal::malformed("a repo key isn't canonical");
-const REPEATED: ReposRefusal = ReposRefusal::malformed("a repo key is repeated");
+const REPO: ReposRefusal = ReposRefusal::malformed("a repo isn't canonical");
+const REPEATED: ReposRefusal = ReposRefusal::malformed("a repo is repeated");
 const ORDER: ReposRefusal = ReposRefusal::malformed("repos aren't sorted by bytes, each once");
 const NO_V: ReposRefusal = ReposRefusal::malformed("v is missing or isn't an integer");
 const V: ReposRefusal = ReposRefusal::new(ReposCode::UnsupportedVersion, "v isn't 1");
@@ -132,8 +136,23 @@ pub fn repos_hash(document: &[u8]) -> Hash32 {
 pub struct ReposDocument {
     project_id: String,
     salt: [u8; 32],
+    labels: Vec<String>,
     repos: Vec<String>,
     bytes: Vec<u8>,
+}
+
+/// The repo keys of `labels`, sorted by bytes (another order than the
+/// labels'); refused: a string that is no label, two labels of one repo.
+fn keys_of(labels: &[String]) -> Result<Vec<String>, ReposRefusal> {
+    if !labels.iter().all(|label| is_repo_label(label)) {
+        return Err(REPO);
+    }
+    let mut keys: Vec<String> = labels.iter().map(|l| l.to_ascii_lowercase()).collect();
+    keys.sort_unstable();
+    if keys.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(REPEATED);
+    }
+    Ok(keys)
 }
 
 impl std::fmt::Debug for ReposDocument {
@@ -148,15 +167,15 @@ impl std::fmt::Debug for ReposDocument {
 }
 
 impl ReposDocument {
-    /// A new document of `project_id` with `repos` (any order) and a fresh
-    /// salt from the OS's CSPRNG: build one whenever the repos change.
-    /// Refused (`malformed`): an id that isn't a lowercase UUID v4, 0 or
-    /// more than 256 repos, a repo key that isn't canonical or is repeated,
-    /// more than 65,536 bytes.
-    pub fn build<S: AsRef<str>>(project_id: &str, repos: &[S]) -> Result<Self, ReposRefusal> {
+    /// A new document of `project_id` with the repos `labels` name (any
+    /// order; a repo key is a label too) and a fresh salt from the OS's
+    /// CSPRNG: build one whenever the repos change. Refused (`malformed`):
+    /// an id that isn't a lowercase UUID v4, 0 or more than 256 repos, a
+    /// label that isn't canonical, two of one repo, more than 65,536 bytes.
+    pub fn build<S: AsRef<str>>(project_id: &str, labels: &[S]) -> Result<Self, ReposRefusal> {
         let mut salt = [0u8; 32];
         OsRng.fill_bytes(&mut salt);
-        Self::build_with_salt(project_id, &salt, repos)
+        Self::build_with_salt(project_id, &salt, labels)
     }
 
     /// [`ReposDocument::build`] with a given salt (32 bytes), never one of
@@ -164,25 +183,20 @@ impl ReposDocument {
     pub fn build_with_salt<S: AsRef<str>>(
         project_id: &str,
         salt: &[u8],
-        repos: &[S],
+        labels: &[S],
     ) -> Result<Self, ReposRefusal> {
         if !is_uuid_v4(project_id) {
             return Err(PROJECT_ID);
         }
         let salt: [u8; 32] = salt.try_into().map_err(|_| SALT)?;
-        if !(1..=MAX_REPOS).contains(&repos.len()) {
+        if !(1..=MAX_REPOS).contains(&labels.len()) {
             return Err(COUNT);
         }
-        let mut repos: Vec<String> = repos.iter().map(|r| r.as_ref().to_owned()).collect();
-        if !repos.iter().all(|key| is_repo_key(key)) {
-            return Err(REPO_KEY);
-        }
-        repos.sort_unstable();
-        if repos.windows(2).any(|pair| pair[0] == pair[1]) {
-            return Err(REPEATED);
-        }
+        let mut labels: Vec<String> = labels.iter().map(|r| r.as_ref().to_owned()).collect();
+        let repos = keys_of(&labels)?;
+        labels.sort_unstable();
         let bytes = jcs(&json!({
-            "v": VERSION, "project_id": project_id, "salt": b64u(&salt), "repos": repos,
+            "v": VERSION, "project_id": project_id, "salt": b64u(&salt), "repos": labels,
         }))
         .expect("strings and a small integer are in the canonical domain")
         .into_bytes();
@@ -192,6 +206,7 @@ impl ReposDocument {
         Ok(ReposDocument {
             project_id: project_id.to_owned(),
             salt,
+            labels,
             repos,
             bytes,
         })
@@ -225,7 +240,7 @@ impl ReposDocument {
             .as_str()
             .and_then(|text| b64u_decode_array::<32>(text).ok())
             .ok_or(SALT)?;
-        let repos: Vec<String> = repos
+        let labels: Vec<String> = repos
             .as_array()
             .and_then(|items| {
                 items
@@ -234,18 +249,17 @@ impl ReposDocument {
                     .collect()
             })
             .ok_or(REPOS)?;
-        if !(1..=MAX_REPOS).contains(&repos.len()) {
+        if !(1..=MAX_REPOS).contains(&labels.len()) {
             return Err(COUNT);
         }
-        if !repos.iter().all(|key| is_repo_key(key)) {
-            return Err(REPO_KEY);
-        }
-        if repos.windows(2).any(|pair| pair[0] >= pair[1]) {
+        let repos = keys_of(&labels)?;
+        if labels.windows(2).any(|pair| pair[0] >= pair[1]) {
             return Err(ORDER);
         }
         Ok(ReposDocument {
             project_id: project_id.to_owned(),
             salt,
+            labels,
             repos,
             bytes: bytes.to_vec(),
         })
@@ -259,9 +273,15 @@ impl ReposDocument {
         &self.salt
     }
 
-    /// The repo keys, sorted by bytes.
+    /// The repo keys, sorted by bytes: what a repo is compared with.
     pub fn repos(&self) -> &[String] {
         &self.repos
+    }
+
+    /// The repos as the document spells them, sorted by bytes: what is
+    /// shown.
+    pub fn labels(&self) -> &[String] {
+        &self.labels
     }
 
     /// The exact bytes: what is hashed and sealed.
@@ -380,8 +400,22 @@ mod tests {
         assert_ne!(a.salt(), b.salt());
         assert_ne!(a.repos_hash(), b.repos_hash());
         assert_eq!(a.repos(), [ATEM, "github.com/b/b"], "sorted");
+        assert_eq!(a.labels(), a.repos(), "a key is a label");
         assert_eq!(ReposDocument::read(a.bytes()), Ok(a.clone()));
         assert!(!format!("{a:?}").contains("github"), "{a:?}");
+    }
+
+    /// The labels and the keys sort differently, and a session is matched
+    /// by a binary search over the keys.
+    #[test]
+    fn a_document_keeps_the_spelling_and_sorts_its_keys() {
+        let spelled = ["github.com/agora-build/atem", "github.com/Zed/Editor"];
+        let document = ReposDocument::build(ID, &spelled).unwrap();
+        assert_eq!(document.labels(), [spelled[1], spelled[0]]);
+        assert_eq!(document.repos(), [ATEM, "github.com/zed/editor"]);
+        assert_eq!(ReposDocument::read(document.bytes()), Ok(document));
+        let twice = [ATEM, "github.com/Agora-Build/Atem"];
+        assert_eq!(ReposDocument::build(ID, &twice), Err(REPEATED));
     }
 
     #[test]

@@ -76,3 +76,25 @@ fn a_session_belongs_to_the_project_the_vectors_say() {
         assert_eq!(launch, case["launch"], "{name}");
     }
 }
+
+/// A document holds the repos as Git spells them; a session is matched by its
+/// repo key, whatever order the spelling sorts them in.
+#[test]
+fn a_repo_spelled_with_capitals_matches_its_key() {
+    let mut project = project(&group()["projects"][0]);
+    let labels = [
+        "github.com/Zed/Editor",
+        "github.com/agora-build/atem",
+        "github.com/Acme/Web",
+    ];
+    let document = ReposDocument::build(&project.id, &labels).unwrap();
+    project.repos_hash = Some(document.repos_hash());
+    let (projects, host) = ([project], group()["projects"][0]["hosts"][0].clone());
+    let repos: ProjectRepos = [document].into_iter().collect();
+    let matches =
+        |key: &str| matching_projects(&projects, &repos, host.as_str().unwrap(), Some(key)).len();
+    for label in labels {
+        assert_eq!(matches(&label.to_ascii_lowercase()), 1, "{label}");
+    }
+    assert_eq!(matches("github.com/acme/other"), 0);
+}

@@ -265,7 +265,10 @@ fn directory_lines(
     directory: super::collab::Directory,
     labels: &BTreeMap<String, String>,
 ) -> Vec<String> {
-    let label = |key: &str| labels.get(key).map_or(key, String::as_str).to_string();
+    let label = |repo: &str| {
+        let shown = labels.get(&repo.to_ascii_lowercase());
+        shown.map_or(repo, String::as_str).to_string()
+    };
     let mut lines = Vec::new();
     for project in directory.projects {
         let messaging = if project.messaging { "on" } else { "off" };
@@ -282,7 +285,7 @@ fn directory_lines(
             lines.push(format!("  host {host}{own}"));
         }
         match project.repos {
-            Some(repos) => lines.extend(repos.iter().map(|key| format!("  repo {}", label(key)))),
+            Some(repos) => lines.extend(repos.iter().map(|repo| format!("  repo {}", label(repo)))),
             None => lines.push("  repos not read yet; see `atem status`".into()),
         }
     }
@@ -732,7 +735,7 @@ mod tests {
         let directory = Directory {
             host_id: "host-a".into(),
             projects: vec![
-                project("build", true, Some(vec!["example.com/a/app".into()])),
+                project("build", true, Some(vec!["example.com/a/App".into()])),
                 project("docs", false, None),
             ],
             agents: vec![

@@ -55,14 +55,14 @@ addresses the people in Astation (section 4.3).
 |---|---|---|
 | project | The sender, from its device list | The project's address, ignoring ASCII case |
 | host | The sender, from its device list | A host id of the project, or any start of one that exactly one host of the project has. With no host part: every host of the project but the sender's own |
-| repo | The sender, against the project's repos document; the target host maps it to its sessions | A repo's short name (the last path part of its key), or its full key when two repos of the project share a short name, ignoring ASCII case |
+| repo | The sender, against the project's repos document; the target host maps it to its sessions | A repo's short name (its last path part), or its full name when two repos of the project share a short name, ignoring ASCII case |
 | session | The target host | A session id |
 
 - The address is split at `/`: first the project, then the host; a last part
   in the form of a session id is the session; what lies between is the repo
-  part, so a full repo key keeps its own `/`.
+  part, so a full repo name keeps its own `/`.
 - The repo part holds no control or format character and no white space, as
-  a repo key doesn't (`projects.md` section 3).
+  a repo's name doesn't (`projects.md` section 3).
 - A project, host or repo part that matches several things, or nothing,
   fails the send with the choices listed. No item is made.
 - The sender's own host is a target only when named; such an item skips

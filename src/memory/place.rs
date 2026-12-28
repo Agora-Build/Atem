@@ -14,7 +14,7 @@ use crate::memory::adapters::Ctx;
 use crate::memory::harvest::NoteScopes;
 use crate::memory::model::Scope;
 use crate::memory::repo::{RepoInfo, detect_repo, repo_key_of};
-use crate::memory::repo_names::labels_of;
+use crate::memory::repo_names::labels_here;
 use crate::paths::CredPaths;
 use crate::profile::Sources;
 use crate::runtime::client::RuntimeClient;
@@ -69,10 +69,9 @@ impl Here {
             .as_ref()
             .map(|list| kept_documents(&crate::runtime::state_dir(profile), list, &atem_id))
             .unwrap_or_default();
-        let names = CredPaths::in_dir(profile).repo_names;
         let labels = list
             .as_ref()
-            .map(|list| labels_of(&names, list.account_id()));
+            .map(|list| labels_here(&CredPaths::in_dir(profile), list, &atem_id));
         let mut here = Here {
             ctx: Ctx {
                 home,
@@ -322,6 +321,26 @@ pub(crate) mod tests {
             repo: repo.map(str::to_string),
             project: project.map(str::to_string),
         }
+    }
+
+    /// A repo shows as a document of this host's projects spells it, when
+    /// nothing recorded here spells it better.
+    #[test]
+    fn a_repo_shows_as_a_projects_document_spells_it() {
+        let mut host = Host::new();
+        let mine = host.id.clone();
+        let (station, core) = ("github.com/Agora-Build/Astation", "github.com/Acme/core");
+        host.project("ours", &mine, &[ATEM, station], true);
+        host.project(
+            "ops",
+            &mine,
+            &["github.com/Agora-Build/astation", core],
+            true,
+        );
+        host.project("there", "dev-2", &["github.com/Else/Where"], true);
+        let labels = host.at(host.dir.path()).ctx.labels;
+        let shown = [core, station, ATEM].map(|l| (l.to_ascii_lowercase(), l.to_string()));
+        assert_eq!(labels, shown.into());
     }
 
     /// The repo's scope and every project of this host that holds it apply

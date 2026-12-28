@@ -14,8 +14,8 @@ const ME: Me<'static> = Me {
     host_trust_gen: 1,
 };
 const REPOS: [&str; 3] = [
-    "github.com/acme/api",
-    "github.com/acme/web",
+    "github.com/Acme/API",
+    "github.com/Acme/Web",
     "gitlab.com/acme/web",
 ];
 
@@ -101,7 +101,7 @@ fn led(log: &TestLog, repos: &ProjectRepos, me: Me, to: &str) -> Result<Led, Str
 
 /// The project by its address in any case, a host by its id or by a start
 /// only one host of the project has, no host as the project's one other, this
-/// host by its name, a repo by its short name or its full key, a session by
+/// host by its name, a repo by its short name or in full, a session by
 /// its form.
 #[test]
 fn an_address_leads_to_one_host() {
@@ -171,7 +171,7 @@ fn what_leads_nowhere_or_to_several_is_refused_with_the_choices() {
         ),
         (
             "build/cli/web",
-            "web names several repos of project build; use a full key: github.com/acme/web, gitlab.com/acme/web"
+            "web names several repos of project build; use a full name: github.com/Acme/Web, gitlab.com/acme/web"
                 .into(),
         ),
         (

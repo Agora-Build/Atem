@@ -5726,10 +5726,11 @@ fun main(args: Array<String>) {
             val bytes = utf8(c["document"].s())
             val made = projectReposBuildWithSalt(id, unhex(c["salt"].s()), prStrings(c["repos"]))
             eq(hex(made.document), hex(bytes), c["name"].s())
-            eq(Triple(made.projectId, made.repos, made.reposHash), Triple(id, prStrings(c["sorted"]), c["repos_hash"].s()))
+            eq(Triple(made.projectId, made.repos, made.reposHash), Triple(id, prStrings(c["keys"]), c["repos_hash"].s()))
+            eq(made.labels, prStrings(c["labels"]))
             eq(projectReposHash(bytes), c["repos_hash"])
             val built = projectReposBuild(id, prStrings(c["repos"]))
-            eq(built.repos, prStrings(c["sorted"]))
+            eq(built.repos to built.labels, prStrings(c["keys"]) to prStrings(c["labels"]))
             eq(built.reposHash != c["repos_hash"].s(), true, "a fresh salt")
             for ((kid, sealed) in c["sealed"].obj()) {
                 eq(projectReposSealWithNonce(kid, prK(kid), bytes, unhex(sealed["nonce"].s())), sealed["text"], c["name"].s())
@@ -5746,7 +5747,8 @@ fun main(args: Array<String>) {
         for (c in pr["reads"].arr()) {
             val got = projectReposRead(utf8(c["document"].s()))
             eq(hex(got.document), hex(utf8(c["document"].s())), c["name"].s())
-            eq(Triple(got.projectId, got.repos, got.reposHash), Triple(c["project_id"].s(), prStrings(c["repos"]), c["repos_hash"].s()))
+            eq(Triple(got.projectId, got.repos, got.reposHash), Triple(c["project_id"].s(), prStrings(c["keys"]), c["repos_hash"].s()))
+            eq(got.labels, prStrings(c["labels"]))
         }
     }
     check("project repos: documents the builder and the reader refuse") {

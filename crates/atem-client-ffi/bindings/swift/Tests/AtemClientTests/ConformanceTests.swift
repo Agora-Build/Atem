@@ -6760,14 +6760,15 @@ final class ConformanceTests: XCTestCase {
         check("project repos: documents built, read, hashed, sealed and opened") {
             for c in a(pr["documents"]).map(o) {
                 let (id, bytes, name) = (s(c["project_id"]), utf8(s(c["document"])), s(c["name"]))
-                let made = try projectReposBuildWithSalt(projectId: id, salt: unhex(s(c["salt"])), repos: prStrings(c["repos"]))
+                let made = try projectReposBuildWithSalt(projectId: id, salt: unhex(s(c["salt"])), labels: prStrings(c["repos"]))
                 try eq(made.document, bytes, name)
                 try eq(made.projectId, id)
-                try eq(made.repos, prStrings(c["sorted"]))
+                try eq(made.repos, prStrings(c["keys"]))
+                try eq(made.labels, prStrings(c["labels"]))
                 try eq(made.reposHash, s(c["repos_hash"]))
                 try eq(projectReposHash(document: bytes), s(c["repos_hash"]))
-                let built = try projectReposBuild(projectId: id, repos: prStrings(c["repos"]))
-                try eq(built.repos, prStrings(c["sorted"]))
+                let built = try projectReposBuild(projectId: id, labels: prStrings(c["repos"]))
+                try eq([built.repos, built.labels], [prStrings(c["keys"]), prStrings(c["labels"])])
                 try eq(built.reposHash != s(c["repos_hash"]), true, "a fresh salt")
                 for (kid, value) in o(c["sealed"]) {
                     let sealed = o(value)
@@ -6783,20 +6784,20 @@ final class ConformanceTests: XCTestCase {
                 try eq(key ?? "", c["key"] as? String ?? "", s(c["remote"]))
                 if let key {
                     let id = s(o(a(pr["documents"])[0])["project_id"])
-                    try eq(try projectReposBuild(projectId: id, repos: [key]).repos, [key])
+                    try eq(try projectReposBuild(projectId: id, labels: [key]).repos, [key])
                 }
             }
             for c in a(pr["reads"]).map(o) {
                 let got = try projectReposRead(document: utf8(s(c["document"])))
                 try eq(got.document, utf8(s(c["document"])), s(c["name"]))
                 try eq(got.projectId, s(c["project_id"]))
-                try eq(got.repos, prStrings(c["repos"]))
+                try eq([got.repos, got.labels], [prStrings(c["keys"]), prStrings(c["labels"])])
                 try eq(got.reposHash, s(c["repos_hash"]))
             }
         }
         check("project repos: documents the builder and the reader refuse") {
             for c in a(pr["build_refused"]).map(o) {
-                let got = try reposRefusal { _ = try projectReposBuildWithSalt(projectId: s(c["project_id"]), salt: unhex(s(c["salt"])), repos: prStrings(c["repos"])) }
+                let got = try reposRefusal { _ = try projectReposBuildWithSalt(projectId: s(c["project_id"]), salt: unhex(s(c["salt"])), labels: prStrings(c["repos"])) }
                 try eq(got, [s(c["code"]), s(c["reason"])], s(c["name"]))
             }
             for c in a(pr["read_refused"]).map(o) {
