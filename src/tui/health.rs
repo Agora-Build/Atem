@@ -1,5 +1,5 @@
-//! The status row's machine numbers, `C12M43D10`: CPU used, memory used and
-//! disk free, in percent. The frontend runs on the agent's machine, so it
+//! The status row's machine numbers, `C12M43D84`: CPU, memory and disk used,
+//! in percent. The frontend runs on the agent's machine, so it
 //! reads them itself, on a thread of its own: a disk that doesn't answer
 //! never holds up the terminal.
 
@@ -18,42 +18,37 @@ use std::time::Duration;
 const EVERY: Duration = Duration::from_secs(60);
 /// CPU use is the difference of two readings: the second comes early.
 const FIRST: Duration = Duration::from_secs(1);
-/// More memory used, or less disk free, shows in red. CPU never does: a
-/// build is meant to use it.
-const MEMORY_HIGH: u8 = 90;
-const DISK_LOW: u8 = 10;
+/// More memory or disk used shows in red. CPU never does: a build is meant to
+/// use it.
+const HIGH: u8 = 90;
 
-/// The numbers, in percent; `None` for one that isn't known.
+/// What is used, in percent; `None` for one that isn't known.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Health {
     pub cpu: Option<u8>,
     pub memory: Option<u8>,
-    /// Free on the disk of the agent's folder.
+    /// Of the disk of the agent's folder.
     pub disk: Option<u8>,
 }
 
 impl Health {
-    /// `C12M43D10`, always nine columns wide.
+    /// `C12M43D84`, always nine columns wide.
     pub fn spans(&self) -> [Span<'static>; 3] {
-        let part = |letter: char, percent: Option<u8>, alarm: bool| {
+        let part = |letter: char, percent: Option<u8>, high: u8| {
             let text = percent.map_or_else(
                 || format!("{letter}--"),
                 |p| format!("{letter}{:02}", p.min(99)),
             );
-            if alarm {
+            if percent.is_some_and(|p| p > high) {
                 Span::styled(text, Style::default().fg(Color::Red))
             } else {
                 Span::raw(text)
             }
         };
         [
-            part('C', self.cpu, false),
-            part(
-                'M',
-                self.memory,
-                self.memory.is_some_and(|m| m > MEMORY_HIGH),
-            ),
-            part('D', self.disk, self.disk.is_some_and(|d| d < DISK_LOW)),
+            part('C', self.cpu, u8::MAX),
+            part('M', self.memory, HIGH),
+            part('D', self.disk, HIGH),
         ]
     }
 }
@@ -82,7 +77,7 @@ impl Watch {
                     let health = Health {
                         cpu: before.zip(ticks).and_then(|(b, now)| cpu_used(b, now)),
                         memory: machine::memory_used(),
-                        disk: disk_free(&folder),
+                        disk: disk_used(&folder),
                     };
                     before = ticks;
                     *theirs.lock().unwrap_or_else(PoisonError::into_inner) = health;
@@ -122,9 +117,9 @@ fn cpu_used(before: Ticks, now: Ticks) -> Option<u8> {
     )
 }
 
-/// What `df` on Linux leaves of 100%: the blocks kept for root count
-/// neither as used nor as free.
-fn disk_free(folder: &Path) -> Option<u8> {
+/// `df`'s number on Linux: the blocks kept for root count neither as used nor
+/// as free, and a part of a percent counts as used.
+fn disk_used(folder: &Path) -> Option<u8> {
     let disk = filesystem(folder).ok()?;
     // Their widths differ by platform.
     #[allow(clippy::unnecessary_cast)]
@@ -133,7 +128,7 @@ fn disk_free(folder: &Path) -> Option<u8> {
         disk.f_bfree as u64,
         disk.f_bavail as u64,
     );
-    percent(free, all.saturating_sub(unused) + free)
+    percent(free, all.saturating_sub(unused) + free).map(|free| 100 - free)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -255,15 +250,16 @@ mod tests {
 
     #[test]
     fn the_numbers_keep_their_width() {
-        assert_eq!(text(health(12, 43, 10)), "C12M43D10");
-        assert_eq!(text(health(100, 7, 0)), "C99M07D00");
+        assert_eq!(text(health(12, 43, 84)), "C12M43D84");
+        assert_eq!(text(health(100, 7, 100)), "C99M07D99");
         assert_eq!(text(Health::default()), "C--M--D--");
     }
 
     #[test]
     fn red_means_little_memory_or_disk_left() {
-        assert!(reds(health(100, 90, 10)).is_empty());
-        assert_eq!(reds(health(5, 91, 9)), ["M91", "D09"]);
+        assert!(reds(health(100, 90, 90)).is_empty());
+        assert_eq!(reds(health(5, 91, 91)), ["M91", "D91"]);
+        assert_eq!(reds(health(100, 100, 0)), ["M99"]);
         assert!(reds(Health::default()).is_empty());
     }
 

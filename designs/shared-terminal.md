@@ -36,11 +36,11 @@ stream, or additional network listener.
 - `Station ✓` in the status row, the menu and `atem agent list` means that this
   host's link to the Station is up, whether or not the Astation app on the Mac
   has authenticated it. `atem status` says whether remote clients are served.
-- The status row shows the machine's numbers as `C12M43D10`: CPU used, memory
-  used (without the file cache) and free space on the disk of the agent's
-  folder, in percent. The frontend reads them itself every minute; the
-  runtime and Astation have no part in it. More than 90% of memory used, or
-  less than 10% of the disk free, is red. `--` is a number it can't read.
+- The status row shows what is used of the machine as `C12M43D84`: CPU, memory
+  (without the file cache) and the disk of the agent's folder, in percent. The
+  frontend reads them itself every minute; the runtime and Astation have no
+  part in it. More than 90% of the memory or the disk is red. `--` is a number
+  it can't read.
 - Reverse-video highlights preserve both explicit and terminal-default colors.
   Codex's own startup animation and status spinner remain visible while active;
   the renderer removes cells when the CLI clears them.
