@@ -11,7 +11,7 @@ use anyhow::{Result, anyhow, bail};
 use atem_client::host_mail::{HostRef, ItemRequest, SealedTarget};
 use atem_client::session::{
     framing::{Closing, Header, Screenshot, Snapshots, TaskPrompt},
-    host_work::{ContextKind, ContextSnapshot, HostTarget, WorkTask},
+    host_work::{ContextKind, ContextSnapshot, HostTarget, MAX_TASK_TEXT_BYTES, WorkTask},
     items::{Aim, Kind, Reason, Receipt, Target},
     wire::MAX_PROMPT_BYTES,
 };
@@ -383,6 +383,7 @@ pub(super) fn check_send(
     count_send(&tx, config, from, workflow, now)
 }
 
+const TASK_TEXT_TOO_LONG: &str = "a task's text is at most 17 KiB";
 const TASK_TOO_LARGE: &str = "the prompt with its context is over 32 KiB";
 const TASK_CONTROL_CHARACTERS: &str = "context has control characters";
 const TASK_TOO_MANY_SNAPSHOTS: &str = "at most 8 context snapshots";
@@ -528,6 +529,8 @@ pub(super) fn task_problem(task: &WorkTask) -> Option<&'static str> {
     Some(
         if control(&task.prompt) || task.context.iter().any(|c| control(&c.text)) {
             TASK_CONTROL_CHARACTERS
+        } else if task.prompt.len() > MAX_TASK_TEXT_BYTES {
+            TASK_TEXT_TOO_LONG
         } else if task.checked_len() > MAX_PROMPT_BYTES {
             TASK_TOO_LARGE
         } else if task.context.len() > 8 {
@@ -1365,6 +1368,14 @@ mod tests {
         assert_eq!(
             task_problem(&local_task("work", many)),
             Some("at most 8 context snapshots")
+        );
+        assert_eq!(
+            task_problem(&local_task(&"x".repeat(17 * 1024 + 1), vec![])),
+            Some("a task's text is at most 17 KiB")
+        );
+        assert_eq!(
+            task_problem(&local_task(&"x".repeat(17 * 1024), vec![])),
+            None
         );
         let mut unnamed = local_task("work", vec![]);
         unnamed.workflow_id = "workflow".into();
