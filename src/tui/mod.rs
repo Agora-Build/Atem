@@ -14,7 +14,7 @@ use crossterm::{
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
 use ratatui::{Terminal, backend::CrosstermBackend};
-use std::io::{self, Stdout};
+use std::io::{self, Stdout, Write};
 use std::time::Instant;
 use tokio::time::Duration;
 
@@ -58,6 +58,34 @@ impl Drop for TerminalGuard {
             DisableBracketedPaste,
             crossterm::cursor::Show
         );
+    }
+}
+
+/// Whether the terminal reports its mouse to Atem: buttons, drags and the
+/// wheel. Off again when dropped.
+#[derive(Default)]
+pub(crate) struct MouseCapture(bool);
+
+impl MouseCapture {
+    pub(crate) fn set(&mut self, on: bool) -> io::Result<()> {
+        if self.0 == on {
+            return Ok(());
+        }
+        self.0 = on;
+        let modes: &[u8] = if on {
+            b"\x1b[?1000h\x1b[?1002h\x1b[?1006h"
+        } else {
+            b"\x1b[?1006l\x1b[?1002l\x1b[?1000l"
+        };
+        let mut out = io::stdout();
+        out.write_all(modes)?;
+        out.flush()
+    }
+}
+
+impl Drop for MouseCapture {
+    fn drop(&mut self) {
+        let _ = self.set(false);
     }
 }
 

@@ -82,7 +82,8 @@ no `chat-v1` capability.
   run as a shell heredoc is a command like any other: its rule is
   byte-exact, patch text included. Claude's rules are unchanged.
 - **Never merge with a local draft.** A chat prompt is refused when anyone
-  typed into the terminal since Claude's last turn ended.
+  typed into the terminal since Claude's last turn ended, or typed during that
+  turn and didn't send it.
 - **Never resend.** A prompt whose delivery is unknown is reported, not retried.
 - **Honest status.** States come from real events; when Atem can't tell, it
   says `unknown`.
@@ -445,13 +446,16 @@ Known limits, each failing closed (`working`, so no prompt goes in):
    available from chat": a `/` command fires no hook, and `!` runs a shell
    command without a permission prompt; `#` is allowed);
 4. status is `ready` and no other prompt is waiting for acceptance;
-5. **nobody typed into the terminal since the last turn ended** (local or
-   Astation terminal input both count; an Esc alone types nothing and doesn't,
-   as an interrupt's may arrive just after its turn ended). Before the
+5. **the terminal's input holds no draft**: nobody typed since the last turn
+   ended, and what was typed during it was sent (local or Astation terminal
+   input both count). Atem reads the keys, not the input itself
+   (`src/chat/typed.rs`): an Enter sends what was typed, unless an approval
+   waits, which it answers; a digit or a single letter is an answer too, and
+   what was deleted again is gone. Esc, Ctrl+C, the keys that scroll or only
+   change what is shown, and the mouse type nothing and never count. Before the
    session starts, an Enter or a digit answers what the agent asks first, such
    as whether to trust the folder: up to it nothing counts, unless text was
-   typed. Input typed while the agent is working is treated as consumed when
-   the turn ends; an unfinished draft typed during a turn is not detected (v1);
+   typed;
 6. no Astation viewer holds terminal control.
 
 Then Atem writes the text as one bracketed paste followed by Enter, and

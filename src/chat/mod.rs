@@ -6,4 +6,5 @@ pub mod history;
 pub mod hook_events;
 pub mod preview;
 pub mod session;
+pub mod typed;
 pub mod wire;

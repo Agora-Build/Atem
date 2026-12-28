@@ -16,6 +16,7 @@
 //! hook (a hook's or the log's) makes the session ready, and a hook `TurnEnded`
 //! that finds no open turn to end ends nothing (`prompted_since`).
 use crate::chat::adapter::{AgentEvent, ApprovalCard, LogItem, Outcome, Part};
+use crate::chat::typed::{Typed, is_enter, types_text};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -273,6 +274,8 @@ pub struct ChatSnapshot {
     pub since_ms: i64,
     pub detail: Option<String>,
     pub input_mark: u64,
+    #[serde(default)]
+    pub typed: Typed,
     pub current_turn: Option<String>,
     pub last_completed: Option<String>,
     /// How `last_completed` ended.
@@ -362,6 +365,8 @@ pub struct ChatSession {
     /// proves it was delivered, so its turn may still complete with its requestId.
     expired: Option<(String, String)>,
     input_mark: u64,
+    /// What the keys typed at the terminal left in the agent's input.
+    typed: Typed,
     /// Text was typed before the session started (`on_input`).
     typed_early: bool,
     current_turn: Option<(String, Option<String>)>,
@@ -599,17 +604,6 @@ pub fn clean_prompt(text: &str) -> Result<&str, &'static str> {
     Ok(text)
 }
 
-/// Whether `bytes`, one terminal input, type text: not arrows and other keys
-/// sent as an escape sequence, a control key, a digit or a space.
-fn types_text(bytes: &[u8]) -> bool {
-    if bytes.starts_with(b"\x1b") {
-        return bytes.starts_with(b"\x1b[200~");
-    }
-    bytes
-        .iter()
-        .any(|b| !b.is_ascii_control() && !b.is_ascii_digit() && *b != b' ')
-}
-
 /// The prompt as sent and as the agent recorded it: equal once trimmed,
 /// or equal but for the length and kind of whitespace runs (an agent may
 /// store a pasted prompt as several text blocks, which the adapter joins
@@ -744,6 +738,7 @@ impl ChatSession {
             pending: None,
             expired: None,
             input_mark: 0,
+            typed: Typed::default(),
             typed_early: false,
             current_turn: None,
             riders: Vec::new(),
@@ -839,6 +834,7 @@ impl ChatSession {
             since_ms: self.status.since_ms,
             detail: self.status.detail.clone(),
             input_mark: self.input_mark,
+            typed: self.typed.clone(),
             current_turn: self.current_turn.as_ref().map(|(t, _)| t.clone()),
             last_completed: self.last_completed.clone(),
             last_outcome: self.last_outcome,
@@ -868,6 +864,7 @@ impl ChatSession {
             detail: snapshot.detail,
         };
         session.input_mark = snapshot.input_mark;
+        session.typed = snapshot.typed;
         session.current_turn = snapshot.current_turn.map(|t| (t, None));
         session.last_completed = snapshot.last_completed;
         session.last_outcome = snapshot.last_outcome;
@@ -1298,7 +1295,7 @@ impl ChatSession {
                 // The first startup hook can be observed after terminal
                 // typing. It is no evidence that those bytes were submitted.
                 if self.started {
-                    self.input_mark = input_count;
+                    self.input_mark = self.typed.sent(input_count);
                 }
                 self.started = true;
                 self.wait_held = false;
@@ -1373,7 +1370,7 @@ impl ChatSession {
                 self.wait_held = false;
                 if self.live() && self.status.state == State::Waiting {
                     if past_turn {
-                        self.input_mark = input_count;
+                        self.input_mark = self.typed.sent(input_count);
                         self.set_status(State::Ready, None, now_ms, &mut out);
                     } else {
                         self.set_status(State::Working, None, now_ms, &mut out);
@@ -1387,6 +1384,7 @@ impl ChatSession {
             }
             AgentEvent::WaitingForPermission { outlasts_turn, .. } => {
                 if self.live() {
+                    self.typed.on_question();
                     self.wait_held |= outlasts_turn;
                     self.set_status(State::Waiting, Some(WAITING_DETAIL), now_ms, &mut out);
                 }
@@ -1413,7 +1411,7 @@ impl ChatSession {
                 if let Some(turn) = open {
                     self.complete(turn, Outcome::Done, &mut out);
                 }
-                self.input_mark = input_count;
+                self.input_mark = self.typed.sent(input_count);
                 // Unless the next prompt went in after it (its entry not
                 // read yet): its turn runs.
                 if !prompted {
@@ -1905,7 +1903,7 @@ impl ChatSession {
                     self.hook_end_owed = (outcome == Outcome::Done).then(|| turn_id.clone());
                     self.complete(turn_id, outcome, &mut out);
                 }
-                self.input_mark = input_count;
+                self.input_mark = self.typed.sent(input_count);
                 // The next prompt went in after this end (its hook read
                 // with it, its entry not yet): its turn runs.
                 if at_ms > 0 && self.prompted_since(Recorded::Log(at_ms)) {
@@ -2079,18 +2077,20 @@ impl ChatSession {
     /// asks first (Claude: whether to trust the folder), and nothing up to it
     /// is a draft. Not once text was typed: that may be a prompt.
     pub fn on_input(&mut self, bytes: &[u8], input_count: u64) {
+        let asking = !self.started || self.status.state == State::Waiting;
+        self.typed.on_input(bytes, input_count, asking);
         if self.started {
             return;
         }
         self.typed_early |= types_text(bytes);
-        let enter = bytes.ends_with(b"\r") && !bytes.ends_with(b"\x1b\r");
-        if !self.typed_early && (enter || matches!(bytes, [b'0'..=b'9'])) {
+        if !self.typed_early && (is_enter(bytes) || matches!(bytes, [b'0'..=b'9'])) {
             self.input_mark = input_count;
         }
     }
 
-    /// Terminal input (`input_count`) arrived since the last prompt was
-    /// submitted: a draft that a pasted prompt or legacy input would submit.
+    /// Terminal input (`input_count`) arrived since the last turn ended, or
+    /// the turn left a draft of it ([`Typed`]): a pasted prompt would submit
+    /// it.
     pub fn has_unsent_input(&self, input_count: u64) -> bool {
         input_count != self.input_mark
     }
@@ -2591,6 +2591,57 @@ mod tests {
         assert_eq!(s.status().state, State::Ready);
         assert!(s.has_unsent_input(3));
         assert!(s.submit("r", "g1", "remote prompt", 3, false).is_err());
+    }
+
+    /// Text typed while a turn runs and not sent is a draft when it ends, for
+    /// a broker that connects meanwhile too; sent, it is none once its own
+    /// turn has ended.
+    #[test]
+    fn a_draft_typed_during_a_turn_outlasts_it() {
+        let submitted = || AgentEvent::PromptSubmitted {
+            text: "go".into(),
+            turn_id: None,
+            at_ms: None,
+        };
+        let mut s = ready();
+        s.on_event(submitted(), 2, 0);
+        s.on_input(b"n", 1);
+        s.on_input(b"e", 2);
+        let mut s = ChatSession::restore("g1".into(), s.snapshot(0, 0));
+        s.on_input(b"x", 3);
+        s.on_event(AgentEvent::TurnEnded { at_ms: None }, 3, 3);
+        assert_eq!(s.status().state, State::Ready);
+        assert!(s.has_unsent_input(3));
+        assert!(s.submit("r", "g1", "remote prompt", 3, false).is_err());
+        s.on_input(b"t", 4);
+        s.on_input(b"\r", 5);
+        assert!(s.has_unsent_input(5), "its hook isn't read yet");
+        s.on_event(submitted(), 4, 5);
+        s.on_event(AgentEvent::TurnEnded { at_ms: None }, 5, 5);
+        assert!(!s.has_unsent_input(5));
+        assert!(s.submit("r2", "g1", "remote prompt", 5, false).is_ok());
+    }
+
+    /// A key that answers an approval in the agent's own dialog is no draft.
+    #[test]
+    fn an_answered_approval_leaves_no_draft() {
+        for answer in [b"\r", b"1", b"y"] {
+            let mut s = ready();
+            s.on_event(AgentEvent::ToolStarted, 2, 0);
+            s.on_event(
+                AgentEvent::WaitingForPermission {
+                    detail: String::new(),
+                    outlasts_turn: false,
+                },
+                3,
+                0,
+            );
+            s.on_input(b"\x1b[B", 1);
+            s.on_input(answer, 2);
+            s.on_event(AgentEvent::ToolFinished, 4, 2);
+            s.on_event(AgentEvent::TurnEnded { at_ms: None }, 5, 2);
+            assert!(!s.has_unsent_input(2), "{answer:?}");
+        }
     }
 
     /// Before the session starts, keys that answer a question of the agent's

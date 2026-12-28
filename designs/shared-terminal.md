@@ -54,10 +54,15 @@ stream, or additional network listener.
   may provide their own history; Atem does not reconstruct hidden conversations.
 - Copy uses `tmux load-buffer -w -` inside tmux and OSC 52 otherwise. This
   requests the system clipboard; terminal support and nested multiplexer policy
-  still determine whether it reaches that clipboard. Mouse capture stays off,
-  preserving the outer terminal's selection. Multiline paste uses the agent's
-  bracketed-paste mode and is submitted as one input operation (up to 1 MiB
-  locally, as one `paste`).
+  still determine whether it reaches that clipboard. Multiline paste uses the
+  agent's bracketed-paste mode and is submitted as one input operation (up to
+  1 MiB locally, as one `paste`).
+- While the agent asks for the mouse (Claude does, to scroll its own history),
+  its buttons, drags and wheel go to it, in the encoding it asked for; a pointer
+  that only moves isn't sent. Dragging then selects in the agent, and Shift+drag
+  (Option+drag in iTerm2) in the outer terminal. The outer terminal keeps its
+  mouse when the agent doesn't ask, in Atem's history and help, and while a
+  remote viewer has control, which any local input would take back.
 - Local agent launch works without Astation. Remote access uses the existing
   authenticated Astation connection and its pairing rules.
 - Any number of sessions run in `atem runtime`, each in its own `atem worker`;

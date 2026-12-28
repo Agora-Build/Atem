@@ -824,6 +824,41 @@ fn a_task_reaches_an_agent_once_its_folder_question_is_answered() {
     }
 }
 
+/// What a person types while their agent works and hasn't sent yet stays
+/// theirs when its turn ends: a task isn't pasted into it, and goes once it
+/// was sent and its turn is over. Scrolling is no draft.
+#[test]
+fn a_task_is_not_joined_to_what_a_person_typed_during_a_turn() {
+    let rig = Rig::new();
+    let (_, a) = rig.launch("a", "sender");
+    let (session, fake) = rig.launch("b", "recipient");
+    let input = || std::fs::read_to_string(fake.join("input")).unwrap_or_default();
+    let first = rig.send(&a, 1, B, "the first");
+    await_task(&rig, &first, &fake);
+    let mut terminal = attach(&rig, &session);
+    terminal.shows("READY");
+    for key in ["\x1b[5~", "i", "t", " ", "w", "o", "r"] {
+        terminal.send(key.as_bytes());
+    }
+    within("the draft", || input().ends_with("it wor"));
+    let second = rig.send(&a, 2, B, "the second");
+    end_turn(&rig, &first, &fake);
+    waits(&rig, &second, "agent not ready");
+    // It would have gone within a pass or two.
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(input().ends_with("it wor"), "{}", input());
+
+    private(&fake.join("typed"), "");
+    terminal.send(b"ks\r");
+    within("their own turn", || !fake.join("typed").exists());
+    terminal.send(b"\x1b[5~");
+    end_turn_of(&fake);
+    await_task(&rig, &second, &fake);
+    assert!(input().contains("it works\r"), "{}", input());
+    end_turn(&rig, &second, &fake);
+    terminal.detach();
+}
+
 fn attach(rig: &Rig, session: &str) -> support::Frontend {
     let args = ["agent", "attach", session];
     rig.sandbox.spawn(&args, &rig.sandbox.home, &[])

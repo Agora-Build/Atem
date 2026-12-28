@@ -272,6 +272,17 @@ impl View {
         }
     }
 
+    /// Whether the mouse is the agent's now: it asked for it, and its live
+    /// screen is what shows. Not while a remote viewer has control, which
+    /// any local input takes back.
+    pub fn agent_has_mouse(&self) -> bool {
+        self.exited.is_none()
+            && !self.ui.help
+            && self.ui.browse.is_none()
+            && !self.summary.as_ref().is_some_and(|s| s.remote_controlled)
+            && self.parser.screen().mouse_protocol_mode() != vt100::MouseProtocolMode::None
+    }
+
     /// A paste as one `paste` message: the runtime writes it whole
     /// (bracketed when the agent asked for it), revoking a remote lease once.
     pub fn paste(&self, text: &str) -> Result<ClientMsg, String> {
@@ -327,7 +338,7 @@ fn pieces(bytes: &[u8]) -> Vec<Vec<u8>> {
 fn help_text(ui: &terminal_view::State) -> String {
     let prefix = ui.prefix.label();
     let mut text = format!(
-        "{prefix}, then:\n\nh / m  Detach; the session keeps running (atem agent attach reopens it)\ng      Take control back from a remote viewer\na      An approval was answered here, in the agent's own dialog: end its wait\n       (Atem can't tell from the agent; chat prompts are held until then)\nx      Stop the agent\nr      Redraw the screen\n[      Browse local history\nc      Copy the visible terminal text\n?      Open these details\n\nPress the prefix twice to send it to the agent.\nterminal_prefix in ~/.config/atem/config.toml or ATEM_TERMINAL_PREFIX changes the prefix (for example Ctrl-a).\n\nHistory: arrows move, Space starts a selection, Enter copies; Esc returns live.\nMouse selection stays with your terminal or tmux.\nCopy requests use the tmux buffer or OSC 52; the outer terminal must support clipboard access.\n\nRecent notices (newest first):\n"
+        "{prefix}, then:\n\nh / m  Detach; the session keeps running (atem agent attach reopens it)\ng      Take control back from a remote viewer\na      An approval was answered here, in the agent's own dialog: end its wait\n       (Atem can't tell from the agent; chat prompts are held until then)\nx      Stop the agent\nr      Redraw the screen\n[      Browse local history\nc      Copy the visible terminal text\n?      Open these details\n\nPress the prefix twice to send it to the agent.\nterminal_prefix in ~/.config/atem/config.toml or ATEM_TERMINAL_PREFIX changes the prefix (for example Ctrl-a).\n\nHistory: arrows move, Space starts a selection, Enter copies; Esc returns live.\nThe mouse stays with your terminal or tmux unless the agent asks for it, as\nClaude does: then Shift+drag (iTerm2: Option+drag) selects in your terminal.\nCopy requests use the tmux buffer or OSC 52; the outer terminal must support clipboard access.\n\nRecent notices (newest first):\n"
     );
     for message in ui.messages.iter().rev() {
         text.push('\n');
@@ -377,6 +388,7 @@ pub async fn attach_in<B: Backend>(
     let mut view = View::new(sid, client.welcome.astation, prefix.as_deref());
     view.device_list = client.welcome.device_list.clone();
     let mut client = client;
+    let mut mouse = super::MouseCapture::default();
     loop {
         let (mut reader, mut writer) = client.split();
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -398,7 +410,15 @@ pub async fn attach_in<B: Backend>(
                 })
                 .await?;
             terminal.clear()?;
-            run_loop(terminal, &mut view, &mut writer, &mut rx, diagnostics).await
+            run_loop(
+                terminal,
+                &mut view,
+                &mut writer,
+                &mut rx,
+                &mut mouse,
+                diagnostics,
+            )
+            .await
         }
         .await;
         reading.abort();
@@ -421,6 +441,7 @@ async fn run_loop<B: Backend>(
     view: &mut View,
     writer: &mut RuntimeWriter,
     rx: &mut mpsc::UnboundedReceiver<RuntimeMsg>,
+    mouse: &mut super::MouseCapture,
     diagnostics: &crate::diagnostics::Capture,
 ) -> Result<Option<FrontendExit>> {
     loop {
@@ -444,6 +465,7 @@ async fn run_loop<B: Backend>(
                 }
             }
         }
+        mouse.set(view.agent_has_mouse())?;
         if view.redraw {
             view.redraw = false;
             terminal.clear()?;
@@ -500,6 +522,11 @@ async fn handle_event(
                     Ok(message) => writer.send(&message).await?,
                     Err(text) => view.notice(text),
                 }
+            }
+        }
+        Event::Mouse(event) if view.agent_has_mouse() => {
+            if let Some(bytes) = crate::terminal_keys::mouse(event, view.parser.screen()) {
+                send_bytes(view, writer, &bytes).await?;
             }
         }
         Event::Key(key) if key.kind != KeyEventKind::Release => {
@@ -804,6 +831,36 @@ mod tests {
             view.status_line()
                 .starts_with("Atem | Codex | Exited (0) | any key: close")
         );
+    }
+
+    /// The terminal's mouse is the agent's while it asks for it and its live
+    /// screen shows, and never while a remote viewer has control: the wheel
+    /// would take that back.
+    #[test]
+    fn the_mouse_is_the_agents_only_while_it_asks_for_it_here() {
+        let mut view = View::new(SID, false, None);
+        attached(&mut view, "x", 0);
+        assert!(!view.agent_has_mouse());
+        let offset = view.next_offset;
+        output(&mut view, "\x1b[?1000h\x1b[?1006h", offset);
+        assert!(view.agent_has_mouse());
+        view.browse(0);
+        assert!(!view.agent_has_mouse());
+        view.ui.browse = None;
+        view.ui.help = true;
+        assert!(!view.agent_has_mouse());
+        view.ui.help = false;
+        let mut remote = summary(SID);
+        remote.remote_controlled = true;
+        view.apply(RuntimeMsg::Session { session: remote });
+        assert!(!view.agent_has_mouse());
+        view.apply(RuntimeMsg::Session {
+            session: summary(SID),
+        });
+        assert!(view.agent_has_mouse());
+        let offset = view.next_offset;
+        output(&mut view, "\x1b[?1000l", offset);
+        assert!(!view.agent_has_mouse());
     }
 
     #[test]
