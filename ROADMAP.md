@@ -12,6 +12,12 @@ Talking is the fastest way to get a whole project clear. Build by Talk is a voic
 
 → Planned; the build starts later (Astation and Atem). Design: [designs/build-by-talk.md](designs/build-by-talk.md).
 
+### Shared hosts (not implemented)
+
+The owner of a host pairs it with their own Astation and can share it with another person's Astation or with an integration. Both sides see the shared host and its agents, with labels that show whose they are, and one audit list of what was done. A shared host can stand alone or be in a group with your own hosts. The other person can also start their own agent there, with their own credential for that session only. The owner can end the sharing at any time.
+
+→ Planned (Astation and Atem).
+
 ### Windows support (PowerShell) (not implemented)
 
 atem ships for Linux and macOS today. Native Windows support means `atem` runs in PowerShell — adding the `windows-msvc` build target, verifying the ConPTY/`portable-pty` path, a Windows daemon-detach pattern, and an `install.ps1`.
