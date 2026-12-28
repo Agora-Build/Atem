@@ -690,7 +690,7 @@ pub fn claude_first_run(sb: &Sandbox, work: &Path) {
         "hasCompletedOnboarding": true,
         "theme": "dark",
         "numStartups": 5,
-        "groups": {work.display().to_string(): {
+        "projects": {work.display().to_string(): {
             "hasTrustDialogAccepted": true, "allowedTools": [],
             "hasCompletedProjectOnboarding": true}},
     });
@@ -735,11 +735,11 @@ pub fn codex_home(dir: &Path, work: &Path) -> String {
     let mut providers = toml::Table::new();
     providers.insert("oss".into(), oss.into());
     top.insert("model_providers".into(), providers.into());
-    let mut groups = toml::Table::new();
+    let mut projects = toml::Table::new();
     let mut trusted = toml::Table::new();
     trusted.insert("trust_level".into(), "trusted".into());
-    groups.insert(work.display().to_string(), trusted.into());
-    top.insert("groups".into(), groups.into());
+    projects.insert(work.display().to_string(), trusted.into());
+    top.insert("projects".into(), projects.into());
     std::fs::create_dir_all(dir).unwrap();
     std::fs::write(dir.join("config.toml"), toml::to_string(&top).unwrap()).unwrap();
     let mut oss_profile = toml::Table::new();
@@ -747,11 +747,11 @@ pub fn codex_home(dir: &Path, work: &Path) -> String {
         oss_profile.insert(key.into(), profile[key].clone());
     }
     oss_profile.insert("model_reasoning_effort".into(), "low".into());
-    let mut groups = toml::Table::new();
+    let mut projects = toml::Table::new();
     let mut trusted = toml::Table::new();
     trusted.insert("trust_level".into(), "trusted".into());
-    groups.insert(work.display().to_string(), trusted.into());
-    oss_profile.insert("groups".into(), groups.into());
+    projects.insert(work.display().to_string(), trusted.into());
+    oss_profile.insert("projects".into(), projects.into());
     std::fs::write(
         dir.join("oss.config.toml"),
         toml::to_string(&oss_profile).unwrap(),

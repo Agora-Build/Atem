@@ -1565,7 +1565,7 @@ fn an_a_fault_in_a_stop_with_rollback_waits_and_is_tried_again() {
         an_admit(&mut rig);
         waits(&rig, &row, &rb, &[2]);
         db(&rig, "DROP TRIGGER an_no_intent");
-        // The session's launch group not read yet: uncounted, past a
+        // The session's launch repo not read yet: uncounted, past a
         // minute too.
         let sid = rig.sid.to_string();
         let key = rig.bridge.repos.key_of(&sid).map(String::from);

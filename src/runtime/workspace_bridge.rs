@@ -472,7 +472,7 @@ impl HostBridge {
     /// `order`'s launch into the workspace `create` asks for
     /// (designs/agent-workspaces.md §4): checked as
     /// [`HostBridge::plan_create`] says, nothing made yet; then its record
-    /// reserved `starting` (its workspace's id known, its group once read
+    /// reserved `starting` (its workspace's id known, its repo once read
     /// from the directory) and the workspace's preparation queued. A retry
     /// of the request is answered from that record. The launch goes to the
     /// launcher once its workspace is ready, or fails with the reason
@@ -715,10 +715,10 @@ impl HostBridge {
     }
 
     /// Launch `request`, its workspace ready, handed to the launcher as any
-    /// launch is ([`HostBridge::hand_launch`]), its record naming the group
+    /// launch is ([`HostBridge::hand_launch`]), its record naming the repo
     /// read from the workspace, once its admission is decided (waits while it
-    /// can't be), its sender is connected, and its caller's scope holds that
-    /// group (one the scope doesn't hold, or a group that couldn't be read
+    /// can't be), its sender is connected, and its caller's scope holds its
+    /// group (one the scope doesn't hold, or a repo that couldn't be read
     /// for a caller scoped to `groups`, fails it; one that can't be told until
     /// a repos document is read waits). A delegated sender's
     /// launch goes as accepted (no channel of its sender needed: design I.4.3);

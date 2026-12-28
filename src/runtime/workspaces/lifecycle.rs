@@ -13,7 +13,7 @@
 //! 1. a created workspace, by its record and its content together: the
 //!    record `created` and `ready`, under a root configured now, its
 //!    directory of its identity (`WorkspaceStore::validated`; a scoped
-//!    caller's group read again), and its content proving Atem made it: a
+//!    caller's repo read again), and its content proving Atem made it: a
 //!    worktree of Atem's clone of its repo whose names are the record's and
 //!    which the clone's registry lists at this path (read after step 2,
 //!    under the clone's hold), or the record's marker with no `.git` from

@@ -1272,7 +1272,7 @@ mod tests {
                 ..git.clone()
             }
             .valid(),
-            "only a Git checkout names a group"
+            "only a Git checkout names a repo"
         );
         assert!(
             !BrowseEntry {

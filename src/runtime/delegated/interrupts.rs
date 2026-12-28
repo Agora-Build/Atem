@@ -374,7 +374,7 @@ impl HostBridge {
     /// ([`interrupter`]): anything else is `forbidden` (a task the host doesn't
     /// have, `local`), or `busy` while the rule can't be decided yet (a service
     /// while the control state doesn't read, ruling T32b; a `groups`
-    /// comparison not made yet, its launch group registered first, ruling
+    /// comparison not made yet, its launch repo registered first, ruling
     /// T20c), as for the task's other requests.
     ///
     /// When the task's current attempt runs the session's current turn
@@ -481,7 +481,7 @@ impl HostBridge {
     }
 
     /// `work_interrupt`'s checks of `a`'s request about the task `r` (its
-    /// launch group already kept, `keep_task_group`), with `rollback` asked
+    /// launch repo already kept), with `rollback` asked
     /// of `host` (the request's), each as [`HostBridge::work_interrupt`] makes
     /// them, before anything is written: the rule (`interrupter`'s code, `busy`
     /// while it can't be decided yet, ruling T32b), a rollback of a rollback
@@ -609,7 +609,7 @@ impl HostBridge {
     }
 
     /// Whether `r`'s session runs at its process generation with its
-    /// launch group not read yet (after a restart, its worker record not
+    /// launch repo not read yet (after a restart, its worker record not
     /// read): a task to it can't be checked now, but will be.
     pub(super) fn group_unread(
         &self,

@@ -132,8 +132,8 @@ fn jwt(claims: Value) -> String {
 fn codex_config(workspace: &Path) -> String {
     let mut trusted = toml::Table::new();
     trusted.insert("trust_level".into(), "trusted".into());
-    let mut groups = toml::Table::new();
-    groups.insert(workspace.display().to_string(), trusted.into());
+    let mut projects = toml::Table::new();
+    projects.insert(workspace.display().to_string(), trusted.into());
     let mut analytics = toml::Table::new();
     analytics.insert("enabled".into(), false.into());
     let mut config = toml::Table::new();
@@ -155,7 +155,7 @@ fn codex_config(workspace: &Path) -> String {
     otel.insert("exporter".into(), "none".into());
     otel.insert("trace_exporter".into(), "none".into());
     config.insert("otel".into(), otel.into());
-    config.insert("groups".into(), groups.into());
+    config.insert("projects".into(), projects.into());
     toml::to_string(&config).unwrap()
 }
 

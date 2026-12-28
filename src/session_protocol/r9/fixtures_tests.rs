@@ -135,7 +135,7 @@ impl Run {
             host["host_id"].as_str().unwrap(),
             host["host_trust_gen"].as_u64().unwrap(),
             seed,
-            // The recorded launch group isn't part of the r8 setup (no
+            // The recorded launch repo isn't part of the r8 setup (no
             // group is recorded in the runtime yet: `NoGroups`).
             json!(
                 setup["sessions"]

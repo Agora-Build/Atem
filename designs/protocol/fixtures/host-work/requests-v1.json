@@ -5084,7 +5084,7 @@
       }
     },
     {
-      "name": "workspace_list_of_a_group",
+      "name": "workspace_list_of_a_repo",
       "valid": true,
       "message": {
         "type": "session",
@@ -5102,7 +5102,7 @@
       }
     },
     {
-      "name": "workspace_list_of_a_local_group",
+      "name": "workspace_list_of_a_local_repo",
       "valid": true,
       "message": {
         "type": "session",
@@ -5157,7 +5157,7 @@
       }
     },
     {
-      "name": "workspace_list_group_null",
+      "name": "workspace_list_repo_null",
       "valid": false,
       "message": {
         "type": "session",
@@ -5231,7 +5231,7 @@
       }
     },
     {
-      "name": "workspace_list_group_empty",
+      "name": "workspace_list_repo_empty",
       "valid": false,
       "message": {
         "type": "session",
@@ -5249,7 +5249,7 @@
       }
     },
     {
-      "name": "workspace_list_group_control_character",
+      "name": "workspace_list_repo_control_character",
       "valid": false,
       "message": {
         "type": "session",
@@ -23434,7 +23434,7 @@
       }
     },
     {
-      "name": "workspace_group_empty",
+      "name": "workspace_repo_empty",
       "valid": false,
       "result": {
         "v": 1,
@@ -23548,7 +23548,7 @@
       }
     },
     {
-      "name": "workspace_group_null",
+      "name": "workspace_repo_null",
       "valid": false,
       "result": {
         "v": 1,
@@ -31318,7 +31318,7 @@
       }
     },
     {
-      "name": "browse_group_only_for_git",
+      "name": "browse_repo_only_for_git",
       "valid": false,
       "result": {
         "v": 1,
@@ -31427,7 +31427,7 @@
       }
     },
     {
-      "name": "browse_group_empty",
+      "name": "browse_repo_empty",
       "valid": false,
       "result": {
         "v": 1,
@@ -41416,7 +41416,7 @@
       }
     },
     {
-      "name": "workspaces_of_a_root_and_a_group_answer_it",
+      "name": "workspaces_of_a_root_and_a_repo_answer_it",
       "answers": true,
       "request": {
         "type": "session",
@@ -41488,7 +41488,7 @@
       }
     },
     {
-      "name": "a_workspace_of_the_group_under_another_root_does_not_answer",
+      "name": "a_workspace_of_the_repo_under_another_root_does_not_answer",
       "answers": false,
       "request": {
         "type": "session",

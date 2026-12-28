@@ -560,7 +560,7 @@ fn wr_a_service_scoped_to_groups_lists_and_browses_nothing() {
         let top = root.to_str().unwrap().to_string();
         let list =
             |rig: &mut LocalRig, a: &Authority, repo: Option<&str>| wr_list(rig, a, None, repo);
-        // A group that exists, and one that doesn't.
+        // A repo that exists, and one that doesn't.
         let (b, none) = (
             list(&mut rig, &service, Some("local:proj-b")),
             list(&mut rig, &service, Some("local:nothing")),

@@ -140,7 +140,7 @@ pub struct StartTask {
     pub address: Option<AddressedTo>,
     /// The agent it runs on; none while no agent matched its address.
     pub agent: Option<Target>,
-    /// Its agent's workspace's repo key (`WorkRecord::group`), and the
+    /// Its agent's workspace's repo key (`WorkRecord::repo`), and the
     /// group its launch named (`WorkRecord::named`).
     pub repo_key: String,
     pub named: Option<String>,

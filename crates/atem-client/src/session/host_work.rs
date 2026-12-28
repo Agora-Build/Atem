@@ -2702,7 +2702,7 @@ mod tests {
                 .answers(&browse)
         );
         assert!(
-            !answer(&browse, listing("/srv", "groups"))
+            !answer(&browse, listing("/srv", "repos"))
                 .unwrap()
                 .answers(&browse)
         );

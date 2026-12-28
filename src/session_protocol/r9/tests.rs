@@ -298,7 +298,7 @@ impl Rig {
                         &attachment,
                         &message,
                         // As the runtime's bridge: the session host's own
-                        // copy of the launch groups.
+                        // copy of the launch repos.
                         &HostGroups(&self.rt.host),
                         &self.host_id,
                         self.now.host.mono_ms,

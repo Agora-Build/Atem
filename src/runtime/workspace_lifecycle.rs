@@ -139,7 +139,7 @@ impl HostBridge {
             .filter(|row| row.state != WorkspaceState::Deleted)
             .ok_or(forbidden(NO_SUCH_WORKSPACE))?;
         let roots = self.work_roots();
-        // 1. A scoped caller's groups, by its directory's group now
+        // 1. A scoped caller's groups, by its directory's repo now
         // (read again by the job).
         let repo = match groups_scoped(a) {
             true => Some(self.delete_in_scope(a, &roots, &row)?),
