@@ -783,46 +783,51 @@ fn a_tasks_agent_is_chosen_once_and_kept() {
 }
 
 /// An agent in a new folder asks first whether to trust it. The keys that
-/// answer are no draft, so a task that waited is typed in once the session
-/// starts. Text left in the input is one: the next task waits, and the list
-/// says why.
+/// answer are no draft, so a task is typed in once the session has started,
+/// for a runtime that starts after the answer too. Text left in the input is
+/// a draft: the next task waits, and the list says why.
 #[test]
 fn a_task_reaches_an_agent_once_its_folder_question_is_answered() {
-    let rig = Rig::new();
+    let mut rig = Rig::new();
     let (_, a) = rig.launch("a", "sender");
-    let fake = rig.sandbox.dir.path().join("recipient");
-    std::fs::create_dir_all(&fake).unwrap();
-    private(&fake.join("trust"), "");
-    let (session, b) = rig.launch("b", "recipient");
-    let attach = || {
-        rig.sandbox
-            .spawn(&["agent", "attach", &session], &rig.sandbox.home, &[])
-    };
-    let mut terminal = attach();
-    terminal.shows("Trust this folder?");
-    let first = rig.send(&a, 1, B, "after the question");
-    waits(&rig, &first, "agent not ready");
-    terminal.send(b"\x1b[B");
-    terminal.send(b"\r");
-    terminal.shows("READY");
-    terminal.detach();
-    await_task(&rig, &first, &b);
-    end_turn(&rig, &first, &b);
+    for (n, to, dir, restart) in [(1, B, "b", false), (2, C, "c", true)] {
+        let fake = rig.sandbox.dir.path().join(dir);
+        std::fs::create_dir_all(&fake).unwrap();
+        private(&fake.join("trust"), "");
+        let (session, fake) = rig.launch(dir, dir);
+        let mut terminal = attach(&rig, &session);
+        terminal.shows("Trust this folder?");
+        terminal.send(b"\x1b[B");
+        terminal.send(b"\r");
+        terminal.shows("READY");
+        terminal.detach();
+        if restart {
+            rig.restart();
+        }
+        let task = rig.send(&a, n, to, "after the question");
+        await_task(&rig, &task, &fake);
+        end_turn(&rig, &task, &fake);
 
-    let status = || {
-        let list = rig.request(json!({"op":"list"}), "sessions");
-        let sessions = list["sessions"].as_array().unwrap();
-        let own = sessions.iter().find(|s| s["id"] == session.as_str());
-        own.unwrap()["status"].as_str().unwrap().to_owned()
-    };
-    within("the agent ready", || status() == "ready");
-    let mut terminal = attach();
-    terminal.shows("READY");
-    terminal.send(b"a draft");
-    within("the draft", || status() == "unsent input");
-    terminal.detach();
-    let second = rig.send(&a, 2, B, "after the draft");
-    waits(&rig, &second, "agent not ready");
+        let status = || {
+            let list = rig.request(json!({"op":"list"}), "sessions");
+            let sessions = list["sessions"].as_array().unwrap();
+            let own = sessions.iter().find(|s| s["id"] == session.as_str());
+            own.unwrap()["status"].as_str().unwrap().to_owned()
+        };
+        within("the agent ready", || status() == "ready");
+        let mut terminal = attach(&rig, &session);
+        terminal.shows("READY");
+        terminal.send(b"a draft");
+        within("the draft", || status() == "unsent input");
+        terminal.detach();
+        let task = rig.send(&a, n + 2, to, "after the draft");
+        waits(&rig, &task, "agent not ready");
+    }
+}
+
+fn attach(rig: &Rig, session: &str) -> support::Frontend {
+    let args = ["agent", "attach", session];
+    rig.sandbox.spawn(&args, &rig.sandbox.home, &[])
 }
 
 /// designs/messages-and-tasks.md §10: a task that waits is Cancelled at once

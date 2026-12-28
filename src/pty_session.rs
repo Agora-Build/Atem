@@ -175,7 +175,7 @@ pub fn paste_bytes(text: &str) -> Vec<u8> {
 #[derive(Clone, Debug)]
 pub struct PtyInput {
     tx: mpsc::Sender<WriteRequest>,
-    /// Fenced terminal writes queued, shared by clones.
+    /// Terminal inputs (`count_input`), shared by clones.
     inputs: Arc<AtomicU64>,
     /// The current input epoch for fenced writes; only ever rises.
     input_epoch: Arc<AtomicU64>,
@@ -192,17 +192,16 @@ pub fn may_leave_a_draft(bytes: &[u8]) -> bool {
 }
 
 impl PtyInput {
-    /// Count of fenced terminal writes that [`may_leave_a_draft`], not
-    /// respond() or pastes.
+    /// Count of terminal inputs that [`may_leave_a_draft`]
+    /// ([`PtyInput::count_input`]), not respond() or pastes.
     pub fn input_count(&self) -> u64 {
         self.inputs.load(Ordering::SeqCst)
     }
 
-    /// Typed keys left in the agent's input without their Enter
-    /// ([`KEYS_WITHOUT_ENTER`]): counted as terminal input from now, so a
-    /// draft check holds the next prompt.
-    pub fn typed_without_enter(&self) {
-        self.inputs.fetch_add(1, Ordering::SeqCst);
+    /// One more terminal input, so a draft check holds the next prompt; the
+    /// count with it.
+    pub fn count_input(&self) -> u64 {
+        self.inputs.fetch_add(1, Ordering::SeqCst) + 1
     }
 
     pub fn respond(&self, data: Vec<u8>) -> Result<()> {
@@ -238,7 +237,7 @@ impl PtyInput {
         self.prompts_held.force.store(held, Ordering::SeqCst);
     }
 
-    /// Terminal input (counted) written only if `epoch` is still current
+    /// Terminal input written only if `epoch` is still current
     /// (and `not_after`, a remote write's lease deadline, not reached) at
     /// the write boundary; the outcome comes back as `PtyEvent::Fenced`.
     pub fn write_fenced(
@@ -248,12 +247,7 @@ impl PtyInput {
         sequence: u64,
         not_after: Option<u64>,
     ) -> Result<()> {
-        let counts = may_leave_a_draft(&data);
-        self.enqueue_fenced_request(data, epoch, sequence, not_after, false, (false, false))?;
-        if counts {
-            self.inputs.fetch_add(1, Ordering::SeqCst);
-        }
-        Ok(())
+        self.enqueue_fenced_request(data, epoch, sequence, not_after, false, (false, false))
     }
 
     /// A bracketed paste plus Enter as one fenced write (not counted as
@@ -309,7 +303,7 @@ impl PtyInput {
     /// session-v1 `model` switch's `/model <name>` (designs/agent-auth.md
     /// §5). Its outcome is `Written` only once the Enter is. Not counted as
     /// terminal input while it goes; keys left without their Enter are
-    /// (the caller's [`PtyInput::typed_without_enter`]). Control characters
+    /// (the caller's [`PtyInput::count_input`]). Control characters
     /// are refused.
     pub fn keys_fenced(
         &self,
@@ -1082,9 +1076,6 @@ mod tests {
             ]
         );
         assert_eq!(destination, b"new");
-        // Writes count as terminal input; pastes and an Esc alone don't.
-        input.write_fenced(b"\x1b".to_vec(), 4, 4, None).unwrap();
-        assert_eq!(input.input_count(), 2);
         assert!(input.write_fenced(Vec::new(), 4, 4, None).is_err());
         assert!(
             input
@@ -1297,9 +1288,6 @@ mod tests {
             FencedOutcome::Failed(KEYS_WITHOUT_ENTER.into())
         );
         assert_eq!(raising.writes, [b"/model opus".to_vec()]);
-        // Keys left without their Enter are terminal input from then on.
-        input.typed_without_enter();
-        assert_eq!(input.input_count(), 1);
     }
 
     #[test]

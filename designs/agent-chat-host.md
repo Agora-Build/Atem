@@ -448,9 +448,9 @@ Known limits, each failing closed (`working`, so no prompt goes in):
 5. **nobody typed into the terminal since the last turn ended** (local or
    Astation terminal input both count; an Esc alone types nothing and doesn't,
    as an interrupt's may arrive just after its turn ended). Before the
-   session starts, keys that type no text (arrows, a digit, Enter) answer what
-   the agent asks first, such as whether to trust the folder, and don't count
-   either. Input typed while the agent is working is treated as consumed when
+   session starts, an Enter or a digit answers what the agent asks first, such
+   as whether to trust the folder: up to it nothing counts, unless text was
+   typed. Input typed while the agent is working is treated as consumed when
    the turn ends; an unfinished draft typed during a turn is not detected (v1);
 6. no Astation viewer holds terminal control.
 

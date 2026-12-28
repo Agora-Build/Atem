@@ -362,8 +362,7 @@ pub struct ChatSession {
     /// proves it was delivered, so its turn may still complete with its requestId.
     expired: Option<(String, String)>,
     input_mark: u64,
-    /// Text was typed since the last Enter, before the session started
-    /// (`on_input`).
+    /// Text was typed before the session started (`on_input`).
     typed_early: bool,
     current_turn: Option<(String, Option<String>)>,
     /// Remote prompts this runtime pasted that the agent took into the
@@ -2076,20 +2075,17 @@ impl ChatSession {
     }
 
     /// Terminal input `bytes`, which `input_count` counts, goes to the agent.
-    /// Before the session starts, keys that type no text (arrows, a digit,
-    /// Enter) answer what the agent asks first (Claude: whether to trust the
-    /// folder): they are no draft. Text is one, with its Enter too (that may
-    /// have submitted a prompt), until its turn ends or such keys follow it.
+    /// Before the session starts, an Enter or a digit answers what the agent
+    /// asks first (Claude: whether to trust the folder), and nothing up to it
+    /// is a draft. Not once text was typed: that may be a prompt.
     pub fn on_input(&mut self, bytes: &[u8], input_count: u64) {
         if self.started {
             return;
         }
         self.typed_early |= types_text(bytes);
-        if !self.typed_early {
+        let enter = bytes.ends_with(b"\r") && !bytes.ends_with(b"\x1b\r");
+        if !self.typed_early && (enter || matches!(bytes, [b'0'..=b'9'])) {
             self.input_mark = input_count;
-        }
-        if bytes.ends_with(b"\r") {
-            self.typed_early = false;
         }
     }
 
@@ -2606,15 +2602,17 @@ mod tests {
         for (typed, draft) in [
             (&[DOWN, b"\r"][..], false),
             (&[b"1"], false),
-            (&[b"\x1bOB", b"\t", b" ", b"\r", b"2", b"\r"], false),
-            // A code to sign in with, then two more questions.
-            (&[b"\r", b"Ab3#x", b"\r", b"\r", DOWN, b"\r"], false),
+            (&[b"\x1bOB\r", b"\t", b" ", b"\r", b"2", b"\r"], false),
+            // An earlier prompt recalled, an image pasted, a new line.
+            (&[b"\r", b"\x1b[A"], true),
+            (&[b"\r", b"\x16"], true),
+            (&[b"\r", b"\x1b\r"], true),
             (&[DOWN, b"\r", b"fix"], true),
             (&[b"\r", b"f", b"1"], true),
             (&[b"\r", PASTE], true),
             (&[b"\r", "修".as_bytes()], true),
             // Maybe a prompt, whose turn isn't seen yet.
-            (&[b"\r", b"fix", b"\r"], true),
+            (&[b"\r", b"fix", b"\r", DOWN, b"\r"], true),
             (&[b"\r", b"fix\r"], true),
         ] {
             let mut s = ChatSession::new("g1".into(), 0);
