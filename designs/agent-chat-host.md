@@ -463,8 +463,9 @@ records the request. It is `accepted` when **both** the `UserPromptSubmit`
 hook and the matching `user` entry in the transcript have arrived with the
 same text (compared without leading and trailing whitespace). Claude Code
 records a paste of several lines between tags of its own (2.1.358:
-`<pasted_content id="9957">` and `</pasted_content id="9957">`): Atem takes
-them off as it reads the hook and the transcript (`without_paste_tags`), so
+`<pasted_content id="9957">` and `</pasted_content id="9957">`), and puts a
+backslash after the `<` of such a tag in the paste itself: Atem takes both
+off as it reads the hook and the transcript (`without_paste_tags`), so
 acceptance and the chat both see the text as sent. No acceptance within 10 s
 → `error {requestId, "delivery unknown; check the terminal"}`; it is never
 resent.

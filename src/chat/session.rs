@@ -16,6 +16,7 @@
 //! hook (a hook's or the log's) makes the session ready, and a hook `TurnEnded`
 //! that finds no open turn to end ends nothing (`prompted_since`).
 use crate::chat::adapter::{AgentEvent, ApprovalCard, LogItem, Outcome, Part};
+use crate::chat::claude::transcript::without_tag_escape;
 use crate::chat::typed::{Typed, is_enter, types_text};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -625,9 +626,10 @@ fn bounded(prompts: Vec<PromptMark>, dropped: usize) -> (VecDeque<PromptMark>, u
     (waiting, dropped.min(MAX_WAITING_PROMPTS))
 }
 
-/// `text`'s words, one space between them: what `same_prompt` compares
-/// (trimmed equality implies it).
+/// `text`'s words, one space between them, without the backslash Claude puts
+/// in a paste tag: what `same_prompt` compares (trimmed equality implies it).
 fn squash(text: &str) -> String {
+    let text = without_tag_escape(text);
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -2927,6 +2929,9 @@ mod tests {
         // whitespace runs are one space, never nothing
         assert!(!same_prompt("ab", "a b"));
         assert!(same_prompt("a  b", "a\n\tb"));
+        // Sent with the backslash Claude would add, and read without it.
+        assert!(same_prompt("a <\\pasted_content>", "a <pasted_content>"));
+        assert!(same_prompt("a <\\/pasted_content>", "a </pasted_content>"));
     }
 
     #[test]
