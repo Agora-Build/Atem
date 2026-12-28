@@ -869,7 +869,13 @@ fn a_task_is_not_joined_to_what_a_person_typed_during_a_turn() {
     terminal.send(b"\x1b[5~\x7f");
     within("one letter left", || input().ends_with("\x7f"));
     assert_eq!(status(), "unsent input");
-    terminal.send(b"\x7f");
+    // Held a little longer than the text.
+    terminal.send(b"\x7f\x7f\x7f");
+    within("nothing left", || status() == "ready");
+    // An arrow may have brought an earlier prompt back; Ctrl+C ends it.
+    terminal.send(b"\x1b[A");
+    within("perhaps a prompt", || status() == "unsent input");
+    terminal.send(b"\x03");
     within("nothing left", || status() == "ready");
     let third = rig.send(&a, 3, B, "the third");
     await_task(&rig, &third, &fake);

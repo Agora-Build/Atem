@@ -25,7 +25,7 @@
 
 use super::adopt::process_start_time;
 use super::session_model::SignInWatch;
-use super::typed::{Keys, Typed};
+use super::typed::Typed;
 use super::worker_approvals::{Approvals, Event as ApprovalEvent};
 use super::worker_protocol::{
     APPROVAL_HANDED, APPROVAL_IN_DIALOG, Activity, BrokerMsg, Held, MAX_LINE, MAX_OUTPUT,
@@ -1298,7 +1298,7 @@ impl Worker {
                         {
                             let count = self.input.count_input();
                             let keys = format!("/model {model}");
-                            self.typed.on_input(keys.as_bytes(), count, Keys::default());
+                            self.typed.on_input(keys.as_bytes(), count, false);
                         }
                         _ => {}
                     }
@@ -1644,24 +1644,28 @@ impl Worker {
 
     /// Terminal input on its way to the agent, counted already: whether it
     /// leaves a draft. Not before the session starts (`ChatSession::on_input`
-    /// tells then), nor while a dialog or a question on the screen takes it.
+    /// tells then), nor while a dialog or a question takes it.
     fn typed_at_the_terminal(&mut self, bytes: &[u8]) {
         let state = self.chat.status().state;
-        if state == State::Unknown
-            || self.dialog_on_screen
-            || self.question_on_screen
-            || self.ready_question_on_screen
-        {
+        if state == State::Unknown || self.dialog_on_screen || self.question_open() {
             return;
         }
-        let keys = Keys {
-            tab_sends: state != State::Ready && matches!(self.adapter, Some(ChatAdapter::Codex(_))),
-            ctrl_c_deletes: state == State::Ready,
-        };
         let input_count = self.input.input_count();
-        if let Some(from) = self.typed.on_input(bytes, input_count, keys) {
-            self.chat.draft_deleted(from, input_count);
-            self.send(&WorkerMsg::DraftDeleted { from, input_count });
+        let emptied = if bytes == b"\x03" {
+            // Between turns it empties the input, whatever that held.
+            state == State::Ready
+        } else if crate::pty_session::may_leave_a_draft(bytes) {
+            let tab_sends =
+                state != State::Ready && matches!(self.adapter, Some(ChatAdapter::Codex(_)));
+            let since = self.typed.on_input(bytes, input_count, tab_sends);
+            since == Some(self.chat.input_mark())
+        } else {
+            false
+        };
+        if emptied {
+            self.typed = Typed::default();
+            self.chat.input_emptied(input_count);
+            self.send(&WorkerMsg::InputEmptied { input_count });
         }
     }
 
@@ -1713,16 +1717,20 @@ impl Worker {
                 Some(ChatAdapter::Claude(_)) => !self.open_approvals.is_empty(),
                 None => false,
             };
-        let question = self.question_on_screen
-            || self.ready_question_on_screen
-            || matches!(&self.adapter, Some(ChatAdapter::Claude(claude)) if claude.question_open());
         if approval {
             Some(Held::Approval)
-        } else if question {
+        } else if self.question_open() {
             Some(Held::Question)
         } else {
             None
         }
+    }
+
+    /// The agent asks a question now, on its screen or by its tool call.
+    fn question_open(&self) -> bool {
+        self.question_on_screen
+            || self.ready_question_on_screen
+            || matches!(&self.adapter, Some(ChatAdapter::Claude(claude)) if claude.question_open())
     }
 
     /// Every waiting hook gets "no decision"; the ones released now.

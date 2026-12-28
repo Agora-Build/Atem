@@ -57,7 +57,7 @@ stream, or additional network listener.
   still determine whether it reaches that clipboard. Multiline paste uses the
   agent's bracketed-paste mode and is submitted as one input operation (up to
   1 MiB locally, as one `paste`).
-- While the agent asks for the mouse (Claude does, to scroll its own history),
+- While the agent asks for the mouse (Claude and Codex do, to scroll their history),
   clicks, drags and the wheel go to it, in the encoding it asked for; a pointer
   that only moves isn't sent. Dragging then selects in the agent, and Shift+drag
   (Option+drag in iTerm2) in the outer terminal. The outer terminal keeps its

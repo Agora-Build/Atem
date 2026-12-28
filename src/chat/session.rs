@@ -2091,12 +2091,14 @@ impl ChatSession {
         }
     }
 
-    /// The text typed after the first `from` terminal inputs was deleted by
-    /// the `input_count`th: no draft, unless there was one before it.
-    pub fn draft_deleted(&mut self, from: u64, input_count: u64) {
-        if self.input_mark == from {
-            self.input_mark = input_count;
-        }
+    /// The count up to which terminal input is gone from the agent's input.
+    pub fn input_mark(&self) -> u64 {
+        self.input_mark
+    }
+
+    /// The `input_count`th terminal input emptied the agent's input.
+    pub fn input_emptied(&mut self, input_count: u64) {
+        self.input_mark = input_count;
     }
 
     /// Terminal input (`input_count`) arrived since the last turn ended, or
@@ -2602,18 +2604,6 @@ mod tests {
         assert_eq!(s.status().state, State::Ready);
         assert!(s.has_unsent_input(3));
         assert!(s.submit("r", "g1", "remote prompt", 3, false).is_err());
-    }
-
-    /// Deleted text is no draft, unless something else was typed before it.
-    #[test]
-    fn a_deleted_draft_lets_the_next_prompt_in() {
-        for (mark, left) in [(3, false), (2, true)] {
-            let mut s = ready();
-            s.on_event(AgentEvent::TurnEnded { at_ms: None }, 2, mark);
-            s.draft_deleted(3, 8);
-            assert_eq!(s.has_unsent_input(8), left);
-            assert!(s.has_unsent_input(9));
-        }
     }
 
     /// Before the session starts, keys that answer a question of the agent's

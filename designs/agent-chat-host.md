@@ -449,14 +449,14 @@ Known limits, each failing closed (`working`, so no prompt goes in):
 5. **the terminal's input holds no draft**: nobody typed since the last turn
    ended, and what was typed during it was sent (local or Astation terminal
    input both count). Atem reads the keys, not the input itself: the worker
-   (`src/runtime/typed.rs`) follows the text typed until an Enter sends it, or
-   until it is deleted (Backspace, Ctrl+U, Ctrl+C between turns), which lets
-   prompts in again at once. Keys that go to a dialog or a question on the
-   agent's screen are none of it. An earlier prompt recalled with Up during a
-   turn isn't noticed. Esc, Ctrl+C, the keys that scroll or only change what is
-   shown, and the mouse never count. Before the session starts, an Enter or a digit answers what the agent asks first, such
-   as whether to trust the folder: up to it nothing counts, unless text was
-   typed;
+   (`src/runtime/typed.rs`) follows the text typed during a turn until an Enter
+   sends it. Keys that go to a dialog or a question then are none of it, and an
+   earlier prompt recalled with Up isn't noticed. Text that Backspace or Ctrl+U
+   surely deleted whole is no draft any more, and a Ctrl+C between turns ends
+   any. Esc, the keys that scroll or only change what is shown, and the mouse
+   never count. Before the session starts, an Enter or a digit answers what the
+   agent asks first, such as whether to trust the folder: up to it nothing
+   counts, unless text was typed;
 6. no Astation viewer holds terminal control.
 
 Then Atem writes the text as one bracketed paste followed by Enter, and

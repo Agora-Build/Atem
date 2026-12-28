@@ -703,10 +703,9 @@ pub enum WorkerMsg {
     SignIn {
         needed: bool,
     },
-    /// The text typed after the first `from` terminal inputs was deleted by
-    /// the `input_count`th (`ChatSession::draft_deleted`).
-    DraftDeleted {
-        from: u64,
+    /// The `input_count`th terminal input emptied the agent's input: what was
+    /// typed is no draft any more.
+    InputEmptied {
         input_count: u64,
     },
     /// Chat prompts are held back now, and why (`None`: no longer): sent on
@@ -1158,10 +1157,7 @@ mod tests {
             },
             WorkerMsg::SignIn { needed: false },
             WorkerMsg::CredentialRefresh { seq: 7 },
-            WorkerMsg::DraftDeleted {
-                from: 3,
-                input_count: 5,
-            },
+            WorkerMsg::InputEmptied { input_count: 5 },
             WorkerMsg::PromptsHeld {
                 why: Some(Held::Question),
                 all: false,

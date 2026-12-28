@@ -1249,8 +1249,9 @@ impl BrokerSession {
                     }
                 }
             },
-            WorkerMsg::DraftDeleted { from, input_count } => {
-                self.chat.draft_deleted(from, input_count);
+            WorkerMsg::InputEmptied { input_count } => {
+                self.input_count = self.input_count.max(input_count);
+                self.chat.input_emptied(input_count);
             }
             WorkerMsg::PromptsHeld { why, all } => {
                 self.held = why;
