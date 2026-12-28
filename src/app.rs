@@ -479,6 +479,7 @@ impl App {
             Ok(None) => {
                 self.astation_connect_error = None;
                 self.pairing_unreadable = None;
+                self.connect_retry = retry::ConnectRetry::default();
                 return;
             }
             Ok(Some(record)) => Ok(record.astation_id),

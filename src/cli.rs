@@ -1413,7 +1413,7 @@ fn unpair_profile(
 
 /// `atem pair` — the whole setup, by the profile's state, which the
 /// runtime's operation decides (`status::pair_start`). Not paired: the
-/// runtime pairs (pairing code or local), stores the session and the
+/// runtime pairs (with a pairing code), stores the session and the
 /// binding, makes the new connection its link and verifies this device on
 /// it. Paired, and this pairing isn't verified with its device list pinned
 /// (a ceremony that stopped, failed or was cancelled; a verification with no

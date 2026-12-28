@@ -1993,7 +1993,7 @@ impl HostBridge {
                 .into_iter()
                 .map(StationCall::CustodyPut),
         );
-        // Only on the Station link (a relay link: a local one has none).
+        // Only on the Station link.
         let linked = station.link().is_some();
         let mut custody_put = false;
         for call in calls {

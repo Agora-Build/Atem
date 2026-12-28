@@ -37,8 +37,8 @@ pub const BUSY: &str = "another pairing or unlock is in progress";
 /// How long an operation waits for the runtime's link to come up.
 pub const LINK_WAIT: Duration = Duration::from_secs(15);
 /// The link didn't come up within `LINK_WAIT`.
-pub const NO_LINK: &str =
-    "The atem runtime isn't connected to Astation; open Astation and try again";
+pub const NO_LINK: &str = "The atem runtime isn't connected to Astation; check that Astation is \
+                           open and that this machine can reach the Station, then try again";
 /// The CLI went away mid-operation.
 pub const INTERRUPTED: &str = "atem was interrupted";
 

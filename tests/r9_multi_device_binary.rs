@@ -895,7 +895,7 @@ fn re_check(router: &Router, astation_id: &str, c: char) {
     router.send_raw(
         json!({"type": "statusUpdate", "data": {"status": "auth_required",
             "data": {"astation_id": astation_id, "challenge": c.to_string().repeat(64),
-                     "transport": "lan", "protocol": "2"}}})
+                     "transport": "relay", "protocol": "2"}}})
         .to_string(),
     );
 }

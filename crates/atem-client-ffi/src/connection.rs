@@ -1,9 +1,9 @@
 //! One connection to a host: `atem-ch1` (§R9.7), the r9 hello/welcome
 //! (§R9.8) and r8's session-v1 machines inside the channel, as a
-//! byte-in/byte-out object. The app owns the transport (WebSocket through
-//! the relay, the Astation link, direct :8080) and the clock: it sends the
-//! frames this object returns, passes every frame it receives, and passes
-//! a monotonic time in milliseconds to every call.
+//! byte-in/byte-out object. The app owns the transport (a WebSocket through
+//! the Station) and the clock: it sends the frames this object returns,
+//! passes every frame it receives, and passes a monotonic time in
+//! milliseconds to every call.
 //!
 //! ```text
 //! new(host_id, identity)

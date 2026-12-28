@@ -88,7 +88,7 @@ enum Via {
 
 struct Rig {
     sandbox: Sandbox,
-    /// The fake Astation (`Local`) or relay (`Relay`, `Routed`).
+    /// The fake relay.
     astation: FakeAstation,
     relay_events: Option<mpsc::Receiver<RelayEvent>>,
     /// The account's device list: pinned at the start, then grown where the

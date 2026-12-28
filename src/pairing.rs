@@ -512,8 +512,8 @@ pub fn rebind_for_verification(
 }
 
 /// What asynchronous work started under: the state and the session its
-/// authentication used (`(session_id, token)`; `None` for the local proof or
-/// a pairing in progress).
+/// authentication used (`(session_id, token)`; `None` for a pairing in
+/// progress).
 #[derive(Clone)]
 pub struct Captured {
     src: Sources,
