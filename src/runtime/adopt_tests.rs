@@ -886,6 +886,18 @@ async fn input_that_releases_a_waiting_hook_is_consumed() {
     .await;
     until(&mut handle, has_output("hook-done")).await;
     assert!(!output_text(&seen).contains("pasted"));
+    // Three inputs, the consumed one too: the broker counted each when it
+    // handed it over, and a draft is seen by comparing the two counts.
+    drop(handle);
+    let mut adopted = adopt(&running.state()).await;
+    let Adoption::Adopted(mut handle, _) = adopted.remove(0) else {
+        panic!("not adopted")
+    };
+    let seen = until(&mut handle, |m| matches!(m, WorkerMsg::ChatSnapshot { .. })).await;
+    let Some(WorkerMsg::ChatSnapshot { input_count, .. }) = seen.last() else {
+        unreachable!()
+    };
+    assert_eq!(*input_count, 3);
     stop(running, handle).await;
 }
 

@@ -24,6 +24,8 @@
 #                       no hook: what a conversation already held, or content
 #                       arriving that the shared fixtures name (event
 #                       "transcribed <n>")
+#   trust               there at the start: it asks first whether to trust the
+#                       folder, and its session starts at an Enter
 #   run-<n>.json        {argv}: run as its own child, to its end (run-<n>.out)
 #   hold-prompt         while it exists, a prompt that reached the terminal
 #                       isn't taken: no hook, no transcript entry
@@ -240,6 +242,11 @@ turns, n_turns = [], 0
 def turn_id():
     return turns[0] if turns else "turn-0"
 
+if os.path.exists(os.path.join(ctl, "trust")):
+    os.write(1, b"Trust this folder?\r\n  1. No, exit\r\n  2. Yes, I trust this folder\r\n")
+    while not (data := os.read(0, 65536)).endswith(b"\r"):
+        log_in.write(data)
+    log_in.write(data)
 fire("SessionStart", {"transcript_path": transcript, "source": "startup"})
 events.write("started\n")
 os.write(1, b"READY\r\n")

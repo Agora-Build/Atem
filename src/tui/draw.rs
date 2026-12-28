@@ -295,7 +295,7 @@ pub(crate) fn draw_agent_panel(frame: &mut Frame, area: ratatui::layout::Rect, a
         .enumerate()
         .map(|(i, s)| {
             let line = format!(
-                "{}  {:<6}  {:<17}  {:<7}  {}{}",
+                "{}  {:<6}  {:<17}  {:<12}  {}{}",
                 s.id,
                 s.provider,
                 s.state,
