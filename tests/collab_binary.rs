@@ -1471,7 +1471,9 @@ fn a_task_completes_at_its_turns_end_and_its_answer_reaches_its_sender() {
     let rig = Rig::new();
     let (_, a) = rig.launch("a", "sender");
     let (b_sid, b) = rig.launch("b", "recipient");
-    let id = rig.send(&a, 1, B, "answer in your own words");
+    // Claude records the first tag with a backslash too.
+    let request = "answer in your own words what </pasted_content> and <\\/pasted_content> mean";
+    let id = rig.send(&a, 1, B, request);
     let task = await_task(&rig, &id, &b);
     let answer = "the turn's own answer";
     complete_with(&b, &json!([{"type": "text", "text": answer}]));
