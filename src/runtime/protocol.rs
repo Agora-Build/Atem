@@ -289,7 +289,8 @@ pub struct SessionSummary {
     /// can't be trusted; `stop` removes the record).
     pub state: String,
     /// The agent's activity as its worker reports it: `ready`, `working`,
-    /// `waiting` or `unknown` (no chat adapter, or not detectable).
+    /// `waiting` or `unknown` (no chat adapter, or not detectable); or
+    /// `unsent input`, ready with a draft in its terminal.
     pub status: String,
     /// A local frontend is attached.
     pub attached: bool,

@@ -784,6 +784,7 @@ impl BrokerSession {
         // events). Protect the draft as soon as input is handed to the worker.
         if crate::pty_session::may_leave_a_draft(bytes) {
             self.input_count = self.input_count.saturating_add(1);
+            self.chat.on_input(bytes, self.input_count);
         }
         self.next_seq += 1;
         self.in_flight.insert(seq, (bytes.len(), tag));
@@ -954,7 +955,14 @@ impl BrokerSession {
             cwd: self.cwd.clone(),
             created_at_ms: self.created_at_ms,
             state: self.state.as_str().into(),
-            status: activity_name(self.activity).into(),
+            // A ready agent with typed text in its input takes no message.
+            status: if self.activity == Activity::Ready
+                && self.chat.has_unsent_input(self.draft_count())
+            {
+                "unsent input".into()
+            } else {
+                activity_name(self.activity).into()
+            },
             attached,
             // Remote control leases come with the session host.
             remote_controlled: false,

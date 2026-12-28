@@ -1292,7 +1292,7 @@ impl Worker {
                         FencedOutcome::Failed(error)
                             if error == crate::pty_session::KEYS_WITHOUT_ENTER =>
                         {
-                            self.input.typed_without_enter();
+                            self.input.count_input();
                         }
                         _ => {}
                     }
@@ -1369,6 +1369,14 @@ impl Worker {
 
     /// Handles one broker message; true when the worker should end now.
     fn broker_message(&mut self, message: BrokerMsg) -> bool {
+        // Counted as the broker counted it, whether it is written or not:
+        // the marks compare the two counts.
+        if let BrokerMsg::Write { bytes, .. } = &message
+            && let Ok(bytes) = write_bytes(bytes)
+            && crate::pty_session::may_leave_a_draft(&bytes)
+        {
+            self.chat.on_input(&bytes, self.input.count_input());
+        }
         if let BrokerMsg::Write {
             seq,
             release_approvals,

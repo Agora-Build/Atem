@@ -269,8 +269,9 @@ Every status carries `since` (time of the event that set it). Every 15 s Atem
 re-sends the current state with its original `since`; it never invents a new
 state. A long `working` stays `working` and `since` shows how long.
 The session-v1 descriptor's `activity` (and `STATUS` in `atem agent list`)
-uses the same state (`ready`, `working`, `waiting`, `unknown`); the former
-`AgentRegistry` and its hard-coded `Idle` are removed.
+uses the same state (`ready`, `working`, `waiting`, `unknown`). The list says
+`unsent input` for a ready agent whose terminal holds a draft: messages wait
+until it is submitted.
 
 The descriptor's `last_message` (feature `session.last_message`, session-v1
 §4) comes from the same retained history, per viewer: the newest message
@@ -446,16 +447,23 @@ Known limits, each failing closed (`working`, so no prompt goes in):
 4. status is `ready` and no other prompt is waiting for acceptance;
 5. **nobody typed into the terminal since the last turn ended** (local or
    Astation terminal input both count; an Esc alone types nothing and doesn't,
-   as an interrupt's may arrive just after its turn ended). Input typed while the agent is working
-   is treated as consumed when the turn ends; an unfinished draft typed during
-   a turn is not detected (v1);
+   as an interrupt's may arrive just after its turn ended). Before the
+   session starts, an Enter or a digit answers what the agent asks first, such
+   as whether to trust the folder: up to it nothing counts, unless text was
+   typed. Input typed while the agent is working is treated as consumed when
+   the turn ends; an unfinished draft typed during a turn is not detected (v1);
 6. no Astation viewer holds terminal control.
 
 Then Atem writes the text as one bracketed paste followed by Enter, and
 records the request. It is `accepted` when **both** the `UserPromptSubmit`
 hook and the matching `user` entry in the transcript have arrived with the
-same text (compared without leading and trailing whitespace). No acceptance within 10 s → `error {requestId, "delivery unknown;
-check the terminal"}`; it is never resent.
+same text (compared without leading and trailing whitespace). Claude Code
+records a paste of several lines between tags of its own (2.1.358:
+`<pasted_content id="9957">` and `</pasted_content id="9957">`): Atem takes
+them off as it reads the hook and the transcript (`without_paste_tags`), so
+acceptance and the chat both see the text as sent. No acceptance within 10 s
+→ `error {requestId, "delivery unknown; check the terminal"}`; it is never
+resent.
 
 Prompts typed in the terminal arrive the same way and appear as user
 messages with `origin: "local"`.
