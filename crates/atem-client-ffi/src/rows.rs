@@ -115,9 +115,10 @@ record! {
 record! {
     /// The directory of repo names as read.
     pub struct RepoDirectoryData {
-        /// Each repo key by its hash, the `repo` of a scope.
+        /// Each repo's label (`github.com/Agora-Build/Atem`) by the hash of
+        /// its repo key, the `repo` of a scope.
         pub names: HashMap<String, String>,
-        /// The entries skipped: they don't open or hold no repo key.
+        /// The entries skipped: they don't open or hold no label.
         pub skipped: u32,
     }
 }
@@ -297,22 +298,25 @@ pub fn repo_directory_summary() -> String {
     directory::SUMMARY.into()
 }
 
-/// Seals the directory's entry for one repo key, `id` the directory vault's.
+/// Seals the directory's entry for one repo, `id` the directory vault's:
+/// `label` is `<host>/<path>` as Git spells it (`github.com/Agora-Build/Atem`),
+/// or the repo key where the spelling isn't known.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn repo_directory_entry_seal(
     kid: String,
     account_key: Vec<u8>,
     id: String,
-    repo_key: String,
+    label: String,
 ) -> Result<String> {
-    let repo_key = Zeroizing::new(repo_key);
+    let label = Zeroizing::new(label);
     let key = self::account_key(account_key)?;
-    Ok(directory::seal_name(&kid, &key, &id, &repo_key)?)
+    Ok(directory::seal_name(&kid, &key, &id, &label)?)
 }
 
-/// Reads the directory vault `id`'s sealed `entries`: each repo key by its
-/// hash under the account key `kid` names. An entry that doesn't open or
-/// holds no repo key is skipped and counted.
+/// Reads the directory vault `id`'s sealed `entries`: each repo's label by the
+/// hash of its repo key under the account key `kid` names. Of two labels of
+/// one repo it gives the lesser by bytes, so one with capitals. An entry that
+/// doesn't open or holds no label is skipped and counted.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn repo_directory_read(
     kid: String,

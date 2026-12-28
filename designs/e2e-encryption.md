@@ -683,8 +683,8 @@ macOS login keychain is locked in SSH sessions, and most atems run over SSH.
   (it syncs nothing), so it never contacts the agent. A locked agent, or
   one without `K`, makes sync keep its changes queued and say why (`atem cred
   unlock`, or what the host waits for).
-- **Repo names** (`h1.` hash -> repo key) live in `repo_names.json`
-  by account (0600, no secrets); the hash itself is computed by the agent.
+- **Repo names** (`h1.` hash -> repo key, and repo key -> label) live in
+  `repo_names.json` by account (0600, no secrets); the hash itself is computed by the agent.
   Writes hold an `flock` on `repo_names.lock`; lock order is
   `cred/state.json` / trust lock first, then `repo_names.lock`, never the
   reverse. A corrupt file is renamed aside and reset (it holds no secrets); a
@@ -2747,7 +2747,7 @@ rotation (`remaining` 0) once every repo's name is recorded
 (`memory::repo_directory`, the one module that knows its storage).
 
 - **The store:** a reserved vault per account in the global scope. Each entry
-  is one repo key (`repo_names.json`'s keys), sealed as the
+  is one repo's label (its key as Git spells it), sealed as the
   shared core seals a directory entry. Only the names are hidden: the relay
   sees which vault every host reads, how many entries it holds and how long
   each is. The Station doesn't stop two hosts from making one at the same
@@ -2757,8 +2757,8 @@ rotation (`remaining` 0) once every repo's name is recorded
 - **Its size:** a reader takes at most 4,096 names (`MAX_NAMES`; the rest
   are left, with a log line), and a writer adds at most 64 a call
   (`MAX_ADD`) and never past 4,096: at most 4 MiB of names.
-- **Writing:** a host adds the names it records that the directory lacks,
-  sealed in one `Crypt` batch and posted 8 at a time (`POSTS_IN_FLIGHT`),
+- **Writing:** a host adds the names it records that the directory lacks or
+  spells worse (of two labels of one repo the lesser by bytes stands), sealed in one `Crypt` batch and posted 8 at a time (`POSTS_IN_FLIGHT`),
   only while it can seal under the current kid (`enabling` or `on`, its `K`
   held, the agent unlocked: `EncryptionContext::can_seal`). It does so at every
   migration pass and every 10-minute check for one
@@ -2778,8 +2778,9 @@ rotation (`remaining` 0) once every repo's name is recorded
   name, or when it has names to publish (above). Otherwise a sync makes
   no directory request. Each name is hashed under the kids the unnamed
   hashes name and the agent holds, and the mapping recorded in
-  `repo_names.json`. An
-  entry that doesn't open or isn't a repo key is skipped, with a log line; one
+  `repo_names.json`; a sync also records there the directory's label of each
+  repo named here. An
+  entry that doesn't open or isn't a label is skipped, with a log line; one
   the relay served in plain text, or under a kid the list doesn't name, is
   never read. One under a listed kid whose `K` this host lacks fails the read:
   skipped, its name would be added again.
@@ -4406,7 +4407,7 @@ Android):** a floor per host and a release log ("Unlock custody (#234)").
   lower.
 - `unlock_auth_key`: unsealed Ed25519 key that can only ask for an unlock.
 - `repo_names.json`: the readable repo key of each `h1.` repo
-  hash, per account. No secrets.
+  hash, and each repo's label by its key, per account. No secrets.
 - No local copy of the credential grants: the grant set of a read is exactly
   the verified grants that read's `GET device` returned, and a second copy
   must never decide anything. Each cred-agent op carries the grant it uses.

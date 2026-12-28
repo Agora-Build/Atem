@@ -1769,10 +1769,10 @@ where
 
 /// Names the repos of rows pulled as hashes this Atem had no name for
 /// (`Scope::is_unnamed`), once it has one: recorded since in
-/// repo_names.json, or learned now (the checkout this sync runs in, and
-/// after a rotation the repos it already knows). Skills under a hash it
-/// can never name are dropped, and so are the pulled memories under one of
-/// a kid it drops (see `Store::resolve_repos`). Rows it still can't name
+/// repo_names.json, or learned now (the repos it knows: the checkout this
+/// sync runs in too, and after a rotation those of an earlier key). Skills
+/// under a hash it can never name are dropped, and so are the pulled memories
+/// under one of a kid it drops (see `Store::resolve_repos`). Rows it still can't name
 /// stay as they are: kept, listed, never applied.
 ///
 /// Runs once the pull is over (`pull_all` returns after its last page
@@ -1780,13 +1780,12 @@ where
 /// a page's transaction: the agent's work comes first, then one transaction
 /// of its own. `known`: the names of the directory of repo names, hashed
 /// under the unnamed hashes' kids too.
-async fn resolve_repos(store: &Store, client: &KnowledgeClient, ctx: &Ctx, known: Vec<String>) -> Result<()> {
+async fn resolve_repos(store: &Store, client: &KnowledgeClient, known: Vec<String>) -> Result<()> {
     let hashes = store.unnamed_repos()?;
     if hashes.is_empty() {
         return Ok(());
     }
-    let current = ctx.repo.as_ref().and_then(|repo| repo.repo_key()).map(str::to_string);
-    let naming = client.learn_repos(hashes, current, known).await?;
+    let naming = client.learn_repos(hashes, known).await?;
     store.resolve_repos(&naming.named, &naming.stale, &naming.dropped)
 }
 
@@ -1924,18 +1923,25 @@ impl DirectorySync {
         }
     }
 
-    /// Adds the repo names this host records (repo_names.json's repo
-    /// keys, never the labels) that the directory lacks, and marks
-    /// them published once it holds them all (or is full). Best effort: a
-    /// failure is logged and the sync goes on.
+    /// Records the directory's spelling of the repos named here, adds the
+    /// labels this host records (repo_names.json) that the directory lacks or
+    /// spells worse, and marks them published once it holds them all (or is
+    /// full). Best effort: a failure is logged and the sync goes on.
     async fn publish(&mut self, store: &Store) {
         let added: anyhow::Result<()> = async {
             let context = self.vault.context().await?;
             if context.kid.as_deref() != Some(self.kid.as_str()) {
                 return Ok(());
             }
+            let known = self.directory.labels().clone();
             let (names, digest) = context
-                .blocking(|context| Ok((context.recorded_repos()?, context.recorded_digest()?)))
+                .blocking(move |context| {
+                    let names = context.repo_names()?;
+                    let named = names.repos(&context.data_account);
+                    let named = named.into_iter().filter_map(|repo| known.get(repo).cloned());
+                    context.record_labels(named.collect())?;
+                    Ok((context.recorded_labels()?, context.recorded_digest()?))
+                })
                 .await?;
             self.directory.add(&self.vault, names.clone()).await?;
             if self.directory.full() || self.directory.holds_all(&names) {
@@ -1982,6 +1988,11 @@ pub async fn run_sync(store: &Store, client: Option<&KnowledgeClient>, ctx: &Ctx
             if !out.offline {
                 pull_all(store, c, ctx, list, began, &mut out).await?;
             }
+            if let Some(repo) = &ctx.repo
+                && let Err(e) = c.record_label(repo.label.clone()).await
+            {
+                out.note(format!("this checkout's name wasn't recorded: {e:#}"));
+            }
             let mut directory = if opts.directory && !out.offline {
                 DirectorySync::start(store, c, store.unnamed_repos()?).await
             } else {
@@ -1989,7 +2000,7 @@ pub async fn run_sync(store: &Store, client: Option<&KnowledgeClient>, ctx: &Ctx
             };
             let known = directory.as_ref().map(|d| d.directory.known()).unwrap_or_default();
             // A failure only leaves those rows unnamed.
-            if let Err(e) = resolve_repos(store, c, ctx, known).await {
+            if let Err(e) = resolve_repos(store, c, known).await {
                 out.note(format!("rows of repos this host doesn't know yet stay unapplied: {:#}", e));
             }
             if let Some(directory) = &mut directory {
@@ -3022,7 +3033,7 @@ mod tests {
 
     pub(super) fn test_ctx() -> (tempfile::TempDir, Ctx) {
         let td = tempfile::tempdir().unwrap();
-        let ctx = Ctx { home: td.path().to_path_buf(), repo: None, atem_id: "m1".into(), allow_tracked: false, projects: BTreeMap::new(), applied: vec![Scope::Host("m1".into()), Scope::Global] };
+        let ctx = Ctx { home: td.path().to_path_buf(), repo: None, labels: Default::default(), atem_id: "m1".into(), allow_tracked: false, projects: BTreeMap::new(), applied: vec![Scope::Host("m1".into()), Scope::Global] };
         (td, ctx)
     }
 

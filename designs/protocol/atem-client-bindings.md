@@ -1811,8 +1811,8 @@ carries them.
 | `vault_summary_seal(kid, account_key, id, summary)`, `vault_summary_open(kid, account_key, id, text)` | a vault's summary, sealed for the vault's id |
 | `vault_entry_seal(kid, account_key, id, content)`, `vault_entry_open(kid, account_key, id, text)` | an entry's content, sealed for the vault's id |
 | `repo_directory_summary()` | the summary of the reserved vault that names repo hashes (`atem.repos`): the vault whose opened summary equals it is the directory |
-| `repo_directory_entry_seal(kid, account_key, id, repo_key)` | the directory's entry for one repo key; what `row_scope_repo` refuses is refused |
-| `repo_directory_read(kid, account_key, id, entries)` | `RepoDirectoryData{names, skipped}`: `names` each repo key by its hash under `kid`, the `repo` a scope carries; `skipped` how many of the sealed `entries` don't open or hold no repo key |
+| `repo_directory_entry_seal(kid, account_key, id, label)` | the directory's entry for one repo: its label, `<host>/<path>` as Git spells it (`github.com/Agora-Build/Atem`), or its repo key when the spelling isn't known. Refused: a text whose ASCII lowercase `row_scope_repo` refuses |
+| `repo_directory_read(kid, account_key, id, entries)` | `RepoDirectoryData{names, skipped}`: `names` each repo's label by the hash of its repo key under `kid`, the `repo` a scope carries (of two labels of one repo, the lesser by bytes: the one with capitals); `skipped` how many of the sealed `entries` don't open or hold no label. `repo_key_of_remote("https://" + label)` gives a label's repo key |
 
 - A skill's files are sealed for the scope's name (`global`, `host`,
   `project`, `repo`), the skill's name and its version: open the files and
@@ -1851,8 +1851,8 @@ account key"). It hands in each stored row and sends what it gets back:
   nothing to send), `Rewrite{body}` (`body` is JSON text) or `UnnamedRepo`:
   no repo key has the row's repo hash, so it can't be hashed again. The app
   counts it.
-- `repo_keys` are the directory's names: the values of `names` from
-  `repo_directory_read`, called once with each of `keys`, since the
+- `repo_keys` are the directory's names, labels or repo keys: the values of
+  `names` from `repo_directory_read`, called once with each of `keys`, since the
   directory's entries may be under any of them. The directory itself goes
   through `vault_reseal`.
 - `vault_reseal` seals the summary and only the entry versions that aren't

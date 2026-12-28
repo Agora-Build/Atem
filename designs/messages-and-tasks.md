@@ -55,7 +55,7 @@ addresses the people in Astation (section 4.3).
 |---|---|---|
 | project | The sender, from its device list | The project's address, ignoring ASCII case |
 | host | The sender, from its device list | A host id of the project, or any start of one that exactly one host of the project has. With no host part: every host of the project but the sender's own |
-| repo | The sender, against the project's repos document; the target host maps it to its sessions | A repo's short name (the last path part of its key), or its full key when two repos of the project share a short name |
+| repo | The sender, against the project's repos document; the target host maps it to its sessions | A repo's short name (the last path part of its key), or its full key when two repos of the project share a short name, ignoring ASCII case |
 | session | The target host | A session id |
 
 - The address is split at `/`: first the project, then the host; a last part
@@ -466,7 +466,7 @@ member device, a service or a browser grant.
 | `atem message reply ID` | From the agent that got the item: a task's answer, or a message back |
 | `atem message cancel ID` | Cancels an item |
 | `atem message resume ID`, `atem message done ID` | Decide a task that is Paused with its turn over |
-| `atem message directory` | The hosts and repos of the sender's projects (from the device list and the repos documents) and the agents on this host; no other host's agents |
+| `atem message directory` | The hosts and repos of the sender's projects (from the device list and the repos documents, a repo as Git spells it) and the agents on this host; no other host's agents |
 
 `ID` is an item's id, or its first 8 or more characters when they match
 exactly one item this host knows. Several matches are listed; none is "not

@@ -126,6 +126,11 @@ fn an_address_leads_to_one_host() {
     let full = "gitlab.com/acme/web";
     let to = format!("build/cli/{full}");
     goes(&to, "build", "cli", Some(full), None);
+    // As Git spells it, which is how `atem message directory` shows it.
+    goes("build/cli/API", "build", "cli", Some("API"), None);
+    let spelled = "gitlab.com/Acme/Web";
+    let to = format!("build/cli/{spelled}");
+    goes(&to, "build", "cli", Some(spelled), None);
     let session = "ses-ab23cd45ef67";
     let to = format!("build/cli/{session}");
     goes(&to, "build", "cli", None, Some(session));
