@@ -9,6 +9,7 @@ import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
 import java.net.Socket
+import java.security.MessageDigest
 import java.util.UUID
 import uniffi.atem_client_ffi.*
 
@@ -108,14 +109,41 @@ private fun run(args: Array<String>) {
     expect(conn.lease(ses, mono())!!.controls, "controls after acquire")
 
     val requestId = UUID.randomUUID().toString()
-    val prompt = exchange(conn.submitPrompt(ses, requestId, "npm test", null, mono())) { ev -> receipts(ev).contains("completed") }
+    val prompt = exchange(conn.submitPrompt(ses, requestId, "npm test", listOf(), null, mono())) { ev -> receipts(ev).contains("completed") }
     println("PROMPT ${receipts(prompt).joinToString(" ")}")
     // chat.force_send: `deliver: "force_send"`, written to a working agent; its
     // receipt says so (`delivered while busy`, no `result`).
-    val forced = exchange(conn.submitPrompt(ses, UUID.randomUUID().toString(), "also lint", Deliver.FORCE_SEND, mono())) { ev -> receipts(ev).contains("completed") }
+    val forced = exchange(conn.submitPrompt(ses, UUID.randomUUID().toString(), "also lint", listOf(), Deliver.FORCE_SEND, mono())) { ev -> receipts(ev).contains("completed") }
     val delivered = forced.filterIsInstance<ClientEvent.Session>().filter { it.op == "receipt" }
         .map { Json.parse(it.json)["data"] }.last()
     println("FORCE_SEND ${delivered["state"].s()} ${delivered["detail"].s()} result=${delivered.obj().containsKey("result")}")
+    // Files in chat: opened, sent in two pieces and named in a prompt without
+    // text; a prompt naming a file the host doesn't have is refused with its id.
+    val pieces = listOf(ByteArray(90_000) { 7 }, "the end".toByteArray())
+    val whole = pieces[0] + pieces[1]
+    val file = ChatFile(UUID.randomUUID().toString(), chatFileName("report\n.pdf"), whole.size.toULong(),
+        hex(MessageDigest.getInstance("SHA-256").digest(whole)), "application/pdf")
+    expect(chatFileCheck(file) == null && file.name == "report.pdf", "a file to send")
+    fun fileState(out: Outgoing): String {
+        val events = exchange(out) { ev -> ev.any { it is ClientEvent.Session && it.re == out.id || it is ClientEvent.Error } }
+        val state = events.filterIsInstance<ClientEvent.Session>().single { it.op == "file_state" }
+        val data = Json.parse(state.json)["data"]
+        expect(data["file_id"] == file.fileId, "file_state names the file")
+        return "${data["received"]}:${data["ready"]}"
+    }
+    val states = listOf(
+        fileState(conn.sendFileOpen(ses, file, mono())),
+        fileState(conn.sendFilePut(ses, file.fileId, 0uL, pieces[0], mono())),
+        fileState(conn.sendFilePut(ses, file.fileId, 90_000uL, pieces[1], mono())),
+    )
+    fun prompt(files: List<String>) = exchange(conn.submitPrompt(ses, UUID.randomUUID().toString(), "", files, null, mono())) { ev ->
+        receipts(ev).contains("completed") || ev.any { it is ClientEvent.Error }
+    }
+    val named = prompt(listOf(file.fileId))
+    val unknown = UUID.randomUUID().toString()
+    val notReady = prompt(listOf(file.fileId, unknown)).filterIsInstance<ClientEvent.Error>().single()
+    expect(Json.parse(notReady.json)["data"]["file_ids"] == listOf(unknown), "the file that isn't there: ${notReady.json}")
+    println("FILE ${states.joinToString(" ")} ${receipts(named).last()} ${notReady.code}")
     val query = exchange(conn.receiptQuery(ses, listOf(requestId), mono())) { ev -> ev.any { it is ClientEvent.Session && it.op == "receipts" } }
     expect(query.any { it is ClientEvent.Session && it.json.contains(requestId) }, "receipt_query names the request")
 

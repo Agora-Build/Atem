@@ -219,11 +219,16 @@ FILES+=("$ROWS_VECTOR")
 DESCRIPTOR_VECTOR="atem-client-${VERSION}-session-descriptors-v1.json"
 cp designs/protocol/fixtures/session/descriptors-v1.json "$OUT/$DESCRIPTOR_VECTOR"
 FILES+=("$DESCRIPTOR_VECTOR")
-# Session submits with and without `deliver` (session-v1 §6,
-# `chat.force_send`), for apps that build them.
+# Session submits with and without `deliver` and `files` (session-v1 §6,
+# `chat.force_send`, "Files"), for apps that build them.
 SUBMIT_VECTOR="atem-client-${VERSION}-session-submit-v1.json"
 cp designs/protocol/fixtures/session/submit-v1.json "$OUT/$SUBMIT_VECTOR"
 FILES+=("$SUBMIT_VECTOR")
+# Files in chat (session-v1 §6 "Files"): the limits, a described file's
+# rules, a disk name's sent name and the messages.
+CHAT_FILES_VECTOR="atem-client-${VERSION}-session-files-v1.json"
+cp designs/protocol/fixtures/session/files-v1.json "$OUT/$CHAT_FILES_VECTOR"
+FILES+=("$CHAT_FILES_VECTOR")
 # A host's identity (designs/atem-identity.md): the atem_id rule (ASCII
 # only) and the display_name rule, for apps that check or show them.
 IDENTITY_VECTOR="atem-client-${VERSION}-session-identity-v1.json"

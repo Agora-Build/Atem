@@ -109,6 +109,33 @@ async function main() {
   console.log(`LEASE ${lease.find((e) => e.type === "lease").outcome}`);
   const prompt = await exchange(conn.submitPrompt(ses, crypto.randomUUID(), "ls", mono()), (ev) => receipts(ev).includes("completed"));
   console.log(`PROMPT ${receipts(prompt).join(" ")}`);
+  // Files in chat: opened, sent in two pieces and named in a prompt without
+  // text; a prompt naming a file dropped since is refused with its id.
+  const pieces = [new Uint8Array(90_000).fill(7), new TextEncoder().encode("the end")];
+  const whole = Buffer.concat(pieces);
+  const digest = Buffer.from(await crypto.subtle.digest("SHA-256", whole)).toString("hex");
+  const file = { fileId: crypto.randomUUID(), name: m.chatFileName("report\n.pdf"), size: whole.length, digest, mediaType: "application/pdf" };
+  expect(m.chatFileCheck(file) === undefined && file.name === "report.pdf", "a file to send");
+  const fileState = async (out) => {
+    const ev = await exchange(out, (ev) => ev.some((e) => e.re === out.id));
+    const state = ev.find((e) => e.type === "session" && e.op === "file_state");
+    expect(state, `a file_state: ${JSON.stringify(ev)}`);
+    const { file_id, received, ready } = JSON.parse(state.json).data;
+    expect(file_id === file.fileId, "file_state names the file");
+    return `${received}:${ready}`;
+  };
+  const submitFile = () =>
+    exchange(conn.submitPrompt(ses, crypto.randomUUID(), "", mono(), undefined, [file.fileId]), (ev) => receipts(ev).includes("completed") || ev.some((e) => e.type === "error"));
+  const states = [
+    await fileState(conn.sendFileOpen(ses, file, mono())),
+    await fileState(conn.sendFilePut(ses, file.fileId, 0, pieces[0], mono())),
+    await fileState(conn.sendFilePut(ses, file.fileId, 90_000, pieces[1], mono())),
+  ];
+  const named = await submitFile();
+  states.push(await fileState(conn.sendFileDrop(ses, file.fileId, mono())));
+  const notReady = (await submitFile()).find((e) => e.type === "error");
+  expect(JSON.stringify(JSON.parse(notReady.json).data.file_ids) === JSON.stringify([file.fileId]), `the file that isn't there: ${notReady.json}`);
+  console.log(`FILE ${states.join(" ")} ${receipts(named).at(-1)} ${notReady.code}`);
   const renewed = await exchange(conn.renew(ses, mono()), (ev) => ev.some((e) => e.type === "lease" || e.type === "error"));
   expect(renewed.some((e) => e.type === "lease" && e.outcome === "applied"), `renew applied: ${JSON.stringify(renewed)}`);
   expect(conn.lease(ses, mono()).controls === true, "controls");

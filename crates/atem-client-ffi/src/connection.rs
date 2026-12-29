@@ -41,6 +41,7 @@ fn moved() -> AtemError {
     AtemError::state("the connection changed while the provider was signing")
 }
 use crate::error::{AtemError, Result};
+use crate::files::ChatFile;
 use crate::log::{MembershipLog, objects_of};
 use crate::provider::sign_request;
 use crate::types::{
@@ -756,9 +757,7 @@ impl ClientConnection {
         now_ms: u64,
     ) -> Result<Outgoing> {
         let deliver = deliver.map(Into::into);
-        self.request(|a| {
-            a.submit_prompt(&session_id, &request_id, &text, &files, deliver, now_ms)
-        })
+        self.request(|a| a.submit_prompt(&session_id, &request_id, &text, &files, deliver, now_ms))
     }
 
     /// `file_open`: starts a file's upload for a prompt of this session, or

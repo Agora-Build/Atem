@@ -3,8 +3,9 @@
 //! hello parse and check, the carriage evaluation, §R9.6 authority
 //! (native, service, browser; scope and expiry), the welcome, and a small
 //! session-v1 host (registry, 15 s leases with Send acquire, prompt
-//! receipts that complete at once, receipt queries, `revoke_grant`,
-//! `membership`, `approval_seen` with the push outbox).
+//! receipts that complete at once, receipt queries, files for a prompt kept
+//! in memory, `revoke_grant`, `membership`, `approval_seen` with the push
+//! outbox).
 //!
 //! Sans-I/O: [`HostConn::on_frame`] takes one transport frame and returns
 //! the frames to send; [`HostConn::poll`] drains what other connections or
@@ -14,6 +15,7 @@
 
 use std::collections::BTreeMap;
 
+use atem_client::canonical;
 use atem_client::channel::responder::{AwaitFinish, HostContext, InitLimiter, Responder};
 use atem_client::channel::wire::{self as chwire, Frame, Parsed};
 use atem_client::channel::{Channel, Principal};
@@ -23,6 +25,7 @@ use atem_client::principal::{
     RevokedGrants, SessionRef, admission_error,
 };
 use atem_client::push::{self, HintPlain, HostApproval, Outbox, SeenOutcome};
+use atem_client::session::files::{ChatFile, FileState, PIECE_BYTES, check_file_ids};
 use atem_client::session::r9::{
     self, Hello, PendingRecovery, R9_FEATURES, REVISION, SessionError, Welcome, code,
 };
@@ -66,6 +69,24 @@ struct Lease {
     deadline_mono: u64,
 }
 
+/// Whose file it is, by the principal's name, the session's id and the
+/// file's.
+type FileKey = (String, String, String);
+
+/// A file a client uploads for a prompt: as it was described, and the bytes
+/// so far.
+#[derive(Debug, Clone)]
+struct HostFile {
+    file: ChatFile,
+    data: Vec<u8>,
+}
+
+impl HostFile {
+    fn whole(&self) -> bool {
+        self.data.len() as u64 == self.file.size
+    }
+}
+
 /// The host's shared state.
 pub struct HostCore {
     pub log: Membership,
@@ -82,6 +103,7 @@ pub struct HostCore {
     leases: BTreeMap<String, Lease>,
     next_epoch: u64,
     receipts: BTreeMap<String, Receipt>,
+    files: BTreeMap<FileKey, HostFile>,
     pub approvals: BTreeMap<String, HostApproval>,
     pub outbox: Outbox,
     /// Relay messages the host sent (push_hint, push_seen), in order.
@@ -254,6 +276,7 @@ impl HostCore {
             leases: BTreeMap::new(),
             next_epoch: 0,
             receipts: BTreeMap::new(),
+            files: BTreeMap::new(),
             approvals: BTreeMap::new(),
             outbox: Outbox::new(),
             relay_sent: Vec::new(),
@@ -337,6 +360,57 @@ impl HostCore {
         for id in ids {
             self.fence(id, detail);
         }
+    }
+
+    /// `file_open`: a new upload, or the one there is.
+    fn file_open(&mut self, key: &FileKey, file: ChatFile) -> Result<FileState, ErrorCode> {
+        if file.check().is_err() {
+            return Err(ErrorCode::InvalidRequest);
+        }
+        let held = self.files.entry(key.clone()).or_insert(HostFile {
+            file: file.clone(),
+            data: Vec::new(),
+        });
+        if held.file != file {
+            return Err(ErrorCode::RequestIdReused);
+        }
+        self.file_state(key)
+    }
+
+    /// `file_put`: the piece that starts where the file ends.
+    fn file_put(&mut self, key: &FileKey, offset: u64, data: &str) -> Result<FileState, ErrorCode> {
+        // Standard padded base64, by the core's base64url reader.
+        let url = data
+            .trim_end_matches('=')
+            .replace('+', "-")
+            .replace('/', "_");
+        let piece = atem_client::encoding::b64u_decode(&url).unwrap_or_default();
+        let held = self.files.get_mut(key).ok_or(ErrorCode::InvalidRequest)?;
+        let end = offset + piece.len() as u64;
+        if offset != held.data.len() as u64
+            || end > held.file.size
+            || !(1..=PIECE_BYTES).contains(&piece.len())
+        {
+            return Err(ErrorCode::InvalidRequest);
+        }
+        held.data.extend(piece);
+        self.file_state(key)
+    }
+
+    /// How far the file is; a whole one whose bytes aren't the file named is
+    /// dropped.
+    fn file_state(&mut self, key: &FileKey) -> Result<FileState, ErrorCode> {
+        let held = &self.files[key];
+        let ready = held.whole();
+        if ready && canonical::sha256_hex(&held.data) != held.file.digest {
+            self.files.remove(key);
+            return Err(ErrorCode::DigestMismatch);
+        }
+        Ok(FileState {
+            file_id: key.2.clone(),
+            received: held.data.len() as u64,
+            ready,
+        })
     }
 
     /// A native member holding `manage` at the head.
@@ -1350,6 +1424,13 @@ impl HostConn {
                 },
             }))
         };
+        let file_key = |session_id: &str, file_id: &str| -> FileKey {
+            (authority.name(), session_id.to_owned(), file_id.to_owned())
+        };
+        let file_reply = |state: Result<FileState, ErrorCode>| match state {
+            Ok(state) => vec![reply(WireOp::FileState(state))],
+            Err(code) => vec![wire_error(code, None)],
+        };
         match env {
             Envelope::Session(msg) => match msg.op {
                 WireOp::List {} => {
@@ -1377,14 +1458,55 @@ impl HostConn {
                     }
                     Err(e) => vec![wire_error(e, None)],
                 },
+                WireOp::FileOpen { binding, file } => {
+                    let key = file_key(&binding.target.session_id, &file.file_id);
+                    file_reply(core.file_open(&key, file))
+                }
+                WireOp::FilePut {
+                    binding,
+                    file_id,
+                    offset,
+                    data,
+                } => {
+                    let key = file_key(&binding.target.session_id, &file_id);
+                    file_reply(core.file_put(&key, offset, &data))
+                }
+                WireOp::FileDrop { binding, file_id } => {
+                    core.files
+                        .remove(&file_key(&binding.target.session_id, &file_id));
+                    file_reply(Ok(FileState {
+                        file_id,
+                        received: 0,
+                        ready: false,
+                    }))
+                }
                 WireOp::Submit {
                     binding,
                     request_id,
                     kind,
+                    payload,
                     acquire,
                     deliver,
                     ..
                 } => {
+                    if let Some(files) = payload.get(wire::FILES_FIELD) {
+                        let mut ids = wire::file_ids(files).unwrap_or_default();
+                        if !check_file_ids(&ids) {
+                            return vec![wire_error(ErrorCode::InvalidRequest, None)];
+                        }
+                        ids.retain(|id| {
+                            let held = core.files.get(&file_key(&binding.target.session_id, id));
+                            !held.is_some_and(HostFile::whole)
+                        });
+                        if !ids.is_empty() {
+                            return vec![reply(WireOp::Error {
+                                code: ErrorCode::FilesNotReady,
+                                detail: None,
+                                controller: None,
+                                file_ids: ids,
+                            })];
+                        }
+                    }
                     let mut lease = None;
                     if acquire == Some(true) {
                         match self.grant(core, &binding) {

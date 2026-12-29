@@ -75,7 +75,7 @@ session feature `chat.task_turns` (`revision::CHAT_TASK_TURNS`, below).
 | `host.attachments` | `attachment_put` | [Host work](atem-host-work-v1.md#6-attachments-and-mark) |
 | `host.agent_options` (listed with hosting on) | `host_agent_options`, `host_launch_report`, `host_launch_sign_in`, and `host_launch`'s optional `auth` and `model` (sent only with `host.workspaces` listed too). A `launch_report` answers both the report request and a sign-in action of the same `request_id`. A report's `refusal` is a string the core reads (`host_work_result_answers` refuses an unknown one): `settings_args` (Claude Code's arguments pass `--settings`, any mode: Atem passes it its own settings file; a profile passing one doesn't load, so it comes from the environment's `CLAUDE_CLI_ARGS`) is apart from `settings_key` (a key found in settings), and `codex_args` (Codex's `credentials` mode: its arguments, `CODEX_CLI_ARGS`, would take it past the key proxy) apart from both: match the code, never the detail's text; a Codex profile may list `credentials` (its OpenAI key through the key proxy); conformance: every `launch_report` result of `requests-v1.json` read as the core reads it | [Host work §3](atem-host-work-v1.md#sign-in-modes-and-models-hostagent_options), [agent-auth](../agent-auth.md) |
 | `session.last_message` (session-v1 §4; every host lists it) | nothing to send: each descriptor's optional `last_message` (`SessionInfo.last_message`, a `LastMessageInfo{message_id, role, at, preview}`), the session's newest message with text as this attachment's chat history shows it (tool use only and approval cards never count). Unread state keys on `(session_id, process_gen, message_id)`. `session_descriptor_read(descriptor_json)` (WASM `sessionDescriptorRead`) reads one descriptor as the registry does: `None` when a v1 field is broken, else its `SessionInfo` | [session-v1 §4](atem-session-v1.md#4-session-registry) |
-| `chat.force_send` (session-v1 §6; every host lists it) | `submit_prompt(session_id, request_id, text, deliver, now)` (WASM `submitPrompt(sessionId, requestId, text, nowMs, deliver)`, `deliver` last, the string `"force_send"` or `undefined`) with `deliver` `Deliver::ForceSend` marks the prompt `deliver: "force_send"`; refused (`Request` "host feature not available", nothing sealed) when the welcome doesn't list the feature (the rule for every mode: send `deliver: "X"` only when the welcome lists `chat.X`; `queue` is reserved for a future `chat.queue`), and so is a hand-built submit carrying `deliver` through `send_json`. An app sends the mark only to a host listing it and a plain prompt (`None`) otherwise. Its receipt: a ready agent runs it as any prompt (`completed`, `done`/`interrupted`, with its `result`); a working one gets it written at once, `completed` with `detail` `delivered while busy` and no `result` (Astation shows **Delivered**), or `outcome_unknown` when the write's fate isn't known. Refused `busy` with its own `detail` at admission, nothing recorded and the lease untouched: an approval waiting or the agent's own dialog on screen, a question on screen, a task's turn running | [session-v1 §6](atem-session-v1.md#6-submissions-and-receipts) |
+| `chat.force_send` (session-v1 §6; every host lists it) | `submit_prompt(session_id, request_id, text, files, deliver, now)` (WASM `submitPrompt(sessionId, requestId, text, nowMs, deliver, files)`, the two optional ones last: `deliver` the string `"force_send"` or `undefined`, `files` an array of ids or `undefined`) with `deliver` `Deliver::ForceSend` marks the prompt `deliver: "force_send"`; refused (`Request` "host feature not available", nothing sealed) when the welcome doesn't list the feature (the rule for every mode: send `deliver: "X"` only when the welcome lists `chat.X`; `queue` is reserved for a future `chat.queue`), and so is a hand-built submit carrying `deliver` through `send_json`. An app sends the mark only to a host listing it and a plain prompt (`None`) otherwise. Its receipt: a ready agent runs it as any prompt (`completed`, `done`/`interrupted`, with its `result`); a working one gets it written at once, `completed` with `detail` `delivered while busy` and no `result` (Astation shows **Delivered**), or `outcome_unknown` when the write's fate isn't known. Refused `busy` with its own `detail` at admission, nothing recorded and the lease untouched: an approval waiting or the agent's own dialog on screen, a question on screen, a task's turn running | [session-v1 §6](atem-session-v1.md#6-submissions-and-receipts) |
 | `chat.task_turns` (session-v1 r8 §B "Task turns"; every host lists it) | nothing to send: the chat-v1 user message of a task's prompt carries `task: {task_id, prompt}` (the task's id, the sender's own text), and the core hands chat-v1 host messages to the app as they came (`ClientEvent::Family`), so the app reads it by key. Render a message carrying it as a task bubble from `task.prompt` (the framed text when it is absent) and link it to the task by `task_id` | [session-v1 §B](atem-session-v1.md#b-history-pages-in-the-ordered-conversation-stream) |
 | `session.model` (session-v1 §6; every host lists it) | `submit_model(session_id, request_id, model, now)` → `Outgoing{id, frame}` (WASM `submitModel`): a `model` submission under the held lease; a name that isn't a model name is refused before sealing. `send_json` refuses a hand-built one without the feature. The descriptor's `model` is the one Atem typed: the CLI may have turned it down, or a switch at the terminal, Codex's `-c model=…` or a settings file may have chosen another | [agent-auth §5](../agent-auth.md#5-session-v1-feature-sessionmodel) |
 | `host.interrupt_rollback` (every paired host lists it) | `work_interrupt`'s optional `rollback: {task_id}` (a fresh lowercase UUID v4, never the interrupted task's): a task that started gets a rollback task of that id, from the app's principal, which runs next on its session, right after the stopped turn and ahead of the tasks queued there, a done task's too (no Esc then); one that never started gets nothing (`not running`; use `work_cancel`). The answer is what the request without `rollback` answers, and doesn't say whether the rollback task was queued: follow it with `work_query` on its id (missing after an error: send the request again). The same request again is a plain `work_interrupt` (the task's current status), nothing queued twice; another request naming the id is `request_id_reused`; a rollback task can't be rolled back (`forbidden`, `rollback task refused: a rollback task can't be rolled back`), and a task gets one rollback task (another rollback id for it: `forbidden`, `rollback task refused: the task already has a rollback task`). Any refusal of the rollback part refuses the whole request, no Esc, `detail` `rollback task refused: <why>`: send the stop alone then. These texts are contract: `host_work_rollback_refused(detail)` is true exactly for them (a refusal of the stop itself never starts with the prefix), and `host_work_rollback_refusal_texts()` gives the prefix and the host's two reasons; vectors `requests-v1.json`'s `rollback_refusals`. Sent only with both features listed (`host_work_interrupt_rollback_allowed`) | [Host work §11.2](atem-host-work-v1.md#112-work_interrupt), [task-delete](../task-delete.md) |
@@ -126,6 +126,7 @@ designs/messages-and-tasks.md), `groups-group-repos-v1.json` (the field seal
 and a group's repos document, designs/groups.md §3), `rows-rows-v1.json`
 (memory, skill and vault rows, designs/memory-and-vault-scopes.md),
 `session-descriptors-v1.json`, `session-submit-v1.json`,
+`session-files-v1.json` (files in chat, §2 "Files in chat"),
 `session-identity-v1.json` (a host's identity, designs/atem-identity.md: the
 `atem_id` rule, ASCII only, and the `display_name` rule, any script, which
 `atem_id_ok` and `display_name_check` export and the welcome's optional
@@ -152,7 +153,11 @@ a client reads from each (`last_message`, `model`, `models`, `sign_in`,
 `fixtures/session/descriptors-v1.json`, session-v1 submits with and without
 `deliver` (a string; `force_send` the only mode a host takes, the reserved
 `queue` and any other value refused; never in the payload digest; refused beside
-a kind other than `prompt`) from `fixtures/session/submit-v1.json`, the prompt
+a kind other than `prompt`) and `files` (a list of strings in a prompt's payload
+and its digest; 1 to 10 different UUID v4s) from
+`fixtures/session/submit-v1.json`, files in chat (the limits, the field a
+described file breaks, the name a disk name is sent under, and the messages that
+decode) from `fixtures/session/files-v1.json`, the prompt
 framing's vectors from `fixtures/host-work/prompt-framing-v1.json` (tags,
 escaping, rendered prompts and the size check), the preflight size cases from
 `fixtures/host-work/framing-size-v1.json` (each with its complete inputs and the
@@ -183,7 +188,8 @@ tests run all of them; the Swift, Kotlin and WASM conformance suites run the
 framing vectors through the exports of [Prompt framing](#prompt-framing), the
 control records', the push hints', the envelopes' and results' and the Station
 calls' vectors, the acknowledgment fixtures, the session descriptors (through
-`session_descriptor_read`) and the hello refusals' next steps
+`session_descriptor_read`), files in chat (through `chat_file_limits`,
+`chat_file_check` and `chat_file_name`) and the hello refusals' next steps
 (`r9-vectors-held-tail`'s `hello_refusals`, through `refused_next_step`), and
 `scripts/check-atem-client-packages.sh` runs the framing vectors through the
 packaged WASM build. They are fixture data, not a live integration test: the
@@ -393,6 +399,7 @@ list / acquire / renew / release / submit_prompt / submit_interrupt /
 submit_stop / submit_approval / submit_rule_revoke / submit_model / receipt_query /
 approval_seen / revoke_grant / send_membership / terminal_subscribe /
 chat_open / send_host_enc_key_new /
+send_file_open / send_file_put / send_file_drop /
 send_work_resume / send_work_done / send_activity_list /
 send_cred_requests / send_cred_answer / send_host_lock / send_unlock_begin
                                         → Outgoing{id, frame}   send; replies carry re = id
@@ -446,7 +453,8 @@ Effects and timers:
   while `controls`, call `renew` every 5 s; stop at `deadline_ms`.
 - **`ClientEvent::Session{op, id, re, json}`**: receipts (`receipt`, its
   `state` `accepted`/`completed`/`rejected`/`outcome_unknown`),
-  `receipts` (a query's answer), `sessions`/`session_changed` (the registry,
+  `receipts` (a query's answer), `file_state` (how far a file is, "Files in
+  chat" below), `sessions`/`session_changed` (the registry,
   also through `sessions()`, whose `SessionInfo` carries the descriptor's
   optional `model`, `models`, `sign_in` and `last_message`: a value the
   core doesn't know reads as absent, never a refused descriptor; `model`
@@ -459,13 +467,15 @@ Effects and timers:
   `unknown_session`, `lease_held`, `stale_lease`, …). Its `json` is the
   whole error: a `lease_held` names the holder in `controller`
   (`{controller_session, lease_epoch}`), which a confirmed takeover sends
-  back as `expected_controller` (r8 §F).
+  back as `expected_controller` (r8 §F); a `files_not_ready` names the files
+  in `file_ids` ("Files in chat" below).
 - **`approval_seen`**: only when the card was rendered in a focused
   foreground window and the user was active in the last 60 s; never from a
   background delivery or a notification.
 - **`submit_prompt`** acquires the lease with the prompt (r8 §F) when none
   is held; keep `request_id` (a UUID v4) to `receipt_query` it after a
-  reconnect. `deliver` (`Deliver::ForceSend`, `chat.force_send`) marks it
+  reconnect. `files` are the ids of uploaded files, usually none ("Files in
+  chat" below). `deliver` (`Deliver::ForceSend`, `chat.force_send`) marks it
   `deliver: "force_send"`: only to a host listing the feature (else refused
   before sealing). An
   admission parameter like `acquire`: a duplicate `request_id` returns the
@@ -475,6 +485,72 @@ Effects and timers:
 - **`binding_json(session, mutation, now)`**: the binding for messages the
   app builds: `mutation` false for reads (subscribe, open, history, ack),
   true for terminal input/resize (none without the lease).
+
+### Files in chat
+
+A person can send files with a prompt (session-v1 §6 "Files"). The app uploads
+each file first, then sends the prompt, which names them.
+`atem_client::session::files` has the rules.
+
+| call | effect for the app |
+|---|---|
+| `chat_file_limits()` | `ChatFileLimits{file_bytes, files, piece_bytes}`: 52,428,800 bytes in a file, 10 files in a prompt, 98,304 bytes in a piece |
+| `chat_file_name(name)` | the name to send a file under, from its name on disk: control and invisible formatting characters left out, `/` as `_`, white space trimmed at both ends, cut to 255 bytes with its extension kept, `file` when nothing is left |
+| `chat_file_check(file)` | the first field of a `ChatFile{file_id, name, size, digest, media_type}` that breaks its rule, by its name on the wire; none when the file may be sent |
+| `ClientConnection::send_file_open(session_id, file, now)` | `file_open`: starts the file's upload, or finds the one there is |
+| `ClientConnection::send_file_put(session_id, file_id, offset, piece, now)` | `file_put`: the piece that starts at the byte `offset`, as raw bytes (the core encodes them) |
+| `ClientConnection::send_file_drop(session_id, file_id, now)` | `file_drop`: removes a file no prompt named; fine when there is none |
+
+The three requests need `control`, no lease. The host answers each with
+`file_state`: a `ClientEvent::Session` with `op` `file_state` and `re` the
+request's `id`. The `data` of its `json` has `file_id`, `received` (the bytes
+the host has) and `ready` (the host has the whole file and its digest matches).
+
+To send files with a prompt:
+
+1. Copy the file, or keep it open, so that it can't change. Hash it (SHA-256).
+2. Describe it: `file_id` a new UUID v4, `name` from `chat_file_name`, `size`,
+   `digest` the hash in lowercase hex, `media_type`. Run `chat_file_check`
+   (`size`: the file is too large).
+3. Send `send_file_open`. The answer's `received` says where to go on. An empty
+   file is `ready` at once.
+4. Send the pieces in order, one file at a time for the whole device. At most 4
+   pieces may wait for their answer.
+5. Always follow `received`, also when it is lower than an answer before.
+6. When every file is `ready`, send `submit_prompt` with their ids in `files`.
+   `text` may be empty then.
+
+After a new channel, or 20 s without an answer, send `send_file_open` again with
+the same `file` and go on from its `received`. A channel lasts an hour at most.
+To cancel, stop, and send `send_file_drop` for each file.
+
+A refusal arrives as `ClientEvent::Error` with `re` the request's `id`:
+
+| `code` | what the app does |
+|---|---|
+| `invalid_request` | to a piece: `offset` isn't what the host has. The pieces sent after it are refused too. Send `send_file_open` again and go on from `received` |
+| `digest_mismatch` | the bytes aren't the file described, and the host dropped them. Start again once from `send_file_open`; the next time, say that the file changed |
+| `no_space` | the host has no room for the file. Say so |
+| `request_id_reused` | the host has this `file_id` with another name, size, digest or type. Use a new `file_id` |
+| `files_not_ready` | to the prompt: the files in `data.file_ids` of its `json` aren't there. Nothing was accepted. Upload those, then send the prompt with the same `request_id` |
+
+A prompt refused `lease_held` leaves the files on the host: "Take over and send"
+uploads nothing again.
+
+The binding refuses with `Request`, before anything is sealed, a file that
+breaks a rule (`invalid file`), a piece that isn't 1 to 98,304 bytes
+(`invalid piece`) and a prompt whose `files` aren't 1 to 10 different UUID v4s
+(`invalid files`).
+
+JS: `chatFileLimits()` → `{fileBytes, files, pieceBytes}`, `chatFileName(name)`,
+`chatFileCheck(file)` (`undefined` when the file may be sent), `sendFileOpen(sessionId,
+file, nowMs)`, `sendFilePut(sessionId, fileId, offset, piece, nowMs)` and
+`sendFileDrop(sessionId, fileId, nowMs)`, with `file` `{fileId, name, size,
+digest, mediaType}`, `offset` a number and `piece` a `Uint8Array`.
+
+Tests: `session/files-v1.json` in the core's `tests/session_files.rs`, the FFI's
+`tests/files.rs` and one check of each conformance suite; an upload and its
+prompt in the core's `tests/client_e2e.rs` and in the end-to-end test.
 
 ### EntryPublisher (§R9.4 client rules 1–5)
 
@@ -2481,7 +2557,7 @@ jar); it can be run on a download the same way.
 `WASM_BINDGEN`); CI: `.github/workflows/atem-client-bindings.yml` (Linux:
 Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
 
-- **Conformance** (245 checks in JS, 247 in Kotlin and in Swift: the same 245
+- **Conformance** (246 checks in JS, 248 in Kotlin and in Swift: the same 246
   in each language, plus two in Kotlin and Swift, whose provider sees the
   signing request and so the purposes of the three device-list actions and
   of control records; five of each language's are the verifier reports',
@@ -2505,7 +2581,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
 - **Unlock custody** (`tests/custody.rs` and `tests/unlock_hints.rs` in
   the FFI, `tests/custody.rs`, `tests/custody_unlock.rs` and
   `tests/unlock_carrier.rs` in the core; thirteen conformance checks per
-  language, of the 245 and 247 above): `custody/custody-v1.json`'s
+  language, of the 246 and 248 above): `custody/custody-v1.json`'s
   custodians at every head, objects (each derived value; the malformed
   ones refused), reads in the two phases (the JDK's and CryptoKit's HPKE
   open between them; JS hands the vector's key) and through the provider,
@@ -2520,7 +2596,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   read or refused, the resend digests).
 - **K rotation v2** (`tests/account_key.rs` in the FFI,
   `tests/account_key.rs` and `tests/key_carrier.rs` in the core; eight
-  conformance checks per language, of the 245 and 247 above):
+  conformance checks per language, of the 246 and 248 above):
   `keys/keys-v1.json`'s order at each head; a manager's states (purpose
   `KeyState`, routine, the vectors' bytes) and grants (purpose `KeyGrant`, routine: a fresh
   one names this host and kid, the vectors' ephemeral gives the vectors'
@@ -2533,21 +2609,26 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   `r9-vectors-push-hint`'s `key_needed` hints (both verifiers, open, acks,
   the 31 refusals with the book, sequences, other kinds).
 - **The field seal and repos documents** (`tests/group_repos.rs` in the
-  core and the FFI; five conformance checks per language, of the 245 and 247
+  core and the FFI; five conformance checks per language, of the 246 and 248
   above): `groups/group-repos-v1.json`'s field seals both ways, the
   fields that don't open, the remotes' keys, the documents built, read, hashed, sealed and
   opened, the ones the builder and the reader refuse, and the acceptance in
   its order.
 - **Memory, skill and vault rows** (`tests/rows.rs` in the core and the FFI;
-  five conformance checks per language, of the 245 and 247 above):
+  five conformance checks per language, of the 246 and 248 above):
   `rows/rows-v1.json`'s scopes built, read and refused; a fact, a skill
   version (one file empty) and a vault, each
   listed text opened, and each freshly sealed one opened as the listed record
   and field; the keyed hashes; every refusal with its code; and 27 stored
   facts, skill versions and vaults sealed again under a new account key, each
   body compared member by member with its texts opened.
+- **Files in chat** (`tests/session_files.rs` in the core, `tests/files.rs`
+  in the FFI; one conformance check per language, of the 246 and 248 above):
+  `session/files-v1.json`'s limits, described files with the field each breaks,
+  and disk names with the name each is sent under; in the core, its messages
+  too.
 - **Account Credentials** (`tests/credentials.rs` in the core and the FFI;
-  fifteen conformance checks per language, of the 245 and 247 above):
+  fifteen conformance checks per language, of the 246 and 248 above):
   `credentials/credentials-v1.json` with `credentials/device-list-v1.json`
   as the device list: the derivations, remotes and names; the four scopes
   (the 21 a scope refuses, 19 of them in Kotlin and Swift, whose scope kind
@@ -2571,7 +2652,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   grant without its device (`mismatch`) and through
   `verify_cred_grant_any_device`.
 - **The host lock statement** (`tests/host_lock.rs` in the core and the
-  FFI; five conformance checks per language, of the 245 and 247 above):
+  FFI; five conformance checks per language, of the 246 and 248 above):
   `credentials/host-lock-v1.json` over `credentials/device-list-v1.json`:
   the 10 statements read strictly and the 28 the reader refuses, by
   `host_lock_parse`, the three verifiers and the builder; a manager's
@@ -2591,7 +2672,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
 - **Credential requests, lock states and automatic unlock**
   (`tests/cred_requests.rs` in the core and the FFI, `tests/session_creds.rs`,
   `tests/auto_unlock.rs` and `tests/cred_request_hint.rs` in the core; seven
-  conformance checks per language, of the 245 and 247 above):
+  conformance checks per language, of the 246 and 248 above):
   `credentials/cred-requests-v1.json` over `credentials/device-list-v1.json`:
   the 48 access requests read, written again or refused; the 42 messages of
   `host.creds` and `unlock_pending`, each read or refused by its reader and
@@ -2604,8 +2685,8 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   written again or refused; and `r9-vectors-push-hint`'s `cred_requested`
   hints (both verifiers, open, acks, the 31 cases with the book, sequences,
   other kinds).
-- **Host mail** (host role; four conformance checks per language, of the 245 and
-  247 above): every entry of `r9-vectors-host-envelope` extends log L to its
+- **Host mail** (host role; four conformance checks per language, of the 246 and
+  248 above): every entry of `r9-vectors-host-envelope` extends log L to its
   hash, the builders reproduce every `built` object byte for byte (a fresh seal
   opens, a builder refuses a plaintext with `null`, a dropped reply and a key
   that isn't the `enc_kid`'s, and seals a plaintext's canonical form only), and
@@ -2616,7 +2697,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   through their own platform providers (`JdkKeys`, `CryptoKitKeys`), whose
   failed open is `ProviderError.OpenFailed` (§3): the same verdicts.
 - **Device-list actions** (`tests/host_actions.rs`, Rust; eight conformance
-  checks in JS, nine in Kotlin and Swift, of the 245 and 247 above): every
+  checks in JS, nine in Kotlin and Swift, of the 246 and 248 above): every
   chained vector of `r9-vectors-membership-log` (its `P*`, `F*`,
   `H7_machine_*`, `SV7_*`, `U*` and `EK*` labels) through the queries
   (`expect`: the live groups, the removed ones, who may message whom, a
@@ -2634,7 +2715,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   manager signing each action through a recording provider under its own
   purpose and publishing it (the verifier takes the entry).
 - **Control records** (`tests/control.rs`, Rust; five conformance checks
-  in JS, six in Kotlin and Swift, of the 245 and 247 above): every record of
+  in JS, six in Kotlin and Swift, of the 246 and 248 above): every record of
   `r9-vectors-host-work-control` parsed (or refused by the parse with its code)
   and verified on each of its chains as `checks` says, the builders reproducing
   it byte for byte (a software store, and the signing input plus the vector's
@@ -2661,7 +2742,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   `check_control_snapshot_consistency` while its stop is refused as a
   copy.
 - **The Station's side** (`tests/station.rs`, Rust; thirteen conformance
-  checks per language, of the 245 and 247 above): every acknowledgment fixture
+  checks per language, of the 246 and 248 above): every acknowledgment fixture
   (`r9-control-ack-*`, one check each, its `expect_counts` against the state's
   `done`) through `AckLedgerHandle` as a Station persists it (each call's next
   state committed before the reports go and adopted after, restarts from the
@@ -2691,9 +2772,9 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   `relay_decode_host_features` (`host_features_vectors_through_the_bindings`),
   and its `removed` section through `verify_removed_host_route`
   (`removed_host_route_vectors_through_the_bindings`; one conformance check per
-  language, of the 245 and 247 above).
+  language, of the 246 and 248 above).
 - **Task hints** (`tests/task_hint.rs` in the core, `tests/task_hints.rs`
-  in the FFI; two conformance checks per language, of the 245 and 247
+  in the FFI; two conformance checks per language, of the 246 and 248
   above): `r9-vectors-push-hint`'s `task_status` hints through
   `verify_push_hint` by a client and by the relay, each opened by its
   sender only (JDK's and CryptoKit's HPKE open; JS the vector's key) to
@@ -2702,7 +2783,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   verdicts (a later hint dominating); the facts refused at open; the
   unlock verifier refusing a task hint; the ack entries that don't read.
 - **A phone's native mail** (`tests/native_mail.rs`, Rust; five
-  conformance checks per language, of the 245 and 247 above): every entry
+  conformance checks per language, of the 246 and 248 above): every entry
   of `r9-vectors-native-envelope` extends log L to its hash;
   `seal_native_envelope_with_ikm` reproduces every built object byte for
   byte (a task's pad included); every check's verdict through
@@ -2718,7 +2799,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   `relay_mailbox_put` read back by `relay_mailbox_decode_to_station`, and
   no binding lock held while the provider signs
   (`tests/no_lock_during_signing.rs`).
-- **Natives' mailbox** (two conformance checks per language, of the 245 and 247
+- **Natives' mailbox** (two conformance checks per language, of the 246 and 248
   above): `r9-vectors-mailbox-calls`' `heads` read by each reader (`native_mail`
   and `both` take the native mailbox) and the scenarios' native heads, the
   natives' objects' `object_hash`, every native's put of the scenarios read as
@@ -2742,7 +2823,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   of another kind, a refusal, a text of the wrong direction or not JSON
   refused.
 - **Durable log** (`tests/stored_log.rs`, Rust; two conformance checks per
-  language, of the 245 and 247 above): a partly elapsed wait across a same-boot
+  language, of the 246 and 248 above): a partly elapsed wait across a same-boot
   restart and a reboot, the wall clock set back after restore, a wait-ended
   decision at its chain position (with the entry that relies on it), pending,
   approved and vetoed recovery and key-replacement records, a frozen log,
@@ -2757,7 +2838,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
 - **End to end** (`tests/e2e_bindings.rs`): a Kotlin phone and a
   Node/WASM browser (WebCrypto key, deferred handshake) use a test host
   over loopback TCP: hello and welcome, list, lease, prompt and receipts,
-  the other session requests, a browser grant, push hints (verified,
+  a file sent in two pieces and named in a prompt, the other session requests, a browser grant, push hints (verified,
   opened, seen), a membership entry carried on the channel, the grant's
   revocation and the browser's fence; and a Node/WASM service bot
   (`bindings/js/bot.mjs`, `svc-discord`'s software key): admitted as a

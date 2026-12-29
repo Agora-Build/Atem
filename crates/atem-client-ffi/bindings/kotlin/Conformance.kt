@@ -4,7 +4,8 @@
 // result and workspace result vectors
 // (fixtures/host-work/requests-v1.json), the item vectors
 // (fixtures/host-work/items-v1.json) and the session descriptor vectors
-// (fixtures/session/descriptors-v1.json), the identity vectors
+// (fixtures/session/descriptors-v1.json), the files-in-chat vectors
+// (fixtures/session/files-v1.json), the identity vectors
 // (fixtures/session/identity-v1.json), the account Credentials vectors
 // (fixtures/credentials/credentials-v1.json), the host lock vectors
 // (fixtures/credentials/host-lock-v1.json), the credential request vectors
@@ -3914,6 +3915,28 @@ fun main(args: Array<String>) {
             eq(last, read["last_message"], "$name: last_message")
             eq(info.groupId, read["group_id"], "$name: group_id")
         }
+    }
+
+    // --------------------------------------------------------- files in chat
+    // designs/protocol/fixtures/session/files-v1.json (session-v1 §6
+    // "Files"): the limits, the field each described file breaks (none for
+    // one that may be sent), and the name each disk name is sent under.
+    val chatFiles = Json.parse(File(File(dir, "session"), "files-v1.json").readText())
+    check("files in chat: limits, checks and names as the vectors say") {
+        val limits = chatFileLimits()
+        eq(limits.fileBytes.toLong(), chatFiles["limits"]["file_bytes"], "file_bytes")
+        eq(limits.files.toLong(), chatFiles["limits"]["files"], "files")
+        eq(limits.pieceBytes.toLong(), chatFiles["limits"]["piece_bytes"], "piece_bytes")
+        val files = chatFiles["files"].arr()
+        eq(files.size, 36)
+        for (c in files) {
+            val f = c["file"]
+            val file = ChatFile(f["file_id"].s(), f["name"].s(), f["size"].l().toULong(), f["digest"].s(), f["media_type"].s())
+            eq(chatFileCheck(file), c["breaks"], c["name"].s())
+        }
+        val names = chatFiles["names"].arr()
+        eq(names.size, 29)
+        for (c in names) eq(chatFileName(c["disk"].s()), c["sent"].s(), c["name"].s())
     }
 
     // -------------------------------------------------------------- identity

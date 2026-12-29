@@ -1,10 +1,13 @@
 //! `designs/protocol/fixtures/session/submit-v1.json`: session-v1 `submit`s
 //! with and without `deliver` (session-v1 §6; `force_send`, feature
-//! `chat.force_send`), and what the shared core's strict decoder and a host
-//! make of each: `deliver` decodes only as a JSON string; a host takes only
-//! `force_send`, and only beside a `prompt` (any other value, the reserved
-//! `queue` included, or another kind: `invalid_request`); it is never part
-//! of the payload digest.
+//! `chat.force_send`) and `files` (§6 "Files"), and what the shared core's
+//! strict decoder and a host make of each: `deliver` decodes only as a JSON
+//! string; a host takes only `force_send`, and only beside a `prompt` (any
+//! other value, the reserved `queue` included, or another kind:
+//! `invalid_request`); it is never part of the payload digest. A prompt's
+//! `files` decode only as a list of strings, in its payload and so in its
+//! digest; a host takes 1 to 10 different UUID v4s (else `invalid_request`),
+//! each a file it has (else `files_not_ready`).
 //!
 //! `write_submit_vectors` (ignored) writes the file from `submit_vectors`,
 //! whose expected verdicts are written here by hand. The other tests read
@@ -15,13 +18,14 @@
 mod support;
 
 use atem_client::canonical;
+use atem_client::session::files::check_file_ids;
 use atem_client::session::wire::{self, Deliver, Envelope, Op};
 use serde_json::{Map, Value, json};
 use support::{fixtures_dir, load};
 
 const FILE: &str = "session/submit-v1";
 
-const NOTE: &str = "session-v1 submits (§6) with and without deliver (force_send: feature chat.force_send; queue reserved for a future chat.queue): a case's message is {type: session, data}, data the base with the fields in set set and those in unset removed. decodes false: the strict decoder refuses it (unsupported_version): deliver decodes only as a JSON string. decodes true: it decodes, deliver as read (null when absent), payload_digest the payload's (sha256 of its JCS form; deliver is an admission parameter, never in it), and host the verdict of a host listing chat.force_send on a running session with chat whose lease nobody holds, for an attachment with control: accepted; invalid_request (a deliver value other than force_send, the reserved queue included, or deliver beside a kind other than prompt: field rules like acquire's, checked before any lease or session state); or stale_lease (a lease epoch nobody holds: deliver passed its rules, the lease check refused the submit). A client sends deliver: X only when the welcome lists chat.X.";
+const NOTE: &str = "session-v1 submits (§6) with and without deliver (force_send: feature chat.force_send; queue reserved for a future chat.queue) and files (the ids of uploaded files, in a prompt's payload): a case's message is {type: session, data}, data the base with the fields in set set and those in unset removed. decodes false: the strict decoder refuses it (unsupported_version): deliver decodes only as a JSON string, files only as a list of strings. decodes true: it decodes, deliver as read (null when absent), payload_digest the payload's (sha256 of its JCS form, files included; deliver is an admission parameter, never in it), and host the verdict of a host listing chat.force_send on a running session with chat whose lease nobody holds and which has no files, for an attachment with control: accepted; invalid_request (a deliver value other than force_send, the reserved queue included, deliver beside a kind other than prompt, or files that aren't 1 to 10 different lowercase UUID v4s: field rules like acquire's, checked before any lease or session state); files_not_ready (files that keep their rules and aren't there: nothing is accepted); or stale_lease (a lease epoch nobody holds: deliver passed its rules, the lease check refused the submit). A client sends deliver: X only when the welcome lists chat.X.";
 
 /// The base: an acquiring Send marked `deliver: "force_send"`.
 fn base() -> Value {
@@ -68,6 +72,22 @@ fn ok(name: &str, set: Value, unset: &[&str], deliver: Option<&str>, host: &str)
 /// A case the decoder refuses.
 fn refused(name: &str, set: Value) -> Value {
     json!({"name": name, "set": set, "unset": [], "decodes": false})
+}
+
+/// The `n`th file's id.
+fn file_id(n: usize) -> String {
+    format!("66666666-6666-4666-8666-{n:012}")
+}
+
+/// `set` of a prompt whose payload has `files`.
+fn files(text: &str, files: Value) -> Value {
+    json!({"payload": {"text": text, "files": files}})
+}
+
+/// A plain prompt whose `files` decode, and the host's verdict.
+fn with_files(name: &str, ids: Vec<String>, host: &str) -> Value {
+    let set = files("read this", json!(ids));
+    ok(name, set, &["deliver"], None, host)
 }
 
 /// A kind other than `prompt` under a held lease, with `deliver`.
@@ -147,6 +167,48 @@ fn submit_vectors() -> Value {
             "approval_rule_revoke",
             json!({"rule_id": "s-0123456789abcdef"}),
         ),
+        with_files("files_one", vec![file_id(1)], "files_not_ready"),
+        ok(
+            "files_one_without_text",
+            files("", json!([file_id(1)])),
+            &["deliver"],
+            None,
+            "files_not_ready",
+        ),
+        ok(
+            "files_one_force_send",
+            files("read this", json!([file_id(1)])),
+            &[],
+            Some("force_send"),
+            "files_not_ready",
+        ),
+        with_files(
+            "files_ten",
+            (1..=10).map(file_id).collect(),
+            "files_not_ready",
+        ),
+        with_files("files_none", vec![], "invalid_request"),
+        with_files(
+            "files_eleven",
+            (1..=11).map(file_id).collect(),
+            "invalid_request",
+        ),
+        with_files(
+            "files_one_twice",
+            vec![file_id(1), file_id(1)],
+            "invalid_request",
+        ),
+        with_files(
+            "files_an_id_that_is_no_uuid_v4",
+            vec!["66666666-6666-1666-8666-000000000001".into()],
+            "invalid_request",
+        ),
+        refused("files_a_number", files("read this", json!([file_id(1), 2]))),
+        refused(
+            "files_object",
+            files("read this", json!({"file_id": file_id(1)})),
+        ),
+        refused("files_null", files("read this", Value::Null)),
     ];
     json!({
         "name": FILE,
@@ -197,7 +259,7 @@ fn submit_file_is_what_the_generator_makes() {
 fn submits_decode_as_the_vectors_say() {
     let file = load(FILE);
     let cases = file["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), 17);
+    assert_eq!(cases.len(), 28);
     for case in cases {
         let name = case["name"].as_str().unwrap();
         let bytes = serde_json::to_vec(&message_of(case, &file["base"])).unwrap();
@@ -229,6 +291,14 @@ fn submits_decode_as_the_vectors_say() {
         let mode = deliver.as_deref().map(Deliver::parse);
         if mode == Some(None) {
             assert_eq!(case["host"], "invalid_request", "{name}");
+        } else if let Some(files) = payload.get(wire::FILES_FIELD) {
+            let good = check_file_ids(&wire::file_ids(files).unwrap());
+            let verdict = if good {
+                "files_not_ready"
+            } else {
+                "invalid_request"
+            };
+            assert_eq!(case["host"], verdict, "{name}");
         }
         assert_eq!(
             canonical::payload_digest(payload).unwrap(),
@@ -241,8 +311,13 @@ fn submits_decode_as_the_vectors_say() {
     }
     // Each verdict of a host, and refusals of every other value's shape.
     let hosts: Vec<&str> = cases.iter().filter_map(|c| c["host"].as_str()).collect();
-    for verdict in ["accepted", "invalid_request", "stale_lease"] {
+    for verdict in [
+        "accepted",
+        "invalid_request",
+        "files_not_ready",
+        "stale_lease",
+    ] {
         assert!(hosts.contains(&verdict), "{verdict}");
     }
-    assert_eq!(cases.iter().filter(|c| c["decodes"] == false).count(), 5);
+    assert_eq!(cases.iter().filter(|c| c["decodes"] == false).count(), 8);
 }

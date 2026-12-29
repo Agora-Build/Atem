@@ -119,6 +119,10 @@
 //!   `send_work_cancel`, `send_work_query`, `send_message_query`,
 //!   `send_work_interrupt` and `send_activity_list` the others); the
 //!   `astation_message` hint is [`push`]'s;
+//! - [`files`]: files in chat (session-v1 §6 "Files"): a file as its sender
+//!   describes it, its rules, a disk name made valid, and the limits
+//!   (`ClientConnection::send_file_open`, `send_file_put` and
+//!   `send_file_drop` send them, `submit_prompt` names them);
 //! - [`encoding`]: canonical JSON, `enc`, signing inputs and hashes;
 //! - [`framing`]: the prompt framing's escaping and marker check, the
 //!   Unicode version pinned for them and a task's preflight size check
@@ -152,6 +156,7 @@ pub mod custody;
 pub mod encoding;
 pub mod error;
 pub mod field_seal;
+pub mod files;
 pub mod framing;
 pub mod group_repos;
 pub mod host_actions;

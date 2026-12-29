@@ -284,10 +284,208 @@
       "unset": [
         "acquire"
       ]
+    },
+    {
+      "decodes": true,
+      "deliver": null,
+      "host": "files_not_ready",
+      "name": "files_one",
+      "payload_digest": "bdbb8a58491c5fe77c902c53ad6527ff245129785f156d8c17366262a9b75298",
+      "set": {
+        "payload": {
+          "files": [
+            "66666666-6666-4666-8666-000000000001"
+          ],
+          "text": "read this"
+        }
+      },
+      "unset": [
+        "deliver"
+      ]
+    },
+    {
+      "decodes": true,
+      "deliver": null,
+      "host": "files_not_ready",
+      "name": "files_one_without_text",
+      "payload_digest": "97d17abc158d0ccf82e6f2776fb0147cf604a06dbdae7eb67258ae3fe1fe8ebc",
+      "set": {
+        "payload": {
+          "files": [
+            "66666666-6666-4666-8666-000000000001"
+          ],
+          "text": ""
+        }
+      },
+      "unset": [
+        "deliver"
+      ]
+    },
+    {
+      "decodes": true,
+      "deliver": "force_send",
+      "host": "files_not_ready",
+      "name": "files_one_force_send",
+      "payload_digest": "bdbb8a58491c5fe77c902c53ad6527ff245129785f156d8c17366262a9b75298",
+      "set": {
+        "payload": {
+          "files": [
+            "66666666-6666-4666-8666-000000000001"
+          ],
+          "text": "read this"
+        }
+      },
+      "unset": []
+    },
+    {
+      "decodes": true,
+      "deliver": null,
+      "host": "files_not_ready",
+      "name": "files_ten",
+      "payload_digest": "17a0e3d5639b75eb42d945f203315250f2b7eeceaabe3e6e4ac010568a4d2e56",
+      "set": {
+        "payload": {
+          "files": [
+            "66666666-6666-4666-8666-000000000001",
+            "66666666-6666-4666-8666-000000000002",
+            "66666666-6666-4666-8666-000000000003",
+            "66666666-6666-4666-8666-000000000004",
+            "66666666-6666-4666-8666-000000000005",
+            "66666666-6666-4666-8666-000000000006",
+            "66666666-6666-4666-8666-000000000007",
+            "66666666-6666-4666-8666-000000000008",
+            "66666666-6666-4666-8666-000000000009",
+            "66666666-6666-4666-8666-000000000010"
+          ],
+          "text": "read this"
+        }
+      },
+      "unset": [
+        "deliver"
+      ]
+    },
+    {
+      "decodes": true,
+      "deliver": null,
+      "host": "invalid_request",
+      "name": "files_none",
+      "payload_digest": "dfd3927ed79ca7a716379c8199cc5f2f17bcebde638c2924e431c94fa7cf8d21",
+      "set": {
+        "payload": {
+          "files": [],
+          "text": "read this"
+        }
+      },
+      "unset": [
+        "deliver"
+      ]
+    },
+    {
+      "decodes": true,
+      "deliver": null,
+      "host": "invalid_request",
+      "name": "files_eleven",
+      "payload_digest": "8f920c77a6f8f083310d6d2dde09e2b3352fe3d54b632890eeecaae03aefbb88",
+      "set": {
+        "payload": {
+          "files": [
+            "66666666-6666-4666-8666-000000000001",
+            "66666666-6666-4666-8666-000000000002",
+            "66666666-6666-4666-8666-000000000003",
+            "66666666-6666-4666-8666-000000000004",
+            "66666666-6666-4666-8666-000000000005",
+            "66666666-6666-4666-8666-000000000006",
+            "66666666-6666-4666-8666-000000000007",
+            "66666666-6666-4666-8666-000000000008",
+            "66666666-6666-4666-8666-000000000009",
+            "66666666-6666-4666-8666-000000000010",
+            "66666666-6666-4666-8666-000000000011"
+          ],
+          "text": "read this"
+        }
+      },
+      "unset": [
+        "deliver"
+      ]
+    },
+    {
+      "decodes": true,
+      "deliver": null,
+      "host": "invalid_request",
+      "name": "files_one_twice",
+      "payload_digest": "aff3e247e76541a3783d4c630afa3cff1efa6dc4bb4751beab06db260fba104d",
+      "set": {
+        "payload": {
+          "files": [
+            "66666666-6666-4666-8666-000000000001",
+            "66666666-6666-4666-8666-000000000001"
+          ],
+          "text": "read this"
+        }
+      },
+      "unset": [
+        "deliver"
+      ]
+    },
+    {
+      "decodes": true,
+      "deliver": null,
+      "host": "invalid_request",
+      "name": "files_an_id_that_is_no_uuid_v4",
+      "payload_digest": "ab422629452d923b53cafb183a6e02bf6f7e448ebe12306ca1c626fc65ffd4c3",
+      "set": {
+        "payload": {
+          "files": [
+            "66666666-6666-1666-8666-000000000001"
+          ],
+          "text": "read this"
+        }
+      },
+      "unset": [
+        "deliver"
+      ]
+    },
+    {
+      "decodes": false,
+      "name": "files_a_number",
+      "set": {
+        "payload": {
+          "files": [
+            "66666666-6666-4666-8666-000000000001",
+            2
+          ],
+          "text": "read this"
+        }
+      },
+      "unset": []
+    },
+    {
+      "decodes": false,
+      "name": "files_object",
+      "set": {
+        "payload": {
+          "files": {
+            "file_id": "66666666-6666-4666-8666-000000000001"
+          },
+          "text": "read this"
+        }
+      },
+      "unset": []
+    },
+    {
+      "decodes": false,
+      "name": "files_null",
+      "set": {
+        "payload": {
+          "files": null,
+          "text": "read this"
+        }
+      },
+      "unset": []
     }
   ],
   "kind": "vectors",
   "name": "session/submit-v1",
-  "note": "session-v1 submits (§6) with and without deliver (force_send: feature chat.force_send; queue reserved for a future chat.queue): a case's message is {type: session, data}, data the base with the fields in set set and those in unset removed. decodes false: the strict decoder refuses it (unsupported_version): deliver decodes only as a JSON string. decodes true: it decodes, deliver as read (null when absent), payload_digest the payload's (sha256 of its JCS form; deliver is an admission parameter, never in it), and host the verdict of a host listing chat.force_send on a running session with chat whose lease nobody holds, for an attachment with control: accepted; invalid_request (a deliver value other than force_send, the reserved queue included, or deliver beside a kind other than prompt: field rules like acquire's, checked before any lease or session state); or stale_lease (a lease epoch nobody holds: deliver passed its rules, the lease check refused the submit). A client sends deliver: X only when the welcome lists chat.X.",
+  "note": "session-v1 submits (§6) with and without deliver (force_send: feature chat.force_send; queue reserved for a future chat.queue) and files (the ids of uploaded files, in a prompt's payload): a case's message is {type: session, data}, data the base with the fields in set set and those in unset removed. decodes false: the strict decoder refuses it (unsupported_version): deliver decodes only as a JSON string, files only as a list of strings. decodes true: it decodes, deliver as read (null when absent), payload_digest the payload's (sha256 of its JCS form, files included; deliver is an admission parameter, never in it), and host the verdict of a host listing chat.force_send on a running session with chat whose lease nobody holds and which has no files, for an attachment with control: accepted; invalid_request (a deliver value other than force_send, the reserved queue included, deliver beside a kind other than prompt, or files that aren't 1 to 10 different lowercase UUID v4s: field rules like acquire's, checked before any lease or session state); files_not_ready (files that keep their rules and aren't there: nothing is accepted); or stale_lease (a lease epoch nobody holds: deliver passed its rules, the lease check refused the submit). A client sends deliver: X only when the welcome lists chat.X.",
   "requires": "chat.force_send"
 }

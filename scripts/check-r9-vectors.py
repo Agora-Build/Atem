@@ -118,7 +118,11 @@ optional fields as a client reads them (`model`, `models`, `sign_in`, and
 know read as absent. And session/submit-v1 (session-v1 §6, feature
 `chat.force_send`): a submit's `deliver`, a string, `force_send` the only
 mode a host takes (the reserved `queue` and any other value refused), never
-in the payload digest, refused beside a kind other than `prompt`. And
+in the payload digest, refused beside a kind other than `prompt`; and a
+prompt's `files`, a list of strings in its payload and digest, 1 to 10
+different UUID v4s. And session/files-v1 (session-v1 §6 "Files"): the
+field a described file breaks, the name a disk name is sent under, and
+which of the files' messages decode. And
 session/identity-v1 (designs/atem-identity.md, owner decision 2026-12-16):
 the `atem_id` rule (ASCII only) and the `display_name` rule (NFC, trimmed,
 1-64 scalar values, no Cc, Cf (but ZWNJ, ZWJ and tag characters), Zl, Zp
@@ -12019,30 +12023,48 @@ SUBMIT_KINDS = ("prompt", "interrupt", "stop", "approval", "approval_rule_revoke
 # The deliver modes a host takes (`queue` is reserved for a future
 # chat.queue, refused today like any value not listed).
 DELIVER_MODES = ("force_send",)
+MAX_CHAT_FILES = 10
+
+
+def string_list(value):
+    return isinstance(value, list) and all(isinstance(v, str) for v in value)
 
 
 def submit_verdicts(data):
-    """A submit's `deliver` (session-v1 §6), by these rules: absent, or a
-    JSON string, else the message doesn't decode; a host refuses a value
-    other than force_send, or deliver beside a kind other than prompt
-    (invalid_request), before any lease check; a lease epoch nobody holds
-    is stale_lease; else accepted. Returns (decodes, deliver, host)."""
+    """A submit's `deliver` and a prompt's `files` (session-v1 §6), by these
+    rules: deliver is absent, or a JSON string, and files, in a prompt's
+    payload beside text, absent or a list of strings, else the message
+    doesn't decode; a host refuses a deliver other than force_send, or
+    beside a kind other than prompt, and files that aren't 1 to 10 different
+    UUID v4s (invalid_request), before any lease check; a lease epoch nobody
+    holds is stale_lease; files, which this host has none of, are
+    files_not_ready; else accepted. Returns (decodes, deliver, host)."""
     if data["kind"] not in SUBMIT_KINDS:
         return False, None, None
     if "deliver" in data and not isinstance(data["deliver"], str):
         return False, None, None
+    files = None
+    if data["kind"] == "prompt":
+        if not set(data["payload"]) <= {"text", "files"} or not isinstance(data["payload"].get("text"), str):
+            return False, None, None
+        if "files" in data["payload"]:
+            files = data["payload"]["files"]
+            if not string_list(files):
+                return False, None, None
     deliver = data.get("deliver")
     if deliver is not None and (deliver not in DELIVER_MODES or data["kind"] != "prompt"):
         return True, deliver, "invalid_request"
+    if files is not None and not (1 <= len(files) <= MAX_CHAT_FILES and len(set(files)) == len(files) and all(is_uuid(i, 4) for i in files)):
+        return True, deliver, "invalid_request"
     if "lease_epoch" in data["binding"]:
         return True, deliver, "stale_lease"
-    return True, deliver, "accepted"
+    return True, deliver, "accepted" if files is None else "files_not_ready"
 
 
 def check_session_submit(file, data, report):
     """session/submit-v1: each case's verdicts by `submit_verdicts`, its
-    payload digest (sha256 of the payload's JCS, never with deliver), and
-    what the cases cover."""
+    payload digest (sha256 of the payload's JCS, with files, never with
+    deliver), and what the cases cover."""
     with report.case(file, "file") as case:
         case.equal((data.get("name"), data.get("kind"), data.get("requires")), (file, "vectors", "chat.force_send"), "name, kind, requires")
     with report.case(file, "submits") as case:
@@ -12060,8 +12082,120 @@ def check_session_submit(file, data, report):
             case.equal(digest, c["payload_digest"], f"{c['name']}: payload digest")
         names = {c["name"] for c in data["cases"]}
         case.check({"prompt", "prompt_force_send", "deliver_queue_reserved"} <= names, "a prompt with and without deliver, and the reserved queue")
-        case.check(sum(not c["decodes"] for c in data["cases"]) >= 5, "deliver's other types refused")
-        case.check({c.get("host") for c in data["cases"]} >= {"accepted", "invalid_request", "stale_lease"}, "every host verdict")
+        undecoded = [c["set"] for c in data["cases"] if not c["decodes"]]
+        case.check(sum("deliver" in s for s in undecoded) >= 5, "deliver's other types refused")
+        case.check(sum("files" in s.get("payload", {}) for s in undecoded) >= 3, "files' other types refused")
+        case.check({c.get("host") for c in data["cases"]} >= {"accepted", "invalid_request", "files_not_ready", "stale_lease"}, "every host verdict")
+        named = [(c["set"]["payload"], c["host"]) for c in data["cases"] if c["decodes"] and "files" in c["set"].get("payload", {})]
+        case.check(any(p["text"] == "" and host == "files_not_ready" for p, host in named), "files without a text")
+        for n, want in ((0, "invalid_request"), (MAX_CHAT_FILES, "files_not_ready"), (MAX_CHAT_FILES + 1, "invalid_request")):
+            case.check(any(len(p["files"]) == n and host == want for p, host in named), f"{n} files: {want}")
+
+
+# ------------------------------------------------------- session/files-v1
+
+MAX_FILE_BYTES = 50 * 1024 * 1024
+PIECE_BYTES = 96 * 1024
+MAX_FILE_NAME_BYTES = 255
+CHAT_FILE_FIELDS = ("file_id", "name", "size", "digest", "media_type")
+
+
+def hidden_in_a_name(c):
+    """What no file's name holds: Cc, Cf, Zl and Zp."""
+    return unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp")
+
+
+def chat_file_breaks(f):
+    """The first field of a described file that breaks its rule (session-v1
+    §6 "Files"), or None."""
+    name = f["name"]
+    rules = {
+        "file_id": is_uuid(f["file_id"], 4),
+        "name": 1 <= len(name.encode()) <= MAX_FILE_NAME_BYTES and name not in (".", "..") and "/" not in name and not any(map(hidden_in_a_name, name)),
+        "size": 0 <= f["size"] <= MAX_FILE_BYTES,
+        "digest": re.fullmatch(r"[0-9a-f]{64}", f["digest"]) is not None,
+        "media_type": re.fullmatch(r"[\x20-\x7e]{1,127}", f["media_type"]) is not None,
+    }
+    return next((field for field in CHAT_FILE_FIELDS if not rules[field]), None)
+
+
+def chat_file_sent_name(disk):
+    """The name a file is sent under, from its name on disk."""
+    name = "".join("_" if c == "/" else c for c in disk if not hidden_in_a_name(c)).strip()
+    if name in ("", ".", ".."):
+        return "file"
+    if len(name.encode()) <= MAX_FILE_NAME_BYTES:
+        return name
+    stem, dot, extension = name.rpartition(".")
+    tail = dot + extension
+    if not stem or len(tail.encode()) > 32:
+        stem, tail = name, ""
+    # Whole characters only: a cut one at the end is left out.
+    return stem.encode()[: MAX_FILE_NAME_BYTES - len(tail.encode())].decode(errors="ignore") + tail
+
+
+def files_binding_ok(b):
+    """A read's binding: whole, and without a lease_epoch."""
+    t = b.get("target", {}) if isinstance(b, dict) else {}
+    return (
+        set(t) == {"account_id", "atem_device_id", "host_trust_gen", "session_id", "process_gen"}
+        and safe_int(t["host_trust_gen"])
+        and is_uuid(t["process_gen"], 4)
+        and is_uuid(b.get("attachment_gen"), 4)
+        and "lease_epoch" not in b
+    )
+
+
+def files_message_decodes(d):
+    """Whether one of the files' messages has its shape; the rest of its
+    rules are the host's."""
+    if d["v"] != 1 or not is_uuid(d["id"], 4) or ("re" in d and not is_uuid(d["re"], 4)):
+        return False
+    text = lambda *fields: all(isinstance(d.get(f), str) for f in fields)
+    if d["op"] == "file_open":
+        f = d.get("file")
+        described = isinstance(f, dict) and set(f) == set(CHAT_FILE_FIELDS)
+        return files_binding_ok(d.get("binding")) and described and safe_int(f["size"]) and all(isinstance(f[k], str) for k in CHAT_FILE_FIELDS if k != "size")
+    if d["op"] == "file_put":
+        return files_binding_ok(d.get("binding")) and text("file_id", "data") and safe_int(d.get("offset"))
+    if d["op"] == "file_drop":
+        return files_binding_ok(d.get("binding")) and text("file_id")
+    if d["op"] == "file_state":
+        return is_uuid(d.get("file_id"), 4) and safe_int(d.get("received")) and isinstance(d.get("ready"), bool)
+    return d["op"] == "error" and text("code") and string_list(d.get("file_ids", []))
+
+
+def check_session_files(file, data, report):
+    """session/files-v1: the limits, each described file's first broken
+    field, each disk name's sent name and each message's verdict, derived
+    here, and what the cases cover."""
+    with report.case(file, "file") as case:
+        case.equal((data.get("name"), data.get("kind"), data.get("requires")), (file, "vectors", "files"), "name, kind, requires")
+        case.equal(data["limits"], {"file_bytes": MAX_FILE_BYTES, "files": MAX_CHAT_FILES, "piece_bytes": PIECE_BYTES}, "limits")
+    with report.case(file, "files") as case:
+        for c in data["files"]:
+            case.equal(chat_file_breaks(c["file"]), c["breaks"], f"{c['name']}: {c['breaks'] or 'sent'}")
+        case.equal({c["breaks"] for c in data["files"]}, {None, *CHAT_FILE_FIELDS}, "every field broken, and none")
+        good = [c["file"] for c in data["files"] if c["breaks"] is None]
+        case.check({0, MAX_FILE_BYTES} <= {f["size"] for f in good}, "an empty file and the largest")
+        case.check(any(len(f["name"].encode()) == MAX_FILE_NAME_BYTES for f in good), "the longest name")
+    with report.case(file, "names") as case:
+        # As session/identity-v1: this checker's Unicode data may be older.
+        unassigned = sorted({f"U+{ord(c):04X}" for n in data["names"] for c in n["disk"] if unicodedata.category(c) == "Cn"})
+        case.equal(unassigned, [], "every character assigned in this checker's Unicode data")
+        for c in data["names"]:
+            case.equal(chat_file_sent_name(c["disk"]), c["sent"], c["name"])
+            case.equal(chat_file_breaks(dict(data["files"][0]["file"], name=c["sent"])), None, f"{c['name']}: a good name")
+        case.check(any(c["disk"] == c["sent"] and not c["disk"].isascii() for c in data["names"]), "a name kept in another script")
+        case.check(any(unicodedata.normalize("NFC", c["disk"]) != c["disk"] == c["sent"] for c in data["names"]), "a decomposed name kept as it is")
+    with report.case(file, "messages") as case:
+        for c in data["messages"]:
+            case.equal(files_message_decodes(c["data"]), c["decodes"], f"{c['name']}: {'decodes' if c['decodes'] else 'refused'}")
+        for op in ("file_open", "file_put", "file_drop", "file_state", "error"):
+            verdicts = {c["decodes"] for c in data["messages"] if c["data"]["op"] == op}
+            case.equal(verdicts, {True, False}, f"{op}: read and refused")
+        codes = {c["data"]["code"] for c in data["messages"] if c["data"]["op"] == "error" and c["decodes"]}
+        case.equal(codes, {"no_space", "digest_mismatch", "files_not_ready"}, "the three errors")
 
 
 # ---------------------------------------------------- session/identity-v1
@@ -12633,6 +12767,8 @@ def main(argv):
     check_session_descriptors(descriptors, load_strict(fixtures / f"{descriptors}.json"), report)
     submits = "session/submit-v1"
     check_session_submit(submits, load_strict(fixtures / f"{submits}.json"), report)
+    files = "session/files-v1"
+    check_session_files(files, load_strict(fixtures / f"{files}.json"), report)
     identity = "session/identity-v1"
     check_identity(identity, load_strict(fixtures / f"{identity}.json"), report)
     keys_v1 = "keys/keys-v1"

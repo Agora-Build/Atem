@@ -29,6 +29,7 @@ use atem_client::push::{
 };
 use atem_client::restore::{Enrollment, Freshness, RestoreError, RestoreFlow, UserNotice};
 use atem_client::session::client::ReplyOutcome;
+use atem_client::session::files::{ChatFile, FileState};
 use atem_client::session::wire::{Deliver, Op, ReceiptState};
 use atem_client::{KeyId, SignedObject};
 use serde_json::{Value, json};
@@ -723,6 +724,144 @@ fn a_force_send_goes_only_to_a_host_listing_it() {
     });
     assert!(ev.iter().any(|e| matches!(e, Event::Session(m)
         if matches!(&m.op, Op::Receipt(r) if r.detail.as_deref() == Some("done")))));
+}
+
+/// Files in chat (session-v1 §6 "Files"): a phone opens a file, sends its
+/// two pieces (opening it again between them, as after a lost connection),
+/// and names it in a prompt without text once the host says `ready`. Each
+/// answer arrives as `file_state`, a refusal as an error, `files_not_ready`
+/// with the ids of the files that aren't there.
+#[test]
+fn a_phone_sends_a_file_and_names_it_in_a_prompt() {
+    let world = World::new(&L);
+    let now = || world.mono();
+    let phone = Device::native(&world, "dev-phone", world.log(&L));
+    let mut wire = world.tcp();
+    let mut p = phone.connect(&mut wire).unwrap();
+    list(&mut p, &mut wire, now());
+    /// The host's answer to `request` (a refused acquiring submit's comes
+    /// after its lease's).
+    fn answer(
+        p: &mut Attached,
+        wire: &mut Wire,
+        request: Result<(String, Vec<u8>), ConnectError>,
+        now: u64,
+    ) -> Event {
+        let (id, frame) = request.unwrap();
+        let answer = exchange(p, wire, &frame, now, |e| !e.is_empty())
+            .pop()
+            .unwrap();
+        let re = match &answer {
+            Event::Session(m) => m.re.clone(),
+            Event::Error(e) => e.re.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(re, Some(id));
+        answer
+    }
+    fn state(event: Event) -> (u64, bool) {
+        match event {
+            Event::Session(m) => match m.op {
+                Op::FileState(FileState {
+                    received, ready, ..
+                }) => (received, ready),
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        }
+    }
+    fn error(event: Event) -> (String, Vec<String>) {
+        match event {
+            Event::Error(e) => (e.code, e.file_ids),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    let pieces: [&[u8]; 2] = [&[7; 90_000], b"the end"];
+    let whole = pieces.concat();
+    let file = ChatFile {
+        file_id: "eeeeeeee-0000-4000-8000-000000000001".into(),
+        name: "report.pdf".into(),
+        size: whole.len() as u64,
+        digest: atem_client::canonical::sha256_hex(&whole),
+        media_type: "application/pdf".into(),
+    };
+    let id = file.file_id.clone();
+    let open = p.send_file_open(SES_A, &file, now());
+    assert_eq!(state(answer(&mut p, &mut wire, open, now())), (0, false));
+    let put = p.send_file_put(SES_A, &id, 0, pieces[0], now());
+    assert_eq!(
+        state(answer(&mut p, &mut wire, put, now())),
+        (90_000, false)
+    );
+    // Opened again: where to go on. A piece from anywhere else is refused.
+    let open = p.send_file_open(SES_A, &file, now());
+    assert_eq!(
+        state(answer(&mut p, &mut wire, open, now())),
+        (90_000, false)
+    );
+    let put = p.send_file_put(SES_A, &id, 0, pieces[0], now());
+    assert_eq!(
+        error(answer(&mut p, &mut wire, put, now())),
+        ("invalid_request".into(), vec![])
+    );
+
+    // A prompt that names it before it is there, beside one never opened.
+    let unknown = "eeeeeeee-0000-4000-8000-000000000002".to_string();
+    let named = [id.clone(), unknown.clone()];
+    let request = "bbbbbbbb-0000-4000-8000-0000000000e1";
+    let submit = p.submit_prompt(SES_A, request, "", &named, None, now());
+    assert_eq!(
+        error(answer(&mut p, &mut wire, submit, now())),
+        ("files_not_ready".into(), named.to_vec())
+    );
+    let put = p.send_file_put(SES_A, &id, 90_000, pieces[1], now());
+    assert_eq!(state(answer(&mut p, &mut wire, put, now())), (90_007, true));
+    let submit = p.submit_prompt(SES_A, request, "", &named, None, now());
+    assert_eq!(
+        error(answer(&mut p, &mut wire, submit, now())),
+        ("files_not_ready".into(), vec![unknown])
+    );
+    // Nothing was accepted: the same request id, with the file alone.
+    let (_, frame) = p
+        .submit_prompt(SES_A, request, "", &named[..1], None, now())
+        .unwrap();
+    let ev = exchange(&mut p, &mut wire, &frame, now(), |e| {
+        has_receipt(e, ReceiptState::Completed)
+    });
+    assert!(has_receipt(&ev, ReceiptState::Accepted));
+
+    // Bytes that aren't the file named, and a file dropped.
+    let other = ChatFile {
+        file_id: "eeeeeeee-0000-4000-8000-000000000003".into(),
+        size: 3,
+        ..file.clone()
+    };
+    let open = p.send_file_open(SES_A, &other, now());
+    assert_eq!(state(answer(&mut p, &mut wire, open, now())), (0, false));
+    let put = p.send_file_put(SES_A, &other.file_id, 0, b"abc", now());
+    assert_eq!(
+        error(answer(&mut p, &mut wire, put, now())),
+        ("digest_mismatch".into(), vec![])
+    );
+    let dropped = p.send_file_drop(SES_A, &other.file_id, now());
+    assert_eq!(state(answer(&mut p, &mut wire, dropped, now())), (0, false));
+
+    // What the host would refuse isn't sent.
+    let refused = |what| Some(ConnectError::Request(what));
+    let bad = ChatFile {
+        name: "../x".into(),
+        ..file
+    };
+    let open = p.send_file_open(SES_A, &bad, now());
+    assert_eq!(open.err(), refused("invalid file"));
+    for piece in [vec![], vec![0; 96 * 1024 + 1]] {
+        let put = p.send_file_put(SES_A, &id, 0, &piece, now());
+        assert_eq!(put.err(), refused("invalid piece"));
+    }
+    let twice = [id.clone(), id];
+    let submit = p.submit_prompt(SES_A, request, "x", &twice, None, now());
+    assert_eq!(submit.err(), refused("invalid files"));
 }
 
 /// A phone carries a suffix (E7: it removes the bot); the host applies it
