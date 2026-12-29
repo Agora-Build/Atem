@@ -1,6 +1,6 @@
 # Atem
 
-Atem is a terminal that connects builders, AI agents and connections they build
+Atem is a terminal that connects builders, AI agents and the resources they build
 with. It runs your coding agents (Claude Code and Codex) on your own machines:
 
 - See and drive the agents from [Astation](https://github.com/Agora-Build/Astation),

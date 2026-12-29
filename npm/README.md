@@ -1,6 +1,6 @@
 # @agora-build/atem
 
-Atem is a terminal that connects builders, AI agents and connections they build
+Atem is a terminal that connects builders, AI agents and the resources they build
 with. It runs your coding agents (Claude Code and Codex) on your own machines,
 where you can reach them from your Mac or phone. This package installs the `atem`
 program for macOS and Linux, x64 and arm64.
