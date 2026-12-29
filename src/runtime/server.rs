@@ -1019,12 +1019,10 @@ impl Server {
                 }
                 continue;
             };
-            let (client, size) = (attachment.client, attachment.size);
+            let client = attachment.client;
             if pumped.resync {
-                // A new screen: a fresh restore, at the frontend's size (the
-                // worker's screen may have another one, e.g. after adoption).
+                // A new screen: a fresh restore.
                 attachment.restored = false;
-                self.local_size(&sid, size.0, size.1);
             }
             for text in pumped.failed {
                 self.error(client, text, "input");
@@ -1420,7 +1418,7 @@ impl Server {
                         },
                     );
                 }
-                self.local_size(&sid, rows, cols);
+                self.local_size(&sid);
                 if let Some(session) = self.sessions.get_mut(&sid) {
                     session.tap.open();
                 }
@@ -1454,10 +1452,10 @@ impl Server {
                 let Some(sid) = self.attached_by(id, &session_id) else {
                     return self.error(id, "Attach to the session first", "resize");
                 };
+                // It applies in `flush`.
                 if let Some(attachment) = self.attached.get_mut(&sid) {
                     attachment.size = (rows, cols);
                 }
-                self.local_size(&sid, rows, cols);
             }
             ClientMsg::Reclaim { session_id } => {
                 let Some(sid) = self.attached_by(id, &session_id) else {
@@ -1485,8 +1483,7 @@ impl Server {
                 if let Err(error) = reclaimed {
                     return self.error(id, error.to_string(), "reclaim");
                 }
-                let (rows, cols) = self.attached[&sid].size;
-                self.adjust_size(&sid, rows, cols);
+                self.local_size(&sid);
                 self.restore(&sid);
             }
             ClientMsg::ApprovalsAnswered { session_id } => {
@@ -2426,21 +2423,16 @@ impl Server {
         }
     }
 
-    /// The local frontend's size, unless a remote lease holder owns the
-    /// size: then it waits in the attachment until a reclaim.
-    fn local_size(&mut self, sid: &SessionId, rows: u16, cols: u16) {
-        if self
-            .bridge
-            .as_ref()
-            .is_some_and(|b| b.lease_holder(sid.as_str()).is_some())
-        {
+    /// The attached frontend's size for a live session's terminal, unless a
+    /// remote controller owns the size: then it waits in the attachment until
+    /// that lease ends. (A task's lease sets no size.)
+    fn local_size(&mut self, sid: &SessionId) {
+        let (rows, cols) = self.attached[sid].size;
+        let bridge = self.bridge.as_ref();
+        let controller = bridge.and_then(|b| b.controller(sid.as_str()));
+        if controller.is_some_and(|c| c != super::host_bridge::TASK) {
             return;
         }
-        self.adjust_size(sid, rows, cols);
-    }
-
-    /// The local frontend's size for a live session's terminal.
-    fn adjust_size(&mut self, sid: &SessionId, rows: u16, cols: u16) {
         if let Some(session) = self.sessions.get_mut(sid)
             && let Err(error) = session.resize(rows, cols)
         {
@@ -2501,10 +2493,15 @@ impl Server {
 
     /// Output since the last pass to each attached frontend, a fresh restore
     /// when one is due (its backlog overflowed, the screen changed size or
-    /// was replaced), and the exit.
+    /// was replaced), and the exit. The frontend's own size first: it may be
+    /// new, the screen may have come with another one (an adopted worker's),
+    /// or a remote controller that had set its own is gone.
     fn flush(&mut self) {
         let sids: Vec<SessionId> = self.attached.keys().cloned().collect();
         for sid in sids {
+            if self.sessions.get(&sid).is_some_and(BrokerSession::synced) {
+                self.local_size(&sid);
+            }
             let client_id = self.attached[&sid].client;
             let Some(session) = self.sessions.get_mut(&sid) else {
                 self.attached.remove(&sid);

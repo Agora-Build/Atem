@@ -1909,6 +1909,23 @@ fn task_in_its_turn(rig: &Rig, r: &mut Router, dev: &mut Dev, text: &str) -> Val
     t
 }
 
+/// A task holds its session's lease but sets no size: the local terminal's
+/// own size applies meanwhile.
+#[test]
+fn a_local_terminals_size_applies_while_a_task_holds_its_session() {
+    let rig = Rig::new("claude");
+    let mut r = Router::new(&rig.astation);
+    let mut dev = Dev::new(&mut r, &rig.log, MAC, false);
+    let t = task_in_its_turn(&rig, &mut r, &mut dev, "check the size");
+    let sid = &t["target"]["session_id"];
+    let attach = json!({"op":"attach","session_id":sid,"rows":31,"cols":99});
+    let attached = local_request(&rig, attach, "attached");
+    let session = &attached["session"];
+    assert_eq!(session["remote_control"], "Task", "{session}");
+    let size = (&session["rows"], &session["cols"]);
+    assert_eq!(size, (&json!(31), &json!(99)), "{session}");
+}
+
 /// The `result <id>` the CLI printed for a reply.
 fn result_id_of(run: &Value) -> String {
     run["stdout"]
