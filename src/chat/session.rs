@@ -147,16 +147,16 @@ impl ChatMessage {
         id_bytes(&self.message_id, &self.turn_id, self.request_id.as_deref())
             + self.parts.iter().map(part_bytes).sum::<usize>()
             + self.task.as_ref().map_or(0, TaskMark::bytes)
-            + self
-                .files
-                .iter()
-                .map(|f| PART_OVERHEAD + f.bytes())
-                .sum::<usize>()
+            + files_bytes(&self.files)
     }
 }
 
 fn id_bytes(message_id: &str, turn_id: &str, request_id: Option<&str>) -> usize {
     message_id.len() + turn_id.len() + request_id.map_or(0, str::len)
+}
+
+fn files_bytes(files: &[FileRef]) -> usize {
+    files.iter().map(|f| PART_OVERHEAD + f.bytes()).sum()
 }
 
 fn part_bytes(part: &Part) -> usize {
@@ -686,10 +686,14 @@ fn user_message(
     created_at_ms: i64,
 ) -> ChatMessage {
     let (own, files) = files::split(text);
-    let mut text = redact(own);
-    // The text's room: the bound less the ids and the part's own cost.
+    let mut text = redact(&own);
+    // The text's room: the bound less the ids, the files and the part's own
+    // cost.
     let room = MAX_MESSAGE_BYTES.saturating_sub(
-        id_bytes(&id, &turn_id, request_id.as_deref()) + "text".len() + PART_OVERHEAD,
+        id_bytes(&id, &turn_id, request_id.as_deref())
+            + files_bytes(&files)
+            + "text".len()
+            + PART_OVERHEAD,
     );
     let cut = truncate_at(&text, room).len();
     let was_cut = cut < text.len();
@@ -2258,7 +2262,7 @@ impl ChatSession {
         // The rules are the sender's text's; Atem's own lines after it name
         // its files.
         let (own, files) = files::split(text);
-        if let Err(e) = clean_prompt(own, !files.is_empty()) {
+        if let Err(e) = clean_prompt(&own, !files.is_empty()) {
             return err(e);
         }
         if self.status.state == State::Unknown {

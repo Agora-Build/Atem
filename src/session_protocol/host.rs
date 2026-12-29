@@ -384,6 +384,12 @@ pub enum Effect {
         principal: String,
         request: FileRequest,
     },
+    /// An accepted prompt names these files of the session: they are kept
+    /// for as long as a message's files are.
+    FilesNamed {
+        session_id: String,
+        file_ids: Vec<String>,
+    },
     /// Perform the request (`executing` is already durable). Report back with
     /// `dispatch_report`.
     Dispatch {
@@ -3408,6 +3414,12 @@ impl<J: Journal> SessionHost<J> {
         if !a.can(Permission::Control) {
             return Err(ErrorCode::Forbidden);
         }
+        // A `file_open`'s fields are the store's to check.
+        if let FileRequest::Put { file_id, .. } | FileRequest::Drop { file_id } = &request
+            && !wire::is_uuid_v4(file_id)
+        {
+            return Err(ErrorCode::InvalidRequest);
+        }
         let ends = matches!(request, FileRequest::Drop { .. });
         if state != SessionState::Running && !ends {
             return Err(ErrorCode::SessionClosed);
@@ -4157,8 +4169,9 @@ impl<J: Journal> SessionHost<J> {
             let principal = &self.attachments[att].principal;
             let ready = self.files.get(&sid);
             let missing: Vec<String> = files
-                .into_iter()
-                .filter(|id| ready.and_then(|r| r.get(id)) != Some(principal))
+                .iter()
+                .filter(|id| ready.and_then(|r| r.get(*id)) != Some(principal))
+                .cloned()
                 .collect();
             if !missing.is_empty() {
                 self.refused.file_ids = missing;
@@ -4257,6 +4270,12 @@ impl<J: Journal> SessionHost<J> {
                 force_send,
             },
         );
+        if !files.is_empty() {
+            self.out.push(Effect::FilesNamed {
+                session_id: sid.clone(),
+                file_ids: files,
+            });
+        }
         // §F step 11: only now the lease moves, then the reply carries it.
         if moves {
             let takeover = plan == Some(LeasePlan::Takeover);

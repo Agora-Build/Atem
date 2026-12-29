@@ -1428,6 +1428,15 @@ fn files_go_alone_by_force_send_and_never_half() {
     // While it works: one waits its turn, one goes in by force.
     let waits = send(&mut p, &mut router, "and this", &gone, false);
     receipt(&mut p, &mut router, &waits, "accepted");
+    // It is a message's file from then on.
+    let up = Upload {
+        sid: &sid,
+        id: gone.clone(),
+        name: "gone.txt",
+        bytes: b"",
+    };
+    let refused = up.ask(&mut p, &mut router, "file_drop", json!({ "file_id": gone }));
+    assert_eq!(refused["code"], "invalid_request", "{refused}");
     let force = send(&mut p, &mut router, "look at it now", &forced, true);
     let done = receipt(&mut p, &mut router, &force, "completed");
     assert_eq!(done["detail"], "delivered while busy", "{done}");

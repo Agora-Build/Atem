@@ -10,6 +10,7 @@
 //! enforce (`invalid_request`). A name is only ever shown, and used as one
 //! path component on the host.
 use serde::{Deserialize, Serialize};
+use unicode_normalization::{UnicodeNormalization, is_nfc};
 use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 
 use super::wire::{is_digest, is_uuid_v4};
@@ -25,7 +26,6 @@ pub const MAX_MEDIA_TYPE_BYTES: usize = 127;
 
 /// A file as its sender describes it (`file_open`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ChatFile {
     /// UUID v4, the app's: the same file in one session.
     pub file_id: String,
@@ -72,12 +72,14 @@ fn hidden(c: char) -> bool {
     )
 }
 
-/// 1 to 255 bytes, no `/`, no hidden character, not `.` or `..`.
+/// 1 to 255 bytes in NFC (one spelling, so a path to it survives a program
+/// that composes text), no `/`, no hidden character, not `.` or `..`.
 pub fn is_file_name(name: &str) -> bool {
     (1..=MAX_NAME_BYTES).contains(&name.len())
         && name != "."
         && name != ".."
         && !name.chars().any(|c| c == '/' || hidden(c))
+        && is_nfc(name)
 }
 
 /// 1 to 127 printable ASCII characters.
@@ -87,13 +89,14 @@ pub fn is_media_type(media_type: &str) -> bool {
 }
 
 /// `name`, a file's name on the sender's disk, as one [`is_file_name`]
-/// takes: hidden characters left out, `/` as `_`, cut to 255 bytes with its
+/// takes: in NFC, hidden characters left out, `/` as `_`, cut to 255 bytes with its
 /// extension kept, `file` when nothing is left.
 pub fn file_name(name: &str) -> String {
     let clean: String = name
         .chars()
         .filter(|c| !hidden(*c))
         .map(|c| if c == '/' { '_' } else { c })
+        .nfc()
         .collect();
     let clean = match clean.trim() {
         "" | "." | ".." => "file",
@@ -152,6 +155,8 @@ mod tests {
             ("exe\u{202e}gpj.sh", "exegpj.sh"),
             ("a\u{200b}b", "ab"),
             ("a\u{2028}b", "ab"),
+            ("e\u{301}cole.txt", "\u{e9}cole.txt"),
+            ("e\u{200b}\u{301}", "\u{e9}"),
         ] {
             assert!(!is_file_name(bad), "{bad:?}");
             assert_eq!(file_name(bad), cleaned, "{bad:?}");

@@ -50,8 +50,8 @@ record! {
 }
 
 /// `name`, a file's name on disk, as one a `ChatFile` takes: control and
-/// invisible formatting characters left out, `/` as `_`, white space trimmed
-/// at both ends, cut to 255 bytes with its extension kept, `file` when
+/// invisible formatting characters left out, `/` as `_`, composed (NFC),
+/// white space trimmed at both ends, cut to 255 bytes with its extension kept, `file` when
 /// nothing is left.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn chat_file_name(name: String) -> String {

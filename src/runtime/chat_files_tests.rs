@@ -24,6 +24,8 @@ fn file(n: u32, name: &str, bytes: &[u8]) -> ChatFile {
     }
 }
 
+const KIB: u64 = 1024;
+
 struct Rig {
     state: tempfile::TempDir,
     files: ChatFiles,
@@ -53,7 +55,7 @@ impl Got {
 /// is asked for.
 fn limits() -> Limits {
     Limits {
-        total: 1000,
+        total: 1000 * KIB,
         free: 0,
         ..Limits::default()
     }
@@ -129,6 +131,10 @@ impl Rig {
         assert_eq!(self.put(n, 0, bytes).at(), (bytes.len() as u64, true));
     }
 
+    fn refs(&self, session: &str, n: u32) -> Option<Vec<FileRef>> {
+        self.files.refs(session, &[id(n)], &mut Pass::default())
+    }
+
     fn folder(&self) -> PathBuf {
         folder(self.state.path(), SES)
     }
@@ -171,12 +177,12 @@ fn a_file_sent_in_pieces_is_ready_once_it_is_whole_and_checked() {
     assert_eq!(rig.open(&f).at(), (0, false));
     let got = rig.put(1, 0, &bytes[..4]);
     assert_eq!((got.at(), got.ready.len()), ((4, false), 0));
-    assert!(rig.files.refs(SES, &[id(1)]).is_none(), "not whole yet");
+    assert!(rig.refs(SES, 1).is_none(), "not whole yet");
     let got = rig.put(1, 4, &bytes[4..]);
     assert_eq!(got.at(), (13, true));
     assert_eq!(got.ready, [((SES.into(), id(1)), ME.into())]);
 
-    let refs = rig.files.refs(SES, &[id(1)]).unwrap();
+    let refs = rig.refs(SES, 1).unwrap();
     let path = rig.folder().join(id(1)).join("notes (1).txt");
     assert_eq!(refs[0].path, path.to_string_lossy());
     assert_eq!((refs[0].size, refs[0].removed()), (13, false));
@@ -350,7 +356,7 @@ fn a_file_is_its_senders_and_its_sessions() {
     assert_eq!(rig.open(&renamed).code(), ErrorCode::RequestIdReused);
     // Another session has files of its own.
     let elsewhere = "ses-zzzzzzzz2345";
-    assert!(rig.files.refs(elsewhere, &[id(1)]).is_none());
+    assert!(rig.refs(elsewhere, 1).is_none());
     assert_eq!(rig.ask(elsewhere, ME, open()).at(), (0, false));
 }
 
@@ -397,12 +403,20 @@ fn a_full_host_takes_no_more() {
         ..file(n, "a.bin", b"")
     };
     // What was announced counts, not what came.
-    rig.open(&sized(1, 600));
-    assert_eq!(rig.open(&sized(2, 401)).code(), ErrorCode::NoSpace);
-    assert_eq!(rig.open(&sized(3, 400)).at(), (0, false));
-    assert_eq!(rig.open(&sized(1, 600)).at(), (0, false), "it goes on");
+    rig.open(&sized(1, 600 * KIB));
+    assert_eq!(rig.open(&sized(2, 401 * KIB)).code(), ErrorCode::NoSpace);
+    assert_eq!(rig.open(&sized(3, 400 * KIB)).at(), (0, false));
+    assert_eq!(
+        rig.open(&sized(1, 600 * KIB)).at(),
+        (0, false),
+        "it goes on"
+    );
     rig.drop_file(1);
-    assert_eq!(rig.open(&sized(2, 401)).at(), (0, false));
+    assert_eq!(rig.open(&sized(2, 401 * KIB)).at(), (0, false));
+    // The smallest counts as a piece: their number has a bound.
+    let mut rig = Rig::new();
+    let taken = (0..20).filter(|n| rig.open(&file(*n, "a", b"")).answer.is_ok());
+    assert_eq!(taken.count(), 1000 / 96);
 
     // The disk keeps its free space.
     let mut rig = Rig::with(Limits {
@@ -441,7 +455,7 @@ fn files_go_after_their_time() {
     assert_eq!(rig.clean_at(start + day - 1), []);
     let gone = rig.clean_at(start + day + CLEAN_EVERY_MS);
     assert_eq!(gone, [(SES.into(), id(2)), (SES.into(), id(3))]);
-    let refs = rig.files.refs(SES, &[id(1)]).unwrap();
+    let refs = rig.refs(SES, 1).unwrap();
     // Its time counts from the message, also after a restart.
     rig.restart();
     assert_eq!(rig.clean_at(start + 7 * day), []);
@@ -452,16 +466,45 @@ fn files_go_after_their_time() {
     assert!(refs[0].removed());
 }
 
+/// A ready file is the agent's too: its edits stay, and what it put beside
+/// a file it moved away.
 #[test]
-fn what_someone_changed_on_disk_is_never_a_ready_file() {
+fn what_the_agent_does_with_a_file_stays() {
+    let mut rig = Rig::new();
+    let f = file(1, "a.csv", b"abc");
+    let dir = rig.folder().join(id(1));
+    rig.send(1, "a.csv", b"abc");
+    rig.files.named(SES, &[id(1)], rig.now);
+    std::fs::write(dir.join("a.csv"), b"longer than it was").unwrap();
+    for _ in 0..2 {
+        assert!(rig.refs(SES, 1).is_some());
+        assert_eq!(rig.open(&f).at(), (3, true));
+        rig.restart();
+    }
+    assert_eq!(
+        std::fs::read(dir.join("a.csv")).unwrap(),
+        b"longer than it was"
+    );
+
+    std::fs::rename(dir.join("a.csv"), dir.join("b.csv")).unwrap();
+    let mut out = Pass::default();
+    assert!(rig.files.refs(SES, &[id(1)], &mut out).is_none());
+    assert_eq!(out.gone, [(SES.into(), id(1))]);
+    rig.restart();
+    assert_eq!(rig.files.ready(), []);
+    // Sent anew beside it.
+    let got = rig.open(&f);
+    assert_eq!((got.at(), got.gone.len()), ((0, false), 1));
+    assert_eq!(rig.put(1, 0, b"abc").at(), (3, true));
+    assert!(dir.join("b.csv").exists());
+}
+
+#[test]
+fn an_upload_changed_on_disk_starts_again() {
     let mut rig = Rig::new();
     let f = file(1, "a.bin", b"abc");
     let path = rig.folder().join(id(1)).join("a.bin");
-    // Bytes removed or changed by hand: not named, and sent anew.
-    rig.send(1, "a.bin", b"abc");
-    std::fs::remove_file(&path).unwrap();
-    assert!(rig.files.refs(SES, &[id(1)]).is_none());
-    assert_eq!(rig.open(&f).at(), (0, false));
+    rig.open(&f);
     rig.put(1, 0, b"ab");
     std::fs::write(&path, b"a").unwrap();
     assert_eq!(rig.put(1, 2, b"c").code(), ErrorCode::Busy);
@@ -473,10 +516,53 @@ fn what_someone_changed_on_disk_is_never_a_ready_file() {
     std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
     assert_eq!(rig.put(1, 0, b"abc").code(), ErrorCode::Busy);
     assert_eq!(std::fs::read(&elsewhere).unwrap(), b"");
-    // A record that doesn't read goes at the next start, with its bytes.
-    rig.send(2, "b.bin", b"abc");
-    std::fs::write(rig.folder().join(format!("{}.json", id(2))), b"{").unwrap();
+}
+
+/// What a crash or a failed removal leaves goes at the next start; what
+/// isn't the store's stays.
+#[test]
+fn a_start_removes_what_belongs_to_no_upload() {
+    let mut rig = Rig::new();
+    for n in 1..=4 {
+        rig.send(n, "a.bin", b"abc");
+    }
+    let at = |name: String| rig.folder().join(name);
+    std::fs::write(at(format!("{}.json", id(1))), b"{").unwrap();
+    std::fs::remove_file(at(format!("{}.json", id(2)))).unwrap();
+    std::fs::remove_dir_all(at(id(3))).unwrap();
+    std::fs::write(at(format!("{}.tmp", id(5))), b"{").unwrap();
+    std::fs::write(at("notes.txt".into()), b"the agent's").unwrap();
+    // The agent unpacked something its owner may not remove.
+    let locked = at(id(4)).join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    std::fs::write(locked.join("x"), b"").unwrap();
+    let mode = |m| std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o500);
     rig.restart();
-    assert!(rig.files.refs(SES, &[id(2)]).is_none());
-    assert!(!rig.folder().join(id(2)).exists());
+    let kept = format!("{SES}/{}", id(4));
+    let left: Vec<String> = rig.on_disk();
+    let ours = |p: &&String| **p != SES && !p.starts_with(&kept);
+    assert_eq!(
+        left.iter().filter(ours).collect::<Vec<_>>(),
+        [&format!("{SES}/notes.txt")]
+    );
+    // Its time is over, but it can't go: tried again at the next start.
+    let later = rig.now + 25 * HOUR_MS;
+    // (Root removes it at once.)
+    if rig.clean_at(later).len() == 1 && locked.exists() {
+        mode(0o700);
+        rig.restart();
+        assert_eq!(rig.clean_at(later).len(), 1);
+    }
+    assert!(!locked.exists());
+}
+
+#[test]
+fn a_clock_set_back_keeps_no_file_for_good() {
+    let mut rig = Rig::new();
+    let now = rig.now;
+    rig.now = now + 1000 * 24 * HOUR_MS;
+    rig.open(&file(1, "a.bin", b"abc"));
+    assert_eq!(rig.clean_at(now), []);
+    assert_eq!(rig.clean_at(now + 24 * HOUR_MS).len(), 1);
 }

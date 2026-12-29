@@ -178,10 +178,10 @@ Descriptor:
   "group_id": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3"
   ```
 - And `last_message` (feature `session.last_message`): the session's newest
-  message with text as this viewer's chat history shows it, for a chat
-  list's preview and unread state (why text only: #120 comment 7689564172).
-  Optional, omitted while the session has no message with text the viewer
-  may see, never `null`:
+  message with text or files as this viewer's chat history shows it, for a
+  chat list's preview and unread state (why not tool steps: #120 comment
+  7689564172). Optional, omitted while the session has no such message the
+  viewer may see, never `null`:
   ```json
   "last_message": {"message_id": "<the id chat history gives it>", "role": "user",
                    "at": 1765584000000, "preview": "Run the relay tests again"}
@@ -205,8 +205,10 @@ Descriptor:
     (the client adds its own). **The newest message with text gives it**: a
     message with a `text` part that leaves something once this section's rules
     apply (a prompt's framing lines left out, the credential redactor,
-    Markdown's markers removed, the cut). These move neither `message_id`, `at`
-    nor `preview`, for any viewer:
+    Markdown's markers removed, the cut). A user message of files without such a
+    text counts too: their names give it, joined by `, `. "With text" below
+    includes it. These move neither `message_id`, `at` nor `preview`, for any
+    viewer:
     - a message of tool use only, or with any other parts but no text;
     - an approval card, pending or final;
     - a message whose text leaves nothing (empty, or Atem's truncation
@@ -558,12 +560,12 @@ Every host takes them.
 - **Who**: an attachment with `control` (scope op `prompt`); no lease. A
   session that ended takes `file_drop` only.
 - **Bounds**: a file is 0 to 52,428,800 bytes (an empty one is ready at
-  `file_open`), a piece 1 to 98,304. `name` is 1 to 255 bytes of UTF-8 without
-  `/`, control characters, invisible formatting characters or line and
+  `file_open`), a piece 1 to 98,304. `name` is 1 to 255 bytes of UTF-8 in NFC,
+  without `/`, control characters, invisible formatting characters or line and
   paragraph separators, and is neither `.` nor `..`; `media_type` is 1 to 127
   printable ASCII characters, shown again and never trusted. The shared core
   has these rules (`session/files.rs`), and `file_name` makes a name that keeps
-  them.
+  them. Fields of `file` it doesn't know are ignored.
 - **Pieces go in order**: `offset` is what the host has (`received`). A client
   keeps at most 4 pieces unanswered and sends one file at a time: the
   Station's queue to the host is shared by all of the account's devices.
@@ -578,9 +580,10 @@ Every host takes them.
   same `request_id` may be sent again. This check comes after the lease's, so
   files stay for a Send that was `lease_held`.
 - **On the host** ([../agent-chat-host.md](../agent-chat-host.md) "Files"): a
-  file is kept for 7 days from the prompt that last named it, one no prompt
-  named for 24 h from its first `file_open`. A file that went between a prompt's
-  acceptance and its dispatch rejects that prompt.
+  file is kept for 7 days from the acceptance of the prompt that last named it,
+  one no prompt named for 24 h from its first `file_open`. From that acceptance
+  on `file_drop` refuses it (`invalid_request`). A file that went between a
+  prompt's acceptance and its dispatch rejects that prompt.
 - **In the chat**, the user message carries `files: [{file_id, name, size,
   media_type, removed?}]`, live and in history, for every viewer; `removed: true`
   once the file is no longer on the host. Its text is the sender's own; a
@@ -893,7 +896,7 @@ with r9's.
 | `chat.send_acquire` | a `prompt` submit may acquire the lease with the prompt (§F) |
 | `approval.lease_free` | approval answers need `control`, never the lease (§G) |
 | `session.model` | a `model` submission (§6; [../agent-auth.md](../agent-auth.md) §5). Every host lists it; a session without `models` in its descriptor rejects every `model` submission (`model is not offered by this session`) |
-| `session.last_message` | each descriptor's `last_message` (the session's newest message with text), per viewer (§4). Every host lists it; a client that doesn't know it reads the descriptor without it |
+| `session.last_message` | each descriptor's `last_message` (the session's newest message with text or files), per viewer (§4). Every host lists it; a client that doesn't know it reads the descriptor without it |
 | `chat.force_send` | a `prompt` submit's `deliver: "force_send"` (§J): written to a working agent instead of refused. Every host lists it; a client sends `deliver: "X"` only when the welcome lists `chat.X` |
 | `chat.task_turns` | the chat-v1 user message of a task's prompt carries `task: {task_id, prompt}` (§B, "Task turns"). Every host lists it; a client that doesn't know it reads the message without it |
 

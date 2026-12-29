@@ -3324,7 +3324,7 @@ const chatFiles = JSON.parse(readFileSync(join(fixturesDir, "session", "files-v1
 check("files in chat: limits, checks and names as the vectors say", () => {
   const limits = m.chatFileLimits();
   same({ file_bytes: limits.fileBytes, files: limits.files, piece_bytes: limits.pieceBytes }, chatFiles.limits, "limits");
-  eq(chatFiles.files.length, 36);
+  eq(chatFiles.files.length, 37);
   const described = (f) => ({ fileId: f.file_id, name: f.name, size: f.size, digest: f.digest, mediaType: f.media_type });
   for (const c of chatFiles.files) eq(m.chatFileCheck(described(c.file)) ?? null, c.breaks, c.name);
   eq(chatFiles.names.length, 29);

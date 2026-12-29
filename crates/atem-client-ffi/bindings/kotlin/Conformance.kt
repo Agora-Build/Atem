@@ -3928,7 +3928,7 @@ fun main(args: Array<String>) {
         eq(limits.files.toLong(), chatFiles["limits"]["files"], "files")
         eq(limits.pieceBytes.toLong(), chatFiles["limits"]["piece_bytes"], "piece_bytes")
         val files = chatFiles["files"].arr()
-        eq(files.size, 36)
+        eq(files.size, 37)
         for (c in files) {
             val f = c["file"]
             val file = ChatFile(f["file_id"].s(), f["name"].s(), f["size"].l().toULong(), f["digest"].s(), f["media_type"].s())

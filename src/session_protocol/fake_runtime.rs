@@ -713,7 +713,7 @@ impl<J: Journal> FakeRuntime<J> {
                     }
                 }
                 // Kept in `effects`: a test answers it (`file_answer`).
-                Effect::File { .. } => {}
+                Effect::File { .. } | Effect::FilesNamed { .. } => {}
                 Effect::Resize { .. } => self.pty.resizes += 1,
                 Effect::Stop { .. } => self.pty.stops += 1,
                 Effect::Dispatch {

@@ -102,7 +102,7 @@ impl<'a> History<'a> {
             return None;
         }
         let redacted = self.redacted[i].get_or_init(|| redact_message(m, self.atem_line));
-        let preview = finish(redacted, viewer).or_else(|| file_names(m))?;
+        let preview = finish(redacted, viewer).or_else(|| file_names(m, viewer))?;
         let role = match m.role {
             Role::User => MessageRole::User,
             Role::Assistant => MessageRole::Assistant,
@@ -115,9 +115,9 @@ impl<'a> History<'a> {
 }
 
 /// The names of `m`'s files, what it previews as without a text of its own.
-fn file_names(m: &ChatMessage) -> Option<String> {
+fn file_names(m: &ChatMessage, viewer: &Viewer) -> Option<String> {
     let names: Vec<&str> = m.files.iter().map(|f| f.name.as_str()).collect();
-    cut(&one_line(&redact(&names.join(", "))))
+    cut(&one_line(&redact(&(viewer.mask)(&names.join(", ")))))
 }
 
 /// Whether `m` may give a preview: it has a text part other than Atem's

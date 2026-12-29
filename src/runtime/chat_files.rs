@@ -11,10 +11,12 @@
 //! Pieces are appended on the runtime's pass. Once the last is there, a
 //! thread writes the file through to the disk and compares its digest, and
 //! the answer waits for it ([`ChatFiles::pass`]). Only then is the file
-//! `ready` and may a prompt name it.
+//! `ready` and may a prompt name it. From then on its bytes are the agent's
+//! to change: the store only looks whether it is there, and removes its
+//! directory when its time is over.
 //!
 //! [`Effect::File`]: crate::session_protocol::host::Effect::File
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -36,7 +38,8 @@ const HOUR_MS: u64 = 60 * 60 * 1000;
 /// What the host keeps (designs/agent-hosting.md "Limits").
 #[derive(Debug, Clone)]
 pub struct Limits {
-    /// Every file together, as announced.
+    /// Every file together, as announced; a small one counts as one piece,
+    /// so their number has a bound too.
     pub total: u64,
     /// What an upload leaves free on the disk.
     pub free: u64,
@@ -59,7 +62,13 @@ impl Default for Limits {
 
 /// Where the files of `session` stand, under the runtime's state directory.
 pub fn folder(state: &Path, session: &str) -> PathBuf {
-    state.join(FOLDER[1]).join(session)
+    root(state).join(session)
+}
+
+/// Without links on the way: the agent may be allowed the folder itself.
+fn root(state: &Path) -> PathBuf {
+    let real = state.canonicalize();
+    real.unwrap_or_else(|_| state.to_path_buf()).join(FOLDER)
 }
 
 /// How often expired files are looked for.
@@ -74,7 +83,9 @@ pub struct Asked {
 
 /// A request's answer: the file as it is now, or why not (a code and, for
 /// a person, a detail).
-pub type Answer = Result<FileState, (ErrorCode, &'static str)>;
+pub type Answer = Result<FileState, Refusal>;
+
+type Refusal = (ErrorCode, &'static str);
 
 /// A file of a session: `(session id, file id)`.
 pub type Key = (String, String);
@@ -140,7 +151,7 @@ impl ChatFiles {
     /// run left them.
     pub fn open(state: &Path, limits: Limits) -> Self {
         let mut files = Self {
-            root: state.join(FOLDER[1]),
+            root: root(state),
             limits,
             kept: BTreeMap::new(),
             checks: mpsc::channel(),
@@ -150,11 +161,15 @@ impl ChatFiles {
             if !is_session_id(&session) {
                 continue;
             }
-            for entry in names_in(&files.root.join(&session)) {
-                let Some(id) = entry.strip_suffix(".json").filter(|id| is_uuid_v4(id)) else {
-                    continue;
-                };
-                let key = (session.clone(), id.to_string());
+            // By its record or its directory: one without the other, as a
+            // crash or a failed removal leaves them, goes.
+            let ids: BTreeSet<String> = names_in(&files.root.join(&session))
+                .iter()
+                .map(|name| name.split('.').next().unwrap_or_default().to_string())
+                .filter(|id| is_uuid_v4(id))
+                .collect();
+            for id in ids {
+                let key = (session.clone(), id);
                 if let Some(kept) = files.read(&key) {
                     files.kept.insert(key, kept);
                 } else {
@@ -169,7 +184,7 @@ impl ChatFiles {
     pub fn ready(&self) -> Vec<(Key, String)> {
         self.kept
             .iter()
-            .filter(|(_, k)| k.about.ready)
+            .filter(|(key, k)| k.about.ready && self.there(key, k))
             .map(|(key, k)| (key.clone(), k.about.owner.clone()))
             .collect()
     }
@@ -187,7 +202,7 @@ impl ChatFiles {
         out: &mut Pass,
     ) {
         let answer = match request {
-            FileRequest::Open(file) => self.start(session, owner, file, &asked, now_ms),
+            FileRequest::Open(file) => self.start(session, owner, file, &asked, now_ms, out),
             FileRequest::Put {
                 file_id,
                 offset,
@@ -214,7 +229,8 @@ impl ChatFiles {
         file: ChatFile,
         asked: &Asked,
         now_ms: u64,
-    ) -> Result<Option<FileState>, (ErrorCode, &'static str)> {
+        out: &mut Pass,
+    ) -> Result<Option<FileState>, Refusal> {
         file.check().map_err(|field| {
             let detail = match field {
                 "size" => "a file may hold at most 50 MB",
@@ -224,12 +240,16 @@ impl ChatFiles {
             (ErrorCode::InvalidRequest, detail)
         })?;
         let key = (session.to_string(), file.file_id.clone());
-        // Bytes that went without this store (removed by hand).
-        if self.kept.get(&key).is_some_and(|k| {
-            k.checking.is_none() && length(&self.path(&key, &k.about.file)) != Some(k.received)
-        }) {
-            self.kept.remove(&key);
-            self.delete(&key);
+        // Its bytes went without this store: it is sent anew, beside what
+        // the agent may have put there.
+        let lost = |k: &&Kept| k.checking.is_none() && !self.there(&key, k);
+        if let Some(ready) = self.kept.get(&key).filter(lost).map(|k| k.about.ready) {
+            if ready {
+                self.kept.remove(&key);
+                out.gone.push(key.clone());
+            } else {
+                self.forget(&key, out);
+            }
         }
         if let Some(kept) = self.kept.get(&key) {
             if kept.about.file != file || kept.about.owner != owner {
@@ -241,19 +261,14 @@ impl ChatFiles {
         } else {
             self.make(&key, owner, file, now_ms)?;
         }
-        Ok(self.progress(&key, asked))
+        self.progress(&key, asked)
     }
 
     /// A new upload's record and empty file.
-    fn make(
-        &mut self,
-        key: &Key,
-        owner: &str,
-        file: ChatFile,
-        now_ms: u64,
-    ) -> Result<(), (ErrorCode, &'static str)> {
-        let announced: u64 = self.kept.values().map(|k| k.about.file.size).sum();
-        if announced + file.size > self.limits.total {
+    fn make(&mut self, key: &Key, owner: &str, file: ChatFile, now_ms: u64) -> Result<(), Refusal> {
+        let counted = |file: &ChatFile| file.size.max(PIECE_BYTES as u64);
+        let kept: u64 = self.kept.values().map(|k| counted(&k.about.file)).sum();
+        if kept + counted(&file) > self.limits.total {
             return Err((ErrorCode::NoSpace, "this host keeps no more files"));
         }
         let to_come: u64 = self
@@ -304,7 +319,7 @@ impl ChatFiles {
         data: &str,
         asked: &Asked,
         out: &mut Pass,
-    ) -> Result<Option<FileState>, (ErrorCode, &'static str)> {
+    ) -> Result<Option<FileState>, Refusal> {
         let invalid = |detail| (ErrorCode::InvalidRequest, detail);
         let kept = self
             .kept
@@ -331,16 +346,11 @@ impl ChatFiles {
         }
         let kept = self.kept.get_mut(key).expect("read above");
         kept.received += bytes.len() as u64;
-        Ok(self.progress(key, asked))
+        self.progress(key, asked)
     }
 
     /// `file_drop`. A file that isn't there is dropped already.
-    fn drop_file(
-        &mut self,
-        key: &Key,
-        owner: &str,
-        out: &mut Pass,
-    ) -> Result<FileState, (ErrorCode, &'static str)> {
+    fn drop_file(&mut self, key: &Key, owner: &str, out: &mut Pass) -> Result<FileState, Refusal> {
         if let Some(kept) = self.kept.get(key).filter(|k| k.about.owner == owner) {
             if kept.about.named_at.is_some() {
                 return Err((ErrorCode::InvalidRequest, "a message has this file"));
@@ -359,24 +369,29 @@ impl ChatFiles {
 
     /// Where the upload is; none once it is whole and its check runs (the
     /// check's end answers `asked`).
-    fn progress(&mut self, key: &Key, asked: &Asked) -> Option<FileState> {
-        let kept = self.kept.get_mut(key)?;
+    fn progress(&mut self, key: &Key, asked: &Asked) -> Result<Option<FileState>, Refusal> {
+        let kept = self.kept.get_mut(key).ok_or((ErrorCode::Busy, NOT_SAVED))?;
         if kept.about.ready || kept.received < kept.about.file.size {
-            return Some(kept.state());
+            return Ok(Some(kept.state()));
         }
         if let Some(waiting) = &mut kept.checking {
             waiting.push(asked.clone());
-            return None;
+            return Ok(None);
         }
-        kept.checking = Some(vec![asked.clone()]);
-        let (key, digest) = (key.clone(), kept.about.file.digest.clone());
-        let path = self.path(&key, &self.kept[&key].about.file);
-        let done = self.checks.0.clone();
-        std::thread::spawn(move || {
-            let checked = check(&path, &digest);
-            let _ = done.send((key, checked));
-        });
-        None
+        let digest = kept.about.file.digest.clone();
+        let path = self.path(key, &self.kept[key].about.file);
+        let (of, done) = (key.clone(), self.checks.0.clone());
+        let thread = std::thread::Builder::new().name("file check".into());
+        thread
+            .spawn(move || {
+                let checked = check(&path, &digest);
+                let _ = done.send((of, checked));
+            })
+            .map_err(|error| not_saved("check", &error))?;
+        if let Some(kept) = self.kept.get_mut(key) {
+            kept.checking = Some(vec![asked.clone()]);
+        }
+        Ok(None)
     }
 
     /// The checks that ended since the last pass, and the files whose time
@@ -400,7 +415,6 @@ impl ChatFiles {
             Ok(true) => {
                 kept.about.ready = true;
                 let (about, state) = (kept.about.clone(), kept.state());
-                // Lost with the power, it is checked again.
                 if let Err(error) = self.write_about(key, &about) {
                     not_saved("record", &error);
                 }
@@ -421,6 +435,11 @@ impl ChatFiles {
     }
 
     fn clean(&mut self, now_ms: u64, out: &mut Pass) {
+        // A time from before the clock was set back counts from now.
+        for k in self.kept.values_mut() {
+            k.about.opened_at = k.about.opened_at.min(now_ms);
+            k.about.named_at = k.about.named_at.map(|at| at.min(now_ms));
+        }
         let over: Vec<Key> = self
             .kept
             .iter()
@@ -437,26 +456,30 @@ impl ChatFiles {
     }
 
     /// The files `ids` of `session` as a prompt names them; none when one is
-    /// no longer there.
-    pub fn refs(&self, session: &str, ids: &[String]) -> Option<Vec<FileRef>> {
-        ids.iter()
-            .map(|id| {
-                let key = (session.to_string(), id.clone());
-                let file = &self.kept.get(&key).filter(|k| k.about.ready)?.about.file;
-                let path = self.path(&key, file);
-                (length(&path) == Some(file.size)).then(|| FileRef {
-                    file_id: id.clone(),
-                    name: file.name.clone(),
-                    size: file.size,
-                    media_type: file.media_type.clone(),
-                    path: path.to_string_lossy().into_owned(),
-                })
-            })
-            .collect()
+    /// no longer there (`out.gone`).
+    pub fn refs(&self, session: &str, ids: &[String], out: &mut Pass) -> Option<Vec<FileRef>> {
+        let mut refs = Vec::new();
+        for id in ids {
+            let key = (session.to_string(), id.clone());
+            let kept = self.kept.get(&key).filter(|k| k.about.ready);
+            let Some(kept) = kept.filter(|k| self.there(&key, k)) else {
+                out.gone.push(key);
+                continue;
+            };
+            let file = &kept.about.file;
+            refs.push(FileRef {
+                file_id: id.clone(),
+                name: file.name.clone(),
+                size: file.size,
+                media_type: file.media_type.clone(),
+                path: self.path(&key, file).to_string_lossy().into_owned(),
+            });
+        }
+        (refs.len() == ids.len()).then_some(refs)
     }
 
-    /// A prompt that names `ids` goes to the agent: they are kept from now
-    /// for as long as a message's files are.
+    /// An accepted prompt names `ids`: they are kept from now for as long as
+    /// a message's files are.
     pub fn named(&mut self, session: &str, ids: &[String], now_ms: u64) {
         for id in ids {
             let key = (session.to_string(), id.clone());
@@ -471,7 +494,7 @@ impl ChatFiles {
         }
     }
 
-    fn room(&self, needed: u64) -> Result<(), (ErrorCode, &'static str)> {
+    fn room(&self, needed: u64) -> Result<(), Refusal> {
         let full = (ErrorCode::NoSpace, "the disk of this host is almost full");
         // A disk that can't be asked decides by itself: the write fails.
         match free_bytes(&self.root) {
@@ -486,20 +509,29 @@ impl ChatFiles {
         out.gone.push(key.clone());
     }
 
-    /// Removes a file's bytes and then its record; what fails is tried
-    /// again at the next start.
-    fn delete(&self, (session, id): &Key) {
-        let session = self.root.join(session);
-        let gone = |r: io::Result<()>| match r {
+    /// Removes a file's directory and then its record; a directory that
+    /// can't be removed keeps it, so the next start tries again.
+    fn delete(&self, key: &Key) {
+        let dir = self.root.join(&key.0);
+        match std::fs::remove_dir_all(dir.join(&key.1)) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => {
                 eprintln!("atem runtime: an uploaded file could not be removed: {e}");
+                return;
             }
             _ => {}
-        };
-        gone(std::fs::remove_dir_all(session.join(id)));
-        gone(std::fs::remove_file(session.join(format!("{id}.json"))));
+        }
+        let record = self.about_path(key);
+        let _ = std::fs::remove_file(record.with_extension("tmp"));
+        let _ = std::fs::remove_file(record);
         // Only when it was the session's last.
-        let _ = std::fs::remove_dir(&session);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    /// Its bytes are where the store left them: an upload's whole count; a
+    /// ready file may have changed since (the agent's edit).
+    fn there(&self, key: &Key, kept: &Kept) -> bool {
+        let length = length(&self.path(key, &kept.about.file));
+        length.is_some_and(|n| kept.about.ready || n == kept.received)
     }
 
     fn path(&self, (session, id): &Key, file: &ChatFile) -> PathBuf {
@@ -510,9 +542,20 @@ impl ChatFiles {
         self.root.join(session).join(format!("{id}.json"))
     }
 
+    /// Whole or not at all, but not written through to the disk: this is
+    /// the runtime's pass. One lost with the power costs the upload.
     fn write_about(&self, key: &Key, about: &About) -> io::Result<()> {
         let bytes = serde_json::to_vec(about).map_err(io::Error::other)?;
-        super::worker::write_atomic(&self.about_path(key), &bytes)
+        let path = self.about_path(key);
+        let tmp = path.with_extension("tmp");
+        let _ = std::fs::remove_file(&tmp);
+        std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp)?
+            .write_all(&bytes)?;
+        std::fs::rename(&tmp, &path)
     }
 
     /// A file an earlier run left; none when its record or bytes are no
@@ -523,9 +566,14 @@ impl ChatFiles {
         if about.file.check().is_err() || about.file.file_id != key.1 {
             return None;
         }
-        let received = length(&self.path(key, &about.file))?;
-        let whole = received == about.file.size;
-        (received <= about.file.size && (whole || !about.ready)).then_some(Kept {
+        let path = self.path(key, &about.file);
+        let received = if about.ready {
+            // Kept for its time, whatever the agent did with it.
+            path.parent()?.is_dir().then_some(about.file.size)?
+        } else {
+            length(&path).filter(|n| *n <= about.file.size)?
+        };
+        Some(Kept {
             about,
             received,
             checking: None,
@@ -589,7 +637,7 @@ fn check(path: &Path, digest: &str) -> io::Result<bool> {
 
 /// The refusal for a failed write (its reason in runtime.log, without the
 /// file's name).
-fn not_saved(step: &str, error: &io::Error) -> (ErrorCode, &'static str) {
+fn not_saved(step: &str, error: &io::Error) -> Refusal {
     eprintln!("atem runtime: an uploaded file: {step}: {error}");
     match error.raw_os_error() {
         Some(libc::ENOSPC | libc::EDQUOT) => {

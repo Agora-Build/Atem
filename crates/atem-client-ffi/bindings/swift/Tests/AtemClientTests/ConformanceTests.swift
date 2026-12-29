@@ -4572,7 +4572,7 @@ final class ConformanceTests: XCTestCase {
             try eq(chatFileLimits(), ChatFileLimits(fileBytes: u(limits["file_bytes"]), files: UInt32(u(limits["files"])),
                 pieceBytes: UInt32(u(limits["piece_bytes"]))), "limits")
             let files = a(chatFiles["files"]).map(o)
-            try eq(files.count, 36)
+            try eq(files.count, 37)
             for c in files {
                 let f = o(c["file"])
                 let file = ChatFile(fileId: s(f["file_id"]), name: s(f["name"]), size: u(f["size"]), digest: s(f["digest"]),

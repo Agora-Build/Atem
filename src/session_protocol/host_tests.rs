@@ -2636,7 +2636,43 @@ fn whoever_may_prompt_a_session_may_send_it_files() {
     m["data"]["binding"]["target"]["process_gen"] = json!(P2);
     rt.send("c1", &m);
     assert_error(&only(&mut rt, "c1"), "stale_target");
+    // An id of any other form names no file.
+    let mut m = file_drop(&rt, "c1", S1, 1);
+    m["data"]["file_id"] = json!("x");
+    rt.send("c1", &m);
+    assert_error(&only(&mut rt, "c1"), "invalid_request");
     assert_eq!(file_effects(&rt).len(), before);
+}
+
+/// An accepted prompt's files are a message's from then on, also while it
+/// waits its turn.
+#[test]
+fn a_waiting_prompts_files_are_named_already() {
+    let mut rt = setup();
+    let me = principal_of(&mut rt, "c1");
+    let e = hold(&mut rt, "c1", S1);
+    let m = submit(&rt, "c1", S1, e, 1, "prompt");
+    rt.send("c1", &m);
+    rt.host.file_ready(S1, &fid(1), &me);
+    let m = prompt_with(&rt, "c1", e, 2, json!([fid(1)]), false);
+    let named = |rt: &FakeRuntime| {
+        let of = |e: &&Effect| matches!(e, Effect::FilesNamed { .. });
+        rt.effects.iter().filter(of).cloned().collect::<Vec<_>>()
+    };
+    for _ in 0..2 {
+        rt.send("c1", &m);
+        assert_eq!(
+            rt.host.receipt(&rid(2)).unwrap().state,
+            ReceiptState::Accepted
+        );
+        assert_eq!(
+            named(&rt),
+            [Effect::FilesNamed {
+                session_id: S1.into(),
+                file_ids: vec![fid(1)]
+            }]
+        );
+    }
 }
 
 #[test]

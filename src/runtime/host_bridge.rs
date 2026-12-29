@@ -3245,6 +3245,10 @@ impl HostBridge {
                         .handle(&session_id, &principal, request, asked, now, &mut done);
                     self.files_done(done, cx);
                 }
+                Effect::FilesNamed {
+                    session_id,
+                    file_ids,
+                } => self.files.named(&session_id, &file_ids, host_now().wall_ms),
                 Effect::Dispatch {
                     request_id,
                     target,
@@ -3252,17 +3256,6 @@ impl HostBridge {
                     payload,
                 } => {
                     let report = self.dispatch(&request_id, &target.session_id, kind, &payload, cx);
-                    let refused = matches!(
-                        report,
-                        Some(DispatchReport::Refused { .. } | DispatchReport::FailedNoEffect)
-                    );
-                    if !refused {
-                        self.files.named(
-                            &target.session_id,
-                            &named_files(&payload),
-                            host_now().wall_ms,
-                        );
-                    }
                     if let Some(report) = report {
                         let effects = self.host.dispatch_report(&request_id, report);
                         self.exec(effects, cx);
@@ -3783,7 +3776,12 @@ impl HostBridge {
             ReceiptKind::Prompt => {
                 let text = payload.get("text").and_then(Value::as_str).unwrap_or("");
                 // Its files' lines after the sender's text.
-                let Some(files) = self.files.refs(sid, &named_files(payload)) else {
+                let mut gone = FilesPass::default();
+                let files = self.files.refs(sid, &named_files(payload), &mut gone);
+                for (sid, file_id) in gone.gone {
+                    self.host.file_gone(&sid, &file_id);
+                }
+                let Some(files) = files else {
                     return Some(DispatchReport::Refused {
                         detail: FILE_GONE.into(),
                     });

@@ -12111,7 +12111,7 @@ def chat_file_breaks(f):
     name = f["name"]
     rules = {
         "file_id": is_uuid(f["file_id"], 4),
-        "name": 1 <= len(name.encode()) <= MAX_FILE_NAME_BYTES and name not in (".", "..") and "/" not in name and not any(map(hidden_in_a_name, name)),
+        "name": 1 <= len(name.encode()) <= MAX_FILE_NAME_BYTES and name not in (".", "..") and "/" not in name and not any(map(hidden_in_a_name, name)) and unicodedata.is_normalized("NFC", name),
         "size": 0 <= f["size"] <= MAX_FILE_BYTES,
         "digest": re.fullmatch(r"[0-9a-f]{64}", f["digest"]) is not None,
         "media_type": re.fullmatch(r"[\x20-\x7e]{1,127}", f["media_type"]) is not None,
@@ -12121,7 +12121,8 @@ def chat_file_breaks(f):
 
 def chat_file_sent_name(disk):
     """The name a file is sent under, from its name on disk."""
-    name = "".join("_" if c == "/" else c for c in disk if not hidden_in_a_name(c)).strip()
+    name = "".join("_" if c == "/" else c for c in disk if not hidden_in_a_name(c))
+    name = unicodedata.normalize("NFC", name).strip()
     if name in ("", ".", ".."):
         return "file"
     if len(name.encode()) <= MAX_FILE_NAME_BYTES:
@@ -12154,7 +12155,7 @@ def files_message_decodes(d):
     text = lambda *fields: all(isinstance(d.get(f), str) for f in fields)
     if d["op"] == "file_open":
         f = d.get("file")
-        described = isinstance(f, dict) and set(f) == set(CHAT_FILE_FIELDS)
+        described = isinstance(f, dict) and set(f) >= set(CHAT_FILE_FIELDS)
         return files_binding_ok(d.get("binding")) and described and safe_int(f["size"]) and all(isinstance(f[k], str) for k in CHAT_FILE_FIELDS if k != "size")
     if d["op"] == "file_put":
         return files_binding_ok(d.get("binding")) and text("file_id", "data") and safe_int(d.get("offset"))
@@ -12187,7 +12188,7 @@ def check_session_files(file, data, report):
             case.equal(chat_file_sent_name(c["disk"]), c["sent"], c["name"])
             case.equal(chat_file_breaks(dict(data["files"][0]["file"], name=c["sent"])), None, f"{c['name']}: a good name")
         case.check(any(c["disk"] == c["sent"] and not c["disk"].isascii() for c in data["names"]), "a name kept in another script")
-        case.check(any(unicodedata.normalize("NFC", c["disk"]) != c["disk"] == c["sent"] for c in data["names"]), "a decomposed name kept as it is")
+        case.check(any(unicodedata.normalize("NFC", c["disk"]) == c["sent"] != c["disk"] for c in data["names"]), "a decomposed name composed")
     with report.case(file, "messages") as case:
         for c in data["messages"]:
             case.equal(files_message_decodes(c["data"]), c["decodes"], f"{c['name']}: {'decodes' if c['decodes'] else 'refused'}")

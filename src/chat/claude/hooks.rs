@@ -202,9 +202,12 @@ pub fn write_settings(
         );
     }
     let mut settings = serde_json::json!({ "hooks": hooks });
-    if let Some(files) = files {
+    // A rule is a pattern: a path with its signs would allow another folder,
+    // so Claude asks there.
+    let files = files.map(|f| f.display().to_string());
+    if let Some(files) = files.filter(|f| !f.contains(['*', '?', '[', ']', '\\', '(', ')'])) {
         // A rule's `//` starts an absolute path.
-        let rule = format!("Read(/{}/**)", files.display());
+        let rule = format!("Read(/{files}/**)");
         settings["permissions"] = serde_json::json!({ "allow": [rule] });
     }
     let body = serde_json::to_string_pretty(&settings)?;
@@ -431,6 +434,10 @@ mod tests {
             })
         );
         assert!(v["hooks"].is_object());
+        // One that would read as a pattern gets no rule.
+        let path = write_settings(&dir, false, Some(Path::new("/home/m*/files"))).unwrap();
+        let v: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(v.get("permissions").is_none(), "{v}");
     }
 
     #[test]

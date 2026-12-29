@@ -280,10 +280,11 @@ until it is submitted.
 
 The descriptor's `last_message` (feature `session.last_message`, session-v1
 §4) comes from the same retained history, per viewer: the newest message
-with text the attachment's history shows (a message of tool use only and an
-approval card, pending or final, never count; agreed with Astation, #120
-7689564172), a prompt's own framing lines left out, an echoed tag masked without
-`control` and its credentials redacted, as one line of at most 160 Unicode
+with text, or of files alone (then their names), the attachment's history shows
+(a message of tool use only and an approval card, pending or final, never count;
+agreed with Astation, #120 7689564172), a prompt's own framing lines left out,
+an echoed tag masked without `control` and its credentials redacted, as one line
+of at most 160 Unicode
 scalar values cut back to a whole character, bidirectional controls left
 out (`chat/preview.rs`). Markdown is read from the first 4,096 scalars only
 (after the whole text is redacted and masked), in linear time, so a hostile
@@ -488,14 +489,20 @@ bounds: [session-v1 §6](protocol/atem-session-v1.md#files)). The host's side:
   `<profile>/runtime/files/<session>/<file_id>/<name>`, outside the workspace;
   directories 0700, files 0600. Its record stands beside its directory
   (`<file_id>.json`: what `file_open` named, who uploads it, whether it is
-  ready, when a prompt last named it). There is no database: `received` is the
-  file's length, so an upload goes on after a restart. Once the last byte is
-  there, a thread syncs the file and compares its digest; the answer waits for
-  it. Other bytes than the ones named are dropped.
-- **Limits**: 5 GB of files per host, counted as announced, and an upload never
-  leaves less than 5 GB free on the disk. Once a minute the files whose time is
-  over go: 7 days after the prompt that last named them, 24 h after the first
-  `file_open` when none did.
+  ready, when an accepted prompt last named it). There is no database: `received`
+  is the file's length, so an upload goes on after a restart. Once the last byte
+  is there, a thread syncs the file and compares its digest; the answer waits for
+  it. Other bytes than the ones named are dropped. Records aren't synced: one
+  lost with the power costs the upload, and a directory without a record goes at
+  the next start.
+- **A ready file is the agent's too**: it may edit it in place, or put more
+  beside it. The host only looks whether it is there; one that isn't can't be
+  named and is sent anew.
+- **Limits**: 5 GB of files per host, counted as announced (a small file as
+  96 KiB, so their number is bounded), and an upload never leaves less than 5 GB
+  free on the disk. Once a minute the files whose time is over go, with what
+  stands beside them: 7 days after the acceptance of the prompt that last named
+  them, 24 h after the first `file_open` when none did.
 - **The agent** gets the sender's text, an empty line and one line per file:
 
   ```text
@@ -509,12 +516,15 @@ bounds: [session-v1 §6](protocol/atem-session-v1.md#files)). The host's side:
   alone.
 - **Reading them without an approval**: Claude's settings for the session allow
   `Read` in the session's own folder of files, from the launch on (a session
-  started by an older Atem asks). Codex reads outside its workspace without
-  asking in its usual sandbox.
+  started by an older Atem asks, and so does one whose profile's path holds a
+  pattern's sign such as `*` or `(`). The paths the agent gets hold no links, as
+  the rule doesn't. Codex reads outside its workspace without asking in its usual
+  sandbox.
 - **The chat's history** is the agent's own record of the prompt, so Atem takes
   these lines off as it reads it (`src/chat/files.rs`), live, after a reload and
-  after a restart alike: they count only as a block at the message's end in
-  which every line is a file of this folder's form. The message gets `files`; the
+  after a restart alike: the first line, whole, with the lines after it that have
+  the form of a file of such a folder, wherever they stand (Claude folds messages
+  it took while it worked into one record). The message gets `files`; the
   path is never sent. The terminal shows the prompt as the agent got it.
 
 ### A message written during a turn (force send, and input typed meanwhile)

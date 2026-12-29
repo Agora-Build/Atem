@@ -93,7 +93,7 @@ Unknown fields are ignorable everywhere; new fields are always optional.
 ```
 
 A host listing `session.last_message` adds the session's newest message
-with text as your chat history shows it (omitted while there is none):
+with text or files (files alone preview their names) as your chat history shows it (omitted while there is none):
 `"last_message":{"message_id":"…","role":"assistant","at":1760500100000,"preview":"All 42 tests pass."}`.
 `preview` is one line of plain text, at most 160 Unicode scalar values cut
 back to a whole character (add your own ellipsis); a remote prompt reads as

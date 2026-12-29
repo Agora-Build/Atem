@@ -25,7 +25,7 @@ use support::{fixtures_dir, load};
 
 const FILE: &str = "session/files-v1";
 
-const NOTE: &str = "Files in chat (session-v1 §6 Files). limits: file_bytes the bytes of one file, files the files of one prompt, piece_bytes the bytes of one file_put before base64. files: a file as its sender describes it; breaks is the first field, in the order file_id, name, size, digest, media_type, that breaks its rule (a host refuses the file invalid_request, an app doesn't send it), null when none does. file_id: a lowercase UUID v4. name: 1 to 255 bytes of UTF-8, not . or .., without / and without a character of General Category Cc, Cf, Zl or Zp. size: 0 to file_bytes. digest: 64 lowercase hex, the SHA-256 of the whole file. media_type: 1 to 127 bytes of U+0020 to U+007E. names: disk, a file's name on the sender's disk, and sent, the name it is sent under: the characters of Cc, Cf, Zl and Zp left out, each / as _, White_Space trimmed at both ends, file when that leaves nothing, . or .., and at most 255 bytes: a longer one is cut at a character, its extension (from the last ., unless that is the first character or it is over 32 bytes long with its dot) kept. A name isn't normalized. Every character in these vectors is assigned in Unicode 15.0. messages: data is the data of a {type: session} message, decodes whether the strict decoder takes it. What a message needs to decode is its shape: binding without lease_epoch, a file with exactly its five fields, strings and integers from 0 to 2^53-1 where they belong; a file_state's file_id is a UUID v4, an error's file_ids a list of strings. The other rules are the host's: a file that breaks one, a piece that isn't base64 of 1 to piece_bytes bytes, or an offset other than what the host has decodes and is refused invalid_request.";
+const NOTE: &str = "Files in chat (session-v1 §6 Files). limits: file_bytes the bytes of one file, files the files of one prompt, piece_bytes the bytes of one file_put before base64. files: a file as its sender describes it; breaks is the first field, in the order file_id, name, size, digest, media_type, that breaks its rule (a host refuses the file invalid_request, an app doesn't send it), null when none does. file_id: a lowercase UUID v4. name: 1 to 255 bytes of UTF-8 in NFC, not . or .., without / and without a character of General Category Cc, Cf, Zl or Zp. size: 0 to file_bytes. digest: 64 lowercase hex, the SHA-256 of the whole file. media_type: 1 to 127 bytes of U+0020 to U+007E. names: disk, a file's name on the sender's disk, and sent, the name it is sent under: the characters of Cc, Cf, Zl and Zp left out, each / as _, the rest in NFC, White_Space trimmed at both ends, file when that leaves nothing, . or .., and at most 255 bytes: a longer one is cut at a character, its extension (from the last ., unless that is the first character or it is over 32 bytes long with its dot) kept. Every character in these vectors is assigned in Unicode 15.0. messages: data is the data of a {type: session} message, decodes whether the strict decoder takes it. What a message needs to decode is its shape: binding without lease_epoch, a file with its five fields (others are ignored), strings and integers from 0 to 2^53-1 where they belong; a file_state's file_id is a UUID v4, an error's file_ids a list of strings. The other rules are the host's: a file that breaks one, a piece that isn't base64 of 1 to piece_bytes bytes, or an offset other than what the host has decodes and is refused invalid_request.";
 
 const ID: &str = "66666666-6666-4666-8666-000000000001";
 
@@ -99,6 +99,7 @@ fn described_files() -> Vec<Value> {
         name("name_with_a_zero_width_joiner", "👨\u{200d}💻.png"),
         name("name_with_a_line_separator", "report\u{2028}.pdf"),
         name("name_with_a_paragraph_separator", "report\u{2029}.pdf"),
+        name("name_decomposed", "e\u{301}cole.txt"),
         name("name_of_256_bytes", &"é".repeat(128)),
         size("size_one_byte_more", 52_428_801),
         size("size_the_largest_integer", 9_007_199_254_740_991),
@@ -131,7 +132,7 @@ fn disk_names() -> Vec<Value> {
             "narrow_no_break_space",
             "Screenshot 2026-12-29 at 3.04.05\u{202f}PM.png",
         ),
-        same("decomposed", "e\u{301}cole.txt"),
+        case("decomposed", "e\u{301}cole.txt", "\u{e9}cole.txt"),
         same("starts_with_a_dot", ".env"),
         same("three_dots", "..."),
         same("a_backslash", "a\\b.txt"),
@@ -273,7 +274,7 @@ fn messages() -> Vec<Value> {
             "file_open_without_a_digest",
             open(without(report(), "digest")),
         ),
-        no(
+        ok(
             "file_open_with_an_unknown_field",
             open(with(report(), json!({"path": "/tmp/report.pdf"}))),
         ),
@@ -358,7 +359,7 @@ fn limits_and_described_files_are_judged_as_the_vectors_say() {
     let limits =
         json!({"file_bytes": MAX_FILE_BYTES, "files": MAX_FILES, "piece_bytes": PIECE_BYTES});
     assert_eq!(file["limits"], limits);
-    for (name, case) in cases(&file, "files", 36) {
+    for (name, case) in cases(&file, "files", 37) {
         let read: ChatFile = serde_json::from_value(case["file"].clone()).unwrap();
         assert_eq!(read.check().err(), case["breaks"].as_str(), "{name}");
         assert_eq!(serde_json::to_value(&read).unwrap(), case["file"], "{name}");
@@ -392,7 +393,14 @@ fn messages_decode_as_the_vectors_say() {
             continue;
         }
         let envelope = decoded.unwrap_or_else(|e| panic!("{name}: {e:?}"));
-        assert_eq!(wire::to_value(&envelope), message, "{name}: round trip");
+        let mut known = message.clone();
+        if name == "file_open_with_an_unknown_field" {
+            known["data"]["file"]
+                .as_object_mut()
+                .unwrap()
+                .remove("path");
+        }
+        assert_eq!(wire::to_value(&envelope), known, "{name}: round trip");
         let Envelope::Session(m) = envelope else {
             panic!("{name}")
         };
@@ -406,7 +414,10 @@ fn messages_decode_as_the_vectors_say() {
                 assert_eq!(ready, name == "file_state_ready");
             }
             (Incoming::Other, Op::FileOpen { file, .. }) => {
-                assert_eq!(file.check().is_ok(), name == "file_open");
+                assert_eq!(
+                    file.check().is_err(),
+                    name == "file_open_of_a_file_a_host_refuses"
+                );
             }
             (Incoming::Other, Op::FilePut { .. } | Op::FileDrop { .. }) => {}
             other => panic!("{name}: {other:?}"),
