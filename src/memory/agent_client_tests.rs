@@ -303,10 +303,7 @@ async fn a_whole_sync_uses_one_agent_connection() {
         &store,
         Some(&knowledge),
         &ctx,
-        &SyncOptions {
-            harvest: None,
-            directory: false,
-        },
+        &SyncOptions { harvest: None },
     )
     .await
     .unwrap();

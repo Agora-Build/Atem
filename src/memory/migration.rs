@@ -40,41 +40,20 @@ pub(crate) fn migration_lock(cred: &crate::paths::CredPaths) -> Arc<tokio::sync:
     locks.entry(cred.dir.clone()).or_default().clone()
 }
 
-/// What a pass that left rows named them with: a digest of the names
-/// `repo_names.json` records for the account after the pass, and of the
-/// names of the directory of repo names as the pass read them (`None`: it didn't
-/// read). A later pass can name more only once one of them changed (or the
-/// device list did: the runtime's part).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PassInputs {
-    pub names: Hash32,
-    pub directory: Option<Hash32>,
-}
-
 /// What [`migrate_and_report`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Migrated {
     /// No `enabling` state counts: nothing to migrate.
     Nothing,
-    /// Asked to skip a pass that couldn't name more rows than the last one
-    /// (`unchanged`): neither the names this host records nor the
-    /// directory's changed since. Only the directory was read.
+    /// Asked to skip a pass that couldn't name more rows than the last one:
+    /// this host knows the same repos (`unchanged`). The relay wasn't asked.
     Unchanged,
-    /// A pass ran and the agent keeps its report; what it named rows with.
+    /// A pass ran and the agent keeps its report; the digest of the repos
+    /// this host knew when it began (`EncryptionContext::known_digest`).
     Reported {
         report: MigrationReport,
-        inputs: PassInputs,
+        known: Hash32,
     },
-}
-
-/// The digest of `names` (sorted, each once) as [`PassInputs`] keeps it.
-pub fn names_digest<'a>(names: impl IntoIterator<Item = &'a str>) -> Hash32 {
-    let names: std::collections::BTreeSet<&str> = names.into_iter().collect();
-    let joined: Vec<u8> = names
-        .into_iter()
-        .flat_map(|name| atem_client::encoding::enc(&[name.as_bytes()]))
-        .collect();
-    Hash32::of(&joined)
 }
 
 /// This host's migration under the counting `enabling` state of
@@ -82,16 +61,16 @@ pub fn names_digest<'a>(names: impl IntoIterator<Item = &'a str>) -> Hash32 {
 /// under its kid, then read back, but for the rows under a repo this
 /// host can't name, left and counted), one at a time per profile, then the
 /// agent's report of it (`remaining` the rows left), kept in its key book.
-/// With `unchanged` (the last pass left rows and nothing else moved), the
-/// pass runs only if the names it could name rows with changed since
-/// ([`Migrated::Unchanged`] otherwise). A pass under a kid that moved stops
+/// With `unchanged` (the last pass left rows and nothing else moved: the
+/// digest of the repos this host knew then), the pass runs only if this host
+/// knows other repos now ([`Migrated::Unchanged`] otherwise). A pass under a kid that moved stops
 /// (`crypto::KEY_CHANGED`), and the agent refuses a report for a state that
 /// no longer counts (`cred_agent::MIGRATION_STALE`): either is an error.
 pub async fn migrate_and_report(
     astation_id: &str,
     src: &crate::profile::Sources,
     agent: Arc<dyn CredAgentApi>,
-    unchanged: Option<&PassInputs>,
+    unchanged: Option<&Hash32>,
 ) -> Result<Migrated> {
     let lock = migration_lock(&src.paths.cred);
     let _one = lock.lock_owned().await;
@@ -113,7 +92,7 @@ pub async fn migrate_and_report(
     let Some(kid) = kid else {
         return Ok(Migrated::Nothing);
     };
-    let (left, inputs) = match crate::memory::crypto::migrate_account_in(
+    let (left, known) = match crate::memory::crypto::migrate_account_in(
         astation_id,
         src,
         agent.clone(),
@@ -123,12 +102,12 @@ pub async fn migrate_and_report(
     {
         None => return Ok(Migrated::Nothing),
         Some(crate::memory::crypto::Pass::Unchanged) => return Ok(Migrated::Unchanged),
-        Some(crate::memory::crypto::Pass::Done { left, inputs }) => (left, inputs),
+        Some(crate::memory::crypto::Pass::Done { left, known }) => (left, known),
     };
     let report = crate::memory::cred_agent::blocking(move || agent.migration_report(&kid, left))
         .await
         .map_err(|error| anyhow!("the migration report wasn't kept: {error:#}"))?;
-    Ok(Migrated::Reported { report, inputs })
+    Ok(Migrated::Reported { report, known })
 }
 
 #[cfg(test)]

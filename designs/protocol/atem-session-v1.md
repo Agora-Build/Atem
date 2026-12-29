@@ -5487,7 +5487,7 @@ host. **[R-n]** is the label the code and e2e-encryption.md give a detail.
   the pass left). `remaining` is an integer from 0 to 2^53−1: the memory
   rows and skill versions of repos the host can't name, which the
   pass leaves as they are (never rewritten or dropped; a host that used
-  those repos, or the directory of repo names, finishes them; a vault's
+  those repos or has them in a group finishes them; a vault's
   sealed texts don't bind its repo, so a vault migrates whole). The proof binds it;
   a custodian takes it as given, and the Station refuses `on`
   (`migration_incomplete`) while a field under an older kid remains.

@@ -781,13 +781,13 @@ impl HostBridge {
     }
 
     /// `repos` a caller may see: every one to a caller not scoped to
-    /// `groups` (the host's bounds), else only those whose key (a repo
-    /// key) names a group its scope holds (Atem's reading, for
+    /// `groups` (the host's bounds), else only those whose key names a
+    /// group its scope holds (Atem's reading, for
     /// Astation).
     fn repos_in_scope(&self, a: &Sender, repos: Vec<RepoBound>) -> Vec<RepoBound> {
         repos
             .into_iter()
-            .filter(|repo| self.group_scope(a, &repo.repo))
+            .filter(|repo| self.group_scope(a, &repo.key()))
             .collect()
     }
 
@@ -893,7 +893,7 @@ impl HostBridge {
             .repos
             .iter()
             .map(|r| RepoBound {
-                repo: r.repo.clone(),
+                repo: r.label(),
                 refs: r.refs.clone(),
             })
             .collect();
@@ -1103,7 +1103,7 @@ fn drop_oldest_done(reads: &mut Vec<ListRead>, of: impl Fn(&ListRead) -> bool) -
 }
 
 /// Why a `workspaces` result is one a reader would refuse: the first part
-/// that is, by what it is (a workspace by its id, a repo by its key; never
+/// that is, by what it is (a workspace by its id, a repo by its label; never
 /// a path).
 fn workspaces_unsent_reason(
     roots: &[String],

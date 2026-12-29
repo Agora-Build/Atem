@@ -21,11 +21,11 @@ pub mod need;
 use std::sync::{Arc, mpsc};
 
 use atem_client::account_key::KeyMode;
+use atem_client::encoding::Hash32;
 use atem_client::membership::Head;
 
-use crate::memory::migration::{Migrated, PassInputs};
-
 use crate::memory::cred_agent::KeyReport;
+use crate::memory::migration::Migrated;
 use crate::runtime::custody::jobs::AgentSource;
 
 /// How often the runtime reads what counts with nothing changed (a moved
@@ -35,21 +35,21 @@ pub const REFRESH_MS: u64 = 15_000;
 
 /// How long after a migration pass that failed the next one is tried, and
 /// how often, while a report left rows, the runtime looks whether a pass
-/// could name more (`Migrated::Unchanged` when it couldn't: only the
-/// directory of repo names is read).
+/// could name more (`Migrated::Unchanged` when it couldn't: the relay isn't
+/// asked).
 pub const MIGRATION_RETRY_MS: u64 = 10 * 60_000;
 
-/// While a report left rows and nothing a pass names them with changed,
-/// a whole pass runs at most this often anyway: a backstop, since each
+/// While a report left rows and this host knows the same repos, a whole
+/// pass runs at most this often anyway: a backstop, since each
 /// pass reads the whole account.
 pub const MIGRATION_BACKSTOP_MS: u64 = 60 * 60_000;
 
 /// What runs this host's migration under the counting `enabling` state
-/// (blocking, on a thread of its own), skipped when given the inputs of the
-/// last pass that left rows and nothing it could name them with changed
-/// (`unchanged`); or why it failed.
+/// (blocking, on a thread of its own), skipped when this host knows the same
+/// repos as in the last pass that left rows (`unchanged`, their digest); or
+/// why it failed.
 pub trait Migrator: Send + Sync {
-    fn migrate(&self, unchanged: Option<&PassInputs>) -> Result<Migrated, String>;
+    fn migrate(&self, unchanged: Option<&Hash32>) -> Result<Migrated, String>;
 }
 
 /// The runtime's migrator: the profile's relay data through the running
@@ -61,7 +61,7 @@ pub struct RelayMigrator {
 }
 
 impl Migrator for RelayMigrator {
-    fn migrate(&self, unchanged: Option<&PassInputs>) -> Result<Migrated, String> {
+    fn migrate(&self, unchanged: Option<&Hash32>) -> Result<Migrated, String> {
         let agent: Arc<dyn crate::memory::cred_agent::CredAgentApi> = self
             .source
             .agent()
@@ -88,7 +88,7 @@ impl Migrator for RelayMigrator {
 pub struct NoMigrator;
 
 impl Migrator for NoMigrator {
-    fn migrate(&self, _: Option<&PassInputs>) -> Result<Migrated, String> {
+    fn migrate(&self, _: Option<&Hash32>) -> Result<Migrated, String> {
         Ok(Migrated::Nothing)
     }
 }
@@ -96,28 +96,27 @@ impl Migrator for NoMigrator {
 /// Where a running pass's answer comes.
 type PassAnswer = mpsc::Receiver<Result<Migrated, String>>;
 
-/// A pass that is due ([`Migration::due`]): under `kid`, skipped when
-/// nothing changed since `unchanged`, at the committed head, with the kids
+/// A pass that is due ([`Migration::due`]): under `kid`, skipped when this
+/// host still knows the repos of `unchanged`, at the committed head, with the kids
 /// listed there and those the agent holds (what a later pass compares).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Due {
     pub kid: String,
-    pub unchanged: Option<PassInputs>,
+    pub unchanged: Option<Hash32>,
     head: Head,
     listed: Vec<String>,
     held: Vec<String>,
 }
 
 /// The last whole pass that left rows: its kid, the head, listed and held
-/// kids it ran at, when it ended (host wall ms) and what it named rows
-/// with.
+/// kids it ran at, when it ended (host wall ms) and the repos this host knew.
 struct Left {
     kid: String,
     head: Head,
     listed: Vec<String>,
     held: Vec<String>,
     at: u64,
-    inputs: PassInputs,
+    known: Hash32,
 }
 
 /// The migration's state on the runtime.
@@ -179,8 +178,7 @@ impl Migration {
     /// kids or the kids the agent holds moved since the last whole one (a
     /// newly held kid names rows under it), or [`MIGRATION_BACKSTOP_MS`]
     /// after it (or with no record of it, a new runtime's); else one asked
-    /// to skip unless the names it names rows with changed (`unchanged`: the
-    /// names this host records, the directory of repo names'). A report that
+    /// to skip unless this host knows other repos (`unchanged`). A report that
     /// left nothing is never run again for its kid while it is served.
     pub fn due(&self, report: &KeyReport, now: u64) -> Option<Due> {
         let status = &report.status;
@@ -204,7 +202,7 @@ impl Migration {
                     && left.held == status.held
                     && now < left.at.saturating_add(MIGRATION_BACKSTOP_MS) =>
             {
-                Some(left.inputs.clone())
+                Some(left.known)
             }
             _ => None,
         };
@@ -226,7 +224,7 @@ impl Migration {
         }
         #[cfg(test)]
         let carried = crate::test_profile::carry();
-        let unchanged = due.unchanged.clone();
+        let unchanged = due.unchanged;
         std::thread::spawn(move || {
             #[cfg(test)]
             let _scope = carried.enter();
@@ -253,9 +251,9 @@ impl Migration {
         self.running = None;
         let failure = result.as_ref().err().cloned();
         let kept = match result {
-            Ok(Migrated::Reported { report, inputs }) if report.remaining > 0 => {
+            Ok(Migrated::Reported { report, known }) if report.remaining > 0 => {
                 log(&format!(
-                    "the migration under {} is read back but for {}; its report is kept, and a pass runs again once this host or the directory knows more names (at most hourly otherwise)",
+                    "the migration under {} is read back but for {}; its report is kept, and a pass runs again once this host knows more repos (at most hourly otherwise)",
                     report.kid,
                     left_rows(report.remaining),
                 ));
@@ -265,7 +263,7 @@ impl Migration {
                     listed: due.listed,
                     held: due.held,
                     at: now,
-                    inputs,
+                    known,
                 });
                 true
             }
@@ -392,11 +390,11 @@ pub fn runtime_silent(line: String) -> String {
 }
 
 /// The rows a migration left, and why, in words: "N rows under repos this
-/// host has never used; a host that used them, or the directory of repo
-/// names, finishes them".
+/// host doesn't know; a host that used them or has them in a group finishes
+/// them".
 pub fn left_rows(remaining: u64) -> String {
     format!(
-        "{remaining} row{} under repos this host has never used; a host that used them, or the directory of repo names, finishes them",
+        "{remaining} row{} under repos this host doesn't know; a host that used them or has them in a group finishes them",
         if remaining == 1 { "" } else { "s" }
     )
 }

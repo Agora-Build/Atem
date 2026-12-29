@@ -9,8 +9,7 @@ use crate::memory::verification::wipe_file;
 use crate::paths::CredPaths;
 
 /// Deletes this host's device keys, those of earlier pairings too
-/// (`<name>.retired-<stamp>`), its copies of the list of names and of the
-/// directory of repo names, its defaults, its channel key, and what it
+/// (`<name>.retired-<stamp>`), its list of repo names, its defaults, its channel key, and what it
 /// stores of the account's memory and skills, from the agents' files too.
 /// Nothing left to delete is no error: it runs once more each time the
 /// runtime starts.

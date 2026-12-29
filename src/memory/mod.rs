@@ -33,7 +33,6 @@ pub mod account_keys;
 pub mod row_ops;
 pub mod retired_kids;
 pub mod repo_names;
-pub mod repo_directory;
 pub mod unlock;
 pub mod migration;
 pub mod skill_wire;

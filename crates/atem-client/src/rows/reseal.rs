@@ -38,8 +38,7 @@ pub struct SkillRow<'a> {
     pub content_hash: &'a str,
 }
 
-/// A vault, the directory of repo names too, with versions of its entries:
-/// all of its history, or the part one call is to carry.
+/// A vault with versions of its entries: all of its history, or the part one call is to carry.
 #[derive(Debug, Clone, Copy)]
 pub struct VaultRow<'a> {
     pub id: &'a str,
@@ -139,8 +138,8 @@ fn rescoped<'a>(
 /// The fact `row` sealed again under the key `kid` names. `key_of` gives that
 /// key and each older one that no `on` has retired. It never gives a retired
 /// one: a removed device may have forged the row under it, and every host would
-/// trust the row under the new key. `repo_keys` are the names in the directory
-/// of repo names ([`super::directory::read`]).
+/// trust the row under the new key. `repo_keys` are the repos the caller knows,
+/// by key or label.
 pub fn fact<'a>(
     key_of: impl Fn(&str) -> Option<&'a [u8; 32]>,
     kid: &str,

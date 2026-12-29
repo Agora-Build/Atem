@@ -22,8 +22,7 @@ pub struct RepoNames {
     version: u8,
     #[serde(default)]
     accounts: BTreeMap<String, BTreeMap<String, String>>,
-    /// Per account, a repo's label by its key: of a checkout a sync ran in
-    /// here, or the directory's of a repo named here.
+    /// Per account, a repo's label by its key: of the checkouts used here.
     #[serde(default)]
     labels: BTreeMap<String, BTreeMap<String, String>>,
 }
@@ -117,14 +116,6 @@ impl RepoNames {
         hashed.chain(labeled).map(String::as_str).collect()
     }
 
-    /// The label of each of those repos: its key where none is recorded.
-    pub fn labels(&self, account: &str) -> Vec<String> {
-        let labels = self.labels.get(account);
-        let label = |key: &str| labels.and_then(|labels| labels.get(key)).map_or(key, String::as_str).to_string();
-        self.repos(account).into_iter().map(label).collect()
-    }
-
-
     #[cfg(test)]
     pub fn len(&self, account: &str) -> usize {
         self.accounts.get(account).map_or(0, BTreeMap::len)
@@ -142,15 +133,21 @@ pub fn labels_of(path: &Path, account: &str) -> BTreeMap<String, String> {
 /// as a repos document of its groups spells it, whichever spells better.
 pub fn labels_here(cred: &CredPaths, list: &Membership, host_id: &str) -> BTreeMap<String, String> {
     let mut labels = labels_of(&cred.repo_names, list.account_id());
-    let documents = kept_documents(&crate::runtime::state_dir(cred.profile_dir()), list, host_id);
-    let documents = list.host_groups(host_id).into_iter().filter_map(|p| documents.of(p));
-    for label in documents.flat_map(|document| document.labels()) {
+    for label in group_labels(cred, list, host_id) {
         let shown = labels.entry(label.to_ascii_lowercase()).or_insert_with(|| label.clone());
-        if spells_better(label, shown) {
-            shown.clone_from(label);
+        if spells_better(&label, shown) {
+            *shown = label;
         }
     }
     labels
+}
+
+/// The repos of the groups of `list` that host `host_id` is in, as the
+/// groups' repos documents kept here spell them.
+pub fn group_labels(cred: &CredPaths, list: &Membership, host_id: &str) -> Vec<String> {
+    let documents = kept_documents(&crate::runtime::state_dir(cred.profile_dir()), list, host_id);
+    let documents = list.host_groups(host_id).into_iter().filter_map(|group| documents.of(group));
+    documents.flat_map(|document| document.labels()).cloned().collect()
 }
 
 /// Records `hash → name` pairs for `account`: a read-modify-write under an
@@ -282,22 +279,26 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = crate::paths::CredPaths::in_dir(dir.path()).repo_names;
         let record = |label: &str| record_labels(&path, "acct", vec![label.into()]).unwrap();
-        let labels = || RepoNames::load_from(&path).unwrap().labels("acct");
+        let repos = || {
+            let names = RepoNames::load_from(&path).unwrap();
+            names.repos("acct").into_iter().map(str::to_string).collect::<Vec<_>>()
+        };
+        let labels = || labels_of(&path, "acct").into_values().collect::<Vec<_>>();
         let (atem, dialf) = ("github.com/agora/atem", "github.com/agora/dialf");
         remember(&path, "acct", [pair("h1.0123abcd.aa", atem), pair("h1.89abcdef.bb", atem)]).unwrap();
-        assert_eq!(labels(), [atem], "no label yet: the key");
+        assert_eq!((repos(), labels().len()), (vec![atem.to_string()], 0), "no label yet");
         record("github.com/Agora/DialF");
         record("local:Scratch");
-        assert_eq!(labels(), [atem, "github.com/Agora/DialF"]);
+        assert_eq!(repos(), [atem, dialf]);
+        assert_eq!(labels(), ["github.com/Agora/DialF"]);
         record("github.com/Agora/Atem");
         record(atem);
         let names = RepoNames::load_from(&path).unwrap();
-        assert_eq!(names.labels("acct"), ["github.com/Agora/Atem", "github.com/Agora/DialF"]);
-        assert_eq!(names.repos("acct"), BTreeSet::from([atem, dialf]));
+        assert_eq!(labels(), ["github.com/Agora/Atem", "github.com/Agora/DialF"]);
+        assert_eq!(repos(), [atem, dialf]);
         assert_eq!(names.name("acct", "h1.0123abcd.aa"), Some(atem), "a row's repo is its key");
-        assert_eq!(labels_of(&path, "acct")[dialf], "github.com/Agora/DialF");
         forget_account_at(&path, "acct").unwrap();
-        assert!(labels().is_empty());
+        assert!(labels().is_empty() && repos().is_empty());
     }
 
     #[test]

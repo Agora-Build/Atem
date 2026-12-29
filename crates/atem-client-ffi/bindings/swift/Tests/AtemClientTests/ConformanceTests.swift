@@ -4116,7 +4116,7 @@ final class ConformanceTests: XCTestCase {
         // past the key proxy).
         check("host work: workspace results read as the core reads them (host.workspaces)") {
             for (kind, name, count) in [
-                ("workspaces", "workspace_list", 77),
+                ("workspaces", "workspace_list", 78),
                 ("browse", "workspace_browse_subdirectory", 45),
                 ("workspace_deleted", "workspace_delete", 6),
                 ("launch", "recover_launch", 22),
@@ -6937,34 +6937,17 @@ final class ConformanceTests: XCTestCase {
                 try eq(try fieldCode { _ = try seal(files) }, "bad_row", s(r["name"]))
             }
         }
-        check("rows: a vault and the directory of repo names") {
-            for name in ["vault", "directory"] {
-                let c = o(rw[name])
-                let directory = name == "directory"
-                let id = s(c["id"])
-                let listed = o(c["summary"])
-                let summary = s(listed["plain"])
-                try eq(summary == repoDirectorySummary(), directory)
-                try eq(try vaultSummaryOpen(kid: rwKid, accountKey: rwKey, id: id, text: sealedText(listed["sealed"])), summary)
-                try boundAs(try vaultSummarySeal(kid: rwKid, accountKey: rwKey, id: id, summary: summary), listed["sealed"])
-                for entry in a(c["entries"]).map(o) {
-                    let plain = s(entry["plain"])
-                    try eq(try vaultEntryOpen(kid: rwKid, accountKey: rwKey, id: id, text: sealedText(entry["sealed"])), plain)
-                    let fresh = try directory
-                        ? repoDirectoryEntrySeal(kid: rwKid, accountKey: rwKey, id: id, label: plain)
-                        : vaultEntrySeal(kid: rwKid, accountKey: rwKey, id: id, content: plain)
-                    try boundAs(fresh, entry["sealed"])
-                }
-            }
-            let id = s(o(rw["directory"])["id"])
-            let read = o(o(rw["directory"])["read"])
-            let got = try repoDirectoryRead(kid: rwKid, accountKey: rwKey, id: id, entries: a(read["entries"]).map { s($0) })
-            var names: [String: String] = [:]
-            for n in a(read["names"]).map(o) { names[s(n["repo"])] = s(n["name"]) }
-            try eq(got.names, names)
-            try eq(UInt64(got.skipped), u(read["skipped"]))
-            for label in a(rw["labels_refused"]).map({ s($0) }) {
-                try eq(try fieldCode { _ = try repoDirectoryEntrySeal(kid: rwKid, accountKey: rwKey, id: id, label: label) }, "bad_row", label)
+        check("rows: a vault") {
+            let c = o(rw["vault"])
+            let id = s(c["id"])
+            let listed = o(c["summary"])
+            let summary = s(listed["plain"])
+            try eq(try vaultSummaryOpen(kid: rwKid, accountKey: rwKey, id: id, text: sealedText(listed["sealed"])), summary)
+            try boundAs(try vaultSummarySeal(kid: rwKid, accountKey: rwKey, id: id, summary: summary), listed["sealed"])
+            for entry in a(c["entries"]).map(o) {
+                let plain = s(entry["plain"])
+                try eq(try vaultEntryOpen(kid: rwKid, accountKey: rwKey, id: id, text: sealedText(entry["sealed"])), plain)
+                try boundAs(try vaultEntrySeal(kid: rwKid, accountKey: rwKey, id: id, content: plain), entry["sealed"])
             }
             for c in a(rw["texts_refused"]).map(o) {
                 let (kid, record, text) = (s(c["kid"]), s(c["id"]), s(c["text"]))

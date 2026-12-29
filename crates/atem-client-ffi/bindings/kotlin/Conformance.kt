@@ -3495,7 +3495,7 @@ fun main(args: Array<String>) {
     // take a credentials launch past the key proxy).
     check("host work: workspace results read as the core reads them (host.workspaces)") {
         for ((kind, name, count) in listOf(
-            Triple("workspaces", "workspace_list", 77),
+            Triple("workspaces", "workspace_list", 78),
             Triple("browse", "workspace_browse_subdirectory", 45),
             Triple("workspace_deleted", "workspace_delete", 6),
             Triple("launch", "recover_launch", 22),
@@ -5862,28 +5862,15 @@ fun main(args: Array<String>) {
             eq(fieldCode { seal(files) }, "bad_row", r["name"].s())
         }
     }
-    check("rows: a vault and the directory of repo names") {
-        for (name in listOf("vault", "directory")) {
-            val c = rw[name]
-            val directory = name == "directory"
-            val (id, summary) = c["id"].s() to c["summary"]["plain"].s()
-            eq(summary == repoDirectorySummary(), directory)
-            eq(vaultSummaryOpen(rwKid, rwK(), id, c["summary"]["sealed"]["text"].s()), summary)
-            boundAs(vaultSummarySeal(rwKid, rwK(), id, summary), c["summary"]["sealed"])
-            for (entry in c["entries"].arr()) {
-                val plain = entry["plain"].s()
-                eq(vaultEntryOpen(rwKid, rwK(), id, entry["sealed"]["text"].s()), plain)
-                val fresh = if (directory) repoDirectoryEntrySeal(rwKid, rwK(), id, plain) else vaultEntrySeal(rwKid, rwK(), id, plain)
-                boundAs(fresh, entry["sealed"])
-            }
-        }
-        val id = rw["directory"]["id"].s()
-        val read = rw["directory"]["read"]
-        val got = repoDirectoryRead(rwKid, rwK(), id, read["entries"].arr().map { it.s() })
-        eq(got.names, read["names"].arr().associate { it["repo"].s() to it["name"].s() })
-        eq(got.skipped, read["skipped"].l().toUInt())
-        for (label in rw["labels_refused"].arr()) {
-            eq(fieldCode { repoDirectoryEntrySeal(rwKid, rwK(), id, label.s()) }, "bad_row", label.s())
+    check("rows: a vault") {
+        val c = rw["vault"]
+        val (id, summary) = c["id"].s() to c["summary"]["plain"].s()
+        eq(vaultSummaryOpen(rwKid, rwK(), id, c["summary"]["sealed"]["text"].s()), summary)
+        boundAs(vaultSummarySeal(rwKid, rwK(), id, summary), c["summary"]["sealed"])
+        for (entry in c["entries"].arr()) {
+            val plain = entry["plain"].s()
+            eq(vaultEntryOpen(rwKid, rwK(), id, entry["sealed"]["text"].s()), plain)
+            boundAs(vaultEntrySeal(rwKid, rwK(), id, plain), entry["sealed"])
         }
         for (c in rw["texts_refused"].arr()) {
             val (kid, record, text) = listOf(c["kid"].s(), c["id"].s(), c["text"].s())

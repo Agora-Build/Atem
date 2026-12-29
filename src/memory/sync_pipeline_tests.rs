@@ -2021,7 +2021,7 @@ async fn a_migration_seals_full_groups_and_reads_back_page_by_page() {
     let recorder = Recorder::new(device.agent.clone());
     let (base, log) = stub_relay(keeping_relay(relay.clone())).await;
     let client = client_with(&base, &device, recorder.clone());
-    client.migrate_encryption(&[]).await.unwrap();
+    client.migrate_encryption().await.unwrap();
     // The relay's chunks are unchanged: 64 facts, 16 skills per POST.
     let posts = posted_ops(&log);
     assert_eq!(
@@ -2076,7 +2076,7 @@ async fn large_rows_are_rewritten_in_more_posts_each_within_the_budget() {
     rotate(&mut device);
     let (base, log) = stub_relay(keeping_relay(relay.clone())).await;
     let client = client_with(&base, &device, device.agent.clone());
-    client.migrate_encryption(&[]).await.unwrap();
+    client.migrate_encryption().await.unwrap();
     let bodies: Vec<serde_json::Value> = log
         .lock()
         .unwrap()
@@ -2138,7 +2138,7 @@ async fn a_row_too_large_for_the_relay_alone_fails_naming_it() {
     .await;
     let client = client_with(&base, &device, device.agent.clone());
     let error = client
-        .migrate_encryption(&[])
+        .migrate_encryption()
         .await
         .unwrap_err()
         .to_string();
@@ -2196,7 +2196,7 @@ async fn a_route_with_a_smaller_cap_gets_fewer_rows_per_post() {
     }))
     .await;
     let client = client_with(&base, &device, device.agent.clone());
-    client.migrate_encryption(&[]).await.unwrap();
+    client.migrate_encryption().await.unwrap();
     let posts: Vec<serde_json::Value> = log
         .lock()
         .unwrap()
@@ -2267,7 +2267,7 @@ async fn the_read_back_checks_every_page_while_the_next_one_is_fetched() {
         }),
     );
     let client = client_with(&base, &device, recorder.clone());
-    client.migrate_encryption(&[]).await.unwrap();
+    client.migrate_encryption().await.unwrap();
     mark.store(log.lock().unwrap().len(), Ordering::SeqCst);
     client.verify_encryption_migration().await.unwrap();
     assert!(
@@ -2387,7 +2387,7 @@ async fn vaults_are_sealed_while_the_one_before_is_posted_and_all_read_back() {
         ASTATION_ID.into(),
     )
     .with_encryption(device.paths.clone(), recorder.clone());
-    vault.migrate_encryption(&[]).await.unwrap();
+    vault.migrate_encryption().await.unwrap();
     assert!(
         overlapped.load(Ordering::SeqCst),
         "vault 2 was sealed only after vault 1 was posted"
@@ -2599,7 +2599,7 @@ async fn a_vault_over_the_cap_is_resealed_in_calls_that_each_carry_its_summary()
     let fail = Arc::new(Mutex::new(None));
     let (base, log) = stub_relay(rewriting_relay(vaults.clone(), PROXY_CAP, fail)).await;
     let vault = vault_client(&base, &device, recorder.clone());
-    vault.migrate_encryption(&[]).await.unwrap();
+    vault.migrate_encryption().await.unwrap();
 
     let bodies = rewrite_bodies(&log);
     assert!(bodies.len() >= 4, "{} calls", bodies.len());
@@ -2648,7 +2648,7 @@ async fn a_call_refused_midway_fails_the_pass_and_the_next_pass_finishes() {
         let fail = Arc::new(Mutex::new(Some((2, status))));
         let (base, log) = stub_relay(rewriting_relay(vaults.clone(), PROXY_CAP, fail)).await;
         let vault = vault_client(&base, &device, device.agent.clone());
-        let error = vault.migrate_encryption(&[]).await.unwrap_err();
+        let error = vault.migrate_encryption().await.unwrap_err();
         let text = format!("{error:#}");
         assert!(
             text.contains("vault v-1: re-sealing") && text.contains(&status.to_string()),
@@ -2666,7 +2666,7 @@ async fn a_call_refused_midway_fails_the_pass_and_the_next_pass_finishes() {
         );
 
         log.lock().unwrap().clear();
-        vault.migrate_encryption(&[]).await.unwrap();
+        vault.migrate_encryption().await.unwrap();
         let second: Vec<(u64, u64)> = rewrite_bodies(&log).iter().flat_map(rows_of).collect();
         let all: Vec<(u64, u64)> = rows.iter().map(|&(n, v, _)| (n as u64, v as u64)).collect();
         assert_eq!(
@@ -2709,7 +2709,7 @@ async fn an_entry_too_large_for_one_call_goes_alone_and_one_too_large_for_the_re
     let (base, log) = stub_relay(rewriting_relay(vaults.clone(), PROXY_CAP, fail)).await;
     let vault = vault_client(&base, &device, device.agent.clone());
     for pass in 0..2 {
-        let error = vault.migrate_encryption(&[]).await.unwrap_err();
+        let error = vault.migrate_encryption().await.unwrap_err();
         let text = error.to_string();
         assert!(
             text.contains("vault v-1: entry 4 version 1 is too large for the relay to re-seal"),
@@ -2762,7 +2762,7 @@ async fn a_summary_too_large_for_the_relay_is_named() {
     let fail = Arc::new(Mutex::new(None));
     let (base, _log) = stub_relay(rewriting_relay(vaults.clone(), PROXY_CAP, fail)).await;
     let vault = vault_client(&base, &device, device.agent.clone());
-    let error = vault.migrate_encryption(&[]).await.unwrap_err().to_string();
+    let error = vault.migrate_encryption().await.unwrap_err().to_string();
     assert!(
         error.contains("vault v-1: its summary is too large for the relay to re-seal"),
         "{error}"
@@ -2801,7 +2801,7 @@ async fn a_kid_change_between_calls_stops_the_vault_before_its_next_call() {
         ASTATION_ID.into(),
     )
     .with_encryption(paths, agent);
-    let error = vault.migrate_encryption(&[]).await.unwrap_err();
+    let error = vault.migrate_encryption().await.unwrap_err();
     assert!(
         format!("{error:#}").contains(crate::memory::crypto::KEY_CHANGED),
         "{error:#}"
@@ -3248,7 +3248,7 @@ async fn a_migration_rewrites_an_empty_skill_file_as_e1_text() {
     rotate(&mut device);
     let (base, log) = stub_relay(keeping_relay(relay.clone())).await;
     let client = client_with(&base, &device, device.agent.clone());
-    client.migrate_encryption(&[]).await.unwrap();
+    client.migrate_encryption().await.unwrap();
     let rewrite = posted_ops(&log)[0][0].clone();
     assert_eq!(rewrite["op"], "rewrite");
     assert_eq!(rewrite["files_encoding"], "e1-text");
@@ -4138,7 +4138,7 @@ async fn a_migration_names_a_skill_row_that_cannot_open_and_how_to_remove_it() {
     let client = client_with(&base, &device, device.agent.clone());
     let want = "skill bad v2 (global) can't be opened on this device (the sealed field doesn't open), so this can't finish. Remove that version with `atem skill rm bad --purge --version 2 --scope global`, then try again.";
     client
-        .migrate_encryption(&[])
+        .migrate_encryption()
         .await
         .expect("nothing to rewrite: both are under the kid");
     let error = client
@@ -4160,7 +4160,7 @@ async fn a_migration_names_a_skill_row_that_cannot_open_and_how_to_remove_it() {
     run_sync(&s, Some(&client), &ctx, &NO_HARVEST)
         .await
         .unwrap();
-    client.migrate_encryption(&[]).await.unwrap();
+    client.migrate_encryption().await.unwrap();
     client.verify_encryption_migration().await.unwrap();
 }
 
@@ -4407,7 +4407,7 @@ async fn a_multi_entry_call_refused_as_too_large_goes_again_in_smaller_calls() {
     let fail = Arc::new(Mutex::new(Some((2, 413))));
     let (base, log) = stub_relay(rewriting_relay(vaults.clone(), PROXY_CAP, fail)).await;
     let vault = vault_client(&base, &device, device.agent.clone());
-    vault.migrate_encryption(&[]).await.unwrap();
+    vault.migrate_encryption().await.unwrap();
     let bodies = rewrite_bodies(&log);
     let first = rows_of(&bodies[0]).len();
     let refused = rows_of(&bodies[1]);
@@ -4424,22 +4424,6 @@ async fn a_multi_entry_call_refused_as_too_large_goes_again_in_smaller_calls() {
     assert_eq!(under_kid(&vaults, KID), all);
     assert!(first >= 1);
     vault.verify_encryption_migration().await.unwrap();
-}
-
-/// A stored time ahead of the clock (the clock set back since) spares no
-/// directory read: it counts as stale, not as fresh until the clock catches
-/// up.
-#[test]
-fn a_time_ahead_of_the_clock_is_stale() {
-    let store = Store::open_in_memory().unwrap();
-    let now = crate::memory::model::now_secs();
-    store.set_state("t", now - 10).unwrap();
-    assert!(super::within(&store, "t", 3600));
-    store.set_state("t", now - 7200).unwrap();
-    assert!(!super::within(&store, "t", 3600));
-    store.set_state("t", now + 7200).unwrap();
-    assert!(!super::within(&store, "t", 3600));
-    assert!(!super::within(&store, "missing", 3600));
 }
 
 // ─────────────── the device list changes what this host is sent ───────────────

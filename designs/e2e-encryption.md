@@ -2684,15 +2684,16 @@ it.
 #### Rows under repos the host can't name
 
 A `repo` row carries the repo's `h1.` keyed hash, and a host can hash it under
-the new kid only if it can name the repo (`repo_names.json`). A host that never
-used a repo can't, so a pass migrates what it can name and reports the rest:
+the new kid only if it can name the repo (`repo_names.json`). A host that
+doesn't know a repo can't, so a pass migrates what it can name and reports the rest:
 
-- First it learns what it can: every repo key `repo_names.json` records for the
-  account, and every name in the directory of repo names (below), hashed under
-  each kid an unnamed row's hash names that the agent holds and hasn't retired
-  (`EncryptionContext::learn_names`), and recorded. So a host that used a repo
-  under another key names its rows under the older one, and one that never used
-  it names it from the directory.
+- First it learns what it can: every repo it knows
+  ([memory-and-vault-scopes.md](memory-and-vault-scopes.md), "Repo names"),
+  those `repo_names.json` records for the account and those in the repos
+  documents of its groups, hashed under each kid an unnamed row's hash names
+  that the agent holds and hasn't retired (`EncryptionContext::learn_names`),
+  and recorded. So a host that used a repo under another key names its rows
+  under the older one, and one that never used it names it from a group.
 - A memory row, skill version or vault under a repo it still can't name stays
   as it is: never rewritten or dropped, and the pass doesn't fail. A row under a
   listed kid this host doesn't hold isn't left: it fails the pass, as any row
@@ -2707,24 +2708,23 @@ used a repo can't, so a pass migrates what it can name and reports the rest:
   every other row; a row already under the kid whose repo it can't
   name is checked, not counted. The count is the report's `remaining`.
 - `atem status`'s `Memory key:` line and the runtime's log say how many
-  were left and why ("N rows under repos this host has never used; a
-  host that used them, or the directory of repo names, finishes them"),
+  were left and why ("N rows under repos this host doesn't know; a host
+  that used them or has them in a group finishes them"),
   and `key_info.migration.remaining` carries the count.
 - A report with `remaining > 0` is served, but asks no `on` (`need` is
   `null`; `key_info`'s readers refuse `need: "on"` beside one): the
   Station refuses `on` with 409 `migration_incomplete` while a field under
   an older kid remains, so the hint would only make noise. A custodian
   that reads it takes `remaining` as given; another host that can name the
-  rows finishes them.
+  rows finishes them, or a manager's app seals or deletes them ("The migration
+  report"). A row whose repo no device knows can only be deleted, or named by
+  adding the repo to a group.
 - While rows are left the runtime runs a later pass only when it could
   make progress (`runtime::keys::Migration::due`): every 10 minutes
-  (`MIGRATION_RETRY_MS`) the migrator reads the directory of repo names
-  (publishing this host's names first) and runs the pass only if the names
-  it names rows with changed since the last whole pass
-  (`repo_names.json`'s names for the account as that pass named rows
-  with them, so one recorded during it counts, and the directory's:
-  `memory::migration::PassInputs`, digests; `Unchanged` otherwise, nothing
-  rewritten); a whole pass at once when the committed head, the listed
+  (`MIGRATION_RETRY_MS`) the migrator runs the pass only if this host knows
+  other repos than when the last whole pass began
+  (`EncryptionContext::known_digest`; `Unchanged` otherwise, and the relay
+  isn't asked); a whole pass at once when the committed head, the listed
   kids or the kids the agent holds moved (a newly held kid names rows under
   it; a state that moved or a new current kid serves no report, so a pass
   is due as for a first one); and a whole pass an hour after the last one
@@ -2732,65 +2732,6 @@ used a repo can't, so a pass migrates what it can name and reports the rest:
   pass skips what is already under the current kid, as always, and its
   report replaces the earlier one. These later passes run in the host's
   runtime, which never exits when idle while the host is paired.
-
-#### The directory of repo names
-
-The reserved vault whose summary is `atem.repos`
-([memory-and-vault-scopes.md](memory-and-vault-scopes.md), "The directory of
-repo names"), so that names travel between hosts and any one host can finish a
-rotation (`remaining` 0) once every repo's name is recorded
-(`memory::repo_directory`, the one module that knows its storage).
-
-- **The store:** a reserved vault per account in the global scope. Each entry
-  is one repo's label (its key as Git spells it), sealed as the
-  shared core seals a directory entry. Only the names are hidden: the relay
-  sees which vault every host reads, how many entries it holds and how long
-  each is. The Station doesn't stop two hosts from making one at the same
-  moment, and a data-account merge can bring two together: a reader takes the
-  union of every such vault, and a writer appends to the oldest (the first the
-  Station lists; it lists vaults by creation).
-- **Its size:** a reader takes at most 4,096 names (`MAX_NAMES`; the rest
-  are left, with a log line), and a writer adds at most 64 a call
-  (`MAX_ADD`) and never past 4,096: at most 4 MiB of names.
-- **Writing:** a host adds the names it records that the directory lacks or
-  spells worse (of two labels of one repo the lesser by bytes stands), sealed in one `Crypt` batch and posted 8 at a time (`POSTS_IN_FLIGHT`),
-  only while it can seal under the current kid (`enabling` or `on`, its `K`
-  held, the agent unlocked: `EncryptionContext::can_seal`). It does so at every
-  migration pass and every 10-minute check for one
-  (`crypto::migrate_account_in`), and in a
-  sync (`atem sync`, and the sync after a local change) only when its
-  names differ from what its store marks as published
-  (`sync::DirectorySync`: a digest of them per account and current kid,
-  set once the directory holds them all, good for a day). Best effort: a
-  failure is logged and the sync or pass goes on. Nothing is made from a
-  read that listed no vaults (no state counted), so a state that arrives
-  during a sync never makes a second directory. The Station can't dedupe
-  entries (each seal has its own nonce): a duplicate a race leaves does no
-  harm, since a reader dedupes and nothing fails on one.
-- **Reading:** a migration pass, and its 10-minute checks, first load the
-  directory (a read that fails is logged, and the pass names what the host
-  knows); a sync reads it only when its pull met a repo hash it can't
-  name, or when it has names to publish (above). Otherwise a sync makes
-  no directory request. Each name is hashed under the kids the unnamed
-  hashes name and the agent holds, and the mapping recorded in
-  `repo_names.json`; a sync also records there the directory's label of each
-  repo named here. An
-  entry that doesn't open or isn't a label is skipped, with a log line; one
-  the relay served in plain text, or under a kid the list doesn't name, is
-  never read. One under a listed kid whose `K` this host lacks fails the read:
-  skipped, its name would be added again.
-- **Log lines** (a read that fails, a write that fails, damaged entries,
-  names past the cap) go out at most once an hour per kind: through the
-  store in a sync (each CLI command is a process of its own), in memory in
-  the runtime. The summaries' plain-text and kid lines of a vault list
-  keep their own once-a-minute limit, per process.
-- **Migration:** it is a vault, so it migrates with the vault.
-- **Agents** never get its contents ([vault.md](vault.md), "The directory of
-  repo names (reserved)").
-- **What it can't do:** rows under a repo that only a host removed before it
-  published the name used keep `remaining > 0` on every host: no host can name
-  them. The account stays `enabling` until a manager's app seals them, when it
-  can name the repo, or deletes them ("The migration report").
 
 ### Atem's readings and open questions
 
@@ -3183,7 +3124,6 @@ cached certificate checks).
 | One request | at most 100 µs p50 for a batch-1 request; at most 4 µs per 100 B op over the socket | 26 to 34 µs p50 (100 B seal, open or repo hash); 2.6 to 3.3 µs per op (`perf_1b`) | met |
 | Large fields | at most 8 ms per MiB through the socket (seal or open) | 3.9 to 4.0 ms per MiB (`perf_1b`) | met |
 | Sync | encryption adds at most 30 ms per 1,000 facts pushed, pulled and applied (at most 10 ms per 1,000 pulled) on loopback, and at most 5% of the wall time against the real relay | The agent's time (there is no sync without encryption to subtract). Loopback: a push, pull and apply 16 to 17 ms per 1,000 facts (82 to 84 ms at 5,000), a pull 4.6 to 5.7 ms per 1,000 (23 to 25 ms at 5,000) (`perf_2`, `perf_2b`). The client's own work beside it is 1.0 ms per 200-row page pulled (0.8 ms of it the content hashes) and 0.05 ms per 50 facts pushed (`perf_z`): about 10 ms per 1,000 pulled in all if nothing overlapped, and every page but the first is opened while the one before it is applied. Against a relay that answers after a fixed time (`perf_2c`, medians of 15, the agent's share of the wall time): after 20 ms 2.1% and 3.1% (push and pull, 1,000 and 5,000 facts), 2.2% and 2.3% (pull); after 5 ms 3.8%, 4.7%, 2.0% and 2.6%, single runs up to 5.6%. Those runs started at a load of 3 to 17, not under 1.5; 15 quiet ones (1,000 facts, push and pull, 5 ms) gave 3.9% | met by the agent's time, on loopback and against the relay with latency; the real relay is not measured |
-| Directory of repo names (in a sync) | no budget set | `perf_2d` (release, Production agent, in-memory store, a sync pushing 10 facts; medians of 9 runs, 5 at 20 ms): with nothing to publish and no unnamed hash pulled, the store's mark spares the directory: the same 3 HTTP and 2 `Crypt` requests as without it, and the same time. A pull that met an unnamed hash reads it: +2 HTTP and +2 `Crypt` requests, +0.5 ms (11 names) and +2.8 ms (61) on loopback, +47 ms at 20 ms. A host's first publication: +14 HTTP requests for 11 names, +64 for 61 (the list, the vault made, its summary, one post per name, 8 in flight) and +2 `Crypt` requests (one seal batch, the summary), +1.4 / +6.5 ms on loopback, +244 ms for 61 names at 20 ms; once per host and name set (at most 64 a sync). A migration pass adds one directory read (and its first publication) per pass or 10-minute check | measured |
 | Apply and injection | encryption adds 0 ms to apply; the planned injection gate at most 0.1 ms per apply | 0 ms. The gate's check is what counts: the agent's cached `KeyStatus` is 14 µs in process and 41 µs over the socket (42 µs in process within the racy window after a change, the list's files read and hashed and the verified list kept; 1.1 ms with nothing cached), while `verification::counting_mode`, which reads the files and verifies the committed list at each call, takes 1.0 ms (a 3-entry list) | met when the gate asks the agent; `counting_mode` (used today only for vault context) is over it |
 | Vault | write plus read-back adds at most 0.5 ms for entries up to 4 KiB, at most 3 ms at 64 KiB, at most 15 ms per MiB | the agent's time in a write and its read-back (two `Crypt` requests): 0.13 ms at 1 KiB, 0.63 ms at 64 KiB, 8.1 ms at 1 MiB, of 0.5, 1.5 and 14.9 ms in all (`perf_3`) | met |
 | Migration | a migration (every row under an older kid re-sealed into the current one) including the read-back at least 10,000 records/s; at most 1 `Crypt` request per 64-record rewrite batch (the statuses before POSTs of rows prepared by an earlier request are counted apart) | through the production socket (`perf_4`, a rotation): 14,373 records/s for 2,010 records (140 ms) and 18,380 for 6,010 (327 ms). `Crypt` requests for 1,000 / 5,000 facts and 10 skills: rewrite 6 / 14, vault 4, read-back 9 / 29, and 20 / 80 `KeyStatus` checks counted apart (the live checks before POSTs of rows prepared ahead; 39 / 127 agent calls in all). Against a 20 ms relay the socket adds 1.8% / 1.2% to a migration with the agent in process (no budget row) | met |

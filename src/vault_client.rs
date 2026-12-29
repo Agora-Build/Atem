@@ -245,9 +245,8 @@ impl VaultClient {
         Self::with_http(base, client_id, session_id, astation_id, http)
     }
 
-    /// [`VaultClient::new`] over an HTTP client already built (a sync's,
-    /// for the directory of repo names: building one costs tens of
-    /// milliseconds, its root certificates loaded).
+    /// [`VaultClient::new`] over an HTTP client already built (building one
+    /// costs tens of milliseconds, its root certificates loaded).
     pub(crate) fn with_http(
         base: String,
         client_id: String,
@@ -327,49 +326,7 @@ impl VaultClient {
         Ok(created)
     }
 
-    /// The account's encryption state now, as this client's reads and
-    /// writes see it (the directory of repo names opens its entries with it).
-    pub(crate) async fn context(&self) -> Result<EncryptionContext> {
-        self.encryption().await
-    }
-
-    /// The current entries of `vault_id` as the relay keeps them, not
-    /// opened (the directory of repo names skips one that doesn't open).
-    pub(crate) async fn sealed_entries(&self, vault_id: &str) -> Result<Vec<VaultEntry>> {
-        let req = read_vault_request(&self.base, &self.client_id, vault_id, None, false);
-        Ok(self.send(req).await?.json().await?)
-    }
-
-    /// The opened summary of `vault_id` alone (`None`: not listed, or a
-    /// summary that isn't readable here): one list, no other vault's summary
-    /// opened, so another's that doesn't open never stops it.
-    pub(crate) async fn summary_of(&self, vault_id: &str) -> Result<Option<String>> {
-        let req = list_vaults_request(&self.base, &self.client_id);
-        let encryption = self.encryption().await?;
-        let items: Vec<VaultListItem> = self.send(req).await?.json().await?;
-        let Some(item) = items.into_iter().find(|item| item.vault_id == vault_id) else {
-            return Ok(None);
-        };
-        if item.summary.is_empty() || encryption.unreadable_text(&item.summary).is_some() {
-            return Ok(None);
-        }
-        encryption
-            .blocking(move |encryption| {
-                let summary = (item.vault_id.as_str(), VaultField::Summary, item.summary.as_str());
-                Ok(encryption.open_vault(&[summary])?.pop().flatten())
-            })
-            .await
-    }
-
-    /// Posts `text`, an `e1.` field already sealed for `vault_id`'s
-    /// `content` (the directory of repo names seals its names in one batch).
-    pub(crate) async fn write_sealed(&self, vault_id: &str, text: &str) -> Result<WriteResult> {
-        let req = write_vault_request(&self.base, &self.client_id, vault_id, text, None);
-        Ok(self.send(req).await?.json().await?)
-    }
-
-    /// Every vault this host is sent, the directory of repo names
-    /// included.
+    /// Every vault this host is sent.
     pub async fn list(&self) -> Result<Vec<VaultListItem>> {
         let req = list_vaults_request(&self.base, &self.client_id);
         let encryption = self.encryption().await?;
@@ -380,14 +337,15 @@ impl VaultClient {
     }
 
     /// The scope of each of `items`, a repo by its key when this host can
-    /// name it: one it knows, or `repo`, the checkout's.
-    pub async fn scopes(&self, items: &[VaultListItem], repo: Option<String>) -> Result<Vec<Scope>> {
+    /// name it: one it knows, or the checkout's, whose label is `checkout`.
+    pub async fn scopes(&self, items: &[VaultListItem], checkout: Option<String>) -> Result<Vec<Scope>> {
         let rows: Vec<RowScope> = items.iter().map(|item| item.scope.clone()).collect();
         let encryption = self.encryption().await?;
         encryption
             .blocking(move |encryption| {
                 let hashes = rows.iter().map(RowScope::repo).filter(|hash| !hash.is_empty());
-                let names = encryption.learn_names(hashes, repo.as_slice())?;
+                encryption.record_labels(checkout.into_iter().collect())?;
+                let names = encryption.learn_names(hashes)?;
                 let name = |row: &RowScope| names.name(&encryption.data_account, row.repo());
                 Ok(rows
                     .iter()
@@ -496,14 +454,13 @@ impl VaultClient {
 
     /// Every vault's sealed fields, and the hash of a `repo` vault's repo,
     /// moved under the counting `enabling` state's kid (`to_rewrite` says
-    /// which; `known`: the repo keys of the directory of repo names). The
-    /// read-back checks the moved ones and counts the vaults left.
+    /// which). The read-back checks the moved ones and counts the vaults left.
     ///
     /// A vault is rewritten in calls of at most [`REWRITE_CALL_BYTES`]
     /// (`rewrite_calls`), in order, each its own transaction on the relay:
     /// a pass that stops partway leaves the calls before it applied, and
     /// the next pass leaves out what they moved (already under the kid).
-    pub async fn migrate_encryption(&self, known: &[String]) -> Result<()> {
+    pub async fn migrate_encryption(&self) -> Result<()> {
         use crate::memory::crypto::EncryptionMode;
         let encryption = self.encryption().await?;
         if encryption.mode != EncryptionMode::Enabling {
@@ -520,9 +477,8 @@ impl VaultClient {
             let entries = self.history(&item.vault_id).await?;
             snapshot.push((item, entries));
         }
-        let known = known.to_vec();
         let snapshot = encryption
-            .blocking(move |encryption| to_rewrite(encryption, snapshot, &known))
+            .blocking(move |encryption| to_rewrite(encryption, snapshot))
             .await?;
 
         // Each vault is opened and sealed again, all its calls at once,
@@ -738,15 +694,14 @@ fn vault_under_kid(item: &VaultListItem, entries: &[VaultEntry], kid: &str) -> b
 ///
 /// A vault under a repo this host can't name is left out as a memory row is
 /// (`EncryptionContext::{leaves, drops_repo}`), after learning the names it
-/// can (`learn_names`, with `known`).
+/// can (`learn_names`).
 fn to_rewrite(
     encryption: &EncryptionContext,
     snapshot: Vec<(VaultListItem, Vec<VaultEntry>)>,
-    known: &[String],
 ) -> Result<Vec<(VaultListItem, Vec<VaultEntry>)>> {
     use crate::memory::crypto::under_kid;
     let kid = encryption.kid.clone().unwrap_or_default();
-    let names = encryption.learn_names(snapshot.iter().map(|(item, _)| item.scope.repo()), known)?;
+    let names = encryption.learn_names(snapshot.iter().map(|(item, _)| item.scope.repo()))?;
     let rewritten = snapshot.into_iter().filter_map(|(mut item, entries)| {
         let mut entries =
             encryption.without_unreadable(entries, "vault entries", |context, entry: &VaultEntry| {

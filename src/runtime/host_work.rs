@@ -142,6 +142,16 @@ pub struct RepoConfig {
     pub agent_config: bool,
 }
 
+impl RepoConfig {
+    /// Its label: as `url` spells it, when that is a remote of this repo;
+    /// else its key.
+    pub fn label(&self) -> String {
+        atem_client::repo::remote_label(&self.url)
+            .filter(|label| label.to_ascii_lowercase() == self.repo)
+            .unwrap_or_else(|| self.repo.clone())
+    }
+}
+
 /// Whether a branch or tag named `name` is one `patterns` allow
 /// (`[[repos]].refs`): an exact name; `prefix/*`, any name under the
 /// prefix at any depth (not the prefix itself); `*`, every name.

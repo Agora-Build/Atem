@@ -655,8 +655,7 @@ impl Store {
     /// rewrites each one by id. But those the relay gave it (seq > 0) under a
     /// `dropped` hash go too (a kid this host drops: no migration of its own
     /// moves them, and a pull drops them, so they would stay unnamed for
-    /// good and keep `unnamed_repos` asking the directory hourly); a
-    /// host that names the repo migrates them under a fresh seq, and the
+    /// good); a host that names the repo migrates them under a fresh seq, and the
     /// pull brings them back. A local write still queued (seq 0) stays until
     /// it is pushed. Held skill versions move and go the same way.
     pub fn resolve_repos(&self, named: &[(String, String)], stale: &[String], dropped: &[String]) -> Result<()> {
@@ -1303,10 +1302,9 @@ mod tests {
     }
 
     /// A hash under a kid this host drops (`RepoNaming::dropped`): the
-    /// facts the relay gave it go too, so the hash leaves `unnamed_repos`
-    /// (no hourly directory read for it for good); a local write still
-    /// queued stays until it is pushed, and a stale hash that isn't dropped
-    /// keeps its facts.
+    /// facts the relay gave it go too, so the hash leaves `unnamed_repos`; a
+    /// local write still queued stays until it is pushed, and a stale hash
+    /// that isn't dropped keeps its facts.
     #[test]
     fn facts_under_a_dropped_hash_go() {
         const DROPPED: &str = "h1.00112233.efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef";

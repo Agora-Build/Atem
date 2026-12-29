@@ -738,6 +738,22 @@ impl UnlockedDevice {
         );
     }
 
+    /// The device in a group that has `repos`, the group's repos document
+    /// kept as the runtime keeps it.
+    pub(crate) fn group(&self, repos: &[&str]) {
+        use crate::session_protocol::membership::r9log::group_id;
+        let document =
+            atem_client::group_repos::ReposDocument::build(&group_id("Fake-Group"), repos).unwrap();
+        let hash = document.repos_hash();
+        let mut log = manager_log(&self.paths, &self.server.astation);
+        log.set_group_repos("Fake-Group", &[DEVICE_ID], false, Some(hash));
+        let kept = crate::runtime::state_dir(self.paths.profile_dir())
+            .join(crate::runtime::group_documents::DIR)
+            .join(hash.to_hex());
+        crate::memory::crypto::write_private(&kept, document.bytes()).unwrap();
+        commit_list(&self.paths, &log.log, DEVICE_ID);
+    }
+
     /// No Astation verifies this profile any more: it has no encryption
     /// context, so it syncs nothing.
     pub(crate) fn unverify(&mut self) {

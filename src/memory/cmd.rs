@@ -201,7 +201,7 @@ async fn best_effort_sync_report(store: &Store, ctx: &Ctx) -> Vec<ReportLine> {
     if let Err(PairingProblem::NotVerified(why)) = &c {
         eprintln!("note: {why}");
     }
-    match sync::run_sync(store, c.as_ref().ok(), ctx, &SyncOptions { harvest: None, directory: true }).await {
+    match sync::run_sync(store, c.as_ref().ok(), ctx, &SyncOptions { harvest: None }).await {
         Ok(out) => {
             for n in &out.notes {
                 eprintln!("note: {}", n);
@@ -467,7 +467,7 @@ pub async fn handle_sync(no_harvest: bool, allow_tracked: bool) -> Result<()> {
         bail!(why.clone());
     }
     let harvest = (!no_harvest && harvest_enabled()).then(|| here.note_scopes());
-    let opts = SyncOptions { harvest, directory: true };
+    let opts = SyncOptions { harvest };
     let out = match sync::run_sync(&store, c.as_ref().ok(), ctx, &opts).await {
         Ok(out) => out,
         Err(error) => {
