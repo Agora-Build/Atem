@@ -542,32 +542,27 @@ fn a_restart_mid_turn_reconciled_to_done_completes_from_the_history() {
 }
 
 /// The person at the terminal pressed Esc before the agent said a word and
-/// sent the prompt again with a word added: no record ends the task's turn.
-/// The task completes with the turn that follows, and the session takes the
-/// next one (before, it never did).
+/// sent something else: no record ends the task's turn. It is Paused,
+/// `interrupted`, as any turn a person stopped, never completed with the
+/// other prompt's answer, and its agent takes the next task (before, the
+/// agent counted as working for ever).
 #[test]
-fn a_task_whose_turn_never_ends_completes_with_the_next_turn() {
+fn a_turn_with_no_end_recorded_pauses_its_task_and_frees_its_agent() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        let task = tr_task(&mut rig, "TR_AGAIN").await;
-        let log = tr_transcript(root);
-        let line = json!({"type": "user", "uuid": "u-again", "promptId": "turn-again",
-            "timestamp": "2027-01-01T00:00:00.000Z",
-            "message": {"role": "user", "content": "TR_AGAIN please"}});
-        use std::io::Write as _;
-        let mut file = std::fs::OpenOptions::new().append(true).open(log).unwrap();
-        file.write_all(format!("{line}\n").as_bytes()).unwrap();
-        let sid = rig.sid.clone();
-        rig.until(|r| r.sessions[&sid].chat.current_turn_id() == Some("turn-again"))
-            .await;
-        assert_eq!(said(&rig, &task), "working");
-        tr_finish(&rig, tr_text("the answer to both"));
-        tr_said(&mut rig, &task, "completed").await;
-        assert_eq!(
-            tr_reply(&rig, &task).unwrap().reply.text,
-            "the answer to both"
-        );
+        let task = tr_task(&mut rig, "TR_NO_END").await;
+        let line = json!({"type": "user", "uuid": "u-next", "promptId": "turn-next",
+            "message": {"role": "user", "content": "something else"}});
+        let mut log = std::fs::OpenOptions::new()
+            .append(true)
+            .open(tr_transcript(root))
+            .unwrap();
+        std::io::Write::write_all(&mut log, format!("{line}\n").as_bytes()).unwrap();
+        tr_said(&mut rig, &task, "paused (interrupted)").await;
+        tr_finish(&rig, tr_text("the answer to something else"));
         tr_task(&mut rig, "TR_AFTER").await;
+        assert_eq!(said(&rig, &task), "paused (interrupted)");
+        assert!(tr_reply(&rig, &task).is_none());
     });
 }
 

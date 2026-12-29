@@ -368,8 +368,7 @@ pub struct ChatSession {
     current_turn: Option<(String, Option<String>)>,
     /// Remote prompts this runtime pasted that the agent took into the
     /// current turn after its own prompt (Claude takes queued input at a
-    /// tool boundary, Codex steers it), or whose own turn it followed with
-    /// no end (`begin_turn`): they complete with that turn.
+    /// tool boundary, Codex steers it): they complete with that turn.
     riders: Vec<String>,
     last_completed: Option<String>,
     last_outcome: Option<Outcome>,
@@ -1148,7 +1147,7 @@ impl ChatSession {
         if let Some(turn) = &snapshot.current_turn
             && self.current_turn_id() != Some(turn)
         {
-            self.begin_turn(turn.clone(), None);
+            self.begin_turn(turn.clone(), None, &mut out);
         }
         if let Some(turn) = done {
             self.complete(turn, outcome, &mut out);
@@ -1313,7 +1312,7 @@ impl ChatSession {
                 self.delivered.clear();
                 self.delivery_hold = false;
                 self.hold_seen = None;
-                // Nor is there an end to come for a turn left open.
+                // Nor does an end come for a turn left open.
                 if let Some(turn) = self.open_turn() {
                     self.complete(turn, Outcome::Interrupted, &mut out);
                 }
@@ -1443,19 +1442,15 @@ impl ChatSession {
             .cloned()
     }
 
-    /// `turn` is the current turn from now on. The remote prompts of a turn
-    /// that never ended go on in it: Esc before the answer's first word puts
-    /// the prompt back in Claude's input box with no record of an end, and a
-    /// prompt taken together with the next one is answered in that one's
-    /// turn.
-    fn begin_turn(&mut self, turn: String, request: Option<String>) {
-        let open = self.open_turn().is_some();
-        let last = self.current_turn.replace((turn, request));
-        if !open {
-            self.riders.clear();
-        } else if let Some((_, Some(r))) = last {
-            self.riders.push(r);
+    /// `turn` is the current turn from now on. One still open was
+    /// interrupted: Esc before the answer's first word makes Claude drop the
+    /// prompt (it is back in the input box) and record no end.
+    fn begin_turn(&mut self, turn: String, request: Option<String>, out: &mut Vec<Out>) {
+        if let Some(open) = self.open_turn() {
+            self.complete(open, Outcome::Interrupted, out);
         }
+        self.current_turn = Some((turn, request));
+        self.riders.clear();
     }
 
     /// When the transcript entry that began `turn` was recorded (unix ms),
@@ -1682,8 +1677,15 @@ impl ChatSession {
     }
 
     /// A turn ended. One with neither a prompt nor a request (Codex's
-    /// compaction) completes nothing a client asked for: no `Complete`.
+    /// compaction) completes nothing a client asked for: no `Complete`, and
+    /// the current turn that ended before it stays the last one completed.
     fn complete(&mut self, turn_id: String, outcome: Outcome, out: &mut Vec<Out>) {
+        if self.current_turn.is_some()
+            && self.open_turn().is_none()
+            && self.current_turn_id() != Some(&turn_id)
+        {
+            return;
+        }
         self.last_completed = Some(turn_id.clone());
         self.last_outcome = Some(outcome);
         let (prompted, request_id) = match &self.current_turn {
@@ -1820,7 +1822,7 @@ impl ChatSession {
                 if started {
                     self.turn_hook_at = self.entry_read(mark);
                     took |= self.turn_hook_at.is_some();
-                    self.begin_turn(turn_id.clone(), first_request);
+                    self.begin_turn(turn_id.clone(), first_request, &mut out);
                     // A turn of its own: what a turn end held waited for it.
                     self.delivery_hold = false;
                     self.hold_seen = None;

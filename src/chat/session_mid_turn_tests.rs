@@ -1002,7 +1002,7 @@ fn a_force_sends_record_needs_its_time_and_the_worker_knows_its_request() {
     );
 }
 
-// ── A turn another one follows before its end is read ──
+// ── A turn with no end recorded ──
 
 /// A session whose turn `t1`, the remote prompt `r1`'s, runs.
 fn in_a_remote_turn() -> ChatSession {
@@ -1042,11 +1042,10 @@ fn ended(turn: &str, at: i64) -> LogItem {
 
 /// Claude Code 2.1.35x, Esc before the first word of an answer: the prompt
 /// is back in its input box, no record ends its turn, and what is sent next
-/// (here the same prompt with a word added) is a turn of its own. The
-/// remote prompt ends with that turn; before, its receipt stayed
-/// `executing` and nothing more was sent to the session.
+/// is a turn of its own. The remote prompt was interrupted; before, its
+/// receipt stayed `executing` and nothing more was sent to the session.
 #[test]
-fn a_prompt_whose_turn_never_ends_ends_with_the_turn_after_it() {
+fn a_turn_another_one_follows_before_its_end_was_interrupted() {
     let mut s = in_a_remote_turn();
     let outs = pass(
         &mut s,
@@ -1054,47 +1053,51 @@ fn a_prompt_whose_turn_never_ends_ends_with_the_turn_after_it() {
         vec![entry("u2", "t2", "go now", 2_020)],
         2,
     );
-    assert!(completes(&outs).is_empty(), "{outs:?}");
+    assert_eq!(completes(&outs), [remote("t1", Outcome::Interrupted)]);
     assert_eq!(s.status().state, State::Working);
     let outs = pass(&mut s, vec![], vec![ended("t2", 3_000)], 3);
-    let done = |r: Option<&str>| ("t2".to_string(), r.map(str::to_string), Outcome::Done);
-    assert_eq!(completes(&outs), [done(None), done(Some("r1"))]);
+    assert_eq!(completes(&outs), [("t2".into(), None, Outcome::Done)]);
     assert_eq!(s.status().state, State::Ready);
-    // Once.
-    let outs = pass(
-        &mut s,
-        vec![],
-        vec![entry("u3", "t3", "more", 4_000), ended("t3", 5_000)],
-        4,
-    );
-    assert_eq!(completes(&outs), [("t3".into(), None, Outcome::Done)]);
+}
+
+/// `turn` completes `r1`.
+fn remote(turn: &str, outcome: Outcome) -> (String, Option<String>, Outcome) {
+    (turn.into(), Some("r1".into()), outcome)
 }
 
 /// The same, seen only through a reload of the worker's chat.
 #[test]
-fn a_reload_that_shows_the_next_turn_keeps_the_prompt_of_the_last() {
-    let worker = |current: &str, last: Option<&str>| {
-        let mut w = in_a_remote_turn().snapshot(0, 0);
-        w.current_turn = Some(current.into());
-        w.last_completed = last.map(str::to_string);
-        w.last_outcome = last.map(|_| Outcome::Interrupted);
-        w
+fn a_reload_that_shows_another_turn_ends_the_one_open_here() {
+    let caught_up = |last: Option<&str>| {
+        let mut worker = in_a_remote_turn().snapshot(0, 0);
+        worker.current_turn = Some("t2".into());
+        worker.last_completed = last.map(str::to_string);
+        worker.last_outcome = last.map(|_| Outcome::Done);
+        let mut s = in_a_remote_turn();
+        let outs = s.catch_up(&worker);
+        assert_eq!(s.current_turn_id(), Some("t2"));
+        completes(&outs)
     };
-    let r1 = |turn: &str, outcome| (turn.to_string(), Some("r1".to_string()), outcome);
-    // The next turn runs: `r1` ends with it.
+    let interrupted = remote("t1", Outcome::Interrupted);
+    assert_eq!(caught_up(None), [interrupted.clone()]);
+    let next = ("t2".into(), None, Outcome::Done);
+    assert_eq!(caught_up(Some("t2")), [interrupted, next]);
+    // The worker saw its end.
+    assert_eq!(caught_up(Some("t1")), [remote("t1", Outcome::Done)]);
+}
+
+/// Codex's compaction ends a turn no prompt began: the prompt's turn before
+/// it, ended too, doesn't end again when the next one begins.
+#[test]
+fn a_turn_ends_once_whatever_ends_after_it() {
     let mut s = in_a_remote_turn();
-    assert!(completes(&s.catch_up(&worker("t2", None))).is_empty());
-    let outs = pass(&mut s, vec![], vec![ended("t2", 3_000)], 3);
-    assert_eq!(completes(&outs)[1..], [r1("t2", Outcome::Done)]);
-    // It ended already.
-    let mut s = in_a_remote_turn();
-    let outs = s.catch_up(&worker("t2", Some("t2")));
-    assert_eq!(completes(&outs)[1..], [r1("t2", Outcome::Interrupted)]);
-    // The worker saw `r1`'s own turn end before the next began.
-    let mut s = in_a_remote_turn();
-    let outs = s.catch_up(&worker("t2", Some("t1")));
-    assert_eq!(completes(&outs), [r1("t1", Outcome::Interrupted)]);
-    assert_eq!(s.current_turn_id(), Some("t2"));
+    let outs = pass(&mut s, vec![], vec![ended("t1", 2_000)], 2);
+    assert_eq!(completes(&outs), [remote("t1", Outcome::Done)]);
+    let compaction = pass(&mut s, vec![], vec![ended("c1", 3_000)], 3);
+    assert!(completes(&compaction).is_empty());
+    assert_eq!(s.last_completed_turn(), Some("t1"));
+    let outs = pass(&mut s, vec![], vec![entry("u2", "t2", "more", 4_000)], 4);
+    assert!(completes(&outs).is_empty(), "{outs:?}");
 }
 
 /// `/clear` after such an Esc: no turn follows in that conversation.
@@ -1108,9 +1111,6 @@ fn another_conversation_ends_a_turn_left_open() {
         same_log: false,
     };
     let outs = pass(&mut s, vec![clear], vec![], 2);
-    assert_eq!(
-        completes(&outs),
-        [("t1".into(), Some("r1".into()), Outcome::Interrupted)]
-    );
+    assert_eq!(completes(&outs), [remote("t1", Outcome::Interrupted)]);
     assert_eq!(s.status().state, State::Ready);
 }
