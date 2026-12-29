@@ -180,7 +180,13 @@ os.makedirs(ctl, exist_ok=True)
 with open(os.path.join(ctl, "argv"), "w") as f:
     json.dump(args, f)
 log_in = open(os.path.join(ctl, "input"), "ab", buffering=0)
-events = open(os.path.join(ctl, "events"), "a", buffering=1)
+class Events:
+    """One write(2) per line: a signal handler writes here too, and a Python
+    file refuses a write inside another."""
+    fd = os.open(os.path.join(ctl, "events"), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o666)
+    def write(self, line):
+        os.write(self.fd, line.encode("utf-8", "replace"))
+events = Events()
 parent = os.getppid()
 asks = {}  # n -> {"proc", "request", "done"}
 def end_hooks():
