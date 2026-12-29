@@ -274,8 +274,8 @@ pub fn is_repo_key(repo: &str) -> bool {
     repo.len() <= MAX_ROOT_PATH_BYTES && crate::repo::is_repo_key(repo)
 }
 
-/// A repo key as the host reports it (a remote's, or `local:<folder
-/// name>`, case kept): 1 to [`MAX_ROOT_PATH_BYTES`] bytes, no control
+/// A repo's name as the host reports it (a remote's label, or
+/// `local:<folder name>`), and as a filter names one: 1 to [`MAX_ROOT_PATH_BYTES`] bytes, no control
 /// character.
 pub fn is_workspace_repo(repo: &str) -> bool {
     (1..=MAX_ROOT_PATH_BYTES).contains(&repo.len()) && !repo.chars().any(char::is_control)
@@ -355,6 +355,9 @@ pub struct WorkspaceInfo {
     /// Relative to `root`, never `""`: a root is never a workspace.
     pub path: String,
     pub kind: WorkspaceKind,
+    /// Its repo's name: its remote's label, as Git spells it
+    /// (`github.com/Agora-Build/Atem`), else `local:<folder name>`. What is
+    /// compared is its key ([`crate::repo::key_of_repo_name`]).
     pub repo: String,
     pub state: WorkspaceState,
     /// The ref a created Git workspace started from.
@@ -485,7 +488,8 @@ pub struct BrowseEntry {
     pub name: String,
     /// A Git checkout.
     pub git: bool,
-    /// Its repo key, exactly when it is a Git checkout.
+    /// Its repo's name, as [`WorkspaceInfo::repo`], exactly when it is a Git
+    /// checkout.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -516,7 +520,7 @@ pub fn browse_name_ok(name: &str) -> bool {
 }
 
 impl BrowseEntry {
-    /// Its name ([`browse_name_ok`]), a repo key exactly when it is a
+    /// Its name ([`browse_name_ok`]), a repo's name exactly when it is a
     /// Git checkout, and a workspace id of its form.
     pub fn valid(&self) -> bool {
         browse_name_ok(&self.name)

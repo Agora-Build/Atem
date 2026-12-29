@@ -953,15 +953,15 @@ fn repo_keys_are_the_origin_or_the_folder() {
             "https://github.com/Example/Repo.git",
         ],
     );
-    assert_eq!(
-        repo_key(&repo),
-        KeyRead::Read("github.com/example/repo".into())
-    );
+    // Named as Git spells it, compared by its key.
+    let read = repo_key(&repo);
+    assert_eq!(read, KeyRead::Read("github.com/Example/Repo".into()));
+    assert_eq!(read.key().as_deref(), Some("github.com/example/repo"));
     // Inside a repository: the repository's.
     let sub = at("repo/sub");
     assert_eq!(
         repo_key(&sub),
-        KeyRead::Read("github.com/example/repo".into())
+        KeyRead::Read("github.com/Example/Repo".into())
     );
     // No origin: the repository root's folder.
     let local = at("Local");
@@ -970,11 +970,11 @@ fn repo_keys_are_the_origin_or_the_folder() {
     assert_eq!(repo_key(&inner), KeyRead::Read("local:Local".into()));
     assert_eq!(
         repo_key(&repo).key(),
-        Some(crate::memory::repo::repo_key_for(repo.dir()).as_str())
+        Some(crate::memory::repo::repo_key_for(repo.dir()))
     );
     assert_eq!(
         repo_key(&inner).key(),
-        Some(crate::memory::repo::repo_key_for(inner.dir()).as_str())
+        Some(crate::memory::repo::repo_key_for(inner.dir()))
     );
     // A `.git` that Git can't read: no key, never the folder's.
     let broken = at("Broken");
@@ -1268,7 +1268,7 @@ fn browse_marks_git_checkouts_known_workspaces_and_live_ones() {
             BrowseEntry {
                 name: "repo".to_string(),
                 git: true,
-                repo: Some("github.com/example/repo".to_string()),
+                repo: Some("github.com/Example/Repo".to_string()),
                 workspace_id: Some("ws-aaaaaaaaaaaa".to_string()),
                 in_use: false,
             },

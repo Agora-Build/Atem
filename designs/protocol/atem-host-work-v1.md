@@ -435,7 +435,7 @@ the caller may use:
 {"kind":"workspaces","roots":["~/Dev"],
  "repos":[{"repo":"github.com/agora-build/atem","refs":["main","release/*"]}],
  "workspaces":[{"id":"ws-abcdefgh2345","root":"~/Dev","path":"atem","kind":"existing",
-   "repo":"github.com/agora-build/atem","state":"ready","sessions":["ses-abcdefghijkl"],
+   "repo":"github.com/Agora-Build/Atem","state":"ready","sessions":["ses-abcdefghijkl"],
    "last_used":1793620800000,"dirty":false,"unpushed":false}],
  "more":false}
 ```
@@ -448,8 +448,9 @@ the caller may use:
 - **`workspaces`:** those Atem has used or made. Each record is checked on
   disk first: one whose directory is gone is retired and left out, one
   that can't be checked now is left out and kept. Its `repo` and Git
-  state are read from its directory; one whose repo can't be read is
-  left out and kept ("Details" below). `sessions`: the live sessions there the
+  state are read from its directory: `repo` is the repo's label, as Git spells
+  its `origin` ([../groups.md](../groups.md) §3), else `local:<folder>`; one
+  whose repo can't be read is left out and kept ("Details" below). `sessions`: the live sessions there the
   caller may see (`list`'s rule; a scoped caller's scope), sorted. `last_used`:
   when a session last started or ended there. `dirty`: tracked changes, or
   untracked files that aren't ignored; `unpushed`: a commit its checkout reaches
@@ -457,8 +458,8 @@ the caller may use:
   directory or above it up to its root); inside Git, when Git can't tell (a
   worktree whose gitdir is gone, a damaged repository, a timeout), both `true`,
   with the `reason` "its Git state couldn't be read", never clean.
-- **Filters:** `root` matches a workspace's `root` and `repo` its
-  `repo`, each exactly, both together when both are named.
+- **Filters:** `root` matches a workspace's `root` exactly and `repo` its
+  `repo` by key ("Details" below), both together when both are named.
 - **Scope:** a caller scoped to `groups` sees only the workspaces that
   belong to a group its scope lists. The scope is
   applied before the `repo` filter, so a filter never tells such a
@@ -472,7 +473,7 @@ root itself, checked as a launch's `{root, path}` is:
 
 ```json
 {"kind":"browse","root":"~/Dev","path":"",
- "entries":[{"name":"atem","git":true,"repo":"github.com/agora-build/atem",
+ "entries":[{"name":"atem","git":true,"repo":"github.com/Agora-Build/Atem",
    "workspace_id":"ws-abcdefgh2345","in_use":true},
   {"name":"notes","git":false,"in_use":false}],
  "more":false}
@@ -482,7 +483,7 @@ root itself, checked as a launch's `{root, path}` is:
   this user's, writable by no other user, its name not hidden, no control
   character, UTF-8. Files are left out.
 - `git`: a Git checkout (a `.git` directory or file in it), with its
-  `repo` exactly then. `workspace_id`: the workspace it is, by its
+  `repo`, as `workspace_list` names it, exactly then. `workspace_id`: the workspace it is, by its
   record's directory identity. `in_use`: a live session the caller may see
   runs there.
 - At most 256, the first by name (by bytes), sorted; `more` is `true` only
@@ -552,8 +553,12 @@ removal does to the directory are
 **Details** (each in the shared core and its vectors,
 `fixtures/host-work/requests-v1.json`):
 
-- `workspace_list`'s filters are exact and ANDed; a result answers a
-  request only when every workspace listed matches each filter named.
+- `workspace_list`'s filters are ANDed; a result answers a request only
+  when every workspace listed matches each filter named.
+- A `repo` in a workspace, a browse entry or the filter is a name of 1 to
+  1024 bytes with no control character, and is compared by its key: `A`-`Z`
+  lowercased when that gives a repo key (next), else the name itself, so a
+  `local:<folder>` keeps its case. `[[repos]]` and `create.repo` are keys.
 - Bounds of 64: roots, repos, ref patterns per repo, and sessions per
   workspace (a `runtime.toml` keeps within the first three).
 - A repo key is the shared core's one repo key (designs/groups.md §3:
@@ -589,7 +594,7 @@ removal does to the directory are
   view (a directory under a root whose only `.git` is above it reads as
   no checkout).
 - An answer kept for a client's retries (a list's, a browse's) may carry
-  facts, repo keys included, up to 5 minutes old; a launch reads its
+  facts, repos included, up to 5 minutes old; a launch reads its
   directory fresh and checks it again at the spawn.
 
 **Created workspaces** (the shared core's vectors cover the forms, not these

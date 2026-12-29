@@ -10294,9 +10294,16 @@ def repo_key_ok(v):
 
 
 def workspace_repo_ok(v):
-    """A repo key as the host reports it: 1-1024 bytes, no control
-    character."""
+    """A repo's name as the host reports it (its remote as Git spells it, or
+    `local:<folder>`): 1-1024 bytes, no control character."""
     return isinstance(v, str) and 1 <= len(v.encode()) <= MAX_ROOT_PATH_BYTES and not any(is_cc(c) for c in v)
+
+
+def repo_name_key(v):
+    """The key of a repo's name, what is compared: `A`-`Z` lowercased when
+    that is a repo key; any other name (`local:<folder>`) is its own."""
+    key = "".join(chr(ord(c) + 32) if "A" <= c <= "Z" else c for c in v)
+    return key if repo_key_ok(key) else v
 
 
 def git_ref_ok(r):
@@ -10564,7 +10571,7 @@ def launch_result_ok(r):
 def workspace_answer(request, result):
     """Whether a result (its data) answers a workspace request: its `re` and
     host, then a `workspaces` result to a `workspace_list` (asked for a root
-    or a group, every workspace under that root or of that group), a
+    or a repo, every workspace under that root or of that repo, by its key), a
     `browse` result of the directory asked, a `workspace_deleted` of the
     request and workspace asked, a `launch` of the launch asked."""
     d = request["data"]
@@ -10573,7 +10580,8 @@ def workspace_answer(request, result):
     body, op = result["result"], d["op"]
     if op == "workspace_list" and body["kind"] == "workspaces":
         return all(
-            ("root" not in d or w["root"] == d["root"]) and ("repo" not in d or w["repo"] == d["repo"])
+            ("root" not in d or w["root"] == d["root"])
+            and ("repo" not in d or repo_name_key(w["repo"]) == repo_name_key(d["repo"]))
             for w in body["workspaces"]
         )
     if op == "workspace_browse" and body["kind"] == "browse":

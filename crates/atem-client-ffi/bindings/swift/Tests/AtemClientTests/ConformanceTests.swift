@@ -3971,7 +3971,7 @@ final class ConformanceTests: XCTestCase {
             }
             try eq(hostWorkRequestValid(messageJson: "not json"), false)
             let answers = a(requests["answers"]).map(o)
-            try eq(answers.count, 58)
+            try eq(answers.count, 61)
             for c in answers {
                 try eq(hostWorkResultAnswers(requestJson: js(o(c["request"])), resultJson: js(o(c["result"]))), c["answers"] as! Bool, s(c["name"]))
             }
@@ -4116,8 +4116,8 @@ final class ConformanceTests: XCTestCase {
         // past the key proxy).
         check("host work: workspace results read as the core reads them (host.workspaces)") {
             for (kind, name, count) in [
-                ("workspaces", "workspace_list", 76),
-                ("browse", "workspace_browse_subdirectory", 44),
+                ("workspaces", "workspace_list", 77),
+                ("browse", "workspace_browse_subdirectory", 45),
                 ("workspace_deleted", "workspace_delete", 6),
                 ("launch", "recover_launch", 22),
                 ("launch_report", "launch_report", 79),

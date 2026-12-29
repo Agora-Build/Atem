@@ -49,7 +49,7 @@ impl DirFacts {
     /// in `repos_dir`). Blocking (Git and the disk).
     pub fn read(at: &Resolved, repos_dir: &Path) -> DirFacts {
         DirFacts {
-            repo: repo_key(at).into_key(),
+            repo: repo_key(at).key(),
             clones: clones_of(at, repos_dir),
         }
     }
@@ -888,7 +888,7 @@ impl ResolvedWorkspace {
     /// its session still in none.
     fn same_repo(&self, now: &KeyRead) -> bool {
         match &self.repo {
-            Some(repo) => now.key() == Some(repo.as_str()),
+            Some(repo) => now.key().as_ref() == Some(repo),
             None => true,
         }
     }

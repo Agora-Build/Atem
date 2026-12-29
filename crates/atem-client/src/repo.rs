@@ -48,6 +48,19 @@ pub fn is_repo_label(label: &str) -> bool {
     is_repo_key(&label.to_ascii_lowercase())
 }
 
+/// The key of the repo a host names `name` in its workspace answers
+/// (designs/protocol/atem-host-work-v1.md, "Workspaces"): a label's is the
+/// label with `A`-`Z` lowercased; any other name (`local:<folder>`) is its
+/// own key, its case kept.
+pub fn key_of_repo_name(name: &str) -> String {
+    let key = name.to_ascii_lowercase();
+    if is_repo_key(&key) {
+        key
+    } else {
+        name.to_string()
+    }
+}
+
 /// Of two labels of one repo, whether `label` is the one to show and not
 /// `held`: the lesser by bytes. Capitals sort before lowercase letters, so a
 /// remote's spelling wins over the bare key, and every device picks the same.
@@ -278,6 +291,16 @@ mod tests {
             assert_eq!(repo_key_of_remote(bad), None, "{bad}");
         }
         assert_eq!(local_folder_key("Scratch"), "local:Scratch");
+        for (name, key) in [
+            ("github.com/Agora-Build/Atem", "github.com/agora-build/atem"),
+            ("github.com/agora-build/atem", "github.com/agora-build/atem"),
+            // As the key does, only `A`-`Z`.
+            ("GitHub.com/\u{c9}cole", "github.com/\u{c9}cole"),
+            ("local:Scratch", "local:Scratch"),
+            ("Local:Scratch", "Local:Scratch"),
+        ] {
+            assert_eq!(key_of_repo_name(name), key);
+        }
         assert!(!is_repo_key_hash("h1.0123abcd.ZZ"));
         assert_eq!(kid_of_repo_key_hash("local:x"), None);
     }
