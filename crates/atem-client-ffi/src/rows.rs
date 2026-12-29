@@ -433,8 +433,7 @@ pub fn skill_reseal(
 
 /// Seals the stored vault `row` again, as `fact_reseal`: its summary, and
 /// those of the entry versions given that aren't under `kid`. `body` is the
-/// whole body of `POST /api/vault/<id>/encryption`. The directory of repo
-/// names is a vault as any other.
+/// whole body of `POST /api/vault/<id>/encryption`.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn vault_reseal(
     keys: Vec<AccountKey>,

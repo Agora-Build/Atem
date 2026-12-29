@@ -265,8 +265,9 @@ pub fn ref_pattern_ok(pattern: &str) -> bool {
         }
 }
 
-/// A repo as `[[repos]].repo` and this wire name it: the repo key of its
-/// `origin` (`github.com/agora-build/atem`), by the one rule for a repo key
+/// A repo as `runtime.toml`'s `[[repos]].repo` and `create.repo` name it: the
+/// repo key of its `origin` (`github.com/agora-build/atem`), by the one rule
+/// for a repo key
 /// ([`crate::repo::is_repo_key`]: exactly what
 /// [`crate::repo::repo_key_of_remote`] makes of some remote), of at most
 /// [`MAX_ROOT_PATH_BYTES`] bytes, this wire's own bound.

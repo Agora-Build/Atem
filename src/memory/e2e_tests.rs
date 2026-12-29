@@ -1175,6 +1175,34 @@ async fn a_sync_records_the_checkouts_spelling() {
     assert_eq!(world.store.get_memory("mem-atem").unwrap().unwrap().scope, Scope::Repo(ATEM_REPO.into()));
 }
 
+/// `atem vault list` names a vault's repo by the checkout it runs in, however
+/// Git spells it, and records it; a name that can't be recorded doesn't fail
+/// the list.
+#[tokio::test]
+async fn a_vault_list_names_the_checkouts_repo() {
+    let world = Elsewhere::new().await;
+    let sealed = world.context(&world.other).row_scopes(vec![Scope::Repo(ELSEWHERE.into()), Scope::Global]).unwrap();
+    let items: Vec<_> = sealed
+        .iter()
+        .map(|scope| crate::vault_client::VaultListItem { vault_id: "v-test".into(), scope: scope.clone(), summary: String::new() })
+        .collect();
+    let vault = world.vault(&world.device);
+    let scopes = vault.scopes(&items, None).await.unwrap();
+    assert!(scopes[0].is_unnamed(), "{scopes:?}");
+    assert_eq!(scopes[1], Scope::Global);
+
+    let lock = crate::memory::trust::TrustStore::lock_path(&world.device.paths.repo_names);
+    std::fs::remove_file(&lock).unwrap();
+    std::fs::create_dir(&lock).unwrap();
+    let label = || Some("github.com/Agora/Elsewhere".to_string());
+    assert!(vault.scopes(&items, label()).await.unwrap()[0].is_unnamed(), "not recorded");
+    std::fs::remove_dir(&lock).unwrap();
+    for checkout in [label(), None] {
+        let scopes = vault.scopes(&items, checkout).await.unwrap();
+        assert_eq!(scopes, [Scope::Repo(ELSEWHERE.into()), Scope::Global]);
+    }
+}
+
 /// A vault of a repo this host can't name is left whole, texts and hash, and
 /// counts one, as a row of that repo does; once a name is known (a
 /// group's here) its repo's hash and every text move, and nothing is

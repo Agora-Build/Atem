@@ -444,8 +444,9 @@ the caller may use:
   workspace's default spot), to every caller that may launch: they are the
   host's bounds. **`repos`:** each `[[repos]]` entry's repo with its ref
   patterns, sorted by key, never its URL. The repo is its label, as `url` spells
-  it when that is a remote of the repo, else its key; to a caller scoped to `groups`, only
-  those whose key belongs to a group its scope lists.
+  it when that is a remote of the repo, else its key; `create.repo` takes the
+  key. A caller scoped to `groups` gets only those whose key belongs to a group
+  its scope lists.
 - **`workspaces`:** those Atem has used or made. Each record is checked on
   disk first: one whose directory is gone is retired and left out, one
   that can't be checked now is left out and kept. Its `repo` and Git
@@ -560,7 +561,8 @@ removal does to the directory are
   1024 bytes with no control character, and is compared by its key: `A`-`Z`
   lowercased when that gives a repo key (next), else the name itself, so a
   `local:<folder>` keeps its case. A `repos` entry's `repo` is a label, each key
-  once. `create.repo` is a key.
+  once. `create.repo` is a key: `repo_key_of_remote("https://" + repo)` of a
+  `repos` entry.
 - Bounds of 64: roots, repos, ref patterns per repo, and sessions per
   workspace (a `runtime.toml` keeps within the first three).
 - A repo key is the shared core's one repo key (designs/groups.md §3:

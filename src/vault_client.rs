@@ -344,7 +344,8 @@ impl VaultClient {
         encryption
             .blocking(move |encryption| {
                 let hashes = rows.iter().map(RowScope::repo).filter(|hash| !hash.is_empty());
-                encryption.record_labels(checkout.into_iter().collect())?;
+                // A failure only leaves a repo this host hasn't used unnamed.
+                let _ = encryption.record_labels(checkout.into_iter().collect());
                 let names = encryption.learn_names(hashes)?;
                 let name = |row: &RowScope| names.name(&encryption.data_account, row.repo());
                 Ok(rows

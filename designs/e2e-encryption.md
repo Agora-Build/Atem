@@ -2529,8 +2529,8 @@ reading).
   counted in `remaining`); a host that recorded the name moves it, and the pull
   brings it back under the new hash. A pull, a pass and its read-back judge it
   alike, each with the names it reads. The facts a host stored under such a
-  hash go at its next sync (`Store::resolve_repos`), so it doesn't keep asking
-  the directory for it. The content hash is computed again from the opened
+  hash go at its next sync (`Store::resolve_repos`), so it doesn't keep trying
+  to name it. The content hash is computed again from the opened
   content, so its kid doesn't count.
 
   Every other listed kid that doesn't open stops the pull and fails a

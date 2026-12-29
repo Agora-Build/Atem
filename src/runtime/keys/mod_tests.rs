@@ -153,8 +153,8 @@ fn a_migration_runs_once_due_and_again_only_after_a_failure_waits() {
 
 /// A report that left rows (of repos this host couldn't name) is
 /// served, and a later pass runs only when it could name more: every
-/// [`MIGRATION_RETRY_MS`] one asked to skip unless the names it names rows
-/// with changed (the migrator reads only the directory then), a whole one
+/// [`MIGRATION_RETRY_MS`] one asked to skip unless the repos this host knows
+/// changed (the migrator asks the Station nothing then), a whole one
 /// once the committed head or the listed kids moved, and one an hour after
 /// the last whole one anyway (the backstop). One that left none isn't run
 /// again while served.

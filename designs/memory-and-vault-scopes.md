@@ -179,7 +179,7 @@ A row carries only its repo's keyed hash. A device names the hash by hashing the
 
 A repo is known by its **label**: `<host>/<path>` as Git spells it (`github.com/Agora-Build/Atem`). The label in ASCII lowercase is the repo key. The hashes, the scopes and every comparison use the key; Atem and the apps show the label. Of two labels with one key, the lesser by bytes is shown. Capitals sort before lowercase letters, so Git's spelling wins over the key, and every device shows the same one.
 
-A row of a repo a device doesn't know stays as it is, without a name. A host names it once it works in a checkout of that repo, and an app once a group has the repo or a connected host has a checkout of it.
+A row of a repo a device doesn't know stays as it is, without a name. A host names it after an `atem sync` in a checkout of that repo, or once a group it is in has the repo; an app once a group has the repo or a connected host has a checkout of it.
 
 ## The fresh start
 

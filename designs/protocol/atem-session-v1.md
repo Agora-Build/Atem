@@ -5485,10 +5485,9 @@ host. **[R-n]** is the label the code and e2e-encryption.md give a detail.
   input, whose last two fields are `MIGRATION_STORES` = 7, the stores
   covered as bits, memory 1, skills 2, vault 4, and `remaining`, the rows
   the pass left). `remaining` is an integer from 0 to 2^53−1: the memory
-  rows and skill versions of repos the host can't name, which the
+  rows, skill versions and vaults of repos the host can't name, which the
   pass leaves as they are (never rewritten or dropped; a host that used
-  those repos or has them in a group finishes them; a vault's
-  sealed texts don't bind its repo, so a vault migrates whole). The proof binds it;
+  those repos or has them in a group finishes them). The proof binds it;
   a custodian takes it as given, and the Station refuses `on`
   (`migration_incomplete`) while a field under an older kid remains.
   Exactly these fields, and consistent (the host's builder and the client's
