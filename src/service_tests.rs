@@ -382,7 +382,7 @@ fn a_failed_install_over_a_working_service_keeps_its_file() {
         service.exe = dir.path().join("bin/atem-new");
         assert_ne!(service.definition().unwrap(), old);
         let refusing = Recorder {
-            failing: vec![" enable ", "bootstrap"],
+            failing: vec![" enable ", "bootstrap", "print"],
             ..Recorder::default()
         }
         .of(&service);
@@ -521,6 +521,57 @@ fn a_reconnect_starts_the_service_as_installed() {
     }
 }
 
+/// Loading the service stops the runtime, so pairing again does it only
+/// when the file changed or launchd doesn't hold the job.
+#[test]
+fn pairing_again_on_macos_leaves_a_loaded_service_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut service = service(Platform::Macos, dir.path());
+    let pair = |service: &Service, runner: &Recorder| {
+        let line = after_pair(Some(&Lookup::Here(service.clone())), runner).unwrap();
+        assert!(line.starts_with("Installed the Atem service"), "{line}");
+        runner.take()
+    };
+    let print = "launchctl print gui/501/build.agora.atem.runtime";
+    let loads = |ran: &[String]| ran.iter().any(|cmd| cmd.contains(" bootstrap "));
+    let runner = Recorder::default();
+    assert!(loads(&pair(&service, &runner)));
+    assert_eq!(pair(&service, &runner), [print]);
+    // The same file, but launchd doesn't hold the job.
+    assert!(loads(&pair(&service, &Recorder::failing("print"))));
+    // Another build.
+    service.exe = dir.path().join("bin/atem-new");
+    assert!(loads(&pair(&service, &runner)));
+    assert_eq!(pair(&service, &runner), [print]);
+    // Another command loaded the new file first, so `bootstrap` fails.
+    service.exe = dir.path().join("bin/atem-newer");
+    let ran = pair(&service, &Recorder::failing("bootstrap"));
+    assert_eq!(ran.last().unwrap(), print);
+    assert_eq!(
+        std::fs::read_to_string(&service.file).unwrap(),
+        service.definition().unwrap()
+    );
+}
+
+/// The wait for launchd to let go of a stopped job.
+#[test]
+fn a_command_runs_again_until_it_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let runs = dir.path().join("runs");
+    // Succeeds twice, then fails.
+    let script = format!(
+        "echo run >> '{0}'; [ $(wc -l < '{0}') -lt 3 ]",
+        runs.display()
+    );
+    let cmd = Cmd::new("sh", &["-c", &script]);
+    let count = || std::fs::read_to_string(&runs).unwrap().lines().count();
+    assert_eq!(System.run(&cmd), Ok(()));
+    assert_eq!(count(), 1);
+    std::fs::remove_file(&runs).unwrap();
+    assert_eq!(run_all(&System, &[cmd.until_fails()]), Ok(()));
+    assert_eq!(count(), 3);
+}
+
 #[test]
 fn every_action_on_macos() {
     let dir = tempfile::tempdir().unwrap();
@@ -538,6 +589,7 @@ fn every_action_on_macos() {
         runner.take(),
         [
             format!("launchctl bootout {target}"),
+            format!("launchctl print {target}"),
             format!("launchctl bootstrap gui/501 {plist}"),
         ]
     );
@@ -552,9 +604,8 @@ fn every_action_on_macos() {
     assert_eq!(runner.take(), [format!("launchctl kickstart -k {target}")]);
     assert_eq!(follow(Some(&lookup), &runner), Ok(false));
     assert!(runner.take().is_empty());
-    // M2: launchd holds no such job (a `bootstrap` right after a `bootout`
-    // failed and left nothing loaded), so `kickstart` fails: `bootstrap`
-    // again, which starts it.
+    // M2: launchd holds no such job, so `kickstart` fails: `bootstrap`,
+    // which starts it.
     let unloaded = Recorder::failing("kickstart");
     for (how, kick) in [
         (Start::Installed, "kickstart"),
@@ -570,7 +621,7 @@ fn every_action_on_macos() {
             ]
         );
     }
-    // Neither works: the error is the bootstrap's.
+    // Neither works: the error names both.
     let refusing = Recorder {
         failing: vec!["kickstart", "bootstrap"],
         ..Recorder::default()
@@ -578,7 +629,7 @@ fn every_action_on_macos() {
     assert_eq!(
         start(Some(&lookup), &refusing, Start::ThisBuild),
         Some(Err(format!(
-            "`launchctl bootstrap gui/501 {plist}`: refused"
+            "`launchctl kickstart {target}`: refused; `launchctl bootstrap gui/501 {plist}`: refused"
         )))
     );
     service.exe = dir.path().join("bin/atem-new");
@@ -591,6 +642,7 @@ fn every_action_on_macos() {
         runner.take(),
         [
             format!("launchctl bootout {target}"),
+            format!("launchctl print {target}"),
             format!("launchctl bootstrap gui/501 {plist}"),
             format!("launchctl kickstart {target}"),
         ]
@@ -611,6 +663,7 @@ fn every_action_on_macos() {
         runner.take(),
         [
             format!("launchctl bootout {target}"),
+            format!("launchctl print {target}"),
             format!("launchctl bootstrap gui/501 {plist}"),
         ]
     );
@@ -623,7 +676,10 @@ fn every_action_on_macos() {
     assert!(
         follow(
             Some(&Lookup::Here(service.clone())),
-            &Recorder::failing("bootstrap")
+            &Recorder {
+                failing: vec!["bootstrap", "print"],
+                ..Recorder::default()
+            }
         )
         .is_err()
     );
