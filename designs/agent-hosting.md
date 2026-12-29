@@ -310,10 +310,13 @@ succeeds (a paired and verified host's `atem pair` installs a missing one),
   again)`. systemd runs no program whose path holds a quote or a backslash:
   no unit is written for one.
 - macOS: the LaunchAgent `build.agora.atem.runtime` (it starts at login),
-  with `AbandonProcessGroup` for the same reason as `KillMode=process`. A
-  start or restart whose `kickstart` fails (launchd holds no such job: a
-  `bootstrap` right after a `bootout` can fail) runs `bootstrap` again,
-  which loads the job and starts it.
+  with `AbandonProcessGroup` for the same reason as `KillMode=process`.
+  `atem pair` leaves a loaded job with an unchanged plist alone. Loading a
+  changed plist is `bootout`, a wait until launchd no longer holds the job
+  (`bootout` returns while the runtime still exits, and a `bootstrap` before
+  that end fails), then `bootstrap`. A start or restart whose `kickstart`
+  fails (launchd holds no such job) runs `bootstrap`, which loads the job and
+  starts it.
 - The service's runtime gets only `HOME` and `PATH`, as they were at the
   install; its output goes to `runtime.log`.
 - While it is installed, a command that finds no runtime starts it through

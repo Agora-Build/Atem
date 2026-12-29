@@ -10,12 +10,16 @@ use std::ffi::OsString;
 use std::io;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use crate::pty_open::{Account, account};
 
 pub const UNIT: &str = "atem-runtime.service";
 pub const LABEL: &str = "build.agora.atem.runtime";
 const LINGER_DIR: &str = "/var/lib/systemd/linger";
+/// How long a [`Cmd::until_fails`] is run again. launchd kills a job that
+/// hasn't exited 20 s after it was told to.
+const GONE_WAIT: Duration = Duration::from_secs(25);
 
 /// One command: a program and its arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,6 +28,8 @@ pub struct Cmd {
     pub args: Vec<String>,
     /// A failure doesn't stop the action.
     pub may_fail: bool,
+    /// Run again while it succeeds, for up to [`GONE_WAIT`].
+    pub until_fails: bool,
     /// Run when this one fails; its result then counts.
     pub or_else: Option<Box<Cmd>>,
 }
@@ -34,6 +40,7 @@ impl Cmd {
             program,
             args: args.iter().map(|arg| arg.to_string()).collect(),
             may_fail: false,
+            until_fails: false,
             or_else: None,
         }
     }
@@ -41,6 +48,11 @@ impl Cmd {
     fn may_fail(mut self) -> Self {
         self.may_fail = true;
         self
+    }
+
+    fn until_fails(mut self) -> Self {
+        self.until_fails = true;
+        self.may_fail()
     }
 
     fn or_else(mut self, other: Cmd) -> Self {
@@ -63,6 +75,19 @@ pub struct System;
 
 impl Runner for System {
     fn run(&self, cmd: &Cmd) -> Result<(), String> {
+        let until = Instant::now() + GONE_WAIT;
+        loop {
+            let result = Self::once(cmd);
+            if !cmd.until_fails || result.is_err() || Instant::now() >= until {
+                return result;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+impl System {
+    fn once(cmd: &Cmd) -> Result<(), String> {
         let output = std::process::Command::new(cmd.program)
             .args(&cmd.args)
             .stdin(std::process::Stdio::null())
@@ -346,8 +371,7 @@ impl Service {
     pub fn install_commands(&self) -> Vec<Cmd> {
         match self.platform {
             Platform::Linux => vec![systemctl(&["daemon-reload"]), systemctl(&["enable", UNIT])],
-            // Not loaded, normally: the bootout then fails.
-            Platform::Macos => vec![self.bootout().may_fail(), self.bootstrap()],
+            Platform::Macos => self.load_again(),
         }
     }
 
@@ -378,7 +402,7 @@ impl Service {
     pub fn reload_commands(&self) -> Vec<Cmd> {
         match self.platform {
             Platform::Linux => vec![systemctl(&["daemon-reload"])],
-            Platform::Macos => vec![self.bootout().may_fail(), self.bootstrap()],
+            Platform::Macos => self.load_again(),
         }
     }
 
@@ -394,19 +418,35 @@ impl Service {
                 commands.push(systemctl(&["restart", UNIT]));
                 commands
             }
-            Platform::Macos if rewritten => vec![
-                self.bootout().may_fail(),
-                self.bootstrap(),
-                self.kickstart(false),
-            ],
+            Platform::Macos if rewritten => {
+                let mut commands = self.load_again();
+                commands.push(self.kickstart(false));
+                commands
+            }
             Platform::Macos => vec![self.kickstart(true)],
         }
     }
 
+    /// Makes launchd read the file, whether or not it holds the job (the
+    /// `bootout` fails when it doesn't). `bootout` returns while the runtime
+    /// it stops still exits, and a `bootstrap` before that end fails and
+    /// leaves nothing loaded: wait until launchd no longer holds the job.
+    fn load_again(&self) -> Vec<Cmd> {
+        vec![
+            self.bootout().may_fail(),
+            self.loaded().until_fails(),
+            self.bootstrap(),
+        ]
+    }
+
+    /// Succeeds while launchd holds the job.
+    fn loaded(&self) -> Cmd {
+        Cmd::new("launchctl", &["print", &self.target()])
+    }
+
     /// `launchctl kickstart` (`kill`: of a job that may still run). It
-    /// fails when launchd holds no such job (a `bootstrap` right after a
-    /// `bootout` can fail and leave nothing loaded): `bootstrap` then loads
-    /// the file again, which starts it (`RunAtLoad`).
+    /// fails when launchd holds no such job: `bootstrap` then loads the
+    /// file, which starts it (`RunAtLoad`).
     fn kickstart(&self, kill: bool) -> Cmd {
         let target = self.target();
         let args: &[&str] = if kill {
@@ -458,6 +498,13 @@ impl Service {
         // new one is in place.
         let old = std::fs::read(&self.file).ok();
         let installed = self.definition().and_then(|content| {
+            // Nothing to do, and loading it again would stop the runtime.
+            if self.platform == Platform::Macos
+                && old.as_deref() == Some(content.as_bytes())
+                && runner.run(&self.loaded()).is_ok()
+            {
+                return Ok(());
+            }
             self.create_log();
             self.write(&content)
                 .map_err(|error| format!("{}: {error}", self.file.display()))?;
