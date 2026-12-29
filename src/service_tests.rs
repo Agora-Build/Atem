@@ -382,7 +382,7 @@ fn a_failed_install_over_a_working_service_keeps_its_file() {
         service.exe = dir.path().join("bin/atem-new");
         assert_ne!(service.definition().unwrap(), old);
         let refusing = Recorder {
-            failing: vec![" enable ", "bootstrap"],
+            failing: vec![" enable ", "bootstrap", "print"],
             ..Recorder::default()
         }
         .of(&service);
@@ -543,6 +543,14 @@ fn pairing_again_on_macos_leaves_a_loaded_service_alone() {
     service.exe = dir.path().join("bin/atem-new");
     assert!(loads(&pair(&service, &runner)));
     assert_eq!(pair(&service, &runner), [print]);
+    // Another command loaded the new file first, so `bootstrap` fails.
+    service.exe = dir.path().join("bin/atem-newer");
+    let ran = pair(&service, &Recorder::failing("bootstrap"));
+    assert_eq!(ran.last().unwrap(), print);
+    assert_eq!(
+        std::fs::read_to_string(&service.file).unwrap(),
+        service.definition().unwrap()
+    );
 }
 
 /// The wait for launchd to let go of a stopped job.
@@ -613,7 +621,7 @@ fn every_action_on_macos() {
             ]
         );
     }
-    // Neither works: the error is the bootstrap's.
+    // Neither works: the error names both.
     let refusing = Recorder {
         failing: vec!["kickstart", "bootstrap"],
         ..Recorder::default()
@@ -621,7 +629,7 @@ fn every_action_on_macos() {
     assert_eq!(
         start(Some(&lookup), &refusing, Start::ThisBuild),
         Some(Err(format!(
-            "`launchctl bootstrap gui/501 {plist}`: refused"
+            "`launchctl kickstart {target}`: refused; `launchctl bootstrap gui/501 {plist}`: refused"
         )))
     );
     service.exe = dir.path().join("bin/atem-new");
@@ -668,7 +676,10 @@ fn every_action_on_macos() {
     assert!(
         follow(
             Some(&Lookup::Here(service.clone())),
-            &Recorder::failing("bootstrap")
+            &Recorder {
+                failing: vec!["bootstrap", "print"],
+                ..Recorder::default()
+            }
         )
         .is_err()
     );

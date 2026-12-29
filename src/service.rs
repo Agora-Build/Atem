@@ -30,7 +30,7 @@ pub struct Cmd {
     pub may_fail: bool,
     /// Run again while it succeeds, for up to [`GONE_WAIT`].
     pub until_fails: bool,
-    /// Run when this one fails; its result then counts.
+    /// Run when this one fails: the action goes on when either succeeds.
     pub or_else: Option<Box<Cmd>>,
 }
 
@@ -108,7 +108,9 @@ impl System {
 fn run_all(runner: &impl Runner, commands: &[Cmd]) -> Result<(), String> {
     for cmd in commands {
         let result = match (runner.run(cmd), &cmd.or_else) {
-            (Err(_), Some(other)) => runner.run(other),
+            (Err(error), Some(other)) => runner
+                .run(other)
+                .map_err(|other| format!("{error}; {other}")),
             (result, _) => result,
         };
         if let Err(error) = result
@@ -431,11 +433,13 @@ impl Service {
     /// `bootout` fails when it doesn't). `bootout` returns while the runtime
     /// it stops still exits, and a `bootstrap` before that end fails and
     /// leaves nothing loaded: wait until launchd no longer holds the job.
+    /// Another atem command that needs the runtime may load the new file
+    /// first: this `bootstrap` then fails, and the job is there.
     fn load_again(&self) -> Vec<Cmd> {
         vec![
             self.bootout().may_fail(),
             self.loaded().until_fails(),
-            self.bootstrap(),
+            self.bootstrap().or_else(self.loaded()),
         ]
     }
 
