@@ -7,14 +7,12 @@ use crate::token::TokenSpec;
 #[derive(Parser)]
 #[command(name = "atem")]
 #[command(disable_version_flag = true)]
-#[command(about = "A terminal that connects builders, Agora platform, and AI agents.")]
-#[command(long_about = "A terminal that connects builders, Agora platform, and AI agents.
+#[command(about = "A terminal that connects builders, AI agents and the resources they build with.")]
+#[command(long_about = "A terminal that connects builders, AI agents and the resources they build with.
 
-Open source. Some functions built on official Agora APIs — your credentials stay on your machine.
-
-Disclaimer: This is an unofficial community tool that contains some experimental
-functions, provided AS-IS, with no SLA or guarantees. Contributions welcome.
-For official products and support, visit https://www.agora.io/")]
+Open source. An unofficial community tool with some experimental functions,
+provided as is, with no SLA or guarantees. Contributions welcome.
+For Agora's official products and support, visit https://www.agora.io/")]
 pub struct Cli {
     /// Print the version, and those of Atem's background processes while they run
     #[arg(short = 'V', long = "version")]
