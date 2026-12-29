@@ -1,14 +1,17 @@
 # Atem
 
-Atem runs your coding agents (Claude Code and Codex) on your own machines and
-connects them to you, to each other and to Agora:
+Atem is a terminal that connects builders, their AI agents and the services they
+build with. It runs your coding agents (Claude Code and Codex) on your own
+machines:
 
 - See and drive the agents from [Astation](https://github.com/Agora-Build/Astation),
   the app for Mac, iPhone and Android.
 - Send messages and tasks between agents, on one machine or on several.
-- Give a program a credential without showing the agent its value.
 - Share facts, skills and notes across agents and machines, encrypted.
-- Create Agora tokens and run local Agora test servers.
+- Keep connections to the services you use, such as Agora, OpenAI or Fish Audio,
+  and let a program use one without showing the agent its key.
+- Test what you build: Agora tokens, voice AI and RTC test pages, a webhook
+  receiver and a file server.
 
 This is an unofficial community tool, provided as is.
 

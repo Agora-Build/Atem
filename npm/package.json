@@ -1,7 +1,7 @@
 {
   "name": "@agora-build/atem",
   "version": "0.4.61",
-  "description": "A terminal that connects people, Agora platform, and AI agents.",
+  "description": "A terminal that connects builders, their AI agents and the services they build with.",
   "bin": {
     "atem": "bin/atem"
   },
@@ -23,6 +23,8 @@
     "terminal",
     "tui",
     "claude",
+    "codex",
+    "ai-agents",
     "development"
   ],
   "author": "Agora Build <build@agora.io>",
