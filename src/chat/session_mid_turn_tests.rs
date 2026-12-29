@@ -1001,3 +1001,116 @@ fn a_force_sends_record_needs_its_time_and_the_worker_knows_its_request() {
         )
     );
 }
+
+// ── A turn another one follows before its end is read ──
+
+/// A session whose turn `t1`, the remote prompt `r1`'s, runs.
+fn in_a_remote_turn() -> ChatSession {
+    let mut s = ChatSession::new("g1".into(), 0);
+    s.on_event(started(), 1, 0);
+    s.submit("r1", "g1", "go", 0, false).unwrap();
+    s.mark_pasted("r1", std::time::Instant::now(), 1_000);
+    let outs = pass(
+        &mut s,
+        vec![hook("go", None, 1_010)],
+        vec![entry("u1", "t1", "go", 1_020)],
+        1,
+    );
+    assert!(
+        outs.iter()
+            .any(|o| matches!(o, Out::Accepted { request_id } if request_id == "r1"))
+    );
+    s
+}
+
+fn entry(id: &str, turn: &str, text: &str, at: i64) -> LogItem {
+    LogItem::UserMessage {
+        id: id.into(),
+        turn_id: turn.into(),
+        text: text.into(),
+        created_at_ms: at,
+    }
+}
+
+fn ended(turn: &str, at: i64) -> LogItem {
+    LogItem::TurnEnded {
+        turn_id: turn.into(),
+        outcome: Outcome::Done,
+        at_ms: at,
+    }
+}
+
+/// Claude Code 2.1.35x, Esc before the first word of an answer: the prompt
+/// is back in its input box, no record ends its turn, and what is sent next
+/// (here the same prompt with a word added) is a turn of its own. The
+/// remote prompt ends with that turn; before, its receipt stayed
+/// `executing` and nothing more was sent to the session.
+#[test]
+fn a_prompt_whose_turn_never_ends_ends_with_the_turn_after_it() {
+    let mut s = in_a_remote_turn();
+    let outs = pass(
+        &mut s,
+        vec![hook("go now", None, 2_010)],
+        vec![entry("u2", "t2", "go now", 2_020)],
+        2,
+    );
+    assert!(completes(&outs).is_empty(), "{outs:?}");
+    assert_eq!(s.status().state, State::Working);
+    let outs = pass(&mut s, vec![], vec![ended("t2", 3_000)], 3);
+    let done = |r: Option<&str>| ("t2".to_string(), r.map(str::to_string), Outcome::Done);
+    assert_eq!(completes(&outs), [done(None), done(Some("r1"))]);
+    assert_eq!(s.status().state, State::Ready);
+    // Once.
+    let outs = pass(
+        &mut s,
+        vec![],
+        vec![entry("u3", "t3", "more", 4_000), ended("t3", 5_000)],
+        4,
+    );
+    assert_eq!(completes(&outs), [("t3".into(), None, Outcome::Done)]);
+}
+
+/// The same, seen only through a reload of the worker's chat.
+#[test]
+fn a_reload_that_shows_the_next_turn_keeps_the_prompt_of_the_last() {
+    let worker = |current: &str, last: Option<&str>| {
+        let mut w = in_a_remote_turn().snapshot(0, 0);
+        w.current_turn = Some(current.into());
+        w.last_completed = last.map(str::to_string);
+        w.last_outcome = last.map(|_| Outcome::Interrupted);
+        w
+    };
+    let r1 = |turn: &str, outcome| (turn.to_string(), Some("r1".to_string()), outcome);
+    // The next turn runs: `r1` ends with it.
+    let mut s = in_a_remote_turn();
+    assert!(completes(&s.catch_up(&worker("t2", None))).is_empty());
+    let outs = pass(&mut s, vec![], vec![ended("t2", 3_000)], 3);
+    assert_eq!(completes(&outs)[1..], [r1("t2", Outcome::Done)]);
+    // It ended already.
+    let mut s = in_a_remote_turn();
+    let outs = s.catch_up(&worker("t2", Some("t2")));
+    assert_eq!(completes(&outs)[1..], [r1("t2", Outcome::Interrupted)]);
+    // The worker saw `r1`'s own turn end before the next began.
+    let mut s = in_a_remote_turn();
+    let outs = s.catch_up(&worker("t2", Some("t1")));
+    assert_eq!(completes(&outs), [r1("t1", Outcome::Interrupted)]);
+    assert_eq!(s.current_turn_id(), Some("t2"));
+}
+
+/// `/clear` after such an Esc: no turn follows in that conversation.
+#[test]
+fn another_conversation_ends_a_turn_left_open() {
+    let mut s = in_a_remote_turn();
+    let clear = AgentEvent::SessionStarted {
+        session_id: "s2".into(),
+        log_path: PathBuf::from("/y"),
+        source: "clear".into(),
+        same_log: false,
+    };
+    let outs = pass(&mut s, vec![clear], vec![], 2);
+    assert_eq!(
+        completes(&outs),
+        [("t1".into(), Some("r1".into()), Outcome::Interrupted)]
+    );
+    assert_eq!(s.status().state, State::Ready);
+}

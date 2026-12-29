@@ -28,6 +28,22 @@ fn tr_tool_only() -> Value {
     json!([{"type": "tool_use", "id": "toolu-tr", "name": "Bash", "input": {"command": "ls"}}])
 }
 
+/// The one transcript the fake agent writes under `root`.
+fn tr_transcript(root: &Path) -> PathBuf {
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                dirs.push(path);
+            } else if path.parent().unwrap().ends_with("transcripts") {
+                return path;
+            }
+        }
+    }
+    panic!("no transcript under {}", root.display());
+}
+
 /// The reply stored for `task`, if any.
 fn tr_reply(rig: &LocalRig, task: &str) -> Option<tr_results::ResultRow> {
     tr_results::load(&rig.bridge.work.store.as_ref().unwrap().db, task).unwrap()
@@ -522,6 +538,36 @@ fn a_restart_mid_turn_reconciled_to_done_completes_from_the_history() {
         assert_eq!(row.reply.text, "finished while the runtime was down");
         assert_eq!(input(&rig).matches("TR_RESTART").count(), 1);
         assert_eq!(attempts(&rig, &task), [(attempt, Some("started".into()))]);
+    });
+}
+
+/// The person at the terminal pressed Esc before the agent said a word and
+/// sent the prompt again with a word added: no record ends the task's turn.
+/// The task completes with the turn that follows, and the session takes the
+/// next one (before, it never did).
+#[test]
+fn a_task_whose_turn_never_ends_completes_with_the_next_turn() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let task = tr_task(&mut rig, "TR_AGAIN").await;
+        let log = tr_transcript(root);
+        let line = json!({"type": "user", "uuid": "u-again", "promptId": "turn-again",
+            "timestamp": "2027-01-01T00:00:00.000Z",
+            "message": {"role": "user", "content": "TR_AGAIN please"}});
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new().append(true).open(log).unwrap();
+        file.write_all(format!("{line}\n").as_bytes()).unwrap();
+        let sid = rig.sid.clone();
+        rig.until(|r| r.sessions[&sid].chat.current_turn_id() == Some("turn-again"))
+            .await;
+        assert_eq!(said(&rig, &task), "working");
+        tr_finish(&rig, tr_text("the answer to both"));
+        tr_said(&mut rig, &task, "completed").await;
+        assert_eq!(
+            tr_reply(&rig, &task).unwrap().reply.text,
+            "the answer to both"
+        );
+        tr_task(&mut rig, "TR_AFTER").await;
     });
 }
 
