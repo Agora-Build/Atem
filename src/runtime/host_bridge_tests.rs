@@ -6568,8 +6568,9 @@ async fn restarted(
 }
 
 /// Task 16a's review (M2): the reconciliation's other branches, end to
-/// end. The adopted chat shows another turn current (one typed at the
-/// terminal after the prompt's), or arrives without chat-v1 (withdrawn):
+/// end. The adopted chat shows another turn current and another ended last
+/// (two typed at the terminal after the prompt's), or arrives without
+/// chat-v1 (withdrawn):
 /// `outcome_unknown`, `outcome could not be established`, and nothing is
 /// rebound; a turn that ended interrupted: `completed`, `interrupted`.
 #[tokio::test]
@@ -6596,22 +6597,24 @@ async fn a_reconciled_turn_shown_as_another_or_without_chat_is_unknown_and_an_in
         &ids,
         Clock::default(),
         |i, session| {
-            let item = match i {
-                // A turn typed at the terminal after the prompt's.
-                0 => LogItem::UserMessage {
-                    id: "user-2".into(),
-                    turn_id: "turn-2".into(),
-                    text: "typed here".into(),
-                    created_at_ms: 20,
-                },
-                2 => LogItem::TurnEnded {
+            let typed = |n: u8| LogItem::UserMessage {
+                id: format!("user-{n}"),
+                turn_id: format!("turn-{n}"),
+                text: "typed here".into(),
+                created_at_ms: 20,
+            };
+            let items = match i {
+                0 => vec![typed(2), typed(3)],
+                2 => vec![LogItem::TurnEnded {
                     turn_id: "turn-1".into(),
                     outcome: Outcome::Interrupted,
                     at_ms: 20,
-                },
-                _ => return,
+                }],
+                _ => Vec::new(),
             };
-            let _unread = session.chat.on_log(item, 20, 0);
+            for item in items {
+                let _unread = session.chat.on_log(item, 20, 0);
+            }
         },
     )
     .await;
@@ -6639,7 +6642,7 @@ async fn a_reconciled_turn_shown_as_another_or_without_chat_is_unknown_and_an_in
     }
     assert_eq!(
         sessions[&ids[another]].chat.current_turn_id(),
-        Some("turn-2")
+        Some("turn-3")
     );
     let r = receipt(interrupted);
     assert_eq!(

@@ -1137,17 +1137,20 @@ impl ChatSession {
             return out;
         }
         self.started |= snapshot.started;
-        if let Some(done) = &snapshot.last_completed
-            && self.last_completed.as_ref() != Some(done)
-        {
-            let outcome = snapshot.last_outcome.unwrap_or(Outcome::Done);
-            self.complete(done.clone(), outcome, &mut out);
+        let mut done = (snapshot.last_completed.clone())
+            .filter(|done| self.last_completed.as_ref() != Some(done));
+        let outcome = snapshot.last_outcome.unwrap_or(Outcome::Done);
+        // This session's turn ended before the worker's current one began.
+        if let Some(turn) = done.take_if(|done| self.current_turn_id() == Some(done)) {
+            self.complete(turn, outcome, &mut out);
         }
-        match &snapshot.current_turn {
-            Some(t) if self.current_turn.as_ref().is_none_or(|(c, _)| c != t) => {
-                self.current_turn = Some((t.clone(), None));
-            }
-            _ => {}
+        if let Some(turn) = &snapshot.current_turn
+            && self.current_turn_id() != Some(turn)
+        {
+            self.begin_turn(turn.clone(), None, &mut out);
+        }
+        if let Some(turn) = done {
+            self.complete(turn, outcome, &mut out);
         }
         self.input_mark = snapshot.input_mark;
         self.wait_held = snapshot.wait_held;
@@ -1309,6 +1312,10 @@ impl ChatSession {
                 self.delivered.clear();
                 self.delivery_hold = false;
                 self.hold_seen = None;
+                // Nor does an end come for a turn left open.
+                if let Some(turn) = self.open_turn() {
+                    self.complete(turn, Outcome::Interrupted, &mut out);
+                }
                 self.set_status(State::Ready, None, now_ms, &mut out);
             }
             AgentEvent::PromptSubmitted {
@@ -1433,6 +1440,17 @@ impl ChatSession {
             .map(|(t, _)| t)
             .filter(|t| self.last_completed.as_ref() != Some(*t))
             .cloned()
+    }
+
+    /// `turn` is the current turn from now on. One still open was
+    /// interrupted: Esc before the answer's first word makes Claude drop the
+    /// prompt (it is back in the input box) and record no end.
+    fn begin_turn(&mut self, turn: String, request: Option<String>, out: &mut Vec<Out>) {
+        if let Some(open) = self.open_turn() {
+            self.complete(open, Outcome::Interrupted, out);
+        }
+        self.current_turn = Some((turn, request));
+        self.riders.clear();
     }
 
     /// When the transcript entry that began `turn` was recorded (unix ms),
@@ -1659,8 +1677,15 @@ impl ChatSession {
     }
 
     /// A turn ended. One with neither a prompt nor a request (Codex's
-    /// compaction) completes nothing a client asked for: no `Complete`.
+    /// compaction) completes nothing a client asked for: no `Complete`, and
+    /// the current turn that ended before it stays the last one completed.
     fn complete(&mut self, turn_id: String, outcome: Outcome, out: &mut Vec<Out>) {
+        if self.current_turn.is_some()
+            && self.open_turn().is_none()
+            && self.current_turn_id() != Some(&turn_id)
+        {
+            return;
+        }
         self.last_completed = Some(turn_id.clone());
         self.last_outcome = Some(outcome);
         let (prompted, request_id) = match &self.current_turn {
@@ -1797,8 +1822,7 @@ impl ChatSession {
                 if started {
                     self.turn_hook_at = self.entry_read(mark);
                     took |= self.turn_hook_at.is_some();
-                    self.current_turn = Some((turn_id.clone(), first_request));
-                    self.riders.clear();
+                    self.begin_turn(turn_id.clone(), first_request, &mut out);
                     // A turn of its own: what a turn end held waited for it.
                     self.delivery_hold = false;
                     self.hold_seen = None;

@@ -522,6 +522,12 @@ so it neither starts nor ends a turn by mistake:
   over, so the remote prompt that began a steered Codex turn never
   completed (its receipt stayed `executing`); a terminal user typing during
   a Codex turn hit the same.
+- A turn can be over with no end recorded: Esc before Claude's first word
+  drops the prompt (it is back in the input box) and writes nothing. So a
+  turn that begins while the last one is open ends that one as interrupted
+  (`begin_turn`), also when a reload shows the worker in another turn
+  (`catch_up`), and so does another conversation (`/clear`, a start on
+  another log).
 - A force send is a **delivered mark** (`DeliveredMark`: its request, its
   text's digest, when it was written), never a waiting prompt hook: its
   hook and its entry pair with it by text and time (an entry recorded
