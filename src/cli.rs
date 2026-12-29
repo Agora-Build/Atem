@@ -7,8 +7,8 @@ use crate::token::TokenSpec;
 #[derive(Parser)]
 #[command(name = "atem")]
 #[command(disable_version_flag = true)]
-#[command(about = "A terminal that connects builders, their AI agents and the services they build with.")]
-#[command(long_about = "A terminal that connects builders, their AI agents and the services they build with.
+#[command(about = "A terminal that connects builders, AI agents and connections they build with.")]
+#[command(long_about = "A terminal that connects builders, AI agents and connections they build with.
 
 Open source. An unofficial community tool with some experimental functions,
 provided as is, with no SLA or guarantees. Contributions welcome.

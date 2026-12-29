@@ -6,7 +6,7 @@ Keep this file short: it is loaded into every agent session. It says where thing
 
 ## Project
 
-Atem is a terminal that connects builders, their AI agents and the services they build with:
+Atem is a terminal that connects builders, AI agents and connections they build with:
 
 - a runtime (`atem runtime`) that hosts Claude Code and Codex sessions on this machine, so that Astation (the Mac, iOS and Android apps) can view and drive them remotely over end-to-end encrypted channels;
 - Atem Memory, skills and the vault: context shared across agents and machines, end-to-end encrypted;

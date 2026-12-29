@@ -1,7 +1,7 @@
 {
   "name": "@agora-build/atem",
   "version": "0.4.61",
-  "description": "A terminal that connects builders, their AI agents and the services they build with.",
+  "description": "A terminal that connects builders, AI agents and connections they build with.",
   "bin": {
     "atem": "bin/atem"
   },
