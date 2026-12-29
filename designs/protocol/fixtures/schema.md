@@ -183,6 +183,7 @@ The r8 scenarios:
 | `r8-history-selectors-are-exclusive-and-validated` | host | exactly one selector; formats and lengths |
 | `r8-stale-or-foreign-next-token-is-stale-target` | host | `next` bound to its context; evicted turn `unavailable`, partly evicted `partial` |
 | `r8-send-acquires-an-unowned-session` | host | §F: unowned → acquire + accept in one operation; `lease` on the reply, `granted` to viewers; chat-v1 Send under the own lease |
+| `files-not-ready-refuses-the-prompt-without-effect` | host | §6 "Files": a prompt naming files the host doesn't have: `files_not_ready` with their ids in both forms, bad `files` `invalid_request`; no receipt, no lease, and the `request_id` stays free |
 | `r8-send-under-the-own-lease-checks-the-epoch` | host | ordinary submit checks `lease_epoch`; acquiring Send by the holder: same epoch, deadline not extended |
 | `r8-send-refused-while-another-holds-then-takeover` | host | `lease_held{controller}`, nothing runs; confirmed `takeover` with the same `request_id` takes over atomically |
 | `r8-two-simultaneous-sends-acquire-once` | host | first admitted acquires; second `lease_held`, nothing recorded |

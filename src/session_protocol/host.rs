@@ -143,6 +143,7 @@ use super::wire::{
 };
 use crate::chat::history::valid_page_id;
 use atem_client::principal::Authority;
+use atem_client::session::files::{ChatFile, FileState, check_file_ids};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
@@ -318,6 +319,20 @@ pub enum Origin {
     },
 }
 
+/// `file_open`, `file_put` or `file_drop`, as sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileRequest {
+    Open(ChatFile),
+    Put {
+        file_id: String,
+        offset: u64,
+        data: String,
+    },
+    Drop {
+        file_id: String,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
     Send {
@@ -358,6 +373,16 @@ pub enum Effect {
         attachment: String,
         session_id: String,
         message: FamilyMessage,
+    },
+    /// An authorized request about a prompt's file: the runtime keeps the
+    /// files (`runtime/chat_files.rs`) and answers with `file_answer`.
+    File {
+        attachment: String,
+        /// The message to answer.
+        re: String,
+        session_id: String,
+        principal: String,
+        request: FileRequest,
     },
     /// Perform the request (`executing` is already durable). Report back with
     /// `dispatch_report`.
@@ -456,6 +481,8 @@ pub enum ChatReply {
         controller: Option<Controller>,
         /// A history request's `page_id` (r8 §B).
         page_id: Option<String>,
+        /// The files a `files_not_ready` names.
+        file_ids: Vec<String>,
     },
 }
 
@@ -792,6 +819,8 @@ impl SendParams {
 struct Refused {
     detail: Option<&'static str>,
     controller: Option<Controller>,
+    /// The files a `files_not_ready` names.
+    file_ids: Vec<String>,
     /// No reply: the link is closed (r8 §I.4).
     close: bool,
 }
@@ -911,6 +940,9 @@ pub struct SessionHost<J: Journal> {
     /// removal until the runtime forgets it (`forget_group`), so the
     /// removal reaches whoever saw the session.
     session_groups: HashMap<String, String>,
+    /// session_id → file_id → the principal that uploaded it: the files its
+    /// prompts may name, as the runtime tells them (`file_ready`).
+    files: HashMap<String, HashMap<String, String>>,
     /// Admission order of the next new request.
     next_order: u64,
     /// principal → its control state (r8 §H).
@@ -1007,6 +1039,7 @@ impl<J: Journal> SessionHost<J> {
             approvals_opened: 0,
             rules: BTreeMap::new(),
             session_groups: HashMap::new(),
+            files: HashMap::new(),
             next_order: 0,
             principals: BTreeMap::new(),
             kept: HashSet::new(),
@@ -3209,6 +3242,7 @@ impl<J: Journal> SessionHost<J> {
             code,
             detail,
             controller: None,
+            file_ids: Vec::new(),
         };
         self.send(attachment, re, op);
     }
@@ -3233,6 +3267,7 @@ impl<J: Journal> SessionHost<J> {
             code,
             detail: detail.map(str::to_string),
             controller: refused.controller,
+            file_ids: refused.file_ids,
         };
         self.send(att, re, op);
     }
@@ -3330,6 +3365,25 @@ impl<J: Journal> SessionHost<J> {
                 binding,
                 request_ids,
             } => self.receipt_query(att, re.clone(), &binding, &request_ids),
+            Op::FileOpen { binding, file } => {
+                self.file_request(att, m.id, &binding, FileRequest::Open(file))
+            }
+            Op::FilePut {
+                binding,
+                file_id,
+                offset,
+                data,
+            } => {
+                let put = FileRequest::Put {
+                    file_id,
+                    offset,
+                    data,
+                };
+                self.file_request(att, m.id, &binding, put)
+            }
+            Op::FileDrop { binding, file_id } => {
+                self.file_request(att, m.id, &binding, FileRequest::Drop { file_id })
+            }
             // Host-to-client ops are not requests.
             _ => Err(ErrorCode::UnsupportedVersion),
         });
@@ -3337,6 +3391,68 @@ impl<J: Journal> SessionHost<J> {
             self.refuse(att, re, code);
         }
         self.refused = Refused::default();
+    }
+
+    // ── A prompt's files (§6 "Files") ──
+
+    /// Who may prompt a session may add files for it: `control`, no lease.
+    fn file_request(
+        &mut self,
+        att: &str,
+        re: String,
+        b: &Binding,
+        request: FileRequest,
+    ) -> Checked {
+        let state = self.check_binding(att, b)?.state;
+        let a = &self.attachments[att];
+        if !a.can(Permission::Control) {
+            return Err(ErrorCode::Forbidden);
+        }
+        let ends = matches!(request, FileRequest::Drop { .. });
+        if state != SessionState::Running && !ends {
+            return Err(ErrorCode::SessionClosed);
+        }
+        self.out.push(Effect::File {
+            attachment: att.to_string(),
+            re,
+            session_id: b.target.session_id.clone(),
+            principal: a.principal.clone(),
+            request,
+        });
+        Ok(())
+    }
+
+    /// The runtime's answer to an [`Effect::File`].
+    pub fn file_answer(
+        &mut self,
+        att: &str,
+        re: String,
+        answer: Result<FileState, (ErrorCode, &'static str)>,
+    ) -> Vec<Effect> {
+        match answer {
+            Ok(state) => self.send(att, Some(re), Op::FileState(state)),
+            Err((code, detail)) => self.error(att, Some(re), code, Some(detail)),
+        }
+        self.take()
+    }
+
+    /// `principal` uploaded `file_id` for the session `sid`: its prompts may
+    /// name it, until `file_gone`.
+    pub fn file_ready(&mut self, sid: &str, file_id: &str, principal: &str) {
+        self.files
+            .entry(sid.to_string())
+            .or_default()
+            .insert(file_id.to_string(), principal.to_string());
+    }
+
+    /// `file_id` is no longer on this host.
+    pub fn file_gone(&mut self, sid: &str, file_id: &str) {
+        if let Some(files) = self.files.get_mut(sid) {
+            files.remove(file_id);
+            if files.is_empty() {
+                self.files.remove(sid);
+            }
+        }
     }
 
     /// The binding names this host, this attachment and a live session the
@@ -3934,6 +4050,13 @@ impl<J: Journal> SessionHost<J> {
                 _ => return Err(ErrorCode::InvalidRequest),
             },
         };
+        let files = match payload.get(wire::FILES_FIELD) {
+            Some(files) if kind == ReceiptKind::Prompt => {
+                let ids = wire::file_ids(files).filter(|ids| check_file_ids(ids));
+                ids.ok_or(ErrorCode::InvalidRequest)?
+            }
+            _ => Vec::new(),
+        };
         let acquire = self.send_rules(kind, b, &send)?;
         let digest =
             canonical::payload_digest(&payload).map_err(|_| ErrorCode::UnsupportedVersion)?;
@@ -3997,7 +4120,7 @@ impl<J: Journal> SessionHost<J> {
             }
             plan = Some(self.lease_plan(att, &sid, expected.as_ref())?);
             let text = payload["text"].as_str().unwrap_or_default();
-            if crate::chat::session::clean_prompt(text).is_err() {
+            if crate::chat::session::clean_prompt(text, !files.is_empty()).is_err() {
                 return Err(ErrorCode::InvalidRequest);
             }
         } else if matches!(
@@ -4026,6 +4149,20 @@ impl<J: Journal> SessionHost<J> {
             let revoke = RuleRevoke::parse(&payload).map_err(|_| ErrorCode::UnsupportedVersion)?;
             if !self.rule_active(&b.target, &revoke.rule_id) {
                 return Err(ErrorCode::StaleTarget);
+            }
+        }
+        // Its files are all here, sent by whoever names them for this very
+        // session; else nothing is recorded and no lease moves.
+        if !files.is_empty() {
+            let principal = &self.attachments[att].principal;
+            let ready = self.files.get(&sid);
+            let missing: Vec<String> = files
+                .into_iter()
+                .filter(|id| ready.and_then(|r| r.get(id)) != Some(principal))
+                .collect();
+            if !missing.is_empty() {
+                self.refused.file_ids = missing;
+                return Err(ErrorCode::FilesNotReady);
             }
         }
         // A force send's Enter must never answer something on the agent's
@@ -4931,7 +5068,7 @@ impl<J: Journal> SessionHost<J> {
                     attachment: att.to_string(),
                 });
             } else {
-                self.family_error(att, &f, code, refused.detail, refused.controller);
+                self.family_error(att, &f, code, refused);
             }
         }
         self.refused = Refused::default();
@@ -4939,14 +5076,7 @@ impl<J: Journal> SessionHost<J> {
 
     /// A refused terminal-v1 or chat-v1 request is answered in its own family
     /// (one that doesn't decode never gets here: it gets a session `error`). Nothing about other targets is disclosed.
-    fn family_error(
-        &mut self,
-        att: &str,
-        f: &FamilyMessage,
-        code: ErrorCode,
-        detail: Option<&'static str>,
-        controller: Option<Controller>,
-    ) {
+    fn family_error(&mut self, att: &str, f: &FamilyMessage, code: ErrorCode, refused: Refused) {
         let field = |name: &str| {
             f.data
                 .as_ref()
@@ -4989,10 +5119,11 @@ impl<J: Journal> SessionHost<J> {
                     reply: ChatReply::Error {
                         request_id: field("requestId").filter(|_| submit),
                         code: code_name(code),
-                        text: detail.unwrap_or(code_text(code)).to_string(),
+                        text: refused.detail.unwrap_or(code_text(code)).to_string(),
                         sequenced: !f.data.as_ref().is_some_and(refused_chat_form),
-                        controller,
+                        controller: refused.controller,
                         page_id,
+                        file_ids: refused.file_ids,
                     },
                 });
             }
@@ -5217,7 +5348,11 @@ impl<J: Journal> SessionHost<J> {
                 if text.len() > MAX_PROMPT_BYTES {
                     return Err(ErrorCode::UnsupportedVersion);
                 }
-                let payload = json!({ "text": text });
+                let mut payload = json!({ "text": text });
+                if let Some(files) = data.get(wire::FILES_FIELD) {
+                    let ids = wire::file_ids(files).ok_or(ErrorCode::UnsupportedVersion)?;
+                    payload[wire::FILES_FIELD] = json!(ids);
+                }
                 let request_id = request_id.to_string();
                 let reply = Reply::Chat {
                     conversation_id: data["conversationId"]
@@ -5295,6 +5430,7 @@ fn chat_reply(e: &Entry) -> ChatReply {
         sequenced: true,
         controller: None,
         page_id: None,
+        file_ids: Vec::new(),
     };
     match s.state {
         ReceiptState::Accepted | ReceiptState::Executing => ChatReply::Accepted {
@@ -5348,6 +5484,9 @@ pub fn code_text(code: ErrorCode) -> &'static str {
         ErrorCode::Busy => "busy; try again",
         ErrorCode::Paused => "authorization expired; control paused",
         ErrorCode::InvalidRequest => "invalid request",
+        ErrorCode::NoSpace => "this host has no room for the file",
+        ErrorCode::DigestMismatch => "the file changed while it was sent",
+        ErrorCode::FilesNotReady => "the files aren't on this host yet",
     }
 }
 

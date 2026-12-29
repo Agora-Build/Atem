@@ -1169,3 +1169,285 @@ fn a_re_check_under_another_trust_generation_ends_the_phones_channel() {
         "{rt}"
     );
 }
+
+// ── Files beside a prompt (session-v1 §6 "Files") ──
+
+const PIECE: usize = atem_client::session::files::PIECE_BYTES;
+
+struct Upload<'a> {
+    sid: &'a str,
+    id: String,
+    name: &'a str,
+    bytes: &'a [u8],
+}
+
+impl Upload<'_> {
+    /// `op` about this file on `d`: its answer, a `file_state` or an error.
+    fn ask(&self, d: &mut Dev, router: &mut Router, op: &str, fields: Value) -> Value {
+        let id = self.send(d, router, op, fields);
+        Self::answer(d, router, &id)
+    }
+
+    fn send(&self, d: &mut Dev, router: &mut Router, op: &str, fields: Value) -> String {
+        let id = uuid();
+        let mut data = json!({"v": 1, "op": op, "id": id, "binding": d.read(self.sid)});
+        let more = fields.as_object().unwrap().clone();
+        data.as_object_mut().unwrap().extend(more);
+        d.send(router, json!({"type": "session", "data": data}));
+        id
+    }
+
+    fn answer(d: &mut Dev, router: &mut Router, id: &str) -> Value {
+        d.wait(router, |v| v["re"] == id)
+    }
+
+    fn open(&self, d: &mut Dev, router: &mut Router) -> Value {
+        use sha2::{Digest, Sha256};
+        let digest = atem_client::encoding::hex(&Sha256::digest(self.bytes));
+        let file = json!({"file_id": self.id, "name": self.name, "size": self.bytes.len(),
+                          "digest": digest, "media_type": "application/octet-stream"});
+        self.ask(d, router, "file_open", json!({ "file": file }))
+    }
+
+    /// Sends from `from` up to `to`, four pieces at a time, and returns the
+    /// last answer; `cut` leaves the last four unanswered.
+    fn put(&self, d: &mut Dev, router: &mut Router, from: usize, to: usize, cut: bool) -> Value {
+        use base64::Engine as _;
+        let mut waiting = std::collections::VecDeque::new();
+        let (mut at, mut last) = (from, Value::Null);
+        while at < to || !waiting.is_empty() {
+            if at < to && waiting.len() < 4 {
+                let end = to.min(at + PIECE);
+                let data = base64::engine::general_purpose::STANDARD.encode(&self.bytes[at..end]);
+                let piece = json!({"file_id": self.id, "offset": at, "data": data});
+                waiting.push_back(self.send(d, router, "file_put", piece));
+                at = end;
+                continue;
+            }
+            if cut && at >= to {
+                break;
+            }
+            last = Self::answer(d, router, &waiting.pop_front().unwrap());
+            assert_eq!(last["op"], "file_state", "{last}");
+        }
+        last
+    }
+}
+
+/// `n` bytes that don't repeat.
+fn noise(n: usize) -> Vec<u8> {
+    let mut x = 0x2545_f491_4f6c_dd1d_u64;
+    let mut out = Vec::with_capacity(n + 8);
+    while out.len() < n {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    out.truncate(n);
+    out
+}
+
+/// The largest file a phone may send reaches the host whole although its
+/// channel is cut halfway; the prompt that names it goes in once, with the
+/// file's place after the phone's text. The chat shows the text and the
+/// file, live and after a restart of the runtime, and says when it is gone.
+#[test]
+fn a_phones_file_survives_a_cut_and_goes_with_its_prompt() {
+    let mut rig = Rig::new();
+    let (sid, fake) = rig.agent();
+    let big = noise(atem_client::session::files::MAX_FILE_BYTES as usize);
+    let up = Upload {
+        sid: &sid,
+        id: uuid(),
+        name: "holiday plan (2).pdf",
+        bytes: &big,
+    };
+    let mut router = Router::new(&rig.astation);
+    let mut p = Dev::connect(&mut router, "phone", "relay", &rig.log, &phone());
+    p.list(&mut router, &sid);
+    let started = Instant::now();
+    let state = up.open(&mut p, &mut router);
+    assert_eq!(
+        (&state["received"], &state["ready"]),
+        (&json!(0), &json!(false)),
+        "{state}"
+    );
+    let half = 200 * PIECE;
+    up.put(&mut p, &mut router, 0, half, true);
+    router.close("phone");
+    next_init();
+    let mut p = Dev::connect(&mut router, "phone-2", "relay", &rig.log, &phone());
+    p.list(&mut router, &sid);
+    let submit = |p: &Dev, rid: &str| {
+        json!({"type": "session", "data": {"v": 1, "op": "submit", "id": uuid(),
+            "binding": p.read(&sid), "kind": "prompt", "request_id": rid, "acquire": true,
+            "payload": {"text": "what is in this?", "files": [up.id]}}})
+    };
+    let rid = uuid();
+    p.send(&mut router, submit(&p, &rid));
+    let early = p.wait(&mut router, |v| v["op"] == "error");
+    assert_eq!(early["code"], "files_not_ready", "{early}");
+    assert_eq!(early["file_ids"], json!([up.id]));
+    // It goes on from what the host has.
+    let state = up.open(&mut p, &mut router);
+    let have = state["received"].as_u64().unwrap() as usize;
+    assert!(have <= half && have >= half - 4 * PIECE, "{state}");
+    let state = up.put(&mut p, &mut router, have, big.len(), false);
+    assert_eq!(state["ready"], true, "{state}");
+    let took = started.elapsed().as_secs_f64();
+    println!(
+        "50 MB in {took:.1} s ({:.1} MB/s)",
+        big.len() as f64 / took / 1e6
+    );
+
+    p.open_chat(&mut router, &sid);
+    p.send(&mut router, submit(&p, &rid));
+    let r = rid.clone();
+    p.wait(&mut router, move |v| {
+        v["op"] == "receipt" && v["request_id"] == r.as_str() && v["state"] == "executing"
+    });
+    let place = rig
+        .sandbox
+        .config()
+        .join("runtime/files")
+        .join(&sid)
+        .join(&up.id)
+        .join(up.name);
+    let line = format!(
+        "{} ({} bytes, application/octet-stream)",
+        place.display(),
+        big.len()
+    );
+    agent_input(&fake, &line);
+    assert!(std::fs::read(&place).unwrap() == big, "the bytes differ");
+    // Sent again (the answer was lost), it goes in no second time.
+    p.send(&mut router, submit(&p, &rid));
+    let r = rid.clone();
+    p.wait(&mut router, move |v| {
+        v["op"] == "receipt" && v["request_id"] == r.as_str()
+    });
+    let shown = |v: &Value| v["op"] == "message" && v["role"] == "user";
+    let message = p.wait(&mut router, shown);
+    let check = |m: &Value, removed: bool| {
+        let mut file = json!({"file_id": up.id, "name": up.name, "size": big.len(),
+                              "media_type": "application/octet-stream"});
+        if removed {
+            file["removed"] = json!(true);
+        }
+        assert_eq!(m["files"], json!([file]), "{m}");
+        assert_eq!(m["parts"][0]["markdown"], "what is in this?", "{m}");
+        assert_eq!(m["parts"].as_array().unwrap().len(), 1, "{m}");
+        assert!(!m.to_string().contains("runtime/files"), "{m}");
+    };
+    check(&message, false);
+    std::fs::write(fake.join("complete"), "").unwrap();
+    p.wait(&mut router, |v| {
+        v["op"] == "receipt" && v["state"] == "completed"
+    });
+    let input = std::fs::read(fake.join("input")).unwrap();
+    let input = String::from_utf8_lossy(&input);
+    assert_eq!(input.matches(&line).count(), 1);
+
+    // A message has it: it can't be dropped.
+    let refused = up.ask(&mut p, &mut router, "file_drop", json!({"file_id": up.id}));
+    assert_eq!(refused["code"], "invalid_request", "{refused}");
+
+    // The runtime starts again: the chat is read back from the agent's
+    // own record.
+    for removed in [false, true] {
+        drop(router);
+        let mut child = rig.runtime.take().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        if removed {
+            std::fs::remove_dir_all(place.parent().unwrap()).unwrap();
+        }
+        rig.start();
+        router = Router::new(&rig.astation);
+        let mut p = Dev::connect(&mut router, "phone", "relay", &rig.log, &phone());
+        p.list(&mut router, &sid);
+        p.open_chat(&mut router, &sid);
+        check(&p.wait(&mut router, shown), removed);
+    }
+}
+
+/// Files alone are a message of their own, without a text; a force send
+/// takes files into a working agent's turn; and a prompt whose file went
+/// while it waited is refused before anything is typed.
+#[test]
+fn files_go_alone_by_force_send_and_never_half() {
+    let rig = Rig::new();
+    let (sid, fake) = rig.agent();
+    let mut router = Router::new(&rig.astation);
+    let mut p = Dev::connect(&mut router, "phone", "relay", &rig.log, &phone());
+    p.list(&mut router, &sid);
+    p.open_chat(&mut router, &sid);
+    let upload = |p: &mut Dev, router: &mut Router, name: &'static str| {
+        let up = Upload {
+            sid: &sid,
+            id: uuid(),
+            name,
+            bytes: name.as_bytes(),
+        };
+        up.open(p, router);
+        let state = up.put(p, router, 0, name.len(), false);
+        assert_eq!(state["ready"], true, "{state}");
+        up.id
+    };
+    let alone = upload(&mut p, &mut router, "alone.txt");
+    let forced = upload(&mut p, &mut router, "forced.png");
+    let gone = upload(&mut p, &mut router, "gone.txt");
+    let send = |p: &mut Dev, router: &mut Router, text: &str, file: &str, deliver: bool| {
+        let rid = uuid();
+        let mut data = json!({"v": 1, "op": "submit", "id": uuid(), "binding": p.read(&sid),
+            "kind": "prompt", "request_id": rid, "acquire": true,
+            "payload": {"text": text, "files": [file]}});
+        if deliver {
+            data["deliver"] = json!("force_send");
+        }
+        p.send(router, json!({"type": "session", "data": data}));
+        rid
+    };
+    let receipt = |p: &mut Dev, router: &mut Router, rid: &str, state: &str| {
+        p.wait(router, |v| {
+            v["op"] == "receipt" && v["request_id"] == rid && v["state"] == state
+        })
+    };
+    let user = |p: &mut Dev, router: &mut Router| {
+        p.wait(router, |v| v["op"] == "message" && v["role"] == "user")
+    };
+
+    let first = send(&mut p, &mut router, "", &alone, false);
+    receipt(&mut p, &mut router, &first, "executing");
+    let message = user(&mut p, &mut router);
+    assert_eq!(message["parts"], json!([]), "{message}");
+    assert_eq!(message["files"][0]["name"], "alone.txt", "{message}");
+    assert_eq!(message["requestId"], first.as_str(), "{message}");
+
+    // While it works: one waits its turn, one goes in by force.
+    let waits = send(&mut p, &mut router, "and this", &gone, false);
+    receipt(&mut p, &mut router, &waits, "accepted");
+    let force = send(&mut p, &mut router, "look at it now", &forced, true);
+    let done = receipt(&mut p, &mut router, &force, "completed");
+    assert_eq!(done["detail"], "delivered while busy", "{done}");
+    agent_input(&fake, "/forced.png (10 bytes, application/octet-stream)");
+
+    let files = rig.sandbox.config().join("runtime/files").join(&sid);
+    std::fs::remove_dir_all(files.join(&gone)).unwrap();
+    std::fs::write(fake.join("complete"), "").unwrap();
+    receipt(&mut p, &mut router, &first, "completed");
+    let message = user(&mut p, &mut router);
+    assert_eq!(
+        message["parts"][0]["markdown"], "look at it now",
+        "{message}"
+    );
+    assert_eq!(message["files"][0]["name"], "forced.png", "{message}");
+    let refused = receipt(&mut p, &mut router, &waits, "rejected");
+    assert_eq!(
+        refused["detail"], "a file is no longer on this host; send it again",
+        "{refused}"
+    );
+    let input = std::fs::read(fake.join("input")).unwrap();
+    assert!(!String::from_utf8_lossy(&input).contains("and this"));
+}

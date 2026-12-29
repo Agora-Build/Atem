@@ -1,0 +1,482 @@
+//! `chat_files`: uploads, their resume, their checks and their end.
+use super::*;
+use std::os::unix::fs::PermissionsExt;
+use std::time::{Duration, Instant};
+
+const SES: &str = "ses-abcdefgh2345";
+const ME: &str = "member:phone-1";
+
+fn id(n: u32) -> String {
+    format!("11111111-1111-4111-8111-{n:012}")
+}
+
+fn digest(bytes: &[u8]) -> String {
+    atem_client::encoding::hex(&Sha256::digest(bytes))
+}
+
+fn file(n: u32, name: &str, bytes: &[u8]) -> ChatFile {
+    ChatFile {
+        file_id: id(n),
+        name: name.into(),
+        size: bytes.len() as u64,
+        digest: digest(bytes),
+        media_type: "application/octet-stream".into(),
+    }
+}
+
+struct Rig {
+    state: tempfile::TempDir,
+    files: ChatFiles,
+    now: u64,
+    asked: u32,
+}
+
+/// What a request came to: its answer, with what the pass said beside it.
+struct Got {
+    answer: Answer,
+    ready: Vec<(Key, String)>,
+    gone: Vec<Key>,
+}
+
+impl Got {
+    fn code(&self) -> ErrorCode {
+        self.answer.as_ref().expect_err("a refusal").0
+    }
+
+    fn at(&self) -> (u64, bool) {
+        let state = self.answer.as_ref().expect("a state");
+        (state.received, state.ready)
+    }
+}
+
+/// Small bounds; the disk's own free space is the test machine's, so none
+/// is asked for.
+fn limits() -> Limits {
+    Limits {
+        total: 1000,
+        free: 0,
+        ..Limits::default()
+    }
+}
+
+impl Rig {
+    fn new() -> Self {
+        Self::with(limits())
+    }
+
+    fn with(limits: Limits) -> Self {
+        let state = tempfile::tempdir().unwrap();
+        let files = ChatFiles::open(state.path(), limits);
+        Self {
+            state,
+            files,
+            now: 1_000_000,
+            asked: 0,
+        }
+    }
+
+    /// The runtime starts again.
+    fn restart(&mut self) {
+        self.files = ChatFiles::open(self.state.path(), self.files.limits.clone());
+    }
+
+    /// `request` with its answer, a check's waited for.
+    fn ask(&mut self, session: &str, owner: &str, request: FileRequest) -> Got {
+        self.asked += 1;
+        let asked = Asked {
+            attachment: "a".into(),
+            re: self.asked.to_string(),
+        };
+        let mut out = Pass::default();
+        self.files
+            .handle(session, owner, request, asked.clone(), self.now, &mut out);
+        let until = Instant::now() + Duration::from_secs(20);
+        while out.answers.is_empty() {
+            assert!(Instant::now() < until, "no answer");
+            std::thread::sleep(Duration::from_millis(1));
+            self.files.pass(self.now, &mut out);
+        }
+        assert_eq!(out.answers.len(), 1);
+        let (to, answer) = out.answers.remove(0);
+        assert_eq!(to, asked);
+        Got {
+            answer,
+            ready: out.ready,
+            gone: out.gone,
+        }
+    }
+
+    fn open(&mut self, file: &ChatFile) -> Got {
+        self.ask(SES, ME, FileRequest::Open(file.clone()))
+    }
+
+    fn put(&mut self, n: u32, offset: u64, bytes: &[u8]) -> Got {
+        let put = FileRequest::Put {
+            file_id: id(n),
+            offset,
+            data: STANDARD.encode(bytes),
+        };
+        self.ask(SES, ME, put)
+    }
+
+    fn drop_file(&mut self, n: u32) -> Got {
+        self.ask(SES, ME, FileRequest::Drop { file_id: id(n) })
+    }
+
+    /// A whole small file, ready.
+    fn send(&mut self, n: u32, name: &str, bytes: &[u8]) {
+        self.open(&file(n, name, bytes));
+        assert_eq!(self.put(n, 0, bytes).at(), (bytes.len() as u64, true));
+    }
+
+    fn folder(&self) -> PathBuf {
+        folder(self.state.path(), SES)
+    }
+
+    /// Everything under the files' folder, sorted.
+    fn on_disk(&self) -> Vec<String> {
+        fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+            for name in names_in(dir) {
+                let path = dir.join(name);
+                if path.is_dir() {
+                    walk(&path, out);
+                }
+                out.push(path);
+            }
+        }
+        let root = self.state.path().join("files");
+        let mut found = Vec::new();
+        walk(&root, &mut found);
+        let mut found: Vec<String> = found
+            .iter()
+            .map(|p| p.strip_prefix(&root).unwrap().display().to_string())
+            .collect();
+        found.sort();
+        found
+    }
+
+    fn clean_at(&mut self, now: u64) -> Vec<Key> {
+        let mut out = Pass::default();
+        self.now = now;
+        self.files.pass(now, &mut out);
+        out.gone
+    }
+}
+
+#[test]
+fn a_file_sent_in_pieces_is_ready_once_it_is_whole_and_checked() {
+    let mut rig = Rig::new();
+    let bytes = b"one two three";
+    let f = file(1, "notes (1).txt", bytes);
+    assert_eq!(rig.open(&f).at(), (0, false));
+    let got = rig.put(1, 0, &bytes[..4]);
+    assert_eq!((got.at(), got.ready.len()), ((4, false), 0));
+    assert!(rig.files.refs(SES, &[id(1)]).is_none(), "not whole yet");
+    let got = rig.put(1, 4, &bytes[4..]);
+    assert_eq!(got.at(), (13, true));
+    assert_eq!(got.ready, [((SES.into(), id(1)), ME.into())]);
+
+    let refs = rig.files.refs(SES, &[id(1)]).unwrap();
+    let path = rig.folder().join(id(1)).join("notes (1).txt");
+    assert_eq!(refs[0].path, path.to_string_lossy());
+    assert_eq!((refs[0].size, refs[0].removed()), (13, false));
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&path), 0o600);
+    for dir in [path.parent().unwrap(), &rig.folder()] {
+        assert_eq!(mode(dir), 0o700);
+    }
+    // Asked again (a lost answer): the same state.
+    assert_eq!(rig.open(&f).at(), (13, true));
+}
+
+#[test]
+fn an_empty_file_is_ready_when_it_is_opened() {
+    let mut rig = Rig::new();
+    let got = rig.open(&file(1, "empty", b""));
+    assert_eq!((got.at(), got.ready.len()), ((0, true), 1));
+    let wrong = ChatFile {
+        digest: digest(b"x"),
+        ..file(2, "empty", b"")
+    };
+    assert_eq!(rig.open(&wrong).code(), ErrorCode::DigestMismatch);
+}
+
+#[test]
+fn an_upload_goes_on_after_a_cut_and_after_a_restart() {
+    let mut rig = Rig::new();
+    let f = file(1, "a.bin", b"0123456789");
+    rig.open(&f);
+    rig.put(1, 0, b"0123");
+    // The answer was lost: sent again, it isn't the next piece.
+    assert_eq!(rig.put(1, 0, b"0123").code(), ErrorCode::InvalidRequest);
+    assert_eq!(rig.open(&f).at(), (4, false));
+    rig.restart();
+    assert_eq!(rig.files.ready(), []);
+    assert_eq!(rig.open(&f).at(), (4, false));
+    assert_eq!(rig.put(1, 4, b"456789").at(), (10, true));
+    // Ready stays so.
+    rig.restart();
+    assert_eq!(rig.files.ready(), [((SES.into(), id(1)), ME.into())]);
+    assert_eq!(rig.open(&f).at(), (10, true));
+
+    // Whole, but the runtime went before its check ended: checked when it
+    // is asked for again.
+    let f = file(2, "b.bin", b"abc");
+    rig.open(&f);
+    std::fs::write(rig.folder().join(id(2)).join("b.bin"), b"abc").unwrap();
+    rig.restart();
+    let got = rig.open(&f);
+    assert_eq!((got.at(), got.ready.len()), ((3, true), 1));
+}
+
+#[test]
+fn two_who_ask_during_the_check_both_hear_its_end() {
+    let mut rig = Rig::new();
+    let f = file(1, "a.bin", b"abc");
+    rig.open(&f);
+    let ask = |rig: &mut Rig, re: &str, request, out: &mut Pass| {
+        let asked = Asked {
+            attachment: "a".into(),
+            re: re.into(),
+        };
+        rig.files.handle(SES, ME, request, asked, rig.now, out);
+    };
+    let mut out = Pass::default();
+    let last = FileRequest::Put {
+        file_id: id(1),
+        offset: 0,
+        data: STANDARD.encode(b"abc"),
+    };
+    ask(&mut rig, "put", last, &mut out);
+    ask(&mut rig, "open", FileRequest::Open(f), &mut out);
+    assert!(out.answers.is_empty());
+    ask(
+        &mut rig,
+        "drop",
+        FileRequest::Drop { file_id: id(1) },
+        &mut out,
+    );
+    assert!(matches!(&out.answers[..], [(a, Err((ErrorCode::Busy, _)))] if a.re == "drop"));
+    out.answers.clear();
+    while out.answers.is_empty() {
+        std::thread::sleep(Duration::from_millis(1));
+        rig.files.pass(rig.now, &mut out);
+    }
+    let heard: Vec<&str> = out.answers.iter().map(|(a, _)| a.re.as_str()).collect();
+    assert_eq!(heard, ["put", "open"]);
+    assert!(
+        out.answers
+            .iter()
+            .all(|(_, a)| a.as_ref().is_ok_and(|s| s.ready))
+    );
+}
+
+#[test]
+fn other_bytes_than_the_file_named_are_dropped() {
+    let mut rig = Rig::new();
+    let f = file(1, "a.bin", b"abc");
+    rig.open(&f);
+    let got = rig.put(1, 0, b"abd");
+    assert_eq!(got.code(), ErrorCode::DigestMismatch);
+    assert_eq!(got.gone, [(SES.into(), id(1))]);
+    assert_eq!(rig.on_disk(), [""; 0]);
+    // From the start again.
+    assert_eq!(rig.open(&f).at(), (0, false));
+    assert_eq!(rig.put(1, 0, b"abc").at(), (3, true));
+}
+
+#[test]
+fn a_piece_must_be_the_next_one_and_within_its_file() {
+    let mut rig = Rig::new();
+    rig.open(&file(1, "a.bin", b"0123456789"));
+    rig.put(1, 0, b"0123");
+    for (offset, bytes) in [
+        (0, &b"01"[..]),
+        (5, b"5"),
+        (u64::MAX, b"5"),
+        (4, b"4567890"),
+        (4, b""),
+    ] {
+        let got = rig.put(1, offset, bytes);
+        assert_eq!(got.code(), ErrorCode::InvalidRequest, "{offset}");
+    }
+    let raw = |data: String| FileRequest::Put {
+        file_id: id(1),
+        offset: 4,
+        data,
+    };
+    for data in [
+        "not base64".to_string(),
+        "NDU".to_string(),
+        STANDARD.encode(vec![0; PIECE_BYTES + 1]),
+    ] {
+        assert_eq!(
+            rig.ask(SES, ME, raw(data)).code(),
+            ErrorCode::InvalidRequest
+        );
+    }
+    assert_eq!(rig.put(2, 0, b"x").code(), ErrorCode::InvalidRequest);
+    // None of it counted.
+    assert_eq!(rig.put(1, 4, b"456789").at(), (10, true));
+    assert_eq!(rig.put(1, 10, b"x").code(), ErrorCode::InvalidRequest);
+}
+
+#[test]
+fn a_file_is_its_senders_and_its_sessions() {
+    let mut rig = Rig::new();
+    let f = file(1, "a.bin", b"abc");
+    rig.open(&f);
+    let other = "service:bot-1";
+    let open = || FileRequest::Open(f.clone());
+    let put = || FileRequest::Put {
+        file_id: id(1),
+        offset: 0,
+        data: STANDARD.encode(b"abc"),
+    };
+    let drop = || FileRequest::Drop { file_id: id(1) };
+    assert_eq!(
+        rig.ask(SES, other, open()).code(),
+        ErrorCode::RequestIdReused
+    );
+    assert_eq!(rig.ask(SES, other, put()).code(), ErrorCode::InvalidRequest);
+    assert_eq!(rig.ask(SES, other, drop()).at(), (0, false));
+    assert_eq!(rig.put(1, 0, b"abc").at(), (3, true), "nothing was dropped");
+    // The same id, another file.
+    let renamed = ChatFile {
+        name: "b.bin".into(),
+        ..f.clone()
+    };
+    assert_eq!(rig.open(&renamed).code(), ErrorCode::RequestIdReused);
+    // Another session has files of its own.
+    let elsewhere = "ses-zzzzzzzz2345";
+    assert!(rig.files.refs(elsewhere, &[id(1)]).is_none());
+    assert_eq!(rig.ask(elsewhere, ME, open()).at(), (0, false));
+}
+
+#[test]
+fn a_file_that_breaks_a_rule_makes_nothing() {
+    let mut rig = Rig::new();
+    let good = file(1, "a.bin", b"abc");
+    for bad in [
+        ChatFile {
+            name: "../../a".into(),
+            ..good.clone()
+        },
+        ChatFile {
+            name: "..".into(),
+            ..good.clone()
+        },
+        ChatFile {
+            file_id: "../x".into(),
+            ..good.clone()
+        },
+        ChatFile {
+            size: 50 * 1024 * 1024 + 1,
+            ..good.clone()
+        },
+        ChatFile {
+            digest: "ABC".into(),
+            ..good.clone()
+        },
+        ChatFile {
+            media_type: "a\nb".into(),
+            ..good.clone()
+        },
+    ] {
+        assert_eq!(rig.open(&bad).code(), ErrorCode::InvalidRequest);
+    }
+    assert_eq!(rig.on_disk(), [""; 0]);
+}
+
+#[test]
+fn a_full_host_takes_no_more() {
+    let mut rig = Rig::new();
+    let sized = |n, size| ChatFile {
+        size,
+        ..file(n, "a.bin", b"")
+    };
+    // What was announced counts, not what came.
+    rig.open(&sized(1, 600));
+    assert_eq!(rig.open(&sized(2, 401)).code(), ErrorCode::NoSpace);
+    assert_eq!(rig.open(&sized(3, 400)).at(), (0, false));
+    assert_eq!(rig.open(&sized(1, 600)).at(), (0, false), "it goes on");
+    rig.drop_file(1);
+    assert_eq!(rig.open(&sized(2, 401)).at(), (0, false));
+
+    // The disk keeps its free space.
+    let mut rig = Rig::with(Limits {
+        free: u64::MAX / 2,
+        ..limits()
+    });
+    assert_eq!(rig.open(&file(1, "a", b"abc")).code(), ErrorCode::NoSpace);
+    assert_eq!(rig.on_disk(), [""; 0]);
+}
+
+#[test]
+fn a_file_no_message_has_can_be_dropped() {
+    let mut rig = Rig::new();
+    rig.send(1, "a.bin", b"abc");
+    let got = rig.drop_file(1);
+    assert_eq!((got.at(), got.gone.len()), ((0, false), 1));
+    assert_eq!(rig.drop_file(1).at(), (0, false), "already gone");
+    assert_eq!(rig.on_disk(), [""; 0]);
+
+    rig.send(1, "a.bin", b"abc");
+    rig.files.named(SES, &[id(1)], rig.now);
+    assert_eq!(rig.drop_file(1).code(), ErrorCode::InvalidRequest);
+    rig.restart();
+    assert_eq!(rig.drop_file(1).code(), ErrorCode::InvalidRequest);
+}
+
+#[test]
+fn files_go_after_their_time() {
+    let mut rig = Rig::new();
+    let start = rig.now;
+    let day = 24 * HOUR_MS;
+    rig.send(1, "sent.txt", b"abc");
+    rig.send(2, "kept.txt", b"abc");
+    rig.open(&file(3, "half.txt", b"abc"));
+    rig.files.named(SES, &[id(1)], start + 1000);
+    assert_eq!(rig.clean_at(start + day - 1), []);
+    let gone = rig.clean_at(start + day + CLEAN_EVERY_MS);
+    assert_eq!(gone, [(SES.into(), id(2)), (SES.into(), id(3))]);
+    let refs = rig.files.refs(SES, &[id(1)]).unwrap();
+    // Its time counts from the message, also after a restart.
+    rig.restart();
+    assert_eq!(rig.clean_at(start + 7 * day), []);
+    assert_eq!(rig.on_disk().len(), 4);
+    let gone = rig.clean_at(start + 7 * day + 2 * CLEAN_EVERY_MS);
+    assert_eq!(gone, [(SES.into(), id(1))]);
+    assert_eq!(rig.on_disk(), [""; 0]);
+    assert!(refs[0].removed());
+}
+
+#[test]
+fn what_someone_changed_on_disk_is_never_a_ready_file() {
+    let mut rig = Rig::new();
+    let f = file(1, "a.bin", b"abc");
+    let path = rig.folder().join(id(1)).join("a.bin");
+    // Bytes removed or changed by hand: not named, and sent anew.
+    rig.send(1, "a.bin", b"abc");
+    std::fs::remove_file(&path).unwrap();
+    assert!(rig.files.refs(SES, &[id(1)]).is_none());
+    assert_eq!(rig.open(&f).at(), (0, false));
+    rig.put(1, 0, b"ab");
+    std::fs::write(&path, b"a").unwrap();
+    assert_eq!(rig.put(1, 2, b"c").code(), ErrorCode::Busy);
+    assert_eq!(rig.open(&f).at(), (0, false));
+    // A link in its place is never written through.
+    let elsewhere = rig.state.path().join("elsewhere");
+    std::fs::write(&elsewhere, b"").unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+    assert_eq!(rig.put(1, 0, b"abc").code(), ErrorCode::Busy);
+    assert_eq!(std::fs::read(&elsewhere).unwrap(), b"");
+    // A record that doesn't read goes at the next start, with its bytes.
+    rig.send(2, "b.bin", b"abc");
+    std::fs::write(rig.folder().join(format!("{}.json", id(2))), b"{").unwrap();
+    rig.restart();
+    assert!(rig.files.refs(SES, &[id(2)]).is_none());
+    assert!(!rig.folder().join(id(2)).exists());
+}

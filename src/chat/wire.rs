@@ -93,6 +93,9 @@ struct MessageBody<'a> {
     /// designs/task-results.md §3.1): the task's id and the sender's text.
     #[serde(skip_serializing_if = "Option::is_none")]
     task: Option<TaskBody<'a>>,
+    /// The files sent with a user message, none left out (§6 "Files").
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    files: Vec<FileBody<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     history: Option<bool>,
     /// The history page this message belongs to (r8 §B).
@@ -103,6 +106,18 @@ struct MessageBody<'a> {
     /// it is never mistaken for an open's page message).
     #[serde(rename = "after_message_id", skip_serializing_if = "Option::is_none")]
     after_message_id: Option<Option<&'a str>>,
+}
+
+/// A file of a user message, snake_case as r8's additions are.
+#[derive(Serialize)]
+struct FileBody<'a> {
+    file_id: &'a str,
+    name: &'a str,
+    size: u64,
+    media_type: &'a str,
+    /// It is no longer on the host.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    removed: bool,
 }
 
 /// A task turn's mark, snake_case as r8's additions are.
@@ -195,6 +210,17 @@ fn message_body<'a>(
             task_id: &t.task_id,
             prompt: t.prompt.as_deref(),
         }),
+        files: m
+            .files
+            .iter()
+            .map(|f| FileBody {
+                file_id: &f.file_id,
+                name: &f.name,
+                size: f.size,
+                media_type: &f.media_type,
+                removed: f.removed(),
+            })
+            .collect(),
         history: history.then_some(true),
         page_id,
         after_message_id,
@@ -588,6 +614,7 @@ pub fn parse_message(v: &Value) -> Result<ChatMessage, String> {
                 prompt: t.get("prompt").and_then(Value::as_str).map(str::to_string),
             }),
         },
+        files: Vec::new(),
         error: false,
     })
 }
@@ -625,6 +652,7 @@ mod tests {
                 },
             ],
             task: None,
+            files: Vec::new(),
             error: false,
         }
     }
@@ -755,9 +783,19 @@ mod tests {
             Inbound::Submit {
                 generation: "g".into(),
                 request_id: "r".into(),
-                text: "t".into()
+                text: "t".into(),
+                files: Vec::new(),
             }
         );
+        let files = |files: Value| {
+            let body = json!({"generation":"g","requestId":"r","text":"","files":files});
+            parse_inbound(&env("submit", body))
+        };
+        assert!(matches!(
+            files(json!(["f1", "f2"])),
+            Ok(Inbound::Submit { files, .. }) if files == ["f1", "f2"]
+        ));
+        assert!(files(json!([1])).is_err() && files(json!("f1")).is_err());
         assert_eq!(
             parse_inbound(&env("close", json!({"extra":1}))).unwrap(),
             Inbound::Close
@@ -1012,6 +1050,39 @@ mod tests {
                 "{v}"
             );
         }
+    }
+
+    /// A user message names its files, live and in a page alike, and says
+    /// which are gone; never where they stand.
+    #[test]
+    fn a_user_message_carries_its_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |n: u32, name: &str| crate::chat::files::FileRef {
+            file_id: format!("11111111-1111-4111-8111-{n:012}"),
+            name: name.into(),
+            size: 3,
+            media_type: "text/plain".into(),
+            path: dir.path().join(name).to_string_lossy().into_owned(),
+        };
+        std::fs::write(dir.path().join("a.txt"), "abc").unwrap();
+        let mut m = msg();
+        m.files = vec![file(1, "a.txt"), file(2, "b.txt")];
+        for v in [
+            body(&event("c1", "ses-a", "g", 1, &Out::Message(m.clone()))),
+            body(&history_message("c1", "ses-a", "g", 3, &m, Some("p1"))),
+        ] {
+            assert_eq!(
+                v["files"],
+                json!([
+                    {"file_id": "11111111-1111-4111-8111-000000000001", "name": "a.txt",
+                     "size": 3, "media_type": "text/plain"},
+                    {"file_id": "11111111-1111-4111-8111-000000000002", "name": "b.txt",
+                     "size": 3, "media_type": "text/plain", "removed": true}
+                ])
+            );
+        }
+        let v = body(&history_message("c1", "ses-a", "g", 3, &msg(), None));
+        assert!(v.get("files").is_none(), "{v}");
     }
 
     /// §3.1: the shared core's strict decoder passes a host's chat-v1

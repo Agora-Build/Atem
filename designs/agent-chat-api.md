@@ -368,6 +368,20 @@ Two equivalent forms; the chat form answers in chat ops.
   send when it ends` (Atem's readings, for Astation's agreement). A chat-v1
   `submit` carrying `deliver` is refused `invalid_request`.
 
+- **Files**: upload them first (`file_open`, then `file_put` in order until
+  `ready`), then name them in the prompt: `"files": ["<file_id>", …]`, beside
+  `text` in the chat form and in `payload` in the session form. The text may be
+  blank then. Up to 10 files of up to 50 MB each; they need `control` and no
+  lease, so upload before asking for it. Hash the file before `file_open` and
+  read it from a copy, so it can't change on the way. Keep at most 4 pieces
+  unanswered. After a lost connection, or 20 s without an answer, send
+  `file_open` again and go on from `received`. `files_not_ready` names the
+  files the host doesn't have (`file_ids`): upload those and send the same
+  `requestId` again. `digest_mismatch`: the file changed, start it anew.
+  `no_space`: the host is full. Cancel with `file_drop`. Files are kept for 7
+  days from the message; its `files` say `removed: true` after that. The rules:
+  [session-v1 §6](protocol/atem-session-v1.md#files).
+
 ### 3.3 Receipt states and their chat form
 
 | Receipt state | chat-v1 | Meaning |
@@ -392,7 +406,8 @@ Reported as `rejected`/`error` with these texts:
 | `the agent exited; start it again` | session ended |
 | `prompt too long (max 32768 bytes)` | 32 768 UTF-8 bytes |
 | `prompt contains control characters` | only printable, `\n`, `\t` (ESC is refused, not stripped) |
-| `prompt is empty` | |
+| `prompt is empty` | blank, and without files |
+| `a file is no longer on this host; send it again` | it went between the prompt's acceptance and its turn |
 | `commands and shell mode are not available from chat` | first non-space char is `/` or `!` (`#` is fine) |
 | `the agent is busy; wait for the current turn to finish` | status not `ready`, or another prompt waits for acceptance |
 | `the terminal has unsent input; finish or clear it there` | someone typed locally since the last turn ended, or during it and didn't send it |
@@ -732,11 +747,10 @@ Ops: the channel's `hello` (`revision: 9`), `list`, chat `open`/`submit` or sess
 
 ## 8. Limits and what's not there yet
 
-- Text-only prompts: no slash commands or `!` shell mode from chat (`/` and
-  `!` are refused).
-- **Not implemented:** attachments or images in chat prompts (task screenshots
-  reach agents through directed work since v0.8.2,
-  [host work v1](protocol/atem-host-work-v1.md#6-attachments-and-mark)).
+- Prompts are text and files: no slash commands or `!` shell mode from chat
+  (`/` and `!` are refused).
+- **Not implemented:** reading a message's files back from the host, and files
+  in a prompt while the host is offline.
 - A host without a pinned device list serves no chat at all. A host with one
   (`designs/account-trust.md`) admits several devices, services and browsers at once, each in its own
   end-to-end `atem-ch1` channel the relay can't read.
@@ -747,7 +761,8 @@ Ops: the channel's `hello` (`revision: 9`), `list`, chat `open`/`submit` or sess
   and clients attach to what is already running. A paired host's runtime
   starts with the machine through its per-user service
   ([agent-hosting.md](agent-hosting.md), section 3).
-- Sizes: prompt 32 768 bytes; message 131 072 bytes (≤ 2048 parts); a history
+- Sizes: prompt 32 768 bytes, with up to 10 files of 50 MB (5 GB of files per
+  host); message 131 072 bytes (≤ 2048 parts); a history
   page 50 messages / 256 KiB of content / 1 MiB serialized (older pages and
   lookups with `history`, 8 a second); `receipt.result` 32 reply ids; 8
   conversations per session (the oldest is

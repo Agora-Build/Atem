@@ -2043,6 +2043,7 @@ mod tests {
                             code: wire::ErrorCode::Busy,
                             detail: None,
                             controller: None,
+                            file_ids: Vec::new(),
                         },
                     }),
                 ));

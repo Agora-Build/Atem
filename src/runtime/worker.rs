@@ -306,7 +306,8 @@ pub const NO_REPO_CONFIG_CLAUDE: [&str; 3] = ["--setting-sources", "user", "--st
 /// launches a session: `CLAUDE_CLI_*`/`CODEX_CLI_*` from the launch
 /// environment (else the worker's own), the spec's arguments after them,
 /// and for Claude its chat hooks first (approvals included unless
-/// `claude_approvals` is off). With Atem's Codex hooks on (`script`), a
+/// `claude_approvals` is off; `files`, the session's folder of files sent
+/// beside its prompts, is Claude's to read). With Atem's Codex hooks on (`script`), a
 /// Codex session gets the Codex chat adapter and its session directory
 /// (`approvals/` for the PermissionRequest hook, `events/` for the other
 /// events) for the hooks in `~/.codex/hooks.json` (`chat::codex`), whose
@@ -323,6 +324,7 @@ fn agent_command(
     spec: &WorkerSpec,
     env: Option<&[(OsString, OsString)]>,
     chat_root: &Path,
+    files: Option<&Path>,
     claude_approvals: bool,
     script: Option<&Path>,
     proxy_args: Option<&[String]>,
@@ -339,6 +341,7 @@ fn agent_command(
                 chat_root,
                 &launch_args,
                 claude_approvals,
+                files,
             ) {
                 Ok((adapter, args)) => (Some(adapter), args),
                 Err(error) => {
@@ -795,6 +798,7 @@ pub async fn serve(spec: WorkerSpec, listener: UnixListener, options: WorkerOpti
                 &spec,
                 env.as_deref(),
                 &options.chat_root,
+                Some(&super::chat_files::folder(&options.state, &spec.session_id)),
                 options.claude_approvals,
                 options.approval_script.as_deref(),
                 proxy_args.as_deref(),
@@ -2433,8 +2437,16 @@ mod approval_settings_tests {
     fn claude_approvals_follow_the_setting() {
         let root = tempfile::tempdir().unwrap();
         for on in [true, false] {
-            let launch =
-                agent_command(&spec("claude"), Some(&[]), root.path(), on, None, None).unwrap();
+            let launch = agent_command(
+                &spec("claude"),
+                Some(&[]),
+                root.path(),
+                None,
+                on,
+                None,
+                None,
+            )
+            .unwrap();
             let v = settings(&launch);
             assert_eq!(v["hooks"].get("PermissionRequest").is_some(), on);
             assert_eq!(launch.approvals.is_some(), on);
@@ -2453,7 +2465,7 @@ mod approval_settings_tests {
         let mut off = spec("claude");
         off.no_repo_config = true;
         off.args = vec!["--model".into(), "x".into()];
-        let launch = agent_command(&off, Some(&[]), root.path(), true, None, None).unwrap();
+        let launch = agent_command(&off, Some(&[]), root.path(), None, true, None, None).unwrap();
         let at = launch
             .args
             .iter()
@@ -2465,17 +2477,26 @@ mod approval_settings_tests {
         );
         assert!(at > launch.args.iter().position(|a| a == "--settings").unwrap());
         assert!(at < launch.args.iter().position(|a| a == "--model").unwrap());
-        let on = agent_command(&spec("claude"), Some(&[]), root.path(), true, None, None).unwrap();
+        let on = agent_command(
+            &spec("claude"),
+            Some(&[]),
+            root.path(),
+            None,
+            true,
+            None,
+            None,
+        )
+        .unwrap();
         assert!(
             !on.args
                 .iter()
                 .any(|a| a == "--setting-sources" || a == "--strict-mcp-config")
         );
         let mut codex = spec("codex");
-        let launch = agent_command(&codex, Some(&[]), root.path(), true, None, None).unwrap();
+        let launch = agent_command(&codex, Some(&[]), root.path(), None, true, None, None).unwrap();
         assert!(launch.args.is_empty(), "{:?}", launch.args);
         codex.no_repo_config = true;
-        let refused = agent_command(&codex, Some(&[]), root.path(), true, None, None)
+        let refused = agent_command(&codex, Some(&[]), root.path(), None, true, None, None)
             .err()
             .expect("Codex refused");
         assert_eq!(
@@ -2493,7 +2514,7 @@ mod approval_settings_tests {
         let mut codex = spec("codex");
         codex.credentials = true;
         codex.args = vec!["-m".into(), "o3".into()];
-        let refused = agent_command(&codex, Some(&[]), root.path(), true, None, None)
+        let refused = agent_command(&codex, Some(&[]), root.path(), None, true, None, None)
             .err()
             .expect("no provider, no start");
         assert!(refused.to_string().contains("key proxy"), "{refused}");
@@ -2503,8 +2524,16 @@ mod approval_settings_tests {
             "-c".into(),
             "model_provider=\"atem_x\"".into(),
         ];
-        let launch =
-            agent_command(&codex, Some(&env), root.path(), true, None, Some(&proxy)).unwrap();
+        let launch = agent_command(
+            &codex,
+            Some(&env),
+            root.path(),
+            None,
+            true,
+            None,
+            Some(&proxy),
+        )
+        .unwrap();
         assert_eq!(
             launch.args,
             [
@@ -2523,13 +2552,23 @@ mod approval_settings_tests {
     fn codex_approvals_only_when_consented() {
         let root = tempfile::tempdir().unwrap();
         let script = root.path().join("hooks").join("approval-hook.sh");
-        let off = agent_command(&spec("codex"), Some(&[]), root.path(), true, None, None).unwrap();
+        let off = agent_command(
+            &spec("codex"),
+            Some(&[]),
+            root.path(),
+            None,
+            true,
+            None,
+            None,
+        )
+        .unwrap();
         assert!(off.approvals.is_none() && off.adapter.is_none());
         assert!(!script.exists());
         let on = agent_command(
             &spec("codex"),
             Some(&[]),
             root.path(),
+            None,
             true,
             Some(&script),
             None,
@@ -2554,13 +2593,23 @@ mod approval_settings_tests {
         let home = root.path().join("codex-home");
         let env = [(OsString::from("CODEX_HOME"), home.clone().into_os_string())];
         let hooks = home.join("hooks.json");
-        let off = agent_command(&spec("codex"), Some(&env), root.path(), true, None, None).unwrap();
+        let off = agent_command(
+            &spec("codex"),
+            Some(&env),
+            root.path(),
+            None,
+            true,
+            None,
+            None,
+        )
+        .unwrap();
         assert!(off.notice.is_none());
         assert!(!home.exists(), "never written without consent");
         let on = agent_command(
             &spec("codex"),
             Some(&env),
             root.path(),
+            None,
             true,
             Some(&script),
             None,
@@ -2578,6 +2627,7 @@ mod approval_settings_tests {
             &spec("codex"),
             Some(&env),
             root.path(),
+            None,
             true,
             Some(&script),
             None,
@@ -2591,6 +2641,7 @@ mod approval_settings_tests {
             &spec("codex"),
             Some(&env),
             root.path(),
+            None,
             true,
             Some(&script),
             None,

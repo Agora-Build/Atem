@@ -161,7 +161,13 @@ pub fn event_command(dir: &Path, event: &str) -> String {
 /// `dir`): the `PermissionRequest` hook (600 s) and, on `PostToolUse`, its
 /// note that a tool ran (a prompt answered in the terminal). Without
 /// (`[claude] approvals_hook = false`) Claude's prompts stay in its terminal.
-pub fn write_settings(dir: &Path, approvals: bool) -> anyhow::Result<PathBuf> {
+/// The files a device sends beside a prompt (`files`, the session's folder of
+/// them; `chat::files`) are Claude's to read without asking.
+pub fn write_settings(
+    dir: &Path,
+    approvals: bool,
+    files: Option<&Path>,
+) -> anyhow::Result<PathBuf> {
     use crate::chat::approvals;
     // The one script: chat events and, with `approvals`, the approval hook.
     approvals::install_script(&dir.join(approvals::SCRIPT_NAME))?;
@@ -195,7 +201,13 @@ pub fn write_settings(dir: &Path, approvals: bool) -> anyhow::Result<PathBuf> {
             }]),
         );
     }
-    let body = serde_json::to_string_pretty(&serde_json::json!({ "hooks": hooks }))?;
+    let mut settings = serde_json::json!({ "hooks": hooks });
+    if let Some(files) = files {
+        // A rule's `//` starts an absolute path.
+        let rule = format!("Read(/{}/**)", files.display());
+        settings["permissions"] = serde_json::json!({ "allow": [rule] });
+    }
+    let body = serde_json::to_string_pretty(&settings)?;
     let path = dir.join("settings.json");
     write_private(&path, body.as_bytes())?;
     Ok(path)
@@ -282,7 +294,7 @@ mod tests {
     fn settings_register_every_event_with_the_command() {
         let root = tempfile::tempdir().unwrap();
         let dir = create_session_dir(root.path()).unwrap();
-        let path = write_settings(&dir, true).unwrap();
+        let path = write_settings(&dir, true, None).unwrap();
         assert_eq!(path, dir.join("settings.json"));
         let v: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         for ev in HOOK_EVENTS {
@@ -406,10 +418,26 @@ mod tests {
     }
 
     #[test]
+    fn claude_may_read_the_files_of_its_own_session() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = create_session_dir(root.path()).unwrap();
+        let files = Path::new("/home/me/.config/atem/runtime/files/ses-abcdefgh2345");
+        let path = write_settings(&dir, false, Some(files)).unwrap();
+        let v: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            v["permissions"],
+            serde_json::json!({
+                "allow": ["Read(//home/me/.config/atem/runtime/files/ses-abcdefgh2345/**)"]
+            })
+        );
+        assert!(v["hooks"].is_object());
+    }
+
+    #[test]
     fn settings_without_approvals_keep_only_the_chat_hooks() {
         let root = tempfile::tempdir().unwrap();
         let dir = create_session_dir(root.path()).unwrap();
-        let path = write_settings(&dir, false).unwrap();
+        let path = write_settings(&dir, false, None).unwrap();
         let v: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(v["hooks"].as_object().unwrap().len(), 7);
         assert!(v["hooks"].get("PermissionRequest").is_none());
@@ -439,7 +467,7 @@ mod tests {
         );
         assert_eq!(mode(&dir), 0o700);
         assert_eq!(mode(&dir.join("events")), 0o700);
-        let s = write_settings(&dir, true).unwrap();
+        let s = write_settings(&dir, true, None).unwrap();
         assert_eq!(mode(&s), 0o600);
     }
 
@@ -468,7 +496,7 @@ mod tests {
     fn claudes_events_are_published_in_order_and_read_as_events() {
         let root = tempfile::tempdir().unwrap();
         let dir = create_session_dir(root.path()).unwrap();
-        write_settings(&dir, false).unwrap();
+        write_settings(&dir, false, None).unwrap();
         // Two at once: both published (the script's lock), never dropped.
         let handles: Vec<_> = ["UserPromptSubmit", "PreToolUse"]
             .into_iter()

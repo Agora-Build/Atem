@@ -76,7 +76,7 @@ The repository is a Cargo workspace: the `atem` binary at the root and four libr
 | Astation link: connect, authentication, the selected Station | `src/app.rs`, `app/`, `websocket_client.rs`, `station_route.rs` | `astation-connection.md`, `protocol/station-route-v1.md` |
 | Pairing and device verification | `src/pairing.rs`, `pairing_wire.rs`, `pair_verify.rs`, `pair_folders.rs`, `memory/verification.rs`, `runtime/ops.rs` | `astation-connection.md`, `e2e-encryption.md` |
 | Agent PTY and the shared terminal | `src/pty_session.rs`, `pty_open.rs`, `terminal_share.rs`, `tui/` | `shared-terminal.md` |
-| Agent chat and approvals (Claude and Codex adapters, the hook script) | `src/chat/`, `runtime/worker_chat.rs`, `runtime/worker_approvals.rs` | `agent-chat-host.md`, `agent-chat-api.md` |
+| Agent chat and approvals (Claude and Codex adapters, the hook script), files sent with a prompt | `src/chat/`, `runtime/worker_chat.rs`, `runtime/worker_approvals.rs`, `runtime/chat_files.rs` | `agent-chat-host.md`, `agent-chat-api.md` |
 | Hosting: `runtime.toml`, remote launch, tasks, messages, attachments | `src/runtime/host_work*.rs`, `host_attachments.rs`, `task_turns_bridge.rs` | `agent-hosting.md`, `protocol/atem-host-work-v1.md`, `task-results.md`, `task-delete.md` |
 | Delegated work, messages between hosts, mailboxes, control feeds | `src/runtime/delegated/`, `host_clock/` | `messages-and-tasks.md`, `offline-tasks.md`, `protocol/atem-host-work-v1.md` |
 | Agent workspaces | `src/runtime/workspaces/`, `workspace_*.rs` | `agent-workspaces.md` |

@@ -2395,7 +2395,7 @@ fn submit_vectors_meet_the_host_as_they_say() {
             }
         }
     }
-    assert_eq!(seen, 12);
+    assert_eq!(seen, 20);
 }
 
 /// A force send starts at once beside the executing prompt (never queued
@@ -2511,4 +2511,231 @@ fn a_chat_submit_with_deliver_is_refused() {
         );
         assert!(rt.host.receipt(&rid(1)).is_none());
     }
+}
+
+// ── A prompt's files (session-v1 §6 "Files") ──
+
+fn fid(n: u64) -> String {
+    format!("77777777-7777-4777-8777-{n:012}")
+}
+
+fn file_message(rt: &FakeRuntime, client: &str, s: &str, op: &str, fields: Value) -> Value {
+    let mut m = session(op, fields);
+    m["data"]["binding"] = binding(rt, client, s, None);
+    m
+}
+
+fn file_open(rt: &FakeRuntime, client: &str, s: &str, n: u64) -> Value {
+    let file = json!({"file_id": fid(n), "name": "a.txt", "size": 3, "digest": "0".repeat(64),
+                      "media_type": "text/plain"});
+    file_message(rt, client, s, "file_open", json!({ "file": file }))
+}
+
+fn file_drop(rt: &FakeRuntime, client: &str, s: &str, n: u64) -> Value {
+    file_message(rt, client, s, "file_drop", json!({ "file_id": fid(n) }))
+}
+
+/// The file requests the runtime was asked for: session, principal, request.
+fn file_effects(rt: &FakeRuntime) -> Vec<(String, String, FileRequest)> {
+    let of = |e: &Effect| match e {
+        Effect::File {
+            session_id,
+            principal,
+            request,
+            ..
+        } => Some((session_id.clone(), principal.clone(), request.clone())),
+        _ => None,
+    };
+    rt.effects.iter().filter_map(of).collect()
+}
+
+/// The principal `client`'s requests come from.
+fn principal_of(rt: &mut FakeRuntime, client: &str) -> String {
+    let m = file_drop(rt, client, S1, 99);
+    rt.send(client, &m);
+    got(rt, client);
+    file_effects(rt).pop().expect("asked").1
+}
+
+/// A prompt on S1 with `files`, as a session submit or in its chat form.
+fn prompt_with(
+    rt: &FakeRuntime,
+    client: &str,
+    epoch: u64,
+    n: u64,
+    files: Value,
+    chat: bool,
+) -> Value {
+    let b = binding(rt, client, S1, Some(epoch));
+    if chat {
+        return json!({"type": "agentChat", "data": {"v": 1, "op": "submit",
+            "conversationId": "conv-1", "agentId": S1, "generation": P1, "requestId": rid(n),
+            "text": "", "files": files, "binding": b}});
+    }
+    session(
+        "submit",
+        json!({"binding": b, "request_id": rid(n), "kind": "prompt",
+               "payload": {"text": "", "files": files}}),
+    )
+}
+
+#[test]
+fn whoever_may_prompt_a_session_may_send_it_files() {
+    let mut rt = setup();
+    // No lease needed: another device holds it.
+    hold(&mut rt, "c2", S1);
+    got(&mut rt, "c1");
+    got(&mut rt, "v");
+    let m = file_open(&rt, "c1", S1, 1);
+    rt.send("c1", &m);
+    let put = json!({"file_id": fid(1), "offset": 0, "data": "YWJj"});
+    let put = file_message(&rt, "c1", S1, "file_put", put);
+    rt.send("c1", &put);
+    let m = file_drop(&rt, "c1", S1, 1);
+    rt.send("c1", &m);
+    assert_eq!(
+        got(&mut rt, "c1"),
+        Vec::<Value>::new(),
+        "the runtime answers"
+    );
+    let asked = file_effects(&rt);
+    assert_eq!(asked.len(), 3);
+    assert!(matches!(&asked[0].2, FileRequest::Open(f) if f.file_id == fid(1)));
+    assert!(
+        matches!(&asked[1].2, FileRequest::Put { offset: 0, data, .. } if data == "YWJj"),
+        "{asked:?}"
+    );
+    assert!(asked.iter().all(|(s, p, _)| s == S1 && *p == asked[0].1));
+
+    // Its answers go to who asked, about the message they sent.
+    let att = rt.attachment("c1");
+    let state = atem_client::session::files::FileState {
+        file_id: fid(1),
+        received: 3,
+        ready: true,
+    };
+    let re = put["data"]["id"].as_str().unwrap().to_string();
+    let fx = rt.host.file_answer(&att, re.clone(), Ok(state));
+    rt.apply(fx);
+    let m = only(&mut rt, "c1");
+    assert_eq!((&m["op"], &m["re"]), (&json!("file_state"), &json!(re)));
+    assert_eq!((&m["received"], &m["ready"]), (&json!(3), &json!(true)));
+    let full = Err((wire::ErrorCode::NoSpace, "full"));
+    let fx = rt.host.file_answer(&att, re.clone(), full);
+    rt.apply(fx);
+    let m = only(&mut rt, "c1");
+    assert_error(&m, "no_space");
+    assert_eq!((&m["re"], &m["detail"]), (&json!(re), &json!("full")));
+
+    // A viewer can't; nor on a target that isn't this one.
+    let before = file_effects(&rt).len();
+    let m = file_open(&rt, "v", S1, 2);
+    rt.send("v", &m);
+    assert_error(&only(&mut rt, "v"), "forbidden");
+    let mut m = file_open(&rt, "c1", S1, 2);
+    m["data"]["binding"]["target"]["process_gen"] = json!(P2);
+    rt.send("c1", &m);
+    assert_error(&only(&mut rt, "c1"), "stale_target");
+    assert_eq!(file_effects(&rt).len(), before);
+}
+
+#[test]
+fn a_prompt_names_only_its_senders_ready_files() {
+    for chat in [false, true] {
+        let mut rt = setup();
+        let me = principal_of(&mut rt, "c1");
+        let e = hold(&mut rt, "c1", S1);
+        rt.host.file_ready(S1, &fid(1), &me);
+        rt.host.file_ready(S1, &fid(2), "member:someone-else");
+        rt.host.file_ready(S2, &fid(3), &me);
+        rt.host.file_ready(S1, &fid(4), &me);
+        rt.host.file_gone(S1, &fid(4));
+        let all = json!([fid(1), fid(2), fid(3), fid(4)]);
+        let m = prompt_with(&rt, "c1", e, 1, all, chat);
+        rt.send("c1", &m);
+        let refused = only(&mut rt, "c1");
+        assert_error(&refused, "files_not_ready");
+        assert_eq!(refused["file_ids"], json!([fid(2), fid(3), fid(4)]));
+        assert!(rt.host.receipt(&rid(1)).is_none(), "nothing recorded");
+        // The same request goes once they are here.
+        rt.host.file_ready(S1, &fid(2), &me);
+        let m = prompt_with(&rt, "c1", e, 1, json!([fid(2), fid(1)]), chat);
+        rt.send("c1", &m);
+        let accepted = &got(&mut rt, "c1")[0];
+        if chat {
+            assert_eq!(accepted["op"], "accepted", "{accepted}");
+        } else {
+            assert_eq!(accepted["state"], "accepted", "{accepted}");
+        }
+        let payload = rt.effects.iter().find_map(|e| match e {
+            Effect::Dispatch { payload, .. } => Some(payload.clone()),
+            _ => None,
+        });
+        assert_eq!(
+            payload.unwrap(),
+            json!({"text": "", "files": [fid(2), fid(1)]})
+        );
+        // That request with other files is another one.
+        let m = prompt_with(&rt, "c1", e, 1, json!([fid(1)]), chat);
+        rt.send("c1", &m);
+        let refused = got(&mut rt, "c1");
+        assert_error(refused.last().unwrap(), "request_id_reused");
+    }
+}
+
+#[test]
+fn refused_files_move_no_lease_and_break_no_rule() {
+    let mut rt = setup();
+    let me = principal_of(&mut rt, "c1");
+    let send = |rt: &FakeRuntime, payload: Value, kind: &str| {
+        session(
+            "submit",
+            json!({"binding": binding(rt, "c1", S1, None), "request_id": rid(1),
+                   "acquire": true, "kind": kind, "payload": payload}),
+        )
+    };
+    let m = send(
+        &rt,
+        json!({"text": "see this", "files": [fid(1)]}),
+        "prompt",
+    );
+    rt.send("c1", &m);
+    assert_error(&only(&mut rt, "c1"), "files_not_ready");
+    assert_eq!(rt.host.lease_holder(S1), None, "no lease moved");
+    rt.host.file_ready(S1, &fid(1), &me);
+    let eleven: Vec<String> = (0..11).map(fid).collect();
+    for files in [
+        json!([]),
+        json!([fid(1), fid(1)]),
+        json!(["../etc/passwd"]),
+        json!(eleven),
+    ] {
+        let m = send(&rt, json!({"text": "see this", "files": files}), "prompt");
+        rt.send("c1", &m);
+        assert_error(&only(&mut rt, "c1"), "invalid_request");
+    }
+    // Without files, a prompt still needs a text.
+    let m = send(&rt, json!({"text": " "}), "prompt");
+    rt.send("c1", &m);
+    assert_error(&only(&mut rt, "c1"), "invalid_request");
+    // An acquiring Send with its files takes the lease and goes.
+    let m = send(&rt, json!({"text": "", "files": [fid(1)]}), "prompt");
+    rt.send("c1", &m);
+    let ops = ops(&got(&mut rt, "c1"));
+    assert!(ops.contains(&"receipt".to_string()), "{ops:?}");
+    assert!(rt.host.lease_holder(S1).is_some());
+}
+
+#[test]
+fn an_ended_session_takes_no_new_file_but_lets_one_be_dropped() {
+    let mut rt = setup();
+    rt.process_exited(S1);
+    got(&mut rt, "c1");
+    let m = file_open(&rt, "c1", S1, 1);
+    rt.send("c1", &m);
+    assert_error(&only(&mut rt, "c1"), "session_closed");
+    let m = file_drop(&rt, "c1", S1, 1);
+    rt.send("c1", &m);
+    assert_eq!(got(&mut rt, "c1"), Vec::<Value>::new());
+    assert_eq!(file_effects(&rt).len(), 1);
 }

@@ -771,6 +771,7 @@ mod tests {
                 },
             ],
             task: None,
+            files: Vec::new(),
             error: false,
         };
         let holes = vec![Hole {

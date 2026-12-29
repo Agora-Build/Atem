@@ -56,7 +56,7 @@ the runtime host. The shared fixtures and where they run: [README.md](README.md)
 | Counters (`host_trust_gen`, `lease_epoch`, `runtime_epoch`, `seq`) | JSON integers 0 ≤ n ≤ 2^53−1; a value that would exceed it is refused (`error{code:"unsupported_version"}` for peers, fatal for the host's own counters: it stops admitting and asks for re-pairing) — never wraps |
 | Times | integer milliseconds since the Unix epoch; **display/estimation only** — authority uses monotonic clocks (§5) |
 | Digest | SHA-256, lowercase hex, 64 chars |
-| Bounds | message ≤ 1 MiB after decoding; `payload` ≤ 64 KiB canonical; prompt text ≤ 32 768 bytes; `receipt_query.request_ids` ≤ 64; `detail` ≤ 512 bytes; ≤ 64 in-flight requests per attachment (excess → `busy`); approvals (§6a): `tool` 1–128 bytes, `summary` ≤ 512 bytes, ≤ 8 `always_rules`, rule `label`/`scope` 1–256 bytes each, deny `message` ≤ 512 bytes |
+| Bounds | message ≤ 1 MiB after decoding; `payload` ≤ 64 KiB canonical; prompt text ≤ 32 768 bytes; `receipt_query.request_ids` ≤ 64; `detail` ≤ 512 bytes; ≤ 64 in-flight requests per attachment (excess → `busy`); approvals (§6a): `tool` 1–128 bytes, `summary` ≤ 512 bytes, ≤ 8 `always_rules`, rule `label`/`scope` 1–256 bytes each, deny `message` ≤ 512 bytes; a prompt's files: §6 "Files" |
 | Display text | approval `tool`, `summary`, rule `label`/`scope` are one line: no control characters (C0, DEL, C1); a deny `message` may contain `\n` and no other control character |
 | Unknown fields | ignored; unknown `v` → `unsupported_version` |
 | Parsing | bounds checked before allocation; duplicate object keys, non-integer numbers where integers are required, and out-of-range values are rejected |
@@ -431,12 +431,14 @@ Normative rules:
 | `receipt` | H→C | `request_id`, `target`, `kind`, `state`, `detail?`, `updated_at` |
 | `receipt_query` | C→H | `binding` (no `lease_epoch`), `request_ids` (≤ 64) |
 | `receipts` | H→C | `receipts: [receipt]` (only those bound to that exact target) |
+| `file_open`, `file_put`, `file_drop` | C→H | a prompt's files ("Files" below) |
+| `file_state` | H→C | `file_id`, `received`, `ready` |
 
 Kinds and payloads (v1):
 
 | kind | payload | completes when |
 |---|---|---|
-| `prompt` | `{"text": string}` | the provider confirms the turn ended (chat-v1 `complete`); `detail` is the turn's outcome, `"done"` or `"interrupted"` |
+| `prompt` | `{"text": string, "files"?: [file_id]}` ("Files" below) | the provider confirms the turn ended (chat-v1 `complete`); `detail` is the turn's outcome, `"done"` or `"interrupted"` |
 | `interrupt` | `{}` | the provider reports the turn interrupted, or the turn was already over (`detail`) |
 | `stop` | `{}` | the agent process exits |
 | `approval` | `{"approval_id", "decision", "rule_id"?, "message"?}` (§6a) | the agent reports it applied the decision |
@@ -533,6 +535,60 @@ Kinds and payloads (v1):
 - chat-v1: its `submit.requestId` is this
   `request_id`, it carries `binding`, and its `accepted`/`complete` follow this
   receipt's `accepted`/`completed`.
+
+### Files
+
+A prompt may come with files. The client uploads them first and then sends the
+prompt that names them, so the host never holds a prompt that waits for a file.
+Every host takes them.
+
+| op | dir | fields |
+|---|---|---|
+| `file_open` | C→H | `binding` (no `lease_epoch`), `file: {file_id, name, size, digest, media_type}`: starts an upload, or finds the one there is |
+| `file_put` | C→H | `binding` (same), `file_id`, `offset`, `data` (standard padded base64): the next piece |
+| `file_drop` | C→H | `binding` (same), `file_id`: removes a file no prompt has named; one that isn't there is dropped already |
+| `file_state` | H→C | the answer to all three: `file_id`, `received` (bytes the host has), `ready` (whole, on the disk, and its digest right); after a drop `0` and `false` |
+
+```json
+{"type":"session","data":{"v":1,"op":"file_open","id":"<uuid>","binding":{…},
+ "file":{"file_id":"<uuid v4, the client's>","name":"report.pdf","size":123456,
+         "digest":"<SHA-256 of the file, hex>","media_type":"application/pdf"}}}
+```
+
+- **Who**: an attachment with `control` (scope op `prompt`); no lease. A
+  session that ended takes `file_drop` only.
+- **Bounds**: a file is 0 to 52,428,800 bytes (an empty one is ready at
+  `file_open`), a piece 1 to 98,304. `name` is 1 to 255 bytes of UTF-8 without
+  `/`, control characters, invisible formatting characters or line and
+  paragraph separators, and is neither `.` nor `..`; `media_type` is 1 to 127
+  printable ASCII characters, shown again and never trusted. The shared core
+  has these rules (`session/files.rs`), and `file_name` makes a name that keeps
+  them.
+- **Pieces go in order**: `offset` is what the host has (`received`). A client
+  keeps at most 4 pieces unanswered and sends one file at a time: the
+  Station's queue to the host is shared by all of the account's devices.
+- **Going on**: after a lost channel, a restart of the host or no answer for
+  20 s, `file_open` again with the same `file`, and on from `received`, which
+  may be lower than the last answer said.
+- **The prompt** carries `files`, 1 to 10 different `file_id`s, in either form
+  (session: in `payload`, so the digest covers them; chat: beside `text`), a
+  force send too. Its `text` may be blank then. Each file must be `ready`,
+  uploaded for this session by the same principal; else `files_not_ready` with
+  the others' ids in `file_ids`: nothing is recorded, no lease moves, and the
+  same `request_id` may be sent again. This check comes after the lease's, so
+  files stay for a Send that was `lease_held`.
+- **On the host** ([../agent-chat-host.md](../agent-chat-host.md) "Files"): a
+  file is kept for 7 days from the prompt that last named it, one no prompt
+  named for 24 h from its first `file_open`. A file that went between a prompt's
+  acceptance and its dispatch rejects that prompt.
+- **In the chat**, the user message carries `files: [{file_id, name, size,
+  media_type, removed?}]`, live and in history, for every viewer; `removed: true`
+  once the file is no longer on the host. Its text is the sender's own; a
+  message of files alone has no parts. The files' content can't be read back.
+- Files don't go through the host's mailbox: a prompt with files needs the host
+  online.
+
+Vectors: `fixtures/session/files-v1.json` and `submit-v1.json`.
 
 ## 6a. Approvals
 
@@ -763,6 +819,9 @@ Errors are answered in the family of the request:
 | `session_closed` | the session no longer accepts submissions |
 | `busy` | the agent or attachment can't take it now |
 | `paused` | authorization freshness deadline passed; viewing/control paused |
+| `no_space` | the host has no room for the file (§6 "Files"); nothing older is removed to make room |
+| `digest_mismatch` | the bytes aren't the file `file_open` named; the host dropped them |
+| `files_not_ready` | a prompt names files the host doesn't have ready from this principal for this session; `file_ids` lists them |
 
 ## 8. Fixtures
 

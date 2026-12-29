@@ -1618,6 +1618,7 @@ fn a_chat_send_names_the_holder_then_takes_over_when_confirmed() {
             sequenced: true,
             controller: Some(holder.clone()),
             page_id: None,
+            file_ids: Vec::new(),
         }]
     );
     assert!(rt.host.receipt(&rid(1)).is_none());

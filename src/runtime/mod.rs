@@ -6,6 +6,7 @@
 pub mod adopt;
 pub mod agent_auth;
 pub mod broker;
+mod chat_files;
 pub mod client;
 pub mod collab;
 pub mod collab_context;

@@ -511,6 +511,7 @@ fn text_message(id: &str, turn: &str) -> crate::chat::session::ChatMessage {
             markdown: id.into(),
         }],
         task: None,
+        files: Vec::new(),
         error: false,
     }
 }
