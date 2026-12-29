@@ -739,7 +739,7 @@ account key. A service `add` or `set_roles` whose scope holds `launch`,
 
 | call | effect for the app |
 |---|---|
-| `repo_key_of_remote(url)`, `local_folder_key(folder_name)` | a workspace's repo key, as Atem records it: the normalized `origin` remote (`github.com/agora-build/atem`, ASCII lowercase, credentials/port/outer `/`/`.git` dropped until none is left; always one `group_repos_build` takes, none for a remote with white space or an invisible character, and none for one whose key would hold `@`, `:`, `?` or `#`: nothing is stripped or guessed, so `https://github.com/org/repo.git?x=1#frag` has no key, while `https://user:TOKEN@github.com/org/repo.git` is `github.com/org/repo`; designs/groups.md §3), else `local:<folder>` (case kept) |
+| `repo_key_of_remote(url)`, `local_folder_key(folder_name)` | a workspace's repo key, as Atem records it: the normalized `origin` remote (`github.com/agora-build/atem`, ASCII lowercase, credentials/port/outer `/`/`.git` dropped until none is left; always one `group_repos_build` takes, none for a remote with white space or an invisible character, and none for one whose key would hold `@`, `:`, `?` or `#`: nothing is stripped or guessed, so `https://github.com/org/repo.git?x=1#frag` has no key, while `https://user:TOKEN@github.com/org/repo.git` is `github.com/org/repo`; designs/groups.md §3), else `local:<folder>` (case kept). A host names a workspace's `repo` as Git spells it (`github.com/Agora-Build/Atem`): show it, and compare its key, `repo_key_of_remote("https://" + repo)`, or the name itself when that gives none (`local:<folder>`) |
 | `repo_key_hash_from_mac(kid, mac)` | **the recommended path**: `h1.<kid>.<hex>` of the HMAC-SHA256 the platform computed with `K` itself (no derived subkey) for the generation `kid` over `repo_key_hash_input(repo_key)`; the key stays in the key store (WebCrypto: `crypto.subtle.sign("HMAC", key, input)`). Memory sync's keyed hash of a repo key |
 | `repo_key_hash(account_key, repo_key)` | the software form, only for an app that already holds `K` bytes in memory (the restore and K-backup flows, as `seal_k_backup` takes them); WASM: `software-keys` builds only |
 | `is_repo_key_hash(text)` | whether `text` has that form |
@@ -1767,7 +1767,8 @@ fetched.
 
 - `matching_groups(groups, documents, host_id, repo_key?)` → the
   `GroupInfo`s that match a session on `host_id` whose workspace has
-  `repo_key` (a `WorkspaceInfo`'s `repo`; none: nothing matches):
+  `repo_key` (the key of a `WorkspaceInfo`'s `repo`, "Repo keys" above, never
+  its name; none: nothing matches):
   `groups` the log's `groups()`, `documents` the exact bytes of the
   repos documents it accepted, any order. A group whose document isn't
   among them has no repos. A document that doesn't read is

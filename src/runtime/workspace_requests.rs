@@ -292,13 +292,14 @@ impl BrowseCache {
 }
 
 /// One record as a list's background read found it: checked on disk (its
-/// row as it is now, its directory resolved) and its directory's repo
-/// key.
+/// row as it is now, its directory resolved) and its directory's repo:
+/// its key, which scopes and filters compare, and its name, which is shown.
 #[derive(Clone)]
 struct Listed {
     row: WorkspaceRow,
     at: Resolved,
     repo: String,
+    name: String,
 }
 
 /// The records as one background read found them, the most recently used
@@ -310,7 +311,8 @@ struct Snapshot {
     cut: bool,
 }
 
-/// A list read: who asked (its principal) and its filters.
+/// A list read: who asked (its principal) and its filters (the repo's by
+/// its key).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ListKey {
     caller: String,
@@ -569,15 +571,20 @@ fn read_records(state: &Path, roots: &Roots, slots: &Slots) -> Result<Snapshot, 
         repo_key_until(at, LIST_GIT_PER_CALL, Some(deadline), Some(slots))
     });
     let mut listed = Vec::with_capacity(current.len());
-    for ((row, at), key) in current.into_iter().zip(read) {
-        let Some(repo) = key.into_key() else {
+    for ((row, at), read) in current.into_iter().zip(read) {
+        let (Some(repo), Some(name)) = (read.key(), read.name().map(str::to_string)) else {
             log_unread(&row.id);
             continue;
         };
         if row.repo_key != repo {
             let _ = store.set_repo_key(at.id(), &repo);
         }
-        listed.push(Listed { row, at, repo });
+        listed.push(Listed {
+            row,
+            at,
+            repo,
+            name,
+        });
     }
     Ok(Snapshot {
         began,
@@ -674,7 +681,7 @@ impl HostBridge {
         let key = ListKey {
             caller: a.name(),
             root: root.map(str::to_string),
-            repo: repo.map(str::to_string),
+            repo: repo.map(atem_client::repo::key_of_repo_name),
         };
         if let Some(read) = self.work.lists.reads.iter_mut().find(|r| r.key == key) {
             read.asked = Instant::now();
@@ -749,7 +756,7 @@ impl HostBridge {
                 root: row.root,
                 path: row.path,
                 kind: row.kind,
-                repo: l.repo,
+                repo: l.name,
                 state: row.state,
                 git_ref: row.git_ref,
                 branch: row.branch,
@@ -957,7 +964,7 @@ impl HostBridge {
     /// path}` is: `forbidden` with its fixed detail, a path outside the
     /// roots or no directory included), the first [`MAX_BROWSE`] by name,
     /// `more` when it left others out (no cursor). Each says whether it is
-    /// a Git checkout with its repo key, the workspace it is (by its
+    /// a Git checkout with its repo's name, the workspace it is (by its
     /// record's directory identity) and whether a session `a` may see runs
     /// there. A caller scoped to `groups` sees only the subdirectories
     /// whose key (the one a launch there takes: `local:<name>` for a plain

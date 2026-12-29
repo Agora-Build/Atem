@@ -956,13 +956,13 @@ pub fn new_workspace_id() -> String {
 /// Each Git call of [`repo_key`].
 pub const REPO_KEY_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// A directory's repo key as read (ruling R10): what Git answered, the
-/// folder's own key where no Git is on the way, or nothing. Never a guess:
-/// no caller turns [`KeyRead::Unknown`] into a key.
+/// A directory's repo as read (ruling R10): its name by what Git answered,
+/// the folder's own where no Git is on the way, or nothing. Never a guess:
+/// no caller turns [`KeyRead::Unknown`] into a name or a key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KeyRead {
-    /// Git answered: its repository's `origin`
-    /// ([`atem_client::repo::repo_key_of_remote`]), else
+    /// Git answered: its repository's `origin` as Git spells it
+    /// ([`atem_client::repo::remote_label`]), else
     /// `local:<the repository root's folder name>`.
     Read(String),
     /// No `.git` from the directory up to its root (roots bound the
@@ -975,20 +975,18 @@ pub enum KeyRead {
 }
 
 impl KeyRead {
-    /// The key, when one was read.
-    pub fn key(&self) -> Option<&str> {
+    /// The repo's name, when it was read: what a list and a browse show.
+    pub fn name(&self) -> Option<&str> {
         match self {
-            Self::Read(key) | Self::NoGit(key) => Some(key),
+            Self::Read(name) | Self::NoGit(name) => Some(name),
             Self::Unknown => None,
         }
     }
 
-    /// [`KeyRead::key`], owned.
-    pub fn into_key(self) -> Option<String> {
-        match self {
-            Self::Read(key) | Self::NoGit(key) => Some(key),
-            Self::Unknown => None,
-        }
+    /// Its key, what everything compares
+    /// ([`atem_client::repo::key_of_repo_name`]).
+    pub fn key(&self) -> Option<String> {
+        self.name().map(atem_client::repo::key_of_repo_name)
     }
 }
 
@@ -1050,10 +1048,10 @@ pub(crate) fn repo_key_in(
     }
     match git::run(dir, &["remote", "get-url", "origin"], left()) {
         Ok(url) => {
-            if let Some(key) = atem_client::repo::repo_key_of_remote(url.trim())
-                .filter(|key| is_workspace_repo(key))
+            if let Some(label) =
+                atem_client::repo::remote_label(url.trim()).filter(|label| is_workspace_repo(label))
             {
-                return KeyRead::Read(key);
+                return KeyRead::Read(label);
             }
         }
         // Git hangs here: asking again would too.
@@ -1068,8 +1066,7 @@ pub(crate) fn repo_key_in(
     }
     match git::run(dir, &["rev-parse", "--show-toplevel"], left()) {
         Ok(top) if !top.trim().is_empty() => {
-            let key =
-                atem_client::repo::local_folder_key(&git::folder_name(Path::new(top.trim())));
+            let key = atem_client::repo::local_folder_key(&git::folder_name(Path::new(top.trim())));
             match is_workspace_repo(&key) {
                 true => KeyRead::Read(key),
                 false => KeyRead::Unknown,

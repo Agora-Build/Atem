@@ -58,8 +58,8 @@
 use super::git::{Git, GitError, Groups, Held, Worktree, hold};
 use super::store::{DELETED, DISCARDED, DeleteRequest, EXPIRED, PARTLY_REMOVED};
 use super::{
-    DirId, KeyRead, MARKER, Resolved, Roots, Validity, WorkspaceDb, WorkspaceRow, atem_clone_of,
-    bare_name, git_entry, git_on_the_way, marker_id, one_line, repo_key, repos_dir,
+    DirId, MARKER, Resolved, Roots, Validity, WorkspaceDb, WorkspaceRow, atem_clone_of, bare_name,
+    git_entry, git_on_the_way, marker_id, one_line, repo_key, repos_dir,
 };
 use crate::runtime::workspace_launch::{
     GitWork, Job, JobBudget, MAX_LISTED, Polled, TagStart, WorkList,
@@ -569,9 +569,8 @@ pub fn check(
         Err(_) => return Err(Refusal::Busy(RECORDS_FAILED.into())),
     };
     if let Some(key) = scope_key {
-        match repo_key(&at) {
-            KeyRead::Read(now) | KeyRead::NoGit(now) if now == key => {}
-            _ => return Err(Refusal::Busy(REPO_CHANGED.into())),
+        if repo_key(&at).key().as_deref() != Some(key) {
+            return Err(Refusal::Busy(REPO_CHANGED.into()));
         }
     }
     match row.state {

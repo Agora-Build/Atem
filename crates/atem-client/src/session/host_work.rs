@@ -12,6 +12,7 @@ use super::workspace::{
     self, BrowseEntry, RepoBound, WORKSPACES_FEATURE, WorkspaceInfo, WorkspaceSpec,
 };
 use crate::canonical::MAX_SAFE_INTEGER;
+use crate::repo::key_of_repo_name;
 
 pub const LAUNCH_FEATURE: &str = "host.launch";
 pub const WORK_FEATURE: &str = "host.work";
@@ -314,8 +315,9 @@ pub enum Request {
     /// The host's bounds (its roots, the repos it may clone with their ref
     /// patterns) and the workspaces it knows that the caller may use
     /// (`host.workspaces`). A read under the `launch` op. Each filter named
-    /// applies, both together when both are named (AND), and matches the
-    /// workspace's `root` or `repo` as an exact string (**Atem's
+    /// applies, both together when both are named (AND): `root` matches the
+    /// workspace's as an exact string, `repo` by its key
+    /// ([`crate::repo::key_of_repo_name`]), so in any capitals (**Atem's
     /// reading**; [`Response::answers`] holds a result to it).
     #[serde(rename = "workspace_list")]
     WorkspaceList {
@@ -1024,10 +1026,15 @@ impl Response {
             (
                 ResultBody::Workspaces { workspaces, .. },
                 Request::WorkspaceList { root, repo, .. },
-            ) => workspaces.iter().all(|w| {
-                root.as_ref().is_none_or(|root| &w.root == root)
-                    && repo.as_ref().is_none_or(|repo| &w.repo == repo)
-            }),
+            ) => {
+                let key = repo.as_deref().map(key_of_repo_name);
+                workspaces.iter().all(|w| {
+                    root.as_ref().is_none_or(|root| &w.root == root)
+                        && key
+                            .as_ref()
+                            .is_none_or(|key| &key_of_repo_name(&w.repo) == key)
+                })
+            }
             // `workspace_browse`: the directory asked about.
             (
                 ResultBody::Browse { root, path, .. },
@@ -2628,6 +2635,23 @@ mod tests {
                 .answers(&by_repo)
         );
         assert!(answer(&by_repo, body(vec![])).unwrap().answers(&by_repo));
+        // A repo is one repo in any capitals; a folder's name keeps its case.
+        let spelled = info(WS_A, "~/Dev", "github.com/Agora-Build/Atem");
+        for (asked, answered) in [
+            (REPO, true),
+            ("github.com/Agora-Build/Atem", true),
+            ("github.com/agora-build/other", false),
+        ] {
+            let by = workspace_list(None, Some(asked));
+            let listed = answer(&by, body(vec![spelled.clone()])).unwrap();
+            assert_eq!(listed.answers(&by), answered, "{asked}");
+        }
+        let by_folder = workspace_list(None, Some("local:Notes"));
+        assert!(
+            !answer(&by_folder, body(vec![b.clone()]))
+                .unwrap()
+                .answers(&by_folder)
+        );
         // Out of order or twice: no result.
         assert!(answer(&all, body(vec![b.clone(), a.clone()])).is_err());
         assert!(answer(&all, body(vec![a.clone(), a.clone()])).is_err());

@@ -10,8 +10,8 @@ use crate::host_actions::{group_info, group_of};
 use crate::types::GroupInfo;
 
 /// The groups among `groups` (`MembershipLog::groups`) that match a
-/// session on `host_id` whose workspace has `repo_key` (a workspace's
-/// `group`): the host in `hosts` and the key in the group's repos, by
+/// session on `host_id` whose workspace has `repo_key` (the key of its
+/// `repo`, `repo_key_of_remote("https://" + repo)`): the host in `hosts` and the key in the group's repos, by
 /// the accepted `documents` (their exact bytes, any order; a group whose
 /// document isn't among them has no repos). None without a repo key.
 /// Several: a launch there names one (`host_launch`'s `group_id`).

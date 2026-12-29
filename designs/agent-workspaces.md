@@ -166,7 +166,9 @@ Every workspace Atem has used or made has:
 - its root and its path relative to the root;
 - its kind;
 - its repo key: from the Git `origin` as today, or `local:<directory
-  name>` when it isn't a Git checkout (today's rule). It is read, never
+  name>` when it isn't a Git checkout (today's rule). The two answers below
+  name the repo as Git spells it, its label ([groups.md](groups.md) §3), with
+  no sync needed; the key is what is compared. It is read, never
   guessed (**Atem's reading, for Astation**): when a `.git` is on the way
   from the directory up to its root and Git fails or runs out of time, the
   repo key can't be read. A `workspace_list` then leaves the workspace out
@@ -198,7 +200,7 @@ There's no background scan. Astation finds workspaces in two ways (§4):
   ones an agent has run in. This is the picker's recent list.
 - **`workspace_browse`:** walks the directories under a root on demand, like a
   file picker. One directory's subdirectories at a time, each marked as a Git
-  checkout (with its repo key) or not, known to Atem or not, and in use or
+  checkout (with its repo's name) or not, known to Atem or not, and in use or
   not. Git and non-Git directories alike show up, and the listing is always
   current.
 
@@ -537,8 +539,8 @@ Commands, arguments and environment values still never come over the wire.
 
 | Request | Answer |
 |---|---|
-| `workspace_list {root?, repo?}` | **The host's bounds:** the roots, and the repos Atem may clone, each with its ref patterns. **The workspaces Atem knows** that the caller may use, each with its id, root and path, kind, repo, the ref a created Git workspace started from, state, live sessions, last use, and whether it has uncommitted or unpushed work. |
-| `workspace_browse {root, path}` | The subdirectories of one directory under a root (the root itself when `path` is empty), at most 256, sorted by name. Each says whether it's a Git checkout (with its repo key), whether it's a workspace Atem knows (with its id), and whether an agent runs there. The path follows the rules above; hidden directories are left out. |
+| `workspace_list {root?, repo?}` | **The host's bounds:** the roots, and the repos Atem may clone, each with its ref patterns. **The workspaces Atem knows** that the caller may use, each with its id, root and path, kind, repo (as Git spells it), the ref a created Git workspace started from, state, live sessions, last use, and whether it has uncommitted or unpushed work. |
+| `workspace_browse {root, path}` | The subdirectories of one directory under a root (the root itself when `path` is empty), at most 256, sorted by name. Each says whether it's a Git checkout (with its repo as Git spells it), whether it's a workspace Atem knows (with its id), and whether an agent runs there. The path follows the rules above; hidden directories are left out. |
 | `workspace_delete {request_id, workspace_id, discard?}` | `workspace_deleted`; or `busy` with the reason (a live session, or uncommitted or unpushed work without `discard: true`, a first ask while the job runs, and the others in §3, "Explicit delete"); or `forbidden` for a directory Atem didn't create or one out of the caller's scope. Idempotent by `request_id` (the same id with another workspace, `discard` or sender is `request_id_reused`). `discard` is `true` or absent. |
 
 Creating a workspace happens only through `host_launch`. Astation's flow is

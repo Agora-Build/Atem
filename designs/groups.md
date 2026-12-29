@@ -122,8 +122,9 @@ A group's repos are a document that only the account's devices can read.
 - A repo's **label** is the same with the remote's capitals kept
   (`github.com/Agora-Build/Atem`); in ASCII lowercase it is the key. Atem and
   the apps show the label and compare the key, which is all that hashes,
-  scopes and other messages carry. A key is a label too: an app that knows
-  only the key writes it.
+  scopes and other messages carry, but for a host's `workspace_list` and
+  `workspace_browse` answers: they name each repo by its label. A key is a
+  label too: an app that knows only the key writes it.
 - The document is strict JSON (R9.1) with exactly these fields, at most
   65,536 bytes. Its bytes are what its writer wrote; nobody encodes it again.
   `repos_hash` is the SHA-256 of those bytes.

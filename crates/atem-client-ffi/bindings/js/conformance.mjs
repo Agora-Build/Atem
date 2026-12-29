@@ -2854,7 +2854,7 @@ check("host work: request vectors and result correlation", () => {
     if (!requests.cases.some((c) => c.name === name && !c.valid)) throw new Error(`${name} missing`);
   }
   eq(m.hostWorkRequestValid("not json"), false);
-  eq(requests.answers.length, 58);
+  eq(requests.answers.length, 61);
   for (const c of requests.answers) eq(m.hostWorkResultAnswers(str(c.request), str(c.result)), c.answers, c.name);
   // Read as strictly as the connection reads a record: a duplicate key
   // (here a wrong `re` before the right one) is no result.
@@ -2971,8 +2971,8 @@ check("host work: item results read as the core reads them", () => {
 // a credentials launch past the key proxy).
 check("host work: workspace results read as the core reads them (host.workspaces)", () => {
   for (const [kind, name, count] of [
-    ["workspaces", "workspace_list", 76],
-    ["browse", "workspace_browse_subdirectory", 44],
+    ["workspaces", "workspace_list", 77],
+    ["browse", "workspace_browse_subdirectory", 45],
     ["workspace_deleted", "workspace_delete", 6],
     ["launch", "recover_launch", 22],
     ["launch_report", "launch_report", 79],

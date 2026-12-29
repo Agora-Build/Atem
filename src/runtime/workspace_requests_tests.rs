@@ -845,7 +845,8 @@ fn wr_a_change_and_the_kept_time_drop_an_answer_given() {
 
 /// designs/groups.md §4, §7: a service scoped to `groups` lists,
 /// browses and deletes the workspaces a listed group matches, one that
-/// several match among them, and sees nothing of another group's.
+/// several match among them, and sees nothing of another group's. Each repo
+/// is named as Git spells it and compared by its key, in any capitals.
 #[test]
 fn wr_a_scoped_service_sees_its_repos_workspaces() {
     local_test(async |root| {
@@ -855,9 +856,9 @@ fn wr_a_scoped_service_sees_its_repos_workspaces() {
         ws_configure(&mut rig, &ws_repo(&url, "[\"*\"]"));
         for name in ["one", "both", "theirs"] {
             let dir = root.join(name);
-            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::create_dir_all(dir.join("inner")).unwrap();
             wr_git(&dir, &["init", "-q"]);
-            let origin = format!("https://github.com/agora-build/{name}.git");
+            let origin = format!("https://github.com/Agora-Build/{name}.git");
             wr_git(&dir, &["remote", "add", "origin", &origin]);
         }
         let [one, both, theirs] =
@@ -884,13 +885,34 @@ fn wr_a_scoped_service_sees_its_repos_workspaces() {
         };
         assert_eq!(wr_paths(&workspaces), ["both", "one"]);
         assert_eq!(repos.len(), 1, "the repo of its group");
+        let spelled = |name: &str| format!("github.com/Agora-Build/{name}");
+        for w in &workspaces {
+            assert_eq!(w.repo, spelled(&w.path));
+            let store = rig.bridge.work.workspaces.as_ref().unwrap().store();
+            let recorded = store.by_id(&w.id).unwrap().unwrap().repo_key;
+            assert_eq!(recorded, w.repo.to_ascii_lowercase());
+        }
+        for (repo, listed) in [
+            (one.as_str(), vec!["one"]),
+            (spelled("one").as_str(), vec!["one"]),
+            (theirs.as_str(), vec![]),
+        ] {
+            let filtered = wr_list(&mut rig, &service, None, Some(repo));
+            assert_eq!(wr_paths(&wr_workspaces(filtered)), listed, "{repo}");
+        }
         let top = root.to_str().unwrap().to_string();
-        let mut names: Vec<String> = wr_entries(wr_browse(&mut rig, &service, &top, ""))
+        let entries: Vec<_> = wr_entries(wr_browse(&mut rig, &service, &top, ""))
             .into_iter()
-            .map(|e| e.name)
+            .map(|e| (e.name, e.repo))
             .collect();
-        names.sort();
-        assert_eq!(names, ["both", "one"]);
+        let shown = ["both", "one"].map(|name| (name.to_string(), Some(spelled(name))));
+        assert_eq!(entries, shown);
+        // A plain directory in a checkout is of the checkout's repo.
+        for (within, inner) in [("one", vec!["inner"]), ("theirs", vec![])] {
+            let entries = wr_entries(wr_browse(&mut rig, &service, &top, within));
+            let names: Vec<_> = entries.iter().map(|e| e.name.as_str()).collect();
+            assert_eq!(names, inner, "{within}");
+        }
 
         // A created workspace both groups match, and one of neither.
         wl_settled(&mut rig).await;
@@ -898,7 +920,7 @@ fn wr_a_scoped_service_sees_its_repos_workspaces() {
         let (shared, shared_dir) = wl_create(&rig, wl_worktree(&url), None);
         // Its repo key is its origin's: one that can't be fetched, so its
         // work isn't known and the delete discards it.
-        let origin = "https://example.invalid/fixture/repo.git";
+        let origin = "https://example.invalid/Fixture/Repo.git";
         wr_git(&shared_dir, &["remote", "set-url", "origin", origin]);
         let (neither, neither_dir) = wl_create(&rig, empty, None);
         let req = wl_delete(&rig, &shared, "req-shared", Some(true));

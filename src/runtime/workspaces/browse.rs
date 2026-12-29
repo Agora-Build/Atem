@@ -40,8 +40,8 @@ pub(super) const LIMITS: Limits = Limits {
     workers: 8,
 };
 
-/// One subdirectory a [`scan`] found: its name, its identity, its repo
-/// key when it is a Git checkout (what a browse shows), and the repo key
+/// One subdirectory a [`scan`] found: its name, its identity, its repo's
+/// name when it is a Git checkout (what a browse shows), and the repo key
 /// a launch there takes (`key`), what a scoped caller's scope is compared
 /// with: a checkout's own; else `local:<name>` when no `.git` is on the
 /// browsed directory's way up to its root; else the browsed directory's,
@@ -71,8 +71,8 @@ pub struct Scan {
 /// user's, or writable by others and not sticky), and one whose name a
 /// request couldn't name ([`browse_name_ok`]: hidden, a control character,
 /// not UTF-8). Each Git checkout (a `.git` directory or file in it) with
-/// its repo key (Git bounded: 2 s a call, 8 at once, 10 s in all); one
-/// whose key couldn't be read in that time is left out too (ruling R10:
+/// its repo's name (Git bounded: 2 s a call, 8 at once, 10 s in all); one
+/// whose repo couldn't be read in that time is left out too (ruling R10:
 /// the answer names a checkout's repo, and none is guessed). Every
 /// subdirectory with the key a launch there takes ([`Subdir::key`]; the
 /// browsed directory's Git asked only with `keys`, for a scoped caller).
@@ -168,7 +168,7 @@ pub(super) fn scan_limited(
     // key): read only for a scoped caller's scan.
     let in_git = git_on_the_way(&at);
     let enclosing = (keys && in_git)
-        .then(|| repo_key_until(&at, limits.per_call, Some(deadline), None).into_key())
+        .then(|| repo_key_until(&at, limits.per_call, Some(deadline), None).key())
         .flatten();
     let checkouts: Vec<(PathBuf, String)> = eligible
         .iter()
@@ -186,10 +186,7 @@ pub(super) fn scan_limited(
             let (repo, key) = match read.remove(&dir.join(&name)) {
                 // A checkout whose key couldn't be read: left out.
                 Some(KeyRead::Unknown) => return None,
-                Some(read) => {
-                    let repo = read.into_key();
-                    (repo.clone(), repo)
-                }
+                Some(read) => (read.name().map(str::to_string), read.key()),
                 None if in_git => (None, enclosing.clone()),
                 None => (None, Some(atem_client::repo::local_folder_key(&name))),
             };
