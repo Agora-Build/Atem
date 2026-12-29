@@ -52,19 +52,18 @@ Memory never starts an agent's turn: work for an agent is a message or a task
 
 A `repo` scope is on the wire as the keyed hash of the repo key
 (`h1.<kid>.<hex>`). Each host keeps the hash → key names it computed itself
-in `cred/repo_names.json`, with each repo's label, and learns others from the
-account's directory of repo names ([e2e-encryption.md](e2e-encryption.md),
-"The directory of repo names"). The repos documents of its groups give it
-labels too.
+in `cred/repo_names.json`, with each repo's label. The repos documents of its
+groups give it more keys to hash, and labels
+([memory-and-vault-scopes.md](memory-and-vault-scopes.md), "Repo names").
 
 A repo key is lowercase ([groups.md](groups.md), section 3), and repos are
 compared by it. What atem **shows** is the last part of the label, the repo as
 Git spells it: `repo Atem`. A sync records the label of the checkout it runs
-in and takes the others from the directory; a repo with none shows its key's.
+in; a repo with no label shows its key's.
 
 ### Repos not known here yet
 
-A host that never used a repo has no name for its hash, so a pulled fact or
+A host that doesn't know a repo has no name for its hash, so a pulled fact or
 skill of that repo is **unnamed**:
 
 - The pull keeps it as it is, under the hash, and moves the cursor on. One
@@ -74,10 +73,9 @@ skill of that repo is **unnamed**:
 - Once this machine has the name, the next sync resolves it: the row moves to
   the repo key and is applied like any other. When a hash under the current
   key has no name, the sync first hashes, and records, every repo this machine
-  knows by its label (the checkout it runs in too) or only under an earlier
-  key (after a rotation). So `atem sync` in that checkout is enough. A sync that pulled
-  such a row also reads the directory, which names it with no sync there. A
-  sync with no such row and nothing to publish makes no directory request.
+  knows by its label (the checkout it runs in too), from a group it is in, or
+  only under an earlier key (after a rotation). So `atem sync` in that checkout
+  is enough, and so is adding the repo to one of the host's groups.
 - A skill already stored under the repo key stays unless the resolved one is
   later: a higher version, or the same version with a higher seq (a purge
   rewrites its version in place, so a purge wins over the older copy).
@@ -781,8 +779,8 @@ atem status                         # its Memory: lines: pending ops, last sync,
    local copy (see "Relay API").
 4. **Resolve** unnamed rows whose repo is now known (recorded in
    `repo_names.json`, or learned now: the checkout the sync runs in, the
-   directory of repo names, and after a rotation the repos this machine
-   already knows), and drop skills under a hash it can never name. Any
+   repos of its groups, and after a rotation the repos this machine already
+   knows), and drop skills under a hash it can never name. Any
    failure here (the name lookup, the cred agent or the store) only leaves
    them unnamed, with a note.
 5. **Apply** memory blocks and skills to every discovered agent, and print

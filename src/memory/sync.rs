@@ -8,7 +8,6 @@ use std::sync::Arc;
 use crate::memory::adapters::{apply_memory, apply_skills, Agent, Ctx, Mark, ReportLine};
 use crate::memory::api::{seal_cost, ApiError, ConflictCheck, KnowledgeClient, ModeRefusal, OpResult, SealState, MAX_SKILL_VERSION, PULL_LIMIT, TEMPORARY_REFUSALS};
 use crate::memory::crypto::{total, Planner, WireRow};
-use crate::memory::repo_directory::Directory;
 use crate::memory::block::contains_reserved;
 use crate::memory::may_hold;
 use crate::memory::harvest::{claude_memory_dir, harvest_dir, origin_prefix, Harvested, NoteScopes};
@@ -955,11 +954,6 @@ pub fn apply_all(store: &Store, ctx: &Ctx) -> Result<Vec<ReportLine>> {
 pub struct SyncOptions {
     /// Take in what Claude saved in this checkout, in these scopes.
     pub harvest: Option<NoteScopes>,
-    /// The directory of repo names (`repo_directory`), once the pull is
-    /// over: read when the pull met a hash this host can't name (its names
-    /// name it) or this host records names not marked published, then given
-    /// those names. Best effort; no request otherwise (`DirectorySync`).
-    pub directory: bool,
 }
 
 #[derive(Debug, Default)]
@@ -1778,184 +1772,14 @@ where
 /// Runs once the pull is over (`pull_all` returns after its last page
 /// committed, the pages fetched or opened beyond it discarded), never inside
 /// a page's transaction: the agent's work comes first, then one transaction
-/// of its own. `known`: the names of the directory of repo names, hashed
-/// under the unnamed hashes' kids too.
-async fn resolve_repos(store: &Store, client: &KnowledgeClient, known: Vec<String>) -> Result<()> {
+/// of its own.
+async fn resolve_repos(store: &Store, client: &KnowledgeClient) -> Result<()> {
     let hashes = store.unnamed_repos()?;
     if hashes.is_empty() {
         return Ok(());
     }
-    let naming = client.learn_repos(hashes, known).await?;
+    let naming = client.learn_repos(hashes).await?;
     store.resolve_repos(&naming.named, &naming.stale, &naming.dropped)
-}
-
-/// A store's mark that this host's recorded repo names were all in the
-/// directory of repo names: `directory_mark:<account>:<kid>` their digest
-/// (`migration::names_digest`, its first 8 bytes), and `…_at:…` when (unix
-/// seconds). A sync whose names match a mark less than a day old, and whose
-/// pull met no hash it can't name, reads no directory.
-const DIRECTORY_MARK: &str = "directory_mark";
-
-/// How long a mark spares a sync the directory: a day, so a directory
-/// removed or rolled back is found again.
-const DIRECTORY_MARK_SECS: i64 = 24 * 60 * 60;
-
-/// How long an unchanged set of unnamed repo hashes is spared the
-/// directory read after one: an hour. A hash no host can name stays unnamed
-/// for good, and would otherwise cost every sync the read.
-const DIRECTORY_UNNAMED_SECS: i64 = 60 * 60;
-
-/// The store's keys for the last directory read made for an unnamed set:
-/// its digest and when (`directory_unnamed:<account>:<kid>`, `…_at:…`).
-fn directory_unnamed_keys(account: &str, kid: &str) -> (String, String) {
-    (
-        format!("directory_unnamed:{account}:{kid}"),
-        format!("directory_unnamed_at:{account}:{kid}"),
-    )
-}
-
-/// An unnamed set as the store keeps it: the first 8 bytes of the digest
-/// of its sorted hashes, never 0.
-fn unnamed_value(hashes: &[String]) -> i64 {
-    use sha2::{Digest, Sha256};
-    let mut sorted: Vec<&str> = hashes.iter().map(String::as_str).collect();
-    sorted.sort_unstable();
-    let digest = Sha256::digest(sorted.join("\n").as_bytes());
-    let mut first = [0u8; 8];
-    first.copy_from_slice(&digest[..8]);
-    i64::from_be_bytes(first) | 1
-}
-
-/// The store's key for a directory line's last time (`log_hourly`).
-const DIRECTORY_LOG: &str = "directory_log";
-
-fn directory_mark_keys(account: &str, kid: &str) -> (String, String) {
-    (
-        format!("{DIRECTORY_MARK}:{account}:{kid}"),
-        format!("{DIRECTORY_MARK}_at:{account}:{kid}"),
-    )
-}
-
-/// A digest as the mark keeps it: its first 8 bytes, never 0 (no mark).
-fn directory_mark_value(digest: &atem_client::encoding::Hash32) -> i64 {
-    let mut first = [0u8; 8];
-    first.copy_from_slice(&digest.0[..8]);
-    i64::from_be_bytes(first) | 1
-}
-
-/// Writes `line` at most once an hour per `key` across this profile's
-/// commands, through `store` (each CLI command is a process of its own: an
-/// in-process limit would let every agent command print it).
-fn log_hourly(store: &Store, key: &str, line: &str) {
-    let key = format!("{DIRECTORY_LOG}:{key}");
-    let now = now_secs();
-    if let Ok(at) = store.get_state(&key)
-        && at != 0
-        && now.saturating_sub(at) < 3600
-    {
-        return;
-    }
-    let _ = store.set_state(&key, now);
-    eprintln!("{line}");
-}
-
-/// Whether the time `store` keeps at `key` is less than `secs` ago. A time
-/// ahead of the clock (set back since) counts as stale, so it never spares
-/// a read until the clock catches up.
-fn within(store: &Store, key: &str, secs: i64) -> bool {
-    now_secs()
-        .checked_sub(store.get_state(key).unwrap_or(0))
-        .is_some_and(|age| (0..secs).contains(&age))
-}
-
-/// The directory of repo names in one sync (`SyncOptions::directory`).
-struct DirectorySync {
-    vault: crate::vault_client::VaultClient,
-    directory: Directory,
-    account: String,
-    kid: String,
-}
-
-impl DirectorySync {
-    /// The directory, read only when it can serve this sync: the pull met a
-    /// repo hash this host can't name (`unnamed`: its names may name it), or
-    /// this host can seal and records names its store's mark doesn't show
-    /// published (`directory_mark`). Otherwise none, at no request (a state
-    /// that seals nothing, a read that failed: logged, and the sync goes on,
-    /// as always too).
-    async fn start(store: &Store, client: &KnowledgeClient, unnamed: Vec<String>) -> Option<DirectorySync> {
-        let vault = client.vault();
-        let context = vault.context().await.ok()?;
-        let kid = context.kid.clone()?;
-        // An unnamed set the directory was read for less than an hour ago
-        // and that hasn't changed since doesn't read it again (a changed set
-        // reads at once); the publish rule below still applies.
-        let (set, set_at) = directory_unnamed_keys(&context.data_account, &kid);
-        let set_value = unnamed_value(&unnamed);
-        let spared = store.get_state(&set).unwrap_or(0) == set_value && within(store, &set_at, DIRECTORY_UNNAMED_SECS);
-        let unnamed = !unnamed.is_empty() && !spared;
-        if !unnamed {
-            if !context.can_seal() {
-                return None;
-            }
-            let digest = context.blocking(|context| context.recorded_digest()).await.ok()?;
-            let (mark, at) = directory_mark_keys(&context.data_account, &kid);
-            let fresh = within(store, &at, DIRECTORY_MARK_SECS);
-            if fresh && store.get_state(&mark).unwrap_or(0) == directory_mark_value(&digest) {
-                return None;
-            }
-        }
-        match Directory::load(&vault).await {
-            Ok(directory) => {
-                if unnamed {
-                    let _ = store.set_state(&set, set_value);
-                    let _ = store.set_state(&set_at, now_secs());
-                }
-                for (key, line) in directory.log_lines() {
-                    log_hourly(store, &key, &line);
-                }
-                Some(DirectorySync { vault, directory, account: context.data_account.clone(), kid })
-            }
-            Err(error) => {
-                log_hourly(store, "read", &format!("atem: the directory of repo names wasn't read ({error:#}); the sync goes on without it"));
-                None
-            }
-        }
-    }
-
-    /// Records the directory's spelling of the repos named here, adds the
-    /// labels this host records (repo_names.json) that the directory lacks or
-    /// spells worse, and marks them published once it holds them all (or is
-    /// full). Best effort: a failure is logged and the sync goes on.
-    async fn publish(&mut self, store: &Store) {
-        let added: anyhow::Result<()> = async {
-            let context = self.vault.context().await?;
-            if context.kid.as_deref() != Some(self.kid.as_str()) {
-                return Ok(());
-            }
-            let known = self.directory.labels().clone();
-            let (names, digest) = context
-                .blocking(move |context| {
-                    let names = context.repo_names()?;
-                    let named = names.repos(&context.data_account);
-                    let named = named.into_iter().filter_map(|repo| known.get(repo).cloned());
-                    context.record_labels(named.collect())?;
-                    Ok((context.recorded_labels()?, context.recorded_digest()?))
-                })
-                .await?;
-            self.directory.add(&self.vault, names.clone()).await?;
-            if self.directory.full() || self.directory.holds_all(&names) {
-                let (mark, at) = directory_mark_keys(&self.account, &self.kid);
-                store.set_state(&mark, directory_mark_value(&digest))?;
-                store.set_state(&at, now_secs())?;
-            }
-            Ok(())
-        }
-        .await;
-        if let Err(error) = added {
-            log_hourly(store, "publish", &format!("atem: the directory of repo names wasn't updated ({error:#}); the sync goes on"));
-        }
-    }
 }
 
 /// `client = None` means offline: harvest and apply still run locally.
@@ -1993,18 +1817,9 @@ pub async fn run_sync(store: &Store, client: Option<&KnowledgeClient>, ctx: &Ctx
             {
                 out.note(format!("this checkout's name wasn't recorded: {e:#}"));
             }
-            let mut directory = if opts.directory && !out.offline {
-                DirectorySync::start(store, c, store.unnamed_repos()?).await
-            } else {
-                None
-            };
-            let known = directory.as_ref().map(|d| d.directory.known()).unwrap_or_default();
             // A failure only leaves those rows unnamed.
-            if let Err(e) = resolve_repos(store, c, known).await {
+            if let Err(e) = resolve_repos(store, c).await {
                 out.note(format!("rows of repos this host doesn't know yet stay unapplied: {:#}", e));
-            }
-            if let Some(directory) = &mut directory {
-                directory.publish(store).await;
             }
             // Only a sync where push and pull both finished cleanly counts.
             if !out.offline && !out.relay_error {
@@ -3049,7 +2864,7 @@ mod tests {
         }
     }
 
-    pub(super) const NO_HARVEST: SyncOptions = SyncOptions { harvest: None, directory: false };
+    pub(super) const NO_HARVEST: SyncOptions = SyncOptions { harvest: None };
 
     #[tokio::test]
     async fn pulled_replacement_leaves_the_block_but_stays_in_history() {

@@ -193,44 +193,24 @@ fn skill_versions_are_sealed_hashed_and_opened() {
 }
 
 #[test]
-fn vaults_and_the_directory_are_sealed_and_opened() {
+fn a_vault_is_sealed_and_opened() {
     let file = file();
     let current = Key::of(&file);
     let (kid, key) = current.get();
-    for (name, directory) in [("vault", false), ("directory", true)] {
-        let c = &file[name];
-        let (id, summary) = (s(&c["id"]), &c["summary"]);
-        let plain = s(&summary["plain"]);
-        assert_eq!(plain == repo_directory_summary(), directory);
-        let text = s(&summary["sealed"]["text"]);
-        let opened = vault_summary_open(kid.clone(), key.clone(), id.clone(), text);
+    let c = &file["vault"];
+    let (id, summary) = (s(&c["id"]), &c["summary"]);
+    let plain = s(&summary["plain"]);
+    let text = s(&summary["sealed"]["text"]);
+    let opened = vault_summary_open(kid.clone(), key.clone(), id.clone(), text);
+    assert_eq!(opened.unwrap(), plain);
+    let fresh = vault_summary_seal(kid.clone(), key.clone(), id.clone(), plain);
+    current.assert_bound(fresh.unwrap(), &summary["sealed"]);
+    for entry in list(&c["entries"]) {
+        let (plain, text) = (s(&entry["plain"]), s(&entry["sealed"]["text"]));
+        let opened = vault_entry_open(kid.clone(), key.clone(), id.clone(), text);
         assert_eq!(opened.unwrap(), plain);
-        let fresh = vault_summary_seal(kid.clone(), key.clone(), id.clone(), plain);
-        current.assert_bound(fresh.unwrap(), &summary["sealed"]);
-        for entry in list(&c["entries"]) {
-            let (plain, text) = (s(&entry["plain"]), s(&entry["sealed"]["text"]));
-            let opened = vault_entry_open(kid.clone(), key.clone(), id.clone(), text);
-            assert_eq!(opened.unwrap(), plain);
-            let seal = if directory {
-                repo_directory_entry_seal
-            } else {
-                vault_entry_seal
-            };
-            let fresh = seal(kid.clone(), key.clone(), id.clone(), plain).unwrap();
-            current.assert_bound(fresh, &entry["sealed"]);
-        }
-    }
-    let c = &file["directory"];
-    let id = s(&c["id"]);
-    let entries = list(&c["read"]["entries"]).iter().map(s).collect();
-    let read = repo_directory_read(kid.clone(), key.clone(), id.clone(), entries).unwrap();
-    assert_eq!(Some(u64::from(read.skipped)), c["read"]["skipped"].as_u64());
-    let names = list(&c["read"]["names"]).iter();
-    let names: HashMap<_, _> = names.map(|n| (s(&n["repo"]), s(&n["name"]))).collect();
-    assert_eq!(read.names, names);
-    for text in list(&file["labels_refused"]) {
-        let got = repo_directory_entry_seal(kid.clone(), key.clone(), id.clone(), s(text));
-        assert_refused(got, "bad_row", text);
+        let fresh = vault_entry_seal(kid.clone(), key.clone(), id.clone(), plain).unwrap();
+        current.assert_bound(fresh, &entry["sealed"]);
     }
     for c in list(&file["texts_refused"]) {
         let open = match &*s(&c["row"]) {

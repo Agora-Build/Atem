@@ -10302,7 +10302,7 @@ def workspace_repo_ok(v):
 def repo_name_key(v):
     """The key of a repo's name, what is compared: `A`-`Z` lowercased when
     that is a repo key; any other name (`local:<folder>`) is its own."""
-    key = "".join(chr(ord(c) + 32) if "A" <= c <= "Z" else c for c in v)
+    key = ascii_lower(v)
     return key if repo_key_ok(key) else v
 
 
@@ -10464,8 +10464,8 @@ def workspace_info_ok(w):
 
 def workspaces_result_ok(r):
     """A `workspaces` result: at most 64 roots, each once; at most 64
-    repos (exactly repo and 1-64 ref patterns, each once; never a url),
-    sorted by repo, each once; at most 256 workspaces sorted by id, each
+    repos (exactly repo, a label, and 1-64 ref patterns, each once; never
+    a url), sorted by their keys, each once; at most 256 workspaces sorted by id, each
     once; `more`, a boolean, true only with 256 workspaces."""
 
     def body_ok(b):
@@ -10477,14 +10477,14 @@ def workspaces_result_ok(r):
         if len(roots) > MAX_ROOTS or not all(ws_root_ok(x) for x in roots) or len(set(roots)) != len(roots):
             return False
         for repo in repos:
-            if not (isinstance(repo, dict) and sorted(repo) == ["refs", "repo"] and repo_key_ok(repo["repo"])):
+            if not (isinstance(repo, dict) and sorted(repo) == ["refs", "repo"] and isinstance(repo["repo"], str) and repo_key_ok(ascii_lower(repo["repo"]))):
                 return False
             refs = repo["refs"]
             if not (isinstance(refs, list) and 1 <= len(refs) <= MAX_REF_PATTERNS and all(ref_pattern_ok(x) for x in refs)):
                 return False
             if len(set(refs)) != len(refs):
                 return False
-        names = [x["repo"].encode() for x in repos]
+        names = [ascii_lower(x["repo"]).encode() for x in repos]
         ids = [x["id"].encode() for x in listed if isinstance(x, dict) and isinstance(x.get("id"), str)]
         return (
             len(repos) <= MAX_REPOS

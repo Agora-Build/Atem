@@ -131,8 +131,7 @@
 //!   list's groups and the accepted documents;
 //! - [`rows`]: the memory, skill and vault rows
 //!   (designs/memory-and-vault-scopes.md): a row's scope fields, and a fact,
-//!   a skill version, a vault and the directory of repo names built and
-//!   opened.
+//!   a skill version and a vault built and opened.
 //!
 //! Delegated host work:
 //!

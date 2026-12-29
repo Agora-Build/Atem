@@ -739,7 +739,7 @@ account key. A service `add` or `set_roles` whose scope holds `launch`,
 
 | call | effect for the app |
 |---|---|
-| `repo_key_of_remote(url)`, `local_folder_key(folder_name)` | a workspace's repo key, as Atem records it: the normalized `origin` remote (`github.com/agora-build/atem`, ASCII lowercase, credentials/port/outer `/`/`.git` dropped until none is left; always one `group_repos_build` takes, none for a remote with white space or an invisible character, and none for one whose key would hold `@`, `:`, `?` or `#`: nothing is stripped or guessed, so `https://github.com/org/repo.git?x=1#frag` has no key, while `https://user:TOKEN@github.com/org/repo.git` is `github.com/org/repo`; designs/groups.md §3), else `local:<folder>` (case kept). A host names a workspace's `repo` as Git spells it (`github.com/Agora-Build/Atem`): show it, and compare its key, `repo_key_of_remote("https://" + repo)`, or the name itself when that gives none (`local:<folder>`) |
+| `repo_key_of_remote(url)`, `local_folder_key(folder_name)` | a workspace's repo key, as Atem records it: the normalized `origin` remote (`github.com/agora-build/atem`, ASCII lowercase, credentials/port/outer `/`/`.git` dropped until none is left; always one `group_repos_build` takes, none for a remote with white space or an invisible character, and none for one whose key would hold `@`, `:`, `?` or `#`: nothing is stripped or guessed, so `https://github.com/org/repo.git?x=1#frag` has no key, while `https://user:TOKEN@github.com/org/repo.git` is `github.com/org/repo`; designs/groups.md §3), else `local:<folder>` (case kept). A host names a workspace's `repo` and a `[[repos]]` entry's as Git spells it (`github.com/Agora-Build/Atem`): show it, and compare its key, `repo_key_of_remote("https://" + repo)`, or the name itself when that gives none (`local:<folder>`). A launch's `create.repo` takes the key |
 | `repo_key_hash_from_mac(kid, mac)` | **the recommended path**: `h1.<kid>.<hex>` of the HMAC-SHA256 the platform computed with `K` itself (no derived subkey) for the generation `kid` over `repo_key_hash_input(repo_key)`; the key stays in the key store (WebCrypto: `crypto.subtle.sign("HMAC", key, input)`). Memory sync's keyed hash of a repo key |
 | `repo_key_hash(account_key, repo_key)` | the software form, only for an app that already holds `K` bytes in memory (the restore and K-backup flows, as `seal_k_backup` takes them); WASM: `software-keys` builds only |
 | `is_repo_key_hash(text)` | whether `text` has that form |
@@ -1813,9 +1813,6 @@ carries them.
 | `skill_open(kid, account_key, scope, name, version, files)` | the plain files by path, from an `e1-text` row's `files`. Refused: a path or a file that isn't sealed, two paths that open to one |
 | `vault_summary_seal(kid, account_key, id, summary)`, `vault_summary_open(kid, account_key, id, text)` | a vault's summary, sealed for the vault's id |
 | `vault_entry_seal(kid, account_key, id, content)`, `vault_entry_open(kid, account_key, id, text)` | an entry's content, sealed for the vault's id |
-| `repo_directory_summary()` | the summary of the reserved vault that names repo hashes (`atem.repos`): the vault whose opened summary equals it is the directory |
-| `repo_directory_entry_seal(kid, account_key, id, label)` | the directory's entry for one repo: its label, `<host>/<path>` as Git spells it (`github.com/Agora-Build/Atem`), or its repo key when the spelling isn't known. Refused: a text whose ASCII lowercase `row_scope_repo` refuses |
-| `repo_directory_read(kid, account_key, id, entries)` | `RepoDirectoryData{names, skipped}`: `names` each repo's label by the hash of its repo key under `kid`, the `repo` a scope carries (of two labels of one repo, the lesser by bytes: the one with capitals); `skipped` how many of the sealed `entries` don't open or hold no label. `repo_key_of_remote("https://" + label)` gives a label's repo key |
 
 - A skill's files are sealed for the scope's name (`global`, `host`,
   `group`, `repo`), the skill's name and its version: open the files and
@@ -1828,8 +1825,8 @@ carries them.
 
 A refusal is `Field{code, detail}` (§4), `bad_row` for a malformed row. Keys
 and plain text cross as in the section above. JS has the same functions in
-camelCase (`factSeal`, `repoDirectoryRead`, …), a version as a number, and
-both maps (`files`, `names`) as plain objects; a `ResealedRowData` is
+camelCase (`factSeal`, `rowScopeRepo`, …), a version as a number, and the map
+`files` as a plain object; a `ResealedRowData` is
 `{type: "unchanged"}`, `{type: "rewrite", body}` or `{type: "unnamed_repo"}`.
 
 When the account key changes, a manager's app seals the rows no host will
@@ -1854,10 +1851,10 @@ account key"). It hands in each stored row and sends what it gets back:
   nothing to send), `Rewrite{body}` (`body` is JSON text) or `UnnamedRepo`:
   no repo key has the row's repo hash, so it can't be hashed again. The app
   counts it.
-- `repo_keys` are the directory's names, labels or repo keys: the values of
-  `names` from `repo_directory_read`, called once with each of `keys`, since the
-  directory's entries may be under any of them. The directory itself goes
-  through `vault_reseal`.
+- `repo_keys` are the repos the app knows, by label or repo key: the labels of
+  every group's repos document and the repos its hosts name in
+  `workspace_list`
+  ([memory-and-vault-scopes.md](../memory-and-vault-scopes.md), "Repo names").
 - `vault_reseal` seals the summary and only the entry versions that aren't
   under the new key. The Station keeps the versions a body doesn't list, so a
   vault too large for one call is handed in with some of its `entries` at a
@@ -2544,9 +2541,9 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
 - **Memory, skill and vault rows** (`tests/rows.rs` in the core and the FFI;
   five conformance checks per language, of the 245 and 247 above):
   `rows/rows-v1.json`'s scopes built, read and refused; a fact, a skill
-  version (one file empty), a vault and the directory of repo names, each
+  version (one file empty) and a vault, each
   listed text opened, and each freshly sealed one opened as the listed record
-  and field; the keyed hashes; every refusal with its code; and 28 stored
+  and field; the keyed hashes; every refusal with its code; and 27 stored
   facts, skill versions and vaults sealed again under a new account key, each
   body compared member by member with its texts opened.
 - **Account Credentials** (`tests/credentials.rs` in the core and the FFI;

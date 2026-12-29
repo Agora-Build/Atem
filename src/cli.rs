@@ -634,7 +634,7 @@ pub enum VaultCommands {
     },
     /// List the vaults whose scope applies where it runs
     List {
-        /// Every vault this host can read, Atem's own directory of repo names (`atem.repos`) included
+        /// Every vault this host can read
         #[arg(long)]
         all: bool,
     },
@@ -1206,16 +1206,6 @@ pub async fn handle_cli_command(command: Commands) -> Result<()> {
     }
 }
 
-/// Whether `command` gives a vault the reserved summary of the directory of
-/// repo names (`atem.repos`): a user's vault would then be read as Atem's.
-fn gives_reserved_summary(command: &VaultCommands) -> bool {
-    matches!(
-        command,
-        VaultCommands::New { summary, .. } | VaultCommands::Write { summary: Some(summary), .. }
-            if summary == crate::memory::repo_directory::NAME
-    )
-}
-
 async fn handle_vault_command(command: VaultCommands) -> Result<()> {
     use crate::vault_client::{self, VaultClient};
 
@@ -1233,18 +1223,6 @@ async fn handle_vault_command(command: VaultCommands) -> Result<()> {
         paired.session_id,
         paired.astation_id,
     );
-    // Atem's directory of repo names isn't the user's (or an agent's) to read
-    // or write, and its summary is no user vault's.
-    if gives_reserved_summary(&command) {
-        anyhow::bail!(crate::memory::repo_directory::RESERVED_SUMMARY);
-    }
-    if let VaultCommands::Read { vault_id, .. }
-    | VaultCommands::Write { vault_id, .. } = &command
-        && crate::memory::repo_directory::is_reserved(&client, vault_id).await?
-    {
-        anyhow::bail!(crate::memory::repo_directory::NOT_A_VAULT_COMMAND);
-    }
-
     match command {
         VaultCommands::New { summary, scope } => {
             let here = crate::memory::place::Here::current(false)?;
@@ -1255,11 +1233,10 @@ async fn handle_vault_command(command: VaultCommands) -> Result<()> {
         VaultCommands::List { all } => {
             let here = crate::memory::place::Here::current(false)?;
             let items = client.list().await?;
-            let repo = here.ctx.repo.as_ref().and_then(|repo| repo.repo_key());
-            let scopes = client.scopes(&items, repo.map(str::to_string)).await?;
+            let checkout = here.ctx.repo.as_ref().map(|repo| repo.label.clone());
+            let scopes = client.scopes(&items, checkout).await?;
             for (item, scope) in items.into_iter().zip(scopes) {
-                // Atem's directory of repo names, unless asked for.
-                if all || (here.ctx.applies(&scope) && !crate::memory::repo_directory::is_directory(&item)) {
+                if all || here.ctx.applies(&scope) {
                     println!("{}  {:<24}  {}", item.vault_id, here.ctx.label(&scope), item.summary);
                 }
             }
@@ -2292,25 +2269,6 @@ mod tests {
             cli.command,
             Some(Commands::Vault { command: VaultCommands::List { all: true } })
         ));
-    }
-
-    #[test]
-    fn the_directory_summary_is_reserved() {
-        let parse = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
-            Some(Commands::Vault { command }) => command,
-            _ => panic!("expected a vault command"),
-        };
-        assert!(gives_reserved_summary(&parse(&["atem", "vault", "new", "--summary", "atem.repos"])));
-        assert!(gives_reserved_summary(&parse(&[
-            "atem", "vault", "write", "v-1", "--summary", "atem.repos",
-        ])));
-        assert!(gives_reserved_summary(&parse(&[
-            "atem", "vault", "write", "v-1", "--text", "x", "--summary", "atem.repos",
-        ])));
-        assert!(!gives_reserved_summary(&parse(&["atem", "vault", "new", "--summary", "notes"])));
-        assert!(!gives_reserved_summary(&parse(&[
-            "atem", "vault", "write", "v-1", "--text", "atem.repos",
-        ])));
     }
 
     #[test]

@@ -130,7 +130,7 @@ fn wr_stranger() -> Authority {
 }
 
 /// Spec §4: `workspace_list` answers the host's bounds (its roots as
-/// configured, each repo with its ref patterns, never its URL) and the
+/// configured, each repo's label with its ref patterns, never its URL) and the
 /// workspaces it knows, each with its repo read from its directory and
 /// its live sessions; `root` and `repo` filter exactly, together when
 /// both are named. A record whose directory is gone is retired and left
@@ -142,7 +142,8 @@ fn wr_a_list_answers_the_bounds_and_the_workspaces_it_knows() {
         ws_configure(
             &mut rig,
             "[[repos]]\nrepo = \"example.com/a/repo\"\nurl = \"file:///nowhere\"\n\
-             refs = [\"main\", \"release/*\"]\n",
+             refs = [\"main\", \"release/*\"]\n\
+             [[repos]]\nrepo = \"example.com/a/capitals\"\nurl = \"git@example.com:A/Capitals.git\"\n",
         );
         let phone = ws_phone();
         let mut ids = HashMap::new();
@@ -172,10 +173,17 @@ fn wr_a_list_answers_the_bounds_and_the_workspaces_it_knows() {
         assert_eq!(roots, [top]);
         assert_eq!(
             repos,
-            [RepoBound {
-                repo: "example.com/a/repo".into(),
-                refs: vec!["main".into(), "release/*".into()],
-            }]
+            [
+                RepoBound {
+                    repo: "example.com/A/Capitals".into(),
+                    refs: vec!["*".into()],
+                },
+                RepoBound {
+                    repo: "example.com/a/repo".into(),
+                    refs: vec!["main".into(), "release/*".into()],
+                },
+            ],
+            "each as its URL spells it, sorted by key"
         );
         assert!(!more);
         // The rig's own session runs in `repo` (a local launch there).

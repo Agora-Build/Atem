@@ -2971,7 +2971,7 @@ check("host work: item results read as the core reads them", () => {
 // a credentials launch past the key proxy).
 check("host work: workspace results read as the core reads them (host.workspaces)", () => {
   for (const [kind, name, count] of [
-    ["workspaces", "workspace_list", 77],
+    ["workspaces", "workspace_list", 78],
     ["browse", "workspace_browse_subdirectory", 45],
     ["workspace_deleted", "workspace_delete", 6],
     ["launch", "recover_launch", 22],
@@ -5074,24 +5074,14 @@ check("rows: a skill version, sealed, hashed and opened", () => {
     rowRefused(() => seal(r.paths.map((path) => ({ path, bytes: utf8("text") }))), "bad_row", r.name);
   }
 });
-check("rows: a vault and the directory of repo names", () => {
-  for (const c of [rw.vault, rw.directory]) {
-    const directory = c === rw.directory;
-    const summary = c.summary.plain;
-    eq(summary === m.repoDirectorySummary(), directory);
-    eq(m.vaultSummaryOpen(rwKid, rwK(), c.id, c.summary.sealed.text), summary);
-    boundAs(m.vaultSummarySeal(rwKid, rwK(), c.id, summary), c.summary.sealed);
-    const seal = directory ? m.repoDirectoryEntrySeal : m.vaultEntrySeal;
-    for (const entry of c.entries) {
-      eq(m.vaultEntryOpen(rwKid, rwK(), c.id, entry.sealed.text), entry.plain);
-      boundAs(seal(rwKid, rwK(), c.id, entry.plain), entry.sealed);
-    }
+check("rows: a vault", () => {
+  const c = rw.vault;
+  eq(m.vaultSummaryOpen(rwKid, rwK(), c.id, c.summary.sealed.text), c.summary.plain);
+  boundAs(m.vaultSummarySeal(rwKid, rwK(), c.id, c.summary.plain), c.summary.sealed);
+  for (const entry of c.entries) {
+    eq(m.vaultEntryOpen(rwKid, rwK(), c.id, entry.sealed.text), entry.plain);
+    boundAs(m.vaultEntrySeal(rwKid, rwK(), c.id, entry.plain), entry.sealed);
   }
-  const { id, read } = rw.directory;
-  const got = m.repoDirectoryRead(rwKid, rwK(), id, read.entries);
-  same(got.names, Object.fromEntries(read.names.map((n) => [n.repo, n.name])));
-  eq(got.skipped, read.skipped);
-  for (const label of rw.labels_refused) rowRefused(() => m.repoDirectoryEntrySeal(rwKid, rwK(), id, label), "bad_row", label);
   const open = { fact: m.factOpen, summary: m.vaultSummaryOpen, entry: m.vaultEntryOpen };
   for (const c of rw.texts_refused) rowRefused(() => open[c.row](c.kid, rwK(c.kid), c.id, c.text), c.code, c.name);
 });

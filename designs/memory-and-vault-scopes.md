@@ -166,17 +166,20 @@ A host seals every row it is sent again under the new key, with the calls that e
 - A memory `rewrite` names the new `repo`. A skill `rewrite` names its skill by the scope fields, with `old_repo` for the stored hash and `repo` for the new one.
 - `POST /api/vault/<id>/encryption` takes `repo`, the new hash, when the vault's scope is `repo`. A host that can't name the repo leaves the vault and counts it as one row in its report's `remaining`.
 
-A host's report covers only the rows it is sent. Rows of other hosts and other groups may still be under the old key, for example when their hosts are offline. **Before a manager signs `on`, it seals those again itself** with the same calls, since it is sent every row. The shared core carries this reseal, so the apps don't each write it: the app reads the rows, hands in each one with the new account key, each older key that no `on` has retired and the directory's repo names, and sends the body it gets back ([atem-client-bindings.md](protocol/atem-client-bindings.md), "Memory, skill and vault rows"). It never hands in a retired key: a removed device may have forged the row under it, and hosts would trust the row under the new one. A row whose repo the directory doesn't name can't be hashed again, and the app counts it. Station refuses `on` while any row is under an older key.
+A host's report covers only the rows it is sent. Rows of other hosts and other groups may still be under the old key, for example when their hosts are offline. **Before a manager signs `on`, it seals those again itself** with the same calls, since it is sent every row. The shared core carries this reseal, so the apps don't each write it: the app reads the rows, hands in each one with the new account key, each older key that no `on` has retired and the repos it knows ("Repo names" below), and sends the body it gets back ([atem-client-bindings.md](protocol/atem-client-bindings.md), "Memory, skill and vault rows"). It never hands in a retired key: a removed device may have forged the row under it, and hosts would trust the row under the new one. A row of a repo it doesn't know can't be hashed again, and the app counts it. Station refuses `on` while any row is under an older key.
 
-## The directory of repo names
+## Repo names
 
-The reserved vault that lets hosts name repo hashes stays, with `global` scope. Its summary is `atem.repos`. Each entry is one repo's **label**: `<host>/<path>` as Git spells it (`github.com/Agora-Build/Atem`). The label in ASCII lowercase is the repo key. Everything else on the wire, the hashes and the scopes included, uses the key, and repos are compared by it. Atem and the apps show the label.
+A row carries only its repo's keyed hash. A device names the hash by hashing the repos it knows under the same key and comparing. No list of repo names is kept for this, on Station or in a vault:
 
-- An app that knows only the key adds the key: it is a label too.
-- Of two labels with one key, the lesser by bytes is shown. Capitals sort before lowercase letters, so Git's spelling wins over the key, and every device shows the same one.
-- Whoever saves the first row for a repo adds its label if the directory lacks the repo, a manager's app included. A host also adds the label of the checkout a sync runs in, when the directory lacks that repo or holds a label that loses to it.
+| Device | The repos it knows |
+|---|---|
+| A host | Those it has used, and those in the repos documents of its groups ([groups.md](groups.md), section 3) |
+| An app | Those in the repos documents of every group, and those its hosts name in `workspace_list` ([atem-host-work-v1.md](protocol/atem-host-work-v1.md)) |
 
-The apps read the directory to show repo names, and don't list it among the vaults.
+A repo is known by its **label**: `<host>/<path>` as Git spells it (`github.com/Agora-Build/Atem`). The label in ASCII lowercase is the repo key. The hashes, the scopes and every comparison use the key; Atem and the apps show the label. Of two labels with one key, the lesser by bytes is shown. Capitals sort before lowercase letters, so Git's spelling wins over the key, and every device shows the same one.
+
+A row of a repo a device doesn't know stays as it is, without a name. A host names it after an `atem sync` in a checkout of that repo, or once a group it is in has the repo; an app once a group has the repo or a connected host has a checkout of it.
 
 ## The fresh start
 

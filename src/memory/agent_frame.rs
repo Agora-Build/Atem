@@ -333,7 +333,7 @@ macro_rules! tagged {
     };
 }
 
-tagged!(VaultField { 1 Summary {} 2 Entry {} 3 RepoName {} });
+tagged!(VaultField { 1 Summary {} 2 Entry {} });
 
 tagged!(CryptOp {
     1 SealFact { id, scope, content }

@@ -20,15 +20,6 @@ use crate::memory::crypto::{
 
 pub const PULL_LIMIT: u32 = 200;
 
-/// What a migration's rewrite did (`KnowledgeClient::migrate_encryption`):
-/// the rows it left under repos this host can't name, and the digest of
-/// the repo names it named rows with (`EncryptionContext::names_digest`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Rewritten {
-    pub left: u64,
-    pub names: atem_client::encoding::Hash32,
-}
-
 /// What an encryption migration rewrites on the relay, per batch POST.
 #[derive(Clone, Copy)]
 enum Rewrite {
@@ -743,11 +734,11 @@ impl KnowledgeClient {
     }
 
     /// Names what it can of the pulled repo hashes `hashes`, hashing and
-    /// recording the repos it knows and those of the directory of repo names
-    /// (`known`) first. See `EncryptionContext::learn_repos`.
-    pub async fn learn_repos(&self, hashes: Vec<String>, known: Vec<String>) -> Result<RepoNaming, ApiError> {
+    /// recording the repos this host knows first. See
+    /// `EncryptionContext::learn_repos`.
+    pub async fn learn_repos(&self, hashes: Vec<String>) -> Result<RepoNaming, ApiError> {
         let encryption = self.encryption().await?;
-        encryption.blocking(move |encryption| encryption.learn_repos(&hashes, &known)).await.map_err(ApiError::from)
+        encryption.blocking(move |encryption| encryption.learn_repos(&hashes)).await.map_err(ApiError::from)
     }
 
     /// Records the label of the checkout a sync runs in.
@@ -756,8 +747,8 @@ impl KnowledgeClient {
         encryption.blocking(move |encryption| encryption.record_labels(vec![label])).await.map_err(ApiError::from)
     }
 
-    /// The vault client of this client's account and profile, for the
-    /// directory of repo names (`repo_directory`).
+    /// The vault client of this client's account and profile, over the same
+    /// HTTP client.
     pub(crate) fn vault(&self) -> crate::vault_client::VaultClient {
         let vault = crate::vault_client::VaultClient::with_http(
             self.base.clone(),
@@ -886,33 +877,29 @@ impl KnowledgeClient {
     /// one already under the counting kid is left as it is (re-review 2 of
     /// PR B, I-1 (a): a rewrite gets a fresh `seq` every host pulls again). A
     /// row under a repo this host can't name, even after learning
-    /// (`learn_names`: the repo keys it knows and the directory's, `known`,
-    /// hashed under the rows' kids), is left too, and counted (the read-back
-    /// counts them again for the report); one under a listed kid this host
+    /// (`learn_names`: the repos it knows, hashed under the rows' kids), is
+    /// left too: how many is the answer (the read-back counts them again for
+    /// the report); one under a listed kid this host
     /// doesn't hold isn't left: it fails the pass (`EncryptionContext::leaves`).
-    pub async fn migrate_encryption(&self, known: &[String]) -> Result<Rewritten, ApiError> {
+    pub async fn migrate_encryption(&self) -> Result<u64, ApiError> {
         let encryption = self.encryption().await?;
         let kid = match &encryption.kid {
             Some(kid) if encryption.mode == EncryptionMode::Enabling => kid.clone(),
-            _ => return Ok(Rewritten { left: 0, names: encryption.recorded_digest()? }),
+            _ => return Ok(0),
         };
         let memories = self.every_row(|since| self.fetch_memories(since)).await?;
         let skills = self.every_row(|since| self.fetch_skills(since)).await?;
-        let known = known.to_vec();
-        let (memories, skills, left, digest) = encryption.blocking(move |context| {
+        let (memories, skills, left) = encryption.blocking(move |context| {
             let repos = memories.iter().filter(|row| !row.is_under(&kid)).map(|row| row.scope().repo())
                 .chain(skills.iter().filter(|row| !row.is_under(&kid)).map(|row| row.scope().repo()));
-            let names = context.learn_names(repos, &known)?;
+            let names = context.learn_names(repos)?;
             let (left_memories, memories) = to_move(context, &names, memories, &kid);
             let (left_skills, skills) = to_move(context, &names, skills, &kid);
-            // The names as this pass named rows with them: a name recorded
-            // after this (a sync's, during the pass) makes the next check run.
-            let digest = context.names_digest(&names);
-            Ok((memories, skills, left_memories + left_skills, digest))
+            Ok((memories, skills, left_memories + left_skills))
         }).await?;
         self.rewrite_all(&encryption, memories, Rewrite::Memory, memory_rewrite_cost, rewritten_memories).await?;
         self.rewrite_all(&encryption, skills, Rewrite::Skills, skill_rewrite_cost, rewritten_skills).await?;
-        Ok(Rewritten { left, names: digest })
+        Ok(left)
     }
 
     /// Rewrites `rows` on the relay, `kind.chunk()` rows per POST at most

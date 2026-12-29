@@ -662,7 +662,7 @@ pub fn is_label(label: &str) -> bool {
 /// The host's `workspaces` result from its bounds and the workspaces it
 /// chose: at most [`workspace::MAX_LIST`], the ones it used most recently,
 /// with `more` when it left others out. The roots in its own order (its
-/// first is the default spot), the repos sorted by `repo`, the workspaces
+/// first is the default spot), the repos sorted by their keys, the workspaces
 /// by `id`, each workspace's sessions sorted. `Err` when a reader would
 /// refuse it ([`workspace::workspaces_valid`]: `more` with fewer than
 /// [`workspace::MAX_LIST`] included), so a host never sends one.
@@ -672,7 +672,7 @@ pub fn workspaces_result(
     mut workspaces: Vec<WorkspaceInfo>,
     more: bool,
 ) -> Result<ResultBody, &'static str> {
-    repos.sort_by(|a, b| a.repo.cmp(&b.repo));
+    repos.sort_by_key(RepoBound::key);
     workspaces.sort_by(|a, b| a.id.cmp(&b.id));
     for w in &mut workspaces {
         w.sessions.sort();
@@ -2808,7 +2808,7 @@ mod tests {
         b.sessions = vec![SES_B.into(), SES_A.into()];
         let built = workspaces_result(
             roots.clone(),
-            vec![repo("h/z"), repo("h/a")],
+            vec![repo("h/Z"), repo("h/a")],
             vec![b, info(WS_A, "~/Dev", REPO)],
             false,
         )

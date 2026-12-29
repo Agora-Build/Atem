@@ -11,9 +11,6 @@
 //!   part of what a file is sealed for: seal the files again for another.
 //! - `vault_summary_seal`, `vault_summary_open`, `vault_entry_seal`,
 //!   `vault_entry_open`: a vault's texts, sealed for the vault's id.
-//! - `repo_directory_summary`, `repo_directory_entry_seal`,
-//!   `repo_directory_read`: the reserved global vault that names the hashes
-//!   `repo` scopes carry.
 //! - `fact_reseal`, `skill_reseal`, `vault_reseal`: a stored row sealed again
 //!   when the account key changes: the body of the call that replaces it.
 //!
@@ -27,7 +24,7 @@ use std::collections::HashMap;
 use atem_client::rows::reseal::{self, EntryRow, FactRow, Resealed, SkillRow, VaultRow};
 use atem_client::rows::scope::RowScope;
 use atem_client::rows::skill::{SealedFiles, SkillFile};
-use atem_client::rows::{RowRefusal, directory, fact, skill, vault};
+use atem_client::rows::{RowRefusal, fact, skill, vault};
 use zeroize::Zeroizing;
 
 use crate::error::{AtemError, Result};
@@ -109,17 +106,6 @@ record! {
         /// `h1.<kid>.<64 hex>` of the plain files; the same in every scope
         /// and version.
         pub content_hash: String,
-    }
-}
-
-record! {
-    /// The directory of repo names as read.
-    pub struct RepoDirectoryData {
-        /// Each repo's label (`github.com/Agora-Build/Atem`) by the hash of
-        /// its repo key, the `repo` of a scope.
-        pub names: HashMap<String, String>,
-        /// The entries skipped: they don't open or hold no label.
-        pub skipped: u32,
     }
 }
 
@@ -291,52 +277,6 @@ pub fn vault_entry_open(
     Ok(std::mem::take(&mut *plain))
 }
 
-/// The summary of the reserved global vault that is the directory of repo
-/// names (`atem.repos`).
-#[cfg_attr(feature = "uniffi", uniffi::export)]
-pub fn repo_directory_summary() -> String {
-    directory::SUMMARY.into()
-}
-
-/// Seals the directory's entry for one repo, `id` the directory vault's:
-/// `label` is `<host>/<path>` as Git spells it (`github.com/Agora-Build/Atem`),
-/// or the repo key where the spelling isn't known.
-#[cfg_attr(feature = "uniffi", uniffi::export)]
-pub fn repo_directory_entry_seal(
-    kid: String,
-    account_key: Vec<u8>,
-    id: String,
-    label: String,
-) -> Result<String> {
-    let label = Zeroizing::new(label);
-    let key = self::account_key(account_key)?;
-    Ok(directory::seal_name(&kid, &key, &id, &label)?)
-}
-
-/// Reads the directory vault `id`'s sealed `entries`: each repo's label by the
-/// hash of its repo key under the account key `kid` names. Of two labels of
-/// one repo it gives the lesser by bytes, so one with capitals. An entry that
-/// doesn't open or holds no label is skipped and counted.
-#[cfg_attr(feature = "uniffi", uniffi::export)]
-pub fn repo_directory_read(
-    kid: String,
-    account_key: Vec<u8>,
-    id: String,
-    entries: Vec<String>,
-) -> Result<RepoDirectoryData> {
-    let key = self::account_key(account_key)?;
-    let key_of = |k: &str| (k == kid).then_some(&*key);
-    let read = directory::read(key_of, &kid, &key, &id, &entries)?;
-    Ok(RepoDirectoryData {
-        names: read
-            .names
-            .into_iter()
-            .map(|(hash, mut name)| (hash, std::mem::take(&mut *name)))
-            .collect(),
-        skipped: read.skipped as u32,
-    })
-}
-
 io_record! {
     /// A stored fact: these members of its row.
     pub struct StoredFactData {
@@ -445,8 +385,10 @@ fn refused(code: &str, detail: &str) -> AtemError {
 /// is that key and each older one that no `on` has retired. Never give a
 /// retired one: a removed device may have forged the row under it, and every
 /// host would trust the row under the new key. `body` is an op of
-/// `POST /api/memory/batch` (`{"ops": […]}`). `repo_keys` are the names of the
-/// directory of repo names (`repo_directory_read` under each of `keys`).
+/// `POST /api/memory/batch` (`{"ops": […]}`). `repo_keys` are the repos the
+/// app knows, by key or label: those of every group's repos document and those
+/// its hosts name in `workspace_list`. For a row of any
+/// other repo it gives `UnnamedRepo`.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn fact_reseal(
     keys: Vec<AccountKey>,
@@ -491,8 +433,7 @@ pub fn skill_reseal(
 
 /// Seals the stored vault `row` again, as `fact_reseal`: its summary, and
 /// those of the entry versions given that aren't under `kid`. `body` is the
-/// whole body of `POST /api/vault/<id>/encryption`. The directory of repo
-/// names is a vault as any other.
+/// whole body of `POST /api/vault/<id>/encryption`.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn vault_reseal(
     keys: Vec<AccountKey>,

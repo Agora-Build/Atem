@@ -7421,45 +7421,6 @@ pub fn vault_entry_open(
     err(crate::rows::vault_entry_open(kid, account_key, id, text))
 }
 
-/// The summary of the directory of repo names.
-#[wasm_bindgen(js_name = repoDirectorySummary)]
-pub fn repo_directory_summary() -> String {
-    crate::rows::repo_directory_summary()
-}
-
-/// Seals the directory's entry for one repo, by its label.
-#[wasm_bindgen(js_name = repoDirectoryEntrySeal)]
-pub fn repo_directory_entry_seal(
-    kid: String,
-    account_key: Vec<u8>,
-    id: String,
-    label: String,
-) -> JsResult<String> {
-    err(crate::rows::repo_directory_entry_seal(
-        kid,
-        account_key,
-        id,
-        label,
-    ))
-}
-
-/// Reads the directory's sealed `entries`: `{names, skipped}`, `names` each
-/// repo's label by the hash of its repo key.
-#[wasm_bindgen(js_name = repoDirectoryRead)]
-pub fn repo_directory_read(
-    kid: String,
-    account_key: Vec<u8>,
-    id: String,
-    entries: Vec<String>,
-) -> JsResult<JsValue> {
-    ok(crate::rows::repo_directory_read(
-        kid,
-        account_key,
-        id,
-        entries,
-    ))
-}
-
 /// The account keys `[{kid, k}]`; the ones read are wiped when another isn't
 /// one.
 fn account_keys(keys: JsValue) -> JsResult<Vec<crate::types::AccountKey>> {

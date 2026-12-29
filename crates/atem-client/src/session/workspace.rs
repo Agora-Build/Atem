@@ -265,8 +265,9 @@ pub fn ref_pattern_ok(pattern: &str) -> bool {
         }
 }
 
-/// A repo as `[[repos]].repo` and this wire name it: the repo key of its
-/// `origin` (`github.com/agora-build/atem`), by the one rule for a repo key
+/// A repo as `runtime.toml`'s `[[repos]].repo` and `create.repo` name it: the
+/// repo key of its `origin` (`github.com/agora-build/atem`), by the one rule
+/// for a repo key
 /// ([`crate::repo::is_repo_key`]: exactly what
 /// [`crate::repo::repo_key_of_remote`] makes of some remote), of at most
 /// [`MAX_ROOT_PATH_BYTES`] bytes, this wire's own bound.
@@ -433,14 +434,21 @@ impl WorkspaceInfo {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RepoBound {
+    /// The repo's label, as Git spells it
+    /// ([`crate::repo::is_repo_label`]).
     pub repo: String,
     pub refs: Vec<String>,
 }
 
 impl RepoBound {
-    /// A repo key and 1 to [`MAX_REF_PATTERNS`] patterns, each once.
+    /// Its repo key, which it is compared and sorted by.
+    pub fn key(&self) -> String {
+        self.repo.to_ascii_lowercase()
+    }
+
+    /// A repo's label and 1 to [`MAX_REF_PATTERNS`] patterns, each once.
     pub fn valid(&self) -> bool {
-        is_repo_key(&self.repo)
+        is_repo_key(&self.key())
             && (1..=MAX_REF_PATTERNS).contains(&self.refs.len())
             && self.refs.iter().all(|p| ref_pattern_ok(p))
             && self
@@ -454,7 +462,7 @@ impl RepoBound {
 
 /// A `workspaces` result as a reader takes it: at most [`MAX_ROOTS`] roots,
 /// each once (in the host's order: its first is the default spot); at most
-/// [`MAX_REPOS`] repos sorted by `repo` (by bytes), each once; at most
+/// [`MAX_REPOS`] repos sorted by their keys (by bytes), each once; at most
 /// [`MAX_LIST`] workspaces sorted by `id`, each once; each valid. `more`
 /// says the host left workspaces out at the bound: the host lists the
 /// [`MAX_LIST`] it used most recently (sorted by `id` in the reply), so
@@ -474,7 +482,7 @@ pub fn workspaces_valid(
             == roots.len()
         && repos.len() <= MAX_REPOS
         && repos.iter().all(RepoBound::valid)
-        && repos.windows(2).all(|pair| pair[0].repo < pair[1].repo)
+        && repos.windows(2).all(|pair| pair[0].key() < pair[1].key())
         && workspaces.len() <= MAX_LIST
         && (!more || workspaces.len() == MAX_LIST)
         && workspaces.iter().all(WorkspaceInfo::valid)
@@ -1147,7 +1155,8 @@ mod tests {
             refs: vec!["main".into(), "release/*".into()],
         };
         let roots = vec!["~/Dev".to_string(), "~/atem-workspaces".to_string()];
-        let repos = vec![repo("github.com/a/b"), repo("github.com/a/c")];
+        // By their keys: `B` sorts after `a`, whatever their case.
+        let repos = vec![repo("github.com/a/x"), repo("github.com/B/c")];
         let ws = |id: &str| WorkspaceInfo {
             id: id.into(),
             ..info()
@@ -1170,6 +1179,11 @@ mod tests {
             (
                 roots.clone(),
                 vec![repos[0].clone(), repos[0].clone()],
+                list.clone(),
+            ),
+            (
+                roots.clone(),
+                vec![repo("github.com/A/x"), repo("github.com/a/x")],
                 list.clone(),
             ),
             (

@@ -2,7 +2,7 @@
 """Generates, or checks, the memory, skill and vault row vectors.
 
 The rows are designs/memory-and-vault-scopes.md's: the four scope fields, a
-memory fact, a skill version, a vault and the directory of repo names, sealed
+memory fact, a skill version and a vault, sealed
 with the `e1.` field seal and hashed with the `h1.` keyed hash of
 designs/e2e-encryption.md "What gets encrypted"; and stored rows sealed again
 under a new account key. This script writes them down a second time with Python's
@@ -131,7 +131,6 @@ EXCLUDED = "@:?#"
 UUID4 = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
 ATEM_ID = re.compile(r"[A-Za-z0-9-]{1,128}")
 KEYED_HASH = re.compile(r"h1\.[A-Za-z0-9_:-]{1,64}\.[0-9a-f]{64}")
-DIRECTORY = "atem.repos"
 
 
 def bad_row():
@@ -172,11 +171,6 @@ def repo_key_of_remote(url):
 
 def repo_key_ok(key):
     return repo_key_of_remote("https://" + key) == key
-
-
-def label_ok(label):
-    """Whether a repo's name is one Git spells: its key is a repo key."""
-    return repo_key_ok(ascii_lower(label))
 
 
 def scope_of(kind, ident=""):
@@ -251,22 +245,6 @@ def open_skill(kid, key, record, files):
         opened.append((path, open_field(kid, key, record, f"file:{sealed_path}", file)))
     check_paths([path for path, _ in opened])
     return opened
-
-
-def read_directory(kid, key, record, texts):
-    """Each repo's label by its key's hash; of several, the least by bytes."""
-    names, skipped = {}, 0
-    for text in texts:
-        try:
-            name = open_text(kid, key, record, "content", text)
-        except Refused:
-            name = ""
-        if label_ok(name):
-            repo = keyed_hash(kid, key, ascii_lower(name).encode())
-            names[repo] = min(name, names.get(repo, name), key=str.encode)
-        else:
-            skipped += 1
-    return names, skipped
 
 
 # --------------------------------------------- a row sealed again under KID
@@ -386,7 +364,7 @@ GROUP = "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3"
 ATEM = "github.com/agora-build/atem"
 ATEM_LABEL = "github.com/Agora-Build/Atem"
 FACT, OTHER_FACT = "mem_5b1e0c7a9d2f4e3688a1c4f07be9d215", "mem_e07c2a1b4d5f46988b3d6a9f10c2e574"
-VAULT, OTHER_VAULT, REPOS_VAULT = "v-8ut37j7X", "v-2kd91mQa", "v-r3p0sDir"
+VAULT, OTHER_VAULT = "v-8ut37j7X", "v-2kd91mQa"
 
 
 def known_answers(out):
@@ -430,7 +408,7 @@ def refused_as(code, name, call, *args):
 def reseal_cases():
     """Stored rows, most of them under OLD_KID, sealed again under KID."""
     old = K[OLD_KID]
-    # As the directory gives them: labels, or keys where none is known.
+    # As a caller knows them: labels, or keys where none is known.
     repo_keys = ["gitlab.example/tools/build", ATEM_LABEL]
     a_repo = repo_scope(OLD_KID, old, ATEM)
     oldest_repo = repo_scope(OLDEST_KID, K[OLDEST_KID], ATEM)
@@ -498,7 +476,6 @@ def reseal_cases():
         ("in_part_under_the_new_key", "rewrite", vault("vault/3", the_repo, "Release notes", [*history[:2], (1, 2, "New.", KID)], summary_kid=KID)),
         ("with_only_its_summary_left", "rewrite", vault("vault/4", everywhere, "Release notes", [(1, 1, "New.", KID)])),
         ("without_a_summary", "rewrite", vault("vault/5", everywhere, "", history)),
-        ("the_directory_of_repo_names", "rewrite", vault("vault/6", everywhere, DIRECTORY, [(1, 1, repo_keys[0], OLD_KID), (2, 1, ATEM_LABEL, KID)], REPOS_VAULT)),
         ("under_the_new_key", "unchanged", vault("vault/7", the_repo, "Release notes", [(1, 1, "New.", KID)], summary_kid=KID)),
         ("of_a_repo_no_key_names", "unnamed_repo", vault("vault/8", unnamed, "Release notes", history)),
         ("of_another_id", "auth_failed", {**vault("vault/9", everywhere, "", history), "id": OTHER_VAULT}),
@@ -572,9 +549,6 @@ def make(out):
     ]
     for repo_key in repo_keys_refused:
         refused_as("bad_row", repo_key, repo_scope, KID, KEY, repo_key)
-    # An entry of the directory may have capitals, and nothing else more.
-    labels_refused = [text for text in repo_keys_refused if not label_ok(text)] + ["github.com/Agora-Build/atem.GIT"]
-    assert len(labels_refused) == len(repo_keys_refused) and not label_ok(labels_refused[-1])
 
     content = "The Station listens on port 3000 \u2014 d\u00e9ploy\u00e9."
     fact = {"id": FACT, "scope": scopes[3]["scope"], "content": content, "sealed": sealed("fact", FACT, "content", content), "content_hash": keyed_hash(KID, KEY, content.encode())}
@@ -632,22 +606,6 @@ def make(out):
 
     notes = vault(VAULT, "Release notes, v0.20.0", ["First: update the Station.", "Then the apps \u2192 the hosts."])
     summary, first = notes["summary"]["sealed"]["text"], notes["entries"][0]["sealed"]["text"]
-    labels = [ATEM_LABEL, "gitlab.example/tools/build"]
-    directory = vault(REPOS_VAULT, DIRECTORY, labels)
-    assert all(map(label_ok, labels)) and ascii_lower(ATEM_LABEL) == ATEM
-    texts = [e["sealed"]["text"] for e in directory["entries"]] + [
-        # The same repo again is no second one: whichever comes first, the
-        # label with capitals is the one read.
-        sealed("directory/again", REPOS_VAULT, "content", ATEM)["text"],
-        sealed("directory/spelled", REPOS_VAULT, "content", "gitlab.example/Tools/build")["text"],
-        sealed("directory/not_a_key", REPOS_VAULT, "content", "local:atem")["text"],
-        sealed("directory/another_kid", REPOS_VAULT, "content", ATEM, OTHER_KID)["text"],
-        directory["summary"]["sealed"]["text"],
-        "",
-    ]
-    names, skipped = read_directory(KID, KEY, REPOS_VAULT, texts)
-    assert sorted(names.values()) == [ATEM_LABEL, "gitlab.example/Tools/build"] and skipped == 4
-    directory["read"] = {"entries": texts, "names": [{"repo": h, "name": names[h]} for h in sorted(names)], "skipped": skipped}
 
     texts_refused = []
     for name, row_kind, code, kid, record, text in [
@@ -676,13 +634,11 @@ def make(out):
         "scopes": scopes,
         "scopes_refused": scopes_refused,
         "repo_keys_refused": repo_keys_refused,
-        "labels_refused": labels_refused,
         "fact": fact,
         "skill": skill,
         "skills_refused": skills_refused,
         "skill_seals_refused": skill_seals_refused,
         "vault": notes,
-        "directory": directory,
         "texts_refused": texts_refused,
         "reseal": reseal_cases(),
     }

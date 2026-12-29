@@ -14,9 +14,9 @@
 //!
 //! `state_hash` is SHA-256 of the applied `enabling` statement's bytes;
 //! [`MIGRATION_STORES`] (7) names the stores migrated, fixed in a report;
-//! `remaining` the rows the pass left (memory rows and skill versions under
-//! a group the host can't name: it never rewrites or drops one, and a
-//! host that can name them, or the group-name directory, finishes them;
+//! `remaining` the rows the pass left (memory rows, skill versions and
+//! vaults of a repo the host can't name: it never rewrites or drops one, and
+//! a host that used the repo or has it in a group finishes them;
 //! 0 to 2^53−1). A custodian takes `remaining` as given; the Station
 //! refuses `on` while a field under an older kid remains. The channel
 //! authenticates the host (its `host_channel_key`), so there is no device
@@ -58,7 +58,7 @@ pub struct MigrationReport {
     pub kid: String,
     /// SHA-256 of the applied `enabling` statement's bytes.
     pub state_hash: Hash32,
-    /// The memory rows and skill versions the pass left, 0 to
+    /// The rows the pass left (memory, skill versions, vaults), 0 to
     /// [`MAX_REMAINING`].
     pub remaining: u64,
     pub key_proof: [u8; 32],

@@ -8,7 +8,7 @@ use atem_client::account_key::KeyStatus;
 use atem_client::field_seal::FieldRefusal;
 use atem_client::rows::scope::RowScope;
 use atem_client::rows::skill::{SealedFiles, SkillFile};
-use atem_client::rows::{RowRefusal, directory, fact, skill, vault};
+use atem_client::rows::{RowRefusal, fact, skill, vault};
 use zeroize::Zeroizing;
 
 use crate::memory::account_keys::{AccountKeys, NOT_RETAINED};
@@ -25,9 +25,6 @@ pub const UNAVAILABLE_KID: &str = "encrypted field uses an unavailable key id";
 pub enum VaultField {
     Summary,
     Entry,
-    /// An entry whose text must be a repo's label to be sealed (the directory
-    /// of repo names'). It opens as any other entry.
-    RepoName,
 }
 
 /// One operation of a `Crypt` request.
@@ -244,7 +241,6 @@ impl AccountKeys {
                 let sealed = match field {
                     VaultField::Summary => vault::seal_summary(kid, key, &id, &text),
                     VaultField::Entry => vault::seal_entry(kid, key, &id, &text),
-                    VaultField::RepoName => directory::seal_name(kid, key, &id, &text),
                 };
                 CryptOut::Sealed {
                     text: sealed.map_err(unsealed)?,
@@ -253,9 +249,7 @@ impl AccountKeys {
             CryptOp::OpenVault { id, field, text } => {
                 let row = match field {
                     VaultField::Summary => vault::open_summary(key_of, &id, &text),
-                    VaultField::Entry | VaultField::RepoName => {
-                        vault::open_entry(key_of, &id, &text)
-                    }
+                    VaultField::Entry => vault::open_entry(key_of, &id, &text),
                 };
                 return opened(row, |text| CryptOut::Opened { text });
             }
@@ -447,9 +441,6 @@ mod tests {
         let entry = seal(VaultField::Entry, "hello").unwrap();
         assert_eq!(open(VaultField::Entry, &entry).as_deref(), Some("hello"));
         assert_eq!(open(VaultField::Summary, &entry), None);
-        let name = seal(VaultField::RepoName, REPO).unwrap();
-        assert_eq!(open(VaultField::Entry, &name).as_deref(), Some(REPO));
-        assert!(seal(VaultField::RepoName, "hello").is_err());
         let empty = seal(VaultField::Summary, "").unwrap();
         assert_eq!(open(VaultField::Summary, &empty).as_deref(), Some(""));
     }

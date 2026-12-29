@@ -11,7 +11,7 @@ use atem_client::field_seal::{open_field, seal_field_with_nonce};
 use atem_client::rows::reseal::{self, EntryRow, FactRow, Resealed, SkillRow, VaultRow};
 use atem_client::rows::scope::RowScope;
 use atem_client::rows::skill::{FILES_ENCODING, SealedFiles, SkillFile};
-use atem_client::rows::{RowRefusal, directory, fact, skill, vault};
+use atem_client::rows::{RowRefusal, fact, skill, vault};
 use serde_json::{Value, json};
 
 const BAD_ROW: &str = "bad_row";
@@ -217,46 +217,24 @@ fn a_skill_version_is_sealed_hashed_and_opened() {
 }
 
 #[test]
-fn a_vault_and_the_directory_are_sealed_and_opened() {
+fn a_vault_is_sealed_and_opened() {
     let file = file();
     let (kid, key) = current(&file);
     let key_of = |k: &str| (k == kid).then_some(&key);
-    for (name, is_directory) in [("vault", false), ("directory", true)] {
-        let c = &file[name];
-        let (id, summary) = (s(&c["id"]), &c["summary"]);
-        let plain = s(&summary["plain"]);
-        assert_eq!(plain == directory::SUMMARY, is_directory);
-        let text = listed(&kid, &key, &summary["sealed"]);
-        assert_eq!(*vault::open_summary(key_of, id, text).unwrap(), plain);
-        let fresh = vault::seal_summary(&kid, &key, id, plain).unwrap();
-        assert_bound(&kid, &key, &fresh, &summary["sealed"]);
-        assert_eq!(list(&c["entries"]).len(), 2);
-        for entry in list(&c["entries"]) {
-            let plain = s(&entry["plain"]);
-            let text = listed(&kid, &key, &entry["sealed"]);
-            assert_eq!(*vault::open_entry(key_of, id, text).unwrap(), plain);
-            let fresh = if is_directory {
-                directory::seal_name(&kid, &key, id, plain)
-            } else {
-                vault::seal_entry(&kid, &key, id, plain)
-            };
-            assert_bound(&kid, &key, &fresh.unwrap(), &entry["sealed"]);
-        }
-    }
-
-    let c = &file["directory"];
-    let id = s(&c["id"]);
-    let entries: Vec<&str> = list(&c["read"]["entries"]).iter().map(s).collect();
-    let read = directory::read(key_of, &kid, &key, id, &entries).unwrap();
-    assert_eq!(read.skipped as u64, c["read"]["skipped"].as_u64().unwrap());
-    let names: Vec<(&str, &str)> = read.names.iter().map(|(h, n)| (&**h, &***n)).collect();
-    let listed: Vec<(&str, &str)> = list(&c["read"]["names"])
-        .iter()
-        .map(|n| (s(&n["repo"]), s(&n["name"])))
-        .collect();
-    assert_eq!(names, listed);
-    for text in list(&file["labels_refused"]) {
-        assert_refused(directory::seal_name(&kid, &key, id, s(text)), BAD_ROW, text);
+    let c = &file["vault"];
+    let (id, summary) = (s(&c["id"]), &c["summary"]);
+    let plain = s(&summary["plain"]);
+    let text = listed(&kid, &key, &summary["sealed"]);
+    assert_eq!(*vault::open_summary(key_of, id, text).unwrap(), plain);
+    let fresh = vault::seal_summary(&kid, &key, id, plain).unwrap();
+    assert_bound(&kid, &key, &fresh, &summary["sealed"]);
+    assert_eq!(list(&c["entries"]).len(), 2);
+    for entry in list(&c["entries"]) {
+        let plain = s(&entry["plain"]);
+        let text = listed(&kid, &key, &entry["sealed"]);
+        assert_eq!(*vault::open_entry(key_of, id, text).unwrap(), plain);
+        let fresh = vault::seal_entry(&kid, &key, id, plain).unwrap();
+        assert_bound(&kid, &key, &fresh, &entry["sealed"]);
     }
 }
 
@@ -385,7 +363,7 @@ fn a_stored_row_is_sealed_again_under_a_new_key() {
     }
     let count = |gives: &str| given.iter().filter(|given| **given == gives).count();
     let counts = ["rewrite", "unchanged", "unnamed_repo", "refused"].map(count);
-    assert_eq!(counts, [14, 5, 3, 6]);
+    assert_eq!(counts, [13, 5, 3, 6]);
 
     // The new kid is one a sealed text can name, and its key is given.
     let row = &list(&cases["facts"])[1]["row"];

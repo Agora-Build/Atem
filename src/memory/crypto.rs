@@ -206,7 +206,7 @@ pub(crate) const CRYPT_BATCH_OPS: usize = 1024;
 pub(crate) const CRYPT_OP_MAX_BYTES: usize = 6 << 20;
 
 const UNKNOWN_REPO: &str = "encrypted repo name is unknown on this Atem";
-const UNKNOWN_REPO_ADVICE: &str = "sync from a device that used it first";
+const UNKNOWN_REPO_ADVICE: &str = "run `atem sync` in a checkout of that repo, or add the repo to a group this host is in";
 
 /// What `EncryptionContext::learn_repos` found for pulled repo hashes this
 /// Atem couldn't name.
@@ -922,17 +922,6 @@ impl EncryptionContext {
         self.mode == EncryptionMode::On && self.kid.is_some()
     }
 
-    /// Whether the agent seals under the current kid now: a state counts
-    /// (`enabling` or `on`), the agent is unlocked and holds that kid's `K`,
-    /// not retired. The directory of repo names is written only then.
-    pub fn can_seal(&self) -> bool {
-        !self.locked
-            && self
-                .kid
-                .as_ref()
-                .is_some_and(|kid| self.hashable.contains(kid))
-    }
-
     /// `scopes` as rows carry them: a repo by its hash under the current
     /// kid, which the agent makes (remembered in repo_names.json).
     pub fn row_scopes(&self, scopes: Vec<Scope>) -> Result<Vec<RowScope>> {
@@ -1287,11 +1276,10 @@ impl EncryptionContext {
     }
 
     /// Names what it can of the pulled repo hashes `hashes`, learning first
-    /// what this host's repos and the directory's (`known`) name
-    /// (`learn_names`). Best effort: a locked agent leaves them for a later
-    /// sync.
-    pub fn learn_repos(&self, hashes: &[String], known: &[String]) -> Result<RepoNaming> {
-        let names = self.learn_names(hashes.iter().map(String::as_str), known)?;
+    /// what the repos this host knows name (`learn_names`). Best effort: a
+    /// locked agent leaves them for a later sync.
+    pub fn learn_repos(&self, hashes: &[String]) -> Result<RepoNaming> {
+        let names = self.learn_names(hashes.iter().map(String::as_str))?;
         let account = self.data_account.as_str();
         let kid_of = atem_client::repo::kid_of_repo_key_hash;
         let mut naming = RepoNaming::default();
@@ -1326,19 +1314,42 @@ impl EncryptionContext {
         Ok(())
     }
 
+    /// The keys of the repos this host knows: those `names`
+    /// (repo_names.json) records for the account, and those of this host's
+    /// groups, by the repos documents kept here
+    /// (`runtime::group_documents`). What it can name a repo hash with.
+    fn known_repos(&self, names: &RepoNames) -> std::collections::BTreeSet<String> {
+        let recorded = names.repos(&self.data_account).into_iter().map(str::to_string);
+        let pairing = crate::memory::custody::pairing_of(&self.paths);
+        // No committed list that reads: no group here.
+        let host = crate::session_protocol::membership::committed_host(&pairing).ok();
+        let groups = host
+            .filter(|host| host.list.account_id() == self.data_account)
+            .map(|host| crate::memory::repo_names::group_labels(&self.paths, &host.list, &host.host_id))
+            .unwrap_or_default();
+        recorded
+            .chain(groups.iter().map(|label| label.to_ascii_lowercase()))
+            .filter(|repo| atem_client::repo::is_repo_key(repo))
+            .collect()
+    }
+
+    /// The digest of the repos this host knows (`known_repos`): a pass that
+    /// left rows can name more only once it changed.
+    pub fn known_digest(&self) -> Result<atem_client::encoding::Hash32> {
+        let repos = self.known_repos(&self.repo_names()?);
+        let fields: Vec<&[u8]> = repos.iter().map(String::as_bytes).collect();
+        Ok(atem_client::encoding::Hash32::of(&atem_client::encoding::enc(&fields)))
+    }
+
     /// Learns the names of the `h1.` repo hashes among `hashes` that
-    /// repo_names.json has none for: every repo key it records for the
-    /// account, and those in `known` (the directory's), hashed under each
-    /// kid those hashes name that the agent holds and hasn't retired, and
-    /// recorded. So a host that used a repo under one key names its rows
-    /// under another (a migration's older kid), and one that never used it
-    /// names it from the directory. repo_names.json as it is then. A hash
-    /// under a kid the agent doesn't hold stays unnamed.
-    pub fn learn_names<'a>(
-        &self,
-        hashes: impl IntoIterator<Item = &'a str>,
-        known: &[String],
-    ) -> Result<RepoNames> {
+    /// repo_names.json has none for: every repo this host knows
+    /// (`known_repos`), hashed under each kid those hashes name that the
+    /// agent holds and hasn't retired, and recorded. So a host that used a
+    /// repo under one key names its rows under another (a migration's older
+    /// kid), and one that never used it names it from its groups.
+    /// repo_names.json as it is then. A hash under a kid the agent doesn't
+    /// hold stays unnamed.
+    pub fn learn_names<'a>(&self, hashes: impl IntoIterator<Item = &'a str>) -> Result<RepoNames> {
         let names = self.repo_names()?;
         let account = self.data_account.as_str();
         let kids: std::collections::BTreeSet<&str> = hashes
@@ -1350,13 +1361,7 @@ impl EncryptionContext {
         if kids.is_empty() {
             return Ok(names);
         }
-        let repos: std::collections::BTreeSet<String> = names
-            .repos(account)
-            .into_iter()
-            .map(str::to_string)
-            .chain(known.iter().cloned())
-            .filter(|repo| atem_client::repo::is_repo_key(repo))
-            .collect();
+        let repos = self.known_repos(&names);
         let hashed = names.hashed(account);
         let ops: Vec<CryptOp> = kids
             .iter()
@@ -1399,35 +1404,15 @@ impl EncryptionContext {
                 .is_some_and(|kid| self.hashable.iter().any(|held| held == kid))
     }
 
-    /// The digest of the repos `names` (repo_names.json) records for this
-    /// account, by their labels: what a later pass compares to tell whether
-    /// it could name more (`migration::PassInputs`).
-    pub fn names_digest(&self, names: &RepoNames) -> atem_client::encoding::Hash32 {
-        let labels = names.labels(&self.data_account);
-        crate::memory::migration::names_digest(labels.iter().map(String::as_str))
-    }
-
     /// repo_names.json.
     pub fn repo_names(&self) -> Result<RepoNames> {
         RepoNames::load_from(&self.paths.repo_names)
-    }
-
-    /// The labels of the repos repo_names.json records for this account:
-    /// what a sync adds to the directory of repo names.
-    pub fn recorded_labels(&self) -> Result<Vec<String>> {
-        Ok(self.repo_names()?.labels(&self.data_account))
     }
 
     /// Records `labels` in repo_names.json, each unless the one there
     /// spells its repo better.
     pub fn record_labels(&self, labels: Vec<String>) -> Result<()> {
         crate::memory::repo_names::record_labels(&self.paths.repo_names, &self.data_account, labels)
-    }
-
-    /// The digest of the recorded labels (`names_digest`): what a sync's
-    /// mark of the directory compares.
-    pub fn recorded_digest(&self) -> Result<atem_client::encoding::Hash32> {
-        Ok(self.names_digest(&self.repo_names()?))
     }
 
     fn remember(&self, names: Vec<(String, String)>) -> Result<()> {
@@ -1477,14 +1462,12 @@ async fn live_context(
 /// or sealed: encryption is the only mode); then everything is read back.
 /// A memory row, skill version or vault under a repo this host can't name is
 /// left as it is (never rewritten or dropped) and counted: the rows left,
-/// the report's `remaining` (a host that can name them, or the directory
-/// of repo names, finishes them; a later pass after this host learns the
-/// names too). One whose repo hash it can't name and is under a kid this
+/// the report's `remaining` (a host that can name them finishes them, or a
+/// later pass once this host can). One whose repo hash it can't name and is under a kid this
 /// host drops (unlisted, or retired by an applied `on`) is dropped unread
 /// instead, never counted: this host can never learn that name
 /// (`EncryptionContext::drops_repo`), and a host that recorded it migrates
-/// the row. It reads the directory first (`repo_directory`), whose names it
-/// hashes under the rows' kids.
+/// the row.
 /// `None` when no `enabling` state counts. A kid that
 /// moves during the pass stops it (`KEY_CHANGED`). Callers run it through
 /// `migration::migrate_and_report`.
@@ -1492,60 +1475,23 @@ pub async fn migrate_account_in(
     astation_id: &str,
     src: &crate::profile::Sources,
     agent: Arc<dyn CredAgentApi>,
-    unchanged: Option<&crate::memory::migration::PassInputs>,
+    unchanged: Option<&atem_client::encoding::Hash32>,
 ) -> Result<Option<Pass>> {
-    use crate::memory::migration::{PassInputs, names_digest};
     let encryption = live_context(astation_id, src, &agent).await?;
     if encryption.mode != EncryptionMode::Enabling || encryption.kid.is_none() {
         return Ok(None);
     }
     let (knowledge, vault) = relay_clients(astation_id, src, &agent)?;
-    let log = crate::memory::repo_directory::log_hourly;
-    // The directory of repo names first: this host's names published (every
-    // v2 host's pass runs, whatever its owner and agents do; only while it
-    // can seal under the current kid), then the pass names what any host
-    // recorded there. One that doesn't read leaves those rows for a later
-    // pass.
-    let (known, directory) = match crate::memory::repo_directory::Directory::load(&vault).await {
-        Ok(mut directory) => {
-            for (key, line) in directory.log_lines() {
-                log(&key, &line);
-            }
-            let recorded = encryption
-                .blocking(|encryption| encryption.recorded_labels())
-                .await?;
-            if let Err(error) = directory.add(&vault, recorded).await {
-                log(
-                    "directory-publish",
-                    &format!("atem: the directory of repo names wasn't updated ({error:#}); the migration goes on"),
-                );
-            }
-            let known = directory.known();
-            let digest = names_digest(known.iter().map(String::as_str));
-            (known, Some(digest))
-        }
-        Err(error) => {
-            log(
-                "directory-read",
-                &format!("atem: the directory of repo names wasn't read ({error:#}); the migration names what this host knows"),
-            );
-            (Vec::new(), None)
-        }
-    };
-    if let Some(last) = unchanged {
-        let names = encryption
-            .blocking(|encryption| encryption.recorded_digest())
-            .await?;
-        // A directory that didn't read tells nothing: the hourly pass goes.
-        if names == last.names && directory.is_none_or(|digest| Some(digest) == last.directory) {
-            return Ok(Some(Pass::Unchanged));
-        }
+    // Taken before the pass: a repo it learns of meanwhile runs the next one.
+    let known = encryption.blocking(|encryption| encryption.known_digest()).await?;
+    if unchanged == Some(&known) {
+        return Ok(Some(Pass::Unchanged));
     }
-    let rewritten = knowledge
-        .migrate_encryption(&known)
+    knowledge
+        .migrate_encryption()
         .await
         .map_err(|error| anyhow!(error.to_string()))?;
-    vault.migrate_encryption(&known).await?;
+    vault.migrate_encryption().await?;
     let left = knowledge
         .verify_encryption_migration()
         .await
@@ -1555,27 +1501,20 @@ pub async fn migrate_account_in(
     if after.kid != encryption.kid || after.mode != EncryptionMode::Enabling {
         bail!(KEY_CHANGED);
     }
-    // The names as the pass named rows with them (M9 of the review: one a
-    // sync recorded during the pass makes the next check run it again).
-    Ok(Some(Pass::Done {
-        left,
-        inputs: PassInputs {
-            names: rewritten.names,
-            directory,
-        },
-    }))
+    Ok(Some(Pass::Done { left, known }))
 }
 
 /// What [`migrate_account_in`] did under the counting `enabling` state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Pass {
-    /// Nothing it could name rows with changed since the pass it was given
-    /// (`unchanged`): only the directory was read.
+    /// This host knows the same repos as in the pass it was given
+    /// (`unchanged`): the relay wasn't asked.
     Unchanged,
-    /// The pass ran, leaving `left` rows; what it named rows with.
+    /// The pass ran, leaving `left` rows; the digest of the repos it knew
+    /// (`EncryptionContext::known_digest`).
     Done {
         left: u64,
-        inputs: crate::memory::migration::PassInputs,
+        known: atem_client::encoding::Hash32,
     },
 }
 
@@ -1803,7 +1742,7 @@ mod tests {
         let hash = format!("h1.0123abcd.{hex}");
         let fact = |hash: &str| under(test_rows::seal_memory(memory("mem-9", Scope::Global, "")), hash);
         let gone = |hash: &str| test_rows::seal_skill(Skill { deleted: true, ..skill(repo(hash), &[]) });
-        let unknown = "encrypted repo name is unknown on this Atem (a repo hash under 0123abcd); sync from a device that used it first";
+        let unknown = "encrypted repo name is unknown on this Atem (a repo hash under 0123abcd); run `atem sync` in a checkout of that repo, or add the repo to a group this host is in";
         assert_eq!(context.open_memories(vec![fact(&hash)], false).unwrap_err().to_string(), unknown);
         assert_eq!(context.open_every_skill(vec![gone(&hash)], false).unwrap_err().to_string(), unknown);
         assert_eq!(

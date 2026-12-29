@@ -46,19 +46,10 @@ The Station serves them over HTTPS. Each carries `?id=` and `Authorization: sess
 | Command | Effect |
 |---|---|
 | `atem vault new --summary "<text>"` | Creates a vault and prints its id and scope. It takes the scope flags |
-| `atem vault list` | The vaults whose scope applies where it runs: id, scope and summary. `--all` lists every vault this host is sent, and the directory below |
+| `atem vault list` | The vaults whose scope applies where it runs: id, scope and summary. `--all` lists every vault this host is sent |
 | `atem vault read <id>` | The current view. `--history` for every version, `--since <seq>` for newer rows only, `--format plain` for the bare text |
 | `atem vault write <id> --text "<text>"` | Appends an entry. With `--entry-id 3`, edits entry e3 |
 | `atem vault write <id> --summary "<text>"` | Changes the summary. Alone, it writes no entry. With `--text`, it does both |
-
-## The directory of repo names (reserved)
-
-One vault per account is Atem's own: the one whose summary opens to `atem.repos` ([memory-and-vault-scopes.md](memory-and-vault-scopes.md), "The directory of repo names"). Each entry is one repo's name as Git spells it, sealed. The Station sees which vault it is, how many entries it has and how long each is, but no name.
-
-- A host adds the names it knows and the directory lacks or spells worse, when it syncs or migrates. It reads the directory when it was sent a row whose repo hash it can't name. At most 64 names are added at a time, and at most 4,096 are kept.
-- Two such vaults can exist, when two hosts made one at once. They read as one, and a writer appends to the oldest.
-- Agents never get its contents. `atem vault list` hides it unless `--all`, `atem vault read` and `write` refuse it, `atem vault new` and `write --summary` refuse `atem.repos` as a summary, and a message refuses it as `--vault` context.
-- An entry that doesn't open, or isn't a repo's name, is skipped.
 
 ## Watching a vault (not built)
 

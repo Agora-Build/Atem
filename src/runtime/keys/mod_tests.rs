@@ -45,7 +45,7 @@ fn report(state: Option<KeyMode>, held: bool, migration: bool) -> KeyReport {
 struct Scripted {
     answer: Mutex<Result<Migrated, String>>,
     runs: Mutex<usize>,
-    asked: Mutex<Vec<Option<PassInputs>>>,
+    asked: Mutex<Vec<Option<Hash32>>>,
 }
 
 impl Scripted {
@@ -59,23 +59,20 @@ impl Scripted {
 }
 
 impl Migrator for Scripted {
-    fn migrate(&self, unchanged: Option<&PassInputs>) -> Result<Migrated, String> {
+    fn migrate(&self, unchanged: Option<&Hash32>) -> Result<Migrated, String> {
         *self.runs.lock().unwrap() += 1;
         self.asked.lock().unwrap().push(unchanged.cloned());
         self.answer.lock().unwrap().clone()
     }
 }
 
-/// What a pass named rows with, told apart by `n`.
-fn inputs(n: u8) -> PassInputs {
-    PassInputs {
-        names: Hash32([n; 32]),
-        directory: Some(Hash32([n + 100; 32])),
-    }
+/// The digest of the repos a host knew at a pass, told apart by `n`.
+fn known(n: u8) -> Hash32 {
+    Hash32([n; 32])
 }
 
 /// A pass that kept a report leaving `remaining` rows.
-fn reported(remaining: u64, inputs: PassInputs) -> Migrated {
+fn reported(remaining: u64, known: Hash32) -> Migrated {
     Migrated::Reported {
         report: MigrationReport {
             kid: KID.into(),
@@ -83,7 +80,7 @@ fn reported(remaining: u64, inputs: PassInputs) -> Migrated {
             remaining,
             key_proof: [2; 32],
         },
-        inputs,
+        known,
     }
 }
 
@@ -148,7 +145,7 @@ fn a_migration_runs_once_due_and_again_only_after_a_failure_waits() {
         migration.due(&ready, 10 + MIGRATION_RETRY_MS),
         Some(whole())
     );
-    *scripted.answer.lock().unwrap() = Ok(reported(0, inputs(1)));
+    *scripted.answer.lock().unwrap() = Ok(reported(0, known(1)));
     migration.start(whole());
     assert!(wait(&mut migration, 20 + MIGRATION_RETRY_MS));
     assert_eq!(*scripted.runs.lock().unwrap(), 2);
@@ -156,14 +153,14 @@ fn a_migration_runs_once_due_and_again_only_after_a_failure_waits() {
 
 /// A report that left rows (of repos this host couldn't name) is
 /// served, and a later pass runs only when it could name more: every
-/// [`MIGRATION_RETRY_MS`] one asked to skip unless the names it names rows
-/// with changed (the migrator reads only the directory then), a whole one
+/// [`MIGRATION_RETRY_MS`] one asked to skip unless the repos this host knows
+/// changed (the migrator asks the Station nothing then), a whole one
 /// once the committed head or the listed kids moved, and one an hour after
 /// the last whole one anyway (the backstop). One that left none isn't run
 /// again while served.
 #[test]
 fn a_report_that_left_rows_runs_again_only_when_it_could_name_more() {
-    let scripted = Scripted::answering(Ok(reported(4, inputs(1))));
+    let scripted = Scripted::answering(Ok(reported(4, known(1))));
     let mut migration = Migration::new(scripted.clone());
     let mut served = report(Some(KeyMode::Enabling), true, true);
     served.migration.as_mut().unwrap().remaining = 4;
@@ -178,18 +175,18 @@ fn a_report_that_left_rows_runs_again_only_when_it_could_name_more() {
     assert_eq!(migration.failure(KID), None);
     assert_eq!(migration.due(&served, 10 + MIGRATION_RETRY_MS - 1), None);
     let skip = migration.due(&served, 10 + MIGRATION_RETRY_MS).unwrap();
-    assert_eq!(skip.unchanged, Some(inputs(1)));
+    assert_eq!(skip.unchanged, Some(known(1)));
     *scripted.answer.lock().unwrap() = Ok(Migrated::Unchanged);
     migration.start(skip);
     assert!(
         !wait(&mut migration, 20 + MIGRATION_RETRY_MS),
         "skipped: nothing kept"
     );
-    assert_eq!(*scripted.asked.lock().unwrap(), [None, Some(inputs(1))]);
+    assert_eq!(*scripted.asked.lock().unwrap(), [None, Some(known(1))]);
     let next = 20 + 2 * MIGRATION_RETRY_MS;
     assert_eq!(
         migration.due(&served, next).unwrap().unchanged,
-        Some(inputs(1))
+        Some(known(1))
     );
     // The list moved, or another kid is listed: a whole pass.
     let mut moved = served.clone();
@@ -211,12 +208,12 @@ fn a_report_that_left_rows_runs_again_only_when_it_could_name_more() {
             .due(&served, 10 + MIGRATION_BACKSTOP_MS - 1)
             .unwrap()
             .unchanged,
-        Some(inputs(1))
+        Some(known(1))
     );
     let backstop = migration.due(&served, 10 + MIGRATION_BACKSTOP_MS).unwrap();
     assert_eq!(backstop, whole());
     // A pass that left nothing: never again while served.
-    *scripted.answer.lock().unwrap() = Ok(reported(0, inputs(2)));
+    *scripted.answer.lock().unwrap() = Ok(reported(0, known(2)));
     migration.start(backstop);
     assert!(wait(&mut migration, 20 + MIGRATION_BACKSTOP_MS));
     let finished = report(Some(KeyMode::Enabling), true, true);
@@ -259,13 +256,13 @@ fn each_memory_key_line() {
     assert_eq!(
         status_line(&left, Some(1), None, 3),
         format!(
-            "{KID} (migrated but for 3 rows under repos this host has never used; a host that used them, or the directory of repo names, finishes them; a manager's on waits until none are left)"
+            "{KID} (migrated but for 3 rows under repos this host doesn't know; a host that used them or has them in a group finishes them; a manager's on waits until none are left)"
         )
     );
     assert_eq!(
         status_line(&left, None, None, 1),
         format!(
-            "{KID} (migrated but for 1 row under repos this host has never used; a host that used them, or the directory of repo names, finishes them; a manager's on waits until none are left: {NO_RUNTIME})"
+            "{KID} (migrated but for 1 row under repos this host doesn't know; a host that used them or has them in a group finishes them; a manager's on waits until none are left: {NO_RUNTIME})"
         )
     );
     // A later pass that failed says so too (what to do may be in it).
@@ -281,7 +278,7 @@ fn each_memory_key_line() {
             3
         ),
         format!(
-            "{KID} (migrated but for 3 rows under repos this host has never used; a host that used them, or the directory of repo names, finishes them; a manager's on waits until none are left; the last pass failed 2 min ago: remove that version; tried again in 8 min)"
+            "{KID} (migrated but for 3 rows under repos this host doesn't know; a host that used them or has them in a group finishes them; a manager's on waits until none are left; the last pass failed 2 min ago: remove that version; tried again in 8 min)"
         )
     );
     assert_eq!(
@@ -384,7 +381,7 @@ fn a_failed_pass_is_kept_until_one_reports() {
         Some((20, "the relay refused the session"))
     );
     assert_eq!(migration.failure("89abcdef"), None);
-    *scripted.answer.lock().unwrap() = Ok(reported(0, inputs(1)));
+    *scripted.answer.lock().unwrap() = Ok(reported(0, known(1)));
     migration.start(whole());
     assert!(wait(&mut migration, 40));
     assert_eq!(migration.failure(KID), None);
