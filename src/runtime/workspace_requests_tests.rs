@@ -856,7 +856,7 @@ fn wr_a_scoped_service_sees_its_repos_workspaces() {
         ws_configure(&mut rig, &ws_repo(&url, "[\"*\"]"));
         for name in ["one", "both", "theirs"] {
             let dir = root.join(name);
-            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::create_dir_all(dir.join("inner")).unwrap();
             wr_git(&dir, &["init", "-q"]);
             let origin = format!("https://github.com/Agora-Build/{name}.git");
             wr_git(&dir, &["remote", "add", "origin", &origin]);
@@ -907,6 +907,12 @@ fn wr_a_scoped_service_sees_its_repos_workspaces() {
             .collect();
         let shown = ["both", "one"].map(|name| (name.to_string(), Some(spelled(name))));
         assert_eq!(entries, shown);
+        // A plain directory in a checkout is of the checkout's repo.
+        for (within, inner) in [("one", vec!["inner"]), ("theirs", vec![])] {
+            let entries = wr_entries(wr_browse(&mut rig, &service, &top, within));
+            let names: Vec<_> = entries.iter().map(|e| e.name.as_str()).collect();
+            assert_eq!(names, inner, "{within}");
+        }
 
         // A created workspace both groups match, and one of neither.
         wl_settled(&mut rig).await;

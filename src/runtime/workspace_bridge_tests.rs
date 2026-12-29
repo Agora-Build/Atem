@@ -483,7 +483,8 @@ fn ws_group(rig: &LocalRig, log: &mut TestLog, address: &str, repos: &[&str]) {
 /// when it names none or another, nothing reserved. A service scoped to a
 /// group launches there and nowhere else. The named group joins the
 /// request's digest and is kept with the launch, its session and its
-/// worker's record; a group that no longer matches is judged anew.
+/// worker's record; a group that no longer matches is judged anew. An
+/// origin's capitals change none of it.
 #[test]
 fn ws_a_launch_has_its_workspaces_group() {
     use crate::session_protocol::membership::r9log::group_id;
@@ -494,7 +495,7 @@ fn ws_a_launch_has_its_workspaces_group() {
         for (dir, repo) in [("one", "one"), ("both", "both")] {
             let dir = root.join(dir);
             std::fs::create_dir_all(&dir).unwrap();
-            let url = format!("https://github.com/agora-build/{repo}.git");
+            let url = format!("https://github.com/Agora-Build/{repo}.git");
             for args in [&["init", "-q"][..], &["remote", "add", "origin", &url]] {
                 let git = std::process::Command::new("git")
                     .arg("-C")

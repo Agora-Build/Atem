@@ -1767,7 +1767,8 @@ fetched.
 
 - `matching_groups(groups, documents, host_id, repo_key?)` → the
   `GroupInfo`s that match a session on `host_id` whose workspace has
-  `repo_key` (a `WorkspaceInfo`'s `repo`; none: nothing matches):
+  `repo_key` (the key of a `WorkspaceInfo`'s `repo`, "Repo keys" above, never
+  its name; none: nothing matches):
   `groups` the log's `groups()`, `documents` the exact bytes of the
   repos documents it accepted, any order. A group whose document isn't
   among them has no repos. A document that doesn't read is
