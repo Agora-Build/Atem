@@ -46,7 +46,7 @@
 //! - `chat_history`/`chat_message`/`chat_turn` (local origin): the fake
 //!   Claude appends the messages to its transcript as Claude Code writes
 //!   them (`transcript-<n>.jsonl`; no hook runs, so the chat status stays as
-//!   it is); after `chat_history` the harness waits until a probe
+//!   it is); the turns of a `chat_history` have ended; after `chat_history` the harness waits until a probe
 //!   conversation's newest page holds them (the probe never reaches the
 //!   client or the counters). `expect_live` and `recover` work as in the
 //!   core runner; `chat_opens`/`chat_closes`/`chat_conversations` count the
@@ -1515,12 +1515,12 @@ impl<'a> Host<'a> {
             "chat_history" => {
                 let session = arg.as_str().unwrap_or_default().to_string();
                 let messages = step["messages"].as_array().ok_or("messages")?.clone();
-                self.transcribe(&session, &messages)?;
+                self.transcribe(&session, &messages, true)?;
                 self.probe(&session, &messages)?;
             }
             "chat_message" => {
                 let session = arg.as_str().unwrap_or_default().to_string();
-                self.transcribe(&session, &[step["message"].clone()])?;
+                self.transcribe(&session, &[step["message"].clone()], false)?;
             }
             "chat_turn" => {
                 let session = arg.as_str().unwrap_or_default().to_string();
@@ -1544,7 +1544,7 @@ impl<'a> Host<'a> {
                         "role": "assistant", "turnId": turn, "createdAt": at,
                         "parts": [{"id": "p1", "kind": "text", "markdown": text}]}));
                 }
-                self.transcribe(&session, &messages)?;
+                self.transcribe(&session, &messages, false)?;
             }
             "close_approval" => {
                 let ask = self.ask(arg.as_str().unwrap_or_default())?;
@@ -1664,8 +1664,9 @@ impl<'a> Host<'a> {
     /// as it is), as Claude Code writes it: a user message is a user entry
     /// (`uuid` = message id, `promptId` = turn id); an assistant message is
     /// an entry with `message.id` = message id and one text block per part
-    /// (a later version adds an entry with its new parts).
-    fn transcribe(&mut self, fixture: &str, messages: &[Value]) -> Result<(), String> {
+    /// (a later version adds an entry with its new parts). With `ended`,
+    /// each turn ends with its last assistant message (`stop_reason`).
+    fn transcribe(&mut self, fixture: &str, messages: &[Value], ended: bool) -> Result<(), String> {
         let session = self
             .sessions
             .iter_mut()
@@ -1675,9 +1676,13 @@ impl<'a> Host<'a> {
             return Err("chat content needs the Claude session".into());
         }
         let mut lines = String::new();
-        for m in messages {
+        for (n, m) in messages.iter().enumerate() {
             let id = m["messageId"].as_str().ok_or("messageId")?;
             let turn = m["turnId"].as_str().ok_or("turnId")?;
+            let last = messages
+                .get(n + 1)
+                .is_none_or(|next| next["turnId"] != turn);
+            let stop = (ended && last).then_some("end_turn");
             let stamp = rfc3339(m["createdAt"].as_u64().ok_or("createdAt")?);
             let mut texts = Vec::new();
             for part in m["parts"].as_array().ok_or("parts")? {
@@ -1703,7 +1708,8 @@ impl<'a> Host<'a> {
                     let uuid = format!("{id}.{written}");
                     *written = texts.len();
                     json!({"type": "assistant", "uuid": uuid, "promptId": turn, "timestamp": stamp,
-                           "message": {"id": id, "role": "assistant", "content": blocks}})
+                           "message": {"id": id, "role": "assistant", "content": blocks,
+                                       "stop_reason": stop}})
                 }
                 _ => return Err(format!("{id}: only local user and assistant messages")),
             };
