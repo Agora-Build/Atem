@@ -59,20 +59,24 @@ impl FileRef {
     fn read(line: &str) -> Option<Self> {
         let facts_end = line.strip_suffix(')')?;
         line.rmatch_indices(" (").find_map(|(at, open)| {
+            // The facts first: only a few of a long line's ` (` have them.
+            let facts = &facts_end[at + open.len()..];
+            let digits = facts.bytes().take_while(u8::is_ascii_digit).count();
+            let (size, rest) = facts.split_at(digits);
+            let media_type = rest.strip_prefix(" bytes, ")?;
+            let size = size.parse().ok().filter(|_| is_media_type(media_type))?;
             let path = &line[..at];
-            let (size, media_type) = facts_end[at + open.len()..].split_once(" bytes, ")?;
             let mut parts = path.rsplit('/');
             let (name, file_id, session) = (parts.next()?, parts.next()?, parts.next()?);
             let ours = path.starts_with('/')
                 && is_file_name(name)
                 && is_uuid_v4(file_id)
                 && is_session_id(session)
-                && parts.next() == Some(FOLDER)
-                && is_media_type(media_type);
-            Some(Self {
+                && parts.next() == Some(FOLDER);
+            ours.then(|| Self {
                 file_id: file_id.to_string(),
                 name: name.to_string(),
-                size: size.parse().ok().filter(|_| ours)?,
+                size,
                 media_type: media_type.to_string(),
                 path: path.to_string(),
             })
@@ -180,6 +184,9 @@ mod tests {
         // A name that reads as the block's first line.
         let named = [file(HEADER), file("a.txt")];
         reads(&prompt("hi", &named), "hi", &named);
+        // A line of many openings costs no more than its length.
+        let hostile = format!("{HEADER}\n/{})", " (".repeat(500_000));
+        assert_eq!(split(&hostile).1, []);
         // More than any sender names.
         let many = prompt("hi", &vec![file("a.txt"); 1000]);
         assert_eq!(split(&many).1.len(), MAX_SHOWN);

@@ -492,11 +492,28 @@ fn what_the_agent_does_with_a_file_stays() {
     assert_eq!(out.gone, [(SES.into(), id(1))]);
     rig.restart();
     assert_eq!(rig.files.ready(), []);
-    // Sent anew beside it.
+    // The place is the agent's, whatever it puts there; the id stays the
+    // message's.
+    for other in ["nothing", "a folder", "a link"] {
+        match other {
+            "a folder" => std::fs::create_dir(dir.join("a.csv")).unwrap(),
+            "a link" => {
+                std::fs::remove_dir(dir.join("a.csv")).unwrap();
+                std::os::unix::fs::symlink("b.csv", dir.join("a.csv")).unwrap();
+            }
+            _ => {}
+        }
+        let got = rig.open(&f);
+        assert_eq!(got.gone.len(), 1, "{other}");
+        assert_eq!(got.code(), ErrorCode::RequestIdReused, "{other}");
+        assert!(dir.join("b.csv").exists(), "{other}");
+    }
+    // Back in its place, it may be named again.
+    std::fs::rename(dir.join("b.csv"), dir.join("a.csv")).unwrap();
     let got = rig.open(&f);
-    assert_eq!((got.at(), got.gone.len()), ((0, false), 1));
-    assert_eq!(rig.put(1, 0, b"abc").at(), (3, true));
-    assert!(dir.join("b.csv").exists());
+    assert_eq!(got.ready.len(), 1);
+    assert_eq!(got.at(), (3, true));
+    assert!(rig.refs(SES, 1).is_some());
 }
 
 #[test]
@@ -558,11 +575,11 @@ fn a_start_removes_what_belongs_to_no_upload() {
 }
 
 #[test]
-fn a_clock_set_back_keeps_no_file_for_good() {
+fn a_clock_wrong_for_a_moment_removes_nothing() {
     let mut rig = Rig::new();
-    let now = rig.now;
-    rig.now = now + 1000 * 24 * HOUR_MS;
+    let now = 1000 * 24 * HOUR_MS;
+    rig.now = now;
     rig.open(&file(1, "a.bin", b"abc"));
-    assert_eq!(rig.clean_at(now), []);
-    assert_eq!(rig.clean_at(now + 24 * HOUR_MS).len(), 1);
+    assert_eq!(rig.clean_at(0), []);
+    assert_eq!(rig.clean_at(now + HOUR_MS), []);
 }

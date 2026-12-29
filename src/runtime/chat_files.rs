@@ -240,28 +240,30 @@ impl ChatFiles {
             (ErrorCode::InvalidRequest, detail)
         })?;
         let key = (session.to_string(), file.file_id.clone());
-        // Its bytes went without this store: it is sent anew, beside what
-        // the agent may have put there.
-        let lost = |k: &&Kept| k.checking.is_none() && !self.there(&key, k);
-        if let Some(ready) = self.kept.get(&key).filter(lost).map(|k| k.about.ready) {
-            if ready {
-                self.kept.remove(&key);
-                out.gone.push(key.clone());
-            } else {
+        let reused = |detail| Err((ErrorCode::RequestIdReused, detail));
+        if let Some(kept) = self.kept.get(&key) {
+            if kept.about.file != file || kept.about.owner != owner {
+                return reused("this file_id is another file's; use a new one");
+            }
+            // Its bytes went without this store.
+            if kept.checking.is_none() && !self.there(&key, kept) {
+                if kept.about.named_at.is_some() {
+                    // What stands there now is the agent's.
+                    out.gone.push(key);
+                    return reused("a message's file is gone from this host; use a new file_id");
+                }
                 self.forget(&key, out);
             }
         }
-        if let Some(kept) = self.kept.get(&key) {
-            if kept.about.file != file || kept.about.owner != owner {
-                return Err((
-                    ErrorCode::RequestIdReused,
-                    "this file_id is another file's; use a new one",
-                ));
-            }
-        } else {
+        if !self.kept.contains_key(&key) {
             self.make(&key, owner, file, now_ms)?;
         }
-        self.progress(&key, asked)
+        let state = self.progress(&key, asked)?;
+        // Said again, as one that was gone may be back.
+        if state.as_ref().is_some_and(|s| s.ready) {
+            out.ready.push((key, owner.to_string()));
+        }
+        Ok(state)
     }
 
     /// A new upload's record and empty file.
@@ -435,11 +437,6 @@ impl ChatFiles {
     }
 
     fn clean(&mut self, now_ms: u64, out: &mut Pass) {
-        // A time from before the clock was set back counts from now.
-        for k in self.kept.values_mut() {
-            k.about.opened_at = k.about.opened_at.min(now_ms);
-            k.about.named_at = k.about.named_at.map(|at| at.min(now_ms));
-        }
         let over: Vec<Key> = self
             .kept
             .iter()
@@ -543,7 +540,7 @@ impl ChatFiles {
     }
 
     /// Whole or not at all, but not written through to the disk: this is
-    /// the runtime's pass. One lost with the power costs the upload.
+    /// the runtime's pass. One lost with the power costs the file.
     fn write_about(&self, key: &Key, about: &About) -> io::Result<()> {
         let bytes = serde_json::to_vec(about).map_err(io::Error::other)?;
         let path = self.about_path(key);

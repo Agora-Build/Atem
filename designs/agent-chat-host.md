@@ -493,11 +493,12 @@ bounds: [session-v1 §6](protocol/atem-session-v1.md#files)). The host's side:
   is the file's length, so an upload goes on after a restart. Once the last byte
   is there, a thread syncs the file and compares its digest; the answer waits for
   it. Other bytes than the ones named are dropped. Records aren't synced: one
-  lost with the power costs the upload, and a directory without a record goes at
+  lost with the power costs the file, as a directory without a record goes at
   the next start.
 - **A ready file is the agent's too**: it may edit it in place, or put more
   beside it. The host only looks whether it is there; one that isn't can't be
-  named and is sent anew.
+  named, and `file_open` refuses its id (`request_id_reused`) until it is back:
+  the host puts nothing in the place of a message's file.
 - **Limits**: 5 GB of files per host, counted as announced (a small file as
   96 KiB, so their number is bounded), and an upload never leaves less than 5 GB
   free on the disk. Once a minute the files whose time is over go, with what

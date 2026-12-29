@@ -571,7 +571,9 @@ Every host takes them.
   Station's queue to the host is shared by all of the account's devices.
 - **Going on**: after a lost channel, a restart of the host or no answer for
   20 s, `file_open` again with the same `file`, and on from `received`, which
-  may be lower than the last answer said.
+  may be lower than the last answer said. `request_id_reused` when the id is
+  another file's, or a message's file that is gone from the host: a new
+  `file_id` then.
 - **The prompt** carries `files`, 1 to 10 different `file_id`s, in either form
   (session: in `payload`, so the digest covers them; chat: beside `text`), a
   force send too. Its `text` may be blank then. Each file must be `ready`,
