@@ -2424,15 +2424,13 @@ impl Server {
     }
 
     /// The attached frontend's size for a live session's terminal, unless a
-    /// remote lease holder owns the size: then it waits in the attachment
-    /// until that lease ends.
+    /// remote controller owns the size: then it waits in the attachment until
+    /// that lease ends. (A task's lease sets no size.)
     fn local_size(&mut self, sid: &SessionId) {
         let (rows, cols) = self.attached[sid].size;
-        if self
-            .bridge
-            .as_ref()
-            .is_some_and(|b| b.lease_holder(sid.as_str()).is_some())
-        {
+        let bridge = self.bridge.as_ref();
+        let controller = bridge.and_then(|b| b.controller(sid.as_str()));
+        if controller.is_some_and(|c| c != super::host_bridge::TASK) {
             return;
         }
         if let Some(session) = self.sessions.get_mut(sid)

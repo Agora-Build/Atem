@@ -2241,11 +2241,6 @@ impl HostBridge {
         self.list_due = true;
     }
 
-    /// The attachment holding `session_id`'s lease.
-    pub fn lease_holder(&self, session_id: &str) -> Option<&str> {
-        self.host.lease_holder(session_id)
-    }
-
     /// Who holds `session_id`'s lease, as the status row names it
     /// (`SessionSummary::remote_control`).
     pub fn controller(&self, session_id: &str) -> Option<&'static str> {
