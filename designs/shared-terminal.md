@@ -235,8 +235,9 @@ retries. `error {terminal_id?, message}` reports request/stream failures.
 
 Resize and Stop require the same lease as typing. Accepted sizes are 2..200
 rows and 2..400 columns. A remote controller owns the canonical size; local
-redraws cannot fight it. The Atem prefix followed by `g` restores local size
-ownership. A local viewer
+redraws cannot fight it. When its lease ends (released, run out, as within 15 s
+of a lost connection, or taken back with the Atem prefix followed by `g`), the
+attached local viewer's size applies again. A local viewer
 smaller than the remote viewport currently clips the larger screen.
 
 After process exit, the host sends its final screen before

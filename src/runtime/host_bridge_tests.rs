@@ -2455,6 +2455,80 @@ fn a_local_resize_under_a_remote_lease_waits_for_the_reclaim() {
     });
 }
 
+/// The remote controller's size ends with its lease, however that ends: the
+/// attached frontend's own size applies again without a reclaim.
+#[test]
+fn the_local_size_applies_again_when_a_remote_lease_ends() {
+    local(async {
+        let mut rt = Runtime::start_pinned().await;
+        let mut client = rt.client().await;
+        let agent = echo_agent(rt.dir.path());
+        let session = rt.launch(&mut client, "codex", &agent, None).await;
+        let (sid, pg) = (session.id.clone(), session.generation.clone());
+        rt.peer.hello().await;
+        rt.peer.terminal("subscribe", &sid, &pg, json!({}), None);
+        let stream = rt.peer.wait(|v| is_terminal(v, "attached")).await;
+        let stream = stream["data"]["stream_id"].clone();
+        attach_client(&mut client, &sid, 24, 80).await;
+        let mut own = (24, 80);
+        for end in ["released", "expired", "connection lost"] {
+            let peer = &mut rt.peer;
+            let epoch = peer.acquire(&sid, &pg).await;
+            let remote = json!({"stream_id": stream, "rows": 12, "cols": 40});
+            peer.terminal("resize", &sid, &pg, remote, Some(epoch));
+            restored_at(&mut client, (12, 40), end).await;
+            if end == "expired" {
+                // A size the frontend got meanwhile is the one that applies.
+                own = (30, 100);
+                let resize = ClientMsg::Resize {
+                    session_id: sid.clone(),
+                    rows: own.0,
+                    cols: own.1,
+                };
+                client.send(&resize).await.unwrap();
+                client.send(&ClientMsg::List).await.unwrap();
+                let listed = expect(&mut client, |m| match m {
+                    RuntimeMsg::Sessions { sessions } => sessions.into_iter().find(|s| s.id == sid),
+                    _ => None,
+                });
+                let listed = listed.await;
+                assert_eq!((listed.rows, listed.cols), (12, 40), "under the lease");
+            }
+            match end {
+                "released" => {
+                    let binding = rt.peer.binding(&sid, &pg, Some(epoch));
+                    let id = rt.peer.request("release", json!({"binding": binding}));
+                    assert_eq!(rt.peer.reply(&id).await["op"], "lease_released");
+                }
+                "expired" => rt.clock.skip(15_001),
+                _ => {
+                    let close = json!({"type": "channel", "event": "close", "channel": "mac-1",
+                                       "reason": "client_gone"});
+                    rt.peer.to_atem.send(close.to_string()).unwrap();
+                    // The lease isn't released: it runs out.
+                    rt.clock.skip(15_001);
+                }
+            }
+            restored_at(&mut client, own, end).await;
+        }
+        rt.shutdown().await;
+    });
+}
+
+/// Waits for a restore of the attached session at `size`.
+async fn restored_at(client: &mut RuntimeClient, size: (u16, u16), when: &str) {
+    let mut last = None;
+    let restored = tokio::time::timeout(Duration::from_secs(10), async {
+        while last != Some(size) {
+            if let Some(RuntimeMsg::Attached { session, .. }) = client.recv().await.unwrap() {
+                last = Some((session.rows, session.cols));
+            }
+        }
+    });
+    let restored = restored.await;
+    assert!(restored.is_ok(), "{when}: {last:?}, expected {size:?}");
+}
+
 // ── Approvals (§6a): the real hook script under a fake agent ──
 
 /// `tests/fixtures/approvals/fake-agent.py`: runs the real permission hook.
