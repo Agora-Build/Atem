@@ -743,17 +743,59 @@ impl ClientConnection {
     /// `chat.<mode>`): `ForceSend` (`deliver: "force_send"`,
     /// `chat.force_send`) is written to a working agent at once, its receipt
     /// `completed` with `delivered while busy` and no `result`, and to a
-    /// ready one is today's prompt; `None`, today's prompt.
+    /// ready one is today's prompt; `None`, today's prompt. `files` are the
+    /// ids of files uploaded with `send_file_open` and `send_file_put`,
+    /// usually none; beside them `text` may be empty.
     pub fn submit_prompt(
         &self,
         session_id: String,
         request_id: String,
         text: String,
+        files: Vec<String>,
         deliver: Option<Deliver>,
         now_ms: u64,
     ) -> Result<Outgoing> {
         let deliver = deliver.map(Into::into);
-        self.request(|a| a.submit_prompt(&session_id, &request_id, &text, deliver, now_ms))
+        self.request(|a| {
+            a.submit_prompt(&session_id, &request_id, &text, &files, deliver, now_ms)
+        })
+    }
+
+    /// `file_open`: starts a file's upload for a prompt of this session, or
+    /// finds the one there is. Its answer is the `file_state` event
+    /// (`Session`): go on from `received`; `ready` when the host has it all
+    /// and its digest matches.
+    pub fn send_file_open(
+        &self,
+        session_id: String,
+        file: ChatFile,
+        now_ms: u64,
+    ) -> Result<Outgoing> {
+        let file = file.into();
+        self.request(|a| a.send_file_open(&session_id, &file, now_ms))
+    }
+
+    /// `file_put`: the next piece (at most `chat_file_limits`'
+    /// `piece_bytes`) from `offset`; at most 4 may wait for their answer.
+    pub fn send_file_put(
+        &self,
+        session_id: String,
+        file_id: String,
+        offset: u64,
+        piece: Vec<u8>,
+        now_ms: u64,
+    ) -> Result<Outgoing> {
+        self.request(|a| a.send_file_put(&session_id, &file_id, offset, &piece, now_ms))
+    }
+
+    /// `file_drop`: removes a file no prompt named.
+    pub fn send_file_drop(
+        &self,
+        session_id: String,
+        file_id: String,
+        now_ms: u64,
+    ) -> Result<Outgoing> {
+        self.request(|a| a.send_file_drop(&session_id, &file_id, now_ms))
     }
 
     /// `interrupt` (needs the lease).

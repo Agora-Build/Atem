@@ -417,6 +417,7 @@ fn a_phone_a_desktop_a_bot_and_a_browser_use_the_host() {
             SES_A,
             "bbbbbbbb-0000-4000-8000-000000000001",
             "npm test",
+            &[],
             None,
             now(),
         )
@@ -459,6 +460,7 @@ fn a_phone_a_desktop_a_bot_and_a_browser_use_the_host() {
             SES_B,
             "bbbbbbbb-0000-4000-8000-000000000002",
             "status?",
+            &[],
             None,
             now(),
         )
@@ -493,6 +495,7 @@ fn a_phone_a_desktop_a_bot_and_a_browser_use_the_host() {
             SES_A,
             "bbbbbbbb-0000-4000-8000-000000000003",
             "status?",
+            &[],
             None,
             now(),
         )
@@ -652,6 +655,7 @@ fn a_force_send_goes_only_to_a_host_listing_it() {
             SES_A,
             "bbbbbbbb-0000-4000-8000-0000000000f1",
             "also run the linter",
+            &[],
             Some(Deliver::ForceSend),
             now(),
         )
@@ -687,6 +691,7 @@ fn a_force_send_goes_only_to_a_host_listing_it() {
             SES_A,
             "bbbbbbbb-0000-4000-8000-0000000000f2",
             "also run the linter",
+            &[],
             Some(Deliver::ForceSend),
             now(),
         )
@@ -708,6 +713,7 @@ fn a_force_send_goes_only_to_a_host_listing_it() {
             SES_B,
             "bbbbbbbb-0000-4000-8000-0000000000f3",
             "also run the linter",
+            &[],
             None,
             now(),
         )

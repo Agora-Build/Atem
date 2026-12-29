@@ -250,6 +250,8 @@ pub struct SessionError {
     /// r8 §F: the lease holder a `lease_held` names (a confirmed takeover
     /// sends it back as `expected_controller`).
     pub controller: Option<crate::session::wire::Controller>,
+    /// The files a `files_not_ready` names (a `submit`'s `files`).
+    pub file_ids: Vec<String>,
 }
 
 impl SessionError {
@@ -315,6 +317,9 @@ impl SessionError {
                 json!({"controller_session": c.controller_session, "lease_epoch": c.lease_epoch}),
             );
         }
+        if !self.file_ids.is_empty() {
+            data.insert("file_ids".into(), json!(self.file_ids));
+        }
         json!({"type": "session", "data": Value::Object(data)})
     }
 
@@ -368,6 +373,10 @@ impl SessionError {
                     controller_session: c.get("controller_session")?.as_str()?.to_owned(),
                     lease_epoch: c.get("lease_epoch")?.as_u64()?,
                 }),
+            },
+            file_ids: match object.get("file_ids") {
+                None => Vec::new(),
+                Some(ids) => crate::session::wire::file_ids(ids)?,
             },
         })
     }

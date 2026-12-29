@@ -1346,6 +1346,7 @@ impl HostConn {
                     code,
                     detail: detail.map(str::to_owned),
                     controller: None,
+                    file_ids: Vec::new(),
                 },
             }))
         };
