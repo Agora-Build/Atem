@@ -931,8 +931,8 @@ struct Entry {
     turn_id: Option<String>,
     /// A force send (`deliver: "force_send"`) or a command of the agent's
     /// own: it starts at once, never queued behind the executing prompt. Kept
-    /// in memory only: recovered after a
-    /// restart, an accepted one runs as a plain prompt.
+    /// in memory only: recovered after a restart, an accepted one runs as a
+    /// plain prompt.
     force_send: bool,
 }
 
