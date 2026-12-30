@@ -1569,7 +1569,7 @@ fn files_go_alone_by_force_send_and_never_half() {
             "kind": "prompt", "request_id": rid, "acquire": true,
             "payload": {"text": text, "files": [file]}});
         if deliver {
-            data["deliver"] = json!("force_send");
+            data["deliver"] = json!("queue");
         }
         p.send(router, json!({"type": "session", "data": data}));
         rid

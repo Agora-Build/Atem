@@ -4082,14 +4082,14 @@ impl<J: Journal> SessionHost<J> {
             return Err(ErrorCode::InvalidRequest);
         }
         self.check_binding(att, b)?;
-        // `deliver` (session-v1 §6): a mode this host takes (`force_send`,
-        // `chat.force_send`; the reserved `queue` and any other value are
-        // refused) and only beside a prompt; field rules as §F's are
-        // (`invalid_request`, before any lease state).
+        // `deliver` (session-v1 §6): a mode this host takes (`queue`,
+        // `chat.queue`; any other value is refused) and only beside a
+        // prompt; field rules as §F's are (`invalid_request`, before any
+        // lease state).
         let force_send = match send.deliver.as_deref() {
             None => false,
             Some(value) => match wire::Deliver::parse(value) {
-                Some(wire::Deliver::ForceSend) if kind == ReceiptKind::Prompt => true,
+                Some(wire::Deliver::Queue) if kind == ReceiptKind::Prompt => true,
                 _ => return Err(ErrorCode::InvalidRequest),
             },
         };

@@ -170,7 +170,7 @@ fn a_force_send_joins_a_host_work_turn_a_plain_prompt_waits() {
     ] {
         let mut data = prompt_data(C1, n);
         if force {
-            data["deliver"] = json!("force_send");
+            data["deliver"] = json!("queue");
         }
         rt.send("c1", &json!({"type": "session", "data": data}));
         assert_eq!(rt.host.receipt(&rid(n)).unwrap().state, state);

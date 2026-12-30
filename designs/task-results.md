@@ -264,7 +264,7 @@ Atem's readings, made while building it; none changes the wire above.
   boundary: a task's prompt is within it; the cut bounds what redaction
   adds.
 - **The feature** is listed by every host, hosting on or off, as
-  `chat.force_send` is: only task prompts carry marks.
+  `chat.queue` is: only task prompts carry marks.
 - **Result deliveries carry none** (the coordinator's ruling on the
   task-6 review): a delivery's prompt (`collab::Frame::Result`,
   `Frame::HostResult`) is a reply as data, its `task_id` a local delivery

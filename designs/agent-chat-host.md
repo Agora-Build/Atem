@@ -547,7 +547,7 @@ bounds: [session-v1 §6](protocol/atem-session-v1.md#files)). The host's side:
 
 ### A message written during a turn (force send, and input typed meanwhile)
 
-A session-v1 prompt marked `deliver: "force_send"` (`chat.force_send`,
+A session-v1 prompt marked `deliver: "queue"` (`chat.queue`,
 session-v1 appendix §J) skips rule 4: while the agent works (or a prompt
 waits for acceptance) its text is written at once as one bracketed paste
 plus Enter (`ChatSession::submit_force`, `Submitted::Busy`), and its
@@ -624,7 +624,7 @@ so it neither starts nor ends a turn by mistake:
   hook for it pairs with its `queued_command` or its later entry and never
   waits on.
 
-Refused even with `deliver: "force_send"` (`busy` at admission, session-v1
+Refused even with `deliver: "queue"` (`busy` at admission, session-v1
 §J), because the Enter would answer something on the screen: an approval
 waiting or the agent's dialog on screen; while the agent works, a question
 (Claude's `AskUserQuestion`/`ExitPlanMode` from its PreToolUse to its end,

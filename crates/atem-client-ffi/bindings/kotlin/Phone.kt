@@ -111,12 +111,12 @@ private fun run(args: Array<String>) {
     val requestId = UUID.randomUUID().toString()
     val prompt = exchange(conn.submitPrompt(ses, requestId, "npm test", listOf(), null, mono())) { ev -> receipts(ev).contains("completed") }
     println("PROMPT ${receipts(prompt).joinToString(" ")}")
-    // chat.force_send: `deliver: "force_send"`, written to a working agent; its
+    // chat.queue: `deliver: "queue"`, written to a working agent; its
     // receipt says so (`delivered while busy`, no `result`).
-    val forced = exchange(conn.submitPrompt(ses, UUID.randomUUID().toString(), "also lint", listOf(), Deliver.FORCE_SEND, mono())) { ev -> receipts(ev).contains("completed") }
-    val delivered = forced.filterIsInstance<ClientEvent.Session>().filter { it.op == "receipt" }
+    val queued = exchange(conn.submitPrompt(ses, UUID.randomUUID().toString(), "also lint", listOf(), Deliver.QUEUE, mono())) { ev -> receipts(ev).contains("completed") }
+    val delivered = queued.filterIsInstance<ClientEvent.Session>().filter { it.op == "receipt" }
         .map { Json.parse(it.json)["data"] }.last()
-    println("FORCE_SEND ${delivered["state"].s()} ${delivered["detail"].s()} result=${delivered.obj().containsKey("result")}")
+    println("QUEUE ${delivered["state"].s()} ${delivered["detail"].s()} result=${delivered.obj().containsKey("result")}")
     // Files in chat: opened, sent in two pieces and named in a prompt without
     // text; a prompt naming a file the host doesn't have is refused with its id.
     val pieces = listOf(ByteArray(90_000) { 7 }, "the end".toByteArray())
