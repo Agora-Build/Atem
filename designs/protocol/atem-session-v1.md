@@ -1219,9 +1219,9 @@ commit; `SessionHost::submit`):
 7. The prompt's static checks: text ≤ 32 768 bytes after trimming, not
    starting with `!`, nor for host work with `/` (`ChatSession`'s
    `clean_prompt`; a device's `/` command: [../agent-chat-api.md](../agent-chat-api.md)
-   §3.7), now at admission → `invalid_request` with the check's text. Dynamic ones (status ready, no unsent
-   terminal input, the same generation) stay at dispatch (`rejected` with
-   the adapter's text).
+   §3.7), now at admission → `invalid_request` with the check's text.
+   Dynamic ones (status ready, no unsent terminal input, the same
+   generation) stay at dispatch (`rejected` with the adapter's text).
 8. `receipt_limit`; the attachment's in-flight bound → `busy`.
 9. A planned grant or takeover reserves its epochs durably (§5 epoch
    blocks). Failure → `busy`.
