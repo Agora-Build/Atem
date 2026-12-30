@@ -15,7 +15,9 @@
 //!   no control or format character. `scopes` are 0 to 64 scopes, each
 //!   once, a named value exactly one. A connection's entry with no scope
 //!   has no row anywhere: every host reads its name and description, and
-//!   none can use it.
+//!   none can use it. An MCP server's entry has at least one, and no two
+//!   MCP servers have the same name for agents
+//!   ([`super::mcp::agent_name`]).
 //! - `defaults`: 0 to 256; a service, the `ref` of an entry of that service
 //!   and an optional `group_id`; at most one for each service and
 //!   group, and one for each service with no group.
@@ -25,9 +27,10 @@
 use super::index::Scope;
 use super::json::{Json, Sink};
 use super::names::{RefKind, Reference, service_ok};
-use super::{CredResult, Refusal};
+use super::{CredResult, Refusal, mcp};
 use crate::session::framing::is_format;
 use crate::session::wire::is_uuid_v4;
+use std::collections::BTreeSet;
 
 /// The list holds 0 to 1,024 entries.
 pub const MAX_LIST_ENTRIES: usize = 1024;
@@ -61,7 +64,7 @@ impl Entry {
         description: &str,
         scopes: Vec<Scope>,
     ) -> CredResult<Entry> {
-        if reference.kind() == RefKind::Names {
+        if !reference.kind().is_credential() {
             return Err(Refusal::malformed(
                 "a names-list entry's ref is a named value's or a connection's reference",
             ));
@@ -76,15 +79,16 @@ impl Entry {
                 "a description is 0 to 256 bytes with no control or format character",
             ));
         }
-        let mut sorted: Vec<&Scope> = scopes.iter().collect();
-        sorted.sort_unstable();
-        if scopes.len() > MAX_ENTRY_SCOPES || sorted.windows(2).any(|pair| pair[0] == pair[1]) {
+        if scopes.len() > MAX_ENTRY_SCOPES || !each_once(&scopes) {
             return Err(Refusal::malformed(
                 "a names-list entry's scopes are 0 to 64, each once",
             ));
         }
         if reference.kind() == RefKind::Value && scopes.len() != 1 {
             return Err(Refusal::malformed("a named value is in one scope"));
+        }
+        if scopes.is_empty() && mcp::server_name(&reference).is_some() {
+            return Err(Refusal::malformed("an MCP server is in at least one scope"));
         }
         Ok(Entry {
             reference,
@@ -241,6 +245,20 @@ impl NamesList {
                 "a names-list entry with no scope is its ref's only entry",
             ));
         }
+        // By the name agents see, each server once.
+        let servers: BTreeSet<(String, String)> = entries
+            .iter()
+            .filter_map(|e| {
+                let name = mcp::server_name(&e.reference)?;
+                Some((mcp::agent_name(name), e.reference.key()))
+            })
+            .collect();
+        let names: BTreeSet<&String> = servers.iter().map(|(name, _)| name).collect();
+        if names.len() != servers.len() {
+            return Err(Refusal::malformed(
+                "two MCP servers have the same name for agents",
+            ));
+        }
         if defaults.len() > MAX_DEFAULTS {
             return Err(Refusal::malformed("the names list holds 0 to 256 defaults"));
         }
@@ -349,20 +367,9 @@ impl NamesList {
             }
             out.raw(",\"description\":");
             out.string(&entry.description);
-            out.raw(",\"scopes\":[");
-            for (j, scope) in entry.scopes.iter().enumerate() {
-                if j > 0 {
-                    out.raw(",");
-                }
-                out.raw("{\"scope\":");
-                out.string(scope.kind());
-                if let Some(id) = scope.id() {
-                    out.raw(",\"id\":");
-                    out.string(id);
-                }
-                out.raw("}");
-            }
-            out.raw("]}");
+            out.raw(",");
+            write_scopes(&entry.scopes, out);
+            out.raw("}");
         }
         out.raw("],\"defaults\":[");
         for (i, default) in self.defaults.iter().enumerate() {
@@ -383,15 +390,37 @@ impl NamesList {
     }
 }
 
-fn read_scope(json: &Json) -> CredResult<Scope> {
-    let refused = || Refusal::malformed("a names-list entry's scope isn't a scope");
-    let ([kind], [id]) = json.members(["scope"], ["id"]).ok_or_else(refused)?;
-    let kind = kind.as_str().ok_or_else(refused)?;
+/// The `scopes` member of an entry, of this list or of the agent tools.
+pub(super) fn write_scopes(scopes: &[Scope], out: &mut dyn Sink) {
+    out.raw("\"scopes\":[");
+    for (i, scope) in scopes.iter().enumerate() {
+        if i > 0 {
+            out.raw(",");
+        }
+        out.raw("{\"scope\":");
+        out.string(scope.kind());
+        if let Some(id) = scope.id() {
+            out.raw(",\"id\":");
+            out.string(id);
+        }
+        out.raw("}");
+    }
+    out.raw("]");
+}
+
+/// One scope as [`write_scopes`] writes it, or none.
+pub(super) fn read_scope(json: &Json) -> Option<Scope> {
+    let ([kind], [id]) = json.members(["scope"], ["id"])?;
     let id = match id {
-        Some(id) => Some(id.as_str().ok_or_else(refused)?),
+        Some(id) => Some(id.as_str()?),
         None => None,
     };
-    Scope::of(kind, id).map_err(|_| refused())
+    Scope::of(kind.as_str()?, id).ok()
+}
+
+/// Whether every scope is there once.
+pub(super) fn each_once(scopes: &[Scope]) -> bool {
+    scopes.iter().collect::<BTreeSet<_>>().len() == scopes.len()
 }
 
 fn read_entry(json: &Json) -> CredResult<Entry> {
@@ -422,7 +451,13 @@ fn read_entry(json: &Json) -> CredResult<Entry> {
             "a names-list entry's scopes are 0 to 64, each once",
         ));
     }
-    let scopes = scopes.iter().map(read_scope).collect::<CredResult<_>>()?;
+    let scopes = scopes
+        .iter()
+        .map(|scope| {
+            read_scope(scope)
+                .ok_or_else(|| Refusal::malformed("a names-list entry's scope isn't a scope"))
+        })
+        .collect::<CredResult<_>>()?;
     Entry::new(reference, service, description, scopes)
 }
 

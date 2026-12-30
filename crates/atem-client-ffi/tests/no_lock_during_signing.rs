@@ -1155,6 +1155,7 @@ fn send_creds_ops_through_the_binding() {
             by: None,
             lock: 0,
             defaults: vec![],
+            tools: None,
         }
     }
     let attach = |listed: bool| {

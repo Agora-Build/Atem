@@ -657,6 +657,19 @@ io_record! {
 }
 
 io_record! {
+    /// What a host has of the agent tools (`credentials`).
+    pub struct HostTools {
+        /// The version of the `atem.tools` row the host uses, or 0. While
+        /// it is lower than the committed row's, the host hasn't looked
+        /// yet.
+        pub version: u64,
+        /// The ids of the tools whose command isn't on the host, in the
+        /// order agents see them, ticked or not.
+        pub missing: Vec<String>,
+    }
+}
+
+io_record! {
     /// A host's lock state.
     pub struct CredState {
         pub state: LockState,
@@ -671,6 +684,8 @@ io_record! {
         /// The defaults set on the host, sorted by service ignoring ASCII
         /// case: one for each service and scope.
         pub defaults: Vec<HostDefault>,
+        /// None only from a host that doesn't send its tools yet.
+        pub tools: Option<HostTools>,
     }
 }
 
@@ -711,6 +726,10 @@ pub(crate) fn state_info(s: &ops::CredState) -> CredState {
                 },
             })
             .collect(),
+        tools: s.tools.as_ref().map(|tools| HostTools {
+            version: tools.version,
+            missing: tools.missing.clone(),
+        }),
     }
 }
 
@@ -751,6 +770,10 @@ pub fn cred_state_json(state: CredState) -> Result<String> {
                 },
             })
             .collect(),
+        tools: state.tools.map(|tools| ops::HostTools {
+            version: tools.version,
+            missing: tools.missing,
+        }),
     })
     .map_err(AtemError::malformed)?;
     canonical(&state.to_json())

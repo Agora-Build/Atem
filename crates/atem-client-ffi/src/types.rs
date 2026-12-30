@@ -154,8 +154,8 @@ unit_enum! {
         /// (designs/credentials.md "The two kinds"): every change in it is
         /// a connection's new version, with the same reference in the same
         /// scopes, or the removal of ended sessions from a `sessions` row;
-        /// or its one change adds connections' entries with no scope to
-        /// the list of names.
+        /// or all it does is add connections' entries with no scope to the
+        /// list of names, tick agent tools, or tick one MCP server.
         /// **Routine**: no confirmation, as `KeyState`; the Mac signs it in
         /// the background, a phone while Astation is in the foreground.
         /// Asked only by `CredCommit.sign_requests()` (and

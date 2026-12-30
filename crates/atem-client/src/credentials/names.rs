@@ -1,22 +1,25 @@
 //! What a row is named (credentials.md "The two kinds"; e2e-encryption.md
 //! "Credentials formats (build step 5)", "Identifiers").
 //!
-//! A row's name is its **reference**, of one of three kinds:
+//! A row's name is its **reference**, of one of four kinds:
 //!
 //! - a named value's `NAME`, `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`, ASCII only;
 //! - a connection's `Service:name`: the first `:` ends the service, 1 to 32
 //!   characters of `[A-Za-z0-9 ._-]` whose first and last are a letter or a
 //!   digit; `name` is a display name in its canonical form
-//!   ([`crate::identity::DisplayName`]: NFC, 1 to 64 characters);
+//!   ([`crate::identity::DisplayName`]: NFC, 1 to 64 characters), and with
+//!   the service `MCP` it also follows the rule of an MCP server's name
+//!   ([`super::mcp::server_name_ok`]);
 //! - `atem.names`, in any ASCII case: the list of names, never a
-//!   credential.
+//!   credential;
+//! - `atem.tools`, in any ASCII case: the agent tools, never a credential.
 //!
 //! A reference keeps its spelling for display and is matched without regard
 //! to ASCII case: `name_hmac` is computed over [`ascii_lowercase`] of the
 //! whole reference, which maps `A`–`Z` to `a`–`z` and nothing else, so two
 //! references that differ only in ASCII case can't both exist in a scope. A
 //! sealed value is at most 65,536 bytes.
-use super::{CredResult, Refusal};
+use super::{CredResult, Refusal, mcp};
 use crate::identity::DisplayName;
 
 /// A sealed value's largest size in bytes.
@@ -46,6 +49,9 @@ pub fn ascii_lowercase(name: &str) -> String {
 /// The reference reserved for the list of names (in any ASCII case).
 pub const NAMES_LIST: &str = "atem.names";
 
+/// The reference reserved for the agent tools (in any ASCII case).
+pub const TOOLS_LIST: &str = "atem.tools";
+
 /// A service's longest length.
 pub const MAX_SERVICE_LEN: usize = 32;
 
@@ -73,6 +79,8 @@ pub enum RefKind {
     Connection,
     /// `atem.names`: the list of names.
     Names,
+    /// `atem.tools`: the agent tools.
+    Tools,
 }
 
 impl RefKind {
@@ -82,7 +90,13 @@ impl RefKind {
             RefKind::Value => "value",
             RefKind::Connection => "connection",
             RefKind::Names => "names",
+            RefKind::Tools => "tools",
         }
+    }
+
+    /// Whether the row is a credential, not one of the two lists.
+    pub const fn is_credential(self) -> bool {
+        matches!(self, RefKind::Value | RefKind::Connection)
     }
 }
 
@@ -97,9 +111,9 @@ pub struct Reference {
 
 impl Reference {
     /// The one reader of a reference. A `:` makes it a connection (the
-    /// first one ends the service); else `atem.names` in any ASCII case is
-    /// the list; else it is a named value. Refused (`malformed`): a service
-    /// or a name outside its rule.
+    /// first one ends the service); else `atem.names` and `atem.tools` in
+    /// any ASCII case are the two lists; else it is a named value. Refused
+    /// (`malformed`): a service or a name outside its rule.
     pub fn parse(text: &str) -> CredResult<Reference> {
         if let Some((service, name)) = text.split_once(':') {
             if !service_ok(service) {
@@ -112,18 +126,23 @@ impl Reference {
                     "a connection's name is outside the display-name rule",
                 ));
             }
+            if service.eq_ignore_ascii_case(mcp::SERVICE) && !mcp::server_name_ok(name) {
+                return Err(mcp::McpCode::Name.refusal());
+            }
             return Ok(Reference {
                 text: text.to_owned(),
                 kind: RefKind::Connection,
                 colon: service.len(),
             });
         }
-        if text.eq_ignore_ascii_case(NAMES_LIST) {
-            return Ok(Reference {
-                text: text.to_owned(),
-                kind: RefKind::Names,
-                colon: 0,
-            });
+        for (list, kind) in [(NAMES_LIST, RefKind::Names), (TOOLS_LIST, RefKind::Tools)] {
+            if text.eq_ignore_ascii_case(list) {
+                return Ok(Reference {
+                    text: text.to_owned(),
+                    kind,
+                    colon: 0,
+                });
+            }
         }
         if !name_ok(text) {
             return Err(Refusal::malformed("a name is outside the name rule"));
@@ -147,6 +166,11 @@ impl Reference {
     /// A connection's service.
     pub fn service(&self) -> Option<&str> {
         (self.kind == RefKind::Connection).then(|| &self.text[..self.colon])
+    }
+
+    /// A connection's name: what stands after its service's `:`.
+    pub fn connection_name(&self) -> Option<&str> {
+        (self.kind == RefKind::Connection).then(|| &self.text[self.colon + 1..])
     }
 
     /// `ascii_lowercase` of the whole reference: what `name_hmac` hashes,
@@ -228,7 +252,7 @@ mod tests {
     }
 
     #[test]
-    fn a_reference_is_one_of_three_kinds() {
+    fn a_reference_is_one_of_four_kinds() {
         let value = Reference::parse("OPENAI_API_KEY").unwrap();
         assert_eq!(value.kind(), RefKind::Value);
         assert_eq!(value.service(), None);
@@ -243,6 +267,8 @@ mod tests {
         assert!(conn.same(&Reference::parse("AGORA:astation DEV").unwrap()));
         let nested = Reference::parse("Open Router:a:b").unwrap();
         assert_eq!(nested.service(), Some("Open Router"));
+        assert_eq!(nested.connection_name(), Some("a:b"));
+        assert_eq!(value.connection_name(), None);
         // Only ASCII letters fold.
         assert_eq!(Reference::parse("Agora:Café").unwrap().key(), "agora:café");
         assert!(
@@ -251,9 +277,17 @@ mod tests {
                 .same(&Reference::parse("Agora:CAFÉ").unwrap())
         );
 
-        // The list's name, in any case; with a `:` it is a connection.
-        for list in ["atem.names", "Atem.Names", "ATEM.NAMES"] {
-            assert_eq!(Reference::parse(list).unwrap().kind(), RefKind::Names);
+        // The lists' names, in any case; with a `:` it is a connection.
+        for (list, kind) in [
+            ("atem.names", RefKind::Names),
+            ("Atem.Names", RefKind::Names),
+            ("ATEM.NAMES", RefKind::Names),
+            ("atem.tools", RefKind::Tools),
+            ("Atem.TOOLS", RefKind::Tools),
+        ] {
+            let list = Reference::parse(list).unwrap();
+            assert_eq!(list.kind(), kind);
+            assert!(!list.kind().is_credential());
         }
         assert_eq!(
             Reference::parse("atem.names:x").unwrap().kind(),

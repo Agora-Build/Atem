@@ -494,6 +494,14 @@ fn the_lock_states() {
         let wire: Value = serde_json::from_str(&s(&case["json"])).unwrap();
         assert_eq!(state.lock, u(&wire["lock"]));
         assert_eq!(state.defaults.len(), list(&wire["defaults"]).len());
+        let tools = state.tools.as_ref();
+        assert_eq!(
+            tools.map(|tools| (tools.version, tools.missing.clone())),
+            wire.get("tools").map(|tools| {
+                let missing = list(&tools["missing"]).iter().map(s).collect();
+                (u(&tools["version"]), missing)
+            })
+        );
         #[cfg(feature = "host")]
         assert_eq!(cred_state_json(state).unwrap(), s(&case["json"]));
     }

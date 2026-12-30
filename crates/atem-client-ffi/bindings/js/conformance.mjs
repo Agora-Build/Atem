@@ -3360,9 +3360,9 @@ check("identity: atem_id and display_name as the vectors say", () => {
 // designs/protocol/fixtures/credentials/credentials-v1.json (designs/
 // credentials.md; e2e-encryption "Test vectors (build step 5)"), with
 // credentials/device-list-v1.json, its inputs.device_list signed: the four
-// scopes and the references, a sealed value of each kind and the list of
-// names, the c1. seals, the four statements built and verified against that
-// log, the grants' seals, every refusal (class and reason), the cap, the
+// scopes and the references, a sealed value of each kind, the list of names,
+// the agent tools and the MCP servers, the c1. seals, the four statements
+// built and verified against that log, the grants' seals, every refusal (class and reason), the cap, the
 // whole reads, the floor, the base-URL and key rules, a manager's
 // CredStatementRequest and signer, a whole commit through CredCommit (byte
 // for byte, and which confirmation it asks), a commit's keys granted to
@@ -3404,12 +3404,18 @@ const credListOf = (j) => ({
   entries: j.entries.map((e) => ({ reference: e.ref, service: e.service ?? null, description: e.description, scopes: credScopesOf(e.scopes) })),
   defaults: j.defaults.map((d) => ({ service: d.service, reference: d.ref, groupId: d.group_id ?? null })),
 });
+const credToolsOf = (j) => {
+  const entry = (e) =>
+    ({ id: e.id, on: e.on, scopes: credScopesOf(e.scopes), name: e.name ?? null, command: e.command ?? null, text: e.text ?? null });
+  return { tools: j.tools.map(entry), rules: j.rules.map(entry) };
+};
 const credFieldsOf = (o) => Object.keys(o).sort().map((name) => ({ name, value: o[name] }));
 const credContentOf = (j) => {
   const sessions = j.sessions ?? [];
   if (j.kind === "value") return { type: "value", value: j.value, sessions };
   if (j.kind === "connection") return { type: "connection", publicFields: credFieldsOf(j.public), secretFields: credFieldsOf(j.secret), sessions };
   if (j.kind === "names") return { type: "names", list: credListOf(j) };
+  if (j.kind === "tools") return { type: "tools", tools: credToolsOf(j) };
   throw new Error(`no such kind: ${j.kind}`);
 };
 const credKeyOf = (j) => ({ kid: j.kid, key: unhex(j.key) });
@@ -3468,12 +3474,12 @@ check("credentials: the four scopes, the lookup's order and the references", () 
   eq(credRefusal(() => m.credReadOrder(null, "not-a-uuid", null))[0], "malformed");
   const repo = credScope("repo");
   const r = cred.references;
-  eq(r.valid.length, 14);
+  eq(r.valid.length, 18);
   for (const c of r.valid) {
     eq(m.credReference(c.ref), { kind: c.kind, service: c.service ?? null, key: c.lower }, c.ref);
     eq(m.credNameHmac(credIndex, repo, c.ref), c.name_hmac, c.ref);
   }
-  eq(r.invalid.length, 17);
+  eq(r.invalid.length, 21);
   for (const c of r.invalid) {
     eq(credRefusal(() => m.credReference(c.ref)), ["malformed", c.reason], str(c));
     eq(credRefusal(() => m.credNameHmac(credIndex, repo, c.ref)), ["malformed", c.reason], str(c));
@@ -3483,17 +3489,17 @@ check("credentials: the four scopes, the lookup's order and the references", () 
 });
 check("credentials: a sealed value of each kind, written and read strictly", () => {
   const sv = cred.sealed_values;
-  eq(sv.valid.length, 12);
+  eq(sv.valid.length, 15);
   for (const c of sv.valid) {
     const content = credContentOf(c.content);
     eq(m.credContentJson(c.ref, credScopeOf(c.scope), content), c.json, c.ref);
     eq(m.credContentParse(c.json), content, c.json);
   }
-  eq(sv.reads_as.length, 4);
+  eq(sv.reads_as.length, 5);
   for (const c of sv.reads_as) eq(m.credContentParse(c.json), credContentOf(c.content), c.json);
-  eq(sv.invalid.length, 54);
+  eq(sv.invalid.length, 56);
   for (const c of sv.invalid) eq(credRefusal(() => m.credContentParse(c.json)), ["malformed", c.reason], c.json);
-  eq(sv.refused_for.length, 14);
+  eq(sv.refused_for.length, 19);
   for (const c of sv.refused_for) {
     const content = m.credContentParse(c.json);
     eq(credRefusal(() => m.credContentJson(c.ref, credScopeOf(c.scope), content)), ["malformed", c.reason], c.json);
@@ -3507,13 +3513,13 @@ check("credentials: a sealed value of each kind, written and read strictly", () 
 check("credentials: the list of names", () => {
   const nl = cred.names_list;
   const listJson = (content) => m.credContentJson("atem.names", credGlobal, content);
-  eq(nl.valid.length, 2);
+  eq(nl.valid.length, 3);
   for (const c of nl.valid) {
     const content = credContentOf(c.content);
     eq(listJson(content), c.json);
     eq(m.credContentParse(c.json), content);
   }
-  eq(nl.invalid.length, 44);
+  eq(nl.invalid.length, 48);
   for (const c of nl.invalid) eq(credRefusal(() => m.credContentParse(c.json)), ["malformed", c.reason], c.json);
   // The counts' bounds.
   eq(nl.bounds.length, 4);
@@ -3545,6 +3551,70 @@ check("credentials: the list of names", () => {
   // An entry is found by its reference in a scope it lists, and in no other.
   for (const e of list.entries) for (const scope of e.scopes) eq(m.credNamesEntry(list, e.reference, scope), e, e.reference);
   eq(m.credNamesEntry(list, list.entries[0].reference, { kind: "host", id: "host-elsewhere" }), null);
+});
+check("credentials: the agent tools", () => {
+  const at = cred.agent_tools;
+  eq(m.credToolsBuiltIn(), at.built_in);
+  const read = (json) => m.credContentParse(json).tools;
+  eq(at.rows.length, 5);
+  for (const c of at.rows) {
+    const row = read(c.json);
+    const effective = c.effective.map((e) => ({
+      id: e.id, kind: e.kind, builtIn: e.built_in, textChanged: e.text_changed, on: e.on,
+      scopes: credScopesOf(e.scopes), name: e.name, command: e.command, text: e.text,
+    }));
+    eq(m.credToolsEffective(row), effective, c.json);
+    eq(m.credToolsTotal(row), c.bytes, c.json);
+    eq(m.credToolsCheck(row), null, c.json);
+    if (row.tools.length + row.rules.length === 0) {
+      // No row says the same as an empty one.
+      eq(m.credToolsEffective(null), effective);
+      eq(m.credToolsTotal(undefined), c.bytes);
+    }
+  }
+  eq(at.refused.length, 33);
+  for (const c of at.refused) {
+    const row = credToolsOf(JSON.parse(c.json));
+    eq(m.credToolsCheck(row), { code: c.code, kind: c.kind, index: c.index }, c.name);
+    for (const f of [() => read(c.json), () => m.credToolsEffective(row), () => m.credToolsTotal(row)]) {
+      eq(credRefusal(f), ["malformed", c.reason], c.name);
+    }
+  }
+  // A scope only a record can hold is the entry's `scopes`.
+  const row = read(at.rows[0].json);
+  row.tools[0].scopes[0].id = "dev-1";
+  eq(m.credToolsCheck(row), { code: "scopes", kind: "tool", index: 0 });
+  // Over the limit a row is read, but not saved.
+  eq(at.limit.rows.length, 2);
+  for (const c of at.limit.rows) {
+    eq(m.credToolsTotal(read(c.json)), c.bytes);
+    eq(m.credToolsCheck(read(c.json)), c.code ? { code: c.code, kind: null, index: null } : null, String(c.bytes));
+  }
+  eq(at.invalid.length, 14);
+  for (const c of at.invalid) eq(credRefusal(() => read(c.json)), ["malformed", c.reason], c.json);
+});
+check("credentials: MCP servers, and the settings pasted for one", () => {
+  const ms = cred.mcp_servers;
+  for (const c of ms.agent_names) eq(m.credMcpAgentName(c.name), c.agent_name, c.name);
+  eq(ms.valid.length, 9);
+  for (const c of ms.valid) eq(m.credMcpCheck("work", credFieldsOf(c.public), credFieldsOf(c.secret)), null, str(c));
+  eq(ms.refused.length, 53);
+  for (const c of ms.refused) {
+    eq(m.credMcpCheck(c.name, credFieldsOf(c.public), credFieldsOf(c.secret)), { code: c.code, member: c.member }, str(c));
+  }
+  eq(ms.pasted.length, 15);
+  const byName = (fields) => [...fields].sort((a, b) => (a.name < b.name ? -1 : 1));
+  for (const c of ms.pasted) {
+    const got = m.credMcpReadPasted(c.text);
+    eq(got.refusal, c.code ? { code: c.code, member: null } : null, c.text);
+    eq(got.servers.map((x) => ({ ...x, publicFields: byName(x.publicFields), secretFields: byName(x.secretFields) })),
+      (c.servers ?? []).map((x) => ({
+        name: x.name, publicFields: credFieldsOf(x.public ?? {}), secretFields: credFieldsOf(x.secret ?? {}),
+        refusal: x.code ? { code: x.code, member: x.member } : null,
+      })), c.text);
+  }
+  const size = m.credMcpReadPasted(`{"a":{"command":"${"x".repeat(65536)}"}}`);
+  eq(size, { servers: [], refusal: { code: "size", member: null } });
 });
 check("credentials: rows, c1. texts and their statements", () => {
   const log = credLog();
@@ -3581,8 +3651,8 @@ check("credentials: rows, c1. texts and their statements", () => {
     const verified = m.verifyCredStatement(log, "row", bytes, unhex(r.signature), null, r.value_c1);
     eq(verified.row.ctHash, r.ct_hash);
   }
-  // A connection, one for a session, and the list of names.
-  eq(cred.sealed_values.rows.length, 3);
+  // A connection, one for a session, the list of names and the agent tools.
+  eq(cred.sealed_values.rows.length, 4);
   for (const r of cred.sealed_values.rows) {
     const key = unhex(r.key);
     const scope = credScopeOf(r.scope);
@@ -3795,6 +3865,7 @@ const credChangeOf = (j) => {
     case "new_key": return { type: "new_key", scope, key: credKeyOf(j) };
     case "new_index_key": return { type: "new_index_key", key: credKeyOf(j) };
     case "names": return { type: "names", list: credListOf(j.content) };
+    case "tools": return { type: "tools", tools: credToolsOf(j.content) };
     case "remove_sessions": return { type: "remove_sessions", scope, reference: j.ref, sessions: j.sessions };
     default: throw new Error(`no such change: ${j.change}`);
   }
@@ -3806,7 +3877,7 @@ const credGrantStr = (g) => ({ ...g, dirCounter: String(g.dirCounter) });
 check("credentials: a commit, byte for byte, says which confirmation it asks", () => {
   const log = credLog();
   const store = credStore();
-  eq(cred.commits.cases.length, 21);
+  eq(cred.commits.cases.length, 34);
   const routine = [];
   for (const c of cred.commits.cases) {
     const e = c.expect;
@@ -3876,12 +3947,13 @@ check("credentials: a commit, byte for byte, says which confirmation it asks", (
   eq(routine, [
     "a_new_key_from_the_service", "a_session_ended", "a_new_key_with_its_sessions_row",
     "the_last_session_ended", "a_connection_ticked_as_a_whole", "another_connection_ticked",
-    "only_the_secret_changed",
+    "only_the_secret_changed", "built_in_tools_ticked", "agent_tools_ticked_moved_and_removed",
+    "a_built_in_tools_text_put_back", "an_mcp_server_off",
   ]);
 });
 check("credentials: a commit that breaks a rule, or isn't on a verified state, is refused", () => {
   const log = credLog();
-  eq(cred.commits.refused.length, 42);
+  eq(cred.commits.refused.length, 48);
   // A manifest that isn't the directory's pin, or isn't its scope's, is
   // refused by the binding's own check of the state, in the reader's words.
   const bindingsWords = {
@@ -4889,6 +4961,7 @@ check("lock states: read and written", () => {
     eq([state.state.sessions ?? null, state.by ?? null], [wire.sessions ?? null, wire.by ?? null], c.name);
     eq(state.defaults.map((d) => [d.service, d.reference, d.scope.groupId ?? null, d.scope.sessionId ?? null]),
       wire.defaults.map((d) => [d.service, d.ref, d.group_id ?? null, d.session_id ?? null]), c.name);
+    eq(state.tools && [state.tools.version, state.tools.missing], wire.tools ? [wire.tools.version, wire.tools.missing] : null, c.name);
     eq(m.credStateJson(state), c.json, c.name);
   }
 });

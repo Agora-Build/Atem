@@ -3968,9 +3968,9 @@ fun main(args: Array<String>) {
     // designs/protocol/fixtures/credentials/credentials-v1.json (designs/
     // credentials.md; e2e-encryption "Test vectors (build step 5)"), with
     // credentials/device-list-v1.json, its inputs.device_list signed: the
-    // four scopes and the references, a sealed value of each kind and the
-    // list of names, the c1. seals, the four statements built and verified
-    // against that log, the grants' seals, every refusal (class and reason),
+    // four scopes and the references, a sealed value of each kind, the list
+    // of names, the agent tools and the MCP servers, the c1. seals, the four
+    // statements built and verified against that log, the grants' seals, every refusal (class and reason),
     // the cap, the whole reads, the floor, the base-URL and key rules, a
     // manager's CredStatementRequest and synchronous signer, a whole commit
     // through CredCommit (byte for byte, and which confirmation it asks), a
@@ -4026,11 +4026,17 @@ fun main(args: Array<String>) {
     fun credListOf(j: Any?) = CredNamesList(
         j["entries"].arr().map { CredListEntry(it["ref"].s(), it["service"] as String?, it["description"].s(), credScopesOf(it["scopes"])) },
         j["defaults"].arr().map { CredListDefault(it["service"].s(), it["ref"].s(), it["group_id"] as String?) })
+    fun credToolsOf(j: Any?): CredAgentTools {
+        fun entry(e: Any?) = CredToolsEntry(e["id"].s(), e["on"] as Boolean, credScopesOf(e["scopes"]),
+            e["name"] as String?, e["command"] as String?, e["text"] as String?)
+        return CredAgentTools(j["tools"].arr().map { entry(it) }, j["rules"].arr().map { entry(it) })
+    }
     fun credFieldsOf(o: Any?) = o.obj().entries.sortedBy { it.key }.map { CredField(it.key, it.value.s()) }
     fun credContentOf(j: Any?): CredContent = when (j["kind"].s()) {
         "value" -> CredContent.Value(j["value"].s(), credStrings(j["sessions"]))
         "connection" -> CredContent.Connection(credFieldsOf(j["public"]), credFieldsOf(j["secret"]), credStrings(j["sessions"]))
         "names" -> CredContent.Names(credListOf(j))
+        "tools" -> CredContent.Tools(credToolsOf(j))
         else -> throw AssertionError("no such kind: ${j["kind"]}")
     }
     fun credKeyOf(j: Any?) = CredKey(j["kid"].s(), unhex(j["key"].s()))
@@ -4093,17 +4099,18 @@ fun main(args: Array<String>) {
         eq(credCode { credReadOrder(null, "not-a-uuid", null) }.first, "malformed")
         val repo = credScope("repo")
         val r = cred["references"]
-        eq(r["valid"].arr().size, 14)
+        eq(r["valid"].arr().size, 18)
         for (c in r["valid"].arr()) {
             val kind = when (c["kind"].s()) {
                 "value" -> CredRefKind.VALUE
                 "connection" -> CredRefKind.CONNECTION
-                else -> CredRefKind.NAMES
+                "names" -> CredRefKind.NAMES
+                else -> CredRefKind.TOOLS
             }
             eq(credReference(c["ref"].s()), CredReference(kind, c["service"] as String?, c["lower"].s()), c["ref"].s())
             eq(credNameHmac(credIndex, repo, c["ref"].s()), c["name_hmac"].s(), c["ref"].s())
         }
-        eq(r["invalid"].arr().size, 17)
+        eq(r["invalid"].arr().size, 21)
         for (c in r["invalid"].arr()) {
             val refusal = Pair("malformed", c["reason"].s())
             eq(credCode { credReference(c["ref"].s()) }, refusal, Json.write(c))
@@ -4115,17 +4122,17 @@ fun main(args: Array<String>) {
     }
     check("credentials: a sealed value of each kind, written and read strictly") {
         val sv = cred["sealed_values"]
-        eq(sv["valid"].arr().size, 12)
+        eq(sv["valid"].arr().size, 15)
         for (c in sv["valid"].arr()) {
             val content = credContentOf(c["content"])
             eq(credContentJson(c["ref"].s(), credScopeOf(c["scope"]), content), c["json"].s(), c["ref"].s())
             eq(credContentParse(c["json"].s()), content, c["json"].s())
         }
-        eq(sv["reads_as"].arr().size, 4)
+        eq(sv["reads_as"].arr().size, 5)
         for (c in sv["reads_as"].arr()) eq(credContentParse(c["json"].s()), credContentOf(c["content"]), c["json"].s())
-        eq(sv["invalid"].arr().size, 54)
+        eq(sv["invalid"].arr().size, 56)
         for (c in sv["invalid"].arr()) eq(credCode { credContentParse(c["json"].s()) }, Pair("malformed", c["reason"].s()), c["json"].s())
-        eq(sv["refused_for"].arr().size, 14)
+        eq(sv["refused_for"].arr().size, 19)
         for (c in sv["refused_for"].arr()) {
             val content = credContentParse(c["json"].s())
             eq(credCode { credContentJson(c["ref"].s(), credScopeOf(c["scope"]), content) }, Pair("malformed", c["reason"].s()), c["json"].s())
@@ -4139,13 +4146,13 @@ fun main(args: Array<String>) {
     check("credentials: the list of names") {
         val nl = cred["names_list"]
         fun listJson(content: CredContent) = credContentJson("atem.names", credGlobal, content)
-        eq(nl["valid"].arr().size, 2)
+        eq(nl["valid"].arr().size, 3)
         for (c in nl["valid"].arr()) {
             val content = credContentOf(c["content"])
             eq(listJson(content), c["json"].s())
             eq(credContentParse(c["json"].s()), content)
         }
-        eq(nl["invalid"].arr().size, 44)
+        eq(nl["invalid"].arr().size, 48)
         for (c in nl["invalid"].arr()) eq(credCode { credContentParse(c["json"].s()) }, Pair("malformed", c["reason"].s()), c["json"].s())
         // The counts' bounds.
         eq(nl["bounds"].arr().size, 4)
@@ -4182,6 +4189,83 @@ fun main(args: Array<String>) {
         for (e in list.entries) for (scope in e.scopes) eq(credNamesEntry(list, e.reference, scope), e, e.reference)
         eq(credNamesEntry(list, list.entries[0].reference, CredScope(CredScopeKind.HOST, "host-elsewhere")), null)
     }
+    check("credentials: the agent tools") {
+        val at = cred["agent_tools"]
+        fun kind(k: Any?) = if (k == "rule") CredToolsKind.RULE else CredToolsKind.TOOL
+        eq(credToolsBuiltIn(), at["built_in"].arr().map {
+            CredBuiltInTool(it["id"].s(), kind(it["kind"]), it["name"].s(), it["command"] as String?, it["text"] as String?, it["on"] as Boolean)
+        })
+        fun read(json: String) = (credContentParse(json) as CredContent.Tools).tools
+        val rows = at["rows"].arr()
+        eq(rows.size, 5)
+        for (c in rows) {
+            val json = c["json"].s()
+            val row = read(json)
+            val effective = c["effective"].arr().map {
+                CredShownTool(it["id"].s(), kind(it["kind"]), it["built_in"] as Boolean, it["text_changed"] as Boolean, it["on"] as Boolean,
+                    credScopesOf(it["scopes"]), it["name"].s(), it["command"] as String?, it["text"] as String?)
+            }
+            eq(credToolsEffective(row), effective, json)
+            eq(credToolsTotal(row).toLong(), c["bytes"].l(), json)
+            eq(credToolsCheck(row), null, json)
+            if (row.tools.isEmpty() && row.rules.isEmpty()) {
+                // No row says the same as an empty one.
+                eq(credToolsEffective(null), effective)
+                eq(credToolsTotal(null).toLong(), c["bytes"].l())
+            }
+        }
+        eq(at["refused"].arr().size, 33)
+        for (c in at["refused"].arr()) {
+            val name = c["name"].s()
+            val row = credToolsOf(Json.parse(c["json"].s()))
+            val why = credToolsCheck(row)!!
+            eq(listOf(why.code.name.lowercase(), why.kind?.name?.lowercase(), why.index?.toLong()), listOf(c["code"], c["kind"], c["index"]), name)
+            val refusal = Pair("malformed", c["reason"].s())
+            eq(credCode { read(c["json"].s()) }, refusal, name)
+            eq(credCode { credToolsEffective(row) }, refusal, name)
+            eq(credCode { credToolsTotal(row) }, refusal, name)
+        }
+        // A scope only a record can hold is the entry's `scopes`.
+        val row = read(rows[0]["json"].s())
+        val moved = row.tools[0].copy(scopes = listOf(CredScope(CredScopeKind.GLOBAL, "dev-1")))
+        eq(credToolsCheck(CredAgentTools(listOf(moved), row.rules)), CredToolsRefusal(CredToolsCode.SCOPES, CredToolsKind.TOOL, 0u))
+        // Over the limit a row is read, but not saved.
+        eq(at["limit"]["rows"].arr().size, 2)
+        for (c in at["limit"]["rows"].arr()) {
+            val limited = read(c["json"].s())
+            eq(credToolsTotal(limited).toLong(), c["bytes"].l())
+            eq(credToolsCheck(limited)?.code?.name?.lowercase(), c["code"] as String?)
+        }
+        eq(at["invalid"].arr().size, 14)
+        for (c in at["invalid"].arr()) eq(credCode { read(c["json"].s()) }, Pair("malformed", c["reason"].s()), c["json"].s())
+    }
+    check("credentials: MCP servers, and the settings pasted for one") {
+        val ms = cred["mcp_servers"]
+        for (c in ms["agent_names"].arr()) eq(credMcpAgentName(c["name"].s()), c["agent_name"].s(), c["name"].s())
+        eq(ms["valid"].arr().size, 9)
+        for (c in ms["valid"].arr()) eq(credMcpCheck("work", credFieldsOf(c["public"]), credFieldsOf(c["secret"])), null, Json.write(c))
+        fun told(why: CredMcpRefusal?) = Pair(why?.code?.name?.lowercase(), why?.member)
+        fun wanted(c: Any?) = Pair(c["code"] as String?, c["member"] as String?)
+        eq(ms["refused"].arr().size, 53)
+        for (c in ms["refused"].arr()) {
+            eq(told(credMcpCheck(c["name"].s(), credFieldsOf(c["public"]), credFieldsOf(c["secret"]))), wanted(c), Json.write(c))
+        }
+        eq(ms["pasted"].arr().size, 15)
+        for (c in ms["pasted"].arr()) {
+            val text = c["text"].s()
+            val got = credMcpReadPasted(text)
+            eq(told(got.refusal), wanted(c), text)
+            val servers = c["servers"] as List<Any?>? ?: emptyList()
+            eq(got.servers.map { it.name }, servers.map { it["name"] }, text)
+            got.servers.zip(servers).forEach { (server, x) ->
+                eq(told(server.refusal), wanted(x), text)
+                eq(server.publicFields.sortedBy { it.name }, x["public"]?.let { credFieldsOf(it) } ?: emptyList<CredField>(), text)
+                eq(server.secretFields.sortedBy { it.name }, x["secret"]?.let { credFieldsOf(it) } ?: emptyList<CredField>(), text)
+            }
+        }
+        eq(credMcpReadPasted("""{"a":{"command":"${"x".repeat(65536)}"}}"""),
+            CredPasted(emptyList(), CredMcpRefusal(CredMcpCode.SIZE, null)))
+    }
     check("credentials: rows, c1. texts and their statements") {
         val log = credLog()
         for (r in cred["rows"].arr()) {
@@ -4212,9 +4296,10 @@ fun main(args: Array<String>) {
             eq(credStatementParse(CredStatementKind.ROW, bytes), row)
             eq(verifyCredStatement(log, CredStatementKind.ROW, bytes, unhex(r["signature"].s()), null, r["value_c1"].s()), row)
         }
-        // A connection, one for a session, and the list of names.
+        // A connection, one for a session, the list of names and the agent
+        // tools.
         val sealedRows = cred["sealed_values"]["rows"].arr()
-        eq(sealedRows.size, 3)
+        eq(sealedRows.size, 4)
         for (r in sealedRows) {
             val key = unhex(r["key"].s())
             val scope = credScopeOf(r["scope"])
@@ -4429,6 +4514,7 @@ fun main(args: Array<String>) {
             "new_key" -> CredChange.NewKey(scope!!, credKeyOf(j))
             "new_index_key" -> CredChange.NewIndexKey(credKeyOf(j))
             "names" -> CredChange.Names(credListOf(j["content"]))
+            "tools" -> CredChange.Tools(credToolsOf(j["content"]))
             "remove_sessions" -> CredChange.RemoveSessions(scope!!, j["ref"].s(), credStrings(j["sessions"]))
             else -> throw AssertionError("no such change: ${j["change"]}")
         }
@@ -4441,7 +4527,7 @@ fun main(args: Array<String>) {
         val log = credLog()
         val managers = credManagers()
         val cases = cred["commits"]["cases"].arr()
-        eq(cases.size, 21)
+        eq(cases.size, 34)
         val routine = ArrayList<String>()
         for (c in cases) {
             val name = c["name"].s()
@@ -4520,12 +4606,13 @@ fun main(args: Array<String>) {
         }
         eq(routine, listOf("a_new_key_from_the_service", "a_session_ended", "a_new_key_with_its_sessions_row",
             "the_last_session_ended", "a_connection_ticked_as_a_whole", "another_connection_ticked",
-            "only_the_secret_changed"))
+            "only_the_secret_changed", "built_in_tools_ticked", "agent_tools_ticked_moved_and_removed",
+            "a_built_in_tools_text_put_back", "an_mcp_server_off"))
     }
     check("credentials: a commit that breaks a rule, or isn't on a verified state, is refused") {
         val log = credLog()
         val refused = cred["commits"]["refused"].arr()
-        eq(refused.size, 42)
+        eq(refused.size, 48)
         // A manifest that isn't the directory's pin, or isn't its scope's,
         // is refused by the binding's own check of the state, in the
         // reader's words.
@@ -5643,6 +5730,8 @@ fun main(args: Array<String>) {
                 val scope = it.scope
                 listOf(it.service, it.reference, (scope as? DefaultScope.Group)?.groupId, (scope as? DefaultScope.Session)?.sessionId)
             }, wire["defaults"].arr().map { listOf(it["service"], it["ref"], it.obj()["group_id"], it.obj()["session_id"]) }, c["name"].s())
+            eq(state.tools?.let { Pair(it.version.toLong(), it.missing) },
+                wire["tools"]?.let { Pair(it["version"].l(), credStrings(it["missing"])) }, c["name"].s())
             eq(credStateJson(state), c["json"], c["name"].s())
         }
     }

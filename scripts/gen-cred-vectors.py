@@ -3,11 +3,11 @@
 
 The formats are designs/e2e-encryption.md "Credentials formats (build step
 5)" and designs/credentials.md (the four scopes, the references, a row's
-sealed value, the list of names, which commit needs no confirmation, who
-holds which key). This script writes them down a second time, from that
-text, with Python's
-standard library and the `cryptography` package only (as
-scripts/check-r9-vectors.py), and no code of this repository:
+sealed value, the list of names, the agent tools, an MCP server, which
+commit needs no confirmation, who holds which key). This script writes them
+down a second time, from that text, with Python's standard library and the
+`cryptography` package only (as scripts/check-r9-vectors.py), and no code of
+this repository:
 
 - `enc`: a 4-byte big-endian length before every field, label first;
 - HKDF-SHA256 and HMAC-SHA256;
@@ -413,6 +413,15 @@ def scope_hmac(index_key, kind, ident=None):
 
 SERVICE_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9 ._-]{0,30}[A-Za-z0-9])?")
 NAMES_LIST = "atem.names"
+TOOLS_LIST = "atem.tools"
+MCP_NAME_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9 _-]{0,30}[A-Za-z0-9])?")
+
+
+def is_mcp(ref):
+    """Whether a connection is an MCP server's."""
+    return ascii_lower(ref.split(":", 1)[0]) == "mcp" if ":" in ref else False
+
+
 # White_Space (the core reads it from its pinned Unicode data): a
 # connection's name is in its canonical form, so none at either end.
 WHITE_SPACE = "\t\n\x0b\x0c\r \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
@@ -439,18 +448,23 @@ def connection_name_ok(name):
 
 def reference(text):
     """credentials.md "The two kinds": what a row is named. A `:` makes it a
-    connection (the first one ends the service), `atem.names` in any ASCII
-    case is the list, anything else a named value. Returns its kind, or
-    raises `Refused("malformed", reason)`."""
+    connection (the first one ends the service), `atem.names` and
+    `atem.tools` in any ASCII case are the two lists, anything else a named
+    value. An MCP server's name has its own rule too ("MCP servers").
+    Returns its kind, or raises `Refused("malformed", reason)`."""
     if ":" in text:
         service, name = text.split(":", 1)
         if SERVICE_RE.fullmatch(service) is None:
             raise Refused("malformed", "a connection's service is outside the service rule")
         if not connection_name_ok(name):
             raise Refused("malformed", "a connection's name is outside the display-name rule")
+        if is_mcp(text) and MCP_NAME_RE.fullmatch(name) is None:
+            raise Refused("malformed", MCP_REASONS["name"])
         return "connection"
     if ascii_lower(text) == NAMES_LIST:
         return "names"
+    if ascii_lower(text) == TOOLS_LIST:
+        return "tools"
     if not name_ok(text):
         raise Refused("malformed", "a name is outside the name rule")
     return "value"
@@ -900,21 +914,25 @@ def dns_name_ok(host):
     return not IPV4_NUMBER_RE.fullmatch(labels[-1])
 
 
-def base_url_ok(value):
-    """`https://`, a DNS name, an optional `:port` (1-65535, no leading
-    zero), an optional path; visible ASCII only, no `?` or `#`, at most
-    2,048 bytes."""
+def url_ok(value, scheme, host_ok):
     if not (1 <= len(value) <= 2048) or not all(0x21 <= ord(c) <= 0x7E for c in value):
         return False
-    if not value.startswith("https://") or "?" in value or "#" in value:
+    if not value.startswith(scheme) or "?" in value or "#" in value:
         return False
-    authority = value[len("https://") :].split("/", 1)[0]
+    authority = value[len(scheme) :].split("/", 1)[0]
     host, sep, port = authority.partition(":")
-    if not dns_name_ok(host):
+    if not host_ok(host):
         return False
     if sep and not (re.fullmatch(r"[1-9][0-9]{0,4}", port) and int(port) <= 65535):
         return False
     return True
+
+
+def base_url_ok(value):
+    """`https://`, a DNS name, an optional `:port` (1-65535, no leading
+    zero), an optional path; visible ASCII only, no `?` or `#`, at most
+    2,048 bytes."""
+    return url_ok(value, "https://", dns_name_ok)
 
 
 def scopes_in_order(case):
@@ -1148,7 +1166,7 @@ def names_list(entries, defaults):
             ):
                 refuse("a names-list entry's scope isn't a scope")
             scopes.append((sc["scope"], sc.get("id")))
-        if kind == "names":
+        if kind in ("names", "tools"):
             refuse(ref_reason)
         if "service" in e and (kind != "value" or SERVICE_RE.fullmatch(e["service"]) is None):
             refuse("a names-list entry's service is on a named value only, by the service rule")
@@ -1158,6 +1176,8 @@ def names_list(entries, defaults):
             refuse(count)
         if kind == "value" and len(scopes) != 1:
             refuse("a named value is in one scope")
+        if is_mcp(e["ref"]) and not scopes:
+            refuse("an MCP server is in at least one scope")
         entry = {"ref": e["ref"]}
         if "service" in e:
             entry["service"] = e["service"]
@@ -1186,6 +1206,9 @@ def names_list(entries, defaults):
     refs = [ascii_lower(e["ref"]) for e in out_entries]
     if any(not e["scopes"] and refs.count(ascii_lower(e["ref"])) > 1 for e in out_entries):
         refuse("a names-list entry with no scope is its ref's only entry")
+    servers = {ascii_lower(e["ref"]) for e in out_entries if is_mcp(e["ref"])}
+    if len({mcp_agent_name(ref.split(":", 1)[1]) for ref in servers}) != len(servers):
+        refuse("two MCP servers have the same name for agents")
     for d in out_defaults:
         if not any(
             ascii_lower(e["ref"]) == ascii_lower(d["ref"])
@@ -1235,6 +1258,341 @@ def has_name(names, word):
     except Refused:
         return False
     return any(ascii_lower(e["ref"]) == ascii_lower(word) for e in names["entries"])
+
+
+# The agent tools (credentials.md "Agent tools"). The built-in entries:
+# id, kind, name, command, text, on.
+BUILT_IN = [
+    ("files", "tool", "Show files", None,
+     "To show the user a file, page or picture, serve only the folder it needs with atem serv files, and give every "
+     "address it prints. Give the links only to the user and to agents the user names.", True),
+    ("memory", "tool", "Memory and vaults", None, None, True),
+    ("dialf", "tool", "Phone control", "dialf",
+     "To see or control a connected phone, use dialf. Start with dialf --help. Ask the user before a call or a text.",
+     False),
+    ("audictl", "tool", "Audio devices", "audictl",
+     "To list or change this host's audio devices, volume or sample rate, use audictl. Start with audictl --help.",
+     False),
+    ("review", "rule", "Review on a web page", None,
+     "For work that needs a review, make an HTML page with its text in the page itself and show it with atem serv "
+     "files. Send the agents the user names the command that atem serv files prints for agents, with atem message "
+     "send. Put their comments on the page. When all of them agree, update the page and tell the user. Building it "
+     "still needs the user's yes.", True),
+]
+BUILT_IN_BY_ID = {b[0]: b for b in BUILT_IN}
+MAX_TEXTS = 8192
+MEMORY_BYTES = 600
+TOOLS_REASONS = {
+    "count": "the agent tools are 0 to 32 tools and 0 to 32 rules",
+    "id": "an agent tool's id is 1 to 32 of [a-z0-9-]",
+    "unknown_id": "an agent tool's id is a built-in one of its kind or begins with my-",
+    "id_twice": "an agent tool's id is there once",
+    "member": "a built-in agent tool has no name and no command, a rule no command and memory no text",
+    "name": "an agent tool's name is outside the display-name rule",
+    "command": "an agent tool's command is 1 to 64 of [A-Za-z0-9._+-]",
+    "text": "an agent tool's text is one line of 1 to 300 characters, a rule's 1 to 1,000, in NFC, with no control "
+            "or format character and no atem:memory:",
+    "scopes": "an agent tool's scopes are 1 to 64, each once",
+    "total": "the texts of the agent tools that are on are at most 8,192 bytes together",
+    "size": "a sealed value is at most 65,536 bytes",
+}
+
+
+class ToolsRefused(Refused):
+    """Which rule of the table a row breaks, and which entry."""
+
+    def __init__(self, code, kind=None, index=None):
+        super().__init__("malformed", TOOLS_REASONS[code])
+        self.code, self.kind, self.index = code, kind, index
+
+
+def tools_text_ok(text, kind):
+    import unicodedata
+
+    return (
+        1 <= len(text) <= {"tool": 300, "rule": 1000}[kind]
+        and unicodedata.normalize("NFC", text) == text
+        and not any(unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp") for c in text)
+        and "atem:memory:" not in text
+    )
+
+
+def tools_entry_fault(kind, e):
+    """The first rule of the table an entry breaks on its own, or None."""
+    if re.fullmatch(r"[a-z0-9-]{1,32}", e["id"]) is None:
+        return "id"
+    if e["id"].startswith("my-"):
+        if kind == "rule" and "command" in e:
+            return "member"
+        if not connection_name_ok(e.get("name")):
+            return "name"
+        if kind == "tool" and re.fullmatch(r"[A-Za-z0-9._+-]{1,64}", e.get("command", "")) is None:
+            return "command"
+        if "text" not in e:
+            return "text"
+    else:
+        if e["id"] not in BUILT_IN_BY_ID or BUILT_IN_BY_ID[e["id"]][1] != kind:
+            return "unknown_id"
+        if "name" in e or "command" in e or (e["id"] == "memory" and "text" in e):
+            return "member"
+    if "text" in e and not tools_text_ok(e["text"], kind):
+        return "text"
+    if not 1 <= len(e["scopes"]) <= 64 or len(set(e["scopes"])) != len(e["scopes"]):
+        return "scopes"
+    return None
+
+
+def agent_tools(tools, rules):
+    """credentials.md "Agent tools": the row's `tools` and `rules` read by
+    the table, in the order the core applies its rules. Returns
+    `{"tools", "rules"}`."""
+
+    def refuse(reason):
+        raise Refused("malformed", reason)
+
+    if not (isinstance(tools, list) and isinstance(rules, list)):
+        refuse("the agent tools' tools and rules are arrays")
+    lists = {"tool": tools, "rule": rules}
+    for kind, entries in lists.items():
+        if len(entries) > 32:
+            raise ToolsRefused("count", kind)
+    read = {}
+    for kind, entries in lists.items():
+        read[kind] = []
+        for e in entries:
+            shape = "an agent tool has id, on, scopes and, where it may, name, command and text"
+            words = ("id", "name", "command", "text")
+            if not (isinstance(e, dict) and {"id", "on", "scopes"} <= set(e) <= {"on", "scopes", *words}):
+                refuse(shape)
+            if not (isinstance(e["on"], bool) and isinstance(e["scopes"], list)
+                    and all(isinstance(e[w], str) for w in words if w in e)):
+                refuse(shape)
+            for sc in e["scopes"]:
+                if not (
+                    isinstance(sc, dict) and {"scope"} <= set(sc) <= {"scope", "id"}
+                    and all(isinstance(x, str) for x in sc.values())
+                    and scope_ok(sc["scope"], sc.get("id"))
+                ):
+                    refuse("an agent tool's scope isn't a scope")
+            read[kind].append(dict(e, scopes=[(sc["scope"], sc.get("id")) for sc in e["scopes"]]))
+    ids = set()
+    for kind, entries in read.items():
+        for i, e in enumerate(entries):
+            fault = tools_entry_fault(kind, e) or ("id_twice" if e["id"] in ids else None)
+            if fault:
+                raise ToolsRefused(fault, kind, i)
+            ids.add(e["id"])
+    return {"tools": read["tool"], "rules": read["rule"]}
+
+
+def tools_effective(row):
+    """Every entry in the order agents see: the rules, then the tools, the
+    built-in ones the row doesn't hold before its own."""
+    shown = []
+    for kind, entries in (("rule", row["rules"]), ("tool", row["tools"])):
+        held = {e["id"] for e in entries}
+        for ident, k, name, command, text, on in BUILT_IN:
+            if k == kind and ident not in held:
+                shown.append({"id": ident, "kind": kind, "built_in": True, "text_changed": False, "on": on,
+                              "scopes": [("global", None)], "name": name, "command": command, "text": text})
+        for e in entries:
+            b = BUILT_IN_BY_ID.get(e["id"])
+            shown.append({
+                "id": e["id"], "kind": kind, "built_in": b is not None,
+                "text_changed": b is not None and "text" in e, "on": e["on"], "scopes": e["scopes"],
+                "name": b[2] if b else e["name"], "command": b[3] if b else e.get("command"),
+                "text": e.get("text", b[4] if b else None),
+            })
+    return shown
+
+
+def tools_bytes(row):
+    """What the texts that are on count together."""
+    return sum(MEMORY_BYTES if e["text"] is None else len(e["text"].encode("utf-8"))
+               for e in tools_effective(row) if e["on"])
+
+
+def tools_to_save(row):
+    """What a writer checks besides the table."""
+    if tools_bytes(row) > MAX_TEXTS:
+        raise ToolsRefused("total")
+    try:
+        sealed_json(dict(row, kind="tools"))
+    except Refused:
+        raise ToolsRefused("size")
+
+
+def tools_only_ticked(old, row):
+    """credentials.md "A tick of the agent tools or of an MCP server": what
+    `row` holds is `old`'s in other words of `on`, `scopes` and order, or a
+    built-in entry with none of its own."""
+
+    def words(e):
+        return (e["id"], e.get("name"), e.get("command"), e.get("text"))
+
+    for part in ("tools", "rules"):
+        held = {words(e) for e in old[part]}
+        for e in row[part]:
+            if words(e) not in held and not (e["id"] in BUILT_IN_BY_ID and "text" not in e):
+                return False
+    return True
+
+
+# An MCP server (credentials.md "MCP servers").
+MCP_REASONS = {
+    "name": "an MCP server's name is 1 to 32 of [A-Za-z0-9 _-], the first and last a letter or digit",
+    "member": "an MCP server has a member it can't have",
+    "length": "a member's value is a string of 1 to 4,096 bytes",
+    "address": "an MCP server has either a url or a command",
+    "url": "an MCP server's url is outside its rule",
+    "command": "an MCP server's command is a program's name or absolute path",
+    "args": "an MCP server's args are a JSON array of strings, absent when empty",
+    "off": "an MCP server's off is 1",
+    "headers": "an MCP server's headers are a JSON object of 1 to 16 header names and values",
+    "query": "an MCP server's query is outside its rule",
+    "env": "an MCP server's env is a JSON object of 1 to 16 variable names and values",
+    "sse": "an MCP server of the type sse isn't taken",
+    "size": "pasted MCP settings are at most 65,536 bytes",
+    "json": "pasted MCP settings aren't strict JSON",
+    "servers": "pasted MCP settings hold no servers",
+}
+
+
+class McpRefused(Refused):
+    """Which rule an MCP server breaks, and which member."""
+
+    def __init__(self, code, member=None):
+        super().__init__("malformed", MCP_REASONS[code])
+        self.code, self.member = code, member
+
+
+def mcp_agent_name(name):
+    """The name agents see."""
+    return "atem_" + ascii_lower(name).replace(" ", "_")
+
+
+def mcp_members(public, secret):
+    """The members' rules, in the order the core applies them."""
+
+    def strings(text, shape):
+        ok, v = strict_json(text)
+        if not ok or not isinstance(v, shape):
+            return None
+        items = list(v.values()) if shape is dict else v
+        return v if all(isinstance(x, str) for x in items) else None
+
+    def named(text, name_re, value_ok):
+        v = strings(text, dict)
+        return v is not None and 1 <= len(v) <= 16 and all(
+            re.fullmatch(name_re, n) and value_ok(x) for n, x in v.items()
+        )
+
+    def header_value(x):
+        return all(c == "\t" or " " <= c <= "~" for c in x)
+
+    for part, known in ((public, ("url", "command", "args", "off")), (secret, ("headers", "query", "env"))):
+        for name, value in part.items():
+            if name not in known:
+                raise McpRefused("member", name)
+            if not 1 <= len(value.encode("utf-8")) <= 4096:
+                raise McpRefused("length", name)
+    m = {**public, **secret}
+    if ("url" in m) == ("command" in m):
+        raise McpRefused("address")
+    for name in ("args", "env") if "url" in m else ("headers", "query"):
+        if name in m:
+            raise McpRefused("member", name)
+    if m.get("off", "1") != "1":
+        raise McpRefused("off")
+    if "url" in m:
+        local = "headers" not in m and "query" not in m and url_ok(
+            m["url"], "http://", lambda host: host in ("localhost", "127.0.0.1"))
+        if not (base_url_ok(m["url"]) or local):
+            raise McpRefused("url")
+    else:
+        command = m["command"]
+        if ("/" in command and command[0] != "/") or any(ord(c) < 32 or 127 <= ord(c) < 160 for c in command):
+            raise McpRefused("command")
+    if "args" in m:
+        args = strings(m["args"], list)
+        if not args or any("\0" in x for x in args):
+            raise McpRefused("args")
+    if "headers" in m:
+        token = r"[A-Za-z0-9!#$%&'*+.^_`|~-]+"
+        if not named(m["headers"], token, header_value) or len(
+            {ascii_lower(n) for n in strings(m["headers"], dict)}
+        ) != len(strings(m["headers"], dict)):
+            raise McpRefused("headers")
+    if "query" in m and re.fullmatch(r"[!\"$->@-~][!\"$-~]*", m["query"]) is None:
+        raise McpRefused("query")
+    if "env" in m and not named(m["env"], r"[A-Za-z_][A-Za-z0-9_]*", lambda x: "\0" not in x):
+        raise McpRefused("env")
+
+
+def mcp_check(name, public, secret):
+    """An MCP server before it is saved."""
+    if MCP_NAME_RE.fullmatch(name) is None:
+        raise McpRefused("name")
+    mcp_members(public, secret)
+
+
+def mcp_pasted(text):
+    """A server's own instructions read: `[(name, public, secret)]`, or in
+    place of the members the refusal."""
+    if len(text.encode("utf-8")) > 65536:
+        raise McpRefused("size")
+    ok, v = strict_json(text)
+    if not ok:
+        raise McpRefused("json")
+    if not isinstance(v, dict):
+        raise McpRefused("servers")
+    servers = v.get("mcpServers", v.get("servers", v))
+    if not isinstance(servers, dict) or not servers or not all(isinstance(x, dict) for x in servers.values()):
+        raise McpRefused("servers")
+
+    def compact(value):
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+    def read(server):
+        if server.get("type") == "sse":
+            raise McpRefused("sse")
+        for name in server:
+            if name not in ("type", "url", "headers", "command", "args", "env"):
+                raise McpRefused("member", name)
+        public, secret = {}, {}
+        for name in ("url", "command"):
+            if name in server:
+                if not isinstance(server[name], str):
+                    raise McpRefused(name)
+                public[name] = server[name]
+        if "?" in public.get("url", ""):
+            public["url"], query = public["url"].split("?", 1)
+            if query:
+                secret["query"] = query
+        for name, shape, part in (("args", list, public), ("headers", dict, secret), ("env", dict, secret)):
+            if name in server:
+                value = server[name]
+                if not isinstance(value, shape):
+                    raise McpRefused(name)
+                if not all(isinstance(x, str) for x in (value.values() if shape is dict else value)):
+                    raise McpRefused(name)
+                if value:
+                    part[name] = compact(value)
+        if "type" in server:
+            other = {"stdio": "url", "http": "command", "streamable-http": "command", "streamableHttp": "command"}
+            kind = server["type"] if isinstance(server["type"], str) else None
+            if kind not in other or other[kind] in server:
+                raise McpRefused("member", "type")
+        mcp_members(public, secret)
+        return public, secret
+
+    out = []
+    for name, server in servers.items():
+        try:
+            out.append((name, read(server)))
+        except McpRefused as r:
+            out.append((name, r))
+    return out
 
 
 def sealed_value(text):
@@ -1291,8 +1649,12 @@ def sealed_value(text):
         if set(v) != {"v", "kind", "entries", "defaults"}:
             refuse(exactly)
         return {"kind": "names", **names_list(v["entries"], v["defaults"])}
+    elif kind == "tools":
+        if set(v) != {"v", "kind", "tools", "rules"}:
+            refuse(exactly)
+        return {"kind": "tools", **agent_tools(v["tools"], v["rules"])}
     else:
-        refuse("a sealed value's kind is value, connection or names")
+        refuse("a sealed value's kind is value, connection, names or tools")
     if "sessions" in v:
         ids = v["sessions"]
         if not (
@@ -1320,6 +1682,10 @@ def sealed_check(content, ref, scope_kind):
         refuse("only a row in a host scope carries sessions")
     if kind == "names" and scope_kind != "global":
         refuse("the names list is a row of the global scope")
+    if kind == "tools" and scope_kind != "global":
+        refuse("the agent tools are a row of the global scope")
+    if kind == "connection" and is_mcp(ref):
+        mcp_members(content["public"], content["secret"])
     if kind == "connection" and ascii_lower(ref.split(":", 1)[0]) == "agora":
         if HEX32_RE.fullmatch(content["public"].get("app_id", "")) is None:
             refuse("an Agora connection's app_id is 32 lowercase hex")
@@ -1338,12 +1704,24 @@ def sealed_json(content):
     def arr(items):
         return "[" + ",".join(items) + "]"
 
+    def scopes_json(scopes):
+        return arr(obj([("scope", jstr(k))] + ([] if i is None else [("id", jstr(i))])) for k, i in scopes)
+
     pairs = [("v", "1"), ("kind", jstr(content["kind"]))]
     if content["kind"] == "value":
         pairs.append(("value", jstr(content["value"])))
     elif content["kind"] == "connection":
         for part in ("public", "secret"):
             pairs.append((part, obj((k, jstr(v)) for k, v in sorted(content[part].items()))))
+    elif content["kind"] == "tools":
+        for part in ("tools", "rules"):
+            entries = []
+            for e in content[part]:
+                fields = [(w, jstr(e[w])) for w in ("id", "name", "command") if w in e]
+                fields += [("on", "true" if e["on"] else "false"), ("scopes", scopes_json(e["scopes"]))]
+                fields += [("text", jstr(e["text"]))] if "text" in e else []
+                entries.append(obj(fields))
+            pairs.append((part, arr(entries)))
     else:
         entries = []
         for e in content["entries"]:
@@ -1351,15 +1729,7 @@ def sealed_json(content):
             if "service" in e:
                 fields.append(("service", jstr(e["service"])))
             fields.append(("description", jstr(e["description"])))
-            fields.append(
-                (
-                    "scopes",
-                    arr(
-                        obj([("scope", jstr(k))] + ([] if i is None else [("id", jstr(i))]))
-                        for k, i in e["scopes"]
-                    ),
-                )
-            )
+            fields.append(("scopes", scopes_json(e["scopes"])))
             entries.append(obj(fields))
         defaults = []
         for d in content["defaults"]:
@@ -1379,6 +1749,12 @@ def sealed_json(content):
 
 def content_vector(content):
     """A content as the vectors show it: a scope as `{"scope", "id"?}`."""
+    if content["kind"] == "tools":
+        return {
+            "kind": "tools",
+            **{part: [dict(e, scopes=[scope_json(sc) for sc in e["scopes"]]) for e in content[part]]
+               for part in ("tools", "rules")},
+        }
     if content["kind"] != "names":
         return content
     return {
@@ -1515,7 +1891,7 @@ def commit_model(members, account, signer, index, directory, states, changes, no
     "name_c1"}]}]. `changes`: ("put", scope, ref, content), ("delete", scope,
     ref), ("add_scope", scope, key, kid), ("delete_scope", scope),
     ("new_key", scope, key, kid), ("new_index_key", key, kid), ("names",
-    list), ("remove_sessions", scope, ref, ids). `nonces`: two per sealed
+    list), ("tools", row), ("remove_sessions", scope, ref, ids). `nonces`: two per sealed
     row, the value's then the display name's, rows by scope_hmac then
     name_hmac (under a new index key, the new ones)."""
     index_key, index_kid = index
@@ -1641,25 +2017,50 @@ def commit_model(members, account, signer, index, directory, states, changes, no
                 refuse(once)
             w["key"] = (ch[2], ch[3])
 
+    def not_a_list(ref):
+        if reference(ref) == "names":
+            refuse("the list of names is changed as the list")
+        if reference(ref) == "tools":
+            refuse("the agent tools are changed as a whole")
+
+    def committed_global(ref, what):
+        """The content of the global scope's committed row of `ref`, a list
+        (`what` in words); None where there is none."""
+        g = hmac_of(("global", None))
+        if d is None or g not in d["entries"]:
+            return None
+        w = work.get(g)
+        if w is None or w["state"] is None:
+            refuse("the commit lacks the state of the global scope, which holds the list of names")
+        nh = name_of(("global", None), ref)
+        if nh not in w["manifest"]["entries"]:
+            return None
+        opened = open_row(w, g, nh)
+        if opened is None:
+            refuse(f"the commit lacks the stored row of {what}")
+        return opened[1]
+
     # The rows put and deleted.
     new_list = None
     for ch in changes:
         op = ch[0]
         if op == "put":
             _, scope, ref, content = ch
-            if reference(ref) == "names":
-                refuse("the list of names is changed as the list")
+            not_a_list(ref)
             sealed_check(content, ref, scope[0])
             asked = ("put", content)
         elif op == "delete":
             _, scope, ref = ch
-            if reference(ref) == "names":
-                refuse("the list of names is changed as the list")
+            not_a_list(ref)
             asked = ("delete",)
         elif op == "names":
             new_list = ch[1]
             scope, ref = ("global", None), NAMES_LIST
             asked = ("put", dict(ch[1], kind="names"))
+        elif op == "tools":
+            tools_to_save(ch[1])
+            scope, ref = ("global", None), TOOLS_LIST
+            asked = ("put", dict(ch[1], kind="tools"))
         elif op == "remove_sessions":
             _, scope, ref, ended = ch
             if scope[0] != "host":
@@ -1700,18 +2101,8 @@ def commit_model(members, account, signer, index, directory, states, changes, no
     # The list of names describes the rows.
     ticked = False
     if any(ch[0] in ("put", "delete", "delete_scope", "names") for ch in changes):
-        old = {"entries": [], "defaults": []}
-        g = hmac_of(("global", None))
-        if d is not None and g in d["entries"]:
-            w = work.get(g)
-            if w is None or w["state"] is None:
-                refuse("the commit lacks the state of the global scope, which holds the list of names")
-            nh = name_of(("global", None), NAMES_LIST)
-            if nh in w["manifest"]["entries"]:
-                opened = open_row(w, g, nh)
-                if opened is None:
-                    refuse("the commit lacks the stored row of the list of names")
-                old = {"entries": opened[1]["entries"], "defaults": opened[1]["defaults"]}
+        old = committed_global(NAMES_LIST, "the list of names") or {"entries": [], "defaults": []}
+        old = {"entries": old["entries"], "defaults": old["defaults"]}
         names = new_list if new_list is not None else old
         put, gone, gone_scopes = {}, set(), set()
         for ch in changes:
@@ -1769,24 +2160,51 @@ def commit_model(members, account, signer, index, directory, states, changes, no
         # "A connection ticked as a whole": the list's change, alone.
         ticked = [ch[0] for ch in changes] == ["names"] and only_ticks(old, names)
 
+    # "A tick of the agent tools or of an MCP server": the agent tools' row,
+    # alone, over the committed one.
+    for ch in changes:
+        if ch[0] == "tools":
+            old = committed_global(TOOLS_LIST, "the agent tools") or {"tools": [], "rules": []}
+            ticked = len(changes) == 1 and tools_only_ticked(old, ch[1])
+
+    def committed(ch):
+        """The committed content of the row a change puts; None when the
+        manifest doesn't list it or the commit wasn't given it."""
+        sh, nh = hmac_of(ch[1]), name_of(ch[1], ch[2])
+        opened = open_row(work[sh], sh, nh) if nh in entries_of(work[sh]) else None
+        return opened and opened[1]
+
+    def only_off(ch):
+        """Whether a change puts an MCP server's committed row with only
+        `off` changed."""
+        if ch[0] != "put" or not is_mcp(ch[2]):
+            return False
+        before = committed(ch)
+
+        def rest(content):
+            public = {k: v for k, v in content["public"].items() if k != "off"}
+            return public, content["secret"], sorted(content.get("sessions", []))
+
+        return before is not None and rest(before) == rest(ch[3])
+
+    # One MCP server's tick: its rows, and nothing beside them.
+    switched = all(only_off(ch) for ch in changes) and len({ascii_lower(ch[2]) for ch in changes}) == 1
+
     # Which confirmation.
     routine = True
     for ch in changes:
-        if ch[0] == "remove_sessions" or (ch[0] == "names" and ticked):
+        if switched or ch[0] == "remove_sessions" or (ch[0] in ("names", "tools") and ticked):
             continue
         if ch[0] == "put" and reference(ch[2]) == "connection":
-            _, scope, ref, content = ch
-            sh, nh = hmac_of(scope), name_of(scope, ref)
-            if nh in entries_of(work[sh]):
-                # Only the secret changes: the committed row, given, has the
-                # same public fields and the same sessions.
-                opened = open_row(work[sh], sh, nh)
-                if (
-                    opened is not None
-                    and opened[1]["public"] == content["public"]
-                    and sorted(opened[1].get("sessions", [])) == sorted(content.get("sessions", []))
-                ):
-                    continue
+            # Only the secret changes: the committed row, given, has the
+            # same public fields and the same sessions.
+            before, content = committed(ch), ch[3]
+            if (
+                before is not None
+                and before["public"] == content["public"]
+                and sorted(before.get("sessions", [])) == sorted(content.get("sessions", []))
+            ):
+                continue
         routine = False
 
     # The statements.
@@ -2283,6 +2701,8 @@ def build():
         "references": build_references(scopes),
         "sealed_values": build_sealed(scopes),
         "names_list": build_names_list(),
+        "agent_tools": build_agent_tools(),
+        "mcp_servers": build_mcp_servers(),
         "commits": commits,
         "holders": build_holders(),
         "names": {
@@ -2379,6 +2799,10 @@ def build_references(scopes):
         "Atem.Names",
         "ATEM.NAMES",
         "atem.names:x",
+        "atem.tools",
+        "Atem.TOOLS",
+        "MCP:GitHub Copilot",
+        "mcp:files-db_2",
     ]
     invalid = [
         "",
@@ -2398,6 +2822,10 @@ def build_references(scopes):
         "Agora:a\u200bb",
         "Agora:Cafe\u0301",
         "Agora:" + "n" * 65,
+        "MCP:api.example",
+        "MCP:-a",
+        "mcp:Caf\u00e9",
+        "MCP:" + "n" * 33,
     ]
     valid_cases = []
     for ref in valid:
@@ -2440,6 +2868,18 @@ APP_ID = "0123456789abcdef0123456789abcdef"
 CERTIFICATE = "fedcba9876543210fedcba9876543210"
 
 
+MCP_URL = {
+    "kind": "connection",
+    "public": {"url": "https://api.example.com/mcp/"},
+    "secret": {"headers": '{"Authorization":"Bearer ghp-test"}', "query": "toolsets=repos&key=k-1"},
+}
+MCP_COMMAND = {
+    "kind": "connection",
+    "public": {"command": "npx", "args": '["-y","@example/db"]', "off": "1"},
+    "secret": {"env": '{"DB_KEY":"k-2"}'},
+}
+
+
 def build_sealed(scopes):
     """credentials.md "The two kinds": what a row's value `c1.` text holds.
     `valid`: a content, where it is, and the JSON the builder writes for
@@ -2471,6 +2911,9 @@ def build_sealed(scopes):
         ("SESSION_KEY", "host", dict(named_value("sk-session"), sessions=[SESSION_B, SESSION_A])),
         ("OpenRouter:one session", "host", dict(open_router, sessions=[SESSION_A])),
         ("atem.names", "global", {"kind": "names", "entries": [], "defaults": []}),
+        ("atem.tools", "global", {"kind": "tools", "tools": [], "rules": []}),
+        ("MCP:GitHub Copilot", "global", MCP_URL),
+        ("mcp:files-db_2", "host", MCP_COMMAND),
     ]
     valid = []
     for ref, scope, content in valid_in:
@@ -2484,6 +2927,7 @@ def build_sealed(scopes):
         '{"sessions":["' + SESSION_A + '"],"secret":{"b":"2","a":"1"},"public":{},"kind":"connection","v":1}',
         '{"v":1,"kind":"value","value":"\\ud83d\\ude00"}',
         '{"defaults":[],"entries":[{"scopes":[{"scope":"global"}],"description":"","ref":"NAME"}],"kind":"names","v":1}',
+        '{"rules":[],"tools":[{"scopes":[{"scope":"global"}],"on":false,"id":"files"}],"kind":"tools","v":1}',
     ]
     reads_as_cases = []
     for text in reads_as:
@@ -2518,6 +2962,8 @@ def build_sealed(scopes):
         '{"v":1,"kind":"connection","public":{},"secret":{},"value":"x"}',
         '{"v":1,"kind":"names","entries":[]}',
         '{"v":1,"kind":"names","entries":[],"defaults":[],"sessions":["' + SESSION_A + '"]}',
+        '{"v":1,"kind":"tools","tools":[]}',
+        '{"v":1,"kind":"tools","tools":[],"rules":[],"sessions":["' + SESSION_A + '"]}',
         '{"v":1,"kind":"value","value":""}',
         '{"v":1,"kind":"value","value":"a\\u0000b"}',
         '{"v":1,"kind":"value","value":7}',
@@ -2577,6 +3023,11 @@ def build_sealed(scopes):
         ("AGORA:dev", "global", sealed_json({"kind": "connection", "public": {"app_id": APP_ID[:31]}, "secret": {}})),
         ("Agora:dev", "global",
          sealed_json({"kind": "connection", "public": {"app_id": APP_ID}, "secret": {"certificate": "none"}})),
+        ("NAME", "global", sealed_json({"kind": "tools", "tools": [], "rules": []})),
+        ("atem.tools", "global", sealed_json({"kind": "names", "entries": [], "defaults": []})),
+        ("atem.tools", "group", sealed_json({"kind": "tools", "tools": [], "rules": []})),
+        ("MCP:work", "global", sealed_json(open_router)),
+        ("mcp:work", "global", sealed_json({"kind": "connection", "public": {}, "secret": {}})),
     ]
     refused_cases = []
     for ref, scope, text in refused_in:
@@ -2588,7 +3039,7 @@ def build_sealed(scopes):
                                   "reason": r.reason})
         else:
             raise AssertionError(f"{ref!r} in {scope} holds {text!r}")
-    assert len({c["reason"] for c in refused_cases}) == 5
+    assert len({c["reason"] for c in refused_cases}) == 8
 
     # The bound is on the JSON as written: 33 bytes around a value.
     fits = sealed_json(named_value("x" * (MAX_SEALED - 33)))
@@ -2610,6 +3061,10 @@ def build_sealed(scopes):
           "entries": [{"ref": "Agora:Astation dev", "description": "Test calls for Astation",
                        "scopes": [("group", GROUP_ID)]}],
           "defaults": [{"service": "Agora", "ref": "Agora:Astation dev"}]}),
+        ("global", "atem.tools", 7, agent_tools(
+            [{"id": "dialf", "on": True, "scopes": [{"scope": "host", "id": HOST_ID}]}],
+            [{"id": "my-merges", "name": "One agent merges", "on": True, "scopes": [{"scope": "group", "id": GROUP_ID}],
+              "text": "Only the agent on Truck merges pull requests."}]) | {"kind": "tools"}),
     ]
     for i, (scope, ref, version, content) in enumerate(rows_in):
         key, kid = SCOPE_KEYS[scope]
@@ -2684,10 +3139,17 @@ def build_names_list():
             {"service": "Fish Audio", "ref": "FISH_AUDIO_API_KEY", "group_id": GROUP_ID},
         ],
     }
+    # One MCP server in two spellings is one name for agents; `-` is no `_`.
+    servers = {
+        "kind": "names",
+        "entries": [{"ref": ref, "description": "", "scopes": [scope]} for ref, scope in (
+            ("MCP:GitHub Copilot", glob), ("mcp:github copilot", group), ("MCP:GitHub-Copilot", glob))],
+        "defaults": [],
+    }
     text = sealed_json(names)
     valid = [
         {"json": sealed_json(c), "content": content_vector(c)}
-        for c in (names, {"kind": "names", "entries": [], "defaults": []})
+        for c in (names, {"kind": "names", "entries": [], "defaults": []}, servers)
     ]
 
     def listed(entries, defaults=None):
@@ -2713,6 +3175,10 @@ def build_names_list():
         listed([{"ref": "NAME", "description": "", "scopes": {"scope": "global"}}]),
         listed([entry("has space")]),
         listed([entry("atem.names")]),
+        listed([entry("atem.tools")]),
+        listed([entry("MCP:a.b")]),
+        listed([unscoped("MCP:files")]),
+        listed([entry("MCP:GitHub Copilot"), entry("mcp:github_copilot", scopes=two[1:])]),
         listed([entry("Agora:")]),
         listed([entry(scopes=[{"scope": "global"}] * 65)]),
         listed([entry(scopes=[{"scope": "global", "id": "x"}])]),
@@ -2757,7 +3223,7 @@ def build_names_list():
             invalid_cases.append({"json": text_, "reason": r.reason})
         else:
             raise AssertionError(f"{text_[:200]!r} is a names list")
-    assert len({c["reason"] for c in invalid_cases}) == 15
+    assert len({c["reason"] for c in invalid_cases}) == 17
 
     # The counts' bounds, each list given by its rule and its JSON's hash
     # rather than in full: `entries` named N0000, N0001, … in the global
@@ -2807,6 +3273,286 @@ def build_names_list():
             "service_alone": alone,
             "has_name": [{"word": w, "named_value": has_name(names, w)} for w in words],
         },
+    }
+
+
+def build_agent_tools():
+    """credentials.md "Agent tools": the built-in entries, what agents see
+    of a row, and the rows a reader or a writer refuses."""
+    everywhere = [{"scope": "global"}]
+
+    def entry(ident, on=True, scopes=everywhere, **words):
+        return {"id": ident, "on": on, "scopes": scopes, **words}
+
+    def tool(ident="my-gh", **more):
+        return entry(ident, **{"name": "GitHub command line", "command": "gh", "text": "Use gh.", **more})
+
+    def rule(ident="my-merges", **more):
+        return entry(ident, **{"name": "One agent merges", "text": "One agent merges.", **more})
+
+    def without(e, *members):
+        return {k: v for k, v in e.items() if k not in members}
+
+    def row_json(tools, rules):
+        return json.dumps({"v": 1, "kind": "tools", "tools": tools, "rules": rules}, ensure_ascii=False,
+                          separators=(",", ":"))
+
+    host, group = {"scope": "host", "id": HOST_ID}, {"scope": "group", "id": GROUP_ID}
+    # The contract's own example, then rows at the edges of the table.
+    rows = [
+        ([entry("files"), entry("memory"), entry("dialf", scopes=[host]),
+          tool(text="For issues and pull requests on GitHub, use gh. Start with gh --help.")],
+         [entry("review"), rule(scopes=[group], text="Only the agent on Truck merges pull requests.")]),
+        ([], []),
+        # What the row lacks comes first; a changed text is the one agents see.
+        ([tool(), entry("files", text="Zeig jede Datei \u58f0\u7f51 \U0001f600.")], [rule()]),
+        ([entry("memory", on=False), entry("audictl"), entry("files", on=False)], [entry("review", on=False)]),
+        ([tool("my-" + "9" * 29, name="\u58f0\u7f51" * 32, command="A" * 60 + "+._-", text="\u00e9" * 300,
+               scopes=[{"scope": "group", "id": f"{i:08x}-0000-4000-8000-000000000000"} for i in range(64)])],
+         [rule("my-", text="\u58f0" * 1000)]),
+    ]
+    effective = []
+    for tools, rules in rows:
+        row = agent_tools(tools, rules)
+        tools_to_save(row)
+        effective.append({
+            "json": sealed_json(dict(row, kind="tools")),
+            "effective": [dict(e, scopes=[scope_json(sc) for sc in e["scopes"]]) for e in tools_effective(row)],
+            "bytes": tools_bytes(row),
+        })
+    assert effective[1]["bytes"] == sum(len(b[4]) for b in BUILT_IN if b[5] and b[4]) + MEMORY_BYTES
+
+    # Rows the table refuses: a writer's check says which rule and which
+    # entry, a reader refuses the row.
+    refused_in = [
+        ("tools_over_the_count", [tool(f"my-{i}") for i in range(33)], [], "count"),
+        ("rules_over_the_count", [], [rule(f"my-{i}") for i in range(33)], "count"),
+        ("an_empty_id", [entry("files"), tool("")], [], "id"),
+        ("an_id_with_a_capital", [tool("my-GH")], [], "id"),
+        ("an_id_too_long", [tool("my-" + "g" * 30)], [], "id"),
+        ("an_id_nobody_knows", [entry("files"), entry("dialog")], [], "unknown_id"),
+        ("a_built_in_rule_among_the_tools", [entry("review")], [], "unknown_id"),
+        ("a_built_in_tool_among_the_rules", [], [rule(), entry("files")], "unknown_id"),
+        ("an_id_twice", [entry("files"), tool(), entry("files")], [], "id_twice"),
+        ("an_id_among_both", [tool("my-x")], [rule(), rule("my-x")], "id_twice"),
+        ("a_built_in_name", [entry("files", name="Files")], [], "member"),
+        ("a_built_in_command", [entry("dialf", command="dialf")], [], "member"),
+        ("a_text_for_memory", [entry("memory", text="Remember.")], [], "member"),
+        ("a_command_on_a_rule", [], [rule(command="gh")], "member"),
+        ("no_name", [without(tool(), "name")], [], "name"),
+        ("a_name_outside_its_rule", [tool(name=" gh")], [], "name"),
+        ("no_command", [without(tool(), "command")], [], "command"),
+        ("a_command_with_a_path", [tool(command="/usr/bin/gh")], [], "command"),
+        ("a_command_with_an_argument", [tool(command="gh pr")], [], "command"),
+        ("a_command_too_long", [tool(command="g" * 65)], [], "command"),
+        ("no_text", [], [without(rule(), "text")], "text"),
+        ("an_empty_text", [entry("files", text="")], [], "text"),
+        ("a_tools_text_too_long", [tool(text="t" * 301)], [], "text"),
+        ("a_rules_text_too_long", [], [rule(text="r" * 1001)], "text"),
+        ("a_text_on_two_lines", [tool(text="Use gh.\nAlways.")], [], "text"),
+        ("a_text_with_a_line_separator", [tool(text="Use gh.\u2028Always.")], [], "text"),
+        ("a_text_with_a_control_character", [tool(text="Use\u0007 gh.")], [], "text"),
+        ("a_text_with_a_format_character", [tool(text="Use \u202egh.")], [], "text"),
+        ("a_text_that_is_not_nfc", [tool(text="Cafe\u0301")], [], "text"),
+        ("a_text_with_the_blocks_mark", [tool(text="<!-- atem:memory:end -->")], [], "text"),
+        ("no_scope", [tool(scopes=[])], [], "scopes"),
+        ("a_scope_twice", [tool(scopes=[group, group])], [], "scopes"),
+        ("scopes_over_the_count",
+         [tool(scopes=[{"scope": "host", "id": f"h{i}"} for i in range(65)])], [], "scopes"),
+    ]
+    refused = []
+    for name, tools, rules, code in refused_in:
+        try:
+            agent_tools(tools, rules)
+        except ToolsRefused as x:
+            assert x.code == code, (name, x.code)
+            refused.append({"name": name, "json": row_json(tools, rules), "code": x.code, "kind": x.kind,
+                            "index": x.index, "reason": x.reason})
+        else:
+            raise AssertionError(f"{name}: not refused")
+    assert {c["code"] for c in refused} == set(TOOLS_REASONS) - {"total", "size"}
+    # The limit of the texts that are on, a writer's rule: a row over it reads.
+    fills = [rule(f"my-{i}", text="r" * 1000) for i in range(7)]
+    left = MAX_TEXTS - tools_bytes(agent_tools([], fills))
+    limit = {"bytes": MAX_TEXTS, "memory": MEMORY_BYTES, "rows": []}
+    for more in (0, 1):
+        row = agent_tools([], fills + [rule("my-last", text="r" * (left + more))])
+        case = {"json": sealed_json(dict(row, kind="tools")), "bytes": tools_bytes(row)}
+        try:
+            tools_to_save(row)
+        except ToolsRefused as x:
+            case.update(code=x.code, reason=x.reason)
+        limit["rows"].append(case)
+    assert [c.get("code") for c in limit["rows"]] == [None, "total"]
+
+    # What only a reader can be given.
+    invalid = []
+    for text in [
+        row_json({}, []),
+        row_json([], None),
+        row_json(["files"], []),
+        row_json([without(entry("files"), "on")], []),
+        row_json([entry("files", on=1)], []),
+        row_json([entry("files", on="true")], []),
+        row_json([entry("files", on=None)], []),
+        row_json([entry("files", note="x")], []),
+        row_json([entry("files", text=None)], []),
+        row_json([entry(7)], []),
+        row_json([entry("files", scopes={"scope": "global"})], []),
+        row_json([entry("files", scopes=["global"])], []),
+        row_json([entry("files", scopes=[{"scope": "global", "id": "x"}])], []),
+        row_json([entry("files", scopes=[{"scope": "group", "id": REPO_KEY}])], []),
+    ]:
+        try:
+            sealed_value(text)
+        except Refused as x:
+            invalid.append({"json": text, "reason": x.reason})
+        else:
+            raise AssertionError(f"{text!r} is a row of agent tools")
+    assert len({c["reason"] for c in invalid}) == 3
+    return {
+        "built_in": [dict(zip(("id", "kind", "name", "command", "text", "on"), b)) for b in BUILT_IN],
+        "rows": effective,
+        "refused": refused,
+        "limit": limit,
+        "invalid": invalid,
+    }
+
+
+def build_mcp_servers():
+    """credentials.md "MCP servers": the name agents see, a server's members,
+    and a server's settings as its own instructions print them."""
+    names = ["GitHub Copilot", "a", "Files-DB_2", "n" * 32]
+    obj = json.dumps
+    header = '{"Authorization":"Bearer t"}'
+    long_url = "https://example.com/" + "p" * 2028
+    valid = [
+        ({"url": "https://example.com/mcp"}, {}),
+        ({"url": "https://example.com/mcp", "off": "1"}, {"headers": header, "query": "a=b&c=d?e"}),
+        ({"url": "http://localhost:3845/mcp"}, {}),
+        ({"url": "http://127.0.0.1/"}, {}),
+        ({"url": long_url}, {}),
+        ({"url": "https://example.com"}, {"headers": obj({f"X-{i}": "\t v" for i in range(16)})}),
+        ({"url": "https://example.com"}, {"headers": ' { "X-Empty" : "" } '}),
+        ({"command": "npx", "args": '["-y","@example/db","","\u58f0"]'}, {"env": '{"_K9":"","k":"\u58f0\u7f51\\n"}'}),
+        ({"command": "/opt/My Tools/server"}, {}),
+    ]
+    for public, secret in valid:
+        mcp_check("work", public, secret)
+    url, command = {"url": "https://example.com/mcp"}, {"command": "npx"}
+    refused_in = [
+        ("a.b", url, {}, "name", None),
+        (" a", url, {}, "name", None),
+        ("", url, {}, "name", None),
+        ("n" * 33, url, {}, "name", None),
+        ("work", {**url, "region": "eu"}, {}, "member", "region"),
+        ("work", {**url, "headers": header}, {}, "member", "headers"),
+        ("work", url, {"api_key": "k"}, "member", "api_key"),
+        ("work", {**url, "args": '["x"]'}, {}, "member", "args"),
+        ("work", url, {"env": '{"K":"v"}'}, "member", "env"),
+        ("work", command, {"headers": header}, "member", "headers"),
+        ("work", command, {"query": "a=b"}, "member", "query"),
+        ("work", {"url": ""}, {}, "length", "url"),
+        ("work", {"command": "c" * 4097}, {}, "length", "command"),
+        ("work", url, {"query": ""}, "length", "query"),
+        ("work", {}, {}, "address", None),
+        ("work", {**url, **command}, {}, "address", None),
+        ("work", {**url, "off": "0"}, {}, "off", None),
+        ("work", {"url": "example.com/mcp"}, {}, "url", None),
+        ("work", {"url": "https://example.com/mcp?key=k"}, {}, "url", None),
+        ("work", {"url": "https://127.0.0.1/mcp"}, {}, "url", None),
+        ("work", {"url": "http://example.com/mcp"}, {}, "url", None),
+        ("work", {"url": "http://127.0.0.2/mcp"}, {}, "url", None),
+        ("work", {"url": "http://localhost/mcp"}, {"headers": header}, "url", None),
+        ("work", {"url": "http://localhost/mcp"}, {"query": "a=b"}, "url", None),
+        ("work", {"url": long_url + "p"}, {}, "url", None),
+        ("work", {"command": "./server"}, {}, "command", None),
+        ("work", {"command": "bin/server"}, {}, "command", None),
+        ("work", {"command": "npx\n"}, {}, "command", None),
+        ("work", {**command, "args": "-y"}, {}, "args", None),
+        ("work", {**command, "args": "[]"}, {}, "args", None),
+        ("work", {**command, "args": "[1]"}, {}, "args", None),
+        ("work", {**command, "args": '{"0":"-y"}'}, {}, "args", None),
+        ("work", {**command, "args": '["a\\u0000"]'}, {}, "args", None),
+        ("work", url, {"headers": "Authorization: Bearer t"}, "headers", None),
+        ("work", url, {"headers": "{}"}, "headers", None),
+        ("work", url, {"headers": '["a"]'}, "headers", None),
+        ("work", url, {"headers": '{"X":1}'}, "headers", None),
+        ("work", url, {"headers": '{"X Y":"v"}'}, "headers", None),
+        ("work", url, {"headers": '{"":"v"}'}, "headers", None),
+        ("work", url, {"headers": '{"X":"a\\r\\nY: b"}'}, "headers", None),
+        ("work", url, {"headers": '{"X":"\u00e9"}'}, "headers", None),
+        ("work", url, {"headers": '{"X-Key":"a","x-key":"b"}'}, "headers", None),
+        ("work", url, {"headers": obj({f"X-{i}": "v" for i in range(17)})}, "headers", None),
+        ("work", url, {"query": "?a=b"}, "query", None),
+        ("work", url, {"query": "a=b#c"}, "query", None),
+        ("work", url, {"query": "a=b c"}, "query", None),
+        ("work", command, {"env": "K=v"}, "env", None),
+        ("work", command, {"env": "{}"}, "env", None),
+        ("work", command, {"env": '{"9K":"v"}'}, "env", None),
+        ("work", command, {"env": '{"A-B":"v"}'}, "env", None),
+        ("work", command, {"env": '{"K":true}'}, "env", None),
+        ("work", command, {"env": '{"K":"a\\u0000"}'}, "env", None),
+        ("work", command, {"env": obj({f"K{i}": "v" for i in range(17)})}, "env", None),
+    ]
+    refused = []
+    for name, public, secret, code, member in refused_in:
+        try:
+            mcp_check(name, public, secret)
+        except McpRefused as x:
+            assert (x.code, x.member) == (code, member), (name, public, secret, x.code, x.member)
+            refused.append({"name": name, "public": public, "secret": secret, "code": code, "member": member,
+                            "reason": x.reason})
+        else:
+            raise AssertionError(f"{name} {public} {secret}: not refused")
+
+    pasted = []
+    for text in [
+        '{"mcpServers":{"github":{"type":"http","url":"https://api.example.com/mcp/?toolsets=repos&k=1?2",'
+        '"headers":{"Authorization":"Bearer t","X-A":"\\u0062"}}}}',
+        '{\n  "inputs": [{"id":"key"}],\n  "servers": {\n    "db": {"type":"stdio","command":"npx",'
+        '"args":["-y","@example/db","a\\"b"],"env":{"DB_KEY":"\\u58f0","B":""}}\n  }\n}\n',
+        '{"b":{"url":"http://localhost:3845/mcp?","headers":{}},"a":{"command":"/opt/server","args":[],"env":{}}}',
+        '{"one":{"type":"streamable-http","url":"https://a.example"},"two":{"type":"streamableHttp",'
+        '"url":"https://b.example"}}',
+        # One that can't be taken over leaves the others as they are.
+        '{"mcpServers":{"ok":{"command":"uvx"},"old":{"type":"sse","url":"https://example.com/sse"},'
+        '"where":{"command":"uvx","cwd":"/srv"},"kind":{"type":"ws","url":"https://example.com"},'
+        '"mixed":{"type":"stdio","url":"https://example.com"},"other":{"type":"http","command":"uvx"},'
+        '"none":{},"both":{"url":"https://example.com","command":"uvx"},"typed":{"type":7,"command":"uvx"},'
+        '"address":{"url":7},"line":{"command":["uvx"]},"list":{"command":"uvx","args":"-y"},'
+        '"number":{"command":"uvx","env":{"PORT":3000}},"plain":{"url":"http://example.com"},'
+        '"head":{"url":"https://example.com","headers":["a"]},"part":{"url":"https://example.com?a#b"},'
+        '"crossed":{"command":"uvx","headers":{"X":"v"}},"Not a.name":{"command":"uvx"}}}',
+        "",
+        "not JSON",
+        '{"a":{"command":"uvx"}} // the server',
+        '{"a":{"command":"uvx","command":"npx"}}',
+        "[]",
+        "{}",
+        '{"mcpServers":{}}',
+        '{"mcpServers":[]}',
+        '{"mcpServers":{"a":"uvx"}}',
+        '{"command":"uvx"}',
+    ]:
+        case = {"text": text}
+        try:
+            case["servers"] = [
+                {"name": name, "code": got.code, "member": got.member} if isinstance(got, McpRefused)
+                else {"name": name, "public": got[0], "secret": got[1]}
+                for name, got in mcp_pasted(text)
+            ]
+        except McpRefused as x:
+            case["code"] = x.code
+        pasted.append(case)
+    codes = {c["code"] for c in refused} | {c["code"] for c in pasted if "code" in c} | {
+        x["code"] for c in pasted for x in c.get("servers", []) if "code" in x}
+    assert codes == set(MCP_REASONS) - {"size"}
+    return {
+        "agent_names": [{"name": n, "agent_name": mcp_agent_name(n)} for n in names],
+        "valid": [{"public": public, "secret": secret} for public, secret in valid],
+        "refused": refused,
+        "pasted": pasted,
     }
 
 
@@ -2894,8 +3640,8 @@ def build_commits(members):
 
     def change_vector(ch):
         op = ch[0]
-        if op == "names":
-            return {"change": op, "content": content_vector(dict(ch[1], kind="names"))}
+        if op in ("names", "tools"):
+            return {"change": op, "content": content_vector(dict(ch[1], kind=op))}
         if op == "new_index_key":
             return {"change": op, "key": ch[1].hex(), "kid": ch[2]}
         out = {"change": op, "scope": scope_json(ch[1])}
@@ -2939,22 +3685,21 @@ def build_commits(members):
         out = commit_model(members, ACCOUNT, SIGNER, index, world["directory"], states, changes, nonces)
         return apply(world, changes, out)
 
-    def another_writer(world, names, tag):
-        """The world after a writer that isn't the core's builder put the
-        list `names`, each statement signed on its own: the list's row, the
+    def another_writer(world, ref, text, tag):
+        """The world after a writer that isn't the core's builder put `text`
+        as global's row `ref`, each statement signed on its own: the row, the
         global scope's manifest and the directory, by the counter rules, with
-        none of the builder's rules about what the list may name."""
+        none of the builder's rules about what the row may hold."""
         s = world["scopes"][G]
         key, kid = s["key"], s["kid"]
         m = parse_manifest(s["manifest"]["statement"])
         d = parse_directory(world["directory"]["statement"])
         sh = scope_hmac(INDEX_KEY, *G)
-        nh = name_hmac(INDEX_KEY, sh, NAMES_LIST)
-        version = m["entries"][nh][0] + 1
-        text = sealed_json(dict(names, kind="names"))
+        nh = name_hmac(INDEX_KEY, sh, ref)
+        version = m["entries"].get(nh, (0,))[0] + 1
         v_c1 = c1(kid, key, bytes([tag]) * 23 + b"\x00", text.encode("utf-8"),
                   value_aad(ACCOUNT, sh, kid, nh, version))
-        n_c1 = c1(kid, key, bytes([tag]) * 23 + b"\x01", NAMES_LIST.encode("utf-8"),
+        n_c1 = c1(kid, key, bytes([tag]) * 23 + b"\x01", ref.encode("utf-8"),
                   name_aad(ACCOUNT, sh, kid, nh, version))
         entries = dict(m["entries"])
         entries[nh] = (version, ct_hash(v_c1))
@@ -2967,7 +3712,7 @@ def build_commits(members):
         return apply(world, [], {
             "index": index, "directory": directory, "deleted_scopes": [], "deleted_rows": [],
             "manifests": [{"scope": G, "scope_hmac": sh, "kid": kid, "key": key, "statement": manifest}],
-            "rows": [{"scope": G, "name_hmac": nh, "ref": NAMES_LIST, "value_c1": v_c1, "name_c1": n_c1,
+            "rows": [{"scope": G, "name_hmac": nh, "ref": ref, "value_c1": v_c1, "name_c1": n_c1,
                       "statement": row_statement(ACCOUNT, SIGNER, sh, kid, nh, version, ct_hash(v_c1),
                                                  ct_hash(n_c1))}],
         })
@@ -3197,8 +3942,8 @@ def build_commits(members):
     # A state the builder never leaves: the list names the connection in the
     # host's scope while that scope's row carries sessions.
     widened = another_writer(
-        worlds["a_new_key_with_its_sessions_row"],
-        listed([dict(conn_entry, scopes=[P, H]), fish_entry], [agora_default]),
+        worlds["a_new_key_with_its_sessions_row"], NAMES_LIST,
+        sealed_json(dict(listed([dict(conn_entry, scopes=[P, H]), fish_entry], [agora_default]), kind="names")),
         0x7F,
     )
     commit(
@@ -3283,6 +4028,147 @@ def build_commits(members):
     # the account after it.
     rotations = [{"name": name, "before": before, "after": worlds[name], "scope": G, "ref": fish, "value": "fa-key-1"}
                  for name, before in (("a_new_index_key", three), ("a_host_was_removed", four))]
+
+    # The agent tools and an MCP server, on the history's state again.
+    everywhere, on_host = [scope_json(G)], [scope_json(H)]
+    tools_row = [(G, [TOOLS_LIST])]
+
+    def entry(ident, on=True, scopes=everywhere, **words):
+        return {"id": ident, "on": on, "scopes": scopes, **words}
+
+    gh = entry("my-gh", name="GitHub command line", command="gh", text="For issues and pull requests, use gh.")
+    merges = entry("my-merges", name="One agent merges", text="Only one agent merges pull requests.")
+    own_files = "Show each file with atem serv files."
+    commit(
+        "built_in_tools_ticked",
+        "Not on the history's state: on the state after `without_the_committed_row`, which holds no agent "
+        "tools. Routine: their first row, with built-in entries only, none with words of its own: the phone "
+        "control ticked for one host, the review rule not ticked. The commit needs only the global scope's "
+        "state.",
+        worlds["without_the_committed_row"], [(G, [])],
+        [("tools", agent_tools([entry("dialf", scopes=on_host)], [entry("review", on=False)]))],
+        "routine", 1,
+    )
+    commit(
+        "an_agent_tool_and_a_rule_added",
+        "Asks the owner: a tool and a rule of their own, words that every agent follows from then on.",
+        worlds["built_in_tools_ticked"], tools_row,
+        [("tools", agent_tools([entry("dialf", scopes=on_host), gh], [entry("review", on=False), merges]))],
+        "fresh", 1,
+    )
+    commit(
+        "agent_tools_ticked_moved_and_removed",
+        "Routine: the tool comes first and is for one host, the rule isn't ticked, one built-in entry is "
+        "added and another removed. No word changes.",
+        worlds["an_agent_tool_and_a_rule_added"], tools_row,
+        [("tools", agent_tools([dict(gh, scopes=on_host), entry("files", on=False), entry("dialf")],
+                               [dict(merges, on=False)]))],
+        "routine", 1,
+    )
+    commit(
+        "a_built_in_tools_text_changed",
+        "Looks like a tick, and asks the owner: the built-in entry gets words of the owner's.",
+        worlds["agent_tools_ticked_moved_and_removed"], tools_row,
+        [("tools", agent_tools([dict(gh, scopes=on_host), entry("files", text=own_files), entry("dialf")],
+                               [dict(merges, on=False)]))],
+        "fresh", 1,
+    )
+    commit(
+        "an_agent_tools_command_changed",
+        "Looks like a tick, and asks the owner: the tool is another program. The built-in entry keeps the "
+        "words it has.",
+        worlds["a_built_in_tools_text_changed"], tools_row,
+        [("tools", agent_tools([dict(gh, command="gh2"), entry("files", text=own_files), entry("dialf")],
+                               [dict(merges, on=False)]))],
+        "fresh", 1,
+    )
+    commit(
+        "a_built_in_tools_text_put_back",
+        "Routine: the built-in entry's own words go, so agents read the original ones again, and the "
+        "owner's tool is removed.",
+        worlds["an_agent_tools_command_changed"], tools_row,
+        [("tools", agent_tools([entry("files"), entry("dialf")], [dict(merges, on=False)]))],
+        "routine", 1,
+    )
+    commit(
+        "agent_tools_and_a_connection_ticked",
+        "Asks the owner: a tick of the agent tools and a connection ticked as a whole, each routine alone. A "
+        "commit with no confirmation writes only the agent tools.",
+        worlds["a_built_in_tools_text_put_back"], [(G, [NAMES_LIST, TOOLS_LIST])],
+        [("tools", agent_tools([entry("files"), entry("dialf", on=False)], [])),
+         ("names", listed([dict(router_entry, description="Model calls", scopes=[G]), studio_entry, playground_entry,
+                           {"ref": "Agora:Live", "description": "", "scopes": []}]))],
+        "fresh", 2,
+    )
+    copilot, files_db = "MCP:GitHub Copilot", "MCP:files-db"
+    base = [dict(router_entry, description="Model calls", scopes=[G]), studio_entry]
+
+    def server(off=False, url="https://api.example.com/mcp/", key="t-1"):
+        return {"kind": "connection", "public": {"url": url, **({"off": "1"} if off else {})},
+                "secret": {"headers": '{"Authorization":"Bearer ' + key + '"}'}}
+
+    def program(off=False):
+        return {"kind": "connection", "public": {"command": "files-db", **({"off": "1"} if off else {})}, "secret": {}}
+
+    commit(
+        "two_mcp_servers_added",
+        "Two MCP servers, one in global and a host's scope, one in global.",
+        worlds["agent_tools_and_a_connection_ticked"], [(G, [NAMES_LIST]), (H, [])],
+        [("names", listed(base + [{"ref": copilot, "description": "Issues", "scopes": [G, H]},
+                                  {"ref": files_db, "description": "", "scopes": [G]}])),
+         ("put", G, copilot, server()), ("put", H, copilot, server()), ("put", G, files_db, program())],
+        "fresh", 4,
+    )
+    both = [(G, [NAMES_LIST, copilot]), (H, [copilot])]
+    commit(
+        "an_mcp_server_off",
+        "Routine: the owner takes the tick from an MCP server, so `off` comes into its rows, one in each scope "
+        "its entry names, and nothing else changes. Both committed rows are given.",
+        worlds["two_mcp_servers_added"], both,
+        [("put", G, copilot, server(off=True)), ("put", H, copilot, server(off=True))],
+        "routine", 2,
+    )
+    commit(
+        "an_mcp_server_on_at_another_address",
+        "Looks like a tick, and asks the owner: `off` goes and the address is another, so the key would be "
+        "sent somewhere else.",
+        worlds["an_mcp_server_off"], both,
+        [("put", G, copilot, server(url="https://mcp.example/")),
+         ("put", H, copilot, server(url="https://mcp.example/"))],
+        "fresh", 2,
+    )
+    commit(
+        "an_mcp_server_off_with_another_key",
+        "Looks like a tick, and asks the owner: with `off` the secret changes too. Only `off`, or only the "
+        "secret.",
+        worlds["an_mcp_server_on_at_another_address"], both,
+        [("put", G, copilot, server(off=True, url="https://mcp.example/", key="t-2")),
+         ("put", H, copilot, server(off=True, url="https://mcp.example/", key="t-2"))],
+        "fresh", 2,
+    )
+    commit(
+        "an_mcp_server_on_without_a_committed_row",
+        "Looks routine, and asks the owner: only `off` goes, but the commit wasn't given the host scope's "
+        "committed row, so the builder can't see that nothing else changes.",
+        worlds["an_mcp_server_off_with_another_key"], [(G, [NAMES_LIST, copilot]), (H, [])],
+        [("put", G, copilot, server(url="https://mcp.example/", key="t-2")),
+         ("put", H, copilot, server(url="https://mcp.example/", key="t-2"))],
+        "fresh", 2,
+    )
+    commit(
+        "two_mcp_servers_off",
+        "Asks the owner: two servers lose their tick in one commit. Each is routine in a commit of its own.",
+        worlds["an_mcp_server_on_without_a_committed_row"],
+        [(G, [NAMES_LIST, copilot, files_db]), (H, [copilot])],
+        [("put", G, copilot, server(off=True, url="https://mcp.example/", key="t-2")),
+         ("put", H, copilot, server(off=True, url="https://mcp.example/", key="t-2")),
+         ("put", G, files_db, program(off=True))],
+        "fresh", 3,
+    )
+    assert [c["name"] for c in cases[21:] if c["expect"]["confirmation"] == "routine"] == [
+        "built_in_tools_ticked", "agent_tools_ticked_moved_and_removed", "a_built_in_tools_text_put_back",
+        "an_mcp_server_off",
+    ]
 
     # ------------------------------------------------------- the refusals
     refused = []
@@ -3609,6 +4495,47 @@ def build_commits(members):
         f"{name_hmac(INDEX_KEY, scope_hmac(INDEX_KEY, *P), conn).hex()} of the scope {scope_hmac(INDEX_KEY, *P).hex()}",
     )
 
+    ticked, added = worlds["built_in_tools_ticked"], worlds["an_agent_tool_and_a_rule_added"]
+    tick = ("tools", agent_tools([entry("dialf")], []))
+    refuse(
+        "the_agent_tools_put_as_a_row",
+        "The agent tools put as a row: they are their own change.",
+        ticked, [(G, [NAMES_LIST, TOOLS_LIST])], [("put", G, TOOLS_LIST, dict(tick[1], kind="tools"))],
+        "malformed", "the agent tools are changed as a whole",
+    )
+    refuse(
+        "the_agent_tools_deleted_as_a_row", "The agent tools deleted as a row, in another ASCII case.",
+        ticked, [(G, [NAMES_LIST, TOOLS_LIST])], [("delete", G, "Atem.Tools")],
+        "malformed", "the agent tools are changed as a whole",
+    )
+    refuse(
+        "the_agent_tools_without_the_global_scope", "The agent tools changed, the global scope's state not given.",
+        ticked, [], [tick],
+        "malformed", "the commit lacks the state of a scope it changes",
+    )
+    refuse(
+        "the_agent_tools_without_their_committed_row",
+        "The agent tools changed, their committed row not given: the builder can't see what it writes over.",
+        added, [(G, [])], [tick],
+        "malformed", "the commit lacks the stored row of the agent tools",
+    )
+    refuse(
+        "agent_tools_over_a_row_that_does_not_read",
+        "The committed agent tools have an entry this core doesn't know: nothing is written over them.",
+        another_writer(
+            ticked, TOOLS_LIST,
+            '{"v":1,"kind":"tools","tools":[{"id":"later","on":true,"scopes":[{"scope":"global"}]}],"rules":[]}',
+            0x7E),
+        tools_row, [tick],
+        "mismatch", TOOLS_REASONS["unknown_id"],
+    )
+    refuse(
+        "agent_tools_over_the_limit", "Agent tools whose texts that are on are over 8,192 bytes together.",
+        ticked, tools_row,
+        [("tools", agent_tools([], [entry(f"my-{i}", name="Rule", text="r" * 1000) for i in range(9)]))],
+        "malformed", TOOLS_REASONS["total"],
+    )
+
     # ------------------------------------------------------------ the size
     # The account's first commit: a host's scope with rows of the largest
     # value, the last one's length bringing the commit to the bound.
@@ -3723,14 +4650,14 @@ def build_commits(members):
     return rotations, {
         "about": (
             "A manager's commits, built by the core's commit builder: `cases` is one history from an account "
-            "with no directory, each case on the state the one before left, but the last three, whose `about` "
-            "says which state each is on. A case gives the builder the "
+            "with no directory, each case on the state the one before left, but those whose `about` begins with "
+            "the state they are on. A case gives the builder the "
             "current `directory`, the `scopes` it touches (each with its key, its manifest as that directory "
             "pins it and the stored rows the commit needs: every row of a scope that gets a new key, "
             "every scope with every row for a new index key, the row "
             "of the list of names for a commit that puts or deletes a row, deletes a scope or changes the "
-            "list, a row whose sessions it changes, a connection's committed row for its new version to be "
-            "routine) and the `changes`; `nonces` are taken two per sealed row, "
+            "list, the row of the agent tools for a commit that changes them, a row whose sessions it "
+            "changes, a connection's committed row for its new version to be routine) and the `changes`; `nonces` are taken two per sealed row, "
             "the value's then the display name's, rows by scope_hmac then name_hmac (those the commit "
             "writes). `expect` is the whole "
             "commit: the confirmation to ask (routine: none), the rows, each touched manifest once and the "

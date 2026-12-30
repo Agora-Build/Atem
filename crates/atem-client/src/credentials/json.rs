@@ -27,14 +27,21 @@ pub(super) enum Json {
     String(Zeroizing<String>),
     /// A number: whether it is the integer literal `1`.
     Number(bool),
-    /// `true`, `false` or `null`.
-    Other,
+    Bool(bool),
+    Null,
 }
 
 impl Json {
     pub(super) fn as_str(&self) -> Option<&str> {
         match self {
             Json::String(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    pub(super) fn as_bool(&self) -> Option<bool> {
+        match self {
+            Json::Bool(b) => Some(*b),
             _ => None,
         }
     }
@@ -268,10 +275,14 @@ impl Parser<'_> {
     }
 
     fn literal(&mut self) -> Option<Json> {
-        for word in ["true", "false", "null"] {
+        for (word, value) in [
+            ("true", Json::Bool(true)),
+            ("false", Json::Bool(false)),
+            ("null", Json::Null),
+        ] {
             if self.s[self.pos..].starts_with(word.as_bytes()) {
                 self.pos += word.len();
-                return Some(Json::Other);
+                return Some(value);
             }
         }
         None

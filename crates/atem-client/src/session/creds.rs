@@ -38,11 +38,12 @@ use super::unlock::UnlockPending;
 use crate::account_key::SignedStatement;
 use crate::canonical::{MAX_SAFE_INTEGER, jcs};
 use crate::credentials::names::service_ok;
-use crate::credentials::{CredRequest, RefKind, Reference};
+use crate::credentials::{CredRequest, Reference, tools};
 use crate::membership::entry::id_ok;
 use crate::membership::groups::group_id_ok;
 use crate::session::r9::{SessionError, code};
 use crate::session::wire::{is_session_id, is_uuid_v4};
+use std::collections::BTreeSet;
 
 /// The feature a host lists in its welcome when it serves these ops.
 pub const CREDS_FEATURE: &str = "host.creds";
@@ -561,7 +562,7 @@ impl HostDefault {
     /// names; which service a named value is of, only the list says.
     fn ok(&self) -> bool {
         let of_service = |r: Reference| {
-            r.kind() != RefKind::Names
+            r.kind().is_credential()
                 && r.service()
                     .is_none_or(|own| own.eq_ignore_ascii_case(&self.service))
         };
@@ -610,10 +611,10 @@ impl HostDefault {
 /// r9 welcome to a native member ([`super::r9::Welcome::cred`]) and, when it
 /// changes, in `cred_changed` ([`CredChanged`]).
 ///
-/// `{"state","since","cause","by"?,"sessions"?,"lock","defaults"}`, strict:
-/// `cause` `grant` exactly for the two open states, `by` only with `manager`
-/// or `grant`, `sessions` exactly with `session`; the whole at most
-/// [`MAX_STATE_BYTES`].
+/// `{"state","since","cause","by"?,"sessions"?,"lock","defaults","tools"?}`,
+/// strict: `cause` `grant` exactly for the two open states, `by` only with
+/// `manager` or `grant`, `sessions` exactly with `session`; the whole at
+/// most [`MAX_STATE_BYTES`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CredState {
     pub state: LockState,
@@ -630,6 +631,44 @@ pub struct CredState {
     /// case, then by the group or session id, the host's own first; one
     /// for each.
     pub defaults: Vec<HostDefault>,
+    /// The host's agent tools. None only from a host that doesn't send them
+    /// yet.
+    pub tools: Option<HostTools>,
+}
+
+/// `cred.tools` `{"version","missing"}`: what a host has of the agent tools
+/// ([`crate::credentials::tools`]).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HostTools {
+    /// The version of the `atem.tools` row the host uses, or 0; a JSON
+    /// integer, so at most 2^53−1. While it is lower than the committed
+    /// row's, the host hasn't looked yet.
+    pub version: u64,
+    /// The ids of the tools whose command isn't on the host, in the order
+    /// agents see them, ticked or not; each once.
+    pub missing: Vec<String>,
+}
+
+impl HostTools {
+    fn ok(&self) -> bool {
+        let ids: BTreeSet<&String> = self.missing.iter().collect();
+        self.version <= MAX_SAFE_INTEGER
+            && ids.len() == self.missing.len()
+            && ids.into_iter().all(|id| tools::id_ok(id))
+    }
+
+    fn from_json(value: &Value) -> Option<HostTools> {
+        let o = value.as_object().filter(|o| o.len() == 2)?;
+        Some(HostTools {
+            version: o.get("version")?.as_u64()?,
+            missing: o
+                .get("missing")?
+                .as_array()?
+                .iter()
+                .map(|id| id.as_str().map(str::to_owned))
+                .collect::<Option<_>>()?,
+        })
+    }
 }
 
 impl CredState {
@@ -663,6 +702,9 @@ impl CredState {
         if !ordered || !state.defaults.iter().all(HostDefault::ok) {
             return Err("defaults");
         }
+        if !state.tools.as_ref().is_none_or(HostTools::ok) {
+            return Err("tools");
+        }
         match jcs(&state.to_json()) {
             Ok(text) if text.len() <= MAX_STATE_BYTES => Ok(state),
             _ => Err("size"),
@@ -681,6 +723,9 @@ impl CredState {
         if let LockState::Session { sessions } = &self.state {
             state["sessions"] = json!(sessions);
         }
+        if let Some(tools) = &self.tools {
+            state["tools"] = json!({"version": tools.version, "missing": tools.missing});
+        }
         state
     }
 
@@ -689,8 +734,8 @@ impl CredState {
     pub fn from_json(value: &Value) -> Result<CredState, &'static str> {
         const WHAT: &str = "cred";
         let o = value.as_object().ok_or(WHAT)?;
-        const KEYS: [&str; 7] = [
-            "state", "since", "cause", "by", "sessions", "lock", "defaults",
+        const KEYS: [&str; 8] = [
+            "state", "since", "cause", "by", "sessions", "lock", "defaults", "tools",
         ];
         if o.keys().any(|k| !KEYS.contains(&k.as_str())) {
             return Err(WHAT);
@@ -732,6 +777,10 @@ impl CredState {
                 .map(HostDefault::from_json)
                 .collect::<Option<_>>()
                 .ok_or("defaults")?,
+            tools: match o.get("tools") {
+                None => None,
+                Some(tools) => Some(HostTools::from_json(tools).ok_or("tools")?),
+            },
         })
     }
 }

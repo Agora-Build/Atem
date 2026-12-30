@@ -59,8 +59,9 @@
 //!   "Credentials formats (build step 5)"): the scope and name hmacs, the
 //!   `c1.` seal, the four statements (build, parse, verify against the
 //!   log), grants' seals, a manager's floor and the checks across a read,
-//!   the base-URL and key rules, and the immutable `CredStatementRequest`
-//!   with its synchronous signer (purpose `Credentials`, a fresh
+//!   the base-URL and key rules, the agent tools and MCP servers
+//!   (credentials.md), and the immutable `CredStatementRequest` with its
+//!   synchronous signer (purpose `Credentials`, a fresh
 //!   confirmation every time);
 //! - [`host_lock`]: the host lock statement (designs/credentials.md
 //!   "Unlock", "Lock by hand, and the off switch"): a manager's

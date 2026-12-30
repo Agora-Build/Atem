@@ -5,6 +5,7 @@
 //! {"v":1,"kind":"value","value":"…"}
 //! {"v":1,"kind":"connection","public":{…},"secret":{…}}
 //! {"v":1,"kind":"names","entries":[…],"defaults":[…]}
+//! {"v":1,"kind":"tools","tools":[…],"rules":[…]}
 //! ```
 //!
 //! Strict JSON with exactly the members shown, at most 65,536 bytes in
@@ -17,10 +18,12 @@
 //!
 //! What a row holds depends on what it is named and where it is
 //! ([`Content::check`]): its `kind` is its reference's (a `:` means a
-//! connection, `atem.names` the list), only a `host` scope's row carries
-//! `sessions`, the list is a row of the `global` scope, and an `Agora`
-//! connection has `public.app_id`, 32 lowercase hex, and, when the Agora
-//! group has one, `secret.certificate`, 32 lowercase hex.
+//! connection, `atem.names` the list, `atem.tools` the agent tools), only a
+//! `host` scope's row carries `sessions`, the list and the agent tools are
+//! rows of the `global` scope, an `Agora` connection has `public.app_id`,
+//! 32 lowercase hex, and, when the Agora group has one,
+//! `secret.certificate`, 32 lowercase hex, and an `MCP` connection has an
+//! MCP server's members ([`super::mcp`]).
 //!
 //! A builder refuses what breaks a rule as `malformed`; a reader refuses a
 //! row that opens to it as `mismatch` (exit 6), with the same reason. A
@@ -31,7 +34,9 @@ use super::base_url::{base_url_ok, key_ok};
 use super::index::Scope;
 use super::json::{self, Json, Sink};
 use super::list::NamesList;
+use super::mcp;
 use super::names::{MAX_VALUE_BYTES, RefKind, Reference};
+use super::tools::AgentTools;
 use super::value::{self, CredText, TextBinding};
 use super::{CredResult, Refusal};
 use crate::session::wire::is_session_id;
@@ -122,6 +127,7 @@ pub enum Content {
     Value(NamedValue),
     Connection(Connection),
     Names(NamesList),
+    Tools(AgentTools),
 }
 
 fn member_name_ok(name: &str) -> bool {
@@ -233,8 +239,14 @@ impl Content {
         Content::Names(list)
     }
 
+    /// The agent tools.
+    pub fn tools(tools: AgentTools) -> Content {
+        Content::Tools(tools)
+    }
+
     /// This content for these sessions only (a row in a `host` scope).
-    /// Refused (`malformed`): not 1 to 32 session ids, each once; the list.
+    /// Refused (`malformed`): not 1 to 32 session ids, each once; the list
+    /// and the agent tools.
     pub fn with_sessions(mut self, sessions: Vec<String>) -> CredResult<Content> {
         if !sessions_ok(&sessions) {
             return Err(Refusal::malformed(
@@ -247,6 +259,9 @@ impl Content {
             Content::Names(_) => {
                 return Err(Refusal::malformed("the names list carries no sessions"));
             }
+            Content::Tools(_) => {
+                return Err(Refusal::malformed("the agent tools carry no sessions"));
+            }
         }
         Ok(self)
     }
@@ -257,6 +272,7 @@ impl Content {
             Content::Value(_) => RefKind::Value,
             Content::Connection(_) => RefKind::Connection,
             Content::Names(_) => RefKind::Names,
+            Content::Tools(_) => RefKind::Tools,
         }
     }
 
@@ -265,7 +281,7 @@ impl Content {
         match self {
             Content::Value(value) => &value.sessions,
             Content::Connection(connection) => &connection.sessions,
-            Content::Names(_) => &[],
+            Content::Names(_) | Content::Tools(_) => &[],
         }
     }
 
@@ -285,15 +301,16 @@ impl Content {
         match &mut content {
             Content::Value(value) => value.sessions = left,
             Content::Connection(connection) => connection.sessions = left,
-            Content::Names(_) => return None,
+            Content::Names(_) | Content::Tools(_) => return None,
         }
         Some(content)
     }
 
     /// What the row named `reference` in `scope` may hold: this content's
     /// kind is the reference's, `sessions` only in a `host` scope, the list
-    /// only in the `global` scope, an `Agora` connection's fields. Refused
-    /// `malformed` (a reader turns it into `mismatch`).
+    /// and the agent tools only in the `global` scope, an `Agora` or an
+    /// `MCP` connection's fields. Refused `malformed` (a reader turns it
+    /// into `mismatch`).
     pub fn check(&self, reference: &Reference, scope: &Scope) -> CredResult<()> {
         if self.kind() != reference.kind() {
             return Err(Refusal::malformed(
@@ -309,6 +326,13 @@ impl Content {
             Content::Names(_) if *scope != Scope::Global => Err(Refusal::malformed(
                 "the names list is a row of the global scope",
             )),
+            Content::Tools(_) if *scope != Scope::Global => Err(Refusal::malformed(
+                "the agent tools are a row of the global scope",
+            )),
+            Content::Connection(connection) if mcp::server_name(reference).is_some() => {
+                mcp::check_members(&connection.public, &connection.secret)
+                    .map_err(|refused| refused.code.refusal())
+            }
             Content::Connection(connection)
                 if reference
                     .service()
@@ -395,9 +419,15 @@ impl Content {
                     .ok_or_else(exactly)?;
                 return Ok(Content::Names(NamesList::read(entries, defaults)?));
             }
+            Some("tools") => {
+                let ([_, _, tools, rules], []) = json
+                    .members(["v", "kind", "tools", "rules"], [])
+                    .ok_or_else(exactly)?;
+                return Ok(Content::Tools(AgentTools::read(tools, rules)?));
+            }
             _ => {
                 return Err(Refusal::malformed(
-                    "a sealed value's kind is value, connection or names",
+                    "a sealed value's kind is value, connection, names or tools",
                 ));
             }
         };
@@ -449,6 +479,7 @@ impl Content {
                 out.raw("}");
             }
             Content::Names(list) => list.write(out),
+            Content::Tools(tools) => tools.write(out),
         }
         if !self.sessions().is_empty() {
             out.raw(",\"sessions\":[");
@@ -723,15 +754,15 @@ mod tests {
             ),
             (
                 r#"{"v":1,"value":"x"}"#,
-                "a sealed value's kind is value, connection or names",
+                "a sealed value's kind is value, connection, names or tools",
             ),
             (
                 r#"{"v":1,"kind":"Value","value":"x"}"#,
-                "a sealed value's kind is value, connection or names",
+                "a sealed value's kind is value, connection, names or tools",
             ),
             (
                 r#"{"v":1,"kind":1,"value":"x"}"#,
-                "a sealed value's kind is value, connection or names",
+                "a sealed value's kind is value, connection, names or tools",
             ),
             (
                 r#"{"v":1,"kind":"value"}"#,

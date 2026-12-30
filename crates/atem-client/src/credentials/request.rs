@@ -16,7 +16,7 @@
 //! `designs/protocol/fixtures/credentials/cred-requests-v1.json`.
 use serde_json::{Map, Value, json};
 
-use super::names::{RefKind, Reference, service_ok};
+use super::names::{Reference, service_ok};
 use super::{CredResult, Refusal};
 use crate::canonical::MAX_SAFE_INTEGER;
 use crate::host_route::service_text_ok;
@@ -40,11 +40,11 @@ pub fn why_ok(why: &str) -> bool {
 
 /// What a request may name: a reference (a named value's or a
 /// connection's), a service, or an App ID, whose 32 lowercase hex are a
-/// name by the name rule. `atem.names` is the list itself, never a
-/// credential.
+/// name by the name rule. `atem.names` and `atem.tools` are the two lists,
+/// never a credential.
 fn ref_ok(text: &str) -> bool {
     match Reference::parse(text) {
-        Ok(reference) => reference.kind() != RefKind::Names,
+        Ok(reference) => reference.kind().is_credential(),
         Err(_) => service_ok(text),
     }
 }
@@ -206,7 +206,7 @@ mod tests {
     }
 
     /// A reference of either kind, a service (which may hold a space), or
-    /// an App ID; never the list of names.
+    /// an App ID; never one of the two lists.
     #[test]
     fn what_a_request_may_name() {
         let app_id = "0123456789abcdef0123456789abcdef";
@@ -222,6 +222,7 @@ mod tests {
             "",
             "atem.names",
             "Atem.Names",
+            "atem.tools",
             "Agora:",
             ":x",
             " Fish",

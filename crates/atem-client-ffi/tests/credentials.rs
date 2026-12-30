@@ -1,7 +1,7 @@
 //! `designs/protocol/fixtures/credentials/credentials-v1.json` through the
 //! bindings (`atem_client_ffi::credentials`): the four scopes and the
-//! references, the sealed values of each kind and the list of names, the
-//! `c1.` seals, the four statements built and verified against a
+//! references, the sealed values of each kind, the list of names, the agent
+//! tools and the MCP servers, the `c1.` seals, the four statements built and verified against a
 //! `MembershipLog` of `credentials/device-list-v1.json`, the grants' seals,
 //! every refusal as `AtemError::Credential{code, detail}`, the values at
 //! the cap, the whole reads, the floor sequence, the base-URL and key
@@ -182,6 +182,28 @@ fn list_from(json: &Value) -> CredNamesList {
     }
 }
 
+/// The agent tools as the vectors show them.
+fn tools_from(json: &Value) -> CredAgentTools {
+    let entries = |part: &str| {
+        let word = |e: &Value, name: &str| e[name].as_str().map(str::to_owned);
+        let entries = json[part].as_array().unwrap().iter();
+        entries
+            .map(|e| CredToolsEntry {
+                id: s(&e["id"]),
+                on: e["on"].as_bool().unwrap(),
+                scopes: scopes_from(&e["scopes"]),
+                name: word(e, "name"),
+                command: word(e, "command"),
+                text: word(e, "text"),
+            })
+            .collect()
+    };
+    CredAgentTools {
+        tools: entries("tools"),
+        rules: entries("rules"),
+    }
+}
+
 /// A connection's fields as the vectors show them, by name.
 fn fields_from(json: &Value) -> Vec<CredField> {
     let mut fields: Vec<CredField> = json
@@ -212,6 +234,9 @@ fn content_from(json: &Value) -> CredContent {
         },
         "names" => CredContent::Names {
             list: list_from(json),
+        },
+        "tools" => CredContent::Tools {
+            tools: tools_from(json),
         },
         other => panic!("no such kind: {other}"),
     }
@@ -428,13 +453,14 @@ fn scopes_and_references() {
         |reference: &Value| cred_name_hmac(index_key.clone(), repo.clone(), s(reference));
     let r = &v["references"];
     let valid = r["valid"].as_array().unwrap();
-    assert_eq!(valid.len(), 14);
+    assert_eq!(valid.len(), 18);
     for c in valid {
         let reference = cred_reference(s(&c["ref"])).unwrap();
         let kind = match reference.kind {
             CredRefKind::Value => "value",
             CredRefKind::Connection => "connection",
             CredRefKind::Names => "names",
+            CredRefKind::Tools => "tools",
         };
         assert_eq!(kind, s(&c["kind"]), "{c}");
         assert_eq!(reference.key, s(&c["lower"]), "{c}");
@@ -442,7 +468,7 @@ fn scopes_and_references() {
         assert_eq!(name_hmac(&c["ref"]).unwrap(), s(&c["name_hmac"]), "{c}");
     }
     let invalid = r["invalid"].as_array().unwrap();
-    assert_eq!(invalid.len(), 17);
+    assert_eq!(invalid.len(), 21);
     for c in invalid {
         let expect = ("malformed".to_owned(), s(&c["reason"]));
         assert_eq!(refused(cred_reference(s(&c["ref"])), c), expect, "{c}");
@@ -471,7 +497,7 @@ fn sealed_values_are_written_and_read_strictly() {
     let v = file();
     let sealed = &v["sealed_values"];
     let valid = sealed["valid"].as_array().unwrap();
-    assert_eq!(valid.len(), 12);
+    assert_eq!(valid.len(), 15);
     for c in valid {
         let content = content_from(&c["content"]);
         assert_eq!(
@@ -482,7 +508,7 @@ fn sealed_values_are_written_and_read_strictly() {
         assert!(cred_content_parse(s(&c["json"])).unwrap() == content, "{c}");
     }
     let reads_as = sealed["reads_as"].as_array().unwrap();
-    assert_eq!(reads_as.len(), 4);
+    assert_eq!(reads_as.len(), 5);
     for c in reads_as {
         assert!(
             cred_content_parse(s(&c["json"])).unwrap() == content_from(&c["content"]),
@@ -490,7 +516,7 @@ fn sealed_values_are_written_and_read_strictly() {
         );
     }
     let invalid = sealed["invalid"].as_array().unwrap();
-    assert_eq!(invalid.len(), 54);
+    assert_eq!(invalid.len(), 56);
     for c in invalid {
         assert_eq!(
             refused(cred_content_parse(s(&c["json"])), c),
@@ -499,7 +525,7 @@ fn sealed_values_are_written_and_read_strictly() {
         );
     }
     let refused_for = sealed["refused_for"].as_array().unwrap();
-    assert_eq!(refused_for.len(), 14);
+    assert_eq!(refused_for.len(), 19);
     for c in refused_for {
         let content = cred_content_parse(s(&c["json"])).unwrap();
         assert_eq!(
@@ -555,7 +581,7 @@ fn row_binding(v: &Value, r: &Value) -> CredTextBinding {
 fn sealed_rows_of_each_kind_open() {
     let v = file();
     let rows = v["sealed_values"]["rows"].as_array().unwrap();
-    assert_eq!(rows.len(), 3);
+    assert_eq!(rows.len(), 4);
     for r in rows {
         let key = unhex(&s(&r["key"]));
         let binding = row_binding(&v, r);
@@ -643,14 +669,14 @@ fn the_list_of_names() {
     let list_json =
         |content: CredContent| cred_content_json("atem.names".into(), global(), content);
     let valid = names["valid"].as_array().unwrap();
-    assert_eq!(valid.len(), 2);
+    assert_eq!(valid.len(), 3);
     for c in valid {
         let content = content_from(&c["content"]);
         assert_eq!(list_json(content.clone()).unwrap(), s(&c["json"]));
         assert!(cred_content_parse(s(&c["json"])).unwrap() == content);
     }
     let invalid = names["invalid"].as_array().unwrap();
-    assert_eq!(invalid.len(), 44);
+    assert_eq!(invalid.len(), 48);
     for c in invalid {
         assert_eq!(
             refused(cred_content_parse(s(&c["json"])), c),
@@ -741,6 +767,174 @@ fn the_list_of_names() {
         cred_names_entry(list.clone(), list.entries[0].reference.clone(), elsewhere).unwrap(),
         None
     );
+}
+
+/// A code as the vectors name it: `UnknownId` is `unknown_id`.
+fn snake(code: impl std::fmt::Debug) -> String {
+    let mut name = String::new();
+    for c in format!("{code:?}").chars() {
+        if c.is_uppercase() && !name.is_empty() {
+            name.push('_');
+        }
+        name.push(c.to_ascii_lowercase());
+    }
+    name
+}
+
+#[test]
+fn the_agent_tools() {
+    let v = file();
+    let tools = &v["agent_tools"];
+    let text = |x: &Value| x.as_str().map(str::to_owned);
+    let kind = |x: &Value| match x.as_str().unwrap() {
+        "tool" => CredToolsKind::Tool,
+        "rule" => CredToolsKind::Rule,
+        other => panic!("no such kind: {other}"),
+    };
+    let built_in: Vec<CredBuiltInTool> = tools["built_in"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| CredBuiltInTool {
+            id: s(&b["id"]),
+            kind: kind(&b["kind"]),
+            name: s(&b["name"]),
+            command: text(&b["command"]),
+            text: text(&b["text"]),
+            on: b["on"].as_bool().unwrap(),
+        })
+        .collect();
+    assert_eq!(cred_tools_built_in(), built_in);
+
+    let read = |json: &Value| match cred_content_parse(s(json)).unwrap() {
+        CredContent::Tools { tools } => tools,
+        other => panic!("not the agent tools: {other:?}"),
+    };
+    let rows = tools["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 5);
+    for c in rows {
+        let row = read(&c["json"]);
+        let effective: Vec<CredShownTool> = c["effective"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| CredShownTool {
+                id: s(&e["id"]),
+                kind: kind(&e["kind"]),
+                built_in: e["built_in"].as_bool().unwrap(),
+                text_changed: e["text_changed"].as_bool().unwrap(),
+                on: e["on"].as_bool().unwrap(),
+                scopes: scopes_from(&e["scopes"]),
+                name: s(&e["name"]),
+                command: text(&e["command"]),
+                text: text(&e["text"]),
+            })
+            .collect();
+        assert_eq!(cred_tools_effective(Some(row.clone())).unwrap(), effective);
+        let total = cred_tools_total(Some(row.clone())).unwrap();
+        assert_eq!(u64::from(total), u(&c["bytes"]));
+        assert_eq!(cred_tools_check(row.clone()), None);
+        if row.tools.is_empty() && row.rules.is_empty() {
+            // No row says the same as an empty one.
+            assert_eq!(cred_tools_effective(None).unwrap(), effective);
+            assert_eq!(cred_tools_total(None).unwrap(), total);
+        }
+    }
+
+    let refusals = tools["refused"].as_array().unwrap();
+    assert_eq!(refusals.len(), 33);
+    for c in refusals {
+        let row = tools_from(&serde_json::from_str(&s(&c["json"])).unwrap());
+        let why = cred_tools_check(row.clone()).unwrap();
+        assert_eq!(snake(why.code), s(&c["code"]), "{c}");
+        assert_eq!(why.kind, c["kind"].as_str().map(|_| kind(&c["kind"])));
+        assert_eq!(why.index.map(u64::from), c["index"].as_u64(), "{c}");
+        let expect = ("malformed".to_owned(), s(&c["reason"]));
+        assert_eq!(refused(cred_content_parse(s(&c["json"])), c), expect);
+        assert_eq!(refused(cred_tools_effective(Some(row.clone())), c), expect);
+        assert_eq!(refused(cred_tools_total(Some(row)), c), expect);
+    }
+    // A scope only a record can hold is the entry's `scopes`.
+    let mut row = read(&rows[0]["json"]);
+    row.tools[0].scopes[0].id = Some("dev-1".into());
+    let why = cred_tools_check(row).unwrap();
+    assert_eq!(
+        (why.code, why.kind, why.index),
+        (CredToolsCode::Scopes, Some(CredToolsKind::Tool), Some(0))
+    );
+
+    // Over the limit a row is read, but not saved.
+    for c in tools["limit"]["rows"].as_array().unwrap() {
+        let row = read(&c["json"]);
+        let total = cred_tools_total(Some(row.clone())).unwrap();
+        assert_eq!(u64::from(total), u(&c["bytes"]));
+        let why = cred_tools_check(row);
+        assert_eq!(why.map(|why| snake(why.code)), text(&c["code"]));
+    }
+    let invalid = tools["invalid"].as_array().unwrap();
+    assert_eq!(invalid.len(), 14);
+    for c in invalid {
+        let expect = ("malformed".to_owned(), s(&c["reason"]));
+        assert_eq!(refused(cred_content_parse(s(&c["json"])), c), expect);
+    }
+}
+
+#[test]
+fn mcp_servers() {
+    let v = file();
+    let servers = &v["mcp_servers"];
+    for c in servers["agent_names"].as_array().unwrap() {
+        assert_eq!(cred_mcp_agent_name(s(&c["name"])), s(&c["agent_name"]));
+    }
+    let member = |c: &Value| c["member"].as_str().map(str::to_owned);
+    let check = |name: &str, c: &Value| {
+        let (public, secret) = (fields_from(&c["public"]), fields_from(&c["secret"]));
+        cred_mcp_check(name.into(), public, secret)
+    };
+    let valid = servers["valid"].as_array().unwrap();
+    assert_eq!(valid.len(), 9);
+    for c in valid {
+        assert_eq!(check("work", c), None, "{c}");
+    }
+    let refusals = servers["refused"].as_array().unwrap();
+    assert_eq!(refusals.len(), 53);
+    for c in refusals {
+        let why = check(&s(&c["name"]), c).unwrap();
+        assert_eq!(snake(why.code), s(&c["code"]), "{c}");
+        assert_eq!(why.member, member(c), "{c}");
+    }
+    let pasted = servers["pasted"].as_array().unwrap();
+    assert_eq!(pasted.len(), 15);
+    let sorted = |mut fields: Vec<CredField>| {
+        fields.sort_by(|a, b| a.name.cmp(&b.name));
+        fields
+    };
+    for c in pasted {
+        let read = cred_mcp_read_pasted(s(&c["text"]));
+        let expect = c["servers"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        assert_eq!(
+            read.refusal.map(|why| snake(why.code)),
+            c["code"].as_str().map(str::to_owned),
+            "{c}"
+        );
+        assert_eq!(read.servers.len(), expect.len(), "{c}");
+        for (server, expect) in read.servers.into_iter().zip(expect) {
+            assert_eq!(server.name, s(&expect["name"]));
+            let (public, secret) = match server.refusal {
+                Some(why) => {
+                    assert_eq!(snake(why.code), s(&expect["code"]), "{expect}");
+                    assert_eq!(why.member, member(expect), "{expect}");
+                    (vec![], vec![])
+                }
+                None => (
+                    fields_from(&expect["public"]),
+                    fields_from(&expect["secret"]),
+                ),
+            };
+            assert!(sorted(server.public_fields) == public, "{expect}");
+            assert!(sorted(server.secret_fields) == secret, "{expect}");
+        }
+    }
 }
 
 #[test]
@@ -1677,6 +1871,9 @@ fn change_from(json: &Value) -> CredChange {
         "names" => CredChange::Names {
             list: list_from(&json["content"]),
         },
+        "tools" => CredChange::Tools {
+            tools: tools_from(&json["content"]),
+        },
         "remove_sessions" => CredChange::RemoveSessions {
             scope: scope(),
             reference: reference(),
@@ -1751,7 +1948,7 @@ fn a_commit_is_built_whole_and_says_its_confirmation() {
     let log = log();
     let keys = Keys::new(&v);
     let cases = v["commits"]["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), 21);
+    assert_eq!(cases.len(), 34);
     let mut routine = Vec::new();
     for case in cases {
         let name = s(&case["name"]);
@@ -1944,7 +2141,11 @@ fn a_commit_is_built_whole_and_says_its_confirmation() {
             "the_last_session_ended",
             "a_connection_ticked_as_a_whole",
             "another_connection_ticked",
-            "only_the_secret_changed"
+            "only_the_secret_changed",
+            "built_in_tools_ticked",
+            "agent_tools_ticked_moved_and_removed",
+            "a_built_in_tools_text_put_back",
+            "an_mcp_server_off"
         ]
     );
     // The provider was asked the routine purpose for those commits'
@@ -1975,7 +2176,7 @@ fn a_commit_is_built_whole_and_says_its_confirmation() {
 fn a_commit_that_breaks_a_rule_is_refused() {
     let v = file();
     let refusals = v["commits"]["refused"].as_array().unwrap();
-    assert_eq!(refusals.len(), 42);
+    assert_eq!(refusals.len(), 48);
     for case in refusals {
         let name = s(&case["name"]);
         let (code, detail) = refused(build_case(&v, case), &name);

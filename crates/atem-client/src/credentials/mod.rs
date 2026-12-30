@@ -9,18 +9,24 @@
 //!
 //! - [`names`]: a reference, what a credential is asked for by: a named
 //!   value (`[A-Za-z0-9][A-Za-z0-9._-]{0,63}`), a connection
-//!   (`<Service>:<name>`) or the list of names (`atem.names`), matched
-//!   through `ascii_lowercase`;
+//!   (`<Service>:<name>`), the list of names (`atem.names`) or the agent
+//!   tools (`atem.tools`), matched through `ascii_lowercase`;
 //! - [`index`]: the index subkeys `I_name` and `I_scope` (HKDF-SHA256 of
 //!   the index key), the four scopes (`global`, a host, a group, a repo)
 //!   with the order a read looks them up in, and the `scope_hmac` and
 //!   `name_hmac`;
 //! - [`sealed`]: a row's sealed value, JSON of the kind its reference says
 //!   (a named value, a connection with its public and secret members, the
-//!   list of names; `sessions` in a host scope), sealed and opened strictly;
+//!   list of names, the agent tools; `sessions` in a host scope), sealed and
+//!   opened strictly;
 //! - [`list`]: the list of names, global's `atem.names` row: every row of
 //!   the account that isn't for sessions, with its scopes, and the default
 //!   connection of a service per group;
+//! - [`tools`]: the agent tools, global's `atem.tools` row: the tools and
+//!   rules agents know from their start, the built-in ones, the check of a
+//!   row before it is saved and the limit of its texts;
+//! - [`mcp`]: an MCP server, a connection `MCP:<name>`: the rules of its
+//!   members, the name agents see it by, and the reader of pasted settings;
 //! - [`value`]: the `c1.` seal of a sealed value or a display name
 //!   (XChaCha20-Poly1305 under the scope key, its associated data binding
 //!   the account, scope, kid, name and version) and `ct_hash`;
@@ -76,12 +82,14 @@ pub mod host_lock;
 pub mod index;
 mod json;
 pub mod list;
+pub mod mcp;
 pub mod names;
 pub mod read;
 pub mod request;
 pub mod sealed;
 pub mod sign;
 pub mod statements;
+pub mod tools;
 pub mod value;
 pub mod verify;
 
@@ -109,6 +117,7 @@ pub use statements::{
     Directory, DirectoryPin, Grant, GrantType, Manifest, ManifestEntry, Row, Statement,
     StatementKind,
 };
+pub use tools::AgentTools;
 pub use value::{CredText, ct_hash, open_name, seal_name};
 pub use verify::{Device, VerifiedGrant, verify_statement};
 

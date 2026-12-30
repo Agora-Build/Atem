@@ -6,16 +6,25 @@
 //! - **Scopes and references**: `CredScope` (`global`, a host, a group,
 //!   a repo), `cred_read_order` (the order a lookup takes them in),
 //!   `cred_scope_hmac` and `cred_name_hmac` under the index key;
-//!   `cred_reference` (a named value, a connection `Service:name`, or the
-//!   list of names), `cred_name_valid`, `cred_service_valid`.
+//!   `cred_reference` (a named value, a connection `Service:name`, the
+//!   list of names, or the agent tools), `cred_name_valid`,
+//!   `cred_service_valid`.
 //! - **Values**: a row's sealed value is a `CredContent` (a named value,
-//!   a connection, the list of names; `sessions` in a host scope):
+//!   a connection, the list of names, the agent tools; `sessions` in a
+//!   host scope):
 //!   `cred_seal_value` and `cred_open_value`, `cred_seal_name` and
 //!   `cred_open_name` (`c1.`, XChaCha20-Poly1305 under the scope key),
 //!   `cred_content_json` and `cred_content_parse` (the sealed JSON),
 //!   `cred_ct_hash`.
 //! - **The list of names** (`CredNamesList`, global's `atem.names` row):
 //!   `cred_names_entry`, `cred_names_has_name`, `cred_names_service_alone`.
+//! - **The agent tools** (`CredAgentTools`, global's `atem.tools` row):
+//!   `cred_tools_built_in`, `cred_tools_effective` (what agents see, of a
+//!   row or of none), `cred_tools_total` (the bytes of the texts that are
+//!   on) and `cred_tools_check` before a row is saved.
+//! - **MCP servers** (a connection `MCP:<name>`): `cred_mcp_check` before
+//!   one is saved, `cred_mcp_agent_name`, and `cred_mcp_read_pasted` for the
+//!   settings a server's own instructions print.
 //! - **Statements**: `cred_statement_encode` builds a row, manifest,
 //!   directory or grant (sorted, checked by the reader's own parse) and
 //!   `cred_statement_parse` reads one strictly; `verify_cred_statement`
@@ -36,8 +45,9 @@
 //!   core from the changes: `sign_requests()` carry purpose
 //!   `CredentialsRoutine` (no confirmation) only for a commit that gives a
 //!   connection a new secret (its public fields and its sessions as
-//!   committed), takes ended sessions away or only adds connections'
-//!   entries with no scope to the list of names, else
+//!   committed), takes ended sessions away, only adds connections'
+//!   entries with no scope to the list of names, only ticks the agent
+//!   tools, or only takes or gives one MCP server its tick, else
 //!   `Credentials` (a fresh confirmation); `finish(signatures)`, and the
 //!   synchronous `sign_cred_commit`. `cred_grant_request` seals a key to
 //!   one host and gives its grant to sign; `cred_key_to_grant_index` and
@@ -81,6 +91,7 @@ use atem_client::credentials::floor::Floor;
 use atem_client::credentials::grant::{self, GrantFor};
 use atem_client::credentials::holders::{self, ListView, LiveGroup};
 use atem_client::credentials::list::{DefaultFor, Entry, NamesList};
+use atem_client::credentials::mcp::{self, McpCode, McpRefusal};
 use atem_client::credentials::names::{RefKind, Reference};
 use atem_client::credentials::read::{self, ManifestPin, ReadInput, Signed};
 use atem_client::credentials::sealed::{self, Content, Secret};
@@ -88,6 +99,9 @@ use atem_client::credentials::sign::{self as core_sign, CredStatementRequest as 
 use atem_client::credentials::statements::{
     Directory, DirectoryPin, Grant, GrantType, Manifest, ManifestEntry, Row, Statement,
     StatementKind,
+};
+use atem_client::credentials::tools::{
+    AgentTools, BUILT_IN, EntryKind, ToolsCode, ToolsEntry, ToolsRefusal,
 };
 use atem_client::credentials::value::{self, CredText, TextBinding};
 use atem_client::credentials::verify::{self, Context, Device};
@@ -229,11 +243,13 @@ cred_record! {
 
 cred_unit_enum! {
     /// What a reference names: a named value, a connection
-    /// (`Service:name`), or the list of names (`atem.names`).
+    /// (`Service:name`), the list of names (`atem.names`), or the agent
+    /// tools (`atem.tools`).
     pub enum CredRefKind {
         Value,
         Connection,
         Names,
+        Tools,
     }
 }
 
@@ -293,6 +309,158 @@ cred_record! {
     }
 }
 
+cred_unit_enum! {
+    /// Whether an entry of the agent tools is a command agents may use or a
+    /// rule they follow.
+    pub enum CredToolsKind {
+        Tool,
+        Rule,
+    }
+}
+
+cred_record! {
+    /// One entry of the agent tools as the row holds it. A built-in entry
+    /// has no `name` and no `command`, and a `text` only where the owner
+    /// changed the words (`memory` never); a rule has no `command`.
+    pub struct CredToolsEntry {
+        pub id: String,
+        pub on: bool,
+        pub scopes: Vec<CredScope>,
+        pub name: Option<String>,
+        pub command: Option<String>,
+        pub text: Option<String>,
+    }
+}
+
+cred_record! {
+    /// The agent tools: global's `atem.tools` row, each list in the order
+    /// agents see.
+    pub struct CredAgentTools {
+        pub tools: Vec<CredToolsEntry>,
+        pub rules: Vec<CredToolsEntry>,
+    }
+}
+
+cred_record! {
+    /// A built-in entry: its words, and its tick while the row doesn't hold
+    /// it. `memory` has no `text`: the host writes it for each agent.
+    pub struct CredBuiltInTool {
+        pub id: String,
+        pub kind: CredToolsKind,
+        pub name: String,
+        pub command: Option<String>,
+        pub text: Option<String>,
+        pub on: bool,
+    }
+}
+
+cred_record! {
+    /// An entry as agents see it, a built-in one with its words filled in.
+    /// `text_changed`: the owner changed a built-in entry's words; without
+    /// `text` in the row the original ones are back.
+    pub struct CredShownTool {
+        pub id: String,
+        pub kind: CredToolsKind,
+        pub built_in: bool,
+        pub text_changed: bool,
+        pub on: bool,
+        pub scopes: Vec<CredScope>,
+        pub name: String,
+        pub command: Option<String>,
+        pub text: Option<String>,
+    }
+}
+
+cred_unit_enum! {
+    /// Which rule a row of the agent tools breaks: more than 32 tools or
+    /// rules (`Count`); an entry's `id`, one that is neither built in nor
+    /// begins with `my-` (`UnknownId`) or is there twice; a member the
+    /// entry can't have (`Member`); its `name`, `command`, `text` or
+    /// `scopes`; the texts that are on over 8,192 bytes together (`Total`);
+    /// the row over 65,536 bytes (`Size`).
+    pub enum CredToolsCode {
+        Count,
+        Id,
+        UnknownId,
+        IdTwice,
+        Member,
+        Name,
+        Command,
+        Text,
+        Scopes,
+        Total,
+        Size,
+    }
+}
+
+cred_record! {
+    /// Why the agent tools can't be saved: which rule, the list it is about
+    /// (none for `Total` and `Size`) and the entry's place in it, from 0
+    /// (none for the list itself).
+    pub struct CredToolsRefusal {
+        pub code: CredToolsCode,
+        pub kind: Option<CredToolsKind>,
+        pub index: Option<u32>,
+    }
+}
+
+cred_unit_enum! {
+    /// Which rule an MCP server breaks: its `name`; a member it can't have
+    /// (`Member`) or whose value isn't 1 to 4,096 bytes (`Length`), each
+    /// named by the refusal's `member`; not exactly one of `url` and
+    /// `command` (`Address`); one member's own rule. And why pasted
+    /// settings can't be taken over: the type `sse` (`Sse`), over 65,536
+    /// bytes (`Size`), no strict JSON (`Json`), no servers in it
+    /// (`Servers`).
+    pub enum CredMcpCode {
+        Name,
+        Member,
+        Length,
+        Address,
+        Url,
+        Command,
+        Args,
+        Off,
+        Headers,
+        Query,
+        Env,
+        Sse,
+        Size,
+        Json,
+        Servers,
+    }
+}
+
+cred_record! {
+    /// Why an MCP server can't be saved, or pasted settings can't be taken
+    /// over; `member` for `Member` and `Length`. It never has a value.
+    pub struct CredMcpRefusal {
+        pub code: CredMcpCode,
+        pub member: Option<String>,
+    }
+}
+
+cred_record! {
+    /// One server of pasted settings: its name as pasted (`cred_mcp_check`
+    /// judges it), and either its connection's fields or why it can't be
+    /// taken over.
+    pub struct CredPastedServer {
+        pub name: String,
+        pub public_fields: Vec<CredField>,
+        pub secret_fields: Vec<CredField>,
+        pub refusal: Option<CredMcpRefusal>,
+    }
+}
+
+cred_record! {
+    /// Pasted settings read: the servers in their order, or why the text
+    /// has none.
+    pub struct CredPasted {
+        pub servers: Vec<CredPastedServer>,
+        pub refusal: Option<CredMcpRefusal>,
+    }
+}
+
 cred_secret_enum! {
     /// What a row's sealed value holds, by the kind of its reference.
     /// `sessions` (a row in a host scope only) are the session ids the row
@@ -308,6 +476,8 @@ cred_secret_enum! {
         },
         /// The list of names.
         Names { list: CredNamesList },
+        /// The agent tools.
+        Tools { tools: CredAgentTools },
     }
 }
 
@@ -317,6 +487,7 @@ impl std::fmt::Debug for CredContent {
             CredContent::Value { .. } => "CredContent::Value",
             CredContent::Connection { .. } => "CredContent::Connection",
             CredContent::Names { .. } => "CredContent::Names",
+            CredContent::Tools { .. } => "CredContent::Tools",
         })
     }
 }
@@ -364,7 +535,8 @@ cred_record! {
     /// kid), its manifest as the directory pins it, and the stored rows the
     /// commit needs: every row of a scope that gets a new key; the row of
     /// the list of names (in `global`) for a commit that puts or deletes a
-    /// row, deletes a scope or changes the list; a row whose sessions it
+    /// row, deletes a scope or changes the list; the row of the agent
+    /// tools for a commit that changes them; a row whose sessions it
     /// changes; a connection's committed row, for its new version to be
     /// routine.
     pub struct CredScopeState {
@@ -415,6 +587,8 @@ cred_data_enum! {
         NewIndexKey { key: CredKey },
         /// The list of names, put or changed.
         Names { list: CredNamesList },
+        /// The agent tools, put or changed.
+        Tools { tools: CredAgentTools },
         /// Session ids taken from a `sessions` row; the row deleted when
         /// none is left.
         RemoveSessions {
@@ -429,8 +603,9 @@ cred_unit_enum! {
     /// What the signer's key is asked for a commit's statements: `Routine`
     /// (no confirmation: the commit only gives a connection a new secret,
     /// its public fields and its sessions as committed, takes ended
-    /// sessions away, or adds connections' entries with no scope to the
-    /// list of names) or `Fresh` (the owner's fresh confirmation).
+    /// sessions away, adds connections' entries with no scope to the list
+    /// of names, or ticks the agent tools or an MCP server) or `Fresh` (the
+    /// owner's fresh confirmation).
     pub enum CredConfirmation {
         Routine,
         Fresh,
@@ -749,7 +924,7 @@ impl Zeroize for CredContent {
             CredContent::Connection { secret_fields, .. } => {
                 secret_fields.iter_mut().for_each(Zeroize::zeroize);
             }
-            CredContent::Names { .. } => {}
+            CredContent::Names { .. } | CredContent::Tools { .. } => {}
         }
     }
 }
@@ -777,6 +952,7 @@ impl Zeroize for CredChange {
             CredChange::Delete { .. }
             | CredChange::DeleteScope { .. }
             | CredChange::Names { .. }
+            | CredChange::Tools { .. }
             | CredChange::RemoveSessions { .. } => {}
         }
     }
@@ -1027,6 +1203,7 @@ impl From<RefKind> for CredRefKind {
             RefKind::Value => CredRefKind::Value,
             RefKind::Connection => CredRefKind::Connection,
             RefKind::Names => CredRefKind::Names,
+            RefKind::Tools => CredRefKind::Tools,
         }
     }
 }
@@ -1108,6 +1285,150 @@ fn list_info(list: &NamesList) -> CredNamesList {
     }
 }
 
+impl From<EntryKind> for CredToolsKind {
+    fn from(kind: EntryKind) -> Self {
+        match kind {
+            EntryKind::Tool => CredToolsKind::Tool,
+            EntryKind::Rule => CredToolsKind::Rule,
+        }
+    }
+}
+
+impl From<ToolsRefusal> for CredToolsRefusal {
+    fn from(refused: ToolsRefusal) -> Self {
+        CredToolsRefusal {
+            code: match refused.code {
+                ToolsCode::Count => CredToolsCode::Count,
+                ToolsCode::Id => CredToolsCode::Id,
+                ToolsCode::UnknownId => CredToolsCode::UnknownId,
+                ToolsCode::IdTwice => CredToolsCode::IdTwice,
+                ToolsCode::Member => CredToolsCode::Member,
+                ToolsCode::Name => CredToolsCode::Name,
+                ToolsCode::Command => CredToolsCode::Command,
+                ToolsCode::Text => CredToolsCode::Text,
+                ToolsCode::Scopes => CredToolsCode::Scopes,
+                ToolsCode::Total => CredToolsCode::Total,
+                ToolsCode::Size => CredToolsCode::Size,
+            },
+            kind: refused.kind.map(Into::into),
+            index: refused.index.map(|index| index as u32),
+        }
+    }
+}
+
+impl From<McpRefusal> for CredMcpRefusal {
+    fn from(refused: McpRefusal) -> Self {
+        CredMcpRefusal {
+            code: match refused.code {
+                McpCode::Name => CredMcpCode::Name,
+                McpCode::Member => CredMcpCode::Member,
+                McpCode::Length => CredMcpCode::Length,
+                McpCode::Address => CredMcpCode::Address,
+                McpCode::Url => CredMcpCode::Url,
+                McpCode::Command => CredMcpCode::Command,
+                McpCode::Args => CredMcpCode::Args,
+                McpCode::Off => CredMcpCode::Off,
+                McpCode::Headers => CredMcpCode::Headers,
+                McpCode::Query => CredMcpCode::Query,
+                McpCode::Env => CredMcpCode::Env,
+                McpCode::Sse => CredMcpCode::Sse,
+                McpCode::Size => CredMcpCode::Size,
+                McpCode::Json => CredMcpCode::Json,
+                McpCode::Servers => CredMcpCode::Servers,
+            },
+            member: refused.member,
+        }
+    }
+}
+
+/// The core's agent tools of a record; a scope outside its rule is the
+/// entry's `scopes`.
+fn tools_of(tools: &CredAgentTools) -> std::result::Result<AgentTools, ToolsRefusal> {
+    let entry = |kind: EntryKind, index: usize, entry: &CredToolsEntry| {
+        let scopes = scopes_of(&entry.scopes).map_err(|_| ToolsRefusal {
+            code: ToolsCode::Scopes,
+            kind: Some(kind),
+            index: Some(index),
+        });
+        scopes.map(|scopes| ToolsEntry {
+            id: entry.id.clone(),
+            on: entry.on,
+            scopes,
+            name: entry.name.clone(),
+            command: entry.command.clone(),
+            text: entry.text.clone(),
+        })
+    };
+    let entries = |kind: EntryKind, entries: &[CredToolsEntry]| {
+        let entries = entries.iter().enumerate();
+        entries
+            .map(|(index, e)| entry(kind, index, e))
+            .collect::<std::result::Result<Vec<_>, _>>()
+    };
+    AgentTools::new(
+        entries(EntryKind::Tool, &tools.tools)?,
+        entries(EntryKind::Rule, &tools.rules)?,
+    )
+}
+
+fn tools_info(tools: &AgentTools) -> CredAgentTools {
+    let entries = |entries: &[ToolsEntry]| {
+        entries
+            .iter()
+            .map(|entry| CredToolsEntry {
+                id: entry.id.clone(),
+                on: entry.on,
+                scopes: entry.scopes.iter().map(scope_info).collect(),
+                name: entry.name.clone(),
+                command: entry.command.clone(),
+                text: entry.text.clone(),
+            })
+            .collect()
+    };
+    CredAgentTools {
+        tools: entries(tools.tools()),
+        rules: entries(tools.rules()),
+    }
+}
+
+/// The agent tools of a row, or of none.
+fn tools_or_none(tools: Option<&CredAgentTools>) -> Result<AgentTools> {
+    match tools {
+        Some(tools) => Ok(tools_of(tools).map_err(Refusal::from)?),
+        None => Ok(AgentTools::empty()),
+    }
+}
+
+fn public_of(fields: &[CredField]) -> Vec<(String, String)> {
+    let fields = fields.iter();
+    fields.map(|f| (f.name.clone(), f.value.clone())).collect()
+}
+
+/// Secret fields its caller holds wiped, copied into the core's own wiped
+/// strings.
+fn secret_of(fields: &[CredField]) -> Vec<(String, Secret)> {
+    let fields = fields.iter();
+    fields
+        .map(|f| (f.name.clone(), Secret::copy_of(&f.value)))
+        .collect()
+}
+
+fn public_info(fields: &[(String, String)]) -> Vec<CredField> {
+    let field = |(name, value): &(String, String)| CredField {
+        name: name.clone(),
+        value: value.clone(),
+    };
+    fields.iter().map(field).collect()
+}
+
+fn secret_info(fields: &[(String, Secret)]) -> Vec<CredField> {
+    let field = |(name, value): &(String, Secret)| CredField {
+        name: name.clone(),
+        value: value.expose().to_owned(),
+    };
+    fields.iter().map(field).collect()
+}
+
 /// The core's content of a record its caller holds wiped: the secrets are
 /// copied into the core's own wiped strings.
 fn content_of(content: &CredContent) -> Result<Content> {
@@ -1120,19 +1441,13 @@ fn content_of(content: &CredContent) -> Result<Content> {
             secret_fields,
             sessions,
         } => (
-            Content::connection(
-                public_fields
-                    .iter()
-                    .map(|f| (f.name.clone(), f.value.clone()))
-                    .collect(),
-                secret_fields
-                    .iter()
-                    .map(|f| (f.name.clone(), Secret::copy_of(&f.value)))
-                    .collect(),
-            )?,
+            Content::connection(public_of(public_fields), secret_of(secret_fields))?,
             sessions,
         ),
         CredContent::Names { list } => return Ok(Content::names(list_of(list)?)),
+        CredContent::Tools { tools } => {
+            return Ok(Content::tools(tools_of(tools).map_err(Refusal::from)?));
+        }
     };
     if sessions.is_empty() {
         Ok(content)
@@ -1149,26 +1464,15 @@ fn content_info(content: &Content) -> CredContent {
             sessions,
         },
         Content::Connection(connection) => CredContent::Connection {
-            public_fields: connection
-                .public()
-                .iter()
-                .map(|(name, value)| CredField {
-                    name: name.clone(),
-                    value: value.clone(),
-                })
-                .collect(),
-            secret_fields: connection
-                .secret()
-                .iter()
-                .map(|(name, value)| CredField {
-                    name: name.clone(),
-                    value: value.expose().to_owned(),
-                })
-                .collect(),
+            public_fields: public_info(connection.public()),
+            secret_fields: secret_info(connection.secret()),
             sessions,
         },
         Content::Names(list) => CredContent::Names {
             list: list_info(list),
+        },
+        Content::Tools(tools) => CredContent::Tools {
+            tools: tools_info(tools),
         },
     }
 }
@@ -1221,6 +1525,7 @@ fn change_of(change: &CredChange) -> Result<Change> {
             key: key_of(key, "an index key")?,
         },
         CredChange::Names { list } => Change::Names(list_of(list)?),
+        CredChange::Tools { tools } => Change::Tools(tools_of(tools).map_err(Refusal::from)?),
         CredChange::RemoveSessions {
             scope,
             reference,
@@ -1286,8 +1591,9 @@ pub fn cred_service_valid(service: String) -> bool {
 }
 
 /// A reference read by its rule: a `:` makes it a connection (the first
-/// one ends the service, the rest a display name in its canonical form),
-/// `atem.names` in any ASCII case is the list of names, anything else a
+/// one ends the service, the rest a display name in its canonical form, an
+/// MCP server's by its own rule too), `atem.names` and `atem.tools` in any
+/// ASCII case are the list of names and the agent tools, anything else a
 /// named value. `Credential{malformed}` for a service or a name outside
 /// its rule.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
@@ -1350,8 +1656,8 @@ pub fn cred_associated_data(kind: CredTextKind, binding: CredTextBinding) -> Res
 /// document's order, those of a connection's fields by name.
 /// `Credential{malformed}` for a content the row may not hold (a kind that
 /// isn't its reference's, `sessions` outside a host scope, the list of
-/// names outside `global`, an `Agora` connection's fields) or more than
-/// 65,536 bytes.
+/// names or the agent tools outside `global`, an `Agora` or an `MCP`
+/// connection's fields) or more than 65,536 bytes.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn cred_content_json(
     reference: String,
@@ -1554,6 +1860,125 @@ pub fn cred_names_service_alone(
         credentials: alone.credentials.iter().copied().map(text).collect(),
         only: alone.only().map(text),
     })
+}
+
+// ------------------------------------------------------- the agent tools
+
+/// The built-in entries, in the order they have while the row doesn't hold
+/// them.
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+pub fn cred_tools_built_in() -> Vec<CredBuiltInTool> {
+    BUILT_IN
+        .iter()
+        .map(|b| CredBuiltInTool {
+            id: b.id.to_owned(),
+            kind: b.kind.into(),
+            name: b.name.to_owned(),
+            command: b.command.map(str::to_owned),
+            text: b.text.map(str::to_owned),
+            on: b.on,
+        })
+        .collect()
+}
+
+/// Every entry in the order agents see: the rules, then the tools, and in
+/// each the built-in entries the row doesn't hold, everywhere and with their
+/// default tick, before the row's own. `tools`: the row, none while there is
+/// none. `Credential{malformed}` for a row outside its rules.
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+pub fn cred_tools_effective(tools: Option<CredAgentTools>) -> Result<Vec<CredShownTool>> {
+    let shown = tools_or_none(tools.as_ref())?.effective().into_iter();
+    Ok(shown
+        .map(|entry| CredShownTool {
+            id: entry.id,
+            kind: entry.kind.into(),
+            built_in: entry.built_in,
+            text_changed: entry.text_changed,
+            on: entry.on,
+            scopes: entry.scopes.iter().map(scope_info).collect(),
+            name: entry.name,
+            command: entry.command,
+            text: entry.text,
+        })
+        .collect())
+}
+
+/// The bytes of the texts that are on, the built-in ones included and
+/// `memory` as 600: at most 8,192 in a row that is saved.
+/// `Credential{malformed}` for a row outside its rules.
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+pub fn cred_tools_total(tools: Option<CredAgentTools>) -> Result<u32> {
+    Ok(tools_or_none(tools.as_ref())?.total_bytes() as u32)
+}
+
+/// Why `tools` can't be saved, or none: the first rule broken, the tools
+/// before the rules, each entry in its place. A commit that changes the
+/// agent tools checks the same.
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+pub fn cred_tools_check(tools: CredAgentTools) -> Option<CredToolsRefusal> {
+    let checked = tools_of(&tools).and_then(|tools| tools.check_to_save());
+    checked.err().map(Into::into)
+}
+
+// ----------------------------------------------------------- MCP servers
+
+/// Why the MCP server `name` (what stands after `MCP:`) with these fields
+/// can't be saved, or none.
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+pub fn cred_mcp_check(
+    name: String,
+    public_fields: Vec<CredField>,
+    secret_fields: Vec<CredField>,
+) -> Option<CredMcpRefusal> {
+    let secret_fields = Zeroizing::new(secret_fields);
+    let checked = mcp::check(
+        &name,
+        &public_of(&public_fields),
+        &secret_of(&secret_fields),
+    );
+    checked.err().map(Into::into)
+}
+
+/// The name agents see the MCP server `name` by: `atem_` and the name in
+/// lowercase, with `_` for a space. The list of names takes no two servers
+/// with the same one.
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+pub fn cred_mcp_agent_name(name: String) -> String {
+    mcp::agent_name(&name)
+}
+
+/// The servers of pasted settings, one JSON object of at most 65,536 bytes:
+/// `{"mcpServers":{…}}`, `{"servers":{…}}` or the servers themselves by name.
+/// Each comes with its connection's fields (a `url` is split at its `?`), or
+/// with why it can't be taken over; a server with a refusal has no fields.
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+pub fn cred_mcp_read_pasted(text: String) -> CredPasted {
+    let text = Zeroizing::new(text);
+    let read = match mcp::read_pasted(&text) {
+        Ok(read) => read,
+        Err(refused) => {
+            return CredPasted {
+                servers: Vec::new(),
+                refusal: Some(refused.into()),
+            };
+        }
+    };
+    let server = |server: mcp::PastedServer| {
+        let (members, refusal) = match server.members {
+            Ok(members) => (members, None),
+            Err(refused) => (mcp::Members::default(), Some(refused.into())),
+        };
+        CredPastedServer {
+            name: server.name,
+            public_fields: public_info(&members.public),
+            secret_fields: secret_info(&members.secret),
+            refusal,
+        }
+    };
+    CredPasted {
+        servers: read.into_iter().map(server).collect(),
+        refusal: None,
+    }
 }
 
 // ------------------------------------------------------------ statements
@@ -2061,6 +2486,11 @@ pub fn sign_cred_statement(
 ///   committed one with entries added, each a connection's with no scope
 ///   (a connection ticked as a whole: the entries it held, in their
 ///   order, and the defaults are as they were);
+/// - `Routine` when the one change is `Tools` and only ticks, moves or
+///   removes entries of the committed row (given in `rows`), puts a
+///   built-in entry's original words back or adds one with them;
+/// - `Routine` when every change puts a row of one MCP server over its
+///   committed row, and only `off` differs;
 /// - `Fresh` for every other commit.
 ///
 /// `sign_requests()` carry that purpose (`CredentialsRoutine`, no
