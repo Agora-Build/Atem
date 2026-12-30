@@ -1,0 +1,401 @@
+//! Send Anyway in the worker (session-v1 §J): the text somebody typed into the
+//! agent's input box is set aside, the messages that wait go, and it is put
+//! back. The keys typed at the terminal meanwhile wait until it is over.
+//!
+//! What the programs do (measured with Claude Code 2.1.358 and Codex 0.180.0):
+//!
+//! - **Claude Code**: Ctrl+S empties the box and says `draft stashed` above it.
+//!   After the next message the draft is back by itself, but for one that
+//!   starts with `!` or `/`: one Ctrl+S on the empty box brings that back. A
+//!   second draft set aside replaces the first, which is lost.
+//! - **Codex**: Ctrl+C empties a box with text and stops nothing; on an empty
+//!   box it stops the turn, or quits. The draft is in its history: Up once for
+//!   each message sent since, and once more.
+//!
+//! So a key is pressed only for what the box shows in the same step. The draft
+//! never leaves this module: not to the broker, not to a log.
+//!
+//! No clock and no PTY here, as in `worker_command`.
+
+use super::worker_protocol::{BrokerMsg, Draft};
+use crate::session::Provider;
+use std::time::{Duration, Instant};
+
+/// The keys typed last are on the screen after this long.
+const TYPED: Duration = Duration::from_millis(300);
+/// How long the box may take to be seen empty, and Claude Code to bring the
+/// draft back between two messages.
+const EMPTIED: Duration = Duration::from_secs(2);
+/// How long an empty box waits for the next message.
+const NEXT: Duration = Duration::from_secs(1);
+/// No other message goes after this long.
+const GIVING: Duration = Duration::from_secs(4);
+/// Claude Code's box is still empty this long after a message: its draft
+/// doesn't come back by itself.
+const STAYS: Duration = Duration::from_millis(500);
+/// A box that shows the same for this long isn't half a frame.
+const DRAWN: Duration = Duration::from_millis(100);
+/// How long a key may take to change the box.
+const KEY: Duration = Duration::from_secs(1);
+/// How long bringing the draft back may take.
+const BACK: Duration = Duration::from_secs(4);
+
+const CTRL_S: &[u8] = b"\x13";
+const CTRL_C: &[u8] = b"\x03";
+const UP: &[u8] = b"\x1b[A";
+
+/// What the programs write into an empty box themselves.
+const HINTS: [&str; 2] = [
+    "Ask Codex to do anything",
+    "Press up to edit queued messages",
+];
+
+/// What the agent's input box shows.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Input {
+    Empty,
+    /// Text, its blanks left out.
+    Text(String),
+    /// No box, or text that may be the program's own hint: the cursor stands
+    /// before it.
+    Unclear,
+}
+
+/// Without the text: it is what somebody typed.
+impl std::fmt::Debug for Input {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Input::Empty => "Empty",
+            Input::Text(_) => "Text(..)",
+            Input::Unclear => "Unclear",
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Seen {
+    pub input: Input,
+    /// Claude Code holds a draft that was set aside.
+    pub stashed: bool,
+}
+
+impl Seen {
+    /// Nothing is in the input, and nothing comes back into it by itself.
+    pub fn is_empty_for_good(&self) -> bool {
+        self.input == Input::Empty && !self.stashed
+    }
+
+    /// There is text that can be set aside without losing anything.
+    pub fn can_be_set_aside(&self) -> bool {
+        matches!(self.input, Input::Text(_)) && !self.stashed
+    }
+}
+
+/// What `program`'s input box shows on `screen`.
+pub fn look(screen: &vt100::Screen, program: Provider) -> Seen {
+    let (_, cols) = screen.size();
+    let rows: Vec<String> = screen.rows(0, cols).collect();
+    let text = rows.join("\n");
+    let stashed = program == Provider::Claude && text.contains("draft stashed");
+    let input = box_input(screen, program, &rows, &text, stashed).unwrap_or(Input::Unclear);
+    Seen { input, stashed }
+}
+
+fn box_input(
+    screen: &vt100::Screen,
+    program: Provider,
+    rows: &[String],
+    text: &str,
+    stashed: bool,
+) -> Option<Input> {
+    let lines = match program {
+        Provider::Claude => crate::chat::claude::box_lines(text)?,
+        Provider::Codex => crate::chat::codex::box_lines(text)?,
+    };
+    let (_, cols) = screen.size();
+    // The cells with text, the box's sign first.
+    let mut cells = lines.clone().flat_map(|row| {
+        (0..cols).filter_map(move |col| {
+            let cell = screen.cell(row as u16, col)?;
+            (!cell.contents().trim().is_empty()).then_some((row as u16, col, cell.inverse()))
+        })
+    });
+    let (row, col, _) = cells.next()?;
+    let shell = screen.cell(row, col)?.contents() == "!";
+    let Some((row, col, inverse)) = cells.next() else {
+        // In shell mode a message would run as a command.
+        return (!shell).then_some(Input::Empty);
+    };
+    let shown: String = rows[lines.clone()].concat();
+    let shown: String = shown.split_whitespace().collect();
+    let sign = if shell {
+        0
+    } else {
+        shown.chars().next()?.len_utf8()
+    };
+    let shown = shown[sign..].to_string();
+    let hint = |h: &str| h.split_whitespace().collect::<String>() == shown;
+    if HINTS.iter().any(|h| hint(h)) {
+        return Some(Input::Empty);
+    }
+    // Claude Code draws a cursor of its own; Codex's is the terminal's.
+    let cursor = screen.cursor_position();
+    let in_box = lines.contains(&(cursor.0 as usize));
+    let before = match program {
+        Provider::Claude => inverse || (in_box && cursor <= (row, col)),
+        Provider::Codex => !in_box || cursor <= (row, col),
+    };
+    Some(match before {
+        false => Input::Text(shown),
+        true if stashed => Input::Empty,
+        true => Input::Unclear,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    /// The keys typed last may not be on the screen yet.
+    Typed,
+    /// The key that sets the draft aside was pressed.
+    Emptying,
+    /// The box is empty: the next message may come.
+    Empty,
+    /// A message goes, the broker's write.
+    Writing(u64),
+    /// It is written, and another is to come.
+    Written,
+    /// The draft is brought back.
+    Back,
+}
+
+/// What is to be done now.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Do {
+    Press(&'static [u8]),
+    /// The broker may give the next message.
+    Next,
+    /// It is over: where the draft is, unless it was never touched.
+    Over(Option<Draft>),
+}
+
+/// One Send Anyway.
+pub struct Aside {
+    /// The broker's request.
+    pub seq: u64,
+    program: Provider,
+    /// How many messages are still to come, and how many went.
+    messages: usize,
+    sent: usize,
+    /// What the box showed.
+    draft: Option<String>,
+    began: Instant,
+    state: State,
+    since: Instant,
+    seen: Seen,
+    /// When the box changed last; whether the agent drew anything since the
+    /// last message went.
+    changed: Instant,
+    drawn: bool,
+    /// The keys pressed to bring the draft back.
+    pressed: usize,
+    pressed_at: Instant,
+    cleared: bool,
+    /// What was typed at the terminal meanwhile.
+    pub keys: Vec<BrokerMsg>,
+}
+
+impl Aside {
+    /// `messages` wait; the last key was typed at `typed`.
+    pub fn new(
+        seq: u64,
+        messages: usize,
+        program: Provider,
+        seen: Seen,
+        typed: Option<Instant>,
+        now: Instant,
+    ) -> Self {
+        Self {
+            seq,
+            program,
+            messages,
+            sent: 0,
+            draft: None,
+            began: now,
+            state: State::Typed,
+            since: typed.or(now.checked_sub(TYPED)).unwrap_or(now),
+            seen,
+            changed: now,
+            drawn: true,
+            pressed: 0,
+            pressed_at: now,
+            cleared: false,
+            keys: Vec::new(),
+        }
+    }
+
+    pub fn on_screen(&mut self, seen: Seen, now: Instant) {
+        self.drawn = true;
+        if self.seen != seen {
+            self.seen = seen;
+            self.changed = now;
+        }
+    }
+
+    /// A message may be written now.
+    pub fn takes(&self) -> bool {
+        self.state == State::Empty
+    }
+
+    pub fn writes(&mut self, seq: u64, now: Instant) {
+        self.to(State::Writing(seq), now);
+        self.drawn = false;
+    }
+
+    /// The write `seq` is over. A message that isn't written is the last: a
+    /// dialog took the screen.
+    pub fn written(&mut self, seq: u64, ok: bool, now: Instant) {
+        if self.state == State::Writing(seq) {
+            self.sent += usize::from(ok);
+            self.messages = if ok {
+                self.messages.saturating_sub(1)
+            } else {
+                0
+            };
+            self.to(State::Written, now);
+        }
+    }
+
+    /// The broker is gone: no message comes, and what it sent goes with it.
+    pub fn broker_gone(&mut self) {
+        self.messages = 0;
+        self.keys.clear();
+    }
+
+    fn is_empty(&self) -> bool {
+        self.seen.input == Input::Empty
+    }
+
+    /// What the box showed last.
+    pub fn seen(&self) -> &Seen {
+        &self.seen
+    }
+
+    fn to(&mut self, state: State, now: Instant) {
+        self.state = state;
+        self.since = now;
+    }
+
+    /// The box shows the draft.
+    fn is_there(&self) -> bool {
+        matches!(&self.seen.input, Input::Text(t) if Some(t) == self.draft.as_ref())
+    }
+
+    fn set_aside(&mut self, now: Instant) -> Option<Do> {
+        self.to(State::Emptying, now);
+        Some(Do::Press(match self.program {
+            Provider::Claude => CTRL_S,
+            Provider::Codex => CTRL_C,
+        }))
+    }
+
+    /// The next step. `held`: a dialog, a question or a menu takes the keys.
+    pub fn step(&mut self, now: Instant, held: bool) -> Option<Do> {
+        let waited = now.saturating_duration_since(self.since);
+        let no_more =
+            held || self.messages == 0 || now.saturating_duration_since(self.began) >= GIVING;
+        let back = match self.state {
+            State::Typed if waited < TYPED => return None,
+            State::Typed => {
+                if held || !self.seen.can_be_set_aside() {
+                    return Some(Do::Over(None));
+                }
+                if let Input::Text(text) = &self.seen.input {
+                    self.draft = Some(text.clone());
+                }
+                return self.set_aside(now);
+            }
+            State::Emptying if self.is_empty() => {
+                self.to(State::Empty, now);
+                return Some(Do::Next);
+            }
+            State::Emptying => held || waited >= EMPTIED,
+            State::Empty => no_more || waited >= NEXT,
+            State::Writing(_) => waited >= NEXT,
+            State::Written => match self.program {
+                _ if no_more || waited >= EMPTIED => true,
+                Provider::Claude if self.is_there() => return self.set_aside(now),
+                Provider::Claude if !self.stays(waited) || !self.returns_by_key() => false,
+                _ if self.is_empty() => {
+                    self.to(State::Empty, now);
+                    return Some(Do::Next);
+                }
+                _ => false,
+            },
+            State::Back => return self.bring_back(now, held),
+        };
+        if !back {
+            return None;
+        }
+        self.to(State::Back, now);
+        self.bring_back(now, held)
+    }
+
+    /// Claude Code took the message and its box is empty since: the draft is
+    /// still set aside.
+    fn stays(&self, waited: Duration) -> bool {
+        self.is_empty() && self.seen.stashed && waited >= STAYS && self.drawn
+    }
+
+    /// Claude Code brings a `!` or `/` line back at a key only.
+    fn returns_by_key(&self) -> bool {
+        (self.draft.as_ref()).is_some_and(|draft| draft.starts_with(['!', '/']))
+    }
+
+    fn bring_back(&mut self, now: Instant, held: bool) -> Option<Do> {
+        if self.is_there() {
+            return Some(Do::Over(Some(Draft::Back)));
+        }
+        let waited = now.saturating_duration_since(self.since);
+        if held || waited >= BACK + KEY {
+            return Some(Do::Over(Some(Draft::SetAside)));
+        }
+        let late = waited >= BACK;
+        match self.program {
+            Provider::Claude if self.pressed == 0 && self.stays(waited) => {
+                Some(self.press(CTRL_S, now))
+            }
+            Provider::Claude if late => Some(Do::Over(Some(Draft::SetAside))),
+            Provider::Claude => None,
+            Provider::Codex => {
+                let since_key = now.saturating_duration_since(self.pressed_at);
+                let text = matches!(self.seen.input, Input::Text(_));
+                if now.saturating_duration_since(self.changed) < DRAWN {
+                    return None;
+                }
+                let moved = self.pressed == 0 || self.changed > self.pressed_at;
+                let more = !late && !self.cleared && self.pressed <= self.sent;
+                if self.is_empty() && moved && more {
+                    // The message sent last, or the draft when none went.
+                    return Some(self.press(UP, now));
+                }
+                if text && self.pressed > 0 && !self.cleared && (moved || since_key >= KEY) {
+                    self.cleared = !more;
+                    return Some(self.press(if more { UP } else { CTRL_C }, now));
+                }
+                let stuck = self.pressed > 0 && since_key >= KEY;
+                (self.is_empty() && (self.cleared || stuck))
+                    .then_some(Do::Over(Some(Draft::SetAside)))
+            }
+        }
+    }
+
+    fn press(&mut self, key: &'static [u8], now: Instant) -> Do {
+        self.pressed += 1;
+        self.pressed_at = now;
+        Do::Press(key)
+    }
+}
+
+#[cfg(test)]
+#[path = "worker_aside_tests.rs"]
+mod tests;

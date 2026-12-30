@@ -68,6 +68,26 @@ impl Held {
         }
     }
 }
+/// A step of Send Anyway.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AsideStep {
+    /// The agent's input is empty: the next message may come.
+    Next,
+    /// It is over. Where the typed text is; none: it wasn't touched. One that
+    /// is back counts as one more terminal input.
+    Over { draft: Option<Draft> },
+}
+
+/// Where a typed text is after a Send Anyway (chat-v1's `draft`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Draft {
+    /// In the agent's input again.
+    Back,
+    /// A key at the terminal brings it back.
+    SetAside,
+}
 /// The local frontend's notice when a tool like a waiting approval's call
 /// ran: it may have been answered in the agent's own dialog, which only the
 /// person there can say. The frontend puts its prefix for `{prefix}`.
@@ -375,6 +395,13 @@ pub enum BrokerMsg {
     CloseMenu {
         seq: u64,
     },
+    /// Send Anyway (`worker_aside`), offered with `prompts_held`'s `aside`:
+    /// sets the text typed at the terminal aside for `messages` chat messages,
+    /// each a `paste` at an `aside` `next`, and puts it back → `aside`.
+    SetAside {
+        seq: u64,
+        messages: usize,
+    },
     /// A `model` switch (designs/agent-auth.md §5): `/model <model>` typed
     /// as keys, then Enter (`PtyInput::keys_fenced`), under the same rules
     /// and held like a paste → `write_result`, after the record keeps
@@ -542,6 +569,9 @@ impl std::fmt::Debug for BrokerMsg {
                 ..
             } => write!(f, "Model(seq {seq}, epoch {input_epoch}, {model})"),
             BrokerMsg::CloseMenu { seq } => write!(f, "CloseMenu(seq {seq})"),
+            BrokerMsg::SetAside { seq, messages } => {
+                write!(f, "SetAside(seq {seq}, {messages} messages)")
+            }
             BrokerMsg::SetInputEpoch { epoch } => write!(f, "SetInputEpoch({epoch})"),
             BrokerMsg::Resize { rows, cols } => write!(f, "Resize({rows}x{cols})"),
             BrokerMsg::Stop => f.write_str("Stop"),
@@ -764,6 +794,14 @@ pub enum WorkerMsg {
     /// typed is no draft any more.
     InputEmptied {
         input_count: u64,
+        /// Nor is a prompt that an Esc put back into it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        all: bool,
+    },
+    /// How `set_aside` `seq` goes on.
+    Aside {
+        seq: u64,
+        step: AsideStep,
     },
     /// Chat prompts are held back now, and why (`None`: no longer): sent on
     /// every change and on connecting. A chat message waits at the broker
@@ -782,6 +820,10 @@ pub enum WorkerMsg {
         /// `why`; written only when on.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         menu: bool,
+        /// The input box holds text that `set_aside` can put aside without
+        /// losing anything. Written only when on.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        aside: bool,
     },
     /// The agent's permission prompt waits for a decision (its hook runs):
     /// what the card shows, redacted (`worker_approvals`). Sent only while a
@@ -1244,21 +1286,45 @@ mod tests {
             },
             WorkerMsg::SignIn { needed: false },
             WorkerMsg::CredentialRefresh { seq: 7 },
-            WorkerMsg::InputEmptied { input_count: 5 },
+            WorkerMsg::InputEmptied {
+                input_count: 5,
+                all: false,
+            },
+            WorkerMsg::InputEmptied {
+                input_count: 6,
+                all: true,
+            },
+            WorkerMsg::Aside {
+                seq: 4,
+                step: AsideStep::Next,
+            },
+            WorkerMsg::Aside {
+                seq: 4,
+                step: AsideStep::Over {
+                    draft: Some(Draft::SetAside),
+                },
+            },
+            WorkerMsg::Aside {
+                seq: 4,
+                step: AsideStep::Over { draft: None },
+            },
             WorkerMsg::PromptsHeld {
                 why: Some(Held::Question),
                 all: false,
                 menu: false,
+                aside: false,
             },
             WorkerMsg::PromptsHeld {
                 why: Some(Held::Question),
                 all: true,
                 menu: false,
+                aside: false,
             },
             WorkerMsg::PromptsHeld {
                 why: None,
                 all: false,
                 menu: false,
+                aside: false,
             },
             WorkerMsg::output(b"x", 9),
             WorkerMsg::Screen {

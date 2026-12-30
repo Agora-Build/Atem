@@ -386,6 +386,8 @@ pub struct ChatSession {
     /// The running turn was stopped before its answer (`on_key`), and whether
     /// its prompt may still be back in the agent's input.
     put_back: Option<bool>,
+    /// What was typed is set aside (Send Anyway): the input is empty.
+    aside: bool,
     /// Text was typed before the session started (`on_input`).
     typed_early: bool,
     current_turn: Option<(String, Option<String>)>,
@@ -823,6 +825,7 @@ impl ChatSession {
             expired: None,
             input_mark: 0,
             put_back: None,
+            aside: false,
             typed_early: false,
             current_turn: None,
             riders: Vec::new(),
@@ -2277,6 +2280,17 @@ impl ChatSession {
         self.input_mark = input_count;
     }
 
+    /// The input was seen empty, whatever was typed or put back into it.
+    pub fn input_is_empty(&mut self, input_count: u64) {
+        self.input_mark = input_count;
+        self.put_back = self.put_back.map(|_| false);
+    }
+
+    /// Whether the typed text is set aside, for one message.
+    pub fn set_aside(&mut self, aside: bool) {
+        self.aside = aside;
+    }
+
     /// The agent took what its input held, up to the `input_count`th.
     fn took_input(&mut self, input_count: u64) {
         self.input_mark = input_count;
@@ -2330,7 +2344,7 @@ impl ChatSession {
     /// typed there or its last turn ended, or a draft was left of it then
     /// (`runtime::typed`): a pasted prompt would submit it.
     pub fn has_unsent_input(&self, input_count: u64) -> bool {
-        self.put_back == Some(true) || input_count != self.input_mark
+        !self.aside && (self.put_back == Some(true) || input_count != self.input_mark)
     }
 
     /// Validate and, if allowed, return the text to paste (the caller pastes it with
@@ -2483,7 +2497,7 @@ impl ChatSession {
             return err("the agent is busy; wait for the current turn to finish");
         }
         if self.has_unsent_input(input_count) {
-            return err("the terminal has unsent input; finish or clear it there");
+            return err(crate::session_protocol::host::DETAIL_UNSENT_INPUT);
         }
         if remote_controlled {
             return err("a terminal viewer has control; release it first");

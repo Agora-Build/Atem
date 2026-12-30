@@ -53,6 +53,15 @@ impl Typed {
         (self.length == 0 && !self.edited).then(|| self.from.take().unwrap_or(before))
     }
 
+    /// A text that was set aside is in the input again, the `input_count`th.
+    pub fn is_back(&mut self, input_count: u64) {
+        if self.from.is_none() {
+            self.from = Some(input_count.saturating_sub(1));
+            self.length = 1;
+            self.edited = true;
+        }
+    }
+
     /// Of `input_count` inputs, those up to which nothing is left: what a
     /// turn that ends now leaves is no draft of theirs.
     pub fn sent(&self, input_count: u64) -> u64 {

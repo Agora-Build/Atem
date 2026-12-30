@@ -4413,9 +4413,11 @@ impl HostBridge {
             let outs = session.take_chat();
             let reset = session.take_chat_reset();
             let approvals = session.take_approvals();
+            let aside = session.take_aside();
             for result in results {
                 self.write_result(&sid, result, cx);
             }
+            self.aside_steps(&sid, aside, cx);
             self.worker_approvals(&sid, approvals, cx);
             self.chat_outs(&sid, outs, cx);
             if let Some(reason) = reset {
@@ -5249,6 +5251,7 @@ impl HostBridge {
                 match env.op.as_str() {
                     "history" => return self.history(attachment, sid, &env, cx),
                     "cancel" => return self.cancel(attachment, &env, cx),
+                    "send_anyway" => return self.send_anyway(attachment, &env, cx),
                     _ => {}
                 }
                 match chat_wire::parse_inbound(&env) {

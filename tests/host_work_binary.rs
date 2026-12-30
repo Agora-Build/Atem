@@ -5442,8 +5442,219 @@ fn type_keys(
             "sequence":sequence,"bytes":bytes,"binding":binding}}),
     );
     mac.wait(r, |v| {
-        v["__type"] == "terminal" && v["op"] == "written" && v["sequence"] == sequence
+        v["__type"] == "terminal"
+            && v["op"] == "written"
+            && v["sequence"] == sequence
+            && v["stream_id"] == attached["stream_id"]
     });
+}
+
+/// `dev`'s stream of `sid`'s terminal: its `attached`.
+fn watch_terminal(dev: &mut Dev, r: &mut Router, sid: &str) -> Value {
+    let (binding, target) = (dev.read(sid), dev.a.target(sid).unwrap().clone());
+    dev.send_raw(
+        r,
+        json!({"type":"terminal","data":{"v":1,"op":"subscribe","terminal_id":sid,
+            "generation":target.process_gen,"binding":binding}}),
+    );
+    dev.wait(r, |v| v["__type"] == "terminal" && v["op"] == "attached")
+}
+
+fn send_anyway(dev: &mut Dev, r: &mut Router, sid: &str, chat: &str) {
+    let binding = dev.read(sid);
+    dev.send_raw(
+        r,
+        json!({"type":"agentChat","data":{"v":1,"op":"send_anyway",
+            "conversationId":chat,"agentId":sid,"binding":binding}}),
+    );
+}
+
+/// The answer of the last `send_anyway`: its `outcome` and `draft`, or the
+/// error's code.
+fn anyway_answer(dev: &mut Dev, r: &mut Router, chat: &str) -> (String, String) {
+    let answer = dev.wait(r, |v| {
+        v["conversationId"] == chat && (v["op"] == "send_anyway_result" || v["op"] == "error")
+    });
+    let of = |key: &str| answer[key].as_str().unwrap_or_default().to_string();
+    match answer["op"] == "error" {
+        true => (of("code"), String::new()),
+        false => (of("outcome"), of("draft")),
+    }
+}
+
+/// `dev`'s chat offers Send Anyway for `n` messages.
+fn offered(dev: &mut Dev, r: &mut Router, n: u64) {
+    let waiting = json!({"n": n, "reason": "typing", "anyway": true});
+    dev.wait(r, |v| v["op"] == "status" && v["waiting"] == waiting);
+}
+
+fn answer(outcome: &str, draft: &str) -> (String, String) {
+    (outcome.into(), draft.into())
+}
+
+/// Send Anyway with Claude Code's input box: the messages that wait go alone,
+/// in order, and what somebody typed in the terminal is back, with the keys
+/// typed meanwhile after it. It isn't offered while the box holds a text that
+/// was set aside before, which another would replace.
+#[test]
+fn send_anyway_puts_claudes_draft_back() {
+    let rig = message_rig(Some("tool"));
+    private(&rig.fake.join("box"), "");
+    private(&rig.fake.join("stash"), "");
+    let stash = |mode: &str| private(&rig.fake.join("stash"), mode);
+    let complete = || std::fs::write(rig.fake.join("complete"), "").unwrap();
+    let mut r = Router::new(&rig.astation);
+    let (mut mac, sid) = ready_session(&rig, &mut r);
+    let chat = mac.open_chat(&mut r, &sid, false);
+    let attached = watch_terminal(&mut mac, &mut r, &sid);
+    // An integration may not, whatever it holds.
+    let mut bot = Dev::new(&mut r, &rig.log, "svc-work", true);
+    bot.list(&mut r, &sid);
+    let bots_chat = bot.open_chat(&mut r, &sid, false);
+
+    type_keys(&mut mac, &mut r, &sid, &attached, 0, b"fix the login");
+    let first = kept(&mut mac, &mut r, &sid, "First");
+    let second = kept(&mut mac, &mut r, &sid, "Second");
+    offered(&mut mac, &mut r, 2);
+    send_anyway(&mut bot, &mut r, &sid, &bots_chat);
+    let refused = anyway_answer(&mut bot, &mut r, &bots_chat);
+    assert_eq!(refused, answer("forbidden", ""));
+    send_anyway(&mut mac, &mut r, &sid, &chat);
+    type_keys(&mut mac, &mut r, &sid, &attached, 1, b" page");
+    let done = anyway_answer(&mut mac, &mut r, &chat);
+    assert_eq!(done, answer("done", "back"));
+    waiting_gone(&mut mac, &mut r, &first, "given");
+    waiting_gone(&mut mac, &mut r, &second, "given");
+    user_message(&mut mac, &mut r, "First");
+    // The draft is one still, so the next message waits.
+    let third = kept(&mut mac, &mut r, &sid, "Third");
+    offered(&mut mac, &mut r, 1);
+    complete();
+    user_message(&mut mac, &mut r, "Second");
+    receipt_in(&mut mac, &mut r, &first, "completed");
+    assert!(!input(&rig).contains("Third"));
+    type_keys(&mut mac, &mut r, &sid, &attached, 2, b"\r");
+    user_message(&mut mac, &mut r, "fix the login page");
+    waiting_gone(&mut mac, &mut r, &third, "given");
+    complete();
+    user_message(&mut mac, &mut r, "Third");
+
+    // A line that Claude Code brings back at a key only.
+    mac.wait(&mut r, |v| v["op"] == "status" && v["state"] == "ready");
+    type_keys(&mut mac, &mut r, &sid, &attached, 3, b"!ls");
+    let fourth = kept(&mut mac, &mut r, &sid, "Fourth");
+    offered(&mut mac, &mut r, 1);
+    send_anyway(&mut mac, &mut r, &sid, &chat);
+    let done = anyway_answer(&mut mac, &mut r, &chat);
+    assert_eq!(done, answer("done", "back"));
+    waiting_gone(&mut mac, &mut r, &fourth, "given");
+    user_message(&mut mac, &mut r, "Fourth");
+    complete();
+    receipt_in(&mut mac, &mut r, &fourth, "completed");
+    type_keys(&mut mac, &mut r, &sid, &attached, 4, b"\r");
+    user_message(&mut mac, &mut r, "!ls");
+
+    // The key does nothing: nothing is sent. Then the text never comes back.
+    stash("stuck");
+    type_keys(&mut mac, &mut r, &sid, &attached, 5, b"stay here");
+    let fifth = kept(&mut mac, &mut r, &sid, "Fifth");
+    offered(&mut mac, &mut r, 1);
+    send_anyway(&mut mac, &mut r, &sid, &chat);
+    let not = anyway_answer(&mut mac, &mut r, &chat);
+    assert_eq!(not, answer("not_possible", "back"));
+    offered(&mut mac, &mut r, 1);
+    assert!(!input(&rig).contains("Fifth"));
+    stash("kept");
+    send_anyway(&mut mac, &mut r, &sid, &chat);
+    let done = anyway_answer(&mut mac, &mut r, &chat);
+    assert_eq!(done, answer("done", "set_aside"));
+    waiting_gone(&mut mac, &mut r, &fifth, "given");
+
+    // A newer text while that one is set aside.
+    stash("");
+    type_keys(&mut mac, &mut r, &sid, &attached, 6, b"a newer one");
+    let sixth = kept(&mut mac, &mut r, &sid, "Sixth");
+    waits_for(&mut mac, &mut r, 1, "typing");
+    send_anyway(&mut mac, &mut r, &sid, &chat);
+    let not = anyway_answer(&mut mac, &mut r, &chat);
+    assert_eq!(not, answer("not_possible", ""));
+    assert!(!input(&rig).contains("Sixth"));
+    let back = chat_ask(&mut mac, &mut r, &sid, &chat, "cancel", &sixth);
+    assert_eq!(back["outcome"], "cancelled");
+    let stashed: Vec<String> = (fake_events(&rig.fake).lines())
+        .filter_map(|l| l.strip_prefix("stashed ").map(str::to_string))
+        .collect();
+    let each = ["fix the login", "fix the login", "!ls", "stay here"];
+    assert_eq!(stashed, each, "set aside before each message");
+    // Nothing that was typed is in a log.
+    let log = runtime_log(&rig);
+    assert!(!log.contains("fix the login") && !log.contains("stay here"));
+}
+
+/// Send Anyway with Codex's input box, also while it works: Ctrl+C only on a
+/// box with text (on an empty one it would quit), and Up brings the text back;
+/// one that doesn't come back leaves the box empty, so nothing waits for it.
+#[test]
+fn send_anyway_puts_codexs_draft_back() {
+    let (rig, fake) = codex_rig();
+    private(&fake.join("box"), "");
+    std::fs::write(fake.join("steer"), "").unwrap();
+    let mut r = Router::new(&rig.astation);
+    let mut mac = Dev::new(&mut r, &rig.log, MAC, false);
+    let (sid, _) = codex_ready(&rig, &fake, &mut r, &mut mac);
+    let chat = mac.open_chat(&mut r, &sid, false);
+    let attached = watch_terminal(&mut mac, &mut r, &sid);
+    type_keys(&mut mac, &mut r, &sid, &attached, 0, b"fix the login");
+    let first = kept(&mut mac, &mut r, &sid, "First");
+    let second = kept(&mut mac, &mut r, &sid, "Second");
+    offered(&mut mac, &mut r, 2);
+    send_anyway(&mut mac, &mut r, &sid, &chat);
+    type_keys(&mut mac, &mut r, &sid, &attached, 1, b" page");
+    let done = anyway_answer(&mut mac, &mut r, &chat);
+    assert_eq!(done, answer("done", "back"));
+    waiting_gone(&mut mac, &mut r, &first, "given");
+    waiting_gone(&mut mac, &mut r, &second, "given");
+    type_keys(&mut mac, &mut r, &sid, &attached, 2, b"\r");
+    within("the typed text", || {
+        fake_events(&fake).contains("steered turn-2 fix the login page")
+    });
+
+    std::fs::write(fake.join("box"), "stuck").unwrap();
+    type_keys(&mut mac, &mut r, &sid, &attached, 3, b"stay here");
+    let third = kept(&mut mac, &mut r, &sid, "Third");
+    offered(&mut mac, &mut r, 1);
+    send_anyway(&mut mac, &mut r, &sid, &chat);
+    let not = anyway_answer(&mut mac, &mut r, &chat);
+    assert_eq!(not, answer("not_possible", "back"));
+    assert!(!fake_events(&fake).contains("Third"));
+    std::fs::write(fake.join("box"), "kept").unwrap();
+    offered(&mut mac, &mut r, 1);
+    send_anyway(&mut mac, &mut r, &sid, &chat);
+    let done = anyway_answer(&mut mac, &mut r, &chat);
+    assert_eq!(done, answer("done", "set_aside"));
+    waiting_gone(&mut mac, &mut r, &third, "given");
+    let fourth = uuid();
+    let text = "Fourth";
+    send_prompt(&mut mac, &mut r, &sid, &fourth, text, Some("queue"));
+    receipt_in(&mut mac, &mut r, &fourth, "completed");
+
+    let did: Vec<String> = (fake_events(&fake).lines())
+        .filter(|l| !l.ends_with("prompt turn-1 first prompt") && !l.starts_with("completed"))
+        .map(str::to_string)
+        .skip_while(|l| !l.starts_with("emptied"))
+        .collect();
+    let expected = [
+        "emptied fix the login",
+        "prompt turn-2 First",
+        "steered turn-2 Second",
+        "steered turn-2 fix the login page",
+        "emptied stay here",
+        "steered turn-2 Third",
+        // What Up brought instead.
+        "emptied fix the login page",
+        "steered turn-2 Fourth",
+    ];
+    assert_eq!(did, expected);
 }
 
 /// A person starts a turn at the terminal and sends more from the phone: what

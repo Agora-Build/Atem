@@ -44,7 +44,7 @@ use super::adopt::{self, Adoption, SpawnRequest, WorkerHandle};
 use super::protocol::LaunchEnv;
 use super::protocol::SessionSummary;
 use super::worker_approvals::Event as ApprovalEvent;
-use super::worker_protocol::{Activity, WorkerMsg, WorkerRecord, unb64};
+use super::worker_protocol::{Activity, AsideStep, Draft, WorkerMsg, WorkerRecord, unb64};
 use crate::chat::adapter::{AgentEvent, LogItem};
 use crate::chat::session::{ChatSession, Out};
 use crate::chat::wire::CloseReason;
@@ -228,6 +228,10 @@ pub struct BrokerSession {
     /// ready agent too (`prompts_held`'s `all`: Codex's plan and rate-limit
     /// prompts): each is refused `busy` meanwhile.
     pub held_all: bool,
+    /// The text typed in the terminal can be set aside (`prompts_held`'s
+    /// `aside`), and how a Send Anyway went on, by its number.
+    pub can_set_aside: bool,
+    aside_steps: Vec<(u64, AsideStep)>,
     /// The worker follows commands typed from the chat (an older one gets
     /// none).
     pub commands: bool,
@@ -342,6 +346,8 @@ impl BrokerSession {
             sign_in: false,
             held: None,
             held_all: false,
+            can_set_aside: false,
+            aside_steps: Vec::new(),
             commands: false,
             menu_closed_at: None,
             model_writes: Default::default(),
@@ -482,6 +488,7 @@ impl BrokerSession {
         // A worker says on connecting.
         self.held = None;
         self.held_all = false;
+        self.can_set_aside = false;
         let exited = handle.info.exited.clone();
         self.worker = Some(handle);
         if !synced {
@@ -818,6 +825,23 @@ impl BrokerSession {
         self.next_seq += 1;
         self.in_flight.insert(seq, (0, WriteTag::Host));
         Ok(seq)
+    }
+
+    /// Sets the text typed at the terminal aside for `messages` chat messages
+    /// (Send Anyway); the number its steps name.
+    pub fn set_aside(&mut self, messages: usize) -> anyhow::Result<u64> {
+        let Some(worker) = self.worker.as_ref().filter(|_| self.is_live()) else {
+            anyhow::bail!("The session has ended");
+        };
+        let seq = self.next_seq;
+        worker.set_aside(seq, messages)?;
+        self.next_seq += 1;
+        Ok(seq)
+    }
+
+    /// How a Send Anyway went on.
+    pub fn take_aside(&mut self) -> Vec<(u64, AsideStep)> {
+        std::mem::take(&mut self.aside_steps)
     }
 
     /// Writes `bytes`, typed at the terminal, here or in an app.
@@ -1343,12 +1367,31 @@ impl BrokerSession {
                     }
                 }
             },
-            WorkerMsg::InputEmptied { input_count } => {
+            WorkerMsg::InputEmptied { input_count, all } => {
                 self.input_count = self.input_count.max(input_count);
-                self.chat.input_emptied(input_count);
+                if all {
+                    self.chat.input_is_empty(input_count);
+                } else {
+                    self.chat.input_emptied(input_count);
+                }
             }
-            WorkerMsg::PromptsHeld { why, all, menu } => {
+            WorkerMsg::Aside { seq, step } => {
+                let back = AsideStep::Over {
+                    draft: Some(Draft::Back),
+                };
+                if step == back {
+                    self.input_count = self.input_count.saturating_add(1);
+                }
+                self.aside_steps.push((seq, step));
+            }
+            WorkerMsg::PromptsHeld {
+                why,
+                all,
+                menu,
+                aside,
+            } => {
                 self.held = why;
+                self.can_set_aside = aside;
                 self.held_all = all && why == Some(super::worker_protocol::Held::Question);
                 if let Some(out) = self.chat.set_menu(menu) {
                     self.chat_out.push(out);

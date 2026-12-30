@@ -562,6 +562,39 @@ fn one_that_may_only_look_takes_nothing_back() {
     assert_eq!(kept(&rt), [1]);
 }
 
+/// `send_anyway` is an own device's with `control`; the runtime gets it then.
+#[test]
+fn only_an_own_device_with_control_sends_anyway() {
+    let mut rt = waiting(WaitReason::Typing);
+    for (who, may) in [
+        (MAC, true),
+        (PHONE, true),
+        (LOOK, false),
+        (BOT, false),
+        (WEB, false),
+    ] {
+        let b = binding(&rt, who, S1, None);
+        rt.host.take_effects();
+        rt.effects.clear();
+        rt.send(
+            who,
+            &json!({"type": "agentChat", "data": {"v": 1, "op": "send_anyway",
+                "conversationId": "conv-1", "agentId": S1, "binding": b}}),
+        );
+        let forwarded =
+            |e: &Effect| matches!(e, Effect::Forward { session_id, .. } if session_id == S1);
+        assert_eq!(rt.effects.iter().any(forwarded), may, "{who}");
+        let codes: Vec<Value> = (rt.take(who).iter())
+            .map(|m| m["data"]["code"].clone())
+            .collect();
+        assert_eq!(
+            codes.contains(&json!("forbidden")),
+            !may,
+            "{who}: {codes:?}"
+        );
+    }
+}
+
 /// The session's end, however it comes: `the session ended; not sent`.
 #[test]
 fn a_sessions_end_sends_nothing() {

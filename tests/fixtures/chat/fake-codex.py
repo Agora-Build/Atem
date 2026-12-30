@@ -12,7 +12,7 @@
 # SessionStart at the next prompt, as Codex does); "/model <name>" switches
 # the model ("Set model to <name>" on the screen, the name in $FAKE_DIR/model);
 # a lone Esc interrupts the running turn (Interrupt hook, turn_aborted);
-# Ctrl+C empties the composer.
+# Ctrl+C empties the composer; an empty one is noted ("quit": Codex would).
 # Control files in $FAKE_DIR (written by the test):
 #   complete       the running turn answers "reply <n>" and ends
 #   ask-<n>.json   a tool call needing approval ({tool_name, tool_input}):
@@ -29,9 +29,13 @@
 #                  "plan", "Implement this plan?"; "limits", the rate-limit
 #                  model switch; removing the file clears the screen
 #                  ("answered")
+#   box            its composer is drawn as Codex 0.180.0 draws it, empty with
+#                  its hint; Up brings back what was sent or emptied with
+#                  Ctrl+C before. While the file says "stuck", Ctrl+C does
+#                  nothing; "kept", what it empties never comes back
 #   exit           the agent exits (SessionEnd)
 # What it saw, in $FAKE_DIR/events: "started", "new <session>",
-# "prompt <turn> <text>", "model <name>",
+# "prompt <turn> <text>", "model <name>", "emptied <text>", "quit",
 # "completed <turn>", "interrupted <turn>", "asked <n>", "answer <n> <behavior>", "dialog <n> allow".
 import json, os, select, subprocess, sys, time, tty, uuid
 
@@ -219,6 +223,28 @@ events.write("started\n")
 os.write(1, b"READY\r\n")
 START, END = b"\x1b[200~", b"\x1b[201~"
 buf, composer = b"", b""
+history, up, drawn = [], 0, None
+
+
+def box_mode():
+    try:
+        return open(os.path.join(ctl, "box")).read().strip() or "works"
+    except FileNotFoundError:
+        return None
+
+
+def draw():
+    """The composer at the bottom, the cursor where the next letter goes."""
+    global drawn
+    if asking or box_mode() is None or drawn == composer:
+        return
+    drawn = composer
+    text = composer.decode("utf-8", "replace").replace("\n", "\r\n  ")
+    hint = "\x1b[2mAsk Codex to do anything\x1b[22m"
+    os.write(1, ("\x1b[2J\x1b[H\u203a %s\r\n\r\n  GPT-6.2 Sol low\x1b[1;1H\u203a %s"
+                 % (text or hint, text)).encode("utf-8"))
+
+
 asks = {}
 asking = False
 while True:
@@ -235,6 +261,9 @@ while True:
                 break
             composer += buf[len(START):e]
             buf = buf[e + len(END):]
+        elif box_mode() and buf.startswith(b"\x1b[A"):
+            buf, up = buf[3:], min(up + 1, len(history))
+            composer = history[-up] if up else composer
         elif buf.startswith(b"\x1b"):
             if len(buf) > 1 and START.startswith(buf):
                 break  # the rest of a paste start follows
@@ -242,12 +271,19 @@ while True:
             if turn and not os.path.exists(os.path.join(ctl, "deaf")):
                 end(True)
         elif buf[:1] == b"\x03":
-            buf, composer = buf[1:], b""
+            buf = buf[1:]
+            if box_mode() == "stuck":
+                continue
+            events.write("emptied %s\n" % composer.decode("utf-8", "replace") if composer else "quit\n")
+            if composer and box_mode() != "kept":
+                history.append(composer)
+            composer, up = b"", 0
         elif buf[:1] in (b"\r", b"\n"):
             buf = buf[1:]
             if composer.strip():
                 text = composer.decode("utf-8", "replace")
-                composer = b""
+                history.append(composer)
+                composer, up = b"", 0
                 if text == "/new":
                     new_session()
                     events.write("new %s\n" % session)
@@ -267,6 +303,8 @@ while True:
             else:
                 composer += buf[:1]
             buf = buf[1:]
+        draw()
+    draw()
     if os.path.exists(os.path.join(ctl, "exit")):
         break
     question = os.path.exists(os.path.join(ctl, "question"))

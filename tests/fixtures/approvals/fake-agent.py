@@ -64,6 +64,13 @@
 #                       else interrupts the running turn, else opens the
 #                       rewind menu ("rewind"); while a file `deaf` exists, a
 #                       menu takes no Escape
+#   stash               beside `box`: keys typed go into the box, and an Enter
+#                       there sends it. Ctrl+S sets its text aside ("stashed
+#                       <text>", "draft stashed" above the box), or brings one
+#                       back into an empty box; after a paste was sent the text
+#                       comes back by itself, but for a "!" or "/" line. While
+#                       the file says "stuck", Ctrl+S does nothing; "kept", the
+#                       text never comes back
 # What it saw, in $FAKE_DIR: argv (its arguments, a JSON list), input (every
 # byte its terminal delivered),
 # events (one line per thing it did: "started", "input <bytes>", "asked <n>", "answer <n>
@@ -328,6 +335,39 @@ def signed_out(turn):
 
 boxed = os.path.exists(os.path.join(ctl, "box"))
 menu, in_box, later_commands = 0, "", []
+stashed = ""
+def stash_mode():
+    try:
+        return open(os.path.join(ctl, "stash")).read().strip() or "works"
+    except FileNotFoundError:
+        return None
+def box_keys(data):
+    """Keys typed into the box, one after the other."""
+    global in_box, stashed
+    text = data.decode("utf-8", "replace")
+    if menu or not all(c.isprintable() or c in "\r\x13\x7f" for c in text):
+        return False
+    for c in text:
+        if c == "\r" and in_box:
+            line, in_box = in_box, ""
+            begin_turn(line)
+        elif c == "\x7f":
+            in_box = in_box[:-1]
+        elif c == "\x13" and stash_mode() != "stuck":
+            if in_box:
+                events.write("stashed %s\n" % in_box)
+                in_box, stashed = "", in_box
+            elif stash_mode() != "kept":
+                in_box, stashed = stashed, ""
+        elif c.isprintable():
+            in_box += c
+    draw()
+    return True
+def text_taken():
+    """A paste was sent: a text set aside comes back."""
+    global in_box, stashed
+    if stashed and stashed[0] not in "!/" and stash_mode() != "kept":
+        in_box, stashed = stashed, ""
 RULE = "\u2500" * 40
 def draw(printed=""):
     """The whole screen, as Claude Code's looks at the bottom."""
@@ -339,7 +379,9 @@ def draw(printed=""):
                  "  \u2193 to navigate \u00b7 esc to go back"]
     else:
         held = in_box or ("Press up to edit queued messages" if later_commands else "")
-        lines = [printed, RULE, "\u276f " + held, RULE, "  ? for shortcuts"]
+        sign, held = ("!", held[1:]) if held.startswith("!") else ("\u276f", held)
+        above = "%40s" % ("draft stashed" if stashed else "")
+        lines = [printed, above, RULE, sign + " " + held, RULE, "  ? for shortcuts"]
     os.write(1, ("\x1b[2J\x1b[H" + "\r\n".join(lines)).encode("utf-8"))
 def record_command(text):
     name, _, given = text.partition(" ")
@@ -472,6 +514,7 @@ while True:
                 events.write("into the menu %s\n" % text)
                 continue
             text, in_box = in_box + text, ""
+            text_taken()
             if boxed and text.startswith("/"):
                 command(text)
                 continue
@@ -489,9 +532,10 @@ while True:
                      "content": tagged(text).strip()})
                 queued.append((text, stamp, mode))
                 events.write("queued %s\n" % text)
+                draw()
                 continue
             begin_turn(text)
-        if boxed and keys(buf):
+        if boxed and buf and START not in buf and (keys(buf) or stash_mode() and box_keys(buf)):
             buf = b""
         typed = os.path.join(ctl, "typed")
         if buf.endswith(b"\r") and os.path.exists(typed):

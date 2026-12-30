@@ -210,6 +210,8 @@ pub const DETAIL_DELIVERED_WHILE_BUSY: &str = "delivered while busy";
 /// command, a `model` switch, a prompt without `deliver`.
 pub const DETAIL_TASK_RUNNING: &str = "a task is running; send when it ends";
 pub const DETAIL_APPROVAL_WAITING: &str = "an approval is waiting; answer it, then send";
+/// Somebody typed in the terminal and didn't send it.
+pub const DETAIL_UNSENT_INPUT: &str = "the terminal has unsent input; finish or clear it there";
 pub const DETAIL_QUESTION_ON_SCREEN: &str =
     "the agent is asking a question in the terminal; answer it there, then send";
 /// `busy` for a prompt without `deliver`, or a command, while chat messages
@@ -921,6 +923,10 @@ struct Attachment {
 impl Attachment {
     fn can(&self, p: Permission) -> bool {
         self.permissions.contains(&p)
+    }
+    /// The user's own device, no service and no browser grant.
+    fn is_own_device(&self) -> bool {
+        self.scope.as_ref().is_none_or(|a| a.scope.is_none())
     }
     /// It may send commands of the agent's own: a service or a browser grant
     /// only with all of `COMMAND_OPS`; `control` is checked as for any
@@ -4791,8 +4797,7 @@ impl<J: Journal> SessionHost<J> {
         ) else {
             return (unknown, Vec::new());
         };
-        let own_device = a.scope.as_ref().is_none_or(|a| a.scope.is_none());
-        if !own_device && a.principal != s.principal {
+        if !a.is_own_device() && a.principal != s.principal {
             return (Cancel::Forbidden, Vec::new());
         }
         let done = match (s.state, self.keeps(sid, request_id)) {
@@ -5771,10 +5776,17 @@ impl<J: Journal> SessionHost<J> {
                 )
             }
             // Reads the runtime serves from its chat history (r8 §B: the
-            // runtime checks a `history`'s selector and fields), and a waiting
-            // message taken back (§J): it knows which conversations are open.
-            Some(op @ ("open" | "close" | "history" | "cancel")) => {
-                if op == "cancel" && !self.attachments[att].can(Permission::Control) {
+            // runtime checks a `history`'s selector and fields), and what
+            // concerns the messages that wait (§J): it knows which
+            // conversations are open.
+            Some(op @ ("open" | "close" | "history" | "cancel" | "send_anyway")) => {
+                let a = &self.attachments[att];
+                let may = match op {
+                    "cancel" => a.can(Permission::Control),
+                    "send_anyway" => a.can(Permission::Control) && a.is_own_device(),
+                    _ => true,
+                };
+                if !may {
                     return Err(ErrorCode::Forbidden);
                 }
                 self.out.push(Effect::Forward {

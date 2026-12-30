@@ -390,6 +390,11 @@ impl WorkerHandle {
         self.send(&BrokerMsg::CloseMenu { seq })
     }
 
+    /// Sets the typed text aside for `messages` chat messages → `aside`.
+    pub fn set_aside(&self, seq: u64, messages: usize) -> Result<()> {
+        self.send(&BrokerMsg::SetAside { seq, messages })
+    }
+
     /// A `model` switch to `model` under the same rules → `write_result`;
     /// `command`: the request of a `/model` from the chat.
     pub fn model_until(

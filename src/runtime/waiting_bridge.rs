@@ -1,9 +1,10 @@
 //! Chat messages that wait (session-v1 §J, `chat.queue`): why the agent takes
-//! none now, and what the open chats hear of them. The session host keeps the
-//! messages and gives them (`SessionHost::set_wait_reason`).
+//! none now, what the open chats hear of them, and Send Anyway. The session
+//! host keeps the messages and gives them (`SessionHost::set_wait_reason`).
 use super::*;
 use crate::chat::codex::adapter::FIRST_PROMPT;
 use crate::chat::files::FileRef;
+use crate::runtime::worker_protocol::{AsideStep, Draft};
 use crate::session_protocol::host::{Cancel, Gone, Kept, WaitReason, code_text};
 use crate::session_protocol::wire::ErrorCode;
 
@@ -15,10 +16,26 @@ struct Asker {
     conversation: String,
 }
 
+/// A Send Anyway that runs.
+struct Anyway {
+    /// The worker's number of it.
+    seq: u64,
+    askers: Vec<Asker>,
+    /// The messages that waited when it was asked for.
+    messages: Vec<String>,
+    /// One of them went.
+    went: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Waiting {
-    /// What `status.waiting` last said, by session.
-    told: HashMap<String, (usize, WaitReason)>,
+    /// What `status.waiting` last said, by session: how many, why, and whether
+    /// Send Anyway is offered.
+    told: HashMap<String, (usize, WaitReason, bool)>,
+    /// The sessions whose typed text can be set aside.
+    offered: HashSet<String>,
+    /// By session.
+    anyway: HashMap<String, Anyway>,
     /// `cancel`s of a message that is being written, by its request.
     cancels: Vec<(String, Asker)>,
     /// The messages whose `waiting` an open chat is still to get, for want of
@@ -83,9 +100,17 @@ impl HostBridge {
         let Some(session) = session_of(cx, sid) else {
             return;
         };
-        let reason = (session.state == BrokerState::Running)
-            .then(|| wait_reason(session, task, keys))
-            .flatten();
+        let runs = session.state == BrokerState::Running;
+        let reason = runs.then(|| wait_reason(session, task, keys)).flatten();
+        let typing = reason == Some(WaitReason::Typing);
+        if typing && session.can_set_aside && !self.waiting.anyway.contains_key(sid) {
+            self.waiting.offered.insert(sid.to_string());
+        } else {
+            self.waiting.offered.remove(sid);
+        }
+        if !runs {
+            self.anyway_over(sid, None, cx);
+        }
         if reason != self.host.wait_reason(sid) {
             self.host.set_wait_reason(sid, reason);
             let effects = self.host.take_effects();
@@ -110,7 +135,11 @@ impl HostBridge {
         if kept.is_empty() {
             return;
         }
-        let waiting = json!({"n": kept.len(), "reason": self.told_reason(&env.agent_id).as_str()});
+        let mut waiting =
+            json!({"n": kept.len(), "reason": self.told_reason(&env.agent_id).as_str()});
+        if self.waiting.offered.contains(&env.agent_id) {
+            waiting["anyway"] = json!(true);
+        }
         match env.op.as_str() {
             "status" => {
                 env.body.insert("waiting".into(), waiting);
@@ -132,16 +161,18 @@ impl HostBridge {
         self.host.wait_reason(sid).unwrap_or(WaitReason::Agent)
     }
 
-    /// A new `status` wherever the number of messages that wait, or why they
-    /// do, changed; and the `waiting` events there is room for again.
+    /// A new `status` wherever what `status.waiting` says changed; and the
+    /// `waiting` events there is room for again.
     pub(super) fn waiting_pass(&mut self, cx: &mut Cx) {
         let sids: Vec<String> = self.per.keys().cloned().collect();
-        self.waiting
-            .told
-            .retain(|sid, _| self.per.contains_key(sid));
+        let known = |sid: &String| self.per.contains_key(sid);
+        self.waiting.told.retain(|sid, _| known(sid));
+        self.waiting.offered.retain(known);
+        self.waiting.anyway.retain(|sid, _| known(sid));
         for sid in sids {
             let n = self.host.kept(&sid).len();
-            let now = (n > 0).then(|| (n, self.told_reason(&sid)));
+            let offered = self.waiting.offered.contains(&sid);
+            let now = (n > 0).then(|| (n, self.told_reason(&sid), offered));
             if self.waiting.told.get(&sid).copied() == now {
                 continue;
             }
@@ -229,6 +260,11 @@ impl HostBridge {
             let outcome = [("outcome", json!(gone.as_str()))];
             self.tell(asker, "waiting_gone", Some(request_id), &outcome, cx);
         }
+        if gone == Gone::Given
+            && let Some(anyway) = self.waiting.anyway.get_mut(sid)
+        {
+            anyway.went |= anyway.messages.iter().any(|m| m == request_id);
+        }
         let outcome = match gone {
             Gone::Given => "given",
             _ => "unknown",
@@ -268,6 +304,80 @@ impl HostBridge {
     fn cancel_result(&mut self, asker: Asker, id: &str, outcome: &str, cx: &mut Cx) {
         let outcome = [("outcome", json!(outcome))];
         self.tell(Some(asker), "cancel_result", Some(id), &outcome, cx);
+    }
+
+    // ── Send Anyway ──
+
+    /// chat-v1 `send_anyway`: the worker sets the typed text aside, and the
+    /// messages that wait now go one by one, each when the input is empty.
+    pub(super) fn send_anyway(&mut self, attachment: &str, env: &ChatEnvelope, cx: &mut Cx) {
+        let sid = &env.agent_id;
+        let Some(asker) = self.open_asker(attachment, env, None, cx) else {
+            return;
+        };
+        if let Some(anyway) = self.waiting.anyway.get_mut(sid) {
+            anyway.askers.push(asker);
+            return;
+        }
+        let kept = self.host.kept(sid).iter();
+        let messages: Vec<String> = kept.map(|k| k.request_id.clone()).collect();
+        let offered = self.waiting.offered.contains(sid) && !messages.is_empty();
+        let seq = (session_of(cx, sid).filter(|_| offered))
+            .and_then(|session| session.set_aside(messages.len()).ok());
+        let Some(seq) = seq else {
+            return self.anyway_result(asker, false, None, cx);
+        };
+        let anyway = Anyway {
+            seq,
+            askers: vec![asker],
+            messages,
+            went: false,
+        };
+        self.waiting.anyway.insert(sid.clone(), anyway);
+        self.sync_wait_reason(sid, cx);
+    }
+
+    /// What the worker says of the Send Anyway on `sid`.
+    pub(super) fn aside_steps(&mut self, sid: &str, steps: Vec<(u64, AsideStep)>, cx: &mut Cx) {
+        for (seq, step) in steps {
+            let running = self.waiting.anyway.get(sid).filter(|a| a.seq == seq);
+            let Some(messages) = running.map(|a| &a.messages) else {
+                continue;
+            };
+            match step {
+                AsideStep::Next => {
+                    let first = self.host.kept(sid).first();
+                    if first.is_some_and(|k| messages.contains(&k.request_id)) {
+                        // The typed text is no reason for this one.
+                        self.draft_aside(sid, true, cx);
+                        self.draft_aside(sid, false, cx);
+                    }
+                }
+                AsideStep::Over { draft } => self.anyway_over(sid, draft, cx),
+            }
+        }
+    }
+
+    fn anyway_over(&mut self, sid: &str, draft: Option<Draft>, cx: &mut Cx) {
+        if let Some(anyway) = self.waiting.anyway.remove(sid) {
+            for asker in anyway.askers {
+                self.anyway_result(asker, anyway.went, draft, cx);
+            }
+        }
+    }
+
+    fn draft_aside(&mut self, sid: &str, aside: bool, cx: &mut Cx) {
+        if let Some(session) = session_of(cx, sid) {
+            session.chat.set_aside(aside);
+        }
+        self.sync_wait_reason(sid, cx);
+    }
+
+    fn anyway_result(&mut self, asker: Asker, went: bool, draft: Option<Draft>, cx: &mut Cx) {
+        let outcome = if went { "done" } else { "not_possible" };
+        let mut fields = vec![("outcome", json!(outcome))];
+        fields.extend(draft.map(|draft| ("draft", json!(draft))));
+        self.tell(Some(asker), "send_anyway_result", None, &fields, cx);
     }
 
     /// Who asks in `env`, whose conversation must be open here; else it is told

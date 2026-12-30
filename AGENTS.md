@@ -77,7 +77,7 @@ The repository is a Cargo workspace: the `atem` binary at the root and four libr
 | Pairing and device verification | `src/pairing.rs`, `pairing_wire.rs`, `pair_verify.rs`, `pair_folders.rs`, `memory/verification.rs`, `runtime/ops.rs` | `astation-connection.md`, `e2e-encryption.md` |
 | Agent PTY and the shared terminal | `src/pty_session.rs`, `pty_open.rs`, `terminal_share.rs`, `tui/` | `shared-terminal.md` |
 | The machine's CPU, memory and disk use, for the terminal's row and the apps | `src/health.rs`, `tui/health.rs`, `runtime/load_bridge.rs` | `shared-terminal.md`, session-v1 R9.18 |
-| Agent chat and approvals (Claude and Codex adapters, the hook script), files sent with a prompt, messages that wait | `src/chat/`, `runtime/worker_chat.rs`, `runtime/worker_approvals.rs`, `runtime/chat_files.rs`, `runtime/waiting_bridge.rs` | `agent-chat-host.md`, `agent-chat-api.md` |
+| Agent chat and approvals (Claude and Codex adapters, the hook script), files sent with a prompt, messages that wait | `src/chat/`, `runtime/worker_chat.rs`, `runtime/worker_approvals.rs`, `runtime/chat_files.rs`, `runtime/waiting_bridge.rs`, `runtime/worker_aside.rs` | `agent-chat-host.md`, `agent-chat-api.md` |
 | Hosting: `runtime.toml`, remote launch, tasks, messages, attachments | `src/runtime/host_work*.rs`, `host_attachments.rs`, `task_turns_bridge.rs` | `agent-hosting.md`, `protocol/atem-host-work-v1.md`, `task-results.md`, `task-delete.md` |
 | Delegated work, messages between hosts, mailboxes, control feeds | `src/runtime/delegated/`, `host_clock/` | `messages-and-tasks.md`, `offline-tasks.md`, `protocol/atem-host-work-v1.md` |
 | Agent workspaces | `src/runtime/workspaces/`, `workspace_*.rs` | `agent-workspaces.md` |

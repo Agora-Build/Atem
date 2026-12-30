@@ -674,6 +674,39 @@ the channel has room, the rest as it drains; `waiting_gone`; the answers of
 Known limits, pending a capture: Esc in Claude's terminal with a message queued,
 and a long multi-line one coming back as a paste placeholder.
 
+### Send Anyway
+
+A text that somebody typed in the terminal and didn't send makes messages wait
+(`typing`). `send_anyway` sets it aside, lets the messages that wait go, and puts
+it back (session-v1 §J). The worker does it (`src/runtime/worker_aside.rs`),
+since it alone sees the input box; the text never leaves it.
+
+- **Offered** (`prompts_held`'s `aside`, `status.waiting.anyway`) while the box
+  is on the screen with text in it, and in Claude Code no `draft stashed`: a
+  second text set aside replaces the first, which would be lost. The worker reads
+  the box cell by cell (`worker_aside::look`): the hint an empty box shows is no
+  text, and text behind the cursor may be one, so it isn't offered then. A worker
+  of an older build never offers it.
+- **The keys** (measured with Claude Code 2.1.358 and codex-cli 0.180.0): Ctrl+S
+  in Claude Code; Ctrl+C in Codex, which would quit or stop the turn on an empty
+  box. Each is pressed only for the text the box shows in the same step, and
+  0.3 s after the last key typed at the terminal.
+- **The messages** go one by one, as every message does: the worker says when the
+  box is empty (`aside` `next`), the bridge gives the next one, and only that is
+  written. A box that isn't empty after 2 s gets none. Claude Code puts the text
+  back by itself after a message, so it is set aside again before the next.
+- **Back**: Claude Code has done it, or for a `!` or `/` line does it at one
+  Ctrl+S on the empty box. In Codex the text is in the history: Up, once for each
+  message sent and once more, until the box shows what it showed before. What Up
+  brought instead is emptied again. The text is a draft then as before; when it
+  isn't back and the box is empty, nothing is.
+- **Keys typed meanwhile** wait in the worker and go in afterwards. After 4 s no
+  other message goes, and bringing the text back takes 5 s at most. A dialog, a
+  question or a menu ends it at once.
+- Known limit: when Claude Code keeps the text set aside, the next message waits
+  for `typing` until somebody sends or clears it at the terminal, since Claude
+  Code would put it back into the message after that.
+
 ### Commands of the agent's own
 
 A device's prompt that starts with `/` ([agent-chat-api.md](agent-chat-api.md)
