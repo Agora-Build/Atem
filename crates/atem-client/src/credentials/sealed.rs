@@ -458,38 +458,19 @@ impl Content {
                 out.string(value.value.expose());
             }
             Content::Connection(connection) => {
-                out.raw("\"public\":{");
-                for (i, (name, value)) in connection.public.iter().enumerate() {
-                    if i > 0 {
-                        out.raw(",");
-                    }
-                    out.string(name);
-                    out.raw(":");
-                    out.string(value);
-                }
-                out.raw("},\"secret\":{");
-                for (i, (name, value)) in connection.secret.iter().enumerate() {
-                    if i > 0 {
-                        out.raw(",");
-                    }
-                    out.string(name);
-                    out.raw(":");
-                    out.string(value.expose());
-                }
-                out.raw("}");
+                let public = connection.public.iter();
+                let secret = connection.secret.iter();
+                out.raw("\"public\":");
+                json::write_object(out, public.map(|(n, v)| (n.as_str(), v.as_str())));
+                out.raw(",\"secret\":");
+                json::write_object(out, secret.map(|(n, v)| (n.as_str(), v.expose())));
             }
             Content::Names(list) => list.write(out),
             Content::Tools(tools) => tools.write(out),
         }
         if !self.sessions().is_empty() {
-            out.raw(",\"sessions\":[");
-            for (i, id) in self.sessions().iter().enumerate() {
-                if i > 0 {
-                    out.raw(",");
-                }
-                out.string(id);
-            }
-            out.raw("]");
+            out.raw(",\"sessions\":");
+            json::write_array(out, self.sessions().iter().map(String::as_str));
         }
         out.raw("}");
     }

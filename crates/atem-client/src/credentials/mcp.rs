@@ -15,14 +15,14 @@
 //!   absent when there are none) and `secret.env` (a JSON object, as text,
 //!   of 1 to 16 variable names and their values).
 //!
-//! A refusal names a rule and at most a member, never a value.
+//! A refusal names a rule and at most a member, or a header or variable in
+//! it, never a value.
 use super::Refusal;
 use super::base_url::{base_url_ok, local_url_ok};
 use super::json::{self, Json};
 use super::names::{MAX_VALUE_BYTES, Reference};
 use super::sealed::{MAX_MEMBER_VALUE_BYTES, Secret};
 use std::collections::BTreeSet;
-use zeroize::Zeroizing;
 
 /// The service of an MCP server's connection (in any ASCII case).
 pub const SERVICE: &str = "MCP";
@@ -62,7 +62,8 @@ pub fn agent_name(name: &str) -> String {
     format!("atem_{}", name.to_ascii_lowercase().replace(' ', "_"))
 }
 
-/// Which rule an MCP server, or the settings pasted for one, breaks.
+/// Which rule an MCP server, or the settings pasted for one, breaks. From
+/// `Sse` on, only the reader of pasted settings gives them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum McpCode {
     /// The name after `MCP:`.
@@ -80,8 +81,15 @@ pub enum McpCode {
     Headers,
     Query,
     Env,
-    /// Pasted settings of the type `sse`, which Atem doesn't take.
+    /// The type `sse`, which Atem doesn't take.
     Sse,
+    /// A value holds a placeholder such as `${API_KEY}`
+    /// ([`McpRefusal::member`], [`McpRefusal::name`]).
+    Placeholder,
+    /// A server that isn't an object.
+    NotObject,
+    /// Agents would see the name as an earlier server's.
+    NameTwice,
     /// Pasted text over 65,536 bytes.
     Size,
     /// Pasted text that isn't strict JSON.
@@ -91,24 +99,6 @@ pub enum McpCode {
 }
 
 impl McpCode {
-    pub const ALL: [McpCode; 15] = [
-        McpCode::Name,
-        McpCode::Member,
-        McpCode::Length,
-        McpCode::Address,
-        McpCode::Url,
-        McpCode::Command,
-        McpCode::Args,
-        McpCode::Off,
-        McpCode::Headers,
-        McpCode::Query,
-        McpCode::Env,
-        McpCode::Sse,
-        McpCode::Size,
-        McpCode::Json,
-        McpCode::Servers,
-    ];
-
     /// The stable code.
     pub const fn code(self) -> &'static str {
         match self {
@@ -124,6 +114,9 @@ impl McpCode {
             McpCode::Query => "query",
             McpCode::Env => "env",
             McpCode::Sse => "sse",
+            McpCode::Placeholder => "placeholder",
+            McpCode::NotObject => "not_object",
+            McpCode::NameTwice => "name_twice",
             McpCode::Size => "size",
             McpCode::Json => "json",
             McpCode::Servers => "servers",
@@ -151,6 +144,9 @@ impl McpCode {
                 "an MCP server's env is a JSON object of 1 to 16 variable names and values"
             }
             McpCode::Sse => "an MCP server of the type sse isn't taken",
+            McpCode::Placeholder => "a value of pasted MCP settings holds a placeholder",
+            McpCode::NotObject => "a server of pasted MCP settings isn't an object",
+            McpCode::NameTwice => "two pasted MCP servers have names agents would see as the same",
             McpCode::Size => "pasted MCP settings are at most 65,536 bytes",
             McpCode::Json => "pasted MCP settings aren't strict JSON",
             McpCode::Servers => "pasted MCP settings hold no servers",
@@ -163,8 +159,12 @@ impl McpCode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpRefusal {
     pub code: McpCode,
-    /// The member's name, for [`McpCode::Member`] and [`McpCode::Length`].
+    /// The member's name, for [`McpCode::Member`], [`McpCode::Length`] and
+    /// [`McpCode::Placeholder`].
     pub member: Option<String>,
+    /// For a [`McpCode::Placeholder`] in `headers` or `env`: which header or
+    /// variable.
+    pub name: Option<String>,
 }
 
 impl McpRefusal {
@@ -172,13 +172,18 @@ impl McpRefusal {
         McpRefusal {
             code,
             member: Some(name.to_owned()),
+            name: None,
         }
     }
 }
 
 impl From<McpCode> for McpRefusal {
     fn from(code: McpCode) -> McpRefusal {
-        McpRefusal { code, member: None }
+        McpRefusal {
+            code,
+            member: None,
+            name: None,
+        }
     }
 }
 
@@ -293,16 +298,13 @@ fn named_ok(text: &str, rule: fn(&str, &str) -> bool) -> bool {
             .all(|(name, value)| value.as_str().is_some_and(|value| rule(name, value)))
 }
 
-/// A header: its name a token (RFC 9110), its value visible ASCII, spaces
-/// and tabs.
+/// A header: its name a token (RFC 9110), its value printable ASCII.
 fn header_ok(name: &str, value: &str) -> bool {
     !name.is_empty()
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
-        && value
-            .bytes()
-            .all(|b| b == b'\t' || (0x20..=0x7e).contains(&b))
+        && value.bytes().all(|b| (0x20..=0x7e).contains(&b))
 }
 
 /// A variable: its name `[A-Za-z_][A-Za-z0-9_]*`, its value with no NUL.
@@ -328,11 +330,40 @@ pub struct Members {
     pub secret: Vec<(String, Secret)>,
 }
 
+/// An address, split for its connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Address {
+    /// `public.url`.
+    pub url: String,
+    /// `secret.query`, none when the address has none.
+    pub query: Option<Secret>,
+}
+
+/// Splits `address` at its first `?` into a server's `url` and `query`,
+/// both by their rules ([`check_members`]). An empty query is left out.
+pub fn split_address(address: &str) -> Refused<Address> {
+    let (url, query) = address.split_once('?').unwrap_or((address, ""));
+    let query = (!query.is_empty()).then(|| Secret::copy_of(query));
+    let secret: Vec<_> = query
+        .iter()
+        .map(|q| ("query".to_owned(), q.clone()))
+        .collect();
+    check_members(&[("url".to_owned(), url.to_owned())], &secret)?;
+    Ok(Address {
+        url: url.to_owned(),
+        query,
+    })
+}
+
 /// One server of pasted settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PastedServer {
-    /// The name as pasted, which may be outside [`server_name_ok`].
+    /// The name as pasted.
     pub name: String,
+    /// Why a server whose settings are given needs another name:
+    /// [`McpCode::Name`], or [`McpCode::NameTwice`] after an earlier such
+    /// server.
+    pub name_refusal: Option<McpCode>,
     /// Its members, by their rules ([`check_members`]); or why it can't be
     /// taken over: the rest of the server isn't given then.
     pub members: Refused<Members>,
@@ -341,14 +372,17 @@ pub struct PastedServer {
 /// The servers of an MCP server's own instructions, in their order. `text`
 /// is one JSON object, at most 65,536 bytes: `{"mcpServers":{…}}`,
 /// `{"servers":{…}}` (what stands beside either is left out) or the servers
-/// themselves, each a name and an object of:
+/// themselves (what isn't an object there, such as `"$schema"`, is left
+/// out), each a name and an object; or one server's object alone, which has
+/// a `command` or a `url` that is a string: its name is empty. A server is:
 /// - `url`, split at its first `?` into `url` and `query`, and `headers`;
 /// - or `command`, `args` and `env`;
 /// - `type`: `stdio` with a `command`; `http`, `streamable-http` or
 ///   `streamableHttp` with a `url`; `sse` has a code of its own.
 ///
-/// Another member is refused by its name. An empty `args`, `headers`, `env`
-/// or query is left out.
+/// Another member is refused by its name, and so is a value with a
+/// placeholder (`${NAME}`), which only the program it was written for fills
+/// in. An empty `args`, `headers`, `env` or query is left out.
 pub fn read_pasted(text: &str) -> Refused<Vec<PastedServer>> {
     if text.len() > MAX_PASTED_BYTES {
         return Err(McpCode::Size.into());
@@ -357,24 +391,42 @@ pub fn read_pasted(text: &str) -> Refused<Vec<PastedServer>> {
     let Json::Object(top) = &json else {
         return Err(McpCode::Servers.into());
     };
-    let servers = match member(top, "mcpServers").or_else(|| member(top, "servers")) {
+    let wrapped = member(top, "mcpServers").or_else(|| member(top, "servers"));
+    let servers = match wrapped {
         Some(Json::Object(servers)) => servers,
         Some(_) => return Err(McpCode::Servers.into()),
         None => top,
     };
-    if servers.is_empty() {
+    let text = |name: &str| matches!(member(top, name), Some(Json::String(_)));
+    let servers: Vec<(&str, &Json)> = match wrapped {
+        None if text("command") || text("url") => vec![("", &json)],
+        _ => servers.iter().map(|(name, s)| (name.as_str(), s)).collect(),
+    };
+    if !servers.iter().any(|(_, s)| matches!(s, Json::Object(_))) {
         return Err(McpCode::Servers.into());
     }
-    servers
-        .iter()
-        .map(|(name, server)| match server {
-            Json::Object(members) => Ok(PastedServer {
-                name: name.clone(),
-                members: read_server(members),
-            }),
-            _ => Err(McpCode::Servers.into()),
-        })
-        .collect()
+    let mut read = Vec::new();
+    let mut names = BTreeSet::new();
+    for (name, server) in servers {
+        let members = match server {
+            Json::Object(members) => read_server(members),
+            _ if wrapped.is_none() => continue,
+            _ => Err(McpCode::NotObject.into()),
+        };
+        let name_refusal = if members.is_err() {
+            None
+        } else if !server_name_ok(name) {
+            Some(McpCode::Name)
+        } else {
+            (!names.insert(agent_name(name))).then_some(McpCode::NameTwice)
+        };
+        read.push(PastedServer {
+            name: name.to_owned(),
+            name_refusal,
+            members,
+        });
+    }
+    Ok(read)
 }
 
 fn member<'a>(members: &'a [(String, Json)], name: &str) -> Option<&'a Json> {
@@ -390,32 +442,49 @@ fn read_server(members: &[(String, Json)]) -> Refused<Members> {
     if let Some((name, _)) = members.iter().find(|(n, _)| !known.contains(&n.as_str())) {
         return Err(McpRefusal::member(McpCode::Member, name));
     }
-    let text = |name: &str, code: McpCode| match member(members, name) {
-        Some(value) => value.as_str().map(Some).ok_or(code),
-        None => Ok(None),
-    };
     let mut read = Members::default();
-    if let Some(url) = text("url", McpCode::Url)? {
-        let (url, query) = url.split_once('?').unwrap_or((url, ""));
-        read.public.push(("url".to_owned(), url.to_owned()));
-        if !query.is_empty() {
-            read.secret
-                .push(("query".to_owned(), Secret::copy_of(query)));
+    if let Some(address) = member(members, "url") {
+        let address = address.as_str().ok_or(McpCode::Url)?;
+        if placeholder(address) {
+            let url = address.split('?').next().unwrap_or_default();
+            let member = if url.contains("${") { "url" } else { "query" };
+            return Err(McpRefusal::member(McpCode::Placeholder, member));
         }
+        let Address { url, query } = split_address(address)?;
+        read.public.push(("url".to_owned(), url));
+        read.secret.extend(query.map(|q| ("query".to_owned(), q)));
     }
-    if let Some(command) = text("command", McpCode::Command)? {
+    if let Some(command) = member(members, "command") {
+        let command = command.as_str().ok_or(McpCode::Command)?;
+        if placeholder(command) {
+            return Err(McpRefusal::member(McpCode::Placeholder, "command"));
+        }
         read.public.push(("command".to_owned(), command.to_owned()));
     }
-    if let Some(args) = member(members, "args")
-        && let Some(args) = array_text(args).ok_or(McpCode::Args)?
-    {
-        read.public.push(("args".to_owned(), args.to_string()));
+    if let Some(args) = member(members, "args") {
+        let args = strings(args).ok_or(McpCode::Args)?;
+        if args.iter().any(|arg| placeholder(arg)) {
+            return Err(McpRefusal::member(McpCode::Placeholder, "args"));
+        }
+        if !args.is_empty() {
+            let text = json::written(|out| json::write_array(out, args.iter().copied()));
+            read.public.push(("args".to_owned(), text.to_string()));
+        }
     }
     for (name, code) in [("headers", McpCode::Headers), ("env", McpCode::Env)] {
-        if let Some(value) = member(members, name)
-            && let Some(object) = object_text(value).ok_or(code)?
-        {
-            read.secret.push((name.to_owned(), Secret::new(object)));
+        let Some(values) = member(members, name) else {
+            continue;
+        };
+        let values = named_strings(values).ok_or(code)?;
+        if let Some((held, _)) = values.iter().find(|(_, value)| placeholder(value)) {
+            return Err(McpRefusal {
+                name: Some((*held).to_owned()),
+                ..McpRefusal::member(McpCode::Placeholder, name)
+            });
+        }
+        if !values.is_empty() {
+            let text = json::written(|out| json::write_object(out, values.iter().copied()));
+            read.secret.push((name.to_owned(), Secret::new(text)));
         }
     }
     let other = match kind {
@@ -431,50 +500,31 @@ fn read_server(members: &[(String, Json)]) -> Refused<Members> {
     Ok(read)
 }
 
-/// A JSON array of strings as text, `Some(None)` when it is empty; none for
-/// anything else.
-fn array_text(json: &Json) -> Option<Option<Zeroizing<String>>> {
-    let Json::Array(items) = json else {
-        return None;
-    };
-    let items: Vec<&str> = items.iter().map(Json::as_str).collect::<Option<_>>()?;
-    Some((!items.is_empty()).then(|| {
-        json::written(|out| {
-            out.raw("[");
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    out.raw(",");
-                }
-                out.string(item);
-            }
-            out.raw("]");
-        })
-    }))
+/// Whether a pasted value holds `${` … `}`: `${NAME}`, `${NAME:-default}`,
+/// `${input:token}`.
+fn placeholder(value: &str) -> bool {
+    value
+        .split_once("${")
+        .is_some_and(|(_, after)| after.contains('}'))
 }
 
-/// A JSON object of strings as text, as [`array_text`].
-fn object_text(json: &Json) -> Option<Option<Zeroizing<String>>> {
-    let Json::Object(members) = json else {
-        return None;
-    };
-    let members: Vec<(&str, &str)> = members
-        .iter()
-        .map(|(name, value)| Some((name.as_str(), value.as_str()?)))
-        .collect::<Option<_>>()?;
-    Some((!members.is_empty()).then(|| {
-        json::written(|out| {
-            out.raw("{");
-            for (i, (name, value)) in members.iter().enumerate() {
-                if i > 0 {
-                    out.raw(",");
-                }
-                out.string(name);
-                out.raw(":");
-                out.string(value);
-            }
-            out.raw("}");
-        })
-    }))
+/// The items of a JSON array of strings; none for anything else.
+fn strings(json: &Json) -> Option<Vec<&str>> {
+    match json {
+        Json::Array(items) => items.iter().map(Json::as_str).collect(),
+        _ => None,
+    }
+}
+
+/// The members of a JSON object of strings; none for anything else.
+fn named_strings(json: &Json) -> Option<Vec<(&str, &str)>> {
+    match json {
+        Json::Object(members) => members
+            .iter()
+            .map(|(name, value)| Some((name.as_str(), value.as_str()?)))
+            .collect(),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -544,7 +594,8 @@ mod tests {
                 "bad header":{{"url":"https://example.com","headers":{{"X Key":"{KEY}"}}}},
                 "bad variable":{{"command":"npx","env":{{"X-KEY":"{KEY}"}}}},
                 "two":{{"command":"npx","headers":{{"X-Key":"{KEY}"}}}},
-                "more":{{"command":"npx","cwd":"/{KEY}"}}}}"#
+                "more":{{"command":"npx","cwd":"/{KEY}"}},
+                "to fill in":{{"command":"npx","env":{{"X_KEY":"${{K:-{KEY}}}"}}}}}}"#
         ))
         .unwrap();
         let codes: Vec<_> = read
@@ -559,12 +610,17 @@ mod tests {
                 Some(McpCode::Headers),
                 Some(McpCode::Env),
                 Some(McpCode::Member),
-                Some(McpCode::Member)
+                Some(McpCode::Member),
+                Some(McpCode::Placeholder)
             ]
         );
         let shown = format!("{read:?}");
         assert!(!shown.contains(KEY), "{shown}");
         let secret = &read[0].members.as_ref().unwrap().secret;
         assert_eq!(secret[0].1.expose(), format!("key={KEY}"));
+        let split = split_address(&format!("https://example.com/mcp?key={KEY}"));
+        assert!(!format!("{split:?}").contains(KEY));
+        let refused = split_address(&format!("http://example.com/mcp?key={KEY}"));
+        assert_eq!(refused, Err(McpCode::Url.into()));
     }
 }

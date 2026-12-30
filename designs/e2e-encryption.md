@@ -4783,11 +4783,11 @@ not typed):
   agents see and the bytes of the texts that are on, 33 rows a rule refuses
   with its code and entry, a row at the limit and one over it, and 14 whose
   JSON is no such row), `mcp_servers` (the names agents see, 9 servers taken,
-  53 refused, and 15 pasted settings with what is read from them), `commits`
-  (34 commits by the core's commit builder, 31 of them one history, each
-  with its confirmation and its size, 11 of them routine and 2 a new index
-  key: alone, and with a removed host's scope deleted and a new key for
-  `global`; 48 a rule refuses; a commit of exactly 15 MiB and one of 4 bytes
+  54 refused, 12 addresses split or refused, and 24 pasted settings with what
+  is read from them), `commits` (37 commits by the core's commit builder, 34
+  of them one history, each with its confirmation and its size, 11 of them
+  routine and 2 a new index key: alone, and with a removed host's scope
+  deleted and a new key for `global`; 48 a rule refuses; a commit of exactly 15 MiB and one of 4 bytes
   more, refused; a commit's 4 grants and 4 refused; what a host then holds)
   and `holders` (who is granted which scope's key: 10 views refused, 4
   answered, and 6 device-list changes with the scopes that get a new key,

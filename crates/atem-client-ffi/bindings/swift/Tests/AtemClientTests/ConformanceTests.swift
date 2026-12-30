@@ -5010,7 +5010,7 @@ final class ConformanceTests: XCTestCase {
                 try eq(why?.member, c["member"] as? String, what)
             }
             let refusals = a(ms["refused"]).map(o)
-            try eq(refusals.count, 53)
+            try eq(refusals.count, 54)
             for c in refusals {
                 let why = credMcpCheck(name: s(c["name"]), publicFields: credFieldsOf(c["public"]), secretFields: credFieldsOf(c["secret"]))
                 try told(why, c, js(c))
@@ -5018,8 +5018,16 @@ final class ConformanceTests: XCTestCase {
             func byName(_ fields: [CredField]) -> [CredField] {
                 fields.sorted { $0.name.utf8.lexicographicallyPrecedes($1.name.utf8) }
             }
+            let addresses = a(ms["addresses"]).map(o)
+            try eq(addresses.count, 12)
+            for c in addresses {
+                let split = credMcpSplitAddress(address: s(c["address"]))
+                try eq(split.url, c["url"] as? String, js(c))
+                try eq(split.query, c["query"] as? String, js(c))
+                try told(split.refusal, c, js(c))
+            }
             let pasted = a(ms["pasted"]).map(o)
-            try eq(pasted.count, 15)
+            try eq(pasted.count, 24)
             for c in pasted {
                 let text = s(c["text"])
                 let got = credMcpReadPasted(text: text)
@@ -5028,12 +5036,14 @@ final class ConformanceTests: XCTestCase {
                 try eq(got.servers.map { $0.name }, servers.map { s($0["name"]) }, text)
                 for (server, x) in zip(got.servers, servers) {
                     try told(server.refusal, x, text)
+                    try eq(server.refusal?.name, x["in_member"] as? String, text)
+                    try eq(server.nameRefusal.map { snake(String(describing: $0)) }, x["name_code"] as? String, text)
                     try eq(byName(server.publicFields), credFieldsOf(x["public"] ?? [String: Any]()), text)
                     try eq(byName(server.secretFields), credFieldsOf(x["secret"] ?? [String: Any]()), text)
                 }
             }
             let long = credMcpReadPasted(text: "{\"a\":{\"command\":\"\(String(repeating: "x", count: 65536))\"}}")
-            try eq(long, CredPasted(servers: [], refusal: CredMcpRefusal(code: .size, member: nil)))
+            try eq(long, CredPasted(servers: [], refusal: CredMcpRefusal(code: .size, member: nil, name: nil)))
         }
         check("credentials: rows, c1. texts and their statements") {
             let log = try credLog()
@@ -5363,7 +5373,7 @@ final class ConformanceTests: XCTestCase {
             let log = try credLog()
             let managers = try credManagers()
             let cases = a(o(cred["commits"])["cases"]).map(o)
-            try eq(cases.count, 34)
+            try eq(cases.count, 37)
             var routine: [String] = []
             for c in cases {
                 let name = s(c["name"])

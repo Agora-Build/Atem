@@ -3598,23 +3598,55 @@ check("credentials: MCP servers, and the settings pasted for one", () => {
   for (const c of ms.agent_names) eq(m.credMcpAgentName(c.name), c.agent_name, c.name);
   eq(ms.valid.length, 9);
   for (const c of ms.valid) eq(m.credMcpCheck("work", credFieldsOf(c.public), credFieldsOf(c.secret)), null, str(c));
-  eq(ms.refused.length, 53);
+  eq(ms.refused.length, 54);
   for (const c of ms.refused) {
-    eq(m.credMcpCheck(c.name, credFieldsOf(c.public), credFieldsOf(c.secret)), { code: c.code, member: c.member }, str(c));
+    eq(m.credMcpCheck(c.name, credFieldsOf(c.public), credFieldsOf(c.secret)), { code: c.code, member: c.member, name: null }, str(c));
   }
-  eq(ms.pasted.length, 15);
+  eq(ms.addresses.length, 12);
+  for (const c of ms.addresses) {
+    const refusal = c.code ? { code: c.code, member: c.member, name: null } : null;
+    eq(m.credMcpSplitAddress(c.address), { url: c.url ?? null, query: c.query ?? null, refusal }, c.address);
+  }
+  eq(ms.pasted.length, 24);
   const byName = (fields) => [...fields].sort((a, b) => (a.name < b.name ? -1 : 1));
   for (const c of ms.pasted) {
     const got = m.credMcpReadPasted(c.text);
-    eq(got.refusal, c.code ? { code: c.code, member: null } : null, c.text);
+    eq(got.refusal, c.code ? { code: c.code, member: null, name: null } : null, c.text);
     eq(got.servers.map((x) => ({ ...x, publicFields: byName(x.publicFields), secretFields: byName(x.secretFields) })),
       (c.servers ?? []).map((x) => ({
-        name: x.name, publicFields: credFieldsOf(x.public ?? {}), secretFields: credFieldsOf(x.secret ?? {}),
-        refusal: x.code ? { code: x.code, member: x.member } : null,
+        name: x.name, nameRefusal: x.name_code ?? null,
+        publicFields: credFieldsOf(x.public ?? {}), secretFields: credFieldsOf(x.secret ?? {}),
+        refusal: x.code ? { code: x.code, member: x.member, name: x.in_member } : null,
       })), c.text);
   }
   const size = m.credMcpReadPasted(`{"a":{"command":"${"x".repeat(65536)}"}}`);
-  eq(size, { servers: [], refusal: { code: "size", member: null } });
+  eq(size, { servers: [], refusal: { code: "size", member: null, name: null } });
+  // An argument of another shape is named with what it takes, and what was
+  // given is never repeated: it may hold a secret.
+  const fields = "[{name, value}]";
+  const global = { kind: "global" };
+  const connection = { type: "connection", publicFields: [], secretFields: [], sessions: [] };
+  for (const [call, argument, takes] of [
+    [() => m.credMcpCheck("x", [], { headers: "SECRETKEY" }), "secretFields", fields],
+    [() => m.credMcpCheck("x", "SECRETKEY", []), "publicFields", fields],
+    [() => m.credMcpCheck("x", [], [{ name: "env", value: ["SECRETKEY"] }]), "secretFields", fields],
+    [() => m.credContentJson("KEY", global, "SECRETKEY"), "content", "publicFields"],
+    [() => m.credContentJson("KEY", global, { type: "SECRETKEY" }), "content", "publicFields"],
+    [() => m.credContentJson("Agora:x", global, { ...connection, secretFields: "SECRETKEY" }), "content", "secretFields"],
+    [() => m.credContentJson("KEY", { kind: "SECRETKEY" }, { type: "value", value: "v", sessions: [] }), "scope", "{kind, id}"],
+  ]) {
+    let error;
+    try {
+      call();
+    } catch (e) {
+      error = e;
+    }
+    eq([error?.kind, error?.code], ["credential", "malformed"], argument);
+    if (!error.detail.startsWith(`${argument}: expected `) || !error.detail.includes(takes)) throw new Error(error.detail);
+    if ([error.message, error.detail, String(error.stack)].some((text) => text.includes("SECRETKEY"))) {
+      throw new Error(`${argument}: repeats what was given`);
+    }
+  }
 });
 check("credentials: rows, c1. texts and their statements", () => {
   const log = credLog();
@@ -3877,7 +3909,7 @@ const credGrantStr = (g) => ({ ...g, dirCounter: String(g.dirCounter) });
 check("credentials: a commit, byte for byte, says which confirmation it asks", () => {
   const log = credLog();
   const store = credStore();
-  eq(cred.commits.cases.length, 34);
+  eq(cred.commits.cases.length, 37);
   const routine = [];
   for (const c of cred.commits.cases) {
     const e = c.expect;

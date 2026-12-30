@@ -1452,6 +1452,9 @@ MCP_REASONS = {
     "query": "an MCP server's query is outside its rule",
     "env": "an MCP server's env is a JSON object of 1 to 16 variable names and values",
     "sse": "an MCP server of the type sse isn't taken",
+    "placeholder": "a value of pasted MCP settings holds a placeholder",
+    "not_object": "a server of pasted MCP settings isn't an object",
+    "name_twice": "two pasted MCP servers have names agents would see as the same",
     "size": "pasted MCP settings are at most 65,536 bytes",
     "json": "pasted MCP settings aren't strict JSON",
     "servers": "pasted MCP settings hold no servers",
@@ -1459,11 +1462,11 @@ MCP_REASONS = {
 
 
 class McpRefused(Refused):
-    """Which rule an MCP server breaks, and which member."""
+    """Which rule an MCP server breaks, which member, and which name in it."""
 
-    def __init__(self, code, member=None):
+    def __init__(self, code, member=None, in_member=None):
         super().__init__("malformed", MCP_REASONS[code])
-        self.code, self.member = code, member
+        self.code, self.member, self.in_member = code, member, in_member
 
 
 def mcp_agent_name(name):
@@ -1488,7 +1491,7 @@ def mcp_members(public, secret):
         )
 
     def header_value(x):
-        return all(c == "\t" or " " <= c <= "~" for c in x)
+        return all(" " <= c <= "~" for c in x)
 
     for part, known in ((public, ("url", "command", "args", "off")), (secret, ("headers", "query", "env"))):
         for name, value in part.items():
@@ -1536,9 +1539,16 @@ def mcp_check(name, public, secret):
     mcp_members(public, secret)
 
 
+def mcp_split(address):
+    """An address split at its first `?`: the url, and the query or None."""
+    url, _, query = address.partition("?")
+    mcp_members({"url": url}, {"query": query} if query else {})
+    return url, query or None
+
+
 def mcp_pasted(text):
-    """A server's own instructions read: `[(name, public, secret)]`, or in
-    place of the members the refusal."""
+    """A server's own instructions read: `[(name, the name's code or None,
+    (public, secret) or the refusal)]`."""
     if len(text.encode("utf-8")) > 65536:
         raise McpRefused("size")
     ok, v = strict_json(text)
@@ -1546,14 +1556,28 @@ def mcp_pasted(text):
         raise McpRefused("json")
     if not isinstance(v, dict):
         raise McpRefused("servers")
-    servers = v.get("mcpServers", v.get("servers", v))
-    if not isinstance(servers, dict) or not servers or not all(isinstance(x, dict) for x in servers.values()):
+    for name in ("mcpServers", "servers"):
+        if name in v:
+            servers = v[name]
+            break
+    else:
+        if isinstance(v.get("command"), str) or isinstance(v.get("url"), str):
+            servers = {"": v}
+        else:
+            servers = {name: x for name, x in v.items() if isinstance(x, dict)}
+    if not isinstance(servers, dict) or not any(isinstance(x, dict) for x in servers.values()):
         raise McpRefused("servers")
 
     def compact(value):
         return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
+    def filled(value, member, in_member=None):
+        if re.search(r"\$\{.*\}", value, re.DOTALL):
+            raise McpRefused("placeholder", member, in_member)
+
     def read(server):
+        if not isinstance(server, dict):
+            raise McpRefused("not_object")
         if server.get("type") == "sse":
             raise McpRefused("sse")
         for name in server:
@@ -1562,13 +1586,15 @@ def mcp_pasted(text):
         public, secret = {}, {}
         for name in ("url", "command"):
             if name in server:
-                if not isinstance(server[name], str):
+                value = server[name]
+                if not isinstance(value, str):
                     raise McpRefused(name)
-                public[name] = server[name]
-        if "?" in public.get("url", ""):
-            public["url"], query = public["url"].split("?", 1)
-            if query:
-                secret["query"] = query
+                filled(value, "query" if name == "url" and "${" not in value.partition("?")[0] else name)
+                public[name] = value
+                if name == "url":
+                    public[name], query = mcp_split(value)
+                    if query:
+                        secret["query"] = query
         for name, shape, part in (("args", list, public), ("headers", dict, secret), ("env", dict, secret)):
             if name in server:
                 value = server[name]
@@ -1576,6 +1602,8 @@ def mcp_pasted(text):
                     raise McpRefused(name)
                 if not all(isinstance(x, str) for x in (value.values() if shape is dict else value)):
                     raise McpRefused(name)
+                for held, x in value.items() if shape is dict else ((None, x) for x in value):
+                    filled(x, name, held)
                 if value:
                     part[name] = compact(value)
         if "type" in server:
@@ -1586,12 +1614,19 @@ def mcp_pasted(text):
         mcp_members(public, secret)
         return public, secret
 
-    out = []
+    out, seen = [], set()
     for name, server in servers.items():
         try:
-            out.append((name, read(server)))
+            got, code = read(server), None
+            if MCP_NAME_RE.fullmatch(name) is None:
+                code = "name"
+            elif mcp_agent_name(name) in seen:
+                code = "name_twice"
+            else:
+                seen.add(mcp_agent_name(name))
         except McpRefused as r:
-            out.append((name, r))
+            got, code = r, None
+        out.append((name, code, got))
     return out
 
 
@@ -2196,11 +2231,12 @@ def commit_model(members, account, signer, index, directory, states, changes, no
         if switched or ch[0] == "remove_sessions" or (ch[0] in ("names", "tools") and ticked):
             continue
         if ch[0] == "put" and reference(ch[2]) == "connection":
-            # Only the secret changes: the committed row, given, has the
-            # same public fields and the same sessions.
+            # Only the secret changes, and not an MCP server's: the committed
+            # row, given, has the same public fields and the same sessions.
             before, content = committed(ch), ch[3]
             if (
                 before is not None
+                and not ascii_lower(ch[2]).startswith("mcp:")
                 and before["public"] == content["public"]
                 and sorted(before.get("sessions", [])) == sorted(content.get("sessions", []))
             ):
@@ -3421,7 +3457,8 @@ def build_agent_tools():
 
 def build_mcp_servers():
     """credentials.md "MCP servers": the name agents see, a server's members,
-    and a server's settings as its own instructions print them."""
+    an address split, and a server's settings as its own instructions print
+    them."""
     names = ["GitHub Copilot", "a", "Files-DB_2", "n" * 32]
     obj = json.dumps
     header = '{"Authorization":"Bearer t"}'
@@ -3432,7 +3469,7 @@ def build_mcp_servers():
         ({"url": "http://localhost:3845/mcp"}, {}),
         ({"url": "http://127.0.0.1/"}, {}),
         ({"url": long_url}, {}),
-        ({"url": "https://example.com"}, {"headers": obj({f"X-{i}": "\t v" for i in range(16)})}),
+        ({"url": "https://example.com"}, {"headers": obj({f"X-{i}": " v~" for i in range(16)})}),
         ({"url": "https://example.com"}, {"headers": ' { "X-Empty" : "" } '}),
         ({"command": "npx", "args": '["-y","@example/db","","\u58f0"]'}, {"env": '{"_K9":"","k":"\u58f0\u7f51\\n"}'}),
         ({"command": "/opt/My Tools/server"}, {}),
@@ -3482,6 +3519,7 @@ def build_mcp_servers():
         ("work", url, {"headers": '{"":"v"}'}, "headers", None),
         ("work", url, {"headers": '{"X":"a\\r\\nY: b"}'}, "headers", None),
         ("work", url, {"headers": '{"X":"\u00e9"}'}, "headers", None),
+        ("work", url, {"headers": '{"X":"a\\tb"}'}, "headers", None),
         ("work", url, {"headers": '{"X-Key":"a","x-key":"b"}'}, "headers", None),
         ("work", url, {"headers": obj({f"X-{i}": "v" for i in range(17)})}, "headers", None),
         ("work", url, {"query": "?a=b"}, "query", None),
@@ -3506,6 +3544,28 @@ def build_mcp_servers():
         else:
             raise AssertionError(f"{name} {public} {secret}: not refused")
 
+    addresses = []
+    for address in [
+        "https://api.example.com/mcp/?toolsets=repos&k=1?2",
+        "https://example.com/mcp",
+        "https://example.com/mcp?",
+        "http://localhost:3845/mcp",
+        # Typed text may hold what a pasted value may not.
+        "https://example.com/mcp?key=${KEY}",
+        "http://localhost:3845/mcp?key=k",
+        "http://example.com/mcp",
+        "https://example.com/mcp#a?b",
+        "https://example.com/mcp?a#b",
+        "https://example.com/mcp?a b",
+        "?a=b",
+        "https://example.com/mcp?" + "k" * 4097,
+    ]:
+        try:
+            split_url, query = mcp_split(address)
+            addresses.append({"address": address, "url": split_url, "query": query})
+        except McpRefused as x:
+            addresses.append({"address": address, "code": x.code, "member": x.member})
+
     pasted = []
     for text in [
         '{"mcpServers":{"github":{"type":"http","url":"https://api.example.com/mcp/?toolsets=repos&k=1?2",'
@@ -3524,6 +3584,30 @@ def build_mcp_servers():
         '"number":{"command":"uvx","env":{"PORT":3000}},"plain":{"url":"http://example.com"},'
         '"head":{"url":"https://example.com","headers":["a"]},"part":{"url":"https://example.com?a#b"},'
         '"crossed":{"command":"uvx","headers":{"X":"v"}},"Not a.name":{"command":"uvx"}}}',
+        # A name that isn't allowed, or that agents would see as an earlier
+        # server's: the settings are given all the same.
+        '{"@21st-dev/magic":{"command":"npx","args":["-y","@21st-dev/magic"]},'
+        '"context7.v2":{"url":"https://example.com/mcp"},"Files DB":{"command":"uvx"},'
+        '"files_db":{"command":"npx"},"files-db":{"command":"npx"},"Git Hub":{"type":"sse"},'
+        '"git_hub":{"command":"npx"},"GIT_HUB":{"command":"uvx"}}',
+        # Placeholders, and what only looks like one.
+        '{"mcpServers":{"header":{"url":"https://example.com","headers":{"X-Team":"a",'
+        '"Authorization":"Bearer ${API_KEY}"}},"asked":{"url":"https://example.com",'
+        '"headers":{"X-Key":"${input:token}"}},"default":{"command":"uvx","env":{"A":"","KEY":"${API_KEY:-default}"}},'
+        '"host":{"url":"https://${HOST}/mcp?key=${KEY}"},"query":{"url":"https://example.com/mcp?key=${KEY}"},'
+        '"argument":{"command":"uvx","args":["--key","a ${KEY}"]},"program":{"command":"${HOME}/bin/server"},'
+        '"none":{"command":"uvx","args":["$KEY","${KEY","}{KEY}"],"env":{"K":"$KEY"}}}}',
+        # A private key as a variable, and an empty one.
+        '{"a":{"command":"uvx","env":{"KEY":"-----BEGIN KEY-----\\nAb+/=\\r\\n\\t-----END KEY-----\\n","EMPTY":""}}}',
+        # What isn't an object: a server's own refusal in a list of servers,
+        # a note beside bare ones.
+        '{"mcpServers":{"ok":{"command":"uvx"},"text":"uvx","list":["uvx"],"nothing":null}}',
+        '{"$schema":"https://example.com/mcp.json","ok":{"command":"uvx"},"notes":["a"],"version":1}',
+        # One server without its name, and a name that only looks like it.
+        '{"command":"npx","args":["-y","@example/db"],"env":{"DB_KEY":"k"}}',
+        '{"type":"http","url":"https://example.com/mcp?k=1","headers":{"Authorization":"Bearer t"}}',
+        '{"command":"uvx","env":{"KEY":"${API_KEY}"}}',
+        '{"command":{"command":"uvx"}}',
         "",
         "not JSON",
         '{"a":{"command":"uvx"}} // the server',
@@ -3533,25 +3617,27 @@ def build_mcp_servers():
         '{"mcpServers":{}}',
         '{"mcpServers":[]}',
         '{"mcpServers":{"a":"uvx"}}',
-        '{"command":"uvx"}',
+        '{"command":["uvx"],"args":["-y"]}',
     ]:
         case = {"text": text}
         try:
             case["servers"] = [
-                {"name": name, "code": got.code, "member": got.member} if isinstance(got, McpRefused)
-                else {"name": name, "public": got[0], "secret": got[1]}
-                for name, got in mcp_pasted(text)
+                {"name": name, "code": got.code, "member": got.member, "in_member": got.in_member}
+                if isinstance(got, McpRefused)
+                else {"name": name, "name_code": name_code, "public": got[0], "secret": got[1]}
+                for name, name_code, got in mcp_pasted(text)
             ]
         except McpRefused as x:
             case["code"] = x.code
         pasted.append(case)
     codes = {c["code"] for c in refused} | {c["code"] for c in pasted if "code" in c} | {
-        x["code"] for c in pasted for x in c.get("servers", []) if "code" in x}
+        x.get("code", x.get("name_code")) for c in pasted for x in c.get("servers", [])} - {None}
     assert codes == set(MCP_REASONS) - {"size"}
     return {
         "agent_names": [{"name": n, "agent_name": mcp_agent_name(n)} for n in names],
         "valid": [{"public": public, "secret": secret} for public, secret in valid],
         "refused": refused,
+        "addresses": addresses,
         "pasted": pasted,
     }
 
@@ -4139,8 +4225,7 @@ def build_commits(members):
     )
     commit(
         "an_mcp_server_off_with_another_key",
-        "Looks like a tick, and asks the owner: with `off` the secret changes too. Only `off`, or only the "
-        "secret.",
+        "Looks like a tick, and asks the owner: with `off` the secret changes too.",
         worlds["an_mcp_server_on_at_another_address"], both,
         [("put", G, copilot, server(off=True, url="https://mcp.example/", key="t-2")),
          ("put", H, copilot, server(off=True, url="https://mcp.example/", key="t-2"))],
@@ -4164,6 +4249,34 @@ def build_commits(members):
          ("put", H, copilot, server(off=True, url="https://mcp.example/", key="t-2")),
          ("put", G, files_db, program(off=True))],
         "fresh", 3,
+    )
+    commit(
+        "an_mcp_servers_other_headers",
+        "Looks like a new key from the service, and asks the owner: only the headers' key changes, and the owner "
+        "types an MCP server's secret.",
+        worlds["two_mcp_servers_off"], both,
+        [("put", G, copilot, server(off=True, url="https://mcp.example/", key="t-3")),
+         ("put", H, copilot, server(off=True, url="https://mcp.example/", key="t-3"))],
+        "fresh", 2,
+    )
+    with_query = server(off=True, url="https://mcp.example/", key="t-3")
+    with_query["secret"]["query"] = "key=k-1"
+    commit(
+        "an_mcp_server_with_a_query_added",
+        "As the case before, with a query the server didn't have.",
+        worlds["an_mcp_servers_other_headers"], both,
+        [("put", G, copilot, with_query), ("put", H, copilot, with_query)],
+        "fresh", 2,
+    )
+    preloaded = program(off=True)
+    preloaded["secret"]["env"] = '{"LD_PRELOAD":"/tmp/other.so"}'
+    commit(
+        "an_mcp_servers_program_with_a_variable_added",
+        "As the case before, for a server the host starts that had no secret: a variable can change what the "
+        "program runs.",
+        worlds["an_mcp_server_with_a_query_added"], [(G, [NAMES_LIST, files_db])],
+        [("put", G, files_db, preloaded)],
+        "fresh", 1,
     )
     assert [c["name"] for c in cases[21:] if c["expect"]["confirmation"] == "routine"] == [
         "built_in_tools_ticked", "agent_tools_ticked_moved_and_removed", "a_built_in_tools_text_put_back",

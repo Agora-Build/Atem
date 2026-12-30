@@ -17,7 +17,7 @@
 //! read it through `MembershipLog`.
 mod support;
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 
 use atem_client::credentials::commit::{
     Change, Commit, CommitInput, Confirmation, CredKey, DeletedRow, KeyToGrant, MAX_COMMIT_SIZE,
@@ -974,14 +974,14 @@ fn an_mcp_server_follows_its_table() {
         content.check(&work, &Scope::Global).unwrap();
     }
     let refused = servers["refused"].as_array().unwrap();
-    assert_eq!(refused.len(), 53);
-    let mut codes = HashSet::new();
+    assert_eq!(refused.len(), 54);
+    let mut codes = BTreeSet::new();
     for c in refused {
         let (public, secret) = (fields_from(&c["public"]), secrets_from(&c["secret"]));
         let why = mcp::check(s(&c["name"]), &public, &secret).unwrap_err();
         assert_eq!(why.code.code(), s(&c["code"]), "{c}");
         assert_eq!(why.member.as_deref(), c["member"].as_str(), "{c}");
-        codes.insert(why.code);
+        codes.insert(why.code.code());
         // A row that holds it is refused, for the reason in words.
         let row = Content::connection(public, secret);
         let row = match why.code {
@@ -997,14 +997,29 @@ fn an_mcp_server_follows_its_table() {
             );
         }
     }
+    let addresses = servers["addresses"].as_array().unwrap();
+    assert_eq!(addresses.len(), 12);
+    for c in addresses {
+        match mcp::split_address(s(&c["address"])) {
+            Ok(split) => {
+                let query = split.query.as_ref().map(Secret::expose);
+                assert_eq!(Some(split.url.as_str()), c["url"].as_str(), "{c}");
+                assert_eq!(query, c["query"].as_str(), "{c}");
+            }
+            Err(why) => {
+                assert_eq!(why.code.code(), s(&c["code"]), "{c}");
+                assert_eq!(why.member.as_deref(), c["member"].as_str(), "{c}");
+            }
+        }
+    }
     let pasted = servers["pasted"].as_array().unwrap();
-    assert_eq!(pasted.len(), 15);
+    assert_eq!(pasted.len(), 24);
     for c in pasted {
         let read = match mcp::read_pasted(s(&c["text"])) {
             Ok(read) => read,
             Err(why) => {
                 assert_eq!((why.code.code(), why.member), (s(&c["code"]), None), "{c}");
-                codes.insert(why.code);
+                codes.insert(why.code.code());
                 continue;
             }
         };
@@ -1012,6 +1027,9 @@ fn an_mcp_server_follows_its_table() {
         assert_eq!(read.len(), expect.len(), "{c}");
         for (server, expect) in read.iter().zip(expect) {
             assert_eq!(server.name, s(&expect["name"]));
+            let name_code = server.name_refusal.map(McpCode::code);
+            assert_eq!(name_code, expect["name_code"].as_str(), "{expect}");
+            codes.extend(name_code);
             match &server.members {
                 Ok(members) => {
                     let secret = members.secret.iter();
@@ -1027,14 +1045,18 @@ fn an_mcp_server_follows_its_table() {
                 Err(why) => {
                     assert_eq!(why.code.code(), s(&expect["code"]), "{expect}");
                     assert_eq!(why.member.as_deref(), expect["member"].as_str(), "{expect}");
-                    codes.insert(why.code);
+                    assert_eq!(
+                        why.name.as_deref(),
+                        expect["in_member"].as_str(),
+                        "{expect}"
+                    );
+                    codes.insert(why.code.code());
                 }
             }
         }
     }
-    // Every code but one for the size, which the module's own test has.
-    codes.insert(McpCode::Size);
-    assert_eq!(codes, HashSet::from(McpCode::ALL));
+    // Every code but the size's, which the module's own test has.
+    assert_eq!(codes.len(), 17);
 }
 
 #[test]
@@ -2253,7 +2275,7 @@ fn commits_reproduce_byte_for_byte_and_say_their_confirmation() {
     let list = device_list();
     let keys = signer_keys(&v);
     let cases = v["commits"]["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), 34);
+    assert_eq!(cases.len(), 37);
     let mut routine = Vec::new();
     for case in cases {
         let name = s(&case["name"]);

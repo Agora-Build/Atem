@@ -289,9 +289,9 @@ fn the_requests_to_a_host() {
             "cred_requests",
             "denied",
             "global",
+            "group",
             "host",
             "host_lock",
-            "group",
             "repo",
             "session",
             "unlock_begin"

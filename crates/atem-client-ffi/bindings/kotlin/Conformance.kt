@@ -4246,11 +4246,17 @@ fun main(args: Array<String>) {
         for (c in ms["valid"].arr()) eq(credMcpCheck("work", credFieldsOf(c["public"]), credFieldsOf(c["secret"])), null, Json.write(c))
         fun told(why: CredMcpRefusal?) = Pair(why?.code?.name?.lowercase(), why?.member)
         fun wanted(c: Any?) = Pair(c["code"] as String?, c["member"] as String?)
-        eq(ms["refused"].arr().size, 53)
+        eq(ms["refused"].arr().size, 54)
         for (c in ms["refused"].arr()) {
             eq(told(credMcpCheck(c["name"].s(), credFieldsOf(c["public"]), credFieldsOf(c["secret"]))), wanted(c), Json.write(c))
         }
-        eq(ms["pasted"].arr().size, 15)
+        eq(ms["addresses"].arr().size, 12)
+        for (c in ms["addresses"].arr()) {
+            val split = credMcpSplitAddress(c["address"].s())
+            eq(Pair(split.url, split.query), Pair(c["url"] as String?, c["query"] as String?), Json.write(c))
+            eq(told(split.refusal), wanted(c), Json.write(c))
+        }
+        eq(ms["pasted"].arr().size, 24)
         for (c in ms["pasted"].arr()) {
             val text = c["text"].s()
             val got = credMcpReadPasted(text)
@@ -4259,12 +4265,14 @@ fun main(args: Array<String>) {
             eq(got.servers.map { it.name }, servers.map { it["name"] }, text)
             got.servers.zip(servers).forEach { (server, x) ->
                 eq(told(server.refusal), wanted(x), text)
+                eq(server.refusal?.name, x["in_member"] as String?, text)
+                eq(server.nameRefusal?.name?.lowercase(), x["name_code"] as String?, text)
                 eq(server.publicFields.sortedBy { it.name }, x["public"]?.let { credFieldsOf(it) } ?: emptyList<CredField>(), text)
                 eq(server.secretFields.sortedBy { it.name }, x["secret"]?.let { credFieldsOf(it) } ?: emptyList<CredField>(), text)
             }
         }
         eq(credMcpReadPasted("""{"a":{"command":"${"x".repeat(65536)}"}}"""),
-            CredPasted(emptyList(), CredMcpRefusal(CredMcpCode.SIZE, null)))
+            CredPasted(emptyList(), CredMcpRefusal(CredMcpCode.SIZE, null, null)))
     }
     check("credentials: rows, c1. texts and their statements") {
         val log = credLog()
@@ -4527,7 +4535,7 @@ fun main(args: Array<String>) {
         val log = credLog()
         val managers = credManagers()
         val cases = cred["commits"]["cases"].arr()
-        eq(cases.size, 34)
+        eq(cases.size, 37)
         val routine = ArrayList<String>()
         for (c in cases) {
             val name = c["name"].s()

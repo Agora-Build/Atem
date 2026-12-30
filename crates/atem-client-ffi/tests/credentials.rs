@@ -857,11 +857,18 @@ fn the_agent_tools() {
     // A scope only a record can hold is the entry's `scopes`.
     let mut row = read(&rows[0]["json"]);
     row.tools[0].scopes[0].id = Some("dev-1".into());
-    let why = cred_tools_check(row).unwrap();
-    assert_eq!(
-        (why.code, why.kind, why.index),
-        (CredToolsCode::Scopes, Some(CredToolsKind::Tool), Some(0))
-    );
+    let why = |row: &CredAgentTools| {
+        let why = cred_tools_check(row.clone()).unwrap();
+        (why.code, why.kind, why.index)
+    };
+    let tool = Some(CredToolsKind::Tool);
+    assert_eq!(why(&row), (CredToolsCode::Scopes, tool, Some(0)));
+    // It has its turn: an earlier rule, or the count, is named first.
+    let mut earlier = row.clone();
+    earlier.tools[0].id = "Not an id".into();
+    assert_eq!(why(&earlier), (CredToolsCode::Id, tool, Some(0)));
+    row.tools = vec![row.tools[0].clone(); 33];
+    assert_eq!(why(&row), (CredToolsCode::Count, tool, None));
 
     // Over the limit a row is read, but not saved.
     for c in tools["limit"]["rows"].as_array().unwrap() {
@@ -886,7 +893,8 @@ fn mcp_servers() {
     for c in servers["agent_names"].as_array().unwrap() {
         assert_eq!(cred_mcp_agent_name(s(&c["name"])), s(&c["agent_name"]));
     }
-    let member = |c: &Value| c["member"].as_str().map(str::to_owned);
+    let text = |x: &Value| x.as_str().map(str::to_owned);
+    let member = |c: &Value| text(&c["member"]);
     let check = |name: &str, c: &Value| {
         let (public, secret) = (fields_from(&c["public"]), fields_from(&c["secret"]));
         cred_mcp_check(name.into(), public, secret)
@@ -897,14 +905,23 @@ fn mcp_servers() {
         assert_eq!(check("work", c), None, "{c}");
     }
     let refusals = servers["refused"].as_array().unwrap();
-    assert_eq!(refusals.len(), 53);
+    assert_eq!(refusals.len(), 54);
     for c in refusals {
         let why = check(&s(&c["name"]), c).unwrap();
         assert_eq!(snake(why.code), s(&c["code"]), "{c}");
         assert_eq!(why.member, member(c), "{c}");
     }
+    let addresses = servers["addresses"].as_array().unwrap();
+    assert_eq!(addresses.len(), 12);
+    for c in addresses {
+        let split = cred_mcp_split_address(s(&c["address"]));
+        assert_eq!(split.url, text(&c["url"]), "{c}");
+        assert_eq!(split.query, text(&c["query"]), "{c}");
+        let refusal = split.refusal.map(|why| (snake(why.code), why.member));
+        assert_eq!(refusal, text(&c["code"]).map(|code| (code, member(c))));
+    }
     let pasted = servers["pasted"].as_array().unwrap();
-    assert_eq!(pasted.len(), 15);
+    assert_eq!(pasted.len(), 24);
     let sorted = |mut fields: Vec<CredField>| {
         fields.sort_by(|a, b| a.name.cmp(&b.name));
         fields
@@ -920,10 +937,13 @@ fn mcp_servers() {
         assert_eq!(read.servers.len(), expect.len(), "{c}");
         for (server, expect) in read.servers.into_iter().zip(expect) {
             assert_eq!(server.name, s(&expect["name"]));
+            let name_code = server.name_refusal.map(snake);
+            assert_eq!(name_code, text(&expect["name_code"]), "{expect}");
             let (public, secret) = match server.refusal {
                 Some(why) => {
                     assert_eq!(snake(why.code), s(&expect["code"]), "{expect}");
                     assert_eq!(why.member, member(expect), "{expect}");
+                    assert_eq!(why.name, text(&expect["in_member"]), "{expect}");
                     (vec![], vec![])
                 }
                 None => (
@@ -1948,7 +1968,7 @@ fn a_commit_is_built_whole_and_says_its_confirmation() {
     let log = log();
     let keys = Keys::new(&v);
     let cases = v["commits"]["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), 34);
+    assert_eq!(cases.len(), 37);
     let mut routine = Vec::new();
     for case in cases {
         let name = s(&case["name"]);

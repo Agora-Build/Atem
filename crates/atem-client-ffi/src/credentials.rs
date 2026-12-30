@@ -23,7 +23,8 @@
 //!   row or of none), `cred_tools_total` (the bytes of the texts that are
 //!   on) and `cred_tools_check` before a row is saved.
 //! - **MCP servers** (a connection `MCP:<name>`): `cred_mcp_check` before
-//!   one is saved, `cred_mcp_agent_name`, and `cred_mcp_read_pasted` for the
+//!   one is saved, `cred_mcp_agent_name`, `cred_mcp_split_address` for an
+//!   address as the owner typed it, and `cred_mcp_read_pasted` for the
 //!   settings a server's own instructions print.
 //! - **Statements**: `cred_statement_encode` builds a row, manifest,
 //!   directory or grant (sorted, checked by the reader's own parse) and
@@ -44,10 +45,10 @@
 //!   MiB), and **which confirmation it asks**, decided by the
 //!   core from the changes: `sign_requests()` carry purpose
 //!   `CredentialsRoutine` (no confirmation) only for a commit that gives a
-//!   connection a new secret (its public fields and its sessions as
-//!   committed), takes ended sessions away, only adds connections'
-//!   entries with no scope to the list of names, only ticks the agent
-//!   tools, or only takes or gives one MCP server its tick, else
+//!   connection a new secret (no MCP server's, its public fields and its
+//!   sessions as committed), takes ended sessions away, only adds
+//!   connections' entries with no scope to the list of names, only ticks
+//!   the agent tools, or only takes or gives one MCP server its tick, else
 //!   `Credentials` (a fresh confirmation); `finish(signatures)`, and the
 //!   synchronous `sign_cred_commit`. `cred_grant_request` seals a key to
 //!   one host and gives its grant to sign; `cred_key_to_grant_index` and
@@ -408,10 +409,12 @@ cred_unit_enum! {
     /// Which rule an MCP server breaks: its `name`; a member it can't have
     /// (`Member`) or whose value isn't 1 to 4,096 bytes (`Length`), each
     /// named by the refusal's `member`; not exactly one of `url` and
-    /// `command` (`Address`); one member's own rule. And why pasted
-    /// settings can't be taken over: the type `sse` (`Sse`), over 65,536
-    /// bytes (`Size`), no strict JSON (`Json`), no servers in it
-    /// (`Servers`).
+    /// `command` (`Address`); one member's own rule. Of pasted settings
+    /// only: a server of the type `sse` (`Sse`), one with a placeholder
+    /// such as `${API_KEY}` in a value (`Placeholder`), one that is no
+    /// object (`NotObject`) or one whose name agents would see as an
+    /// earlier server's (`NameTwice`); the text over 65,536 bytes (`Size`),
+    /// no strict JSON (`Json`) or with no servers (`Servers`).
     pub enum CredMcpCode {
         Name,
         Member,
@@ -425,6 +428,9 @@ cred_unit_enum! {
         Query,
         Env,
         Sse,
+        Placeholder,
+        NotObject,
+        NameTwice,
         Size,
         Json,
         Servers,
@@ -433,19 +439,40 @@ cred_unit_enum! {
 
 cred_record! {
     /// Why an MCP server can't be saved, or pasted settings can't be taken
-    /// over; `member` for `Member` and `Length`. It never has a value.
+    /// over; `member` for `Member`, `Length` and `Placeholder`, `name` (which
+    /// header or variable) for a `Placeholder` in `headers` or `env`. It
+    /// never has a value.
     pub struct CredMcpRefusal {
         pub code: CredMcpCode,
         pub member: Option<String>,
+        pub name: Option<String>,
+    }
+}
+
+cred_secret_record! {
+    /// An address split into a server's `url` and `query` (a secret; none
+    /// when there is none), or why it isn't allowed: then neither is given.
+    pub struct CredMcpAddress {
+        pub url: Option<String>,
+        pub query: Option<String>,
+        pub refusal: Option<CredMcpRefusal>,
+    }
+}
+
+impl std::fmt::Debug for CredMcpAddress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "CredMcpAddress({:?}, {:?})", self.url, self.refusal)
     }
 }
 
 cred_record! {
-    /// One server of pasted settings: its name as pasted (`cred_mcp_check`
-    /// judges it), and either its connection's fields or why it can't be
-    /// taken over.
+    /// One server of pasted settings: its name as pasted, and either its
+    /// connection's fields or why it can't be taken over. `name_refusal`:
+    /// the fields are given, and it needs another name (`Name` or
+    /// `NameTwice`).
     pub struct CredPastedServer {
         pub name: String,
+        pub name_refusal: Option<CredMcpCode>,
         pub public_fields: Vec<CredField>,
         pub secret_fields: Vec<CredField>,
         pub refusal: Option<CredMcpRefusal>,
@@ -602,10 +629,10 @@ cred_data_enum! {
 cred_unit_enum! {
     /// What the signer's key is asked for a commit's statements: `Routine`
     /// (no confirmation: the commit only gives a connection a new secret,
-    /// its public fields and its sessions as committed, takes ended
-    /// sessions away, adds connections' entries with no scope to the list
-    /// of names, or ticks the agent tools or an MCP server) or `Fresh` (the
-    /// owner's fresh confirmation).
+    /// no MCP server's, its public fields and its sessions as committed,
+    /// takes ended sessions away, adds connections' entries with no scope to
+    /// the list of names, or ticks the agent tools or an MCP server) or
+    /// `Fresh` (the owner's fresh confirmation).
     pub enum CredConfirmation {
         Routine,
         Fresh,
@@ -1316,58 +1343,56 @@ impl From<ToolsRefusal> for CredToolsRefusal {
     }
 }
 
-impl From<McpRefusal> for CredMcpRefusal {
-    fn from(refused: McpRefusal) -> Self {
-        CredMcpRefusal {
-            code: match refused.code {
-                McpCode::Name => CredMcpCode::Name,
-                McpCode::Member => CredMcpCode::Member,
-                McpCode::Length => CredMcpCode::Length,
-                McpCode::Address => CredMcpCode::Address,
-                McpCode::Url => CredMcpCode::Url,
-                McpCode::Command => CredMcpCode::Command,
-                McpCode::Args => CredMcpCode::Args,
-                McpCode::Off => CredMcpCode::Off,
-                McpCode::Headers => CredMcpCode::Headers,
-                McpCode::Query => CredMcpCode::Query,
-                McpCode::Env => CredMcpCode::Env,
-                McpCode::Sse => CredMcpCode::Sse,
-                McpCode::Size => CredMcpCode::Size,
-                McpCode::Json => CredMcpCode::Json,
-                McpCode::Servers => CredMcpCode::Servers,
-            },
-            member: refused.member,
+impl From<McpCode> for CredMcpCode {
+    fn from(code: McpCode) -> Self {
+        match code {
+            McpCode::Name => CredMcpCode::Name,
+            McpCode::Member => CredMcpCode::Member,
+            McpCode::Length => CredMcpCode::Length,
+            McpCode::Address => CredMcpCode::Address,
+            McpCode::Url => CredMcpCode::Url,
+            McpCode::Command => CredMcpCode::Command,
+            McpCode::Args => CredMcpCode::Args,
+            McpCode::Off => CredMcpCode::Off,
+            McpCode::Headers => CredMcpCode::Headers,
+            McpCode::Query => CredMcpCode::Query,
+            McpCode::Env => CredMcpCode::Env,
+            McpCode::Sse => CredMcpCode::Sse,
+            McpCode::Placeholder => CredMcpCode::Placeholder,
+            McpCode::NotObject => CredMcpCode::NotObject,
+            McpCode::NameTwice => CredMcpCode::NameTwice,
+            McpCode::Size => CredMcpCode::Size,
+            McpCode::Json => CredMcpCode::Json,
+            McpCode::Servers => CredMcpCode::Servers,
         }
     }
 }
 
-/// The core's agent tools of a record; a scope outside its rule is the
-/// entry's `scopes`.
+impl From<McpRefusal> for CredMcpRefusal {
+    fn from(refused: McpRefusal) -> Self {
+        CredMcpRefusal {
+            code: refused.code.into(),
+            member: refused.member,
+            name: refused.name,
+        }
+    }
+}
+
+/// The core's agent tools of a record.
 fn tools_of(tools: &CredAgentTools) -> std::result::Result<AgentTools, ToolsRefusal> {
-    let entry = |kind: EntryKind, index: usize, entry: &CredToolsEntry| {
-        let scopes = scopes_of(&entry.scopes).map_err(|_| ToolsRefusal {
-            code: ToolsCode::Scopes,
-            kind: Some(kind),
-            index: Some(index),
-        });
-        scopes.map(|scopes| ToolsEntry {
-            id: entry.id.clone(),
-            on: entry.on,
-            scopes,
-            name: entry.name.clone(),
-            command: entry.command.clone(),
-            text: entry.text.clone(),
-        })
-    };
-    let entries = |kind: EntryKind, entries: &[CredToolsEntry]| {
-        let entries = entries.iter().enumerate();
-        entries
-            .map(|(index, e)| entry(kind, index, e))
-            .collect::<std::result::Result<Vec<_>, _>>()
+    let entry = |entry: &CredToolsEntry| ToolsEntry {
+        id: entry.id.clone(),
+        on: entry.on,
+        // With one outside its rule the entry has none, which the core
+        // refuses as its `scopes`, in that rule's turn.
+        scopes: scopes_of(&entry.scopes).unwrap_or_default(),
+        name: entry.name.clone(),
+        command: entry.command.clone(),
+        text: entry.text.clone(),
     };
     AgentTools::new(
-        entries(EntryKind::Tool, &tools.tools)?,
-        entries(EntryKind::Rule, &tools.rules)?,
+        tools.tools.iter().map(entry).collect(),
+        tools.rules.iter().map(entry).collect(),
     )
 }
 
@@ -1947,10 +1972,34 @@ pub fn cred_mcp_agent_name(name: String) -> String {
     mcp::agent_name(&name)
 }
 
+/// Splits an address as the owner typed it into a server's `url` and
+/// `query`, or says why it isn't allowed. `http` to this machine goes with
+/// no query, and with no headers, which `cred_mcp_check` sees.
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+pub fn cred_mcp_split_address(address: String) -> CredMcpAddress {
+    let address = Zeroizing::new(address);
+    match mcp::split_address(&address) {
+        Ok(split) => CredMcpAddress {
+            url: Some(split.url),
+            query: split.query.map(|query| query.expose().to_owned()),
+            refusal: None,
+        },
+        Err(refused) => CredMcpAddress {
+            url: None,
+            query: None,
+            refusal: Some(refused.into()),
+        },
+    }
+}
+
 /// The servers of pasted settings, one JSON object of at most 65,536 bytes:
-/// `{"mcpServers":{…}}`, `{"servers":{…}}` or the servers themselves by name.
-/// Each comes with its connection's fields (a `url` is split at its `?`), or
-/// with why it can't be taken over; a server with a refusal has no fields.
+/// `{"mcpServers":{…}}`, `{"servers":{…}}`, the servers themselves by name,
+/// or one server alone, whose name is then empty (`name_refusal` `Name`).
+/// Each comes with its connection's fields (a `url` is split as
+/// `cred_mcp_split_address` does), or with why it can't be taken over; a
+/// server with a refusal has no fields. One whose name isn't allowed, or
+/// that agents would see as an earlier server's, has its fields and a
+/// `name_refusal`.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn cred_mcp_read_pasted(text: String) -> CredPasted {
     let text = Zeroizing::new(text);
@@ -1970,6 +2019,7 @@ pub fn cred_mcp_read_pasted(text: String) -> CredPasted {
         };
         CredPastedServer {
             name: server.name,
+            name_refusal: server.name_refusal.map(Into::into),
             public_fields: public_info(&members.public),
             secret_fields: secret_info(&members.secret),
             refusal,
@@ -2481,7 +2531,8 @@ pub fn sign_cred_statement(
 ///   same reference, in every scope its entries name, the list of names
 ///   unchanged; each row over its committed row, given in the scope's
 ///   `rows`, with the same public fields and the same `sessions`, none in
-///   both included, so only the secret changes) or `RemoveSessions`;
+///   both included, so only the secret changes; not an MCP server's,
+///   which the owner types) or `RemoveSessions`;
 /// - `Routine` when the one change is `Names` and the new list is the
 ///   committed one with entries added, each a connection's with no scope
 ///   (a connection ticked as a whole: the entries it held, in their

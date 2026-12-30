@@ -345,6 +345,41 @@ impl Sink for String {
     }
 }
 
+/// Writes what `each` writes of every item, with a comma between two.
+fn separated<T>(
+    out: &mut dyn Sink,
+    items: impl IntoIterator<Item = T>,
+    each: impl Fn(&mut dyn Sink, T),
+) {
+    for (i, item) in items.into_iter().enumerate() {
+        if i > 0 {
+            out.raw(",");
+        }
+        each(out, item);
+    }
+}
+
+/// Writes an array of strings.
+pub(super) fn write_array<'a>(out: &mut dyn Sink, items: impl IntoIterator<Item = &'a str>) {
+    out.raw("[");
+    separated(out, items, |out, item| out.string(item));
+    out.raw("]");
+}
+
+/// Writes an object of strings, its members as they come.
+pub(super) fn write_object<'a>(
+    out: &mut dyn Sink,
+    members: impl IntoIterator<Item = (&'a str, &'a str)>,
+) {
+    out.raw("{");
+    separated(out, members, |out, (name, value)| {
+        out.string(name);
+        out.raw(":");
+        out.string(value);
+    });
+    out.raw("}");
+}
+
 /// What `write` writes, in a buffer of exactly its size, wiped when dropped.
 pub(super) fn written(write: impl Fn(&mut dyn Sink)) -> Zeroizing<String> {
     let mut count = Count(0);

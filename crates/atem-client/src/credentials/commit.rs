@@ -45,7 +45,8 @@
 //!   the same sessions (none in both included), so only the secret
 //!   changes. A row the manifest doesn't list, a committed row the commit
 //!   lacks, a changed public field (`base_url`, `app_id`) or other
-//!   sessions ask the fresh confirmation;
+//!   sessions ask the fresh confirmation, and so does an MCP server's new
+//!   secret, which the owner types;
 //! - [`Change::RemoveSessions`]: session ids taken from a `sessions` row,
 //!   or that row deleted when none is left ("For one session"), built from
 //!   the committed row, nothing else changed;
@@ -231,10 +232,11 @@ pub enum Change {
 /// for a host lock statement ([`super::host_lock`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Confirmation {
-    /// No confirmation: the commit only gives a connection a new secret
-    /// (its public fields and its sessions as committed), takes sessions
-    /// away, lists connections with no scope, or ticks agent tools or an
-    /// MCP server; the host lock statement moves no flag toward access.
+    /// No confirmation: the commit only gives a connection that isn't an
+    /// MCP server a new secret (its public fields and its sessions as
+    /// committed), takes sessions away, lists connections with no scope, or
+    /// ticks agent tools or an MCP server; the host lock statement moves no
+    /// flag toward access.
     Routine,
     /// The owner's fresh confirmation, never a cached approval.
     Fresh,
@@ -871,7 +873,7 @@ fn build(
                         .is_some_and(|(_, old)| only(old, content))
                 };
                 switched &= over(only_off_differs);
-                over(only_secret_differs)
+                mcp::server_name(reference).is_none() && over(only_secret_differs)
             }
             _ => false,
         };
