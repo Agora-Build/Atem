@@ -4213,11 +4213,18 @@ impl HostBridge {
         if per.state != state {
             per.state = state;
             per.remote.clear();
-            // What the worker answered before the agent went counts: a
-            // command may have ended it (`/exit`).
-            let results = cx.sessions.get_mut(id).expect("listed").take_results();
-            for result in results {
-                self.write_result(sid, result, cx);
+            // A command that ended the agent (`/exit`) has its answer.
+            let commands: Vec<u64> = (self.pending.iter())
+                .filter(|((s, _), p)| {
+                    s == sid && matches!(p, Pending::Delivered(_, DETAIL_SENT_AS_COMMAND))
+                })
+                .map(|((_, seq), _)| *seq)
+                .collect();
+            for seq in commands {
+                let session = cx.sessions.get_mut(id).expect("listed");
+                if let Some(result) = session.take_result(seq) {
+                    self.write_result(sid, result, cx);
+                }
             }
             let effects = match state {
                 BrokerState::Running => Vec::new(),
