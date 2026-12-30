@@ -191,7 +191,8 @@ fn a_command_waits_for_no_task_and_no_task_sends_one() {
         "invalid_request"
     );
     assert!(rt.host.receipt(&rid(1)).is_none());
-    submit_host_work(&mut rt, HW, prompt_data(HW, 1), provenance(TASK, SENDER));
+    // The runtime says that the turn is a task's.
+    rt.host.set_force_send_block(S1, Some(DETAIL_TASK_RUNNING));
     acquire(&mut rt, "c1", C1, true);
     got(&mut rt, "c1");
     let mut data = prompt_data(C1, 2);
