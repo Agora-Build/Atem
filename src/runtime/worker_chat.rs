@@ -65,7 +65,9 @@ fn cut_item(item: &mut LogItem, max: usize) {
         LogItem::Problem { detail, .. } => {
             cut(detail, max);
         }
-        LogItem::ToolResult { text, .. } => {
+        LogItem::ToolResult { text, .. }
+        | LogItem::UnknownCommand { name: text }
+        | LogItem::Command { text, .. } => {
             cut(text, max);
         }
         LogItem::TurnStarted { .. } | LogItem::TurnEnded { .. } | LogItem::CommandEnded => {}

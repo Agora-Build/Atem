@@ -1086,6 +1086,7 @@ impl<J: Journal> FakeRuntime<J> {
                         task: None,
                         files: Vec::new(),
                         error: false,
+                        command: false,
                     },
                 );
                 let fill = if *control { "\u{1}" } else { "x" };
@@ -1103,6 +1104,7 @@ impl<J: Journal> FakeRuntime<J> {
                             task: None,
                             files: Vec::new(),
                             error: false,
+                            command: false,
                         },
                     );
                 }
@@ -1145,6 +1147,7 @@ impl<J: Journal> FakeRuntime<J> {
                         task: None,
                         files: Vec::new(),
                         error: false,
+                        command: false,
                     })
                     .collect();
                 let c = self.chats.get_mut(session_id).unwrap();
@@ -1218,6 +1221,7 @@ impl<J: Journal> FakeRuntime<J> {
                 task: None,
                 files: Vec::new(),
                 error: false,
+                command: false,
             },
         );
     }

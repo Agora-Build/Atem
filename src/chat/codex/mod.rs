@@ -153,6 +153,31 @@ pub fn ready_question_on_screen(text: &str) -> bool {
     shows(&READY_QUESTION_ON_SCREEN, text)
 }
 
+/// The keys Codex names under a menu, never under its input box
+/// (codex-cli 0.180.0; "esc to interrupt" stands above the box).
+const MENU_KEYS: [&str; 5] = [
+    "esc back",
+    "esc close",
+    "esc skip",
+    "enter select",
+    "enter session",
+];
+
+/// What Codex's input box holds (its first line, or its hint when empty),
+/// while the box is on the screen: the last `›` line, with no menu's keys
+/// after it (a menu's choice and the prompts above have a `›` too).
+pub fn input_box(text: &str) -> Option<&str> {
+    let start = text.rfind("\n›").map(|at| at + 1);
+    let start = start.or_else(|| text.starts_with('›').then_some(0))?;
+    let (line, after) = text[start..]
+        .split_once('\n')
+        .unwrap_or((&text[start..], ""));
+    if MENU_KEYS.iter().any(|keys| after.contains(keys)) {
+        return None;
+    }
+    line.strip_prefix('›').map(str::trim)
+}
+
 /// `$CODEX_HOME`, else `~/.codex`.
 pub fn codex_home() -> PathBuf {
     #[cfg(test)]

@@ -515,6 +515,7 @@ fn text_message(id: &str, turn: &str) -> crate::chat::session::ChatMessage {
         task: None,
         files: Vec::new(),
         error: false,
+        command: false,
     }
 }
 
