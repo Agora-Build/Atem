@@ -598,25 +598,23 @@ fn every_action_on_macos() {
         "installed (starts at login)"
     );
     let runner = Recorder::default();
-    start(Some(&lookup), &runner, Start::ThisBuild);
-    assert_eq!(runner.take(), [format!("launchctl kickstart {target}")]);
-    start(Some(&lookup), &runner, Start::Restart);
-    assert_eq!(runner.take(), [format!("launchctl kickstart -k {target}")]);
+    // Never `-k`: launchd was seen to kill the runtime it had just started
+    // and to wait 10 s before the next.
+    for how in [Start::ThisBuild, Start::Restart] {
+        start(Some(&lookup), &runner, how);
+        assert_eq!(runner.take(), [format!("launchctl kickstart {target}")]);
+    }
     assert_eq!(follow(Some(&lookup), &runner), Ok(false));
     assert!(runner.take().is_empty());
     // M2: launchd holds no such job, so `kickstart` fails: `bootstrap`,
     // which starts it.
     let unloaded = Recorder::failing("kickstart");
-    for (how, kick) in [
-        (Start::Installed, "kickstart"),
-        (Start::ThisBuild, "kickstart"),
-        (Start::Restart, "kickstart -k"),
-    ] {
+    for how in [Start::Installed, Start::ThisBuild, Start::Restart] {
         assert_eq!(start(Some(&lookup), &unloaded, how), Some(Ok(())));
         assert_eq!(
             unloaded.take(),
             [
-                format!("launchctl {kick} {target}"),
+                format!("launchctl kickstart {target}"),
                 format!("launchctl bootstrap gui/501 {plist}"),
             ]
         );

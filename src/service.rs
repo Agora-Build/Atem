@@ -392,7 +392,7 @@ impl Service {
     pub fn start_commands(&self) -> Vec<Cmd> {
         match self.platform {
             Platform::Linux => vec![systemctl(&["start", UNIT])],
-            Platform::Macos => vec![self.kickstart(false)],
+            Platform::Macos => vec![self.kickstart()],
         }
     }
 
@@ -418,10 +418,13 @@ impl Service {
             }
             Platform::Macos if rewritten => {
                 let mut commands = self.load_again();
-                commands.push(self.kickstart(false));
+                commands.push(self.kickstart());
                 commands
             }
-            Platform::Macos => vec![self.kickstart(true)],
+            // Without `-k`: the old runtime is gone by now, and launchd was
+            // seen to kill the one `-k` had just started and to wait 10 s
+            // before the next.
+            Platform::Macos => vec![self.kickstart()],
         }
     }
 
@@ -444,17 +447,11 @@ impl Service {
         Cmd::new("launchctl", &["print", &self.target()])
     }
 
-    /// `launchctl kickstart` (`kill`: of a job that may still run). It
-    /// fails when launchd holds no such job: `bootstrap` then loads the
-    /// file, which starts it (`RunAtLoad`).
-    fn kickstart(&self, kill: bool) -> Cmd {
-        let target = self.target();
-        let args: &[&str] = if kill {
-            &["kickstart", "-k", &target]
-        } else {
-            &["kickstart", &target]
-        };
-        Cmd::new("launchctl", args).or_else(self.bootstrap())
+    /// `launchctl kickstart`, which leaves a running job alone. It fails
+    /// when launchd holds no such job: `bootstrap` then loads the file,
+    /// which starts it (`RunAtLoad`).
+    fn kickstart(&self) -> Cmd {
+        Cmd::new("launchctl", &["kickstart", &self.target()]).or_else(self.bootstrap())
     }
 
     fn target(&self) -> String {

@@ -320,7 +320,10 @@ succeeds (a paired and verified host's `atem pair` installs a missing one),
   (`bootout` returns while the runtime still exits, and a `bootstrap` before
   that end fails), then `bootstrap`. A start or restart whose `kickstart`
   fails (launchd holds no such job) runs `bootstrap`, which loads the job and
-  starts it.
+  starts it. A restart waits (at most 5 s) until launchd has collected the
+  old runtime's process, then runs a plain `kickstart`: launchd ignores one while it still
+  counts the old process, and with `kickstart -k` it was seen to kill the
+  runtime it had just started and to wait 10 s before the next.
 - The service's runtime gets only `HOME` and `PATH`, as they were at the
   install; its output goes to `runtime.log`.
 - While it is installed, a command that finds no runtime starts it through
@@ -328,8 +331,8 @@ succeeds (a paired and verified host's `atem pair` installs a missing one),
   restarts it there, each first moving the unit to that build. `atem runtime
   restart` with no runtime running moves the unit too; on macOS that load
   starts the runtime, and the command says so. A frontend whose runtime goes
-  away waits 15 s for the one a restart or the service starts: two starts at
-  once stop one another, and launchd leaves 10 s between two starts of a job.
+  away waits 15 s for the one a restart or the service starts: a restart that
+  comes second (systemd), or one with a rewritten plist, would stop the first.
   Only after a restart does it then start the service itself, and waits
   another 15 s; after a stop or a crash it ends, and the session keeps
   running. What is typed meanwhile is dropped; Ctrl+C leaves. A frontend
