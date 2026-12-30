@@ -679,7 +679,7 @@ pub async fn spawn(
 
 /// `request`'s launch repo: its workspace's, as the launch read it from
 /// the directory; outside every root, its directory's (Git runs here, off
-/// the runtime's pass).
+/// the runtime's pass), none when it doesn't answer.
 pub async fn launch_repo(request: &SpawnRequest) -> Option<String> {
     if let Some(workspace) = &request.workspace {
         // Never the directory's own guess: none when it couldn't be read.
@@ -689,6 +689,7 @@ pub async fn launch_repo(request: &SpawnRequest) -> Option<String> {
     tokio::task::spawn_blocking(move || crate::memory::repo::repo_key_for(&cwd))
         .await
         .ok()
+        .flatten()
 }
 
 pub type SpawnGuard = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;

@@ -189,7 +189,9 @@ MVP.
   Claude on this machine created it and no other harvested file links to
   it; otherwise the file is just unlinked. An edit that now looks like a
   credential is held back, and the old memory is invalidated with no
-  successor.
+  successor. Only a file gone from a folder atem could read is a deleted one:
+  while the folder is missing or can't be read, nothing changes, and a file
+  that can't be read or parsed keeps its memory.
 - **Held back and excluded:** a file that fails the secret check is
   recorded as `held_back` and isn't synced. A memory the relay refuses as a
   possible credential, or for the reserved token, is also removed and its
@@ -419,7 +421,7 @@ applies"). `global` and `host` facts go to the user's own files, and `repo` and
 | Fact | Claude | Codex |
 |---|---|---|
 | `global`, `host` | `~/.claude/CLAUDE.md` | `~/.codex/AGENTS.md` |
-| `repo`, `group` | `<repo>/CLAUDE.local.md` | `<repo>/AGENTS.md`, only if not tracked by git |
+| `repo`, `group` (see "Rules for writing into repos") | `<repo>/CLAUDE.local.md` | `<repo>/AGENTS.md` |
 
 ```markdown
 <!-- atem:memory:begin (managed by atem — edits here are overwritten) -->
@@ -498,12 +500,21 @@ credential named in memory is always fetched when it is used, never copied.
 - **Only into a checkout inside this host's `folders`.** Elsewhere no `repo`
   or `group` row applies.
 - **Never write into a file tracked by git.** A repo's `CLAUDE.md` and
-  `AGENTS.md` are often committed, and this repo commits `CLAUDE.md`. Before
-  every write into a repo, atem runs `git ls-files --error-unmatch` and skips
-  tracked paths with a warning. Passing `--allow-tracked` overrides this.
-- When atem creates a file or directory in a repo, it adds the path to
+  `AGENTS.md` are often committed, and this repo commits `CLAUDE.md`. Atem
+  skips tracked paths with a warning. Passing `--allow-tracked` overrides this.
+- **Nor into one a commit would take in.** Atem begins a block only in a file
+  it creates or in one Git ignores, and keeps it up to date there. Any other
+  untracked file, as one an agent just wrote for the team, gets none, and the
+  next write takes out a block that is in one.
+- Before atem creates a file or directory in a repo, it adds the path to
   `.git/info/exclude`. That is a local-only ignore; atem never edits a
   committed `.gitignore`.
+- **While this host hasn't read the repos of one of its groups**
+  ([groups.md](groups.md)), nothing says whether that group's facts and skills
+  belong in a checkout: its files stay as they are. Only what this host may
+  not hold any more is taken out all the same.
+- Atem asks Git before it locks the store, and gives each question 10 seconds.
+  Where Git doesn't answer, nothing is written.
 - **Worktrees:** a new worktree doesn't contain these local files until an
   agent starts or a sync runs in it (see "When a sync runs").
 
@@ -647,12 +658,13 @@ atem status                         # its Memory: lines: pending ops, last sync,
 
 - **By itself**, in the runtime of a paired and verified host whose keys are
   unlocked (`src/runtime/memory_pass.rs`): when its link to the Station comes
-  up, when an agent's session begins, and 5 minutes after the last such pass
-  began. A pass does what `atem sync` does, in each different checkout the open
-  sessions run in, or once outside any. One runs at a time, and what asks for
-  one meanwhile starts the next when it ends. `runtime.log` says why a pass
-  didn't sync everything, once per reason, and when one does again, never a
-  fact's text.
+  up, when an agent's session begins or ends, and 5 minutes after the last such
+  pass began. A pass does what `atem sync` does, in each different checkout the
+  open sessions run in, and those that ended since the last pass began ran in,
+  or once outside any. One runs at a time, and what asks for one meanwhile
+  starts the next when it ends. A folder where Git doesn't answer is left out,
+  and the others are synced. `runtime.log` says why a pass didn't sync
+  everything, once per reason, and when one does again, never a fact's text.
 - **When asked**, by `atem sync`, and after each `atem memory` or `atem skill`
   command that changes something.
 
@@ -1005,9 +1017,9 @@ use time with `atem cred run` or `atem cred get`
   memory never pushed, a purge that reaches a second machine, and a purge on
   a locally edited skill that reports instead of deleting.
 - **Adapters:** a temp HOME and a temp git repo. What applies in each scope,
-  the names of skills that share one, tracked-file refusal,
-  `.git/info/exclude` entries, unmanaged-skill clash, drift detection, and
-  no echo to the machine that produced a memory.
+  the names of skills that share one, tracked-file refusal, no block in a file
+  a commit would take in, `.git/info/exclude` entries, unmanaged-skill clash,
+  drift detection, and no echo to the machine that produced a memory.
 - **E2E (headline):** two isolated atem configs, A and B, on one account
   against a relay.
   1. Claude on A saves a `project` memory.

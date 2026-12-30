@@ -135,6 +135,23 @@ pub fn render_block(sel: &Selection, instructions: &[&str]) -> String {
     s
 }
 
+/// `doc` without its managed block; none when it has none.
+pub fn remove(doc: &str) -> Result<Option<String>> {
+    match find_markers(doc) {
+        Markers::Valid { start, end } => {
+            let (before, after) = (doc[..start].trim_end_matches('\n'), doc[end..].trim_start_matches('\n'));
+            let between = match (before.is_empty(), after.is_empty()) {
+                (true, _) => "",
+                (false, true) => "\n",
+                (false, false) => "\n\n",
+            };
+            Ok(Some(format!("{before}{between}{after}")))
+        }
+        Markers::Absent => Ok(None),
+        Markers::Broken(why) => Err(anyhow!("refusing to edit: {}", why)),
+    }
+}
+
 /// Replace the managed block in `doc`, or append it if absent.
 pub fn splice(doc: &str, block: &str) -> Result<String> {
     match find_markers(doc) {
@@ -205,6 +222,21 @@ mod tests {
         let doc = format!("before\n{}\nafter\n", old);
         let new = render_block(&sel(&["new"]), &[]);
         assert_eq!(splice(&doc, &new).unwrap(), format!("before\n{}\nafter\n", new));
+    }
+
+    #[test]
+    fn a_block_that_is_removed_leaves_the_rest() {
+        let block = render_block(&sel(&["a"]), &[]);
+        for (before, after, left) in [
+            ("", "", ""),
+            ("# mine\n\n", "\n", "# mine\n"),
+            ("", "\n\nafter\n", "after\n"),
+            ("# mine\n\n", "\n\nafter\n", "# mine\n\nafter\n"),
+        ] {
+            assert_eq!(remove(&format!("{before}{block}{after}")).unwrap().as_deref(), Some(left));
+        }
+        assert_eq!(remove("# mine\n").unwrap(), None);
+        assert!(remove(BEGIN).is_err());
     }
 
     #[test]

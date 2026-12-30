@@ -1308,7 +1308,7 @@ impl Server {
                             let named = groups.unwrap_or_default().launch(
                                 || match &local.workspace {
                                     Some(workspace) => workspace.repo.clone(),
-                                    None => Some(crate::memory::repo::repo_key_for(&cwd)),
+                                    None => crate::memory::repo::repo_key_for(&cwd),
                                 },
                                 group.as_deref(),
                             );

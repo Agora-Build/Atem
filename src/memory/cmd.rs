@@ -263,7 +263,7 @@ fn resolve_skill_add_target(dir: &Path, scope: Scope, name: Option<String>, ctx:
         DirState::Unmanaged => match dir.canonicalize() {
             Ok(here) => Agent::all().iter().any(|a| {
                 a.skills_root(ctx, &scope)
-                    .and_then(|(root, _)| root.join(&name).canonicalize().ok())
+                    .and_then(|root| root.join(&name).canonicalize().ok())
                     .is_some_and(|target| target == here)
             }),
             Err(_) => false,
@@ -485,27 +485,38 @@ pub async fn handle_sync(no_harvest: bool, allow_tracked: bool) -> Result<()> {
 
 /// What the runtime does by itself (`runtime/memory_pass.rs`): `atem sync` in
 /// each different checkout that `folders` are in, or once outside any when
-/// they are in none. Why not all of it was synced, if so, quotes no fact.
+/// they are in none. One that can't be synced (Git doesn't answer there) is
+/// left out; once the Station can't be reached, the others still take in
+/// their notes. Why not all of it was synced, if so, quotes no fact.
 pub async fn sync_folders(folders: &[PathBuf]) -> Result<()> {
     let client = client().await.map_err(|problem| anyhow!(sync_status_line(&SyncOutcome::default(), Some(&problem), true)))?;
     let paths = crate::paths::ProfilePaths::default_paths();
     let store = Store::open(&paths.knowledge)?;
-    let checkouts: BTreeMap<_, _> = folders.iter().filter_map(|folder| detect_repo(folder)).map(|repo| (repo.root.clone(), repo)).collect();
+    let (mut checkouts, mut unfinished) = (BTreeMap::new(), Vec::new());
+    for folder in folders {
+        match detect_repo(folder) {
+            Ok(repo) => checkouts.extend(repo.map(|repo| (repo.root.clone(), repo))),
+            Err(error) => unfinished.push(format!("{error:#}")),
+        }
+    }
     let mut places: Vec<_> = checkouts.into_values().map(Some).collect();
     if places.is_empty() {
         places.push(None);
     }
-    let mut unfinished = None;
+    let mut client = Some(&client);
     for repo in places {
         let here = Here::of(&paths, repo, false)?;
         let harvest = harvest_enabled().then(|| here.note_scopes());
-        let out = sync::run_sync(&store, Some(&client), &here.ctx, &SyncOptions { harvest }).await?;
-        unfinished = unfinished.or_else(|| out.unfinished());
-        if out.offline {
-            break;
+        match sync::run_sync(&store, client, &here.ctx, &SyncOptions { harvest }).await {
+            Ok(out) => {
+                unfinished.extend(out.unfinished());
+                client = client.filter(|_| !out.offline);
+            }
+            Err(error) => unfinished.push(format!("{error:#}")),
         }
     }
-    unfinished.map_or(Ok(()), |why| Err(anyhow!(why)))
+    unfinished.dedup();
+    if unfinished.is_empty() { Ok(()) } else { Err(anyhow!(unfinished.join("; "))) }
 }
 
 /// `atem sync`'s last lines: the credentials in the agents' files, if any.
@@ -1169,6 +1180,7 @@ mod tests {
             allow_tracked: false,
             groups: Default::default(),
             applied: vec![dialf(), Scope::Host("nixps-0001".into()), Scope::Global],
+            unread_group: None,
         };
         (td, ctx)
     }
@@ -1409,7 +1421,7 @@ mod tests {
         let td = tempfile::tempdir().unwrap();
         let ctx = Ctx {
             home: td.path().to_path_buf(), repo: None, labels: Default::default(), atem_id: "m1".into(), allow_tracked: false,
-            groups: Default::default(), applied: vec![Scope::Host("m1".into()), Scope::Global],
+            groups: Default::default(), applied: vec![Scope::Host("m1".into()), Scope::Global], unread_group: None,
         };
         let l = |target: &str, detail: &str| ReportLine { mark: Mark::Clash, target: target.into(), detail: detail.into() };
         let report = vec![

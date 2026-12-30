@@ -4504,6 +4504,7 @@ async fn left_during_a_pull(again: bool) {
     assert!(again || of_group(&s, "app") == 0);
     assert!(out.relay_error, "not a whole sync: {:?}", out.notes);
     assert_eq!(out.notes, [LIST_CHANGED_NOTE]);
+    assert_eq!(out.unfinished().as_deref(), Some(LIST_CHANGED_NOTE));
     let out = run_sync(&s, Some(&client), &ctx, &NO_HARVEST)
         .await
         .unwrap();

@@ -1,6 +1,8 @@
 //! Atem Memory through the real CLI, runtime and workers. A paired and
-//! verified host syncs by itself with a fake Station; an agent starts with
-//! what its host holds; an unpaired host gets no file. The commands, without
+//! verified host syncs by itself with a fake Station, leaves out a folder
+//! where Git hangs, and writes no fact where a commit takes it in; an agent
+//! starts with what its host holds, or without it when that takes long; an
+//! unpaired host gets no file. The commands, without
 //! the network: on a paired, unverified temp profile, `memory rm --purge` and
 //! `skill rm --purge` ask first, naming the id and scope only; `atem sync`
 //! applies the local store even when it refuses to sync, and reports
@@ -211,20 +213,20 @@ fn notes_dir(sandbox: &Sandbox, folder: &Path) -> PathBuf {
     projects.join(encoded).join("memory")
 }
 
-/// With no `atem` command: what another host added is in this host's store
-/// and in the agents' files once its link to the Station is up; and, when a
-/// session begins, what Claude saved in its checkout is at the Station, and
-/// what came meanwhile is here. A checkout no fact is for gets no file.
-#[test]
-fn a_host_syncs_by_itself() {
-    let station = MemoryStation::start();
+/// A verified host with both agents whose link to a Station with memory is up
+/// and whose keys are open; its agents may start in the home's folders.
+fn synced_host(station: &MemoryStation) -> (Rig, Pump) {
     let mut rig = Rig::start(Setup::custody(Via::Astation));
     rig.astation.forward_api(&station.http.base);
-    std::fs::create_dir_all(rig.sandbox.home.join(".claude")).unwrap();
+    for agent in [".claude", ".codex"] {
+        std::fs::create_dir_all(rig.sandbox.home.join(agent)).unwrap();
+    }
+    let folders = support::folders_toml(&rig.sandbox.home);
+    support::delegated::private(&rig.sandbox.config().join("runtime.toml"), &folders);
     rig.log.k_backup(&[KID]);
     rig.station().set_log(&rig.log);
     rig.station().silence_heads(false);
-    let _online = Pump::start(rig.station.clone());
+    let online = Pump::start(rig.station.clone());
     let mut router = Router::on(&rig.astation, rig.link);
     let mut mac = Channel::open(&mut router, &rig, MAC);
     let info = key_get(&mut router, &mut mac);
@@ -232,37 +234,195 @@ fn a_host_syncs_by_itself() {
     let granted = grant(&rig, MAC, &info, KID, &KEY);
     key_put(&mut router, &mut mac, Some(&on), &[granted]);
     Online::checked(&rig.sandbox);
+    (rig, online)
+}
 
+/// Claude saves the note `text` of type `kind` in `folder`.
+fn save_note(sandbox: &Sandbox, folder: &Path, kind: &str, text: &str) {
+    let notes = notes_dir(sandbox, folder);
+    std::fs::create_dir_all(&notes).unwrap();
+    let name = text.replace(' ', "-");
+    let note = format!("---\ntype: {kind}\n---\n{text}\n");
+    std::fs::write(notes.join(format!("{name}.md")), note).unwrap();
+}
+
+/// An agent's session in `folder`, which goes on until it is ended.
+fn session(sandbox: &Sandbox, folder: &Path) -> support::Frontend {
+    let script = sandbox.script("agent", "while IFS= read -r line; do :; done");
+    let agent = [("CLAUDE_CLI_BIN", script.to_str().unwrap())];
+    sandbox.spawn(&["agent", "launch", "claude"], folder, &agent)
+}
+
+/// With no `atem` command: what another host added is in this host's store
+/// and in the agents' files once its link to the Station is up; when a
+/// session begins, what Claude saved in its checkout is at the Station, and
+/// what came meanwhile is here; and when one ends, what was saved in it until
+/// then, also when the Station doesn't answer just then. No fact is in a file
+/// of a checkout that a commit takes in. A locked host syncs nothing.
+#[test]
+fn a_host_syncs_by_itself() {
+    let station = MemoryStation::start();
+    let (mut rig, _online) = synced_host(&station);
     station.adds("mem_one", FACT);
     rig.restart_runtime();
     let user = rig.sandbox.home.join(".claude/CLAUDE.md");
     let applied = |fact: &str| std::fs::read_to_string(&user).is_ok_and(|text| text.contains(fact));
     support::within("the other host's fact", || applied(FACT));
     let store = support::open_store(&rig.sandbox.config().join("knowledge.db")).unwrap();
-    let count = "SELECT count(*) FROM memories WHERE id = 'mem_one'";
-    let kept: i64 = store.query_row(count, [], |row| row.get(0)).unwrap();
-    assert_eq!(kept, 1);
+    let kept = |text: &str| {
+        let count = "SELECT count(*) FROM memories WHERE content = ?1";
+        let count: rusqlite::Result<i64> = store.query_row(count, [text], |row| row.get(0));
+        count.unwrap() == 1
+    };
+    assert!(kept(FACT));
 
-    let checkout = rig.sandbox.home.join("site");
-    support::group_repos::checkout(&checkout, "site");
-    let notes = notes_dir(&rig.sandbox, &checkout);
-    std::fs::create_dir_all(&notes).unwrap();
-    let note = "The site is built with Hugo";
-    let text = format!("---\ntype: project\n---\n{note}\n");
-    std::fs::write(notes.join("build.md"), text).unwrap();
-    station.adds("mem_two", "The fan is loud");
-    let waits = "while IFS= read -r line; do :; done";
-    let script = rig.sandbox.script("agent", waits);
-    let agent = [("CLAUDE_CLI_BIN", script.to_str().unwrap())];
-    let mut frontend = (rig.sandbox).spawn(&["agent", "launch", "claude"], &checkout, &agent);
-    support::within("the session's sync", || {
-        station.texts().iter().any(|text| text == note) && applied("The fan is loud")
+    let [site, blog] = ["site", "blog"].map(|name| {
+        let checkout = rig.sandbox.home.join(name);
+        support::group_repos::checkout(&checkout, name);
+        checkout
     });
-    assert!(!checkout.join("CLAUDE.local.md").exists());
+    let arrives = |what: &str, text: &str| {
+        support::within(what, || station.texts().iter().any(|have| have == text));
+    };
+    save_note(&rig.sandbox, &site, "user", "Prefers ripgrep");
+    station.adds("mem_two", "The fan is loud");
+    let mut first = session(&rig.sandbox, &site);
+    arrives("the first session's note", "Prefers ripgrep");
+    support::within("what came meanwhile", || applied("The fan is loud"));
+
+    // Its agent writes a file for the team, and saves a fact of the repo,
+    // which Codex's block there would hold.
+    std::fs::write(site.join("AGENTS.md"), "team file\n").unwrap();
+    save_note(&rig.sandbox, &site, "project", "The site uses Hugo");
+    let mut second = session(&rig.sandbox, &blog);
+    arrives("the note of the open session", "The site uses Hugo");
+    let late = "The site has a feed";
+    save_note(&rig.sandbox, &site, "project", late);
+    rig.astation.forward_api("http://127.0.0.1:1");
+    first.send(b"\x1dx");
+    support::within("the note of the ended session", || kept(late));
+    rig.astation.forward_api(&station.http.base);
+    second.send(b"\x1dx");
+    arrives("it at the Station", late);
+
+    // One pass runs at a time, so those before this one have written the
+    // agents' files. It ends once it asks no more.
+    let asked = || station.http.asked().len();
+    support::within("the pass's end", || {
+        let before = asked();
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        asked() == before
+    });
+    let git = |args: &[&str]| {
+        let git = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&site)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(git.status.success(), "{args:?}");
+        String::from_utf8(git.stdout).unwrap()
+    };
+    git(&["add", "-A"]);
+    assert_eq!(git(&["diff", "--cached", "--name-only"]), "AGENTS.md\n");
+    assert_eq!(git(&["show", ":AGENTS.md"]), "team file\n");
+    // What Claude saved here itself isn't written for it again.
+    assert!(!site.join("CLAUDE.local.md").exists());
+
+    let (_, _, locked) = rig.sandbox.atem(&["cred", "lock"]);
+    assert!(locked);
+    let before = asked();
+    let mut third = session(&rig.sandbox, &blog);
+    third.send(b"\x1dx");
+    third.shows("Exited");
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    assert_eq!(asked(), before);
     let log = rig.runtime_log();
-    assert!(!log.contains(FACT) && !log.contains(note), "{log}");
-    frontend.send(b"\x1dx");
+    for (text, times) in [
+        ("memory: not all of it synced", 1),
+        ("the Station can't be reached", 1),
+        ("memory: synced again", 1),
+        (FACT, 0),
+        ("Hugo", 0),
+    ] {
+        assert_eq!(log.matches(text).count(), times, "{text}: {log}");
+    }
     rig.sandbox.track();
+}
+
+/// A folder where Git hangs is left out of a pass, which the log says once,
+/// and the others are synced.
+#[test]
+fn a_folder_where_git_hangs_holds_up_no_other() {
+    let station = MemoryStation::start();
+    let (rig, _online) = synced_host(&station);
+    let [site, stuck] = ["site", "stuck"].map(|name| {
+        let checkout = rig.sandbox.home.join(name);
+        support::group_repos::checkout(&checkout, name);
+        checkout
+    });
+    let arrives = |text: &str| {
+        support::within(text, || station.texts().iter().any(|have| have == text));
+    };
+    save_note(&rig.sandbox, &stuck, "project", "Before");
+    let mut first = session(&rig.sandbox, &stuck);
+    arrives("Before");
+    // Git waits for the other end of a pipe its configuration names.
+    pipe(&stuck.join(".git/pipe"));
+    std::fs::write(stuck.join(".git/config"), "[include]\n\tpath = pipe\n").unwrap();
+    save_note(&rig.sandbox, &site, "project", "One");
+    let mut second = session(&rig.sandbox, &site);
+    arrives("One");
+    save_note(&rig.sandbox, &site, "project", "Two");
+    second.send(b"\x1dx");
+    arrives("Two");
+    let log = rig.runtime_log();
+    let stuck = std::fs::canonicalize(&stuck).unwrap();
+    let said = format!("Git doesn't answer in {}", stuck.display());
+    assert_eq!(log.matches(&said).count(), 1, "{log}");
+    first.send(b"\x1dx");
+    rig.sandbox.track();
+}
+
+/// A pipe at `path`: who reads it waits for its other end.
+fn pipe(path: &Path) {
+    let path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+    // SAFETY: a valid path; the mode is this test's own.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+}
+
+/// Where memory can't be written in time (another process has the store, a
+/// file's read never ends), the agent starts all the same, and its worker
+/// ends with it.
+#[test]
+fn an_agent_starts_and_ends_without_the_files_that_cannot_be_written() {
+    let sandbox = Sandbox::new();
+    let _host = group_host(&sandbox, true);
+    let file = sandbox.home.join(".claude/CLAUDE.md");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let ran = run(&sandbox, &["memory", "add", FACT], &sandbox.home, None).0;
+    assert_eq!(ran.code, 0, "{ran:?}");
+    let script = sandbox.script("agent", "touch \"$MEMORY_STARTED\"\nread -r line");
+    let starts = |name: &str| {
+        let started = sandbox.dir.path().join(name);
+        let agent = [
+            ("CLAUDE_CLI_BIN", script.to_str().unwrap()),
+            ("MEMORY_STARTED", started.to_str().unwrap()),
+        ];
+        let mut frontend = sandbox.spawn(&["agent", "launch", "claude"], &sandbox.home, &agent);
+        support::within(name, || started.exists());
+        sandbox.track();
+        let worker = sandbox.records()[0]["worker_pid"].as_u64().unwrap() as u32;
+        frontend.send(b"\r");
+        support::within("the worker's end", || support::start_time(worker).is_none());
+    };
+    let store = support::open_store(&sandbox.config().join("knowledge.db")).unwrap();
+    store.execute_batch("BEGIN IMMEDIATE").unwrap();
+    starts("with the store locked");
+    drop(store);
+    std::fs::remove_file(&file).unwrap();
+    pipe(&file);
+    starts("with a file that never ends");
 }
 
 /// An agent on an unpaired host: no store, and none of the agents' files.

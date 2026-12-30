@@ -89,7 +89,7 @@ fn write_again(
         None
     } else if std::fs::read_dir(path).map_or(true, |mut inside| inside.next().is_none()) {
         return Ok(Vec::new());
-    } else if let Some(repo) = detect_repo(path).filter(|repo| repo.root == path) {
+    } else if let Some(repo) = detect_repo(path)?.filter(|repo| repo.root == path) {
         Some(repo)
     } else if path.join(".git").exists() {
         bail!("Git doesn't read it");
@@ -558,6 +558,43 @@ mod tests {
         assert_eq!(due(&store), [two]);
     }
 
+    /// While the repos of a group aren't read here, a checkout's files stay
+    /// as they are: they may be the group's. What this host lost goes all the
+    /// same.
+    #[test]
+    fn a_checkout_is_left_while_a_groups_repos_are_not_read() {
+        let (mut host, [one, _]) = synced();
+        let id = host.id.clone();
+        let paths = host.sources().paths.cred.clone();
+        let store = open(&paths);
+        let written = |host: &Host| {
+            let report = apply_all(&store, &host.at(&one).ctx).unwrap();
+            let left = "the repos of group app aren't read on this host yet";
+            (
+                in_files(&one),
+                report.iter().any(|line| line.detail.contains(left)),
+            )
+        };
+        let (both, none) = (vec!["app", "web"], Vec::new());
+        assert_eq!(written(&host), ((both.clone(), both.clone()), false));
+        // Its repos change: the other group holds the repo as before.
+        let repos = [ATEM, "github.com/acme/other"];
+        host.group("app", &id, &repos, false);
+        std::fs::remove_file(host.dir.path().join("home/.claude/CLAUDE.md")).unwrap();
+        assert_eq!(written(&host), ((both.clone(), both), true));
+        assert!(host.dir.path().join("home/.claude/CLAUDE.md").exists());
+
+        host.log.set_group("web", &[], false);
+        host.commit();
+        let pairing = host.sources().paths.pairing;
+        let sync = || compare(&store, &pairing);
+        store.in_transaction(sync).unwrap();
+        assert_eq!(written(&host), ((none.clone(), none), false));
+
+        host.group("app", &id, &repos, true);
+        assert_eq!(written(&host), ((vec!["app"], vec!["app"]), false));
+    }
+
     /// A removed host's files keep nothing. A checkout that isn't there now
     /// (its volume isn't mounted, its place is empty), that can't be looked
     /// at, that Git doesn't read or that can't be written stays due until it
@@ -675,6 +712,37 @@ mod tests {
         host.commit();
         settle(&paths).unwrap();
         assert_eq!(in_files(&root), (vec![], vec![]));
+    }
+
+    /// The store isn't locked while Git is asked, and where Git doesn't
+    /// answer nothing is written.
+    #[test]
+    fn the_store_is_not_locked_while_git_is_asked() {
+        let (host, [one, _]) = synced();
+        let ctx = host.at(&one).ctx;
+        put(&open(&host.sources().paths.cred), &Scope::Global, "later");
+        // Git waits for the other end of a pipe its configuration names.
+        let pipe = one.join(".git/pipe");
+        let path = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
+        // SAFETY: a valid path; the mode is this test's own.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        std::fs::write(one.join(".git/config"), "[include]\n\tpath = pipe\n").unwrap();
+        let store = open(&host.sources().paths.cred);
+        let sync = std::thread::spawn(move || apply_all(&store, &ctx));
+        let store = open(&host.sources().paths.cred);
+        store.test_conn().busy_timeout(Default::default()).unwrap();
+        let mut asked = 0;
+        while !sync.is_finished() {
+            store.in_transaction(|| Ok(())).unwrap();
+            asked += 1;
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(asked > 10, "Git was asked for a while: {asked}");
+        let why = sync.join().unwrap().unwrap_err().to_string();
+        assert_eq!(why, format!("Git doesn't answer in {}", one.display()));
+        let home = std::fs::read_to_string(host.dir.path().join("home/.claude/CLAUDE.md")).unwrap();
+        assert!(!home.contains("a fact of later"));
+        assert!(detect_repo(&one).is_err());
     }
 
     /// A skill directory the user made stays when `atem skill add` took it

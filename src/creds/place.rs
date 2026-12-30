@@ -111,7 +111,10 @@ pub fn of_command(
         Some(raw) => crate::memory::repo::repo_key_of(raw)
             .ok_or_else(|| usage(format!("--repo {raw:?} isn't a remote or a repo key")))?,
         None => cwd
-            .and_then(crate::memory::repo::detect_repo)
+            .map(crate::memory::repo::detect_repo)
+            .transpose()
+            .map_err(|why| untold(format!("{why:#}")))?
+            .flatten()
             .map(|repo| repo.key)
             .unwrap_or_default(),
     };

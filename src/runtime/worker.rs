@@ -780,13 +780,15 @@ async fn write_memory(state: &Path, cwd: &Path) {
         return;
     };
     let folder = cwd.to_path_buf();
-    let written = tokio::task::spawn_blocking(move || {
-        crate::memory::sync::apply_for_start(&profile, &folder)
+    // A thread of its own: the worker doesn't wait for it to end either.
+    let (tx, written) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(crate::memory::sync::apply_for_start(&profile, &folder));
     });
     let failed = match tokio::time::timeout(MEMORY_WAIT, written).await {
         Ok(Ok(Ok(()))) => return,
         Ok(Ok(Err(error))) => format!("{error:#}"),
-        Ok(Err(ended)) => ended.to_string(),
+        Ok(Err(_)) => "the writing ended early".into(),
         Err(_) => "it took too long".into(),
     };
     eprintln!("atem worker: memory: the agents' files may be old: {failed}");

@@ -1,9 +1,10 @@
 //! Memory and skills that sync by themselves, in the bridge
 //! (designs/atem-memory.md "When a sync runs"): on a paired and verified
 //! host whose keys are open, with its link to the Station up, a pass syncs
-//! the checkouts of the open sessions when that link came up, when a session
-//! began, and [`EVERY`] after the last one. One at a time, on a thread of its
-//! own: the runtime never waits for it.
+//! the checkouts of the open sessions, and of those that ended since the last
+//! one began, when that link came up, when a session began or ended, and
+//! [`EVERY`] after the last one. One at a time, on a thread of its own: the
+//! runtime never waits for it.
 use super::*;
 use crate::memory::unlock::shown;
 use std::sync::mpsc;
@@ -36,11 +37,14 @@ impl Syncer for StationSync {
 pub struct MemoryPass {
     /// None: nothing syncs (a runtime without a profile, unit tests).
     syncer: Option<Arc<dyn Syncer>>,
-    /// The Station link that was up last, and the sessions at the last look.
+    /// The Station link that was up last, and the open sessions at the last
+    /// look, each with its folder.
     link: Option<u64>,
-    sessions: BTreeSet<SessionId>,
-    /// The link came up, or a session began, since the last pass began.
+    sessions: BTreeMap<SessionId, PathBuf>,
+    /// The link came up, or a session began, since the last pass began; and
+    /// the folders of the sessions that ended since.
     asked: bool,
+    left: BTreeSet<PathBuf>,
     began: Option<Instant>,
     running: Option<mpsc::Receiver<Result<(), String>>>,
     /// Why the last pass didn't sync all, as runtime.log has it.
@@ -52,8 +56,9 @@ impl MemoryPass {
         MemoryPass {
             syncer,
             link: None,
-            sessions: BTreeSet::new(),
+            sessions: BTreeMap::new(),
             asked: false,
+            left: BTreeSet::new(),
             began: None,
             running: None,
             failed: None,
@@ -61,26 +66,33 @@ impl MemoryPass {
     }
 
     /// Whether a pass is due `now`, with the Station link `link` up and these
-    /// `sessions`, on a host that may sync (`ready`).
+    /// `sessions` open, on a host that may sync (`ready`).
     fn due(
         &mut self,
         link: Option<u64>,
-        sessions: BTreeSet<SessionId>,
+        sessions: BTreeMap<SessionId, PathBuf>,
         ready: bool,
         now: Instant,
     ) -> bool {
-        self.asked |= link.is_some() && link != self.link || !sessions.is_subset(&self.sessions);
+        let before = std::mem::replace(&mut self.sessions, sessions);
+        let began = self.sessions.keys().any(|id| !before.contains_key(id));
+        let ended = (before.into_iter()).filter(|(id, _)| !self.sessions.contains_key(id));
+        self.left.extend(ended.map(|(_, folder)| folder));
+        self.asked |= link.is_some() && link != self.link || began;
         self.link = link.or(self.link);
-        self.sessions = sessions;
         let again = self.began.is_some_and(|began| now >= began + EVERY);
-        ready && link.is_some() && self.running.is_none() && (self.asked || again)
+        let asked = self.asked || !self.left.is_empty() || again;
+        ready && link.is_some() && self.running.is_none() && asked
     }
 
-    /// Starts a pass in `folders`.
-    fn start(&mut self, folders: BTreeSet<PathBuf>, now: Instant) {
+    /// Starts a pass in the folders of the open sessions and of those that
+    /// ended.
+    fn start(&mut self, now: Instant) {
         let Some(syncer) = self.syncer.clone() else {
             return;
         };
+        let mut folders = std::mem::take(&mut self.left);
+        folders.extend(self.sessions.values().cloned());
         self.asked = false;
         self.began = Some(now);
         let (tx, rx) = mpsc::channel();
@@ -119,12 +131,11 @@ impl HostBridge {
             eprintln!("atem runtime: memory: {line}");
         }
         let ready = self.keys_serving() && self.locks.holder.unlocked();
-        let sessions = cx.sessions.keys().cloned().collect();
+        let open = cx.sessions.iter().filter(|(_, session)| session.is_live());
+        let open = open.map(|(id, session)| (id.clone(), session.cwd.clone()));
         let now = Instant::now();
-        if self.memory.due(self.r9_link, sessions, ready, now) {
-            let live = cx.sessions.values().filter(|session| session.is_live());
-            let folders = live.map(|session| session.cwd.clone()).collect();
-            self.memory.start(folders, now);
+        if self.memory.due(self.r9_link, open.collect(), ready, now) {
+            self.memory.start(now);
         }
     }
 }
@@ -175,12 +186,14 @@ mod tests {
         }
 
         fn looks(&mut self, link: Option<u64>, sessions: &[&str], ready: bool) -> bool {
-            let sessions = sessions.iter().map(|id| SessionId::parse(id).unwrap());
+            let sessions = sessions
+                .iter()
+                .map(|id| (SessionId::parse(id).unwrap(), folder(id)));
             self.pass.due(link, sessions.collect(), ready, self.now)
         }
 
         fn start(&mut self) {
-            self.pass.start(BTreeSet::new(), self.now);
+            self.pass.start(self.now);
         }
 
         /// The pass that runs ends with `answer`: what the log says.
@@ -204,6 +217,11 @@ mod tests {
         }
     }
 
+    /// The folder a session is in.
+    fn folder(id: &str) -> PathBuf {
+        Path::new("/work").join(id)
+    }
+
     const ONE: &str = "ses-aaaaaaaa2222";
     const TWO: &str = "ses-bbbbbbbb3333";
 
@@ -222,7 +240,9 @@ mod tests {
         assert!(rig.due(Some(2), &[ONE]), "a session began");
         rig.runs(Ok(()));
         assert!(!rig.due(Some(2), &[ONE]));
-        assert!(!rig.due(Some(2), &[]), "one ended");
+        assert!(rig.due(Some(2), &[]), "it ended");
+        rig.runs(Ok(()));
+        assert!(!rig.due(Some(2), &[]));
 
         rig.now += EVERY - Duration::from_secs(1);
         assert!(!rig.due(Some(2), &[]));
@@ -256,6 +276,28 @@ mod tests {
         rig.runs(Ok(()));
         assert!(!rig.due(Some(1), &[ONE, TWO]));
         assert_eq!(rig.syncer.ran.lock().unwrap().len(), 2);
+    }
+
+    /// A note saved until a session's end is in the next pass, and in no
+    /// other.
+    #[test]
+    fn a_pass_syncs_the_folders_of_the_open_and_of_the_ended_sessions() {
+        let mut rig = Rig::new();
+        assert!(rig.due(Some(1), &[ONE, TWO]));
+        rig.start();
+        assert!(!rig.due(Some(1), &[TWO]), "one ended while a pass runs");
+        rig.ends(Ok(()));
+        assert!(!rig.looks(Some(1), &[TWO], false));
+        for _ in 0..2 {
+            rig.now += EVERY;
+            assert!(rig.due(Some(1), &[TWO]));
+            rig.runs(Ok(()));
+        }
+        let both = vec![folder(ONE), folder(TWO)];
+        assert_eq!(
+            *rig.syncer.ran.lock().unwrap(),
+            [both.clone(), both, vec![folder(TWO)]]
+        );
     }
 
     #[test]

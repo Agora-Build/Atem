@@ -970,11 +970,11 @@ fn repo_keys_are_the_origin_or_the_folder() {
     assert_eq!(repo_key(&inner), KeyRead::Read("local:Local".into()));
     assert_eq!(
         repo_key(&repo).key(),
-        Some(crate::memory::repo::repo_key_for(repo.dir()))
+        crate::memory::repo::repo_key_for(repo.dir())
     );
     assert_eq!(
         repo_key(&inner).key(),
-        Some(crate::memory::repo::repo_key_for(inner.dir()))
+        crate::memory::repo::repo_key_for(inner.dir())
     );
     // A `.git` that Git can't read: no key, never the folder's.
     let broken = at("Broken");
