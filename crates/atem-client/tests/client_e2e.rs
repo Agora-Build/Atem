@@ -4939,6 +4939,50 @@ mod item_ops {
         );
     }
 
+    /// A host's `load` (session-v1 R9.18), which answers nothing, is handed
+    /// up whole and ends no wait. One that doesn't read fails the record with
+    /// why.
+    #[test]
+    fn a_hosts_load_is_handed_up() {
+        fn load(memory: Value) -> Value {
+            json!({"type": "session", "data": {
+                "v": 1, "op": "load", "id": ANSWER, "cpu": 12, "cpu_long": false,
+                "memory": memory, "disks": {SES_A: 84},
+            }})
+        }
+        let world = World::new(&L);
+        serve(&world, |data, gen_, channel| {
+            let mut sent = honest(data, gen_, channel);
+            sent.insert(0, load(json!(43)));
+            sent
+        });
+        let now = || world.mono();
+        let mac = Device::native(&world, "dev-mac", world.log(&L));
+        let mut wire = world.tcp();
+        let mut attached = mac.connect(&mut wire).unwrap();
+        let (_, frame) = attached.send_work_resume(TASK, DECISION, now()).unwrap();
+        wire.send(&frame);
+        let reply = wire.recv().expect("the load");
+        let events = attached.on_frame(&reply, now()).unwrap();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(
+            family(&events, "load").as_ref(),
+            Some(&load(json!(43))["data"])
+        );
+        let reply = wire.recv().expect("the answer");
+        let events = attached.on_frame(&reply, now()).unwrap();
+        assert!(family(&events, "host_work_result").is_some());
+
+        world.core.lock().unwrap().items = Some(|_, _, _| vec![load(json!(101))]);
+        let (_, frame) = attached.send_work_resume(TASK, DECISION, now()).unwrap();
+        wire.send(&frame);
+        let reply = wire.recv().expect("the load");
+        assert_eq!(
+            attached.on_frame(&reply, now()).err(),
+            Some(ConnectError::Malformed("memory"))
+        );
+    }
+
     /// The host's error ends the wait: the same id may go again. (The
     /// stand-in host, like today's runtime, doesn't know the ops.)
     #[test]

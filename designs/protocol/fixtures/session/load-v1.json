@@ -1,0 +1,537 @@
+{
+  "kind": "vectors",
+  "name": "session/load-v1",
+  "note": "What is used of a host's machine (session-v1 R9.18), an event a host sends each attached native member that may view. read: messages that read; what they say is what a reader returns. refused: messages no reader takes, each with why, the field that breaks its rule, or fields for a missing or an unknown one. cpu and memory: a whole number from 0 to 100, or null when it isn't known. cpu_long: true or false, never true while cpu is null. disks: by session id (ses- and 12 of a-z and 2-7), a whole number from 0 to 100; a session whose disk isn't known is left out, never null. id: a lowercase UUID v4.",
+  "read": [
+    {
+      "message": {
+        "data": {
+          "cpu": 12,
+          "cpu_long": false,
+          "disks": {
+            "ses-aaaaaaaaaaaa": 84
+          },
+          "id": "77777777-7777-4777-8777-000000000001",
+          "memory": 43,
+          "op": "load",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "example"
+    },
+    {
+      "message": {
+        "data": {
+          "cpu": null,
+          "cpu_long": false,
+          "disks": {},
+          "id": "77777777-7777-4777-8777-000000000001",
+          "memory": null,
+          "op": "load",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "nothing_known"
+    },
+    {
+      "message": {
+        "data": {
+          "cpu": 0,
+          "cpu_long": false,
+          "disks": {
+            "ses-aaaaaaaaaaaa": 0
+          },
+          "id": "77777777-7777-4777-8777-000000000001",
+          "memory": 0,
+          "op": "load",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "nothing_used"
+    },
+    {
+      "message": {
+        "data": {
+          "cpu": 100,
+          "cpu_long": true,
+          "disks": {
+            "ses-aaaaaaaaaaaa": 100
+          },
+          "id": "77777777-7777-4777-8777-000000000001",
+          "memory": 100,
+          "op": "load",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "all_used_for_long"
+    },
+    {
+      "message": {
+        "data": {
+          "cpu": 12,
+          "cpu_long": false,
+          "disks": {
+            "ses-aaaaaaaaaaaa": 84,
+            "ses-bbbbbbbb2347": 7
+          },
+          "id": "77777777-7777-4777-8777-000000000001",
+          "memory": 43,
+          "op": "load",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "two_disks"
+    }
+  ],
+  "refused": [
+    {
+      "message": {
+        "data": {
+          "cpu": 12,
+          "cpu_long": false,
+          "disks": {
+            "ses-aaaaaaaaaaaa": 84
+          },
+          "memory": 43,
+          "op": "load",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "without_id",
+      "why": "fields"
+    },
+    {
+      "message": {
+        "data": {
+          "cpu_long": false,
+          "disks": {
+            "ses-aaaaaaaaaaaa": 84
+          },
+          "id": "77777777-7777-4777-8777-000000000001",
+          "memory": 43,
+          "op": "load",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "without_cpu",
+      "why": "fields"
+    },
+    {
+      "message": {
+        "data": {
+          "cpu": 12,
+          "disks": {
+            "ses-aaaaaaaaaaaa": 84
+          },
+          "id": "77777777-7777-4777-8777-000000000001",
+          "memory": 43,
+          "op": "load",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "without_cpu_long",
+      "why": "fields"
+    },
+    {
+      "message": {
+        "data": {
+          "cpu": 12,
+          "cpu_long": false,
+          "disks": {
+            "ses-aaaaaaaaaaaa": 84
+          },
+          "id": "77777777-7777-4777-8777-000000000001",
+          "op": "load",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "without_memory",
+      "why": "fields"
+    },
+    {
+      "message": {
+        "data": {
+          "cpu": 12,
+          "cpu_long": false,
+          "id": "77777777-7777-4777-8777-000000000001",
+          "memory": 43,
+          "op": "load",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "without_disks",
+      "why": "fields"
+    },
+    {
+      "message": {
+        "data": {
+          "cpu": 12,
+          "cpu_long": false,
+          "disks": {
+            "ses-aaaaaaaaaaaa": 84
+          },
+          "id": "77777777-7777-4777-8777-000000000001",
+          "memory": 43,
+          "op": "load",
+          "swap": 3,
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unknown_field",
+      "why": "fields"
+    },
+    {
+      "message": {
+        "data": {
+          "cpu": 12,
+          "cpu_long": false,
+          "disks": {
+            "ses-aaaaaaaaaaaa": 84
+          },
+          "id": "77777777-7777-4777-8777-000000000001",
+          "memory": 43,
+          "op": "load",
+          "v": 2
+        },
+        "type": "session"
+      },
+      "name": "another_version",
+      "why": "fields"
+    },
+    {
+      "message": {
+        "data": {
+          "cpu": 12,
+          "cpu_long": false,
+          "disks": {
+            "ses-aaaaaaaaaaaa": 84
+          },
+          "id": "load-1",
+          "memory": 43,
+          "op": "load",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "id_no_uuid_v4",
+      "why": "id"
+    },
+    {
+      "message": {
+        "data": {
+          "cpu": 101,
+          "cpu_long": false,
+          "disks": {
+            "ses-aaaaaaaaaaaa": 84
+          },
+          "id": "77777777-7777-4777-8777-000000000001",
+          "memory": 43,
+          "op": "load",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "cpu_over_100",
+      "why": "cpu"
+    },
+    {
+      "message": {
+        "data": {
+          "cpu": -1,
+          "cpu_long": false,
+          "disks": {
+            "ses-aaaaaaaaaaaa": 84
+          },
+          "id": "77777777-7777-4777-8777-000000000001",
+          "memory": 43,
+          "op": "load",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "cpu_negative",
+      "why": "cpu"
+    },
+    {
+      "message": {
+        "data": {
+          "cpu": "12",
+          "cpu_long": false,
+          "disks": {
+            "ses-aaaaaaaaaaaa": 84
+          },
+          "id": "77777777-7777-4777-8777-000000000001",
+          "memory": 43,
+          "op": "load",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "cpu_a_string",
+      "why": "cpu"
+    },
+    {
+      "message": {
+        "data": {
+          "cpu": true,
+          "cpu_long": false,
+          "disks": {
+            "ses-aaaaaaaaaaaa": 84
+          },
+          "id": "77777777-7777-4777-8777-000000000001",
+          "memory": 43,
+          "op": "load",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "cpu_a_boolean",
+      "why": "cpu"
+    },
+    {
+      "message": {
+        "data": {
+          "cpu": 12,
+          "cpu_long": null,
+          "disks": {
+            "ses-aaaaaaaaaaaa": 84
+          },
+          "id": "77777777-7777-4777-8777-000000000001",
+          "memory": 43,
+          "op": "load",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "cpu_long_null",
+      "why": "cpu_long"
+    },
+    {
+      "message": {
+        "data": {
+          "cpu": 12,
+          "cpu_long": 1,
+          "disks": {
+            "ses-aaaaaaaaaaaa": 84
+          },
+          "id": "77777777-7777-4777-8777-000000000001",
+          "memory": 43,
+          "op": "load",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "cpu_long_a_number",
+      "why": "cpu_long"
+    },
+    {
+      "message": {
+        "data": {
+          "cpu": null,
+          "cpu_long": true,
+          "disks": {
+            "ses-aaaaaaaaaaaa": 84
+          },
+          "id": "77777777-7777-4777-8777-000000000001",
+          "memory": 43,
+          "op": "load",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "cpu_long_of_an_unknown_cpu",
+      "why": "cpu_long"
+    },
+    {
+      "message": {
+        "data": {
+          "cpu": 12,
+          "cpu_long": false,
+          "disks": {
+            "ses-aaaaaaaaaaaa": 84
+          },
+          "id": "77777777-7777-4777-8777-000000000001",
+          "memory": 256,
+          "op": "load",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "memory_over_100",
+      "why": "memory"
+    },
+    {
+      "message": {
+        "data": {
+          "cpu": 12,
+          "cpu_long": false,
+          "disks": {
+            "ses-aaaaaaaaaaaa": 84
+          },
+          "id": "77777777-7777-4777-8777-000000000001",
+          "memory": -1,
+          "op": "load",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "memory_negative",
+      "why": "memory"
+    },
+    {
+      "message": {
+        "data": {
+          "cpu": 12,
+          "cpu_long": false,
+          "disks": {
+            "ses-aaaaaaaaaaaa": 84
+          },
+          "id": "77777777-7777-4777-8777-000000000001",
+          "memory": "43",
+          "op": "load",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "memory_a_string",
+      "why": "memory"
+    },
+    {
+      "message": {
+        "data": {
+          "cpu": 12,
+          "cpu_long": false,
+          "disks": null,
+          "id": "77777777-7777-4777-8777-000000000001",
+          "memory": 43,
+          "op": "load",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "disks_null",
+      "why": "disks"
+    },
+    {
+      "message": {
+        "data": {
+          "cpu": 12,
+          "cpu_long": false,
+          "disks": [
+            84
+          ],
+          "id": "77777777-7777-4777-8777-000000000001",
+          "memory": 43,
+          "op": "load",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "disks_a_list",
+      "why": "disks"
+    },
+    {
+      "message": {
+        "data": {
+          "cpu": 12,
+          "cpu_long": false,
+          "disks": {
+            "ses-aaaaaaaaaaaa": null
+          },
+          "id": "77777777-7777-4777-8777-000000000001",
+          "memory": 43,
+          "op": "load",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "disk_null",
+      "why": "disks"
+    },
+    {
+      "message": {
+        "data": {
+          "cpu": 12,
+          "cpu_long": false,
+          "disks": {
+            "ses-aaaaaaaaaaaa": 101
+          },
+          "id": "77777777-7777-4777-8777-000000000001",
+          "memory": 43,
+          "op": "load",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "disk_over_100",
+      "why": "disks"
+    },
+    {
+      "message": {
+        "data": {
+          "cpu": 12,
+          "cpu_long": false,
+          "disks": {
+            "ses-aaaaaaaaaaaa": -1
+          },
+          "id": "77777777-7777-4777-8777-000000000001",
+          "memory": 43,
+          "op": "load",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "disk_negative",
+      "why": "disks"
+    },
+    {
+      "message": {
+        "data": {
+          "cpu": 12,
+          "cpu_long": false,
+          "disks": {
+            "ses-aaaaaaaaaaaa": "84"
+          },
+          "id": "77777777-7777-4777-8777-000000000001",
+          "memory": 43,
+          "op": "load",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "disk_a_string",
+      "why": "disks"
+    },
+    {
+      "message": {
+        "data": {
+          "cpu": 12,
+          "cpu_long": false,
+          "disks": {
+            "/home": 84,
+            "ses-aaaaaaaaaaaa": 84
+          },
+          "id": "77777777-7777-4777-8777-000000000001",
+          "memory": 43,
+          "op": "load",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "disk_of_no_session",
+      "why": "disks"
+    }
+  ],
+  "requires": "load"
+}

@@ -5,7 +5,8 @@
 // (fixtures/host-work/requests-v1.json), the item vectors
 // (fixtures/host-work/items-v1.json), the session descriptor vectors
 // (fixtures/session/descriptors-v1.json), the files-in-chat vectors
-// (fixtures/session/files-v1.json), the identity vectors
+// (fixtures/session/files-v1.json), the machine's numbers
+// (fixtures/session/load-v1.json), the identity vectors
 // (fixtures/session/identity-v1.json), the account Credentials vectors
 // (fixtures/credentials/credentials-v1.json), the host lock vectors
 // (fixtures/credentials/host-lock-v1.json), the credential request vectors
@@ -4586,6 +4587,28 @@ final class ConformanceTests: XCTestCase {
             for c in names { try eq(utf8(chatFileName(name: s(c["disk"]))), utf8(s(c["sent"])), s(c["name"])) }
         }
 
+        // What is used of a host's machine over designs/protocol/fixtures/
+        // session/load-v1.json (session-v1 R9.18): each `load` read number by
+        // number (nil: not known), or refused with why.
+        let loads = o(try decodeVectors(Data(contentsOf: dir.appendingPathComponent("session").appendingPathComponent("load-v1.json"))))
+        check("a host's load: read and refused as the vectors say") {
+            func percent(_ v: Any?) -> UInt8? { (v as? NSNumber)?.uint8Value }
+            func dataOf(_ c: [String: Any]) -> [String: Any] { o(o(c["message"])["data"]) }
+            let read = a(loads["read"]).map(o)
+            try eq(read.count, 5)
+            for c in read {
+                let data = dataOf(c)
+                let want = MachineLoad(cpu: percent(data["cpu"]), cpuLong: data["cpu_long"] as! Bool,
+                    memory: percent(data["memory"]), disks: o(data["disks"]).compactMapValues { percent($0) })
+                try eq(loadRead(messageJson: js(c["message"]!)), want, s(c["name"]))
+            }
+            let refused = a(loads["refused"]).map(o)
+            try eq(refused.count, 25)
+            for c in refused { try refusedFor(s(c["why"]), s(c["name"])) { _ = try loadRead(messageJson: js(c["message"]!)) } }
+            try refusedFor("not a session message", "its data alone") { _ = try loadRead(messageJson: js(dataOf(read[0]))) }
+            try throwsCode("not_strict_json") { _ = try loadRead(messageJson: "not json") }
+        }
+
         // A host's identity over designs/protocol/fixtures/session/
         // identity-v1.json (designs/atem-identity.md, owner decision
         // 2026-12-16): each atem_id's verdict (ASCII only) and each display
@@ -7195,7 +7218,7 @@ final class ConformanceTests: XCTestCase {
         print("swift conformance: \(passed) passed, \(failures.count) failed")
         for f in failures { print("FAIL \(f)") }
         XCTAssertEqual(failures, [], "conformance failures")
-        XCTAssertEqual(passed, 250)
+        XCTAssertEqual(passed, 251)
     }
 }
 

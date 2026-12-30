@@ -5,7 +5,8 @@
 // (fixtures/host-work/requests-v1.json), the item vectors
 // (fixtures/host-work/items-v1.json) and the session descriptor vectors
 // (fixtures/session/descriptors-v1.json), the files-in-chat vectors
-// (fixtures/session/files-v1.json), the identity vectors
+// (fixtures/session/files-v1.json), the machine's numbers
+// (fixtures/session/load-v1.json), the identity vectors
 // (fixtures/session/identity-v1.json), the account Credentials vectors
 // (fixtures/credentials/credentials-v1.json), the host lock vectors
 // (fixtures/credentials/host-lock-v1.json), the credential request vectors
@@ -3937,6 +3938,28 @@ fun main(args: Array<String>) {
         val names = chatFiles["names"].arr()
         eq(names.size, 29)
         for (c in names) eq(chatFileName(c["disk"].s()), c["sent"].s(), c["name"].s())
+    }
+
+    // -------------------------------------------------- the machine's numbers
+    // designs/protocol/fixtures/session/load-v1.json (session-v1 R9.18): each
+    // `load` read number by number (null: not known), or refused with why.
+    val loads = Json.parse(File(File(dir, "session"), "load-v1.json").readText())
+    check("a host's load: read and refused as the vectors say") {
+        val read = loads["read"].arr()
+        eq(read.size, 5)
+        for (c in read) {
+            val load = loadRead(Json.write(c["message"]))
+            val data = c["message"]["data"]
+            eq(load.cpu?.toLong(), data["cpu"], c["name"].s())
+            eq(load.cpuLong, data["cpu_long"], c["name"].s())
+            eq(load.memory?.toLong(), data["memory"], c["name"].s())
+            eq(load.disks.mapValues { it.value.toLong() }, data["disks"], c["name"].s())
+        }
+        val refused = loads["refused"].arr()
+        eq(refused.size, 25)
+        for (c in refused) refusedFor(c["why"].s(), c["name"].s()) { loadRead(Json.write(c["message"])) }
+        refusedFor("not a session message", "its data alone") { loadRead(Json.write(read[0]["message"]["data"])) }
+        throwsCode("not_strict_json") { loadRead("not json") }
     }
 
     // -------------------------------------------------------------- identity

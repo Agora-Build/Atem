@@ -124,6 +124,8 @@
 //!   describes it, its rules, a disk name made valid, and the limits
 //!   (`ClientConnection::send_file_open`, `send_file_put` and
 //!   `send_file_drop` send them, `submit_prompt` names them);
+//! - [`load`]: what is used of a host's machine (session-v1 R9.18): the `load`
+//!   message's reader;
 //! - [`encoding`]: canonical JSON, `enc`, signing inputs and hashes;
 //! - [`framing`]: the prompt framing's escaping and marker check, the
 //!   Unicode version pinned for them and a task's preflight size check
@@ -168,6 +170,7 @@ pub mod host_work;
 pub mod identity;
 pub mod items;
 pub mod kit;
+pub mod load;
 pub mod log;
 pub mod mailbox;
 pub mod member_report;

@@ -1974,6 +1974,14 @@ impl Attached {
             Incoming::CredChanged(changed) => {
                 return Ok(vec![Event::CredChanged(Box::new(changed.cred))]);
             }
+            Incoming::Load(load) => {
+                return Ok(vec![Event::Family(FamilyMessage {
+                    family: "session".into(),
+                    data: Some(load.to_json()["data"].clone()),
+                    binding: None,
+                    request: None,
+                })]);
+            }
             Incoming::Error(error) => {
                 if let Some(re) = &error.re {
                     self.host_work.remove(re);

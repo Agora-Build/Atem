@@ -2447,6 +2447,15 @@ pub fn chat_file_limits() -> JsResult<JsValue> {
     to_js(&crate::files::chat_file_limits())
 }
 
+// -------------------------------------------------- the machine's numbers
+
+/// A `load` from a `Family` event's message: `{cpu, cpuLong, memory, disks}`,
+/// `cpu` and `memory` `null` when not known, `disks` an object by session id.
+#[wasm_bindgen(js_name = loadRead)]
+pub fn load_read(message_json: String) -> JsResult<JsValue> {
+    ok(crate::load::load_read(message_json))
+}
+
 // ------------------------------------------------------------ framing
 
 #[wasm_bindgen(js_name = framingUnicodeVersion)]

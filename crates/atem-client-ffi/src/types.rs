@@ -1525,7 +1525,9 @@ data_enum! {
         /// `applied_expired`, `unknown_re`, `deadline_passed`, `mismatch`,
         /// `stale_epoch`, …).
         Lease { session_id: String, outcome: String },
-        /// terminal-v1 or chat-v1 (`family` `terminal` / `agentChat`).
+        /// terminal-v1 or chat-v1 (`family` `terminal` / `agentChat`), or a
+        /// `session` message with a reader of its own (`op` `load`:
+        /// `load_read`).
         Family { family: String, op: Option<String>, json: String },
         /// Send this frame now (a chat resync `open`).
         Outgoing {
