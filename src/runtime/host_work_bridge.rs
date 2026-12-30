@@ -2256,12 +2256,14 @@ impl HostBridge {
     /// restart too (`prompt_tags`). A failed write records nothing (the task
     /// waits, `agent not ready`, the error logged by the caller), so an
     /// attempt that can't be made leaves no tag or pause behind; the next one
-    /// draws a fresh tag.
+    /// draws a fresh tag. Unless the prompt only `delivers` something, a
+    /// force send is refused from here on (`force_send_block`).
     fn record_prompt_pause(
         &mut self,
         sid: &str,
         receipt_id: &str,
         tag: &framing::Tag,
+        delivers: bool,
     ) -> Result<(), (&'static str, std::io::Error)> {
         let state = self.dir.parent().unwrap_or(&self.dir).to_path_buf();
         self.load_pauses(&state, sid);
@@ -2270,11 +2272,10 @@ impl HostBridge {
         // may outlive it (its interrupt pending).
         let held = self.view_pauses.get(sid).cloned().unwrap_or_default();
         let mut pauses = held.clone();
-        pauses.push(crate::runtime::prompt_tags::Pause::new(
-            receipt_id,
-            tag,
-            &host_now(),
-        ));
+        pauses.push(crate::runtime::prompt_tags::Pause {
+            delivers,
+            ..crate::runtime::prompt_tags::Pause::new(receipt_id, tag, &host_now())
+        });
         let recorded = crate::runtime::prompt_tags::write_pauses(&state, sid, &pauses)
             .map_err(|e| ("waiting to record the prompt's terminal pause", e))
             .and_then(|()| {
@@ -2294,6 +2295,10 @@ impl HostBridge {
             return recorded;
         }
         self.view_pauses.insert(sid.to_string(), pauses);
+        if !delivers && let Some(per) = self.per.get_mut(sid) {
+            per.force_block = Some(DETAIL_TASK_RUNNING);
+            self.host.set_force_send_block(sid, per.force_block);
+        }
         Ok(())
     }
 

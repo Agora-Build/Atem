@@ -206,9 +206,9 @@ pub const DETAIL_TURN_DONE: &str = "done";
 /// receipt is `completed` once the write is reported, with no `result`
 /// (no turn of its own is known).
 pub const DETAIL_DELIVERED_WHILE_BUSY: &str = "delivered while busy";
-/// A force send refused (`busy`) while a task's turn runs on the session:
-/// a host-work or task prompt's turn, or a local collaboration task's
-/// (owner decision 2026-12-13; the text agreed, #120 comment 7669873033).
+/// A force send refused (`busy`) while a task's turn runs on the session.
+/// The turn of another agent's message, a reply or a result refuses none
+/// (owner decisions 2026-12-13 and 2026-12-30).
 pub const DETAIL_TASK_RUNNING: &str = "a task is running; send when it ends";
 /// A force send refused (`busy`) while an approval waits or the agent's
 /// approval dialog is on the screen: its Enter would answer it.
@@ -854,8 +854,8 @@ struct Session {
     /// Accepted prompts waiting for the executing one (one paste at a time).
     queued: VecDeque<String>,
     /// Why a force send is refused now, as the runtime last said
-    /// (`set_force_send_block`): an Enter would answer something on the
-    /// agent's screen.
+    /// (`set_force_send_block`): a task's turn may run, or an Enter would
+    /// answer something on the agent's screen.
     force_block: Option<&'static str>,
     /// Why every prompt and `model` switch is refused now, as the runtime
     /// last said (`set_prompt_block`).
@@ -4414,25 +4414,16 @@ impl<J: Journal> SessionHost<J> {
         }
     }
 
-    /// Why a force send to `sid` is refused now: a task's turn runs there (an
-    /// executing prompt of the `host-work` principal), else what the runtime
-    /// last said is on the agent's screen (`set_force_send_block`).
+    /// Why a force send to `sid` is refused now: what the runtime last said
+    /// (`set_force_send_block`).
     fn force_send_refusal(&self, sid: &str) -> Option<&'static str> {
-        let task = self.receipts_of(sid).any(|e| {
-            e.stored.kind == ReceiptKind::Prompt
-                && e.stored.state == ReceiptState::Executing
-                && e.stored.provenance.is_some()
-        });
-        if task {
-            return Some(DETAIL_TASK_RUNNING);
-        }
         self.sessions.get(sid).and_then(|s| s.force_block)
     }
 
-    /// The runtime's word on `sid`'s screen for force sends: `Some(detail)`
-    /// while an Enter would answer something there (an approval waiting,
-    /// the agent's dialog or a question on the screen), refused `busy`
-    /// with `detail`; `None` once nothing is.
+    /// The runtime's word on `sid` for force sends: `Some(detail)` while a
+    /// task's turn may run there, or an Enter would answer something on the
+    /// screen (an approval waiting, the agent's dialog or a question),
+    /// refused `busy` with `detail`; `None` once nothing is.
     pub fn set_force_send_block(&mut self, sid: &str, block: Option<&'static str>) {
         if let Some(s) = self.sessions.get_mut(sid) {
             s.force_block = block;

@@ -2504,7 +2504,7 @@ impl HostBridge {
         }
         self.list_due = false;
         if self.host_work.is_some() {
-            self.renew_host_work_leases();
+            self.renew_host_work_leases(&cx);
             let effects = self.host.take_effects();
             self.exec(effects, &mut cx);
         }
@@ -3052,17 +3052,21 @@ impl HostBridge {
     /// I.4.2): each lease its attachment holds is renewed on the runtime's
     /// own pass every 5 s (`HOST_WORK_RENEW_MS`; a lease lasts 15 s) while
     /// its turn runs (a request of it on that session is still `accepted`
-    /// or `executing`), and released at the first pass after the turn ended.
+    /// or `executing`), and released at the first pass after the turn ended,
+    /// or after the agent took a prompt that only `delivers` something: its
+    /// turn is no task's, and a chat message joins it without a takeover.
     /// If the runtime stops, the lease lapses like any other. The effects
     /// (its own replies, which go nowhere, and the viewers' `lease_changed`)
     /// wait in the session host for the pass (`take_effects`).
-    pub fn renew_host_work_leases(&mut self) {
+    pub(super) fn renew_host_work_leases(&mut self, cx: &Cx) {
         let Some(att) = self.host_work_attachment().map(str::to_string) else {
             return;
         };
         let now = self.clock.now();
         for sid in self.host.leases_of(&att) {
-            if self.host.has_open_request(wire::HOST_WORK_PRINCIPAL, &sid) {
+            if self.host.has_open_request(wire::HOST_WORK_PRINCIPAL, &sid)
+                && !self.delivery_taken(&sid, cx)
+            {
                 // Last granted or renewed `LEASE_MS - deadline + now` ago.
                 let due = self.host.lease_deadline(&sid).is_some_and(|deadline| {
                     now.saturating_add(LEASE_MS - HOST_WORK_RENEW_MS) >= deadline
@@ -3074,6 +3078,18 @@ impl HostBridge {
                 let _ = self.host.release(&att, &sid, now);
             }
         }
+    }
+
+    /// Whether all that host work has under way on `sid` only `delivers`
+    /// something the agent took (its text is written, its turn runs).
+    fn delivery_taken(&self, sid: &str, cx: &Cx) -> bool {
+        use super::prompt_tags::ChatSigns;
+        let session = SessionId::parse(sid).and_then(|id| cx.sessions.get(&id));
+        (self.view_pauses.get(sid).zip(session)).is_some_and(|(pauses, s)| {
+            pauses
+                .iter()
+                .all(|p| p.delivers && chat_signs(s, &p.tag) == ChatSigns::Running)
+        })
     }
 
     // ── Messages ──
@@ -4127,7 +4143,7 @@ impl HostBridge {
         // Why a force send is refused now (`busy`): an Enter would answer
         // what the agent shows (an approval waiting, its dialog or a
         // question on the screen).
-        let task = self.view_pauses.contains_key(sid);
+        let task = (self.view_pauses.get(sid)).is_some_and(|p| p.iter().any(|p| !p.delivers));
         let block = (state == BrokerState::Running)
             .then(|| force_send_block(session, task))
             .flatten();
@@ -5846,12 +5862,12 @@ fn reconciled(s: Option<&BrokerSession>, r: &Reconciling, expired: bool) -> Reco
 }
 
 /// Why a force send to `session` is refused now (`busy`): a task's turn
-/// may run there (`task`: a framed task prompt's pause holds, durable
-/// across a restart); an approval waits, or the agent's own dialog is on
-/// the screen; a question shown while the agent may read ready
-/// (`prompt_block`); while the agent works (a prompt to a ready one is
-/// today's, with today's holds), any other question on the screen. `None`
-/// while nothing would take the Enter.
+/// may run there (`task`: a task prompt's pause holds, durable across a
+/// restart; one that only `delivers` something is no task's); an approval
+/// waits, or the agent's own dialog is on the screen; a question shown while
+/// the agent may read ready (`prompt_block`); while the agent works (a
+/// prompt to a ready one is today's, with today's holds), any other question
+/// on the screen. `None` while nothing would take the Enter.
 fn force_send_block(session: &BrokerSession, task: bool) -> Option<&'static str> {
     use super::worker_protocol::Held;
     if task {
