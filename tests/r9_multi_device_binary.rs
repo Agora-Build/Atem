@@ -6,7 +6,8 @@
 //! (`atem_client::connect`) in the channel envelope on that link: the Mac
 //! (the genesis member, labelled `direct`), a phone
 //! (native, through the relay), a bot (a service with `prompt` and `view`
-//! only) and a browser (a phone-issued `view` grant).
+//! only) and a browser (a phone-issued `view` grant). Also a device's
+//! commands of the agent's own and the menu one opens.
 #![cfg(target_os = "linux")]
 
 mod support;
@@ -491,6 +492,170 @@ fn the_mac_and_a_phone_online_share_one_lease_and_see_the_receipts() {
     assert!(
         rt.contains("welcomed member:dev-phone (native, relay)"),
         "{rt}"
+    );
+}
+
+/// Commands of the agent's own (designs/agent-chat-api.md §3.7): the phone's
+/// `/context` runs, and its message is on the Mac, live and in the history; a
+/// bot that may only prompt can't send one, and takes no lease with it, while
+/// one with all of `prompt`, `interrupt`, `stop`, `launch` and `approval` can. The
+/// menu a command opens during a turn is told on both, a message is refused
+/// for it, and an `interrupt` closes the menu while the turn goes on. A
+/// command the agent doesn't take leaves nothing in its input.
+#[test]
+fn a_phones_commands_run_and_their_menu_is_closed_while_the_turn_goes_on() {
+    let rig = Rig::with(|log| {
+        log.add_service(
+            "svc-runner",
+            &[HOST],
+            None,
+            &["approval", "interrupt", "launch", "prompt", "stop", "view"],
+            r9log::host_now().wall_ms + 3_600_000,
+        );
+    });
+    let control = rig.sandbox.dir.path().join("fake");
+    std::fs::create_dir_all(&control).unwrap();
+    std::fs::write(control.join("box"), "").unwrap();
+    let (sid, fake) = rig.agent();
+    let mut router = Router::new(&rig.astation);
+    let log = &rig.log;
+    let mut m = Dev::connect(&mut router, "mac", "direct", log, &mac());
+    next_init();
+    let mut p = Dev::connect(&mut router, "phone", "relay", log, &phone());
+    next_init();
+    let mut bt = Dev::connect(&mut router, "bot", "relay", log, &bot());
+    next_init();
+    let runner = Identity::service("svc-runner", auth("svc-runner"));
+    let mut rn = Dev::connect(&mut router, "runner", "relay", log, &runner);
+    for d in [&mut m, &mut p, &mut bt, &mut rn] {
+        d.list(&mut router, &sid);
+        d.open_chat(&mut router, &sid);
+    }
+    // A prompt that takes the lease: its request id.
+    let send = |d: &mut Dev, router: &mut Router, text: &str| {
+        let request_id = uuid();
+        d.send(
+            router,
+            json!({"type": "session", "data": {"v": 1, "op": "submit", "id": uuid(),
+                "binding": d.read(&sid), "kind": "prompt", "request_id": request_id,
+                "acquire": true, "payload": {"text": text}}}),
+        );
+        request_id
+    };
+    let settled = |d: &mut Dev, router: &mut Router, request_id: &str, state: &str| {
+        let receipt = d.wait(router, |v| {
+            v["op"] == "receipt"
+                && v["request_id"] == request_id
+                && (v["state"] == "completed" || v["state"] == "rejected")
+        });
+        assert_eq!(receipt["state"], state, "{receipt}");
+        receipt["detail"].clone()
+    };
+    let is_message = |v: &Value, request_id: &str| {
+        v["__type"] == "agentChat" && v["op"] == "message" && v["requestId"] == request_id
+    };
+    let events = || std::fs::read_to_string(fake.join("events")).unwrap_or_default();
+
+    send(&mut bt, &mut router, "/context");
+    let refused = bt.wait(&mut router, |v| v["op"] == "error");
+    assert_eq!(refused["code"], "forbidden", "{refused}");
+
+    let context = send(&mut p, &mut router, "/context");
+    let detail = settled(&mut p, &mut router, &context, "completed");
+    assert_eq!(detail, "sent as a command");
+    let live = m.wait(&mut router, |v| is_message(v, &context));
+    assert_eq!(live["command"], true, "{live}");
+    assert_eq!(live["origin"], "remote");
+    assert_eq!(live["turnId"], json!(format!("command-{context}")));
+    agent_event(&fake, "printed /context");
+
+    // A turn, and a menu opened while it runs.
+    let go = send(&mut p, &mut router, "go");
+    m.wait(&mut router, |v| is_message(v, &go));
+    let config = send(&mut p, &mut router, "/config");
+    let detail = settled(&mut p, &mut router, &config, "completed");
+    assert_eq!(detail, "sent as a command");
+    for d in [&mut m, &mut p] {
+        let open = d.wait(&mut router, |v| v["op"] == "status" && v["menu"] == true);
+        assert_eq!(open["state"], "working", "{open}");
+    }
+    send(&mut p, &mut router, "also this");
+    let refused = p.wait(&mut router, |v| v["op"] == "error");
+    assert_eq!(refused["code"], "busy", "{refused}");
+    assert_eq!(
+        refused["detail"],
+        "a menu is open in the agent; close it, then send"
+    );
+    m.gather(&mut router, Duration::from_millis(100));
+    let lease = p.acquire(&mut router, &sid, None);
+    let epoch = lease["binding"]["lease_epoch"].as_u64().unwrap();
+    let interrupt = uuid();
+    p.send(
+        &mut router,
+        json!({"type": "session", "data": {"v": 1, "op": "submit", "id": uuid(),
+            "binding": p.lease(&sid, epoch), "kind": "interrupt", "request_id": interrupt,
+            "payload": {}}}),
+    );
+    let detail = settled(&mut p, &mut router, &interrupt, "completed");
+    assert_eq!(detail, "the menu is closed");
+    let closed = m.wait(&mut router, |v| v["op"] == "status" && v["menu"].is_null());
+    assert_eq!(closed["state"], "working", "{closed}");
+    let said = events();
+    assert!(said.contains("menu 2") && said.contains("menu 0"), "{said}");
+    assert!(!said.contains("interrupted"), "the turn goes on: {said}");
+    assert!(!said.contains("into the menu"), "{said}");
+    std::fs::write(fake.join("complete"), "").unwrap();
+    let detail = settled(&mut p, &mut router, &go, "completed");
+    assert_eq!(detail, "done");
+
+    // One the agent leaves in its input: emptied before the next message.
+    let stuck = send(&mut p, &mut router, "/stuck");
+    let next = send(&mut p, &mut router, "next");
+    let detail = settled(&mut p, &mut router, &stuck, "rejected");
+    assert_eq!(detail, "the agent doesn't know this command");
+    m.wait(&mut router, |v| is_message(v, &next));
+    assert!(events().contains("emptied"));
+    std::fs::write(fake.join("complete"), "").unwrap();
+    settled(&mut p, &mut router, &next, "completed");
+
+    // A service with the five rights, once the phone let the lease go.
+    let lease = p.acquire(&mut router, &sid, None);
+    p.send(
+        &mut router,
+        json!({"type": "session", "data": {"v": 1, "op": "release", "id": uuid(),
+            "binding": lease["binding"]}}),
+    );
+    m.wait(&mut router, |v| {
+        v["op"] == "lease_changed" && v["reason"] == "released"
+    });
+    let hello = send(&mut rn, &mut router, "/context all");
+    let detail = settled(&mut rn, &mut router, &hello, "completed");
+    assert_eq!(detail, "sent as a command");
+
+    // The Mac's history: the commands beside the two prompts.
+    m.gather(&mut router, Duration::from_millis(300));
+    m.open_chat(&mut router, &sid);
+    let mut said = Vec::new();
+    loop {
+        let v = m.wait(&mut router, |v| {
+            v["op"] == "history_end" || (v["op"] == "message" && v["role"] == "user")
+        });
+        if v["op"] == "history_end" {
+            break;
+        }
+        let text = v["parts"][0]["markdown"].as_str().unwrap().to_string();
+        said.push((text, v["command"] == true));
+    }
+    let said: Vec<_> = said.iter().map(|(t, c)| (t.as_str(), *c)).collect();
+    assert_eq!(
+        said,
+        [
+            ("/context", true),
+            ("go", false),
+            ("/config", true),
+            ("next", false),
+            ("/context all", true)
+        ]
     );
 }
 
