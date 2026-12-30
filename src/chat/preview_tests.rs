@@ -41,6 +41,7 @@ fn message(id: &str, role: Role, at: i64, parts: Vec<Part>) -> ChatMessage {
         created_at_ms: at,
         parts,
         task: None,
+        files: Vec::new(),
         error: false,
     }
 }
@@ -528,4 +529,25 @@ fn hostile_texts_are_read_in_bounded_time_and_stack() {
             );
         }
     }
+}
+
+/// Files alone preview their names; with a text, the text does.
+#[test]
+fn a_message_of_files_previews_their_names() {
+    let file = |name: &str| crate::chat::files::FileRef {
+        file_id: "11111111-1111-4111-8111-000000000001".into(),
+        name: name.into(),
+        size: 3,
+        media_type: "text/plain".into(),
+        path: "/x".into(),
+    };
+    let mut sent = message("u-1", Role::User, 1, Vec::new());
+    sent.files = vec![file("plan.pdf"), file("my_photo_1.jpg")];
+    let preview = |m: &ChatMessage| {
+        let last = controller(std::slice::from_ref(m)).expect("a preview");
+        last.preview().to_string()
+    };
+    assert_eq!(preview(&sent), "plan.pdf, my_photo_1.jpg");
+    sent.parts = vec![text("text", "see **these**")];
+    assert_eq!(preview(&sent), "see these");
 }

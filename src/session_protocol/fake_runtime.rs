@@ -364,6 +364,7 @@ fn render_chat(
             text,
             controller,
             page_id,
+            file_ids,
             ..
         } => {
             let mut b = json!({"op": "error", "code": code, "text": text});
@@ -375,6 +376,9 @@ fn render_chat(
             }
             if let Some(c) = controller {
                 b["controller"] = json!(c);
+            }
+            if !file_ids.is_empty() {
+                b["file_ids"] = json!(file_ids);
             }
             b
         }
@@ -708,6 +712,8 @@ impl<J: Journal> FakeRuntime<J> {
                         self.write(effect);
                     }
                 }
+                // Kept in `effects`: a test answers it (`file_answer`).
+                Effect::File { .. } | Effect::FilesNamed { .. } => {}
                 Effect::Resize { .. } => self.pty.resizes += 1,
                 Effect::Stop { .. } => self.pty.stops += 1,
                 Effect::Dispatch {
@@ -1078,6 +1084,7 @@ impl<J: Journal> FakeRuntime<J> {
                         created_at_ms: 0,
                         parts: text("run the task".into()),
                         task: None,
+                        files: Vec::new(),
                         error: false,
                     },
                 );
@@ -1094,6 +1101,7 @@ impl<J: Journal> FakeRuntime<J> {
                             created_at_ms: 0,
                             parts: text(fill.repeat(*text_bytes)),
                             task: None,
+                            files: Vec::new(),
                             error: false,
                         },
                     );
@@ -1135,6 +1143,7 @@ impl<J: Journal> FakeRuntime<J> {
                         created_at_ms: 0,
                         parts: text_part(&format!("recovered {id}")),
                         task: None,
+                        files: Vec::new(),
                         error: false,
                     })
                     .collect();
@@ -1207,6 +1216,7 @@ impl<J: Journal> FakeRuntime<J> {
                 created_at_ms: 0,
                 parts: vec![Part::Approval(card)],
                 task: None,
+                files: Vec::new(),
                 error: false,
             },
         );

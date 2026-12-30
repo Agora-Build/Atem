@@ -136,6 +136,8 @@ its tests; the wire and the clients don't change.
 | `src/chat/claude/transcript.rs` | Claude: follows the transcript and turns entries into `LogItem`s (below) |
 | `src/chat/session.rs` | Shared per-agent chat state: status, recent messages, the draft tracker, prompt submission and acceptance, request-id records; agent-neutral |
 | `src/chat/wire.rs` | `agentChat` v1 messages to and from Astation: encoding, decoding, validation |
+| `src/chat/files.rs` | A prompt's files: the lines the agent gets, and reading them back from its record ("Files") |
+| `src/runtime/chat_files.rs` | The files on the disk: uploads, checks, limits, clean-up ("Files") |
 | `src/chat/history.rs` | r8 history (shared by the runtime and the fixtures' fake runtime): conversations as ordered streams (`Conversations`), bounded pages with `history_end`, lookups, `next` tokens, coverage, and a turn's reply ids for `receipt.result` |
 | `src/runtime/` (session-v1 descriptor; `agent_registry.rs` was removed) | Status from `session.rs` as the session's `activity`; chat-v1 advertised only when the agent's adapter reports it (v1: Claude with active hooks) |
 
@@ -156,7 +158,9 @@ chat page is open.
    - `settings.json` (0600): hooks for `SessionStart`, `UserPromptSubmit`,
      `PreToolUse`, `PostToolUse`, `Notification`, `Stop`, `StopFailure`, each
      running the event-file command below, and the approval hook (`PermissionRequest`,
-     plus a `PostToolUse` note) unless `[claude] approvals_hook = false`;
+     plus a `PostToolUse` note) unless `[claude] approvals_hook = false`; and a
+     permission rule that lets Claude read the session's own files without
+     asking ("Files");
    - `events/` (0700): one file per hook event;
    - `pid` (0600): the Atem process id. The first chat an Atem process prepares
      removes `chat-*` directories under the same root whose `pid` names a
@@ -276,10 +280,11 @@ until it is submitted.
 
 The descriptor's `last_message` (feature `session.last_message`, session-v1
 §4) comes from the same retained history, per viewer: the newest message
-with text the attachment's history shows (a message of tool use only and an
-approval card, pending or final, never count; agreed with Astation, #120
-7689564172), a prompt's own framing lines left out, an echoed tag masked without
-`control` and its credentials redacted, as one line of at most 160 Unicode
+with text, or of files alone (then their names), the attachment's history shows
+(a message of tool use only and an approval card, pending or final, never count;
+agreed with Astation, #120 7689564172), a prompt's own framing lines left out,
+an echoed tag masked without `control` and its credentials redacted, as one line
+of at most 160 Unicode
 scalar values cut back to a whole character, bidirectional controls left
 out (`chat/preview.rs`). Markdown is read from the first 4,096 scalars only
 (after the whole text is redacted and masked), in linear time, so a hostile
@@ -439,7 +444,8 @@ Known limits, each failing closed (`working`, so no prompt goes in):
 2. `requestId` is new **for this agent session** (not only this conversation);
    a repeated `requestId` is never executed again: Atem answers with what it
    already knows (`accepted`, `complete`, or the earlier error);
-3. text is at most 32 768 UTF-8 bytes and contains only printable characters,
+3. text is at most 32 768 UTF-8 bytes, isn't blank unless files come with it,
+   and contains only printable characters,
    `\n` and `\t` (anything else, including ESC, is refused, not stripped: an
    embedded paste-end marker could otherwise inject keystrokes), and its first
    non-whitespace character is not `/` or `!` ("commands and shell mode are not
@@ -473,6 +479,54 @@ resent.
 
 Prompts typed in the terminal arrive the same way and appear as user
 messages with `origin: "local"`.
+
+### Files
+
+A device uploads files and then sends the prompt that names them (wire and
+bounds: [session-v1 §6](protocol/atem-session-v1.md#files)). The host's side:
+
+- **Store** (`src/runtime/chat_files.rs`): a file stands at
+  `<profile>/runtime/files/<session>/<file_id>/<name>`, outside the workspace;
+  directories 0700, files 0600. Its record stands beside its directory
+  (`<file_id>.json`: what `file_open` named, who uploads it, whether it is
+  ready, when an accepted prompt last named it). There is no database: `received`
+  is the file's length, so an upload goes on after a restart. Once the last byte
+  is there, a thread syncs the file and compares its digest; the answer waits for
+  it. Other bytes than the ones named are dropped. Records aren't synced: one
+  lost with the power costs the file, as a directory without a record goes at
+  the next start.
+- **A ready file is the agent's too**: it may edit it in place, or put more
+  beside it. The host only looks whether it is there; one that isn't can't be
+  named, and `file_open` refuses its id (`request_id_reused`) until it is back:
+  the host puts nothing in the place of a message's file.
+- **Limits**: 5 GB of files per host, counted as announced (a small file as
+  96 KiB, so their number is bounded), and an upload never leaves less than 5 GB
+  free on the disk. Once a minute the files whose time is over go, with what
+  stands beside them: 7 days after the acceptance of the prompt that last named
+  them, 24 h after the first `file_open` when none did.
+- **The agent** gets the sender's text, an empty line and one line per file:
+
+  ```text
+  Files from the sender, saved on this machine:
+  /home/me/.config/atem/runtime/files/ses-…/<file_id>/report.pdf (123456 bytes, application/pdf)
+  ```
+
+  Size and type stand after the path for the agent, and because Claude Code
+  reads a pasted line that ends as an image's path does as an attached image,
+  which would change the prompt's text. The 32,768 bytes are the sender's text's
+  alone.
+- **Reading them without an approval**: Claude's settings for the session allow
+  `Read` in the session's own folder of files, from the launch on (a session
+  started by an older Atem asks, and so does one whose profile's path holds a
+  pattern's sign such as `*` or `(`). The paths the agent gets hold no links, as
+  the rule doesn't. Codex reads outside its workspace without asking in its usual
+  sandbox.
+- **The chat's history** is the agent's own record of the prompt, so Atem takes
+  these lines off as it reads it (`src/chat/files.rs`), live, after a reload and
+  after a restart alike: the first line, whole, with the lines after it that have
+  the form of a file of such a folder, wherever they stand (Claude folds messages
+  it took while it worked into one record). The message gets `files`; the
+  path is never sent. The terminal shows the prompt as the agent got it.
 
 ### A message written during a turn (force send, and input typed meanwhile)
 
@@ -596,6 +650,9 @@ message {
   role: "user" | "assistant",
   origin?: "local" | "remote",   // user messages only
   turnId,             // the prompt this message belongs to (Claude promptId)
+  files?: [ { file_id, name, size, media_type, removed?: true } ],
+                      // on user messages sent with files ("Files"); one of
+                      // files alone has no parts
   requestId?,         // on user messages with origin "remote", and on the
                       // assistant messages and `complete` of that turn
   createdAt,          // RFC 3339 / unix ms, from the transcript
@@ -659,7 +716,7 @@ on the existing authenticated Astation connection.
 | `history` | Astation → Atem | `generation`, `page_id` (1–64 bytes `[A-Za-z0-9._:-]`), `binding`, and exactly one of `before` (messageId), `turn_id`, `request_id` (lowercase v4 UUID) or `next` (token from the last `history_end`) |
 | `history_end` | Atem → Astation | `page_id` (absent on the open's page), `page {selector, count, content_bytes, wire_bytes, end, next?, coverage, oldest_retained, truncated, holes, holes_more?}` |
 | `coverage` | Atem → Astation | `oldest_retained`, `truncated`, `holes` (≤ 16, then `holes_more`): after a backlog reload left a hole |
-| `submit` | Astation → Atem | `generation`, `requestId` (UUID), `binding`, and one of `text` (optionally `acquire: true`, with `takeover: true` and `expected_controller`, r8 §F), `approval` (§6a answer; `control` only, no lease, r8 §G) or `approval_rule_revoke` (`{rule_id}`, r7.2; `control` only, no lease: r7.3) |
+| `submit` | Astation → Atem | `generation`, `requestId` (UUID), `binding`, and one of `text` (optionally `files`, the ids of its files, "Files"; optionally `acquire: true`, with `takeover: true` and `expected_controller`, r8 §F), `approval` (§6a answer; `control` only, no lease, r8 §G) or `approval_rule_revoke` (`{rule_id}`, r7.2; `control` only, no lease: r7.3) |
 | `rules` | Atem → Astation | `approvalRules` (the whole list, when it changed; conversations with `control` only) |
 | `accepted` | Atem → Astation | `requestId`; `lease {lease_epoch, ms_left}` when the admitted submit carried `acquire` (a grant, a takeover, or the sender's own lease unchanged; r8 §F) |
 | `message` | Atem → Astation | see the message model (a later version replaces the earlier one) |
@@ -764,6 +821,10 @@ on the existing authenticated Astation connection.
 - Outgoing text and tool summaries pass Atem's credential detector
   (`src/memory/secrets.rs`); matches become `[redacted]`. Thinking, tool output
   and file contents are never sent.
+- A file a device sends is data: its name never leaves its own folder (the
+  shared rules, opened without following links), it is never executable, and
+  Atem never opens it. What the agent does with it is the agent's, as with any
+  prompt of that sender's.
 - Transport: chat-v1 is served only inside end-to-end `atem-ch1` channels
   ([protocol/atem-session-v1.md](protocol/atem-session-v1.md), "Channels
   only"), so the relay can't read it.
@@ -834,9 +895,8 @@ Additive to `mem_b3ccce1f`:
 
 **Not implemented:** adapters other than Claude Code and Codex; streaming
 token-by-token (the transcript holds whole content blocks); push delivery of
-chat messages (approvals ask the relay to push, §6a); attachments/images in
-chat (task screenshots reach agents through directed work since v0.8.2,
-[host work v1](protocol/atem-host-work-v1.md#6-attachments-and-mark)). End-to-end
+chat messages (approvals ask the relay to push, §6a); reading a prompt's files
+back from the host. End-to-end
 encryption of chat came with r9's `atem-ch1` channels (v0.8.0).
 
 ## Codex

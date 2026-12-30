@@ -707,7 +707,8 @@ Astation (2026-11-14, #120 comment 6885269470)**).
 | Open work records, items sent from this host | 4,096 each (same) |
 | Unfinished tasks (Delivered, Consumed or Working; not those Paused) | 256 |
 | Items sent with `atem message send` | 30 in any hour from a session; 8 of a workflow sent from this host, and 8 taken from other hosts |
-| Uploads | 256 identities, 128 MiB declared bytes (partial uploads included) |
+| Uploads for tasks | 256 identities, 128 MiB declared bytes (partial uploads included) |
+| Files sent with chat prompts ([agent-chat-host.md](agent-chat-host.md) "Files") | 50 MB each, 5 GB per host as announced (a small one as 96 KiB), and 5 GB stay free on the disk |
 | Live sessions | 16 (remote launches included) |
 | Request size | 256 KiB; another host's sealed request 240 KiB |
 | Request and task lifetime | ≤ 24 h |

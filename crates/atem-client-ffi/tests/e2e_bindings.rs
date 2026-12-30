@@ -337,6 +337,10 @@ fn kotlin_phone_and_wasm_browser_use_the_host_over_tcp() {
         "completed delivered while busy result=false"
     );
     assert_eq!(
+        next("phone", "FILE"),
+        "0:false 90000:false 90007:true completed files_not_ready"
+    );
+    assert_eq!(
         next("phone", "REQUESTS"),
         "renew interrupt approval rule_revoke stop terminal chat"
     );
@@ -356,6 +360,10 @@ fn kotlin_phone_and_wasm_browser_use_the_host_over_tcp() {
     assert_eq!(next("browser", "SESSIONS"), SES_A);
     assert_eq!(next("browser", "LEASE"), "applied");
     assert_eq!(next("browser", "PROMPT"), "accepted completed");
+    assert_eq!(
+        next("browser", "FILE"),
+        "0:false 90000:false 90007:true 0:false completed files_not_ready"
+    );
     assert_eq!(
         next("browser", "REQUESTS"),
         "renew interrupt:forbidden release"

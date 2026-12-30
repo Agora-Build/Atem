@@ -18,6 +18,7 @@
 //! session ids); a terminal-v1 or chat-v1 request without its `binding`
 //! doesn't decode.
 
+use super::files::{ChatFile, FileState};
 use crate::canonical::{self, MAX_SAFE_INTEGER, Numbers};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
@@ -144,6 +145,13 @@ pub enum ErrorCode {
     Paused,
     /// r8: a well-formed message of a known op whose fields break its rules.
     InvalidRequest,
+    /// A file upload the host has no room for.
+    NoSpace,
+    /// An uploaded file's bytes aren't the file named; the host dropped them.
+    DigestMismatch,
+    /// A `submit` names files that aren't ready (`file_ids`); nothing was
+    /// accepted.
+    FilesNotReady,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -801,6 +809,27 @@ pub enum Op {
         )]
         deliver: Option<String>,
     },
+    /// Starts a file's upload, or finds the one there is (`files`). The
+    /// file's own rules are the host's (`invalid_request`).
+    FileOpen {
+        binding: Binding,
+        file: ChatFile,
+    },
+    /// The file's next piece, in standard padded base64; `offset` is what
+    /// the host has.
+    FilePut {
+        binding: Binding,
+        file_id: String,
+        offset: u64,
+        data: String,
+    },
+    /// Removes a file no message named.
+    FileDrop {
+        binding: Binding,
+        file_id: String,
+    },
+    /// The answer to each of the three.
+    FileState(FileState),
     Receipt(Receipt),
     ReceiptQuery {
         binding: Binding,
@@ -836,6 +865,9 @@ pub enum Op {
             skip_serializing_if = "Option::is_none"
         )]
         controller: Option<Controller>,
+        /// The files a `files_not_ready` is about.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        file_ids: Vec<String>,
     },
 }
 
@@ -1145,8 +1177,19 @@ fn check_send_fields(m: &Map<String, Value>) -> Result<(), String> {
 /// like its session-v1 kind.
 pub const RULE_REVOKE_FIELD: &str = "approval_rule_revoke";
 
+/// The files of a prompt: a member of its payload, and of a chat-v1
+/// `submit`.
+pub const FILES_FIELD: &str = "files";
+
+/// `files` as a prompt carries it: a list of strings.
+pub fn file_ids(files: &Value) -> Option<Vec<String>> {
+    let ids = files.as_array()?.iter();
+    ids.map(|id| id.as_str().map(str::to_string)).collect()
+}
+
 /// v1 payload shapes (§6): `prompt` is exactly `{"text": string}` (≤ 32 768
-/// bytes), `interrupt`/`stop` exactly `{}`, `approval` an `ApprovalAnswer`
+/// bytes), or `{"text", "files"}` with the ids of uploaded files (their
+/// rules are the host's), `interrupt`/`stop` exactly `{}`, `approval` an `ApprovalAnswer`
 /// (r7), `approval_rule_revoke` exactly `{"rule_id"}` (r7.2), `model`
 /// exactly `{"model"}`, a model name (`session.model`). The canonical form
 /// is ≤ 64 KiB.
@@ -1155,12 +1198,20 @@ fn validate_payload(kind: ReceiptKind, payload: &Value) -> Result<(), String> {
     check(canonical.len() <= MAX_PAYLOAD_BYTES, "payload size")?;
     let obj = payload.as_object();
     match kind {
-        ReceiptKind::Prompt => match obj.and_then(|o| o.get("text")) {
-            Some(Value::String(t)) if obj.is_some_and(|o| o.len() == 1) => {
-                check(t.len() <= MAX_PROMPT_BYTES, "prompt text size")
+        ReceiptKind::Prompt => {
+            let files = obj.and_then(|o| o.get(FILES_FIELD));
+            check(
+                files.is_none_or(|f| file_ids(f).is_some()),
+                "prompt files (must be strings)",
+            )?;
+            let fields = 1 + usize::from(files.is_some());
+            match obj.and_then(|o| o.get("text")) {
+                Some(Value::String(t)) if obj.is_some_and(|o| o.len() == fields) => {
+                    check(t.len() <= MAX_PROMPT_BYTES, "prompt text size")
+                }
+                _ => Err("prompt payload must be {\"text\": string, \"files\"?}".into()),
             }
-            _ => Err("prompt payload must be {\"text\": string}".into()),
-        },
+        }
         ReceiptKind::Interrupt | ReceiptKind::Stop => {
             check(obj.is_some_and(|o| o.is_empty()), "payload (must be {})")
         }
@@ -1244,6 +1295,13 @@ impl Op {
                     .as_ref()
                     .map_or(Ok(()), Controller::validate)?;
                 validate_payload(*kind, payload)
+            }
+            Op::FileOpen { binding, .. }
+            | Op::FilePut { binding, .. }
+            | Op::FileDrop { binding, .. } => binding.validate(Read),
+            Op::FileState(state) => {
+                uuid(&state.file_id, "file_id")?;
+                safe(state.received, "received")
             }
             Op::Receipt(r) => r.validate(),
             Op::ReceiptQuery {

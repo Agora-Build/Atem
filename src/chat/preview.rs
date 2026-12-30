@@ -13,7 +13,7 @@
 //! text, with Markdown's markers removed (link and code text kept); a user
 //! message's own lines of Atem's (the framing lines, which hold the
 //! session's tags) are left out first, so a remote prompt previews its
-//! sender's text. One whose text leaves nothing (empty, or Atem's
+//! sender's text; one of files alone previews their names. One whose text leaves nothing (empty, or Atem's
 //! truncation marker alone) is passed over for an older one, as is one
 //! whose id isn't an opaque id (session-v1 §1: chat history can't name
 //! it). Every preview's white space collapses to single spaces, trimmed,
@@ -98,11 +98,11 @@ impl<'a> History<'a> {
 
     fn of(&self, i: usize, viewer: &Viewer) -> Option<LastMessage> {
         let m = self.messages[i];
-        if !wire::is_opaque_id(&m.message_id) || !has_text(m) {
+        if !wire::is_opaque_id(&m.message_id) || !(has_text(m) || !m.files.is_empty()) {
             return None;
         }
         let redacted = self.redacted[i].get_or_init(|| redact_message(m, self.atem_line));
-        let preview = finish(redacted, viewer)?;
+        let preview = finish(redacted, viewer).or_else(|| file_names(m, viewer))?;
         let role = match m.role {
             Role::User => MessageRole::User,
             Role::Assistant => MessageRole::Assistant,
@@ -112,6 +112,12 @@ impl<'a> History<'a> {
             .min(MAX_SAFE_INTEGER);
         LastMessage::new(m.message_id.clone(), role, at, preview).ok()
     }
+}
+
+/// The names of `m`'s files, what it previews as without a text of its own.
+fn file_names(m: &ChatMessage, viewer: &Viewer) -> Option<String> {
+    let names: Vec<&str> = m.files.iter().map(|f| f.name.as_str()).collect();
+    cut(&one_line(&redact(&(viewer.mask)(&names.join(", ")))))
 }
 
 /// Whether `m` may give a preview: it has a text part other than Atem's

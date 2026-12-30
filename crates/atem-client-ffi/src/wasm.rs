@@ -2303,6 +2303,37 @@ pub fn display_name_check(input: String) -> JsResult<JsValue> {
     to_js(&crate::identity::display_name_check(input))
 }
 
+// ------------------------------------------------------- files in chat
+
+fn chat_file(v: JsValue) -> JsResult<crate::files::ChatFile> {
+    io_js(
+        v,
+        &["fileId", "name", "size", "digest", "mediaType"],
+        "a file",
+    )
+}
+
+/// [`crate::files::chat_file_name`].
+#[wasm_bindgen(js_name = chatFileName)]
+pub fn chat_file_name(name: String) -> String {
+    crate::files::chat_file_name(name)
+}
+
+/// The field of `file` (`{fileId, name, size, digest, mediaType}`) that
+/// breaks its rule, by its name on the wire (`file_id`, `name`, `size`,
+/// `digest`, `media_type`); `undefined` when it may be sent. A `size` that
+/// isn't a non-negative safe integer throws.
+#[wasm_bindgen(js_name = chatFileCheck)]
+pub fn chat_file_check(file: JsValue) -> JsResult<Option<String>> {
+    Ok(crate::files::chat_file_check(chat_file(file)?))
+}
+
+/// `{fileBytes, files, pieceBytes}`.
+#[wasm_bindgen(js_name = chatFileLimits)]
+pub fn chat_file_limits() -> JsResult<JsValue> {
+    to_js(&crate::files::chat_file_limits())
+}
+
 // ------------------------------------------------------------ framing
 
 #[wasm_bindgen(js_name = framingUnicodeVersion)]
@@ -4617,8 +4648,8 @@ impl ClientConnection {
     pub fn release(&self, session_id: String, now_ms: f64) -> JsResult<JsValue> {
         ok(self.0.release(session_id, ms(now_ms)?))
     }
-    /// `deliver` last (`"force_send"` or `undefined`), so a caller of the
-    /// four-argument form is unchanged.
+    /// The two optional arguments are last: `deliver` (`"force_send"`), then
+    /// `files` (the ids of uploaded files, an array of strings).
     #[wasm_bindgen(js_name = submitPrompt)]
     pub fn submit_prompt(
         &self,
@@ -4627,6 +4658,7 @@ impl ClientConnection {
         text: String,
         now_ms: f64,
         deliver: Option<String>,
+        files: Option<Vec<String>>,
     ) -> JsResult<JsValue> {
         // `"force_send"`, or `undefined`/`null` for today's prompt.
         let deliver = match deliver.as_deref() {
@@ -4634,9 +4666,47 @@ impl ClientConnection {
             Some("force_send") => Some(Deliver::ForceSend),
             Some(_) => return Err(bad("unknown deliver mode")),
         };
+        let files = files.unwrap_or_default();
         ok(self
             .0
-            .submit_prompt(session_id, request_id, text, deliver, ms(now_ms)?))
+            .submit_prompt(session_id, request_id, text, files, deliver, ms(now_ms)?))
+    }
+    /// `file` `{fileId, name, size, digest, mediaType}`; its answer is the
+    /// `session` event `file_state`.
+    #[wasm_bindgen(js_name = sendFileOpen)]
+    pub fn send_file_open(
+        &self,
+        session_id: String,
+        file: JsValue,
+        now_ms: f64,
+    ) -> JsResult<JsValue> {
+        ok(self
+            .0
+            .send_file_open(session_id, chat_file(file)?, ms(now_ms)?))
+    }
+    /// The next `piece` (a `Uint8Array`) of a file, from the byte `offset`.
+    #[wasm_bindgen(js_name = sendFilePut)]
+    pub fn send_file_put(
+        &self,
+        session_id: String,
+        file_id: String,
+        offset: f64,
+        piece: Vec<u8>,
+        now_ms: f64,
+    ) -> JsResult<JsValue> {
+        let offset = count(offset, "a piece's offset")?;
+        ok(self
+            .0
+            .send_file_put(session_id, file_id, offset, piece, ms(now_ms)?))
+    }
+    #[wasm_bindgen(js_name = sendFileDrop)]
+    pub fn send_file_drop(
+        &self,
+        session_id: String,
+        file_id: String,
+        now_ms: f64,
+    ) -> JsResult<JsValue> {
+        ok(self.0.send_file_drop(session_id, file_id, ms(now_ms)?))
     }
     #[wasm_bindgen(js_name = submitInterrupt)]
     pub fn submit_interrupt(

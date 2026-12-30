@@ -37,6 +37,9 @@ pub struct ClaudeAdapter {
     withdrawn: Option<String>,
     /// The launch registers the approval hook (`[claude] approvals_hook`).
     approvals: bool,
+    /// The session's folder of files sent beside its prompts
+    /// (`chat::files`), Claude's to read without asking.
+    files: Option<PathBuf>,
     /// Question tool calls (`QUESTION_TOOLS`) whose PreToolUse was read and
     /// whose call hasn't ended (its PostToolUse, the turn's end or an
     /// interrupt): their selector takes the terminal's Enter.
@@ -56,6 +59,7 @@ impl ClaudeAdapter {
             session_started: false,
             withdrawn: None,
             approvals: true,
+            files: None,
             questions: Default::default(),
         }
     }
@@ -129,10 +133,12 @@ pub fn prepare_chat(
     root: &Path,
     args: &[String],
     approvals: bool,
+    files: Option<&Path>,
 ) -> anyhow::Result<(ClaudeAdapter, Vec<String>)> {
     let dir = hooks::create_session_dir(root)?;
     let mut adapter = ClaudeAdapter::new();
     adapter.approvals = approvals;
+    adapter.files = files.map(Path::to_path_buf);
     match adapter.prepare_launch(args, &dir) {
         Ok(plan) => Ok((adapter, plan.extra_args)),
         Err(error) => {
@@ -183,7 +189,7 @@ impl AgentAdapter for ClaudeAdapter {
         if !named || !dir.join("events").is_dir() {
             anyhow::bail!("not a chat session directory: {}", dir.display());
         }
-        let settings = hooks::write_settings(dir, self.approvals)?;
+        let settings = hooks::write_settings(dir, self.approvals, self.files.as_deref())?;
         self.dir = Some(dir.to_path_buf());
         self.events = Some(EventReader::new(dir.to_path_buf()));
         self.started_at = Instant::now();

@@ -28,6 +28,8 @@ pub enum Inbound {
         generation: String,
         request_id: String,
         text: String,
+        /// The uploaded files it names (`super::files`), none for most.
+        files: Vec<String>,
     },
     /// An approval card answered from chat (`approval` instead of `text`):
     /// the session-v1 approval submission, payload as it is.
@@ -107,10 +109,15 @@ pub fn parse_inbound(env: &ChatEnvelope) -> Result<Inbound, String> {
                 });
             }
             let text = str_field(env, "text")?;
+            let files = match env.body.get(super::wire::FILES_FIELD) {
+                None => Vec::new(),
+                Some(files) => super::wire::file_ids(files).ok_or("invalid files")?,
+            };
             Ok(Inbound::Submit {
                 generation,
                 request_id,
                 text,
+                files,
             })
         }
         _ => Ok(Inbound::Close),

@@ -57,6 +57,7 @@
 //! trust (`confirm_approval_rules`; the worker drops the rest, and allows by
 //! none until then), and a rebind or trust change drops them all.
 use super::broker::{BrokerSession, SessionState as BrokerState, WriteOutcome, WriteTag};
+use super::chat_files::{Asked, ChatFiles, Limits as FileLimits, Pass as FilesPass};
 use super::delegated::start::{DelegatedStart, StartView};
 use super::delegated::station::{
     Call as StationCall, Inbound as StationInbound, LinkKind, Station,
@@ -121,6 +122,8 @@ const HOST_WORK_CLIENT: &str = "atem-internal-host-work";
 const HEARTBEAT: Duration = Duration::from_secs(15);
 const RESTARTED: &str = "the agent was restarted; reopen the chat";
 const NOT_AVAILABLE: &str = "chat is not available for this agent";
+/// A prompt's file went between its acceptance and its dispatch.
+const FILE_GONE: &str = "a file is no longer on this host; send it again";
 const NO_TURN: &str = "no turn was running";
 /// An interrupt on a session without chat: nothing knows whether a turn runs.
 const NO_TURN_STATE: &str = "no turn state; use the terminal";
@@ -608,6 +611,8 @@ pub struct HostBridge {
     submitters: HashMap<String, (String, String)>,
     /// Prompts pasted and not reported yet: request id → session.
     prompts: HashMap<String, String>,
+    /// The files devices sent beside their prompts (`chat_files`).
+    files: ChatFiles,
     /// Task turns' marks (`chat.task_turns`, `task_turns_bridge`): the task
     /// prompts whose user message the chat hasn't paired yet, and the
     /// sessions to mark again.
@@ -773,6 +778,14 @@ pub(super) fn controller(principal: &str) -> &'static str {
         Some(wire::HOST_WORK_PRINCIPAL) => TASK,
         _ => "Remote",
     }
+}
+
+/// The files a prompt's payload names, none for most.
+fn named_files(payload: &Value) -> Vec<String> {
+    let files = payload.get(crate::session_protocol::wire::FILES_FIELD);
+    files
+        .and_then(crate::session_protocol::wire::file_ids)
+        .unwrap_or_default()
 }
 
 impl HostBridge {
@@ -1082,6 +1095,7 @@ impl HostBridge {
             history_key: HistoryKey::random(),
             submitters: HashMap::new(),
             prompts: HashMap::new(),
+            files: ChatFiles::open(dir.parent().unwrap_or(dir), FileLimits::default()),
             task_turns: Default::default(),
             prompt_tags: Default::default(),
             last_messages: Default::default(),
@@ -1110,6 +1124,9 @@ impl HostBridge {
             list_pinned_in_test: false,
             membership_effects,
         };
+        for ((sid, file_id), principal) in bridge.files.ready() {
+            bridge.host.file_ready(&sid, &file_id, &principal);
+        }
         // Every welcome names the host (designs/atem-identity.md).
         if let Some(profile) = profile {
             bridge.set_display_name(&profile.config);
@@ -2454,6 +2471,9 @@ impl HostBridge {
         }
         #[cfg(debug_assertions)]
         self.chat_paste_pass(&mut cx);
+        let mut files = FilesPass::default();
+        self.files.pass(host_now().wall_ms, &mut files);
+        self.files_done(files, &mut cx);
         self.worker_reports(&mut cx);
         let now = self.clock.now();
         let host = host_now();
@@ -3212,6 +3232,23 @@ impl HostBridge {
                     session_id,
                     message,
                 } => self.forward(&attachment, &session_id, &message, cx),
+                Effect::File {
+                    attachment,
+                    re,
+                    session_id,
+                    principal,
+                    request,
+                } => {
+                    let asked = Asked { attachment, re };
+                    let (now, mut done) = (host_now().wall_ms, FilesPass::default());
+                    self.files
+                        .handle(&session_id, &principal, request, asked, now, &mut done);
+                    self.files_done(done, cx);
+                }
+                Effect::FilesNamed {
+                    session_id,
+                    file_ids,
+                } => self.files.named(&session_id, &file_ids, host_now().wall_ms),
                 Effect::Dispatch {
                     request_id,
                     target,
@@ -3458,7 +3495,7 @@ impl HostBridge {
         for paste in test_hooks::chat_pastes() {
             let mut line = json!({"file": paste.file});
             let pasted = paste.what.and_then(|(sid, text)| {
-                crate::chat::session::clean_prompt(&text).map_err(str::to_string)?;
+                crate::chat::session::clean_prompt(&text, false).map_err(str::to_string)?;
                 let session = session_of(cx, &sid)
                     .filter(|s| s.is_live())
                     .ok_or_else(|| "no such live session".to_string())?;
@@ -3700,6 +3737,21 @@ impl HostBridge {
         }
     }
 
+    /// What the file store did, told to the session host and to those who
+    /// asked.
+    fn files_done(&mut self, done: FilesPass, cx: &mut Cx) {
+        for ((sid, file_id), principal) in done.ready {
+            self.host.file_ready(&sid, &file_id, &principal);
+        }
+        for (sid, file_id) in done.gone {
+            self.host.file_gone(&sid, &file_id);
+        }
+        for (Asked { attachment, re }, answer) in done.answers {
+            let effects = self.host.file_answer(&attachment, re, answer);
+            self.exec(effects, cx);
+        }
+    }
+
     /// Performs a request; `Some` when its outcome is known at once.
     fn dispatch(
         &mut self,
@@ -3723,6 +3775,18 @@ impl HostBridge {
         match kind {
             ReceiptKind::Prompt => {
                 let text = payload.get("text").and_then(Value::as_str).unwrap_or("");
+                // Its files' lines after the sender's text.
+                let mut gone = FilesPass::default();
+                let files = self.files.refs(sid, &named_files(payload), &mut gone);
+                for (sid, file_id) in gone.gone {
+                    self.host.file_gone(&sid, &file_id);
+                }
+                let Some(files) = files else {
+                    return Some(DispatchReport::Refused {
+                        detail: FILE_GONE.into(),
+                    });
+                };
+                let text = &crate::chat::files::prompt(text, &files);
                 if !session.chat_v1 {
                     // No chat to observe the turn's end: nothing is typed.
                     let detail = match &session.chat_reason {
@@ -5195,6 +5259,7 @@ impl HostBridge {
                 text,
                 controller,
                 page_id,
+                file_ids,
                 ..
             } => {
                 if let Some(r) = &request_id {
@@ -5208,6 +5273,9 @@ impl HostBridge {
                 if let Some(c) = controller {
                     // r8 §F: `lease_held` names the holder.
                     env.body.insert("controller".into(), json!(c));
+                }
+                if !file_ids.is_empty() {
+                    env.body.insert("file_ids".into(), json!(file_ids));
                 }
                 env
             }

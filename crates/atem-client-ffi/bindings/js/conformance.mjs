@@ -4,7 +4,8 @@
 // result and workspace result vectors
 // (fixtures/host-work/requests-v1.json), the item vectors
 // (fixtures/host-work/items-v1.json) and the session descriptor vectors
-// (fixtures/session/descriptors-v1.json), the identity vectors
+// (fixtures/session/descriptors-v1.json), the files-in-chat vectors
+// (fixtures/session/files-v1.json), the identity vectors
 // (fixtures/session/identity-v1.json), the account Credentials vectors
 // (fixtures/credentials/credentials-v1.json), the host lock vectors
 // (fixtures/credentials/host-lock-v1.json), the credential request vectors
@@ -3313,6 +3314,25 @@ check("session descriptors: each read as the vectors say", () => {
     };
     same({ model: info.model ?? null, models: info.models, sign_in: info.signIn ?? null, last_message: last, group_id: info.groupId ?? null }, c.read, c.name);
   }
+});
+
+// ---------------------------------------------------------- files in chat
+// designs/protocol/fixtures/session/files-v1.json (session-v1 §6 "Files"):
+// the limits, the field each described file breaks (none for one that may be
+// sent), and the name each disk name is sent under.
+const chatFiles = JSON.parse(readFileSync(join(fixturesDir, "session", "files-v1.json"), "utf8"));
+check("files in chat: limits, checks and names as the vectors say", () => {
+  const limits = m.chatFileLimits();
+  same({ file_bytes: limits.fileBytes, files: limits.files, piece_bytes: limits.pieceBytes }, chatFiles.limits, "limits");
+  eq(chatFiles.files.length, 37);
+  const described = (f) => ({ fileId: f.file_id, name: f.name, size: f.size, digest: f.digest, mediaType: f.media_type });
+  for (const c of chatFiles.files) eq(m.chatFileCheck(described(c.file)) ?? null, c.breaks, c.name);
+  eq(chatFiles.names.length, 29);
+  for (const c of chatFiles.names) eq(m.chatFileName(c.disk), c.sent, c.name);
+  // What Swift and Kotlin can't pass: a size that is no byte count.
+  const file = described(chatFiles.files[0].file);
+  for (const size of [-1, 1.5, 2 ** 53, "1"]) throwsCode(() => m.chatFileCheck({ ...file, size }), "malformed");
+  throwsCode(() => m.chatFileCheck({ ...file, path: "/tmp/x" }), "malformed");
 });
 
 // --------------------------------------------------------------- identity

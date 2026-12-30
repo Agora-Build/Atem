@@ -19,6 +19,7 @@ fn msg(id: &str, turn: &str, role: Role, text: &str) -> ChatMessage {
             markdown: text.into(),
         }],
         task: None,
+        files: Vec::new(),
         error: false,
     }
 }
@@ -43,6 +44,7 @@ fn card(id: &str, turn: &str) -> ChatMessage {
             reason: None,
         })],
         task: None,
+        files: Vec::new(),
         error: false,
     }
 }

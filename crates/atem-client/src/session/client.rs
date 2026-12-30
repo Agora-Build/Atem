@@ -986,6 +986,7 @@ mod tests {
             code: ErrorCode::StaleLease,
             detail: None,
             controller: None,
+            file_ids: Vec::new(),
         };
         assert_eq!(
             c.on_reply(&reply(&id(2), err), 5_100),

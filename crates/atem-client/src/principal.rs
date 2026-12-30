@@ -178,6 +178,8 @@ impl Need {
                 Some("approval_rule_revoke") => Op::RuleRevoke,
                 _ => return unknown,
             }),
+            // Files for a prompt (`crate::session::files`).
+            ("session", "file_open" | "file_put" | "file_drop") => Need::Op(Op::Prompt),
             ("session", "approval_seen") => Need::Seen,
             ("session", "revoke_grant") => Need::RevokeGrant,
             ("session", "host_enc_key_get" | "host_enc_key_new" | "activity_list") => Need::Manage,

@@ -2,6 +2,7 @@ pub mod adapter;
 pub mod approvals;
 pub mod claude;
 pub mod codex;
+pub mod files;
 pub mod history;
 pub mod hook_events;
 pub mod preview;

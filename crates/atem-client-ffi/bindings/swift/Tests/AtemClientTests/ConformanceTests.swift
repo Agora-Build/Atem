@@ -4,7 +4,8 @@
 // result and workspace result vectors
 // (fixtures/host-work/requests-v1.json), the item vectors
 // (fixtures/host-work/items-v1.json), the session descriptor vectors
-// (fixtures/session/descriptors-v1.json), the identity vectors
+// (fixtures/session/descriptors-v1.json), the files-in-chat vectors
+// (fixtures/session/files-v1.json), the identity vectors
 // (fixtures/session/identity-v1.json), the account Credentials vectors
 // (fixtures/credentials/credentials-v1.json), the host lock vectors
 // (fixtures/credentials/host-lock-v1.json), the credential request vectors
@@ -4561,6 +4562,30 @@ final class ConformanceTests: XCTestCase {
             }
         }
 
+        // Files in chat over designs/protocol/fixtures/session/files-v1.json
+        // (session-v1 §6 "Files"): the limits, the field each described file
+        // breaks (none for one that may be sent), and the name each disk
+        // name is sent under.
+        let chatFiles = o(try decodeVectors(Data(contentsOf: dir.appendingPathComponent("session").appendingPathComponent("files-v1.json"))))
+        check("files in chat: limits, checks and names as the vectors say") {
+            let limits = o(chatFiles["limits"])
+            try eq(chatFileLimits(), ChatFileLimits(fileBytes: u(limits["file_bytes"]), files: UInt32(u(limits["files"])),
+                pieceBytes: UInt32(u(limits["piece_bytes"]))), "limits")
+            let files = a(chatFiles["files"]).map(o)
+            try eq(files.count, 37)
+            for c in files {
+                let f = o(c["file"])
+                let file = ChatFile(fileId: s(f["file_id"]), name: s(f["name"]), size: u(f["size"]), digest: s(f["digest"]),
+                    mediaType: s(f["media_type"]))
+                try eq(chatFileCheck(file: file), c["breaks"] as? String, s(c["name"]))
+            }
+            let names = a(chatFiles["names"]).map(o)
+            try eq(names.count, 29)
+            // Compared as UTF-8: Swift's String == would take a decomposed
+            // name for its composed one.
+            for c in names { try eq(utf8(chatFileName(name: s(c["disk"]))), utf8(s(c["sent"])), s(c["name"])) }
+        }
+
         // A host's identity over designs/protocol/fixtures/session/
         // identity-v1.json (designs/atem-identity.md, owner decision
         // 2026-12-16): each atem_id's verdict (ASCII only) and each display
@@ -7035,7 +7060,7 @@ final class ConformanceTests: XCTestCase {
         print("swift conformance: \(passed) passed, \(failures.count) failed")
         for f in failures { print("FAIL \(f)") }
         XCTAssertEqual(failures, [], "conformance failures")
-        XCTAssertEqual(passed, 247)
+        XCTAssertEqual(passed, 248)
     }
 }
 

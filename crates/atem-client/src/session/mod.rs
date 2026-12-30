@@ -13,6 +13,7 @@
 //!   host), `welcome`, the r9 session errors and the new session ops of
 //!   §R9.8 (`membership`, `membership_head`, `revoke_grant`,
 //!   `grant_revoked`, `approval_seen`, `seen`);
+//! - [`files`]: files in chat: what a device uploads and names in a prompt;
 //! - [`framing`]: the prompt framing sender text can't imitate (delegated
 //!   host-work design III.2): per-prompt tags, counted blocks, escaping;
 //! - [`workspace`]: agent workspaces' wire types and validators
@@ -38,6 +39,7 @@ pub mod attachments;
 pub mod chat;
 pub mod client;
 pub mod creds;
+pub mod files;
 pub mod framing;
 pub mod host_work;
 pub mod items;

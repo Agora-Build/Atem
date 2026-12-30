@@ -17,6 +17,7 @@
 //! that finds no open turn to end ends nothing (`prompted_since`).
 use crate::chat::adapter::{AgentEvent, ApprovalCard, LogItem, Outcome, Part};
 use crate::chat::claude::transcript::without_tag_escape;
+use crate::chat::files::{self, FileRef};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -93,6 +94,9 @@ pub struct ChatMessage {
     /// is unchanged: absent when none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<TaskMark>,
+    /// The files a user message named, taken off its text (`chat::files`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<FileRef>,
 }
 
 /// What marks a task turn's user message (designs/task-results.md §3.1):
@@ -133,8 +137,8 @@ impl TaskMark {
 impl ChatMessage {
     /// A message's size as history counts it (retention, and r8 §B's
     /// `content_bytes`): every string it carries (its ids, each part's id
-    /// and text, a task mark's id and prompt) plus a fixed overhead per
-    /// part and for a task mark. Messages stay within `MAX_MESSAGE_BYTES`
+    /// and text, a task mark's id and prompt, its files' names) plus a fixed
+    /// overhead per part, per file and for a task mark. Messages stay within `MAX_MESSAGE_BYTES`
     /// (plus the final marker part and a task mark's at most 32 KiB): JSON
     /// escapes a byte to at most 6, so with ids under 1 KiB a message
     /// serializes to under 6 × 164 KiB + its envelope, below 1 MiB however
@@ -143,11 +147,16 @@ impl ChatMessage {
         id_bytes(&self.message_id, &self.turn_id, self.request_id.as_deref())
             + self.parts.iter().map(part_bytes).sum::<usize>()
             + self.task.as_ref().map_or(0, TaskMark::bytes)
+            + files_bytes(&self.files)
     }
 }
 
 fn id_bytes(message_id: &str, turn_id: &str, request_id: Option<&str>) -> usize {
     message_id.len() + turn_id.len() + request_id.map_or(0, str::len)
+}
+
+fn files_bytes(files: &[FileRef]) -> usize {
+    files.iter().map(|f| PART_OVERHEAD + f.bytes()).sum()
 }
 
 fn part_bytes(part: &Part) -> usize {
@@ -578,8 +587,9 @@ pub fn redact(text: &str) -> String {
     crate::memory::secrets::redact_secrets(text)
 }
 
-/// Size and character rules for a prompt; the error text is shown to the user.
-pub fn clean_prompt(text: &str) -> Result<&str, &'static str> {
+/// Size and character rules for a prompt's own text, which may be blank
+/// beside files; the error text is shown to the user.
+pub fn clean_prompt(text: &str, beside_files: bool) -> Result<&str, &'static str> {
     if text.len() > MAX_PROMPT_BYTES {
         return Err("prompt too long (max 32768 bytes)");
     }
@@ -589,7 +599,7 @@ pub fn clean_prompt(text: &str) -> Result<&str, &'static str> {
     {
         return Err("prompt contains control characters");
     }
-    if text.trim().is_empty() {
+    if text.trim().is_empty() && !beside_files {
         return Err("prompt is empty");
     }
     // "/" runs a command (no hook fires, so no acceptance); "!" is shell mode,
@@ -666,7 +676,8 @@ fn redact_part(part: Part) -> Part {
     }
 }
 
-/// A user message: redacted, capped at 131 072 bytes (then a marker part).
+/// A user message: its files taken off its text, redacted, capped at
+/// 131 072 bytes (then a marker part). One of files alone has no parts.
 fn user_message(
     id: String,
     turn_id: String,
@@ -674,18 +685,26 @@ fn user_message(
     request_id: Option<String>,
     created_at_ms: i64,
 ) -> ChatMessage {
-    let mut text = redact(text);
-    // The text's room: the bound less the ids and the part's own cost.
+    let (own, files) = files::split(text);
+    let mut text = redact(&own);
+    // The text's room: the bound less the ids, the files and the part's own
+    // cost.
     let room = MAX_MESSAGE_BYTES.saturating_sub(
-        id_bytes(&id, &turn_id, request_id.as_deref()) + "text".len() + PART_OVERHEAD,
+        id_bytes(&id, &turn_id, request_id.as_deref())
+            + files_bytes(&files)
+            + "text".len()
+            + PART_OVERHEAD,
     );
     let cut = truncate_at(&text, room).len();
     let was_cut = cut < text.len();
     text.truncate(cut);
-    let mut parts = vec![Part::Text {
-        id: "text".into(),
-        markdown: text,
-    }];
+    let mut parts = Vec::new();
+    if !text.is_empty() || files.is_empty() {
+        parts.push(Part::Text {
+            id: "text".into(),
+            markdown: text,
+        });
+    }
     if was_cut {
         parts.push(truncated_marker());
     }
@@ -702,6 +721,7 @@ fn user_message(
         created_at_ms,
         parts,
         task: None,
+        files,
         error: false,
     }
 }
@@ -2053,6 +2073,7 @@ impl ChatSession {
                     created_at_ms,
                     parts: new_parts,
                     task: None,
+                    files: Vec::new(),
                     error,
                 };
                 self.push_message(message.clone());
@@ -2088,6 +2109,7 @@ impl ChatSession {
             created_at_ms,
             parts: vec![Part::Approval(card)],
             task: None,
+            files: Vec::new(),
             error: false,
         };
         self.push_message(message.clone());
@@ -2237,10 +2259,12 @@ impl ChatSession {
                 }],
             });
         }
-        let text = match clean_prompt(text) {
-            Ok(t) => t,
-            Err(e) => return err(e),
-        };
+        // The rules are the sender's text's; Atem's own lines after it name
+        // its files.
+        let (own, files) = files::split(text);
+        if let Err(e) = clean_prompt(&own, !files.is_empty()) {
+            return err(e);
+        }
         if self.status.state == State::Unknown {
             let detail = self.status.detail.clone();
             return err(detail.as_deref().unwrap_or("chat is not ready yet"));
@@ -4915,6 +4939,67 @@ mod tests {
         submit_ok(&mut s, "r3", "explain a/b and !x");
     }
 
+    /// A prompt with files reads back as its sender's own text and the
+    /// files, live and from the agent's record alike.
+    #[test]
+    fn a_prompts_files_are_taken_off_its_text() {
+        use crate::chat::files::{FileRef, prompt};
+        let dir = tempfile::tempdir().unwrap();
+        let file = |n: u32, name: &str| {
+            let file_id = format!("11111111-1111-4111-8111-{n:012}");
+            let at = format!("runtime/files/ses-abcdefgh2345/{file_id}/{name}");
+            FileRef {
+                file_id,
+                name: name.into(),
+                size: 3,
+                media_type: "text/plain".into(),
+                path: dir.path().join(at).to_string_lossy().into_owned(),
+            }
+        };
+        let files = [file(1, "a.txt"), file(2, "b (1).png")];
+        let text_of = |m: &ChatMessage| match &m.parts[..] {
+            [Part::Text { markdown, .. }] => markdown.clone(),
+            [] => String::new(),
+            other => panic!("{other:?}"),
+        };
+        for own in ["look at these", ""] {
+            let sent = prompt(own, &files);
+            let mut s = ready();
+            submit_ok(&mut s, "r1", &sent);
+            s.on_event(
+                AgentEvent::PromptSubmitted {
+                    text: sent.clone(),
+                    turn_id: None,
+                    at_ms: None,
+                },
+                2,
+                0,
+            );
+            let outs = s.on_log(user("u1", "t1", &sent), 2, 0);
+            let live = outs.iter().find_map(|o| match o {
+                Out::Message(m) => Some(m.clone()),
+                _ => None,
+            });
+            let live = live.expect("the user's message");
+            assert_eq!(live.request_id.as_deref(), Some("r1"));
+            assert_eq!((text_of(&live), &live.files[..]), (own.into(), &files[..]));
+            assert_eq!(live.parts.is_empty(), own.is_empty());
+            let mut again = ready();
+            again.on_backfill(user("u1", "t1", &sent));
+            let read = &again.history(None, 10, usize::MAX)[0];
+            assert_eq!((&read.parts, &read.files), (&live.parts, &live.files));
+        }
+        // Atem's lines count neither as the sender's text nor against it.
+        let mut s = ready();
+        let long = "x".repeat(MAX_PROMPT_BYTES);
+        submit_ok(&mut s, "r1", &prompt(&long, &files));
+        let mut s = ready();
+        assert_eq!(
+            err_text(s.submit("r1", "g1", &prompt("/clear", &files), 0, false)),
+            "commands and shell mode are not available from chat"
+        );
+    }
+
     #[test]
     fn prompt_match_ignores_leading_whitespace_too() {
         let mut s = ready();
@@ -4997,6 +5082,7 @@ mod tests {
                 markdown: id.into(),
             }],
             task: None,
+            files: Vec::new(),
             error: false,
         }
     }

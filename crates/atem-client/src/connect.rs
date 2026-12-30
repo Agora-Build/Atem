@@ -25,6 +25,7 @@
 //! on the same chain) is refused and the channel dropped.
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 
 use crate::SignedObject;
@@ -45,6 +46,7 @@ use crate::session::client::{
     RequestRefused,
 };
 use crate::session::creds::{CredAnswer, CredsRequest};
+use crate::session::files::{ChatFile, PIECE_BYTES, check_file_ids};
 use crate::session::new_id;
 use crate::session::r9::{Incoming, PendingRecovery, REVISION, SessionError, Welcome, code};
 use crate::session::wire::{
@@ -990,17 +992,27 @@ impl Attached {
     /// welcome lists its feature (`chat.<mode>`): `Deliver::ForceSend`
     /// (`chat.force_send`) is written to a working agent's input and
     /// completes once written (`delivered while busy`, no `result`), and to
-    /// a ready one is today's prompt.
+    /// a ready one is today's prompt. `files` are the ids of uploaded files
+    /// ([`Self::send_file_open`]), usually none; beside them `text` may be
+    /// empty.
     pub fn submit_prompt(
         &mut self,
         session_id: &str,
         request_id: &str,
         text: &str,
+        files: &[String],
         deliver: Option<Deliver>,
         now_ms: u64,
     ) -> Result<(String, Vec<u8>), ConnectError> {
         if deliver.is_some_and(|d| !self.lists(d.feature())) {
             return Err(ConnectError::Request("host feature not available"));
+        }
+        let mut payload = json!({ "text": text });
+        if !files.is_empty() {
+            if !check_file_ids(files) {
+                return Err(ConnectError::Request("invalid files"));
+            }
+            payload[wire::FILES_FIELD] = json!(files);
         }
         let id = new_id();
         let held = self
@@ -1014,12 +1026,72 @@ impl Attached {
             binding: held,
             request_id: request_id.into(),
             kind: ReceiptKind::Prompt,
-            payload: json!({ "text": text }),
+            payload,
             acquire: acquire.then_some(true),
             takeover: None,
             expected_controller: None,
             deliver: deliver.map(|d| d.as_str().to_string()),
         };
+        let frame = self.seal_op(&id, op, now_ms)?;
+        Ok((id, frame))
+    }
+
+    /// `file_open`: starts `file`'s upload for a prompt of this session, or
+    /// finds the one there is (after a new channel, or 20 s without an
+    /// answer). The host answers `file_state`: go on from its `received`.
+    pub fn send_file_open(
+        &mut self,
+        session_id: &str,
+        file: &ChatFile,
+        now_ms: u64,
+    ) -> Result<(String, Vec<u8>), ConnectError> {
+        file.check()
+            .map_err(|_| ConnectError::Request("invalid file"))?;
+        let binding = self.read_binding(session_id)?;
+        let file = file.clone();
+        self.send_file(Op::FileOpen { binding, file }, now_ms)
+    }
+
+    /// `file_put`: the file's next piece (1 to [`files::PIECE_BYTES`]
+    /// bytes) from `offset`. At most 4 may wait for their `file_state`.
+    ///
+    /// [`files::PIECE_BYTES`]: crate::session::files::PIECE_BYTES
+    pub fn send_file_put(
+        &mut self,
+        session_id: &str,
+        file_id: &str,
+        offset: u64,
+        piece: &[u8],
+        now_ms: u64,
+    ) -> Result<(String, Vec<u8>), ConnectError> {
+        if !(1..=PIECE_BYTES).contains(&piece.len()) {
+            return Err(ConnectError::Request("invalid piece"));
+        }
+        let op = Op::FilePut {
+            binding: self.read_binding(session_id)?,
+            file_id: file_id.into(),
+            offset,
+            data: STANDARD.encode(piece),
+        };
+        self.send_file(op, now_ms)
+    }
+
+    /// `file_drop`: removes a file no prompt named.
+    pub fn send_file_drop(
+        &mut self,
+        session_id: &str,
+        file_id: &str,
+        now_ms: u64,
+    ) -> Result<(String, Vec<u8>), ConnectError> {
+        let op = Op::FileDrop {
+            binding: self.read_binding(session_id)?,
+            file_id: file_id.into(),
+        };
+        self.send_file(op, now_ms)
+    }
+
+    fn send_file(&mut self, op: Op, now_ms: u64) -> Result<(String, Vec<u8>), ConnectError> {
+        let id = new_id();
         let frame = self.seal_op(&id, op, now_ms)?;
         Ok((id, frame))
     }
