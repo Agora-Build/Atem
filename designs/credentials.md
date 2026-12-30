@@ -242,7 +242,7 @@ An MCP server is a connection `MCP:<name>`: its access, its rows and its place i
 
 - Exactly one of `url` and `command` is there, and any other member is refused, by its name. All that a server's own instructions put under `headers` or `env`, or after the address's `?`, goes into `secret`, so nobody has to tell a key from a setting.
 - **Pasted settings.** An app also takes the settings that a server's own instructions print: strict JSON, `{"mcpServers": {…}}`, `{"servers": {…}}`, the servers by name, or one server alone, for which the app asks a name.
-  - `type` may be `stdio`, `http`, `streamable-http` or `streamableHttp`. `sse` has a refusal of its own, and a member other than `type`, `url`, `headers`, `command`, `args` and `env` is refused by its name.
+  - `type` may be `stdio`, `http`, `streamable-http` or `streamableHttp`. `sse` has a refusal of its own; any other `type`, or one that doesn't fit the rest (`stdio` with a `url`), is refused as the member `type`. A member other than `type`, `url`, `headers`, `command`, `args` and `env` is refused by its name, which can be as long as the text: an app shortens it.
   - A value with a placeholder, such as `${API_KEY}`, is refused too: only the program the settings were written for fills it in. The refusal names the member, and the header or variable. A value typed into the app's own form may hold such text.
   - A server whose name isn't allowed, or that agents would see as an earlier one's, keeps its settings: the app asks only for another name.
   - A refused server, or one that isn't an object, doesn't stop the others.
