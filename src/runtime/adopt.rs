@@ -734,20 +734,6 @@ impl std::fmt::Display for NotSpawned {
 
 impl std::error::Error for NotSpawned {}
 
-/// The [`PreSpawnCheck`] of a launch prepared without the credentials it
-/// reads, `guard` refusing it then: what `guard` and `check` say now, but
-/// it waits, to be prepared again, where it would go.
-pub fn waits_for_credentials(guard: SpawnGuard, check: Option<PreSpawnCheck>) -> PreSpawnCheck {
-    std::sync::Arc::new(move || match &check {
-        Some(check) => match check() {
-            PreSpawn::Go => PreSpawn::Wait,
-            other => other,
-        },
-        None if guard() => PreSpawn::Wait,
-        None => PreSpawn::Fence,
-    })
-}
-
 /// The spawn boundary, before anything is spawned: `check` when there is
 /// one (a delegated sender's launch), else `guard` (`false` fences).
 pub fn before_spawn(guard: Option<&SpawnGuard>, check: Option<&PreSpawnCheck>) -> Result<()> {
@@ -776,7 +762,9 @@ pub async fn spawn_guarded(
     // The spawn boundary: nothing is written or spawned before it.
     before_spawn(guard.as_ref(), check.as_ref())?;
     // A `credentials` launch's worker gets its credential in `start`, and
-    // only such a launch's does.
+    // only such a launch's does. One whose guard refused at its preparation
+    // carries none and, its guard passing by now, waits to be prepared
+    // again (never an unknown outcome: nothing was spawned).
     if request.credentials && start.credential.is_none() {
         return Err(NotSpawned::Wait.into());
     }

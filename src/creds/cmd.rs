@@ -345,13 +345,15 @@ pub(super) fn values(
     named: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, Zeroizing<String>>, Failure> {
     let value = |word: &str| {
-        let found = reader.find(order, word, defaults, &Take::Content)?;
+        let found = reader.find(order, word, defaults, &Take::Content);
+        let found = found.map_err(|failure| Failure {
+            detail: message(&failure),
+            ..failure
+        })?;
         match (&found.content, found.app_id()) {
             (OpenedContent::Value(value), _) => Ok(value.clone()),
             (_, Some(app_id)) => Ok(app_id.to_string().into()),
-            _ => Err(Failure::not_listed(
-                "it is a connection, which has no value to give",
-            )),
+            _ => Err(Failure::not_listed("a connection has no value to give")),
         }
     };
     let filled = |named: (&String, &String)| match value(named.1) {

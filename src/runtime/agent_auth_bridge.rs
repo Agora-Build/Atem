@@ -132,9 +132,7 @@ impl RemoteLaunch {
         request.group_id = self.named.clone();
         // A launch its guard already refuses (its sender's authority,
         // hosting, its approval; a delegated launch's fences and expiry)
-        // reads no key: its spawn refuses it as before. (A delegated
-        // launch's own spawn check, which marks the launch let go, runs
-        // once, at the spawn.)
+        // reads no key: its spawn refuses it as before.
         let place = || {
             let place = self.place.as_ref();
             place.map_err(|why| crate::runtime::cred_launch::no_place(why))

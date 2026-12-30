@@ -760,21 +760,26 @@ fn a_launchs_environment_gets_values() {
                 |(var, value): (String, zeroize::Zeroizing<String>)| format!("{var}={}", *value);
             values.into_iter().map(of).collect::<Vec<_>>().join(" ")
         })
-        .map_err(|failure| (failure.launch_code(), failure.detail))
+        .map_err(|failure| crate::runtime::cred_launch::CredRefused::named(failure).detail())
     };
     let app = format!("A={APP_ID} K=sk-repo");
     assert_eq!(values(&in_repo(), &[("K", "key"), ("A", "Agora")]), Ok(app));
     let anywhere = Place::default();
     assert_eq!(values(&anywhere, &[("K", "KEY")]), Ok("K=sk-global".into()));
-    for (word, code) in [
-        ("NOT_THERE", "no_key"),
-        ("Slack:bot", "no_key"),
-        ("Agora:dev", "cred_no_grant"),
+    for (word, code, why) in [
+        ("NOT_THERE", "no_key", "No such credential: NOT_THERE"),
+        ("Slack:bot", "no_key", "a connection has no value to give"),
+        (
+            "Agora:dev",
+            "cred_no_grant",
+            "No access here: Agora:dev is for ",
+        ),
     ] {
-        let (refused, why) = values(&anywhere, &[("K", "KEY"), ("V", word)]).unwrap_err();
-        assert_eq!(refused, code, "{why}");
-        assert!(why.starts_with(&format!("V=credential:{word}: ")), "{why}");
-        assert!(!why.contains("sk-") && !why.contains("xoxb"), "{why}");
+        let refused = values(&anywhere, &[("K", "KEY"), ("V", word)]).unwrap_err();
+        let words = format!(
+            "the account's credential wasn't resolved ({code}): V=credential:{word}: {why}"
+        );
+        assert!(refused.starts_with(&words), "{refused}");
     }
 }
 

@@ -831,19 +831,36 @@ fn aa_a_launchs_environment_gets_the_credentials_it_names() {
         assert!(creds.named.lock().unwrap().is_empty());
 
         // A guard that already refuses: nothing read, nothing to go with.
+        // At the spawn it is fenced or fails as any launch, and waits to be
+        // prepared again when it may go by then.
         let reads = creds.asked.lock().unwrap().len();
-        let (_, launch, ready) = prepare(&mut rig, "oss", false);
-        assert!(ready.unread);
-        assert_eq!(creds.asked.lock().unwrap().len(), reads, "nothing read");
-        let waits = |guard: crate::runtime::adopt::SpawnGuard| {
-            let check = crate::runtime::adopt::waits_for_credentials(guard.clone(), None);
-            let error = crate::runtime::adopt::before_spawn(Some(&guard), Some(&check));
-            let error = error.unwrap_err();
-            error.downcast_ref::<crate::runtime::adopt::NotSpawned>()
-                == Some(&crate::runtime::adopt::NotSpawned::Wait)
+        let paths = crate::runtime::adopt::WorkerPaths {
+            exe: rig.root.join("no-atem-here"),
+            state: rig.root.join("runtime"),
+            socket_dir: rig.root.join("ws"),
         };
-        assert!(!waits(launch.guard));
-        assert!(waits(Arc::new(|| true)));
+        use crate::runtime::adopt::{NotSpawned, PreSpawn};
+        for (passes, check, says) in [
+            (false, None, None),
+            (true, None, Some(NotSpawned::Wait)),
+            (false, Some(PreSpawn::Go), Some(NotSpawned::Wait)),
+            (true, Some(PreSpawn::Fence), None),
+            (
+                true,
+                Some(PreSpawn::Fail("why")),
+                Some(NotSpawned::Fail("why")),
+            ),
+        ] {
+            let (_, mut launch, ready) = prepare(&mut rig, "oss", false);
+            assert!(ready.unread);
+            launch.guard = Arc::new(move || passes);
+            launch.check = check.map(|says| Arc::new(move || says) as _);
+            let launcher = crate::runtime::broker::Launcher::Process(paths.clone());
+            let refused = crate::runtime::server::spawn_ready(launcher, &launch, ready).await;
+            let refused = refused.err().expect("not spawned");
+            assert_eq!(refused.downcast_ref::<NotSpawned>(), says.as_ref());
+        }
+        assert_eq!(creds.asked.lock().unwrap().len(), reads, "nothing read");
 
         *creds.answer.lock().unwrap() = Err(CredRefused::new(Refusal::CredLocked, "why"));
         let (id, _, ready) = prepare(&mut rig, "oss", true);

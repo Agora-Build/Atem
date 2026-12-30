@@ -90,12 +90,13 @@ rest of the line, taken literally; one pair of matching surrounding quotes
 (refused, naming the line), and no repeated names. Any other name is read as
 JSON, as before. Both follow the same private-file rules.
 
-**A credential in `env_file`.** In either form a value `credential:REF` names
-a credential of the account ([credentials.md](credentials.md)) and is filled
-in at each launch from Astation (a launch from a shell, `atem agent launch`,
-keeps the shell's environment). This profile runs `codex --profile oss`, whose
-provider reads its key from `OSS_API_KEY`, with `OSS_API_KEY=credential:OSS_API_KEY`
-in the file:
+**A credential in `env_file`.** In either form a value `credential:REF` names a
+credential of the account ([credentials.md](credentials.md)) and is filled in
+at each launch from Astation (a launch from a shell, `atem agent launch`, keeps
+the shell's environment). So is such a value that a name in `env_names` has in
+the runtime's own environment. This profile runs `codex --profile oss`, whose
+provider reads its key from `OSS_API_KEY`, with
+`OSS_API_KEY=credential:OSS_API_KEY` in the file:
 
 ```toml
 [[profiles]]
@@ -114,12 +115,14 @@ env_file = "/home/me/.config/atem/codex-oss.env"
   nothing and is refused.
 - Every mode does this, after it removes the names it takes out: a removed
   name isn't looked up.
-- The value goes into that agent's environment only, so the agent holds it. It
-  is never in a file, a log, a report or a `runtime.toml` problem.
+- The value goes into that agent's environment only, so the agent holds it (in
+  `oauth` mode the CLI's status check and sign-in run in that environment
+  too). It is never in a file, a log, a report or a `runtime.toml` problem.
 - When one can't be filled in, nothing starts: the report is `refused` with
   `no_key`, `cred_locked`, `cred_no_grant`, `cred_integrity` or
   `cred_unavailable` (§3), whatever the mode, and the launch's `detail` names
-  the variable and the credential.
+  the variable and the credential, or says why this host can't look any up
+  (it isn't paired, say).
 
 ## 2. Modes at launch
 

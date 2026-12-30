@@ -48,19 +48,18 @@ impl CredRefused {
     /// read's own detail word when it has one, and its words, plain and
     /// within host work's 1,024 bytes.
     pub fn detail(&self) -> String {
-        let text: String = format!(
+        let text = format!(
             "the account's credential wasn't resolved ({}): {}",
             self.refusal.as_str(),
             self.text
-        )
-        .chars()
-        .filter(|c| !c.is_control())
-        .collect();
-        let mut end = text.len().min(1000);
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        text[..end].to_string()
+        );
+        crate::creds::station::plain(&text, 1000)
+    }
+
+    /// Why a credential an environment names didn't resolve.
+    pub fn named(failure: crate::creds::read::Failure) -> Self {
+        let refusal = Refusal::parse(failure.launch_code());
+        Self::new(refusal.unwrap_or(Refusal::CredUnavailable), failure.detail)
     }
 }
 
@@ -185,8 +184,7 @@ impl CredResolver for HostResolver {
         named: &BTreeMap<String, String>,
     ) -> Result<BTreeMap<String, Zeroizing<String>>, CredRefused> {
         let (src, local) = this_host()?;
-        crate::creds::cmd::values_at(&src, &local, place, named)
-            .map_err(|failure| LaunchRefusal::from(failure).into())
+        crate::creds::cmd::values_at(&src, &local, place, named).map_err(CredRefused::named)
     }
 }
 

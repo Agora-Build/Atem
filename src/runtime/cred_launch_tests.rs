@@ -889,7 +889,7 @@ async fn a_credential_goes_with_its_mode_only() {
 /// work's bound; a read's refusal maps to its code with its detail word.
 #[test]
 fn a_refusal_says_why_in_words() {
-    let refused = CredRefused::new(Refusal::CredLocked, "keys locked\u{1b}[31m");
+    let refused = CredRefused::new(Refusal::CredLocked, "keys\u{200b} locked\u{1b}[31m");
     assert_eq!(
         refused.detail(),
         "the account's credential wasn't resolved (cred_locked): keys locked[31m"

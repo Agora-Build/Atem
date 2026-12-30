@@ -92,6 +92,25 @@ fn spawning(in_flight: &mut Option<InFlight>, on: bool) {
     }
 }
 
+/// Spawns `launch`, prepared as `ready`. One that read no credential, its
+/// guard refusing it then, reaches no launcher: refused at the spawn boundary
+/// as any launch, or, let through by now, waiting to be prepared again.
+pub(crate) async fn spawn_ready(
+    launcher: Launcher,
+    launch: &RemoteLaunch,
+    ready: Ready,
+) -> anyhow::Result<(WorkerHandle, u64)> {
+    let (guard, check) = (launch.guard.clone(), launch.check.clone());
+    if ready.unread {
+        super::adopt::before_spawn(Some(&guard), check.as_ref())?;
+        return Err(super::adopt::NotSpawned::Wait.into());
+    }
+    let (request, env) = (ready.request, ready.env);
+    launcher
+        .spawn_guarded(request, env, ready.credential, guard, check)
+        .await
+}
+
 /// A remote launch prepared for its spawn (`RemoteLaunch::prepare`, off the
 /// async threads; a workspace being removed fails it first). A launch
 /// whose guard refused at its preparation reads no credential; when the
@@ -2314,23 +2333,15 @@ impl Server {
                     // credentials it reads are resolved.
                     let ready = prepare_remote(prepared, workspace, held_check).await;
                     let (request, result, no_start, auth) = match ready {
-                        Ok(Ok(Ready {
-                            request: checked,
-                            env,
-                            decision: Decision::Spawn(check),
-                            credential,
-                            unread,
-                            ..
-                        })) => {
-                            let (guard, mut before) = (launch.guard.clone(), launch.check.clone());
-                            if unread {
-                                let waits = super::adopt::waits_for_credentials;
-                                before = Some(waits(guard.clone(), before));
-                            }
+                        Ok(Ok(
+                            ready @ Ready {
+                                decision: Decision::Spawn(check),
+                                ..
+                            },
+                        )) => {
+                            let checked = ready.request.clone();
                             spawning(&mut in_flight, true);
-                            let spawned = launcher
-                                .spawn_guarded(checked.clone(), env, credential, guard, before)
-                                .await;
+                            let spawned = spawn_ready(launcher, &launch, ready).await;
                             spawning(&mut in_flight, false);
                             (checked, spawned, false, Some(Prepared::Checked(check)))
                         }
