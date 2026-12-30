@@ -1,5 +1,6 @@
 //! CLI handlers for `atem sync`, `atem memory …`, `atem skill …`.
 use anyhow::{anyhow, bail, Result};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use crate::auth::PairingProblem;
 use crate::cli::{MemoryCommands, ScopeArgs, SkillCommands};
@@ -7,8 +8,9 @@ use crate::memory::adapters::{skill_targets, valid_skill_name, Agent, Ctx, Repor
 use crate::memory::api::KnowledgeClient;
 use crate::memory::block::{contains_reserved, one_line};
 use crate::memory::harvest::claude_memory_dir;
-use crate::memory::model::{content_hash, display_id, format_date, format_datetime, new_memory_id, now_secs, parse_confidence, parse_date, skill_hash, HeldSkill, Memory, Scope, Skill};
+use crate::memory::model::{ago, content_hash, display_id, format_date, format_datetime, new_memory_id, now_secs, parse_confidence, parse_date, skill_hash, HeldSkill, Memory, Scope, Skill};
 use crate::memory::place::Here;
+use crate::memory::repo::detect_repo;
 use crate::memory::secrets::{find_secrets, SecretFinding};
 use crate::memory::skills_fs::{self, DirState};
 use crate::memory::store::{HarvestStatus, PendingOp, SearchQuery, Store, LAST_SYNC_AT};
@@ -481,6 +483,31 @@ pub async fn handle_sync(no_harvest: bool, allow_tracked: bool) -> Result<()> {
     Ok(())
 }
 
+/// What the runtime does by itself (`runtime/memory_pass.rs`): `atem sync` in
+/// each different checkout that `folders` are in, or once outside any when
+/// they are in none. Why not all of it was synced, if so, quotes no fact.
+pub async fn sync_folders(folders: &[PathBuf]) -> Result<()> {
+    let client = client().await.map_err(|problem| anyhow!(sync_status_line(&SyncOutcome::default(), Some(&problem), true)))?;
+    let paths = crate::paths::ProfilePaths::default_paths();
+    let store = Store::open(&paths.knowledge)?;
+    let checkouts: BTreeMap<_, _> = folders.iter().filter_map(|folder| detect_repo(folder)).map(|repo| (repo.root.clone(), repo)).collect();
+    let mut places: Vec<_> = checkouts.into_values().map(Some).collect();
+    if places.is_empty() {
+        places.push(None);
+    }
+    let mut unfinished = None;
+    for repo in places {
+        let here = Here::of(&paths, repo, false)?;
+        let harvest = harvest_enabled().then(|| here.note_scopes());
+        let out = sync::run_sync(&store, Some(&client), &here.ctx, &SyncOptions { harvest }).await?;
+        unfinished = unfinished.or_else(|| out.unfinished());
+        if out.offline {
+            break;
+        }
+    }
+    unfinished.map_or(Ok(()), |why| Err(anyhow!(why)))
+}
+
 /// `atem sync`'s last lines: the credentials in the agents' files, if any.
 fn print_credential_findings(ctx: &Ctx) {
     let findings = credential_findings(ctx);
@@ -870,7 +897,7 @@ fn store_status(store: &Store, now: i64) -> Result<Vec<String>> {
     let outdated = store.history_memories()?.len() - live.len();
     let skills = store.live_skills()?;
     let last = store.get_state(LAST_SYNC_AT)?;
-    let last = if last == 0 { "never synced".to_string() } else { format!("last sync {}s ago", now - last) };
+    let last = if last == 0 { "never synced".to_string() } else { format!("last sync {}", ago(now - last)) };
     let mut out = vec![format!(
         "{} valid, {} outdated (kept as history); {} skill(s); {} change(s) waiting to sync; {}",
         live.len(), outdated, skills.len(), store.pending_count()?, last
@@ -952,6 +979,12 @@ mod tests {
         assert_eq!(lines[0], "1 valid, 1 outdated (kept as history); 1 skill(s); 1 change(s) waiting to sync; never synced");
         assert!(lines[1].starts_with("local only: "), "{lines:?}");
         assert_eq!(lines.len(), 2, "{lines:?}");
+
+        for (secs, age) in [(185, "last sync 3 min ago"), (90_000, "last sync 1 day ago")] {
+            let store = Store::open(&db).unwrap();
+            store.set_state(LAST_SYNC_AT, now_secs() - secs).unwrap();
+            assert!(status_lines(&db)[0].ends_with(age), "{age}");
+        }
 
         // One that isn't a store is left as it is.
         std::fs::write(&db, "not a database, just some text that is long enough").unwrap();

@@ -768,6 +768,30 @@ fn workspace_dir_unchanged(spec: &WorkerSpec) -> Result<()> {
     Ok(())
 }
 
+/// How long an agent's start waits for [`write_memory`], well within the
+/// broker's wait for the worker's `hello`.
+const MEMORY_WAIT: Duration = Duration::from_secs(5);
+
+/// The agents' files for the agent about to start in `cwd`, written from what
+/// this host holds (designs/atem-memory.md "When a sync runs"). It starts
+/// whatever comes of it.
+async fn write_memory(state: &Path, cwd: &Path) {
+    let Some(profile) = state.parent().map(Path::to_path_buf) else {
+        return;
+    };
+    let folder = cwd.to_path_buf();
+    let written = tokio::task::spawn_blocking(move || {
+        crate::memory::sync::apply_for_start(&profile, &folder)
+    });
+    let failed = match tokio::time::timeout(MEMORY_WAIT, written).await {
+        Ok(Ok(Ok(()))) => return,
+        Ok(Ok(Err(error))) => format!("{error:#}"),
+        Ok(Err(ended)) => ended.to_string(),
+        Err(_) => "it took too long".into(),
+    };
+    eprintln!("atem worker: memory: the agents' files may be old: {failed}");
+}
+
 /// Serves the session in `spec` on `listener` until the agent exited and a
 /// broker heard it (or `linger` passed without one). The worker record is
 /// removed when a broker heard the exit, else it stays with the exit status.
@@ -792,6 +816,9 @@ pub async fn serve(spec: WorkerSpec, listener: UnixListener, options: WorkerOpti
             return Err(error);
         }
     };
+    if workspace_dir_unchanged(&spec).is_ok() {
+        write_memory(&options.state, &spec.cwd).await;
+    }
     // A workspace's directory as its launch resolved it (by identity), or
     // nothing starts: never the agent somewhere else (`portable-pty` started
     // it in `$HOME` for a directory that's gone; `pty_open` refuses one).

@@ -83,6 +83,9 @@ pub(super) use lock_pass::Locks;
 pub(super) use lock_pass::NoReads;
 #[cfg(not(test))]
 pub(super) use lock_pass::StationReads;
+#[path = "memory_pass.rs"]
+mod memory_pass;
+pub(super) use memory_pass::{MemoryPass, StationSync};
 #[path = "delegated/hints.rs"]
 mod delegated_hints;
 #[path = "delegated/host_key_pass.rs"]

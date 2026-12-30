@@ -298,16 +298,8 @@ fn now_secs() -> u64 {
 
 /// `serv list <id>`'s text for `s` at `now` (unix seconds).
 fn server_info(s: &ServerEntry, now: u64, dir: &std::path::Path) -> String {
-    use crate::memory::model::format_datetime;
-    let ago = |secs: u64| {
-        let d = now.saturating_sub(secs);
-        match d {
-            0..=119 => format!("{d} s ago"),
-            120..=7199 => format!("{} min ago", d / 60),
-            7200..=172_799 => format!("{} h ago", d / 3600),
-            _ => format!("{} days ago", d / 86_400),
-        }
-    };
+    use crate::memory::model::{ago, format_datetime};
+    let ago = |at: u64| ago(now as i64 - at as i64);
     let mut out = String::new();
     let mut line = |label: &str, value: String| out.push_str(&format!("{label:<13}{value}\n"));
     line("ID:", s.id.clone());

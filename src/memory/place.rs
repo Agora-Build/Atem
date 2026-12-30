@@ -15,8 +15,7 @@ use crate::memory::harvest::NoteScopes;
 use crate::memory::model::Scope;
 use crate::memory::repo::{RepoInfo, detect_repo, repo_key_of};
 use crate::memory::repo_names::labels_here;
-use crate::paths::CredPaths;
-use crate::profile::Sources;
+use crate::paths::{CredPaths, ProfilePaths};
 use crate::runtime::client::RuntimeClient;
 use crate::runtime::group_documents::kept_documents;
 use crate::runtime::session_group::{Caller, Groups};
@@ -41,15 +40,20 @@ pub struct Here {
 impl Here {
     /// In the folder `cwd`. Blocking; it reads this profile and the checkout,
     /// and asks no other process.
-    pub fn at(src: &Sources, cwd: &Path, allow_tracked: bool) -> Result<Here> {
+    pub fn at(paths: &ProfilePaths, cwd: &Path, allow_tracked: bool) -> Result<Here> {
+        Here::of(paths, detect_repo(cwd), allow_tracked)
+    }
+
+    /// In the checkout `repo`, or outside one. Blocking, as [`Here::at`].
+    pub fn of(paths: &ProfilePaths, repo: Option<RepoInfo>, allow_tracked: bool) -> Result<Here> {
         let atem_id = crate::identity::atem_id(&crate::auth::get_hostname());
-        let list = match committed_head(&src.paths.pairing) {
+        let list = match committed_head(&paths.pairing) {
             Ok((list, _)) => Some(list),
             Err(refused) if refused.state == "not_pinned" => None,
             Err(refused) => bail!(refused.text),
         };
-        let profile = src.paths.cred.profile_dir();
-        Here::on(profile, list, atem_id, detect_repo(cwd), allow_tracked)
+        let profile = paths.cred.profile_dir();
+        Here::on(profile, list, atem_id, repo, allow_tracked)
     }
 
     /// In the checkout `repo`, or outside one, on this host (`atem_id`) of
@@ -94,11 +98,8 @@ impl Here {
 
     /// In this process's folder.
     pub fn current(allow_tracked: bool) -> Result<Here> {
-        Here::at(
-            &Sources::current()?,
-            &std::env::current_dir()?,
-            allow_tracked,
-        )
+        let paths = ProfilePaths::default_paths();
+        Here::at(&paths, &std::env::current_dir()?, allow_tracked)
     }
 
     fn groups(&self) -> Groups<'_> {
@@ -222,6 +223,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::memory::crypto::write_private;
     use crate::memory::fake_astation::commit_list;
+    use crate::profile::Sources;
     use crate::runtime::session_group::Place;
     use crate::session_protocol::membership::r9log::{TestLog, group_id, secret};
     use atem_client::group_repos::ReposDocument;
@@ -298,7 +300,7 @@ pub(crate) mod tests {
         }
 
         pub fn at(&self, cwd: &Path) -> Here {
-            Here::at(&self.sources(), cwd, false).unwrap()
+            Here::at(&self.sources().paths, cwd, false).unwrap()
         }
 
         fn own(&self) -> Scope {

@@ -58,6 +58,15 @@ fn find_markers(doc: &str) -> Markers {
     }
 }
 
+/// Whether the file at `path` has a managed block, broken or not, or can't be
+/// read, so may have one.
+pub fn may_be_in(path: &std::path::Path) -> bool {
+    match std::fs::read_to_string(path) {
+        Ok(doc) => find_markers(&doc) != Markers::Absent,
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
 /// One memory as one bullet line.
 pub fn one_line(content: &str) -> String {
     content.split_whitespace().collect::<Vec<_>>().join(" ")

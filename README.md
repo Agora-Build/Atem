@@ -232,6 +232,10 @@ These need pairing.
   for both agents.
 - **Vaults** hold longer notes, with every version kept.
 
+Memory and skills sync by themselves: when an agent starts, and every few
+minutes while Atem's runtime runs. What Claude Code saves in its own memory is
+shared too.
+
 ```bash
 atem memory add "Relay tests need Valkey on :56379"
 atem memory search "valkey"

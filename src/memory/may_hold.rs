@@ -6,7 +6,7 @@ use std::path::Path;
 
 use anyhow::{Result, bail};
 
-use crate::memory::adapters::{Mark, TRACKED};
+use crate::memory::adapters::{TRACKED, unwritten};
 use crate::memory::place::Here;
 use crate::memory::repo::{RepoInfo, detect_repo};
 use crate::memory::store::Store;
@@ -104,8 +104,8 @@ fn write_again(
     let list = Some(host.list.clone());
     let ctx = Here::on(profile, list, host.host_id.clone(), repo, false)?.ctx;
     let report = apply_all(store, &ctx)?;
-    if let Some(line) = report.iter().find(|line| line.mark == Mark::Failed) {
-        bail!("{} {}", line.target, line.detail);
+    if let Some(why) = unwritten(&report) {
+        bail!(why);
     }
     let tracked = report.into_iter().filter(|line| line.detail == TRACKED);
     Ok(tracked.map(|line| line.target).collect())

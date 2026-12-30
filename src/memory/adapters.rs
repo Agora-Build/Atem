@@ -277,6 +277,12 @@ fn display_path(p: &Path, ctx: &Ctx) -> String {
 /// Why a file or directory Git tracks isn't written.
 pub const TRACKED: &str = "skipped: tracked by git";
 
+/// The first of the agents' files that couldn't be written, and why.
+pub fn unwritten(report: &[ReportLine]) -> Option<String> {
+    let failed = report.iter().find(|line| line.mark == Mark::Failed);
+    failed.map(|line| format!("{} {}", line.target, line.detail))
+}
+
 fn line(mark: Mark, target: String, detail: impl Into<String>) -> ReportLine {
     ReportLine { mark, target, detail: detail.into() }
 }
@@ -291,7 +297,12 @@ pub fn apply_memory(agent: Agent, ctx: &Ctx, mems: &[Memory]) -> Vec<ReportLine>
     };
     let mut report = vec![write_block(&agent.global_memory_file(ctx), None, &at(Level::User), agent, ctx)];
     if let Some(repo) = &ctx.repo {
-        report.push(write_block(&agent.checkout_memory_file(&repo.root), Some(&repo.root), &at(Level::Checkout), agent, ctx));
+        let (file, mems) = (agent.checkout_memory_file(&repo.root), at(Level::Checkout));
+        // With no fact here the block would only repeat the standing
+        // instructions of the user's own file: none is begun for that.
+        if !mems.is_empty() || block::may_be_in(&file) {
+            report.push(write_block(&file, Some(&repo.root), &mems, agent, ctx));
+        }
     }
     report
 }
@@ -692,9 +703,39 @@ mod tests {
     #[test]
     fn created_group_file_is_excluded_locally() {
         let (_td, ctx) = setup();
-        apply_memory(Agent::Claude, &ctx, &[]);
+        apply_memory(Agent::Claude, &ctx, &[m(dialf(), "DialF uses TCP 8765", "cli", "x")]);
         let root = &ctx.repo.as_ref().unwrap().root;
         assert!(read(root.join(".git/info/exclude")).lines().any(|l| l == "/CLAUDE.local.md"));
+    }
+
+    /// A checkout gets a block for a fact, never for the instructions alone;
+    /// one that is there is kept up to date.
+    #[test]
+    fn a_checkout_gets_no_file_for_nothing() {
+        let (_td, ctx) = setup();
+        let root = ctx.repo.as_ref().unwrap().root.clone();
+        let theirs = root.join("AGENTS.md");
+        std::fs::write(&theirs, "team file\n").unwrap();
+        // Of a repo's rows, one that is Claude's own is in none of its files.
+        let own = m(dialf(), "Noted by Claude here", "claude", "nixps-0001");
+        for mems in [vec![], vec![m(Scope::Global, "Prefers ripgrep", "cli", "x"), own]] {
+            apply_memory(Agent::Claude, &ctx, &mems);
+            assert!(!root.join("CLAUDE.local.md").exists());
+        }
+        apply_memory(Agent::Codex, &ctx, &[]);
+        assert_eq!(read(theirs.clone()), "team file\n");
+        assert!(read(ctx.home.join(".claude/CLAUDE.md")).contains(CREDENTIAL_INSTRUCTION));
+
+        let fact = m(dialf(), "DialF uses TCP 8765", "cli", "x");
+        for agent in Agent::all() {
+            let file = agent.checkout_memory_file(&root);
+            apply_memory(agent, &ctx, std::slice::from_ref(&fact));
+            assert!(read(file.clone()).contains("TCP 8765"));
+            apply_memory(agent, &ctx, &[]);
+            let text = read(file);
+            assert!(!text.contains("TCP 8765") && text.contains(CREDENTIAL_INSTRUCTION), "{text}");
+        }
+        assert!(read(theirs).starts_with("team file\n"));
     }
 
     #[test]

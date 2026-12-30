@@ -82,7 +82,7 @@ The repository is a Cargo workspace: the `atem` binary at the root and four libr
 | Agent workspaces | `src/runtime/workspaces/`, `workspace_*.rs` | `agent-workspaces.md` |
 | Sign-in modes, models, the `credentials` launch mode | `src/runtime/{agent_auth*,sign_in,session_model*,cred_launch,worker_creds,key_proxy}.rs` | `agent-auth.md` |
 | Messages and tasks between agents (`atem message`) | `src/runtime/collab*.rs`, `delegated/{target,message_agents,send_plan,remote_*}.rs` | `messages-and-tasks.md` |
-| Atem Memory, skills, sync | `src/memory/` | `atem-memory.md`, `memory-and-vault-scopes.md` |
+| Atem Memory, skills, sync | `src/memory/`, `src/runtime/memory_pass.rs` | `atem-memory.md`, `memory-and-vault-scopes.md` |
 | Keys: the cred agent, unlock custody, the account key | `src/memory/` (`cred_agent.rs`, `agent_socket.rs`, `custody*.rs`, `account_keys.rs`), `src/runtime/{custody,keys}/` | `e2e-encryption.md` |
 | Account Credentials (`atem cred get`, `run`, `list`, `default`, `request`), Agora connections (`agora.rs`) | `src/creds/`, `src/runtime/cred_requests*.rs` | `credentials.md`, `e2e-encryption.md` |
 | Vault | `src/vault_client.rs` | `vault.md`, `memory-and-vault-scopes.md` |

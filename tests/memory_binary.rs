@@ -1,19 +1,34 @@
-//! Atem Memory's commands through the real CLI (no network). On a paired,
-//! unverified temp profile: `memory rm --purge` and `skill rm --purge` ask
-//! first, naming the id and scope only; `atem sync` applies the local store
-//! even when it refuses to sync, and reports credentials in the agents'
-//! files; `atem status` shows the store and writes nothing. On a host in a
-//! group: the scope of what is added, in a terminal and in an agent's
-//! session, and of what Claude saved by itself, and what applies where.
+//! Atem Memory through the real CLI, runtime and workers. A paired and
+//! verified host syncs by itself with a fake Station; an agent starts with
+//! what its host holds; an unpaired host gets no file. The commands, without
+//! the network: on a paired, unverified temp profile, `memory rm --purge` and
+//! `skill rm --purge` ask first, naming the id and scope only; `atem sync`
+//! applies the local store even when it refuses to sync, and reports
+//! credentials in the agents' files; `atem status` shows the store and writes
+//! nothing. On a host in a group: the scope of what is added, in a terminal
+//! and in an agent's session, and of what Claude saved by itself, and what
+//! applies where.
 #![cfg(target_os = "linux")]
 
 mod support;
 
-use std::path::Path;
+use atem_client::account_key::KeyMode;
+use atem_client::rows::{fact, scope::RowScope};
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use support::Sandbox;
+use support::cred_station::fake_http::{Answer, FakeHttp};
 use support::cred_station::{CHECKOUT, group_host, run};
+use support::custodian::{Channel, grant, key_get, key_put, state};
+use support::custody::{Rig, Setup, Via};
+use support::r9::Router;
+use support::r9log::MAC;
+use support::station::{Online, Pump};
 
 const FACT: &str = "the relay tests need port 56379";
+const KID: &str = "7a3c9e10";
+const KEY: [u8; 32] = [0x41; 32];
 const NO_GROUP: &str =
     "This host isn't in a group. Add it to one in Astation › Agents, or use --scope host.";
 
@@ -115,13 +130,178 @@ fn purge_asks_first_and_status_shows_the_store() {
     );
 }
 
+/// The Station's memory rows: what the hosts pushed, and what another host
+/// added ([`MemoryStation::adds`]). It has no skills.
+struct MemoryStation {
+    http: FakeHttp,
+    rows: Arc<Mutex<Vec<Value>>>,
+}
+
+impl MemoryStation {
+    fn start() -> Self {
+        let rows: Arc<Mutex<Vec<Value>>> = Default::default();
+        let kept = rows.clone();
+        let http = FakeHttp::start(move |asked| {
+            let mut rows = kept.lock().unwrap();
+            let answer = match (asked.method.as_str(), asked.path.as_str()) {
+                ("GET", "/api/memory") => {
+                    let mut query = asked.query.split('&');
+                    let since = query.find_map(|part| part.strip_prefix("since="));
+                    let since: usize = since.unwrap().parse().unwrap();
+                    json!({"memories": rows[since.min(rows.len())..]})
+                }
+                ("GET", "/api/skills") => json!({"skills": []}),
+                ("POST", "/api/memory/batch") => {
+                    let body: Value = serde_json::from_slice(&asked.body).unwrap();
+                    let ops = body["ops"].as_array().unwrap().iter();
+                    let results = ops.map(|op| {
+                        assert_eq!(op["op"], "add", "{op}");
+                        let seq = add(&mut rows, op["memory"].clone());
+                        json!({"ok": true, "id": op["memory"]["id"], "seq": seq})
+                    });
+                    json!({"results": results.collect::<Vec<_>>()})
+                }
+                _ => return Some(Answer::new(404, "")),
+            };
+            Some(Answer::json(200, answer.to_string()))
+        });
+        Self { http, rows }
+    }
+
+    /// Another host adds the global fact `text` as `id`.
+    fn adds(&self, id: &str, text: &str) {
+        let sealed = fact::seal(KID, &KEY, id, &RowScope::global(), text).unwrap();
+        let mut row = serde_json::to_value(&sealed.scope).unwrap();
+        let rest = json!({
+            "id": id, "content": sealed.content, "content_hash": sealed.content_hash,
+            "confidence": "high", "source_agent": "cli", "source_machine": "genie",
+            "created_at": 1, "deleted_at": null, "valid_at": null, "invalid_at": null,
+            "superseded_by": null,
+        });
+        row.as_object_mut()
+            .unwrap()
+            .extend(rest.as_object().unwrap().clone());
+        add(&mut self.rows.lock().unwrap(), row);
+    }
+
+    /// The text of each row it has.
+    fn texts(&self) -> Vec<String> {
+        let rows = self.rows.lock().unwrap();
+        let opened = rows.iter().map(|row| {
+            let (id, content) = (row["id"].as_str(), row["content"].as_str());
+            fact::open(|_| Some(&KEY), id.unwrap(), content.unwrap()).unwrap()
+        });
+        opened.map(|text| text.to_string()).collect()
+    }
+}
+
+/// Appends `row`; its `seq`.
+fn add(rows: &mut Vec<Value>, mut row: Value) -> usize {
+    row["seq"] = json!(rows.len() + 1);
+    rows.push(row);
+    rows.len()
+}
+
+/// Claude's own memory folder for its sessions in `folder`.
+fn notes_dir(sandbox: &Sandbox, folder: &Path) -> PathBuf {
+    let encoded = std::fs::canonicalize(folder).unwrap();
+    let encoded = encoded.to_str().unwrap();
+    let encoded = encoded.replace(|c: char| !c.is_ascii_alphanumeric(), "-");
+    let projects = sandbox.home.join(".claude/projects");
+    projects.join(encoded).join("memory")
+}
+
+/// With no `atem` command: what another host added is in this host's store
+/// and in the agents' files once its link to the Station is up; and, when a
+/// session begins, what Claude saved in its checkout is at the Station, and
+/// what came meanwhile is here. A checkout no fact is for gets no file.
+#[test]
+fn a_host_syncs_by_itself() {
+    let station = MemoryStation::start();
+    let mut rig = Rig::start(Setup::custody(Via::Astation));
+    rig.astation.forward_api(&station.http.base);
+    std::fs::create_dir_all(rig.sandbox.home.join(".claude")).unwrap();
+    rig.log.k_backup(&[KID]);
+    rig.station().set_log(&rig.log);
+    rig.station().silence_heads(false);
+    let _online = Pump::start(rig.station.clone());
+    let mut router = Router::on(&rig.astation, rig.link);
+    let mut mac = Channel::open(&mut router, &rig, MAC);
+    let info = key_get(&mut router, &mut mac);
+    let on = state(&rig, MAC, KeyMode::On, KID);
+    let granted = grant(&rig, MAC, &info, KID, &KEY);
+    key_put(&mut router, &mut mac, Some(&on), &[granted]);
+    Online::checked(&rig.sandbox);
+
+    station.adds("mem_one", FACT);
+    rig.restart_runtime();
+    let user = rig.sandbox.home.join(".claude/CLAUDE.md");
+    let applied = |fact: &str| std::fs::read_to_string(&user).is_ok_and(|text| text.contains(fact));
+    support::within("the other host's fact", || applied(FACT));
+    let store = support::open_store(&rig.sandbox.config().join("knowledge.db")).unwrap();
+    let count = "SELECT count(*) FROM memories WHERE id = 'mem_one'";
+    let kept: i64 = store.query_row(count, [], |row| row.get(0)).unwrap();
+    assert_eq!(kept, 1);
+
+    let checkout = rig.sandbox.home.join("site");
+    support::group_repos::checkout(&checkout, "site");
+    let notes = notes_dir(&rig.sandbox, &checkout);
+    std::fs::create_dir_all(&notes).unwrap();
+    let note = "The site is built with Hugo";
+    let text = format!("---\ntype: project\n---\n{note}\n");
+    std::fs::write(notes.join("build.md"), text).unwrap();
+    station.adds("mem_two", "The fan is loud");
+    let waits = "while IFS= read -r line; do :; done";
+    let script = rig.sandbox.script("agent", waits);
+    let agent = [("CLAUDE_CLI_BIN", script.to_str().unwrap())];
+    let mut frontend = (rig.sandbox).spawn(&["agent", "launch", "claude"], &checkout, &agent);
+    support::within("the session's sync", || {
+        station.texts().iter().any(|text| text == note) && applied("The fan is loud")
+    });
+    assert!(!checkout.join("CLAUDE.local.md").exists());
+    let log = rig.runtime_log();
+    assert!(!log.contains(FACT) && !log.contains(note), "{log}");
+    frontend.send(b"\x1dx");
+    rig.sandbox.track();
+}
+
+/// An agent on an unpaired host: no store, and none of the agents' files.
+#[test]
+fn an_unpaired_host_gets_no_file() {
+    let sandbox = Sandbox::new();
+    let claude = sandbox.home.join(".claude");
+    std::fs::create_dir_all(&claude).unwrap();
+    let checkout = sandbox.home.join("site");
+    support::group_repos::checkout(&checkout, "site");
+    let started = sandbox.dir.path().join("started");
+    let script = sandbox.script(
+        "agent",
+        "touch \"$MEMORY_STARTED\"\nwhile IFS= read -r line; do :; done",
+    );
+    let agent = [
+        ("CLAUDE_CLI_BIN", script.to_str().unwrap()),
+        ("MEMORY_STARTED", started.to_str().unwrap()),
+    ];
+    let mut frontend = sandbox.spawn(&["agent", "launch", "claude"], &checkout, &agent);
+    support::within("the agent", || started.exists());
+    for file in [
+        claude.join("CLAUDE.md"),
+        checkout.join("CLAUDE.local.md"),
+        sandbox.config().join("knowledge.db"),
+    ] {
+        assert!(!file.exists(), "{}", file.display());
+    }
+    frontend.send(b"\x1dx");
+    sandbox.track();
+}
+
 /// What is added with no scope named goes to the group of the checkout it
 /// is added in, else to this host; in an agent's session, to the session's
 /// group, whatever folder it is in. `--scope group` where no group
 /// matches names those to pick from. What Claude saved by itself in a folder
 /// goes where that folder is, whatever session syncs it, and the sync says
 /// once what it can't save. A list and the agents' files have what applies
-/// where it runs, each with its scope.
+/// where it runs, each with its scope; an agent starts with them.
 #[test]
 fn what_is_added_in_a_group_goes_to_it() {
     let sandbox = Sandbox::new();
@@ -161,11 +341,7 @@ fn what_is_added_in_a_group_goes_to_it() {
         .current_dir(&bare)
         .status();
     assert!(git.unwrap().success());
-    let encoded = std::fs::canonicalize(&bare).unwrap();
-    let encoded = encoded.to_str().unwrap();
-    let encoded = encoded.replace(|c: char| !c.is_ascii_alphanumeric(), "-");
-    let notes = sandbox.home.join(".claude/projects").join(encoded);
-    let notes = notes.join("memory");
+    let notes = notes_dir(&sandbox, &bare);
     std::fs::create_dir_all(&notes).unwrap();
     for (kind, text) in [
         ("user", "Prefers ripgrep"),
@@ -176,9 +352,11 @@ fn what_is_added_in_a_group_goes_to_it() {
         std::fs::write(notes.join(format!("{kind}.md")), note).unwrap();
     }
     let done = sandbox.dir.path().join("done");
+    std::fs::remove_file(checkout.join("CLAUDE.local.md")).unwrap();
     let script = sandbox.script(
         "agent",
-        "cd /
+        "cp CLAUDE.local.md \"$MEMORY_DONE.block\"
+cd /
 \"$MEMORY_ATEM\" memory add 'Page the ops channel' > \"$MEMORY_DONE.out\" 2>&1 < /dev/null
 cd \"$MEMORY_BARE\"
 \"$MEMORY_ATEM\" sync > \"$MEMORY_DONE.sync\" 2>&1 < /dev/null
@@ -196,6 +374,11 @@ while IFS= read -r line; do :; done",
         ],
     );
     support::within("the agent's `atem` commands", || done.exists());
+    let block = std::fs::read_to_string(sandbox.dir.path().join("done.block")).unwrap();
+    assert!(
+        block.contains("(group dialf) Release on Tuesdays"),
+        "{block}"
+    );
     let said = std::fs::read_to_string(sandbox.dir.path().join("done.out")).unwrap();
     assert!(
         said.lines().next().unwrap().ends_with(" (group dialf)"),

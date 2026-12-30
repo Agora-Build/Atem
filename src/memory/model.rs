@@ -351,6 +351,17 @@ pub fn format_datetime(secs: i64) -> String {
     format!("{} {:02}:{:02}", format_date(secs), s / 3600, (s % 3600) / 60)
 }
 
+/// How long ago something `secs` seconds old was: `3 min ago`, `1 day ago`.
+pub fn ago(secs: i64) -> String {
+    match secs {
+        ..60 => format!("{} s ago", secs.max(0)),
+        60..3600 => format!("{} min ago", secs / 60),
+        3600..86_400 => format!("{} h ago", secs / 3600),
+        86_400..172_800 => "1 day ago".into(),
+        _ => format!("{} days ago", secs / 86_400),
+    }
+}
+
 /// Sort key: high (0) before medium (1) before anything else (2).
 pub fn confidence_rank(c: &str) -> u8 {
     match c {
@@ -418,6 +429,23 @@ mod tests {
         assert_eq!(format_datetime(1_791_036_600), "2026-10-03 14:10");
         for s in ["2026-10-02", "2024-02-29", "2000-03-01", "1999-12-31"] {
             assert_eq!(format_date(parse_date(s).unwrap()), s);
+        }
+    }
+
+    #[test]
+    fn an_age_is_said_in_words() {
+        for (secs, words) in [
+            (-5, "0 s ago"),
+            (59, "59 s ago"),
+            (60, "1 min ago"),
+            (3599, "59 min ago"),
+            (3600, "1 h ago"),
+            (86_399, "23 h ago"),
+            (86_400, "1 day ago"),
+            (172_799, "1 day ago"),
+            (172_800, "2 days ago"),
+        ] {
+            assert_eq!(ago(secs), words);
         }
     }
 

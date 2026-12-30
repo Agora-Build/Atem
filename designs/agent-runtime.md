@@ -316,6 +316,8 @@ reads `ask` answers from `/dev/tty`, and exits with `done`.
      chats.
 
 `atem sync`, `memory`, `skill` and `vault` call the Station over HTTP themselves.
+The runtime syncs memory and skills by itself too
+([atem-memory.md](atem-memory.md), "When a sync runs").
 
 ### What Astation sees
 

@@ -5435,11 +5435,22 @@ struct CredRig {
 }
 
 impl CredRig {
-    /// What the Station was asked, but for the runtime's own look at this
-    /// host's lock when its link came up (`GET device`), the first.
+    /// What the Station was asked of credentials, but for the runtime's own
+    /// look at this host's lock when its link came up (`GET device`), the
+    /// first.
     fn asked(&self) -> Vec<support::cred_station::fake_http::Asked> {
-        self.station.asked().split_off(1)
+        cred_asked(&self.station).split_off(1)
     }
+}
+
+/// What `station` was asked of credentials (a host syncs its memory by itself
+/// too).
+fn cred_asked(
+    station: &support::cred_station::fake_http::FakeHttp,
+) -> Vec<support::cred_station::fake_http::Asked> {
+    let mut asked = station.asked();
+    asked.retain(|asked| asked.path.starts_with("/api/cred/"));
+    asked
 }
 
 fn credentials_rig(locked: bool, upstream: Option<&str>) -> CredRig {
@@ -5625,7 +5636,7 @@ auth = ["credentials"]
     rig.memlock = memlock;
     rig.start();
     within("the runtime's look at the host's lock", || {
-        !station.asked().is_empty()
+        !cred_asked(&station).is_empty()
     });
     CredRig {
         rig,
