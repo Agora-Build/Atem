@@ -236,10 +236,10 @@ pub(crate) mod test_store {
 mod tests {
     use super::test_store::{names, open, put};
     use super::*;
-    use crate::memory::adapters::ReportLine;
+    use crate::memory::adapters::{Mark, ReportLine};
     use crate::memory::fake_astation::commit_list;
     use crate::memory::model::{Memory, Scope};
-    use crate::memory::place::tests::{ATEM, Host};
+    use crate::memory::place::tests::{ATEM, Host, git};
     use crate::memory::skills_fs;
     use crate::memory::store::{HarvestEntry, HarvestStatus, SearchQuery, memory_cursor_key};
     use crate::memory::sync::apply_all;
@@ -713,155 +713,152 @@ mod tests {
         assert_eq!(in_files(&root), (vec![], vec![]));
     }
 
-    /// The names that come into the agents' folders of the checkout `root`
-    /// while `writes` runs.
-    #[cfg(target_os = "linux")]
-    fn seen_in(root: &Path, writes: impl FnOnce()) -> Vec<String> {
-        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-        // SAFETY: a new descriptor, this test's own; the paths are valid.
-        let events = unsafe { OwnedFd::from_raw_fd(libc::inotify_init1(libc::IN_NONBLOCK)) };
-        for folder in ["", ".claude", ".claude/skills", ".agents", ".agents/skills"] {
-            let folder = std::ffi::CString::new(root.join(folder).to_str().unwrap()).unwrap();
-            let new = libc::IN_CREATE | libc::IN_MOVED_TO;
-            let watch =
-                unsafe { libc::inotify_add_watch(events.as_raw_fd(), folder.as_ptr(), new) };
-            assert!(watch >= 0);
-        }
-        writes();
-        let mut events = std::fs::File::from(events);
-        let mut bytes = vec![0; 1 << 16];
-        let read = std::io::Read::read(&mut events, &mut bytes).unwrap();
-        let (mut rest, mut seen) = (&bytes[..read], std::collections::BTreeSet::new());
-        while !rest.is_empty() {
-            // Four numbers, the last the length of the name after them.
-            let end = 16 + u32::from_ne_bytes(rest[12..16].try_into().unwrap()) as usize;
-            let name = String::from_utf8_lossy(&rest[16..end]);
-            seen.insert(name.trim_end_matches('\0').to_owned());
-            rest = &rest[end..];
-        }
-        seen.into_iter().collect()
+    /// The files in a commit of everything in the checkout `root`.
+    fn committed(root: &Path) -> String {
+        git(root, &["add", "-A"]);
+        git(root, &["diff", "--cached", "--name-only"])
     }
 
-    /// The next version of the skill `app`, with `text`.
-    #[cfg(target_os = "linux")]
-    fn next_skill(store: &Store, text: &str) {
-        let app = Scope::Group(group_id("app"));
-        let mut skill = store.get_skill(&app, "app").unwrap().unwrap();
-        skill.version += 1;
-        skill.files.insert("SKILL.md".into(), text.into());
-        store.put_skill(&skill).unwrap();
-    }
-
-    /// What a rewrite makes is never seen in the checkout, only moved there;
-    /// what one that was stopped left in the Git folder goes at the next pass.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_rewrite_is_made_in_the_git_folder() {
-        let (host, [one, _]) = synced();
-        let store = open(&host.sources().paths.cred);
-        next_skill(&store, "# next");
-        store.mark_memory_deleted("mem_web").unwrap();
-        let apply = || drop(apply_all(&store, &host.at(&one).ctx).unwrap());
-        assert_eq!(
-            seen_in(&one, apply),
-            ["AGENTS.md", "CLAUDE.local.md", "app"]
-        );
-
-        let aside = one.join(".git/atem");
-        assert!(!aside.exists());
-        std::fs::create_dir(&aside).unwrap();
-        std::fs::write(aside.join(".AGENTS.md.atem-tmp-1"), "a fact of web").unwrap();
-        let skill = one.join(".claude/skills/app");
-        std::fs::rename(&skill, aside.join(".app.atem-old")).unwrap();
-        apply();
-        assert!(skill.exists() && !aside.exists());
-    }
-
-    /// On another disk than its Git folder, a checkout's files are written in
-    /// place. No commit takes one in meanwhile, the next pass writes again what
-    /// a stop left half-written, and a file with other text stays as it is.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_checkout_on_another_disk_than_its_git_folder_is_written_in_place() {
+    /// A new Git folder for the checkout `root`, on another disk; none where
+    /// there is no other.
+    fn git_on_another_disk(root: &Path) -> Option<tempfile::TempDir> {
         use std::os::unix::fs::MetadataExt;
-        let (host, [one, _]) = synced();
         let disk = |at: &Path| at.metadata().unwrap().dev();
-        let Ok(other) = tempfile::tempdir_in("/dev/shm") else {
-            return eprintln!("not tested: no second disk");
+        let other = tempfile::tempdir_in("/dev/shm").ok();
+        let Some(other) = other.filter(|other| disk(other.path()) != disk(root)) else {
+            eprintln!("not tested: /dev/shm isn't there, or is no other disk");
+            return None;
         };
-        if disk(other.path()) == disk(&one) {
-            return eprintln!("not tested: the temp folder is on the second disk");
-        }
-        let git = |args: &[&str]| {
-            let out = std::process::Command::new("git")
-                .arg("-C")
-                .arg(&one)
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "{args:?}: {out:?}");
-            String::from_utf8(out.stdout).unwrap()
-        };
-        std::fs::remove_dir_all(one.join(".git")).unwrap();
+        std::fs::remove_dir_all(root.join(".git")).unwrap();
         let folder = other.path().join("git");
         let folder = folder.to_str().unwrap();
-        git(&["init", "-q", "--separate-git-dir", folder]);
-        git(&["remote", "add", "origin", &format!("https://{ATEM}.git")]);
-
-        let store = open(&host.sources().paths.cred);
-        let apply = || apply_all(&store, &host.at(&one).ctx).unwrap();
-        let read = |file: &str| std::fs::read_to_string(one.join(file)).unwrap();
-        let skill = ".claude/skills/app";
-        apply();
-        let seen = seen_in(&one, || {
-            std::thread::scope(|scope| {
-                let commits = scope.spawn(|| {
-                    for _ in 0..30 {
-                        git(&["add", "-A"]);
-                    }
-                });
-                for n in 0.. {
-                    next_skill(&store, &format!("# version {n}"));
-                    put(&store, &Scope::Group(group_id("web")), &format!("n{n}"));
-                    assert_eq!(unwritten(&apply()), None);
-                    assert_eq!(read(&format!("{skill}/SKILL.md")), format!("# version {n}"));
-                    assert!(read("AGENTS.md").contains(&format!("a fact of n{n}")));
-                    if commits.is_finished() {
-                        break;
-                    }
-                }
-            });
-        });
-        assert!(seen.iter().all(|name| !name.contains("atem")), "{seen:?}");
-        git(&["add", "-A"]);
-        assert_eq!(git(&["diff", "--cached", "--name-only"]), "");
-
-        // Stopped as it wrote the file and the skill.
-        let copies = other.path().join("git/atem/in-place");
-        assert!(!copies.exists());
-        std::fs::create_dir_all(copies.join(skill)).unwrap();
-        let marker = format!("{skill}/{}", skills_fs::MARKER_FILE);
-        let files = ["AGENTS.md", &format!("{skill}/SKILL.md"), &marker];
-        let whole = files.map(read);
-        for (file, text) in files.iter().zip(&whole) {
-            std::fs::write(copies.join(file), text).unwrap();
-            std::fs::write(one.join(file), &text[..text.len() / 2]).unwrap();
-        }
-        assert_eq!(unwritten(&apply()), None);
-        assert_eq!(files.map(read), whole);
-        assert!(!other.path().join("git/atem").exists());
-
-        // A file with a note of the user's.
-        let noted = read("CLAUDE.local.md") + "mine\n";
-        std::fs::write(one.join("CLAUDE.local.md"), &noted).unwrap();
-        put(&store, &Scope::Group(group_id("web")), "last");
-        let failed = unwritten(&apply()).unwrap();
-        assert!(
-            failed.contains("CLAUDE.local.md skipped: it holds other text"),
-            "{failed}"
+        git(root, &["init", "-q", "--separate-git-dir", folder]);
+        git(
+            root,
+            &["remote", "add", "origin", &format!("https://{ATEM}")],
         );
-        assert_eq!(read("CLAUDE.local.md"), noted);
-        assert!(read("AGENTS.md").contains("a fact of last"));
+        Some(other)
+    }
+
+    /// What goes into a checkout is made in Atem's folder: where nothing can
+    /// be, nothing is written. What a write leaves there that is stopped, at
+    /// whatever step, is in no commit. The next write throws it away, and
+    /// writes everything.
+    #[test]
+    fn a_stopped_write_leaves_nothing_to_commit() {
+        let (host, [one, two]) = synced();
+        let store = open(&host.sources().paths.cred);
+        let app = store.get_skill(&Scope::Group(group_id("app")), "app");
+        let app = app.unwrap().unwrap();
+        let make = |dir: &Path| skills_fs::write_skill_dir(dir, &app, None).unwrap();
+        let other = git_on_another_disk(&two);
+        std::fs::remove_dir_all(two.join(".claude")).unwrap();
+        for (root, aside) in [(&one, ".git/atem"), (&two, ".atem")] {
+            if root == &two && other.is_none() {
+                continue;
+            }
+            let (aside, skill) = (root.join(aside), root.join(".claude/skills/app"));
+            let [new, old] = ["tmp", "old"].map(|name| aside.join(format!(".app.atem-{name}")));
+            let apply = || unwritten(&apply_all(&store, &host.at(root).ctx).unwrap());
+            let files = || skills_fs::read_all(root).unwrap();
+            assert_eq!(apply(), None);
+            let whole = files();
+            let steps: [&dyn Fn(); 6] = [
+                &|| std::fs::create_dir(&aside).unwrap(),
+                &|| {
+                    make(&new);
+                    std::fs::remove_file(new.join(skills_fs::MARKER_FILE)).unwrap();
+                    std::fs::write(aside.join(".AGENTS.md.atem-tmp-1"), "a fact").unwrap();
+                },
+                &|| make(&new),
+                &|| {
+                    make(&new);
+                    std::fs::rename(&skill, &old).unwrap();
+                },
+                &|| make(&old),
+                &|| {
+                    make(&old);
+                    std::fs::remove_file(old.join("SKILL.md")).unwrap();
+                },
+            ];
+            for (step, stopped) in steps.iter().enumerate() {
+                stopped();
+                assert_eq!(committed(root), "", "step {step}");
+                assert_eq!(apply(), None);
+                assert_eq!(committed(root), "", "step {step}");
+                assert!(files() == whole && !aside.exists(), "step {step}");
+            }
+        }
+
+        let before = skills_fs::read_all(&one).unwrap();
+        std::fs::write(one.join(".git/atem"), "").unwrap();
+        put(&store, &app.scope, "new");
+        let report = apply_all(&store, &host.at(&one).ctx).unwrap();
+        let failed = report.iter().filter(|line| line.mark == Mark::Failed);
+        assert_eq!(failed.count(), 4);
+        assert_eq!(skills_fs::read_all(&one).unwrap(), before);
+    }
+
+    /// A checkout on another disk than its Git folder is written like any,
+    /// through its folder `.atem`. Where a commit would take that in, or it
+    /// isn't Atem's, nothing of Atem's is in the checkout, and it stays.
+    #[test]
+    fn a_checkout_on_another_disk_than_its_git_folder_is_written_like_any() {
+        let (host, [one, _]) = synced();
+        let Some(other) = git_on_another_disk(&one) else {
+            return;
+        };
+        let store = open(&host.sources().paths.cred);
+        let apply = || {
+            assert_eq!(
+                unwritten(&apply_all(&store, &host.at(&one).ctx).unwrap()),
+                None
+            )
+        };
+        let read = |file: &str| std::fs::read_to_string(one.join(file)).unwrap();
+        let write = |file: &str, text: &str| std::fs::write(one.join(file), text).unwrap();
+        // Others write in the files, and a rule takes a team's.
+        for (rule, takes) in [("", ""), ("!AGENTS.md\n", "AGENTS.md\n")] {
+            write(".gitignore", "");
+            let _ = std::fs::remove_file(one.join("AGENTS.md"));
+            apply();
+            for file in ["CLAUDE.local.md", "AGENTS.md"] {
+                write(file, &(read(file) + "theirs\n"));
+            }
+            write(".gitignore", rule);
+            put(&store, &Scope::Group(group_id("web")), "last");
+            apply();
+            assert!(read("CLAUDE.local.md").contains("a fact of last"));
+            assert_eq!(read("AGENTS.md"), "theirs\n");
+            assert_eq!(committed(&one), format!(".gitignore\n{takes}"));
+        }
+
+        for (rule, there, takes) in [
+            ("!/.atem", ".atem/.AGENTS.md.atem-tmp-1", ""),
+            ("*\n!*/\n!.gitignore", ".atem/.app.atem-tmp/SKILL.md", ""),
+            ("", ".atem", ".atem\n"),
+            ("", ".atem/notes", ".atem/notes\n"),
+            ("link", ".atem", ".atem\n"),
+        ] {
+            git(&one, &["read-tree", "--empty"]);
+            git(&one, &["clean", "-fdxq"]);
+            apply();
+            assert_eq!(in_files(&one), (vec!["app", "web"], vec!["app", "web"]));
+            std::fs::write(other.path().join("git/info/exclude"), "").unwrap();
+            write(".gitignore", rule);
+            let there = one.join(there);
+            if rule == "link" {
+                std::os::unix::fs::symlink(other.path(), there).unwrap();
+            } else {
+                std::fs::create_dir_all(there.parent().unwrap()).unwrap();
+                std::fs::write(there, "a fact").unwrap();
+            }
+            for _ in 0..2 {
+                apply();
+                assert_eq!(in_files(&one), (vec![], vec![]));
+                assert_eq!(committed(&one), format!("{takes}.gitignore\n"));
+            }
+        }
     }
 
     /// Where Git doesn't answer or can't tell, or its exclude file can't be
@@ -955,12 +952,7 @@ mod tests {
     fn what_git_tracks_is_named_and_stays() {
         let (mut host, [one, _]) = synced();
         let paths = host.sources().paths.cred.clone();
-        let git = std::process::Command::new("git")
-            .arg("-C")
-            .arg(&one)
-            .args(["add", "-f", "AGENTS.md", ".claude/skills/app"])
-            .status();
-        assert!(git.unwrap().success());
+        git(&one, &["add", "-f", "AGENTS.md", ".claude/skills/app"]);
         host.log.set_group("app", &[], false);
         host.commit();
         let (store, pairing) = (open(&paths), host.sources().paths.pairing);

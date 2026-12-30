@@ -2,6 +2,7 @@
 use anyhow::{anyhow, bail, Context, Result};
 use std::collections::BTreeMap;
 use std::io::Write;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use crate::memory::block::one_line;
 use crate::memory::repo::git;
@@ -21,8 +22,7 @@ pub struct Place {
 /// What a commit of everything would do with a [`Place`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum At {
-    /// It is behind a symbolic link or in a repo of its own: what is there is
-    /// of another place.
+    /// It is behind a symbolic link, or in a repo of its own that may have it.
     Elsewhere,
     /// Git tracks it, or something in it.
     Tracked,
@@ -30,20 +30,28 @@ pub enum At {
     Ignored,
     /// It stays out by the line Atem added.
     Hidden,
-    /// It goes in.
-    Committed,
+    /// It goes in, or it can't be made so that it never does: why.
+    Committed(&'static str),
     /// Git wasn't asked.
     Unasked,
 }
+
+/// Why something may be committed.
+pub const COMMITTED: &str = "your ignore rules don't cover it, so it may be committed";
+const INNER: &str = "it is in a Git repo of its own, which may commit it";
+const NO_ASIDE: &str = "Atem needs the folder .atem at the top to make it: something else is there, or your ignore rules don't cover it";
+
+/// Atem's folder in a checkout whose Git folder nothing can be moved from.
+const ASIDE: &str = ".atem";
 
 /// What Git says of the places in a checkout that Atem writes in. It is
 /// asked here, before the store is locked for the writing, and nowhere later.
 #[derive(Debug)]
 pub struct Checkout {
     pub root: PathBuf,
-    /// Atem's folder in the checkout's Git folder, where no commit looks: what
-    /// goes into the checkout is made here, and moved. None in a folder that
-    /// is no checkout any more.
+    /// Atem's folder, where no commit looks: what goes into the checkout is
+    /// made here, and moved. In the checkout's Git folder, else [`ASIDE`];
+    /// none when something else is there.
     pub aside: Option<PathBuf>,
     places: BTreeMap<PathBuf, At>,
 }
@@ -53,19 +61,33 @@ impl Checkout {
     /// Atem's own first; an error when Git doesn't answer there or can't tell,
     /// or its exclude file can't be read or written.
     pub fn read(root: &Path, places: Vec<Place>) -> Result<Checkout> {
-        let (elsewhere, asked): (Vec<_>, Vec<_>) = places.into_iter().partition(|place| elsewhere(root, &place.path));
-        let mut at: BTreeMap<_, _> = elsewhere.into_iter().map(|place| (place.path, At::Elsewhere)).collect();
+        let (mut at, mut asked) = (BTreeMap::new(), Vec::new());
+        for place in places {
+            match elsewhere(root, &place.path) {
+                Some(elsewhere) => drop(at.insert(place.path, elsewhere)),
+                None => asked.push(place),
+            }
+        }
+        let here = root.join(ASIDE);
+        let aside = made_in(&here).map(|_| here.clone());
         if !has_git(root) {
             // No checkout any more: nothing keeps them out of another one.
-            at.extend(asked.into_iter().map(|place| (place.path, At::Committed)));
-            return Ok(Checkout { root: root.to_path_buf(), aside: None, places: at });
+            at.extend(asked.into_iter().map(|place| (place.path, At::Committed(COMMITTED))));
+            return Ok(Checkout { root: root.to_path_buf(), aside, places: at });
         }
         let paths = ask(root, &["rev-parse", "--git-path", "info/exclude", "--git-path", "atem"])?;
-        let [exclude_file, aside] = paths.lines().collect::<Vec<_>>()[..] else {
+        let [exclude_file, in_git] = paths.lines().collect::<Vec<_>>()[..] else {
             bail!("Git's folder has a line break in its name, in {}", root.display());
         };
-        let (exclude_file, aside) = (root.join(exclude_file), root.join(aside));
+        let (exclude_file, in_git) = (root.join(exclude_file), root.join(in_git));
+        let apart = in_git.parent().is_some_and(|folder| apart(folder, root));
+        let aside = if apart { aside } else { Some(in_git) };
         if !asked.is_empty() {
+            if let (true, Some(aside)) = (apart, &aside) {
+                // It is there for the question: a rule may be for folders.
+                std::fs::create_dir_all(aside)?;
+                asked.push(Place { path: aside.clone(), files: vec![aside.clone()], own: true });
+            }
             let tracked = tracked(root, &asked)?;
             let (tracked, asked): (Vec<_>, Vec<_>) = asked.into_iter().partition(|place| tracked.contains(&place.path));
             at.extend(tracked.into_iter().map(|place| (place.path, At::Tracked)));
@@ -75,75 +97,72 @@ impl Checkout {
                 let atems = (exclude_file.clone(), line(root, &place.path));
                 let rules: Option<Vec<_>> = place.files.iter().map(|file| rules.get(file)).collect();
                 let at = match rules {
-                    None => At::Committed,
+                    None => At::Committed(COMMITTED),
                     Some(rules) if rules.contains(&&atems) => At::Hidden,
                     Some(_) => At::Ignored,
                 };
                 (place.path, at)
             }));
         }
-        Ok(Checkout { root: root.to_path_buf(), aside: Some(aside), places: at })
+        let out = |at: &At| matches!(at, At::Hidden | At::Ignored);
+        if apart && !at.get(&here).is_some_and(out) {
+            at.values_mut().filter(|at| out(at)).for_each(|at| *at = At::Committed(NO_ASIDE));
+        }
+        Ok(Checkout { root: root.to_path_buf(), aside, places: at })
     }
 
     pub fn at(&self, path: &Path) -> At {
         self.places.get(path).copied().unwrap_or(At::Unasked)
     }
 
-    /// Where a copy is of what is just written straight into `path`, on
-    /// another disk than the Git folder.
-    pub fn copy(&self, path: &Path) -> Option<PathBuf> {
-        Some(self.aside.as_ref()?.join(COPIES).join(within(&self.root, path)))
-    }
-
-    /// Writes `text` straight into the file at `path`, which holds nothing
-    /// but Atem's.
-    pub fn write_in_place(&self, path: &Path, text: &str) -> std::io::Result<()> {
-        let copy = self.copy(path).ok_or(std::io::ErrorKind::CrossesDevices)?;
-        std::fs::create_dir_all(copy.parent().unwrap_or(&copy))?;
-        for at in [&copy, path] {
-            let mut file = std::fs::File::create(at)?;
-            file.write_all(text.as_bytes())?;
-            file.sync_all()?;
-        }
-        std::fs::remove_file(copy)
-    }
-
-    /// Removes what a write that was stopped left, here and in the Git folder.
-    /// Only while no other process writes here.
+    /// Throws away what a write that was stopped left aside. Only while no
+    /// other process writes here.
     pub fn clear(&self) {
+        for aside in self.aside.iter().chain([&self.root.join(ASIDE)]) {
+            if made_in(aside).is_some_and(|made| made > 0) {
+                let _ = std::fs::remove_dir_all(aside);
+            }
+        }
         if let Some(aside) = &self.aside {
-            undo(&self.root, &aside.join(COPIES), &self.root);
-            let _ = std::fs::remove_dir_all(aside);
+            let _ = std::fs::remove_dir(aside);
         }
     }
 }
 
-/// The folder with each [`Checkout::copy`].
-const COPIES: &str = "in-place";
-
-/// Removes what is at `path` of its `copy`: each file that is the copy's or
-/// the beginning of it, so nobody else wrote in it, and each folder that is
-/// empty then.
-fn undo(root: &Path, copy: &Path, path: &Path) {
-    if let Ok(files) = std::fs::read_dir(copy) {
-        for file in files.flatten() {
-            undo(root, &file.path(), &path.join(file.file_name()));
-        }
-        let _ = std::fs::remove_dir(path);
-    } else if let (Ok(copy), Ok(there)) = (std::fs::read(copy), std::fs::read(path))
-        && copy.starts_with(&there) && !elsewhere(root, path) {
-        let _ = std::fs::remove_file(path);
+/// How many things Atem was making are in the folder `aside`, by their names;
+/// none when something else is there.
+fn made_in(aside: &Path) -> Option<usize> {
+    let atems = |name: &str| name.contains(".atem-tmp") || name.contains(".atem-old");
+    match std::fs::read_dir(aside) {
+        _ if aside.is_symlink() => None,
+        Err(why) => (why.kind() == std::io::ErrorKind::NotFound).then_some(0),
+        Ok(there) => there.map(|made| atems(&made.ok()?.file_name().to_string_lossy()).then_some(1)).sum(),
     }
+}
+
+/// Whether nothing can be moved between two folders. One disk may be mounted
+/// twice, and a folder's `.` is never moved: that only says whether it could.
+fn apart(one: &Path, other: &Path) -> bool {
+    let disk = |folder: &Path| folder.metadata().map(|meta| meta.dev()).ok();
+    let moved = std::fs::rename(one.join("."), other.join("."));
+    disk(one) != disk(other) || moved.is_err_and(|why| why.kind() == std::io::ErrorKind::CrossesDevices)
 }
 
 fn has_git(folder: &Path) -> bool {
     folder.join(".git").symlink_metadata().is_ok()
 }
 
-/// Whether `path`, or a folder between it and `root`, is a symbolic link or
-/// has a Git folder of its own.
-fn elsewhere(root: &Path, path: &Path) -> bool {
-    path.ancestors().take_while(|at| *at != root).any(|at| at.is_symlink() || has_git(at))
+/// What `path` is when the checkout at `root` can't be asked: a symbolic link
+/// leads there, or a repo in the checkout has it.
+fn elsewhere(root: &Path, path: &Path) -> Option<At> {
+    let between = || path.ancestors().take_while(|at| *at != root);
+    if between().any(Path::is_symlink) {
+        return Some(At::Elsewhere);
+    }
+    between().find(|at| has_git(at))?;
+    let untracked = |repo: &Path| ask(repo, &["ls-files", "-z", "--", path.to_str()?]).ok().filter(String::is_empty);
+    let mut repos = between().chain([root]).filter(|at| has_git(at));
+    Some(if repos.all(|repo| untracked(repo).is_some()) { At::Committed(INNER) } else { At::Elsewhere })
 }
 
 /// `path` in the checkout at `root`, as Git takes it.

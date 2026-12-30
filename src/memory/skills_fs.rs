@@ -5,7 +5,6 @@ use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
-use crate::memory::gitguard::Checkout;
 use crate::memory::model::{skill_hash, Scope, Skill};
 
 pub const MARKER_FILE: &str = ".atem-skill";
@@ -137,6 +136,17 @@ pub fn adopt(dir: &Path, skill: &Skill) -> Result<()> {
     write_marker(dir, &SkillMarker { by_hand, ..SkillMarker::of(skill) })
 }
 
+/// Removes the skill Atem wrote in `dir`. A repo somebody made there stays.
+pub fn remove_skill_dir(dir: &Path) -> Result<()> {
+    if !dir.join(".git").exists() {
+        return Ok(std::fs::remove_dir_all(dir)?);
+    }
+    for file in read_all(dir)?.keys().map(String::as_str).chain([MARKER_FILE]) {
+        std::fs::remove_file(dir.join(file))?;
+    }
+    Ok(())
+}
+
 fn write_marker(dir: &Path, marker: &SkillMarker) -> Result<()> {
     std::fs::write(dir.join(MARKER_FILE), serde_json::to_string_pretty(marker)?)?;
     Ok(())
@@ -149,10 +159,9 @@ fn safe_rel(rel: &str) -> bool {
 
 /// Replace `dir` with the skill's files and a fresh marker. Callers must have
 /// checked `dir_state` first (Missing, or Managed and not drifted).
-/// Writes atomically: files go into a temp dir beside `dir`, or in the Git
-/// folder of its `checkout`, then swapped via rename-aside. Where that is on
-/// another disk, they are written in place, except in a dir the user made.
-pub fn write_skill_dir(dir: &Path, skill: &Skill, checkout: Option<&Checkout>) -> Result<()> {
+/// Writes atomically: files go into a temp dir in `aside` (none: beside
+/// `dir`), then swapped via rename-aside.
+pub fn write_skill_dir(dir: &Path, skill: &Skill, aside: Option<&Path>) -> Result<()> {
     if let Some(bad) = skill.files.keys().find(|k| !safe_rel(k)) {
         return Err(anyhow!("unsafe path in skill: {}", bad));
     }
@@ -166,7 +175,7 @@ pub fn write_skill_dir(dir: &Path, skill: &Skill, checkout: Option<&Checkout>) -
     // Get the directory name for the temp directory
     let dir_name = dir.file_name().ok_or_else(|| anyhow!("invalid directory path"))?;
     let parent = dir.parent().ok_or_else(|| anyhow!("cannot get parent directory"))?;
-    let aside = checkout.and_then(|checkout| checkout.aside.as_deref()).unwrap_or(parent);
+    let aside = aside.unwrap_or(parent);
     let tmp = aside.join(format!(".{}.atem-tmp", dir_name.to_string_lossy()));
 
     // Clean up any leftover temp directory
@@ -174,8 +183,26 @@ pub fn write_skill_dir(dir: &Path, skill: &Skill, checkout: Option<&Checkout>) -
         std::fs::remove_dir_all(&tmp)?;
     }
 
+    // Helper closure to write files into the temp directory
+    let write_to_tmp = || -> Result<()> {
+        std::fs::create_dir_all(&tmp)?;
+        for (rel, bytes) in &skill.files {
+            let p = tmp.join(rel);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&p, bytes)?;
+            if bytes.starts_with(b"#!") {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755))?;
+            }
+        }
+        write_marker(&tmp, &SkillMarker::of(skill))?;
+        Ok(())
+    };
+
     // Execute the write, with cleanup on error
-    if let Err(e) = write_files(&tmp, &skill.files, &SkillMarker::of(skill)) {
+    if let Err(e) = write_to_tmp() {
         let _ = std::fs::remove_dir_all(&tmp);
         return Err(e);
     }
@@ -215,53 +242,10 @@ pub fn write_skill_dir(dir: &Path, skill: &Skill, checkout: Option<&Checkout>) -
     // Execute swap with cleanup on error
     if let Err(e) = do_swap() {
         let _ = std::fs::remove_dir_all(&tmp);
-        let old = match dir_state(dir) {
-            DirState::Managed(old) => Some(old),
-            _ => None,
-        };
-        let by_hand = old.as_ref().is_some_and(|old| old.by_hand);
-        return match checkout.and_then(|checkout| checkout.copy(dir)) {
-            Some(copy) if crosses_disks(&e) && !by_hand => replace_in_place(dir, old, skill, &copy),
-            _ => Err(e),
-        };
+        return Err(e);
     }
 
     Ok(())
-}
-
-/// Whether `error` says that nothing can be moved from one place to another.
-pub fn crosses_disks(error: &anyhow::Error) -> bool {
-    error.downcast_ref::<std::io::Error>().is_some_and(|error| error.kind() == std::io::ErrorKind::CrossesDevices)
-}
-
-/// Writes `skill` straight into `dir`, once what Atem wrote there (`old`) is
-/// gone. All that is there meanwhile is in `copy` too (`Checkout::clear`).
-fn replace_in_place(dir: &Path, old: Option<SkillMarker>, skill: &Skill, copy: &Path) -> Result<()> {
-    if let Some(old) = old {
-        write_files(copy, &read_all(dir)?, &old)?;
-        std::fs::copy(dir.join(MARKER_FILE), copy.join(MARKER_FILE))?;
-        std::fs::remove_dir_all(dir)?;
-    }
-    for dir in [copy, dir] {
-        write_files(dir, &skill.files, &SkillMarker::of(skill))?;
-    }
-    Ok(std::fs::remove_dir_all(copy)?)
-}
-
-fn write_files(dir: &Path, files: &BTreeMap<String, Vec<u8>>, marker: &SkillMarker) -> Result<()> {
-    std::fs::create_dir_all(dir)?;
-    for (rel, bytes) in files {
-        let p = dir.join(rel);
-        if let Some(parent) = p.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&p, bytes)?;
-        if bytes.starts_with(b"#!") {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755))?;
-        }
-    }
-    write_marker(dir, marker)
 }
 
 #[cfg(test)]

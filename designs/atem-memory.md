@@ -493,7 +493,7 @@ credential named in memory is always fetched when it is used, never copied.
   report says so and suggests `atem skill add <dir>` to push the edit.
 - Skills are written atomically: files go into a temp directory, then swap in
   with a rename-aside. That directory is a sibling in the user's own files, and
-  in Git's folder for a checkout (see below). The 1 MB cap applies on write as
+  in Atem's folder for a checkout (see below). The 1 MB cap applies on write as
   well as on read.
 
 ### Rules for writing into repos
@@ -503,13 +503,14 @@ credential named in memory is always fetched when it is used, never copied.
 - **Never write into a file tracked by git.** A repo's `CLAUDE.md` and
   `AGENTS.md` are often committed, and this repo commits `CLAUDE.md`. Atem
   skips tracked paths with a warning. Passing `--allow-tracked` overrides this.
-- **Never through a symbolic link, nor into another repo.** A file or skill
-  directory that is a link or has a `.git` of its own, or is in such a folder of
-  the checkout, is left alone: nothing is written there and nothing taken out.
-  Where `.claude/skills` is a link to `.agents/skills`, the skills are written
-  to the real one for Codex, and both agents read them there. On a host with
-  only Claude, nothing writes the real one, so those skills are nowhere in that
-  checkout.
+- **Never through a symbolic link, nor into another repo.** Nothing is written
+  to a file or skill directory that is a link or has a `.git` of its own, or is
+  in such a folder of the checkout. Behind a link nothing is taken out either.
+  From a repo in the checkout, a skill Atem had written is taken out, unless
+  Git tracks it or the user edited it. Where `.claude/skills` is a link to
+  `.agents/skills`, the skills are written to the real one for Codex, and both
+  agents read them there. On a host with only Claude, nothing writes the real
+  one, so those skills are nowhere in that checkout.
 - **Git has the last word on every other place.** Atem first adds the paths
   that are its own to `.git/info/exclude`: a file with nothing in it but the
   block, and a skill's directory unless the user made it. That is a local-only
@@ -524,16 +525,15 @@ credential named in memory is always fetched when it is used, never copied.
   Git, until the user removes it. `CLAUDE.local.md` keeps the block beside a
   note, since it is a person's own file by its nature, while `AGENTS.md` is a
   team's.
-- **Nothing half-made is in the checkout.** Atem makes a file or skill in its
-  folder `atem` in the checkout's Git folder, where no commit looks, and moves
-  it into place. What a stop left there goes at the next write.
-- **Where the two are on different disks** nothing can be moved, so Atem writes
-  in place. (A worktree's Git folder is in its repo's: for a workspace Atem
-  created, that is under `~/.config/atem`.) Git ignores the place by then, but
-  an agent may read half a file for a moment. A copy is in the Git folder
-  meanwhile: by it the next write knows what a stop left half-written, and
-  writes that again. A file with other text in it, or a skill directory the
-  user made, stays as it is, and the report says so.
+- **Atem makes a file or skill in a folder of its own, then moves it into
+  place:** `atem` in the checkout's Git folder, where no commit looks, or,
+  where nothing can be moved from there since it is on another disk (as for a
+  workspace Atem created, whose Git folder is in the repo's), `.atem` at the
+  top of the checkout. Atem excludes `/.atem` and asks Git about it like the
+  other paths. If Git doesn't ignore it, or something else is there, nothing is
+  written in that checkout, and what Atem had written is taken out. What a stop
+  left in either folder is thrown away at the next write, and `.atem` goes
+  after each.
 - A skill's own `.gitignore` isn't written into a checkout: it could let a
   commit take the skill in.
 - Atem asks Git before it locks the store, and gives each question 10 seconds.
@@ -1048,10 +1048,10 @@ use time with `atem cred run` or `atem cred get`
 - **Adapters:** a temp HOME and a temp git repo. What applies in each scope,
   the names of skills that share one, tracked-file refusal, nothing of Atem's
   in a commit of everything there (a table of links, repos and ignore rules,
-  with real Git) or in the checkout while it is made, a checkout on another
-  disk than its Git folder (Linux, with `/dev/shm`), `.git/info/exclude`
-  entries, unmanaged-skill clash, drift detection, and no echo to the machine
-  that produced a memory.
+  with real Git), also after a write that was stopped at any step, and with the
+  Git folder on another disk (`/dev/shm`, skipped where there is none),
+  `.git/info/exclude` entries, unmanaged-skill clash, drift detection, and no
+  echo to the machine that produced a memory.
 - **E2E (headline):** two isolated atem configs, A and B, on one account
   against a relay.
   1. Claude on A saves a `project` memory.

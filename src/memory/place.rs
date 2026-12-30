@@ -319,13 +319,11 @@ pub(crate) mod tests {
         }
     }
 
-    fn git(dir: &Path, args: &[&str]) {
-        let git = std::process::Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(args)
-            .status();
-        assert!(git.unwrap().success(), "git {args:?}");
+    pub fn git(dir: &Path, args: &[&str]) -> String {
+        let mut git = std::process::Command::new("git");
+        let out = git.arg("-C").arg(dir).args(args).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
     }
 
     fn told(scope: Option<&str>, repo: Option<&str>, group: Option<&str>) -> ScopeArgs {
