@@ -1911,7 +1911,11 @@ impl Worker {
         } else {
             false
         };
-        if emptied {
+        if self.stashed {
+            // It comes back after the next Enter: there is text until the
+            // screen says that it isn't there any more (`box_rests`).
+            self.typed.is_back(input_count);
+        } else if emptied {
             self.typed = Typed::default();
             self.chat.input_emptied(input_count);
             self.send(&WorkerMsg::InputEmptied {

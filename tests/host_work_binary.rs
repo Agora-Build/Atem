@@ -5625,6 +5625,44 @@ fn send_anyway_puts_claudes_draft_back() {
     assert!(!log.contains("fix the login") && !log.contains("stay here"));
 }
 
+/// Claude Code brings a draft that the person set aside back by itself, after the
+/// next prompt typed there: it is typed text again, so a message from the phone
+/// waits for it from that prompt's Enter on, and isn't joined to it.
+#[test]
+fn a_draft_that_comes_back_by_itself_makes_messages_wait() {
+    let rig = message_rig(None);
+    private(&rig.fake.join("box"), "");
+    private(&rig.fake.join("stash"), "");
+    let mut r = Router::new(&rig.astation);
+    let (mut mac, sid) = ready_session(&rig, &mut r);
+    let chat = mac.open_chat(&mut r, &sid, false);
+    let attached = watch_terminal(&mut mac, &mut r, &sid);
+    let typed: [&[u8]; 4] = [b"half a thought", b"\x13", b"do this first", b"\r"];
+    for (n, keys) in typed.into_iter().enumerate() {
+        type_keys(&mut mac, &mut r, &sid, &attached, n as u64, keys);
+    }
+    let first = kept(&mut mac, &mut r, &sid, "From the phone");
+    user_message(&mut mac, &mut r, "do this first");
+    std::fs::write(rig.fake.join("complete"), "").unwrap();
+    offered(&mut mac, &mut r, 1);
+    assert!(!input(&rig).contains("From the phone"));
+    send_anyway(&mut mac, &mut r, &sid, &chat);
+    let done = anyway_answer(&mut mac, &mut r, &chat);
+    assert_eq!(done, answer("done", "back"));
+    waiting_gone(&mut mac, &mut r, &first, "given");
+    user_message(&mut mac, &mut r, "From the phone");
+    std::fs::write(rig.fake.join("complete"), "").unwrap();
+    receipt_in(&mut mac, &mut r, &first, "completed");
+    type_keys(&mut mac, &mut r, &sid, &attached, 4, b"\r");
+    user_message(&mut mac, &mut r, "half a thought");
+    // Nothing is left: the next one goes at once.
+    std::fs::write(rig.fake.join("complete"), "").unwrap();
+    mac.wait(&mut r, |v| v["op"] == "status" && v["state"] == "ready");
+    let second = uuid();
+    send_prompt(&mut mac, &mut r, &sid, &second, "The next", Some("queue"));
+    user_message(&mut mac, &mut r, "The next");
+}
+
 /// Send Anyway with Codex's input box, also while it works: Ctrl+C only on a
 /// box with text (on an empty one it would quit), and Up brings the text back;
 /// one that doesn't come back leaves the box empty, so nothing waits for it.

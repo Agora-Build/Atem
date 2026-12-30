@@ -53,7 +53,8 @@ impl Typed {
         (self.length == 0 && !self.edited).then(|| self.from.take().unwrap_or(before))
     }
 
-    /// A text that was set aside is in the input again, the `input_count`th.
+    /// A text that was set aside is in the input again, or comes back into it by
+    /// itself, after the `input_count`th input.
     pub fn is_back(&mut self, input_count: u64) {
         if self.from.is_none() {
             self.from = Some(input_count.saturating_sub(1));

@@ -691,7 +691,9 @@ since it alone sees the input box; the text never leaves it.
   Ctrl+S: the row above the box says `draft stashed`, at the right. A list (of
   commands, of files) stands on the box and covers that row; nothing is offered
   then. So the worker remembers such a draft, from the Ctrl+S on, until it sees
-  the row without the words.
+  the row without the words. Until then there is typed text, also after an Enter:
+  Claude Code brings the draft back by itself after the next prompt, whoever sends
+  it, and a message written meanwhile would be joined to it.
 - **The keys** (measured with Claude Code 2.1.358 and codex-cli 0.180.0): Ctrl+S
   in Claude Code; Ctrl+C in Codex, which would quit or stop the turn on an empty
   box. Each is pressed only for the text the box shows in the same step, and

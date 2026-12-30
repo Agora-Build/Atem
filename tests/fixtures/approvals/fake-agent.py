@@ -68,8 +68,8 @@
 #                       there sends it. A "/" line has the list of commands on
 #                       the box, over the row that says "draft stashed". Ctrl+S sets its text aside ("stashed
 #                       <text>", "draft stashed" above the box), or brings one
-#                       back into an empty box; after a paste was sent the text
-#                       comes back by itself, but for a "!" or "/" line. While
+#                       back into an empty box; after a prompt was sent, pasted
+#                       or typed, the text comes back by itself, but for a "!" or "/" line. While
 #                       the file says "stuck", Ctrl+S does nothing; "kept", the
 #                       text never comes back
 # What it saw, in $FAKE_DIR: argv (its arguments, a JSON list), input (every
@@ -351,6 +351,7 @@ def box_keys(data):
     for c in text:
         if c == "\r" and in_box:
             line, in_box = in_box, ""
+            text_taken()
             begin_turn(line)
         elif c == "\x7f":
             in_box = in_box[:-1]
@@ -365,7 +366,7 @@ def box_keys(data):
     draw()
     return True
 def text_taken():
-    """A paste was sent: a text set aside comes back."""
+    """A prompt was sent: a text set aside comes back."""
     global in_box, stashed
     if stashed and stashed[0] not in "!/" and stash_mode() != "kept":
         in_box, stashed = stashed, ""
