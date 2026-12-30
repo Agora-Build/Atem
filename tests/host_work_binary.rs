@@ -4913,6 +4913,32 @@ fn a_force_send_is_refused_where_its_enter_would_answer_something() {
     wait_state(&mut work_dev, &mut r, &t["task_id"], "completed");
 }
 
+/// Another agent's message to the session `sid`: its id.
+fn publish(mac: &mut Dev, r: &mut Router, sid: &str, text: &str) -> String {
+    let mut target = host();
+    target["session_id"] = json!(sid);
+    target["process_gen"] = json!(mac.a.target(sid).unwrap().process_gen);
+    let now = r9log::host_now().wall_ms;
+    let id = uuid();
+    let message = json!({"message_id": id, "workflow_id": uuid(), "sender": format!("member:{MAC}"),
+        "created_at": now, "expires_at": now + 60_000, "target": target,
+        "text": text, "context": []});
+    let sent = mac.request(
+        r,
+        json!({"op": "message_publish", "host": host(), "message": message}),
+    );
+    assert_eq!(sent["result"]["item"]["status"], "delivered", "{sent}");
+    id
+}
+
+/// Waits until the agent took the message `id`.
+fn taken(mac: &mut Dev, r: &mut Router, id: &str) {
+    within("the message taken", || {
+        let query = json!({"op": "message_query", "host": host(), "message_id": id});
+        mac.request(r, query)["result"]["item"]["status"] == "consumed"
+    });
+}
+
 /// Another agent's message is no task: its turn takes a force send as any
 /// working turn does, without a takeover, after a restart of the runtime too.
 #[test]
@@ -4920,23 +4946,8 @@ fn a_force_send_joins_the_turn_of_another_agents_message() {
     let mut rig = force_send_rig(Some("tool"));
     let mut r = Router::new(&rig.astation);
     let (mut mac, sid) = ready_session(&rig, &mut r);
-    let mut target = host();
-    target["session_id"] = json!(sid);
-    target["process_gen"] = json!(mac.a.target(&sid).unwrap().process_gen);
-    let now = r9log::host_now().wall_ms;
-    let id = uuid();
-    let message = json!({"message_id": id, "workflow_id": uuid(), "sender": format!("member:{MAC}"),
-        "created_at": now, "expires_at": now + 60_000, "target": target,
-        "text": "The API moved", "context": []});
-    let sent = mac.request(
-        &mut r,
-        json!({"op": "message_publish", "host": host(), "message": message}),
-    );
-    assert_eq!(sent["result"]["item"]["status"], "delivered", "{sent}");
-    within("the message taken", || {
-        let query = json!({"op": "message_query", "host": host(), "message_id": id});
-        mac.request(&mut r, query)["result"]["item"]["status"] == "consumed"
-    });
+    let id = publish(&mut mac, &mut r, &sid, "The API moved");
+    taken(&mut mac, &mut r, &id);
     // Once the agent took it, nobody controls the session: no takeover.
     mac.wait(&mut r, |v| {
         v["op"] == "lease_changed" && v["reason"] == "released"
@@ -4959,6 +4970,60 @@ fn a_force_send_joins_the_turn_of_another_agents_message() {
         let events = fake_events(&rig.fake);
         events.contains("queued Also run the linter") && events.contains("queued And the tests")
     });
+}
+
+/// A command joins the turn of another agent's message too, and closing its
+/// menu doesn't stop that turn. Another agent's message never runs a command:
+/// it waits for the menu and the turn, and arrives as text.
+#[test]
+fn a_command_joins_the_turn_of_another_agents_message() {
+    let rig = force_send_rig(Some("tool"));
+    private(&rig.fake.join("box"), "");
+    let mut r = Router::new(&rig.astation);
+    let (mut mac, sid) = ready_session(&rig, &mut r);
+    let id = publish(&mut mac, &mut r, &sid, "The API moved");
+    taken(&mut mac, &mut r, &id);
+    mac.wait(&mut r, |v| {
+        v["op"] == "lease_changed" && v["reason"] == "released"
+    });
+    let f = uuid();
+    send_prompt(&mut mac, &mut r, &sid, &f, "/config", None);
+    let sent = receipt_in(&mut mac, &mut r, &f, "completed");
+    assert_eq!(sent["detail"], "sent as a command", "{sent}");
+    let open = mac.wait(&mut r, |v| v["op"] == "status" && v["menu"] == true);
+    assert_eq!(open["state"], "working", "{open}");
+    let second = publish(&mut mac, &mut r, &sid, "/config");
+
+    let binding = mac.read(&sid);
+    let ask = mac.send(
+        &mut r,
+        json!({"op": "acquire", "binding": binding, "takeover": false}),
+    );
+    let lease = mac.wait(&mut r, |v| v["re"] == ask);
+    let mut binding = mac.read(&sid);
+    binding["lease_epoch"] = lease["binding"]["lease_epoch"].clone();
+    let f = uuid();
+    mac.send(
+        &mut r,
+        json!({"op": "submit", "binding": binding, "request_id": f,
+               "kind": "interrupt", "payload": {}}),
+    );
+    let closed = receipt_in(&mut mac, &mut r, &f, "completed");
+    assert_eq!(closed["detail"], "the menu is closed", "{closed}");
+    mac.send(&mut r, json!({"op": "release", "binding": binding}));
+    std::thread::sleep(Duration::from_millis(500));
+    let said = fake_events(&rig.fake);
+    assert!(!said.contains("interrupted"), "the turn goes on: {said}");
+
+    std::fs::write(rig.fake.join("complete"), "").unwrap();
+    taken(&mut mac, &mut r, &second);
+    std::thread::sleep(Duration::from_secs(1));
+    let said = fake_events(&rig.fake);
+    assert_eq!(
+        said.matches("menu 2").count(),
+        1,
+        "no menu of the message's: {said}"
+    );
 }
 
 /// The fake Codex of `tests/fixtures/chat/fake-codex.py` behind the
