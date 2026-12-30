@@ -139,7 +139,7 @@ problem when it first appears (`atem runtime: runtime.toml: …`).
 | `provider` | `claude` or `codex` |
 | `args` | Extra CLI arguments (≤ 256, ≤ 64 KiB, no NUL); a Claude profile's may not pass `--settings` (the entry is skipped), nor `CLAUDE_CLI_ARGS` in its environment (a launch is refused `settings_args`) |
 | `env_names` | Variable names the agent may receive (≤ 128) |
-| `env_file` | Optional absolute path to a private JSON object of names to string values, or a dotenv file when its name ends in `.env` |
+| `env_file` | Optional absolute path to a private JSON object of names to string values, or a dotenv file when its name ends in `.env`. A value `credential:REF` is filled in from Atem Credentials at each launch ([agent-auth.md](agent-auth.md) §1) |
 | `auth` | Optional sign-in modes a launch may choose, 1–4 of `env`, `oauth`, `none` and `credentials`, the first the default; absent: `none` only ([agent-auth.md](agent-auth.md) §1) |
 | `model` | Optional default model, passed as `--model` (Claude) or `-m` (Codex) after `args`; in `models` when both are set |
 | `models` | Optional models a launch may pick and a session may switch to (1–32); absent with `model` set: `[model]`. With `model` or `models`, `args` may not choose a model |
@@ -223,7 +223,9 @@ is blank, a comment (first non-space character `#`) or `NAME=value`, the value
 taken literally but for one pair of matching surrounding quotes, with no
 escapes, expansion, `export` or repeated name; an error names the line, never
 its text. Name what the CLI needs: a provider's API key and base URL,
-`CODEX_HOME`, and so on. Values never appear in results, journals or logs.
+`CODEX_HOME`, and so on. A value `credential:REF` names a credential of the
+account, so the file holds no key ([agent-auth.md](agent-auth.md) §1). Values
+never appear in results, journals or logs.
 
 The launch's sign-in mode then shapes it ([agent-auth.md](agent-auth.md) §2):
 `none` (a profile without `auth`) leaves it as built; `env` refuses a Claude

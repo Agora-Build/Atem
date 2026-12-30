@@ -306,7 +306,7 @@ You edit four files, all in `~/.config/atem/`. You can start without them.
 | File | What it sets | Sample |
 |---|---|---|
 | `config.toml` | Astation's addresses, this host's name, extra host names for test servers, the key that opens a session's menu | [config](configs/config.example.toml) |
-| `runtime.toml` | The folders agents may start in, repositories Atem may clone, how agents are launched | [runtime](configs/runtime.example.toml) |
+| `runtime.toml` | The folders agents may start in, repositories Atem may clone, how agents are launched. A key an agent needs can be `credential:NAME` in its `env_file` | [runtime](configs/runtime.example.toml) |
 | `convo.toml` | The ConvoAI agent. A key in it can be `credential:NAME` | [convo](configs/convo.example.toml) |
 | `webhooks.toml` | The port, signature secret and tunnel of `serv webhooks` | [webhooks](configs/webhooks.example.toml) |
 

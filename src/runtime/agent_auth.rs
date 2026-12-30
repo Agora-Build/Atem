@@ -10,12 +10,13 @@ use crate::session::Provider;
 use anyhow::{Result, anyhow};
 use atem_client::session::agent_options::{AuthCheck, Refusal, is_model_name};
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
 
 /// Claude Code's provider key names: removed from an `oauth` launch's
 /// environment, and looked for in its settings files' `env`.
@@ -270,9 +271,28 @@ impl Profile {
         mode: AuthMode,
         var: impl Fn(&str) -> Option<String>,
     ) -> Result<ModeEnv> {
+        self.mode_env(mode, self.env_with(var)?)
+    }
+
+    /// `env` with the credentials it names filled in (`values`), and the
+    /// check `mode` leaves of it.
+    pub fn filled_env(
+        &self,
+        mode: AuthMode,
+        mut env: LaunchEnv,
+        mut values: BTreeMap<String, Zeroizing<String>>,
+    ) -> Result<ModeEnv> {
+        for (name, value) in &mut env.0 {
+            if let Some(mut filled) = values.remove(name) {
+                *value = std::mem::take(&mut *filled);
+            }
+        }
+        self.mode_env(mode, self.checked_env(env)?)
+    }
+
+    fn mode_env(&self, mode: AuthMode, mut env: LaunchEnv) -> Result<ModeEnv> {
         let provider =
             Provider::from_alias(&self.provider).ok_or_else(|| anyhow!("unknown provider"))?;
-        let mut env = self.env_with(var)?;
         // Claude Code's `--settings` in the arguments the worker puts first
         // (a profile's own don't load): refused in every mode (§1).
         let settings = provider == Provider::Claude && passes_settings(&effective_args(self, &env));

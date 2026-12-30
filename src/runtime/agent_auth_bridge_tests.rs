@@ -712,6 +712,8 @@ struct AaCreds {
     asked: std::sync::Mutex<Vec<crate::runtime::session_group::Place>>,
     /// Whose key each resolution was for.
     providers: std::sync::Mutex<Vec<crate::session::Provider>>,
+    /// The credentials each launch's environment named.
+    named: std::sync::Mutex<Vec<std::collections::BTreeMap<String, String>>>,
 }
 
 impl crate::runtime::cred_launch::CredResolver for AaCreds {
@@ -728,6 +730,159 @@ impl crate::runtime::cred_launch::CredResolver for AaCreds {
         self.providers.lock().unwrap().push(provider);
         self.answer.lock().unwrap().clone()
     }
+
+    /// The same answer's value for each.
+    fn values(
+        &self,
+        place: &crate::runtime::session_group::Place,
+        named: &std::collections::BTreeMap<String, String>,
+    ) -> Result<
+        std::collections::BTreeMap<String, zeroize::Zeroizing<String>>,
+        crate::runtime::cred_launch::CredRefused,
+    > {
+        self.asked.lock().unwrap().push(place.clone());
+        self.named.lock().unwrap().push(named.clone());
+        let value = self.answer.lock().unwrap().clone()?.value;
+        Ok(named.keys().map(|v| (v.clone(), value.clone())).collect())
+    }
+}
+
+/// A credential the profile's `env_file` names (designs/agent-auth.md §1)
+/// is looked up from the launch's place before anything reads the
+/// environment, in every mode that keeps its variable; one that doesn't
+/// resolve refuses the launch with its code and words.
+#[test]
+fn aa_a_launchs_environment_gets_the_credentials_it_names() {
+    use crate::runtime::cred_launch::CredRefused;
+    use crate::runtime::worker_protocol::{CredentialKind, WireCredential};
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let mut profiles = String::new();
+        for (id, provider, auth, name) in [
+            ("oss", "codex", "none", "OSS_API_KEY"),
+            ("key", "claude", "env", "ANTHROPIC_API_KEY"),
+            ("args", "claude", "none", "CLAUDE_CLI_ARGS"),
+            ("stripped", "codex", "credentials", "OPENAI_API_KEY"),
+        ] {
+            let file = rig.root.join(format!("{id}.env"));
+            aa_private(&file, &format!("{name}=\"credential:OSS key\"\nPLAIN=x\n"));
+            profiles += &format!(
+                "[[profiles]]\nid = \"{id}\"\nrevision = 1\nlabel = \"{id}\"\nprovider = \
+                 \"{provider}\"\nauth = [\"{auth}\"]\nenv_names = [\"{name}\", \"PLAIN\"]\n\
+                 env_file = {file:?}\n"
+            );
+        }
+        aa_configure_with(&mut rig, &profiles);
+        let answer = |value: &str| {
+            Ok(WireCredential {
+                kind: CredentialKind::ApiKey,
+                upstream: "https://api.openai.com/v1".into(),
+                value: value.to_string().into(),
+            })
+        };
+        let creds = Arc::new(AaCreds {
+            answer: std::sync::Mutex::new(answer("sk-dummy-1")),
+            asked: Default::default(),
+            providers: Default::default(),
+            named: Default::default(),
+        });
+        rig.bridge.work.creds = creds.clone();
+        let phone = aa_phone(&mut rig);
+        let prepare = |rig: &mut LocalRig, profile: &str, guard: bool| {
+            let id = aa_launch(rig, &phone, profile, None, None);
+            let mut launch = aa_take(rig, &id);
+            if !guard {
+                launch.guard = Arc::new(|| false);
+            }
+            let ready = launch
+                .prepare(
+                    crate::runtime::adopt::SpawnWorkspace::of(&launch.workspace),
+                    crate::runtime::agent_auth::STATUS_TIMEOUT,
+                )
+                .unwrap();
+            (id, launch, ready)
+        };
+        let var = |ready: &Ready, name: &str| {
+            let found = ready.env.0.iter().find(|(n, _)| n == name);
+            found.map(|(_, value)| value.clone())
+        };
+        for (profile, name, check) in [
+            ("oss", "OSS_API_KEY", AuthCheck::NotChecked),
+            ("key", "ANTHROPIC_API_KEY", AuthCheck::Key),
+        ] {
+            let (_, launch, ready) = prepare(&mut rig, profile, true);
+            assert_eq!(ready.decision, Decision::Spawn(check), "{profile}");
+            assert_eq!(var(&ready, name).as_deref(), Some("sk-dummy-1"));
+            assert_eq!(var(&ready, "PLAIN").as_deref(), Some("x"));
+            assert!(ready.credential.is_none() && !ready.unread);
+            let named = [(name.to_string(), "OSS key".to_string())];
+            assert_eq!(creds.named.lock().unwrap().pop().unwrap(), named.into());
+            let place = launch.place.unwrap();
+            assert_eq!(creds.asked.lock().unwrap().last(), Some(&place));
+        }
+        // The arguments are judged as the agent would get them.
+        *creds.answer.lock().unwrap() = answer("--settings x");
+        let (_, _, ready) = prepare(&mut rig, "args", true);
+        assert_eq!(ready.decision, Decision::Refuse(Refusal::SettingsArgs));
+        // A name its mode takes out isn't looked up.
+        creds.named.lock().unwrap().clear();
+        let (_, _, ready) = prepare(&mut rig, "stripped", true);
+        assert_eq!(ready.decision, Decision::Spawn(AuthCheck::Key));
+        assert!(creds.named.lock().unwrap().is_empty());
+
+        // A guard that already refuses: nothing read, nothing to go with.
+        // At the spawn it is fenced or fails as any launch, and waits to be
+        // prepared again when it may go by then.
+        let reads = creds.asked.lock().unwrap().len();
+        let paths = crate::runtime::adopt::WorkerPaths {
+            exe: rig.root.join("no-atem-here"),
+            state: rig.root.join("runtime"),
+            socket_dir: rig.root.join("ws"),
+        };
+        use crate::runtime::adopt::{NotSpawned, PreSpawn};
+        for (passes, check, says) in [
+            (false, None, None),
+            (true, None, Some(NotSpawned::Wait)),
+            (false, Some(PreSpawn::Go), Some(NotSpawned::Wait)),
+            (true, Some(PreSpawn::Fence), None),
+            (
+                true,
+                Some(PreSpawn::Fail("why")),
+                Some(NotSpawned::Fail("why")),
+            ),
+        ] {
+            let (_, mut launch, ready) = prepare(&mut rig, "oss", false);
+            assert!(ready.unread);
+            launch.guard = Arc::new(move || passes);
+            launch.check = check.map(|says| Arc::new(move || says) as _);
+            let launcher = crate::runtime::broker::Launcher::Process(paths.clone());
+            let refused = crate::runtime::server::spawn_ready(launcher, &launch, ready).await;
+            let refused = refused.err().expect("not spawned");
+            assert_eq!(refused.downcast_ref::<NotSpawned>(), says.as_ref());
+        }
+        assert_eq!(creds.asked.lock().unwrap().len(), reads, "nothing read");
+
+        *creds.answer.lock().unwrap() = Err(CredRefused::new(Refusal::CredLocked, "why"));
+        let (id, _, ready) = prepare(&mut rig, "oss", true);
+        assert_eq!(ready.decision, Decision::Refuse(Refusal::CredLocked));
+        let detail = ready.refused.unwrap().detail();
+        rig.bridge.launch_prepared(
+            &id,
+            Prepared::Refused(Refusal::CredLocked, Some(detail.clone())),
+        );
+        let report = aa_report(&mut rig, &phone, &id);
+        assert_eq!(
+            (report.auth.mode, report.auth.check, report.refusal),
+            (
+                AuthMode::None,
+                AuthCheck::Refused,
+                Some(Refusal::CredLocked)
+            )
+        );
+        let store = rig.bridge.work.store.as_ref().unwrap();
+        let failed = store.launch(&id).unwrap().unwrap().status;
+        assert_eq!(failed.detail, Some(detail));
+    });
 }
 
 /// The `credentials` mode as the bridge serves it (designs/agent-auth.md
@@ -772,6 +927,7 @@ fn aa_a_credentials_launch_resolves_its_key_before_the_spawn() {
             })),
             asked: Default::default(),
             providers: Default::default(),
+            named: Default::default(),
         });
         rig.bridge.work.creds = creds.clone();
         let phone = aa_phone(&mut rig);
@@ -1054,6 +1210,7 @@ fn aa_a_codex_credentials_launch_resolves_its_openai_key() {
             })),
             asked: Default::default(),
             providers: Default::default(),
+            named: Default::default(),
         });
         rig.bridge.work.creds = creds.clone();
         let phone = aa_phone(&mut rig);

@@ -26,6 +26,7 @@
 //! it on disk. For `get` the Station is reached first: `GET device` is
 //! taken before the agent is asked, so a read that can't fetch asks for no
 //! unlock.
+use std::collections::BTreeMap;
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -37,6 +38,7 @@ use atem_client::credentials::verify::Device;
 use atem_client::credentials::{CredRequest, NamesList, Reference, Scope};
 use atem_client::membership::Membership;
 use base64::{Engine, engine::general_purpose::STANDARD};
+use zeroize::Zeroizing;
 
 use super::Exit;
 use super::names::{self, HostDefault, Level, Target};
@@ -301,6 +303,64 @@ fn read_now<T>(
     let agent = ready(running_agent(), place.session.as_deref())?;
     let station = station(src, local)?;
     step(&local.reader(station.as_ref(), agent.as_ref(), place))
+}
+
+/// The values of the credentials `named` by variable in a launch's
+/// environment, read from its `place` with the keys as they are now: named
+/// values, and an Agora connection's App ID. A failure names the variable
+/// it was for, the first when nothing could be read. Blocking.
+#[cfg_attr(test, allow(dead_code))]
+pub fn values_at(
+    src: &crate::profile::Sources,
+    local: &Local,
+    place: &Place,
+    named: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, Zeroizing<String>>, Failure> {
+    let read = read_now(src, local, place, |reader| {
+        let order = place.order(&local.device.device_id)?;
+        Ok(values(reader, &order, &held_defaults(local)?, named))
+    });
+    read.unwrap_or_else(|failure| {
+        let first = named.iter().next();
+        Err(match first {
+            Some(named) => failure_for(named, failure),
+            None => failure,
+        })
+    })
+}
+
+/// `failure`, naming the variable and the credential it was for.
+fn failure_for((var, word): (&String, &String), failure: Failure) -> Failure {
+    Failure {
+        detail: format!("{var}=credential:{word}: {}", failure.detail),
+        ..failure
+    }
+}
+
+/// [`values_at`] by `reader`.
+pub(super) fn values(
+    reader: &Reader<'_>,
+    order: &[Scope],
+    defaults: &[HostDefault],
+    named: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, Zeroizing<String>>, Failure> {
+    let value = |word: &str| {
+        let found = reader.find(order, word, defaults, &Take::Content);
+        let found = found.map_err(|failure| Failure {
+            detail: message(&failure),
+            ..failure
+        })?;
+        match (&found.content, found.app_id()) {
+            (OpenedContent::Value(value), _) => Ok(value.clone()),
+            (_, Some(app_id)) => Ok(app_id.to_string().into()),
+            _ => Err(Failure::not_listed("a connection has no value to give")),
+        }
+    };
+    let filled = |named: (&String, &String)| match value(named.1) {
+        Ok(value) => Ok((named.0.clone(), value)),
+        Err(failure) => Err(failure_for(named, failure)),
+    };
+    named.iter().map(filled).collect()
 }
 
 /// An App ID's form.
