@@ -1685,11 +1685,110 @@ fn send_cancel_query_and_interrupt_through_the_binding() {
     assert!(conn.is_closed());
 }
 
+/// A `deliver: "queue"` sent with `acquire` while host work holds the lease
+/// is taken without it (session-v1 §F): the app gets the `accepted` receipt,
+/// the lease outcome says it holds none, and the connection carries on. A
+/// prompt without `deliver` is `lease_held`, as before.
+#[test]
+fn a_message_that_waits_is_taken_without_the_lease() {
+    use atem_client_ffi::types::{ClientEvent, Deliver};
+    use serde_json::Value;
+    const SES: &str = "ses-aaaaaaaaaaaa";
+    const RID: &str = "bbbbbbbb-0000-4000-8000-0000000000c1";
+    let log = log_l();
+    let mut core = host_core();
+    core.host_work = true;
+    let mut host = HostConn::new(&mut core);
+    let conn = phone();
+    let init = conn.start(log.clone(), 1_000).unwrap();
+    let accept = host.on_frame(&mut core, &init).frames.remove(0);
+    let finish = conn
+        .on_accept(accept, log.clone(), Prompting::new(), 1_000)
+        .unwrap();
+    let first = host.on_frame(&mut core, &finish).frames.remove(0);
+    conn.on_welcome(first, log, 1_000).unwrap();
+    let list = conn.list(1_000).unwrap();
+    for frame in host.on_frame(&mut core, &list.frame).frames {
+        conn.on_frame(frame, 1_000).unwrap();
+    }
+
+    let mut send = |rid: &str, deliver| {
+        let out = conn
+            .submit_prompt(SES.into(), rid.into(), "x".into(), vec![], deliver, 1_000)
+            .unwrap();
+        let mut events = Vec::new();
+        for frame in host.on_frame(&mut core, &out.frame).frames {
+            events.extend(conn.on_frame(frame, 1_000).unwrap());
+        }
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, ClientEvent::Lease { outcome, .. }
+                if outcome == "no_lease")),
+            "{events:?}"
+        );
+        assert!(!conn.lease(SES.into(), 1_000).unwrap().controls);
+        events
+    };
+    for rid in [RID, "bbbbbbbb-0000-4000-8000-0000000000c2"] {
+        let events = send(rid, Some(Deliver::Queue));
+        let receipt = events.iter().find_map(|e| match e {
+            ClientEvent::Session { op, json, .. } if op == "receipt" => {
+                serde_json::from_str::<Value>(json).ok()
+            }
+            _ => None,
+        });
+        let receipt = receipt.expect("the receipt reaches the app");
+        assert_eq!(receipt["data"]["state"], "accepted");
+        assert_eq!(receipt["data"]["request_id"], rid);
+        assert!(receipt["data"].get("lease").is_none());
+    }
+    let events = send("bbbbbbbb-0000-4000-8000-0000000000c3", None);
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, ClientEvent::Error { code, .. }
+        if code == "lease_held"))
+    );
+}
+
+/// The FFI's `receipt_query` for a session that isn't in the list takes the
+/// `process_gen` the message was sent to; without it the session is unknown.
+#[test]
+fn receipt_query_takes_the_process_gen_of_a_session_out_of_the_list() {
+    let log = log_l();
+    let mut core = host_core();
+    let mut host = HostConn::new(&mut core);
+    let conn = phone();
+    let init = conn.start(log.clone(), 1_000).unwrap();
+    let accept = host.on_frame(&mut core, &init).frames.remove(0);
+    let finish = conn
+        .on_accept(accept, log.clone(), Prompting::new(), 1_000)
+        .unwrap();
+    let first = host.on_frame(&mut core, &finish).frames.remove(0);
+    conn.on_welcome(first, log, 1_000).unwrap();
+    let ask = |process_gen: Option<String>| {
+        conn.receipt_query(
+            "ses-aaaaaaaaaaaa".into(),
+            vec!["bbbbbbbb-0000-4000-8000-0000000000d1".into()],
+            1_000,
+            process_gen,
+        )
+    };
+    assert!(ask(None).is_err());
+    let query = ask(Some("22222222-2222-4222-8222-222222222222".into())).unwrap();
+    let frame = host.on_frame(&mut core, &query.frame).frames.remove(0);
+    let events = conn.on_frame(frame, 1_000).unwrap();
+    assert!(events.iter().any(|e| matches!(e,
+        atem_client_ffi::types::ClientEvent::Session { op, .. } if op == "receipts")));
+}
+
 /// What the host says of the chat messages that wait (`chat.queue`,
 /// session-v1 §J) reaches the app as it came, each one event and in the
 /// conversation's order (no resync): `waiting` in `opened` and in `status`,
-/// `waiting`, `waiting_gone` and `cancel_result`. The app's `cancel`, built
-/// with the session's read binding, passes the host's check.
+/// `waiting`, `waiting_gone`, `cancel_result` and `send_anyway_result`. The
+/// app's `cancel` and `send_anyway`, built with the session's read binding,
+/// pass the host's check.
 #[test]
 fn the_app_hears_of_the_messages_that_wait() {
     use atem_client::session::items::ACTIVITY_FEATURE;
@@ -1711,6 +1810,8 @@ fn the_app_hears_of_the_messages_that_wait() {
             json!({"state": "working", "since": 1_760_500_000_000_u64,
                    "waiting": {"n": n, "reason": reason}})
         };
+        let mut typing = status(2, "typing");
+        typing["waiting"]["anyway"] = json!(true);
         let file = json!({"file_id": "66666666-6666-4666-8666-000000000001",
             "name": "report.pdf", "size": 3, "media_type": "application/pdf"});
         vec![
@@ -1731,7 +1832,7 @@ fn the_app_hears_of_the_messages_that_wait() {
                 "waiting",
                 json!({"requestId": TWO, "text": "then lint", "at": 1_760_500_000_200_u64}),
             ),
-            chat(3, "status", status(2, "typing")),
+            chat(3, "status", typing),
             chat(
                 4,
                 "waiting_gone",
@@ -1742,6 +1843,17 @@ fn the_app_hears_of_the_messages_that_wait() {
                 "cancel_result",
                 json!({"requestId": TWO, "outcome": "cancelled"}),
             ),
+            chat(
+                6,
+                "waiting_gone",
+                json!({"requestId": ONE, "outcome": "given"}),
+            ),
+            chat(
+                7,
+                "send_anyway_result",
+                json!({"outcome": "done", "draft": "back"}),
+            ),
+            chat(8, "send_anyway_result", json!({"outcome": "not_possible"})),
         ]
     }
 
@@ -1780,10 +1892,14 @@ fn the_app_hears_of_the_messages_that_wait() {
     }
 
     let binding = conn.binding_json(SES.into(), false, 1_000).unwrap();
+    let binding: Value = serde_json::from_str(&binding).unwrap();
     let cancel = json!({"type": "agentChat", "data": {"v": 1, "op": "cancel",
-        "conversationId": "c1", "agentId": SES, "requestId": ONE,
-        "binding": serde_json::from_str::<Value>(&binding).unwrap()}});
-    let frame = conn.send_json(cancel.to_string(), 1_000).unwrap();
-    // (The stand-in answers a chat request it takes with nothing.)
-    assert!(host.on_frame(&mut core, &frame).frames.is_empty());
+        "conversationId": "c1", "agentId": SES, "requestId": ONE, "binding": binding}});
+    let send_anyway = json!({"type": "agentChat", "data": {"v": 1, "op": "send_anyway",
+        "conversationId": "c1", "agentId": SES, "binding": binding}});
+    for request in [cancel, send_anyway] {
+        let frame = conn.send_json(request.to_string(), 1_000).unwrap();
+        // (The stand-in answers a chat request it takes with nothing.)
+        assert!(host.on_frame(&mut core, &frame).frames.is_empty());
+    }
 }

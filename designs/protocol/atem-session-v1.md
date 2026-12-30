@@ -472,7 +472,8 @@ Kinds and payloads (v1):
   carry `deliver: "queue"`, an admission parameter like §F's: to a
   ready agent it is the prompt above; to a working one it is written at
   once and `completed` with `detail` `delivered while busy` and no
-  `result`; one the agent can't take yet is kept, its receipt `accepted`.
+  `result`; one the agent can't take yet is kept, its receipt `accepted`,
+  and given when the agent can take it.
 - **Scheduling**: `prompt`s are serialized per session (one paste at a time;
   later ones stay `accepted` until the previous one leaves `executing`; a
   command isn't, [../agent-chat-api.md](../agent-chat-api.md) §3.7);
@@ -526,13 +527,19 @@ Kinds and payloads (v1):
   ended with a clean close, the host trust generation is unchanged (else
   `rejected`, `detail:"host trust changed"`) and its submitter principal's
   control is confirmed in the new run at the recorded `control_gen`; after any
-  other end it is `rejected` "authorization history unknown" (appendix §H). A
+  other end it is `rejected` "authorization history unknown" (appendix §H; an
+  own device's message that waits goes on after either). A
   request on the refusal list is `rejected` first (§I). `executing` work may
   have started a side effect: it is never dispatched again; it is reconciled
   with the worker/provider, and if that can't establish the outcome it becomes
   `outcome_unknown`.
 - Controller disconnect and lease expiry don't cancel accepted work.
 - **Retention**: receipts live for the session's life and 7 days after it closes.
+  All that time `receipt_query` answers a sender about its own requests, also
+  when the session is no longer in the list (§4): the binding then names the
+  `process_gen` they were sent to, which a client keeps with its copy of a
+  message. For a session out of the list, others' requests are absent from the
+  answer, and one the asker sent nothing to is `unknown_session`.
   An accepting session's receipts are never evicted; at its limit new
   submissions get `receipt_limit`. Closed sessions answer `session_closed`.
 - chat-v1: its `submit.requestId` is this
@@ -583,10 +590,11 @@ Every host takes them.
   same `request_id` may be sent again. This check comes after the lease's, so
   files stay for a Send that was `lease_held`.
 - **On the host** ([../agent-chat-host.md](../agent-chat-host.md) "Files"): a
-  file is kept for 7 days from the acceptance of the prompt that last named it,
-  one no prompt named for 24 h from its first `file_open`. From that acceptance
-  on `file_drop` refuses it (`invalid_request`). A file that went between a
-  prompt's acceptance and its dispatch rejects that prompt.
+  file is kept for 7 days from when the prompt that last named it was given to
+  the agent, and as long as that prompt waits (§J); one no prompt named for 24 h
+  from its first `file_open`. From the prompt's acceptance on `file_drop`
+  refuses it (`invalid_request`). A file that went between a prompt's acceptance
+  and its dispatch rejects that prompt.
 - **In the chat**, the user message carries `files: [{file_id, name, size,
   media_type, removed?}]`, live and in history, for every viewer; `removed: true`
   once the file is no longer on the host. Its text is the sender's own; a
@@ -902,7 +910,7 @@ with r9's.
 | `approval.lease_free` | approval answers need `control`, never the lease (§G) |
 | `session.model` | a `model` submission (§6; [../agent-auth.md](../agent-auth.md) §5). Every host lists it; a session without `models` in its descriptor rejects every `model` submission (`model is not offered by this session`) |
 | `session.last_message` | each descriptor's `last_message` (the session's newest message with text or files), per viewer (§4). Every host lists it; a client that doesn't know it reads the descriptor without it |
-| `chat.queue` | a `prompt` submit's `deliver: "queue"` (§J): given to the agent at once when it can be, also while it works, else kept until it can; chat-v1's `waiting`, `waiting_gone`, `cancel` and `cancel_result`. Every host lists it; a client sends `deliver: "X"` only when the welcome lists `chat.X` |
+| `chat.queue` | a `prompt` submit's `deliver: "queue"` (§J): given to the agent at once when it can be, also while it works, else kept until it can; chat-v1's `waiting`, `waiting_gone`, `cancel`, `cancel_result`, `send_anyway` and `send_anyway_result`. Every host lists it; a client sends `deliver: "X"` only when the welcome lists `chat.X` |
 | `chat.task_turns` | the chat-v1 user message of a task's prompt carries `task: {task_id, prompt}` (§B, "Task turns"). Every host lists it; a client that doesn't know it reads the message without it |
 
 - Refused with `unsupported_version` and no effect, never read as another
@@ -1130,6 +1138,7 @@ Control (§5 `acquire`). A chat Send needs no separate step:
 | nobody | acquires and submits in one host operation |
 | this attachment | submits under its current lease |
 | another attachment | refused `lease_held` naming the holder; only an explicit, confirmed takeover takes it |
+| host work (R9.14) | with `deliver: "queue"` (§J) taken without the lease; any other as for another attachment |
 
 **Wire.** A §6 `submit` of kind `prompt`, or a chat-v1 `submit` with
 `text`, may carry `acquire: true`, and with it `takeover: true` plus
@@ -1210,6 +1219,9 @@ commit; `SessionHost::submit`):
    - held live by this attachment: **own**, no lease change;
    - held by this `controller_session` on another attachment: `stale_lease`
      (as §5 `acquire`);
+   - held by host work (R9.14 item 1) and the prompt carries `deliver:
+     "queue"` (§J): taken **without the lease**, no lease change (`takeover`
+     changes nothing: nobody takes over a task to send a message);
    - held by another, no `takeover`: `lease_held`;
    - held by another, `takeover` with an `expected_controller` other than
      the current (`controller_session`, `lease_epoch`): `lease_held` (a
@@ -1222,8 +1234,10 @@ commit; `SessionHost::submit`):
    `clean_prompt`; a device's `/` command: [../agent-chat-api.md](../agent-chat-api.md)
    §3.7), now at admission → `invalid_request` with the check's text.
    Dynamic ones (status ready, no unsent terminal input, the same
-   generation) stay at dispatch (`rejected` with the adapter's text).
-8. `receipt_limit`; the attachment's in-flight bound → `busy`.
+   generation) stay at dispatch (`rejected` with the adapter's text; a
+   `deliver: "queue"` waits instead, §J).
+8. `receipt_limit`; the attachment's in-flight bound, and §J's 20 messages →
+   `busy`.
 9. A planned grant or takeover reserves its epochs durably (§5 epoch
    blocks). Failure → `busy`.
 10. `accepted` is written durably (fsync), with the submitter principal
@@ -1246,7 +1260,9 @@ grant, a takeover and own. For own the epoch is unchanged and `ms_left` is
 what remains: a Send never extends a lease (§5 rule 4). The client applies
 it as the reply to an `acquire` sent when the Send was sent (§5 rules 2–5:
 deadline = send time + `ms_left`). No other receipt carries `lease`: not
-`executing`/final ones, duplicates or `receipts`. A client whose admitting
+`executing`/final ones, duplicates or `receipts`, nor the `accepted` of a
+message taken while host work holds the lease (step 6): its sender holds none
+and needs none. A client whose admitting
 reply was lost doesn't control. If the registry shows it as controller, an
 explicit `acquire` (the repeat-acquire rule) returns the current lease
 unchanged.
@@ -1284,7 +1300,8 @@ a takeover don't cancel accepted work (§6).
 
 **What else holds.** Local terminal input revokes any remote lease before it is
 written (`local_input`, §5). A Send queued behind a running turn is then refused
-at dispatch by the adapter's unsent-input check. A Send's prompt is a §6 receipt
+at dispatch by the adapter's unsent-input check; one with `deliver: "queue"`
+waits (§J). A Send's prompt is a §6 receipt
 with every check and transition of it. Process replacement ends the lease
 (`process_ended`) and rejects accepted prompts (`session closed`); a trust
 change rejects them (`host trust changed`). A principal that loses `control` is
@@ -1497,6 +1514,16 @@ principal keeps `control`.
   from the adopted worker's chat. If a resolution can't be persisted, the
   host starts with remote sessions disabled (`welcome.host_error`) and
   dispatches nothing.
+
+  **An own device's message that waits** (§J; its principal is a
+  `member:<device_id>`) waits on, in its order, after a clean close and after a
+  crash: steps 2 and 3 don't wait for the device. The signed device list, which
+  the host keeps with every change of it, says whether the device still holds
+  `control`; one that lost it is `control revoked`. A changed host trust rejects
+  it as in step 3. An integration's or a browser grant's message that waits is
+  resolved by steps 2 and 3 like any other work, so an absent sender holds up
+  the messages behind its own for 60 s at most.
+
   Requests already `rejected` in the journal keep their detail; the
   in-memory rejections of a failed revocation write (above) were never
   persisted, so the same requests come back `rejected` with step 2's
@@ -1508,9 +1535,9 @@ principal keeps `control`.
   them. Without one, a revocation may have been observed and lost (the fence
   write fails, the host restarts, control is restored before the principal next
   authenticates, and a current `control` flag can't show the missed revocation),
-  so no recovered queued work runs. The cost: after a crash, queued prompts that
-  never started must be sent again by the client, with a new `request_id` (the
-  old one is final, §I.5).
+  so no recovered queued work runs but the messages above. The cost: after a
+  crash, other queued prompts that never started must be sent again by the
+  client, with a new `request_id` (the old one is final, §I.5).
 
   Why the 60 s confirmation stays (after a clean close only): rule 2
   covers revocations the host saw; confirmation covers those that happen
@@ -1661,15 +1688,22 @@ string naming how the prompt meets a busy agent:
   as for any prompt. The lease counts when the message is sent. When it is
   given, the host checks the sender's right again, and that the agent process is
   the same.
+- **While host work holds the lease** (as while a task runs, R9.14), the message is taken
+  without it: its `accepted` receipt carries no `lease`, and there is nothing to
+  take over. Held by another device it is `lease_held`, as any Send (§F).
 - **Order.** While a message is kept, later ones line up behind it, whoever sent
   them. Tasks and other agents' messages wait until none is kept.
-- **Refused as a prompt is** (§6, §F), never kept: a sender without the right
-  (`forbidden`), the lease (`lease_held`, `stale_lease`), a text over 32 KiB and
-  one that starts with `/` or `!` (`invalid_request` with `acquire`, else
-  `rejected`), a session that isn't running or has no chat, and Codex before
-  its first prompt at the terminal. And with 20 messages kept for the session,
+- **Never kept**, refused as a prompt is (§6, §F): a sender without the right
+  (`forbidden`), the lease (`lease_held`, `stale_lease`), a text over 32 KiB or
+  one that starts with `!` (`invalid_request` with `acquire`, else `rejected`),
+  a session that isn't running (`session_closed`) or has no chat (`busy`), and
+  Codex before its first prompt at the terminal (`rejected`: the message would
+  wait for somebody at the machine). And with 20 messages kept for the session,
   one more: `busy`, detail `20 messages wait already`, nothing recorded, no
   lease moved.
+- **A text that starts with `/`** is a command of the agent: it is typed at once
+  or refused, never kept, and `deliver` changes nothing
+  ([../agent-chat-api.md](../agent-chat-api.md) §3.7).
 - A prompt without `deliver` is never kept, and none passes the messages that
   wait: `busy`, detail `other messages wait`.
 - chat-v1's text `submit` takes no `deliver` (Astation sends chat through
@@ -1684,26 +1718,27 @@ string naming how the prompt meets a busy agent:
 |---|---|
 | given to a ready agent with no prompt pending: exactly §6's prompt, accepted when the agent records it | follows the turn: `completed` with `done`/`interrupted` and its `result` (§D) |
 | given while the agent works, or a prompt is pending: its text written as one paste plus Enter, through the same fenced write | `completed`, `detail` `delivered while busy`, no `result`, once the worker reports the write; `outcome_unknown` (`write interrupted`) when the write's fate is unknown; `rejected` when nothing was written (`could not write to the terminal`, or the worker's reason when it held the write at the write boundary because an approval or a question took the screen meanwhile) |
-| kept | stays `accepted`, for days if need be, until the message is given |
+| kept | stays `accepted`, for days if need be, until the message is given; then as above |
 | cancelled while it was kept | `rejected`, `detail` `cancelled` |
 | the session ended while it was kept | `rejected`, `detail` `the session ended; not sent` |
 | it can't be given any more: the sender lost the right, a file is gone | `rejected` with that `detail`, as for any prompt |
 
-The receipt makes no claim about which turn handles the text (below). Receipts
-live for the session's life and 7 days after it closes (§6), so a device that
-was away asks with `receipt_query` when it is back. It puts a text that wasn't
-sent back into its box from its own copy, by `request_id`.
+The receipt makes no claim about which turn handles the text (below). Its
+changes aren't pushed to a new connection, so a device that was away asks with
+`receipt_query` when it is back, up to 7 days after the session closed (§6). It
+puts a text that wasn't sent back into its box from its own copy, by
+`request_id`, but not one that was `cancelled`: whoever cancelled it has it.
 
 **Why messages wait.** The reason belongs to the agent, not to a message: all
 wait for the same thing.
 
 | `reason` | the agent |
 |---|---|
-| `task` | runs a task's turn: a `host-work` or task prompt's, or a local collaboration task's or a result delivery's |
-| `typing` | has text in its terminal's input that nobody has sent, which the message would join; or a device is typing in its terminal (holds control of it) |
+| `task` | runs a task, whoever sent it (its turn may run, also after a restart). A turn that only takes something in, such as another agent's message, a reply or a result, is no task: the message joins it as any working turn |
+| `typing` | has text in its terminal's input that nobody has sent, which the message would join |
 | `approval` | waits for an approval, a card or its own dialog |
 | `question` | asks something else on its screen, which an Enter would answer: Claude's `AskUserQuestion` or `ExitPlanMode` selector; Codex's `request_user_input` view, its "Implement this plan?" and "Approaching rate limits" prompts, its permissions and network-access requests and its prompt to send input to a terminal |
-| `menu` | has a menu open in its terminal. An `interrupt` closes it, and the message then goes by itself |
+| `menu` | has a menu open in its terminal ([../agent-chat-api.md](../agent-chat-api.md) §3.7). An `interrupt` closes it, and the message then goes by itself |
 | `agent` | isn't ready for another reason, such as starting |
 
 **What an open chat gets** (chat-v1, H→C). These carry `generation` and
@@ -1720,14 +1755,21 @@ wait for the same thing.
 - `opened.waiting` lists the request ids of the messages that wait, in order,
   without their texts. It is left out when none waits.
 - `waiting` `{requestId, text, files?, at}` comes once for each of them after
-  `opened`, and whenever another message is kept. `text` is as it was sent,
-  `files` as in `message`, `at` the time the host took it (Unix milliseconds).
+  the first page's `history_end`, and whenever another message is kept. `text`
+  and `files` are as in `message` (a viewer without `control` sees what
+  `message` would show it), `at` is when the host took it (Unix milliseconds).
 - `waiting_gone` `{requestId, outcome}` tells every open chat that one no
-  longer waits: `given`, `cancelled`, or `not_sent` for any other reason; the
-  sender's receipt says which. After `given` the `message` with the same
-  `requestId` comes as for any prompt.
+  longer waits:
+  - `given`: its text has been written to the agent, not before. The `message`
+    with the same `requestId` comes as for any prompt.
+  - `cancelled`: somebody took it back.
+  - `not_sent`: any other reason, such as a dialog that took the screen as it
+    was being written, or the end of the session (then it comes before `close`).
+    The sender asks for its receipt, which says why, and puts the text back.
 - `status`, live and in `opened`, carries `waiting: {n, reason}` while any
-  waits: how many, and why.
+  waits: how many, and why. It is sent at once when one of them changes.
+  `waiting` also has `anyway: true`, only while the reason is `typing` and the
+  typed text can be set aside without losing anything ("Send Anyway").
 
 **Cancel** (chat-v1, C→H): takes a waiting message back. It needs the `prompt`
 op and no lease, and carries a read's `binding` (no `lease_epoch`), as `history`
@@ -1738,23 +1780,46 @@ does.
  "requestId":"44444444-…","binding":{"target":{…},"attachment_gen":"33333333-…"}}}
 ```
 
+- The conversation must be open, else `stale_target`.
 - The answer is `cancel_result` `{requestId, outcome}`, only to the one who
   asked, with `generation` and `sequence`: `cancelled` (the text is the
-  asker's, for its box), `given` (too late, it is in the chat) or `unknown`.
-  Every open chat, the asker's too, gets `waiting_gone` before it.
+  asker's, for its box; again `cancelled` when asked again), `given` (too late,
+  it is in the chat) or `unknown`. Every open chat, the asker's too, gets
+  `waiting_gone` before it. While the message is being written, the answer comes
+  after the write.
 - An own device with `control` may cancel any message that waits, an integration
   or a browser grant with `prompt` only its own; another's is `forbidden` (an
   `error` with the `requestId`).
 
-**After a restart of the runtime** the messages that waited still wait, in
-order: the journal has them. An own device's goes on the signed device list's
-word, without that device being back, also after a crash (unlike §H's other
-recovered work). An integration's or a browser grant's waits until it is back,
-however long that takes; after a crash it is `rejected` as §H says
-(`authorization history unknown`).
+**Send Anyway** (chat-v1, C→H): the messages that wait go in spite of the text
+somebody typed in the terminal, which is set aside and put back. It carries a
+read's `binding`, as `cancel` does, and no other field.
 
-**Files.** A kept message's files are kept for 7 days from when it is given (§6
-"Files").
+```json
+{"type":"agentChat","data":{"v":1,"op":"send_anyway","conversationId":"…","agentId":"ses-aaaaaaaaaaaa",
+ "binding":{"target":{…},"attachment_gen":"33333333-…"}}}
+{"op":"send_anyway_result", …,"outcome":"done","draft":"back"}
+```
+
+- Only an own device with `control` may; else `forbidden`. The conversation must
+  be open, else `stale_target`.
+- Every message that waits when the host gets it goes, in order; then the typed
+  text is put back, once. If a dialog opens halfway, the rest waits for that
+  reason.
+- The answer is `send_anyway_result` `{outcome, draft?}`, only to the one who
+  asked, with `generation` and `sequence`. `outcome` is `done`, or
+  `not_possible`, also when the reason isn't `typing` (any more). `draft` says
+  where the typed text is: `back` in the input, or `set_aside`, where a key
+  brings it back (Ctrl+S in Claude Code, Up in Codex; the app names it).
+- The typed text is never sent, never thrown away and never in an answer.
+
+**After a restart of the runtime** the messages that waited still wait, in
+order: the journal has them. An own device's waits on without the device being
+back, also after a crash; an integration's or a browser grant's is `rejected`
+when its sender isn't back within 60 s, or after a crash (§H).
+
+**Files.** A kept message's files stay while it waits and for 7 days from when
+it was given (§6 "Files").
 
 **Every other prompt held**. Codex 0.173's "Implement this plan?" prompt ("Yes,
 implement this plan" / "No, stay in Plan mode") and its rate-limit prompt
@@ -1818,11 +1883,11 @@ Further known limits:
 |---|---|
 | `unsupported_version` | also: `open.before`/`open.generation`; an op of an unadvertised feature; `acquire` on an approval answer (§G) |
 | `invalid_request` | a well-formed message of a known op whose fields break its rules (history selector count, field formats or lengths; §F's `acquire`/`takeover`/`expected_controller` rules and a prompt's static checks; §J's `deliver` rules, and `deliver` on a chat-v1 `submit`) |
-| `stale_target` | also: a `next` token used out of its context or stale; a `before` no longer retained |
-| `busy` | also: a message to a session that keeps 20 already (`20 messages wait already`, §J); a prompt without `deliver` while messages wait (`other messages wait`, §J); a prompt without `deliver` or a `model` switch while Codex's plan or rate-limit prompt is on the screen (§J) or a command's menu is open ([../agent-chat-api.md](../agent-chat-api.md) §3.7); more than 8 history requests a second in a conversation; an acquiring Send to a session without `chat-v1` (§F); a failed admission write (`detail:"acceptance not recorded"`, a definitive refusal) and every request after it, or after any other failed journal write such as a revocation's (§H), until restart (`journal halted; restart Atem`) (§I) |
+| `stale_target` | also: a `next` token used out of its context or stale; a `before` no longer retained; a `cancel` or `send_anyway` in a conversation that isn't open (§J) |
+| `busy` | also: a message to a session that keeps 20 already (`20 messages wait already`, §J); a prompt without `deliver` while messages wait (`other messages wait`, §J); a prompt without `deliver`, a command or a `model` switch while Codex's plan or rate-limit prompt is on the screen (§J) or a command's menu is open ([../agent-chat-api.md](../agent-chat-api.md) §3.7); more than 8 history requests a second in a conversation; an acquiring Send to a session without `chat-v1` (§F); a failed admission write (`detail:"acceptance not recorded"`, a definitive refusal) and every request after it, or after any other failed journal write such as a revocation's (§H), until restart (`journal halted; restart Atem`) (§I) |
 | `rejected` receipt details | `control revoked` (the submitter principal lost `control`, §H), `control not confirmed` (recovered work whose principal wasn't confirmed within 60 s after a clean close, §H), `authorization history unknown` (recovered work not yet executing after a run that didn't end with a clean close, §H; it also covers a lost or older `principals` file: a recovered request whose principal the host's durable control history doesn't name at the request's `control_gen` or higher), `acceptance not confirmed` (a request refused `busy` for a failed write, resolved at restart, §I), `cancelled` and `the session ended; not sent` (a message that waited, §J) |
-| `lease_held` | carries `controller{controller_session, lease_epoch}` (also for §5 `acquire`); also: an acquiring Send while another holds the lease, or a takeover whose `expected_controller` is no longer the holder (§F) |
-| `forbidden` | also: a Send or approval answer from an attachment without `control`, checked before any lease state (§F, §G); a command from a service or a browser grant without all its ops ([../agent-chat-api.md](../agent-chat-api.md) §3.7) |
+| `lease_held` | carries `controller{controller_session, lease_epoch}` (also for §5 `acquire`); also: an acquiring Send while another holds the lease, or a takeover whose `expected_controller` is no longer the holder (§F). A `deliver: "queue"` isn't refused for host work's lease (§F) |
+| `forbidden` | also: a Send or approval answer from an attachment without `control`, checked before any lease state (§F, §G); a command from a service or a browser grant without all its ops ([../agent-chat-api.md](../agent-chat-api.md) §3.7); a service's or a browser grant's `cancel` of a message that isn't its own, and a `send_anyway` from anyone but an own device with `control` (§J) |
 
 ## Appendix: r9
 
@@ -3197,7 +3262,8 @@ required), `prompt` (prompt submits, with or without §F acquire, and
 chat-v1's `cancel`, §J; a command needs five ops,
 [../agent-chat-api.md](../agent-chat-api.md) §3.7), `interrupt`, `stop`,
 `terminal` (terminal input/resize), `approval`
-(§G answers), `rule_revoke`. Lease ops (`acquire`/`renew`/`release`)
+(§G answers), `rule_revoke`. chat-v1's `send_anyway` (§J) is under none of them:
+only a native member with `control` may. Lease ops (`acquire`/`renew`/`release`)
 need one of `prompt`, `interrupt`, `stop`, `terminal`. A request outside
 the ops is `forbidden`. A `deny` with `message` also needs `prompt` (§G, "`message`
 needs `prompt`"); without it the request is `invalid_request`.
@@ -4929,7 +4995,9 @@ natives' gate's part, the native mailbox read to its head (host-work-v1
      and rebound (item 6) holds no lease: leases aren't persisted and
      host-work doesn't acquire again, so a native may acquire it without a
      takeover. A native member may take the lease over under §5 and §F's
-     rules. Except for item 5, the host-work principal never takes over a
+     rules. A chat message needs no takeover: with `deliver: "queue"` it is
+     taken without the lease (§F step 6), then given or kept as §J says.
+     Except for item 5, the host-work principal never takes over a
      lease. Clients see it as any controller (`controller{
      controller_session, lease_epoch}`, `lease_held`); the receipts of
      item 2 say which task holds it, and until one does an app shows a

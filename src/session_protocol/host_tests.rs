@@ -2546,7 +2546,7 @@ fn a_command_starts_beside_the_executing_prompt() {
         let m = submit(&rt, "c1", S1, epoch, n, "prompt");
         rt.send("c1", &m);
     }
-    for (n, deliver) in [(3, None), (4, Some("force_send"))] {
+    for (n, deliver) in [(3, None), (4, Some("queue"))] {
         let mut m = text_submit(&rt, Some(epoch), n, "  /context");
         if let Some(deliver) = deliver {
             m["data"]["deliver"] = json!(deliver);
@@ -2626,7 +2626,7 @@ fn an_open_menu_refuses_every_prompt_and_switch() {
     rt.host.set_force_send_block(S1, Some(DETAIL_MENU_OPEN));
     let sends = [
         submit(&rt, "c1", S1, epoch, 1, "prompt"),
-        force_send(&rt, Some(epoch), 2, Some("force_send")),
+        force_send(&rt, Some(epoch), 2, Some("queue")),
         text_submit(&rt, Some(epoch), 3, "/context"),
         submit(&rt, "c1", S1, epoch, 4, "model"),
     ];

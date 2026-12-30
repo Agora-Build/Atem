@@ -132,7 +132,8 @@ pub enum Need {
     /// (designs/messages-and-tasks.md §12, feature `host.activity`): a
     /// `native` member; the host also checks `manage` at its current head
     /// when it handles the request (roles change under a live channel, and
-    /// `manage` is no permission here).
+    /// `manage` is no permission here). chat-v1's `send_anyway` (`chat.queue`,
+    /// session-v1 §J) too: an own device's, whose `control` the host checks.
     Manage,
     /// `unlock_get` and `unlock_answer` (unlock custody's carrier,
     /// e2e-encryption.md "Unlock custody (#234)", feature `host.unlock`),
@@ -235,6 +236,9 @@ impl Need {
             // That a scoped principal cancels only its own is the host's
             // check.
             ("agentChat", "cancel") => Need::Op(Op::Prompt),
+            // Sending them in spite of the text at the terminal: an own
+            // device only, never a service or a browser grant.
+            ("agentChat", "send_anyway") => Need::Manage,
             ("agentChat", "open" | "close" | "history") => Need::Op(Op::View),
             _ => return unknown,
         })

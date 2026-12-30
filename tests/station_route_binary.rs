@@ -241,7 +241,7 @@ fn selected_relay_switch_preserves_worker_input_receipts_and_pairing() {
     assert_eq!(migrated.list("after", &mut attached), [sid.clone()]);
     assert_eq!(attached.target(&sid).unwrap().process_gen, process_gen);
     let (_, query) = attached
-        .receipt_query(&sid, &[rid.clone()], client_ms())
+        .receipt_query(&sid, &[rid.clone()], client_ms(), None)
         .unwrap();
     migrated.frame("after", &query);
     let receipts = wait_data(&mut migrated, &mut attached, "after", |v| {
@@ -295,7 +295,7 @@ fn selected_relay_switch_preserves_worker_input_receipts_and_pairing() {
     let mut attached = migrated.connect("custom", &log, HOST, &identity).unwrap();
     assert_eq!(migrated.list("custom", &mut attached), [sid.clone()]);
     let (_, query) = attached
-        .receipt_query(&sid, &[rid.clone()], client_ms())
+        .receipt_query(&sid, &[rid.clone()], client_ms(), None)
         .unwrap();
     migrated.frame("custom", &query);
     let receipts = wait_data(&mut migrated, &mut attached, "custom", |v| {

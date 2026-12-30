@@ -1494,8 +1494,8 @@ fn check_terminal(
 
 /// chat-v1: requests (`open`, `close`, `submit`) carry their binding and must
 /// pass `chat::wire::parse_inbound`; `agentId` is a session id and a submit's
-/// `requestId` is the §6 `request_id` (UUID v4). `history` and `cancel` carry
-/// theirs too. Host messages carry none.
+/// `requestId` is the §6 `request_id` (UUID v4). `history`, `cancel` and
+/// `send_anyway` carry theirs too. Host messages carry none.
 fn check_chat(data: Option<&Value>, binding: Option<&Binding>) -> Result<(), DecodeError> {
     let (m, op) = family_head(data)?;
     let env: crate::session::chat::ChatEnvelope = serde_json::from_value(Value::Object(m.clone()))
@@ -1516,6 +1516,9 @@ fn check_chat(data: Option<&Value>, binding: Option<&Binding>) -> Result<(), Dec
         // The waiting message `requestId` is taken back (§J, `chat.queue`):
         // no lease.
         "cancel" => BindingUse::Read,
+        // The messages that wait go in spite of the text typed at the
+        // terminal (§J "Send Anyway"): no lease.
+        "send_anyway" => BindingUse::Read,
         "submit" if SEND_ACQUIRE_FIELDS.iter().any(|f| m.contains_key(*f)) => {
             if m.contains_key("approval") {
                 return Err(fail(None, format!("agentChat: {REMOVED_IN_R8}")));
@@ -1545,6 +1548,16 @@ fn check_chat(data: Option<&Value>, binding: Option<&Binding>) -> Result<(), Dec
         check(is_session_id(&env.agent_id), "agentId").map_err(bad)?;
         let request_id = env.body.get("requestId").and_then(Value::as_str);
         return uuid(request_id.unwrap_or_default(), "requestId").map_err(bad);
+    }
+    if op == "send_anyway" {
+        // It names the session and nothing else.
+        const FIELDS: [&str; 5] = ["v", "op", "conversationId", "agentId", "binding"];
+        check(
+            m.keys().all(|k| FIELDS.contains(&k.as_str())),
+            "send_anyway",
+        )
+        .map_err(bad)?;
+        return check(is_session_id(&env.agent_id), "agentId").map_err(bad);
     }
     crate::session::chat::parse_inbound(&env).map_err(bad)?;
     check(is_session_id(&env.agent_id), "agentId").map_err(bad)?;
@@ -1691,6 +1704,38 @@ mod tests {
             }
             decode(message.to_string().as_bytes()).expect_err(field);
         }
+    }
+
+    /// chat-v1's `send_anyway` (`chat.queue`, session-v1 §J): its session's
+    /// binding without a lease, and no other field.
+    #[test]
+    fn a_chat_send_anyway_names_its_session_and_nothing_else() {
+        let send = json!({"type": "agentChat", "data": {"v": 1, "op": "send_anyway",
+            "conversationId": "c1", "agentId": "ses-abcdefgh2345",
+            "binding": {"target": {"account_id": "acct-1", "atem_device_id": "host-a",
+                "host_trust_gen": 1, "session_id": "ses-abcdefgh2345",
+                "process_gen": "22222222-2222-4222-8222-222222222222"},
+                "attachment_gen": "33333333-3333-4333-8333-333333333333"}}});
+        let read = decode(send.to_string().as_bytes()).unwrap();
+        assert_eq!(to_value(&read), send);
+        for (field, broken) in [
+            ("/data/binding/lease_epoch", json!(7)),
+            ("/data/agentId", json!("s1")),
+            (
+                "/data/requestId",
+                json!("44444444-4444-4444-8444-000000000001"),
+            ),
+            ("/data/text", json!("x")),
+            ("/data/acquire", json!(true)),
+        ] {
+            let mut message = send.clone();
+            let (parent, name) = field.rsplit_once('/').unwrap();
+            message.pointer_mut(parent).unwrap()[name] = broken;
+            decode(message.to_string().as_bytes()).expect_err(field);
+        }
+        let mut message = send.clone();
+        message["data"].as_object_mut().unwrap().remove("binding");
+        decode(message.to_string().as_bytes()).expect_err("no binding");
     }
 
     fn descriptor(extra: Value) -> Value {

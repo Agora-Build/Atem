@@ -4907,8 +4907,11 @@ impl ClientConnection {
         session_id: String,
         request_ids: Vec<String>,
         now_ms: f64,
+        process_gen: Option<String>,
     ) -> JsResult<JsValue> {
-        ok(self.0.receipt_query(session_id, request_ids, ms(now_ms)?))
+        ok(self
+            .0
+            .receipt_query(session_id, request_ids, ms(now_ms)?, process_gen))
     }
     #[wasm_bindgen(js_name = approvalSeen)]
     pub fn approval_seen(
