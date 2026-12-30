@@ -697,6 +697,9 @@ struct Worker {
     /// Claude Code holds a draft that was set aside, by a Send Anyway or by a
     /// Ctrl+S typed at the terminal: true until its screen says otherwise.
     stashed: bool,
+    /// A Send Anyway asked for the next message, and the broker didn't answer
+    /// yet.
+    next_asked: bool,
     /// What the input box shows, and since when.
     seen: Option<(Seen, Instant)>,
     /// Text typed during a Send Anyway, until the box takes it.
@@ -1004,6 +1007,7 @@ pub async fn serve(spec: WorkerSpec, listener: UnixListener, options: WorkerOpti
         aside_offered: false,
         left_aside: false,
         stashed: false,
+        next_asked: false,
         seen: None,
         kept_text: Vec::new(),
         typed_at: None,
@@ -1334,6 +1338,7 @@ impl Worker {
         self.release_approvals();
         self.consume = None;
         self.commands.broker_gone();
+        self.next_asked = false;
         if let Some(aside) = &mut self.aside {
             aside.broker_gone();
             for keys in &mut aside.keys {
@@ -1557,22 +1562,26 @@ impl Worker {
             let draft = aside.stopped();
             self.aside_over(draft);
         }
-        if let Some(aside) = &mut self.aside {
-            match &message {
-                BrokerMsg::Write { .. } => {
-                    aside.keys.push(message);
-                    return false;
-                }
-                BrokerMsg::Paste { seq, .. } if aside.takes() => {
-                    aside.writes(*seq, Instant::now());
-                }
-                BrokerMsg::Paste { seq, .. } | BrokerMsg::Model { seq, .. } => {
-                    let answer = consumed(*seq, DETAIL_UNSENT_INPUT);
-                    self.send(&answer);
-                    return false;
-                }
-                _ => {}
+        let answer = matches!(
+            message,
+            BrokerMsg::Paste { .. } | BrokerMsg::NoMessage { .. }
+        ) && std::mem::take(&mut self.next_asked);
+        match (&mut self.aside, &message) {
+            (Some(aside), BrokerMsg::Write { .. }) => {
+                aside.keys.push(message);
+                return false;
             }
+            (Some(aside), BrokerMsg::Paste { seq, .. }) if aside.takes() => {
+                aside.writes(*seq, Instant::now());
+            }
+            // Too late: the typed text may be back in the box.
+            (aside, BrokerMsg::Paste { seq, .. } | BrokerMsg::Model { seq, .. })
+                if aside.is_some() || answer =>
+            {
+                self.send(&consumed(*seq, DETAIL_UNSENT_INPUT));
+                return false;
+            }
+            _ => {}
         }
         if let BrokerMsg::Write { seq, bytes, .. } = &message
             && !self.kept_text.is_empty()
@@ -1735,6 +1744,11 @@ impl Worker {
                 self.close_menu();
             }
             BrokerMsg::SetAside { seq, messages } => self.set_aside(seq, messages),
+            BrokerMsg::NoMessage { seq } => {
+                if let Some(aside) = self.aside.as_mut().filter(|a| a.seq == seq) {
+                    aside.no_more();
+                }
+            }
             BrokerMsg::SetInputEpoch { epoch } => {
                 self.input.raise_input_epoch(epoch);
             }
@@ -2108,10 +2122,13 @@ impl Worker {
             match step {
                 None => return,
                 Some(Do::Press(key)) => self.press(key),
-                Some(Do::Next) => self.send(&WorkerMsg::Aside {
-                    seq,
-                    step: AsideStep::Next,
-                }),
+                Some(Do::Next) => {
+                    self.next_asked = true;
+                    self.send(&WorkerMsg::Aside {
+                        seq,
+                        step: AsideStep::Next,
+                    });
+                }
                 Some(Do::Over(draft)) => self.aside_over(draft),
             }
         }

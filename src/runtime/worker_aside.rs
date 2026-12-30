@@ -27,9 +27,11 @@ const TYPED: Duration = Duration::from_millis(300);
 /// How long the box may take to be seen empty, and Claude Code to bring the
 /// draft back between two messages.
 const EMPTIED: Duration = Duration::from_secs(2);
-/// How long an empty box waits for the next message.
-const NEXT: Duration = Duration::from_secs(1);
-/// No other message goes after this long.
+/// How long an empty box waits for the broker's answer to a `next`.
+const ANSWER: Duration = Duration::from_secs(5);
+/// How long the write of a message may take.
+const WRITE: Duration = Duration::from_secs(1);
+/// No other message is asked for after this long.
 const GIVING: Duration = Duration::from_secs(4);
 /// Claude Code's box is still empty this long after a message: its draft
 /// doesn't come back by itself.
@@ -188,7 +190,8 @@ enum State {
     Typed,
     /// The key that sets the draft aside was pressed.
     Emptying,
-    /// The box is empty: the next message may come.
+    /// The box is empty and the next message was asked for: it may come, or the
+    /// word that none does.
     Empty,
     /// A message goes, the broker's write.
     Writing(u64),
@@ -202,7 +205,7 @@ enum State {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Do {
     Press(&'static [u8]),
-    /// The broker may give the next message.
+    /// The broker is to give the next message, or to say that none goes.
     Next,
     /// It is over: where the draft is, unless it was never touched.
     Over(Option<Draft>),
@@ -296,10 +299,15 @@ impl Aside {
         }
     }
 
-    /// The broker is gone: no message comes. The keys of a remote controller go
-    /// with it, those typed at this machine stay.
-    pub fn broker_gone(&mut self) {
+    /// No other message comes.
+    pub fn no_more(&mut self) {
         self.messages = 0;
+    }
+
+    /// The broker is gone. The keys of a remote controller go with it, those
+    /// typed at this machine stay.
+    pub fn broker_gone(&mut self) {
+        self.no_more();
         (self.keys).retain(|keys| {
             matches!(
                 keys,
@@ -370,13 +378,15 @@ impl Aside {
                 }
                 return self.set_aside(now);
             }
-            State::Emptying if self.is_empty() => {
+            State::Emptying if self.is_empty() && !no_more => {
                 self.to(State::Empty, now);
                 return Some(Do::Next);
             }
-            State::Emptying => held || waited >= EMPTIED,
-            State::Empty => no_more || waited >= NEXT,
-            State::Writing(_) => waited >= NEXT,
+            State::Emptying => self.is_empty() || held || waited >= EMPTIED,
+            // The message asked for is on its way: refused here, its sender would
+            // have to send it again. With a dialog up, its write says so.
+            State::Empty => self.messages == 0 || waited >= ANSWER,
+            State::Writing(_) => held || waited >= WRITE,
             State::Written => match self.program {
                 _ if no_more || waited >= EMPTIED => true,
                 Provider::Claude if self.is_there() => return self.set_aside(now),

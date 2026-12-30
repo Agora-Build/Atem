@@ -72,7 +72,8 @@ impl Held {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AsideStep {
-    /// The agent's input is empty: the next message may come.
+    /// The agent's input is empty: the broker answers with the next message, or
+    /// with `no_message`.
     Next,
     /// It is over. Where the typed text is; none: it wasn't touched. One that
     /// is back counts as one more terminal input.
@@ -402,6 +403,11 @@ pub enum BrokerMsg {
         seq: u64,
         messages: usize,
     },
+    /// The answer to the `aside` `next` of `set_aside` `seq` when no message goes:
+    /// the typed text is put back.
+    NoMessage {
+        seq: u64,
+    },
     /// A `model` switch (designs/agent-auth.md §5): `/model <model>` typed
     /// as keys, then Enter (`PtyInput::keys_fenced`), under the same rules
     /// and held like a paste → `write_result`, after the record keeps
@@ -572,6 +578,7 @@ impl std::fmt::Debug for BrokerMsg {
             BrokerMsg::SetAside { seq, messages } => {
                 write!(f, "SetAside(seq {seq}, {messages} messages)")
             }
+            BrokerMsg::NoMessage { seq } => write!(f, "NoMessage(seq {seq})"),
             BrokerMsg::SetInputEpoch { epoch } => write!(f, "SetInputEpoch({epoch})"),
             BrokerMsg::Resize { rows, cols } => write!(f, "Resize({rows}x{cols})"),
             BrokerMsg::Stop => f.write_str("Stop"),

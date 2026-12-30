@@ -5625,6 +5625,31 @@ fn send_anyway_puts_claudes_draft_back() {
     assert!(!log.contains("fix the login") && !log.contains("stay here"));
 }
 
+/// The message that Send Anyway was asked for is taken back before it goes: the
+/// host says that none comes, and the typed text is back at once.
+#[test]
+fn a_send_anyway_without_a_message_ends_at_once() {
+    let rig = message_rig(None);
+    private(&rig.fake.join("box"), "");
+    private(&rig.fake.join("stash"), "");
+    let mut r = Router::new(&rig.astation);
+    let (mut mac, sid) = ready_session(&rig, &mut r);
+    let chat = mac.open_chat(&mut r, &sid, false);
+    let attached = watch_terminal(&mut mac, &mut r, &sid);
+    type_keys(&mut mac, &mut r, &sid, &attached, 0, b"fix the login");
+    let first = kept(&mut mac, &mut r, &sid, "First");
+    offered(&mut mac, &mut r, 1);
+    let asked = Instant::now();
+    send_anyway(&mut mac, &mut r, &sid, &chat);
+    let back = chat_ask(&mut mac, &mut r, &sid, &chat, "cancel", &first);
+    assert_eq!(back["outcome"], "cancelled");
+    let not = anyway_answer(&mut mac, &mut r, &chat);
+    assert_eq!(not, answer("not_possible", "back"));
+    // The worker waits 5 s for a host that doesn't answer.
+    assert!(asked.elapsed() < Duration::from_secs(5));
+    assert!(!input(&rig).contains("First"));
+}
+
 /// Claude Code brings a draft that the person set aside back by itself, after the
 /// next prompt typed there: it is typed text again, so a message from the phone
 /// waits for it from that prompt's Enter on, and isn't joined to it.
@@ -5711,6 +5736,9 @@ fn send_anyway_puts_codexs_draft_back() {
     let text = "Fourth";
     send_prompt(&mut mac, &mut r, &sid, &fourth, text, Some("queue"));
     receipt_in(&mut mac, &mut r, &fourth, "completed");
+    within("the last message", || {
+        fake_events(&fake).contains("steered turn-2 Fourth")
+    });
 
     let did: Vec<String> = (fake_events(&fake).lines())
         .filter(|l| !l.ends_with("prompt turn-1 first prompt") && !l.starts_with("completed"))

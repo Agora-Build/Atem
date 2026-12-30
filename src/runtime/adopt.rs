@@ -395,6 +395,11 @@ impl WorkerHandle {
         self.send(&BrokerMsg::SetAside { seq, messages })
     }
 
+    /// The answer to a `next` of `set_aside` `seq` that no message follows.
+    pub fn no_message(&self, seq: u64) -> Result<()> {
+        self.send(&BrokerMsg::NoMessage { seq })
+    }
+
     /// A `model` switch to `model` under the same rules → `write_result`;
     /// `command`: the request of a `/model` from the chat.
     pub fn model_until(

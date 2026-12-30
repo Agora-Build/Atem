@@ -1126,12 +1126,29 @@ fn a_stop_ends_a_send_anyway() {
     t.types(3, b"now");
     t.types(4, b"\r");
     t.types(5, b"\x1b");
+    // It was on its way: it isn't joined to what the box holds now.
+    t.paste_claude(6, "From the phone");
     assert_eq!(t.aside(2).0, json!({"over": {"draft": "set_aside"}}));
-    assert_eq!(t.broker.result(5)["ok"], true);
+    let mut of = [Value::Null, Value::Null];
+    t.broker.until(|m, _| {
+        if let (true, Some(seq @ 5..=6)) = (m["op"] == "write_result", m["seq"].as_u64()) {
+            of[seq as usize - 5] = m.clone();
+        }
+        !of.contains(&Value::Null)
+    });
+    assert_eq!(
+        (&of[0]["ok"], &of[1]["consumed"]),
+        (&json!(true), &json!(true))
+    );
     t.screen_shows("❯ now");
     let events = t.events();
     assert!(events.contains("\nrewind\n"), "the Esc: {events}");
     assert!(!events.contains("typed"), "{events}");
+    // The next one goes as always.
+    let input = std::fs::read(t.fake("input")).unwrap();
+    assert!(!String::from_utf8_lossy(&input).contains("From the phone"));
+    t.paste_claude(7, "Again");
+    assert_eq!(t.broker.result(7)["ok"], true);
 }
 
 /// The runtime ends during a Send Anyway: what was typed at this machine's

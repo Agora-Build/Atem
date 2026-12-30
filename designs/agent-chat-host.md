@@ -699,8 +699,10 @@ since it alone sees the input box; the text never leaves it.
   box. Each is pressed only for the text the box shows in the same step, and
   0.3 s after the last key typed at the terminal.
 - **The messages** go one by one, as every message does: the worker says when the
-  box is empty (`aside` `next`), the bridge gives the next one, and only that is
-  written. A box that isn't empty after 2 s gets none. Claude Code puts the text
+  box is empty (`aside` `next`), the bridge gives the next one or says that none
+  goes (`no_message`), and only that is written. A message that comes too late,
+  as after a Stop, is refused: the text may be back in the box. A box that isn't
+  empty after 2 s gets none. Claude Code puts the text
   back by itself after a message, so it is set aside again before the next.
 - **Back**: Claude Code has done it, or for a `!` or `/` line does it at one
   Ctrl+S on the empty box. In Codex the text is in the history: Up, once for each

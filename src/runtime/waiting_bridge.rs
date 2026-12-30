@@ -341,19 +341,26 @@ impl HostBridge {
     pub(super) fn aside_steps(&mut self, sid: &str, steps: Vec<(u64, AsideStep)>, cx: &mut Cx) {
         for (seq, step) in steps {
             let running = self.waiting.anyway.get(sid).filter(|a| a.seq == seq);
-            let Some(messages) = running.map(|a| &a.messages) else {
-                continue;
-            };
             match step {
                 AsideStep::Next => {
+                    let writes = |cx: &mut Cx| session_of(cx, sid).map(|s| s.next_write());
+                    let before = writes(cx);
                     let first = self.host.kept(sid).first();
-                    if first.is_some_and(|k| messages.contains(&k.request_id)) {
+                    if let (Some(anyway), Some(first)) = (running, first)
+                        && anyway.messages.contains(&first.request_id)
+                    {
                         // The typed text is no reason for this one.
                         self.draft_aside(sid, true, cx);
                         self.draft_aside(sid, false, cx);
                     }
+                    if writes(cx) == before
+                        && let Some(session) = session_of(cx, sid)
+                    {
+                        session.no_message(seq);
+                    }
                 }
-                AsideStep::Over { draft } => self.anyway_over(sid, draft, cx),
+                AsideStep::Over { draft } if running.is_some() => self.anyway_over(sid, draft, cx),
+                AsideStep::Over { .. } => {}
             }
         }
     }

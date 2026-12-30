@@ -362,11 +362,9 @@ fn half_a_frame_isnt_the_typed_text() {
     assert_eq!(aside.step(t + EMPTIED, false), Some(Do::Over(None)));
 }
 
-/// The host has none to give, or it is gone: the text goes back at once.
-#[test]
-fn an_empty_box_doesnt_wait_long_for_a_message() {
+/// Claude Code with `fix it` set aside at `t`, two messages waiting.
+fn emptied(t: Instant) -> (Program, Aside) {
     let mut program = Program::new(Provider::Claude, "fix it");
-    let mut t = Instant::now();
     let seen = (program.look(), t - DRAWN);
     let mut aside = Aside::new(1, 2, program.kind, seen, None, t);
     let Some(Do::Press(key)) = aside.step(t, false) else {
@@ -374,8 +372,36 @@ fn an_empty_box_doesnt_wait_long_for_a_message() {
     };
     program.key(key);
     aside.on_screen(program.look(), t);
+    (program, aside)
+}
+
+/// The message asked for is taken whenever it comes, also while a dialog came up
+/// (its write says so), and none is asked for that no time is left for.
+#[test]
+fn a_message_asked_for_is_waited_for() {
+    let t = Instant::now();
+    let (_, mut aside) = emptied(t);
+    assert_eq!(aside.step(t, false), Some(Do::Next));
+    let late = t + GIVING + Duration::from_millis(500);
+    assert_eq!(aside.step(late, false), None);
+    assert_eq!(aside.step(late, true), None);
+    assert!(aside.takes());
+
+    let (_, mut aside) = emptied(t);
+    aside.began = t - GIVING;
+    assert_eq!(aside.step(t, false), None);
+    assert!(!aside.takes());
+}
+
+/// The host has none to give, or is gone, or doesn't answer: the text goes back.
+#[test]
+fn an_empty_box_doesnt_wait_for_good() {
+    let mut t = Instant::now();
+    let (mut program, mut aside) = emptied(t);
     assert_eq!(aside.step(t, false), Some(Do::Next));
     let began = t;
+    assert_eq!(aside.step(t + ANSWER - DRAWN, false), None);
+    aside.no_more();
     let key = loop {
         match aside.step(t, false) {
             None => t += Duration::from_millis(10),
@@ -383,7 +409,7 @@ fn an_empty_box_doesnt_wait_long_for_a_message() {
             other => panic!("{other:?}"),
         }
     };
-    assert!(t - began >= NEXT && t - began <= NEXT + STAYS);
+    assert!(t - began <= STAYS);
     program.key(key);
     aside.on_screen(program.look(), t);
     assert_eq!(aside.step(t, false), Some(Do::Over(Some(Draft::Back))));

@@ -839,6 +839,18 @@ impl BrokerSession {
         Ok(seq)
     }
 
+    /// No message follows the `next` of the Send Anyway `seq`.
+    pub fn no_message(&self, seq: u64) {
+        if let Some(worker) = &self.worker {
+            let _ = worker.no_message(seq);
+        }
+    }
+
+    /// The number of the next write.
+    pub fn next_write(&self) -> u64 {
+        self.next_seq
+    }
+
     /// How a Send Anyway went on.
     pub fn take_aside(&mut self) -> Vec<(u64, AsideStep)> {
         std::mem::take(&mut self.aside_steps)
