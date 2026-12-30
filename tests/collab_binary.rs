@@ -890,6 +890,57 @@ fn a_task_is_not_joined_to_what_a_person_typed_during_a_turn() {
     terminal.detach();
 }
 
+/// A command of the agent's own that starts no turn (`/model`) holds a task
+/// while its dialog may be open, and not once the agent recorded its end;
+/// what was typed since stays a draft.
+#[test]
+fn a_task_goes_once_a_command_of_the_agents_own_is_done() {
+    let rig = Rig::new();
+    let (_, a) = rig.launch("a", "sender");
+    let (session, fake) = rig.launch("b", "recipient");
+    let status = || session_status(&rig, &session);
+    let input = || std::fs::read_to_string(fake.join("input")).unwrap_or_default();
+    let ended = |n: u32| {
+        let content = "<local-command-stdout>Kept model as Opus</local-command-stdout>";
+        let entry = json!({"type": "user", "uuid": format!("command-{n}"), "promptId": "p",
+            "message": {"role": "user", "content": content}});
+        private(&fake.join("transcript.tmp"), &entry.to_string());
+        let scripted = fake.join(format!("transcript-{n}.jsonl"));
+        std::fs::rename(fake.join("transcript.tmp"), scripted).unwrap();
+        within("the record", || {
+            let events = std::fs::read_to_string(fake.join("events")).unwrap();
+            events.contains(&format!("transcribed {n}\n"))
+        });
+    };
+    within("the agent ready", || status() == "ready");
+    let mut terminal = attach(&rig, &session);
+    terminal.shows("READY");
+    terminal.send(b"/model");
+    terminal.send(b"\r");
+    within("the command", || input().ends_with("/model\r"));
+    let task = rig.send(&a, 1, B, "after the command");
+    waits(&rig, &task, "agent not ready");
+    assert_eq!(status(), "unsent input");
+    // An arrow and an Enter pick in its dialog.
+    terminal.send(b"\x1b[B");
+    terminal.send(b"\r");
+    ended(1);
+    await_task(&rig, &task, &fake);
+    end_turn(&rig, &task, &fake);
+    within("the agent ready", || status() == "ready");
+
+    terminal.send(b"/model");
+    terminal.send(b"\r");
+    terminal.send(b"n");
+    within("the draft", || input().ends_with("/model\rn"));
+    ended(2);
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(status(), "unsent input");
+    terminal.send(b"\x7f");
+    within("nothing left", || status() == "ready");
+    terminal.detach();
+}
+
 /// The session's status as `atem agent list` shows it.
 fn session_status(rig: &Rig, session: &str) -> String {
     let list = rig.request(json!({"op":"list"}), "sessions");

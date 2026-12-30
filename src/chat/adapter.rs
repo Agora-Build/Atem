@@ -151,6 +151,9 @@ pub enum LogItem {
         #[serde(default)]
         at_ms: i64,
     },
+    /// A command of the agent's own that starts no turn (Claude's `/model`)
+    /// ran and its dialog closed: what was typed for it is gone.
+    CommandEnded,
     /// Content that was already in a log the adapter switched to (a resume of
     /// another session): history only, never live events. Never nested.
     Backfill(Box<LogItem>),

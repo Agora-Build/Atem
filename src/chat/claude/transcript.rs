@@ -128,6 +128,16 @@ impl TranscriptReader {
             self.queued_command(v, out);
             return;
         }
+        if kind == "system" {
+            // A few commands are recorded so (Claude Code 2.1.295's `/btw`).
+            if v.get("content")
+                .and_then(Value::as_str)
+                .is_some_and(ends_a_command)
+            {
+                self.command_ended(v, out);
+            }
+            return;
+        }
         if kind != "user" && kind != "assistant" {
             return;
         }
@@ -176,6 +186,9 @@ impl TranscriptReader {
                 return;
             };
             if text.starts_with("<command-") || text.starts_with("<local-command-") {
+                if ends_a_command(&text) {
+                    self.command_ended(v, out);
+                }
                 return;
             }
             if !self.remember(uuid) {
@@ -270,7 +283,22 @@ impl TranscriptReader {
     }
 }
 
+/// Whether an entry's text is what a command of Claude's own said, written
+/// when it ends.
+fn ends_a_command(text: &str) -> bool {
+    text.starts_with("<local-command-stdout>") || text.starts_with("<local-command-stderr>")
+}
+
 impl TranscriptReader {
+    fn command_ended(&mut self, v: &Value, out: &mut Vec<LogItem>) {
+        let uuid = v.get("uuid").and_then(Value::as_str);
+        if v.get("isSidechain").and_then(Value::as_bool) != Some(true)
+            && uuid.is_some_and(|uuid| self.remember(uuid))
+        {
+            out.push(LogItem::CommandEnded);
+        }
+    }
+
     /// Input the user sent while Claude worked, taken into the running turn
     /// at a tool boundary (Claude Code 2.1.302: an `attachment` record of
     /// type `queued_command`, `commandMode` `prompt`, its `prompt` the text;
@@ -736,9 +764,34 @@ mod tests {
         s += "{\"type\":\"attachment\",\"attachment\":{}}\n{\"type\":\"system\"}\n";
         let (_d, mut r) = reader_with(&s);
         let items = r.poll();
-        assert_eq!(items.len(), 1, "{items:?}");
-        assert!(matches!(&items[0], L::UserMessage { id, turn_id, text, .. }
+        assert_eq!(items.len(), 2, "{items:?}");
+        assert_eq!(items[0], L::CommandEnded);
+        assert!(matches!(&items[1], L::UserMessage { id, turn_id, text, .. }
             if id == "u5" && turn_id == "p5" && text == "real"));
+    }
+
+    /// Each command once, as Claude Code writes its end (2.1.295 and
+    /// 2.1.357); a shell command's output is followed by a turn.
+    #[test]
+    fn a_commands_output_ends_it() {
+        let system = |uuid: &str, more: &str, content: &str| {
+            format!(
+                "{{\"type\":\"system\",\"subtype\":\"local_command\",\"uuid\":\"{uuid}\",{more}\"content\":\"{content}\"}}\n"
+            )
+        };
+        let model = user_line("u1", "", r#""<local-command-stdout>Set model to x""#);
+        let s = [
+            user_line("u0", "", r#""<command-name>/model</command-name>""#),
+            model.clone(),
+            model,
+            user_line("u2", "", r#""<local-command-stderr>no""#),
+            system("s1", "", "<command-name>/btw</command-name>"),
+            system("s2", "", "<local-command-stdout></local-command-stdout>"),
+            system("s3", "\"isSidechain\":true,", "<local-command-stdout>x"),
+        ]
+        .concat();
+        let (_d, mut r) = reader_with(&s);
+        assert_eq!(r.poll(), vec![L::CommandEnded; 3]);
     }
 
     #[test]
