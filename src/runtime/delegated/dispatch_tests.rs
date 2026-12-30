@@ -1348,6 +1348,26 @@ fn a_prompt_that_was_never_written_is_sent_again() {
     });
 }
 
+/// A menu that a command from the chat opened (designs/agent-chat-api.md
+/// §3.7): a task waits as while the agent works, and goes in once it closed.
+#[test]
+fn a_task_waits_while_a_menu_is_open() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let os = ManualOs::at(host_now().wall_ms);
+        let (phone, _) = delegated(&mut rig, root, &os, true);
+        let sid = rig.sid.clone();
+        rig.sessions.get_mut(&sid).unwrap().chat.set_menu(true);
+        let task = enqueue(&mut rig, &phone, "AFTER_THE_MENU");
+        passes(&mut rig, 3);
+        assert_eq!(said(&rig, &task), "delivered (agent working)");
+        assert!(attempts(&rig, &task).is_empty());
+        rig.sessions.get_mut(&sid).unwrap().chat.set_menu(false);
+        rig.until(|r| input(r).contains("AFTER_THE_MENU")).await;
+        complete(&mut rig, &task).await;
+    });
+}
+
 /// The phone stops the task from its mailbox while its prompt is on its way,
 /// and the worker writes nothing of it: Paused, `interrupted`, never tried
 /// again.

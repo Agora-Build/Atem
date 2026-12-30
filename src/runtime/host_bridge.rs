@@ -77,9 +77,11 @@ use crate::session::{Provider, SessionId};
 use crate::session_protocol::file_journal::FileJournal;
 use crate::session_protocol::host::{
     AdoptedChat, Attach, ChatReply, DETAIL_APPROVAL_WAITING, DETAIL_DELIVERED_WHILE_BUSY,
-    DETAIL_QUESTION_ON_SCREEN, DETAIL_TASK_RUNNING, DETAIL_TURN_DONE, DETAIL_TURN_INTERRUPTED,
-    DispatchReport, Effect, HostConfig, HostContext, HostInterrupt, LEASE_EPOCH_BLOCK, LEASE_MS,
-    Origin, RECONCILE_MS, Reconciled, SessionHost, SessionSpec, random_ids, reconcile_turn,
+    DETAIL_MENU_CLOSED, DETAIL_MENU_NOT_CLOSED, DETAIL_MENU_OPEN, DETAIL_QUESTION_ON_SCREEN,
+    DETAIL_SENT_AS_COMMAND, DETAIL_TASK_RUNNING, DETAIL_TURN_DONE, DETAIL_TURN_INTERRUPTED,
+    DETAIL_UNKNOWN_COMMAND, DispatchReport, Effect, HostConfig, HostContext, HostInterrupt,
+    LEASE_EPOCH_BLOCK, LEASE_MS, Origin, RECONCILE_MS, Reconciled, SessionHost, SessionSpec,
+    random_ids, reconcile_turn,
 };
 use crate::session_protocol::journal::TurnIds;
 use crate::session_protocol::membership::{
@@ -127,6 +129,10 @@ const NOT_AVAILABLE: &str = "chat is not available for this agent";
 /// A prompt's file went between its acceptance and its dispatch.
 const FILE_GONE: &str = "a file is no longer on this host; send it again";
 const NO_TURN: &str = "no turn was running";
+/// A command for a worker of an older build, which can't tell what became
+/// of it.
+const REOPEN_FOR_COMMANDS: &str =
+    "this session was started by an older Atem; reopen the session to send commands";
 /// An interrupt on a session without chat: nothing knows whether a turn runs.
 const NO_TURN_STATE: &str = "no turn state; use the terminal";
 /// An interrupt whose Esc only handed a waiting Codex approval to Codex's
@@ -441,14 +447,16 @@ enum Pending {
         process_gen: String,
     },
     Prompt(String),
-    /// A force send written into a working agent's input (`chat.force_send`):
-    /// its receipt completes once the worker reports the write (`delivered
-    /// while busy`, no `result`).
-    Delivered(String),
+    /// A force send written into a working agent's input (`chat.force_send`),
+    /// or a command of the agent's own: its receipt completes once the worker
+    /// reports the write, with this detail and no `result`.
+    Delivered(String, &'static str),
     Interrupt(String),
+    /// An `interrupt` that closes the open menu, and nothing else.
+    CloseMenu(String),
     /// A `model` switch's keys (designs/agent-auth.md §5): its answer
-    /// completes the receipt.
-    Model(String),
+    /// completes the receipt, with this detail.
+    Model(String, Option<&'static str>),
     /// The interrupt key the host wrote on its own authority for
     /// host-work's attempt (session-v1 R9.14 item 5): no receipt; its
     /// outcome goes to host-work (`host_interrupt_reports`).
@@ -558,6 +566,8 @@ struct PerSession {
     /// What the host was last told refuses every chat prompt and `model`
     /// switch (`set_prompt_block`).
     prompt_block: Option<&'static str>,
+    /// Its conversations were told that a command's menu is open.
+    menu: bool,
 }
 
 /// An approval the host opened, as the worker knows it.
@@ -3807,6 +3817,12 @@ impl HostBridge {
         let Some(session) = session_of(cx, sid).filter(|s| s.is_live()) else {
             return Some(DispatchReport::FailedNoEffect);
         };
+        // Accepted just before the menu opened.
+        if matches!(kind, ReceiptKind::Prompt | ReceiptKind::Model) && session.menu() {
+            return Some(DispatchReport::Refused {
+                detail: DETAIL_MENU_OPEN.into(),
+            });
+        }
         match kind {
             ReceiptKind::Prompt => {
                 let text = payload.get("text").and_then(Value::as_str).unwrap_or("");
@@ -3830,6 +3846,10 @@ impl HostBridge {
                     };
                     return Some(DispatchReport::Refused { detail });
                 }
+                // Host work never gets here with one (`SessionHost::submit`).
+                if crate::chat::session::is_command(text) {
+                    return self.dispatch_command(request_id, sid, text, not_after, cx);
+                }
                 let generation = session.chat.generation().to_string();
                 // A `model` switch's keys still going count as typed.
                 let input_count = session.draft_count();
@@ -3844,16 +3864,7 @@ impl HostBridge {
                         Ok(text) => text,
                         // Why (the agent is busy, Codex before its first
                         // prompt, ...) goes to the submitter.
-                        Err(outs) => {
-                            let detail = outs.iter().find_map(|o| match o {
-                                Out::Error { text, .. } => Some(text.clone()),
-                                _ => None,
-                            });
-                            return Some(match detail {
-                                Some(detail) => DispatchReport::Refused { detail },
-                                None => DispatchReport::FailedNoEffect,
-                            });
-                        }
+                        Err(outs) => return Some(not_sent(&outs)),
                     };
                 let sent_ms = wall_ms() as i64;
                 match session.paste(&text, not_after) {
@@ -3882,9 +3893,27 @@ impl HostBridge {
                         detail: NO_TURN_STATE.into(),
                     });
                 }
-                if !turn_known_to_run(session) {
+                // An open menu is closed, and the turn goes on; so it does
+                // when the menu closed just before.
+                if session.menu() {
+                    return match session.close_menu() {
+                        Ok(seq) => {
+                            self.pending.insert(
+                                (sid.to_string(), seq),
+                                Pending::CloseMenu(request_id.into()),
+                            );
+                            None
+                        }
+                        Err(_) => Some(DispatchReport::FailedNoEffect),
+                    };
+                }
+                let nothing_to_stop = match session.menu_just_closed() {
+                    true => Some(DETAIL_MENU_CLOSED),
+                    false => (!turn_known_to_run(session)).then_some(NO_TURN),
+                };
+                if let Some(detail) = nothing_to_stop {
                     return Some(DispatchReport::Completed {
-                        detail: Some(NO_TURN.into()),
+                        detail: Some(detail.into()),
                         turn_id: None,
                         user_message_id: None,
                     });
@@ -3913,7 +3942,7 @@ impl HostBridge {
             ReceiptKind::Approval => Some(DispatchReport::FailedNoEffect),
             ReceiptKind::Model => {
                 let model = payload.get("model").and_then(Value::as_str).unwrap_or("");
-                self.dispatch_model(request_id, sid, model, session, not_after)
+                self.dispatch_model(request_id, sid, model, session, not_after, false)
             }
             // The worker owns the rules; its answer completes it.
             ReceiptKind::ApprovalRuleRevoke => {
@@ -3954,16 +3983,7 @@ impl HostBridge {
                 .submit_force(request_id, &generation, text, input_count, false)
             {
                 Ok(submitted) => submitted,
-                Err(outs) => {
-                    let detail = outs.iter().find_map(|o| match o {
-                        Out::Error { text, .. } => Some(text.clone()),
-                        _ => None,
-                    });
-                    return Some(match detail {
-                        Some(detail) => DispatchReport::Refused { detail },
-                        None => DispatchReport::FailedNoEffect,
-                    });
-                }
+                Err(outs) => return Some(not_sent(&outs)),
             };
         let sent_ms = wall_ms() as i64;
         match submitted {
@@ -3989,7 +4009,7 @@ impl HostBridge {
                         .mark_delivered(request_id, Instant::now(), sent_ms);
                     self.pending.insert(
                         (sid.to_string(), seq),
-                        Pending::Delivered(request_id.into()),
+                        Pending::Delivered(request_id.into(), DETAIL_DELIVERED_WHILE_BUSY),
                     );
                     None
                 }
@@ -3998,6 +4018,63 @@ impl HostBridge {
                     Some(DispatchReport::FailedNoEffect)
                 }
             },
+        }
+    }
+
+    /// A command of the agent's own (designs/agent-chat-api.md §3.7): typed at
+    /// once, its receipt completed once the worker says what became of it.
+    /// `/model NAME` is the `model` submission of that name.
+    fn dispatch_command(
+        &mut self,
+        request_id: &str,
+        sid: &str,
+        text: &str,
+        not_after: Option<u64>,
+        cx: &mut Cx,
+    ) -> Option<DispatchReport> {
+        let session = session_of(cx, sid)?;
+        let refused = |detail: &str| {
+            Some(DispatchReport::Refused {
+                detail: detail.into(),
+            })
+        };
+        if !session.commands {
+            return refused(REOPEN_FOR_COMMANDS);
+        }
+        let (name, rest) = text
+            .trim()
+            .split_once(char::is_whitespace)
+            .unwrap_or((text.trim(), ""));
+        // An Enter on `/` alone would take the first command the agent lists.
+        if name == "/" {
+            return refused(DETAIL_UNKNOWN_COMMAND);
+        }
+        if name == "/model" && !rest.trim().is_empty() {
+            let model = rest.trim();
+            return self.dispatch_model(request_id, sid, model, session, not_after, true);
+        }
+        let generation = session.chat.generation().to_string();
+        let input_count = session.draft_count();
+        let text =
+            match session
+                .chat
+                .submit_command(request_id, &generation, text, input_count, false)
+            {
+                Ok(text) => text,
+                Err(outs) => return Some(not_sent(&outs)),
+            };
+        match session.command(&text, not_after, request_id) {
+            Ok(seq) => {
+                self.pending.insert(
+                    (sid.to_string(), seq),
+                    Pending::Delivered(request_id.into(), DETAIL_SENT_AS_COMMAND),
+                );
+                None
+            }
+            Err(error) => {
+                session.chat.delivery_failed(request_id, &error.to_string());
+                Some(DispatchReport::FailedNoEffect)
+            }
         }
     }
 
@@ -4110,6 +4187,7 @@ impl HostBridge {
                 remote: VecDeque::new(),
                 force_block: None,
                 prompt_block: None,
+                menu: false,
             },
         );
     }
@@ -4117,6 +4195,15 @@ impl HostBridge {
     /// The session's lifecycle and activity, as the host's registry shows it.
     fn sync_state(&mut self, id: &SessionId, cx: &mut Cx) {
         let sid = id.as_str();
+        // An open menu is told before anything is refused for it, below or in
+        // this pass.
+        let menu = cx.sessions[id].menu();
+        if let Some(per) = self.per.get_mut(sid).filter(|p| p.registered)
+            && std::mem::replace(&mut per.menu, menu) != menu
+        {
+            let outs = cx.sessions.get_mut(id).expect("listed").take_chat();
+            self.chat_outs(sid, outs, cx);
+        }
         let session = &cx.sessions[id];
         let (state, status, activity) =
             (session.state, session.exit_status.clone(), session.activity);
@@ -4126,6 +4213,12 @@ impl HostBridge {
         if per.state != state {
             per.state = state;
             per.remote.clear();
+            // What the worker answered before the agent went counts: a
+            // command may have ended it (`/exit`).
+            let results = cx.sessions.get_mut(id).expect("listed").take_results();
+            for result in results {
+                self.write_result(sid, result, cx);
+            }
             let effects = match state {
                 BrokerState::Running => Vec::new(),
                 BrokerState::Exited => self.host.process_exited(sid, status),
@@ -4162,8 +4255,8 @@ impl HostBridge {
             per.force_block = block;
             self.host.set_force_send_block(sid, block);
         }
-        // Why every chat prompt and `model` switch is refused now: a
-        // question an Enter would answer while the agent may read ready.
+        // Why every chat prompt and `model` switch is refused now: a menu, or
+        // a question an Enter would answer while the agent may read ready.
         let block = (state == BrokerState::Running)
             .then(|| prompt_block(session))
             .flatten();
@@ -4389,7 +4482,7 @@ impl HostBridge {
                     self.exec(effects, cx);
                 }
             }
-            Pending::Delivered(request_id) => {
+            Pending::Delivered(request_id, detail) => {
                 let report = if result.consumed {
                     // Held at the write boundary: an approval or a question
                     // took the screen meanwhile (the worker says which).
@@ -4401,7 +4494,7 @@ impl HostBridge {
                     }
                 } else {
                     failure.unwrap_or(DispatchReport::Completed {
-                        detail: Some(DETAIL_DELIVERED_WHILE_BUSY.into()),
+                        detail: Some(detail.into()),
                         turn_id: None,
                         user_message_id: None,
                     })
@@ -4418,7 +4511,27 @@ impl HostBridge {
             Pending::HostInterrupt(request_id) => {
                 self.interrupt_reported(request_id, interrupt_report(&result));
             }
-            Pending::Model(request_id) => self.model_written(sid, &request_id, result, cx),
+            Pending::Model(request_id, detail) => {
+                self.model_written(sid, &request_id, detail, result, cx)
+            }
+            Pending::CloseMenu(request_id) => {
+                let report = if result.ok {
+                    DispatchReport::Completed {
+                        detail: Some(DETAIL_MENU_CLOSED.into()),
+                        turn_id: None,
+                        user_message_id: None,
+                    }
+                } else {
+                    if let Some(session) = session_of(cx, sid) {
+                        session.menu_not_closed();
+                    }
+                    DispatchReport::Refused {
+                        detail: DETAIL_MENU_NOT_CLOSED.into(),
+                    }
+                };
+                let effects = self.host.dispatch_report(&request_id, report);
+                self.exec(effects, cx);
+            }
             Pending::Interrupt(request_id) => {
                 let failure = if result.consumed {
                     Some(DispatchReport::Refused {
@@ -5874,11 +5987,12 @@ fn reconciled(s: Option<&BrokerSession>, r: &Reconciling, expired: bool) -> Reco
 
 /// Why a force send to `session` is refused now (`busy`): a task's turn
 /// may run there (`task`: a task prompt's pause holds, durable across a
-/// restart; one that only `delivers` something is no task's); an approval
-/// waits, or the agent's own dialog is on the screen; a question shown while
-/// the agent may read ready (`prompt_block`); while the agent works (a
-/// prompt to a ready one is today's, with today's holds), any other question
-/// on the screen. `None` while nothing would take the Enter.
+/// restart; one that only `delivers` something is no task's); a command's
+/// menu is open; an approval waits, or the agent's own dialog is on the
+/// screen; a question shown while the agent may read ready
+/// (`prompt_block`); while the agent works (a prompt to a ready one is
+/// today's, with today's holds), any other question on the screen. `None`
+/// while nothing would take the Enter.
 fn force_send_block(session: &BrokerSession, task: bool) -> Option<&'static str> {
     use super::worker_protocol::Held;
     if task {
@@ -5886,6 +6000,9 @@ fn force_send_block(session: &BrokerSession, task: bool) -> Option<&'static str>
     }
     if !session.chat_v1 {
         return None;
+    }
+    if session.menu() {
+        return Some(DETAIL_MENU_OPEN);
     }
     let busy = !session.chat.takes_prompt();
     match session.held {
@@ -5897,13 +6014,29 @@ fn force_send_block(session: &BrokerSession, task: bool) -> Option<&'static str>
 }
 
 /// Why every chat prompt and `model` switch to `session` is refused now
-/// (`busy`), as an approval dialog holds them: the agent asks a question an
-/// Enter would answer while it may read ready (Codex's plan and rate-limit
-/// prompts: `prompts_held`'s `all`). Any other question holds force sends
-/// only (`force_send_block`).
+/// (`busy`), as an approval dialog holds them: a command's menu is open, or
+/// the agent asks a question an Enter would answer while it may read ready
+/// (Codex's plan and rate-limit prompts: `prompts_held`'s `all`). Any other
+/// question holds force sends only (`force_send_block`).
 pub(super) fn prompt_block(session: &BrokerSession) -> Option<&'static str> {
     use super::worker_protocol::Held;
+    if session.menu() {
+        return Some(DETAIL_MENU_OPEN);
+    }
     (session.held == Some(Held::Question) && session.held_all).then_some(DETAIL_QUESTION_ON_SCREEN)
+}
+
+/// What the chat session refused, as its submitter hears it: why (the agent
+/// is busy, Codex before its first prompt, ...).
+fn not_sent(outs: &[Out]) -> DispatchReport {
+    let detail = outs.iter().find_map(|o| match o {
+        Out::Error { text, .. } => Some(text.clone()),
+        _ => None,
+    });
+    match detail {
+        Some(detail) => DispatchReport::Refused { detail },
+        None => DispatchReport::FailedNoEffect,
+    }
 }
 
 /// §6: what a failed host write proves (`None`: it was written).

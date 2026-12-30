@@ -40,6 +40,7 @@ pub mod typed;
 pub mod worker;
 pub mod worker_approvals;
 pub mod worker_chat;
+pub mod worker_command;
 pub mod worker_creds;
 pub mod worker_protocol;
 pub mod workspace_launch;
