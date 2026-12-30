@@ -212,9 +212,9 @@ impl RuntimeClient {
     /// The next runtime, for a window whose runtime went away. It leaves the
     /// start to others for `START_WAIT`: after a restart a client starts one,
     /// after a crash the service does. A second start would race that one:
-    /// the service manager stops the first of the two, and launchd holds the
-    /// second back for 10 s. Then, when it was `restarting`, as
-    /// [`Self::reconnect`]; else `None`: someone stopped it.
+    /// systemd's `restart` and a rewritten plist's `bootout` stop the first
+    /// of the two. Then, when it was `restarting`, as [`Self::reconnect`];
+    /// else `None`: someone stopped it.
     pub async fn next(restarting: bool) -> Result<Option<Self>> {
         match Self::next_at(&Locator::default_paths(), START_WAIT).await? {
             None if restarting => Self::reconnect().await.map(Some),
@@ -684,7 +684,8 @@ async fn stop_for_restart(
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    // launchd ignores a start of a job whose process it hasn't collected.
+    // launchd ignores a start of a job whose process it hasn't collected;
+    // after `GONE_WAIT` the start is tried anyway.
     if cfg!(target_os = "macos") {
         reaped(old, GONE_WAIT).await;
     }
