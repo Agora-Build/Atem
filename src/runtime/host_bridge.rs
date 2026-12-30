@@ -137,8 +137,6 @@ const RULE_NOT_KEPT: &str =
     "allowed once; the rule wasn't kept: this session already holds 32 rules";
 /// A revoke whose rule the worker no longer held.
 const RULE_GONE: &str = "the rule is no longer active";
-/// Esc interrupts Claude Code's and Codex's current turn.
-const INTERRUPT_KEY: &[u8] = b"\x1b";
 /// Identity of a host without a verified pairing (no attachment is ever
 /// authorized under it).
 const UNPAIRED: &str = "unpaired";
@@ -3321,8 +3319,7 @@ impl HostBridge {
                     request_id,
                 } => {
                     self.sync_epoch(&session_id, cx);
-                    let written = session_of(cx, &session_id)
-                        .map(|s| s.write_tagged(INTERRUPT_KEY, WriteTag::Host, None));
+                    let written = session_of(cx, &session_id).map(|s| s.interrupt(None));
                     match written {
                         Some(Ok(seq)) => {
                             #[cfg(debug_assertions)]
@@ -3854,7 +3851,7 @@ impl HostBridge {
                         user_message_id: None,
                     });
                 }
-                match session.write_tagged(INTERRUPT_KEY, WriteTag::Host, not_after) {
+                match session.interrupt(not_after) {
                     Ok(seq) => {
                         self.pending.insert(
                             (sid.to_string(), seq),

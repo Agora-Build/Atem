@@ -372,6 +372,9 @@ pub struct ChatSession {
     /// proves it was delivered, so its turn may still complete with its requestId.
     expired: Option<(String, String)>,
     input_mark: u64,
+    /// The running turn was stopped before its answer (`on_key`), and whether
+    /// its prompt may still be back in the agent's input.
+    put_back: Option<bool>,
     /// Text was typed before the session started (`on_input`).
     typed_early: bool,
     current_turn: Option<(String, Option<String>)>,
@@ -766,6 +769,7 @@ impl ChatSession {
             pending: None,
             expired: None,
             input_mark: 0,
+            put_back: None,
             typed_early: false,
             current_turn: None,
             riders: Vec::new(),
@@ -1323,7 +1327,7 @@ impl ChatSession {
                 // The first startup hook can be observed after terminal
                 // typing. It is no evidence that those bytes were submitted.
                 if self.started {
-                    self.input_mark = input_count;
+                    self.took_input(input_count);
                 }
                 self.started = true;
                 self.wait_held = false;
@@ -1384,7 +1388,7 @@ impl ChatSession {
                 if !taken && !delivered {
                     // A prompt sent at the terminal: the agent took all that
                     // was typed there.
-                    self.input_mark = input_count;
+                    self.took_input(input_count);
                 }
                 if !delivered && let Some(hook) = hook {
                     self.hook_read(hook);
@@ -1407,7 +1411,7 @@ impl ChatSession {
                 self.wait_held = false;
                 if self.live() && self.status.state == State::Waiting {
                     if past_turn {
-                        self.input_mark = input_count;
+                        self.took_input(input_count);
                         self.set_status(State::Ready, None, now_ms, &mut out);
                     } else {
                         self.set_status(State::Working, None, now_ms, &mut out);
@@ -1447,7 +1451,7 @@ impl ChatSession {
                 if let Some(turn) = open {
                     self.complete(turn, Outcome::Done, &mut out);
                 }
-                self.input_mark = input_count;
+                self.took_input(input_count);
                 // Unless the next prompt went in after it (its entry not
                 // read yet): its turn runs.
                 if !prompted {
@@ -1956,7 +1960,7 @@ impl ChatSession {
                     self.hook_end_owed = (outcome == Outcome::Done).then(|| turn_id.clone());
                     self.complete(turn_id, outcome, &mut out);
                 }
-                self.input_mark = input_count;
+                self.took_input(input_count);
                 // The next prompt went in after this end (its hook read
                 // with it, its entry not yet): its turn runs.
                 if at_ms > 0 && self.prompted_since(Recorded::Log(at_ms)) {
@@ -1967,7 +1971,7 @@ impl ChatSession {
             // Only what was typed since may be a draft.
             LogItem::CommandEnded => {
                 if self.started {
-                    self.input_mark = input_count;
+                    self.took_input(input_count);
                 }
             }
             LogItem::Backfill(item) => self.on_backfill(*item),
@@ -2144,7 +2148,7 @@ impl ChatSession {
         self.typed_early |= types_text(bytes);
         let enter = bytes.ends_with(b"\r") && !bytes.ends_with(b"\x1b\r");
         if !self.typed_early && (enter || matches!(bytes, [b'0'..=b'9'])) {
-            self.input_mark = input_count;
+            self.took_input(input_count);
         }
     }
 
@@ -2153,14 +2157,31 @@ impl ChatSession {
         self.input_mark
     }
 
-    /// The `input_count`th terminal input emptied the agent's input.
+    /// The `input_count`th terminal input left nothing of those typed since
+    /// the mark.
     pub fn input_emptied(&mut self, input_count: u64) {
         self.input_mark = input_count;
     }
 
-    /// A turn runs and has no answer yet: at an Esc, Claude puts its prompt
-    /// back into the input, and records nothing.
-    pub fn unanswered(&self) -> bool {
+    /// The agent took what its input held, up to the `input_count`th.
+    fn took_input(&mut self, input_count: u64) {
+        self.input_mark = input_count;
+        self.put_back = None;
+    }
+
+    /// A key typed at the terminal. At an Esc before the answer's first word
+    /// Claude puts the prompt back into its input and records nothing: a
+    /// draft, until it is sent or a Ctrl+C or Ctrl+U clears it.
+    pub fn on_key(&mut self, bytes: &[u8]) {
+        match (bytes, self.put_back) {
+            (b"\x03" | b"\x15", Some(true)) => self.put_back = Some(false),
+            (b"\x1b" | b"\x03", None) if self.unanswered() => self.put_back = Some(true),
+            _ => {}
+        }
+    }
+
+    /// A turn runs and nothing of its answer was read.
+    fn unanswered(&self) -> bool {
         self.status.state == State::Working
             && match self.open_turn() {
                 Some(turn) => !self
@@ -2178,7 +2199,7 @@ impl ChatSession {
     /// typed there or its last turn ended, or a draft was left of it then
     /// (`runtime::typed`): a pasted prompt would submit it.
     pub fn has_unsent_input(&self, input_count: u64) -> bool {
-        input_count != self.input_mark
+        self.put_back == Some(true) || input_count != self.input_mark
     }
 
     /// Validate and, if allowed, return the text to paste (the caller pastes it with

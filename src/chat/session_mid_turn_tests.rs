@@ -1150,16 +1150,53 @@ fn a_prompt_sent_at_the_terminal_is_no_draft_during_its_turn() {
     assert!(s.has_unsent_input(1));
 }
 
-/// Until its answer begins, an Esc makes Claude take the prompt back.
+/// An Esc before the answer's first word puts the prompt back into Claude's
+/// input, with no record of it: a draft until it is sent again or cleared.
 #[test]
-fn a_turn_is_unanswered_until_its_first_words() {
-    let mut s = ChatSession::new("g1".into(), 0);
-    s.on_event(started(), 1, 0);
-    assert!(!s.unanswered());
-    s.on_event(hook("go", None, 1_010), 2, 2);
-    assert!(s.unanswered());
+fn a_prompt_an_esc_put_back_is_a_draft() {
+    const ESC: &[u8] = b"\x1b";
+    const CTRL_C: &[u8] = b"\x03";
+    let in_a_turn = || {
+        let mut s = ChatSession::new("g1".into(), 0);
+        s.on_event(started(), 1, 0);
+        // Between turns it puts nothing back.
+        s.on_key(ESC);
+        assert!(!s.has_unsent_input(0));
+        s.on_event(hook("go", None, 1_010), 2, 2);
+        s
+    };
+    // Its entry read or not yet.
+    for read in [false, true] {
+        let mut s = in_a_turn();
+        if read {
+            s.on_log(entry("u1", "t1", "go", 1_020), 3, 2);
+        }
+        assert!(!s.has_unsent_input(2));
+        s.on_key(ESC);
+        assert!(s.submit_force("f1", "g1", "x", 2, false).is_err());
+        // Text typed after it and deleted again leaves the prompt there.
+        s.input_emptied(4);
+        assert!(s.has_unsent_input(4));
+        // Cleared: whatever is pressed then, the agent does nothing.
+        for key in [CTRL_C, CTRL_C, ESC] {
+            s.on_key(key);
+            assert!(!s.has_unsent_input(4), "{key:?}");
+        }
+        s.on_event(hook("go on", None, 1_030), 4, 6);
+        assert!(!s.has_unsent_input(6));
+        s.on_key(CTRL_C);
+        assert!(s.has_unsent_input(6));
+        // Sent again, or its end recorded after all.
+        s.on_event(hook("go on", None, 1_040), 5, 7);
+        assert!(!s.has_unsent_input(7));
+        s.on_key(ESC);
+        s.on_log(entry("u2", "t2", "go on", 1_050), 6, 7);
+        s.on_log(ended("t2", 1_060), 7, 7);
+        assert!(!s.has_unsent_input(7));
+    }
+
+    let mut s = in_a_turn();
     s.on_log(entry("u1", "t1", "go", 1_020), 3, 2);
-    assert!(s.unanswered());
     let part = Part::Text {
         id: "p1".into(),
         markdown: "Sure".into(),
@@ -1175,7 +1212,6 @@ fn a_turn_is_unanswered_until_its_first_words() {
         4,
         2,
     );
-    assert!(!s.unanswered());
-    s.on_log(ended("t1", 1_040), 5, 2);
-    assert!(!s.unanswered());
+    s.on_key(ESC);
+    assert!(!s.has_unsent_input(2));
 }

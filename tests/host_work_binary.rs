@@ -5174,6 +5174,10 @@ fn a_force_send_goes_during_a_turn_started_at_the_terminal() {
     within("the turn ends", || {
         fake_events(&fake).contains("completed turn-1")
     });
+    turn_read(&mut mac, &mut r, &sid, "turn-1");
+    let p1 = uuid();
+    send_prompt(&mut mac, &mut r, &sid, &p1, "Now this", None);
+    user_message(&mut mac, &mut r, "Now this");
 }
 
 /// The runtime itself has read `turn`'s end in session `sid`: a chat opened

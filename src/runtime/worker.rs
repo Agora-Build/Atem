@@ -33,7 +33,7 @@ use super::worker_protocol::{
 };
 use crate::chat::adapter::{AgentAdapter, AgentEvent, Capabilities, LogItem};
 use crate::chat::approvals::Agent;
-use crate::chat::session::{ChatSession, State, types_text};
+use crate::chat::session::{ChatSession, State};
 use crate::pty_session::{FencedOutcome, PtyEvent, PtyHandle, PtyInput, SpawnSpec};
 use crate::session::{Provider, SessionId};
 use crate::terminal_share::SharedTerminal;
@@ -651,6 +651,9 @@ struct Worker {
     ready_question_on_screen: bool,
     /// What the keys typed left in the agent's input.
     typed: Typed,
+    /// The input count before the first of the keys a dialog or a question
+    /// takes now.
+    answer_from: Option<u64>,
     /// The last key went into its input: no mouse, no scrolling, no other
     /// view (Ctrl+O, Ctrl+R).
     typing: bool,
@@ -888,6 +891,7 @@ pub async fn serve(spec: WorkerSpec, listener: UnixListener, options: WorkerOpti
         question_on_screen: false,
         ready_question_on_screen: false,
         typed: Typed::default(),
+        answer_from: None,
         typing: false,
         held: (None, false),
         force_pastes: Default::default(),
@@ -1409,7 +1413,7 @@ impl Worker {
             && ((*release_approvals && self.release_for_input()) || self.consuming())
         {
             if counted {
-                self.typed_nothing();
+                self.typed_nothing(self.input.input_count() - 1);
             }
             self.send(&consumed(*seq, APPROVAL_HANDED));
             return false;
@@ -1658,40 +1662,44 @@ impl Worker {
         self.hold_prompts();
     }
 
-    /// The last terminal input counted left nothing in the agent's input: a
-    /// draft from before it stays one, and none begins with it.
-    fn typed_nothing(&mut self) {
+    /// Of the terminal inputs counted, those after the `from`th left nothing
+    /// in the agent's input: a draft from before them stays one.
+    fn typed_nothing(&mut self, from: u64) {
         let input_count = self.input.input_count();
-        if self.chat.input_mark() + 1 == input_count {
+        if self.chat.input_mark() >= from {
             self.chat.input_emptied(input_count);
             self.send(&WorkerMsg::InputEmptied { input_count });
         }
     }
 
     /// Terminal input on its way to the agent, counted already: whether it
-    /// leaves a draft. Not before the session starts (`ChatSession::on_input`
-    /// tells then), nor while a dialog or a question on the screen takes it.
+    /// leaves a draft. Before the session starts `ChatSession::on_input` tells
+    /// too, and a dialog or a question on the screen takes its answer.
     fn typed_at_the_terminal(&mut self, bytes: &[u8]) {
         let state = self.chat.status().state;
-        if state == State::Unknown {
-            return;
-        }
+        let input_count = self.input.input_count();
         let counts = crate::pty_session::may_leave_a_draft(bytes);
-        if self.dialog_on_screen || self.question_on_screen || self.ready_question_on_screen {
-            // Its answer, unless it is text: that may be for the input, had
-            // the dialog just gone.
-            if counts && !types_text(bytes) {
-                self.typed_nothing();
+        if state == State::Unknown {
+            if counts {
+                self.typed.on_input(bytes, input_count, false);
             }
             return;
         }
-        if matches!(bytes, b"\x1b" | b"\x03") && self.chat.unanswered() {
-            // The prompt may be back in the agent's input.
-            self.input.count_input();
-            self.flush_chat(true);
+        if self.dialog_on_screen || self.question_on_screen || self.ready_question_on_screen {
+            // An Enter or a digit answers it. What comes before that may be
+            // for the input, had the dialog just gone.
+            if counts {
+                let from = *self.answer_from.get_or_insert(input_count - 1);
+                if bytes.ends_with(b"\r") || matches!(bytes, [b'0'..=b'9']) {
+                    self.answer_from = None;
+                    self.typed_nothing(from);
+                }
+            }
             return;
         }
-        let input_count = self.input.input_count();
+        if counts {
+            self.answer_from = None;
+        }
         let typing = std::mem::replace(&mut self.typing, counts && bytes != b"\x12");
         let emptied = if bytes == b"\x03" {
             // Between turns it empties the input, whatever that held; else it

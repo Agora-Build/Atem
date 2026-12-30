@@ -410,7 +410,7 @@ Reported as `rejected`/`error` with these texts:
 | `a file is no longer on this host; send it again` | it went between the prompt's acceptance and its turn |
 | `commands and shell mode are not available from chat` | first non-space char is `/` or `!` (`#` is fine) |
 | `the agent is busy; wait for the current turn to finish` | status not `ready`, or another prompt waits for acceptance |
-| `the terminal has unsent input; finish or clear it there` | someone typed locally since the last turn or command of Claude's own (`/model`) ended, or before and didn't send it |
+| `the terminal has unsent input; finish or clear it there` | someone typed in the terminal and didn't send it, a command of the agent's own (`/model`) is open there, or an Esc before the answer began put the prompt back |
 | `type a first prompt in the terminal: Codex reports nothing before it (and Atem's Codex hooks must be trusted in its /hooks)` | Codex before its first hook (status `unknown`) |
 | `chat is not available for this agent[: <reason>]` | no `chat-v1` capability (Codex hooks off, Claude hooks inactive) |
 
