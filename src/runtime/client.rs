@@ -550,7 +550,8 @@ async fn dial_at(socket: &Path) -> std::io::Result<UnixStream> {
 /// No second replacement within this long: two atem builds in use would
 /// otherwise keep replacing each other's runtime.
 pub const REPLACE_WINDOW: Duration = Duration::from_secs(60);
-/// How long a client waits for the old runtime to go.
+/// How long a client waits for the old runtime to go, and on macOS then for
+/// launchd to collect its process.
 const GONE_WAIT: Duration = Duration::from_secs(5);
 
 /// The version part of a build id (`0.7.1+…` → `0.7.1`).
@@ -683,7 +684,25 @@ async fn stop_for_restart(
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    // launchd ignores a start of a job whose process it hasn't collected.
+    if cfg!(target_os = "macos") {
+        reaped(old, GONE_WAIT).await;
+    }
     Ok(Ok(()))
+}
+
+/// Waits until process `pid` is gone, collected by its parent, or `limit`
+/// is over. Whether it is gone.
+async fn reaped(pid: u32, limit: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + limit;
+    // Signal 0 still reaches a process that ended and wasn't collected.
+    while unsafe { libc::kill(pid as libc::pid_t, 0) } == 0 {
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    true
 }
 
 /// Whether the runtime of pid `old` no longer serves `locator`: nothing
@@ -1008,8 +1027,21 @@ fn other_op(message: &RuntimeMsg) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::went_away;
+    use super::{reaped, went_away};
     use std::io::{Error, ErrorKind};
+    use std::time::Duration;
+
+    /// A restart on macOS waits for this: launchd ignores a start while it
+    /// still counts the old process.
+    #[tokio::test]
+    async fn a_process_is_gone_once_its_parent_collected_it() {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        // Ended or not, nobody has collected it yet.
+        assert!(!reaped(pid, Duration::from_millis(100)).await);
+        child.wait().unwrap();
+        assert!(reaped(pid, Duration::from_millis(100)).await);
+    }
 
     /// A runtime that welcomes a passive look and then dies with its
     /// `status` request unread resets the look (on macOS it only closes):

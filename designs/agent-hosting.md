@@ -320,7 +320,10 @@ succeeds (a paired and verified host's `atem pair` installs a missing one),
   (`bootout` returns while the runtime still exits, and a `bootstrap` before
   that end fails), then `bootstrap`. A start or restart whose `kickstart`
   fails (launchd holds no such job) runs `bootstrap`, which loads the job and
-  starts it.
+  starts it. A restart waits until launchd has collected the old runtime's
+  process, then runs a plain `kickstart`: launchd ignores one while it still
+  counts the old process, and with `kickstart -k` it was seen to kill the
+  runtime it had just started and to wait 10 s before the next.
 - The service's runtime gets only `HOME` and `PATH`, as they were at the
   install; its output goes to `runtime.log`.
 - While it is installed, a command that finds no runtime starts it through
