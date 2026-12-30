@@ -646,6 +646,12 @@ impl BrokerSession {
         std::mem::take(&mut self.host_results)
     }
 
+    /// The outcome of the write `seq` alone, if it came.
+    pub fn take_result(&mut self, seq: u64) -> Option<WriteOutcome> {
+        let at = self.host_results.iter().position(|r| r.seq == seq)?;
+        Some(self.host_results.remove(at))
+    }
+
     /// What the chat session produced since the last call.
     pub fn take_chat(&mut self) -> Vec<Out> {
         std::mem::take(&mut self.chat_out)
