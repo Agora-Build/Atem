@@ -1381,6 +1381,11 @@ impl ChatSession {
                 if !taken {
                     delivered = self.delivered_hook(&text, at_ms, now_ms);
                 }
+                if !taken && !delivered {
+                    // A prompt sent at the terminal: the agent took all that
+                    // was typed there.
+                    self.input_mark = input_count;
+                }
                 if !delivered && let Some(hook) = hook {
                     self.hook_read(hook);
                 }
@@ -2153,9 +2158,25 @@ impl ChatSession {
         self.input_mark = input_count;
     }
 
-    /// Terminal input (`input_count`) arrived since the last turn ended, or
-    /// that turn left a draft of it (`runtime::typed`): a pasted prompt would
-    /// submit it.
+    /// A turn runs and has no answer yet: at an Esc, Claude puts its prompt
+    /// back into the input, and records nothing.
+    pub fn unanswered(&self) -> bool {
+        self.status.state == State::Working
+            && match self.open_turn() {
+                Some(turn) => !self
+                    .history
+                    .iter()
+                    .rev()
+                    .take_while(|m| m.turn_id == turn)
+                    .any(|m| m.role == Role::Assistant),
+                // Its entry isn't read yet.
+                None => !self.delivery_hold,
+            }
+    }
+
+    /// Terminal input (`input_count`) arrived since the agent took a prompt
+    /// typed there or its last turn ended, or a draft was left of it then
+    /// (`runtime::typed`): a pasted prompt would submit it.
     pub fn has_unsent_input(&self, input_count: u64) -> bool {
         input_count != self.input_mark
     }

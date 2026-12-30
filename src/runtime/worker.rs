@@ -33,7 +33,7 @@ use super::worker_protocol::{
 };
 use crate::chat::adapter::{AgentAdapter, AgentEvent, Capabilities, LogItem};
 use crate::chat::approvals::Agent;
-use crate::chat::session::{ChatSession, State};
+use crate::chat::session::{ChatSession, State, types_text};
 use crate::pty_session::{FencedOutcome, PtyEvent, PtyHandle, PtyInput, SpawnSpec};
 use crate::session::{Provider, SessionId};
 use crate::terminal_share::SharedTerminal;
@@ -1388,11 +1388,13 @@ impl Worker {
     fn broker_message(&mut self, message: BrokerMsg) -> bool {
         // Counted as the broker counted it, whether it is written or not:
         // the marks compare the two counts.
+        let mut counted = false;
         if let BrokerMsg::Write { bytes, .. } = &message
             && let Ok(bytes) = write_bytes(bytes)
             && crate::pty_session::may_leave_a_draft(&bytes)
         {
             self.chat.on_input(&bytes, self.input.count_input());
+            counted = true;
         }
         if let BrokerMsg::Write {
             seq,
@@ -1406,6 +1408,9 @@ impl Worker {
         } = &message
             && ((*release_approvals && self.release_for_input()) || self.consuming())
         {
+            if counted {
+                self.typed_nothing();
+            }
             self.send(&consumed(*seq, APPROVAL_HANDED));
             return false;
         }
@@ -1653,20 +1658,40 @@ impl Worker {
         self.hold_prompts();
     }
 
+    /// The last terminal input counted left nothing in the agent's input: a
+    /// draft from before it stays one, and none begins with it.
+    fn typed_nothing(&mut self) {
+        let input_count = self.input.input_count();
+        if self.chat.input_mark() + 1 == input_count {
+            self.chat.input_emptied(input_count);
+            self.send(&WorkerMsg::InputEmptied { input_count });
+        }
+    }
+
     /// Terminal input on its way to the agent, counted already: whether it
     /// leaves a draft. Not before the session starts (`ChatSession::on_input`
     /// tells then), nor while a dialog or a question on the screen takes it.
     fn typed_at_the_terminal(&mut self, bytes: &[u8]) {
         let state = self.chat.status().state;
-        if state == State::Unknown
-            || self.dialog_on_screen
-            || self.question_on_screen
-            || self.ready_question_on_screen
-        {
+        if state == State::Unknown {
+            return;
+        }
+        let counts = crate::pty_session::may_leave_a_draft(bytes);
+        if self.dialog_on_screen || self.question_on_screen || self.ready_question_on_screen {
+            // Its answer, unless it is text: that may be for the input, had
+            // the dialog just gone.
+            if counts && !types_text(bytes) {
+                self.typed_nothing();
+            }
+            return;
+        }
+        if matches!(bytes, b"\x1b" | b"\x03") && self.chat.unanswered() {
+            // The prompt may be back in the agent's input.
+            self.input.count_input();
+            self.flush_chat(true);
             return;
         }
         let input_count = self.input.input_count();
-        let counts = crate::pty_session::may_leave_a_draft(bytes);
         let typing = std::mem::replace(&mut self.typing, counts && bytes != b"\x12");
         let emptied = if bytes == b"\x03" {
             // Between turns it empties the input, whatever that held; else it

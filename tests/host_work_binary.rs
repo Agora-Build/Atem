@@ -5067,6 +5067,115 @@ fn a_steered_codex_turn_completes_its_prompt_and_shows_the_force_send() {
     );
 }
 
+/// `mac` types `keys` in `sid`'s terminal (its `sequence`th input there), and
+/// they are written.
+fn type_keys(
+    mac: &mut Dev,
+    r: &mut Router,
+    sid: &str,
+    attached: &Value,
+    sequence: u64,
+    keys: &[u8],
+) {
+    use base64::Engine as _;
+    let lease = mac.request(
+        r,
+        json!({"op": "acquire", "binding": mac.read(sid), "takeover": false}),
+    );
+    let mut binding = mac.read(sid);
+    binding["lease_epoch"] = lease["binding"]["lease_epoch"].clone();
+    let bytes = base64::engine::general_purpose::STANDARD.encode(keys);
+    mac.send_raw(
+        r,
+        json!({"type":"terminal","data":{"v":1,"op":"input","terminal_id":sid,
+            "generation":attached["session"]["generation"],"stream_id":attached["stream_id"],
+            "sequence":sequence,"bytes":bytes,"binding":binding}}),
+    );
+    mac.wait(r, |v| {
+        v["__type"] == "terminal" && v["op"] == "written" && v["sequence"] == sequence
+    });
+}
+
+/// A person starts a turn at the terminal and sends more from the phone: what
+/// they sent there, and the keys that answered the agent's question, are no
+/// draft while that turn runs. Text still in the input is one, and so may be
+/// the prompt after an Esc that no answer came before (Claude puts it back).
+#[test]
+fn a_force_send_goes_during_a_turn_started_at_the_terminal() {
+    let (rig, fake) = codex_rig();
+    let mut r = Router::new(&rig.astation);
+    let mut mac = Dev::new(&mut r, &rig.log, MAC, false);
+    let rid = uuid();
+    mac.launch(&mut r, &rid, &rig.sandbox.home);
+    let launched = mac.launched(&mut r, &rid);
+    let sid = launched["session_id"].as_str().unwrap().to_string();
+    mac.list(&mut r, &sid);
+    within("fake codex started", || {
+        fake_events(&fake).contains("started")
+    });
+    std::fs::write(fake.join("steer"), "").unwrap();
+    std::fs::write(fake.join("deaf"), "").unwrap();
+    let read = mac.read(&sid);
+    mac.send_raw(
+        &mut r,
+        json!({"type":"terminal","data":{"v":1,"op":"subscribe","terminal_id":sid,
+            "generation":launched["process_gen"],"binding":read}}),
+    );
+    let attached = mac.wait(&mut r, |v| {
+        v["__type"] == "terminal" && v["op"] == "attached"
+    });
+    let goes = |mac: &mut Dev, r: &mut Router, text: &str| {
+        let f = uuid();
+        send_prompt(mac, r, &sid, &f, text, Some("force_send"));
+        let delivered = receipt_in(mac, r, &f, "completed");
+        assert_eq!(delivered["detail"], "delivered while busy", "{delivered}");
+        user_message(mac, r, text);
+    };
+    let refused = |mac: &mut Dev, r: &mut Router| {
+        let f = uuid();
+        send_prompt(mac, r, &sid, &f, "Not now", Some("force_send"));
+        let refused = receipt_in(mac, r, &f, "rejected");
+        assert_eq!(
+            refused["detail"],
+            "the terminal has unsent input; finish or clear it there"
+        );
+    };
+
+    type_keys(&mut mac, &mut r, &sid, &attached, 0, b"first prompt");
+    type_keys(&mut mac, &mut r, &sid, &attached, 1, b"\r");
+    within("the first prompt", || {
+        fake_events(&fake).contains("prompt turn-1 first prompt")
+    });
+    mac.open_chat(&mut r, &sid, false);
+    user_message(&mut mac, &mut r, "first prompt");
+    goes(&mut mac, &mut r, "And this");
+
+    std::fs::write(fake.join("question.new"), "").unwrap();
+    std::fs::rename(fake.join("question.new"), fake.join("question")).unwrap();
+    within("asked", || {
+        fake_events(&fake).lines().any(|l| l == "question")
+    });
+    std::thread::sleep(Duration::from_millis(800));
+    type_keys(&mut mac, &mut r, &sid, &attached, 2, b"\r");
+    std::fs::remove_file(fake.join("question")).unwrap();
+    within("answered", || fake_events(&fake).contains("answered"));
+    std::thread::sleep(Duration::from_millis(800));
+    goes(&mut mac, &mut r, "Then that");
+
+    type_keys(&mut mac, &mut r, &sid, &attached, 3, b"a draft");
+    refused(&mut mac, &mut r);
+    type_keys(&mut mac, &mut r, &sid, &attached, 4, b"\r");
+    user_message(&mut mac, &mut r, "a draft");
+    goes(&mut mac, &mut r, "At last");
+
+    type_keys(&mut mac, &mut r, &sid, &attached, 5, b"\x1b");
+    refused(&mut mac, &mut r);
+    std::fs::write(fake.join("complete"), "").unwrap();
+    within("the turn ends", || {
+        fake_events(&fake).contains("completed turn-1")
+    });
+}
+
 /// The runtime itself has read `turn`'s end in session `sid`: a chat opened
 /// `ready` shows the turn's messages in the page its open sent (the turn
 /// ended before the open) or its `complete` (after). The fake agent's own
