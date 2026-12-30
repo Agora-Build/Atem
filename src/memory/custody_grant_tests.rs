@@ -1334,6 +1334,33 @@ fn a_session_grant_opens_the_keys_for_that_session_alone() {
     );
 }
 
+/// A custodian sends its grant on each path it has: the second copy finds
+/// the unlock done, for a session as for the whole host, as long as the keys
+/// are open for it.
+#[test]
+fn a_second_copy_of_a_grant_finds_the_unlock_done() {
+    let host = locked_host();
+    let mac = custodian(&host, "dev-mac");
+    let one = ask_for(&host, Some("ses-1"));
+    let grant = mac.grant(&one, OLD_KID, &OLD_KEY);
+    finish(&host, &one, &grant).unwrap();
+    assert_eq!(code(finish(&host, &one, &grant)), "already_unlocked");
+
+    // Another session's grant leaves it so.
+    let two = ask_for(&host, Some("ses-2"));
+    finish(&host, &two, &mac.grant(&two, OLD_KID, &OLD_KEY)).unwrap();
+    assert_eq!(code(finish(&host, &one, &grant)), "already_unlocked");
+
+    // The session ended, and with it what was open for it.
+    host.agent.session_ended("ses-1").unwrap();
+    assert_eq!(code(finish(&host, &one, &grant)), "no_unlock");
+
+    let whole = ask_for(&host, None);
+    let grant = mac.grant(&whole, OLD_KID, &OLD_KEY);
+    finish(&host, &whole, &grant).unwrap();
+    assert_eq!(code(finish(&host, &whole, &grant)), "already_unlocked");
+}
+
 /// A grant for the whole host while the keys are open for a session widens
 /// them to everyone, and drops that session's other requests.
 #[test]
