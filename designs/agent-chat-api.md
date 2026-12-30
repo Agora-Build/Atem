@@ -411,8 +411,9 @@ Reported as `rejected`/`error` with these texts:
 | `prompt contains control characters` | only printable, `\n`, `\t` (ESC is refused, not stripped) |
 | `prompt is empty` | blank, and without files |
 | `a file is no longer on this host; send it again` | it went between the prompt's acceptance and its turn |
-| `shell commands (!) are not available from the chat` | first non-space char is `!` (`#` is fine) |
+| `shell commands (!) are not available from the chat` | the first char that isn't blank (section 3.7) is `!` (`#` is fine) |
 | `the agent doesn't know this command` | a command (section 3.7) the agent refused |
+| `a command is one line` | a command with a line break in it |
 | `this session was started by an older Atem; reopen the session to send commands` | a command to an agent whose worker is of an older build |
 | `the agent is busy; wait for the current turn to finish` | status not `ready`, or another prompt waits for acceptance |
 | `the terminal has unsent input; finish or clear it there` | someone typed in the terminal and didn't send it, a command typed there (`/model`) is still open, or an Esc before the answer began put the prompt back |
@@ -489,9 +490,12 @@ Session-v1 `submit` with `kind:"interrupt"` or `kind:"stop"` and `payload: {}`
 
 ### 3.7 Commands of the agent (`/`)
 
-A prompt whose first character that isn't a space is `/` is a command of the
-agent's own. It is sent as any prompt is (either form, with `acquire` where you
-use it), without `files` (`invalid_request`).
+A prompt whose first character that isn't blank is `/` is a command of the
+agent's own; blank is white space and what shows nothing (Unicode's Cf, such as
+U+FEFF). It is sent as any prompt is (either form, with `acquire` where you use
+it), without `files` (`invalid_request`). It is one line, typed without what is
+blank around it; one with a line break in it is refused (`a command is one
+line`).
 
 - **Who may.** A native device with `control`. A service or a browser grant only
   when its ops have all five of `prompt`, `interrupt`, `stop`, `launch` and
@@ -525,7 +529,7 @@ use it), without `files` (`invalid_request`).
   whatever the `state`; it is told before anything is refused for it. Every
   prompt, command and `model` switch is refused `busy` with `a menu is open in
   the agent; close it, then send`. Nothing is recorded: the same `requestId` may
-  go again. One accepted just before the menu opened is `rejected` with the same
+  go again. One accepted before the menu opened is `rejected` with the same
   words. Work from other agents and tasks waits as while the agent works.
 - **Closing it.** While a menu is open, `interrupt` closes it and stops nothing
   else: Escape, and again only while the agent's input box isn't back. It

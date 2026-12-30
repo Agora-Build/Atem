@@ -3817,12 +3817,6 @@ impl HostBridge {
         let Some(session) = session_of(cx, sid).filter(|s| s.is_live()) else {
             return Some(DispatchReport::FailedNoEffect);
         };
-        // Accepted just before the menu opened.
-        if matches!(kind, ReceiptKind::Prompt | ReceiptKind::Model) && session.menu() {
-            return Some(DispatchReport::Refused {
-                detail: DETAIL_MENU_OPEN.into(),
-            });
-        }
         match kind {
             ReceiptKind::Prompt => {
                 let text = payload.get("text").and_then(Value::as_str).unwrap_or("");
@@ -4041,10 +4035,11 @@ impl HostBridge {
         if !session.commands {
             return refused(REOPEN_FOR_COMMANDS);
         }
-        let (name, rest) = text
-            .trim()
-            .split_once(char::is_whitespace)
-            .unwrap_or((text.trim(), ""));
+        let text = match crate::chat::session::clean_command(text) {
+            Ok(text) => text,
+            Err(why) => return refused(why),
+        };
+        let (name, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
         // An Enter on `/` alone would take the first command the agent lists.
         if name == "/" {
             return refused(DETAIL_UNKNOWN_COMMAND);
@@ -4055,15 +4050,11 @@ impl HostBridge {
         }
         let generation = session.chat.generation().to_string();
         let input_count = session.draft_count();
-        let text =
-            match session
-                .chat
-                .submit_command(request_id, &generation, text, input_count, false)
-            {
-                Ok(text) => text,
-                Err(outs) => return Some(not_sent(&outs)),
-            };
-        match session.command(&text, not_after, request_id) {
+        let chat = &mut session.chat;
+        if let Err(outs) = chat.submit_command(request_id, &generation, text, input_count, false) {
+            return Some(not_sent(&outs));
+        }
+        match session.command(text, not_after, request_id) {
             Ok(seq) => {
                 self.pending.insert(
                     (sid.to_string(), seq),

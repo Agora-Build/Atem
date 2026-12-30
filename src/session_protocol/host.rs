@@ -225,7 +225,7 @@ pub const DETAIL_SENT_AS_COMMAND: &str = "sent as a command";
 /// One the agent refused (`rejected`), nothing of it left in its input.
 pub const DETAIL_UNKNOWN_COMMAND: &str = "the agent doesn't know this command";
 /// A prompt, command or `model` switch refused (`busy`, or `rejected` when
-/// it was accepted just before) while a command's menu takes the agent's
+/// it was accepted before) while a command's menu takes the agent's
 /// keys. The apps recognize it by these words.
 pub const DETAIL_MENU_OPEN: &str = "a menu is open in the agent; close it, then send";
 /// An `interrupt` while a menu is open, or just after it closed: nothing
@@ -4175,7 +4175,7 @@ impl<J: Journal> SessionHost<J> {
             }
             plan = Some(self.lease_plan(att, &sid, expected.as_ref())?);
             let clean = match command {
-                true => crate::chat::session::clean_text(text, false),
+                true => crate::chat::session::clean_command(text),
                 false => crate::chat::session::clean_prompt(text, !files.is_empty()),
             };
             if let Err(why) = clean {

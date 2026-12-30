@@ -72,10 +72,7 @@ fn body(out: &Out) -> serde_json::Value {
 #[test]
 fn a_command_is_a_message_with_a_turn_id_of_its_own() {
     let mut s = ready();
-    assert_eq!(
-        s.submit_command("r1", "g1", "  /context", 0, false),
-        Ok("/context".into())
-    );
+    assert_eq!(s.submit_command("r1", "g1", "/context", 0, false), Ok(()));
     let outs = s.on_log(command("r1", "/context", T0), 2, 0);
     let [Out::Message(message)] = &outs[..] else {
         panic!("{outs:?}")
@@ -171,10 +168,34 @@ fn a_commands_hook_leaves_a_waiting_prompt_alone() {
     assert_eq!(requests, ["r2", "r1"]);
 }
 
+/// What shows nothing before a command or `!` hides neither, whoever sends it;
+/// a command is one line, typed without what is around it.
+#[test]
+fn nothing_hides_a_command() {
+    for blank in [
+        "",
+        " \n",
+        "\u{feff}",
+        "\u{200b}",
+        "\u{2060}",
+        "\u{feff} \u{200b}",
+    ] {
+        let text = format!("{blank}/x one\n{blank}");
+        assert!(is_command(&text), "{text:?}");
+        assert_eq!(clean_prompt(&text, false), Err(NO_COMMANDS));
+        assert_eq!(clean_command(&text), Ok("/x one"));
+        let shell = format!("{blank}!ls");
+        let why = "shell commands (!) are not available from the chat";
+        assert_eq!(clean_prompt(&shell, false), Err(why), "{shell:?}");
+    }
+    assert!(!is_command("see /x"));
+    assert_eq!(clean_command("/x one\ntwo"), Err("a command is one line"));
+}
+
 /// A command is refused where a force send is, working or not.
 #[test]
 fn what_refuses_a_command() {
-    let err = |r: Result<String, Vec<Out>>| match r.unwrap_err().remove(0) {
+    let err = |r: Result<(), Vec<Out>>| match r.unwrap_err().remove(0) {
         Out::Error { text, .. } => text,
         other => panic!("{other:?}"),
     };

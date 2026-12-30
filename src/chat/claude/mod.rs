@@ -126,9 +126,6 @@ pub fn input_box(text: &str) -> Option<&str> {
     above[1].strip_prefix('❯').map(str::trim)
 }
 
-/// What an empty input box says while input waits for the turn's end.
-pub const INPUT_QUEUED: &str = "Press up to edit queued messages";
-
 /// The session a hook's input is about, when its main agent ran the hook: a
 /// subagent's or a teammate's names that agent (`agent_id`).
 pub fn main_session(json: &serde_json::Value) -> Option<&str> {
@@ -434,7 +431,8 @@ mod tests {
             "❯ /context\n  ⎿  Queued · ctrl+enter to send now\n✶ Composing… (6s · ↓ 82 tokens)",
             "❯ Press up to edit queued messages",
         );
-        assert_eq!(input_box(&queued), Some(INPUT_QUEUED));
+        let hint = "Press up to edit queued messages";
+        assert_eq!(input_box(&queued), Some(hint));
         let typed = boxed("● pong", "❯ /nosuch\n  and a second line");
         assert_eq!(input_box(&typed), Some("/nosuch"));
         let model = "\

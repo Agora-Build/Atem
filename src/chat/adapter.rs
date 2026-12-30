@@ -157,6 +157,9 @@ pub enum LogItem {
     /// The agent doesn't know the command `name` (without its `/`). For the
     /// worker only (`runtime::worker_command`), never forwarded or shown.
     UnknownCommand { name: String },
+    /// One more message or command waits in Claude's queue for its turn to
+    /// end, or one left it. For the worker only, as `UnknownCommand`.
+    Queued { waits: bool },
     /// A command sent from the chat ran, or waits in the agent's queue: made
     /// by the worker, never by an adapter. `at_ms` is when it was typed.
     Command {

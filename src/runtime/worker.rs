@@ -29,7 +29,7 @@ use super::mcp_servers::Servers;
 use super::session_model::SignInWatch;
 use super::typed::Typed;
 use super::worker_approvals::{Approvals, Event as ApprovalEvent};
-use super::worker_command::{Close, Commands, Looked};
+use super::worker_command::{CLEAR_KEYS, Close, Commands, Looked};
 use super::worker_protocol::{
     APPROVAL_HANDED, APPROVAL_IN_DIALOG, Activity, BrokerMsg, Held, MAX_LINE, MAX_OUTPUT,
     WorkerMsg, WorkerRecord, WorkerSpec, b64, decode_broker, encode_worker, write_bytes,
@@ -679,6 +679,9 @@ struct Worker {
     held: (Option<Held>, bool),
     /// The commands typed from the chat, and the menu one opened.
     commands: Commands,
+    /// The terminal input count when that menu opened, until the input box is
+    /// back.
+    menu_from: Option<u64>,
     /// Force sends written to the agent (`paste` with `force_send`): seq →
     /// (text, when), until their write's outcome.
     force_pastes: std::collections::HashMap<u64, (String, i64)>,
@@ -967,6 +970,7 @@ pub async fn serve(spec: WorkerSpec, listener: UnixListener, options: WorkerOpti
         typing: false,
         held: (None, false),
         commands: Commands::default(),
+        menu_from: None,
         force_pastes: Default::default(),
         offset: 0,
         dropped: 0,
@@ -1464,6 +1468,7 @@ impl Worker {
         // removes it.
         self.chat.on_process_exit(now_ms());
         self.commands = Commands::default();
+        self.menu_from = None;
         self.adapter = None;
         // Its MCP servers' tokens are good for nothing now.
         self.mcp = Servers::default();
@@ -1622,10 +1627,8 @@ impl Worker {
                 } {
                     Ok(()) => {
                         if command {
-                            let working = self.chat.status().state != State::Ready;
                             let request_id = request_id.unwrap_or_default();
-                            self.commands
-                                .typed(seq, request_id, text, now_ms(), working);
+                            self.commands.typed(seq, request_id, text, now_ms());
                         } else if force_send {
                             // Written while the agent works: its records
                             // pair with it here as at the broker.
@@ -1831,6 +1834,10 @@ impl Worker {
             }
             return;
         }
+        // Nor is what goes into a command's menu (`hold_prompts`).
+        if self.menu_from.is_some() {
+            return;
+        }
         if counts {
             self.answer_from = None;
         }
@@ -1873,6 +1880,15 @@ impl Worker {
         self.input.hold_prompts(all || menu);
         self.input.hold_force_sends(why == Some(Held::Question));
         let menu_changed = self.chat.set_menu(menu).is_some();
+        if menu {
+            let input_count = self.input.input_count();
+            self.menu_from.get_or_insert(input_count);
+        } else if self.commands.box_is_there()
+            && let Some(from) = self.menu_from.take()
+        {
+            // The keys typed while it was open went into it.
+            self.typed_nothing(from);
+        }
         if menu_changed || (why, all) != self.held {
             self.held = (why, all);
             self.send(&WorkerMsg::PromptsHeld {
@@ -1887,8 +1903,7 @@ impl Worker {
     /// that waited for that, and the menu being closed.
     fn follow_commands(&mut self) {
         self.command_looked();
-        let working = self.chat.status().state != State::Ready;
-        self.commands.rest(Instant::now(), working);
+        self.commands.rest(Instant::now());
         self.close_menu();
         loop {
             let held = self.held_why().is_some();
@@ -1910,12 +1925,13 @@ impl Worker {
         // A menu it opened is told before the answer.
         self.hold_prompts();
         let Looked { look, ran, left } = looked;
+        let answers = look.answers();
         if ran {
             self.command_ran(look.request_id, look.text, look.at_ms);
         } else if left {
-            self.press(super::worker_command::clear_keys(&look.text));
+            self.press(CLEAR_KEYS);
         }
-        if let Some(seq) = look.seq {
+        if let Some(seq) = answers {
             self.send(&if ran {
                 written(seq, 0)
             } else {
@@ -1942,9 +1958,12 @@ impl Worker {
     fn close_menu(&mut self) {
         let held = self.held_why().is_some();
         match self.commands.close_step(Instant::now(), held) {
-            Some(Close::Escape) => self.press(b"\x1b".to_vec()),
+            Some(Close::Escape) => self.press(b"\x1b"),
             Some(Close::Over(seqs, closed)) => {
                 self.hold_prompts();
+                if !closed {
+                    self.menu_from = None;
+                }
                 for seq in seqs {
                     self.send(&if closed {
                         written(seq, 0)
@@ -1958,7 +1977,8 @@ impl Worker {
     }
 
     /// Writes keys of the worker's own, under no controller's epoch.
-    fn press(&mut self, keys: Vec<u8>) {
+    fn press(&mut self, keys: &[u8]) {
+        let keys = keys.to_vec();
         if let Err(error) = self.input.write_fenced(keys, u64::MAX, OWN_KEYS, None) {
             eprintln!("atem worker: could not press a key: {error}");
         }
@@ -2329,7 +2349,9 @@ impl Worker {
         let workers_only = |item: &LogItem| {
             matches!(
                 item,
-                LogItem::ToolResult { .. } | LogItem::UnknownCommand { .. }
+                LogItem::ToolResult { .. }
+                    | LogItem::UnknownCommand { .. }
+                    | LogItem::Queued { .. }
             )
         };
         log.retain(|item| match item {

@@ -128,13 +128,22 @@ impl TranscriptReader {
             self.queued_command(v, out);
             return;
         }
+        if kind == "queue-operation" {
+            if let Some(operation) = v.get("operation").and_then(Value::as_str) {
+                let waits = operation == "enqueue";
+                out.push(LogItem::Queued { waits });
+            }
+            return;
+        }
         if kind == "system" {
             // A few commands are recorded so (Claude Code 2.1.295's `/btw`).
             let text = v.get("content").and_then(Value::as_str).unwrap_or("");
             if ends_a_command(text) {
                 self.command_ended(v, LogItem::CommandEnded, out);
             } else if let Some(name) = text.strip_prefix(UNKNOWN_COMMAND) {
-                let name = name.trim().to_string();
+                // Perhaps with a sentence after it.
+                let name = name.split_whitespace().next().unwrap_or_default();
+                let name = name.trim_end_matches('.').to_string();
                 self.command_ended(v, LogItem::UnknownCommand { name }, out);
             }
             return;
@@ -818,13 +827,35 @@ mod tests {
         assert_eq!(r.poll(), vec![L::CommandEnded; 3]);
     }
 
-    /// The records of Claude Code 2.1.357.
+    /// What goes into Claude's queue and what leaves it (2.1.302): at the
+    /// turn's end, or taken into it.
+    #[test]
+    fn the_queue_is_followed() {
+        let operation =
+            |more: &str| format!("{{\"type\":\"queue-operation\",\"operation\":\"{more}}}\n");
+        let s = [
+            operation(r#"enqueue","content":"/context""#),
+            operation(r#"enqueue","content":"go""#),
+            operation(r#"remove","content":"go","reason":"absorbed_mid_turn""#),
+            operation("dequeue\""),
+        ]
+        .concat();
+        let (_d, mut r) = reader_with(&s);
+        let queued = [true, true, false, false].map(|waits| L::Queued { waits });
+        assert_eq!(r.poll(), queued);
+    }
+
+    /// The records of Claude Code 2.1.357, and one that goes on.
     #[test]
     fn an_unknown_command_is_named_once() {
         let line = r#"{"type":"system","subtype":"informational","uuid":"s1","content":"Unknown command: /nosuchcommand"}"#;
         let other = line.replace("s1", "s2").replace("Unknown", "A known");
         let (_d, mut r) = reader_with(&format!("{line}\n{line}\n{other}\n"));
         let name = "nosuchcommand".to_string();
+        assert_eq!(r.poll(), vec![L::UnknownCommand { name }]);
+        let guessed = line.replace("/nosuchcommand", "/contxt. Did you mean /context?");
+        let (_d, mut r) = reader_with(&format!("{guessed}\n"));
+        let name = "contxt".to_string();
         assert_eq!(r.poll(), vec![L::UnknownCommand { name }]);
     }
 

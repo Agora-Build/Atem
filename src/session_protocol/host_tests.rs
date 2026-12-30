@@ -2700,7 +2700,7 @@ fn only_who_runs_the_session_sends_a_command() {
         let mut rt = setup();
         let att = rt.attachment("c1");
         rt.host.scope_attachment(&att, scoped(&ops, browser));
-        let m = text_submit(&rt, None, 1, "\n /config");
+        let m = text_submit(&rt, None, 1, "\u{feff}\n /config");
         rt.send("c1", &m);
         assert_eq!(rt.host.receipt(&rid(1)).is_some(), may, "{ops:?}");
         assert_eq!(rt.host.lease_holder(S1).is_some(), may, "{ops:?}");
@@ -2724,7 +2724,7 @@ fn only_who_runs_the_session_sends_a_command() {
     assert_error(&only(&mut rt, "v"), "forbidden");
 }
 
-/// A command takes no files, and shell mode stays refused.
+/// A command takes no files and is one line, and shell mode stays refused.
 #[test]
 fn a_command_with_files_and_shell_mode_are_refused() {
     let mut rt = setup();
@@ -2732,14 +2732,16 @@ fn a_command_with_files_and_shell_mode_are_refused() {
     m["data"]["payload"]["files"] = json!([fid(1)]);
     rt.send("c1", &m);
     assert_error(&only(&mut rt, "c1"), "invalid_request");
-    let m = text_submit(&rt, None, 1, "!ls");
-    rt.send("c1", &m);
-    let reply = only(&mut rt, "c1");
-    assert_error(&reply, "invalid_request");
-    assert_eq!(
-        reply["detail"],
-        "shell commands (!) are not available from the chat"
-    );
+    for (text, why) in [
+        ("!ls", "shell commands (!) are not available from the chat"),
+        ("/context\ngo", "a command is one line"),
+    ] {
+        let m = text_submit(&rt, None, 1, text);
+        rt.send("c1", &m);
+        let reply = only(&mut rt, "c1");
+        assert_error(&reply, "invalid_request");
+        assert_eq!(reply["detail"], why);
+    }
     assert!(rt.host.receipt(&rid(1)).is_none());
     assert_eq!(rt.host.lease_holder(S1), None);
 }

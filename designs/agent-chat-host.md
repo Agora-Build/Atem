@@ -120,6 +120,7 @@ enum LogItem {               // neutral content, already filtered
     AssistantPart { message_id, part, turn_id, created_at, end_of_turn: Option<Outcome> },
     CommandEnded,            // a command of the agent's own that starts no turn ended
     UnknownCommand { name }, // the agent doesn't know it; for the worker only
+    Queued { waits },        // one more waits in Claude's queue, or one left it; worker only
     Command { request_id, text, at },  // one sent from the chat ran; made by the worker
     Backfill(LogItem),       // already in a log switched to (resume): history only
     Problem { detail },      // unreadable line, format change
@@ -672,8 +673,9 @@ answers the write only then, after at most 2 s. The command ran as soon as the
 hooks or the log show its turn, another conversation or its output, or a menu
 opened. It is unknown when Claude's log says so (`Unknown command: /NAME`), or
 when the input box still holds it after the 2 s, as Codex leaves it; then Ctrl+E
-and Ctrl+U empty the box (Codex puts the cursor at its start). Otherwise it ran,
-or waits in Claude's queue. A command that ran is a user message made by the
+and Ctrl+U empty the box (Codex puts the cursor at its start). While the box
+holds it, nothing is decided before the 2 s are over. Otherwise it ran, or waits
+in Claude's queue. A command that ran is a user message made by the
 worker (`LogItem::Command`), before what the agent does for it; the turn it
 starts pairs with it by its text, as a force send's does, and gets no second
 message. Prompts, force sends and `model` switches that arrive meanwhile wait in
@@ -683,18 +685,24 @@ the worker, in their order.
 command from the chat, and no approval or question holds prompts. No list of
 menus' words: only the box is recognized (`input_box` in `src/chat/claude` and
 `src/chat/codex`; captured 2026-12-30 with Claude Code 2.1.357 and codex-cli
-0.180.0). The worker then holds every prompt and `model` switch at the terminal
+0.180.0). Codex marks a menu's choice as it marks its box: there a menu's footer
+below it tells the two apart, and an unknown footer is taken for the box's. The
+worker then holds every prompt and `model` switch at the terminal
 (`PtyInput::hold_prompts`) and says so with `prompts_held`'s `menu` flag, which
-the broker shows as `status.menu` and refuses with. It ends when the box is back,
-whoever closed the menu, and can't last for good:
+the broker shows as `status.menu` and refuses with. It ends when the box is
+back, whoever closed the menu, and can't last for good:
 
 - an agent whose box was never seen (a new version that draws it another way)
   has no menu;
-- a command that started a turn opened none, and once the agent rested 2 s with
-  its box there and nothing queued, a box that goes is no menu either, until the
-  next command;
+- a command that started a turn opened none, and once the box stood for 2 s with
+  nothing in Claude's queue (its `queue-operation` records), a box that goes is
+  no menu either, until the next command: what a person opens then at the
+  terminal is their own, and an `interrupt` stops the turn;
 - the box gone for less than 150 ms may be half a frame;
 - a close that fails ends the menu and forgets the box until it is seen again.
+
+Keys typed at the terminal while a menu is open go into it: once the box is back
+they are no draft.
 
 **Closing it** (`close_menu`): one Escape; the next one a second later, and only
 when the agent drew something since and the box isn't back, since two on an empty
