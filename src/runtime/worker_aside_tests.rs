@@ -349,6 +349,45 @@ fn it_ends_after_a_few_seconds() {
     assert!(took < GIVING + EMPTIED, "{took:?}");
 }
 
+/// Only the row above Claude Code's box says whether a draft is set aside, and
+/// a list on the box covers it (screens of 2.1.358).
+#[test]
+fn the_row_above_the_box_says_whether_a_draft_is_set_aside() {
+    let see = |above: &str, input: &str| {
+        let mut parser = vt100::Parser::new(24, 120, 0);
+        let screen = format!("{above}\n{RULE}\n❯ {input}\n{RULE}\n  ⏵⏵ auto mode on");
+        parser.process(screen.replace('\n', "\r\n").as_bytes());
+        look(parser.screen(), Provider::Claude)
+    };
+    let right = |notice: &str| format!("✻ Crunched for 1s · done 7:34 PM\n{notice:>119}");
+    for notice in [
+        "draft stashed",
+        "◐ medium · /effort · draft stashed",
+        "draft restored · draft stashed",
+    ] {
+        assert_eq!(
+            see(&right(notice), "fix it").stashed,
+            Some(true),
+            "{notice}"
+        );
+    }
+    for above in [
+        right(""),
+        right("draft restored"),
+        right("◐ medium · /effort"),
+        "● The row said draft stashed.\n".into(),
+        "✻ Crunched for 1s · done 7:34 PM".into(),
+    ] {
+        assert_eq!(see(&above, "fix it").stashed, Some(false), "{above}");
+        assert!(see(&above, "fix it").can_be_set_aside());
+    }
+    let list = "  ❯ /model                      Switch model (currently Haiku 5.5)
+    /auto-mode-setup            Teach auto mode about your environment";
+    assert_eq!(see(list, "/mod").stashed, None);
+    assert!(!see(list, "/mod").can_be_set_aside());
+    assert!(!see(list, "").is_empty_for_good());
+}
+
 #[test]
 fn what_the_box_shows() {
     let see = |kind, lines: &str, cursor: (u16, u16)| {
@@ -376,7 +415,8 @@ fn what_the_box_shows() {
     // Claude Code's cursor on the first letter: a hint, or a draft.
     let hint = "❯ \x1b[7mT\x1b[27mry \"fix the tests\"";
     assert_eq!(claude("", hint), Input::Unclear);
-    assert_eq!(claude("draft stashed", hint), Input::Empty);
+    let stashed = format!("{:>99}", "draft stashed");
+    assert_eq!(claude(&stashed, hint), Input::Empty);
     assert_eq!(claude("", "❯ dra\x1b[7mf\x1b[27mt"), text("draft"));
     assert_eq!(
         see(Provider::Claude, "● pong\n❯ 1. Yes\n  2. No", (0, 0)),

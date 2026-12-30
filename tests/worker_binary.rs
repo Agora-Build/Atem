@@ -632,7 +632,66 @@ printf ' Tea or coffee?\n > 1. Tea\n   2. Coffee\n   3. Chat about this\n Enter 
 while read l; do echo "got:$l"; done
 "#;
 
+/// Claude Code with its input box (`fixtures/approvals/fake-agent.py`).
+const CLAUDE_BOX: &str = r#"#!/bin/sh
+export FAKE_DIR="$(dirname "$0")/fake"
+mkdir -p "$FAKE_DIR"
+: > "$FAKE_DIR/box"
+: > "$FAKE_DIR/stash"
+echo ready
+exec /usr/bin/python3 -I "@FAKE@" "$@"
+"#;
+
 impl Approving {
+    /// `CLAUDE_BOX`, ready for its first prompt.
+    fn boxed(sid: &str) -> Self {
+        let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/approvals");
+        let fake = fake.join("fake-agent.py");
+        let agent = CLAUDE_BOX.replace("@FAKE@", fake.to_str().unwrap());
+        let mut t = Self::start_as(sid, &agent, "claude");
+        t.broker
+            .until(|m, _| m["op"] == "activity" && m["state"] == "ready");
+        t
+    }
+
+    fn fake(&self, name: &str) -> PathBuf {
+        self.go.with_file_name("fake").join(name)
+    }
+
+    /// What `CLAUDE_BOX` did.
+    fn events(&self) -> String {
+        std::fs::read_to_string(self.fake("events")).unwrap()
+    }
+
+    fn did(&self, event: &str) -> bool {
+        self.events().lines().any(|line| line == event)
+    }
+
+    /// Keys typed at this machine's terminal.
+    fn types(&mut self, seq: u64, keys: &[u8]) {
+        self.broker.write(seq, keys, 0);
+    }
+
+    /// Waits until Send Anyway is offered, or is no more.
+    fn offered(&mut self, offered: bool) {
+        self.broker.until(|m, _| {
+            m["op"] == "prompts_held" && m["aside"].as_bool().unwrap_or(false) == offered
+        });
+    }
+
+    fn set_aside(&mut self, seq: u64, messages: usize) {
+        self.broker
+            .send(json!({"op": "set_aside", "seq": seq, "messages": messages}));
+    }
+
+    /// The next step of the Send Anyway `seq`, and what came before it.
+    fn aside(&mut self, seq: u64) -> (Value, Vec<Value>) {
+        let mut seen = self
+            .broker
+            .until(|m, _| m["op"] == "aside" && m["seq"] == seq);
+        (seen.pop().unwrap()["step"].clone(), seen)
+    }
+
     fn start(sid: &str) -> Self {
         Self::start_with(sid, APPROVING)
     }
@@ -965,6 +1024,34 @@ while read l; do echo "got:$l"; done
 /// Finding 3 at the worker (#81 6510022266): A's new request and B's
 /// result read in one pass. A is bound to its own call before B's result
 /// is weighed, so it stays open, and a chat prompt writes nothing.
+/// Send Anyway would replace a draft that Claude Code holds already: it isn't
+/// offered then, also not while a list stands on the box and covers the row
+/// that says so.
+#[test]
+fn a_draft_set_aside_before_is_remembered_under_a_list() {
+    let mut t = Approving::boxed("ses-bbbbbbbb2222");
+    t.types(1, b"an older one");
+    t.offered(true);
+    t.types(2, b"\x13");
+    t.offered(false);
+    t.types(3, b"/mod");
+    t.screen_shows("Switch model");
+    std::thread::sleep(Duration::from_millis(1500));
+    t.set_aside(4, 1);
+    let (step, before) = t.aside(4);
+    assert_eq!(step, json!({"over": {"draft": null}}));
+    let offered = |m: &Value| m["op"] == "prompts_held" && m["aside"] == true;
+    assert!(!before.iter().any(offered), "{before:?}");
+    // The person brings the older one back: that can be set aside again.
+    t.types(5, b"\x7f\x7f\x7f\x7f");
+    t.types(6, b"\x13");
+    t.offered(true);
+    let stashed = |line: &&str| line.starts_with("stashed ");
+    let events = t.events();
+    let stashed: Vec<&str> = events.lines().filter(stashed).collect();
+    assert_eq!(stashed, ["stashed an older one"]);
+}
+
 #[test]
 #[cfg_attr(
     not(debug_assertions),

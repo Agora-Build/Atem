@@ -691,10 +691,16 @@ struct Worker {
     /// The input box holds text that can be set aside, as last told to the
     /// broker.
     aside_offered: bool,
-    /// A Send Anyway ended with the text set aside, and the box wasn't seen
-    /// empty yet.
+    /// A text set aside may be gone from the agent's input for good: it is
+    /// empty once the box shows that.
     left_aside: bool,
-    /// When a key was typed at the terminal last.
+    /// Claude Code holds a draft that was set aside, by a Send Anyway or by a
+    /// Ctrl+S typed at the terminal: true until its screen says otherwise.
+    stashed: bool,
+    /// What the input box shows, and since when.
+    seen: Option<(Seen, Instant)>,
+    /// When the last key went to the agent's input, typed at the terminal or
+    /// the worker's own.
     typed_at: Option<Instant>,
     /// Mid-turn messages written to the agent (`paste` with `mid_turn`): seq →
     /// (text, when), until their write's outcome.
@@ -988,6 +994,8 @@ pub async fn serve(spec: WorkerSpec, listener: UnixListener, options: WorkerOpti
         aside: None,
         aside_offered: false,
         left_aside: false,
+        stashed: false,
+        seen: None,
         typed_at: None,
         mid_turn_pastes: Default::default(),
         offset: 0,
@@ -1270,6 +1278,9 @@ impl Worker {
                 _ = tokio::time::sleep(ASIDE_POLL), if self.aside.is_some() => {}
                 _ = poll.tick() => {
                     self.poll_chat();
+                    if self.aside.is_none() {
+                        self.follow_draft();
+                    }
                     self.follow_commands();
                     self.poll_approvals();
                     self.refresh_credential();
@@ -1883,6 +1894,8 @@ impl Worker {
             // The box may hold something from now on.
             self.left_aside = false;
         }
+        // Ctrl+S, before the screen shows what it did.
+        self.stashed |= bytes.contains(&0x13) && self.program() == Some(Provider::Claude);
         let typing = std::mem::replace(&mut self.typing, counts && bytes != b"\x12");
         let cleared = self.chat.on_key(bytes);
         let emptied = if bytes == b"\x03" {
@@ -1964,24 +1977,50 @@ impl Worker {
         Some(worker_aside::look(self.parser.screen(), self.program()?))
     }
 
-    /// The screen changed: looks at the text typed at the terminal, and tells
-    /// the broker whether it can be set aside.
+    /// The screen changed, or some time went by: looks at the text typed at the
+    /// terminal, and tells the broker whether it can be set aside.
     fn follow_draft(&mut self) {
-        let typed = self.chat.has_unsent_input(self.input.input_count());
+        let now = Instant::now();
+        let typed = self.stashed || self.chat.has_unsent_input(self.input.input_count());
         let seen = (typed || self.aside.is_some())
             .then(|| self.input_box())
             .flatten();
+        if self.seen.as_ref().map(|(seen, _)| seen) != seen.as_ref() {
+            self.seen = seen.clone().map(|seen| (seen, now));
+        }
+        self.stashed |= seen.as_ref().is_some_and(|s| s.stashed == Some(true));
         let free = self.held_why().is_none() && !self.chat.status().menu;
         if let (Some(aside), Some(seen)) = (&mut self.aside, &seen) {
-            aside.on_screen(seen.clone(), Instant::now());
-        } else if self.left_aside && free && seen.as_ref().is_some_and(Seen::is_empty_for_good) {
-            self.input_is_empty();
+            aside.on_screen(seen.clone(), now);
+        } else if free {
+            self.box_rests(now);
         }
-        let offered =
-            self.aside.is_none() && free && seen.is_some_and(|seen| seen.can_be_set_aside());
+        let offered = self.aside.is_none()
+            && !self.stashed
+            && free
+            && seen.is_some_and(|seen| seen.can_be_set_aside());
         if offered != self.aside_offered {
             self.aside_offered = offered;
             self.send(&self.prompts_held());
+        }
+    }
+
+    /// What the box shows once the last key is done: whether a draft is still
+    /// set aside, and whether nothing is left.
+    fn box_rests(&mut self, now: Instant) {
+        let Some((seen, since)) = &self.seen else {
+            return;
+        };
+        if !worker_aside::rests(*since, self.typed_at, now) {
+            return;
+        }
+        let empty = seen.is_empty_for_good();
+        if self.stashed && seen.stashed == Some(false) {
+            self.stashed = false;
+            self.left_aside = true;
+        }
+        if self.left_aside && !self.stashed && empty {
+            self.input_is_empty();
         }
     }
 
@@ -1998,7 +2037,7 @@ impl Worker {
     }
 
     fn set_aside(&mut self, seq: u64, messages: usize) {
-        let free = self.aside.is_none() && self.exited.is_none();
+        let free = self.aside.is_none() && !self.stashed && self.exited.is_none();
         let (Some(program), Some(seen), true) = (self.program(), self.input_box(), free) else {
             let step = AsideStep::Over { draft: None };
             return self.send(&WorkerMsg::Aside { seq, step });
@@ -2036,9 +2075,12 @@ impl Worker {
             Some(Draft::Back) => {
                 let input_count = self.input.count_input();
                 self.typed.is_back(input_count);
+                self.stashed = false;
             }
-            Some(Draft::SetAside) if aside.seen().is_empty_for_good() => self.input_is_empty(),
-            Some(Draft::SetAside) => self.left_aside = true,
+            Some(Draft::SetAside) => {
+                self.left_aside = true;
+                self.stashed = self.program() == Some(Provider::Claude);
+            }
             None => {}
         }
         self.send(&WorkerMsg::Aside {
@@ -2130,6 +2172,7 @@ impl Worker {
 
     /// Writes keys of the worker's own, under no controller's epoch.
     fn press(&mut self, keys: &[u8]) {
+        self.typed_at = Some(Instant::now());
         let keys = keys.to_vec();
         if let Err(error) = self.input.write_fenced(keys, u64::MAX, OWN_KEYS, None) {
             eprintln!("atem worker: could not press a key: {error}");

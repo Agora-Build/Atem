@@ -65,7 +65,8 @@
 #                       rewind menu ("rewind"); while a file `deaf` exists, a
 #                       menu takes no Escape
 #   stash               beside `box`: keys typed go into the box, and an Enter
-#                       there sends it. Ctrl+S sets its text aside ("stashed
+#                       there sends it. A "/" line has the list of commands on
+#                       the box, over the row that says "draft stashed". Ctrl+S sets its text aside ("stashed
 #                       <text>", "draft stashed" above the box), or brings one
 #                       back into an empty box; after a paste was sent the text
 #                       comes back by itself, but for a "!" or "/" line. While
@@ -381,6 +382,8 @@ def draw(printed=""):
         held = in_box or ("Press up to edit queued messages" if later_commands else "")
         sign, held = ("!", held[1:]) if held.startswith("!") else ("\u276f", held)
         above = "%40s" % ("draft stashed" if stashed else "")
+        if in_box.startswith("/") and stash_mode():
+            above = "  \u276f /model             Switch model"
         lines = [printed, above, RULE, sign + " " + held, RULE, "  ? for shortcuts"]
     os.write(1, ("\x1b[2J\x1b[H" + "\r\n".join(lines)).encode("utf-8"))
 def record_command(text):

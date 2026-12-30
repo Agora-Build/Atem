@@ -682,11 +682,16 @@ it back (session-v1 §J). The worker does it (`src/runtime/worker_aside.rs`),
 since it alone sees the input box; the text never leaves it.
 
 - **Offered** (`prompts_held`'s `aside`, `status.waiting.anyway`) while the box
-  is on the screen with text in it, and in Claude Code no `draft stashed`: a
-  second text set aside replaces the first, which would be lost. The worker reads
-  the box cell by cell (`worker_aside::look`): the hint an empty box shows is no
-  text, and text behind the cursor may be one, so it isn't offered then. A worker
-  of an older build never offers it.
+  is on the screen with text in it, and Claude Code holds no draft that was set
+  aside before: another replaces it, and it would be lost. The worker reads the
+  box cell by cell (`worker_aside::look`): the hint an empty box shows is no text,
+  and text behind the cursor may be one, so it isn't offered then. A worker of an
+  older build never offers it.
+- **A draft set aside** in Claude Code, by Send Anyway or by the person's own
+  Ctrl+S: the row above the box says `draft stashed`, at the right. A list (of
+  commands, of files) stands on the box and covers that row; nothing is offered
+  then. So the worker remembers such a draft, from the Ctrl+S on, until it sees
+  the row without the words.
 - **The keys** (measured with Claude Code 2.1.358 and codex-cli 0.180.0): Ctrl+S
   in Claude Code; Ctrl+C in Codex, which would quit or stop the turn on an empty
   box. Each is pressed only for the text the box shows in the same step, and

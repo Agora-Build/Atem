@@ -19,6 +19,7 @@
 
 use super::worker_protocol::{BrokerMsg, Draft};
 use crate::session::Provider;
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
 /// The keys typed last are on the screen after this long.
@@ -43,6 +44,9 @@ const BACK: Duration = Duration::from_secs(4);
 const CTRL_S: &[u8] = b"\x13";
 const CTRL_C: &[u8] = b"\x03";
 const UP: &[u8] = b"\x1b[A";
+
+/// Claude Code's lists start left of this column, its notices right of it.
+const NOTICE: usize = 8;
 
 /// What the programs write into an empty box themselves.
 const HINTS: [&str; 2] = [
@@ -75,19 +79,20 @@ impl std::fmt::Debug for Input {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Seen {
     pub input: Input,
-    /// Claude Code holds a draft that was set aside.
-    pub stashed: bool,
+    /// Claude Code holds a draft that was set aside. `None`: the row that says
+    /// so can't be seen.
+    pub stashed: Option<bool>,
 }
 
 impl Seen {
     /// Nothing is in the input, and nothing comes back into it by itself.
     pub fn is_empty_for_good(&self) -> bool {
-        self.input == Input::Empty && !self.stashed
+        self.input == Input::Empty && self.stashed == Some(false)
     }
 
     /// There is text that can be set aside without losing anything.
     pub fn can_be_set_aside(&self) -> bool {
-        matches!(self.input, Input::Text(_)) && !self.stashed
+        matches!(self.input, Input::Text(_)) && self.stashed == Some(false)
     }
 }
 
@@ -96,22 +101,47 @@ pub fn look(screen: &vt100::Screen, program: Provider) -> Seen {
     let (_, cols) = screen.size();
     let rows: Vec<String> = screen.rows(0, cols).collect();
     let text = rows.join("\n");
-    let stashed = program == Provider::Claude && text.contains("draft stashed");
-    let input = box_input(screen, program, &rows, &text, stashed).unwrap_or(Input::Unclear);
+    let (lines, stashed) = match program {
+        Provider::Claude => {
+            let lines = crate::chat::claude::box_lines(&text);
+            let stashed = lines.as_ref().and_then(|lines| says_stashed(&rows, lines));
+            (lines, stashed)
+        }
+        Provider::Codex => (crate::chat::codex::box_lines(&text), Some(false)),
+    };
+    let input = lines
+        .and_then(|lines| box_input(screen, program, &rows, lines, stashed == Some(true)))
+        .unwrap_or(Input::Unclear);
     Seen { input, stashed }
+}
+
+/// What the row above Claude Code's box, over its rule, says of a draft set
+/// aside. Its notices stand at the right; a list (of commands, of files) stands
+/// on the box and covers that row.
+fn says_stashed(rows: &[String], lines: &Range<usize>) -> Option<bool> {
+    let row = rows[lines.start.checked_sub(2)?].trim_end();
+    let indent = row.len() - row.trim_start().len();
+    if row.contains("draft stashed") {
+        Some(true)
+    } else {
+        (!(1..NOTICE).contains(&indent)).then_some(false)
+    }
+}
+
+/// The box shows the same since `since`, and the last key went at `typed`: what
+/// it shows is what that key did, not half a frame.
+pub fn rests(since: Instant, typed: Option<Instant>, now: Instant) -> bool {
+    now.saturating_duration_since(since) >= DRAWN
+        && typed.is_none_or(|at| now.saturating_duration_since(at) >= KEY)
 }
 
 fn box_input(
     screen: &vt100::Screen,
     program: Provider,
     rows: &[String],
-    text: &str,
+    lines: Range<usize>,
     stashed: bool,
 ) -> Option<Input> {
-    let lines = match program {
-        Provider::Claude => crate::chat::claude::box_lines(text)?,
-        Provider::Codex => crate::chat::codex::box_lines(text)?,
-    };
     let (_, cols) = screen.size();
     // The cells with text, the box's sign first.
     let mut cells = lines.clone().flat_map(|row| {
@@ -275,11 +305,6 @@ impl Aside {
         self.seen.input == Input::Empty
     }
 
-    /// What the box showed last.
-    pub fn seen(&self) -> &Seen {
-        &self.seen
-    }
-
     fn to(&mut self, state: State, now: Instant) {
         self.state = state;
         self.since = now;
@@ -343,7 +368,7 @@ impl Aside {
     /// Claude Code took the message and its box is empty since: the draft is
     /// still set aside.
     fn stays(&self, waited: Duration) -> bool {
-        self.is_empty() && self.seen.stashed && waited >= STAYS && self.drawn
+        self.is_empty() && self.seen.stashed == Some(true) && waited >= STAYS && self.drawn
     }
 
     /// Claude Code brings a `!` or `/` line back at a key only.
