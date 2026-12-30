@@ -3068,7 +3068,7 @@ impl HostBridge {
     /// If the runtime stops, the lease lapses like any other. The effects
     /// (its own replies, which go nowhere, and the viewers' `lease_changed`)
     /// wait in the session host for the pass (`take_effects`).
-    pub(super) fn renew_host_work_leases(&mut self, cx: &Cx) {
+    fn renew_host_work_leases(&mut self, cx: &Cx) {
         let Some(att) = self.host_work_attachment().map(str::to_string) else {
             return;
         };
