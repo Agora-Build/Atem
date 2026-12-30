@@ -779,6 +779,7 @@ mod tests {
             task: None,
             files: Vec::new(),
             error: false,
+            command: false,
         };
         let holes = vec![Hole {
             after: id(),
@@ -789,6 +790,7 @@ mod tests {
             state: State::Working,
             since_ms: 1,
             detail: Some(text.into()),
+            menu: false,
         };
         let rule = crate::session_protocol::wire::AlwaysRule {
             rule_id: id(),

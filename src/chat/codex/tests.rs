@@ -1597,4 +1597,40 @@ mod script {
             assert!(!ready_question_on_screen(screen), "{screen}");
         }
     }
+
+    /// Screens of codex-cli 0.180.0, shortened: its input box, ready, during a
+    /// turn and with a command it didn't take; and its menus and views, whose
+    /// choices and the prompts above them have the box's sign too.
+    #[test]
+    fn the_input_box_is_seen_and_a_menu_is_none() {
+        use crate::chat::codex::input_box;
+        let screen = |rest: &str| format!("› Reply with exactly the word: pong\n• pong\n{rest}");
+        let hint = "Ask Codex to do anything";
+        for (rest, input) in [
+            (
+                "› Ask Codex to do anything\n\n  GPT-6.2 Sol low · ~/cproj\n  ← for agents · ? for shortcuts",
+                hint,
+            ),
+            (
+                "◦ Working (8s • esc to interrupt)\n\n› Ask Codex to do anything\n\n  tab to queue message",
+                hint,
+            ),
+            (
+                "• Unrecognized command '/nosuchcommand'. Type \"/\" for a list of supported commands.\n› /nosuchcommand\n\n  GPT-6.2 Sol low · ~/cproj",
+                "/nosuchcommand",
+            ),
+        ] {
+            assert_eq!(input_box(&screen(rest)), Some(input), "{rest}");
+        }
+        for menu in [
+            "  Select Model and Effort\n  1. GPT-6.3 Astra\n› 2. GPT-6.2 Sol (current)\n↓\n  enter select · esc back",
+            "  Select a review preset\n› 1. Review against a base branch  (PR Style)\n  2. Review uncommitted changes\n  enter select · esc back",
+            "  >_ Session status\n   Overview   Configuration   Session\n  ←/→ tabs · ↑/↓/j/k select · c copy all · esc close",
+            "› Ask Codex to do anything      │\n  GPT-6.2 Sol low · ~/cproj     │\n                                │ esc close · ↑/↓ read · f3 find …",
+            "› Ask Codex to do anything\n  Browsing transcript · ↑↓/jk scroll · ↵ rewind · esc back",
+        ] {
+            assert_eq!(input_box(&screen(menu)), None, "{menu}");
+        }
+        assert_eq!(input_box("  >_ OpenAI Codex\n     ~/cproj"), None);
+    }
 }

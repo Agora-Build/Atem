@@ -4294,6 +4294,7 @@ fn message(
         task: None,
         files: Vec::new(),
         error: false,
+        command: false,
     }
 }
 

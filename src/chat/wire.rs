@@ -25,6 +25,9 @@ struct StatusBody<'a> {
     since: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     detail: Option<&'a str>,
+    /// A menu of the agent's is open (§3.7); absent when none is.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    menu: bool,
 }
 
 #[derive(Serialize)]
@@ -89,6 +92,9 @@ struct MessageBody<'a> {
     request_id: Option<&'a str>,
     created_at: i64,
     parts: Vec<PartBody<'a>>,
+    /// A command of the agent's own sent from the chat (§3.7).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    command: bool,
     /// A task prompt's user message (`chat.task_turns`,
     /// designs/task-results.md §3.1): the task's id and the sender's text.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -165,6 +171,7 @@ fn status_body(s: &Status) -> StatusBody<'_> {
         state: state_name(s.state),
         since: s.since_ms,
         detail: s.detail.as_deref(),
+        menu: s.menu,
     }
 }
 
@@ -206,6 +213,7 @@ fn message_body<'a>(
         request_id: m.request_id.as_deref(),
         created_at: m.created_at_ms,
         parts: m.parts.iter().map(part_body).collect(),
+        command: m.command,
         task: m.task.as_ref().map(|t| TaskBody {
             task_id: &t.task_id,
             prompt: t.prompt.as_deref(),
@@ -616,6 +624,7 @@ pub fn parse_message(v: &Value) -> Result<ChatMessage, String> {
         },
         files: Vec::new(),
         error: false,
+        command: v["command"] == true,
     })
 }
 
@@ -654,6 +663,7 @@ mod tests {
             task: None,
             files: Vec::new(),
             error: false,
+            command: false,
         }
     }
 
@@ -863,6 +873,7 @@ mod tests {
             state: State::Working,
             since_ms: 5,
             detail: None,
+            menu: false,
         };
         assert_eq!(
             body(&opened("c1", "claude", "g", &st, &[], &[])),
@@ -899,11 +910,20 @@ mod tests {
             state: State::Waiting,
             since_ms: 6,
             detail: Some("Bash".into()),
+            menu: false,
         };
         assert_eq!(
             body(&opened("c1", "claude", "g", &st, &[], &[]))["status"],
             json!({"state":"waiting","since":6,"detail":"Bash"})
         );
+        // An open menu (§3.7) stands inside `status`, beside the state.
+        let st = Status { menu: true, ..st };
+        let v = body(&opened("c1", "claude", "g", &st, &[], &[]));
+        assert_eq!(
+            v["status"],
+            json!({"state":"waiting","since":6,"detail":"Bash","menu":true})
+        );
+        assert_eq!(v.get("menu"), None);
     }
 
     #[test]
@@ -937,7 +957,8 @@ mod tests {
             b(&Out::Status(Status {
                 state: State::Unknown,
                 since_ms: 9,
-                detail: None
+                detail: None,
+                menu: false,
             })),
             merged("status", json!({"state":"unknown","since":9}))
         );
@@ -945,9 +966,19 @@ mod tests {
             b(&Out::Status(Status {
                 state: State::Ready,
                 since_ms: 9,
-                detail: Some("d".into())
+                detail: Some("d".into()),
+                menu: false,
             })),
             merged("status", json!({"state":"ready","since":9,"detail":"d"}))
+        );
+        assert_eq!(
+            b(&Out::Status(Status {
+                state: State::Working,
+                since_ms: 9,
+                detail: None,
+                menu: true,
+            })),
+            merged("status", json!({"state":"working","since":9,"menu":true}))
         );
         assert_eq!(
             b(&Out::Accepted {
