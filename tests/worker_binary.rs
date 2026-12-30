@@ -1085,6 +1085,35 @@ fn keys_typed_meanwhile_dont_go_alone() {
     assert!(within(5, || t.did("typed  not the tests please")));
 }
 
+/// Control of the session changes during a Send Anyway: that drops the keys of
+/// the controller before, not those typed at this machine's terminal.
+#[test]
+fn keys_typed_meanwhile_outlive_a_change_of_control() {
+    let mut t = Approving::boxed("ses-bbbbbbbb6666");
+    t.types(1, b"fix the login");
+    t.offered(true);
+    t.set_aside(2, 1);
+    assert_eq!(t.aside(2).0, "next");
+    t.types(3, b" page");
+    t.broker.send(
+        json!({"op": "write", "seq": 4, "bytes": STANDARD.encode(b" nothing"),
+        "input_epoch": 0, "not_after": u64::MAX >> 1}),
+    );
+    t.broker.send(json!({"op": "set_input_epoch", "epoch": 3}));
+    t.broker
+        .send(json!({"op": "paste", "seq": 5, "text": "First", "input_epoch": 3}));
+    assert_eq!(t.aside(2).0, json!({"over": {"draft": "back"}}));
+    let mut dropped = [None, None];
+    t.broker.until(|m, _| {
+        if let (true, Some(seq @ 3..=4)) = (m["op"] == "write_result", m["seq"].as_u64()) {
+            dropped[seq as usize - 3] = Some(m["dropped"] == true);
+        }
+        dropped.iter().all(Option::is_some)
+    });
+    assert_eq!(dropped, [Some(false), Some(true)]);
+    t.screen_shows("❯ fix the login page");
+}
+
 /// The runtime ends during a Send Anyway: what was typed at this machine's
 /// terminal goes to the agent all the same, and the next runtime knows of it.
 #[test]

@@ -2135,7 +2135,16 @@ impl Worker {
             step: AsideStep::Over { draft },
         });
         if draft != Some(Draft::SetAside) && self.input_takes_keys() {
-            for keys in aside.keys {
+            for mut keys in aside.keys {
+                // This machine's keys: control may have changed since.
+                if let BrokerMsg::Write {
+                    input_epoch,
+                    not_after: None,
+                    ..
+                } = &mut keys
+                {
+                    *input_epoch = self.input.input_epoch().max(*input_epoch);
+                }
                 self.broker_message(keys);
             }
         } else {
