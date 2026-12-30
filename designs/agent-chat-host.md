@@ -118,6 +118,10 @@ enum AgentEvent {            // neutral lifecycle
 enum LogItem {               // neutral content, already filtered
     UserMessage { id, turn_id, text, created_at },
     AssistantPart { message_id, part, turn_id, created_at, end_of_turn: Option<Outcome> },
+    CommandEnded,            // a command of the agent's own that starts no turn ended
+    UnknownCommand { name }, // the agent doesn't know it; for the worker only
+    Queued { waits },        // one more waits in Claude's queue, or one left it; worker only
+    Command { request_id, text, at },  // one sent from the chat ran; made by the worker
     Backfill(LogItem),       // already in a log switched to (resume): history only
     Problem { detail },      // unreadable line, format change
 }
@@ -235,6 +239,9 @@ one-line `mktemp`/`mv` writer read by file time until 2026-10-29.)
 - Entry kinds:
   - `user` entries with text → a `user` message (`role: "user"`), `turnId` =
     the entry's `promptId`; tool results (`tool_result`) are not shown.
+    The entry of a skill or a command that starts a turn
+    (`<command-message>…<command-name>/NAME</command-name>`) is the message
+    `/NAME arguments`.
   - `assistant` entries → parts of an `assistant` message. Claude writes one
     reply as several lines sharing `message.id` (one per content block); the
     chat `messageId` is that `message.id`, and each line is one **part** whose
@@ -427,10 +434,6 @@ Known limits, each failing closed (`working`, so no prompt goes in):
   terminal), a `/clear` or the agent's exit. This was already so before #126,
   except that the previous turn's `Stop` or transcript end, read in that
   hook's own pass, made the session `ready` by accident; neither does now.
-- Typed skills and custom commands fire the prompt hook, but Atem's transcript
-  reader skips their entries (`<command-…>`, `isMeta`). The hook waits until the
-  next regular prompt's entry ends it. Only an end within the hook's second
-  (a filesystem keeping whole seconds) is held by it meanwhile.
 - A prompt whose entry Atem reads with another text (its words differ from the
   hook's) pairs only by time, and an early stamp keeps it from pairing at all.
   Its hook then waits until the next prompt's entry, holding only the ends not
@@ -450,9 +453,11 @@ Known limits, each failing closed (`working`, so no prompt goes in):
    and contains only printable characters,
    `\n` and `\t` (anything else, including ESC, is refused, not stripped: an
    embedded paste-end marker could otherwise inject keystrokes), and its first
-   non-whitespace character is not `/` or `!` ("commands and shell mode are not
-   available from chat": a `/` command fires no hook, and `!` runs a shell
-   command without a permission prompt; `#` is allowed);
+   non-whitespace character is not `!` ("shell commands (!) are not available
+   from the chat": it runs a shell command without a permission prompt; `#` is
+   allowed). One with `/` is a command ("Commands of the agent's own"); in a
+   message of another agent, a task or host work it is refused ("commands and
+   shell mode are not available from chat");
 4. status is `ready` and no other prompt is waiting for acceptance;
 5. **the terminal's input holds no draft**: nobody typed since the agent took a
    prompt sent at the terminal (its hook), or since the last turn or command of
@@ -656,6 +661,59 @@ none (`Pause::delivers`). Known limits,
 pending a capture: Esc in Claude's terminal with a force send queued, and
 a long multi-line one coming back as a paste placeholder.
 
+### Commands of the agent's own
+
+A device's prompt that starts with `/` ([agent-chat-api.md](agent-chat-api.md)
+§3.7). It takes the way of a force send: admitted at once
+(`SessionHost::submit`), refused where that is, pasted under the same holds and
+fences. `/model NAME` goes as the `model` switch.
+
+**What became of it** the worker finds out (`src/runtime/worker_command.rs`); it
+answers the write only then, after at most 2 s. The command ran as soon as the
+hooks or the log show its turn, another conversation or its output, or a menu
+opened. It is unknown when Claude's log says so (`Unknown command: /NAME`), or
+when the input box still holds it after the 2 s, as Codex leaves it; then Ctrl+E
+and Ctrl+U empty the box (Codex puts the cursor at its start). While the box
+holds it, nothing is decided before the 2 s are over. Otherwise it ran, or waits
+in Claude's queue. A command that ran is a user message made by the
+worker (`LogItem::Command`), before what the agent does for it; the turn it
+starts pairs with it by its text, as a force send's does, and gets no second
+message. Prompts, force sends and `model` switches that arrive meanwhile wait in
+the worker, in their order.
+
+**A menu** is open while the agent's input box isn't on the screen after a
+command from the chat, and no approval or question holds prompts. No list of
+menus' words: only the box is recognized (`input_box` in `src/chat/claude` and
+`src/chat/codex`; captured 2026-12-30 with Claude Code 2.1.357 and codex-cli
+0.180.0). Codex marks a menu's choice as it marks its box: there a menu's footer
+below it tells the two apart, and an unknown footer is taken for the box's. The
+worker then holds every prompt and `model` switch at the terminal
+(`PtyInput::hold_prompts`) and says so with `prompts_held`'s `menu` flag, which
+the broker shows as `status.menu` and refuses with. It ends when the box is
+back, whoever closed the menu, and can't last for good:
+
+- an agent whose box was never seen (a new version that draws it another way)
+  has no menu;
+- a command that started a turn opened none, and once the box stood for 2 s with
+  nothing in Claude's queue (its `queue-operation` records), a box that goes is
+  no menu either, until the next command: what a person opens then at the
+  terminal is their own, and an `interrupt` stops the turn;
+- the box gone for less than 150 ms may be half a frame;
+- a close that fails ends the menu and forgets the box until it is seen again.
+
+Keys typed at the terminal while a menu is open go into it: once the box is back
+they are no draft.
+
+**Closing it** (`close_menu`): one Escape; the next one a second later, and only
+when the agent drew something since and the box isn't back, since two on an empty
+box open Claude's rewind menu and one stops a turn. At most eight, and 9 s; an
+agent that draws nothing for 3 s after an Escape isn't sent another.
+
+A worker of an older build doesn't follow commands (`hello`'s `commands`): the
+broker refuses them, nothing typed. Known limits: a command that Codex turns
+into a prompt of its own (`/init`) shows that prompt as well; one executing
+across a broker restart is `outcome_unknown`.
+
 ## Message model (client-neutral)
 
 ```
@@ -664,6 +722,7 @@ message {
   role: "user" | "assistant",
   origin?: "local" | "remote",   // user messages only
   turnId,             // the prompt this message belongs to (Claude promptId)
+  command?: true,     // a command sent from the chat; its turnId is its own
   files?: [ { file_id, name, size, media_type, removed?: true } ],
                       // on user messages sent with files ("Files"); one of
                       // files alone has no parts
@@ -726,7 +785,7 @@ on the existing authenticated Astation connection.
 | op | Direction | Fields |
 |---|---|---|
 | `open` | Astation → Atem | `conversationId`, `agentId`, `binding` (`before`/`generation` are removed in r8: `unsupported_version`, nothing reset, nothing opened) |
-| `opened` | Atem → Astation | `generation`, `sequence: 0`, `status {state, since}`, `unavailable` (array of strings, below), `approvalRules` (the session's active Atem session rules `[{rule_id, label, scope}]`; `[]` without `control`), then the newest page as `message{history:true}` events and a sequenced `history_end` (`selector: "newest"`) |
+| `opened` | Atem → Astation | `generation`, `sequence: 0`, `status {state, since, menu?}`, `unavailable` (array of strings, below), `approvalRules` (the session's active Atem session rules `[{rule_id, label, scope}]`; `[]` without `control`), then the newest page as `message{history:true}` events and a sequenced `history_end` (`selector: "newest"`) |
 | `history` | Astation → Atem | `generation`, `page_id` (1–64 bytes `[A-Za-z0-9._:-]`), `binding`, and exactly one of `before` (messageId), `turn_id`, `request_id` (lowercase v4 UUID) or `next` (token from the last `history_end`) |
 | `history_end` | Atem → Astation | `page_id` (absent on the open's page), `page {selector, count, content_bytes, wire_bytes, end, next?, coverage, oldest_retained, truncated, holes, holes_more?}` |
 | `coverage` | Atem → Astation | `oldest_retained`, `truncated`, `holes` (≤ 16, then `holes_more`): after a backlog reload left a hole |
@@ -734,8 +793,8 @@ on the existing authenticated Astation connection.
 | `rules` | Atem → Astation | `approvalRules` (the whole list, when it changed; conversations with `control` only) |
 | `accepted` | Atem → Astation | `requestId`; `lease {lease_epoch, ms_left}` when the admitted submit carried `acquire` (a grant, a takeover, or the sender's own lease unchanged; r8 §F) |
 | `message` | Atem → Astation | see the message model (a later version replaces the earlier one) |
-| `status` | Atem → Astation | `state: ready|working|waiting|unknown`, `since`, optional `detail` |
-| `complete` | Atem → Astation | `turnId`, optional `requestId`, `outcome: "done"|"interrupted"` (below) |
+| `status` | Atem → Astation | `state: ready|working|waiting|unknown`, `since`, optional `detail`, `menu: true` while a command's menu is open |
+| `complete` | Atem → Astation | `turnId` (none for a command), optional `requestId`, `outcome: "done"|"interrupted"` (below) |
 | `error` | Atem → Astation | `text` (safe, no secrets), optional `requestId`, and `code` on every `error` the session host makes: `rejected` or `outcome_unknown` (a submit's receipt), a session-v1 code from admission (`stale_target`, `stale_lease`, `lease_held` with `controller {controller_session, lease_epoch}`, `forbidden`, …), `invalid_request` (a `history` or Send field rule), `unsupported_version` (a malformed or removed chat message) or `busy` (`open` without chat-v1, too many `history` requests); a history request's error carries its `page_id` when that was valid; the chat's own errors (the agent exited or was restarted, the conversation was switched, chat withdrawn) carry no `code`; an `error` sent before a conversation is open (unknown agent, chat unavailable, bad request) carries no `generation`/`sequence` |
 | `close` | either | `conversationId`; from Atem `reason`: `switched`, `withdrawn`, `restarted` or `evicted` (r8 §C); from Astation `binding` is optional (without it, only the sender attachment's own conversation closes) |
 

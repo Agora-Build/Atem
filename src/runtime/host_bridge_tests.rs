@@ -4294,6 +4294,7 @@ fn message(
         task: None,
         files: Vec::new(),
         error: false,
+        command: false,
     }
 }
 
@@ -7058,3 +7059,6 @@ fn the_status_row_says_what_kind_of_client_has_control() {
     assert_eq!(super::controller("browser:7c1e"), "Browser");
     assert_eq!(super::controller("another"), "Remote");
 }
+
+#[path = "command_bridge_tests.rs"]
+mod commands;

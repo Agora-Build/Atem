@@ -50,7 +50,7 @@ use crate::chat::session::{ChatSession, Out};
 use crate::chat::wire::CloseReason;
 use crate::session::{OutputTap, SessionId};
 use std::path::{Path, PathBuf};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TryRecvError;
 
@@ -228,6 +228,11 @@ pub struct BrokerSession {
     /// ready agent too (`prompts_held`'s `all`: Codex's plan and rate-limit
     /// prompts): each is refused `busy` meanwhile.
     pub held_all: bool,
+    /// The worker follows commands typed from the chat (an older one gets
+    /// none).
+    pub commands: bool,
+    /// When the menu a command opened (`menu`) was closed last.
+    menu_closed_at: Option<Instant>,
     /// `model` switches sent and not answered yet: seq → model.
     model_writes: std::collections::BTreeMap<u64, String>,
     /// An interrupted session's worker and agent as last known, until both
@@ -337,6 +342,8 @@ impl BrokerSession {
             sign_in: false,
             held: None,
             held_all: false,
+            commands: false,
+            menu_closed_at: None,
             model_writes: Default::default(),
         }
     }
@@ -471,6 +478,7 @@ impl BrokerSession {
         self.model = handle.info.model.clone();
         self.models = handle.info.models.clone();
         self.sign_in = handle.info.sign_in;
+        self.commands = handle.info.commands;
         // A worker says on connecting.
         self.held = None;
         self.held_all = false;
@@ -638,6 +646,12 @@ impl BrokerSession {
         std::mem::take(&mut self.host_results)
     }
 
+    /// The outcome of the write `seq` alone, if it came.
+    pub fn take_result(&mut self, seq: u64) -> Option<WriteOutcome> {
+        let at = self.host_results.iter().position(|r| r.seq == seq)?;
+        Some(self.host_results.remove(at))
+    }
+
     /// What the chat session produced since the last call.
     pub fn take_chat(&mut self) -> Vec<Out> {
         std::mem::take(&mut self.chat_out)
@@ -776,6 +790,36 @@ impl BrokerSession {
         Ok(seq)
     }
 
+    /// A menu that a command from the chat opened takes the agent's keys.
+    pub fn menu(&self) -> bool {
+        self.chat.status().menu
+    }
+
+    /// The menu closed within the last 2 s: an interrupt meant for it stops
+    /// nothing else.
+    pub fn menu_just_closed(&self) -> bool {
+        self.menu_closed_at
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(2))
+    }
+
+    /// The menu didn't close: the next interrupt is one again.
+    pub fn menu_not_closed(&mut self) {
+        self.menu_closed_at = None;
+    }
+
+    /// Closes the open menu, whoever has the lease; the sequence number of
+    /// the answer.
+    pub fn close_menu(&mut self) -> anyhow::Result<u64> {
+        let Some(worker) = self.worker.as_ref().filter(|_| self.is_live()) else {
+            anyhow::bail!("The session has ended");
+        };
+        let seq = self.next_seq;
+        worker.close_menu(seq)?;
+        self.next_seq += 1;
+        self.in_flight.insert(seq, (0, WriteTag::Host));
+        Ok(seq)
+    }
+
     /// Writes `bytes`, typed at the terminal, here or in an app.
     pub fn write_tagged(
         &mut self,
@@ -821,7 +865,7 @@ impl BrokerSession {
     /// the current input epoch (and `not_after`, as `write_tagged`); its
     /// sequence number.
     pub fn paste(&mut self, text: &str, not_after: Option<u64>) -> anyhow::Result<u64> {
-        self.paste_with(text, not_after, None)
+        self.paste_with(text, not_after, None, false)
     }
 
     /// A force send's busy write (`chat.force_send`) of `request_id`: as
@@ -832,7 +876,18 @@ impl BrokerSession {
         not_after: Option<u64>,
         request_id: &str,
     ) -> anyhow::Result<u64> {
-        self.paste_with(text, not_after, Some(request_id))
+        self.paste_with(text, not_after, Some(request_id), false)
+    }
+
+    /// The command `text` of `request_id`, as `paste_force`; answered once
+    /// it is known what became of it (`worker_command`).
+    pub fn command(
+        &mut self,
+        text: &str,
+        not_after: Option<u64>,
+        request_id: &str,
+    ) -> anyhow::Result<u64> {
+        self.paste_with(text, not_after, Some(request_id), true)
     }
 
     fn paste_with(
@@ -840,6 +895,7 @@ impl BrokerSession {
         text: &str,
         not_after: Option<u64>,
         force_send: Option<&str>,
+        command: bool,
     ) -> anyhow::Result<u64> {
         if !self.is_live() {
             anyhow::bail!("The session has ended");
@@ -847,7 +903,13 @@ impl BrokerSession {
         let worker = self.worker.as_ref().expect("live");
         let seq = self.next_seq;
         let release = self.releases_approvals();
-        worker.paste_until(seq, text, self.input_epoch, not_after, release, force_send)?;
+        let epoch = self.input_epoch;
+        match force_send {
+            Some(request_id) if command => {
+                worker.command_until(seq, text, epoch, not_after, release, request_id)?
+            }
+            _ => worker.paste_until(seq, text, epoch, not_after, release, force_send)?,
+        }
         self.next_seq += 1;
         self.in_flight.insert(seq, (text.len(), WriteTag::Host));
         self.last_used = Instant::now();
@@ -875,13 +937,19 @@ impl BrokerSession {
     /// Not terminal input, but a draft until its Enter is written
     /// ([`BrokerSession::draft_count`]), and one for good when it isn't
     /// (`KEYS_WITHOUT_ENTER`). `model` follows once the worker answers it.
-    pub fn switch_model(&mut self, model: &str, not_after: Option<u64>) -> anyhow::Result<u64> {
+    /// `command` is the request of a `/model` from the chat.
+    pub fn switch_model(
+        &mut self,
+        model: &str,
+        not_after: Option<u64>,
+        command: Option<&str>,
+    ) -> anyhow::Result<u64> {
         if !self.is_live() {
             anyhow::bail!("The session has ended");
         }
         let worker = self.worker.as_ref().expect("live");
         let seq = self.next_seq;
-        worker.model_until(seq, model, self.input_epoch, not_after)?;
+        worker.model_until(seq, model, self.input_epoch, not_after, command)?;
         self.next_seq += 1;
         self.in_flight.insert(seq, (model.len(), WriteTag::Host));
         self.model_writes.insert(seq, model.to_string());
@@ -1278,9 +1346,14 @@ impl BrokerSession {
                 self.input_count = self.input_count.max(input_count);
                 self.chat.input_emptied(input_count);
             }
-            WorkerMsg::PromptsHeld { why, all } => {
+            WorkerMsg::PromptsHeld { why, all, menu } => {
                 self.held = why;
                 self.held_all = all && why == Some(super::worker_protocol::Held::Question);
+                if let Some(out) = self.chat.set_menu(menu) {
+                    self.chat_out.push(out);
+                    // An approval over it hides it, no more.
+                    self.menu_closed_at = (!menu && why.is_none()).then(Instant::now);
+                }
             }
             // For the session host (`take_approvals`).
             WorkerMsg::ApprovalRequest {

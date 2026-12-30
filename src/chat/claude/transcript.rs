@@ -128,13 +128,23 @@ impl TranscriptReader {
             self.queued_command(v, out);
             return;
         }
+        if kind == "queue-operation" {
+            if let Some(operation) = v.get("operation").and_then(Value::as_str) {
+                let waits = operation == "enqueue";
+                out.push(LogItem::Queued { waits });
+            }
+            return;
+        }
         if kind == "system" {
             // A few commands are recorded so (Claude Code 2.1.295's `/btw`).
-            if v.get("content")
-                .and_then(Value::as_str)
-                .is_some_and(ends_a_command)
-            {
-                self.command_ended(v, out);
+            let text = v.get("content").and_then(Value::as_str).unwrap_or("");
+            if ends_a_command(text) {
+                self.command_ended(v, LogItem::CommandEnded, out);
+            } else if let Some(name) = text.strip_prefix(UNKNOWN_COMMAND) {
+                // Perhaps with a sentence after it.
+                let name = name.split_whitespace().next().unwrap_or_default();
+                let name = name.trim_end_matches('.').to_string();
+                self.command_ended(v, LogItem::UnknownCommand { name }, out);
             }
             return;
         }
@@ -185,9 +195,14 @@ impl TranscriptReader {
                 }
                 return;
             };
-            if text.starts_with("<command-") || text.starts_with("<local-command-") {
+            // A skill or a command of the project's starts a turn, its name
+            // after its message; Claude's own name themselves first.
+            let started = turn_command(&text);
+            if started.is_none()
+                && (text.starts_with("<command-") || text.starts_with("<local-command-"))
+            {
                 if ends_a_command(&text) {
-                    self.command_ended(v, out);
+                    self.command_ended(v, LogItem::CommandEnded, out);
                 }
                 return;
             }
@@ -212,7 +227,7 @@ impl TranscriptReader {
             out.push(LogItem::UserMessage {
                 id: uuid.to_string(),
                 turn_id: self.turn_id.clone(),
-                text: without_paste_tags(&text),
+                text: started.unwrap_or_else(|| without_paste_tags(&text)),
                 created_at_ms: ts,
             });
             return;
@@ -289,13 +304,31 @@ fn ends_a_command(text: &str) -> bool {
     text.starts_with("<local-command-stdout>") || text.starts_with("<local-command-stderr>")
 }
 
+/// What Claude Code records for a command it doesn't know (2.1.357).
+const UNKNOWN_COMMAND: &str = "Unknown command: /";
+
+/// The command an entry starts a turn with, as it was typed
+/// (`<command-message>NAME</command-message>\n<command-name>/NAME</command-name>`
+/// and, with arguments, `<command-args>…</command-args>`).
+fn turn_command(text: &str) -> Option<String> {
+    if !text.starts_with("<command-message>") {
+        return None;
+    }
+    let tag = |name: &str| {
+        let (_, rest) = text.split_once(&format!("<{name}>"))?;
+        Some(rest.split_once(&format!("</{name}>"))?.0)
+    };
+    let (name, args) = (tag("command-name")?, tag("command-args").unwrap_or(""));
+    Some(format!("{name} {args}").trim_end().to_string())
+}
+
 impl TranscriptReader {
-    fn command_ended(&mut self, v: &Value, out: &mut Vec<LogItem>) {
+    fn command_ended(&mut self, v: &Value, item: LogItem, out: &mut Vec<LogItem>) {
         let uuid = v.get("uuid").and_then(Value::as_str);
         if v.get("isSidechain").and_then(Value::as_bool) != Some(true)
             && uuid.is_some_and(|uuid| self.remember(uuid))
         {
-            out.push(LogItem::CommandEnded);
+            out.push(item);
         }
     }
 
@@ -792,6 +825,62 @@ mod tests {
         .concat();
         let (_d, mut r) = reader_with(&s);
         assert_eq!(r.poll(), vec![L::CommandEnded; 3]);
+    }
+
+    /// What goes into Claude's queue and what leaves it (2.1.302): at the
+    /// turn's end, or taken into it.
+    #[test]
+    fn the_queue_is_followed() {
+        let operation =
+            |more: &str| format!("{{\"type\":\"queue-operation\",\"operation\":\"{more}}}\n");
+        let s = [
+            operation(r#"enqueue","content":"/context""#),
+            operation(r#"enqueue","content":"go""#),
+            operation(r#"remove","content":"go","reason":"absorbed_mid_turn""#),
+            operation("dequeue\""),
+        ]
+        .concat();
+        let (_d, mut r) = reader_with(&s);
+        let queued = [true, true, false, false].map(|waits| L::Queued { waits });
+        assert_eq!(r.poll(), queued);
+    }
+
+    /// The records of Claude Code 2.1.357, and one that goes on.
+    #[test]
+    fn an_unknown_command_is_named_once() {
+        let line = r#"{"type":"system","subtype":"informational","uuid":"s1","content":"Unknown command: /nosuchcommand"}"#;
+        let other = line.replace("s1", "s2").replace("Unknown", "A known");
+        let (_d, mut r) = reader_with(&format!("{line}\n{line}\n{other}\n"));
+        let name = "nosuchcommand".to_string();
+        assert_eq!(r.poll(), vec![L::UnknownCommand { name }]);
+        let guessed = line.replace("/nosuchcommand", "/contxt. Did you mean /context?");
+        let (_d, mut r) = reader_with(&format!("{guessed}\n"));
+        let name = "contxt".to_string();
+        assert_eq!(r.poll(), vec![L::UnknownCommand { name }]);
+    }
+
+    /// A skill's or a project's command starts a turn: its entry reads as it
+    /// was typed, and the meta entry with what it says isn't shown.
+    #[test]
+    fn a_command_that_starts_a_turn_is_its_user_message() {
+        let entry = |uuid: &str, args: &str| {
+            let text = format!(
+                r#""<command-message>hello</command-message>\n<command-name>/hello</command-name>{args}""#
+            );
+            user_line(uuid, r#""promptId":"p1","#, &text)
+        };
+        let s = entry("u1", "")
+            + &user_line("u2", r#""promptId":"p1","isMeta":true,"#, r#""Say hello.""#)
+            + &entry("u3", r#"\n<command-args>to  Ann\nnow</command-args>"#);
+        let (_d, mut r) = reader_with(&s);
+        let users: Vec<_> = (r.poll().into_iter())
+            .map(|item| match item {
+                L::UserMessage { turn_id, text, .. } => (turn_id, text),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        let user = |text: &str| ("p1".to_string(), text.to_string());
+        assert_eq!(users, [user("/hello"), user("/hello to  Ann\nnow")]);
     }
 
     #[test]

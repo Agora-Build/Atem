@@ -58,6 +58,9 @@ pub struct Status {
     pub state: State,
     pub since_ms: i64,
     pub detail: Option<String>,
+    /// A menu that a command from the chat opened takes the agent's keys
+    /// (`runtime::worker_command`), whatever the state.
+    pub menu: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,6 +100,10 @@ pub struct ChatMessage {
     /// The files a user message named, taken off its text (`chat::files`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<FileRef>,
+    /// A command of the agent's own sent from the chat (`LogItem::Command`):
+    /// no turn's message, its `turn_id` names none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub command: bool,
 }
 
 /// What marks a task turn's user message (designs/task-results.md §3.1):
@@ -282,6 +289,8 @@ pub struct ChatSnapshot {
     pub state: State,
     pub since_ms: i64,
     pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub menu: bool,
     pub input_mark: u64,
     pub current_turn: Option<String>,
     pub last_completed: Option<String>,
@@ -329,6 +338,9 @@ pub struct ChatSnapshot {
     /// no record yet: the session stays working for its turn.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub delivery_hold: bool,
+    /// Commands from the chat whose turn, if they start one, isn't read yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<DeliveredMark>,
 }
 
 fn is_zero(n: &usize) -> bool {
@@ -424,6 +436,9 @@ pub struct ChatSession {
     delivery_hold: bool,
     /// When `tick` first saw `delivery_hold`.
     hold_seen: Option<Instant>,
+    /// Commands from the chat (`LogItem::Command`), oldest first (at most
+    /// `MAX_DELIVERED`): the turn one starts gets no second user message.
+    commands: VecDeque<DeliveredMark>,
 }
 
 /// Force sends kept for their records; the oldest go first.
@@ -509,6 +524,14 @@ pub enum Submitted {
     Busy(String),
 }
 
+/// What `ChatSession::admit` checks a text as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sent {
+    Prompt,
+    Force,
+    Command,
+}
+
 /// Prompt hooks kept waiting for their entries; the oldest go first. In
 /// practice one or two wait at a time (prompts queued in the terminal).
 const MAX_WAITING_PROMPTS: usize = 8;
@@ -590,9 +613,41 @@ pub fn redact(text: &str) -> String {
     crate::memory::secrets::redact_secrets(text)
 }
 
+/// The refusal of a command of the agent's in another agent's message, a
+/// task or host work.
+const NO_COMMANDS: &str = "commands and shell mode are not available from chat";
+
 /// Size and character rules for a prompt's own text, which may be blank
 /// beside files; the error text is shown to the user.
 pub fn clean_prompt(text: &str, beside_files: bool) -> Result<&str, &'static str> {
+    if is_command(text) {
+        return Err(NO_COMMANDS);
+    }
+    clean_text(text, beside_files)
+}
+
+/// A character that shows nothing at a text's start: the agents skip U+FEFF
+/// there as a space.
+fn is_blank(c: char) -> bool {
+    c.is_whitespace() || atem_client::session::framing::is_format(c)
+}
+
+/// A prompt whose first character that isn't blank is `/`: a command of the
+/// agent's own, which only a device may send (designs/agent-chat-api.md §3.7).
+pub fn is_command(text: &str) -> bool {
+    text.trim_start_matches(is_blank).starts_with('/')
+}
+
+/// `clean_prompt`'s rules for a command, which is one line: as it is typed.
+pub fn clean_command(text: &str) -> Result<&str, &'static str> {
+    let text = clean_text(text, false)?.trim_matches(is_blank);
+    if text.contains('\n') {
+        return Err("a command is one line");
+    }
+    Ok(text)
+}
+
+fn clean_text(text: &str, beside_files: bool) -> Result<&str, &'static str> {
     if text.len() > MAX_PROMPT_BYTES {
         return Err("prompt too long (max 32768 bytes)");
     }
@@ -605,10 +660,9 @@ pub fn clean_prompt(text: &str, beside_files: bool) -> Result<&str, &'static str
     if text.trim().is_empty() && !beside_files {
         return Err("prompt is empty");
     }
-    // "/" runs a command (no hook fires, so no acceptance); "!" is shell mode,
-    // which runs the command without a permission prompt.
-    if matches!(text.trim_start().chars().next(), Some('/' | '!')) {
-        return Err("commands and shell mode are not available from chat");
+    // Shell mode runs the command without a permission prompt.
+    if text.trim_start_matches(is_blank).starts_with('!') {
+        return Err("shell commands (!) are not available from the chat");
     }
     Ok(text)
 }
@@ -726,6 +780,7 @@ fn user_message(
         task: None,
         files,
         error: false,
+        command: false,
     }
 }
 
@@ -752,6 +807,7 @@ impl ChatSession {
                 state: State::Unknown,
                 since_ms: now_ms,
                 detail: None,
+                menu: false,
             },
             started: false,
             exited: false,
@@ -785,6 +841,7 @@ impl ChatSession {
             delivered: VecDeque::new(),
             delivery_hold: false,
             hold_seen: None,
+            commands: VecDeque::new(),
         }
     }
 
@@ -864,6 +921,7 @@ impl ChatSession {
             state: self.status.state,
             since_ms: self.status.since_ms,
             detail: self.status.detail.clone(),
+            menu: self.status.menu,
             input_mark: self.input_mark,
             current_turn: self.current_turn.as_ref().map(|(t, _)| t.clone()),
             last_completed: self.last_completed.clone(),
@@ -880,6 +938,7 @@ impl ChatSession {
             turn_hook_at: self.turn_hook_at,
             delivered: self.delivered.iter().cloned().collect(),
             delivery_hold: self.delivery_hold,
+            commands: self.commands.iter().cloned().collect(),
         }
     }
 
@@ -892,6 +951,7 @@ impl ChatSession {
             state: snapshot.state,
             since_ms: snapshot.since_ms,
             detail: snapshot.detail,
+            menu: snapshot.menu,
         };
         session.input_mark = snapshot.input_mark;
         session.current_turn = snapshot.current_turn.map(|t| (t, None));
@@ -906,6 +966,7 @@ impl ChatSession {
         session.turn_hook_at = snapshot.turn_hook_at;
         session.delivered = snapshot.delivered.into_iter().collect();
         session.delivery_hold = snapshot.delivery_hold;
+        session.commands = snapshot.commands.into();
         for message in snapshot.history {
             session.push_message(message);
         }
@@ -1016,7 +1077,9 @@ impl ChatSession {
         // A hole after an evicted message is older than what is retained:
         // truncation now.
         self.holes.retain(|h| h.after != old.message_id);
-        self.last_evicted_turn = Some(old.turn_id);
+        if !old.command {
+            self.last_evicted_turn = Some(old.turn_id);
+        }
     }
 
     /// A message produced as it is (new, or a whole replacement of the
@@ -1184,6 +1247,8 @@ impl ChatSession {
             bounded(snapshot.waiting_prompts.clone(), snapshot.prompts_dropped);
         self.entry_ahead = snapshot.entry_ahead.clone();
         self.turn_hook_at = snapshot.turn_hook_at;
+        self.commands = snapshot.commands.clone().into();
+        out.extend(self.set_menu(snapshot.menu));
         self.set_status(
             snapshot.state,
             snapshot.detail.as_deref(),
@@ -1277,8 +1342,18 @@ impl ChatSession {
             state,
             since_ms: now_ms,
             detail,
+            menu: self.status.menu,
         };
         out.push(Out::Status(self.status.clone()));
+    }
+
+    /// Whether a menu is open (`Status::menu`), told at once when it changes.
+    pub fn set_menu(&mut self, menu: bool) -> Option<Out> {
+        if self.status.menu == menu {
+            return None;
+        }
+        self.status.menu = menu;
+        Some(self.heartbeat())
     }
 
     fn record(&mut self, request_id: &str, state: RequestState) {
@@ -1334,6 +1409,7 @@ impl ChatSession {
                 self.held_past_turn = false;
                 // Another conversation: nothing written before is its.
                 self.delivered.clear();
+                self.commands.clear();
                 self.delivery_hold = false;
                 self.hold_seen = None;
                 // Nor does an end come for a turn left open.
@@ -1368,6 +1444,7 @@ impl ChatSession {
                 // The first hook from after the paste whose turn isn't
                 // known to be another decides.
                 if !taken
+                    && (pending_text || !self.commands.iter().any(|c| c.pairs(&text, at_ms)))
                     && let Some(p) = &mut self.pending
                     && !p.hook_seen
                     && !p.hook_closed
@@ -1799,7 +1876,18 @@ impl ChatSession {
                 };
                 let mut request_id = None;
                 let mut pasted = false;
-                if forced.is_empty() {
+                // The turn a command from the chat starts: its message is
+                // there already.
+                let command = (!pending_text && forced.is_empty())
+                    .then(|| {
+                        self.commands
+                            .iter()
+                            .position(|c| c.pairs_entry(&text, created_at_ms))
+                    })
+                    .flatten();
+                if let Some(i) = command {
+                    self.commands.remove(i);
+                } else if forced.is_empty() {
                     // The first log entry from after the paste whose turn
                     // isn't known to be another decides.
                     if let Some(p) = &mut self.pending
@@ -1830,7 +1918,9 @@ impl ChatSession {
                     }
                 }
                 // One message, or one per force send an entry folds.
-                let messages: Vec<(String, String, Option<String>)> = if forced.is_empty() {
+                let messages: Vec<(String, String, Option<String>)> = if command.is_some() {
+                    Vec::new()
+                } else if forced.is_empty() {
                     vec![(id, text.clone(), request_id.clone())]
                 } else {
                     forced
@@ -1846,9 +1936,9 @@ impl ChatSession {
                         })
                         .collect()
                 };
-                let first_request = messages[0].2.clone();
+                let first_request = messages.first().and_then(|(_, _, r)| r.clone());
                 let started = !mid_turn && !late;
-                let mut took = first_request.is_some();
+                let mut took = first_request.is_some() || command.is_some();
                 let mark = PromptMark::new(&text, created_at_ms, Some(turn_id.clone()));
                 if started {
                     self.turn_hook_at = self.entry_read(mark);
@@ -1976,10 +2066,33 @@ impl ChatSession {
                     self.took_input(input_count);
                 }
             }
+            LogItem::Command {
+                request_id,
+                text,
+                at_ms,
+            } => {
+                let id = format!("command-{request_id}");
+                let message = ChatMessage {
+                    command: true,
+                    ..user_message(id.clone(), id, &text, Some(request_id.clone()), at_ms)
+                };
+                while self.commands.len() >= MAX_DELIVERED {
+                    self.commands.pop_front();
+                }
+                let mut mark = DeliveredMark::new(Some(request_id), &text);
+                mark.at_ms = at_ms;
+                self.commands.push_back(mark);
+                self.push_message(message.clone());
+                out.push(Out::Message(message));
+            }
             LogItem::Backfill(item) => self.on_backfill(*item),
             // The App handles problems (withdrawing chat when fatal); tool
-            // results are the worker's (approvals).
-            LogItem::Problem { .. } | LogItem::ToolResult { .. } => {}
+            // results are the worker's (approvals), and so is an unknown
+            // command.
+            LogItem::Problem { .. }
+            | LogItem::ToolResult { .. }
+            | LogItem::UnknownCommand { .. }
+            | LogItem::Queued { .. } => {}
         }
         out
     }
@@ -2092,6 +2205,7 @@ impl ChatSession {
                     task: None,
                     files: Vec::new(),
                     error,
+                    command: false,
                 };
                 self.push_message(message.clone());
                 out.push(Out::Message(message));
@@ -2128,6 +2242,7 @@ impl ChatSession {
             task: None,
             files: Vec::new(),
             error: false,
+            command: false,
         };
         self.push_message(message.clone());
         Out::Message(message)
@@ -2173,8 +2288,12 @@ impl ChatSession {
 
     /// A key typed at the terminal. At an Esc before the answer's first word
     /// Claude puts the prompt back into its input and records nothing: a
-    /// draft, until it is sent or a Ctrl+C clears it (then true).
+    /// draft, until it is sent or a Ctrl+C clears it (then true). An open
+    /// menu takes the key.
     pub fn on_key(&mut self, bytes: &[u8]) -> bool {
+        if self.status.menu {
+            return false;
+        }
         match (bytes, self.put_back) {
             (b"\x03", Some(true)) => {
                 self.put_back = Some(false);
@@ -2202,6 +2321,7 @@ impl ChatSession {
                     .history
                     .iter()
                     .rev()
+                    .filter(|m| !m.command)
                     .take_while(|m| m.turn_id == turn)
                     .any(|m| m.role == Role::Assistant),
                 // Its entry isn't read yet.
@@ -2233,7 +2353,7 @@ impl ChatSession {
             text,
             input_count,
             remote_controlled,
-            false,
+            Sent::Prompt,
         )?;
         self.paste_as_prompt(request_id, &text);
         Ok(text)
@@ -2261,7 +2381,7 @@ impl ChatSession {
             text,
             input_count,
             remote_controlled,
-            true,
+            Sent::Force,
         )?;
         if self.status.state == State::Ready && self.pending.is_none() {
             self.paste_as_prompt(request_id, &text);
@@ -2277,7 +2397,30 @@ impl ChatSession {
         Ok(Submitted::Busy(text))
     }
 
-    /// `submit`'s and `submit_force`'s checks, in order; the cleaned text.
+    /// The command `text` (`clean_command`): refused as a force send is. Its
+    /// message comes with the worker's `LogItem::Command`, and nothing waits
+    /// for a record of it.
+    pub fn submit_command(
+        &mut self,
+        request_id: &str,
+        generation: &str,
+        text: &str,
+        input_count: u64,
+        remote_controlled: bool,
+    ) -> Result<(), Vec<Out>> {
+        self.admit(
+            request_id,
+            generation,
+            text,
+            input_count,
+            remote_controlled,
+            Sent::Command,
+        )?;
+        self.record(request_id, RequestState::Accepted);
+        Ok(())
+    }
+
+    /// The checks of what is sent to the agent, in order; the cleaned text.
     fn admit(
         &mut self,
         request_id: &str,
@@ -2285,7 +2428,7 @@ impl ChatSession {
         text: &str,
         input_count: u64,
         remote_controlled: bool,
-        force: bool,
+        sent: Sent,
     ) -> Result<String, Vec<Out>> {
         let err = |text: &str| {
             Err(vec![Out::Error {
@@ -2324,7 +2467,12 @@ impl ChatSession {
         // The rules are the sender's text's; Atem's own lines after it name
         // its files.
         let (own, files) = files::split(text);
-        if let Err(e) = clean_prompt(&own, !files.is_empty()) {
+        let force = sent != Sent::Prompt;
+        let clean = match sent {
+            Sent::Command => clean_command(&own),
+            _ => clean_prompt(&own, !files.is_empty()),
+        };
+        if let Err(e) = clean {
             return err(e);
         }
         if self.status.state == State::Unknown {
@@ -2578,6 +2726,9 @@ impl ChatSession {
             LogItem::TurnStarted { .. }
             | LogItem::TurnEnded { .. }
             | LogItem::CommandEnded
+            | LogItem::UnknownCommand { .. }
+            | LogItem::Queued { .. }
+            | LogItem::Command { .. }
             | LogItem::Problem { .. }
             | LogItem::ToolResult { .. } => {}
         }
@@ -2591,6 +2742,7 @@ impl ChatSession {
         self.exited = true;
         self.delivered.clear();
         self.delivery_hold = false;
+        self.status.menu = false;
         self.set_status(State::Unknown, None, now_ms, &mut out);
         let request_id = self.pending.take().map(|p| p.request_id);
         if let Some(r) = &request_id {
@@ -2607,6 +2759,10 @@ impl ChatSession {
 #[cfg(test)]
 #[path = "session_mid_turn_tests.rs"]
 mod mid_turn_tests;
+
+#[cfg(test)]
+#[path = "session_command_tests.rs"]
+mod command_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2866,7 +3022,8 @@ mod tests {
             vec![Out::Status(Status {
                 state: State::Working,
                 since_ms: 3,
-                detail: None
+                detail: None,
+                menu: false,
             })]
         );
         // a turn without a prompt (compaction): no Complete, ready again
@@ -3055,7 +3212,8 @@ mod tests {
             vec![Out::Status(Status {
                 state: State::Ready,
                 since_ms: 10,
-                detail: None
+                detail: None,
+                menu: false,
             })]
         );
         // repeated Ready is no change
@@ -4948,7 +5106,8 @@ mod tests {
                 vec![Out::Status(Status {
                     state: State::Ready,
                     since_ms: 3,
-                    detail: None
+                    detail: None,
+                    menu: false,
                 })],
                 "{source} {same_log}"
             );
@@ -5001,12 +5160,19 @@ mod tests {
     #[test]
     fn commands_and_shell_mode_are_refused() {
         let mut s = ready();
-        for text in ["/clear", "  /model opus", "!rm -rf x", "\n\t!ls"] {
-            assert_eq!(
-                err_text(s.submit("r", "g1", text, 0, false)),
-                "commands and shell mode are not available from chat",
-                "{text:?}"
-            );
+        for (text, why) in [
+            ("/clear", NO_COMMANDS),
+            ("  /model opus", NO_COMMANDS),
+            (
+                "!rm -rf x",
+                "shell commands (!) are not available from the chat",
+            ),
+            (
+                "\n\t!ls",
+                "shell commands (!) are not available from the chat",
+            ),
+        ] {
+            assert_eq!(err_text(s.submit("r", "g1", text, 0, false)), why);
         }
         // a duplicate request id is still answered from the record first
         submit_ok(&mut s, "r1", "go");
@@ -5133,7 +5299,8 @@ mod tests {
         assert!(o.contains(&Out::Status(Status {
             state: State::Unknown,
             since_ms: 50,
-            detail: None
+            detail: None,
+            menu: false,
         })));
         assert!(o.contains(&Out::Error {
             text: "the agent exited".into(),
@@ -5166,6 +5333,7 @@ mod tests {
             task: None,
             files: Vec::new(),
             error: false,
+            command: false,
         }
     }
 

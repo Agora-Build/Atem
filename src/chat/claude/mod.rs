@@ -114,6 +114,18 @@ pub fn dialog_on_screen(text: &str) -> bool {
     text.contains("esc to cancel") && text.contains("do you want to")
 }
 
+/// What Claude Code's input box holds (its first line, empty when nothing),
+/// while the box is on the screen: the `❯` line between two rules (2.1.357).
+/// A menu's `❯` stands under no rule.
+pub fn input_box(text: &str) -> Option<&str> {
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    let rule = |line: &&str| line.starts_with("────────");
+    let last = lines.iter().rposition(rule)?;
+    let above =
+        (lines[..last].windows(2).rev()).find(|pair| rule(&pair[0]) && pair[1].starts_with('❯'))?;
+    above[1].strip_prefix('❯').map(str::trim)
+}
+
 /// The session a hook's input is about, when its main agent ran the hook: a
 /// subagent's or a teammate's names that agent (`agent_id`).
 pub fn main_session(json: &serde_json::Value) -> Option<&str> {
@@ -403,6 +415,42 @@ mod tests {
         let mut a = ClaudeAdapter::new();
         let plan = a.prepare_launch(&s(args), &dir).unwrap();
         (root, a, plan)
+    }
+
+    /// Screens of Claude Code 2.1.357, shortened: its input box, ready, with
+    /// text and with a command queued; and its menus, which have none.
+    #[test]
+    fn the_input_box_is_seen_and_a_menu_is_none() {
+        let boxed = |above: &str, input: &str| {
+            let rule = "─".repeat(40);
+            format!("{above}\n{rule}\n{input}\n{rule}\n  ⏵⏵ auto mode on (shift+tab to cycle)\n")
+        };
+        let ready = boxed("❯ /hello\n● pong\n✻ Cooked for 1s · done 4:19 PM", "❯");
+        assert_eq!(input_box(&ready), Some(""));
+        let queued = boxed(
+            "❯ /context\n  ⎿  Queued · ctrl+enter to send now\n✶ Composing… (6s · ↓ 82 tokens)",
+            "❯ Press up to edit queued messages",
+        );
+        let hint = "Press up to edit queued messages";
+        assert_eq!(input_box(&queued), Some(hint));
+        let typed = boxed("● pong", "❯ /nosuch\n  and a second line");
+        assert_eq!(input_box(&typed), Some("/nosuch"));
+        let model = "\
+▎ https://code.claude.com/docs/en/permission-modes
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  Select model
+    4. Sonnet                 Sonnet 5.6 · Most efficient for simpler tasks
+  ❯ 5. Haiku ✔                Haiku 5.5 · Fastest for quick answers
+  ◐ Medium effort (default) ←/→ to adjust
+  ↑/↓ to navigate · s to use this session only · enter to save · esc to cancel";
+        let config = "\
+    Time format                                 auto ›
+    Default permission mode                     Auto (default)
+    ↓ 12 more
+  ↓ to navigate · ↑ to switch tabs · esc to go back";
+        for menu in [model, config, ""] {
+            assert_eq!(input_box(menu), None, "{menu}");
+        }
     }
 
     #[test]

@@ -614,7 +614,9 @@ switch goes in between. If Enter can't follow (the fence moved, a dialog
 appeared), the receipt is `outcome_unknown`, `write interrupted`, and the
 typed keys stay counted as terminal input: the draft check holds the next
 prompt until the input is sent or cleared at the terminal. It completes with no
-`detail`, after the descriptor's `model` changed. That model is the one Atem
+`detail`, after the descriptor's `model` changed; a `/model <name>` sent in the
+chat is the same switch, with a detail and a message of its own
+([agent-chat-api.md](agent-chat-api.md) §3.7). That model is the one Atem
 typed: a switch typed at the terminal, or a name the CLI turns down, isn't
 seen.
 

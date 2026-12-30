@@ -358,6 +358,18 @@ pub enum BrokerMsg {
         /// agent's record of it (an adopting broker's history then does).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request_id: Option<String>,
+        /// A command of the agent's own (`/`) that a device sent, beside
+        /// `force_send`: its `write_result` says what became of it
+        /// (`worker_command`). Only for a worker whose `hello` has
+        /// `commands`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        command: bool,
+    },
+    /// Closes the open menu (`prompts_held`'s `menu`), without touching a
+    /// turn that runs → `write_result`, once the agent's input box is back
+    /// or the menu didn't close.
+    CloseMenu {
+        seq: u64,
     },
     /// A `model` switch (designs/agent-auth.md §5): `/model <model>` typed
     /// as keys, then Enter (`PtyInput::keys_fenced`), under the same rules
@@ -369,6 +381,10 @@ pub enum BrokerMsg {
         input_epoch: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         not_after: Option<u64>,
+        /// The request of a `/model NAME` sent from the chat: the switch
+        /// made, its message goes into the conversation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command: Option<String>,
     },
     /// Raises the current input epoch (a lower one is ignored).
     SetInputEpoch {
@@ -521,6 +537,7 @@ impl std::fmt::Debug for BrokerMsg {
                 input_epoch,
                 ..
             } => write!(f, "Model(seq {seq}, epoch {input_epoch}, {model})"),
+            BrokerMsg::CloseMenu { seq } => write!(f, "CloseMenu(seq {seq})"),
             BrokerMsg::SetInputEpoch { epoch } => write!(f, "SetInputEpoch({epoch})"),
             BrokerMsg::Resize { rows, cols } => write!(f, "Resize({rows}x{cols})"),
             BrokerMsg::Stop => f.write_str("Stop"),
@@ -637,6 +654,10 @@ pub enum WorkerMsg {
         /// mode): it asks for `credential_refresh`es.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         credentials: bool,
+        /// It follows a command typed from the chat (`worker_command`); a
+        /// worker of an older build doesn't, and gets none.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        commands: bool,
     },
     /// Raw PTY output (base64) starting at stream position `offset`.
     Output {
@@ -752,6 +773,11 @@ pub enum WorkerMsg {
         /// one). Written only when on.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         all: bool,
+        /// A menu that a command from the chat opened (`worker_command`):
+        /// it holds every chat prompt and `model` switch. Never beside a
+        /// `why`; written only when on.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        menu: bool,
     },
     /// The agent's permission prompt waits for a decision (its hook runs):
     /// what the card shows, redacted (`worker_approvals`). Sent only while a
@@ -1122,6 +1148,7 @@ mod tests {
                 release_approvals: false,
                 force_send: false,
                 request_id: None,
+                command: false,
             },
             BrokerMsg::write_until(5, b"x", 3, Some(123_456_789), true),
             BrokerMsg::Paste {
@@ -1132,6 +1159,7 @@ mod tests {
                 release_approvals: true,
                 force_send: true,
                 request_id: Some("f1".into()),
+                command: false,
             },
             BrokerMsg::SetInputEpoch { epoch: 4 },
             BrokerMsg::Resize {
@@ -1173,6 +1201,7 @@ mod tests {
                 model: "opus[1m]".into(),
                 input_epoch: 2,
                 not_after: Some(9),
+                command: None,
             },
         ];
         for message in messages {
@@ -1207,6 +1236,7 @@ mod tests {
                 models: vec!["sonnet".into(), "opus[1m]".into()],
                 sign_in: true,
                 credentials: true,
+                commands: false,
             },
             WorkerMsg::SignIn { needed: false },
             WorkerMsg::CredentialRefresh { seq: 7 },
@@ -1214,14 +1244,17 @@ mod tests {
             WorkerMsg::PromptsHeld {
                 why: Some(Held::Question),
                 all: false,
+                menu: false,
             },
             WorkerMsg::PromptsHeld {
                 why: Some(Held::Question),
                 all: true,
+                menu: false,
             },
             WorkerMsg::PromptsHeld {
                 why: None,
                 all: false,
+                menu: false,
             },
             WorkerMsg::output(b"x", 9),
             WorkerMsg::Screen {
@@ -1337,6 +1370,7 @@ mod tests {
             release_approvals: false,
             force_send: false,
             request_id: None,
+            command: false,
         };
         assert!(decode_broker(&encode_broker(&paste(MAX_PASTE))).is_ok());
         assert!(decode_broker(&encode_broker(&paste(MAX_PASTE + 1))).is_err());
@@ -1345,6 +1379,7 @@ mod tests {
             model: name.into(),
             input_epoch: 0,
             not_after: None,
+            command: None,
         };
         assert!(decode_broker(&encode_broker(&model("opus[1m]"))).is_ok());
         for bad in ["", "opus 4", "opus\r", "a/model b\x1b"] {
@@ -1393,6 +1428,7 @@ mod tests {
             release_approvals: false,
             force_send: false,
             request_id: None,
+            command: false,
         };
         let deny = BrokerMsg::ApprovalDecision {
             request_id: "a1".into(),

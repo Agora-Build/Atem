@@ -213,6 +213,7 @@ fn message(id: &str, role: Role, parts: Vec<Part>) -> ChatMessage {
         task: None,
         files: Vec::new(),
         error: false,
+        command: false,
     }
 }
 

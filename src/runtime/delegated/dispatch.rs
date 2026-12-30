@@ -530,8 +530,10 @@ impl HostBridge {
             }
             _ => return Some(Reason::AgentNotReady),
         }
-        // An approval open here, or its dialog on the agent's screen.
+        // An approval open here, its dialog on the agent's screen, or a menu
+        // that a command opened.
         if self.approvals.values().any(|p| p.sid == sid)
+            || s.menu()
             || s.held == Some(crate::runtime::worker_protocol::Held::Approval)
         {
             return Some(Reason::AgentWorking);

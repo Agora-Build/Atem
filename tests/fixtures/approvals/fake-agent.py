@@ -46,6 +46,24 @@
 #                       selector is drawn ("question <n>"); answer-<n> ends
 #                       the call (PostToolUse, the screen cleared; "answered
 #                       <n>")
+#   box                 there at the start: it draws Claude Code 2.1.357's input
+#                       box, and a prompt that starts with "/" is a command of
+#                       its own, logged as Claude logs it: /context prints
+#                       ("printed <text>"); /config opens a menu two Escapes
+#                       deep ("menu 2"), also during a turn; /hello starts a
+#                       turn; /clear starts another conversation; /exit ends
+#                       the agent; /stuck stays
+#                       in the box, as an unknown one does in Codex, until
+#                       Ctrl+E and Ctrl+U ("emptied"); any other is unknown
+#                       ("unknown <text>"). All but /config, /exit and
+#                       /stuck wait for a running turn's end, recorded as
+#                       Claude's queue is. What is typed while a menu is
+#                       open goes into it ("into the menu <text>"). Ctrl+O
+#                       opens a view one Escape deep ("view"). An Escape
+#                       closes one level of the menu ("menu <levels left>"),
+#                       else interrupts the running turn, else opens the
+#                       rewind menu ("rewind"); while a file `deaf` exists, a
+#                       menu takes no Escape
 # What it saw, in $FAKE_DIR: argv (its arguments, a JSON list), input (every
 # byte its terminal delivered),
 # events (one line per thing it did: "started", "input <bytes>", "asked <n>", "answer <n>
@@ -308,6 +326,91 @@ def signed_out(turn):
     api_error(turn, SIGNED_OUT)
     events.write("signed_out %s\n" % turn)
 
+boxed = os.path.exists(os.path.join(ctl, "box"))
+menu, in_box, later_commands = 0, "", []
+RULE = "\u2500" * 40
+def draw(printed=""):
+    """The whole screen, as Claude Code's looks at the bottom."""
+    if not boxed:
+        return
+    if menu:
+        lines = ["    Verbose output                              off",
+                 "    Theme                                       Dark mode \u203a",
+                 "  \u2193 to navigate \u00b7 esc to go back"]
+    else:
+        held = in_box or ("Press up to edit queued messages" if later_commands else "")
+        lines = [printed, RULE, "\u276f " + held, RULE, "  ? for shortcuts"]
+    os.write(1, ("\x1b[2J\x1b[H" + "\r\n".join(lines)).encode("utf-8"))
+def record_command(text):
+    name, _, given = text.partition(" ")
+    tags = "<command-name>%s</command-name>\n<command-message>%s</command-message>\n<command-args>%s</command-args>"
+    log({"type": "system", "subtype": "local_command", "uuid": os.urandom(8).hex(),
+         "content": tags % (name, name[1:], given)})
+def command(text):
+    """One of the agent's own, typed with its Enter."""
+    global menu, in_box, session, transcript
+    name = text.split()[0]
+    if name == "/config":
+        menu = 2
+        events.write("menu 2\n")
+    elif name == "/exit":
+        end_hooks()
+        os._exit(0)
+    elif name == "/stuck":
+        in_box = text
+        events.write("stuck %s\n" % text)
+    elif turns:
+        later_commands.append(text)
+        log({"type": "queue-operation", "operation": "enqueue", "content": text})
+        events.write("queued %s\n" % text)
+    elif name == "/hello":
+        begin_turn(text)
+        return
+    elif name == "/context":
+        record_command(text)
+        log({"type": "system", "subtype": "local_command", "uuid": os.urandom(8).hex(),
+             "content": "<local-command-stdout>Context usage</local-command-stdout>"})
+        events.write("printed %s\n" % text)
+        draw("Context usage")
+        return
+    elif name == "/clear":
+        session = "cleared-" + os.urandom(4).hex()
+        transcript = os.path.join(os.path.dirname(transcript), session + ".jsonl")
+        open(transcript, "a").close()
+        fire("SessionStart", {"transcript_path": transcript, "source": "clear"})
+        events.write("cleared\n")
+    else:
+        log({"type": "system", "subtype": "informational", "uuid": os.urandom(8).hex(),
+             "content": "Unknown command: " + name})
+        events.write("unknown %s\n" % text)
+    draw()
+def keys(data):
+    """Keys on their own, to a box or a menu."""
+    global menu, in_box
+    if data == b"\x1b" and menu:
+        if os.path.exists(os.path.join(ctl, "deaf")):
+            events.write("deaf\n")
+            return True
+        menu -= 1
+        events.write("menu %d\n" % menu)
+    elif data == b"\x1b" and turns:
+        open(os.path.join(ctl, "interrupt"), "w").close()
+    elif data == b"\x1b":
+        events.write("rewind\n")
+    elif data == b"\x05\x15":
+        in_box = ""
+        events.write("emptied\n")
+    elif menu and data and START not in data:
+        events.write("into the menu %s\n" % data.decode("utf-8", "replace"))
+    elif data == b"\x0f":
+        menu = 1
+        events.write("view\n")
+    else:
+        return False
+    draw()
+    return True
+
+draw()
 transcribed = 0
 commands_run = set()
 queued = []  # (text, stamp, mode) of input Claude queued during the turn
@@ -318,8 +421,14 @@ def begin_turn(text):
     n_turns += 1
     turn = "turn-%d" % n_turns
     fire("UserPromptSubmit", {"prompt": tagged(text), "prompt_id": turn})
+    content = tagged(text)
+    if boxed and text.startswith("/"):
+        # A command that starts a turn (Claude Code 2.1.357).
+        name = text.split()[0]
+        content = "<command-message>%s</command-message>\n<command-name>%s</command-name>" % (name[1:], name)
     log({"type": "user", "uuid": "u-%d" % n_turns, "promptId": turn,
-         "message": {"role": "user", "content": tagged(text)}})
+         "message": {"role": "user", "content": content}})
+    draw()
     if os.environ.get("FAKE_AUTH_STATUS") == "signed_out":
         signed_out(turn)
     else:
@@ -359,6 +468,13 @@ while True:
             buf = buf[e + len(END):]
             while os.path.exists(os.path.join(ctl, "hold-prompt")):
                 time.sleep(0.02)
+            if menu:
+                events.write("into the menu %s\n" % text)
+                continue
+            text, in_box = in_box + text, ""
+            if boxed and text.startswith("/"):
+                command(text)
+                continue
             # Like a real agent's interface, show the prompt on the screen
             # (only when the test asks: `echo` in the control directory).
             if os.path.exists(os.path.join(ctl, "echo")):
@@ -375,6 +491,8 @@ while True:
                 events.write("queued %s\n" % text)
                 continue
             begin_turn(text)
+        if boxed and keys(buf):
+            buf = b""
         typed = os.path.join(ctl, "typed")
         if buf.endswith(b"\r") and os.path.exists(typed):
             line, buf = buf[:-1].rpartition(b"\r")[2], b""
@@ -390,6 +508,7 @@ while True:
             with open(os.path.join(ctl, "model"), "w") as f:
                 f.write(name + "\n")
             os.write(1, ("Set model to %s\r\n" % name).encode("utf-8"))
+            draw("Set model to " + name)
             events.write("model %s\n" % name)
     if os.path.exists(os.path.join(ctl, "exit")):
         break
@@ -461,6 +580,11 @@ while True:
                  "message": {"role": "user", "content": tagged(text)}})
             turns.append(turn)
             events.write("dequeued %s %s\n" % (turn, text))
+        if not turns:
+            waited, later_commands[:] = later_commands[:], []
+            for text in waited:
+                log({"type": "queue-operation", "operation": "dequeue"})
+                command(text)
     for name in sorted(os.listdir(ctl)):
         if name.startswith("question-") and name[9:] not in asked:
             n = name[9:]

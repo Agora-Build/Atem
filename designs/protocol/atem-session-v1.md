@@ -440,8 +440,8 @@ Kinds and payloads (v1):
 
 | kind | payload | completes when |
 |---|---|---|
-| `prompt` | `{"text": string, "files"?: [file_id]}` ("Files" below) | the provider confirms the turn ended (chat-v1 `complete`); `detail` is the turn's outcome, `"done"` or `"interrupted"` |
-| `interrupt` | `{}` | the provider reports the turn interrupted, or the turn was already over (`detail`) |
+| `prompt` | `{"text": string, "files"?: [file_id]}` ("Files" below) | the provider confirms the turn ended (chat-v1 `complete`); `detail` is the turn's outcome, `"done"` or `"interrupted"`. A command of the agent's own (`/`): once it was typed ([../agent-chat-api.md](../agent-chat-api.md) §3.7) |
+| `interrupt` | `{}` | the provider reports the turn interrupted, or the turn was already over (`detail`); while a command's menu is open, the menu closed |
 | `stop` | `{}` | the agent process exits |
 | `approval` | `{"approval_id", "decision", "rule_id"?, "message"?}` (§6a) | the agent reports it applied the decision |
 | `approval_rule_revoke` | `{"rule_id"}` (§6a; needs `control`, not the lease) | the runtime dropped the rule |
@@ -474,7 +474,8 @@ Kinds and payloads (v1):
   once and `completed` with `detail` `delivered while busy` and no
   `result`.
 - **Scheduling**: `prompt`s are serialized per session (one paste at a time;
-  later ones stay `accepted` until the previous one leaves `executing`);
+  later ones stay `accepted` until the previous one leaves `executing`; a
+  command isn't, [../agent-chat-api.md](../agent-chat-api.md) §3.7);
   `interrupt`, `stop`, `approval` and `approval_rule_revoke` are dispatched
   immediately.
 - **States and transitions** (all others are invalid and never happen):
@@ -1217,10 +1218,11 @@ commit; `SessionHost::submit`):
    - nobody: a **grant** is planned (also with `takeover`: nobody's control
      is taken, so the confirmation isn't needed).
 7. The prompt's static checks: text ≤ 32 768 bytes after trimming, not
-   starting with `/` or `!` (`ChatSession`'s `clean_prompt`), now at
-   admission → `invalid_request`. Dynamic ones (status ready, no unsent
-   terminal input, the same generation) stay at dispatch (`rejected` with
-   the adapter's text).
+   starting with `!`, nor for host work with `/` (`ChatSession`'s
+   `clean_prompt`; a device's `/` command: [../agent-chat-api.md](../agent-chat-api.md)
+   §3.7), now at admission → `invalid_request` with the check's text.
+   Dynamic ones (status ready, no unsent terminal input, the same
+   generation) stay at dispatch (`rejected` with the adapter's text).
 8. `receipt_limit`; the attachment's in-flight bound → `busy`.
 9. A planned grant or takeover reserves its epochs durably (§5 epoch
    blocks). Failure → `busy`.
@@ -1702,14 +1704,15 @@ the terminal; answer it there, then send`, nothing recorded, no lease moved, as
 an approval dialog holds them; one already on its way is held at the terminal's
 write boundary and comes back `rejected`. Host work waits meanwhile.
 
-Still refused as a prompt is (§6, §F): view-only callers (`forbidden`),
-the lease (`lease_held`, `stale_lease`), the 32 KiB limit and a `/` or `!`
-first character (`invalid_request` with `acquire`, else `rejected` at
-dispatch), a session that isn't running and the end and respawn fences
-(`session_closed`, `rejected`), no chat for this agent (`busy`, §F); and at
-dispatch, `rejected` with the chat's text: unsent terminal input (the text
-would join it), a terminal viewer holding control, and Codex before its
-first hook (its startup dialogs would take the Enter).
+Still refused as a prompt is (§6, §F): view-only callers (`forbidden`), the
+lease (`lease_held`, `stale_lease`), the 32 KiB limit and a `!` first character
+(`invalid_request` with `acquire`, else `rejected` at dispatch; a `/` one is a
+command: [../agent-chat-api.md](../agent-chat-api.md) §3.7), a session that
+isn't running and the end and respawn fences (`session_closed`, `rejected`), no
+chat for this agent (`busy`, §F); and at dispatch, `rejected` with the chat's
+text: unsent terminal input (the text would join it), a terminal viewer holding
+control, and Codex before its first hook (its startup dialogs would take the
+Enter).
 
 **Where the message shows** (chat-v1 history and `session.last_message`). The
 agent records the text as the user's message, `origin: "remote"` with the force
@@ -1764,10 +1767,10 @@ Further known limits:
 | `unsupported_version` | also: `open.before`/`open.generation`; an op of an unadvertised feature; `acquire` on an approval answer (§G) |
 | `invalid_request` | a well-formed message of a known op whose fields break its rules (history selector count, field formats or lengths; §F's `acquire`/`takeover`/`expected_controller` rules and a prompt's static checks; §J's `deliver` rules, and `deliver` on a chat-v1 `submit`) |
 | `stale_target` | also: a `next` token used out of its context or stale; a `before` no longer retained |
-| `busy` | also: a force send while a task's turn runs, an approval waits or a question is on the screen, each with its `detail` (§J); any prompt or `model` switch while Codex's plan or rate-limit prompt is on the screen (§J); more than 8 history requests a second in a conversation; an acquiring Send to a session without `chat-v1` (§F); a failed admission write (`detail:"acceptance not recorded"`, a definitive refusal) and every request after it, or after any other failed journal write such as a revocation's (§H), until restart (`journal halted; restart Atem`) (§I) |
+| `busy` | also: a force send while a task's turn runs, an approval waits or a question is on the screen, each with its `detail` (§J); any prompt or `model` switch while Codex's plan or rate-limit prompt is on the screen (§J) or a command's menu is open ([../agent-chat-api.md](../agent-chat-api.md) §3.7); more than 8 history requests a second in a conversation; an acquiring Send to a session without `chat-v1` (§F); a failed admission write (`detail:"acceptance not recorded"`, a definitive refusal) and every request after it, or after any other failed journal write such as a revocation's (§H), until restart (`journal halted; restart Atem`) (§I) |
 | `rejected` receipt details | `control revoked` (the submitter principal lost `control`, §H), `control not confirmed` (recovered work whose principal wasn't confirmed within 60 s after a clean close, §H), `authorization history unknown` (recovered work not yet executing after a run that didn't end with a clean close, §H; it also covers a lost or older `principals` file: a recovered request whose principal the host's durable control history doesn't name at the request's `control_gen` or higher), `acceptance not confirmed` (a request refused `busy` for a failed write, resolved at restart, §I) |
 | `lease_held` | carries `controller{controller_session, lease_epoch}` (also for §5 `acquire`); also: an acquiring Send while another holds the lease, or a takeover whose `expected_controller` is no longer the holder (§F) |
-| `forbidden` | also: a Send or approval answer from an attachment without `control`, checked before any lease state (§F, §G) |
+| `forbidden` | also: a Send or approval answer from an attachment without `control`, checked before any lease state (§F, §G); a command from a service or a browser grant without all its ops ([../agent-chat-api.md](../agent-chat-api.md) §3.7) |
 
 ## Appendix: r9
 
@@ -3138,7 +3141,8 @@ Each principal has its own §H `control_gen`; `attachment_gen` and
 
 **Ops** (service `scope.ops`, grant `ops`; sets, R9.2): `view` (registry,
 chat open/history, terminal subscribe, `receipt_query`; always
-required), `prompt` (prompt submits, with or without §F acquire),
+required), `prompt` (prompt submits, with or without §F acquire; a command
+needs five ops, [../agent-chat-api.md](../agent-chat-api.md) §3.7),
 `interrupt`, `stop`, `terminal` (terminal input/resize), `approval`
 (§G answers), `rule_revoke`. Lease ops (`acquire`/`renew`/`release`)
 need one of `prompt`, `interrupt`, `stop`, `terminal`. A request outside

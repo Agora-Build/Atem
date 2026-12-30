@@ -21,6 +21,7 @@ fn msg(id: &str, turn: &str, role: Role, text: &str) -> ChatMessage {
         task: None,
         files: Vec::new(),
         error: false,
+        command: false,
     }
 }
 
@@ -46,6 +47,7 @@ fn card(id: &str, turn: &str) -> ChatMessage {
         task: None,
         files: Vec::new(),
         error: false,
+        command: false,
     }
 }
 

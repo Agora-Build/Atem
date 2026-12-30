@@ -29,6 +29,7 @@ use super::mcp_servers::Servers;
 use super::session_model::SignInWatch;
 use super::typed::Typed;
 use super::worker_approvals::{Approvals, Event as ApprovalEvent};
+use super::worker_command::{CLEAR_KEYS, Close, Commands, Looked};
 use super::worker_protocol::{
     APPROVAL_HANDED, APPROVAL_IN_DIALOG, Activity, BrokerMsg, Held, MAX_LINE, MAX_OUTPUT,
     WorkerMsg, WorkerRecord, WorkerSpec, b64, decode_broker, encode_worker, write_bytes,
@@ -38,6 +39,9 @@ use crate::chat::approvals::Agent;
 use crate::chat::session::{ChatSession, State};
 use crate::pty_session::{FencedOutcome, PtyEvent, PtyHandle, PtyInput, SpawnSpec};
 use crate::session::{Provider, SessionId};
+use crate::session_protocol::host::{
+    DETAIL_MENU_NOT_CLOSED, DETAIL_MENU_OPEN, DETAIL_UNKNOWN_COMMAND,
+};
 use crate::terminal_share::SharedTerminal;
 use anyhow::{Context, Result, anyhow, bail};
 use std::ffi::OsString;
@@ -673,6 +677,11 @@ struct Worker {
     /// Why chat prompts are held, and whether every one is, as last told to
     /// the broker (`WorkerMsg::PromptsHeld`).
     held: (Option<Held>, bool),
+    /// The commands typed from the chat, and the menu one opened.
+    commands: Commands,
+    /// The terminal input count when that menu opened, until the input box is
+    /// back.
+    menu_from: Option<u64>,
     /// Force sends written to the agent (`paste` with `force_send`): seq →
     /// (text, when), until their write's outcome.
     force_pastes: std::collections::HashMap<u64, (String, i64)>,
@@ -705,8 +714,9 @@ struct Worker {
     /// A `claude` session's output, for its signed-out line
     /// (designs/agent-auth.md §4); none for other providers.
     sign_in_watch: Option<SignInWatch>,
-    /// `model` switches written and not yet answered: seq → model.
-    model_writes: std::collections::HashMap<u64, String>,
+    /// `model` switches written and not yet answered: seq → model, and the
+    /// request of a `/model` from the chat.
+    model_writes: std::collections::HashMap<u64, (String, Option<String>)>,
     /// A `credentials` session's key proxy and its credential's refreshes
     /// (`worker_creds`); the proxy lives as long as the worker, so after
     /// the agent's process group.
@@ -959,6 +969,8 @@ pub async fn serve(spec: WorkerSpec, listener: UnixListener, options: WorkerOpti
         answer_from: None,
         typing: false,
         held: (None, false),
+        commands: Commands::default(),
+        menu_from: None,
         force_pastes: Default::default(),
         offset: 0,
         dropped: 0,
@@ -1138,6 +1150,7 @@ impl Worker {
             models: self.record.models.clone(),
             sign_in: self.record.sign_in,
             credentials: self.cred.is_some(),
+            commands: true,
         }
     }
 
@@ -1153,6 +1166,7 @@ impl Worker {
         conn.send(&WorkerMsg::PromptsHeld {
             why,
             all: all && why == Some(Held::Question),
+            menu: self.chat.status().menu,
         });
         self.conn = Some(conn);
         if self.adapter.is_some() || !self.chat_backlog.is_empty() {
@@ -1222,6 +1236,7 @@ impl Worker {
                             // Its approvals went with it: the agent asks.
                             self.release_approvals();
                             self.consume = None;
+                            self.commands.broker_gone();
                             if let Some(cred) = self.cred.as_mut() {
                                 cred.refreshes.disconnected();
                             }
@@ -1248,6 +1263,7 @@ impl Worker {
                 }
                 _ = poll.tick() => {
                     self.poll_chat();
+                    self.follow_commands();
                     self.poll_approvals();
                     self.refresh_credential();
                     if self.exit_deadline.is_some_and(|at| Instant::now() >= at) && self.conn.is_none() {
@@ -1279,6 +1295,7 @@ impl Worker {
                 Err(TryRecvError::Disconnected) => {
                     self.release_approvals();
                     self.consume = None;
+                    self.commands.broker_gone();
                     if let Some(cred) = self.cred.as_mut() {
                         cred.refreshes.disconnected();
                     }
@@ -1317,11 +1334,13 @@ impl Worker {
                 let text = self.share.process(&mut self.parser, &self.input, &bytes);
                 self.log.append(&text);
                 type Check = fn(&str) -> bool;
-                let on_screen: Option<(Check, Check, Check)> = match &self.adapter {
+                type InputBox = fn(&str) -> Option<&str>;
+                let on_screen: Option<(Check, Check, Check, InputBox)> = match &self.adapter {
                     Some(ChatAdapter::Codex(_)) => Some((
                         crate::chat::codex::dialog_on_screen,
                         crate::chat::codex::question_on_screen,
                         crate::chat::codex::ready_question_on_screen,
+                        crate::chat::codex::input_box,
                     )),
                     // Claude asks only during a turn (`AskUserQuestion`,
                     // `ExitPlanMode`).
@@ -1329,12 +1348,15 @@ impl Worker {
                         crate::chat::claude::dialog_on_screen,
                         crate::chat::claude::question_on_screen,
                         |_| false,
+                        crate::chat::claude::input_box,
                     )),
                     None => None,
                 };
                 if on_screen.is_some() || self.sign_in_watch.is_some() {
                     let contents = self.parser.screen().contents();
-                    if let Some((dialog, question, ready_question)) = on_screen {
+                    if let Some((dialog, question, ready_question, input_box)) = on_screen {
+                        self.commands
+                            .on_screen(input_box(&contents), Instant::now());
                         self.dialog_on_screen = dialog(&contents);
                         if let Some(ChatAdapter::Codex(codex)) = self.adapter.as_mut() {
                             codex.screen(self.dialog_on_screen, now_ms());
@@ -1362,16 +1384,31 @@ impl Worker {
                     }
                 }
             }
+            // The worker's own keys: nobody waits for their outcome.
+            Some(PtyEvent::Fenced {
+                sequence: OWN_KEYS, ..
+            }) => {}
             Some(PtyEvent::Fenced { sequence, outcome }) => {
+                if !matches!(outcome, FencedOutcome::Written(_)) {
+                    self.commands.not_written(sequence);
+                } else if self.commands.written(sequence, Instant::now()) {
+                    // Answered once it is known what became of it.
+                    return;
+                }
                 if let Some((text, at_ms)) = self.force_pastes.remove(&sequence)
                     && !matches!(outcome, FencedOutcome::Written(_))
                 {
                     // Not written after all: nothing of the agent's is it.
                     self.chat.delivered_write_failed(&text, at_ms);
                 }
-                if let Some(model) = self.model_writes.remove(&sequence) {
+                if let Some((model, command)) = self.model_writes.remove(&sequence) {
                     match &outcome {
-                        FencedOutcome::Written(_) => self.model_switched(model),
+                        FencedOutcome::Written(_) => {
+                            if let Some(request_id) = command {
+                                self.command_ran(request_id, format!("/model {model}"), now_ms());
+                            }
+                            self.model_switched(model);
+                        }
                         // Typed, its Enter not written: the keys sit in the
                         // agent's input, a draft (designs/agent-auth.md §5).
                         FencedOutcome::Failed(error)
@@ -1385,15 +1422,7 @@ impl Worker {
                     }
                 }
                 let message = match outcome {
-                    FencedOutcome::Written(n) => WorkerMsg::WriteResult {
-                        seq: sequence,
-                        ok: true,
-                        bytes_written: n,
-                        dropped: false,
-                        no_effect: false,
-                        consumed: false,
-                        error: None,
-                    },
+                    FencedOutcome::Written(n) => written(sequence, n),
                     FencedOutcome::Dropped => {
                         self.dropped += 1;
                         dropped(sequence)
@@ -1403,8 +1432,11 @@ impl Worker {
                     // written.
                     FencedOutcome::Held => consumed(
                         sequence,
-                        self.held_why()
-                            .map_or(APPROVAL_IN_DIALOG, Held::consumed_text),
+                        match self.held_why() {
+                            Some(why) => why.consumed_text(),
+                            None if self.chat.status().menu => DETAIL_MENU_OPEN,
+                            None => APPROVAL_IN_DIALOG,
+                        },
                     ),
                     FencedOutcome::Failed(error) => WorkerMsg::WriteResult {
                         seq: sequence,
@@ -1426,6 +1458,7 @@ impl Worker {
 
     fn agent_exited(&mut self, status: String) {
         self.events = None;
+        self.commands.exited();
         self.poll_chat();
         if let Some(mut approvals) = self.approvals.take() {
             let events = approvals.process_ended();
@@ -1434,6 +1467,8 @@ impl Worker {
         // The approvals are done with the session directory: the adapter
         // removes it.
         self.chat.on_process_exit(now_ms());
+        self.commands = Commands::default();
+        self.menu_from = None;
         self.adapter = None;
         // Its MCP servers' tokens are good for nothing now.
         self.mcp = Servers::default();
@@ -1456,8 +1491,21 @@ impl Worker {
         self.send(&WorkerMsg::Exited { status });
     }
 
-    /// Handles one broker message; true when the worker should end now.
+    /// Handles one broker message; true when the worker should end now. A
+    /// message for the agent waits while it isn't known what a command just
+    /// typed does (at most 2 s, `follow_commands`).
     fn broker_message(&mut self, message: BrokerMsg) -> bool {
+        let held = self.held_why().is_some();
+        if matches!(message, BrokerMsg::Paste { .. } | BrokerMsg::Model { .. })
+            && self.commands.waits(Instant::now(), held)
+        {
+            self.commands.wait(message);
+            return false;
+        }
+        self.handle(message)
+    }
+
+    fn handle(&mut self, message: BrokerMsg) -> bool {
         // Counted as the broker counted it, whether it is written or not:
         // the marks compare the two counts.
         let mut counted = false;
@@ -1502,6 +1550,12 @@ impl Worker {
             && (all || force)
         {
             self.send(&consumed(*seq, why.consumed_text()));
+            return false;
+        }
+        if let BrokerMsg::Paste { seq, .. } | BrokerMsg::Model { seq, .. } = &message
+            && self.chat.status().menu
+        {
+            self.send(&consumed(*seq, DETAIL_MENU_OPEN));
             return false;
         }
         match message {
@@ -1562,6 +1616,7 @@ impl Worker {
                 not_after,
                 force_send,
                 request_id,
+                command,
                 ..
             } => match self.admit(input_epoch) {
                 Ok(()) => match if force_send {
@@ -1571,7 +1626,10 @@ impl Worker {
                     self.input.paste_fenced(&text, input_epoch, seq, not_after)
                 } {
                     Ok(()) => {
-                        if force_send {
+                        if command {
+                            let request_id = request_id.unwrap_or_default();
+                            self.commands.typed(seq, request_id, text, now_ms());
+                        } else if force_send {
                             // Written while the agent works: its records
                             // pair with it here as at the broker.
                             let at_ms = now_ms();
@@ -1590,7 +1648,12 @@ impl Worker {
                 model,
                 input_epoch,
                 not_after,
-            } => self.switch_model(seq, model, input_epoch, not_after),
+                command,
+            } => self.switch_model(seq, model, input_epoch, not_after, command),
+            BrokerMsg::CloseMenu { seq } => {
+                self.commands.close(seq, Instant::now());
+                self.close_menu();
+            }
             BrokerMsg::SetInputEpoch { epoch } => {
                 self.input.raise_input_epoch(epoch);
             }
@@ -1771,6 +1834,10 @@ impl Worker {
             }
             return;
         }
+        // Nor is what goes into a command's menu (`hold_prompts`).
+        if self.menu_from.is_some() {
+            return;
+        }
         if counts {
             self.answer_from = None;
         }
@@ -1801,17 +1868,119 @@ impl Worker {
     /// on the screen; the broker hears why on every change.
     fn hold_prompts(&mut self) {
         let (why, all) = self.holds_now();
-        // An approval, or a question shown while the agent may read ready,
-        // holds every chat prompt and `model` switch; any other question
-        // force sends only (a prompt to a ready agent keeps today's holds).
-        self.input.hold_prompts(all);
+        let now = Instant::now();
+        if why.is_some() {
+            self.commands.held(now);
+        }
+        let menu = self.commands.menu(now, why.is_some());
+        // An approval, a menu, or a question shown while the agent may read
+        // ready, holds every chat prompt and `model` switch; any other
+        // question force sends only (a prompt to a ready agent keeps today's
+        // holds).
+        self.input.hold_prompts(all || menu);
         self.input.hold_force_sends(why == Some(Held::Question));
-        if (why, all) != self.held {
+        let menu_changed = self.chat.set_menu(menu).is_some();
+        if menu {
+            let input_count = self.input.input_count();
+            self.menu_from.get_or_insert(input_count);
+        } else if self.commands.box_is_there()
+            && let Some(from) = self.menu_from.take()
+        {
+            // The keys typed while it was open went into it.
+            self.typed_nothing(from);
+        }
+        if menu_changed || (why, all) != self.held {
             self.held = (why, all);
             self.send(&WorkerMsg::PromptsHeld {
                 why,
                 all: all && why == Some(Held::Question),
+                menu,
             });
+        }
+    }
+
+    /// The commands typed from the chat: what became of one, the messages
+    /// that waited for that, and the menu being closed.
+    fn follow_commands(&mut self) {
+        self.command_looked();
+        self.commands.rest(Instant::now());
+        self.close_menu();
+        loop {
+            let held = self.held_why().is_some();
+            let Some(message) = self.commands.next_waiting(Instant::now(), held) else {
+                return;
+            };
+            self.hold_prompts();
+            self.handle(message);
+        }
+    }
+
+    /// Answers the command typed last, once it is known what became of it.
+    /// One the agent doesn't know leaves nothing in its input.
+    fn command_looked(&mut self) {
+        let held = self.held_why().is_some();
+        let Some(looked) = self.commands.looked(Instant::now(), held) else {
+            return;
+        };
+        // A menu it opened is told before the answer.
+        self.hold_prompts();
+        let Looked { look, ran, left } = looked;
+        let answers = look.answers();
+        if ran {
+            self.command_ran(look.request_id, look.text, look.at_ms);
+        } else if left {
+            self.press(CLEAR_KEYS);
+        }
+        if let Some(seq) = answers {
+            self.send(&if ran {
+                written(seq, 0)
+            } else {
+                consumed(seq, DETAIL_UNKNOWN_COMMAND)
+            });
+        }
+    }
+
+    /// A command sent from the chat ran: its message, here and at the
+    /// broker, before what the agent does for it.
+    fn command_ran(&mut self, request_id: String, text: String, at_ms: i64) {
+        let item = LogItem::Command {
+            request_id,
+            text,
+            at_ms,
+        };
+        let input_count = self.typed.sent(self.input.input_count());
+        self.chat.on_log(item.clone(), now_ms(), input_count);
+        self.chat_backlog.push(Vec::new(), vec![item], input_count);
+        self.flush_chat(false);
+    }
+
+    /// Goes on closing the menu, if that was asked.
+    fn close_menu(&mut self) {
+        let held = self.held_why().is_some();
+        match self.commands.close_step(Instant::now(), held) {
+            Some(Close::Escape) => self.press(b"\x1b"),
+            Some(Close::Over(seqs, closed)) => {
+                self.hold_prompts();
+                if !closed {
+                    self.menu_from = None;
+                }
+                for seq in seqs {
+                    self.send(&if closed {
+                        written(seq, 0)
+                    } else {
+                        consumed(seq, DETAIL_MENU_NOT_CLOSED)
+                    });
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// Writes keys of the worker's own, under no controller's epoch.
+    fn press(&mut self, keys: &[u8]) {
+        let keys = keys.to_vec();
+        if let Err(error) = self.input.write_fenced(keys, u64::MAX, OWN_KEYS, None) {
+            eprintln!("atem worker: could not press a key: {error}");
         }
     }
 
@@ -2019,7 +2188,14 @@ impl Worker {
 
     /// A `model` switch (designs/agent-auth.md §5): only a model the
     /// record offers, typed as keys under the write rules.
-    fn switch_model(&mut self, seq: u64, model: String, input_epoch: u64, not_after: Option<u64>) {
+    fn switch_model(
+        &mut self,
+        seq: u64,
+        model: String,
+        input_epoch: u64,
+        not_after: Option<u64>,
+        command: Option<String>,
+    ) {
         if !self.record.models.contains(&model) {
             self.send(&failed(seq, super::session_model::NOT_OFFERED.into()));
             return;
@@ -2035,7 +2211,7 @@ impl Worker {
             .keys_fenced(&keys, input_epoch, seq, not_after, enter_after)
         {
             Ok(()) => {
-                self.model_writes.insert(seq, model);
+                self.model_writes.insert(seq, (model, command));
                 self.input_sent();
             }
             Err(error) => self.send(&failed(seq, error.to_string())),
@@ -2166,10 +2342,21 @@ impl Worker {
                 }
             }
         }
+        // A command's own message comes before what it does (another
+        // conversation, a turn).
+        self.commands.read(&events, &log);
+        self.command_looked();
+        let workers_only = |item: &LogItem| {
+            matches!(
+                item,
+                LogItem::ToolResult { .. }
+                    | LogItem::UnknownCommand { .. }
+                    | LogItem::Queued { .. }
+            )
+        };
         log.retain(|item| match item {
-            LogItem::ToolResult { .. } => false,
-            LogItem::Backfill(inner) => !matches!(**inner, LogItem::ToolResult { .. }),
-            _ => true,
+            LogItem::Backfill(inner) => !workers_only(inner),
+            _ => !workers_only(item),
         });
         if self.sign_in_watch.is_some()
             && let Some(needed) = log.iter().rev().find_map(SignInWatch::chat)
@@ -2320,6 +2507,21 @@ struct Consume {
     until: Instant,
     /// The released hooks.
     ids: Vec<String>,
+}
+
+/// The sequence number of the keys the worker presses itself.
+const OWN_KEYS: u64 = u64::MAX;
+
+fn written(seq: u64, bytes_written: usize) -> WorkerMsg {
+    WorkerMsg::WriteResult {
+        seq,
+        ok: true,
+        bytes_written,
+        dropped: false,
+        no_effect: false,
+        consumed: false,
+        error: None,
+    }
 }
 
 /// Input consumed (nothing written) because it handed a waiting approval to

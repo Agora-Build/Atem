@@ -142,7 +142,7 @@ use super::wire::{
     SessionState, Target, TerminalRequest,
 };
 use crate::chat::history::valid_page_id;
-use atem_client::principal::Authority;
+use atem_client::principal::{Authority, Op as ScopeOp};
 use atem_client::session::files::{ChatFile, FileState, check_file_ids};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -219,6 +219,29 @@ pub const DETAIL_APPROVAL_WAITING: &str = "an approval is waiting; answer it, th
 pub const DETAIL_QUESTION_ON_SCREEN: &str =
     "the agent is asking a question in the terminal; answer it there, then send";
 pub const DETAIL_TURN_INTERRUPTED: &str = "interrupted";
+/// A command of the agent's own (designs/agent-chat-api.md §3.7) that was
+/// typed: `completed`, with no `result`.
+pub const DETAIL_SENT_AS_COMMAND: &str = "sent as a command";
+/// One the agent refused (`rejected`), nothing of it left in its input.
+pub const DETAIL_UNKNOWN_COMMAND: &str = "the agent doesn't know this command";
+/// A prompt, command or `model` switch refused (`busy`, or `rejected` when
+/// it was accepted before) while a command's menu takes the agent's
+/// keys. The apps recognize it by these words.
+pub const DETAIL_MENU_OPEN: &str = "a menu is open in the agent; close it, then send";
+/// An `interrupt` while a menu is open, or just after it closed: nothing
+/// else was stopped.
+pub const DETAIL_MENU_CLOSED: &str = "the menu is closed";
+/// It didn't close the menu (`rejected`).
+pub const DETAIL_MENU_NOT_CLOSED: &str = "the menu didn't close; use the terminal";
+/// The ops a service or a browser grant needs, all of them, for a command of
+/// the agent's own: it can do whatever the agent's menus do.
+const COMMAND_OPS: [ScopeOp; 5] = [
+    ScopeOp::Prompt,
+    ScopeOp::Interrupt,
+    ScopeOp::Stop,
+    ScopeOp::Launch,
+    ScopeOp::Approval,
+];
 /// A `host-work` request its start check refused, or host-work withdrew
 /// (session-v1 R9.14 items 3, 4): `rejected` before any effect.
 pub const DETAIL_WITHDRAWN_BY_HOST: &str = "withdrawn by the host";
@@ -883,6 +906,13 @@ impl Attachment {
     fn can(&self, p: Permission) -> bool {
         self.permissions.contains(&p)
     }
+    /// It may send commands of the agent's own: a service or a browser grant
+    /// only with all of `COMMAND_OPS`; `control` is checked as for any
+    /// prompt.
+    fn may_command(&self) -> bool {
+        let ops = self.scope.as_ref().and_then(|a| a.scope.as_ref());
+        ops.is_none_or(|scope| COMMAND_OPS.iter().all(|op| scope.ops.contains(op)))
+    }
     fn welcomed(&self) -> bool {
         self.controller_session.is_some()
     }
@@ -899,9 +929,10 @@ struct Entry {
     chat: Option<String>,
     /// The provider turn a completed prompt ended (chat `complete`).
     turn_id: Option<String>,
-    /// A force send (`deliver: "force_send"`): it starts at once, never queued
-    /// behind the executing prompt. Kept in memory only: recovered after a
-    /// restart, an accepted one runs as a plain prompt.
+    /// A force send (`deliver: "force_send"`) or a command of the agent's
+    /// own: it starts at once, never queued behind the executing prompt. Kept
+    /// in memory only: recovered after a restart, an accepted one runs as a
+    /// plain prompt.
     force_send: bool,
 }
 
@@ -4115,6 +4146,18 @@ impl<J: Journal> SessionHost<J> {
             }
             _ => None,
         };
+        // A command of the agent's own: at once, as a force send, and only
+        // from who may send one.
+        let text = payload["text"].as_str().unwrap_or_default();
+        let command =
+            kind == ReceiptKind::Prompt && !host_work && crate::chat::session::is_command(text);
+        if command && !files.is_empty() {
+            return Err(ErrorCode::InvalidRequest);
+        }
+        if command && !self.attachments[att].may_command() {
+            return Err(ErrorCode::Forbidden);
+        }
+        let force_send = force_send || command;
         let mut plan = None;
         if let Some(expected) = &acquire {
             // §F: `control`, a session that accepts work and runs chat, then
@@ -4131,8 +4174,12 @@ impl<J: Journal> SessionHost<J> {
                 return Err(ErrorCode::Busy);
             }
             plan = Some(self.lease_plan(att, &sid, expected.as_ref())?);
-            let text = payload["text"].as_str().unwrap_or_default();
-            if crate::chat::session::clean_prompt(text, !files.is_empty()).is_err() {
+            let clean = match command {
+                true => crate::chat::session::clean_command(text),
+                false => crate::chat::session::clean_prompt(text, !files.is_empty()),
+            };
+            if let Err(why) = clean {
+                self.refused.detail = Some(why);
                 return Err(ErrorCode::InvalidRequest);
             }
         } else if matches!(
@@ -4185,9 +4232,9 @@ impl<J: Journal> SessionHost<J> {
             self.refused.detail = Some(detail);
             return Err(ErrorCode::Busy);
         }
-        // Nor any prompt's or `model` switch's, while the agent asks
-        // something an Enter would answer as it may read ready (Codex's
-        // plan and rate-limit prompts).
+        // Nor any prompt's or `model` switch's, while a command's menu is
+        // open or the agent asks something an Enter would answer as it may
+        // read ready (Codex's plan and rate-limit prompts).
         if matches!(kind, ReceiptKind::Prompt | ReceiptKind::Model)
             && let Some(detail) = self.prompt_block(&sid)
         {
@@ -4431,9 +4478,9 @@ impl<J: Journal> SessionHost<J> {
     }
 
     /// The runtime's word on `sid`'s screen for every prompt and `model`
-    /// switch: `Some(detail)` while the agent asks something an Enter would
-    /// answer as it may read ready, refused `busy` with `detail`; `None`
-    /// once it doesn't.
+    /// switch: `Some(detail)` while a command's menu is open or the agent
+    /// asks something an Enter would answer as it may read ready, refused
+    /// `busy` with `detail`; `None` once nothing does.
     pub fn set_prompt_block(&mut self, sid: &str, block: Option<&'static str>) {
         if let Some(s) = self.sessions.get_mut(sid) {
             s.prompt_block = block;
