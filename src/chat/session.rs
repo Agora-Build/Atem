@@ -2674,6 +2674,10 @@ mod tests {
         let mut s = ready();
         s.on_log(LogItem::Backfill(Box::new(LogItem::CommandEnded)), 2, 7);
         assert!(s.has_unsent_input(7));
+        // Nor does one before the session starts.
+        let mut s = ChatSession::new("g1".into(), 0);
+        s.on_log(LogItem::CommandEnded, 2, 7);
+        assert_eq!(s.input_mark, 0);
     }
 
     /// Before the session starts, keys that answer a question of the agent's
