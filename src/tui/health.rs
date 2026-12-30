@@ -74,22 +74,16 @@ impl Watch {
         let _ = std::thread::Builder::new()
             .name("health".into())
             .spawn(move || {
-                let mut before = None;
-                let mut read = Instant::now();
-                let mut busy_since = None;
+                let mut readings = Cpu::default();
                 let mut wait = FIRST;
                 loop {
-                    let ticks = machine::cpu_ticks();
-                    let cpu = before.zip(ticks).and_then(|(b, now)| cpu_used(b, now));
-                    let last = std::mem::replace(&mut read, Instant::now());
-                    busy_since = still_busy(busy_since, cpu, last);
+                    let (cpu, cpu_long) = readings.next(machine::cpu_ticks(), Instant::now());
                     let health = Health {
                         cpu,
-                        cpu_long: busy_since.is_some_and(|since| read - since >= LONG),
+                        cpu_long,
                         memory: machine::memory_used(),
                         disk: disk_used(&folder),
                     };
-                    before = ticks;
                     *theirs.lock().unwrap_or_else(PoisonError::into_inner) = health;
                     if ended.recv_timeout(wait) != Err(RecvTimeoutError::Timeout) {
                         return;
@@ -127,10 +121,28 @@ fn cpu_used(before: Ticks, now: Ticks) -> Option<u8> {
     )
 }
 
-/// Since when the CPU has been above `HIGH` without a break: `cpu` is its use
-/// since the `last` reading.
-fn still_busy(since: Option<Instant>, cpu: Option<u8>, last: Instant) -> Option<Instant> {
-    cpu.filter(|cpu| *cpu > HIGH).map(|_| since.unwrap_or(last))
+/// The CPU's readings so far.
+#[derive(Default)]
+struct Cpu {
+    last: Option<(Ticks, Instant)>,
+    /// Since when it has been above `HIGH` without a break.
+    busy_since: Option<Instant>,
+}
+
+impl Cpu {
+    /// Its use since the last reading, and whether it has been above `HIGH`
+    /// for `LONG`.
+    fn next(&mut self, ticks: Option<Ticks>, now: Instant) -> (Option<u8>, bool) {
+        let last = std::mem::replace(&mut self.last, ticks.map(|ticks| (ticks, now)));
+        let used = last
+            .zip(ticks)
+            .and_then(|((before, at), ticks)| Some((cpu_used(before, ticks)?, at)));
+        self.busy_since = used
+            .filter(|(cpu, _)| *cpu > HIGH)
+            .map(|(_, at)| self.busy_since.unwrap_or(at));
+        let long = self.busy_since.is_some_and(|since| now - since >= LONG);
+        (used.map(|(cpu, _)| cpu), long)
+    }
 }
 
 /// `df`'s number on Linux: the blocks kept for root count neither as used nor
@@ -283,25 +295,34 @@ mod tests {
     #[test]
     fn the_cpu_turns_red_once_it_has_been_busy_for_long() {
         let start = Instant::now();
-        let at = |minutes: u64| start + Duration::from_secs(60 * minutes);
-        // Each reading is of the minute before it.
-        let red = |readings: &[Option<u8>]| {
-            let mut since = None;
+        // One reading a minute, each after a minute of this use; `None` is one
+        // that fails. The minutes at which the number is red.
+        let red = |uses: &[Option<u64>]| {
+            let mut cpu = Cpu::default();
+            let mut ticks = Ticks { busy: 0, total: 0 };
+            assert_eq!(cpu.next(Some(ticks), start), (None, false));
             let mut red = Vec::new();
-            for (minute, cpu) in (1..).zip(readings) {
-                since = still_busy(since, *cpu, at(minute - 1));
-                red.push(since.is_some_and(|since| at(minute) - since >= LONG));
+            for (minute, used) in (1..).zip(uses) {
+                ticks.busy += used.unwrap_or(100);
+                ticks.total += 100;
+                let now = start + Duration::from_secs(60 * minute);
+                if cpu.next(used.map(|_| ticks), now).1 {
+                    red.push(minute);
+                }
             }
             red
         };
         let busy = Some(91);
-        let (no, yes) = (false, true);
-        assert_eq!(red(&[busy; 6]), [no, no, no, no, yes, yes]);
-        // 90 isn't above 90; a break, or an unknown number, starts it over.
-        for quiet in [Some(90), None] {
-            let readings = [busy, busy, busy, busy, quiet, busy, busy, busy, busy, busy];
-            assert_eq!(red(&readings), [no, no, no, no, no, no, no, no, no, yes]);
-        }
+        assert_eq!(red(&[busy; 7]), [5, 6, 7]);
+        assert_eq!(red(&[Some(90); 7]), [0; 0]);
+        // A break starts it over.
+        let mut uses = [busy; 11];
+        uses[4] = Some(90);
+        assert_eq!(red(&uses), [10, 11]);
+        // So does a failed reading; the one after it has nothing to compare
+        // with.
+        uses[4] = None;
+        assert_eq!(red(&uses), [11]);
         let long = Health {
             cpu_long: true,
             ..health(100, 5, 5)
