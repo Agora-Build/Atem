@@ -73,7 +73,7 @@ These stay as defined. This document says only what differs.
 
 **A connection ticked as a whole.** A commit that only adds entries with no scope to the list of names, each for a connection, needs no confirmation. It writes the list and changes nothing else: no other row, no manifest of another scope, no default, and no entry the list already holds. It gives no host access ("The list of names").
 
-**A tick or an access of the agent tools.** A commit that writes only `atem.tools`, and changes only `on` and `scopes` of entries it already holds, needs no confirmation. So does one that changes only `off` of an MCP server's rows. A new entry, and a new `name`, `command` or `text`, ask for one: every agent the entry is for follows it from then on.
+**A tick or an access of the agent tools.** A commit that writes only `atem.tools`, and changes only `on`, `scopes` and the order of entries it already holds, removes one, or removes a built-in entry's `text`, needs no confirmation. So does one that changes only `off` of an MCP server's rows. A new entry, and a new `name`, `command` or `text`, ask for one: every agent the entry is for follows it from then on.
 
 **For one session.** A row in a `host` scope may carry one more member, `"sessions": ["ses-…", …]`, with 1 to 32 session ids. The host uses that row only for those sessions while they run, and treats it as absent for everything else. It is a rule the host applies, not a barrier against the user's other processes.
 
@@ -138,7 +138,11 @@ They are one row in the `global` scope, named `atem.tools`. It is signed, sealed
 | `command` | Only on a tool: the program's name, 1 to 64 of `[A-Za-z0-9._+-]`, with no path and no arguments. Absent on a built-in entry |
 | `text` | What agents read: 1 to 300 characters for a tool, 1 to 1,000 for a rule, on one line, with no control or format character and no `atem:memory:`. Absent on a built-in entry whose words the owner didn't change |
 
-- **Built-in entries** are the tools `files` (`atem serv files`) and `memory` (`atem memory`, `atem vault`) and the rule `review` (Review on a web page). The shared core holds their names and texts, so the apps show what agents read. `memory` never has a `text`: Atem writes it for each agent, because Claude and Codex keep memory in different ways. A built-in entry the row doesn't hold is on, everywhere. So is each one while there is no such row.
+- **Built-in entries** are the tools `files` (`atem serv files`) and `memory` (`atem memory`, `atem vault`) and the rule `review` (Review on a web page). The shared core holds their names and texts, so the apps show what agents read. `memory` never has a `text`: Atem writes it for each agent, because Claude and Codex keep memory in different ways.
+  - One whose words the owner didn't change is written with `id`, `on` and `scopes` only. A newer core so improves its text with no write. To put the original words back, an app removes `text`.
+  - One the row doesn't hold is on, everywhere, and comes before the row's own entries, in the order above. So is each one while there is no such row.
+- **The order** is the row's: an app moves an entry by writing the list in another order, with no confirmation.
+- **An entry that isn't known:** it has no `text`, and its `id` isn't a built-in one of this core, so a newer core wrote it. A host leaves it out. An app shows it by its `id`, and keeps it, unchanged and in its place, in every row it writes. Anything else that isn't in the table, such as another member, makes the row refused; an app then writes nothing over it and says it needs an update.
 - **The limit for all of them.** The texts of the entries that are on, built-in ones included, are at most 8,192 bytes of UTF-8 together. Every session reads them, and none is ever cut.
 - A manager's app refuses to save what breaks a rule here, and a host refuses such a row as any row that doesn't read strictly. It keeps using its last verified copy.
 
