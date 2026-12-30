@@ -20,7 +20,7 @@ use atem_client::credentials::Scope;
 use serde_json::{Value, json};
 use support::cred_station::fake_http::{Answer, FakeHttp};
 use support::cred_station::scenario::{entry, put_connection, put_names};
-use support::cred_station::{self as cs, Ran, group_host, station_over_http};
+use support::cred_station::{self as cs, Ran, group_host, station_with_rows};
 use support::{Frontend, Sandbox, within};
 
 const HEADER: &str = "dummy-header-secret-1";
@@ -84,6 +84,11 @@ struct Host {
 
 impl Host {
     fn new() -> Self {
+        Self::with_rows(usize::MAX)
+    }
+
+    /// One whose Station answers only the first `rows` requests for a row.
+    fn with_rows(rows: usize) -> Self {
         let sandbox = Sandbox::new();
         let program = sandbox.script(
             "my program",
@@ -135,7 +140,7 @@ exit 7"#,
                 &[],
             ),
         ]);
-        let station = station_over_http(books.doc());
+        let station = station_with_rows(books.doc(), rows);
         let server = FakeHttp::start(|_| {
             let answer = Answer::json(200, r#"{"from":"the server"}"#);
             Some(answer.header("Mcp-Session-Id", "s-1"))
@@ -398,7 +403,7 @@ fn an_agent_gets_the_servers_and_no_secret() {
     let codex = host.launch("codex");
     codex.frontend.shows(gone);
     let args = codex.args();
-    assert_eq!(args.iter().filter(|a| *a == "--no-daemon").count(), 1);
+    assert!(!args.contains(&"--no-daemon".to_string()), "{args:?}");
     let got = codex.codex_servers();
     let of = |name: &str, key: &str| got[name][key].as_str().unwrap().to_owned();
     assert_eq!(got.as_table().unwrap().len(), 3, "{got}");
@@ -463,12 +468,17 @@ fn a_program_runs_with_its_environment_alone() {
     );
     let had = read(&host.out("program"));
     assert!(had.starts_with(&format!("{ENV}\n1\na b\n")), "{had}");
-    // Codex passes a program few of its own variables.
-    let few =
-        r#"env -i HOME="$HOME" PATH="$PATH" OUT="$OUT" ASTATION_RELAY_URL="$ASTATION_RELAY_URL""#;
-    let ran = agent.runs(&format!(
-        "echo one | {few} '{}' mcp-server 'My Files'",
-        own_program()
+    // Codex passes a program few variables but those its settings name (and
+    // here where this test's program writes).
+    let mut codex = host.launch("codex");
+    let settings = codex.codex_servers()["atem_my_files"].clone();
+    let named = settings["env_vars"].as_array().unwrap();
+    let passed = ["HOME", "PATH", "OUT"].into_iter();
+    let passed = passed.chain(named.iter().map(|name| name.as_str().unwrap()));
+    let passed: String = passed.map(|name| format!("{name}=\"${name}\" ")).collect();
+    let ran = codex.runs(&format!(
+        "echo one | env -i {passed}'{}' mcp-server 'My Files'",
+        settings["command"].as_str().unwrap()
     ));
     let said = (ran.code, ran.stdout.as_str(), ran.stderr.as_str());
     assert_eq!(said, (7, "answer: one\n", "from the program\n"));
@@ -560,6 +570,26 @@ fn a_host_that_cant_read_them_starts_the_agent_without() {
     ));
     let agent = host.launch("claude");
     assert_eq!(agent.claude_servers().as_object().unwrap().len(), 3);
+}
+
+/// A Station that stops answering in the middle: the servers it had given are
+/// the agent's, and each of the others is named with why.
+#[test]
+fn a_slow_station_leaves_out_what_it_hasnt_given() {
+    // The list of names, and the first server in it.
+    let host = Host::with_rows(2);
+    let started = Instant::now();
+    let agent = host.launch("claude");
+    assert!(started.elapsed() < Duration::from_secs(10));
+    let got = agent.claude_servers();
+    let names: Vec<_> = got.as_object().unwrap().keys().collect();
+    assert_eq!(names, ["atem_github_copilot"]);
+    let log = host.sandbox.config().join("runtime.log");
+    for name in ["Docs", "My Files", "Gone", "Off"] {
+        let line = format!("MCP server {name} was left out: the Station took too long");
+        within(&line, || read(&log).contains(&line));
+    }
+    assert!(!read(&log).contains("GitHub Copilot"));
 }
 
 /// `atem cred` shows an MCP server as any connection, and its access is asked

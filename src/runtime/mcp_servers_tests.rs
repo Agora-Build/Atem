@@ -113,6 +113,40 @@ fn a_launch_gets_the_servers_that_can_be_given() {
     assert!(!format!("{found:?}").contains(SECRET), "{found:?}");
 }
 
+/// Where a company manages Claude Code's servers, it takes none of ours: one
+/// line says so, whatever was found. Codex isn't held to that file.
+#[test]
+fn a_managed_claude_code_gets_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let (there, absent) = (dir.path().join("managed-mcp.json"), dir.path().join("no"));
+    std::fs::write(&there, "{}").unwrap();
+    let found = |managed: &Path, provider| {
+        let docs = McpServer {
+            name: "Docs".into(),
+            url: Some(URL.into()),
+            headers: BTreeMap::new(),
+            query: None,
+        };
+        let found = LookedUp {
+            servers: vec![docs],
+            left_out: vec!["MCP server Gone was left out: why".into()],
+        };
+        let found = found.taken_by(provider, managed);
+        (found.servers.len(), found.left_out)
+    };
+    let (servers, said) = found(&there, Provider::Claude);
+    let line = "MCP servers were left out: a company manages Claude Code's on this computer (managed-mcp.json)";
+    assert_eq!((servers, said), (0, vec![line.to_string()]));
+    for (managed, provider) in [(&there, Provider::Codex), (&absent, Provider::Claude)] {
+        let (servers, said) = found(managed, provider);
+        assert_eq!((servers, said.len()), (1, 1));
+        assert!(said[0].contains("Gone"), "{said:?}");
+    }
+    // An account without servers has nothing to say.
+    let none = LookedUp::default().taken_by(Provider::Claude, &there);
+    assert!(none.left_out.is_empty());
+}
+
 /// One of each kind: with headers, with nothing secret, a program.
 async fn three() -> Servers {
     let server = |name: &str, url: Option<&str>| McpServer {
@@ -218,7 +252,6 @@ async fn codex_takes_them_from_its_arguments() {
     let expected = [
         "resume",
         "x",
-        "--no-daemon",
         "-c",
         "mcp_servers.atem_docs.url=\"https://docs.example.com/mcp\"",
         "-c",
@@ -229,6 +262,8 @@ async fn codex_takes_them_from_its_arguments() {
         "mcp_servers.atem_my_files.command='/opt/a \"b\"/atem'",
         "-c",
         "mcp_servers.atem_my_files.args=[\"mcp-server\", \"My Files\"]",
+        "-c",
+        "mcp_servers.atem_my_files.env_vars=[\"ASTATION_RELAY_URL\"]",
     ];
     assert_eq!(args, expected);
     assert!(!args.concat().contains(&token));
@@ -241,10 +276,18 @@ async fn codex_takes_them_from_its_arguments() {
     let files = &read["mcp_servers"]["atem_my_files"];
     assert_eq!(files["command"].as_str(), atem.to_str());
 
-    // A `credentials` session has the flag already, which Codex takes once.
-    let given = vec!["--no-daemon".to_string()];
-    let args = servers.args(Provider::Codex, given, atem, file).unwrap();
-    assert_eq!(args.iter().filter(|arg| *arg == "--no-daemon").count(), 1);
+    // A subcommand, which takes fewer options, gets the same `-c` pairs and
+    // nothing else.
+    for subcommand in [&["exec", "say hi"][..], &["review"], &["mcp", "list"]] {
+        let given: Vec<String> = subcommand.iter().map(|arg| arg.to_string()).collect();
+        let args = servers.args(Provider::Codex, given, atem, file.clone());
+        let args = args.unwrap();
+        let (kept, told) = args.split_at(subcommand.len());
+        assert_eq!(kept, subcommand);
+        assert_eq!(told, &expected[2..]);
+        let mut pairs = told.chunks(2);
+        assert!(pairs.all(|pair| pair[0] == "-c" && pair[1].starts_with("mcp_servers.atem_")));
+    }
 }
 
 #[tokio::test]

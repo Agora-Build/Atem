@@ -1391,7 +1391,9 @@ impl Server {
                                     .as_ref()
                                     .map(super::adopt::SpawnWorkspace::of);
                                 request.no_repo_config = local.no_repo_config;
-                                let mcp = mcp_servers::for_launch(creds, place, &env).await;
+                                let mcp =
+                                    mcp_servers::for_launch(creds, place, request.provider, &env)
+                                        .await;
                                 left_out = mcp.left_out;
                                 let start = super::adopt::Start {
                                     mcp: mcp.servers,
@@ -2385,7 +2387,8 @@ impl Server {
                             // refuses.
                             let mcp = if (launch.guard)() {
                                 let (creds, place) = (launch.creds.clone(), launch.place.clone());
-                                mcp_servers::for_launch(creds, place, &ready.env).await
+                                mcp_servers::for_launch(creds, place, checked.provider, &ready.env)
+                                    .await
                             } else {
                                 LookedUp::default()
                             };

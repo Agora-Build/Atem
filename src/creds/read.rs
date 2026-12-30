@@ -33,6 +33,7 @@
 //! fetched only for the list of names and the name and scope the read
 //! returns.
 use std::collections::BTreeMap;
+use std::sync::{Mutex, PoisonError};
 
 use atem_client::credentials::base_url::{
     DEFAULT_OPENAI_BASE_URL, DEFAULT_UPSTREAM, base_url_ok, key_ok,
@@ -246,10 +247,21 @@ impl Found {
 }
 
 /// An MCP server of the list of names: its members, or why it can't be had.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Server {
     pub reference: Reference,
     pub members: Result<ServerMembers, Failure>,
+}
+
+impl Server {
+    /// `servers`, none of them read: `why`.
+    pub fn unread(servers: Vec<Reference>, why: &Failure) -> Vec<Self> {
+        let unread = |reference| Self {
+            reference,
+            members: Err(why.clone()),
+        };
+        servers.into_iter().map(unread).collect()
+    }
 }
 
 /// The MCP servers of `list` that are for a scope that `is_for` takes, each
@@ -1152,14 +1164,23 @@ impl Reader<'_> {
 
     /// The MCP servers of the list of names that are for a scope of `order`
     /// (designs/credentials.md "MCP servers"), each with its members or why
-    /// it can't be had: one that fails doesn't stop the others.
-    pub fn servers(&self, order: &[Scope]) -> Result<Vec<Server>, Failure> {
-        let read = self.walk(order, &[NAMES_LIST], |reader, mut walk| {
+    /// it can't be had: one that fails doesn't stop the others. They are in
+    /// `so_far` once the list is read, those still to be read with `later` as
+    /// why, for a caller that stops waiting.
+    pub fn servers(
+        &self,
+        order: &[Scope],
+        so_far: &Mutex<Vec<Server>>,
+        later: &Failure,
+    ) -> Result<(), Failure> {
+        let so_far = || so_far.lock().unwrap_or_else(PoisonError::into_inner);
+        self.walk(order, &[NAMES_LIST], |reader, mut walk| {
             reader.prefetch(&mut walk)?;
             let list = reader.names_list(&mut walk)?;
-            let mut servers = Vec::new();
-            for reference in servers_for(&list, |scope| order.contains(scope)) {
-                let found = reader.find_listed(&mut walk, order, &list, &reference, &Take::Server);
+            let servers = servers_for(&list, |scope| order.contains(scope));
+            *so_far() = Server::unread(servers.clone(), later);
+            for (i, reference) in servers.iter().enumerate() {
+                let found = reader.find_listed(&mut walk, order, &list, reference, &Take::Server);
                 let members = match found {
                     Ok(found) => match found.content {
                         OpenedContent::Server(members) => Ok(members),
@@ -1170,11 +1191,11 @@ impl Reader<'_> {
                     }
                     Err(Stop::Stale(failure) | Stop::Fail(failure)) => Err(failure),
                 };
-                servers.push(Server { reference, members });
+                so_far()[i].members = members;
             }
-            Ok(servers)
+            Ok(())
         })?;
-        Ok(read.unwrap_or_default())
+        Ok(())
     }
 
     /// The Agora connection whose App ID is `app_id`, among those a lookup

@@ -29,7 +29,7 @@
 use std::collections::BTreeMap;
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use atem_client::account_key::SignedStatement;
@@ -338,9 +338,9 @@ pub const SERVERS_WAIT: Duration = Duration::from_secs(5);
 
 /// The MCP servers a session at `place` should get
 /// (designs/credentials.md "MCP servers"), read with the keys as they are
-/// now, each with its members or why it can't be had. When nothing could be
-/// read within [`SERVERS_WAIT`], those of the list this host last read, all
-/// with why. Blocking.
+/// now, each with its members or why it can't be had: after
+/// [`SERVERS_WAIT`], those still unread too. When not even the list could be
+/// read, those of the list this host last read, all with why. Blocking.
 #[cfg_attr(test, allow(dead_code))]
 pub fn servers_at(
     src: crate::profile::Sources,
@@ -351,15 +351,24 @@ pub fn servers_at(
     let host_id = &local.device.device_id;
     let read = match place {
         Ok(place) => place.order(host_id).and_then(|order| {
+            let late = Failure::unavailable("the Station took too long");
+            let so_far = Arc::new(Mutex::new(Vec::new()));
             let (tx, read) = std::sync::mpsc::channel();
             let (local, place) = (local.clone(), place.clone());
+            let (servers, later) = (so_far.clone(), late.clone());
             // Left to end by itself when it takes longer.
             std::thread::spawn(move || {
-                let servers = read_now(&src, &local, &place, |reader| reader.servers(&order));
-                let _ = tx.send(servers);
+                let _ = tx.send(read_now(&src, &local, &place, |reader| {
+                    reader.servers(&order, &servers, &later)
+                }));
             });
-            read.recv_timeout(SERVERS_WAIT)
-                .unwrap_or_else(|_| Err(Failure::unavailable("the Station took too long")))
+            let read = read.recv_timeout(SERVERS_WAIT);
+            let servers = so_far.lock().unwrap_or_else(PoisonError::into_inner);
+            match read {
+                Ok(Err(failure)) => Err(failure),
+                Err(_) if servers.is_empty() => Err(late),
+                _ => Ok(servers.clone()),
+            }
         }),
         Err(why) => Err(Failure::new(1, UNTOLD, why.as_str())),
     };
@@ -383,12 +392,7 @@ pub(super) fn servers_not_read(
         (None, Scope::Host(id)) => id == host_id,
         (None, _) => true,
     };
-    let servers = servers_for(list, may_be).into_iter();
-    let not_read = |reference| Server {
-        reference,
-        members: Err(failure.clone()),
-    };
-    servers.map(not_read).collect()
+    Server::unread(servers_for(list, may_be), failure)
 }
 
 /// `failure`, naming the variable and the credential it was for.

@@ -6,6 +6,7 @@
 //! `scenario::Books`' (the shared core's own writer, signed by the vectors'
 //! manager), the cred agent the real one in process.
 use std::path::Path;
+use std::sync::Mutex;
 
 use atem_client::credentials::{Change, Scope};
 
@@ -758,7 +759,13 @@ fn the_mcp_servers_of_a_place() {
     rig.books.lose(&group(), "MCP:gone");
     let servers = |place: &Place| {
         let order = place.order(HOST).unwrap();
-        rig.reader(&rig.station(), place).servers(&order).unwrap()
+        let (servers, later) = (Mutex::default(), Failure::unavailable("later"));
+        let station = rig.station();
+        let read = rig
+            .reader(&station, place)
+            .servers(&order, &servers, &later);
+        read.unwrap();
+        servers.into_inner().unwrap()
     };
     let found = servers(&in_repo());
     let names: Vec<&str> = found.iter().map(|s| s.reference.as_str()).collect();

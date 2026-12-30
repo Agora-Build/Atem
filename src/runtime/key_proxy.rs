@@ -37,6 +37,7 @@
 //! | upstream unreachable | 502 | `api_error` (`upstream_unreachable`) |
 //! | request body stalled for `idle_timeout` | 502 | `api_error` (`upstream_unreachable`) |
 //! | an MCP server's redirect | 502 | `api_error` (`redirected`) |
+//! | an MCP server's connections beyond `max_connections` | 503 | `api_error` (`too_many_connections`) |
 //! | no upstream response head within `idle_timeout` of the request body's last progress, while the body isn't waiting on the agent | 504 | `api_error` (`upstream_timeout`) |
 //!
 //! Anthropic's SDKs don't retry a 401 or 403 and do retry a 503 with backoff,
@@ -92,6 +93,7 @@
 //! with a 0600 socket in place of a TCP port, keeping the token as a second
 //! check.
 use anyhow::{Context, bail};
+use atem_client::credentials::base_url::key_ok;
 use futures_util::stream;
 use hyper::body::{Bytes, HttpBody};
 use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
@@ -255,7 +257,8 @@ pub struct ProxyLimits {
     pub api: Api,
     /// Largest request body in bytes; a larger one is 413.
     pub max_body_bytes: u64,
-    /// Connections served at once; more wait in the listen backlog.
+    /// Connections served at once; more wait in the listen backlog, or for an
+    /// MCP server, whose streams stay open, get a 503 at once.
     pub max_connections: usize,
     /// The longest wait for the upstream's response head, and the longest gap
     /// between body chunks either way. Never a limit on a whole stream.
@@ -284,7 +287,10 @@ impl ProxyLimits {
         ProxyLimits {
             api,
             max_body_bytes: 32 << 20,
-            max_connections: 64,
+            max_connections: match api {
+                Api::Mcp => 256,
+                _ => 64,
+            },
             idle_timeout: match api {
                 Api::Mcp => Duration::MAX,
                 _ => Duration::from_secs(600),
@@ -494,12 +500,16 @@ async fn accept_loop(listener: TcpListener, shared: Arc<Shared>, mut stop: watch
     http.http1_only(true)
         .http1_keep_alive(true)
         .http1_header_read_timeout(HEADER_READ_TIMEOUT);
+    let refuses = shared.limits.api == Api::Mcp;
     loop {
         while conns.try_join_next().is_some() {}
-        let permit = tokio::select! {
-            _ = stop.changed() => break,
-            permit = slots.clone().acquire_owned() => permit.expect("the semaphore is never closed"),
-        };
+        let mut permit = None;
+        if !refuses {
+            permit = tokio::select! {
+                _ = stop.changed() => break,
+                permit = slots.clone().acquire_owned() => permit.ok(),
+            };
+        }
         let stream = tokio::select! {
             _ = stop.changed() => break,
             accepted = listener.accept() => match accepted {
@@ -512,12 +522,20 @@ async fn accept_loop(listener: TcpListener, shared: Arc<Shared>, mut stop: watch
             },
         };
         let _ = stream.set_nodelay(true);
+        let permit = permit.or_else(|| slots.clone().try_acquire_owned().ok());
+        let full = permit.is_none();
         let shared = shared.clone();
         let conn = http.serve_connection(
             stream,
             service_fn(move |req| {
                 let shared = shared.clone();
-                async move { Ok::<_, Infallible>(serve(&shared, req).await) }
+                async move {
+                    Ok::<_, Infallible>(if full {
+                        too_many(shared.limits.api)
+                    } else {
+                        serve(&shared, req).await
+                    })
+                }
             }),
         );
         conns.spawn(async move {
@@ -823,11 +841,6 @@ fn forwardable(headers: &HeaderMap) -> HeaderMap {
         out.append(name.clone(), value.clone());
     }
     out
-}
-
-/// 1 to 4,096 bytes of visible ASCII (0x21 to 0x7e), #237's key rule.
-fn key_ok(key: &str) -> bool {
-    (1..=4096).contains(&key.len()) && key.bytes().all(|b| (0x21..=0x7e).contains(&b))
 }
 
 /// The headers `key` goes in. Their values are copies hyper and reqwest own,
@@ -1149,6 +1162,19 @@ fn too_large(api: Api) -> Response<Body> {
         "request_too_large",
         "Atem key proxy: request body too large",
     )
+}
+
+fn too_many(api: Api) -> Response<Body> {
+    let mut resp = error(
+        api,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "api_error",
+        "too_many_connections",
+        "Atem key proxy: too many calls are open; try again when one has ended",
+    );
+    resp.headers_mut()
+        .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    resp
 }
 
 /// The proxy's own answer in `api`'s error shape: Anthropic's

@@ -1797,6 +1797,11 @@ const MCP_QUERY: &str = "token=mcp-dummy-query-0005&team=a%20b";
 /// The proxy of the MCP server at `up`'s `/v1/mcp/`, which needs two headers
 /// and a query.
 async fn mcp_proxy(up: &Upstream) -> KeyProxy {
+    mcp_proxy_with(up, ProxyLimits::for_api(Api::Mcp).max_connections).await
+}
+
+/// [`mcp_proxy`] with this limit.
+async fn mcp_proxy_with(up: &Upstream, max_connections: usize) -> KeyProxy {
     let headers = [
         ("Authorization", format!("Basic {MCP_KEY}")),
         ("X-Team", "one two".to_owned()),
@@ -1812,6 +1817,7 @@ async fn mcp_proxy(up: &Upstream) -> KeyProxy {
     };
     let limits = ProxyLimits {
         allow_http_loopback: true,
+        max_connections,
         ..ProxyLimits::for_api(Api::Mcp)
     };
     start(Arc::new(Held(Arc::new(key))), limits).await.unwrap()
@@ -1960,4 +1966,81 @@ async fn an_mcp_servers_secret_goes_nowhere_else() {
     proxy.shutdown().await;
     let ask = client().post(url_at(port, MCP_PATH)).bearer_auth(&token);
     assert!(ask.send().await.unwrap_err().is_connect());
+}
+
+/// A client that leaves in the middle of a stream ends the call to the
+/// server, though the server says nothing more: with no time limit on a
+/// stream, nothing else would.
+#[tokio::test]
+async fn a_client_that_leaves_ends_the_call_to_an_mcp_server() {
+    let (left, gone) = oneshot::channel::<()>();
+    let left = Mutex::new(Some(left));
+    let up = Upstream::start(move |_| {
+        let left = left.lock().unwrap().take();
+        async move {
+            let (mut tx, body) = Body::channel();
+            tokio::spawn(async move {
+                let _ = tx.send_data(Bytes::from_static(b"data: {}\n\n")).await;
+                // An error once nobody reads the body any more.
+                while std::future::poll_fn(|cx| tx.poll_ready(cx)).await.is_ok() {
+                    sleep(Duration::from_millis(10)).await;
+                }
+                let _ = left.map(|left| left.send(()));
+            });
+            Response::new(body)
+        }
+    })
+    .await;
+    let proxy = mcp_proxy(&up).await;
+    let get = client().get(url(&proxy, MCP_PATH));
+    let mut events = get.bearer_auth(proxy.token()).send().await.unwrap();
+    let piece = timeout(WAIT, events.chunk()).await.unwrap().unwrap();
+    assert_eq!(piece.unwrap(), &b"data: {}\n\n"[..]);
+    drop(events);
+    let ended = timeout(WAIT, gone).await;
+    ended.expect("the call to the server stays open").unwrap();
+}
+
+/// An MCP server's streams stay open, so a call beyond the limit isn't kept
+/// waiting for one to end: it gets a 503 at once, and the next one after an
+/// end is served.
+#[tokio::test]
+async fn an_mcp_servers_calls_beyond_the_limit_get_a_503() {
+    // A `GET`'s stream stays open; a `POST` is answered.
+    let up = Upstream::start(|req| async move {
+        let (mut tx, body) = Body::channel();
+        if req.method() == Method::GET {
+            tokio::spawn(async move {
+                while tx.send_data(Bytes::from_static(b":\n\n")).await.is_ok() {
+                    sleep(Duration::from_millis(10)).await;
+                }
+            });
+        }
+        Response::new(body)
+    })
+    .await;
+    assert_eq!(ProxyLimits::for_api(Api::Mcp).max_connections, 256);
+    let proxy = mcp_proxy_with(&up, 2).await;
+    let ask = |method: Method| {
+        let ask = client().request(method, url(&proxy, MCP_PATH));
+        timeout(WAIT, ask.bearer_auth(proxy.token()).send())
+    };
+    let first = ask(Method::GET).await.unwrap().unwrap();
+    let second = ask(Method::GET).await.unwrap().unwrap();
+    assert_eq!(
+        (first.status(), second.status()),
+        (200.try_into().unwrap(), 200.try_into().unwrap())
+    );
+
+    let refused = ask(Method::POST).await.expect("an answer at once").unwrap();
+    assert_eq!(refused.headers()["connection"], "close");
+    assert_openai_error(refused, 503, "too_many_connections").await;
+    assert_eq!(up.seen().len(), 2);
+
+    drop(first);
+    let deadline = Instant::now() + WAIT;
+    while ask(Method::POST).await.unwrap().unwrap().status() != 200 {
+        assert!(Instant::now() < deadline, "the place never came free");
+        sleep(Duration::from_millis(10)).await;
+    }
 }

@@ -38,12 +38,36 @@ use crate::session::Provider;
 /// `CODEX_` for the reason of [`key_proxy::CODEX_TOKEN_ENV`].
 const CODEX_TOKEN_ENV: &str = "CODEX_ATEM_MCP_TOKEN_";
 
+/// Where a company sets Claude Code's MCP servers for a whole computer: with
+/// this file there it takes none at its start.
+const CLAUDE_MANAGED: &str = if cfg!(target_os = "macos") {
+    "/Library/Application Support/ClaudeCode/managed-mcp.json"
+} else {
+    "/etc/claude-code/managed-mcp.json"
+};
+
 /// What a launch's lookup found.
 #[derive(Debug, Default)]
 pub struct LookedUp {
     pub servers: Vec<McpServer>,
     /// A line for each server that is left out, saying why.
     pub left_out: Vec<String>,
+}
+
+impl LookedUp {
+    /// What of it an agent of `provider`'s takes: Claude Code none where the
+    /// file `managed` ([`CLAUDE_MANAGED`]) is.
+    fn taken_by(self, provider: Provider, managed: &Path) -> Self {
+        let none = self.servers.is_empty() && self.left_out.is_empty();
+        if none || provider != Provider::Claude || !managed.exists() {
+            return self;
+        }
+        let why = "MCP servers were left out: a company manages Claude Code's on this computer (managed-mcp.json)";
+        Self {
+            servers: Vec::new(),
+            left_out: vec![why.to_owned()],
+        }
+    }
 }
 
 /// The MCP servers of a launch from `place` with the environment `env`.
@@ -69,16 +93,18 @@ pub fn look_up(
     found
 }
 
-/// [`look_up`] off the async threads.
+/// [`look_up`] off the async threads, for an agent of `provider`'s.
 pub async fn for_launch(
     resolver: Resolver,
     place: Result<Place, String>,
+    provider: Provider,
     env: &LaunchEnv,
 ) -> LookedUp {
     let env = env.clone();
     tokio::task::spawn_blocking(move || look_up(resolver.as_ref(), &place, &env))
         .await
         .unwrap_or_default()
+        .taken_by(provider, Path::new(CLAUDE_MANAGED))
 }
 
 /// The line that says why the server `name` is left out.
@@ -223,10 +249,7 @@ impl Servers {
                 [vec![format!("--mcp-config={}", file.display())], args].concat()
             }
             // Last, as a `credentials` session's model provider.
-            Provider::Codex => {
-                let told = self.codex_args(&args, atem);
-                [args, told].concat()
-            }
+            Provider::Codex => [args, self.codex_args(atem)].concat(),
         })
     }
 
@@ -252,14 +275,11 @@ impl Servers {
         json!({"mcpServers": servers})
     }
 
-    /// Codex's overrides, each value as TOML; and `--no-daemon`, unless
-    /// `args` hold it already (Codex refuses a flag given twice): a shared
-    /// background server would start the programs outside the session.
-    fn codex_args(&self, args: &[String], atem: &str) -> Vec<String> {
+    /// Codex's overrides, each value as TOML, and nothing else: every
+    /// subcommand takes them, and with one Codex doesn't use its shared
+    /// background server, which would start the programs outside the session.
+    fn codex_args(&self, atem: &str) -> Vec<String> {
         let mut out = Vec::new();
-        if !args.iter().any(|a| a == "--no-daemon") {
-            out.push("--no-daemon".to_owned());
-        }
         for (i, (name, entry)) in self.entries.iter().enumerate() {
             let mut set = |key: &str, value: toml::Value| {
                 out.push("-c".to_owned());
@@ -275,6 +295,9 @@ impl Servers {
                 Entry::Program(server) => {
                     set("command", atem.into());
                     set("args", program_args(server).to_vec().into());
+                    // Codex passes a program few variables it isn't told of;
+                    // by this one `atem` finds another Station.
+                    set("env_vars", vec!["ASTATION_RELAY_URL"].into());
                 }
             }
         }
