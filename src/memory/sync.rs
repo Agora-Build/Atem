@@ -951,6 +951,9 @@ pub fn apply_all(store: &Store, ctx: &Ctx) -> Result<Vec<ReportLine>> {
                 report.extend(apply_skills(agent, ctx, checkout, &skills, due));
             }
         }
+        if let Some(checkout) = checkout {
+            checkout.clear();
+        }
         if !report.iter().any(|line| line.mark == Mark::Failed) {
             for root in &roots {
                 store.checkout_written(root)?;

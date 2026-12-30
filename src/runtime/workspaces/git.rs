@@ -17,7 +17,7 @@
 //! checkout is `GitWork::read`'s (`workspace_launch.rs`).
 use atem_client::session::workspace::{RefName, ref_name_ok};
 use std::ffi::{OsStr, OsString};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
@@ -98,7 +98,21 @@ pub fn run_in<S: AsRef<OsStr>>(
 ) -> Result<String, GitError> {
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(dir).args(args);
-    exec(cmd, &[], groups, timeout)
+    exec(cmd, &[], groups, timeout, Vec::new(), MAX_OUTPUT)
+}
+
+/// [`run`], given `input` on its stdin, up to `limit` bytes of its stdout
+/// kept.
+pub fn run_on<S: AsRef<OsStr>>(
+    dir: &Path,
+    args: &[S],
+    timeout: Duration,
+    input: &[u8],
+    limit: usize,
+) -> Result<String, GitError> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(dir).args(args);
+    exec(cmd, &[], None, timeout, input.to_vec(), limit)
 }
 
 /// The process groups of the Git calls a set of jobs runs (a
@@ -148,8 +162,9 @@ impl Groups {
 /// removed, then `GIT_TERMINAL_PROMPT=0`, `GIT_OPTIONAL_LOCKS=0` and an
 /// empty `GIT_ASKPASS` (Git then asks no askpass program, `core.askPass`
 /// and `SSH_ASKPASS` included), with `SSH_ASKPASS` removed and
-/// `SSH_ASKPASS_REQUIRE=never` for SSH itself, then `env`; stdin null;
-/// stdout and stderr bounded ([`MAX_OUTPUT`]) and read to their end or,
+/// `SSH_ASKPASS_REQUIRE=never` for SSH itself, then `env`; stdin `input`,
+/// null when that is empty; stdout and stderr bounded (`limit`,
+/// [`MAX_OUTPUT`]) and read to their end or,
 /// once git exited, to what they held then ([`Drained`]): never waiting
 /// for a process left holding them (one that escaped a kill of the group,
 /// or left it).
@@ -158,6 +173,8 @@ fn exec(
     env: &[(OsString, OsString)],
     groups: Option<&Groups>,
     timeout: Duration,
+    input: Vec<u8>,
+    limit: usize,
 ) -> Result<String, GitError> {
     let deadline = Instant::now() + timeout;
     for (key, _) in std::env::vars_os() {
@@ -173,7 +190,12 @@ fn exec(
     for (key, value) in env {
         cmd.env(key, value);
     }
-    cmd.stdin(Stdio::null())
+    let stdin = if input.is_empty() {
+        Stdio::null()
+    } else {
+        Stdio::piped()
+    };
+    cmd.stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
@@ -200,13 +222,16 @@ fn exec(
             groups.lock().running.remove(&group);
         }
     };
+    if let Some(mut pipe) = child.stdin.take() {
+        std::thread::spawn(move || pipe.write_all(&input));
+    }
     let (tx, rx) = mpsc::channel();
     let (mut stdout, mut stderr, mut status) = (None, None, None);
     let exited = Arc::new(AtomicBool::new(false));
     match child.stdout.take() {
         Some(pipe) => {
             let (tx, out) = (tx.clone(), Drained::new(pipe, &exited));
-            std::thread::spawn(move || tx.send(Event::Stdout(read_bounded(out, MAX_OUTPUT))));
+            std::thread::spawn(move || tx.send(Event::Stdout(read_bounded(out, limit))));
         }
         None => stdout = Some(Vec::new()),
     }
@@ -483,7 +508,7 @@ impl Git {
         )];
         #[cfg(test)]
         env.extend(self.env.iter().cloned());
-        exec(cmd, &env, groups, timeout)
+        exec(cmd, &env, groups, timeout, Vec::new(), MAX_OUTPUT)
     }
 
     /// `args` on the bare clone `bare` (`--git-dir`), from its store.

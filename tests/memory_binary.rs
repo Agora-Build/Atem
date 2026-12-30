@@ -1,9 +1,9 @@
 //! Atem Memory through the real CLI, runtime and workers. A paired and
 //! verified host syncs by itself with a fake Station, leaves out a folder
 //! where Git hangs, and writes no fact where a commit takes it in; an agent
-//! starts with what its host holds, or without it when that takes long; a Git
-//! that hangs is asked once; an unpaired host gets no file. The commands,
-//! without the network: on a paired, unverified temp profile, `memory rm
+//! starts with what its host holds, or without it when that takes long; Git is
+//! asked once for all of a checkout's files, and once when it hangs; an
+//! unpaired host gets no file. The commands, without the network: on a paired, unverified temp profile, `memory rm
 //! --purge` and `skill rm --purge` ask first, naming the id and scope only;
 //! `atem sync` applies the local store even when it refuses to sync, and
 //! reports credentials in the agents' files; `atem status` shows the store and
@@ -457,6 +457,50 @@ fn an_unpaired_host_gets_no_file() {
     sandbox.track();
 }
 
+/// [`group_host`] as the list knows it, with the home among its folders, and
+/// Claude.
+fn listed_host(sandbox: &Sandbox) -> impl Sized + use<> {
+    let config = sandbox.config();
+    let folders = support::folders_toml(&sandbox.home);
+    support::delegated::private(&config.join("runtime.toml"), &folders);
+    let toml = std::fs::read_to_string(config.join("config.toml")).unwrap();
+    let toml = format!("atem_id = \"dev-1\"\n{toml}");
+    std::fs::write(config.join("config.toml"), toml).unwrap();
+    std::fs::create_dir_all(sandbox.home.join(".claude")).unwrap();
+    group_host(sandbox, true)
+}
+
+/// Git is asked once which files of a checkout it ignores, however many
+/// skills go there.
+#[test]
+fn git_is_asked_once_for_all_skills() {
+    let sandbox = Sandbox::new();
+    let _host = listed_host(&sandbox);
+    let checkout = sandbox.home.join(CHECKOUT);
+    let names = ["build", "deploy", "pager"];
+    for name in names {
+        let skill = sandbox.home.join(name);
+        std::fs::create_dir(&skill).unwrap();
+        std::fs::write(skill.join("SKILL.md"), format!("# {name}")).unwrap();
+        let add = ["skill", "add", skill.to_str().unwrap()];
+        let ran = run(&sandbox, &add, &checkout, None).0;
+        assert_eq!(ran.code, 0, "{ran:?}");
+    }
+    let skills = checkout.join(".claude/skills");
+    std::fs::remove_dir_all(&skills).unwrap();
+    // Git says there what it runs.
+    let trace = sandbox.home.join("trace");
+    let config = format!("[trace2]\n\tnormalTarget = {}\n", trace.display());
+    std::fs::write(sandbox.home.join(".gitconfig"), config).unwrap();
+    let ran = run(&sandbox, &["sync"], &checkout, None).0;
+    let trace = std::fs::read_to_string(trace).unwrap();
+    let asked = trace.matches("cmd_name check-ignore").count();
+    assert_eq!(asked, 1, "{ran:?} {trace}");
+    for name in names {
+        assert!(skills.join(name).join("SKILL.md").exists(), "{ran:?}");
+    }
+}
+
 /// What is added with no scope named goes to the group of the checkout it
 /// is added in, else to this host; in an agent's session, to the session's
 /// group, whatever folder it is in. `--scope group` where no group
@@ -467,15 +511,7 @@ fn an_unpaired_host_gets_no_file() {
 #[test]
 fn what_is_added_in_a_group_goes_to_it() {
     let sandbox = Sandbox::new();
-    let config = sandbox.config();
-    let folders = support::folders_toml(&sandbox.home);
-    support::delegated::private(&config.join("runtime.toml"), &folders);
-    // The host the list knows.
-    let toml = std::fs::read_to_string(config.join("config.toml")).unwrap();
-    let toml = format!("atem_id = \"dev-1\"\n{toml}");
-    std::fs::write(config.join("config.toml"), toml).unwrap();
-    let (_host, _books) = group_host(&sandbox, true);
-    std::fs::create_dir_all(sandbox.home.join(".claude")).unwrap();
+    let _host = listed_host(&sandbox);
     let checkout = sandbox.home.join(CHECKOUT);
     let add = |cwd: &Path, args: &[&str]| {
         let ran = run(&sandbox, &[&["memory", "add"], args].concat(), cwd, None).0;

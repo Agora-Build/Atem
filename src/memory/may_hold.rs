@@ -713,9 +713,60 @@ mod tests {
         assert_eq!(in_files(&root), (vec![], vec![]));
     }
 
-    /// Where Git doesn't answer, or its exclude file can't be read, the
-    /// checkout stays as it is and the user's own files are written. The
-    /// store isn't locked while Git is asked.
+    /// What a rewrite makes is never seen in the checkout, only moved there;
+    /// what one that was stopped left in the Git folder goes at the next pass.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_rewrite_is_made_in_the_git_folder() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        let (host, [one, _]) = synced();
+        let store = open(&host.sources().paths.cred);
+        // SAFETY: a new descriptor, this test's own; the paths are valid.
+        let events = unsafe { OwnedFd::from_raw_fd(libc::inotify_init1(libc::IN_NONBLOCK)) };
+        for folder in ["", ".claude", ".claude/skills", ".agents", ".agents/skills"] {
+            let folder = std::ffi::CString::new(one.join(folder).to_str().unwrap()).unwrap();
+            let new = libc::IN_CREATE | libc::IN_MOVED_TO;
+            let watch =
+                unsafe { libc::inotify_add_watch(events.as_raw_fd(), folder.as_ptr(), new) };
+            assert!(watch >= 0);
+        }
+        let mut skill = store
+            .get_skill(&Scope::Group(group_id("app")), "app")
+            .unwrap()
+            .unwrap();
+        skill.version += 1;
+        store.put_skill(&skill).unwrap();
+        store.mark_memory_deleted("mem_web").unwrap();
+        apply_all(&store, &host.at(&one).ctx).unwrap();
+        let mut events = std::fs::File::from(events);
+        let mut bytes = vec![0; 1 << 16];
+        let read = std::io::Read::read(&mut events, &mut bytes).unwrap();
+        let (mut rest, mut seen) = (&bytes[..read], std::collections::BTreeSet::new());
+        while !rest.is_empty() {
+            // Four numbers, the last the length of the name after them.
+            let end = 16 + u32::from_ne_bytes(rest[12..16].try_into().unwrap()) as usize;
+            let name = String::from_utf8_lossy(&rest[16..end]);
+            seen.insert(name.trim_end_matches('\0').to_owned());
+            rest = &rest[end..];
+        }
+        assert_eq!(
+            Vec::from_iter(seen),
+            ["AGENTS.md", "CLAUDE.local.md", "app"]
+        );
+
+        let aside = one.join(".git/atem");
+        assert!(!aside.exists());
+        std::fs::create_dir(&aside).unwrap();
+        std::fs::write(aside.join(".AGENTS.md.atem-tmp-1"), "a fact of web").unwrap();
+        let skill = one.join(".claude/skills/app");
+        std::fs::rename(&skill, aside.join(".app.atem-old")).unwrap();
+        apply_all(&store, &host.at(&one).ctx).unwrap();
+        assert!(skill.exists() && !aside.exists());
+    }
+
+    /// Where Git doesn't answer or can't tell, or its exclude file can't be
+    /// read, the checkout stays as it is and the user's own files are written.
+    /// The store isn't locked while Git is asked.
     #[test]
     fn a_checkout_that_cannot_be_read_stays_as_it_is() {
         let (host, [one, two]) = synced();
@@ -736,6 +787,10 @@ mod tests {
         std::fs::create_dir(&exclude).unwrap();
         let report = apply_all(&store, &host.at(&two).ctx).unwrap();
         stays(&two, &report, "exclude can't be read");
+        std::fs::remove_dir(&exclude).unwrap();
+        std::fs::write(two.join(".git/index"), "broken").unwrap();
+        let report = apply_all(&store, &host.at(&two).ctx).unwrap();
+        stays(&two, &report, "Git can't tell in ");
 
         let ctx = host.at(&one).ctx;
         std::fs::remove_file(home.join(".claude/CLAUDE.md")).unwrap();
@@ -747,7 +802,9 @@ mod tests {
         std::fs::write(one.join(".git/config"), "[include]\n\tpath = pipe\n").unwrap();
         let sync = std::thread::spawn(move || apply_all(&store, &ctx).unwrap());
         let store = open(&paths);
-        store.test_conn().busy_timeout(Default::default()).unwrap();
+        // Longer than its reads before that take.
+        let short = std::time::Duration::from_secs(1);
+        store.test_conn().busy_timeout(short).unwrap();
         for _ in 0..50 {
             store.in_transaction(|| Ok(())).unwrap();
             std::thread::sleep(std::time::Duration::from_millis(20));

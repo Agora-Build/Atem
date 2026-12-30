@@ -46,14 +46,18 @@ pub fn display_name(key: &str) -> &str {
     key.rsplit('/').next().unwrap_or(key).trim_start_matches("local:")
 }
 
-/// `git -C <cwd> <args…>`; an error of its own when Git doesn't answer (it is
-/// killed, and never waited for).
-pub(crate) fn git(cwd: &Path, args: &[&str]) -> Result<Result<String, GitError>> {
-    match git::run(cwd, args, REPO_KEY_TIMEOUT) {
+/// `git -C <cwd> <args…>`, given `input`; an error of its own when Git doesn't
+/// answer (it is killed, and never waited for).
+pub(crate) fn git(cwd: &Path, args: &[&str], input: &[u8]) -> Result<Result<String, GitError>> {
+    match git::run_on(cwd, args, REPO_KEY_TIMEOUT, input, MAX_ANSWER) {
         Err(GitError::Timeout) => bail!("Git doesn't answer in {}", cwd.display()),
+        Ok(answer) if answer.len() >= MAX_ANSWER => bail!("Git's answer is too long in {}", cwd.display()),
         answer => Ok(answer),
     }
 }
+
+/// The most Git may answer: thousands of files.
+const MAX_ANSWER: usize = 1024 * 1024;
 
 fn dir_name(p: &Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "root".into())
@@ -61,12 +65,12 @@ fn dir_name(p: &Path) -> String {
 
 /// The checkout `cwd` is in; an error when Git doesn't answer there.
 pub fn detect_repo(cwd: &Path) -> Result<Option<RepoInfo>> {
-    let top = git(cwd, &["rev-parse", "--show-toplevel"])?.unwrap_or_default();
+    let top = git(cwd, &["rev-parse", "--show-toplevel"], b"")?.unwrap_or_default();
     if top.trim().is_empty() {
         return Ok(None);
     }
     let root = PathBuf::from(top.trim());
-    let label = git(&root, &["remote", "get-url", "origin"])?
+    let label = git(&root, &["remote", "get-url", "origin"], b"")?
         .ok()
         .and_then(|u| remote_label(u.trim()))
         .unwrap_or_else(|| atem_client::repo::local_folder_key(&dir_name(&root)));

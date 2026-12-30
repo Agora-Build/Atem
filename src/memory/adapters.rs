@@ -281,10 +281,11 @@ fn display_path(p: &Path, ctx: &Ctx) -> String {
 /// Why a file or directory Git tracks isn't written.
 pub const TRACKED: &str = "skipped: tracked by git";
 
-/// Why nothing of Atem's is in a place of a checkout.
-const COMMITTED: &str = "skipped: git doesn't ignore it, so it may be committed";
-const TAKEN_OUT: &str = "taken out: git doesn't ignore it, so it may be committed";
-const LINKED: &str = "skipped: a symbolic link leads there";
+/// Why nothing of Atem's may be in a place of a checkout.
+const COMMITTED: &str = "your ignore rules don't cover it, so it may be committed";
+const APART: &str = "the checkout's Git folder is on another disk, so nothing can be moved here from it";
+/// Why such a place is left alone.
+const ELSEWHERE: &str = "skipped: a symbolic link leads there, or it is in a Git repo of its own";
 /// Another sync was at work: the next one writes it.
 const UNASKED: &str = "skipped: left to the next sync";
 
@@ -340,7 +341,7 @@ fn places(agent: Agent, ctx: &Ctx, root: &Path, mems: &[Memory], skills: &[Skill
             DirState::Managed(marker) => !marker.by_hand || !marker.holds(s),
             DirState::Unmanaged => continue,
         };
-        places.push(skill(dir, &s.files, own));
+        places.push(skill(dir, &skills_fs::in_checkout(s).files, own));
     }
     for (dir, marker) in left(&folder, Level::Checkout, &installs) {
         let files = skills_fs::read_all(&dir).unwrap_or_default();
@@ -379,9 +380,18 @@ fn facts(agent: Agent, ctx: &Ctx, mems: &[Memory], level: Level) -> Vec<Memory> 
 /// the user's own.
 fn closed(at: Option<At>, ctx: &Ctx) -> Option<&'static str> {
     match at? {
-        At::Linked => Some(LINKED),
+        At::Elsewhere => Some(ELSEWHERE),
         At::Tracked if !ctx.allow_tracked => Some(TRACKED),
         At::Unasked => Some(UNASKED),
+        _ => None,
+    }
+}
+
+/// Why nothing of Atem's may be at a place, if so: what is there is taken out.
+fn barred(at: Option<At>) -> Option<&'static str> {
+    match at? {
+        At::Committed => Some(COMMITTED),
+        At::Apart => Some(APART),
         _ => None,
     }
 }
@@ -396,16 +406,17 @@ pub fn apply_memory(agent: Agent, ctx: &Ctx, checkout: Option<&Checkout>, mems: 
         // With no fact here the block would only repeat the standing
         // instructions of the user's own file: none is begun for that.
         if !mems.is_empty() || block::may_be_in(&file) {
-            report.push(write_block(&file, Some(checkout.at(&file)), &mems, agent, ctx));
+            report.push(write_block(&file, Some(checkout), &mems, agent, ctx));
         }
     }
     report
 }
 
-/// Write via a sibling temp file + rename, so a crash never leaves a
-/// half-written instruction file. A symlink (e.g. into a dotfiles repo) is
-/// followed and the file it points at is replaced, keeping the link.
-fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+/// Write via a temp file in `aside` (none: beside it) + rename, so a crash
+/// never leaves a half-written instruction file. A symlink (e.g. into a
+/// dotfiles repo) is followed and the file it points at is replaced, keeping
+/// the link.
+fn write_atomic(path: &Path, text: &str, aside: Option<&Path>) -> std::io::Result<()> {
     let real = match std::fs::symlink_metadata(path) {
         Ok(md) if md.file_type().is_symlink() => match std::fs::canonicalize(path) {
             Ok(p) => p,
@@ -417,7 +428,13 @@ fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
         },
         _ => path.to_path_buf(),
     };
-    let dir = real.parent().ok_or_else(|| std::io::Error::other("no parent directory"))?;
+    let dir = match aside {
+        Some(aside) => {
+            std::fs::create_dir_all(aside)?;
+            aside
+        }
+        None => real.parent().ok_or_else(|| std::io::Error::other("no parent directory"))?,
+    };
     let name = real.file_name().ok_or_else(|| std::io::Error::other("no file name"))?;
     // Unpredictable name + create_new (O_EXCL): an entry planted at the temp
     // path — e.g. a symlink committed by a malicious repo — is never opened,
@@ -439,10 +456,11 @@ fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     result
 }
 
-/// Writes `agent`'s block into the file at `path`. In a checkout (`at`), it is
-/// taken out of one that a commit would take in.
-fn write_block(path: &Path, at: Option<At>, mems: &[Memory], agent: Agent, ctx: &Ctx) -> ReportLine {
+/// Writes `agent`'s block into the file at `path`. In a `checkout`, it is
+/// taken out of one where it may not be ([`barred`]).
+fn write_block(path: &Path, checkout: Option<&Checkout>, mems: &[Memory], agent: Agent, ctx: &Ctx) -> ReportLine {
     let target = display_path(path, ctx);
+    let (at, aside) = (checkout.map(|checkout| checkout.at(path)), checkout.and_then(|checkout| checkout.aside.as_deref()));
     if let Some(why) = closed(at, ctx) {
         return line(Mark::Skipped, target, why);
     }
@@ -454,11 +472,11 @@ fn write_block(path: &Path, at: Option<At>, mems: &[Memory], agent: Agent, ctx: 
     } else {
         String::new()
     };
-    if at == Some(At::Committed) {
+    if let Some(why) = barred(at) {
         return match block::remove(&current) {
-            Ok(None) => line(Mark::Skipped, target, COMMITTED),
-            Ok(Some(rest)) => match write_or_remove(path, &rest) {
-                Ok(()) => line(Mark::Applied, target, TAKEN_OUT),
+            Ok(None) => line(Mark::Skipped, target, format!("skipped: {why}")),
+            Ok(Some(rest)) => match write_or_remove(path, &rest, aside) {
+                Ok(()) => line(Mark::Applied, target, format!("taken out: {why}")),
                 Err(e) => line(Mark::Failed, target, format!("skipped: {}", e)),
             },
             Err(e) => line(Mark::Failed, target, format!("skipped: {}", e)),
@@ -475,7 +493,7 @@ fn write_block(path: &Path, at: Option<At>, mems: &[Memory], agent: Agent, ctx: 
             && let Err(e) = std::fs::create_dir_all(dir) {
             return line(Mark::Failed, target, format!("skipped: {}", e));
         }
-        if let Err(e) = write_atomic(path, &next) {
+        if let Err(e) = write_atomic(path, &next, aside) {
             return line(Mark::Failed, target, format!("skipped: {}", e));
         }
     }
@@ -484,11 +502,11 @@ fn write_block(path: &Path, at: Option<At>, mems: &[Memory], agent: Agent, ctx: 
 
 /// Writes what is left of a file without its block; no file when that is
 /// nothing.
-fn write_or_remove(path: &Path, rest: &str) -> std::io::Result<()> {
+fn write_or_remove(path: &Path, rest: &str, aside: Option<&Path>) -> std::io::Result<()> {
     if rest.trim().is_empty() {
         return std::fs::remove_file(path);
     }
-    write_atomic(path, rest)
+    write_atomic(path, rest, aside)
 }
 
 /// Every skill whose scope applies here, installed under its name here
@@ -504,8 +522,7 @@ pub fn apply_skills(agent: Agent, ctx: &Ctx, checkout: Option<&Checkout>, skills
         }
         let Some(root) = agent.skills_dir(ctx, level) else { continue };
         let installs = installs(ctx, skills, level);
-        let at = |dir: &Path| checkout.map(|checkout| checkout.at(dir));
-        report.extend(remove_left(left(&root, level, &installs), at, skills, due, ctx));
+        report.extend(remove_left(left(&root, level, &installs), checkout, skills, due, ctx));
         for (n, (name, s)) in installs.iter().enumerate() {
             let dir = root.join(name);
             // The one whose own name it is has it, else the first.
@@ -517,7 +534,7 @@ pub fn apply_skills(agent: Agent, ctx: &Ctx, checkout: Option<&Checkout>, skills
             } else if taken {
                 line(Mark::Clash, display_path(&dir, ctx), format!("skipped: another skill has that name ({})", ctx.label(&s.scope)))
             } else {
-                apply_one_skill(&dir, at(&dir), s, ctx)
+                apply_one_skill(&dir, checkout, s, ctx)
             });
         }
     }
@@ -539,20 +556,21 @@ fn left(root: &Path, level: Level, installs: &[(String, &Skill)]) -> Vec<(PathBu
 }
 
 /// Removes those of `left` that hold a skill of `skills`. One of a skill this
-/// store doesn't have is left, unless a commit would take it in or these
-/// files are `due`: then this host held the skill and may not any more. Only
-/// a directory the user made stays all the same.
-fn remove_left(left: Vec<(PathBuf, SkillMarker)>, at: impl Fn(&Path) -> Option<At>, skills: &[Skill], due: bool, ctx: &Ctx) -> Vec<ReportLine> {
+/// store doesn't have is left, unless it may not be there ([`barred`]) or
+/// these files are `due`: then this host held the skill and may not any more.
+/// Only a directory the user made stays all the same.
+fn remove_left(left: Vec<(PathBuf, SkillMarker)>, checkout: Option<&Checkout>, skills: &[Skill], due: bool, ctx: &Ctx) -> Vec<ReportLine> {
+    let at = |dir: &Path| checkout.map(|checkout| checkout.at(dir));
     left.iter()
         .filter(|(dir, marker)| {
             let known = skills.iter().any(|s| s.scope == marker.scope && s.name == marker.name);
-            known || !marker.by_hand && (due || at(dir) == Some(At::Committed))
+            known || !marker.by_hand && (due || barred(at(dir)).is_some())
         })
         .map(|(dir, marker)| kept(dir, at(dir), marker, ctx).unwrap_or_else(|| remove_skill(dir, "removed", ctx)))
         .collect()
 }
 
-fn remove_skill(dir: &Path, why: &str, ctx: &Ctx) -> ReportLine {
+fn remove_skill(dir: &Path, why: impl Into<String>, ctx: &Ctx) -> ReportLine {
     match std::fs::remove_dir_all(dir) {
         Ok(()) => line(Mark::Applied, display_path(dir, ctx), why),
         Err(e) => line(Mark::Failed, display_path(dir, ctx), format!("skipped: {}", e)),
@@ -571,19 +589,19 @@ fn kept(dir: &Path, at: Option<At>, marker: &SkillMarker, ctx: &Ctx) -> Option<R
     })
 }
 
-/// Writes the skill `s` in `dir`. In a checkout (`at`), it is taken out of a
-/// directory that a commit would take in, unless the user made that one.
-fn apply_one_skill(dir: &Path, at: Option<At>, s: &Skill, ctx: &Ctx) -> ReportLine {
+/// Writes the skill `s` in `dir`. In a `checkout`, it is taken out of a
+/// directory where it may not be ([`barred`]), unless the user made that one.
+fn apply_one_skill(dir: &Path, checkout: Option<&Checkout>, s: &Skill, ctx: &Ctx) -> ReportLine {
     let target = display_path(dir, ctx);
-    let committed = at == Some(At::Committed);
+    let at = checkout.map(|checkout| checkout.at(dir));
     match skills_fs::dir_state(dir) {
         DirState::Unmanaged => return line(Mark::Clash, target, "skipped: unmanaged skill with same name"),
         DirState::Managed(marker) => {
             if let Some(kept) = kept(dir, at, &marker, ctx) {
                 return kept;
             }
-            if committed && !marker.by_hand {
-                return remove_skill(dir, TAKEN_OUT, ctx);
+            if let (Some(why), false) = (barred(at), marker.by_hand) {
+                return remove_skill(dir, format!("taken out: {why}"), ctx);
             }
             if marker.holds(s) {
                 return line(Mark::Applied, target, format!("v{} (unchanged)", s.version));
@@ -595,10 +613,14 @@ fn apply_one_skill(dir: &Path, at: Option<At>, s: &Skill, ctx: &Ctx) -> ReportLi
             }
         }
     }
-    if committed {
-        return line(Mark::Skipped, target, COMMITTED);
+    if let Some(why) = barred(at) {
+        return line(Mark::Skipped, target, format!("skipped: {why}"));
     }
-    if let Err(e) = skills_fs::write_skill_dir(dir, s) {
+    let written = match checkout {
+        Some(checkout) => skills_fs::write_skill_dir(dir, &skills_fs::in_checkout(s), checkout.aside.as_deref()),
+        None => skills_fs::write_skill_dir(dir, s, None),
+    };
+    if let Err(e) = written {
         return line(Mark::Failed, target, format!("skipped: {}", e));
     }
     line(Mark::Applied, target, format!("v{}", s.version))
@@ -893,14 +915,36 @@ mod tests {
             std::fs::create_dir_all(at.parent().unwrap()).unwrap();
             std::os::unix::fs::symlink(to, at).unwrap();
         }
-        let cases: [Case; 11] = [
+        /// A repo of its own.
+        fn repo(root: &Path, at: &str) {
+            let at = root.join(at);
+            let _ = std::fs::remove_dir_all(&at);
+            std::fs::create_dir_all(&at).unwrap();
+            run_git(&at, &["init", "-q"]);
+            run_git(&at, &["-c", "user.name=x", "-c", "user.email=x@x", "commit", "-q", "--allow-empty", "-m", "x"]);
+        }
+        /// Other text in Codex's file, which `rule` in the exclude file hides.
+        fn hidden(root: &Path, rule: &str) {
+            let text = read(root.join("AGENTS.md"));
+            put(root, "AGENTS.md", &format!("{text}team file\n"));
+            put(root, ".git/info/exclude", rule);
+        }
+        let cases: [Case; 18] = [
             ("nothing", |_, _| {}, &[], &[0, 1, 2, 3]),
             ("a team file", |root, _| put(root, "AGENTS.md", "team file\n"), &["AGENTS.md"], &[0, 2, 3]),
             ("Claude's skills are Codex's", |root, _| link(root, ".claude/skills", "../.agents/skills"), &[".claude/skills"], &[0, 1, 2, 3]),
+            ("Codex's folder is Claude's", |root, _| link(root, ".agents", ".claude"), &[".agents"], &[0, 1, 2, 3]),
+            ("Claude's skills are a repo", |root, _| repo(root, ".claude/skills"), &[".claude/skills"], &[0, 1, 3]),
+            ("Claude's folder is a repo", |root, _| repo(root, ".claude"), &[".claude"], &[0, 1, 3]),
+            ("Codex's folder is a repo", |root, _| repo(root, ".agents"), &[".agents"], &[0, 1, 2]),
+            ("a team's text in Atem's file", |root, _| hidden(root, "/AGENTS.md\n"), &[], &[0, 2, 3]),
+            ("a user's text in a file the user excludes", |root, _| hidden(root, "AGENTS.md\n"), &[], &[0, 1, 2, 3]),
             ("a rule for Claude's skills", |root, _| put(root, ".gitignore", "!.claude/skills/**\n"), &[".gitignore"], &[0, 1, 3]),
             ("a rule for Codex's skills", |root, _| put(root, ".gitignore", "!.agents/skills/*\n"), &[".gitignore"], &[0, 1, 2]),
             ("a rule for folders", |root, _| put(root, ".gitignore", "!.claude/skills/*/\n"), &[".gitignore"], &[0, 1, 3]),
             ("a rule for a file", |root, _| put(root, ".gitignore", "!AGENTS.md\n"), &[".gitignore"], &[0, 2, 3]),
+            // The skill has a `.gitignore` that says otherwise.
+            ("rules for a skill's files", |root, _| put(root, ".gitignore", "!.claude/skills/pager/\n.claude/skills/pager/*\n"), &[".gitignore"], &[0, 1, 2, 3]),
             ("all but some names", |root, _| put(root, ".gitignore", "*\n!*/\n!*.md\n"), &[], &[]),
             ("a link to a tracked file", |root, _| {
                 put(root, "CLAUDE.md", "team file\n");
@@ -912,7 +956,9 @@ mod tests {
             ("a link to the user's own", |root, home| link(root, "AGENTS.md", home.join(".codex/AGENTS.md")), &["AGENTS.md"], &[0, 2, 3]),
         ];
         let mems = [m(dialf(), "DialF uses TCP 8765", "cli", "x"), m(Scope::Global, "Prefers ripgrep", "cli", "x")];
-        let skills = [sk(dialf(), "pager", 1, "Page the ops channel: TCP 8765")];
+        let mut pager = sk(dialf(), "pager", 1, "Page the ops channel: TCP 8765");
+        pager.files.insert(".gitignore".into(), b"!*\n".to_vec());
+        let skills = [pager];
         for (name, setup_repo, staged, written) in cases {
             for before in [false, true] {
                 let (_td, ctx) = setup();
@@ -933,15 +979,21 @@ mod tests {
                 let holds = |file: &str| read(root.join(file)).contains("TCP 8765");
                 let there: Vec<usize> = (0..4).filter(|n| holds(FILES[*n])).collect();
                 assert_eq!(there, written, "{name}, before: {before}");
-                run_git(&root, &["add", "-A"]);
-                let git = |args: &[&str]| {
-                    let out = Command::new("git").arg("-C").arg(&root).args(args).output().unwrap();
-                    String::from_utf8(out.stdout).unwrap()
-                };
-                let names = git(&["diff", "--cached", "--name-only"]);
-                assert_eq!(names.lines().collect::<Vec<_>>(), staged, "{name}, before: {before}");
-                let content = git(&["diff", "--cached"]);
-                assert!(!content.contains("TCP 8765") && !content.contains("atem"), "{name}, before: {before}: {content}");
+                for (at, staged) in [("", staged), (".claude/skills", &[]), (".claude", &[]), (".agents", &[])] {
+                    let at = root.join(at);
+                    if !at.join(".git").exists() || at.is_symlink() {
+                        continue;
+                    }
+                    run_git(&at, &["add", "-A"]);
+                    let git = |args: &[&str]| {
+                        let out = Command::new("git").arg("-C").arg(&at).args(args).output().unwrap();
+                        String::from_utf8(out.stdout).unwrap()
+                    };
+                    let names = git(&["diff", "--cached", "--name-only"]);
+                    assert_eq!(names.lines().collect::<Vec<_>>(), staged, "{name}, before: {before}");
+                    let content = git(&["diff", "--cached"]);
+                    assert!(!content.contains("TCP 8765") && !content.contains(block::RESERVED), "{name}, before: {before}: {content}");
+                }
                 for agent in Agent::all() {
                     assert!(read(agent.global_memory_file(&ctx)).contains("ripgrep"), "{name}, before: {before}");
                 }
@@ -980,7 +1032,9 @@ mod tests {
         let dir = root.join(".claude/skills/pager");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("SKILL.md"), "mine").unwrap();
-        let mine = sk(dialf(), "pager", 1, "mine");
+        std::fs::write(dir.join(".gitignore"), "*.log\n").unwrap();
+        let mut mine = sk(dialf(), "pager", 1, "mine");
+        mine.files = skills_fs::read_skill_dir(&dir).unwrap();
         skills_fs::adopt(&dir, &mine).unwrap();
         let ignore = root.join(".gitignore");
         let exclude = || read(root.join(".git/info/exclude")).contains("/.claude/skills/pager");
@@ -989,11 +1043,35 @@ mod tests {
         assert!(!exclude());
         let next = sk(dialf(), "pager", 2, "theirs");
         std::fs::write(&ignore, "!.claude/skills/*\n").unwrap();
-        assert_eq!(writes(&next), COMMITTED);
+        assert_eq!(writes(&next), format!("skipped: {COMMITTED}"));
         assert_eq!(read(dir.join("SKILL.md")), "mine");
         std::fs::remove_file(&ignore).unwrap();
         assert_eq!(writes(&next), "v2");
         assert!(exclude());
+    }
+
+    /// Where nothing can be moved from the Git folder, nothing is written, and
+    /// what is there is taken out.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_checkout_on_another_disk_than_its_git_folder_gets_nothing() {
+        use std::os::unix::fs::MetadataExt;
+        let (_td, ctx) = setup();
+        let root = ctx.repo.as_ref().unwrap().root.clone();
+        let (mems, skills) = ([m(dialf(), "TCP 8765", "cli", "x")], [sk(dialf(), "pager", 1, "x")]);
+        let apply = || [apply_memory(Agent::Codex, &ctx, &mems).remove(1), apply_skills(Agent::Codex, &ctx, &skills, false).remove(0)];
+        let there = || ["AGENTS.md", ".agents/skills/pager"].map(|at| root.join(at).exists());
+        assert!(apply().iter().all(|line| line.mark == Mark::Applied) && there() == [true, true]);
+
+        let disk = |at: &Path| at.metadata().unwrap().dev();
+        let other = ["/dev/shm", "/tmp"].into_iter().find(|at| disk(at.as_ref()) != disk(&root)).unwrap();
+        let other = tempfile::tempdir_in(other).unwrap();
+        std::fs::remove_dir_all(root.join(".git")).unwrap();
+        run_git(&root, &["init", "-q", "--separate-git-dir", other.path().join("git").to_str().unwrap()]);
+        for said in ["taken out", "skipped"] {
+            assert_eq!(apply().map(|line| line.detail), [format!("{said}: {APART}"), format!("{said}: {APART}")]);
+            assert_eq!(there(), [false, false]);
+        }
     }
 
     #[test]

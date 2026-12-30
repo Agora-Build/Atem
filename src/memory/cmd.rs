@@ -1200,7 +1200,7 @@ mod tests {
         let (_td, ctx) = skill_ctx();
         // Installed under another name (`adapters::installs`).
         let dir = ctx.repo.as_ref().unwrap().root.join(".claude/skills/dialf-run-repo");
-        skills_fs::write_skill_dir(&dir, &repo_skill("dialf-run")).unwrap();
+        skills_fs::write_skill_dir(&dir, &repo_skill("dialf-run"), None).unwrap();
         std::fs::write(dir.join("SKILL.md"), "# edited").unwrap();
         assert_eq!(marked_scope(&dir), Some(dialf()));
         let t = resolve_skill_add_target(&dir, dialf(), None, &ctx).unwrap();
