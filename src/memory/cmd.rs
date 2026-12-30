@@ -303,6 +303,17 @@ fn full_record(m: &Memory, ctx: &Ctx) -> Vec<String> {
     out
 }
 
+/// What `memory list` shows first: the rules agents on this host read, which
+/// the owner sets in Astation.
+fn rule_lines(ctx: &Ctx) -> Vec<String> {
+    let rules = ctx.rules();
+    if rules.is_empty() {
+        return Vec::new();
+    }
+    let rules = rules.into_iter().map(|rule| format!("- {rule}"));
+    ["Rules from Astation (set there, in Agent Tools):".into()].into_iter().chain(rules).chain([String::new()]).collect()
+}
+
 fn print_memories(ms: &[Memory], ctx: &Ctx, full: bool) {
     if ms.is_empty() {
         println!("(no memories)");
@@ -611,6 +622,9 @@ pub async fn handle_memory(command: MemoryCommands) -> Result<()> {
             let store = Store::open(&store_path())?;
             match history {
                 None => {
+                    for line in rule_lines(ctx) {
+                        println!("{line}");
+                    }
                     let shown: Vec<Memory> = store.live_memories()?.into_iter().filter(&in_view).collect();
                     print_memories(&shown, ctx, full);
                 }
@@ -1181,6 +1195,7 @@ mod tests {
             groups: Default::default(),
             applied: vec![dialf(), Scope::Host("nixps-0001".into()), Scope::Global],
             unread: Vec::new(),
+            tools: Vec::new(),
         };
         (td, ctx)
     }
@@ -1421,7 +1436,7 @@ mod tests {
         let td = tempfile::tempdir().unwrap();
         let ctx = Ctx {
             home: td.path().to_path_buf(), repo: None, labels: Default::default(), atem_id: "m1".into(), allow_tracked: false,
-            groups: Default::default(), applied: vec![Scope::Host("m1".into()), Scope::Global], unread: Vec::new(),
+            groups: Default::default(), applied: vec![Scope::Host("m1".into()), Scope::Global], unread: Vec::new(), tools: Vec::new(),
         };
         let l = |target: &str, detail: &str| ReportLine { mark: Mark::Clash, target: target.into(), detail: detail.into() };
         let report = vec![

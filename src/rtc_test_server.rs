@@ -558,7 +558,7 @@ pub async fn run_server(mut config: RtcTestConfig) -> Result<()> {
             });
         }
     };
-    let result = crate::web_server::tunnels::serve(port, serve, |report| {
+    let result = crate::web_server::tunnels::serve(port, None, serve, |report| {
         report.print_urls(&access, "/", &local_url, &network_url, &custom_urls);
         println!();
         field("App ID", &app_id);

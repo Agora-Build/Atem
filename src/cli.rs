@@ -1357,7 +1357,7 @@ fn revocation_recorded(src: &crate::profile::Sources) -> bool {
 /// `atem pair` verifies with new ones. Returns the notices to print: keys set
 /// aside, a revocation left recorded, or a failure to set them aside (the
 /// pairing is removed regardless). What this host kept of credentials'
-/// names goes too. Blocking.
+/// names goes too, and the agent tools in the agents' files. Blocking.
 fn unpair_profile(
     src: &crate::profile::Sources,
     agent: Option<&dyn crate::memory::cred_agent::CredAgentApi>,
@@ -1373,6 +1373,9 @@ fn unpair_profile(
     }
     if let Err(error) = crate::creds::names::forget(&src.paths.cred) {
         notices.push(format!("Couldn't remove what this host kept of credentials' names: {error:#}"));
+    }
+    if let Err(error) = crate::memory::sync::apply_unpaired(&src.paths) {
+        notices.push(format!("Couldn't take the agent tools out of the agents' files: {error:#}"));
     }
     if let Err(error) = crate::memory::host_lock::forget(&src.paths.cred) {
         notices.push(format!("Couldn't remove this host's lock: {error:#}"));
@@ -2746,15 +2749,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         paired_profile(dir.path());
         trust_file(dir.path(), false);
-        std::fs::write(dir.path().join("knowledge.db"), b"memories").unwrap();
+        let _agent_files = crate::test_profile::use_dir(dir.path());
+        let store = crate::memory::store::Store::open(&dir.path().join("knowledge.db")).unwrap();
+        crate::memory::may_hold::test_store::put(&store, &crate::memory::model::Scope::Global, "a");
         crate::paths::write_test_file(&crate::paths::CredPaths::in_dir(dir.path()).repo_names, b"{}");
         let src = crate::profile::Sources::in_dir(dir.path());
         let cred = crate::paths::CredPaths::in_dir(dir.path());
-        let kept = [cred.trust, cred.device_keys_sealed, dir.path().join("knowledge.db"), cred.repo_names]
+        let kept = [cred.trust, cred.device_keys_sealed, cred.repo_names]
             .map(|path| { let contents = std::fs::read(&path).unwrap(); (path, contents) });
         // What this host kept of credentials' names goes.
         let cred = crate::paths::CredPaths::in_dir(dir.path());
-        let names = [cred.cred_names, cred.cred_defaults];
+        let names = [cred.cred_names, cred.cred_defaults, cred.cred_tools];
         for path in &names {
             crate::paths::write_test_file(path, b"{}");
         }
@@ -2763,6 +2768,7 @@ mod tests {
         for (path, contents) in kept {
             assert_eq!(std::fs::read(&path).unwrap(), contents, "{}", path.display());
         }
+        assert_eq!(store.live_memories().unwrap().len(), 1);
         // The pairing was generation 1.
         assert_eq!(crate::pairing::load(&src).unwrap().host_trust_gen, 2);
     }

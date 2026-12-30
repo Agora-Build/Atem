@@ -566,7 +566,7 @@ pub async fn run_server(cfg: ServeConvoConfig) -> Result<()> {
             });
         }
     };
-    crate::web_server::tunnels::serve(bound_port, serve, |report| {
+    crate::web_server::tunnels::serve(bound_port, None, serve, |report| {
         report.print_urls(&access, "/", &local_url, &network_url, &custom_urls);
         println!();
         field("App ID", &app_id);

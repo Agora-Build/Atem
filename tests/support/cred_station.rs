@@ -360,7 +360,9 @@ fn refusal(status: u16, code: &str, detail: Option<&str>) -> fake_http::Answer {
     fake_http::Answer::json(status, body.to_string())
 }
 
-fn serve_doc(
+/// What [`station_over_http`] answers to `asked`, the `devices`-th `GET
+/// device` among them.
+pub fn serve_doc(
     doc: &Value,
     devices: &std::sync::atomic::AtomicUsize,
     asked: &fake_http::Asked,

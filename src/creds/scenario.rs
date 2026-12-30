@@ -14,7 +14,7 @@
 
 use atem_client::credentials::grant::{GrantFor, seal_grant};
 use atem_client::credentials::list::{self, DefaultFor, NamesList};
-use atem_client::credentials::names::{NAMES_LIST, Reference};
+use atem_client::credentials::names::{NAMES_LIST, Reference, TOOLS_LIST};
 use atem_client::credentials::read::{ManifestPin, Signed, VerifiedDirectory};
 use atem_client::credentials::sealed::{Content, Secret, seal_value};
 use atem_client::credentials::statements::{
@@ -163,8 +163,8 @@ pub fn read_case_doc(v: &Value, case: &Value) -> Value {
 }
 
 /// A named value's row texts under `binding`: its sealed JSON (`kind:
-/// value`) and its display name, each a `c1.` text. Under the list's own
-/// name it is what no list is: the value of `X`.
+/// value`) and its display name, each a `c1.` text. Under a list's own name
+/// it is what no list is: the value of `X`.
 fn seal_row(
     key: &[u8; 32],
     binding: &TextBinding,
@@ -172,7 +172,8 @@ fn seal_row(
     name: &str,
     value: &str,
 ) -> (String, String) {
-    let name = if name == NAMES_LIST { "X" } else { name };
+    let list = [NAMES_LIST, TOOLS_LIST].contains(&name);
+    let name = if list { "X" } else { name };
     let reference = Reference::parse(name).unwrap();
     let content = Content::value(Secret::copy_of(value)).unwrap();
     (

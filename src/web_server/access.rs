@@ -19,7 +19,8 @@
 //! The pages of `serv files` also have a **Copy for agent** button
 //! ([`copy_for_agent_button`]): it copies a `curl` command that reads the
 //! page's file as it is, with the pin of the server's own key
-//! ([`AccessCode::with_pin`]) in place of a certificate someone accepts.
+//! ([`AccessCode::with_pin`]) in place of a certificate someone accepts. The
+//! server prints the same command beside each of its links ([`agent_command`]).
 
 use base64::Engine;
 use rand::RngCore;
@@ -205,10 +206,21 @@ pub fn copy_for_agent_button(class: &str) -> String {
     format!(r#"<button type="button" class="{class}" data-atem-copy-agent>Copy for agent</button>"#)
 }
 
+/// The command an agent reads the page at `url` with, a link that carries the
+/// code: what [`COPY_LINK`] copies for one. `pin`: that of the server's own
+/// key, where the link leads to the server itself and not to a tunnel.
+pub fn agent_command(url: &str, pin: Option<&str>) -> String {
+    let key = pin.map_or(String::new(), |pin| {
+        format!(" -k --pinnedpubkey 'sha256//{pin}'")
+    });
+    format!("curl -gsSL -b ''{key} '{}&raw=1'", url.replace('\'', "%27"))
+}
+
 /// The script behind every Copy link and Copy for agent button: it asks
 /// [`LINK_PATH`] for the code, adds it to this page's URL (its host, path,
 /// other parameters and fragment kept) and copies the link; for an agent, a
-/// sentence and the `curl` command that reads this page's file raw (`-b ''`
+/// sentence and the `curl` command ([`agent_command`]'s words) that reads this
+/// page's file raw (`-b ''`
 /// carries the cookie over the redirect, `-g` takes `[` and `]` as they are).
 /// A URL without a port is taken for a tunnel's: its certificate is a trusted
 /// one, so the command has no pin. (On `--port 443`, and behind a proxy with a

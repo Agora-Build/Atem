@@ -91,7 +91,7 @@ when `AGORA_APP_ID` and `AGORA_APP_CERTIFICATE` are set. See
 | `atem repl` | A prompt that turns plain words into Atem commands (needs `ANTHROPIC_API_KEY`) |
 | `atem agent` | Start, open, list and stop agent sessions |
 | `atem message` | Send messages and tasks to agents |
-| `atem memory`, `atem skill`, `atem vault` | Facts, skills and notes that agents share |
+| `atem memory`, `atem skill`, `atem vault` | Facts, skills and notes that agents share. `atem memory list` also shows the rules from Astation |
 | `atem sync` | Sync memory and skills now |
 | `atem token` | Create and decode Agora RTC and RTM tokens |
 | `atem serv` | Run Agora test pages, a file server or a webhook receiver |
@@ -232,6 +232,8 @@ These need pairing.
 - **Skills** are folders with a `SKILL.md`. Atem installs the ones that apply
   for both agents.
 - **Vaults** hold longer notes, with every version kept.
+- **Agent Tools**, which you set in Astation, tell agents which commands to use
+  here and which rules to follow. They reach the same files.
 
 Memory and skills sync by themselves: when an agent starts, and every few
 minutes while Atem's runtime runs. What Claude Code saves in its own memory is
@@ -312,7 +314,8 @@ opens one through ngrok, unless you add `--no-tunnel`.
 
 **`serv files`.** **Copy link** copies a page's address with its access code.
 **Copy for agent** copies a `curl` command that gives a coding agent the original
-file. `?raw=1` after an address shows the file as it is.
+file; the server prints the same command beside each of its links. `?raw=1`
+after an address shows the file as it is.
 
 **`serv convo`.** Presets, vendors, avatars, encryption and background agents are
 in [ConvoAI](designs/convo.md).

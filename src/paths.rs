@@ -149,6 +149,9 @@ pub struct CredPaths {
     /// `cred_defaults.json`: the defaults set with `atem cred default`
     /// (`creds::names`), under `state.lock`; removed by `atem unpair`.
     pub cred_defaults: PathBuf,
+    /// `cred_tools.json`: the last verified agent tools (`creds::tools`),
+    /// under `state.lock`; removed by `atem unpair`.
+    pub cred_tools: PathBuf,
     /// `host_lock.json`: the newest lock statement this host applied and a
     /// lock by command (`memory::host_lock`), under `state.lock`; removed by
     /// `atem unpair` and by a new pairing.
@@ -205,6 +208,7 @@ impl CredPaths {
             cred_floors: dir.join("cred_floors.json"),
             cred_names: dir.join("cred_names.json"),
             cred_defaults: dir.join("cred_defaults.json"),
+            cred_tools: dir.join("cred_tools.json"),
             host_lock: dir.join("host_lock.json"),
             device_keys: dir.join("device_keys"),
             device_keys_sealed: dir.join("device_keys.sealed"),
@@ -290,6 +294,7 @@ mod tests {
             (&paths.cred_floors, "cred_floors.json"),
             (&paths.cred_names, "cred_names.json"),
             (&paths.cred_defaults, "cred_defaults.json"),
+            (&paths.cred_tools, "cred_tools.json"),
             (&paths.repo_names, "repo_names.json"),
             (&paths.device_keys, "device_keys"),
             (&paths.device_keys_sealed, "device_keys.sealed"),

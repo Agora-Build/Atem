@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::Arc;
 use crate::memory::adapters::{apply_memory, apply_skills, as_written, checkout, unreadable, unwritten, Agent, Ctx, Mark, ReportLine};
 use crate::memory::api::{seal_cost, ApiError, ConflictCheck, KnowledgeClient, ModeRefusal, OpResult, SealState, MAX_SKILL_VERSION, PULL_LIMIT, TEMPORARY_REFUSALS};
-use crate::memory::crypto::{require_verified, total, Planner, WireRow};
+use crate::memory::crypto::{is_verified, total, Planner, WireRow};
 use crate::memory::block::contains_reserved;
 use crate::memory::may_hold;
 use crate::memory::harvest::{claude_memory_dir, harvest_dir, origin_prefix, Notes, NoteScopes};
@@ -18,7 +18,6 @@ use crate::memory::repo::detect_repo;
 use crate::memory::secrets::{find_secrets, skill_file_problems};
 use crate::memory::skill_wire::WireSkill;
 use crate::paths::ProfilePaths;
-use crate::records::PairingRecord;
 use crate::session_protocol::membership::CommittedHost;
 use crate::memory::store::{memory_cursor_key, skill_cursor_key, HarvestEntry, HarvestStatus, PendingOp, RefusedRun, Store, LAST_SYNC_AT, SYNC_RUNS};
 
@@ -969,18 +968,29 @@ pub fn apply_all(store: &Store, ctx: &Ctx) -> Result<Vec<ReportLine>> {
 }
 
 /// Writes the agents' files where an agent is about to start (`folder`; none:
-/// only the user's own) from what the host with profile `profile` holds.
-/// Nothing on a host that isn't paired and verified, or has no store.
-/// Blocking, without the network.
-pub fn apply_for_start(profile: &Path, folder: Option<&Path>) -> Result<()> {
+/// only the user's own) from what the host with profile `profile` holds, once
+/// `read` took in the agent tools. Nothing on a host that isn't paired and
+/// verified. Blocking; only `read` uses the network.
+pub fn apply_for_start(profile: &Path, folder: Option<&Path>, read: impl FnOnce()) -> Result<()> {
     let paths = ProfilePaths::in_dir(profile);
-    let verified = PairingRecord::load(&paths.pairing)?
-        .is_some_and(|paired| require_verified(&paths.cred, &paired.astation_id).is_ok());
-    if !verified || !paths.knowledge.exists() {
+    if !is_verified(&paths)? {
         return Ok(());
     }
+    read();
     let repo = folder.map(detect_repo).transpose()?.flatten();
     let ctx = Here::of(&paths, repo, false)?.ctx;
+    let report = apply_all(&Store::open(&paths.knowledge)?, &ctx)?;
+    unwritten(&report).map_or(Ok(()), |why| Err(anyhow!(why)))
+}
+
+/// Writes the user's own files of the agents once the host with the profile
+/// `paths` is unpaired: they lose the agent tools and keep the facts.
+/// Blocking, without the network.
+pub fn apply_unpaired(paths: &ProfilePaths) -> Result<()> {
+    if !paths.knowledge.exists() {
+        return Ok(());
+    }
+    let ctx = Here::of(paths, None, false)?.ctx;
     let report = apply_all(&Store::open(&paths.knowledge)?, &ctx)?;
     unwritten(&report).map_or(Ok(()), |why| Err(anyhow!(why)))
 }
@@ -2903,7 +2913,7 @@ mod tests {
 
     pub(super) fn test_ctx() -> (tempfile::TempDir, Ctx) {
         let td = tempfile::tempdir().unwrap();
-        let ctx = Ctx { home: td.path().to_path_buf(), repo: None, labels: Default::default(), atem_id: "m1".into(), allow_tracked: false, groups: BTreeMap::new(), applied: vec![Scope::Host("m1".into()), Scope::Global], unread: Vec::new() };
+        let ctx = Ctx { home: td.path().to_path_buf(), repo: None, labels: Default::default(), atem_id: "m1".into(), allow_tracked: false, groups: BTreeMap::new(), applied: vec![Scope::Host("m1".into()), Scope::Global], unread: Vec::new(), tools: Vec::new() };
         (td, ctx)
     }
 
@@ -2960,8 +2970,10 @@ mod tests {
     }
 
     /// The files an agent starts with come from the store of a paired and
-    /// verified host; any other gets none, and no store. Where Git didn't say
-    /// what the folder is, only the user's own are written.
+    /// verified host, and from the agent tools once they were read; any other
+    /// gets none, reads none and makes no store. Where Git didn't say what the
+    /// folder is, only the user's own are written. An unpaired host loses the
+    /// agent tools and keeps the facts.
     #[test]
     fn an_agent_starts_with_what_its_host_holds() {
         use crate::memory::device_keys::DeviceKeys;
@@ -2972,8 +2984,9 @@ mod tests {
         let root = host.checkout("work/atem", crate::memory::place::tests::ATEM);
         let claude = profile.join("home/.claude");
         std::fs::create_dir_all(&claude).unwrap();
+        let read = std::cell::Cell::new(0);
         let start = || {
-            apply_for_start(profile, Some(&root)).unwrap();
+            apply_for_start(profile, Some(&root), || read.set(read.get() + 1)).unwrap();
             [claude.join("CLAUDE.md"), root.join("CLAUDE.local.md")].map(|file| std::fs::read_to_string(file).ok())
         };
         let nothing = [None, None];
@@ -2987,19 +3000,35 @@ mod tests {
         assert_eq!(start(), nothing, "not paired");
         crate::pairing::tests::paired_record(ASTATION_ID).save(&paths.pairing).unwrap();
         assert_eq!(start(), nothing, "not verified");
+        assert_eq!(read.get(), 0);
 
         pin(&paths.cred, &FakeAstation::new(), &DeviceKeys::generate(), true);
         let [user, checkout] = start().map(Option::unwrap);
+        assert_eq!(read.get(), 1);
         assert!(user.contains("Prefers ripgrep") && !user.contains("Release with"), "{user}");
-        assert!(checkout.contains("Release with a script"), "{checkout}");
+        assert!(user.contains("make an HTML page"), "the built-in ones: {user}");
+        assert!(checkout.contains("Release with a script") && !checkout.contains("HTML page"), "{checkout}");
         for file in [claude.join("CLAUDE.md"), root.join("CLAUDE.local.md")] {
             std::fs::remove_file(file).unwrap();
         }
-        apply_for_start(profile, None).unwrap();
+        apply_for_start(profile, None, || {
+            let row = r#"{"v":1,"kind":"tools","tools":[],"rules":[{"id":"my-merges","name":"Merges","on":true,"scopes":[{"scope":"global"}],"text":"One agent merges."}]}"#;
+            let row = crate::creds::tools::row_of(row).unwrap();
+            crate::creds::tools::keep(&paths.cred, crate::memory::fake_astation::ACCOUNT, 1, Some((1, row))).unwrap();
+        }).unwrap();
         assert!(claude.join("CLAUDE.md").exists() && !root.join("CLAUDE.local.md").exists());
+        let user = || std::fs::read_to_string(claude.join("CLAUDE.md")).unwrap();
+        assert!(user().contains("- One agent merges."), "{}", user());
+
+        crate::pairing::unpair(&host.sources()).unwrap();
+        crate::creds::names::forget(&paths.cred).unwrap();
+        apply_unpaired(&paths).unwrap();
+        assert!(user().contains("Prefers ripgrep"), "{}", user());
+        assert!(!user().contains("One agent merges") && !user().contains("HTML page"), "{}", user());
+        crate::pairing::tests::paired_record(ASTATION_ID).save(&paths.pairing).unwrap();
 
         std::fs::write(claude.join("CLAUDE.md"), crate::memory::block::BEGIN).unwrap();
-        let why = apply_for_start(profile, Some(&root)).unwrap_err().to_string();
+        let why = apply_for_start(profile, Some(&root), || ()).unwrap_err().to_string();
         assert!(why.contains("CLAUDE.md") && !why.contains("ripgrep"), "{why}");
     }
 

@@ -1327,6 +1327,7 @@ async fn sync_run(
         groups: BTreeMap::new(),
         applied: vec![Scope::Global],
         unread: Vec::new(),
+        tools: Vec::new(),
     };
     match scenario {
         Scenario::PushPull => {

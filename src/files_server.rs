@@ -201,7 +201,7 @@ pub async fn run_server(cfg: ServeFilesConfig) -> Result<()> {
 
     // Every page needs this server's access code (in its URLs).
     let access = Arc::new(
-        crate::web_server::access::AccessCode::for_server(bound_port, true).with_pin(pin),
+        crate::web_server::access::AccessCode::for_server(bound_port, true).with_pin(pin.clone()),
     );
     let local_url   = access.url(&format!("https://localhost:{}{}", bound_port, target_path));
     let network_url = access.url(&format!("https://{}:{}{}", sslip, bound_port, target_path));
@@ -227,7 +227,7 @@ pub async fn run_server(cfg: ServeFilesConfig) -> Result<()> {
             });
         }
     };
-    let result = crate::web_server::tunnels::serve(bound_port, serve, |report| {
+    let result = crate::web_server::tunnels::serve(bound_port, Some(pin), serve, |report| {
         field("DIR", root.display());
         report.print_urls(&access, &target_path, &local_url, &network_url, &custom_urls);
         println!();

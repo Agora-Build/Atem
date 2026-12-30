@@ -4,7 +4,8 @@
 //! the checkouts of the open sessions, and of those that ended since the last
 //! one began, when that link came up, when a session began or ended, and
 //! [`EVERY`] after the last one. One at a time, on a thread of its own: the
-//! runtime never waits for it.
+//! runtime never waits for it. A pass begins with the agent tools, which
+//! stand in the files it writes (designs/credentials.md "Agent tools").
 use super::*;
 use crate::memory::unlock::shown;
 use std::sync::mpsc;
@@ -24,12 +25,15 @@ pub struct StationSync;
 
 impl Syncer for StationSync {
     fn sync(&self, folders: &[PathBuf]) -> Result<(), String> {
-        tokio::runtime::Builder::new_current_thread()
+        let tools = crate::creds::cmd::read_tools()
+            .map_err(|failure| format!("agent tools: {}", crate::creds::cmd::message(&failure)));
+        let synced = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(anyhow::Error::from)
             .and_then(|runtime| runtime.block_on(crate::memory::cmd::sync_folders(folders)))
-            .map_err(|error| format!("{error:#}"))
+            .map_err(|error| format!("{error:#}"));
+        synced.and(tools)
     }
 }
 

@@ -266,6 +266,32 @@ pub fn newest_lock() -> Result<Option<SignedStatement>, Failure> {
         .transpose()
 }
 
+/// The agent tools, which this host keeps ([`Reader::tools`]), read with the
+/// keys as they are now. Blocking.
+#[cfg_attr(test, allow(dead_code))]
+pub fn read_tools() -> Result<(), Failure> {
+    let src = crate::profile::Sources::current()
+        .map_err(|e| not_ready(format!("the atem config can't be read: {e:#}")))?;
+    let local = local(&src)?;
+    read_now(&src, &local, &Place::default(), |reader| reader.tools())
+}
+
+/// How long an agent's start waits for the agent tools.
+const TOOLS_WAIT: Duration = Duration::from_secs(2);
+
+/// [`read_tools`] before an agent starts, [`TOOLS_WAIT`] at most: whatever
+/// comes of it, the agent has the copy this host keeps, and the runtime's own
+/// read says why there is no newer one.
+#[cfg_attr(test, allow(dead_code))]
+pub fn read_tools_for_start() {
+    let (tx, read) = std::sync::mpsc::channel();
+    // Left to end by itself when it takes longer.
+    std::thread::spawn(move || {
+        let _ = tx.send(read_tools());
+    });
+    let _ = read.recv_timeout(TOOLS_WAIT);
+}
+
 /// The list of names, which this host keeps, and the credential of
 /// `request`, which was just approved, read again: what the runtime does then.
 /// Nothing comes of the value. Blocking.

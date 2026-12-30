@@ -349,9 +349,9 @@ pub enum Reply {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         sessions: Vec<String>,
     },
-    /// The list of names, as its sealed JSON.
-    CredNames {
-        list: String,
+    /// The list of names or the agent tools, as its sealed JSON.
+    CredListed {
+        json: String,
     },
     /// A token an Agora connection signed, and its App ID.
     CredToken {
@@ -862,6 +862,7 @@ impl CredAgent {
             &paths.cred_floors,
             &paths.cred_names,
             &paths.cred_defaults,
+            &paths.cred_tools,
             &paths.host_lock,
             &paths.device_keys,
             &paths.device_keys_sealed,
@@ -2218,7 +2219,7 @@ impl From<Opened> for Reply {
                 sessions,
             },
             OpenedContent::Connection(public) => Reply::CredConnection { public, sessions },
-            OpenedContent::Names(list) => Reply::CredNames { list },
+            OpenedContent::Listed(json) => Reply::CredListed { json },
             OpenedContent::Token { token, app_id } => Reply::CredToken {
                 token,
                 app_id,
@@ -2378,7 +2379,7 @@ pub trait CredAgentApi: Send + Sync {
             Reply::CredConnection { public, sessions } => {
                 (OpenedContent::Connection(public), sessions)
             }
-            Reply::CredNames { list } => (OpenedContent::Names(list), Vec::new()),
+            Reply::CredListed { json } => (OpenedContent::Listed(json), Vec::new()),
             Reply::CredToken {
                 token,
                 app_id,

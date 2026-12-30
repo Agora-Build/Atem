@@ -15,13 +15,22 @@ pub const MAX_BYTES: usize = 4096;
 pub const CREDENTIAL_INSTRUCTION: &str = "Credentials are never stored in memory. Save a credential's name, never its value, and never paste a credential value into memory, skills, or instruction files.";
 pub const CRED_RUN_INSTRUCTION: &str = "To use a credential, run the command with it: `atem cred run NAME -- COMMAND` sets it for that command only (`--env-file FILE` fills in the file's `VAR=credential:NAME` lines). `atem cred list` shows the names.";
 pub const CRED_REQUEST_INSTRUCTION: &str = "To ask the owner for access to a listed credential, run `atem cred request NAME --why \"<reason>\"`.\nThe answer comes into this session by itself; don't wait or ask again.";
+/// What every block says, in this order.
+pub const INSTRUCTIONS: [&str; 3] = [CREDENTIAL_INSTRUCTION, CRED_RUN_INSTRUCTION, CRED_REQUEST_INSTRUCTION];
+
+// The text of the agent tool `memory`, within `tools::MEMORY_BYTES`: the first
+// two for Codex only, since Claude saves its facts by itself.
 pub const CODEX_CAPTURE_INSTRUCTION: &str = "To save a durable fact for future sessions, run `atem memory add --agent codex \"<fact>\"`.";
 pub const CODEX_REPLACE_INSTRUCTION: &str = "If a saved fact is outdated, run `atem memory replace <id> \"<new fact>\"`.";
+pub const VAULT_INSTRUCTION: &str = "For longer notes and decisions that other agents and hosts need, use a vault: `atem vault list`, `atem vault read <id>`, `atem vault write <id> --text \"<text>\"`; `atem vault new --summary \"<what it is about>\"` makes one.";
 
-/// What goes into one block: the entry lines, and how many valid facts
-/// didn't fit (found with `atem memory search`).
+/// What goes into one block: the agent tools' rules and tools, which are
+/// never cut, the lines of the facts, and how many valid facts didn't fit
+/// (found with `atem memory search`).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Selection {
+    pub rules: Vec<String>,
+    pub tools: Vec<String>,
     pub entries: Vec<String>,
     pub omitted: usize,
 }
@@ -103,36 +112,21 @@ pub fn select_entries(mems: &[Memory], label: impl Fn(&Scope) -> String, with_id
         bytes += cost;
         out.push(line);
     }
-    Selection { omitted: eligible - out.len(), entries: out }
+    Selection { omitted: eligible - out.len(), entries: out, ..Selection::default() }
 }
 
+/// The block: the parts that hold something, a blank line between two.
 pub fn render_block(sel: &Selection, instructions: &[&str]) -> String {
-    let mut s = String::new();
-    s.push_str(BEGIN);
-    s.push('\n');
-    for e in &sel.entries {
-        s.push_str("- ");
-        s.push_str(e);
-        s.push('\n');
-    }
-    if !instructions.is_empty() {
-        if !sel.entries.is_empty() {
-            s.push('\n');
-        }
-        for i in instructions {
-            s.push_str(i);
-            s.push('\n');
-        }
-    }
-    if sel.omitted > 0 {
-        if !sel.entries.is_empty() || !instructions.is_empty() {
-            s.push('\n');
-        }
-        s.push_str(&omitted_line(sel.omitted));
-        s.push('\n');
-    }
-    s.push_str(END);
-    s
+    let bullets = |lines: &[String]| lines.iter().map(|line| format!("- {line}\n")).collect();
+    let parts: [String; 5] = [
+        bullets(&sel.rules),
+        bullets(&sel.tools),
+        bullets(&sel.entries),
+        instructions.iter().map(|line| format!("{line}\n")).collect(),
+        if sel.omitted > 0 { omitted_line(sel.omitted) + "\n" } else { String::new() },
+    ];
+    let parts: Vec<&str> = parts.iter().map(String::as_str).filter(|part| !part.is_empty()).collect();
+    format!("{BEGIN}\n{}{END}", parts.join("\n"))
 }
 
 /// `doc` without its managed block; none when it has none.
@@ -199,7 +193,7 @@ mod tests {
     }
 
     fn sel(entries: &[&str]) -> Selection {
-        Selection { entries: entries.iter().map(|s| s.to_string()).collect(), omitted: 0 }
+        Selection { entries: entries.iter().map(|s| s.to_string()).collect(), ..Selection::default() }
     }
 
     #[test]

@@ -299,6 +299,7 @@ async fn a_whole_sync_uses_one_agent_connection() {
         groups: Default::default(),
         applied: Vec::new(),
         unread: Vec::new(),
+        tools: Vec::new(),
     };
     let out = run_sync(
         &store,

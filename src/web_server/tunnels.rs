@@ -1,7 +1,7 @@
 //! Optional public links for the HTTPS dev servers. Only processes started
 //! here are owned and stopped by the server; existing tunnels are untouched.
 
-use super::access::AccessCode;
+use super::access::{AccessCode, agent_command};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::future::Future;
@@ -120,9 +120,14 @@ pub struct StartupReport {
     failures: Vec<Failure>,
     #[serde(default)]
     warnings: Vec<String>,
+    /// The pin of the server's key, where agents read its pages.
+    #[serde(default)]
+    pin: Option<String>,
 }
 
 impl StartupReport {
+    /// Each link and, where agents read the pages, the command that reads
+    /// this one: with the pin, but for a tunnel's own certificate.
     pub fn print_urls(
         &self,
         access: &AccessCode,
@@ -131,14 +136,19 @@ impl StartupReport {
         lan: &str,
         custom: &[String],
     ) {
-        field("Local", local);
-        field("LAN", lan);
+        let pin = self.pin.as_deref();
+        let print = |label: &str, url: &str, key: Option<&str>| {
+            field(label, url);
+            if pin.is_some() {
+                field("For agents", agent_command(url, key));
+            }
+        };
+        print("Local", local, pin);
+        print("LAN", lan, pin);
         for provider in [Provider::Cloudflared, Provider::Ngrok] {
             if let Some(link) = self.links.iter().find(|link| link.provider == provider) {
-                field(
-                    provider.label(),
-                    access.url(&format!("{}{target_path}", link.url)),
-                );
+                let url = access.url(&format!("{}{target_path}", link.url));
+                print(provider.label(), &url, None);
             } else if self
                 .failures
                 .iter()
@@ -148,7 +158,7 @@ impl StartupReport {
             }
         }
         for url in custom {
-            field("Custom", url);
+            print("Custom", url, pin);
         }
     }
 
@@ -369,20 +379,23 @@ async fn shutdown_signal() {
 }
 
 /// Keep serving local requests while tunnels start, and reap owned tunnels
-/// on Ctrl+C, SIGTERM (`atem serv kill`), or a listener error.
+/// on Ctrl+C, SIGTERM (`atem serv kill`), or a listener error. `pin`: that of
+/// the server's key, when agents read its pages.
 pub async fn serve(
     port: u16,
+    pin: Option<String>,
     server: impl Future<Output = Result<()>>,
     ready: impl FnOnce(&StartupReport),
 ) -> Result<()> {
     let startup = start_installed(port);
     let shutdown = shutdown_signal();
     tokio::pin!(server, startup, shutdown);
-    let (mut tunnels, report) = tokio::select! {
+    let (mut tunnels, mut report) = tokio::select! {
         started = &mut startup => started,
         result = &mut server => return result,
         _ = &mut shutdown => return Ok(()),
     };
+    report.pin = pin;
 
     if let Some(path) = std::env::var_os(REPORT_ENV) {
         // The parent created this private file; do not recreate it if the
@@ -474,8 +487,7 @@ mod tests {
                     url: "https://c.trycloudflare.com".into(),
                 },
             ],
-            failures: vec![],
-            warnings: vec![],
+            ..StartupReport::default()
         };
         let links: Vec<(String, String)> = report
             .links(

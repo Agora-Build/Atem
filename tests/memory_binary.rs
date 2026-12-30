@@ -3,7 +3,9 @@
 //! where Git hangs, and writes no fact where a commit takes it in; an agent
 //! starts with what its host holds, or without it when that takes long; Git is
 //! asked once for all of a checkout's files, and once when it hangs; an
-//! unpaired host gets no file. The commands, without the network: on a paired, unverified temp profile, `memory rm
+//! unpaired host gets no file. The agent tools a manager sets are in the
+//! agents' files by themselves, and an agent's start waits for them for a
+//! short time only. The commands, without the network: on a paired, unverified temp profile, `memory rm
 //! --purge` and `skill rm --purge` ask first, naming the id and scope only;
 //! `atem sync` applies the local store even when it refuses to sync, and
 //! reports credentials in the agents' files; `atem status` shows the store and
@@ -15,15 +17,18 @@
 mod support;
 
 use atem_client::account_key::KeyMode;
+use atem_client::credentials::tools::{AgentTools, ToolsEntry};
+use atem_client::credentials::{Change, Scope};
 use atem_client::rows::{fact, scope::RowScope};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use support::Sandbox;
 use support::cred_station::fake_http::{Answer, FakeHttp};
-use support::cred_station::{CHECKOUT, group_host, run};
+use support::cred_station::scenario::Books;
+use support::cred_station::{CHECKOUT, group_host, run, serve_doc, station_with_rows};
 use support::custodian::{Channel, grant, key_get, key_put, state};
-use support::custody::{Rig, Setup, Via};
+use support::custody::{HOST, Rig, Setup, Via};
 use support::r9::Router;
 use support::r9log::MAC;
 use support::station::{Online, Pump};
@@ -133,17 +138,25 @@ fn purge_asks_first_and_status_shows_the_store() {
 }
 
 /// The Station's memory rows: what the hosts pushed, and what another host
-/// added ([`MemoryStation::adds`]). It has no skills.
+/// added ([`MemoryStation::adds`]); and its credentials, as `cred_station`
+/// serves them: none at first. It has no skills.
 struct MemoryStation {
     http: FakeHttp,
     rows: Arc<Mutex<Vec<Value>>>,
+    creds: Arc<Mutex<Value>>,
 }
 
 impl MemoryStation {
     fn start() -> Self {
         let rows: Arc<Mutex<Vec<Value>>> = Default::default();
-        let kept = rows.clone();
+        let creds = json!({"device": [{"v": 1, "directory": null, "grants": []}]});
+        let creds = Arc::new(Mutex::new(creds));
+        let (kept, held) = (rows.clone(), creds.clone());
         let http = FakeHttp::start(move |asked| {
+            if asked.path.starts_with("/api/cred/") {
+                let creds = held.lock().unwrap();
+                return Some(serve_doc(&creds, &Default::default(), asked));
+            }
             let mut rows = kept.lock().unwrap();
             let answer = match (asked.method.as_str(), asked.path.as_str()) {
                 ("GET", "/api/memory") => {
@@ -167,7 +180,7 @@ impl MemoryStation {
             };
             Some(Answer::json(200, answer.to_string()))
         });
-        Self { http, rows }
+        Self { http, rows, creds }
     }
 
     /// Another host adds the global fact `text` as `id`.
@@ -350,6 +363,109 @@ fn a_host_syncs_by_itself() {
     rig.sandbox.track();
 }
 
+/// A manager writes the agent tools: one rule of its own, `text`, beside the
+/// built-in ones.
+fn set_rule(books: &mut Books, text: &str) {
+    let rule = ToolsEntry {
+        id: "my-rule".into(),
+        on: true,
+        scopes: vec![Scope::Global],
+        name: Some("A rule".into()),
+        command: None,
+        text: Some(text.into()),
+    };
+    let tools = AgentTools::new(Vec::new(), vec![rule]).unwrap();
+    books.commit(vec![Change::Tools(tools)]);
+}
+
+/// With no `atem` command: what a manager set in the agent tools is in the
+/// agents' files once the link is up, and what it changed since is what the
+/// next agent starts with, as `atem memory list` shows. While the host is
+/// locked, an agent starts with the last ones.
+#[test]
+fn the_agent_tools_come_by_themselves() {
+    let station = MemoryStation::start();
+    let (mut rig, _online) = synced_host(&station);
+    let mut books = rig.books();
+    let mut set = |text: &str| {
+        set_rule(&mut books, text);
+        *station.creds.lock().unwrap() = books.doc();
+    };
+    let [claude, codex] = [".claude/CLAUDE.md", ".codex/AGENTS.md"].map(|file| rig.sandbox.home.join(file));
+    set("One agent merges.");
+    rig.stop_runtime();
+    is_host(&rig.sandbox, HOST);
+    rig.start_runtime();
+    let has = |file: &Path, text: &str| std::fs::read_to_string(file).is_ok_and(|all| all.contains(text));
+    support::within("the rule", || has(&claude, "\n- One agent merges.\n"));
+    support::within("Codex's", || has(&codex, "\n- One agent merges.\n"));
+    assert!(has(&codex, "- To save a durable fact") && has(&claude, "- For longer notes"));
+
+    // What an agent reads as it starts.
+    let script = rig.sandbox.script("reads", "cp \"$HOME/.claude/CLAUDE.md\" \"$READ.part\"\nmv \"$READ.part\" \"$READ\"\nread -r line");
+    let read = |name: &str| {
+        let read = rig.sandbox.dir.path().join(name);
+        let agent = [("CLAUDE_CLI_BIN", script.to_str().unwrap()), ("READ", read.to_str().unwrap())];
+        let mut frontend = rig.sandbox.spawn(&["agent", "launch", "claude"], &rig.sandbox.home, &agent);
+        support::within(name, || read.exists());
+        frontend.send(b"\r");
+        std::fs::read_to_string(read).unwrap()
+    };
+    set("Two agents merge.");
+    let first = read("the first agent's file");
+    assert!(first.contains("- Two agents merge.") && !first.contains("One agent"), "{first}");
+    let (listed, _, ok) = rig.sandbox.atem(&["memory", "list"]);
+    let (rules, facts) = listed.split_once("\n\n").unwrap();
+    assert!(ok && rules.starts_with("Rules from Astation (set there, in Agent Tools):\n- For work that needs a review"), "{listed}");
+    assert!(rules.ends_with("\n- Two agents merge.") && facts == "(no memories)\n", "{listed}");
+
+    let (_, _, locked) = rig.sandbox.atem(&["cred", "lock"]);
+    assert!(locked);
+    set("Nobody merges.");
+    assert!(read("an agent's file while locked").contains("- Two agents merge."));
+    // Unpaired, the host shows none of them.
+    let (told, warned, unpaired) = rig.sandbox.atem(&["unpair", "--yes"]);
+    let left = std::fs::read_to_string(&claude).unwrap();
+    assert!(unpaired && !left.contains("merge"), "{told}{warned}{left}");
+    assert!(left.contains("Credentials are never stored"), "{left}");
+    rig.sandbox.track();
+}
+
+/// An agent's start waits 2 seconds for a Station that doesn't answer, and
+/// that is within the 5 it waits for the agents' files.
+#[test]
+fn an_agents_start_waits_shortly_for_the_agent_tools() {
+    let sandbox = Sandbox::new();
+    let ([agent, runtime], mut books) = listed_host(&sandbox);
+    drop(runtime);
+    set_rule(&mut books, "One agent merges.");
+    let station = station_with_rows(books.doc(), 0);
+    std::fs::remove_file(sandbox.config().join("runtime.socket")).unwrap();
+    let base = Path::new(&station.base);
+    let _runtime = support::cred_station::start_runtime_with(&sandbox, &[("ASTATION_RELAY_URL", base)]);
+    let script = sandbox.script("agent", "touch \"$MEMORY_STARTED\"\nread -r line");
+    let waits = |name: &str| {
+        let started = sandbox.dir.path().join(name);
+        let agent = [("CLAUDE_CLI_BIN", script.to_str().unwrap()), ("MEMORY_STARTED", started.to_str().unwrap())];
+        let before = station.asked().len();
+        let mut frontend = sandbox.spawn(&["agent", "launch", "claude"], &sandbox.home, &agent);
+        support::within("the read", || station.asked().len() > before);
+        let asked = std::time::Instant::now();
+        support::within(name, || started.exists());
+        frontend.send(b"\r");
+        asked.elapsed().as_secs_f32()
+    };
+    let shortly = waits("started");
+    assert!((1.0..4.0).contains(&shortly), "{shortly}");
+    let user = std::fs::read_to_string(sandbox.home.join(".claude/CLAUDE.md")).unwrap();
+    assert!(user.contains("atem serv files") && !user.contains("merges"), "{user}");
+    let store = support::open_store(&sandbox.config().join("knowledge.db")).unwrap();
+    store.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let both = waits("started with the store locked");
+    assert!((4.0..6.5).contains(&both), "{both}");
+    drop((store, agent));
+}
+
 /// A folder where Git hangs is left out of a pass, which the log says once,
 /// and the others are synced.
 #[test]
@@ -459,15 +575,22 @@ fn an_unpaired_host_gets_no_file() {
 
 /// [`group_host`] as the list knows it, with the home among its folders, and
 /// Claude.
-fn listed_host(sandbox: &Sandbox) -> impl Sized + use<> {
-    let config = sandbox.config();
+fn listed_host(sandbox: &Sandbox) -> ([support::cred_station::Process; 2], Books) {
     let folders = support::folders_toml(&sandbox.home);
-    support::delegated::private(&config.join("runtime.toml"), &folders);
-    let toml = std::fs::read_to_string(config.join("config.toml")).unwrap();
-    let toml = format!("atem_id = \"dev-1\"\n{toml}");
-    std::fs::write(config.join("config.toml"), toml).unwrap();
+    support::delegated::private(&sandbox.config().join("runtime.toml"), &folders);
+    is_host(sandbox, "dev-1");
     std::fs::create_dir_all(sandbox.home.join(".claude")).unwrap();
     group_host(sandbox, true)
+}
+
+/// The sandbox's host is `host_id` of its device list.
+fn is_host(sandbox: &Sandbox, host_id: &str) {
+    let config = sandbox.config().join("config.toml");
+    let toml = std::fs::read_to_string(&config).unwrap();
+    let rest = toml.lines().filter(|line| !line.starts_with("atem_id ="));
+    let rest: Vec<&str> = rest.collect();
+    let toml = format!("atem_id = \"{host_id}\"\n{}\n", rest.join("\n"));
+    std::fs::write(config, toml).unwrap();
 }
 
 /// Git is asked once which files of a checkout it ignores, however many

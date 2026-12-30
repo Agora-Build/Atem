@@ -6,11 +6,14 @@
 use std::path::Path;
 
 use anyhow::{Result, anyhow, bail};
+use atem_client::credentials::Scope as CredScope;
 use atem_client::membership::Membership;
 use atem_client::session_group::GroupRepos;
 
 use crate::cli::ScopeArgs;
-use crate::memory::adapters::Ctx;
+use crate::creds::tools;
+use crate::memory::adapters::{Ctx, ToolEntry};
+use crate::memory::crypto::is_verified;
 use crate::memory::harvest::NoteScopes;
 use crate::memory::model::Scope;
 use crate::memory::repo::{RepoInfo, detect_repo, repo_key_of};
@@ -87,6 +90,7 @@ impl Here {
                     .unwrap_or_default(),
                 applied: Vec::new(),
                 unread: Vec::new(),
+                tools: Vec::new(),
                 atem_id,
                 allow_tracked,
             },
@@ -94,6 +98,7 @@ impl Here {
             documents,
         };
         (here.ctx.applied, here.ctx.unread) = here.applied(profile);
+        here.ctx.tools = here.tools(&ProfilePaths::in_dir(profile))?;
         Ok(here)
     }
 
@@ -144,6 +149,55 @@ impl Here {
         }
         applied.extend([Scope::Host(self.ctx.atem_id.clone()), Scope::Global]);
         (applied, unread)
+    }
+
+    /// What agents on this host read of the agent tools (credentials.md
+    /// "Agent tools", "On the host"): nothing on one that isn't paired,
+    /// verified and in its account's device list.
+    fn tools(&self, paths: &ProfilePaths) -> Result<Vec<ToolEntry>> {
+        let here = |list: &&Membership| list.host(&self.ctx.atem_id).is_some();
+        let Some(list) = self.list.as_ref().filter(here) else {
+            return Ok(Vec::new());
+        };
+        if !is_verified(paths)? {
+            return Ok(Vec::new());
+        }
+        let shown = tools::kept(&paths.cred, list.account_id()).shown();
+        let entries = shown.into_iter().filter_map(|entry| {
+            Some(ToolEntry {
+                kind: entry.kind,
+                place: self.only_in(&entry.scopes)?,
+                text: entry.text,
+            })
+        });
+        Ok(entries.collect())
+    }
+
+    /// What an entry of the agent tools with `scopes` begins with: nothing
+    /// when it is for the whole host. None when it doesn't apply here.
+    fn only_in(&self, scopes: &[CredScope]) -> Option<String> {
+        let mut places = Vec::new();
+        for scope in scopes {
+            match scope {
+                CredScope::Global => return Some(String::new()),
+                CredScope::Host(id) if *id == self.ctx.atem_id => return Some(String::new()),
+                CredScope::Group(id) if self.ctx.groups.contains_key(id) => {
+                    places.push(self.ctx.label(&Scope::Group(id.clone())));
+                }
+                CredScope::Repo(key) if !self.groups().matching(key).is_empty() => {
+                    let label = self.ctx.labels.get(key).unwrap_or(key);
+                    // Without its Git host.
+                    places.push(
+                        label
+                            .split_once('/')
+                            .map_or(&**label, |(_, repo)| repo)
+                            .into(),
+                    );
+                }
+                _ => {}
+            }
+        }
+        (!places.is_empty()).then(|| format!("Only in {}: ", places.join(", ")))
     }
 
     /// The group this command is in ([`Here::group_of`] its session, as
@@ -352,6 +406,127 @@ pub(crate) mod tests {
         let labels = host.at(host.dir.path()).ctx.labels;
         let shown = [core, station, ATEM].map(|l| (l.to_ascii_lowercase(), l.to_string()));
         assert_eq!(labels, shown.into());
+    }
+
+    /// An entry of the agent tools applies on a host by any of its scopes,
+    /// and says where when that isn't the whole host; a tool only where its
+    /// command is, on the `PATH` the runtime's agents have. Nothing on a host
+    /// that isn't paired, verified and in its account's list.
+    #[test]
+    fn what_agents_here_read_of_the_agent_tools() {
+        use crate::memory::device_keys::DeviceKeys;
+        use crate::memory::fake_astation::{ACCOUNT, ASTATION_ID, pin};
+        use crate::memory::statements::FakeAstation;
+        use crate::session_protocol::membership::r9log::MAC;
+        use atem_client::membership::entry::Action;
+        let mut host = Host::new();
+        let paths = host.sources().paths;
+        let mine = host.id.clone();
+        let portal = host.group("Portal", &mine, &["github.com/Agora-Build/Portal"], true);
+        let there = host.group("there", "dev-2", &[ATEM], true);
+        let read = |host: &Host| -> Vec<(String, Option<String>)> {
+            let tools = host.at(host.dir.path()).ctx.tools;
+            tools.into_iter().map(|t| (t.place, t.text)).collect()
+        };
+        let keep = |version: u64, json: serde_json::Value| {
+            let row = tools::row_of(&json.to_string()).unwrap();
+            tools::keep(&paths.cred, ACCOUNT, version, Some((version, row))).unwrap();
+        };
+        assert_eq!(read(&host), [], "not paired");
+        let paired = crate::pairing::tests::paired_record(ASTATION_ID);
+        paired.save(&paths.pairing).unwrap();
+        assert_eq!(read(&host), [], "not verified");
+        pin(
+            &paths.cred,
+            &FakeAstation::new(),
+            &DeviceKeys::generate(),
+            true,
+        );
+
+        // No row, and one that holds nothing: the built-in ones that are on.
+        let built_in = read(&host);
+        assert!(
+            built_in[0]
+                .1
+                .as_ref()
+                .unwrap()
+                .contains("make an HTML page")
+        );
+        assert!(built_in[1].1.as_ref().unwrap().contains("atem serv files"));
+        assert_eq!(built_in[2..], [(String::new(), None)], "memory");
+        keep(
+            1,
+            serde_json::json!({"v":1,"kind":"tools","tools":[],"rules":[]}),
+        );
+        assert_eq!(read(&host), built_in);
+
+        let own = |id: &str, on: bool, scopes: &[(&str, &str)]| {
+            let scopes: Vec<_> = scopes
+                .iter()
+                .map(|(scope, id)| match id.is_empty() {
+                    true => serde_json::json!({"scope": scope}),
+                    false => serde_json::json!({"scope": scope, "id": id}),
+                })
+                .collect();
+            let id = format!("my-{id}");
+            serde_json::json!({"id":id,"name":id,"on":on,"scopes":scopes,"text":id})
+        };
+        let command = |mut entry: serde_json::Value, command: &str| {
+            entry["command"] = command.into();
+            entry
+        };
+        let repo = "github.com/agora-build/portal";
+        let off = |id: &str| serde_json::json!({"id":id,"on":false,"scopes":[{"scope":"global"}]});
+        keep(
+            2,
+            serde_json::json!({"v":1,"kind":"tools",
+            "tools":[
+                command(own("sh", true, &[("global", "")]), "sh"),
+                off("files"),
+                command(own("gone", true, &[("global", "")]), "no-such-program-here"),
+                command(own("lamp", true, &[("host", &mine)]), "lamp"),
+                off("memory"),
+            ],
+            "rules":[
+                own("group", true, &[("group", &portal)]),
+                off("review"),
+                own("repo", true, &[("repo", repo), ("repo", ATEM)]),
+                own("both", true, &[("repo", repo), ("host", "dev-2"), ("group", &portal)]),
+                own("off", false, &[("global", "")]),
+                own("elsewhere", true, &[("host", "dev-2"), ("group", &there), ("repo", ATEM)]),
+                own("here", true, &[("group", &portal), ("host", &mine)]),
+            ]}),
+        );
+        let lines = |host: &Host| -> Vec<String> {
+            let read = read(host).into_iter();
+            read.map(|(place, text)| place + &text.unwrap()).collect()
+        };
+        let mut shown = vec![
+            "Only in group Portal: my-group",
+            "Only in Agora-Build/Portal: my-repo",
+            "Only in Agora-Build/Portal, group Portal: my-both",
+            "my-here",
+            "my-sh",
+        ];
+        assert_eq!(lines(&host), shown);
+
+        // The `PATH` kept with the row counts, whatever this process has.
+        let bin = host.dir.path().join("bin");
+        crate::paths::write_test_file(&bin.join("lamp"), "");
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+        std::fs::set_permissions(bin.join("lamp"), mode).unwrap();
+        let kept = std::fs::read(&paths.cred.cred_tools).unwrap();
+        let mut kept: serde_json::Value = serde_json::from_slice(&kept).unwrap();
+        kept["path"] = format!("/usr/bin:/bin:{}", bin.display()).into();
+        write_private(&paths.cred.cred_tools, kept.to_string().as_bytes()).unwrap();
+        shown.push("my-lamp");
+        assert_eq!(lines(&host), shown);
+
+        // Its account removed it.
+        let removal = Action::RemoveHost { host_id: mine };
+        host.log.append(MAC, removal);
+        host.commit();
+        assert_eq!(read(&host), []);
     }
 
     /// The repo's scope and every group of this host that holds it apply

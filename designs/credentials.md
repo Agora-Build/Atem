@@ -159,9 +159,9 @@ They are one row in the `global` scope, named `atem.tools`. It is signed, sealed
 **On the host:**
 
 - **Where agents read them.** Atem writes them into the block it keeps in the agents' own instruction files for the user (`atem-memory.md`), so an agent reads them however it was started. The rules come first, then the tools, then the memory facts.
-- **An entry applies** on a host when one of its scopes is `global`, that host, a group the host is in, or a repo that a group of the host holds. One that isn't for the whole host begins with its place: `Only in group Portal: …`, `Only in Agora-Build/Portal: …`. Agents working elsewhere on that host see it too, marked as not for them.
-- **A tool is written only where its command is.** Atem looks for `command` on the PATH that the host's runtime gives the agents it starts.
-- **When a host reads it.** When its link to Station comes up, every 5 minutes, and before it starts an agent, for which it waits at most 2 seconds. A locked host uses its last verified copy. An agent that runs keeps what it read at its start.
+- **An entry applies** on a host when one of its scopes is `global`, that host, a group the host is in, or a repo that a group of the host holds. One that isn't for the whole host begins with its place: `Only in group Portal: …`, `Only in Agora-Build/Portal: …`, a group by its address, several places with a comma between them. Agents working elsewhere on that host see it too, marked as not for them.
+- **A tool is written only where its command is.** Atem looks for `command` on the PATH that the host's runtime gives the agents it starts, and keeps that PATH beside its copy of the row, so every `atem` command that writes the block there finds the same tools.
+- **When a host reads it.** When its link to Station comes up, every 5 minutes, and before it starts an agent, for which it waits at most 2 seconds. A locked host uses its last verified copy. An agent that runs keeps what it read at its start. A host that isn't paired and verified shows none of it: `atem unpair` takes it out of the block.
 - `atem memory list` shows the rules first, marked as from Astation. No `atem memory` command changes one.
 - The text is advice. It gives an agent no permission and takes none away.
 - The block's sentence that no credential goes into memory, skills or instruction files stays, whatever is ticked.
