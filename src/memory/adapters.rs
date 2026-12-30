@@ -559,12 +559,12 @@ fn remove_left(left: Vec<(PathBuf, SkillMarker)>, checkout: Option<&Checkout>, s
             let known = skills.iter().any(|s| s.scope == marker.scope && s.name == marker.name);
             known || !marker.by_hand && (due || matches!(at(dir), Some(At::Committed(_))))
         })
-        .map(|(dir, marker)| kept(dir, at(dir), marker, ctx).unwrap_or_else(|| remove_skill(dir, "removed", ctx)))
+        .map(|(dir, marker)| kept(dir, at(dir), marker, ctx).unwrap_or_else(|| remove_skill(dir, checkout, "removed", ctx)))
         .collect()
 }
 
-fn remove_skill(dir: &Path, why: impl Into<String>, ctx: &Ctx) -> ReportLine {
-    match skills_fs::remove_skill_dir(dir) {
+fn remove_skill(dir: &Path, checkout: Option<&Checkout>, why: impl Into<String>, ctx: &Ctx) -> ReportLine {
+    match skills_fs::remove_skill_dir(dir, checkout.and_then(|checkout| checkout.aside.as_deref())) {
         Ok(()) => line(Mark::Applied, display_path(dir, ctx), why),
         Err(e) => line(Mark::Failed, display_path(dir, ctx), format!("skipped: {}", e)),
     }
@@ -594,7 +594,7 @@ fn apply_one_skill(dir: &Path, checkout: Option<&Checkout>, s: &Skill, ctx: &Ctx
                 return kept;
             }
             if let (Some(At::Committed(why)), false) = (at, marker.by_hand) {
-                return remove_skill(dir, format!("taken out: {why}"), ctx);
+                return remove_skill(dir, checkout, format!("taken out: {why}"), ctx);
             }
             if marker.holds(s) {
                 return line(Mark::Applied, target, format!("v{} (unchanged)", s.version));

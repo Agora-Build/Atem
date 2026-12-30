@@ -4,7 +4,7 @@
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use crate::memory::model::{skill_hash, Scope, Skill};
 
 pub const MARKER_FILE: &str = ".atem-skill";
@@ -136,15 +136,36 @@ pub fn adopt(dir: &Path, skill: &Skill) -> Result<()> {
     write_marker(dir, &SkillMarker { by_hand, ..SkillMarker::of(skill) })
 }
 
-/// Removes the skill Atem wrote in `dir`. A repo somebody made there stays.
-pub fn remove_skill_dir(dir: &Path) -> Result<()> {
+/// Removes the skill Atem wrote in `dir`: moved into `aside` (none: beside
+/// `dir`) first, so half of it is never left in its place. A repo somebody
+/// made there stays.
+pub fn remove_skill_dir(dir: &Path, aside: Option<&Path>) -> Result<()> {
     if !dir.join(".git").exists() {
-        return Ok(std::fs::remove_dir_all(dir)?);
+        let old = move_aside(dir, aside).unwrap_or_else(|_| dir.to_path_buf());
+        return Ok(std::fs::remove_dir_all(old)?);
     }
     for file in read_all(dir)?.keys().map(String::as_str).chain([MARKER_FILE]) {
         std::fs::remove_file(dir.join(file))?;
     }
     Ok(())
+}
+
+/// Moves `dir`, if it is there, into `aside` (none: beside it), in place of
+/// one left there.
+fn move_aside(dir: &Path, aside: Option<&Path>) -> Result<PathBuf> {
+    let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
+        return Err(anyhow!("invalid directory path"));
+    };
+    let aside = aside.unwrap_or(parent);
+    let old = aside.join(format!(".{}.atem-old", name.to_string_lossy()));
+    std::fs::create_dir_all(aside)?;
+    if old.exists() {
+        std::fs::remove_dir_all(&old)?;
+    }
+    if dir.exists() {
+        std::fs::rename(dir, &old)?;
+    }
+    Ok(old)
 }
 
 fn write_marker(dir: &Path, marker: &SkillMarker) -> Result<()> {
@@ -209,34 +230,12 @@ pub fn write_skill_dir(dir: &Path, skill: &Skill, aside: Option<&Path>) -> Resul
 
     // Rename-aside swap: atomically move target to old, then temp to target
     let do_swap = || -> Result<()> {
-        let old = aside.join(format!(".{}.atem-old", dir_name.to_string_lossy()));
         std::fs::create_dir_all(parent)?;
-
-        // Clean up any stale leftover old directory
-        if old.exists() {
-            std::fs::remove_dir_all(&old)?;
-        }
-
-        // Move current target to old (if it exists)
-        if dir.exists() {
-            std::fs::rename(dir, &old)?;
-        }
-
-        // Try to move temp to target
-        match std::fs::rename(&tmp, dir) {
-            Ok(()) => {
-                // Success: clean up old (best effort)
-                let _ = std::fs::remove_dir_all(&old);
-                Ok(())
-            }
-            Err(e) => {
-                // Rename failed: restore old if we moved it
-                if old.exists() {
-                    let _ = std::fs::rename(&old, dir);
-                }
-                Err(e.into())
-            }
-        }
+        let old = move_aside(dir, Some(aside))?;
+        let moved = std::fs::rename(&tmp, dir);
+        // Best effort: clean up, or restore
+        let _ = if moved.is_ok() { std::fs::remove_dir_all(&old) } else { std::fs::rename(&old, dir) };
+        Ok(moved?)
     };
 
     // Execute swap with cleanup on error
@@ -315,6 +314,30 @@ mod tests {
                 assert!(!is_drifted(&dir, &m));
             }
             other => panic!("unexpected {:?}", other),
+        }
+    }
+
+    /// A removal that ends midway leaves nothing in the skill's place.
+    #[test]
+    fn a_removal_never_leaves_half_a_skill() {
+        use std::os::unix::fs::PermissionsExt;
+        let files = [("SKILL.md", "# s"), ("locked/a.txt", "a")].map(|(name, text)| (name.to_string(), text.into()));
+        let skill = skill_from(files.into(), 1);
+        let out = tempfile::tempdir().unwrap();
+        let (dir, aside) = (out.path().join("skills/demo"), out.path().join("aside"));
+        for (aside, old) in [(Some(&*aside), aside.join(".demo.atem-old")), (None, out.path().join("skills/.demo.atem-old"))] {
+            let lock = |dir: &Path, mode| {
+                std::fs::set_permissions(dir.join("locked"), std::fs::Permissions::from_mode(mode)).unwrap()
+            };
+            write_skill_dir(&dir, &skill, aside).unwrap();
+            lock(&dir, 0o500);
+            assert!(remove_skill_dir(&dir, aside).is_err());
+            assert!(!dir.exists() && old.exists());
+            lock(&old, 0o700);
+            write_skill_dir(&dir, &skill, aside).unwrap();
+            assert!(!old.exists());
+            remove_skill_dir(&dir, aside).unwrap();
+            assert!(!dir.exists() && !old.exists());
         }
     }
 

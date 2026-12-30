@@ -531,9 +531,10 @@ credential named in memory is always fetched when it is used, never copied.
   workspace Atem created, whose Git folder is in the repo's), `.atem` at the
   top of the checkout. Atem excludes `/.atem` and asks Git about it like the
   other paths. If Git doesn't ignore it, or something else is there, nothing is
-  written in that checkout, and what Atem had written is taken out. What a stop
-  left in either folder is thrown away at the next write, and `.atem` goes
-  after each.
+  written in that checkout, and what Atem had written is taken out. A skill that
+  is taken out goes through the same folder, so half of one is never left in
+  its place. What a stop left in either folder is thrown away at the next
+  write, and `.atem` goes after each.
 - A skill's own `.gitignore` isn't written into a checkout: it could let a
   commit take the skill in.
 - Atem asks Git before it locks the store, and gives each question 10 seconds.
