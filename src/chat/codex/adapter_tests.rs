@@ -1748,7 +1748,8 @@ fn a_turns_end_ends_no_other_dialogs_wait() {
     const T2: Option<&str> = Some("<turn-2>");
     // The turns of the dialogs; when they were handed over, one was on the
     // screen (if ever), and turn 2 ended (ms).
-    let cases: [(&str, &[Option<&str>], i64, Option<i64>, i64); 6] = [
+    type Case<'a> = (&'a str, &'a [Option<&'a str>], i64, Option<i64>, i64);
+    let cases: [Case; 6] = [
         ("never on the screen", &[T2], 0, None, 100),
         ("a subagent's", &[None], 0, Some(50), 100),
         ("another turn's", &[Some("<turn-1>")], 0, Some(50), 100),

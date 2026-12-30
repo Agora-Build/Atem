@@ -304,9 +304,7 @@ impl CodexAdapter {
             }
             d.left = !dialog && d.seen.is_some() && !d.beside;
         }
-        if dialog {
-            self.clear_since = None;
-        } else if !self.dialogs.iter().any(|d| d.turn_over) {
+        if dialog || !self.dialogs.iter().any(|d| d.turn_over) {
             self.clear_since = None;
         } else if now_ms - *self.clear_since.get_or_insert(now_ms) >= DIALOG_GONE_MS {
             self.clear_since = None;
