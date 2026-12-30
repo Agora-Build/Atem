@@ -476,10 +476,10 @@ pub async fn launch(agent: &str, args: Vec<String>, group: Option<String>) -> Re
         // Atem's hook in ~/.codex/hooks.json (never blocks the launch).
         crate::chat::codex::setup_on_launch();
     }
-    let mut client = RuntimeClient::connect_or_start().await?;
     if continues(agent, &args) {
         let cwd = std::env::current_dir().context("no current directory")?;
-        if let Some(text) = already_running(agent, &cwd, &sessions(&mut client).await?) {
+        let running = sessions(&mut RuntimeClient::connect_or_start().await?).await?;
+        if let Some(text) = already_running(agent, &cwd, &running) {
             print!("{text}");
             if !crate::cli::prompt_yes_no("Start a second copy anyway? [y/N]: ") {
                 println!("Nothing started.");
@@ -487,6 +487,7 @@ pub async fn launch(agent: &str, args: Vec<String>, group: Option<String>) -> Re
             }
         }
     }
+    let mut client = RuntimeClient::connect_or_start().await?;
     let session = launch_session(&mut client, agent, args, group, terminal_size()).await?;
     crate::tui::frontend::run_frontend(client, &session.id).await?;
     Ok(())

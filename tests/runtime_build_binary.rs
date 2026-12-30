@@ -144,7 +144,10 @@ fn restart_without_a_runtime_starts_nothing() {
     // The version, then this host's display name and atem_id
     // (designs/atem-identity.md): nothing runs.
     assert_eq!(out.lines().count(), 2, "{out}");
-    assert!(out.lines().nth(1).unwrap().starts_with("host       "), "{out}");
+    assert!(
+        out.lines().nth(1).unwrap().starts_with("host       "),
+        "{out}"
+    );
 }
 
 #[test]
@@ -169,7 +172,9 @@ fn an_attached_frontend_reattaches_across_a_restart() {
         sandbox.runtime_pid().is_some_and(|pid| pid != before)
     });
     sandbox.track();
-    // The frontend is still on the session, through the new runtime.
+    // The frontend is still on the session, through the new runtime (what
+    // is typed before that is dropped).
+    within("the frontend on the new runtime", || attached(&sandbox));
     frontend.send(b"after restart\r");
     frontend.shows("got:after restart");
     assert!(
@@ -179,5 +184,54 @@ fn an_attached_frontend_reattaches_across_a_restart() {
     );
     let sid = frontend.detach();
     let (_, err, ok) = sandbox.atem(&["agent", "stop", &sid]);
+    assert!(ok, "{err}");
+}
+
+/// A frontend is on the sandbox's only session.
+fn attached(sandbox: &Sandbox) -> bool {
+    sandbox.list().iter().any(|row| row[4] == "yes")
+}
+
+/// A runtime that goes without a word (killed) closes no frontend: it waits
+/// for the next one, and what is typed meanwhile never reaches the agent.
+/// Ctrl+C leaves, the session still running.
+#[test]
+fn an_attached_frontend_waits_for_a_killed_runtimes_successor() {
+    let sandbox = Sandbox::new();
+    let agent = sandbox.script(
+        "agent fixture",
+        "echo AGENT_READY\nwhile IFS= read -r line; do echo \"got:$line\"; done",
+    );
+    let mut frontend = sandbox.spawn(
+        &["agent", "launch", "codex"],
+        &sandbox.home,
+        &[("CODEX_CLI_BIN", agent.to_str().unwrap())],
+    );
+    frontend.shows("AGENT_READY");
+    sandbox.kill_runtime();
+    frontend.shows("Waiting for Atem to come back");
+    frontend.send(b"while away\r");
+    // Read and dropped before another command starts the next runtime.
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(sandbox.runtime_pid().is_none(), "the frontend started one");
+    within("the frontend on the new runtime", || attached(&sandbox));
+    sandbox.track();
+    frontend.send(b"after\r");
+    frontend.shows("got:after");
+    assert!(!frontend.text().contains("away"), "{}", frontend.text());
+
+    sandbox.kill_runtime();
+    frontend.shows("Waiting for Atem to come back");
+    frontend.send(b"\x03");
+    assert!(frontend.exits());
+    let written = frontend.written();
+    assert!(written.contains("keeps running in its worker"), "{written}");
+    let rows = sandbox.list();
+    assert_eq!(
+        (rows.len(), rows[0][2].as_str()),
+        (1, "running"),
+        "{rows:?}"
+    );
+    let (_, err, ok) = sandbox.atem(&["agent", "stop", &rows[0][0]]);
     assert!(ok, "{err}");
 }

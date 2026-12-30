@@ -105,8 +105,8 @@ atem agent stop <session>
 
 A session keeps running when you hide it, close the terminal or restart the
 runtime; an open window waits for the new runtime. A launch that continues a
-conversation (`--continue`, `--resume`, Codex's `resume`) asks first when an
-agent already runs in this folder. In a session, press Ctrl+] and then:
+conversation (`--continue`, `--resume`, Codex's `resume`) asks first when the
+same kind of agent already runs in this folder. In a session, press Ctrl+] and then:
 
 | Key | Action |
 |---|---|
