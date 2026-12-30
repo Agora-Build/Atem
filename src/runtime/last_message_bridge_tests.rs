@@ -40,6 +40,7 @@ async fn claude(dir: &Path) -> BrokerSession {
         cwd: dir.to_path_buf(),
         rows: 24,
         cols: 80,
+        repo_key: None,
         workspace: None,
         no_repo_config: false,
         cred_rows: Default::default(),

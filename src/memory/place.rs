@@ -15,8 +15,7 @@ use crate::memory::harvest::NoteScopes;
 use crate::memory::model::Scope;
 use crate::memory::repo::{RepoInfo, detect_repo, repo_key_of};
 use crate::memory::repo_names::labels_here;
-use crate::paths::CredPaths;
-use crate::profile::Sources;
+use crate::paths::{CredPaths, ProfilePaths};
 use crate::runtime::client::RuntimeClient;
 use crate::runtime::group_documents::kept_documents;
 use crate::runtime::session_group::{Caller, Groups};
@@ -41,15 +40,20 @@ pub struct Here {
 impl Here {
     /// In the folder `cwd`. Blocking; it reads this profile and the checkout,
     /// and asks no other process.
-    pub fn at(src: &Sources, cwd: &Path, allow_tracked: bool) -> Result<Here> {
+    pub fn at(paths: &ProfilePaths, cwd: &Path, allow_tracked: bool) -> Result<Here> {
+        Here::of(paths, detect_repo(cwd)?, allow_tracked)
+    }
+
+    /// In the checkout `repo`, or outside one. Blocking, as [`Here::at`].
+    pub fn of(paths: &ProfilePaths, repo: Option<RepoInfo>, allow_tracked: bool) -> Result<Here> {
         let atem_id = crate::identity::atem_id(&crate::auth::get_hostname());
-        let list = match committed_head(&src.paths.pairing) {
+        let list = match committed_head(&paths.pairing) {
             Ok((list, _)) => Some(list),
             Err(refused) if refused.state == "not_pinned" => None,
             Err(refused) => bail!(refused.text),
         };
-        let profile = src.paths.cred.profile_dir();
-        Here::on(profile, list, atem_id, detect_repo(cwd), allow_tracked)
+        let profile = paths.cred.profile_dir();
+        Here::on(profile, list, atem_id, repo, allow_tracked)
     }
 
     /// In the checkout `repo`, or outside one, on this host (`atem_id`) of
@@ -82,23 +86,21 @@ impl Here {
                     .map(|list| host_groups(list, &atem_id))
                     .unwrap_or_default(),
                 applied: Vec::new(),
+                unread: Vec::new(),
                 atem_id,
                 allow_tracked,
             },
             list,
             documents,
         };
-        here.ctx.applied = here.applied(profile);
+        (here.ctx.applied, here.ctx.unread) = here.applied(profile);
         Ok(here)
     }
 
     /// In this process's folder.
     pub fn current(allow_tracked: bool) -> Result<Here> {
-        Here::at(
-            &Sources::current()?,
-            &std::env::current_dir()?,
-            allow_tracked,
-        )
+        let paths = ProfilePaths::default_paths();
+        Here::at(&paths, &std::env::current_dir()?, allow_tracked)
     }
 
     fn groups(&self) -> Groups<'_> {
@@ -117,11 +119,12 @@ impl Here {
 
     /// The scopes that apply here, the closest first: the repo and the
     /// groups that hold it in a checkout inside the host's `folders`, then
-    /// the host and `global`.
-    fn applied(&self, profile: &Path) -> Vec<Scope> {
+    /// the host and `global`; and the groups that may hold it too once their
+    /// repos are read ([`Ctx::unread`]).
+    fn applied(&self, profile: &Path) -> (Vec<Scope>, Vec<String>) {
         let key = self.repo_key();
         let folders = crate::runtime::host_work::Config::load(profile).roots;
-        let mut applied = Vec::new();
+        let (mut applied, mut unread) = (Vec::new(), Vec::new());
         if let Some(repo) = &self.ctx.repo
             && !key.is_empty()
             && folders.hold(&repo.root)
@@ -129,9 +132,18 @@ impl Here {
             applied.push(Scope::Repo(key.into()));
             let groups = self.groups().matching(key);
             applied.extend(groups.iter().map(|p| Scope::Group(p.id.clone())));
+            // Each is asked for by name: another that holds it says nothing
+            // of this one.
+            let named = self.ctx.groups.keys();
+            let named = named.filter(|id| {
+                self.groups()
+                    .untold(key, Some(id), |of| of == *id)
+                    .is_some()
+            });
+            unread = named.cloned().collect();
         }
         applied.extend([Scope::Host(self.ctx.atem_id.clone()), Scope::Global]);
-        applied
+        (applied, unread)
     }
 
     /// The group this command is in ([`Here::group_of`] its session, as
@@ -222,6 +234,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::memory::crypto::write_private;
     use crate::memory::fake_astation::commit_list;
+    use crate::profile::Sources;
     use crate::runtime::session_group::Place;
     use crate::session_protocol::membership::r9log::{TestLog, group_id, secret};
     use atem_client::group_repos::ReposDocument;
@@ -298,7 +311,7 @@ pub(crate) mod tests {
         }
 
         pub fn at(&self, cwd: &Path) -> Here {
-            Here::at(&self.sources(), cwd, false).unwrap()
+            Here::at(&self.sources().paths, cwd, false).unwrap()
         }
 
         fn own(&self) -> Scope {
@@ -306,13 +319,11 @@ pub(crate) mod tests {
         }
     }
 
-    fn git(dir: &Path, args: &[&str]) {
-        let git = std::process::Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(args)
-            .status();
-        assert!(git.unwrap().success(), "git {args:?}");
+    pub fn git(dir: &Path, args: &[&str]) -> String {
+        let mut git = std::process::Command::new("git");
+        let out = git.arg("-C").arg(dir).args(args).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
     }
 
     fn told(scope: Option<&str>, repo: Option<&str>, group: Option<&str>) -> ScopeArgs {

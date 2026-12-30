@@ -1,5 +1,6 @@
 //! CLI handlers for `atem sync`, `atem memory …`, `atem skill …`.
 use anyhow::{anyhow, bail, Result};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use crate::auth::PairingProblem;
 use crate::cli::{MemoryCommands, ScopeArgs, SkillCommands};
@@ -7,8 +8,9 @@ use crate::memory::adapters::{skill_targets, valid_skill_name, Agent, Ctx, Repor
 use crate::memory::api::KnowledgeClient;
 use crate::memory::block::{contains_reserved, one_line};
 use crate::memory::harvest::claude_memory_dir;
-use crate::memory::model::{content_hash, display_id, format_date, format_datetime, new_memory_id, now_secs, parse_confidence, parse_date, skill_hash, HeldSkill, Memory, Scope, Skill};
+use crate::memory::model::{ago, content_hash, display_id, format_date, format_datetime, new_memory_id, now_secs, parse_confidence, parse_date, skill_hash, HeldSkill, Memory, Scope, Skill};
 use crate::memory::place::Here;
+use crate::memory::repo::detect_repo;
 use crate::memory::secrets::{find_secrets, SecretFinding};
 use crate::memory::skills_fs::{self, DirState};
 use crate::memory::store::{HarvestStatus, PendingOp, SearchQuery, Store, LAST_SYNC_AT};
@@ -261,7 +263,7 @@ fn resolve_skill_add_target(dir: &Path, scope: Scope, name: Option<String>, ctx:
         DirState::Unmanaged => match dir.canonicalize() {
             Ok(here) => Agent::all().iter().any(|a| {
                 a.skills_root(ctx, &scope)
-                    .and_then(|(root, _)| root.join(&name).canonicalize().ok())
+                    .and_then(|root| root.join(&name).canonicalize().ok())
                     .is_some_and(|target| target == here)
             }),
             Err(_) => false,
@@ -479,6 +481,42 @@ pub async fn handle_sync(no_harvest: bool, allow_tracked: bool) -> Result<()> {
     print_outcome(&out, c.as_ref().err(), crate::status::current_profile_paired());
     print_credential_findings(ctx);
     Ok(())
+}
+
+/// What the runtime does by itself (`runtime/memory_pass.rs`): `atem sync` in
+/// each different checkout that `folders` are in, or once outside any when
+/// they are in none. One that can't be synced (Git doesn't answer there) is
+/// left out; once the Station can't be reached, the others still take in
+/// their notes. Why not all of it was synced, if so, quotes no fact.
+pub async fn sync_folders(folders: &[PathBuf]) -> Result<()> {
+    let client = client().await.map_err(|problem| anyhow!(sync_status_line(&SyncOutcome::default(), Some(&problem), true)))?;
+    let paths = crate::paths::ProfilePaths::default_paths();
+    let store = Store::open(&paths.knowledge)?;
+    let (mut checkouts, mut unfinished) = (BTreeMap::new(), Vec::new());
+    for folder in folders {
+        match detect_repo(folder) {
+            Ok(repo) => checkouts.extend(repo.map(|repo| (repo.root.clone(), repo))),
+            Err(error) => unfinished.push(format!("{error:#}")),
+        }
+    }
+    let mut places: Vec<_> = checkouts.into_values().map(Some).collect();
+    if places.is_empty() {
+        places.push(None);
+    }
+    let mut client = Some(&client);
+    for repo in places {
+        let here = Here::of(&paths, repo, false)?;
+        let harvest = harvest_enabled().then(|| here.note_scopes());
+        match sync::run_sync(&store, client, &here.ctx, &SyncOptions { harvest }).await {
+            Ok(out) => {
+                unfinished.extend(out.unfinished());
+                client = client.filter(|_| !out.offline);
+            }
+            Err(error) => unfinished.push(format!("{error:#}")),
+        }
+    }
+    unfinished.dedup();
+    if unfinished.is_empty() { Ok(()) } else { Err(anyhow!(unfinished.join("; "))) }
 }
 
 /// `atem sync`'s last lines: the credentials in the agents' files, if any.
@@ -870,7 +908,7 @@ fn store_status(store: &Store, now: i64) -> Result<Vec<String>> {
     let outdated = store.history_memories()?.len() - live.len();
     let skills = store.live_skills()?;
     let last = store.get_state(LAST_SYNC_AT)?;
-    let last = if last == 0 { "never synced".to_string() } else { format!("last sync {}s ago", now - last) };
+    let last = if last == 0 { "never synced".to_string() } else { format!("last sync {}", ago(now - last)) };
     let mut out = vec![format!(
         "{} valid, {} outdated (kept as history); {} skill(s); {} change(s) waiting to sync; {}",
         live.len(), outdated, skills.len(), store.pending_count()?, last
@@ -952,6 +990,12 @@ mod tests {
         assert_eq!(lines[0], "1 valid, 1 outdated (kept as history); 1 skill(s); 1 change(s) waiting to sync; never synced");
         assert!(lines[1].starts_with("local only: "), "{lines:?}");
         assert_eq!(lines.len(), 2, "{lines:?}");
+
+        for (secs, age) in [(185, "last sync 3 min ago"), (90_000, "last sync 1 day ago")] {
+            let store = Store::open(&db).unwrap();
+            store.set_state(LAST_SYNC_AT, now_secs() - secs).unwrap();
+            assert!(status_lines(&db)[0].ends_with(age), "{age}");
+        }
 
         // One that isn't a store is left as it is.
         std::fs::write(&db, "not a database, just some text that is long enough").unwrap();
@@ -1136,6 +1180,7 @@ mod tests {
             allow_tracked: false,
             groups: Default::default(),
             applied: vec![dialf(), Scope::Host("nixps-0001".into()), Scope::Global],
+            unread: Vec::new(),
         };
         (td, ctx)
     }
@@ -1155,7 +1200,7 @@ mod tests {
         let (_td, ctx) = skill_ctx();
         // Installed under another name (`adapters::installs`).
         let dir = ctx.repo.as_ref().unwrap().root.join(".claude/skills/dialf-run-repo");
-        skills_fs::write_skill_dir(&dir, &repo_skill("dialf-run")).unwrap();
+        skills_fs::write_skill_dir(&dir, &repo_skill("dialf-run"), None).unwrap();
         std::fs::write(dir.join("SKILL.md"), "# edited").unwrap();
         assert_eq!(marked_scope(&dir), Some(dialf()));
         let t = resolve_skill_add_target(&dir, dialf(), None, &ctx).unwrap();
@@ -1376,7 +1421,7 @@ mod tests {
         let td = tempfile::tempdir().unwrap();
         let ctx = Ctx {
             home: td.path().to_path_buf(), repo: None, labels: Default::default(), atem_id: "m1".into(), allow_tracked: false,
-            groups: Default::default(), applied: vec![Scope::Host("m1".into()), Scope::Global],
+            groups: Default::default(), applied: vec![Scope::Host("m1".into()), Scope::Global], unread: Vec::new(),
         };
         let l = |target: &str, detail: &str| ReportLine { mark: Mark::Clash, target: target.into(), detail: detail.into() };
         let report = vec![

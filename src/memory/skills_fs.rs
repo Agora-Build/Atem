@@ -4,7 +4,7 @@
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use crate::memory::model::{skill_hash, Scope, Skill};
 
 pub const MARKER_FILE: &str = ".atem-skill";
@@ -36,6 +36,20 @@ impl SkillMarker {
             by_hand: false,
         }
     }
+
+    /// Whether the dir holds this version of `skill`, in a checkout or not.
+    pub fn holds(&self, skill: &Skill) -> bool {
+        let as_is = |skill| *self == SkillMarker { by_hand: self.by_hand, ..SkillMarker::of(skill) };
+        as_is(skill) || as_is(&in_checkout(skill))
+    }
+}
+
+/// `skill` as a checkout gets it: without any `.gitignore`, which could let a
+/// commit take the skill in.
+pub fn in_checkout(skill: &Skill) -> Skill {
+    let mut skill = skill.clone();
+    skill.files.retain(|file, _| !file.rsplit('/').next().is_some_and(|name| name.eq_ignore_ascii_case(".gitignore")));
+    skill
 }
 
 #[derive(Debug, PartialEq)]
@@ -122,6 +136,34 @@ pub fn adopt(dir: &Path, skill: &Skill) -> Result<()> {
     write_marker(dir, &SkillMarker { by_hand, ..SkillMarker::of(skill) })
 }
 
+/// Removes the skill Atem wrote in `dir`: moved into `aside`, if there is
+/// one, first, so half of it is never left in its place. A repo somebody made
+/// there stays.
+pub fn remove_skill_dir(dir: &Path, aside: Option<&Path>) -> Result<()> {
+    if !dir.join(".git").exists() {
+        let moved = aside.and_then(|aside| move_aside(dir, aside).ok());
+        return Ok(std::fs::remove_dir_all(moved.as_deref().unwrap_or(dir))?);
+    }
+    for file in read_all(dir)?.keys().map(String::as_str).chain([MARKER_FILE]) {
+        std::fs::remove_file(dir.join(file))?;
+    }
+    Ok(())
+}
+
+/// Moves `dir`, if it is there, into `aside`, in place of one left there.
+fn move_aside(dir: &Path, aside: &Path) -> Result<PathBuf> {
+    let name = dir.file_name().ok_or_else(|| anyhow!("invalid directory path"))?;
+    let old = aside.join(format!(".{}.atem-old", name.to_string_lossy()));
+    std::fs::create_dir_all(aside)?;
+    if old.exists() {
+        std::fs::remove_dir_all(&old)?;
+    }
+    if dir.exists() {
+        std::fs::rename(dir, &old)?;
+    }
+    Ok(old)
+}
+
 fn write_marker(dir: &Path, marker: &SkillMarker) -> Result<()> {
     std::fs::write(dir.join(MARKER_FILE), serde_json::to_string_pretty(marker)?)?;
     Ok(())
@@ -134,8 +176,9 @@ fn safe_rel(rel: &str) -> bool {
 
 /// Replace `dir` with the skill's files and a fresh marker. Callers must have
 /// checked `dir_state` first (Missing, or Managed and not drifted).
-/// Writes atomically: files go into a temp sibling dir, then swapped via rename-aside.
-pub fn write_skill_dir(dir: &Path, skill: &Skill) -> Result<()> {
+/// Writes atomically: files go into a temp dir in `aside` (none: beside
+/// `dir`), then swapped via rename-aside.
+pub fn write_skill_dir(dir: &Path, skill: &Skill, aside: Option<&Path>) -> Result<()> {
     if let Some(bad) = skill.files.keys().find(|k| !safe_rel(k)) {
         return Err(anyhow!("unsafe path in skill: {}", bad));
     }
@@ -148,8 +191,9 @@ pub fn write_skill_dir(dir: &Path, skill: &Skill) -> Result<()> {
 
     // Get the directory name for the temp directory
     let dir_name = dir.file_name().ok_or_else(|| anyhow!("invalid directory path"))?;
-    let tmp_name = format!(".{}.atem-tmp", dir_name.to_string_lossy());
-    let tmp = dir.parent().ok_or_else(|| anyhow!("cannot get parent directory"))?.join(&tmp_name);
+    let parent = dir.parent().ok_or_else(|| anyhow!("cannot get parent directory"))?;
+    let aside = aside.unwrap_or(parent);
+    let tmp = aside.join(format!(".{}.atem-tmp", dir_name.to_string_lossy()));
 
     // Clean up any leftover temp directory
     if tmp.exists() {
@@ -182,34 +226,12 @@ pub fn write_skill_dir(dir: &Path, skill: &Skill) -> Result<()> {
 
     // Rename-aside swap: atomically move target to old, then temp to target
     let do_swap = || -> Result<()> {
-        let old_name = format!(".{}.atem-old", dir_name.to_string_lossy());
-        let old = dir.parent().unwrap().join(&old_name);
-
-        // Clean up any stale leftover old directory
-        if old.exists() {
-            std::fs::remove_dir_all(&old)?;
-        }
-
-        // Move current target to old (if it exists)
-        if dir.exists() {
-            std::fs::rename(dir, &old)?;
-        }
-
-        // Try to move temp to target
-        match std::fs::rename(&tmp, dir) {
-            Ok(()) => {
-                // Success: clean up old (best effort)
-                let _ = std::fs::remove_dir_all(&old);
-                Ok(())
-            }
-            Err(e) => {
-                // Rename failed: restore old if we moved it
-                if old.exists() {
-                    let _ = std::fs::rename(&old, dir);
-                }
-                Err(e.into())
-            }
-        }
+        std::fs::create_dir_all(parent)?;
+        let old = move_aside(dir, aside)?;
+        let moved = std::fs::rename(&tmp, dir);
+        // Best effort: clean up, or restore
+        let _ = if moved.is_ok() { std::fs::remove_dir_all(&old) } else { std::fs::rename(&old, dir) };
+        Ok(moved?)
     };
 
     // Execute swap with cleanup on error
@@ -281,7 +303,7 @@ mod tests {
         let out = tempfile::tempdir().unwrap();
         let dir = out.path().join("demo");
         assert_eq!(dir_state(&dir), DirState::Missing);
-        write_skill_dir(&dir, &skill).unwrap();
+        write_skill_dir(&dir, &skill, None).unwrap();
         match dir_state(&dir) {
             DirState::Managed(m) => {
                 assert_eq!(m.version, 2);
@@ -289,6 +311,29 @@ mod tests {
             }
             other => panic!("unexpected {:?}", other),
         }
+    }
+
+    /// A removal that ends midway leaves nothing in the skill's place.
+    #[test]
+    fn a_removal_never_leaves_half_a_skill() {
+        use std::os::unix::fs::PermissionsExt;
+        let files = [("SKILL.md", "# s"), ("locked/a.txt", "a")].map(|(name, text)| (name.to_string(), text.into()));
+        let skill = skill_from(files.into(), 1);
+        let out = tempfile::tempdir().unwrap();
+        let (dir, aside) = (out.path().join("skills/demo"), out.path().join("aside"));
+        let (aside, old) = (Some(&*aside), aside.join(".demo.atem-old"));
+        let lock = |dir: &Path, mode| {
+            std::fs::set_permissions(dir.join("locked"), std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        write_skill_dir(&dir, &skill, aside).unwrap();
+        lock(&dir, 0o500);
+        assert!(remove_skill_dir(&dir, aside).is_err());
+        assert!(!dir.exists() && old.exists());
+        lock(&old, 0o700);
+        write_skill_dir(&dir, &skill, aside).unwrap();
+        assert!(!old.exists());
+        remove_skill_dir(&dir, aside).unwrap();
+        assert!(!dir.exists() && !old.exists());
     }
 
     #[test]
@@ -299,7 +344,7 @@ mod tests {
         files.insert("run.sh".to_string(), b"#!/bin/sh\n".to_vec());
         let out = tempfile::tempdir().unwrap();
         let dir = out.path().join("demo");
-        write_skill_dir(&dir, &skill_from(files, 1)).unwrap();
+        write_skill_dir(&dir, &skill_from(files, 1), None).unwrap();
         let mode = std::fs::metadata(dir.join("run.sh")).unwrap().permissions().mode();
         assert_eq!(mode & 0o111, 0o111);
     }
@@ -310,7 +355,7 @@ mod tests {
         files.insert("SKILL.md".to_string(), b"# s".to_vec());
         let out = tempfile::tempdir().unwrap();
         let dir = out.path().join("demo");
-        write_skill_dir(&dir, &skill_from(files, 1)).unwrap();
+        write_skill_dir(&dir, &skill_from(files, 1), None).unwrap();
         std::fs::write(dir.join("SKILL.md"), "edited").unwrap();
         let DirState::Managed(m) = dir_state(&dir) else { panic!("not managed") };
         assert!(is_drifted(&dir, &m));
@@ -322,7 +367,7 @@ mod tests {
         files.insert("SKILL.md".to_string(), b"# s".to_vec());
         let out = tempfile::tempdir().unwrap();
         let dir = out.path().join("demo");
-        write_skill_dir(&dir, &skill_from(files, 1)).unwrap();
+        write_skill_dir(&dir, &skill_from(files, 1), None).unwrap();
         std::fs::write(dir.join("SKILL.md"), "edited").unwrap();
         let now = read_skill_dir(&dir).unwrap();
         write_marker(&dir, &SkillMarker { name: "demo".into(), version: 2, hash: skill_hash(&now), scope: Scope::Global, by_hand: false }).unwrap();
@@ -338,7 +383,7 @@ mod tests {
         skill.scope = Scope::Repo("github.com/acme/dialf".into());
         let out = tempfile::tempdir().unwrap();
         let dir = out.path().join("demo-repo");
-        write_skill_dir(&dir, &skill).unwrap();
+        write_skill_dir(&dir, &skill, None).unwrap();
         assert_eq!(dir_state(&dir), DirState::Managed(SkillMarker::of(&skill)));
         let text = std::fs::read_to_string(dir.join(MARKER_FILE)).unwrap();
         let json: serde_json::Value = serde_json::from_str(&text).unwrap();
@@ -359,7 +404,7 @@ mod tests {
             files.insert("SKILL.md".to_string(), b"# s".to_vec());
             files.insert(bad.to_string(), b"x".to_vec());
             let out = tempfile::tempdir().unwrap();
-            assert!(write_skill_dir(&out.path().join("demo"), &skill_from(files, 1)).is_err(), "{}", bad);
+            assert!(write_skill_dir(&out.path().join("demo"), &skill_from(files, 1), None).is_err(), "{}", bad);
         }
     }
 
@@ -372,7 +417,7 @@ mod tests {
         let big = vec![0u8; MAX_SKILL_BYTES + 1];
         files.insert("big.bin".to_string(), big);
 
-        let result = write_skill_dir(&dir, &skill_from(files, 1));
+        let result = write_skill_dir(&dir, &skill_from(files, 1), None);
         assert!(result.is_err());
         assert!(!dir.exists());
     }
@@ -385,7 +430,7 @@ mod tests {
         // Write v1: valid skill
         let mut files_v1 = BTreeMap::new();
         files_v1.insert("SKILL.md".to_string(), b"# s".to_vec());
-        write_skill_dir(&dir, &skill_from(files_v1, 1)).unwrap();
+        write_skill_dir(&dir, &skill_from(files_v1, 1), None).unwrap();
 
         // Attempt v2 with conflicting structure
         let mut files_v2 = BTreeMap::new();
@@ -393,7 +438,7 @@ mod tests {
         files_v2.insert("a".to_string(), b"file".to_vec());
         files_v2.insert("a/b".to_string(), b"x".to_vec()); // This will fail: "a" is a file, not a dir
 
-        let result = write_skill_dir(&dir, &skill_from(files_v2, 2));
+        let result = write_skill_dir(&dir, &skill_from(files_v2, 2), None);
         assert!(result.is_err());
 
         // Check that the target is still v1 and not drifted
@@ -415,12 +460,12 @@ mod tests {
         // Write v1
         let mut files_v1 = BTreeMap::new();
         files_v1.insert("SKILL.md".to_string(), b"# s".to_vec());
-        write_skill_dir(&dir, &skill_from(files_v1, 1)).unwrap();
+        write_skill_dir(&dir, &skill_from(files_v1, 1), None).unwrap();
 
         // Write v2 successfully
         let mut files_v2 = BTreeMap::new();
         files_v2.insert("SKILL.md".to_string(), b"# s modified".to_vec());
-        write_skill_dir(&dir, &skill_from(files_v2, 2)).unwrap();
+        write_skill_dir(&dir, &skill_from(files_v2, 2), None).unwrap();
 
         // Check state
         let DirState::Managed(m) = dir_state(&dir) else { panic!("not managed") };

@@ -4,16 +4,21 @@ use anyhow::{anyhow, bail, Result};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
+use std::path::Path;
 use std::sync::Arc;
-use crate::memory::adapters::{apply_memory, apply_skills, Agent, Ctx, Mark, ReportLine};
+use crate::memory::adapters::{apply_memory, apply_skills, as_written, checkout, unreadable, unwritten, Agent, Ctx, Mark, ReportLine};
 use crate::memory::api::{seal_cost, ApiError, ConflictCheck, KnowledgeClient, ModeRefusal, OpResult, SealState, MAX_SKILL_VERSION, PULL_LIMIT, TEMPORARY_REFUSALS};
-use crate::memory::crypto::{total, Planner, WireRow};
+use crate::memory::crypto::{require_verified, total, Planner, WireRow};
 use crate::memory::block::contains_reserved;
 use crate::memory::may_hold;
-use crate::memory::harvest::{claude_memory_dir, harvest_dir, origin_prefix, Harvested, NoteScopes};
+use crate::memory::harvest::{claude_memory_dir, harvest_dir, origin_prefix, Notes, NoteScopes};
 use crate::memory::model::{content_hash, new_memory_id, now_secs, skill_hash, HeldSkill, Memory, PulledSkill, Scope, Skill, WireMemory};
+use crate::memory::place::Here;
+use crate::memory::repo::detect_repo;
 use crate::memory::secrets::{find_secrets, skill_file_problems};
 use crate::memory::skill_wire::WireSkill;
+use crate::paths::ProfilePaths;
+use crate::records::PairingRecord;
 use crate::session_protocol::membership::CommittedHost;
 use crate::memory::store::{memory_cursor_key, skill_cursor_key, HarvestEntry, HarvestStatus, PendingOp, RefusedRun, Store, LAST_SYNC_AT, SYNC_RUNS};
 
@@ -122,12 +127,13 @@ pub fn replace_memory(store: &Store, old: &Memory, content: &str, valid_at: Opti
 }
 
 /// An edited file replaces its memory (the new fact is added, the old one
-/// invalidated with `superseded_by`). A deleted file invalidates it. The
-/// history is kept either way.
-pub fn harvest_into_store(store: &Store, items: &[Harvested], prefix: &str, atem_id: &str) -> Result<HarvestSummary> {
+/// invalidated with `superseded_by`). A deleted file invalidates it, one that
+/// is there and can't be taken in now (`Notes::others`) doesn't. The history
+/// is kept either way.
+pub fn harvest_into_store(store: &Store, notes: &Notes, prefix: &str, atem_id: &str) -> Result<HarvestSummary> {
     let mut sum = HarvestSummary::default();
-    let seen: HashSet<&str> = items.iter().map(|h| h.origin.as_str()).collect();
-    for h in items {
+    let seen: HashSet<&str> = notes.items.iter().map(|h| &h.origin).chain(&notes.others).map(String::as_str).collect();
+    for h in &notes.items {
         let prev = store.harvest_get(&h.origin)?;
         if prev.as_ref().is_some_and(|p| p.content_hash == h.hash) {
             continue; // unchanged (synced, held back, or excluded)
@@ -923,10 +929,13 @@ fn shadowed_note(ctx: &Ctx, skill: &Skill) -> String {
 /// checkout's, once it recorded both. From the rows to the last file it is
 /// one transaction: a comparison (`may_hold::compare`) comes before it, and
 /// its rows aren't written any more, or after it, and the files are due
-/// again. They stay due when one couldn't be written.
+/// again. They stay due when one couldn't be written. Git is asked before it,
+/// since it may take long; where it can't be, the checkout stays as it is.
 pub fn apply_all(store: &Store, ctx: &Ctx) -> Result<Vec<ReportLine>> {
-    let checkout = ctx.repo.as_ref().and_then(|repo| repo.root.to_str());
-    let roots: Vec<&str> = [""].into_iter().chain(checkout).collect();
+    let ctx = &as_written(ctx);
+    let checkout = checkout(ctx, &store.live_memories()?, &store.all_skills()?);
+    let at = ctx.repo.as_ref().and_then(|repo| repo.root.to_str());
+    let roots: Vec<&str> = [""].into_iter().chain(at).collect();
     for root in &roots {
         store.record_checkout(root)?;
     }
@@ -934,12 +943,21 @@ pub fn apply_all(store: &Store, ctx: &Ctx) -> Result<Vec<ReportLine>> {
         let mems = store.live_memories()?;
         let skills = store.all_skills()?;
         let due = store.due_checkouts()?.iter().any(|root| roots.contains(&root.as_str()));
-        let mut report = Vec::new();
+        let mut report: Vec<_> = checkout.as_ref().err().map(|why| unreadable(ctx, why)).into_iter().collect();
+        let checkout = checkout.as_ref().ok().and_then(Option::as_ref);
+        // What a pass that was stopped left; at the end, what a write that
+        // failed did.
+        if let Some(checkout) = checkout {
+            checkout.clear();
+        }
         for agent in Agent::all() {
             if agent.discover(ctx) {
-                report.extend(apply_memory(agent, ctx, &mems));
-                report.extend(apply_skills(agent, ctx, &skills, due));
+                report.extend(apply_memory(agent, ctx, checkout, &mems));
+                report.extend(apply_skills(agent, ctx, checkout, &skills, due));
             }
+        }
+        if let Some(checkout) = checkout {
+            checkout.clear();
         }
         if !report.iter().any(|line| line.mark == Mark::Failed) {
             for root in &roots {
@@ -948,6 +966,23 @@ pub fn apply_all(store: &Store, ctx: &Ctx) -> Result<Vec<ReportLine>> {
         }
         Ok(report)
     })
+}
+
+/// Writes the agents' files where an agent is about to start (`folder`; none:
+/// only the user's own) from what the host with profile `profile` holds.
+/// Nothing on a host that isn't paired and verified, or has no store.
+/// Blocking, without the network.
+pub fn apply_for_start(profile: &Path, folder: Option<&Path>) -> Result<()> {
+    let paths = ProfilePaths::in_dir(profile);
+    let verified = PairingRecord::load(&paths.pairing)?
+        .is_some_and(|paired| require_verified(&paths.cred, &paired.astation_id).is_ok());
+    if !verified || !paths.knowledge.exists() {
+        return Ok(());
+    }
+    let repo = folder.map(detect_repo).transpose()?.flatten();
+    let ctx = Here::of(&paths, repo, false)?.ctx;
+    let report = apply_all(&Store::open(&paths.knowledge)?, &ctx)?;
+    unwritten(&report).map_or(Ok(()), |why| Err(anyhow!(why)))
 }
 
 #[derive(Debug, Clone)]
@@ -969,6 +1004,8 @@ pub struct SyncOutcome {
     /// Some relay request failed (HTTP error, bad response, or unpaired
     /// results); what it carried stays queued. The sync isn't complete.
     pub relay_error: bool,
+    /// Why the first of them failed, or the pull stopped.
+    pub failure: Option<String>,
     pub report: Vec<ReportLine>,
 }
 
@@ -983,17 +1020,30 @@ impl SyncOutcome {
     /// Record a failed request that carried `sent` (a 413 to one op alone
     /// means that op is too large).
     fn failed(&mut self, e: ApiError, sent: &[(i64, PendingOp)]) {
-        match (e, sent) {
-            (ApiError::Offline(_), _) => self.offline = true,
-            (ApiError::Http(413, _), [(_, op)]) => {
-                self.relay_error = true;
-                self.note(too_large_note(op));
+        let why = match (e, sent) {
+            (ApiError::Offline(_), _) => {
+                self.offline = true;
+                return;
             }
-            (e, _) => {
-                self.relay_error = true;
-                self.note(relay_error_note(&e));
-            }
+            (ApiError::Http(413, _), [(_, op)]) => too_large_note(op),
+            (e, _) => relay_error_note(&e),
+        };
+        self.relay_error = true;
+        self.failure.get_or_insert_with(|| why.clone());
+        self.note(why);
+    }
+
+    /// Why this sync isn't complete, for a log: none of the other notes, of
+    /// which some quote a fact.
+    pub fn unfinished(&self) -> Option<String> {
+        if self.offline {
+            return Some("the Station can't be reached".into());
         }
+        if self.relay_error {
+            let waits = || "some changes stay queued; `atem sync` says why".into();
+            return Some(self.failure.clone().unwrap_or_else(waits));
+        }
+        unwritten(&self.report)
     }
 }
 
@@ -1741,6 +1791,7 @@ where
         })?;
         let Some((max, notes)) = applied else {
             out.relay_error = true;
+            out.failure.get_or_insert_with(|| LIST_CHANGED_NOTE.into());
             out.note(LIST_CHANGED_NOTE.into());
             return Ok(false);
         };
@@ -1798,8 +1849,10 @@ pub async fn run_sync(store: &Store, client: Option<&KnowledgeClient>, ctx: &Ctx
     if let Some(scopes) = &opts.harvest
         && let Some(repo) = &ctx.repo {
         let dir = claude_memory_dir(&ctx.home, &repo.root);
-        let items = harvest_dir(&dir, &ctx.atem_id, scopes)?;
-        out.harvest = Some(harvest_into_store(store, &items, &origin_prefix(&ctx.atem_id, &dir), &ctx.atem_id)?);
+        out.harvest = Some(match harvest_dir(&dir, &ctx.atem_id, scopes) {
+            Some(notes) => harvest_into_store(store, &notes, &origin_prefix(&ctx.atem_id, &dir), &ctx.atem_id)?,
+            None => HarvestSummary::default(),
+        });
     }
     match client {
         Some(c) => {
@@ -2003,6 +2056,8 @@ mod tests {
         assert_eq!(s.get_memory("mem_old").unwrap().unwrap().superseded_by.as_deref(), Some("mem_canon"));
     }
 
+    use crate::memory::harvest::Harvested;
+
     const P: &str = "m1:/home/u/.claude/projects/x/memory/";
 
     fn h(file: &str, scope: Scope, content: &str) -> Harvested {
@@ -2014,7 +2069,7 @@ mod tests {
     }
 
     fn harvest(s: &Store, items: &[Harvested]) -> HarvestSummary {
-        harvest_into_store(s, items, P, "m1").unwrap()
+        harvest_into_store(s, &Notes { items: items.to_vec(), others: Vec::new() }, P, "m1").unwrap()
     }
 
     #[test]
@@ -2848,7 +2903,7 @@ mod tests {
 
     pub(super) fn test_ctx() -> (tempfile::TempDir, Ctx) {
         let td = tempfile::tempdir().unwrap();
-        let ctx = Ctx { home: td.path().to_path_buf(), repo: None, labels: Default::default(), atem_id: "m1".into(), allow_tracked: false, groups: BTreeMap::new(), applied: vec![Scope::Host("m1".into()), Scope::Global] };
+        let ctx = Ctx { home: td.path().to_path_buf(), repo: None, labels: Default::default(), atem_id: "m1".into(), allow_tracked: false, groups: BTreeMap::new(), applied: vec![Scope::Host("m1".into()), Scope::Global], unread: Vec::new() };
         (td, ctx)
     }
 
@@ -2902,6 +2957,101 @@ mod tests {
         assert!(relay_error_note(&ApiError::Http(500, "boom".into())).contains("500"));
         let big = too_large_note(&PendingOp::DeleteMemory { id: "mem_x".into() });
         assert!(big.contains("delete of mem_x") && big.contains("too large for the relay") && big.contains("stays queued"), "{}", big);
+    }
+
+    /// The files an agent starts with come from the store of a paired and
+    /// verified host; any other gets none, and no store. Where Git didn't say
+    /// what the folder is, only the user's own are written.
+    #[test]
+    fn an_agent_starts_with_what_its_host_holds() {
+        use crate::memory::device_keys::DeviceKeys;
+        use crate::memory::fake_astation::{pin, ASTATION_ID};
+        use crate::memory::statements::FakeAstation;
+        let host = crate::memory::place::tests::Host::new();
+        let (profile, paths) = (host.dir.path(), host.sources().paths);
+        let root = host.checkout("work/atem", crate::memory::place::tests::ATEM);
+        let claude = profile.join("home/.claude");
+        std::fs::create_dir_all(&claude).unwrap();
+        let start = || {
+            apply_for_start(profile, Some(&root)).unwrap();
+            [claude.join("CLAUDE.md"), root.join("CLAUDE.local.md")].map(|file| std::fs::read_to_string(file).ok())
+        };
+        let nothing = [None, None];
+        assert_eq!(start(), nothing);
+        assert!(!paths.knowledge.exists(), "no store is made");
+
+        let store = Store::open(&paths.knowledge).unwrap();
+        let repo = Memory { scope: Scope::Repo(crate::memory::place::tests::ATEM.into()), ..valid("mem_repo", "Release with a script") };
+        store.upsert_memory(&valid("mem_all", "Prefers ripgrep")).unwrap();
+        store.upsert_memory(&repo).unwrap();
+        assert_eq!(start(), nothing, "not paired");
+        crate::pairing::tests::paired_record(ASTATION_ID).save(&paths.pairing).unwrap();
+        assert_eq!(start(), nothing, "not verified");
+
+        pin(&paths.cred, &FakeAstation::new(), &DeviceKeys::generate(), true);
+        let [user, checkout] = start().map(Option::unwrap);
+        assert!(user.contains("Prefers ripgrep") && !user.contains("Release with"), "{user}");
+        assert!(checkout.contains("Release with a script"), "{checkout}");
+        for file in [claude.join("CLAUDE.md"), root.join("CLAUDE.local.md")] {
+            std::fs::remove_file(file).unwrap();
+        }
+        apply_for_start(profile, None).unwrap();
+        assert!(claude.join("CLAUDE.md").exists() && !root.join("CLAUDE.local.md").exists());
+
+        std::fs::write(claude.join("CLAUDE.md"), crate::memory::block::BEGIN).unwrap();
+        let why = apply_for_start(profile, Some(&root)).unwrap_err().to_string();
+        assert!(why.contains("CLAUDE.md") && !why.contains("ripgrep"), "{why}");
+    }
+
+    /// Only a note gone from a folder that is there is a deleted one.
+    #[tokio::test]
+    async fn a_note_that_cannot_be_read_now_keeps_its_fact() {
+        let s = Store::open_in_memory().unwrap();
+        let (_td, mut ctx) = test_ctx();
+        let root = ctx.home.join("site");
+        ctx.repo = Some(crate::memory::repo::RepoInfo { root: root.clone(), key: dialf().id().into(), label: dialf().id().into() });
+        std::fs::create_dir(&root).unwrap();
+        let notes = claude_memory_dir(&ctx.home, &root);
+        std::fs::create_dir_all(&notes).unwrap();
+        let note = notes.join("a.md");
+        let opts = SyncOptions { harvest: Some(NoteScopes { repo: Some(dialf()), default: Ok(Scope::Global) }) };
+        let saved = async || {
+            let out = run_sync(&s, None, &ctx, &opts).await.unwrap();
+            assert_eq!(s.live_memories().unwrap().len(), s.pending_count().unwrap(), "nothing but adds");
+            (out.harvest.unwrap().invalidated, s.live_memories().unwrap().len())
+        };
+        std::fs::write(&note, "---\ntype: user\n---\nPrefers ripgrep\n").unwrap();
+        assert_eq!(saved().await, (0, 1));
+        std::fs::write(&note, "---\nty").unwrap();
+        assert_eq!(saved().await, (0, 1), "half a note");
+        let away = notes.with_extension("away");
+        std::fs::rename(&notes, &away).unwrap();
+        assert_eq!(saved().await, (0, 1), "no folder");
+        std::fs::rename(&away, &notes).unwrap();
+        std::fs::remove_file(&note).unwrap();
+        let out = run_sync(&s, None, &ctx, &opts).await.unwrap();
+        assert_eq!((out.harvest.unwrap().invalidated, s.live_memories().unwrap().len()), (1, 0), "deleted");
+    }
+
+    #[tokio::test]
+    async fn why_a_sync_is_not_complete_quotes_no_fact() {
+        let s = Store::open_in_memory().unwrap();
+        queue_memories(&s, &["a"]);
+        let (_td, ctx) = test_ctx();
+        let offline = run_sync(&s, None, &ctx, &NO_HARVEST).await.unwrap();
+        assert_eq!(offline.unfinished().as_deref(), Some("the Station can't be reached"));
+
+        // Refused for good: a note that quotes it, and nothing left to do.
+        let (base, _log) = stub_relay(Box::new(|m, p, _| {
+            empty_pulls(m, p).unwrap_or_else(|| (200, serde_json::json!({"results": [{"ok": false, "error": "no"}]})))
+        })).await;
+        let refused = run_sync(&s, Some(&client(&base, "ast-a")), &ctx, &NO_HARVEST).await.unwrap();
+        assert!(refused.notes[0].contains("(\"a\")"), "{:?}", refused.notes);
+        assert_eq!(refused.unfinished(), None);
+
+        let (base, _log) = stub_relay(Box::new(|_, _, _| (503, serde_json::json!({"error": "down"})))).await;
+        let down = run_sync(&s, Some(&client(&base, "ast-a")), &ctx, &NO_HARVEST).await.unwrap();
+        assert_eq!(down.unfinished().as_deref(), Some(RELAY_UNAVAILABLE_NOTE));
     }
 
     #[tokio::test]

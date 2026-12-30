@@ -1512,6 +1512,7 @@ async fn session_running(dir: &Path, agent: &Path) -> crate::runtime::broker::Br
         cwd: dir.to_path_buf(),
         rows: 24,
         cols: 80,
+        repo_key: None,
         workspace: None,
         no_repo_config: false,
         cred_rows: Default::default(),
@@ -3031,6 +3032,7 @@ async fn approval_codex(dir: &Path, fake: &Path) -> crate::runtime::broker::Brok
         cwd: dir.to_path_buf(),
         rows: 24,
         cols: 80,
+        repo_key: None,
         workspace: None,
         no_repo_config: false,
         cred_rows: Default::default(),
@@ -4204,6 +4206,7 @@ async fn host_rebinds_drop_the_workers_session_rules() {
         cwd: dir.path().to_path_buf(),
         rows: 24,
         cols: 80,
+        repo_key: None,
         workspace: None,
         no_repo_config: false,
         cred_rows: Default::default(),
@@ -4684,7 +4687,7 @@ fn the_kept_repos_documents_are_known_before_the_first_pass() {
     let bridge = super::HostBridge::open(&journal, Some(&sources), Clock::default()).unwrap();
     let launch = |address| {
         let groups = bridge.local_groups();
-        groups.launch(|| Some(REPO.into()), Some(address))
+        groups.launch(Some(REPO), Some(address))
     };
     assert_eq!(launch("dialf"), Ok(Some(group_id("dialf"))));
 }

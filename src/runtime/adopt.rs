@@ -183,6 +183,9 @@ pub struct SpawnRequest {
     pub cwd: PathBuf,
     pub rows: u16,
     pub cols: u16,
+    /// Outside every root, `cwd`'s repo key as the launch read it; none
+    /// when Git didn't answer. In a workspace, [`SpawnWorkspace::repo`].
+    pub repo_key: Option<String>,
     /// The workspace `cwd` is (designs/agent-workspaces.md §5); none for a
     /// local launch outside every root.
     pub workspace: Option<SpawnWorkspace>,
@@ -682,18 +685,13 @@ impl Expect {
     }
 }
 
-/// `request`'s launch repo: its workspace's, as the launch read it from
-/// the directory; outside every root, its directory's (Git runs here, off
-/// the runtime's pass).
-pub async fn launch_repo(request: &SpawnRequest) -> Option<String> {
-    if let Some(workspace) = &request.workspace {
-        // Never the directory's own guess: none when it couldn't be read.
-        return workspace.repo.clone();
+/// `request`'s launch repo: its workspace's; outside every root, its
+/// directory's. As the launch read it: none when it couldn't be read.
+pub fn launch_repo(request: &SpawnRequest) -> Option<String> {
+    match &request.workspace {
+        Some(workspace) => workspace.repo.clone(),
+        None => request.repo_key.clone(),
     }
-    let cwd = request.cwd.clone();
-    tokio::task::spawn_blocking(move || crate::memory::repo::repo_key_for(&cwd))
-        .await
-        .ok()
 }
 
 pub type SpawnGuard = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
@@ -767,7 +765,7 @@ pub async fn spawn_guarded(
         crate::session::check_env(&env.to_os()).map_err(|e| anyhow!(e))?;
     }
     let sid = request.session_id.as_str();
-    let repo_key = launch_repo(request).await;
+    let repo_key = launch_repo(request);
     // The spawn boundary: nothing is written or spawned before it.
     before_spawn(guard.as_ref(), check.as_ref())?;
     // A `credentials` launch's worker gets its credential in `start`, and

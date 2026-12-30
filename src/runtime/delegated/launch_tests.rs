@@ -118,6 +118,7 @@ fn spawn_request(launch: &RemoteLaunch) -> SpawnRequest {
         cwd: launch.workspace.dir.clone(),
         rows: 24,
         cols: 80,
+        repo_key: None,
         workspace: Some(crate::runtime::adopt::SpawnWorkspace::of(&launch.workspace)),
         no_repo_config: launch.workspace.no_repo_config,
         cred_rows: Default::default(),

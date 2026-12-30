@@ -1,7 +1,9 @@
 //! A repo's identity is the normalized Git `origin` URL, so two repos that
 //! share a folder name never collide. Credentials in the URL are dropped.
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use anyhow::{bail, Result};
+use crate::runtime::workspaces::git::{self, GitError};
+use crate::runtime::workspaces::REPO_KEY_TIMEOUT;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct RepoInfo {
@@ -44,36 +46,46 @@ pub fn display_name(key: &str) -> &str {
     key.rsplit('/').next().unwrap_or(key).trim_start_matches("local:")
 }
 
-fn git(cwd: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git").arg("-C").arg(cwd).args(args).output().ok()?;
-    if !out.status.success() {
-        return None;
+/// `git -C <cwd> <args…>`, given `input`; an error of its own when Git doesn't
+/// answer (it is killed, and never waited for).
+pub(crate) fn git(cwd: &Path, args: &[&str], input: &[u8]) -> Result<Result<String, GitError>> {
+    match git::run_on(cwd, args, REPO_KEY_TIMEOUT, input, MAX_ANSWER) {
+        Err(GitError::Timeout) => bail!("Git doesn't answer in {}", cwd.display()),
+        Ok(answer) if answer.len() >= MAX_ANSWER => bail!("Git's answer is too long in {}", cwd.display()),
+        answer => Ok(answer),
     }
-    let s = String::from_utf8(out.stdout).ok()?.trim().to_string();
-    if s.is_empty() { None } else { Some(s) }
 }
+
+/// The most Git may answer: thousands of files.
+const MAX_ANSWER: usize = 1024 * 1024;
 
 fn dir_name(p: &Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "root".into())
 }
 
-pub fn detect_repo(cwd: &Path) -> Option<RepoInfo> {
-    let root = PathBuf::from(git(cwd, &["rev-parse", "--show-toplevel"])?);
-    let label = git(&root, &["remote", "get-url", "origin"])
-        .and_then(|u| remote_label(&u))
+/// The checkout `cwd` is in; an error when Git doesn't answer there.
+pub fn detect_repo(cwd: &Path) -> Result<Option<RepoInfo>> {
+    let top = git(cwd, &["rev-parse", "--show-toplevel"], b"")?.unwrap_or_default();
+    if top.trim().is_empty() {
+        return Ok(None);
+    }
+    let root = PathBuf::from(top.trim());
+    let label = git(&root, &["remote", "get-url", "origin"], b"")?
+        .ok()
+        .and_then(|u| remote_label(u.trim()))
         .unwrap_or_else(|| atem_client::repo::local_folder_key(&dir_name(&root)));
     // `local:` keys keep the folder name's case, as they always have.
     let key = if label.starts_with("local:") { label.clone() } else { label.to_ascii_lowercase() };
-    Some(RepoInfo { root, key, label })
+    Ok(Some(RepoInfo { root, key, label }))
 }
 
 /// The repo key of a working directory: its repository's (normalized
-/// remote), else `local:<folder>`. Also the repo an agent session is
-/// launched in (atem-session-v1.md §R9.6 service `groups` scopes).
-pub fn repo_key_for(cwd: &Path) -> String {
-    detect_repo(cwd)
-        .map(|r| r.key)
-        .unwrap_or_else(|| atem_client::repo::local_folder_key(&dir_name(cwd)))
+/// remote), else `local:<folder>`; none when Git doesn't answer there. Also
+/// the repo an agent session is launched in (atem-session-v1.md §R9.6
+/// service `groups` scopes).
+pub fn repo_key_for(cwd: &Path) -> Option<String> {
+    let repo = detect_repo(cwd).ok()?;
+    Some(repo.map_or_else(|| atem_client::repo::local_folder_key(&dir_name(cwd)), |r| r.key))
 }
 
 /// The repo key a remote or a repo key names.
@@ -106,7 +118,7 @@ mod tests {
         run_git(td.path(), &["remote", "add", "origin", "git@github.com:Agora-Build/Atem.git"]);
         let sub = td.path().join("src");
         std::fs::create_dir(&sub).unwrap();
-        let info = detect_repo(&sub).unwrap();
+        let info = detect_repo(&sub).unwrap().unwrap();
         assert_eq!(info.key, "github.com/agora-build/atem");
         assert_eq!(info.label, "github.com/Agora-Build/Atem");
         assert_eq!(info.root, td.path().canonicalize().unwrap());
@@ -137,7 +149,7 @@ mod tests {
             let td = tempfile::tempdir().unwrap();
             run_git(td.path(), &["init", "-q"]);
             run_git(td.path(), &["remote", "add", "origin", origin]);
-            let info = detect_repo(td.path()).unwrap();
+            let info = detect_repo(td.path()).unwrap().unwrap();
             let folder = td
                 .path()
                 .canonicalize()
@@ -148,7 +160,7 @@ mod tests {
                 .to_string();
             assert_eq!(info.key, format!("local:{folder}"), "{origin}");
             assert_eq!(info.label, info.key, "{origin}");
-            assert_eq!(repo_key_for(td.path()), info.key, "{origin}");
+            assert_eq!(repo_key_for(td.path()).unwrap(), info.key, "{origin}");
             assert_eq!(info.repo_key(), None, "{origin}");
         }
         // Credentials before the host were always dropped: still a repo key.
@@ -163,7 +175,7 @@ mod tests {
                 "https://user:TOKEN@github.com/org/repo.git",
             ],
         );
-        let info = detect_repo(td.path()).unwrap();
+        let info = detect_repo(td.path()).unwrap().unwrap();
         assert_eq!(info.key, "github.com/org/repo");
         assert_eq!(info.repo_key(), Some("github.com/org/repo"));
         assert_eq!(info.label, "github.com/org/repo");
@@ -173,7 +185,7 @@ mod tests {
     fn falls_back_to_local_key_without_remote() {
         let td = tempfile::tempdir().unwrap();
         run_git(td.path(), &["init", "-q"]);
-        let info = detect_repo(td.path()).unwrap();
+        let info = detect_repo(td.path()).unwrap().unwrap();
         let name = td.path().canonicalize().unwrap().file_name().unwrap().to_string_lossy().to_string();
         assert_eq!(info.key, format!("local:{}", name));
     }
@@ -181,8 +193,8 @@ mod tests {
     #[test]
     fn not_a_repo_returns_none() {
         let td = tempfile::tempdir().unwrap();
-        assert!(detect_repo(td.path()).is_none());
+        assert!(detect_repo(td.path()).unwrap().is_none());
         let name = td.path().file_name().unwrap().to_string_lossy().to_string();
-        assert_eq!(repo_key_for(td.path()), format!("local:{}", name));
+        assert_eq!(repo_key_for(td.path()).unwrap(), format!("local:{}", name));
     }
 }

@@ -15,7 +15,7 @@ use atem_client::push::KeyPlain;
 impl HostBridge {
     /// Whether the host serves for its keys: a pinned list (paired), neither
     /// frozen, faulted nor held.
-    fn keys_serving(&self) -> bool {
+    pub(super) fn keys_serving(&self) -> bool {
         self.custody_list()
             && self
                 .membership

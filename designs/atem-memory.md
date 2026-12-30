@@ -41,7 +41,7 @@ Memory never starts an agent's turn: work for an agent is a message or a task
   Credential management is a separate feature, `atem cred`
   ([credentials.md](credentials.md)), not the vault. Atem blocks anything
   that looks like a secret value before it's stored (see "Security").
-- `atemd` daemon, agent hooks, and an `atem mcp` server: Phase 2.
+- An `atem mcp` server: Phase 2.
 - Distilling session transcripts with an LLM, and merging or synthesizing
   memories: Phase 3. The MVP only dedupes.
 - Editing a memory in place. To change a memory, replace it: the new fact is
@@ -151,7 +151,7 @@ with, and approved by, your Astation.
 
 | Source | Mechanism |
 |---|---|
-| **Claude** | **Harvest.** Claude Code already saves facts on its own. On `atem sync`, atem reads them into the store |
+| **Claude** | **Harvest.** Claude Code already saves facts on its own. A sync reads them into the store |
 | **Codex** | **Instruction.** The managed block in Codex's `AGENTS.md` includes one line: *"To save a durable fact for future sessions, run `atem memory add --agent codex "<fact>"`."* A second line tells Codex to run `atem memory replace <id> "<new fact>"` when a saved fact is outdated; the block shows each fact's short id (see "Fact validity"). |
 | **Any user** | `atem memory add`, `atem skill add` |
 
@@ -164,9 +164,9 @@ MVP.
   skipping the `MEMORY.md` index. `<encoded>` is the project's absolute path
   with non-alphanumeric characters replaced by `-`; for example
   `/home/u/Dev/Agora.Build/Atem` becomes `-home-u-Dev-Agora-Build-Atem`.
-  Decoding is ambiguous, so atem computes the encoded path from the current
-  repo and never decodes. Harvesting therefore runs for the repo you're in
-  when you run `atem sync`.
+  Decoding is ambiguous, so atem computes the encoded path from a folder it
+  knows and never decodes. Harvesting therefore runs for the checkout a sync
+  runs in (see "When a sync runs").
 - **What a file contains:** frontmatter with `name` and `description`, plus a
   type under `metadata.type` or a top-level `type`. The memory's `content` is
   the file body.
@@ -189,7 +189,9 @@ MVP.
   Claude on this machine created it and no other harvested file links to
   it; otherwise the file is just unlinked. An edit that now looks like a
   credential is held back, and the old memory is invalidated with no
-  successor.
+  successor. Only a file gone from a folder atem could read is a deleted one:
+  while the folder is missing or can't be read, nothing changes, and a file
+  that can't be read or parsed keeps its memory.
 - **Held back and excluded:** a file that fails the secret check is
   recorded as `held_back` and isn't synced. A memory the relay refuses as a
   possible credential, or for the reserved token, is also removed and its
@@ -204,7 +206,7 @@ MVP.
   The facts it produced in another scope are still written, because the native
   memory isn't loaded in other checkouts.
 - **On by default,** with a config switch `[memory] harvest_claude = false`
-  to turn it off and a `--no-harvest` flag. Every sync prints what it
+  to turn it off and a `--no-harvest` flag. `atem sync` prints what it
   harvested.
 
 ## Data model
@@ -419,7 +421,7 @@ applies"). `global` and `host` facts go to the user's own files, and `repo` and
 | Fact | Claude | Codex |
 |---|---|---|
 | `global`, `host` | `~/.claude/CLAUDE.md` | `~/.codex/AGENTS.md` |
-| `repo`, `group` | `<repo>/CLAUDE.local.md` | `<repo>/AGENTS.md`, only if not tracked by git |
+| `repo`, `group` (see "Rules for writing into repos") | `<repo>/CLAUDE.local.md` | `<repo>/AGENTS.md` |
 
 ```markdown
 <!-- atem:memory:begin (managed by atem — edits here are overwritten) -->
@@ -439,7 +441,9 @@ Every block ends with this standing instruction for Claude and Codex, so a
 credential named in memory is always fetched when it is used, never copied.
 
 - Nothing outside the markers is ever changed. If the markers are missing,
-  the block is appended. If the file doesn't exist, it's created.
+  the block is appended. If the file doesn't exist, it's created. In a
+  checkout, only a fact begins a block, since the standing instructions are in
+  the user's own files; a block that is there is kept up to date.
 - **Marker integrity:** if the file has a begin marker without an end marker,
   duplicate markers, or a marker nested inside another, atem refuses to
   write that file and reports it. If the reserved `atem:memory:` token
@@ -473,7 +477,8 @@ credential named in memory is always fetched when it is used, never copied.
   `atem skill add` marks one the user made where the skill goes, with
   `by_hand`, until a sync writes another version there.
 - A directory atem wrote for a skill that is deleted, no longer applies here
-  or has another name now is removed, unless the user edited it.
+  or has another name now is removed, unless the user edited it. So is one the
+  user made and `atem skill add` took in, but not where Git would commit it.
 - When the device list takes a group from this host, or removes the host,
   the agents' files in every recorded checkout are `due` from the transaction
   that deletes the rows. The runtime then writes them again, or a sync that
@@ -487,24 +492,60 @@ credential named in memory is always fetched when it is used, never copied.
 - **Drift:** if a managed skill on disk no longer matches the hash atem
   last wrote there, someone edited it locally. atem won't overwrite it. The
   report says so and suggests `atem skill add <dir>` to push the edit.
-- Skills are written atomically: files go into a sibling temp directory,
-  then swap in with a rename-aside. The 1 MB cap applies on write as well
-  as on read.
+- Skills are written atomically: files go into a temp directory, then swap in
+  with a rename-aside. That directory is a sibling in the user's own files, and
+  in Atem's folder for a checkout (see below). The 1 MB cap applies on write as
+  well as on read.
 
 ### Rules for writing into repos
 
 - **Only into a checkout inside this host's `folders`.** Elsewhere no `repo`
   or `group` row applies.
 - **Never write into a file tracked by git.** A repo's `CLAUDE.md` and
-  `AGENTS.md` are often committed, and this repo commits `CLAUDE.md`. Before
-  every write into a repo, atem runs `git ls-files --error-unmatch` and skips
-  tracked paths with a warning. Passing `--allow-tracked` overrides this.
-- When atem creates a file or directory in a repo, it adds the path to
-  `.git/info/exclude`. That is a local-only ignore; atem never edits a
-  committed `.gitignore`.
-- **Worktrees:** a new worktree doesn't contain these local files until
-  `atem sync` runs in it. Phase 2's session-start
-  hook would fix this (not implemented).
+  `AGENTS.md` are often committed, and this repo commits `CLAUDE.md`. Atem
+  skips tracked paths with a warning. Passing `--allow-tracked` overrides this.
+- **Never through a symbolic link, nor into another repo.** Nothing is written
+  to a file or skill directory that is a link or has a `.git` of its own, or is
+  in such a folder of the checkout. Behind a link nothing is taken out either.
+  From a repo in the checkout, a skill Atem had written is taken out, unless
+  Git tracks it or the user edited it. Where `.claude/skills` is a link to
+  `.agents/skills`, the skills are written to the real one for Codex, and both
+  agents read them there. On a host with only Claude, nothing writes the real
+  one, so those skills are nowhere in that checkout.
+- **Git has the last word on every other place.** Atem first adds the paths
+  that are its own to `.git/info/exclude`: a file with nothing in it but the
+  block, and a skill's directory unless the user made it. That is a local-only
+  ignore. Atem only adds lines there, and never edits a committed `.gitignore`.
+  Then it asks Git, in one question, whether each file it has or would have
+  there is ignored. If not (the repo has a rule like `!.claude/skills/**`),
+  nothing is written there, and what Atem had written is taken out. A directory
+  the user made or edited stays.
+- **An `AGENTS.md` that holds other text too** has the block only where a rule
+  other than Atem's own line ignores it: once someone writes in the one Atem
+  made, the block is taken out. Atem's line stays and still hides the file from
+  Git, until the user removes it. `CLAUDE.local.md` keeps the block beside a
+  note, since it is a person's own file by its nature, while `AGENTS.md` is a
+  team's.
+- **Atem makes a file or skill in a folder of its own, then moves it into
+  place:** `atem` in the checkout's Git folder, where no commit looks, or,
+  where nothing can be moved from there since it is on another disk (as for a
+  workspace Atem created, whose Git folder is in the repo's), `.atem` at the
+  top of the checkout. Atem excludes `/.atem` and asks Git about it like the
+  other paths. If Git doesn't ignore it, or something else is there, nothing is
+  written in that checkout, and what Atem had written is taken out. A skill that
+  is taken out goes through the same folder, so half of one is never left in
+  its place. What a stop left in either folder is thrown away at the next
+  write, and `.atem` goes after each.
+- A skill's own `.gitignore` isn't written into a checkout: it could let a
+  commit take the skill in.
+- Atem asks Git before it locks the store, and gives each question 10 seconds.
+  A checkout where Git doesn't answer or can't tell (its index is broken), or
+  whose exclude file can't be read or written, stays as it is; the user's own
+  files are written all the same.
+- **A group whose repos this host hasn't read yet** ([groups.md](groups.md))
+  applies in a checkout that has something of it already, and in no other.
+- **Worktrees:** a new worktree doesn't contain these local files until an
+  agent starts or a sync runs in it (see "When a sync runs").
 
 ### Apply report
 
@@ -636,16 +677,41 @@ atem status                         # its Memory: lines: pending ops, last sync,
 - `list` and `search` show one row per memory: the id abbreviated to the short id plus its last 4 characters (`8245ecf6…e6fe`), and the content cut to fit. `--all` shows every fact this host holds; `--full` shows *everything* about each one, one field per line: the whole id, status (`valid` / `replaced` / `invalidated`), where, confidence, source agent @ machine, `created_at`, `valid_at`, `invalid_at`, `replaced_by`, the relay `seq`, and the content with its line breaks.
 
 - Commands that change something write locally, queue the change, then try a
-  best-effort sync. That sync fails silently when offline and is retried on
-  the next command.
+  best-effort sync, which fails silently when offline.
 - `sync` always handles the user's own files, and a checkout's when the
   current directory is in one.
 - Every command refuses to run without an active Astation pairing, and says
   so plainly.
 
+## When a sync runs
+
+- **By itself**, in the runtime of a paired and verified host whose keys are
+  unlocked (`src/runtime/memory_pass.rs`): when its link to the Station comes
+  up, when an agent's session begins or ends, and 5 minutes after the last such
+  pass began. A pass does what `atem sync` does, in each different checkout the
+  open sessions run in, and those that ended since the last pass began ran in,
+  or once outside any. One runs at a time, and what asks for one meanwhile
+  starts the next when it ends. A folder where Git doesn't answer is left out,
+  and the others are synced. `runtime.log` says why a pass didn't sync
+  everything, once per reason, and when one does again, never a fact's text.
+- **When asked**, by `atem sync`, and after each `atem memory` or `atem skill`
+  command that changes something.
+
+A pass and a command may sync at the same time, as two commands may. A queued
+change can then go out twice, with the same id or version, which counts once
+(see "Relay API"), and every file is written whole.
+
+**An agent starts with what its host holds.** Its worker writes the agents'
+files for its folder from the local store just before it starts it. That uses
+no network, holds the start up for 5 seconds at most, and never stops it: a
+failure is a line in the worker's log. Where Git didn't tell the launch what
+the folder is, it isn't asked again, and only the user's own files are
+written. On a host that isn't paired and verified, or has no store, it writes
+nothing.
+
 ## Sync algorithm
 
-1. **Harvest** Claude's memory for the current repo, unless disabled.
+1. **Harvest** Claude's memory for the checkout it runs in, unless disabled.
 2. **Push** `pending_ops` for memories, then skills (at most 50 memory ops
    and 8 skill ops per request), each request's ops read from the queue after
    the last op sent. Apply `canonical_id` rewrites and remove the
@@ -676,13 +742,12 @@ atem status                         # its Memory: lines: pending ops, last sync,
    note saying so ("Atem stopped retrying it"). Both bounds count: a sync
    runs after every local change too, so five syncs can come within a
    minute of an ordinary rotation.
-   - **In a row** means consecutive syncs (every `atem sync` and every sync
-     after a local change counts, offline ones too: `sync_state.sync_runs`)
-     that sent the op sealed under the same state (mode, key, data account,
-     verification). A sync that didn't send it (offline, a held item, a
-     stopped push) or a new state starts a new run, so a sleep followed by a
-     few refusals, or a refusal under each of several states, never gives
-     up at once.
+   - **In a row** means consecutive syncs (each one of "When a sync runs"
+     counts, offline ones too: `sync_state.sync_runs`) that sent the op sealed
+     under the same state (mode, key, data account, verification). A sync that
+     didn't send it (offline, a held item, a stopped push) or a new state starts
+     a new run, so a sleep followed by a few refusals, or a refusal under each
+     of several states, never gives up at once.
    - The run lives with the queued op (`pending_ops.refused_for_now`,
      `refused_since`, `refused_run`, `refused_state`) and goes with it.
 
@@ -919,6 +984,11 @@ use time with `atem cred run` or `atem cred get`
 
 ## Testing
 
+- **Syncing by itself:** what makes a pass due, one at a time, a cause during
+  a pass, and what the log says (`memory_pass.rs`); with the real runtime and
+  a fake Station (`tests/memory_binary.rs`), another host's fact and a note of
+  Claude's move with no command, an agent starts with its block, and an
+  unpaired host gets no file.
 - **Pure units:** repo-key normalization, scope defaults and refusals, content
   normalization and hashing, frontmatter parsing, type-to-scope mapping,
   managed-block splice (idempotent, never changes text outside the markers,
@@ -978,9 +1048,12 @@ use time with `atem cred run` or `atem cred get`
   memory never pushed, a purge that reaches a second machine, and a purge on
   a locally edited skill that reports instead of deleting.
 - **Adapters:** a temp HOME and a temp git repo. What applies in each scope,
-  the names of skills that share one, tracked-file refusal,
-  `.git/info/exclude` entries, unmanaged-skill clash, drift detection, and
-  no echo to the machine that produced a memory.
+  the names of skills that share one, tracked-file refusal, nothing of Atem's
+  in a commit of everything there (a table of links, repos and ignore rules,
+  with real Git), also after a write that was stopped at any step, and with the
+  Git folder on another disk (`/dev/shm`, skipped where there is none),
+  `.git/info/exclude` entries, unmanaged-skill clash, drift detection, and no
+  echo to the machine that produced a memory.
 - **E2E (headline):** two isolated atem configs, A and B, on one account
   against a relay.
   1. Claude on A saves a `project` memory.
@@ -1259,7 +1332,7 @@ test.
 |---|---|
 | **1 (MVP)** | Everything in this doc except the 1.1 items and the Future sections. Built |
 | **1.1** | Fact validity, local Search, and Skill history and restore. Built |
-| 2 (not implemented) | `atemd` plus session-start hooks (sync and apply automatically, which also fixes worktrees). An `atem mcp` server with `memory_add` and `memory_search` tools, so agents save and search memory directly; this matters most for Codex, whose hooks are weaker |
+| 2 (not implemented) | An `atem mcp` server with `memory_add` and `memory_search` tools, so agents save and search memory directly; this matters most for Codex, whose hooks are weaker |
 | 3 (not implemented) | A guarded nightly clean-up pass: back up first, run the LLM, sanity-check the result, restore the backup on failure. It merges duplicates, widens the scope of facts that apply everywhere, and flags contradictions. Also harvest session transcripts into searchable history before Claude deletes them (30 days by default), and distill them into memory |
 | 4 (not implemented) | Settings, MCP definitions, and hooks, with portable and machine-local fields separated and credential values replaced by references to the credential feature. Gemini and OpenCode adapters |
 

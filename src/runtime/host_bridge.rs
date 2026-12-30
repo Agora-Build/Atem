@@ -756,6 +756,8 @@ pub struct HostBridge {
     pub(super) keys: crate::runtime::keys::Keys,
     /// The host's lock state and what goes with it (`lock_pass.rs`).
     locks: host_work_bridge::Locks,
+    /// The sync of memory and skills (`memory_pass.rs`).
+    memory: host_work_bridge::MemoryPass,
 }
 
 /// Where effects go: the link's client and the broker's sessions.
@@ -1022,6 +1024,11 @@ impl HostBridge {
             cred_reads,
             profile.map(|p| p.paths.cred.clone()),
         );
+        // The sync of memory and skills (none in unit tests).
+        let syncs = profile.is_some() && !cfg!(test);
+        let memory = host_work_bridge::MemoryPass::new(
+            syncs.then(|| Arc::new(host_work_bridge::StationSync) as Arc<_>),
+        );
         // The groups' repos documents: the Station's, opened by the same
         // agent (neither in unit tests unless one gives its own).
         #[cfg(not(test))]
@@ -1039,6 +1046,7 @@ impl HostBridge {
             custody: crate::runtime::custody::Custody::new(custody_agent),
             keys,
             locks,
+            memory,
             local: None,
             host_work: None,
             start_view,
@@ -2513,6 +2521,7 @@ impl HostBridge {
                 self.carry_fetched(&page, &mut cx);
             }
             self.lock_pass(app.connect_retry.unknown_host(), &mut cx);
+            self.memory_pass(&cx);
         }
         // Unlock custody's carrier (#234): its hints, expiry and the
         // custodians' ops, before this pass's relay flush.

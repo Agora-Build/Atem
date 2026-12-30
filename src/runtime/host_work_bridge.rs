@@ -83,6 +83,9 @@ pub(super) use lock_pass::Locks;
 pub(super) use lock_pass::NoReads;
 #[cfg(not(test))]
 pub(super) use lock_pass::StationReads;
+#[path = "memory_pass.rs"]
+mod memory_pass;
+pub(super) use memory_pass::{MemoryPass, StationSync};
 #[path = "delegated/hints.rs"]
 mod delegated_hints;
 #[path = "delegated/host_key_pass.rs"]
@@ -2843,6 +2846,10 @@ mod local_tests {
             cwd: cwd.into(),
             rows: 24,
             cols: 80,
+            repo_key: match &workspace {
+                Some(_) => None,
+                None => crate::memory::repo::repo_key_for(cwd),
+            },
             no_repo_config: workspace.as_ref().is_some_and(|w| w.no_repo_config),
             workspace: workspace
                 .as_ref()

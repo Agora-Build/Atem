@@ -1278,6 +1278,7 @@ impl Server {
                     cwd,
                     rows: rows.clamp(2, 200),
                     cols: cols.clamp(2, 400),
+                    repo_key: None,
                     workspace: None,
                     no_repo_config: false,
                     credentials: false,
@@ -1329,23 +1330,24 @@ impl Server {
                                     cwd: cwd.clone(),
                                 })
                             });
+                            // Read once: the session's worker gets it too.
                             let repo = match &local.workspace {
                                 Some(workspace) => workspace.repo.clone(),
-                                None => Some(crate::memory::repo::repo_key_for(&cwd)),
+                                None => crate::memory::repo::repo_key_for(&cwd),
                             };
                             let groups = groups.unwrap_or_default();
                             // The group it names, and where its MCP servers
                             // are looked up from.
                             let named =
                                 groups
-                                    .launch(|| repo.clone(), group.as_deref())
+                                    .launch(repo.as_deref(), group.as_deref())
                                     .map(|named| {
                                         let place = groups.groups().place_of(
                                             &sid,
                                             repo.as_deref(),
                                             named.as_deref(),
                                         );
-                                        (named, place)
+                                        (named, repo, place)
                                     });
                             (local, held, named)
                         })
@@ -1354,7 +1356,7 @@ impl Server {
                         let named = match &joined {
                             Ok((_, _, named)) => named.clone(),
                             // Nothing starts.
-                            Err(_) => Ok((None, Ok(Place::default()))),
+                            Err(_) => Ok((None, None, Ok(Place::default()))),
                         };
                         // A check that didn't end (it panicked) starts
                         // nothing: a clone's own configuration never loads
@@ -1364,8 +1366,9 @@ impl Server {
                         );
                         let result = match (local, named) {
                             (Ok(_), Err(refused)) => Err(anyhow::anyhow!("{refused}")),
-                            (Ok(local), Ok((named, place))) => {
+                            (Ok(local), Ok((named, repo, place))) => {
                                 request.group_id = named;
+                                request.repo_key = repo;
                                 Ok((local, place))
                             }
                             (Err(error), _) => Err(error),
@@ -2346,6 +2349,7 @@ impl Server {
                 cwd: launch.workspace.dir.clone(),
                 rows: 24,
                 cols: 100,
+                repo_key: None,
                 workspace: Some(workspace.clone()),
                 no_repo_config: launch.workspace.no_repo_config,
                 credentials: launch.auth == super::agent_auth::AuthMode::Credentials,

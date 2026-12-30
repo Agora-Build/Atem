@@ -79,30 +79,36 @@ impl NoteScopes {
     }
 }
 
-pub fn harvest_dir(dir: &Path, atem_id: &str, scopes: &NoteScopes) -> Result<Vec<Harvested>> {
-    let mut out = Vec::new();
-    let rd = match std::fs::read_dir(dir) {
-        Ok(rd) => rd,
-        Err(_) => return Ok(out), // no memory dir yet → nothing to harvest
-    };
-    let mut paths: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
+/// The notes in one of Claude's memory folders.
+#[derive(Debug, Default)]
+pub struct Notes {
+    /// Those Atem takes in.
+    pub items: Vec<Harvested>,
+    /// The origins of the others there: a note that can't be read or parsed
+    /// (now), or of a type Atem doesn't take in. What was saved of one stays.
+    pub others: Vec<String>,
+}
+
+/// The notes in `dir`; none when the folder isn't there or can't be read,
+/// which says nothing of what was saved from it.
+pub fn harvest_dir(dir: &Path, atem_id: &str, scopes: &NoteScopes) -> Option<Notes> {
+    let mut notes = Notes::default();
+    let entries: std::io::Result<Vec<_>> = std::fs::read_dir(dir).and_then(Iterator::collect);
+    let mut paths: Vec<PathBuf> = entries.ok()?.iter().map(|e| e.path()).collect();
     paths.sort();
     for p in paths {
         let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         if !name.ends_with(".md") || name == "MEMORY.md" {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(&p) else { continue };
-        let Some((ty, body)) = parse_memory_file(&text) else { continue };
-        let Some(scope) = scopes.of(&ty) else { continue };
-        out.push(Harvested {
-            origin: format!("{}:{}", atem_id, p.display()),
-            scope,
-            hash: content_hash(&body),
-            content: body,
-        });
+        let origin = format!("{}:{}", atem_id, p.display());
+        let note = std::fs::read_to_string(&p).ok().and_then(|text| parse_memory_file(&text));
+        match note.and_then(|(ty, body)| Some((scopes.of(&ty)?, body))) {
+            Some((scope, body)) => notes.items.push(Harvested { origin, scope, hash: content_hash(&body), content: body }),
+            None => notes.others.push(origin),
+        }
     }
-    Ok(out)
+    Some(notes)
 }
 
 #[cfg(test)]
@@ -159,15 +165,18 @@ mod tests {
     }
 
     #[test]
-    fn harvests_dir_skipping_index_and_unknown() {
+    fn a_folders_notes_are_those_of_a_known_type_and_the_others() {
         let td = tempfile::tempdir().unwrap();
         let d = td.path();
         std::fs::write(d.join("MEMORY.md"), "- [a](a.md)").unwrap();
         std::fs::write(d.join("a.md"), "---\ntype: project\n---\nDialF uses TCP 8765\n").unwrap();
         std::fs::write(d.join("b.md"), "---\ntype: user\n---\nPrefers ripgrep\n").unwrap();
         std::fs::write(d.join("c.md"), "---\ntype: journal\n---\nskip me\n").unwrap();
+        std::fs::write(d.join("d.md"), "half a no").unwrap();
+        std::fs::write(d.join("e.md"), b"---\ntype: user\n---\n\xff\n").unwrap();
         std::fs::write(d.join("notes.txt"), "---\ntype: user\n---\nnope\n").unwrap();
-        let got = harvest_dir(d, "host-1234", &scopes()).unwrap();
+        let Notes { items: got, others } = harvest_dir(d, "host-1234", &scopes()).unwrap();
+        assert_eq!(others, ["c.md", "d.md", "e.md"].map(|name| format!("host-1234:{}", d.join(name).display())));
         assert_eq!(got.len(), 2);
         assert_eq!(got[0].scope.as_ref().ok(), scopes().repo.as_ref());
         assert_eq!(got[0].content, "DialF uses TCP 8765");
@@ -177,7 +186,13 @@ mod tests {
     }
 
     #[test]
-    fn missing_dir_harvests_nothing() {
-        assert!(harvest_dir(Path::new("/nonexistent/atem-test"), "m", &scopes()).unwrap().is_empty());
+    fn a_folder_that_is_missing_or_cannot_be_read_says_nothing() {
+        let td = tempfile::tempdir().unwrap();
+        let file = td.path().join("a.md");
+        std::fs::write(&file, "").unwrap();
+        for folder in [td.path().join("none"), file] {
+            assert!(harvest_dir(&folder, "m", &scopes()).is_none());
+        }
+        assert!(harvest_dir(td.path(), "m", &scopes()).is_some());
     }
 }

@@ -111,7 +111,11 @@ pub fn of_command(
         Some(raw) => crate::memory::repo::repo_key_of(raw)
             .ok_or_else(|| usage(format!("--repo {raw:?} isn't a remote or a repo key")))?,
         None => cwd
-            .and_then(crate::memory::repo::detect_repo)
+            .map(crate::memory::repo::detect_repo)
+            .transpose()
+            // Not [`UNTOLD`]: an unlock wouldn't tell it, so nothing asks again.
+            .map_err(|why| Failure::unavailable(format!("{why:#}")))?
+            .flatten()
             .map(|repo| repo.key)
             .unwrap_or_default(),
     };

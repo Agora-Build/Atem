@@ -1549,7 +1549,7 @@ impl InProcess {
             anyhow::bail!("a credentials launch carries its credential, and only it");
         }
         let sid = request.session_id.to_string();
-        let repo_key = adopt::launch_repo(&request).await;
+        let repo_key = adopt::launch_repo(&request);
         let spec = super::worker_protocol::WorkerSpec::of(
             &request,
             self.socket_dir.join(format!("{sid}.sock")),

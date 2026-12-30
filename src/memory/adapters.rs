@@ -3,12 +3,13 @@
 //! code path does the writing and the safety checks.
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use anyhow::Result;
 use atem_client::rows::scope::RowScope;
 use crate::memory::block::{self, CODEX_CAPTURE_INSTRUCTION, CODEX_REPLACE_INSTRUCTION, CRED_REQUEST_INSTRUCTION, CRED_RUN_INSTRUCTION, CREDENTIAL_INSTRUCTION};
-use crate::memory::gitguard;
+use crate::memory::gitguard::{At, Checkout, Place, COMMITTED};
 use crate::memory::model::{Memory, Scope, Skill};
 use crate::memory::repo::{display_name, RepoInfo};
-use crate::memory::skills_fs::{self, DirState, SkillMarker};
+use crate::memory::skills_fs::{self, DirState, SkillMarker, MARKER_FILE};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mark {
@@ -58,6 +59,9 @@ pub struct Ctx {
     /// The scopes that apply where it runs, the closest first
     /// (memory-and-vault-scopes.md "What a host applies").
     pub applied: Vec<Scope>,
+    /// The groups that may apply there too, by id: which repos they hold
+    /// isn't read on this host yet.
+    pub unread: Vec<String>,
 }
 
 impl Ctx {
@@ -152,27 +156,27 @@ impl Agent {
         }
     }
 
-    /// Where the skills of `scope` are installed, and the checkout that is in.
-    pub fn skills_root<'a>(&self, ctx: &'a Ctx, scope: &Scope) -> Option<(PathBuf, Option<&'a Path>)> {
+    /// Where the skills of `scope` are installed.
+    pub fn skills_root(&self, ctx: &Ctx, scope: &Scope) -> Option<PathBuf> {
         self.skills_dir(ctx, Level::of(scope))
     }
 
     /// Every directory Atem installs skills in from here.
     pub fn skills_roots(&self, ctx: &Ctx) -> Vec<PathBuf> {
         let levels = [Level::User, Level::Checkout];
-        levels.into_iter().filter_map(|level| self.skills_dir(ctx, level)).map(|(root, _)| root).collect()
+        levels.into_iter().filter_map(|level| self.skills_dir(ctx, level)).collect()
     }
 
-    fn skills_dir<'a>(&self, ctx: &'a Ctx, level: Level) -> Option<(PathBuf, Option<&'a Path>)> {
-        let checkout = match level {
-            Level::User => None,
-            Level::Checkout => Some(ctx.repo.as_ref()?.root.as_path()),
+    fn skills_dir(&self, ctx: &Ctx, level: Level) -> Option<PathBuf> {
+        let at = match level {
+            Level::User => &ctx.home,
+            Level::Checkout => &ctx.repo.as_ref()?.root,
         };
         let dot = match self {
             Agent::Claude => ".claude",
             Agent::Codex => ".agents",
         };
-        Some((checkout.unwrap_or(&ctx.home).join(dot).join("skills"), checkout))
+        Some(at.join(dot).join("skills"))
     }
 
     pub fn instructions(&self) -> Vec<&'static str> {
@@ -262,7 +266,7 @@ pub fn skill_targets(ctx: &Ctx, skills: &[Skill], scope: &Scope, name: &str) -> 
         .collect();
     Agent::all().iter()
         .filter_map(|a| a.skills_root(ctx, scope))
-        .flat_map(|(root, _)| installed.iter().map(move |name| root.join(name)))
+        .flat_map(|root| installed.iter().map(move |name| root.join(name)))
         .map(|dir| display_path(&dir, ctx))
         .collect()
 }
@@ -277,29 +281,130 @@ fn display_path(p: &Path, ctx: &Ctx) -> String {
 /// Why a file or directory Git tracks isn't written.
 pub const TRACKED: &str = "skipped: tracked by git";
 
+/// Why such a place is left alone.
+const ELSEWHERE: &str = "skipped: a symbolic link leads there, or it is in a Git repo of its own";
+/// Another sync was at work: the next one writes it.
+const UNASKED: &str = "skipped: left to the next sync";
+
+/// The first of the agents' files that couldn't be written, and why.
+pub fn unwritten(report: &[ReportLine]) -> Option<String> {
+    let failed = report.iter().find(|line| line.mark == Mark::Failed);
+    failed.map(|line| format!("{} {}", line.target, line.detail))
+}
+
 fn line(mark: Mark, target: String, detail: impl Into<String>) -> ReportLine {
     ReportLine { mark, target, detail: detail.into() }
 }
 
-/// Every fact whose scope applies here (`Ctx::applied`): never one of a repo
-/// this host can't name.
-pub fn apply_memory(agent: Agent, ctx: &Ctx, mems: &[Memory]) -> Vec<ReportLine> {
-    let at = |level: Level| -> Vec<Memory> {
-        mems.iter()
-            .filter(|m| Level::of(&m.scope) == level && m.is_valid() && ctx.applies(&m.scope) && !agent.skips_echo(m, ctx))
-            .cloned().collect()
+/// The checkout `ctx` is in, as Git has it now where `mems` and `skills` are
+/// or go.
+pub fn checkout(ctx: &Ctx, mems: &[Memory], skills: &[Skill]) -> Result<Option<Checkout>> {
+    let Some(repo) = &ctx.repo else { return Ok(None) };
+    let agents = Agent::all().into_iter().filter(|agent| agent.discover(ctx));
+    let places = agents.flat_map(|agent| places(agent, ctx, &repo.root, mems, skills));
+    Checkout::read(&repo.root, places.collect()).map(Some)
+}
+
+/// The line of a checkout that can't be read: it stays as it is.
+pub fn unreadable(ctx: &Ctx, why: &anyhow::Error) -> ReportLine {
+    let root = ctx.repo.as_ref().map(|repo| display_path(&repo.root, ctx));
+    line(Mark::Failed, root.unwrap_or_default(), format!("left as it is: {why:#}"))
+}
+
+/// The places in the checkout at `root` where `agent` has something of
+/// Atem's, or gets it.
+fn places(agent: Agent, ctx: &Ctx, root: &Path, mems: &[Memory], skills: &[Skill]) -> Vec<Place> {
+    let mut places = Vec::new();
+    let path = agent.checkout_memory_file(root);
+    if !facts(agent, ctx, mems, Level::Checkout).is_empty() || block::may_be_in(&path) {
+        let own = match std::fs::read_to_string(&path) {
+            // Nothing but the block.
+            Ok(text) => matches!(block::remove(&text), Ok(Some(rest)) if rest.trim().is_empty()),
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        };
+        places.push(Place { files: vec![path.clone()], path, own });
+    }
+    let Some(folder) = agent.skills_dir(ctx, Level::Checkout) else { return places };
+    let skill = |path: PathBuf, files: &BTreeMap<String, Vec<u8>>, own: bool| {
+        let names = files.keys().map(String::as_str).chain([MARKER_FILE]);
+        Place { files: names.map(|name| path.join(name)).collect(), path, own }
     };
-    let mut report = vec![write_block(&agent.global_memory_file(ctx), None, &at(Level::User), agent, ctx)];
-    if let Some(repo) = &ctx.repo {
-        report.push(write_block(&agent.checkout_memory_file(&repo.root), Some(&repo.root), &at(Level::Checkout), agent, ctx));
+    let installs = installs(ctx, skills, Level::Checkout);
+    for (name, s) in installs.iter().filter(|(_, s)| valid_skill_name(&s.name)) {
+        let dir = folder.join(name);
+        let own = match skills_fs::dir_state(&dir) {
+            DirState::Missing => true,
+            // One the user made is Atem's once another version is written.
+            DirState::Managed(marker) => !marker.by_hand || !marker.holds(s),
+            DirState::Unmanaged => continue,
+        };
+        places.push(skill(dir, &skills_fs::in_checkout(s).files, own));
+    }
+    for (dir, marker) in left(&folder, Level::Checkout, &installs) {
+        let files = skills_fs::read_all(&dir).unwrap_or_default();
+        places.push(skill(dir, &files, !marker.by_hand));
+    }
+    places
+}
+
+/// `ctx`, where a group of `Ctx::unread` applies too when something of it is
+/// in the checkout already: it did when its repos were read last.
+pub fn as_written(ctx: &Ctx) -> Ctx {
+    let mut ctx = ctx.clone();
+    let Some(repo) = &ctx.repo else { return ctx };
+    let texts = Agent::all().map(|agent| std::fs::read_to_string(agent.checkout_memory_file(&repo.root)).unwrap_or_default());
+    let folders = Agent::all().into_iter().filter_map(|agent| agent.skills_dir(&ctx, Level::Checkout));
+    let skills: Vec<Scope> = folders.flat_map(|folder| left(&folder, Level::Checkout, &[])).map(|(_, marker)| marker.scope).collect();
+    let unread = ctx.unread.iter().map(|id| Scope::Group(id.clone()));
+    let there = unread.filter(|scope| {
+        let label = format!("({}) ", ctx.label(scope));
+        skills.contains(scope) || texts.iter().any(|text| text.contains(&label))
+    });
+    let there: Vec<Scope> = there.collect();
+    ctx.applied.extend(there);
+    ctx
+}
+
+/// The facts `agent` gets at `level`: every one whose scope applies here
+/// (`Ctx::applied`), and never one of a repo this host can't name.
+fn facts(agent: Agent, ctx: &Ctx, mems: &[Memory], level: Level) -> Vec<Memory> {
+    mems.iter()
+        .filter(|m| Level::of(&m.scope) == level && m.is_valid() && ctx.applies(&m.scope) && !agent.skips_echo(m, ctx))
+        .cloned().collect()
+}
+
+/// Why nothing is written or taken out at a place, if so. With no `at`, it is
+/// the user's own.
+fn closed(at: Option<At>, ctx: &Ctx) -> Option<&'static str> {
+    match at? {
+        At::Elsewhere => Some(ELSEWHERE),
+        At::Tracked if !ctx.allow_tracked => Some(TRACKED),
+        At::Unasked => Some(UNASKED),
+        _ => None,
+    }
+}
+
+/// Writes the facts `agent` gets ([`facts`]). With no `checkout`, the user's
+/// own file alone.
+pub fn apply_memory(agent: Agent, ctx: &Ctx, checkout: Option<&Checkout>, mems: &[Memory]) -> Vec<ReportLine> {
+    let user = facts(agent, ctx, mems, Level::User);
+    let mut report = vec![write_block(&agent.global_memory_file(ctx), None, &user, agent, ctx)];
+    if let Some(checkout) = checkout {
+        let (file, mems) = (agent.checkout_memory_file(&checkout.root), facts(agent, ctx, mems, Level::Checkout));
+        // With no fact here the block would only repeat the standing
+        // instructions of the user's own file: none is begun for that.
+        if !mems.is_empty() || block::may_be_in(&file) {
+            report.push(write_block(&file, Some(checkout), &mems, agent, ctx));
+        }
     }
     report
 }
 
-/// Write via a sibling temp file + rename, so a crash never leaves a
-/// half-written instruction file. A symlink (e.g. into a dotfiles repo) is
-/// followed and the file it points at is replaced, keeping the link.
-fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+/// Write via a temp file in `aside` (none: beside it) + rename, so a crash
+/// never leaves a half-written instruction file. A symlink (e.g. into a
+/// dotfiles repo) is followed and the file it points at is replaced, keeping
+/// the link.
+fn write_atomic(path: &Path, text: &str, aside: Option<&Path>) -> std::io::Result<()> {
     let real = match std::fs::symlink_metadata(path) {
         Ok(md) if md.file_type().is_symlink() => match std::fs::canonicalize(path) {
             Ok(p) => p,
@@ -311,7 +416,13 @@ fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
         },
         _ => path.to_path_buf(),
     };
-    let dir = real.parent().ok_or_else(|| std::io::Error::other("no parent directory"))?;
+    let dir = match aside {
+        Some(aside) => {
+            std::fs::create_dir_all(aside)?;
+            aside
+        }
+        None => real.parent().ok_or_else(|| std::io::Error::other("no parent directory"))?,
+    };
     let name = real.file_name().ok_or_else(|| std::io::Error::other("no file name"))?;
     // Unpredictable name + create_new (O_EXCL): an entry planted at the temp
     // path — e.g. a symlink committed by a malicious repo — is never opened,
@@ -333,13 +444,16 @@ fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     result
 }
 
-fn write_block(path: &Path, repo_root: Option<&Path>, mems: &[Memory], agent: Agent, ctx: &Ctx) -> ReportLine {
+/// Writes `agent`'s block into the file at `path`. In a `checkout`, it is
+/// taken out of one that a commit would take in, or would but for the line
+/// Atem added, when a team wrote in it: Claude's file is a person's own.
+fn write_block(path: &Path, checkout: Option<&Checkout>, mems: &[Memory], agent: Agent, ctx: &Ctx) -> ReportLine {
     let target = display_path(path, ctx);
-    if tracked(path, repo_root, ctx) {
-        return line(Mark::Skipped, target, TRACKED);
+    let (at, aside) = (checkout.map(|checkout| checkout.at(path)), checkout.and_then(|checkout| checkout.aside.as_deref()));
+    if let Some(why) = closed(at, ctx) {
+        return line(Mark::Skipped, target, why);
     }
-    let existed = path.exists();
-    let current = if existed {
+    let current = if path.exists() {
         match std::fs::read_to_string(path) {
             Ok(t) => t,
             Err(e) => return line(Mark::Failed, target, format!("skipped: unreadable ({})", e)),
@@ -347,42 +461,66 @@ fn write_block(path: &Path, repo_root: Option<&Path>, mems: &[Memory], agent: Ag
     } else {
         String::new()
     };
-    let sel = block::select_entries(mems, |scope| ctx.label(scope), agent.shows_ids());
-    let rendered = block::render_block(&sel, &agent.instructions());
-    let next = match block::splice(&current, &rendered) {
-        Ok(n) => n,
+    let rest = match block::remove(&current) {
+        Ok(rest) => rest,
         Err(e) => return line(Mark::Failed, target, format!("skipped: {}", e)),
     };
-    if next != current {
-        if let Some(dir) = path.parent()
-            && let Err(e) = std::fs::create_dir_all(dir) {
-            return line(Mark::Failed, target, format!("skipped: {}", e));
+    let teams = agent == Agent::Codex && !rest.as_ref().unwrap_or(&current).trim().is_empty();
+    let committed = match at {
+        Some(At::Committed(why)) => Some(why),
+        Some(At::Hidden) if teams => Some(COMMITTED),
+        _ => None,
+    };
+    let (next, done) = if let Some(why) = committed {
+        let Some(rest) = rest else { return line(Mark::Skipped, target, format!("skipped: {why}")) };
+        (rest, format!("taken out: {why}"))
+    } else {
+        let sel = block::select_entries(mems, |scope| ctx.label(scope), agent.shows_ids());
+        match block::splice(&current, &block::render_block(&sel, &agent.instructions())) {
+            Ok(next) => (next, format!("{} memories", sel.entries.len())),
+            Err(e) => return line(Mark::Failed, target, format!("skipped: {}", e)),
         }
-        if let Err(e) = write_atomic(path, &next) {
-            return line(Mark::Failed, target, format!("skipped: {}", e));
-        }
+    };
+    if next == current {
+        return line(Mark::Applied, target, done);
     }
-    if let (Some(root), false) = (repo_root, existed) {
-        let _ = gitguard::exclude_locally(root, path);
+    match write_text(path, &next, aside) {
+        Ok(()) => line(Mark::Applied, target, done),
+        Err(e) => line(Mark::Failed, target, format!("skipped: {}", e)),
     }
-    line(Mark::Applied, target, format!("{} memories", sel.entries.len()))
+}
+
+/// Writes `text` into the file at `path`, made in `aside`; no file when that
+/// is nothing.
+fn write_text(path: &Path, text: &str, aside: Option<&Path>) -> std::io::Result<()> {
+    if text.trim().is_empty() {
+        return std::fs::remove_file(path);
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    write_atomic(path, text, aside)
 }
 
 /// Every skill whose scope applies here, installed under its name here
 /// (`installs`). A directory Atem wrote for a skill that has no such name any
 /// more (deleted, no longer applied, renamed) is removed. `due`: this host
-/// lost some of what was written here (`Store::due_checkouts`).
-pub fn apply_skills(agent: Agent, ctx: &Ctx, skills: &[Skill], due: bool) -> Vec<ReportLine> {
+/// lost some of what was written here (`Store::due_checkouts`). With no
+/// `checkout`, the user's own directory alone.
+pub fn apply_skills(agent: Agent, ctx: &Ctx, checkout: Option<&Checkout>, skills: &[Skill], due: bool) -> Vec<ReportLine> {
     let mut report = Vec::new();
-    for level in [Level::User, Level::Checkout] {
-        let Some((root, checkout)) = agent.skills_dir(ctx, level) else { continue };
+    for (level, checkout) in [(Level::User, None), (Level::Checkout, checkout)] {
+        if level == Level::Checkout && checkout.is_none() {
+            continue;
+        }
+        let Some(root) = agent.skills_dir(ctx, level) else { continue };
         let installs = installs(ctx, skills, level);
-        report.extend(remove_left(&root, checkout, level, &installs, skills, due, ctx));
-        for (at, (name, s)) in installs.iter().enumerate() {
+        report.extend(remove_left(left(&root, level, &installs), checkout, skills, due, ctx));
+        for (n, (name, s)) in installs.iter().enumerate() {
             let dir = root.join(name);
             // The one whose own name it is has it, else the first.
             let taken = installs.iter().enumerate().any(|(other, (theirs, o))| {
-                other != at && theirs == name && (o.name == *name || (s.name != *name && other < at))
+                other != n && theirs == name && (o.name == *name || (s.name != *name && other < n))
             });
             report.push(if !valid_skill_name(&s.name) {
                 line(Mark::Clash, display_path(&root, ctx), format!("skipped: invalid skill name {:?}", s.name))
@@ -396,71 +534,90 @@ pub fn apply_skills(agent: Agent, ctx: &Ctx, skills: &[Skill], due: bool) -> Vec
     report
 }
 
-/// Removes the directories in `root` that hold a skill of `skills` and
-/// aren't in `installs`. One of a skill this store doesn't have is left,
-/// unless these files are `due`: then this host held the skill and may not
-/// any more, and only a directory the user made stays.
-fn remove_left(root: &Path, checkout: Option<&Path>, level: Level, installs: &[(String, &Skill)], skills: &[Skill], due: bool, ctx: &Ctx) -> Vec<ReportLine> {
+/// The directories in `root` that hold a skill of `level` and aren't in
+/// `installs`.
+fn left(root: &Path, level: Level, installs: &[(String, &Skill)]) -> Vec<(PathBuf, SkillMarker)> {
     let mut dirs: Vec<PathBuf> = std::fs::read_dir(root).into_iter().flatten().flatten().map(|e| e.path()).collect();
     dirs.sort();
-    dirs.iter()
+    dirs.into_iter()
         .filter(|dir| !installs.iter().any(|(name, _)| dir.file_name().is_some_and(|at| at == name.as_str())))
-        .filter_map(|dir| {
-            let DirState::Managed(marker) = skills_fs::dir_state(dir) else { return None };
-            let known = skills.iter().any(|s| s.scope == marker.scope && s.name == marker.name);
-            if !(known || due && !marker.by_hand) || Level::of(&marker.scope) != level {
-                return None;
-            }
-            Some(match kept(dir, checkout, &marker, ctx) {
-                Some(kept) => kept,
-                None => match std::fs::remove_dir_all(dir) {
-                    Ok(()) => line(Mark::Applied, display_path(dir, ctx), "removed"),
-                    Err(e) => line(Mark::Failed, display_path(dir, ctx), format!("skipped: {}", e)),
-                },
-            })
+        .filter_map(|dir| match skills_fs::dir_state(&dir) {
+            DirState::Managed(marker) if Level::of(&marker.scope) == level => Some((dir, marker)),
+            _ => None,
         })
         .collect()
 }
 
-/// Why the skill directory `dir` Atem wrote stays as it is, if it does:
-/// tracked by Git, or edited by hand.
-fn kept(dir: &Path, checkout: Option<&Path>, marker: &SkillMarker, ctx: &Ctx) -> Option<ReportLine> {
+/// Removes those of `left` that hold a skill of `skills`. One of a skill this
+/// store doesn't have is left, unless a commit would take it in or these
+/// files are `due`: then this host held the skill and may not any more. A
+/// directory the user made stays then, and wherever a commit would take it in.
+fn remove_left(left: Vec<(PathBuf, SkillMarker)>, checkout: Option<&Checkout>, skills: &[Skill], due: bool, ctx: &Ctx) -> Vec<ReportLine> {
+    let at = |dir: &Path| checkout.map(|checkout| checkout.at(dir));
+    left.iter()
+        .filter(|(dir, marker)| {
+            let known = skills.iter().any(|s| s.scope == marker.scope && s.name == marker.name);
+            let committed = matches!(at(dir), Some(At::Committed(_)));
+            if marker.by_hand { known && !committed } else { known || due || committed }
+        })
+        .map(|(dir, marker)| kept(dir, at(dir), marker, ctx).unwrap_or_else(|| remove_skill(dir, checkout, "removed", ctx)))
+        .collect()
+}
+
+fn remove_skill(dir: &Path, checkout: Option<&Checkout>, why: impl Into<String>, ctx: &Ctx) -> ReportLine {
+    match skills_fs::remove_skill_dir(dir, checkout.and_then(Checkout::unseen)) {
+        Ok(()) => line(Mark::Applied, display_path(dir, ctx), why),
+        Err(e) => line(Mark::Failed, display_path(dir, ctx), format!("skipped: {}", e)),
+    }
+}
+
+/// Why the skill directory `dir` Atem wrote stays as it is, if it does: its
+/// place is [`closed`], or it was edited by hand.
+fn kept(dir: &Path, at: Option<At>, marker: &SkillMarker, ctx: &Ctx) -> Option<ReportLine> {
     let target = display_path(dir, ctx);
-    if tracked(dir, checkout, ctx) {
-        return Some(line(Mark::Skipped, target, TRACKED));
+    if let Some(why) = closed(at, ctx) {
+        return Some(line(Mark::Skipped, target, why));
     }
     skills_fs::is_drifted(dir, marker).then(|| {
         line(Mark::Skipped, target, format!("skipped: edited locally — run `atem skill add {}` to push the edit", dir.display()))
     })
 }
 
-fn tracked(path: &Path, checkout: Option<&Path>, ctx: &Ctx) -> bool {
-    !ctx.allow_tracked && checkout.is_some_and(|root| gitguard::is_tracked(root, path))
-}
-
-fn apply_one_skill(dir: &Path, checkout: Option<&Path>, s: &Skill, ctx: &Ctx) -> ReportLine {
+/// Writes the skill `s` in `dir`. In a `checkout`, it is taken out of a
+/// directory that a commit would take in, unless the user made that one.
+fn apply_one_skill(dir: &Path, checkout: Option<&Checkout>, s: &Skill, ctx: &Ctx) -> ReportLine {
     let target = display_path(dir, ctx);
-    let state = skills_fs::dir_state(dir);
-    match &state {
+    let at = checkout.map(|checkout| checkout.at(dir));
+    match skills_fs::dir_state(dir) {
         DirState::Unmanaged => return line(Mark::Clash, target, "skipped: unmanaged skill with same name"),
         DirState::Managed(marker) => {
-            if let Some(kept) = kept(dir, checkout, marker, ctx) {
+            if let Some(kept) = kept(dir, at, &marker, ctx) {
                 return kept;
             }
-            if *marker == (SkillMarker { by_hand: marker.by_hand, ..SkillMarker::of(s) }) {
+            if let (Some(At::Committed(why)), false) = (at, marker.by_hand) {
+                return remove_skill(dir, checkout, format!("taken out: {why}"), ctx);
+            }
+            if marker.holds(s) {
                 return line(Mark::Applied, target, format!("v{} (unchanged)", s.version));
             }
         }
-        DirState::Missing if tracked(dir, checkout, ctx) => return line(Mark::Skipped, target, TRACKED),
-        DirState::Missing => {}
+        DirState::Missing => {
+            if let Some(why) = closed(at, ctx) {
+                return line(Mark::Skipped, target, why);
+            }
+        }
     }
-    if let Err(e) = skills_fs::write_skill_dir(dir, s) {
-        return line(Mark::Failed, target, format!("skipped: {}", e));
+    if let Some(At::Committed(why)) = at {
+        return line(Mark::Skipped, target, format!("skipped: {why}"));
     }
-    if let (Some(root), DirState::Missing) = (checkout, state) {
-        let _ = gitguard::exclude_locally(root, dir);
+    let written = match checkout {
+        Some(checkout) => skills_fs::write_skill_dir(dir, &skills_fs::in_checkout(s), checkout.aside.as_deref()),
+        None => skills_fs::write_skill_dir(dir, s, None),
+    };
+    match written {
+        Ok(()) => line(Mark::Applied, target, format!("v{}", s.version)),
+        Err(e) => line(Mark::Failed, target, format!("skipped: {}", e)),
     }
-    line(Mark::Applied, target, format!("v{}", s.version))
 }
 
 #[cfg(test)]
@@ -468,6 +625,14 @@ mod tests {
     use super::*;
     use crate::memory::model::{content_hash, skill_hash};
     use std::process::Command;
+
+    fn apply_memory(agent: Agent, ctx: &Ctx, mems: &[Memory]) -> Vec<ReportLine> {
+        super::apply_memory(agent, ctx, checkout(ctx, mems, &[]).unwrap().as_ref(), mems)
+    }
+
+    fn apply_skills(agent: Agent, ctx: &Ctx, skills: &[Skill], due: bool) -> Vec<ReportLine> {
+        super::apply_skills(agent, ctx, checkout(ctx, &[], skills).unwrap().as_ref(), skills, due)
+    }
 
     #[test]
     fn invalid_facts_are_not_applied() {
@@ -503,6 +668,7 @@ mod tests {
                 .map(|(id, address)| (id.to_string(), address.to_string()))
                 .into(),
             applied: vec![dialf(), group(DIALF), group(OPS), Scope::Host("nixps-0001".into()), Scope::Global],
+            unread: Vec::new(),
         };
         (td, ctx)
     }
@@ -692,9 +858,209 @@ mod tests {
     #[test]
     fn created_group_file_is_excluded_locally() {
         let (_td, ctx) = setup();
-        apply_memory(Agent::Claude, &ctx, &[]);
+        apply_memory(Agent::Claude, &ctx, &[m(dialf(), "DialF uses TCP 8765", "cli", "x")]);
         let root = &ctx.repo.as_ref().unwrap().root;
         assert!(read(root.join(".git/info/exclude")).lines().any(|l| l == "/CLAUDE.local.md"));
+    }
+
+    /// A checkout gets a block for a fact, never for the instructions alone;
+    /// one that is there is kept up to date.
+    #[test]
+    fn a_checkout_gets_no_file_for_nothing() {
+        let (_td, ctx) = setup();
+        let root = ctx.repo.as_ref().unwrap().root.clone();
+        // Of a repo's rows, one that is Claude's own is in none of its files.
+        let own = m(dialf(), "Noted by Claude here", "claude", "nixps-0001");
+        for mems in [vec![], vec![m(Scope::Global, "Prefers ripgrep", "cli", "x"), own]] {
+            apply_memory(Agent::Claude, &ctx, &mems);
+            assert!(!root.join("CLAUDE.local.md").exists());
+        }
+        apply_memory(Agent::Codex, &ctx, &[]);
+        assert!(!root.join("AGENTS.md").exists());
+        assert!(read(ctx.home.join(".claude/CLAUDE.md")).contains(CREDENTIAL_INSTRUCTION));
+
+        let fact = m(dialf(), "DialF uses TCP 8765", "cli", "x");
+        for agent in Agent::all() {
+            let file = agent.checkout_memory_file(&root);
+            apply_memory(agent, &ctx, std::slice::from_ref(&fact));
+            assert!(read(file.clone()).contains("TCP 8765"));
+            apply_memory(agent, &ctx, &[]);
+            let text = read(file);
+            assert!(!text.contains("TCP 8765") && text.contains(CREDENTIAL_INSTRUCTION), "{text}");
+        }
+    }
+
+    /// Nothing Atem writes in a checkout is in a commit of everything there,
+    /// whatever links and ignore rules the repo has: neither where it is
+    /// written now, nor what an older Atem left there without excluding it.
+    /// Nothing is written or taken out behind a link.
+    #[test]
+    fn a_commit_of_everything_takes_in_nothing_of_atems() {
+        const FILES: [&str; 4] = ["CLAUDE.local.md", "AGENTS.md", ".claude/skills/pager/SKILL.md", ".agents/skills/pager/SKILL.md"];
+        /// What a repo has, made in its root and the user's home; what is
+        /// staged; and which of [`FILES`] an agent finds Atem's in.
+        type Case = (&'static str, fn(&Path, &Path), &'static [&'static str], &'static [usize]);
+        fn put(root: &Path, file: &str, text: &str) {
+            std::fs::write(root.join(file), text).unwrap();
+        }
+        fn link(root: &Path, at: &str, to: impl AsRef<Path>) {
+            let at = root.join(at);
+            let _ = if at.is_dir() { std::fs::remove_dir_all(&at) } else { std::fs::remove_file(&at) };
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(to, at).unwrap();
+        }
+        /// A repo of its own, around what is there.
+        fn repo(root: &Path, at: &str) {
+            let at = root.join(at);
+            std::fs::create_dir_all(&at).unwrap();
+            run_git(&at, &["init", "-q"]);
+            run_git(&at, &["-c", "user.name=x", "-c", "user.email=x@x", "commit", "-q", "--allow-empty", "-m", "x"]);
+        }
+        /// Other text in `file`, which `rule` in the exclude file hides.
+        fn hidden(root: &Path, file: &str, rule: &str) {
+            let text = read(root.join(file));
+            put(root, file, &format!("{text}other text\n"));
+            put(root, ".git/info/exclude", rule);
+        }
+        let cases: [Case; 20] = [
+            ("nothing", |_, _| {}, &[], &[0, 1, 2, 3]),
+            ("a team file", |root, _| put(root, "AGENTS.md", "team file\n"), &["AGENTS.md"], &[0, 2, 3]),
+            ("Claude's skills are Codex's", |root, _| link(root, ".claude/skills", "../.agents/skills"), &[".claude/skills"], &[0, 1, 2, 3]),
+            ("Codex's folder is Claude's", |root, _| link(root, ".agents", ".claude"), &[".agents"], &[0, 1, 2, 3]),
+            ("Claude's skills are a repo", |root, _| repo(root, ".claude/skills"), &[".claude/skills"], &[0, 1, 3]),
+            ("Claude's skill is a repo", |root, _| repo(root, ".claude/skills/pager"), &[".claude/skills/pager"], &[0, 1, 3]),
+            ("Claude's folder is a repo", |root, _| repo(root, ".claude"), &[".claude"], &[0, 1, 3]),
+            ("Codex's folder is a repo", |root, _| repo(root, ".agents"), &[".agents"], &[0, 1, 2]),
+            ("a team's text in Atem's file", |root, _| hidden(root, "AGENTS.md", "/AGENTS.md\n"), &[], &[0, 2, 3]),
+            ("a note in Atem's file for Claude", |root, _| hidden(root, "CLAUDE.local.md", "/CLAUDE.local.md\n"), &[], &[0, 1, 2, 3]),
+            ("a user's text in a file the user excludes", |root, _| hidden(root, "AGENTS.md", "AGENTS.md\n"), &[], &[0, 1, 2, 3]),
+            ("a rule for Claude's skills", |root, _| put(root, ".gitignore", "!.claude/skills/**\n"), &[".gitignore"], &[0, 1, 3]),
+            ("a rule for Codex's skills", |root, _| put(root, ".gitignore", "!.agents/skills/*\n"), &[".gitignore"], &[0, 1, 2]),
+            ("a rule for folders", |root, _| put(root, ".gitignore", "!.claude/skills/*/\n"), &[".gitignore"], &[0, 1, 3]),
+            ("a rule for a file", |root, _| put(root, ".gitignore", "!AGENTS.md\n"), &[".gitignore"], &[0, 2, 3]),
+            // The skill has a `.gitignore` that says otherwise.
+            ("rules for a skill's files", |root, _| put(root, ".gitignore", "!.claude/skills/pager/\n.claude/skills/pager/*\n"), &[".gitignore"], &[0, 1, 2, 3]),
+            ("all but some names", |root, _| put(root, ".gitignore", "*\n!*/\n!*.md\n"), &[], &[]),
+            ("a link to a tracked file", |root, _| {
+                put(root, "CLAUDE.md", "team file\n");
+                run_git(root, &["add", "CLAUDE.md"]);
+                link(root, "AGENTS.md", "CLAUDE.md");
+            }, &["AGENTS.md", "CLAUDE.md"], &[0, 2, 3]),
+            // Claude reads Codex's there.
+            ("a link to no file", |root, _| link(root, "CLAUDE.local.md", "AGENTS.md"), &["CLAUDE.local.md"], &[0, 1, 2, 3]),
+            ("a link to the user's own", |root, home| link(root, "AGENTS.md", home.join(".codex/AGENTS.md")), &["AGENTS.md"], &[0, 2, 3]),
+        ];
+        let mems = [m(dialf(), "DialF uses TCP 8765", "cli", "x"), m(Scope::Global, "Prefers ripgrep", "cli", "x")];
+        let mut pager = sk(dialf(), "pager", 1, "Page the ops channel: TCP 8765");
+        pager.files.insert(".gitignore".into(), b"!*\n".to_vec());
+        let skills = [pager];
+        for (name, setup_repo, staged, written) in cases {
+            for before in [false, true] {
+                let (_td, ctx) = setup();
+                let root = ctx.repo.as_ref().unwrap().root.clone();
+                let apply = || {
+                    let checkout = checkout(&ctx, &mems, &skills).unwrap();
+                    for agent in Agent::all() {
+                        super::apply_memory(agent, &ctx, checkout.as_ref(), &mems);
+                        super::apply_skills(agent, &ctx, checkout.as_ref(), &skills, false);
+                    }
+                };
+                if before {
+                    apply();
+                    put(&root, ".git/info/exclude", "");
+                }
+                setup_repo(&root, &ctx.home);
+                apply();
+                let holds = |file: &str| read(root.join(file)).contains("TCP 8765");
+                let there: Vec<usize> = (0..4).filter(|n| holds(FILES[*n])).collect();
+                assert_eq!(there, written, "{name}, before: {before}");
+                for (at, staged) in [("", staged), (".claude/skills/pager", &[]), (".claude/skills", &[]), (".claude", &[]), (".agents", &[])] {
+                    let at = root.join(at);
+                    if !at.join(".git").exists() || at.is_symlink() {
+                        continue;
+                    }
+                    run_git(&at, &["add", "-A"]);
+                    let git = |args: &[&str]| {
+                        let out = Command::new("git").arg("-C").arg(&at).args(args).output().unwrap();
+                        String::from_utf8(out.stdout).unwrap()
+                    };
+                    let names = git(&["diff", "--cached", "--name-only"]);
+                    assert_eq!(names.lines().collect::<Vec<_>>(), staged, "{name}, before: {before}");
+                    let content = git(&["diff", "--cached"]);
+                    assert!(!content.contains("TCP 8765") && !content.contains(block::RESERVED), "{name}, before: {before}: {content}");
+                }
+                for agent in Agent::all() {
+                    assert!(read(agent.global_memory_file(&ctx)).contains("ripgrep"), "{name}, before: {before}");
+                }
+            }
+        }
+    }
+
+    /// What a repo in the checkout has of its own is no business of Atem's, and
+    /// a repo made in a skill stays when the skill is taken out.
+    #[test]
+    fn a_repo_in_the_checkout_keeps_what_it_has() {
+        let (_td, ctx) = setup();
+        let folder = ctx.repo.as_ref().unwrap().root.join(".claude/skills");
+        let names = ["atems", "outer", "inner"];
+        let skills = names.map(|name| sk(dialf(), name, 1, "x"));
+        apply_skills(Agent::Claude, &ctx, &skills, false);
+        run_git(&folder, &["add", "-f", "outer"]);
+        run_git(&folder, &["init", "-q"]);
+        run_git(&folder, &["add", "inner"]);
+        run_git(&folder.join("atems"), &["init", "-q"]);
+        apply_skills(Agent::Claude, &ctx, &skills, false);
+        assert_eq!(names.map(|name| folder.join(name).join("SKILL.md").exists()), [false, true, true]);
+        assert!(folder.join("atems/.git/HEAD").exists());
+    }
+
+    /// A block in a file with other text is taken out of it once Git doesn't
+    /// ignore it any more; while Git does, it is kept up to date there.
+    #[test]
+    fn a_block_beside_other_text_is_there_while_git_ignores_the_file() {
+        let (_td, ctx) = setup();
+        let root = ctx.repo.as_ref().unwrap().root.clone();
+        let (team, ignore) = (root.join("AGENTS.md"), root.join(".gitignore"));
+        let writes = |fact: &str| apply_memory(Agent::Codex, &ctx, &[m(dialf(), fact, "cli", "x")])[1].mark;
+        std::fs::write(&team, "team file\n").unwrap();
+        std::fs::write(&ignore, "AGENTS.md\n").unwrap();
+        for fact in ["TCP 8765", "TCP 9000"] {
+            assert_eq!(writes(fact), Mark::Applied);
+            let text = read(team.clone());
+            assert!(text.starts_with("team file\n") && text.contains(fact) && text.matches("TCP").count() == 1, "{text}");
+        }
+        std::fs::remove_file(&ignore).unwrap();
+        for mark in [Mark::Applied, Mark::Skipped] {
+            assert_eq!(writes("TCP 9000"), mark);
+            assert_eq!(read(team.clone()), "team file\n");
+        }
+    }
+
+    /// A skill's directory the user made isn't excluded and stays; the next
+    /// version is Atem's, so it goes there only once Git ignores it.
+    #[test]
+    fn a_skill_directory_the_user_made_is_not_hidden_from_git() {
+        let (_td, ctx) = setup();
+        let root = ctx.repo.as_ref().unwrap().root.clone();
+        let dir = root.join(".claude/skills/pager");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("SKILL.md"), "mine").unwrap();
+        std::fs::write(dir.join(".gitignore"), "*.log\n").unwrap();
+        let mut mine = sk(dialf(), "pager", 1, "mine");
+        mine.files = skills_fs::read_skill_dir(&dir).unwrap();
+        skills_fs::adopt(&dir, &mine).unwrap();
+        let ignore = root.join(".gitignore");
+        let exclude = || read(root.join(".git/info/exclude")).contains("/.claude/skills/pager");
+        let writes = |skill: &Skill| apply_skills(Agent::Claude, &ctx, std::slice::from_ref(skill), false).remove(0).detail;
+        assert_eq!(writes(&mine), "v1 (unchanged)");
+        assert!(!exclude());
+        let next = sk(dialf(), "pager", 2, "theirs");
+        std::fs::write(&ignore, "!.claude/skills/*\n").unwrap();
+        assert_eq!(writes(&next), format!("skipped: {COMMITTED}"));
+        assert_eq!(read(dir.join("SKILL.md")), "mine");
+        std::fs::remove_file(&ignore).unwrap();
+        assert_eq!(writes(&next), "v2");
+        assert!(exclude());
     }
 
     #[test]
