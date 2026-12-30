@@ -1336,6 +1336,15 @@ impl Worker {
         self.commands.broker_gone();
         if let Some(aside) = &mut self.aside {
             aside.broker_gone();
+            for keys in &mut aside.keys {
+                // Counted now, for the next broker, which nobody of these
+                // tells what became of them.
+                if let BrokerMsg::Write { seq, bytes, .. } = keys
+                    && counts(std::mem::replace(seq, OWN_KEYS), bytes)
+                {
+                    self.input.count_input();
+                }
+            }
         }
         if let Some(cred) = self.cred.as_mut() {
             cred.refreshes.disconnected();
@@ -1558,9 +1567,9 @@ impl Worker {
                 _ => {}
             }
         }
-        if let BrokerMsg::Write { bytes, .. } = &message
+        if let BrokerMsg::Write { seq, bytes, .. } = &message
             && !self.kept_text.is_empty()
-            && write_bytes(bytes).is_ok_and(|b| crate::pty_session::may_leave_a_draft(&b))
+            && counts(*seq, bytes)
         {
             // It was typed before these keys.
             self.write_kept_text();
@@ -1579,10 +1588,10 @@ impl Worker {
         // Counted as the broker counted it, whether it is written or not:
         // the marks compare the two counts.
         let mut counted = false;
-        if let BrokerMsg::Write { bytes, .. } = &message
-            && let Ok(bytes) = write_bytes(bytes)
-            && crate::pty_session::may_leave_a_draft(&bytes)
+        if let BrokerMsg::Write { seq, bytes, .. } = &message
+            && counts(*seq, bytes)
         {
+            let bytes = write_bytes(bytes).unwrap_or_default();
             self.chat.on_input(&bytes, self.input.count_input());
             counted = true;
         }
@@ -2137,7 +2146,7 @@ impl Worker {
 
     /// Keeps the text of `keys` for the box.
     fn keep_text(&mut self, keys: Vec<BrokerMsg>) {
-        let before = self.input.input_count();
+        let mut counted = 0;
         let mut kept: Vec<KeptText> = Vec::new();
         for keys in keys {
             let BrokerMsg::Write {
@@ -2150,6 +2159,9 @@ impl Worker {
             else {
                 continue;
             };
+            if counts(seq, &bytes) {
+                self.input.count_input();
+            }
             let bytes = match write_bytes(&bytes) {
                 Ok(bytes) => bytes,
                 Err(error) => {
@@ -2157,9 +2169,7 @@ impl Worker {
                     continue;
                 }
             };
-            if crate::pty_session::may_leave_a_draft(&bytes) {
-                self.input.count_input();
-            }
+            counted += u64::from(crate::pty_session::may_leave_a_draft(&bytes));
             if not_after.is_some()
                 && let Err(error) = self.admit(input_epoch)
             {
@@ -2185,8 +2195,8 @@ impl Worker {
         if !kept.is_empty() {
             self.typed.is_back(input_count);
             self.kept_text.extend(kept);
-        } else if input_count > before {
-            self.typed_nothing(before);
+        } else if counted > 0 {
+            self.typed_nothing(input_count - counted);
         }
     }
 
@@ -2836,6 +2846,12 @@ fn written(seq: u64, bytes_written: usize) -> WorkerMsg {
         consumed: false,
         error: None,
     }
+}
+
+/// Whether the write `seq` of `bytes` is one more terminal input: it may leave a
+/// draft, and wasn't counted yet (`broker_gone`).
+fn counts(seq: u64, bytes: &str) -> bool {
+    seq != OWN_KEYS && write_bytes(bytes).is_ok_and(|b| crate::pty_session::may_leave_a_draft(&b))
 }
 
 /// Input consumed (nothing written) because it handed a waiting approval to

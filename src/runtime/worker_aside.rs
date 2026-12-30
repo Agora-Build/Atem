@@ -295,10 +295,19 @@ impl Aside {
         }
     }
 
-    /// The broker is gone: no message comes, and what it sent goes with it.
+    /// The broker is gone: no message comes. The keys of a remote controller go
+    /// with it, those typed at this machine stay.
     pub fn broker_gone(&mut self) {
         self.messages = 0;
-        self.keys.clear();
+        (self.keys).retain(|keys| {
+            matches!(
+                keys,
+                BrokerMsg::Write {
+                    not_after: None,
+                    ..
+                }
+            )
+        });
     }
 
     fn is_empty(&self) -> bool {

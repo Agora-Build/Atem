@@ -1085,6 +1085,34 @@ fn keys_typed_meanwhile_dont_go_alone() {
     assert!(within(5, || t.did("typed  not the tests please")));
 }
 
+/// The runtime ends during a Send Anyway: what was typed at this machine's
+/// terminal goes to the agent all the same, and the next runtime knows of it.
+#[test]
+fn keys_typed_meanwhile_outlive_the_broker() {
+    let mut t = Approving::boxed("ses-bbbbbbbb5555");
+    t.types(1, b"fix the login");
+    t.offered(true);
+    t.set_aside(2, 2);
+    assert_eq!(t.aside(2).0, "next");
+    t.types(3, b" page");
+    t.types(4, b"\r");
+    t.types(5, b"and the");
+    // A remote controller's go with the runtime.
+    t.broker.send(
+        json!({"op": "write", "seq": 6, "bytes": STANDARD.encode(b" nothing"),
+        "input_epoch": 0, "not_after": u64::MAX >> 1}),
+    );
+    t.broker.stream.shutdown(std::net::Shutdown::Both).unwrap();
+    let socket = t.socket.clone();
+    t.broker = Broker::adopt(&socket).0;
+    let snapshot = t.broker.until(|m, _| m["op"] == "chat_snapshot").pop();
+    assert_eq!(snapshot.unwrap()["input_count"], 4);
+    assert!(within(10, || t.did("typed fix the login page")));
+    t.screen_shows("❯ and the");
+    t.types(1, b" rest");
+    t.screen_shows("❯ and the rest");
+}
+
 /// A question that comes up during a Send Anyway doesn't get the keys typed
 /// before: their text goes into the box after it.
 #[test]
