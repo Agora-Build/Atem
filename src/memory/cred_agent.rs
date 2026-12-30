@@ -20,7 +20,7 @@ use atem_client::session::keys::ItemResult;
 use crate::memory::account_keys::{AccountKeys, MISSING_KEY};
 use crate::memory::cred_keys::{
     Coded, CredHmacs, CredKeyring, CredRow, CredScope, Holder, LIST_UNAVAILABLE, Opened,
-    OpenedContent,
+    OpenedContent, ServerMembers,
 };
 use crate::memory::custody;
 use crate::memory::custody_grant;
@@ -208,6 +208,9 @@ pub enum Request {
     /// What a start request carries in place of the row's reference
     /// (`CredKeyring::key`): for Atem's own code, printed by no command.
     CredKey(CredRow),
+    /// The row's MCP server, its secret members too (`CredKeyring::server`):
+    /// for Atem's own code, printed by no command.
+    CredServer(CredRow),
     /// Unlock custody (custody.rs; e2e-encryption.md "Unlock custody
     /// (#234)"): a rotation, its copies sealed to the custodians at the
     /// committed head this agent reads itself. `created_at` is a reading of
@@ -335,6 +338,14 @@ pub enum Reply {
     /// A connection's public fields. Its secret never leaves the agent.
     CredConnection {
         public: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sessions: Vec<String>,
+    },
+    /// An MCP server's members, each secret one base64, as
+    /// [`Reply::CredValue`]'s.
+    CredServer {
+        public: BTreeMap<String, String>,
+        secret_b64: BTreeMap<String, Zeroizing<String>>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         sessions: Vec<String>,
     },
@@ -1661,6 +1672,10 @@ impl CredAgent {
                 let holder = self.cred_holder(row.session.as_deref())?;
                 self.creds.key(&holder, &row).map(Reply::from)
             }
+            Request::CredServer(row) => {
+                let holder = self.cred_holder(row.session.as_deref())?;
+                self.creds.server(&holder, &row).map(Reply::from)
+            }
             Request::CustodyBegin {
                 created_at,
                 reason,
@@ -2209,6 +2224,17 @@ impl From<Opened> for Reply {
                 app_id,
                 sessions,
             },
+            OpenedContent::Server(ServerMembers { public, secret }) => Reply::CredServer {
+                public,
+                secret_b64: secret
+                    .into_iter()
+                    .map(|(name, value)| {
+                        let value = Zeroizing::new(STANDARD.encode(value.as_bytes()));
+                        (name, value)
+                    })
+                    .collect(),
+                sessions,
+            },
         }
     }
 }
@@ -2341,8 +2367,8 @@ pub trait CredAgentApi: Send + Sync {
         }
     }
 
-    /// Account Credentials: what `request` (`cred_open`, `cred_token` or
-    /// `cred_key`) gives of its row.
+    /// Account Credentials: what `request` (`cred_open`, `cred_token`,
+    /// `cred_key` or `cred_server`) gives of its row.
     fn cred_row(&self, request: Request) -> Result<Opened> {
         let (content, sessions) = match self.call(request)? {
             Reply::CredValue {
@@ -2358,6 +2384,20 @@ pub trait CredAgentApi: Send + Sync {
                 app_id,
                 sessions,
             } => (OpenedContent::Token { token, app_id }, sessions),
+            Reply::CredServer {
+                public,
+                secret_b64,
+                sessions,
+            } => {
+                let secret = secret_b64
+                    .into_iter()
+                    .map(|(name, value)| Ok((name, decode_value(&value)?)))
+                    .collect::<Result<_>>()?;
+                (
+                    OpenedContent::Server(ServerMembers { public, secret }),
+                    sessions,
+                )
+            }
             _ => return unexpected(),
         };
         Ok(Opened { content, sessions })

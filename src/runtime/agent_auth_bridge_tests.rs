@@ -856,7 +856,8 @@ fn aa_a_launchs_environment_gets_the_credentials_it_names() {
             launch.guard = Arc::new(move || passes);
             launch.check = check.map(|says| Arc::new(move || says) as _);
             let launcher = crate::runtime::broker::Launcher::Process(paths.clone());
-            let refused = crate::runtime::server::spawn_ready(launcher, &launch, ready).await;
+            let refused =
+                crate::runtime::server::spawn_ready(launcher, &launch, ready, Vec::new()).await;
             let refused = refused.err().expect("not spawned");
             assert_eq!(refused.downcast_ref::<NotSpawned>(), says.as_ref());
         }
@@ -1102,10 +1103,7 @@ fn aa_a_credentials_launch_resolves_its_key_before_the_spawn() {
         let waits = crate::runtime::adopt::spawn_guarded(
             &paths,
             &ready.request,
-            crate::runtime::adopt::Start {
-                env: Some(ready.env.clone()),
-                credential: None,
-            },
+            ready.env.clone().into(),
             Some(passes),
             None,
         )
@@ -1122,10 +1120,7 @@ fn aa_a_credentials_launch_resolves_its_key_before_the_spawn() {
         let waits = crate::runtime::adopt::spawn_guarded(
             &paths,
             &ready.request,
-            crate::runtime::adopt::Start {
-                env: Some(ready.env.clone()),
-                credential: None,
-            },
+            ready.env.clone().into(),
             Some(Arc::new(|| false)),
             Some(go),
         )

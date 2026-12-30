@@ -12,7 +12,7 @@
 //! minute, the agent-auth tests' fake CLIs starting it at the same time,
 //! and the first request's 60 s wait ran out with nothing wrong in Atem.
 use super::*;
-use crate::runtime::adopt::{Adoption, SpawnRequest, SpawnWorkspace};
+use crate::runtime::adopt::{Adoption, SpawnRequest, SpawnWorkspace, Start};
 use crate::runtime::broker::{BrokerSession, InProcess, Launcher, SessionState};
 use crate::runtime::protocol::LaunchEnv;
 use crate::session::Provider;
@@ -141,6 +141,14 @@ fn credential(value: &str, upstream: &str) -> WireCredential {
     }
 }
 
+/// A launch in `env` with `credential`.
+fn with_credential(env: LaunchEnv, credential: WireCredential) -> Start {
+    Start {
+        credential: Some(credential),
+        ..env.into()
+    }
+}
+
 /// Codex's OpenAI key as the resolver gives it.
 fn openai(value: &str, upstream: &str) -> WireCredential {
     WireCredential {
@@ -257,7 +265,7 @@ impl Rig {
             Provider::Codex => openai(KEY, &format!("{}/v1", upstream.base)),
         };
         let (handle, created) = launcher
-            .spawn_guarded(request.clone(), env, Some(first), guard, None)
+            .spawn_guarded(request.clone(), with_credential(env, first), guard, None)
             .await
             .unwrap();
         let session = BrokerSession::launched(handle, &request, created);
@@ -742,8 +750,7 @@ async fn a_credential_of_another_provider_starts_nothing() {
     let started = launcher
         .spawn_guarded(
             request,
-            env,
-            Some(credential(KEY, "https://api.anthropic.com")),
+            with_credential(env, credential(KEY, "https://api.anthropic.com")),
             guard,
             None,
         )
@@ -860,7 +867,7 @@ async fn a_credential_goes_with_its_mode_only() {
     // unknown outcome).
     let missing = launcher
         .clone()
-        .spawn_guarded(request.clone(), env.clone(), None, guard.clone(), None)
+        .spawn_guarded(request.clone(), env.clone(), guard.clone(), None)
         .await
         .unwrap_err();
     assert_eq!(
@@ -875,8 +882,7 @@ async fn a_credential_goes_with_its_mode_only() {
                 credentials: false,
                 ..request
             },
-            env,
-            Some(credential(KEY, "https://api.anthropic.com")),
+            with_credential(env, credential(KEY, "https://api.anthropic.com")),
             guard,
             None,
         )

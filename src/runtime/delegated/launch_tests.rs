@@ -149,7 +149,6 @@ async fn spawn(rig: &mut LocalRig, root: &Path, launch: &RemoteLaunch) -> Option
                 ("CLAUDE_CLI_BIN".into(), bin.display().to_string()),
                 ("FAKE_DIR".into(), fake.display().to_string()),
             ]),
-            None,
             launch.guard.clone(),
             launch.check.clone(),
         )

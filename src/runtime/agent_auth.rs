@@ -824,20 +824,30 @@ pub fn bin(provider: Provider, env: &LaunchEnv) -> Option<PathBuf> {
             .binary()
             .to_owned(),
     };
+    if name.contains('/') {
+        return Some(PathBuf::from(name));
+    }
+    program(env, &name)
+}
+
+/// The program `name`, a path or one looked up on `env`'s `PATH`. None when
+/// it isn't there, or can't be run.
+pub fn program(env: &LaunchEnv, name: &str) -> Option<PathBuf> {
+    let runs = |candidate: &PathBuf| {
+        std::fs::metadata(candidate)
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
     if name.is_empty() {
         return None;
     }
     if name.contains('/') {
-        return Some(PathBuf::from(name));
+        return Some(PathBuf::from(name)).filter(runs);
     }
     var(env, "PATH")?
         .split(':')
         .filter(|dir| !dir.is_empty())
-        .map(|dir| Path::new(dir).join(&name))
-        .find(|candidate| {
-            std::fs::metadata(candidate)
-                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        })
+        .map(|dir| Path::new(dir).join(name))
+        .find(runs)
 }
 
 /// The status check (§2): `bin auth status --json` (Claude Code) or `bin

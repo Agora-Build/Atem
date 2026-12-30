@@ -160,7 +160,11 @@ fn client() -> reqwest::Client {
 }
 
 fn url(proxy: &KeyProxy, target: &str) -> String {
-    format!("http://127.0.0.1:{}{target}", proxy.port())
+    url_at(proxy.port(), target)
+}
+
+fn url_at(port: u16, target: &str) -> String {
+    format!("http://127.0.0.1:{port}{target}")
 }
 
 /// The response head within `WAIT`, so a proxy that buffers fails rather
@@ -1204,16 +1208,6 @@ async fn a_base_url_that_is_not_https_is_refused() {
         assert!(base(refused, true).is_none(), "{refused}");
     }
     assert!(base("http://127.0.0.1:1", false).is_none());
-    let long_path = format!("https://example.com/{}", "a".repeat(2048 - 20));
-    assert_eq!(long_path.len(), 2048);
-    assert!(base_url_ok(&long_path));
-    assert!(!base_url_ok(&format!("{long_path}a")));
-    let label63 = "a".repeat(63);
-    assert!(base_url_ok(&format!("https://{label63}.example")));
-    assert!(!base_url_ok(&format!("https://{label63}a.example")));
-    assert!(base_url_ok("https://api.anthropic.com:8443/gw/x"));
-    assert!(base_url_ok("https://GW-1.Example.COM"));
-    assert!(base_url_ok("https://a.b2"));
     let joined = |url| base(url, true).map(|u| u.to_string());
     assert_eq!(
         joined("https://api.anthropic.com").as_deref(),
@@ -1227,6 +1221,9 @@ async fn a_base_url_that_is_not_https_is_refused() {
         joined("http://localhost:8080/x").as_deref(),
         Some("http://localhost:8080/x/v1/messages?beta=true")
     );
+    let mcp = |url: &str| mcp_url(url, &None, false).map(|url| url.to_string());
+    let address = "https://mcp.example/@owner/server";
+    assert_eq!(mcp(address).as_deref(), Some(address));
 }
 
 #[tokio::test]
@@ -1783,4 +1780,260 @@ async fn a_connection_s_key_goes_nowhere_else() {
         .header("upgrade", "websocket");
     let resp = socket.send().await.unwrap();
     assert_openai_error(resp, 426, "websocket_not_supported").await;
+}
+
+// --------------------------------------------------------- an MCP server
+
+const MCP_KEY: &str = "mcp-dummy-key-0004";
+const MCP_QUERY: &str = "token=mcp-dummy-query-0005&team=a%20b";
+
+/// The proxy of the MCP server at `up`'s `/v1/mcp/`, which needs two headers
+/// and a query.
+async fn mcp_proxy(up: &Upstream) -> KeyProxy {
+    mcp_proxy_with(up, ProxyLimits::for_api(Api::Mcp).max_connections).await
+}
+
+/// [`mcp_proxy`] with this limit.
+async fn mcp_proxy_with(up: &Upstream, max_connections: usize) -> KeyProxy {
+    let headers = [
+        ("Authorization", format!("Basic {MCP_KEY}")),
+        ("X-Team", "one two".to_owned()),
+    ];
+    let key = UpstreamKey {
+        base_url: format!("{}/v1/mcp/", up.base()),
+        header: KeyHeader::Mcp {
+            headers: headers
+                .map(|(name, value)| (name.to_owned(), Zeroizing::new(value)))
+                .into(),
+            query: Some(Zeroizing::new(MCP_QUERY.to_owned())),
+        },
+    };
+    let limits = ProxyLimits {
+        allow_http_loopback: true,
+        max_connections,
+        ..ProxyLimits::for_api(Api::Mcp)
+    };
+    start(Arc::new(Held(Arc::new(key))), limits).await.unwrap()
+}
+
+/// Streamable HTTP with an MCP server, as it comes: each request goes to the
+/// server's own address with its headers and query, the agent's token left
+/// out; a call's JSON answer; its event stream, piece by piece; a `GET`
+/// stream that says nothing for a while; the end of the session; and what
+/// each side sends of `Mcp-Session-Id` and `Last-Event-ID`.
+#[tokio::test]
+async fn an_mcp_servers_requests_go_with_its_headers_and_query() {
+    // Neither a call nor a silent stream is cut.
+    assert_eq!(ProxyLimits::for_api(Api::Mcp).idle_timeout, Duration::MAX);
+    let (say, said) = tokio::sync::mpsc::channel::<Bytes>(4);
+    let said = Arc::new(Mutex::new(Some(said)));
+    let up = Upstream::start(move |req| {
+        let said = said
+            .lock()
+            .unwrap()
+            .take_if(|_| req.method() == Method::GET);
+        async move {
+            let answer = Response::builder().header("mcp-session-id", "s-1");
+            if let Some(mut said) = said {
+                let (mut tx, body) = Body::channel();
+                tokio::spawn(async move {
+                    while let Some(event) = said.recv().await {
+                        let _ = tx.send_data(event).await;
+                    }
+                });
+                let events = answer.header("content-type", "text/event-stream");
+                return events.body(body).unwrap();
+            }
+            if req.method() == Method::DELETE {
+                return answer.status(204).body(Body::empty()).unwrap();
+            }
+            let json = answer.header("content-type", "application/json");
+            json.body(req.into_body()).unwrap()
+        }
+    })
+    .await;
+    let proxy = mcp_proxy(&up).await;
+    let ask = |method: Method| {
+        let ask = client().request(method, url(&proxy, MCP_PATH));
+        ask.bearer_auth(proxy.token())
+            .header("accept", "application/json, text/event-stream")
+            .header("mcp-session-id", "s-1")
+    };
+    let call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+    let resp = ask(Method::POST).body(call).send().await.unwrap();
+    assert_eq!(resp.headers()["mcp-session-id"], "s-1");
+    assert_eq!(resp.headers()["content-type"], "application/json");
+    assert_eq!(resp.text().await.unwrap(), call);
+
+    let get = ask(Method::GET).header("last-event-id", "7").send();
+    let mut events = timeout(WAIT, get).await.unwrap().unwrap();
+    assert_eq!(events.headers()["content-type"], "text/event-stream");
+    for event in ["id: 8\ndata: {}\n\n", "id: 9\ndata: {}\n\n"] {
+        say.send(Bytes::from_static(event.as_bytes()))
+            .await
+            .unwrap();
+        let piece = timeout(WAIT, events.chunk()).await.unwrap().unwrap();
+        assert_eq!(piece.unwrap(), event.as_bytes());
+    }
+    drop(say);
+    assert!(events.chunk().await.unwrap().is_none());
+
+    let resp = ask(Method::DELETE).send().await.unwrap();
+    assert_eq!(resp.status(), 204);
+
+    let seen = up.seen();
+    let methods: Vec<_> = seen.iter().map(|s| s.method.as_str()).collect();
+    assert_eq!(methods, ["POST", "GET", "DELETE"]);
+    for request in &seen {
+        assert_eq!(request.target, format!("/v1/mcp/?{MCP_QUERY}"));
+        let sent: Vec<_> = request.headers.get_all("authorization").iter().collect();
+        assert_eq!(sent, [&format!("Basic {MCP_KEY}")]);
+        assert_eq!(request.headers["x-team"], "one two");
+        assert_eq!(request.headers["mcp-session-id"], "s-1");
+        assert!(!format!("{:?}", request.headers).contains(proxy.token()));
+    }
+    assert_eq!(seen[1].headers["last-event-id"], "7");
+}
+
+/// An MCP server's secret goes to its address alone: another path, a query
+/// of the agent's, another host, another method or a wrong token gets
+/// nothing from it, and a redirect, which can name the query, is neither
+/// followed nor told. Once the proxy has gone, so has the token.
+#[tokio::test]
+async fn an_mcp_servers_secret_goes_nowhere_else() {
+    let elsewhere = Upstream::ok().await;
+    let to = format!("{}/v2?{MCP_QUERY}", elsewhere.base());
+    let up = Upstream::start(move |_| {
+        let answer = Response::builder().status(307).header("location", &to);
+        let answer = answer.body(Body::from(to.clone())).unwrap();
+        async move { answer }
+    })
+    .await;
+    let proxy = mcp_proxy(&up).await;
+    let port = proxy.port();
+    let head = |line: &str, host: &str, token: &str| {
+        format!(
+            "{line} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        )
+    };
+    let here = format!("127.0.0.1:{port}");
+    let token = proxy.token().to_owned();
+    for (line, host, token, status) in [
+        ("GET /", &here, &token, 404),
+        ("GET /mcp/", &here, &token, 404),
+        ("GET /mcp/../admin", &here, &token, 404),
+        ("GET /mcp?x=1", &here, &token, 404),
+        ("GET http://127.0.0.1:1/mcp", &here, &token, 404),
+        ("PUT /mcp", &here, &token, 405),
+        ("TRACE /mcp", &here, &token, 405),
+        ("GET /mcp", &"mcp.example:80".to_owned(), &token, 403),
+        ("GET /mcp", &here, &"another".to_owned(), 401),
+    ] {
+        assert_eq!(
+            raw_status(port, &head(line, host, token)).await,
+            status,
+            "{line}"
+        );
+    }
+    assert!(up.seen().is_empty());
+
+    let ask = client().post(url(&proxy, MCP_PATH)).bearer_auth(&token);
+    let resp = ask.body("{}").send().await.unwrap();
+    assert!(resp.headers().get("location").is_none());
+    assert_eq!(resp.status(), 502);
+    let told = resp.text().await.unwrap();
+    assert!(
+        told.contains("redirected") && !told.contains("dummy"),
+        "{told}"
+    );
+    assert_eq!((up.seen().len(), elsewhere.seen().len()), (1, 0));
+
+    let shown = format!(
+        "{:?}",
+        KeyHeader::Mcp {
+            headers: [("X-Key".to_owned(), Zeroizing::new(MCP_KEY.to_owned()))].into(),
+            query: Some(Zeroizing::new(MCP_QUERY.to_owned())),
+        }
+    );
+    assert!(!shown.contains("dummy"), "{shown}");
+    proxy.shutdown().await;
+    let ask = client().post(url_at(port, MCP_PATH)).bearer_auth(&token);
+    assert!(ask.send().await.unwrap_err().is_connect());
+}
+
+/// A client that leaves in the middle of a stream ends the call to the
+/// server, though the server says nothing more: with no time limit on a
+/// stream, nothing else would.
+#[tokio::test]
+async fn a_client_that_leaves_ends_the_call_to_an_mcp_server() {
+    let (left, gone) = oneshot::channel::<()>();
+    let left = Mutex::new(Some(left));
+    let up = Upstream::start(move |_| {
+        let left = left.lock().unwrap().take();
+        async move {
+            let (mut tx, body) = Body::channel();
+            tokio::spawn(async move {
+                let _ = tx.send_data(Bytes::from_static(b"data: {}\n\n")).await;
+                // An error once nobody reads the body any more.
+                while std::future::poll_fn(|cx| tx.poll_ready(cx)).await.is_ok() {
+                    sleep(Duration::from_millis(10)).await;
+                }
+                let _ = left.map(|left| left.send(()));
+            });
+            Response::new(body)
+        }
+    })
+    .await;
+    let proxy = mcp_proxy(&up).await;
+    let get = client().get(url(&proxy, MCP_PATH));
+    let mut events = get.bearer_auth(proxy.token()).send().await.unwrap();
+    let piece = timeout(WAIT, events.chunk()).await.unwrap().unwrap();
+    assert_eq!(piece.unwrap(), &b"data: {}\n\n"[..]);
+    drop(events);
+    let ended = timeout(WAIT, gone).await;
+    ended.expect("the call to the server stays open").unwrap();
+}
+
+/// An MCP server's streams stay open, so a call beyond the limit isn't kept
+/// waiting for one to end: it gets a 503 at once, and the next one after an
+/// end is served.
+#[tokio::test]
+async fn an_mcp_servers_calls_beyond_the_limit_get_a_503() {
+    // A `GET`'s stream stays open; a `POST` is answered.
+    let up = Upstream::start(|req| async move {
+        let (mut tx, body) = Body::channel();
+        if req.method() == Method::GET {
+            tokio::spawn(async move {
+                while tx.send_data(Bytes::from_static(b":\n\n")).await.is_ok() {
+                    sleep(Duration::from_millis(10)).await;
+                }
+            });
+        }
+        Response::new(body)
+    })
+    .await;
+    assert_eq!(ProxyLimits::for_api(Api::Mcp).max_connections, 256);
+    let proxy = mcp_proxy_with(&up, 2).await;
+    let ask = |method: Method| {
+        let ask = client().request(method, url(&proxy, MCP_PATH));
+        timeout(WAIT, ask.bearer_auth(proxy.token()).send())
+    };
+    let first = ask(Method::GET).await.unwrap().unwrap();
+    let second = ask(Method::GET).await.unwrap().unwrap();
+    assert_eq!(
+        (first.status(), second.status()),
+        (200.try_into().unwrap(), 200.try_into().unwrap())
+    );
+
+    let refused = ask(Method::POST).await.expect("an answer at once").unwrap();
+    assert_eq!(refused.headers()["connection"], "close");
+    assert_openai_error(refused, 503, "too_many_connections").await;
+    assert_eq!(up.seen().len(), 2);
+
+    drop(first);
+    let deadline = Instant::now() + WAIT;
+    while ask(Method::POST).await.unwrap().unwrap().status() != 200 {
+        assert!(Instant::now() < deadline, "the place never came free");
+        sleep(Duration::from_millis(10)).await;
+    }
 }

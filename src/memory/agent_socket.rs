@@ -1707,6 +1707,7 @@ pub(crate) fn resendable(request: &Request) -> bool {
         | Request::CredOpen(_)
         | Request::CredToken { .. }
         | Request::CredKey(_)
+        | Request::CredServer(_)
         // Custody's state, read only.
         | Request::CustodyStatus => true,
         // Each custody request but its status may write the custody state

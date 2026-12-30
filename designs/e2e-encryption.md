@@ -3598,7 +3598,10 @@ text above leaves a case open):
     certificate, and its App ID;
   - `cred_key` (the same): what a settings file's reference stands for, for
     Atem's own code: a named value's value, an Agora connection's App ID or
-    another connection's `api_key`.
+    another connection's `api_key`;
+  - `cred_server` (the same, of an `MCP` connection): its members, for the
+    worker's key proxy and for `atem mcp-server`, never for the agent
+    (credentials.md "MCP servers").
 
   A refusal carries a `code` beside its text, which the reader maps to its
   exit code: `cred_locked`, `list_unavailable`, `no_secret` (a connection

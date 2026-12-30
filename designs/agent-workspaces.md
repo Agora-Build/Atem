@@ -621,8 +621,9 @@ start". A delegated sender's launch is unchanged: it needs no channel.
     (settings, hooks, permissions, skills, commands, agents),
     `CLAUDE.local.md` (where Atem Memory writes its per-repo block) and the
     `CLAUDE.md` of every directory above it. `--strict-mcp-config` takes
-    MCP servers only from `--mcp-config`, and Atem gives none, so no MCP
-    server starts, the user's included. Atem's own hooks still load: they
+    MCP servers only from `--mcp-config`, by which Atem gives the account's
+    ([credentials.md](credentials.md) "MCP servers"), so no other MCP server
+    starts, the user's included. Atem's own hooks still load: they
     come with `--settings`, which no setting source governs. The agent's
     own tool approvals apply. The flags go before the profile's own `args`,
     which can override them: that is the owner's choice, since the owner

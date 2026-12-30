@@ -179,7 +179,9 @@ boundary; with it off, Claude Code is started with `--setting-sources user
 --strict-mcp-config` (Claude Code 2.1.302's flags: the user's own
 configuration only, so also none of the repo's `CLAUDE.md`, `.claude/`,
 `CLAUDE.local.md` with Atem Memory's per-repo block, or an ancestor's
-`CLAUDE.md`, and no MCP server; Atem's `--settings` hooks still load),
+`CLAUDE.md`, and no MCP server but the account's, which Atem gives it by
+`--mcp-config` ([credentials.md](credentials.md) "MCP servers"); Atem's
+`--settings` hooks still load),
 and Codex is refused (its CLI, 0.173.0, has no flag that keeps a
 project's configuration out: owner decision 2026-12-12; `forbidden`,
 naming `agent_config = true` as the way to allow it). A root itself is
