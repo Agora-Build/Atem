@@ -141,9 +141,14 @@ impl<'a> Link<'a> {
     }
 }
 
-/// Whether `event` is the machine's numbers (`load`, session-v1 R9.18).
-fn is_load(event: &Event) -> bool {
-    matches!(event, Event::Family(f) if f.data.as_ref().is_some_and(|d| d["op"] == "load"))
+/// Whether `event` answers nothing and comes when Atem read something: the
+/// machine's numbers (`load`, session-v1 R9.18) or the lock state.
+fn is_unasked(event: &Event) -> bool {
+    match event {
+        Event::CredChanged(_) => true,
+        Event::Family(f) => f.data.as_ref().is_some_and(|d| d["op"] == "load"),
+        _ => false,
+    }
 }
 
 /// What Atem did next on a channel.
@@ -270,8 +275,7 @@ impl ChannelPeer {
 
     /// Atem's next record on `handle` within `within`, run through the
     /// client's machines; or the router's close with its reason, or a timeout.
-    /// A `load` comes when the machine was read and answers nothing: it is
-    /// passed over.
+    /// What comes unasked (`is_unasked`) is passed over.
     pub(super) async fn next(
         &mut self,
         link: &mut Link<'_>,
@@ -288,7 +292,7 @@ impl ChannelPeer {
             let events = attached
                 .on_frame(&frame, client_ms())
                 .expect("a valid record");
-            if !events.iter().any(is_load) {
+            if !events.iter().any(is_unasked) {
                 return Next::Events(events);
             }
         }
