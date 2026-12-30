@@ -3261,6 +3261,15 @@ provider = "claude"
         fn work(&self, task: &WorkTask) -> WorkRecord {
             stored_record(self, &task.task_id)
         }
+
+        /// Carries out what the session host asked for.
+        fn run(&mut self, effects: Vec<Effect>) {
+            let mut cx = Cx {
+                client: &self.app.astation_client,
+                sessions: &mut self.sessions,
+            };
+            self.bridge.exec(effects, &mut cx);
+        }
     }
 
     impl Drop for LocalRig {
@@ -3493,6 +3502,72 @@ provider = "claude"
             std::fs::write(rig.fake.join("complete"), "").unwrap();
             rig.until(|r| r.bridge.host.wait_reason(&sid).is_none())
                 .await;
+        });
+    }
+
+    /// `device`'s chat message to the rig's session.
+    fn message_from(rig: &mut LocalRig, device: &str, text: &str) -> String {
+        let (att, now) = (phone(rig, device), rig.bridge.clock.now());
+        let id = uuid::Uuid::new_v4().to_string();
+        let (mut binding, _) = (rig.bridge.host)
+            .binding_for_work(&att, &rig.agent())
+            .unwrap();
+        binding.lease_epoch = None;
+        let submit = json!({"type": "session", "data": {"v": 1, "op": "submit",
+            "id": uuid::Uuid::new_v4().to_string(), "binding": binding, "request_id": id,
+            "kind": "prompt", "payload": {"text": text}, "acquire": true, "deliver": "queue"}});
+        let effects = (rig.bridge.host).receive(&att, submit.to_string().as_bytes(), now);
+        rig.run(effects);
+        id
+    }
+
+    /// `device` connects: its attachment.
+    fn phone(rig: &mut LocalRig, device: &str) -> String {
+        let att = uuid::Uuid::new_v4().to_string();
+        let attach = Attach {
+            client: device.into(),
+            principal: format!("member:{device}"),
+            attachment_gen: att.clone(),
+            permissions: vec![Permission::View, Permission::Control],
+            authorization_ms: 60_000,
+        };
+        let now = rig.bridge.clock.now();
+        let effects = rig.bridge.host.connect(attach).unwrap();
+        rig.bridge.host.welcome_r9(&att, now).unwrap();
+        rig.run(effects);
+        att
+    }
+
+    /// The next runtime knows a task's turn by its pause on disk alone, once
+    /// the task's receipt says no more what became of it: that is read before
+    /// a chat message that waits can go into the turn.
+    #[test]
+    fn a_message_after_a_restart_waits_for_the_tasks_pause() {
+        local_test(async |root| {
+            let mut rig = LocalRig::new(root).await;
+            let sent = rig.task();
+            rig.enqueue(&sent);
+            rig.until(|r| r.work(&sent).state.in_turn()).await;
+            let sid = rig.sid.to_string();
+            message_from(&mut rig, "dev-phone", "FROM_THE_PHONE");
+            assert_eq!(rig.bridge.host.kept(&sid).len(), 1);
+            let attempt = rig.work(&sent).attempt_id.unwrap();
+            let unknown = DispatchReport::Unknown;
+            let effects = rig.bridge.host.dispatch_report(&attempt, unknown);
+            rig.run(effects);
+            restart(&mut rig, &root.join("runtime/rig-profile"), |_| {});
+            // As a session adopted before it left it: the list was asked then.
+            let own = HashSet::from(["member:dev-phone".to_string()]);
+            rig.bridge.host.set_members(Some(own));
+            let given = |r: &LocalRig| {
+                let input = std::fs::read_to_string(r.fake.join("input"));
+                input.unwrap().contains("FROM_THE_PHONE")
+            };
+            idle(&mut rig, 500).await;
+            assert_eq!(rig.bridge.host.kept(&sid).len(), 1, "into the task's turn");
+            assert_eq!(rig.bridge.host.wait_reason(&sid), Some(WaitReason::Task));
+            std::fs::write(rig.fake.join("complete"), "").unwrap();
+            rig.until(given).await;
         });
     }
 
@@ -3822,6 +3897,21 @@ provider = "claude"
     /// then; here the records go before the next broker opens, so it never
     /// runs held.
     fn restart_reconciled(rig: &mut LocalRig) {
+        let profile = rig.root.clone();
+        restart(rig, &profile, |root| {
+            std::fs::remove_file(root.join("pairing/membership.fault")).unwrap();
+            let mirror = root.join("runtime/journal/membership_fault");
+            if mirror.exists() {
+                std::fs::remove_file(mirror).unwrap();
+            }
+        });
+    }
+
+    /// The broker goes with no clean close and the next one opens over the
+    /// same journal, store and `runtime.toml`, the rig's sessions adopted as
+    /// their workers run, the list pinned in `profile` opened; `between`
+    /// changes the files before that.
+    fn restart(rig: &mut LocalRig, profile: &Path, between: impl FnOnce(&Path)) {
         let root = rig.root.clone();
         let config = rig.bridge.work.config.clone();
         // The journal is the old broker's until it goes.
@@ -3832,13 +3922,11 @@ provider = "claude"
         )
         .unwrap();
         drop(std::mem::replace(&mut rig.bridge, scratch));
-        std::fs::remove_file(root.join("pairing/membership.fault")).unwrap();
-        let mirror = root.join("runtime/journal/membership_fault");
-        if mirror.exists() {
-            std::fs::remove_file(mirror).unwrap();
-        }
-        let mut bridge =
-            HostBridge::open(&root.join("runtime/journal"), None, Clock::default()).unwrap();
+        between(&root);
+        // The last run's host again: a new identity would end what waits.
+        let sources = crate::profile::Sources::in_dir(profile);
+        let journal = root.join("runtime/journal");
+        let mut bridge = HostBridge::open(&journal, Some(&sources), Clock::default()).unwrap();
         bridge.work.config = config;
         bridge.work.store = Some(Store::open(&root.join("runtime")).unwrap());
         rig.bridge = bridge;
@@ -3854,8 +3942,6 @@ provider = "claude"
             },
             &mut cx
         ));
-        rig.bridge.pairing = Some(crate::paths::ProfilePaths::in_dir(&root).pairing);
-        rig.bridge.reopen_list_if_changed(&mut cx);
         rig.bridge.pairing = None;
         let list = rig.bridge.membership.as_ref().expect("the pinned list");
         assert!(list.held().is_none() && list.faulted().is_none() && !list.is_frozen());

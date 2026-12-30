@@ -2399,11 +2399,13 @@ impl HostBridge {
         let mut cx = Cx { client, sessions };
         self.sync_identity(app_link(app), &mut cx);
         self.sync_message_senders();
+        // The pauses first: a message may be given as soon as its session is
+        // known, and only they say that a task's turn still runs there.
+        self.load_prompt_tags(&cx);
         self.sync_sessions(&mut cx);
         // Before any page or message of this pass goes (task turns, the
         // feature `chat.task_turns`).
         self.mark_task_turns(&mut cx);
-        self.load_prompt_tags(&cx);
         self.sync_local(&mut cx);
         if !adopting && !self.recovered {
             self.recovered = true;
