@@ -730,7 +730,9 @@ would wait, and while any does, pasted under the same holds and fences. `/model 
 **What became of it** the worker finds out (`src/runtime/worker_command.rs`); it
 answers the write only then, after at most 2 s. The command ran as soon as the
 hooks or the log show its turn, another conversation or its output, or a menu
-opened. It is unknown when Claude's log says so (`Unknown command: /NAME`), or
+opened. A message that comes before that waits in the worker, and is refused when
+somebody typed at the terminal meanwhile, which it would be joined to. The
+command is unknown when Claude's log says so (`Unknown command: /NAME`), or
 when the input box still holds it after the 2 s, as Codex leaves it; then Ctrl+E
 and Ctrl+U empty the box (Codex puts the cursor at its start). While the box
 holds it, nothing is decided before the 2 s are over. Otherwise it ran, or waits

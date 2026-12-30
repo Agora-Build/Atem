@@ -1594,7 +1594,7 @@ impl Worker {
         if matches!(message, BrokerMsg::Paste { .. } | BrokerMsg::Model { .. })
             && self.commands.waits(Instant::now(), held)
         {
-            self.commands.wait(message);
+            self.commands.wait(message, self.input.input_count());
             return false;
         }
         self.handle(message)
@@ -2258,10 +2258,18 @@ impl Worker {
         self.close_menu();
         loop {
             let held = self.held_why().is_some();
-            let Some(message) = self.commands.next_waiting(Instant::now(), held) else {
+            let next = self.commands.next_waiting(Instant::now(), held);
+            let Some((message, input_count)) = next else {
                 return;
             };
             self.hold_prompts();
+            if let BrokerMsg::Paste { seq, .. } | BrokerMsg::Model { seq, .. } = &message
+                && self.typed.since(input_count)
+            {
+                // The text would be joined to what was typed meanwhile.
+                self.send(&consumed(*seq, DETAIL_UNSENT_INPUT));
+                continue;
+            }
             self.handle(message);
         }
     }

@@ -271,15 +271,15 @@ fn messages_wait_until_it_is_known_what_the_command_did() {
     let message = |epoch| BrokerMsg::SetInputEpoch { epoch };
     let mut c = typed(t);
     assert!(c.waits(t, false));
-    c.wait(message(1));
-    c.wait(message(2));
+    c.wait(message(1), 4);
+    c.wait(message(2), 5);
     assert_eq!(c.next_waiting(t + ms(100), false), None);
     c.on_screen(None, t + ms(1950));
     assert_eq!(ran(&mut c, t + LOOK), Some(true));
     assert_eq!(c.next_waiting(t + LOOK, false), None);
-    assert_eq!(c.next_waiting(t + ms(2100), false), Some(message(1)));
+    assert_eq!(c.next_waiting(t + ms(2100), false), Some((message(1), 4)));
     assert!(c.waits(t + ms(2100), false), "behind the one that waits");
-    assert_eq!(c.next_waiting(t + ms(2100), false), Some(message(2)));
+    assert_eq!(c.next_waiting(t + ms(2100), false), Some((message(2), 5)));
     assert!(!c.waits(t + ms(2100), false));
 }
 
@@ -292,7 +292,7 @@ fn a_look_ends_without_its_broker() {
     let mut c = Commands::default();
     c.on_screen(Some(""), t);
     c.typed(1, "r1".into(), "/x".into(), 5);
-    c.wait(BrokerMsg::SetInputEpoch { epoch: 1 });
+    c.wait(BrokerMsg::SetInputEpoch { epoch: 1 }, 0);
     c.broker_gone();
     assert!(c.written(1, t));
     assert!(!c.written(1, t + ms(10)), "the next broker's");

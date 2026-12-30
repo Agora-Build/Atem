@@ -1052,6 +1052,29 @@ fn a_draft_set_aside_before_is_remembered_under_a_list() {
     assert_eq!(stashed, ["stashed an older one"]);
 }
 
+/// A message that waits in the worker, until it is known what a command just
+/// typed does, isn't joined to what somebody types at the terminal meanwhile.
+#[test]
+fn a_message_behind_a_command_isnt_joined_to_what_is_typed() {
+    let mut t = Approving::boxed("ses-cccccccc2222");
+    // Its line stays in the box: nothing is known for 2 s.
+    t.broker.send(
+        json!({"op": "paste", "seq": 1, "text": "/stuck", "input_epoch": 0,
+        "mid_turn": true, "request_id": "a", "command": true}),
+    );
+    t.screen_shows("❯ /stuck");
+    t.paste_claude(2, "From the phone");
+    t.types(3, b" and more");
+    let result = t.broker.result(2);
+    assert_eq!(result["consumed"], true, "{result}");
+    t.screen_shows("❯ /stuck and more");
+    t.types(4, b"\r");
+    assert!(within(5, || t.did("typed /stuck and more")));
+    // Nothing is left: the next one goes.
+    t.paste_claude(5, "From the phone");
+    assert_eq!(t.broker.result(5)["ok"], true);
+}
+
 /// Keys typed during a Send Anyway whose text doesn't come back: an Enter among
 /// them would send them alone, so only their text goes into the box, a paste as
 /// one.
