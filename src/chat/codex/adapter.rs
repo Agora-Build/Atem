@@ -50,15 +50,17 @@
 //!   ([`CodexAdapter::set_approvals`]; its set is the only source of the
 //!   first). Waiting while either holds: not waiting → waiting is
 //!   `WaitingForPermission` with `outlasts_turn` (Codex may end the turn
-//!   while its exec cell still waits for the approval, or with its dialog
-//!   open: the status stays waiting past the turn's end), back
+//!   while its exec cell still waits for the approval, and draw its dialog
+//!   later: the status stays waiting past the turn's end), back
 //!   `ToolFinished`, returned after that poll's hook events. Codex's own
 //!   dialog counts until it is dismissed, by evidence from after the
 //!   approval went there (Interrupt or UserPromptSubmit hook, the rollout's
-//!   next user message or interrupted turn end), or the person at the
-//!   terminal says it was answered (`answered_here`, the prefix `a`); never
-//!   by a tool result: Codex's PermissionRequest names no call, so no
-//!   result can be proven to be the asking call's (a re-pin drops it).
+//!   next user message or interrupted turn end), its turn completed after
+//!   it was on the screen and it no longer is ([`CodexAdapter::screen`]),
+//!   or the person at the terminal says it was answered (`answered_here`,
+//!   the prefix `a`); never by a tool result: Codex's PermissionRequest
+//!   names no call, so no result can be proven to be the asking call's (a
+//!   re-pin drops it).
 //!   While it is open a chat prompt is
 //!   never pasted ([`CodexAdapter::dialog_open`]: the worker consumes it).
 //!   After a re-pin with approvals open, `WaitingForPermission` again. A
@@ -94,6 +96,25 @@ pub const UNAVAILABLE: &[&str] = &[
 /// The status detail while an approval waits (`ChatSession` shows its own).
 const APPROVAL_DETAIL: &str = "approve in the terminal";
 
+/// An approval given back to Codex, which shows its own dialog for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodexDialog {
+    /// The turn whose main agent asked; `None`: a subagent did.
+    pub turn: Option<String>,
+}
+
+/// How long no dialog may be on the screen after its turn completed before
+/// its wait ends: Codex takes it down a moment after the turn's end (51 ms
+/// live), and the worker reads the screen and the rollout separately.
+const DIALOG_GONE_MS: i64 = 1000;
+
+/// Of dialogs that wait at once Codex shows one after another, and which one
+/// is on the screen isn't known: one counts as shown only when its hook gave
+/// way this long before its turn's end. By then Codex has asked it (unless
+/// another hook of the user's still runs for it), and takes it down with the
+/// turn.
+const BESIDE_MS: i64 = 2000;
+
 /// An approval in Codex's own dialog: since `since` (unix ms) and after
 /// event `since_seq` (the newest read then).
 #[derive(Debug)]
@@ -103,11 +124,22 @@ struct Dialog {
     /// A tool ended after it went there: the terminal was told how to say
     /// it was answered (once).
     hinted: bool,
+    /// [`CodexDialog::turn`].
+    turn: Option<String>,
+    /// When a dialog was first on the screen since (unix ms).
+    seen: Option<i64>,
+    /// Another waited at the same time ([`BESIDE_MS`]).
+    beside: bool,
+    /// The only one that could be on the screen was, and isn't any more:
+    /// most likely answered. It is not beside a later one.
+    left: bool,
+    /// Its turn completed after it was seen: Codex takes it down.
+    turn_over: bool,
 }
 
 /// Codex's permission wait: it outlasts the turn's end (an approval belongs
-/// to a tool call that can outlive the turn, and Codex's own dialog stays
-/// open after it).
+/// to a tool call that can outlive the turn, and Codex may draw its dialog
+/// after it).
 fn waiting_event() -> AgentEvent {
     AgentEvent::WaitingForPermission {
         detail: APPROVAL_DETAIL.into(),
@@ -150,11 +182,16 @@ pub struct CodexAdapter {
     /// (released, closed by a prompt or turn end, its hook ended). Each
     /// holds the status waiting until it is dismissed (an Interrupt hook or
     /// `turn_aborted`, or a prompt went in: UserPromptSubmit, the rollout's
-    /// user message), all from after it went there, or the person at the
-    /// terminal says it was answered (`answered_here`). Never by a tool
-    /// result (no call id ties one to the approval), a Stop or a turn's
-    /// plain end (Codex may end the turn with the dialog still open).
+    /// user message), all from after it went there, the person at the
+    /// terminal says it was answered (`answered_here`), or its turn
+    /// completed after it was on the screen and it no longer is
+    /// (`screen`). Never by a tool result (no call id ties one to the
+    /// approval), a Stop or a turn's plain end alone (Codex may draw the
+    /// dialog after it).
     dialogs: Vec<Dialog>,
+    /// Since when no dialog is on the screen while one's turn is over (unix
+    /// ms).
+    clear_since: Option<i64>,
     /// A tool ended after a dialog opened (`take_answer_hint`).
     answer_hint: bool,
     /// The newest event sequence read.
@@ -190,6 +227,7 @@ impl CodexAdapter {
             turn_open: false,
             approvals: 0,
             dialogs: Vec::new(),
+            clear_since: None,
             answer_hint: false,
 
             last_seq: 0,
@@ -221,7 +259,7 @@ impl CodexAdapter {
     /// [`Self::set_approvals`] with nothing released.
     #[cfg(test)]
     pub fn set_open_approvals(&mut self, n: usize) {
-        self.set_approvals(n, 0, 0);
+        self.set_approvals(n, Vec::new(), 0);
     }
 
     /// The worker's report: `open` approvals wait for a remote answer, and
@@ -229,18 +267,53 @@ impl CodexAdapter {
     /// decision": input to Codex, no broker, a broker that doesn't know
     /// them, a prompt or turn end closing them, their hook ending while it
     /// waited). Waiting while either holds.
-    pub fn set_approvals(&mut self, open: usize, released: usize, at_ms: i64) {
+    pub fn set_approvals(&mut self, open: usize, released: Vec<CodexDialog>, at_ms: i64) {
         let before = self.waiting();
         self.approvals = open;
         // Every event published by now (the script's counter, read or not
         // yet): a later one was published after the dialog opened.
         let since_seq = self.last_seq.max(self.published_seq());
-        self.dialogs.extend((0..released).map(|_| Dialog {
+        self.dialogs.extend(released.into_iter().map(|d| Dialog {
             since: at_ms,
             since_seq,
             hinted: false,
+            turn: d.turn,
+            seen: None,
+            beside: false,
+            left: false,
+            turn_over: false,
         }));
+        if self.dialogs.iter().filter(|d| !d.left).count() > 1 {
+            for d in self.dialogs.iter_mut().filter(|d| !d.left) {
+                d.beside = true;
+            }
+        }
         self.status_change(before);
+    }
+
+    /// The worker's look at the screen at `now_ms`: whether Codex's
+    /// approval dialog is on it. A completed turn takes its dialogs down
+    /// (Codex cancels what the turn still asked), so one whose turn is over
+    /// is gone once none has been on the screen for [`DIALOG_GONE_MS`]. It
+    /// must have been seen before the turn's end: a hook that gave way just
+    /// before or after it has its dialog drawn later.
+    pub fn screen(&mut self, dialog: bool, now_ms: i64) {
+        for d in self.dialogs.iter_mut() {
+            if dialog {
+                d.seen.get_or_insert(now_ms);
+            }
+            d.left = !dialog && d.seen.is_some() && !d.beside;
+        }
+        if dialog {
+            self.clear_since = None;
+        } else if !self.dialogs.iter().any(|d| d.turn_over) {
+            self.clear_since = None;
+        } else if now_ms - *self.clear_since.get_or_insert(now_ms) >= DIALOG_GONE_MS {
+            self.clear_since = None;
+            let before = self.waiting();
+            self.dialogs.retain(|d| !d.turn_over);
+            self.status_change(before);
+        }
     }
 
     /// The person at the terminal says the approvals in Codex's own dialog
@@ -437,8 +510,8 @@ impl CodexAdapter {
             }
             // Only wake-ups for the reader (the rollout's end record is the
             // turn's end), but the turn is over: a deferred start may go.
-            // Stop leaves a dialog Codex showed open (Codex may end the turn
-            // before it is answered); Interrupt (Esc) dismissed it.
+            // Stop ends no dialog's wait by itself (`screen`); Interrupt
+            // (Esc) dismissed it.
             "Stop" => self.turn_open = false,
             "Interrupt" => {
                 self.turn_open = false;
@@ -644,8 +717,13 @@ impl AgentAdapter for CodexAdapter {
                     self.withdrawn.get_or_insert_with(|| detail.clone());
                 }
                 LogItem::TurnStarted { .. } => self.turn_open = true,
-                LogItem::TurnEnded { .. } => {
+                LogItem::TurnEnded { turn_id, at_ms, .. } => {
                     self.turn_open = false;
+                    for d in self.dialogs.iter_mut() {
+                        d.turn_over |= d.turn.as_ref() == Some(turn_id)
+                            && d.seen.is_some_and(|seen| seen <= *at_ms)
+                            && (!d.beside || d.since + BESIDE_MS <= *at_ms);
+                    }
                     if let Some(deferred) = self.deferred.take() {
                         self.held.push_front(deferred);
                     }
@@ -654,8 +732,9 @@ impl AgentAdapter for CodexAdapter {
             }
         }
         // Codex's dialogs are gone once a prompt went in or the turn was
-        // interrupted. A reply, a command (maybe another call's) or a plain
-        // turn end says nothing about them.
+        // interrupted. A reply or a command (maybe another call's) says
+        // nothing about them, a plain turn end only with the screen
+        // (`screen`).
         let gone = items
             .iter()
             .filter_map(|i| match i {

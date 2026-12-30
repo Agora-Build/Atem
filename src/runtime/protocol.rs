@@ -111,7 +111,8 @@ pub enum ClientMsg {
     /// The person at this frontend says the agent's own approval dialog was
     /// answered here (the prefix `a`): the session's waiting approvals end
     /// (`answered_terminal`). Atem can't tell from the agent which call a
-    /// result belongs to, so nothing else ends such a wait.
+    /// result belongs to, so otherwise such a wait lasts until the main
+    /// agent that asked finishes its turn, or (Claude) its hook ends.
     ApprovalsAnswered {
         session_id: String,
     },

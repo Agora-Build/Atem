@@ -673,7 +673,9 @@ lease (appendix §G).
   away, push resolved): `answered_terminal` (answered in the agent's own
   prompt first; the agents name no call in their permission request, so a
   tool result never ends a wait: Atem learns it when the local user presses
-  the prefix, then `a`, or from a dismissal), `interrupted` (Esc, or the hook was killed), `timed_out`
+  the prefix, then `a`, from a dismissal, or when Claude's main agent, whose
+  call it was, finishes its turn), `interrupted` (Esc in Codex, or the hook was
+  killed), `timed_out`
   (the hook's limit), `released` (Atem gave the prompt back to the agent:
   input reached a Codex session, which hides its prompt while the hook
   waits, so any input — local, or the lease holder's — first answers the

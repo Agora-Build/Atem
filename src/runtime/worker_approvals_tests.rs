@@ -417,8 +417,8 @@ fn without_a_broker_the_hook_is_released_at_once() {
     let hook = s.hook("codex", 30, SECRET_BASH);
     known(&mut a, 1, false);
     // Codex shows its own dialog for it: still waiting there.
-    assert!(a.take_released() > 0);
-    assert!(a.take_released() == 0, "reported once");
+    assert!(!a.take_released().is_empty());
+    assert!(a.take_released().is_empty(), "reported once");
     assert_eq!(printed(hook), "");
     assert!(drained(&mut a).is_empty());
     assert!(s.files().is_empty());
@@ -432,10 +432,10 @@ fn adoption_releases_what_the_new_broker_does_not_know() {
     let one = request_id(&events(&mut a, true)[0]);
     let second = s.hook("codex", 30, SECRET_BASH);
     let two = request_id(&events(&mut a, true)[0]);
-    assert!(a.take_released() == 0);
+    assert!(a.take_released().is_empty());
     a.keep_only(std::slice::from_ref(&two));
     // the released one waits in Codex's own dialog
-    assert!(a.take_released() > 0);
+    assert!(!a.take_released().is_empty());
     assert_eq!(printed(first), "");
     a.decide(&two, ApprovalDecision::AllowOnce, None, None, None);
     assert!(printed(second).contains(r#""behavior":"allow""#));
@@ -462,7 +462,7 @@ fn release_approvals_answers_every_waiting_hook_with_no_decision() {
         })
         .collect();
     a.release_all();
-    assert!(a.take_released() > 0);
+    assert!(!a.take_released().is_empty());
     for h in hooks {
         assert_eq!(printed(h), "");
     }
@@ -506,7 +506,29 @@ fn a_hook_at_its_timeout_is_timed_out() {
         vec![closed(&id, ApprovalCloseReason::TimedOut)]
     );
     // no decision: Codex shows its own dialog for it
-    assert!(a.take_released() > 0);
+    assert!(!a.take_released().is_empty());
+}
+
+/// Codex's dialog is its turn's, unless a subagent asked: that one's turn is
+/// another.
+#[test]
+fn a_dialog_handed_over_names_the_main_agents_turn() {
+    let s = Session::new();
+    let mut a = watcher(&s, Agent::Codex);
+    for (fields, turn) in [
+        (r#"{"turn_id":"t1","#, Some("t1")),
+        (r#"{"turn_id":"t1","agent_id":null,"#, Some("t1")),
+        (r#"{"turn_id":"t2","agent_id":"a1","#, None),
+        ("{", None),
+    ] {
+        let hook = s.hook("codex", 30, &SECRET_BASH.replacen('{', fields, 1));
+        let id = request_id(&events(&mut a, true)[0]);
+        a.release(&id);
+        assert_eq!(printed(hook), "");
+        let turn = turn.map(str::to_string);
+        assert_eq!(a.take_released(), [CodexDialog { turn }], "{fields}");
+        drained(&mut a);
+    }
 }
 
 #[test]
@@ -516,7 +538,7 @@ fn a_codex_hook_closed_by_a_prompt_or_turn_end_goes_to_codexs_dialog() {
     for interrupted in [false, true] {
         let hook = s.hook("codex", 30, SECRET_BASH);
         let id = request_id(&events(&mut a, true)[0]);
-        assert!(a.take_released() == 0);
+        assert!(a.take_released().is_empty());
         let reason = if interrupted {
             ApprovalCloseReason::Interrupted
         } else {
@@ -527,13 +549,14 @@ fn a_codex_hook_closed_by_a_prompt_or_turn_end_goes_to_codexs_dialog() {
                 true,
                 vec![Evidence::TurnEnded {
                     interrupted,
+                    session: None,
                     at_ms: Some(now_ms())
                 }]
             ),
             vec![closed(&id, reason)]
         );
         assert_eq!(printed(hook), "");
-        assert_eq!(a.take_released(), 1, "no decision: Codex's dialog");
+        assert_eq!(a.take_released().len(), 1, "no decision: Codex's dialog");
         drained(&mut a);
     }
 }
@@ -626,25 +649,14 @@ fn a_transcript_result_never_ends_a_wait() {
 fn turn_ends_and_exits_close_what_waits() {
     let s = Session::new();
     let mut a = watcher(&s, Agent::Claude);
-    for (interrupted, reason) in [
-        (false, ApprovalCloseReason::AnsweredTerminal),
-        (true, ApprovalCloseReason::Interrupted),
-    ] {
-        let hook = s.hook("claude", 30, SECRET_BASH);
-        let id = request_id(&events(&mut a, true)[0]);
-        assert_eq!(
-            a.poll(
-                true,
-                vec![Evidence::TurnEnded {
-                    interrupted,
-                    at_ms: Some(now_ms())
-                }]
-            ),
-            vec![closed(&id, reason)]
-        );
-        assert_eq!(printed(hook), "");
-        assert!(drained(&mut a).is_empty());
-    }
+    let hook = s.hook("claude", 30, SECRET_BASH);
+    let id = request_id(&events(&mut a, true)[0]);
+    assert_eq!(
+        a.poll(true, vec![finished("s1", now_ms())]),
+        vec![closed(&id, ApprovalCloseReason::AnsweredTerminal)]
+    );
+    assert_eq!(printed(hook), "");
+    assert!(drained(&mut a).is_empty());
     let hook = s.hook("claude", 30, SECRET_BASH);
     let id = request_id(&events(&mut a, true)[0]);
     assert_eq!(
@@ -653,6 +665,69 @@ fn turn_ends_and_exits_close_what_waits() {
     );
     assert_eq!(printed(hook), "");
     assert!(drained(&mut a).is_empty());
+}
+
+/// The main agent of the Claude session `session` finished its turn.
+fn finished(session: &str, at_ms: i64) -> Evidence {
+    Evidence::TurnEnded {
+        interrupted: false,
+        session: Some(session.into()),
+        at_ms: Some(at_ms),
+    }
+}
+
+/// Claude's main agent can't finish its turn while a call of its own waits.
+/// A subagent (its request names it) may still ask then, another Claude
+/// session's turn says nothing about this one's calls, and a request opened
+/// after the turn's end is the next turn's.
+#[test]
+fn a_finished_turn_closes_only_its_own_main_agents_requests() {
+    let s = Session::new();
+    let mut a = watcher(&s, Agent::Claude);
+    let main = s.hook("claude", 30, SECRET_BASH);
+    let main_id = request_id(&events(&mut a, true)[0]);
+    let named = SECRET_BASH.replacen('{', r#"{"agent_id":"agent-abc123","#, 1);
+    let sub = s.hook("claude", 30, &named);
+    request_id(&events(&mut a, true)[0]);
+    assert!(a.poll(true, vec![finished("s2", now_ms())]).is_empty());
+    assert_eq!(a.waiting(), 2, "another session's turn");
+    assert_eq!(
+        a.poll(true, vec![finished("s1", now_ms())]),
+        vec![closed(&main_id, ApprovalCloseReason::AnsweredTerminal)]
+    );
+    assert_eq!(printed(main), "");
+    let before = now_ms() - 1000;
+    let next = s.hook("claude", 30, SECRET_BASH);
+    request_id(&events(&mut a, true)[0]);
+    assert!(a.poll(true, vec![finished("s1", before)]).is_empty());
+    assert_eq!(a.process_ended().len(), 2, "both still waited");
+    assert_eq!(printed(sub), "");
+    assert_eq!(printed(next), "");
+}
+
+/// A decision the hook took after the turn was over answered nothing.
+#[test]
+fn a_decision_taken_after_the_turn_ended_is_unknown() {
+    for (ended_ago, outcome) in [(2000, ApplyOutcome::Unknown), (0, ApplyOutcome::Ok)] {
+        let s = Session::new();
+        let mut a = watcher(&s, Agent::Claude).with_confirm(Duration::from_secs(60));
+        let mut sleeper = s.fake_request("abc", SECRET_BASH);
+        mtime_ms_ago(&s.approvals().join("req-abc.json"), 5000);
+        let id = request_id(&events(&mut a, true)[0]);
+        a.decide(&id, ApprovalDecision::AllowOnce, None, None, None);
+        std::fs::rename(
+            s.approvals().join("dec-abc.json"),
+            s.approvals().join("taken-abc.json"),
+        )
+        .unwrap();
+        assert_eq!(
+            a.poll(true, vec![finished("s1", now_ms() - ended_ago)]),
+            vec![applied(&id, outcome)],
+            "ended {ended_ago} ms ago"
+        );
+        sleeper.kill().unwrap();
+        sleeper.wait().unwrap();
+    }
 }
 
 #[test]
@@ -671,10 +746,10 @@ fn a_nested_codex_is_released_without_a_report() {
         &format!("/bin/sh -c \"/bin/sh {script} codex 30; true\"; true"),
         SECRET_BASH,
     );
-    assert!(a.take_released() > 0, "the session's own");
+    assert!(!a.take_released().is_empty(), "the session's own");
     known(&mut a, 1, true);
     assert!(
-        a.take_released() == 0,
+        a.take_released().is_empty(),
         "a nested codex's dialog is not this session's"
     );
     assert_eq!(printed(nested), "");
@@ -876,6 +951,7 @@ fn a_prompt_on_a_whole_second_leaves_a_later_request_open() {
         true,
         vec![Evidence::TurnEnded {
             interrupted: false,
+            session: None,
             at_ms: Some(second),
         }],
     );
@@ -886,6 +962,7 @@ fn a_prompt_on_a_whole_second_leaves_a_later_request_open() {
         true,
         vec![Evidence::TurnEnded {
             interrupted: false,
+            session: None,
             at_ms: Some(second + 501),
         }],
     );
@@ -902,7 +979,10 @@ fn a_prompt_on_a_whole_second_leaves_a_later_request_open() {
 /// after it does. Both agents.
 #[test]
 fn turn_evidence_older_than_a_request_leaves_it_open() {
-    for (agent, name) in [(Agent::Claude, "claude"), (Agent::Codex, "codex")] {
+    for (agent, name, session) in [
+        (Agent::Claude, "claude", Some("s1".to_string())),
+        (Agent::Codex, "codex", None),
+    ] {
         let s = Session::new();
         let mut a = watcher(&s, agent);
         let before = now_ms() - 2000;
@@ -917,6 +997,7 @@ fn turn_evidence_older_than_a_request_leaves_it_open() {
             true,
             vec![Evidence::TurnEnded {
                 interrupted: false,
+                session: session.clone(),
                 at_ms: Some(before),
             }],
         );
@@ -928,6 +1009,7 @@ fn turn_evidence_older_than_a_request_leaves_it_open() {
             true,
             vec![Evidence::TurnEnded {
                 interrupted: false,
+                session,
                 at_ms: Some(now_ms() + 1),
             }],
         );
@@ -1310,7 +1392,7 @@ fn revoking_withdraws_an_allow_the_hook_has_not_taken() {
         "",
         "no decision: Codex's own dialog asks"
     );
-    assert!(a.take_released() > 0);
+    assert!(!a.take_released().is_empty());
     let _ = sleeper.kill();
     let _ = sleeper.wait();
     drained(&mut a);

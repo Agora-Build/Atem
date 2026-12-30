@@ -311,6 +311,12 @@ pub struct Request {
     pub rules: Vec<(String, Value)>,
     pub tool_name: String,
     pub tool_input: Value,
+    /// The Claude session whose main agent asked: the end of its turn ends
+    /// the wait. `None`: a subagent asked (`claude::main_session`), or Codex.
+    pub main_session: Option<String>,
+    /// The Codex turn whose main agent asked (`turn_id`): its end takes the
+    /// dialog down. `None`: a subagent asked (`agent_id`), or Claude.
+    pub main_turn: Option<String>,
     /// What the request is, for Atem session rules (Codex shell commands;
     /// `None` otherwise: file changes, other tools, extra input, no cwd).
     pub matcher: Option<RuleMatch>,
@@ -436,6 +442,13 @@ pub fn request(agent: Agent, input: &Value) -> Option<Request> {
         rules,
         tool_name,
         tool_input,
+        main_session: (agent == Agent::Claude)
+            .then(|| super::claude::main_session(input))
+            .flatten()
+            .map(str::to_string),
+        main_turn: (agent == Agent::Codex && input.get("agent_id").is_none_or(Value::is_null))
+            .then(|| input.get("turn_id")?.as_str().map(str::to_string))
+            .flatten(),
         matcher,
         session_rule,
     })

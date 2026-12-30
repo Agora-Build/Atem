@@ -1444,7 +1444,7 @@ fn waiting_for_an_approval(f: &Fx) -> (CodexAdapter, ChatSession) {
     // its call starts (PreToolUse, `<exec-1>`), then asks
     f.fire(&a, "05-PreToolUse-before-approval.json");
     tick(&mut a, &mut chat);
-    a.set_approvals(1, 0, 0);
+    a.set_open_approvals(1);
     tick(&mut a, &mut chat);
     assert_eq!(chat.status().state, State::Waiting);
     (a, chat)
@@ -1455,7 +1455,7 @@ fn a_released_approval_waits_in_codexs_dialog_until_it_is_dismissed() {
     let f = fx();
     let (mut a, mut chat) = waiting_for_an_approval(&f);
     // input to Codex: released ("no decision"), Codex shows its own dialog
-    a.set_approvals(0, 1, now_ms());
+    a.set_approvals(0, vec![turn_twos_dialog()], now_ms());
     for _ in 0..3 {
         assert!(tick(&mut a, &mut chat).events.is_empty());
         assert_eq!(chat.status().state, State::Waiting);
@@ -1485,7 +1485,7 @@ fn now_ms() -> i64 {
 fn the_rollouts_next_command_or_reply_leaves_codexs_dialog() {
     let f = fx();
     let (mut a, mut chat) = waiting_for_an_approval(&f);
-    a.set_approvals(0, 1, now_ms());
+    a.set_approvals(0, vec![turn_twos_dialog()], now_ms());
     assert!(tick(&mut a, &mut chat).events.is_empty());
     rollout_upto(&f.a, A, 26);
     let t = tick(&mut a, &mut chat);
@@ -1525,7 +1525,7 @@ fn asking_without_its_pretooluse(f: &Fx) -> (CodexAdapter, ChatSession) {
     f.fire(&a, "04-UserPromptSubmit-approval-turn.json");
     rollout_upto(&f.a, A, 19);
     tick(&mut a, &mut chat);
-    a.set_approvals(1, 0, 0);
+    a.set_open_approvals(1);
     tick(&mut a, &mut chat);
     assert_eq!(chat.status().state, State::Waiting);
     (a, chat)
@@ -1548,7 +1548,7 @@ fn no_tool_result_ends_codexs_dialog() {
         &call_body(&f, "PreToolUse", "c-b", "touch made.txt"),
     );
     tick(&mut a, &mut chat);
-    a.set_approvals(0, 1, now_ms());
+    a.set_approvals(0, vec![turn_twos_dialog()], now_ms());
     turn_two_ends_awaiting_approval(&f, BEFORE_TURN_TWO + 60_000);
     tick(&mut a, &mut chat);
     assert!(!a.take_answer_hint(), "no tool ended since the dialog");
@@ -1589,7 +1589,7 @@ fn no_tool_result_ends_codexs_dialog() {
 fn the_person_at_the_terminal_ends_codexs_dialog_wait() {
     let f = fx();
     let (mut a, mut chat) = waiting_for_an_approval(&f);
-    a.set_approvals(0, 1, now_ms());
+    a.set_approvals(0, vec![turn_twos_dialog()], now_ms());
     turn_two_ends_awaiting_approval(&f, BEFORE_TURN_TWO + 60_000);
     tick(&mut a, &mut chat);
     assert_eq!(chat.status().state, State::Waiting);
@@ -1610,7 +1610,7 @@ fn released_with_no_remote_wait_before_is_waiting_until_an_interrupt() {
     rollout_upto(&f.a, A, 67);
     tick(&mut a, &mut chat);
     assert_eq!(chat.status().state, State::Working);
-    a.set_approvals(0, 1, now_ms());
+    a.set_approvals(0, vec![turn_twos_dialog()], now_ms());
     let t = tick(&mut a, &mut chat);
     assert!(
         matches!(&t.events[..], [AgentEvent::WaitingForPermission { .. }]),
@@ -1681,7 +1681,7 @@ fn codex_ending_the_turn_leaves_its_dialog_waiting() {
     // answer that dialog (its Enter picks the default: allow once).
     let f = fx();
     let (mut a, mut chat) = waiting_for_an_approval(&f);
-    a.set_approvals(0, 1, now_ms());
+    a.set_approvals(0, vec![turn_twos_dialog()], now_ms());
     assert!(a.dialog_open());
     turn_two_ends_awaiting_approval(&f, BEFORE_TURN_TWO + 60_000);
     let mut outs = Vec::new();
@@ -1704,6 +1704,166 @@ fn codex_ending_the_turn_leaves_its_dialog_waiting() {
     assert_eq!(chat.status().state, State::Ready);
 }
 
+/// The dialog of an approval turn 2's main agent asked for.
+fn turn_twos_dialog() -> CodexDialog {
+    CodexDialog {
+        turn: Some("<turn-2>".into()),
+    }
+}
+
+/// Codex takes a completed turn's dialogs down, answered or not (seen live
+/// on 0.180.0, 51 ms after the turn's end): once none is on the screen for
+/// a second the wait is over, also of two at once.
+#[test]
+fn a_dialog_seen_on_the_screen_ends_with_its_turn() {
+    let f = fx();
+    let (mut a, mut chat) = waiting_for_an_approval(&f);
+    let t0 = now_ms();
+    a.set_approvals(0, vec![turn_twos_dialog(), turn_twos_dialog()], t0);
+    a.screen(true, t0 + 10);
+    // Answered in the terminal: off the screen, the turn goes on.
+    a.screen(false, t0 + 20);
+    a.screen(false, t0 + 5000);
+    tick(&mut a, &mut chat);
+    assert!(a.dialog_open(), "the turn isn't over");
+    turn_two_ends_awaiting_approval(&f, t0 + 6000);
+    tick(&mut a, &mut chat);
+    // Still drawn for a moment after the turn's end.
+    a.screen(true, t0 + 6050);
+    a.screen(false, t0 + 6100);
+    a.screen(false, t0 + 7099);
+    assert!(tick(&mut a, &mut chat).events.is_empty());
+    assert_eq!(chat.status().state, State::Waiting);
+    a.screen(false, t0 + 7100);
+    assert_eq!(tick(&mut a, &mut chat).events, [AgentEvent::ToolFinished]);
+    assert!(!a.waiting());
+    assert_eq!(chat.status().state, State::Ready);
+    assert!(chat.submit("r-1", GEN, "go on", 0, false).is_ok());
+}
+
+/// What says nothing about the dialog leaves it waiting, however long no
+/// dialog is on the screen.
+#[test]
+fn a_turns_end_ends_no_other_dialogs_wait() {
+    const T2: Option<&str> = Some("<turn-2>");
+    // The turns of the dialogs; when they were handed over, one was on the
+    // screen (if ever), and turn 2 ended (ms).
+    let cases: [(&str, &[Option<&str>], i64, Option<i64>, i64); 6] = [
+        ("never on the screen", &[T2], 0, None, 100),
+        ("a subagent's", &[None], 0, Some(50), 100),
+        ("another turn's", &[Some("<turn-1>")], 0, Some(50), 100),
+        // The hook gave way just before the turn's end, or after it (live
+        // on 0.163.0, 2026-10-29): Codex draws the dialog later.
+        ("drawn after the end", &[T2], 0, Some(200), 100),
+        ("handed over after the end", &[T2], 150, Some(200), 100),
+        // Only one of them was drawn yet, and which isn't known.
+        ("two just handed over", &[T2, T2], 0, Some(50), 1950),
+    ];
+    for (why, turns, handed, seen, ended) in cases {
+        let f = fx();
+        let (mut a, mut chat) = waiting_for_an_approval(&f);
+        let t0 = now_ms();
+        for ms in (0..10_000).step_by(50) {
+            if ms == handed {
+                let dialogs = turns.iter().map(|t| CodexDialog {
+                    turn: t.map(str::to_string),
+                });
+                a.set_approvals(0, dialogs.collect(), t0 + ms);
+            }
+            if ms == ended {
+                turn_two_ends_awaiting_approval(&f, t0 + ms);
+            }
+            a.screen(seen == Some(ms), t0 + ms);
+            if ms % 500 == 0 || (ms - ended).abs() <= 100 {
+                tick(&mut a, &mut chat);
+            }
+        }
+        assert_eq!(a.dialogs.len(), turns.len(), "{why}");
+        assert_eq!(chat.status().state, State::Waiting, "{why}");
+        assert!(chat.submit("r-1", GEN, "go on", 0, false).is_err(), "{why}");
+    }
+}
+
+/// The worker reads the turn's end after Codex drew the dialog, but the
+/// dialog came later than that end.
+#[test]
+fn a_turns_end_read_late_ends_no_later_dialogs_wait() {
+    let f = fx();
+    let (mut a, mut chat) = waiting_for_an_approval(&f);
+    let t0 = now_ms();
+    a.set_approvals(0, vec![turn_twos_dialog()], t0);
+    turn_two_ends_awaiting_approval(&f, t0 + 100);
+    a.screen(true, t0 + 200);
+    tick(&mut a, &mut chat);
+    a.screen(false, t0 + 300);
+    a.screen(false, t0 + 9000);
+    tick(&mut a, &mut chat);
+    assert!(a.dialog_open());
+    assert_eq!(chat.status().state, State::Waiting);
+}
+
+/// Questions asked one after another, each answered before the next: the
+/// last may be handed over right before the turn's end.
+#[test]
+fn an_answered_dialog_is_not_beside_the_next() {
+    let f = fx();
+    let (mut a, mut chat) = waiting_for_an_approval(&f);
+    let t0 = now_ms();
+    for asked in [0, 5000] {
+        a.set_approvals(0, vec![turn_twos_dialog()], t0 + asked);
+        a.screen(false, t0 + asked + 20);
+        a.screen(true, t0 + asked + 50);
+        a.screen(false, t0 + asked + 600);
+    }
+    turn_two_ends_awaiting_approval(&f, t0 + 6000);
+    tick(&mut a, &mut chat);
+    a.screen(false, t0 + 6100);
+    a.screen(false, t0 + 7100);
+    tick(&mut a, &mut chat);
+    assert!(!a.waiting());
+    assert_eq!(chat.status().state, State::Ready);
+}
+
+/// The main agent's dialog goes with its turn, a subagent's beside it stays.
+#[test]
+fn a_subagents_dialog_outlives_the_main_agents_turn() {
+    let f = fx();
+    let (mut a, mut chat) = waiting_for_an_approval(&f);
+    let t0 = now_ms();
+    let subagents = CodexDialog { turn: None };
+    a.set_approvals(0, vec![turn_twos_dialog(), subagents], t0);
+    a.screen(true, t0 + 10);
+    turn_two_ends_awaiting_approval(&f, t0 + 3000);
+    tick(&mut a, &mut chat);
+    a.screen(false, t0 + 3100);
+    a.screen(false, t0 + 9000);
+    tick(&mut a, &mut chat);
+    assert_eq!(a.dialogs.len(), 1);
+    assert_eq!(a.dialogs[0].turn, None);
+    assert_eq!(chat.status().state, State::Waiting);
+}
+
+/// A dialog that stays on the screen after its turn holds prompts until it
+/// is gone.
+#[test]
+fn a_dialog_left_on_the_screen_after_its_turn_waits() {
+    let f = fx();
+    let (mut a, mut chat) = waiting_for_an_approval(&f);
+    let t0 = now_ms();
+    a.set_approvals(0, vec![turn_twos_dialog()], t0);
+    a.screen(true, t0 + 10);
+    turn_two_ends_awaiting_approval(&f, t0 + 100);
+    tick(&mut a, &mut chat);
+    for ms in (100..20_000).step_by(500) {
+        a.screen(true, t0 + ms);
+        // Half a second without it is no end.
+        a.screen(false, t0 + ms + 1);
+    }
+    assert!(a.dialog_open());
+    a.screen(false, t0 + 21_000);
+    assert!(!a.dialog_open());
+}
+
 #[test]
 fn a_remote_wait_outlasts_the_turns_end_too() {
     // The turn ended while the hook still waits for a remote answer: the
@@ -1715,7 +1875,7 @@ fn a_remote_wait_outlasts_the_turns_end_too() {
     tick(&mut a, &mut chat);
     assert_eq!(chat.status().state, State::Waiting);
     // answered remotely, the tool ran: ready (the turn is over)
-    a.set_approvals(0, 0, 0);
+    a.set_open_approvals(0);
     assert_eq!(tick(&mut a, &mut chat).events, [AgentEvent::ToolFinished]);
     assert_eq!(chat.status().state, State::Ready);
 }
@@ -1728,7 +1888,7 @@ fn a_dismissal_from_before_the_dialog_doesnt_end_it() {
     let f = fx();
     let (mut a, mut chat) = waiting_for_an_approval(&f);
     f.fire(&a, "21-Interrupt-esc-at-approval-dialog.json");
-    a.set_approvals(0, 1, now_ms());
+    a.set_approvals(0, vec![turn_twos_dialog()], now_ms());
     for _ in 0..3 {
         tick(&mut a, &mut chat);
     }

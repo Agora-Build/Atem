@@ -1266,6 +1266,9 @@ impl Worker {
                     let contents = self.parser.screen().contents();
                     if let Some((dialog, question, ready_question)) = on_screen {
                         self.dialog_on_screen = dialog(&contents);
+                        if let Some(ChatAdapter::Codex(codex)) = self.adapter.as_mut() {
+                            codex.screen(self.dialog_on_screen, now_ms());
+                        }
                         self.question_on_screen = question(&contents);
                         self.ready_question_on_screen = ready_question(&contents);
                         self.hold_prompts();
@@ -1965,12 +1968,15 @@ impl Worker {
     fn poll_chat(&mut self) {
         let evidence = self.approvals.is_some();
         let codex = matches!(self.adapter, Some(ChatAdapter::Codex(_)));
+        let now = now_ms();
+        if let Some(ChatAdapter::Codex(codex)) = self.adapter.as_mut() {
+            codex.screen(self.dialog_on_screen, now);
+        }
         let Some(adapter) = self.adapter.as_mut().map(ChatAdapter::get) else {
             return;
         };
         // What a turn's end leaves is a draft.
         let input_count = self.typed.sent(self.input.input_count());
-        let now = now_ms();
         let events = adapter.poll_events();
         let mut log = adapter.poll_log();
         let capabilities = adapter.capabilities();
@@ -1981,38 +1987,52 @@ impl Worker {
         if hint {
             self.answer_hint();
         }
+        let finished = match self.adapter.as_mut() {
+            Some(ChatAdapter::Claude(claude)) => claude.take_finished(),
+            _ => Vec::new(),
+        };
         // What may end a waiting permission prompt (applied with the next
         // approvals poll): a new prompt or the turn's end, a tool refused in
         // the terminal — each stamped with when the agent reported it, so
         // it answers only a prompt opened before (one read in the same pass
         // as a newer request doesn't). Tool results are the worker's only:
-        // never forwarded. Codex may end a turn while its exec cell still
-        // waits for an approval: only an interrupted turn end answers one.
+        // never forwarded.
         if evidence {
             use super::worker_approvals::Evidence;
             // Codex: a new prompt or an interrupted turn end gives its
             // waiting hooks no decision (to its own dialog: the wait goes
-            // on there). Claude: neither ends anything (a background agent
-            // may ask while its parent's turn ends); its waits end with the
-            // hook, a remote answer or the person at the terminal.
+            // on there); it may end a turn while its exec cell still waits
+            // for an approval, so another turn end answers none. Claude: a
+            // turn its main agent finished ends that agent's waits
+            // (`take_finished`); a prompt or an interrupt ends none (a
+            // background agent may ask meanwhile).
+            for (session, at_ms) in finished {
+                self.approval_evidence.push(Evidence::TurnEnded {
+                    interrupted: false,
+                    session: Some(session),
+                    at_ms: Some(at_ms),
+                });
+            }
             for e in events.iter().filter(|_| codex) {
                 if let AgentEvent::PromptSubmitted { at_ms, .. } = e {
                     self.approval_evidence.push(Evidence::TurnEnded {
                         interrupted: false,
+                        session: None,
                         at_ms: *at_ms,
                     });
                 }
             }
             for item in &log {
                 match item {
-                    LogItem::TurnEnded { outcome, .. }
-                        if !codex || *outcome != crate::chat::adapter::Outcome::Interrupted => {}
-                    LogItem::TurnEnded { outcome, at_ms, .. } => {
-                        self.approval_evidence.push(Evidence::TurnEnded {
-                            interrupted: *outcome == crate::chat::adapter::Outcome::Interrupted,
-                            at_ms: (*at_ms != 0).then_some(*at_ms),
-                        })
-                    }
+                    LogItem::TurnEnded {
+                        outcome: crate::chat::adapter::Outcome::Interrupted,
+                        at_ms,
+                        ..
+                    } if codex => self.approval_evidence.push(Evidence::TurnEnded {
+                        interrupted: true,
+                        session: None,
+                        at_ms: (*at_ms != 0).then_some(*at_ms),
+                    }),
                     LogItem::ToolResult {
                         tool_name,
                         input,
