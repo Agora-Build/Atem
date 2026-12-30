@@ -2078,11 +2078,12 @@ impl Worker {
     }
 
     fn set_aside(&mut self, seq: u64, messages: usize) {
+        self.follow_draft();
         let free = self.aside.is_none()
             && !self.stashed
             && self.kept_text.is_empty()
             && self.exited.is_none();
-        let (Some(program), Some(seen), true) = (self.program(), self.input_box(), free) else {
+        let (Some(program), Some(seen), true) = (self.program(), self.seen.clone(), free) else {
             let step = AsideStep::Over { draft: None };
             return self.send(&WorkerMsg::Aside { seq, step });
         };

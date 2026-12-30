@@ -144,7 +144,8 @@ fn send(
 ) -> (Option<Draft>, Duration) {
     let start = Instant::now();
     let mut now = start;
-    let mut aside = Aside::new(7, messages.len(), program.kind, program.look(), None, now);
+    let seen = (program.look(), now - DRAWN);
+    let mut aside = Aside::new(7, messages.len(), program.kind, seen, None, now);
     let mut drawn: Option<Instant> = None;
     let mut shown = None;
     let mut going = messages.iter().zip(1..);
@@ -331,7 +332,7 @@ fn a_dialog_halfway_ends_it() {
 fn the_keys_typed_last_are_on_the_screen_first() {
     let mut program = Program::new(Provider::Codex, "fix it");
     let t = Instant::now();
-    let mut aside = Aside::new(1, 1, program.kind, program.look(), Some(t), t);
+    let mut aside = Aside::new(1, 1, program.kind, (program.look(), t), Some(t), t);
     assert_eq!(aside.step(t, false), None);
     // An Enter sent it.
     program.text.clear();
@@ -340,12 +341,34 @@ fn the_keys_typed_last_are_on_the_screen_first() {
     assert_eq!(aside.step(t + TYPED, false), Some(Do::Over(None)));
 }
 
+/// The first look may meet half a frame: half the text isn't what was typed.
+#[test]
+fn half_a_frame_isnt_the_typed_text() {
+    let mut program = Program::new(Provider::Claude, "fix the");
+    let t = Instant::now();
+    let mut aside = Aside::new(1, 1, program.kind, (program.look(), t), None, t);
+    assert_eq!(aside.step(t, false), None);
+    let whole = t + DRAWN / 2;
+    program.text = "fix the login".into();
+    program.draw();
+    aside.on_screen(program.look(), whole);
+    assert_eq!(aside.step(t + DRAWN, false), None);
+    assert_eq!(aside.step(whole + DRAWN, false), Some(Do::Press(CTRL_S)));
+    assert_eq!(aside.draft.as_deref(), Some("fixthelogin"));
+
+    // A box that never rests isn't touched.
+    let mut aside = Aside::new(1, 1, program.kind, (program.look(), t), None, t);
+    aside.changed = t + EMPTIED;
+    assert_eq!(aside.step(t + EMPTIED, false), Some(Do::Over(None)));
+}
+
 /// The host has none to give, or it is gone: the text goes back at once.
 #[test]
 fn an_empty_box_doesnt_wait_long_for_a_message() {
     let mut program = Program::new(Provider::Claude, "fix it");
     let mut t = Instant::now();
-    let mut aside = Aside::new(1, 2, program.kind, program.look(), None, t);
+    let seen = (program.look(), t - DRAWN);
+    let mut aside = Aside::new(1, 2, program.kind, seen, None, t);
     let Some(Do::Press(key)) = aside.step(t, false) else {
         panic!("not set aside");
     };

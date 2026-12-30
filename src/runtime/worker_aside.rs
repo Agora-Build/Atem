@@ -235,12 +235,13 @@ pub struct Aside {
 }
 
 impl Aside {
-    /// `messages` wait; the last key was typed at `typed`.
+    /// `messages` wait; the box shows `seen` since `changed`, and the last key was
+    /// typed at `typed`.
     pub fn new(
         seq: u64,
         messages: usize,
         program: Provider,
-        seen: Seen,
+        (seen, changed): (Seen, Instant),
         typed: Option<Instant>,
         now: Instant,
     ) -> Self {
@@ -254,7 +255,7 @@ impl Aside {
             state: State::Typed,
             since: typed.or(now.checked_sub(TYPED)).unwrap_or(now),
             seen,
-            changed: now,
+            changed,
             drawn: true,
             pressed: 0,
             pressed_at: now,
@@ -346,7 +347,12 @@ impl Aside {
         let back = match self.state {
             State::Typed if waited < TYPED => return None,
             State::Typed => {
-                if held || !self.seen.can_be_set_aside() {
+                // Half a frame shows half the text.
+                let drawn = now.saturating_duration_since(self.changed) >= DRAWN;
+                if !drawn && now.saturating_duration_since(self.began) < EMPTIED {
+                    return None;
+                }
+                if held || !drawn || !self.seen.can_be_set_aside() {
                     return Some(Do::Over(None));
                 }
                 if let Input::Text(text) = &self.seen.input {
