@@ -4941,7 +4941,7 @@ fn a_force_send_joins_the_turn_of_another_agents_message() {
     });
     let force = |mac: &mut Dev, r: &mut Router, text: &str| {
         let f = uuid();
-        send_prompt(mac, r, &sid, &f, text, Some("force_send"));
+        send_prompt(mac, r, &sid, &f, text, Some("queue"));
         let delivered = receipt_in(mac, r, &f, "completed");
         assert_eq!(delivered["detail"], "delivered while busy", "{delivered}");
     };

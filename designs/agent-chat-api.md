@@ -136,7 +136,8 @@ anything else is `stale_target`: re-list.
 ```
 
 Reply, in order: `opened` (sequence 0), the newest page as
-`message{history:true}` events, then a sequenced `history_end`.
+`message{history:true}` events, then a sequenced `history_end`, then a
+`waiting` for each message that waits (section 2.3).
 
 ```json
 {"v":1,"op":"opened","conversationId":"c1","agentId":"ses-abcdefghijkl",
@@ -209,6 +210,8 @@ Reply, in order: `opened` (sequence 0), the newest page as
   `streaming` (no partial text), `reasoning`, `error_details` (no model/API
   error behind a failed turn). Hide the matching UI. Unknown names are
   ignorable.
+- `opened.waiting` lists the request ids of the messages that wait for the
+  agent (section 3.2), in their order; it is left out when none waits.
 - `opened.approvalRules` lists the session's active Atem session rules
   (`[{rule_id, label, scope}]`, section 5.5); `[]` without `control`.
 - Approval cards (messages with an `approval` part) appear in history and live
@@ -243,7 +246,11 @@ All carry `generation` and `sequence` (apply only `last + 1`):
 | op | fields |
 |---|---|
 | `message` | the message above (a new user or assistant message, or a later version of one, always whole: replace what you had for that `messageId`) |
-| `status` | `state` (`ready`/`working`/`waiting`/`unknown`), `since`, optional `detail`, `menu: true` while a menu of the agent's is open (section 3.7; `opened` has it inside `status`); re-sent every 15 s with the original `since` |
+| `status` | `state` (`ready`/`working`/`waiting`/`unknown`), `since`, optional `detail`, `menu: true` while a menu of the agent's is open (section 3.7; `opened` has it inside `status`), `waiting: {n, reason}` while messages wait (how many, and what the agent does meanwhile: `task`, `typing`, `approval`, `question`, `menu` or `agent`; not the state `waiting`, which is an open permission prompt), in it `anyway: true` when `send_anyway` is possible (section 3.2); re-sent at once when one of them changes, and every 15 s with the original `since` |
+| `waiting` | `requestId`, `text`, `files` (as in `message`, absent when none), `at` (Unix ms, when the host took it): a message waits. One for each after the open's `history_end`, and one whenever another is kept |
+| `waiting_gone` | `requestId`, `outcome`: it no longer waits. `given`: written to the agent, its `message` follows; `cancelled`: somebody took it back; `not_sent`: any other reason (ask for the receipt when it is yours, section 3.5, and put the text back into the box). At the session's end it comes before `close` |
+| `cancel_result` | `requestId`, `outcome` (`cancelled`, `given`, `unknown`): the answer to your `cancel` (section 3.2), after the `waiting_gone`; only to you |
+| `send_anyway_result` | `outcome` (`done`, `not_possible`), optional `draft` (`back`: the typed text is in the input again; `set_aside`: a key brings it back, Ctrl+S in Claude Code, Up in Codex): the answer to your `send_anyway` (section 3.2); only to you |
 | `accepted` | `requestId`: your prompt reached the agent; `lease{lease_epoch, ms_left}` when your submit carried `acquire` (section 3.2) |
 | `history_end` | `page_id` (absent on the open's page), `page` (section 2.2) |
 | `coverage` | `oldest_retained`, `truncated`, `holes` (≤ 16, `holes_more`): sent after a burst of agent output was reloaded and something stayed missing |
@@ -361,10 +368,30 @@ Two equivalent forms; the chat form answers in chat ops.
   written at once: the receipt is `completed` with `detail: "delivered
   while busy"` and no `result` (show it as **Delivered**);
   `outcome_unknown` means it may not have reached the agent. One the agent
-  can't take yet is kept, its receipt `accepted`: what the chat then gets,
-  and how to take it back, is in
-  [session-v1 §J](protocol/atem-session-v1.md#j-chat-messages-that-wait-chatqueue).
+  can't take yet is kept, its receipt `accepted`, and goes by itself when the
+  agent can take it: the chat gets `waiting` and `waiting_gone` (section 2.3).
+  While a task of the host holds the lease, the message is taken without it: its
+  receipt has no `lease`, and there is nothing to take over.
   A chat-v1 `submit` carrying `deliver` is refused `invalid_request`.
+- **Taking a waiting message back**: `cancel` with its `requestId` and a
+  `binding` without `lease_epoch`, in an open conversation:
+
+```json
+{"type":"agentChat","data":{"v":1,"op":"cancel","conversationId":"c1","agentId":"ses-abcdefghijkl",
+ "requestId":"44444444-…","binding":{"target":{…},"attachment_gen":"33333333-…"}}}
+```
+
+  `cancel_result` says whether the text is yours again (`cancelled`: put it
+  into the box) or it was too late (`given`). An own device with `control` may
+  cancel any message that waits, an integration or a browser grant only its own
+  (`forbidden`). When another device cancelled yours, your receipt is `rejected`
+  with `cancelled`: don't put the text back.
+- **Send Anyway**: while `status.waiting` has `anyway: true`, the messages wait
+  only for text that somebody typed in the terminal and didn't send.
+  `send_anyway`, with the fields of `cancel` except `requestId` and none else,
+  sends all that wait and puts the typed text back; `send_anyway_result` tells.
+  Only an own device with `control` may (`forbidden`). The rules of both:
+  [session-v1 §J](protocol/atem-session-v1.md#j-chat-messages-that-wait-chatqueue).
 
 - **Files**: upload them first (`file_open`, then `file_put` in order until
   `ready`), then name them in the prompt: `"files": ["<file_id>", …]`, beside
@@ -377,14 +404,14 @@ Two equivalent forms; the chat form answers in chat ops.
   files the host doesn't have (`file_ids`): upload those and send the same
   `requestId` again. `digest_mismatch`: the file changed, start it anew.
   `no_space`: the host is full. Cancel with `file_drop`. Files are kept for 7
-  days from the message; its `files` say `removed: true` after that. The rules:
-  [session-v1 §6](protocol/atem-session-v1.md#files).
+  days from when the message was given to the agent; its `files` say
+  `removed: true` after that. The rules: [session-v1 §6](protocol/atem-session-v1.md#files).
 
 ### 3.3 Receipt states and their chat form
 
 | Receipt state | chat-v1 | Meaning |
 |---|---|---|
-| `accepted`, `executing` | `accepted{requestId}` | admitted and durable (and then pasted); not yet seen by the agent |
+| `accepted`, `executing` | `accepted{requestId}` | admitted and durable (and then pasted, or kept while the agent can't take it, section 3.2); not yet seen by the agent |
 | `completed` | `complete{requestId, turnId, outcome}` | the agent's turn ended; a command was typed (no `turnId`, section 3.7) |
 | `rejected` | `error{requestId, code:"rejected", text}` | refused with proof nothing was typed |
 | `outcome_unknown` | `error{requestId, code:"outcome_unknown", text}` | may or may not have been typed (write interrupted, agent exited, restart, no acceptance in 10 s: "delivery unknown; check the terminal") |
@@ -396,7 +423,8 @@ show the same text. Never resend after an error or timeout: query the receipt
 
 ### 3.4 Refusals (nothing is typed)
 
-Reported as `rejected`/`error` with these texts:
+Reported as `rejected`/`error` with these texts. A message sent with `deliver:
+"queue"` waits instead of being refused for a busy agent or unsent input.
 
 | Text | Why |
 |---|---|
@@ -413,12 +441,15 @@ Reported as `rejected`/`error` with these texts:
 | `the agent is busy; wait for the current turn to finish` | status not `ready`, or another prompt waits for acceptance |
 | `the terminal has unsent input; finish or clear it there` | someone typed in the terminal and didn't send it, a command typed there (`/model`) is still open, or an Esc before the answer began put the prompt back |
 | `type a first prompt in the terminal: Codex reports nothing before it (and Atem's Codex hooks must be trusted in its /hooks)` | Codex before its first hook (status `unknown`) |
+| `cancelled` | the message waited, and somebody took it back (section 3.2) |
+| `the session ended; not sent` | the message still waited then |
 | `chat is not available for this agent[: <reason>]` | no `chat-v1` capability (Codex hooks off, Claude hooks inactive) |
 
 Admission errors (not receipts) use session-v1 codes: `forbidden` (no
 `control`), `stale_lease`, `stale_target`, `session_closed`, `busy` (also
-"too many requests in flight", 64 per attachment), `paused` (authorization
-expired), `unauthorized`. In chat form they arrive as `error{requestId, code, text}`.
+"too many requests in flight", 64 per attachment; `20 messages wait already`;
+`other messages wait` for a prompt without `deliver` while any wait), `paused`
+(authorization expired), `unauthorized`. In chat form they arrive as `error{requestId, code, text}`.
 
 While Codex shows its "Implement this plan?" prompt or its rate-limit
 prompt ("Approaching rate limits"), which it draws after a turn has
@@ -443,7 +474,10 @@ where a plain prompt is already refused.
 ```
 
 Reply `receipts` (<= 64 ids, only those bound to that exact target). Receipts
-survive broker restarts. A session-v1 `receipt` has `request_id`, `target`,
+survive broker restarts and stay for 7 days after the session closed: ask about
+your own requests then too, also when the session is no longer in the list. The
+target names the `process_gen` they were sent to, so keep it with your copy of a
+message. A session-v1 `receipt` has `request_id`, `target`,
 `kind`, `state`, `detail?`, `updated_at`. A `completed` `prompt` receipt's
 `detail` is the turn's outcome: `"done"` or `"interrupted"` (the same as the
 chat `complete.outcome`; the journal keeps only that word, never prompt or
@@ -496,10 +530,13 @@ line`).
   when its ops have all five of `prompt`, `interrupt`, `stop`, `launch` and
   `approval`; else `forbidden`, nothing recorded and no lease moved. Messages of
   other agents, tasks and host work never run one.
-- **At once.** It is typed into the agent whether that is ready or works;
-  `deliver` changes nothing. It is refused where a force send is (`busy` with
-  the same `detail`), and like a prompt with unsent text in the terminal or a
-  terminal viewer in control.
+- **At once.** It is typed into the agent whether that is ready or works, or
+  refused; it never waits, and `deliver` changes nothing. It is refused `busy`,
+  nothing recorded, during a task (`a task is running; send when it ends`), an
+  approval (`an approval is waiting; answer it, then send`), a question on the
+  screen (`the agent is asking a question in the terminal; answer it there, then
+  send`) and an open menu (below); and like a prompt with unsent text in the
+  terminal or a terminal viewer in control.
 - **`/model NAME`** is the `model` submission of that name, or its refusal.
   `/model` alone opens the agent's menu.
 - **Its receipt** is `completed` with the detail `sent as a command` and no
@@ -521,17 +558,19 @@ line`).
   not in the chat.
 - **An open menu.** `/config`, `/model` and others open a menu that takes the
   keys. While one is open, `status` carries `menu: true` (also in `opened`),
-  whatever the `state`; it is told before anything is refused for it. Every
-  prompt, command and `model` switch is refused `busy` with `a menu is open in
-  the agent; close it, then send`. Nothing is recorded: the same `requestId` may
-  go again. One accepted before the menu opened is `rejected` with the same
-  words. Work from other agents and tasks waits as while the agent works.
+  whatever the `state`; it is told before anything is refused for it. A
+  message sent with `deliver: "queue"` waits and goes by itself once the menu is
+  closed. Any other prompt, a command and a `model` switch are refused `busy`
+  with `a menu is open in the agent; close it, then send`. Nothing is recorded:
+  the same `requestId` may go again. One accepted before the menu opened is
+  `rejected` with the same words. Work from other agents and tasks waits as
+  while the agent works.
 - **Closing it.** While a menu is open, `interrupt` closes it and stops nothing
   else: Escape, and again only while the agent's input box isn't back. It
   completes with the detail `the menu is closed`, also within 2 s after the menu
   closed, or is `rejected` with `the menu didn't close; use the terminal`.
-- A menu that somebody opened at the terminal isn't told; it refuses a prompt
-  as unsent input does (section 3.4).
+- A menu that somebody opened at the terminal isn't told; it refuses a prompt,
+  and makes a message wait, as unsent input does (section 3.4).
 - `!` stays refused: `shell commands (!) are not available from the chat`.
 
 ## 4. Status semantics
@@ -721,9 +760,9 @@ Common rules for every client:
 Ops: the channel's `hello` (`revision: 9`), `list` (session picker, activity dot,
 each chat's `last_message` preview and unread state), `open`,
 `history` (`before`/`next` for scroll-back, `request_id` to recover a reply),
-`submit` (chat form, `acquire:true` to send without a separate Take
-Control), `renew`/`release`, `close`, `receipt_query` on resume, approval
-answers (no lease).
+`submit` (session form, `deliver: "queue"`, and `acquire:true` to send without a
+separate Take Control), `cancel`, `send_anyway`, `renew`/`release`, `close`,
+`receipt_query` on resume, approval answers (no lease).
 
 - Open only for sessions with `chat-v1`; render markdown as CommonMark without
   HTML, `tool` parts as chips, approval parts as cards. Render `origin: local`
@@ -732,10 +771,17 @@ answers (no lease).
   composer is focused, release when it closes. Do not hold control while idle.
   On `lease_held` offer "Take over and send" (same `requestId`, `takeover`,
   `expected_controller`).
-- A send button state: enabled only when `status.state == ready` (a command
-  also while it works), no draft refusal and you hold or can take the lease.
-  Show `detail` for `unknown`. While `status.menu` is on, offer to close the
-  menu instead (an `interrupt`, section 3.7).
+- A send button state: enabled whatever `status.state` says, when there is no
+  draft refusal: the host gives the message to the agent or keeps it. Only a
+  command needs `ready` or `working` and no open menu, and Codex a first prompt
+  at the terminal (`unknown`: show its `detail`). While `status.menu` is on,
+  offer to close the menu (an `interrupt`, section 3.7).
+- Show the messages that wait below the conversation, with the reason
+  (`status.waiting`), a way to take each back (`cancel`) and, while it has
+  `anyway`, one to send them now (`send_anyway`). Keep your own copy of a sent
+  text with its `requestId` and `process_gen` until its receipt is final: after
+  `not_sent`, or a `rejected` receipt other than `cancelled`, put it back into
+  the box.
 - Pitfalls: backgrounding kills the socket; on foreground do the full
   reconnect sequence and `receipt_query` your in-flight `requestId`s instead of
   resending. A notification tap on a resolved approval gets `stale_target`:

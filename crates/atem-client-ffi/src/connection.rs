@@ -706,7 +706,7 @@ impl ClientConnection {
 
     /// The session's binding for terminal-v1/chat-v1 messages the app
     /// builds: a read binding (`mutation` false: subscribe, open, history,
-    /// cancel, ack), or a mutation binding carrying the held lease's epoch
+    /// cancel, send_anyway, ack), or a mutation binding carrying the held lease's epoch
     /// (`mutation` true: terminal input, resize; none without the lease).
     pub fn binding_json(&self, session_id: String, mutation: bool, now_ms: u64) -> Option<String> {
         let inner = self.lock();
@@ -906,13 +906,16 @@ impl ClientConnection {
     }
 
     /// `receipt_query` (after a reconnect: what became of these requests).
+    /// `process_gen`, the one they were sent to, is used only when the
+    /// session is no longer in the list.
     pub fn receipt_query(
         &self,
         session_id: String,
         request_ids: Vec<String>,
         now_ms: u64,
+        process_gen: Option<String>,
     ) -> Result<Outgoing> {
-        self.request(|a| a.receipt_query(&session_id, &request_ids, now_ms))
+        self.request(|a| a.receipt_query(&session_id, &request_ids, now_ms, process_gen.as_deref()))
     }
 
     /// `approval_seen` (§R9.9): only when the card was rendered in a

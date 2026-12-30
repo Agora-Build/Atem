@@ -65,7 +65,8 @@ pub enum ReplyOutcome {
     /// `receipt` to an acquiring Send).
     NotALeaseReply,
     /// A reply to an acquiring Send that grants nothing: a refusal (the
-    /// host changed nothing), or a receipt without `lease`.
+    /// host changed nothing), or a receipt without `lease` (a duplicate, or
+    /// a message that waits while host work holds the lease).
     NoLease,
 }
 
@@ -212,8 +213,9 @@ impl LeaseClient {
             return ReplyOutcome::DeadlinePassed;
         }
         if pending.kind == LeaseRequest::Send {
-            // A refused Send changed nothing on the host, and a receipt
-            // without `lease` (a duplicate) grants nothing.
+            // A refused Send changed nothing on the host. A receipt without
+            // `lease` grants nothing: a duplicate, or a `deliver: "queue"`
+            // the host took while its own work holds the lease (r8 §F).
             return match &msg.op {
                 Op::Receipt(r) if r.target != self.target => ReplyOutcome::Mismatch,
                 Op::Receipt(r) => match &r.lease {

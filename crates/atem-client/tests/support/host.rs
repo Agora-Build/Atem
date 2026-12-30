@@ -156,6 +156,10 @@ pub struct HostCore {
     /// messages to send, in order (one given as a string goes as it is
     /// written). None: refused as any op it doesn't know.
     pub items: Option<fn(&Value, &str, &str) -> Vec<Value>>,
+    /// Host work holds every session's lease: a prompt with `deliver:
+    /// "queue"` is taken without it and waits (session-v1 §F), and anything
+    /// else that asks for the lease is refused `lease_held`.
+    pub host_work: bool,
 }
 
 /// The stand-in host's side of the `host.creds` ops: the access requests it
@@ -298,6 +302,7 @@ impl HostCore {
             creds: None,
             creds_answer_override: None,
             items: None,
+            host_work: false,
         }
     }
 
@@ -1508,6 +1513,22 @@ impl HostConn {
                         }
                     }
                     let mut lease = None;
+                    if acquire == Some(true) && core.host_work && deliver.is_some() {
+                        let waits = Receipt {
+                            request_id: request_id.clone(),
+                            target: binding.target.clone(),
+                            kind,
+                            state: ReceiptState::Accepted,
+                            detail: None,
+                            updated_at: core.now.wall_ms,
+                            lease: None,
+                            result: None,
+                            task_id: None,
+                            sender: None,
+                        };
+                        core.receipts.insert(request_id, waits.clone());
+                        return vec![reply(WireOp::Receipt(waits))];
+                    }
                     if acquire == Some(true) {
                         match self.grant(core, &binding) {
                             Ok((epoch, _)) => {
@@ -1582,11 +1603,11 @@ impl HostConn {
                     binding,
                     request_ids,
                 } => {
-                    // Only that (in-scope, checked above) session's receipts.
+                    // Only that (in-scope, checked above) target's receipts.
                     let receipts = request_ids
                         .iter()
                         .filter_map(|r| core.receipts.get(r).cloned())
-                        .filter(|r| r.target.session_id == binding.target.session_id)
+                        .filter(|r| r.target == binding.target)
                         .collect();
                     vec![reply(WireOp::Receipts { receipts })]
                 }
@@ -1603,6 +1624,9 @@ impl HostConn {
         let session = binding.target.session_id.clone();
         let mono = core.now.mono_ms;
         let a = &core.attachments[&self.id];
+        if core.host_work {
+            return Err(ErrorCode::LeaseHeld);
+        }
         if let Some(l) = core.leases.get(&session)
             && l.conn != self.id
             && l.deadline_mono > mono

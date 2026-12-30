@@ -144,7 +144,7 @@ private fun run(args: Array<String>) {
     val notReady = prompt(listOf(file.fileId, unknown)).filterIsInstance<ClientEvent.Error>().single()
     expect(Json.parse(notReady.json)["data"]["file_ids"] == listOf(unknown), "the file that isn't there: ${notReady.json}")
     println("FILE ${states.joinToString(" ")} ${receipts(named).last()} ${notReady.code}")
-    val query = exchange(conn.receiptQuery(ses, listOf(requestId), mono())) { ev -> ev.any { it is ClientEvent.Session && it.op == "receipts" } }
+    val query = exchange(conn.receiptQuery(ses, listOf(requestId), mono(), null)) { ev -> ev.any { it is ClientEvent.Session && it.op == "receipts" } }
     expect(query.any { it is ClientEvent.Session && it.json.contains(requestId) }, "receipt_query names the request")
 
     // The rest of the session requests under the lease.

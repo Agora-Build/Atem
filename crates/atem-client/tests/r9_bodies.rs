@@ -585,6 +585,12 @@ fn one_authority_check_per_request() {
         need("session", json!({"op": "activity_list"})),
         Need::Manage
     );
+    // And chat-v1's `send_anyway` (session-v1 §J); that the device holds
+    // `control` is the host's check.
+    assert_eq!(
+        need("agentChat", json!({"op": "send_anyway"})),
+        Need::Manage
+    );
     assert_eq!(
         bot.authorize(Need::Manage, None),
         Err(Denied::Forbidden),

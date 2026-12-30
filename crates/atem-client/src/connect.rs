@@ -703,13 +703,17 @@ impl Attached {
     /// The session's target, from the welcome and the registry.
     pub fn target(&self, session_id: &str) -> Option<Target> {
         let d = self.registry.session(session_id)?;
-        Some(Target {
+        Some(self.target_at(session_id, &d.process_gen))
+    }
+
+    fn target_at(&self, session_id: &str, process_gen: &str) -> Target {
+        Target {
             account_id: self.welcome.account_id.clone(),
             atem_device_id: self.welcome.atem_device_id.clone(),
             host_trust_gen: self.welcome.host_trust_gen,
             session_id: session_id.into(),
-            process_gen: d.process_gen.clone(),
-        })
+            process_gen: process_gen.into(),
+        }
     }
 
     /// A read binding, or a mutation binding when this attachment holds
@@ -1161,15 +1165,28 @@ impl Attached {
         Ok((id, frame))
     }
 
-    /// `receipt_query`.
+    /// `receipt_query`. `process_gen` is the one the requests were sent to
+    /// (the app keeps it with its copy of a message): used only when the
+    /// session is no longer in the list, since the host still answers a
+    /// sender about its own requests then (session-v1 §6). Without it such a
+    /// session is refused as unknown.
     pub fn receipt_query(
         &mut self,
         session_id: &str,
         request_ids: &[String],
         now_ms: u64,
+        process_gen: Option<&str>,
     ) -> Result<(String, Vec<u8>), ConnectError> {
         let id = new_id();
-        let binding = self.read_binding(session_id)?;
+        let target = self
+            .target(session_id)
+            .or_else(|| process_gen.map(|p| self.target_at(session_id, p)))
+            .ok_or(ConnectError::Request("unknown session"))?;
+        let binding = Binding {
+            target,
+            attachment_gen: self.welcome.attachment_gen.clone(),
+            lease_epoch: None,
+        };
         let op = Op::ReceiptQuery {
             binding,
             request_ids: request_ids.to_vec(),
