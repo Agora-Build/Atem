@@ -2228,7 +2228,8 @@ impl R9Host {
     }
 
     /// The browsers whose issuer `fences` fenced (removed or roles
-    /// changed): fenced too, through §H.
+    /// changed): fenced too, through §H, also one that is away and whose
+    /// message waits.
     fn fence_issued<J: Journal>(
         &mut self,
         fences: &[Fence],
@@ -2239,23 +2240,8 @@ impl R9Host {
             .filter(|f| matches!(f.reason, FenceReason::Removed | FenceReason::Revoked))
             .filter_map(|f| f.principal.strip_prefix("member:"))
             .collect();
-        let browsers: Vec<String> = self
-            .chans
-            .values()
-            .filter_map(|c| match &c.phase {
-                Phase::Open(a)
-                    if a.authority
-                        .issuer
-                        .as_deref()
-                        .is_some_and(|i| issuers.contains(i)) =>
-                {
-                    Some(a.authority.name())
-                }
-                _ => None,
-            })
-            .collect();
         let mut effects = Vec::new();
-        for b in browsers {
+        for b in parts.host.issued_by(&issuers) {
             self.fence_errors
                 .entry(b.clone())
                 .or_insert_with(|| error(code::UNAUTHORIZED, None, Some("issuer fenced")));
@@ -2328,8 +2314,9 @@ impl R9Host {
     /// The host's control state can (`false`) or can't (`true`) be checked now
     /// (ruling T35c). While it can't, every service's `hello` is refused
     /// `busy`, `revocations not yet checked`; entering that state fences every
-    /// live service attachment through §H (its `control_gen` raised, its
-    /// queued work rejected), each closed after the same error. Natives and
+    /// service the session host knows through §H, connected or not (its
+    /// `control_gen` raised, its queued work rejected), each attachment closed
+    /// after the same error. Natives and
     /// browser grants are untouched. Leaving it lifts the refusal: the revoked
     /// services ([`R9Host::set_revoked_services`]) decide again.
     pub fn set_services_unchecked<J: Journal>(
@@ -2342,16 +2329,8 @@ impl R9Host {
         if !entering {
             return Vec::new();
         }
-        let services: std::collections::BTreeSet<String> = self
-            .chans
-            .values()
-            .filter_map(|c| match &c.phase {
-                Phase::Open(a) if matches!(a.authority.principal, Principal::Service { .. }) => {
-                    Some(a.authority.name())
-                }
-                _ => None,
-            })
-            .collect();
+        let mut services = parts.host.remote_principals();
+        services.retain(|p| p.starts_with("service:"));
         let mut effects = Vec::new();
         for principal in services {
             self.fence_errors.insert(

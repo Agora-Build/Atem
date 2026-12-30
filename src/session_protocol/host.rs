@@ -1125,9 +1125,12 @@ pub struct SessionHost<J: Journal> {
     /// The own devices that the pinned device list gives `control` now
     /// (`set_members`); none while it can't be read.
     members: Option<HashSet<String>>,
-    /// A service's or browser grant's principal → its expiry (wall ms), as its
-    /// newest attachment was admitted.
-    expiries: HashMap<String, u64>,
+    /// A remote principal → its authority, as its newest attachment was
+    /// admitted: what it may still have done while it is away
+    /// (`control_gate`). Kept while it is known here (`remote_principals`).
+    rights: HashMap<String, Authority>,
+    /// The sessions whose group can't be told yet (`group_untold`).
+    untold: HashSet<String>,
     /// How the request being refused is answered beyond its code.
     refused: Refused,
     out: Vec<Effect>,
@@ -1212,7 +1215,8 @@ impl<J: Journal> SessionHost<J> {
             started_at: 0,
             waiting: BTreeSet::new(),
             members: None,
-            expiries: HashMap::new(),
+            rights: HashMap::new(),
+            untold: HashSet::new(),
             refused: Refused::default(),
             out: Vec::new(),
             admitting: None,
@@ -1558,12 +1562,23 @@ impl<J: Journal> SessionHost<J> {
     /// are announced to it (`sees_session`). Set before it is welcomed.
     pub fn scope_attachment(&mut self, att: &str, authority: Authority) {
         if let Some(a) = self.attachments.get_mut(att) {
-            match authority.expires_at {
-                Some(at) => self.expiries.insert(a.principal.clone(), at),
-                None => self.expiries.remove(&a.principal),
-            };
-            a.scope = Some(authority);
+            let principal = a.principal.clone();
+            a.scope = Some(authority.clone());
+            let known: HashSet<String> = self.remote_principals().into_iter().collect();
+            self.rights.retain(|p, _| known.contains(p));
+            self.rights.insert(principal, authority);
         }
+    }
+
+    /// The browser grants one of `issuers` gave that the host still knows,
+    /// connected or not (§R9.6 "issuer fenced").
+    pub fn issued_by(&self, issuers: &HashSet<&str>) -> Vec<String> {
+        let mut known = self.remote_principals();
+        known.retain(|p| {
+            let issuer = self.rights.get(p).and_then(|a| a.issuer.as_deref());
+            issuer.is_some_and(|i| issuers.contains(i))
+        });
+        known
     }
 
     /// Whether attachment `att` may see session `sid`: an r9 attachment by
@@ -1587,10 +1602,22 @@ impl<J: Journal> SessionHost<J> {
         self.session_groups.get(sid).map(String::as_str)
     }
 
+    /// Whether the group of session `sid` can't be told yet (its record or a
+    /// group's document isn't read): a message that waits there isn't out of
+    /// its sender's scope meanwhile.
+    pub fn group_untold(&mut self, sid: &str, untold: bool) {
+        if untold {
+            self.untold.insert(sid.to_string());
+        } else {
+            self.untold.remove(sid);
+        }
+    }
+
     /// Forgets session `sid`'s group: once its removal went out (the
     /// runtime's pass, after the removal's effects), or for a session the
     /// host never registered. One with receipts keeps it as long as them.
     pub fn forget_group(&mut self, sid: &str) {
+        self.untold.remove(sid);
         // Its senders may still ask what became of their requests, by the
         // scope they had it in (`receipt_query`).
         if !self.by_session.contains_key(sid) {
@@ -4694,7 +4721,8 @@ impl<J: Journal> SessionHost<J> {
         self.kept(sid).iter().any(|k| k.request_id == rid)
     }
 
-    fn sessions_keeping(&self) -> Vec<String> {
+    /// The sessions with messages that wait.
+    pub fn sessions_keeping(&self) -> Vec<String> {
         (self.sessions.iter())
             .filter(|(_, s)| !s.kept.is_empty())
             .map(|(sid, _)| sid.clone())
@@ -4731,6 +4759,12 @@ impl<J: Journal> SessionHost<J> {
     /// known to be allowed yet, after a restart, holds the others (§H: 60 s at
     /// most for a sender that is away).
     fn give_kept(&mut self, sid: &str) {
+        if self.resolved && !self.journal_halted {
+            for rid in self.kept_revoked(sid) {
+                let detail = Some(DETAIL_CONTROL_REVOKED);
+                self.finish(&rid, ReceiptState::Rejected, detail);
+            }
+        }
         while self.resolved && !self.journal_halted && !self.dispatch_held() {
             let Some(s) = self.sessions.get(sid).filter(|s| s.reason.is_none()) else {
                 return;
@@ -4747,6 +4781,18 @@ impl<J: Journal> SessionHost<J> {
             }
             self.start(&rid);
         }
+    }
+
+    /// The messages that wait on `sid` whose senders lost the right to them.
+    fn kept_revoked(&self, sid: &str) -> Vec<String> {
+        (self.kept(sid).iter().map(|k| &k.request_id))
+            .filter(|rid| {
+                let e = self.receipts.get(*rid);
+                e.is_some_and(|e| e.stored.state == ReceiptState::Accepted)
+                    && matches!(self.control_gate(rid), Gate::Revoked)
+            })
+            .cloned()
+            .collect()
     }
 
     /// The runtime wrote the text of the message `rid`: it waits no more,
@@ -4905,13 +4951,22 @@ impl<J: Journal> SessionHost<J> {
     /// r8 §H dispatch check: the submitter principal must hold `control`
     /// now, confirmed in this run, at the recorded `control_gen`. Of an own
     /// device's chat message the pinned device list says so while the device
-    /// is away (§J), and a message may outlive its sender's grant.
+    /// is away (§J). A message may outlive its sender's grant, and its session
+    /// may leave the sender's scope.
     fn control_gate(&self, rid: &str) -> Gate {
         let s = &self.receipts[rid].stored;
+        let sid = &s.target.session_id;
         let p = self.principal(&s.principal);
-        let expired = s.queue
-            && (self.expiries.get(&s.principal)).is_some_and(|expires| self.wall() >= *expires);
+        let rights = self.rights.get(&s.principal).filter(|_| s.queue);
+        let expired = rights.is_some_and(|a| a.expired(self.wall()));
+        let left = rights.is_some_and(|a| {
+            !a.session_in_scope(&self.ctx.atem_device_id, sid, self.session_group(sid))
+        });
         if p.control_gen != s.control_gen || (p.confirmed && !p.control) || expired {
+            Gate::Revoked
+        } else if left && self.untold.contains(sid) {
+            Gate::Wait
+        } else if left {
             Gate::Revoked
         } else if p.confirmed {
             Gate::Go

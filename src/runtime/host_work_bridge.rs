@@ -3505,37 +3505,79 @@ provider = "claude"
         });
     }
 
-    /// `device`'s chat message to the rig's session.
-    fn message_from(rig: &mut LocalRig, device: &str, text: &str) -> String {
-        let (att, now) = (phone(rig, device), rig.bridge.clock.now());
-        let id = uuid::Uuid::new_v4().to_string();
+    /// `principal`'s chat message to the rig's session, its rights as
+    /// `authority` has them.
+    fn message_from(rig: &mut LocalRig, principal: &str, authority: Option<Authority>) {
+        let (att, id) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4().to_string());
+        let att = att.to_string();
+        let attach = Attach {
+            client: principal.into(),
+            principal: principal.into(),
+            attachment_gen: att.clone(),
+            permissions: vec![Permission::View, Permission::Control],
+            authorization_ms: 60_000,
+        };
+        let now = rig.bridge.clock.now();
+        let mut effects = rig.bridge.host.connect(attach).unwrap();
+        if let Some(authority) = authority {
+            rig.bridge.host.scope_attachment(&att, authority);
+        }
+        rig.bridge.host.welcome_r9(&att, now).unwrap();
         let (mut binding, _) = (rig.bridge.host)
             .binding_for_work(&att, &rig.agent())
             .unwrap();
         binding.lease_epoch = None;
         let submit = json!({"type": "session", "data": {"v": 1, "op": "submit",
             "id": uuid::Uuid::new_v4().to_string(), "binding": binding, "request_id": id,
-            "kind": "prompt", "payload": {"text": text}, "acquire": true, "deliver": "queue"}});
-        let effects = (rig.bridge.host).receive(&att, submit.to_string().as_bytes(), now);
+            "kind": "prompt", "payload": {"text": "FROM_THE_CHAT"},
+            "acquire": true, "deliver": "queue"}});
+        effects.extend((rig.bridge.host).receive(&att, submit.to_string().as_bytes(), now));
         rig.run(effects);
-        id
+        assert_eq!(rig.bridge.host.kept(rig.sid.as_str()).len(), 1);
     }
 
-    /// `device` connects: its attachment.
-    fn phone(rig: &mut LocalRig, device: &str) -> String {
-        let att = uuid::Uuid::new_v4().to_string();
-        let attach = Attach {
-            client: device.into(),
-            principal: format!("member:{device}"),
-            attachment_gen: att.clone(),
-            permissions: vec![Permission::View, Permission::Control],
-            authorization_ms: 60_000,
-        };
-        let now = rig.bridge.clock.now();
-        let effects = rig.bridge.host.connect(attach).unwrap();
-        rig.bridge.host.welcome_r9(&att, now).unwrap();
-        rig.run(effects);
-        att
+    /// A service's message waits as long as the group of its session can't be
+    /// told (a restart, a changed group whose document isn't here yet), and is
+    /// refused once the session is known to be in none of its groups.
+    #[test]
+    fn a_services_message_waits_while_its_sessions_group_cant_be_told() {
+        local_test(async |root| {
+            let mut rig = LocalRig::new(root).await;
+            let sid = rig.sid.clone();
+            rig.joins(&sid).await;
+            let sent = rig.task();
+            rig.enqueue(&sent);
+            rig.until(|r| r.work(&sent).state.in_turn()).await;
+            let group = rig.bridge.group_of(sid.as_str()).unwrap();
+            let mut may = rig_service("svc-rig");
+            may.scope.as_mut().unwrap().groups = Some(vec![group.clone()]);
+            message_from(&mut rig, "service:svc-rig", Some(may));
+            let waits = |r: &LocalRig| r.bridge.host.kept(r.sid.as_str()).len() == 1;
+
+            // The group's document goes, and with it the session's group.
+            let document = group_document();
+            let state = root.join("runtime");
+            let kept = state.join(crate::runtime::group_documents::DIR);
+            std::fs::remove_file(kept.join(document.repos_hash().to_hex())).unwrap();
+            document_station(&mut rig, root);
+            rig.until(|r| r.bridge.host.session_group(r.sid.as_str()).is_none())
+                .await;
+            idle(&mut rig, 500).await;
+            assert!(waits(&rig));
+
+            // It is back.
+            keep_document(root, &document);
+            document_station(&mut rig, root);
+            let is_in = |r: &LocalRig| r.bridge.host.session_group(r.sid.as_str()) == Some(&group);
+            rig.until(is_in).await;
+            idle(&mut rig, 500).await;
+            assert!(waits(&rig));
+
+            // The session is in another repo.
+            let other = Some("github.com/a/b".to_string());
+            rig.bridge.repos.session(sid.as_str(), other, None);
+            rig.until(|r| !waits(r)).await;
+        });
     }
 
     /// The next runtime knows a task's turn by its pause on disk alone, once
@@ -3549,8 +3591,7 @@ provider = "claude"
             rig.enqueue(&sent);
             rig.until(|r| r.work(&sent).state.in_turn()).await;
             let sid = rig.sid.to_string();
-            message_from(&mut rig, "dev-phone", "FROM_THE_PHONE");
-            assert_eq!(rig.bridge.host.kept(&sid).len(), 1);
+            message_from(&mut rig, "member:dev-phone", None);
             let attempt = rig.work(&sent).attempt_id.unwrap();
             let unknown = DispatchReport::Unknown;
             let effects = rig.bridge.host.dispatch_report(&attempt, unknown);
@@ -3561,7 +3602,7 @@ provider = "claude"
             rig.bridge.host.set_members(Some(own));
             let given = |r: &LocalRig| {
                 let input = std::fs::read_to_string(r.fake.join("input"));
-                input.unwrap().contains("FROM_THE_PHONE")
+                input.unwrap().contains("FROM_THE_CHAT")
             };
             idle(&mut rig, 500).await;
             assert_eq!(rig.bridge.host.kept(&sid).len(), 1, "into the task's turn");

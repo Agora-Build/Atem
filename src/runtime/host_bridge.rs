@@ -1708,6 +1708,15 @@ impl HostBridge {
                 }
             }
         }
+        // Before the changes: a message that waits on a session whose group
+        // can't be told isn't out of its sender's scope.
+        for sid in self.host.sessions_keeping() {
+            let named = self.repos.named_of(&sid);
+            let key = self.repos.key_of(&sid).unwrap_or_default();
+            let untold = self.group_unread.contains_key(&sid)
+                || self.groups().untold(key, named, |_| true).is_some();
+            self.host.group_untold(&sid, untold);
+        }
         // Every session whose group changed, handed over at once: an
         // attachment that lost sight of any gets one snapshot.
         let changes: Vec<(String, Option<String>)> = self
@@ -4160,7 +4169,8 @@ impl HostBridge {
             sign_in: session.sign_in,
         };
         // Its group, if already known, before its first descriptor goes
-        // out.
+        // out; the next `group_pass` knows more.
+        self.host.group_untold(&sid, true);
         if let Some(group) = self.group_of(&sid) {
             self.host.registry_rescope(&sid, Some(group));
         }

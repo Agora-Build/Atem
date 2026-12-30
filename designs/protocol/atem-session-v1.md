@@ -1685,9 +1685,14 @@ string naming how the prompt meets a busy agent:
   `acquire`: in neither the payload digest nor the immutable request. A
   duplicate `request_id` returns the recorded receipt whatever it carries.
 - Rights, `acquire` (and a confirmed `takeover`, §F) and files (§6 "Files") are
-  as for any prompt. The lease counts when the message is sent. When it is
-  given, the host checks the sender's right again, and that the agent process is
-  the same.
+  as for any prompt. The lease counts when the message is sent. The agent
+  process must be the same when it is given.
+- **The sender must keep its right** as long as its message waits, also while it
+  is away: `control` at the same generation, a service's or grant's expiry,
+  its issuer (R9.6), and the session in its scope. Once one of them is lost, the
+  message is `rejected`, `control revoked`. While the group of the session can't
+  be told (after a restart, or a group's changed repos not read yet) nothing is
+  lost: the message waits.
 - **While host work holds the lease** (as while a task runs, R9.14), the message
   is taken without it: its `accepted` receipt carries no `lease`, and there is
   nothing to take over. Held by another device it is `lease_held`, as any Send
@@ -3304,7 +3309,7 @@ with `approval` in `ops`.
 `grant_hash = SHA-256(enc(["atem-browser-grant-hash-v1", jcs(body)]))`.
 Rules: `expires_at − issued_at` ≤ 3 600 000; ops default `["view"]`;
 non-transitive (a browser never issues); the browser key is a
-non-extractable WebCrypto P-256 key. Fenced when the issuer is removed
+non-extractable WebCrypto P-256 key. Fenced, connected or not, when the issuer is removed
 or loses `control`, at expiry, or by `revoke_grant{grant_id}` (a session
 op from the issuer or any member with `control`; Atem journals revoked
 ids until their expiry, ≤ 256). Vectors: `r9-vectors-browser-grant`.

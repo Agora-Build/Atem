@@ -661,8 +661,8 @@ fn a_sender_hears_of_its_messages_after_the_session_is_gone() {
     assert_eq!(ask(&mut rt, PHONE)["code"], "unknown_session");
 }
 
-/// The sender's right is asked again when its message is given: lost, it is
-/// `control revoked`, and the next one goes.
+/// A sender's right is asked for as long as its message waits: lost, the
+/// message is `control revoked` at once, and the others stay.
 #[test]
 fn a_sender_that_may_no_longer_isnt_heard() {
     let mut rt = waiting(WaitReason::Task);
@@ -676,14 +676,44 @@ fn a_sender_that_may_no_longer_isnt_heard() {
     assert_eq!(state(&rt, 1), rejected("control revoked"));
     // The grant ran out while its message waited.
     advance(&mut rt, 31_000);
-    assert_eq!(kept(&rt), [2, 3]);
-    reason(&mut rt, None);
     assert_eq!(state(&rt, 2), rejected("control revoked"));
+    assert_eq!(kept(&rt), [3]);
+    reason(&mut rt, None);
     assert_eq!(given(&mut rt), [3]);
     assert_eq!(
         gone(&mut rt),
         [(1, Gone::NotSent), (2, Gone::NotSent), (3, Gone::Given)]
     );
+}
+
+/// The session leaves the group its sender may see: the message isn't given.
+/// While the session's group can't be told, it waits, and those behind it.
+#[test]
+fn a_message_of_a_session_out_of_its_senders_scope_isnt_given() {
+    let mut rt = waiting(WaitReason::Task);
+    let mut may = may_prompt(BOT, None);
+    may.scope.as_mut().unwrap().groups = Some(vec!["mine".into()]);
+    rt.host.registry_rescope(S1, Some("mine".into()));
+    rt.host.scope_attachment(&rt.attachment(BOT), may);
+    send(&mut rt, BOT, 1);
+    send(&mut rt, MAC, 2);
+    rt.host.group_untold(S1, true);
+    rt.host.registry_rescope(S1, None);
+    reason(&mut rt, None);
+    advance(&mut rt, 10 * CONFIRM_MS);
+    assert_eq!((kept(&rt), given(&mut rt)), (vec![1, 2], vec![]));
+    // Its group is read: it is the bot's after all.
+    rt.host.registry_rescope(S1, Some("mine".into()));
+    reason(&mut rt, Some(WaitReason::Task));
+    rt.host.group_untold(S1, false);
+    advance(&mut rt, 1);
+    assert_eq!(kept(&rt), [1, 2]);
+    // It joins another.
+    rt.host.registry_rescope(S1, Some("other".into()));
+    advance(&mut rt, 1);
+    assert_eq!(state(&rt, 1), rejected("control revoked"));
+    reason(&mut rt, None);
+    assert_eq!(given(&mut rt), [2]);
 }
 
 /// After a restart, an orderly one or a crash, an own device's messages still

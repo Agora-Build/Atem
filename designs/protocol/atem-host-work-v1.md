@@ -1631,8 +1631,9 @@ applies again; what needs the session host comes after that commit.
   refused `busy`, `revocations not yet checked` (the device-list decision
   comes first: a removed or expired service gets its final `unauthorized`,
   and a revoked one `unauthorized`, `revoked`), as host work answers its
-  requests, and entering that state closes every live service attachment
-  through the same §H fence, after the same error. Natives, browser grants
+  requests, and entering that state fences every service the host knows,
+  connected or not, through the same §H fence, each attachment closed after the
+  same error. Natives, browser grants
   and `local` are unaffected. Once the state reads, services are admitted
   again, those it revokes refused as above and those it holds `busy`,
   `paused` (below). `atem status`'s `Control
