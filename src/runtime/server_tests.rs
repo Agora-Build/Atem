@@ -999,6 +999,43 @@ fn a_start_waits_for_a_runtime_still_exiting() {
     });
 }
 
+/// A window whose runtime went away waits for the one someone else starts,
+/// and hears when none comes.
+#[test]
+fn a_window_waits_for_the_next_runtime() {
+    local(async {
+        let dir = short_dir();
+        let locator = super::client::Locator::in_dir(dir.path());
+        let none = RuntimeClient::next_at(&locator, Duration::from_millis(200)).await;
+        assert!(none.unwrap().is_none(), "nothing runs");
+        let socket = locator.socket.clone();
+        let root = dir.path().to_path_buf();
+        let (_stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        tokio::task::spawn_local(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            serve(
+                app(&root),
+                tokio::net::UnixListener::bind(&socket).unwrap(),
+                Options {
+                    idle: Duration::from_secs(600),
+                    uid: own_uid(),
+                    launcher: launcher(&root),
+                    profile: None,
+                    clock: Default::default(),
+                    ops: crate::runtime::ops::OpEnv::unavailable(),
+                },
+                async {
+                    let _ = stopped.await;
+                },
+            )
+            .await
+        });
+        let next = RuntimeClient::next_at(&locator, Duration::from_secs(5)).await;
+        let next = next.unwrap().expect("the runtime that came");
+        assert_eq!(next.welcome.pid, std::process::id());
+    });
+}
+
 /// A lock whose holder never answers nor exits: no start is tried (it
 /// would lose the lock), and the error names the holder.
 #[test]

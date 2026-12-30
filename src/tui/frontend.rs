@@ -5,14 +5,14 @@
 //! Detaching leaves the session running in its worker.
 
 use super::{clipboard, draw, health, terminal_view};
-use crate::runtime::client::{RuntimeClient, RuntimeWriter};
+use crate::runtime::client::{RuntimeClient, RuntimeWriter, went_away};
 use crate::runtime::host_bridge::TASK;
 use crate::runtime::protocol::{
     ClientMsg, MAX_INPUT, MAX_PASTE, RuntimeMsg, SessionSummary, unb64,
 };
 use crate::session::Provider;
-use anyhow::{Result, anyhow};
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind};
+use anyhow::{Context, Result, anyhow};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::{
     Frame, Terminal,
     backend::Backend,
@@ -37,7 +37,8 @@ pub enum FrontendExit {
     Exited(String),
     /// The runtime detached this frontend (attached elsewhere, removed).
     DetachedBy(String),
-    /// The runtime closed the connection.
+    /// The runtime went away and no other came, Ctrl+C ended the wait for
+    /// one, or the runtime closed this window's connection.
     RuntimeGone,
 }
 
@@ -53,7 +54,7 @@ impl FrontendExit {
                 format!("Session {sid} was detached here ({reason}) and is still running. {manage}")
             }
             FrontendExit::RuntimeGone => format!(
-                "The atem runtime closed the connection; session {sid} keeps running in its worker. {manage}"
+                "The connection to the atem runtime ended; session {sid} keeps running in its worker. {manage}"
             ),
         }
     }
@@ -160,10 +161,7 @@ impl View {
                     FrontendExit::DetachedBy(reason)
                 });
             }
-            RuntimeMsg::Restarting => {
-                self.notice("Atem's runtime is restarting; reattaching…".into());
-                return Applied::Reattach;
-            }
+            RuntimeMsg::Restarting => return Applied::Reattach,
             RuntimeMsg::Station { connected } => self.station = connected,
             RuntimeMsg::DeviceList { status } => {
                 // A new state is a notice (its text says what to do).
@@ -408,6 +406,7 @@ pub async fn attach_in<B: Backend>(
     let mut client = client;
     let mut mouse = super::MouseCapture::default();
     loop {
+        let runtime = client.welcome.pid;
         let (mut reader, mut writer) = client.split();
         let (tx, mut rx) = mpsc::unbounded_channel();
         let reading = tokio::spawn(async move {
@@ -440,17 +439,61 @@ pub async fn attach_in<B: Backend>(
         }
         .await;
         reading.abort();
-        match result? {
+        let ended = match result {
+            // Something typed as the runtime went.
+            Err(error) if went_away(&error) => Some(FrontendExit::RuntimeGone),
+            result => result?,
+        };
+        let restarting = match ended {
+            None => true,
+            Some(FrontendExit::RuntimeGone) => false,
             Some(exit) => return Ok(exit),
-            // The runtime restarted: the same session from the next one
-            // (its worker kept running), restored on `attached`.
-            None => {
-                mouse.set(false)?;
-                terminal.draw(|frame| view.draw(frame))?;
-                client = RuntimeClient::reconnect().await?;
-                view.station = client.welcome.station;
-                view.device_list = client.welcome.device_list.clone();
+        };
+        if let Some(status) = view.exited.take() {
+            return Ok(FrontendExit::Exited(status));
+        }
+        // The session's worker keeps running: the same session from the next
+        // runtime, restored on `attached`.
+        view.ui.reset_view();
+        view.notice(WAITING.into());
+        mouse.set(false)?;
+        terminal.draw(|frame| view.draw(frame))?;
+        let next = match without_input(RuntimeClient::next(restarting)).await? {
+            Some(next) => next.with_context(|| FrontendExit::RuntimeGone.message(sid))?,
+            None => None,
+        };
+        // The same runtime again: it closed this window's connection, and
+        // would do so each time.
+        let Some(next) = next.filter(|next| next.welcome.pid != runtime) else {
+            return Ok(FrontendExit::RuntimeGone);
+        };
+        client = next;
+        // Ctrl+C is the agent's again.
+        view.ui.feedback = None;
+        view.station = client.welcome.station;
+        view.device_list = client.welcome.device_list.clone();
+    }
+}
+
+/// The notice of a window whose runtime went away.
+const WAITING: &str = "Waiting for Atem to come back (Ctrl+C leaves, the agent keeps running)";
+
+/// What `wait` gives; `None`: Ctrl+C. Everything else typed meanwhile is
+/// dropped: the agent would get it all at once later.
+async fn without_input<T>(wait: impl Future<Output = T>) -> Result<Option<T>> {
+    let mut wait = std::pin::pin!(wait);
+    loop {
+        let done = tokio::time::timeout(Duration::from_millis(50), &mut wait).await;
+        while event::poll(Duration::ZERO)? {
+            if let Event::Key(key) = event::read()?
+                && key.code == KeyCode::Char('c')
+                && key.modifiers.contains(KeyModifiers::CONTROL)
+            {
+                return Ok(None);
             }
+        }
+        if let Ok(done) = done {
+            return Ok(Some(done));
         }
     }
 }

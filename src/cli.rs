@@ -1301,7 +1301,7 @@ fn destructive_decision(yes: bool, is_terminal: bool, ask: impl FnOnce() -> bool
     Ok(ask())
 }
 
-fn prompt_yes_no(question: &str) -> bool {
+pub(crate) fn prompt_yes_no(question: &str) -> bool {
     use std::io::{self, BufRead, Write};
 
     print!("{question}");

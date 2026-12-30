@@ -149,14 +149,18 @@ pub fn prepare_chat(
     }
 }
 
-fn resumes_or_pins(args: &[String]) -> bool {
+/// Whether `args` continue an earlier conversation.
+pub fn resumes(args: &[String]) -> bool {
     args.iter().any(|a| {
-        matches!(
-            a.as_str(),
-            "--continue" | "-c" | "--resume" | "-r" | "--session-id"
-        ) || a.starts_with("--resume=")
-            || a.starts_with("--session-id=")
+        matches!(a.as_str(), "--continue" | "-c" | "--resume" | "-r") || a.starts_with("--resume=")
     })
+}
+
+fn resumes_or_pins(args: &[String]) -> bool {
+    resumes(args)
+        || args
+            .iter()
+            .any(|a| a == "--session-id" || a.starts_with("--session-id="))
 }
 
 impl ClaudeAdapter {

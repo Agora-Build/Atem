@@ -11,6 +11,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use atem_client::session::items::{Entry, EntryTo, Kind, Reason};
 use std::collections::BTreeMap;
 use std::io::IsTerminal;
+use std::path::Path;
 use std::time::Duration;
 
 /// How long a command waits for the runtime's answer.
@@ -432,6 +433,40 @@ fn terminal_size() -> (u16, u16) {
         .unwrap_or((24, 80))
 }
 
+/// Whether `args` make `agent` continue an earlier conversation.
+fn continues(agent: &str, args: &[String]) -> bool {
+    match agent {
+        "codex" => args.iter().any(|a| a == "resume"),
+        _ => crate::chat::claude::resumes(args),
+    }
+}
+
+/// What `atem agent launch` says before it continues a conversation that a
+/// session of `sessions` may already have open: one of the same agent running
+/// in `cwd` (the runtime doesn't know which conversation it is in). `None`:
+/// there is none.
+fn already_running(agent: &str, cwd: &Path, sessions: &[SessionSummary]) -> Option<String> {
+    let provider = if agent == "codex" { "codex" } else { "claude" };
+    let mut text = String::new();
+    for s in sessions
+        .iter()
+        .filter(|s| s.state == "running" && s.provider == provider && s.cwd == cwd)
+    {
+        let window = if s.attached {
+            "open in a window"
+        } else {
+            "no window open"
+        };
+        text.push_str(&format!(
+            "This conversation may already be running: {id} ({provider}, {status}, {window}).\n\
+             Open it instead: atem agent attach {id}\n",
+            id = s.id,
+            status = s.status,
+        ));
+    }
+    (!text.is_empty()).then_some(text)
+}
+
 /// `atem agent launch [--group <address>] <provider> [args…]`.
 pub async fn launch(agent: &str, args: Vec<String>, group: Option<String>) -> Result<()> {
     check_provider(agent)?;
@@ -440,6 +475,17 @@ pub async fn launch(agent: &str, args: Vec<String>, group: Option<String>) -> Re
         // Asks once whether Astation may answer Codex's approvals, and keeps
         // Atem's hook in ~/.codex/hooks.json (never blocks the launch).
         crate::chat::codex::setup_on_launch();
+    }
+    if continues(agent, &args) {
+        let cwd = std::env::current_dir().context("no current directory")?;
+        let running = sessions(&mut RuntimeClient::connect_or_start().await?).await?;
+        if let Some(text) = already_running(agent, &cwd, &running) {
+            print!("{text}");
+            if !crate::cli::prompt_yes_no("Start a second copy anyway? [y/N]: ") {
+                println!("Nothing started.");
+                return Ok(());
+            }
+        }
     }
     let mut client = RuntimeClient::connect_or_start().await?;
     let session = launch_session(&mut client, agent, args, group, terminal_size()).await?;
@@ -835,6 +881,58 @@ mod tests {
             generation: "g".into(),
             worker_build: None,
         }
+    }
+
+    #[test]
+    fn a_launch_knows_when_it_continues_a_conversation() {
+        for (agent, args, continued) in [
+            ("claude", &["--continue"][..], true),
+            ("claude-code", &["--model", "opus", "-c"], true),
+            ("claude", &["--resume", "5f1c"], true),
+            ("claude", &["--resume=5f1c"], true),
+            ("claude", &["-r"], true),
+            ("claude", &["--session-id", "5f1c"], false),
+            ("claude", &["resume"], false),
+            ("claude", &[], false),
+            ("codex", &["resume", "--last"], true),
+            ("codex", &["--profile", "oss", "resume"], true),
+            ("codex", &["--profile", "oss"], false),
+            // Codex's `-c` sets a configuration value.
+            ("codex", &["-c", "model=x"], false),
+        ] {
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            assert_eq!(continues(agent, &args), continued, "{agent} {args:?}");
+        }
+    }
+
+    #[test]
+    fn only_the_same_agent_running_in_this_directory_may_have_the_conversation() {
+        let hidden = SessionSummary {
+            attached: false,
+            ..summary("ses-aaaa", "running", None)
+        };
+        let shown = summary("ses-bbbb", "running", None);
+        let others = [
+            summary("ses-cccc", "exited", Some("Success")),
+            SessionSummary {
+                provider: "codex".into(),
+                ..summary("ses-dddd", "running", None)
+            },
+            SessionSummary {
+                cwd: "/work/other".into(),
+                ..summary("ses-eeee", "running", None)
+            },
+        ];
+        let here = Path::new("/work/app");
+        assert_eq!(already_running("claude", here, &others), None);
+        let all = [&[hidden, shown][..], &others].concat();
+        assert_eq!(
+            already_running("claude-code", here, &all).unwrap(),
+            "This conversation may already be running: ses-aaaa (claude, ready, no window open).\n\
+             Open it instead: atem agent attach ses-aaaa\n\
+             This conversation may already be running: ses-bbbb (claude, ready, open in a window).\n\
+             Open it instead: atem agent attach ses-bbbb\n"
+        );
     }
 
     /// r9: a device list that isn't plainly open (failed included, which
