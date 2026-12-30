@@ -1052,6 +1052,67 @@ fn a_draft_set_aside_before_is_remembered_under_a_list() {
     assert_eq!(stashed, ["stashed an older one"]);
 }
 
+/// Keys typed during a Send Anyway whose text doesn't come back: an Enter among
+/// them would send them alone, so only their text goes into the box, a paste as
+/// one.
+#[test]
+fn keys_typed_meanwhile_dont_go_alone() {
+    let mut t = Approving::boxed("ses-bbbbbbbb3333");
+    std::fs::write(t.fake("stash"), "kept").unwrap();
+    t.types(1, b"delete the old files but");
+    t.offered(true);
+    t.set_aside(2, 1);
+    assert_eq!(t.aside(2).0, "next");
+    t.types(3, b" not");
+    t.types(4, b"\x1b[D\x1b[200~ the te");
+    t.types(5, b"sts\x1b[201~");
+    t.types(6, b"\r");
+    t.types(7, b"\x15");
+    t.paste_claude(8, "From the phone");
+    assert_eq!(t.aside(2).0, json!({"over": {"draft": "set_aside"}}));
+    for seq in 3..=7 {
+        assert_eq!(t.broker.result(seq)["ok"], true);
+    }
+    t.screen_shows("❯  not the tests");
+    // What is typed now goes in after it, at once.
+    t.types(9, b" please");
+    t.screen_shows("❯  not the tests please");
+    assert!(!t.events().contains("typed"), "{}", t.events());
+    let input = std::fs::read(t.fake("input")).unwrap();
+    let input = String::from_utf8_lossy(&input);
+    assert!(input.contains(" not\x1b[200~ the tests\x1b[201~ please"));
+    t.types(10, b"\r");
+    assert!(within(5, || t.did("typed  not the tests please")));
+}
+
+/// A question that comes up during a Send Anyway doesn't get the keys typed
+/// before: their text goes into the box after it.
+#[test]
+fn keys_typed_meanwhile_answer_no_question() {
+    let mut t = Approving::boxed("ses-bbbbbbbb4444");
+    t.types(1, b"fix the login");
+    t.offered(true);
+    t.set_aside(2, 2);
+    assert_eq!(t.aside(2).0, "next");
+    t.types(3, b" page");
+    t.types(4, b"\r");
+    t.paste_claude(5, "First");
+    assert_eq!(t.aside(2).0, "next");
+    std::fs::write(t.fake("question-1"), "").unwrap();
+    let (over, _) = t.aside(2);
+    assert_eq!(over, json!({"over": {"draft": "set_aside"}}));
+    assert_eq!(t.broker.result(4)["ok"], true);
+    // These do answer it.
+    t.types(6, b"1");
+    assert!(within(5, || t.did("into the question 1")));
+    std::thread::sleep(Duration::from_millis(500));
+    std::fs::write(t.fake("answer-1"), "").unwrap();
+    t.screen_shows("❯  page");
+    let events = t.events();
+    assert_eq!(events.matches("into the question").count(), 1, "{events}");
+    assert!(!events.contains("typed"), "{events}");
+}
+
 #[test]
 #[cfg_attr(
     not(debug_assertions),

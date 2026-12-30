@@ -707,9 +707,13 @@ since it alone sees the input box; the text never leaves it.
   message sent and once more, until the box shows what it showed before. What Up
   brought instead is emptied again. The text is a draft then as before; when it
   isn't back and the box is empty, nothing is.
-- **Keys typed meanwhile** wait in the worker and go in afterwards. After 4 s no
-  other message goes, and bringing the text back takes 5 s at most. A dialog, a
-  question or a menu ends it at once.
+- **Keys typed meanwhile** wait in the worker. They go in as they were typed once
+  the text is back in the box. If it isn't, or a dialog, a question or a menu is up
+  then, only their text does, a paste as one, when the box is there again: an
+  Enter among them would send it alone or answer the dialog, and a Ctrl+C would
+  reach an empty box. What is typed after that goes to the agent as always.
+- **The time**: after 4 s no other message goes, and bringing the text back takes
+  5 s at most. A dialog, a question or a menu ends it at once.
 - Known limit: when Claude Code keeps the text set aside, the next message waits
   for `typing` until somebody sends or clears it at the terminal, since Claude
   Code would put it back into the message after that.

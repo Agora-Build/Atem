@@ -5665,7 +5665,8 @@ fn a_draft_that_comes_back_by_itself_makes_messages_wait() {
 
 /// Send Anyway with Codex's input box, also while it works: Ctrl+C only on a
 /// box with text (on an empty one it would quit), and Up brings the text back;
-/// one that doesn't come back leaves the box empty, so nothing waits for it.
+/// one that doesn't come back leaves the box empty, so nothing waits for it, and
+/// a Ctrl+C typed meanwhile doesn't reach that box either.
 #[test]
 fn send_anyway_puts_codexs_draft_back() {
     let (rig, fake) = codex_rig();
@@ -5702,6 +5703,7 @@ fn send_anyway_puts_codexs_draft_back() {
     std::fs::write(fake.join("box"), "kept").unwrap();
     offered(&mut mac, &mut r, 1);
     send_anyway(&mut mac, &mut r, &sid, &chat);
+    type_keys(&mut mac, &mut r, &sid, &attached, 4, b"\x03");
     let done = anyway_answer(&mut mac, &mut r, &chat);
     assert_eq!(done, answer("done", "set_aside"));
     waiting_gone(&mut mac, &mut r, &third, "given");

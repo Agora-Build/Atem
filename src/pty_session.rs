@@ -205,6 +205,50 @@ pub fn is_mouse(bytes: &[u8]) -> bool {
     rest.is_empty() && !bytes.is_empty()
 }
 
+/// The text of `bytes`, typed at the terminal: what is printed, and each paste as
+/// one. No Enter, no control key, no escape sequence.
+pub fn typed_text(bytes: &[u8]) -> Vec<u8> {
+    const PASTE: &[u8] = b"\x1b[200~";
+    const END: &[u8] = b"\x1b[201~";
+    let mut text = Vec::new();
+    let mut rest = bytes;
+    while let Some(&first) = rest.first() {
+        let length = if let Some(pasted) = rest.strip_prefix(PASTE) {
+            let end = pasted.windows(END.len()).position(|w| w == END);
+            let pasted = &pasted[..end.unwrap_or(pasted.len())];
+            text.extend([PASTE, pasted, END].concat());
+            PASTE.len() + pasted.len() + END.len()
+        } else if first == 0x1b {
+            escape_sequence(rest)
+        } else {
+            text.extend((!first.is_ascii_control()).then_some(first));
+            1
+        };
+        rest = &rest[length.min(rest.len())..];
+    }
+    text
+}
+
+/// The length of the escape sequence, or of the key with Alt, that `bytes` start
+/// with. A terminal's answer (`ESC ]`, `ESC P`) ends at its BEL or `ESC \`.
+fn escape_sequence(bytes: &[u8]) -> usize {
+    if let Some(length) = mouse_event(bytes) {
+        return length;
+    }
+    match bytes {
+        // Alt with an arrow.
+        [_, 0x1b, ..] => 1,
+        [_, b'[', ..] => csi(bytes).map_or(bytes.len(), |(parameters, _)| parameters.len() + 3),
+        [_, b'O', ..] => 3,
+        [_, b']' | b'P', rest @ ..] => {
+            let end = rest.iter().position(|b| matches!(b, 0x07 | b'\\'));
+            end.map_or(bytes.len(), |end| end + 3)
+        }
+        [_, key, ..] => 1 + key.leading_ones().max(1) as usize,
+        _ => 1,
+    }
+}
+
 /// The length of the key or mouse event `bytes` start with, when it leaves
 /// no text in the agent's input.
 fn types_nothing(bytes: &[u8]) -> Option<usize> {
@@ -1084,6 +1128,28 @@ mod tests {
     /// it; a slow runner (the Intel macOS CI one takes ~340 s for ~45 s of
     /// tests) needs the slack, and a hung test still ends.
     const WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+    #[test]
+    fn typed_text_is_what_is_printed_and_each_paste() {
+        let paste = "\x1b[200~two\rlines\x1b[201~";
+        for (typed, text) in [
+            ("fix the login\r", "fix the login"),
+            ("修好 é", "修好 é"),
+            ("a\x03b\x13c\x7f\td\n", "abcd"),
+            ("\x1b[Aa\x1b[1;5Cb\x1bOPc\x1b[<0;10;5Md\x1b[M !!e", "abcde"),
+            // Alt with a letter, with an arrow; Esc.
+            ("a\x1bbc\x1b\x1b[Ad\x1bée\x1b", "acde"),
+            // A terminal's answers.
+            ("a\x1b]11;rgb:0/0/0\x07b\x1bP1$r\x1b\\c", "abc"),
+            (paste, paste),
+            // One that isn't at its end.
+            ("\r\x1b[200~two\rlines", paste),
+            ("\x1b[", ""),
+        ] {
+            let got = typed_text(typed.as_bytes());
+            assert_eq!(String::from_utf8(got).unwrap(), text, "{typed:?}");
+        }
+    }
 
     #[test]
     fn keys_that_type_nothing_leave_no_draft() {

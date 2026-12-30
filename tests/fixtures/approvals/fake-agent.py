@@ -45,7 +45,8 @@
 #   question-<n>        Claude's AskUserQuestion: its PreToolUse fires and its
 #                       selector is drawn ("question <n>"); answer-<n> ends
 #                       the call (PostToolUse, the screen cleared; "answered
-#                       <n>")
+#                       <n>"); beside `box` it takes the keys typed meanwhile
+#                       ("into the question <keys>")
 #   box                 there at the start: it draws Claude Code 2.1.357's input
 #                       box, and a prompt that starts with "/" is a command of
 #                       its own, logged as Claude logs it: /context prints
@@ -65,7 +66,7 @@
 #                       rewind menu ("rewind"); while a file `deaf` exists, a
 #                       menu takes no Escape
 #   stash               beside `box`: keys typed go into the box, and an Enter
-#                       there sends it. A "/" line has the list of commands on
+#                       there sends it ("typed <text>"). A "/" line has the list of commands on
 #                       the box, over the row that says "draft stashed". Ctrl+S sets its text aside ("stashed
 #                       <text>", "draft stashed" above the box), or brings one
 #                       back into an empty box; after a prompt was sent, pasted
@@ -352,6 +353,7 @@ def box_keys(data):
         if c == "\r" and in_box:
             line, in_box = in_box, ""
             text_taken()
+            events.write("typed %s\n" % line)
             begin_turn(line)
         elif c == "\x7f":
             in_box = in_box[:-1]
@@ -373,7 +375,7 @@ def text_taken():
 RULE = "\u2500" * 40
 def draw(printed=""):
     """The whole screen, as Claude Code's looks at the bottom."""
-    if not boxed:
+    if not boxed or questions:
         return
     if menu:
         lines = ["    Verbose output                              off",
@@ -433,6 +435,9 @@ def command(text):
 def keys(data):
     """Keys on their own, to a box or a menu."""
     global menu, in_box
+    if questions and data and START not in data:
+        events.write("into the question %s\n" % data.decode("utf-8", "replace"))
+        return True
     if data == b"\x1b" and menu:
         if os.path.exists(os.path.join(ctl, "deaf")):
             events.write("deaf\n")
@@ -456,11 +461,11 @@ def keys(data):
     draw()
     return True
 
+asked, questions = set(), set()
 draw()
 transcribed = 0
 commands_run = set()
 queued = []  # (text, stamp, mode) of input Claude queued during the turn
-asked, questions = set(), set()
 
 def begin_turn(text):
     global n_turns
@@ -558,6 +563,11 @@ while True:
             os.write(1, ("Set model to %s\r\n" % name).encode("utf-8"))
             draw("Set model to " + name)
             events.write("model %s\n" % name)
+    elif boxed and stash_mode() and START in buf and buf.endswith(END[:-1]):
+        # A paste of the person's, without an Enter.
+        in_box += buf.replace(START, b"").replace(END[:-1], b"").decode("utf-8", "replace")
+        buf = b""
+        draw()
     if os.path.exists(os.path.join(ctl, "exit")):
         break
     # A real child of the agent exercises the runtime's peer-pid ancestry.
@@ -650,6 +660,7 @@ while True:
             fire("PostToolUse", {"tool_name": "AskUserQuestion", "tool_use_id": "toolu-q" + n,
                                  "tool_response": {"answers": {"Which one?": "Red"}}})
             os.write(1, b"\x1b[2J\x1b[H")
+            draw()
             events.write("answered %s\n" % n)
     for name in sorted(os.listdir(ctl)):
         if name.startswith("ask-") and name.endswith(".json"):

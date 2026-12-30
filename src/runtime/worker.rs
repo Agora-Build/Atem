@@ -699,6 +699,8 @@ struct Worker {
     stashed: bool,
     /// What the input box shows, and since when.
     seen: Option<(Seen, Instant)>,
+    /// Text typed during a Send Anyway, until the box takes it.
+    kept_text: Vec<KeptText>,
     /// When the last key went to the agent's input, typed at the terminal or
     /// the worker's own.
     typed_at: Option<Instant>,
@@ -743,6 +745,13 @@ struct Worker {
     cred: Option<WorkerCred>,
     /// The MCP servers its agent has, until it ends.
     mcp: Servers,
+}
+
+/// Text typed during a Send Anyway that the agent's input couldn't take yet.
+struct KeptText {
+    text: Vec<u8>,
+    /// Of a remote controller: its input epoch and its lease's deadline.
+    fence: Option<(u64, u64)>,
 }
 
 /// A `credentials` session's key proxy, its credential's refreshes, and a
@@ -996,6 +1005,7 @@ pub async fn serve(spec: WorkerSpec, listener: UnixListener, options: WorkerOpti
         left_aside: false,
         stashed: false,
         seen: None,
+        kept_text: Vec::new(),
         typed_at: None,
         mid_turn_pastes: Default::default(),
         offset: 0,
@@ -1492,6 +1502,7 @@ impl Worker {
         self.events = None;
         self.commands.exited();
         self.aside = None;
+        self.kept_text.clear();
         self.poll_chat();
         if let Some(mut approvals) = self.approvals.take() {
             let events = approvals.process_ended();
@@ -1546,6 +1557,13 @@ impl Worker {
                 }
                 _ => {}
             }
+        }
+        if let BrokerMsg::Write { bytes, .. } = &message
+            && !self.kept_text.is_empty()
+            && write_bytes(bytes).is_ok_and(|b| crate::pty_session::may_leave_a_draft(&b))
+        {
+            // It was typed before these keys.
+            self.write_kept_text();
         }
         let held = self.held_why().is_some();
         if matches!(message, BrokerMsg::Paste { .. } | BrokerMsg::Model { .. })
@@ -1993,7 +2011,7 @@ impl Worker {
             self.seen = seen.clone().map(|seen| (seen, now));
         }
         self.stashed |= seen.as_ref().is_some_and(|s| s.stashed == Some(true));
-        let free = self.held_why().is_none() && !self.chat.status().menu;
+        let free = self.input_takes_keys();
         if let (Some(aside), Some(seen)) = (&mut self.aside, &seen) {
             aside.on_screen(seen.clone(), now);
         } else if free {
@@ -2001,6 +2019,7 @@ impl Worker {
         }
         let offered = self.aside.is_none()
             && !self.stashed
+            && self.kept_text.is_empty()
             && free
             && seen.is_some_and(|seen| seen.can_be_set_aside());
         if offered != self.aside_offered {
@@ -2017,6 +2036,9 @@ impl Worker {
         };
         if !worker_aside::rests(*since, self.typed_at, now) {
             return;
+        }
+        if !self.kept_text.is_empty() {
+            return self.write_kept_text();
         }
         let empty = seen.is_empty_for_good();
         if self.stashed && seen.stashed == Some(false) {
@@ -2040,8 +2062,17 @@ impl Worker {
         });
     }
 
+    /// The keys go into the agent's input: no dialog, question or menu takes
+    /// them.
+    fn input_takes_keys(&self) -> bool {
+        self.held_why().is_none() && !self.chat.status().menu
+    }
+
     fn set_aside(&mut self, seq: u64, messages: usize) {
-        let free = self.aside.is_none() && !self.stashed && self.exited.is_none();
+        let free = self.aside.is_none()
+            && !self.stashed
+            && self.kept_text.is_empty()
+            && self.exited.is_none();
         let (Some(program), Some(seen), true) = (self.program(), self.input_box(), free) else {
             let step = AsideStep::Over { draft: None };
             return self.send(&WorkerMsg::Aside { seq, step });
@@ -2055,7 +2086,7 @@ impl Worker {
     fn follow_aside(&mut self) {
         while let Some(aside) = &self.aside {
             let seq = aside.seq;
-            let held = self.held_why().is_some() || self.chat.status().menu;
+            let held = !self.input_takes_keys();
             let step = (self.aside.as_mut()).and_then(|a| a.step(Instant::now(), held));
             match step {
                 None => return,
@@ -2069,7 +2100,10 @@ impl Worker {
         }
     }
 
-    /// The draft is where `draft` says; what was typed meanwhile goes in.
+    /// The draft is where `draft` says. What was typed meanwhile goes in as it
+    /// was typed, if the text is in the box and takes the keys; else only its
+    /// text does, once the box can take it: an Enter would send that alone, or
+    /// answer a dialog.
     fn aside_over(&mut self, draft: Option<Draft>) {
         let Some(aside) = self.aside.take() else {
             return;
@@ -2091,10 +2125,85 @@ impl Worker {
             seq: aside.seq,
             step: AsideStep::Over { draft },
         });
-        for keys in aside.keys {
-            self.broker_message(keys);
+        if draft != Some(Draft::SetAside) && self.input_takes_keys() {
+            for keys in aside.keys {
+                self.broker_message(keys);
+            }
+        } else {
+            self.keep_text(aside.keys);
         }
         self.follow_draft();
+    }
+
+    /// Keeps the text of `keys` for the box.
+    fn keep_text(&mut self, keys: Vec<BrokerMsg>) {
+        let before = self.input.input_count();
+        let mut kept: Vec<KeptText> = Vec::new();
+        for keys in keys {
+            let BrokerMsg::Write {
+                seq,
+                bytes,
+                input_epoch,
+                not_after,
+                ..
+            } = keys
+            else {
+                continue;
+            };
+            let bytes = match write_bytes(&bytes) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    self.send(&failed(seq, error));
+                    continue;
+                }
+            };
+            if crate::pty_session::may_leave_a_draft(&bytes) {
+                self.input.count_input();
+            }
+            if not_after.is_some()
+                && let Err(error) = self.admit(input_epoch)
+            {
+                self.refused(seq, error);
+                continue;
+            }
+            self.send(&written(seq, bytes.len()));
+            let fence = not_after.map(|deadline| (input_epoch, deadline));
+            // A long paste comes in parts.
+            match kept.last_mut() {
+                Some(last) if last.fence.is_some() == fence.is_some() => {
+                    last.text.extend(bytes);
+                    last.fence = fence;
+                }
+                _ => kept.push(KeptText { text: bytes, fence }),
+            }
+        }
+        for kept in &mut kept {
+            kept.text = crate::pty_session::typed_text(&kept.text);
+        }
+        kept.retain(|kept| !kept.text.is_empty());
+        let input_count = self.input.input_count();
+        if !kept.is_empty() {
+            self.typed.is_back(input_count);
+            self.kept_text.extend(kept);
+        } else if input_count > before {
+            self.typed_nothing(before);
+        }
+    }
+
+    /// The text kept goes into the box, if that is there and takes it. A
+    /// controller's whose lease is over doesn't.
+    fn write_kept_text(&mut self) {
+        if self.aside.is_some() || !self.commands.box_is_there() || !self.input_takes_keys() {
+            return;
+        }
+        let now = crate::pty_session::monotonic_ns();
+        for KeptText { text, fence } in std::mem::take(&mut self.kept_text) {
+            let valid = |(epoch, deadline)| epoch >= self.input.input_epoch() && deadline > now;
+            if fence.is_none_or(valid) {
+                self.left_aside = false;
+                self.press_until(&text, fence);
+            }
+        }
     }
 
     /// The commands typed from the chat: what became of one, the messages
@@ -2176,9 +2285,15 @@ impl Worker {
 
     /// Writes keys of the worker's own, under no controller's epoch.
     fn press(&mut self, keys: &[u8]) {
+        self.press_until(keys, None);
+    }
+
+    /// `press`, for a controller with its input epoch and its lease's deadline.
+    fn press_until(&mut self, keys: &[u8], fence: Option<(u64, u64)>) {
         self.typed_at = Some(Instant::now());
         let keys = keys.to_vec();
-        if let Err(error) = self.input.write_fenced(keys, u64::MAX, OWN_KEYS, None) {
+        let (epoch, not_after) = fence.map_or((u64::MAX, None), |(e, at)| (e, Some(at)));
+        if let Err(error) = self.input.write_fenced(keys, epoch, OWN_KEYS, not_after) {
             eprintln!("atem worker: could not press a key: {error}");
         }
     }
