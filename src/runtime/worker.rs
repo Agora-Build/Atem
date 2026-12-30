@@ -1548,8 +1548,15 @@ impl Worker {
     /// message for the agent waits while it isn't known what a command just
     /// typed does (at most 2 s, `follow_commands`). While a typed text is set
     /// aside, keys wait until it is back, and only the message that was asked
-    /// for goes.
+    /// for goes. An Esc, the app's Stop, waits for nothing: it ends that.
     fn broker_message(&mut self, message: BrokerMsg) -> bool {
+        if let BrokerMsg::Write { bytes, .. } = &message
+            && write_bytes(bytes).is_ok_and(|bytes| bytes == b"\x1b")
+            && let Some(aside) = &self.aside
+        {
+            let draft = aside.stopped();
+            self.aside_over(draft);
+        }
         if let Some(aside) = &mut self.aside {
             match &message {
                 BrokerMsg::Write { .. } => {

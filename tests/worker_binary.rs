@@ -1114,6 +1114,26 @@ fn keys_typed_meanwhile_outlive_a_change_of_control() {
     t.screen_shows("❯ fix the login page");
 }
 
+/// The app's Stop during a Send Anyway reaches the agent at once: no other
+/// message goes, and of the keys typed meanwhile the text is kept.
+#[test]
+fn a_stop_ends_a_send_anyway() {
+    let mut t = Approving::boxed("ses-bbbbbbbb7777");
+    t.types(1, b"fix the login");
+    t.offered(true);
+    t.set_aside(2, 1);
+    assert_eq!(t.aside(2).0, "next");
+    t.types(3, b"now");
+    t.types(4, b"\r");
+    t.types(5, b"\x1b");
+    assert_eq!(t.aside(2).0, json!({"over": {"draft": "set_aside"}}));
+    assert_eq!(t.broker.result(5)["ok"], true);
+    t.screen_shows("❯ now");
+    let events = t.events();
+    assert!(events.contains("\nrewind\n"), "the Esc: {events}");
+    assert!(!events.contains("typed"), "{events}");
+}
+
 /// The runtime ends during a Send Anyway: what was typed at this machine's
 /// terminal goes to the agent all the same, and the next runtime knows of it.
 #[test]

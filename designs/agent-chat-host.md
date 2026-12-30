@@ -713,7 +713,8 @@ since it alone sees the input box; the text never leaves it.
   Enter among them would send it alone or answer the dialog, and a Ctrl+C would
   reach an empty box. What is typed after that goes to the agent as always.
 - **The time**: after 4 s no other message goes, and bringing the text back takes
-  5 s at most. A dialog, a question or a menu ends it at once.
+  5 s at most. A dialog, a question or a menu ends it at once; so does a Stop from
+  an app (an Esc), which waits for nothing: the text may stay set aside then.
 - Known limit: when Claude Code keeps the text set aside, the next message waits
   for `typing` until somebody sends or clears it at the terminal, since Claude
   Code would put it back into the message after that.

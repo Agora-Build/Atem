@@ -311,6 +311,16 @@ impl Aside {
         });
     }
 
+    /// Where the typed text is, when it ends now.
+    pub fn stopped(&self) -> Option<Draft> {
+        match self.state {
+            State::Typed => None,
+            State::Emptying => Some(Draft::SetAside),
+            _ if self.is_there() => Some(Draft::Back),
+            _ => Some(Draft::SetAside),
+        }
+    }
+
     fn is_empty(&self) -> bool {
         self.seen.input == Input::Empty
     }
