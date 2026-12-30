@@ -8,6 +8,7 @@
 //! a tool's command is looked for there, whichever `atem` command writes the
 //! agents' files.
 use anyhow::Result;
+use atem_client::canonical::MAX_SAFE_INTEGER;
 use atem_client::credentials::sealed::Content;
 use atem_client::credentials::tools::{AgentTools, ShownEntry};
 use atem_client::credentials::{CredResult, Refusal, RefusalClass};
@@ -32,9 +33,11 @@ struct File {
 }
 
 impl File {
-    /// The row; none when it doesn't read.
+    /// The row; none when it doesn't read, its version included: an app
+    /// refuses the whole `cred` state for one that is no safe integer.
     fn row(&self) -> Option<AgentTools> {
-        row_of(&self.tools.to_string()).ok()
+        let row = row_of(&self.tools.to_string()).ok();
+        row.filter(|_| self.version <= MAX_SAFE_INTEGER)
     }
 }
 

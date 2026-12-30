@@ -704,7 +704,7 @@ fn the_agent_tools_are_told_with_the_state() {
     };
     let keep = |rig: &Rig, version: u64, tools: serde_json::Value| {
         let kept = serde_json::json!({
-            "account": "acct", "counter": version, "version": version, "path": bin,
+            "account": "acct", "version": version, "path": bin,
             "tools": {"v": 1, "kind": "tools", "tools": tools, "rules": []},
         });
         crate::paths::write_test_file(&rig.paths.cred_tools, kept.to_string());
@@ -736,4 +736,9 @@ fn the_agent_tools_are_told_with_the_state() {
     assert_eq!(told(&mut rig), (7, "my-b audictl my-a".into()));
     keep(&rig, 8, serde_json::json!([]));
     assert_eq!(told(&mut rig), (8, "audictl".into()));
+    // No app would read this version: it counts as no copy.
+    keep(&rig, (1 << 53) - 1, serde_json::json!([]));
+    assert_eq!(told(&mut rig).0, (1 << 53) - 1);
+    keep(&rig, 1 << 53, serde_json::json!([]));
+    assert_eq!(told(&mut rig).0, 0);
 }
