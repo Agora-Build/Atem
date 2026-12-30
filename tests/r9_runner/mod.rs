@@ -1313,6 +1313,10 @@ impl Runner {
     }
 
     fn deliver(&mut self, client: &str, fields: Value) {
+        // The machine's numbers come at any time (schema.md): passed over.
+        if fields["op"] == "load" {
+            return;
+        }
         if fields
             .get("re")
             .and_then(Value::as_str)

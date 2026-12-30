@@ -2754,6 +2754,9 @@ mod local_tests {
         // Results at the turn's end (designs/task-results.md §1), on the
         // helpers above.
         include!("delegated/turn_end_tests.rs");
+        // The machine's numbers (`load_bridge.rs`), on the channels of the
+        // helpers above.
+        include!("load_bridge_tests.rs");
     }
     /// Unlock custody's plumbing (#234, the custody plan's row 7), beside
     /// the rig.

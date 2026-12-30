@@ -108,6 +108,8 @@ mod host_work_bridge;
 pub use host_work_bridge::{Prepared, Ready, RemoteLaunch, SignInWait};
 #[path = "last_message_bridge.rs"]
 mod last_message_bridge;
+#[path = "load_bridge.rs"]
+mod load_bridge;
 #[path = "session_model_bridge.rs"]
 mod session_model_bridge;
 
@@ -621,6 +623,8 @@ pub struct HostBridge {
     /// Each session's `last_message` per kind of viewer
     /// (`session.last_message`, `last_message_bridge`).
     last_messages: last_message_bridge::LastMessages,
+    /// The machine's numbers, for the owner's apps (`load_bridge`).
+    loads: load_bridge::Loads,
     /// Sessions whose terminal frames are held from attachments without
     /// `control` while a framed prompt's turn runs (`view_pause_pass`), as
     /// kept in each session's pause file.
@@ -1105,6 +1109,7 @@ impl HostBridge {
             task_turns: Default::default(),
             prompt_tags: Default::default(),
             last_messages: Default::default(),
+            loads: Default::default(),
             view_pauses: Default::default(),
             pauses_loaded: HashSet::new(),
             pauses_dirty: HashSet::new(),
@@ -1722,6 +1727,7 @@ impl HostBridge {
     fn forget_r9(&mut self, attachment: &str) {
         self.streams.retain(|(att, _), _| att != attachment);
         self.last_messages.forget_attachment(attachment);
+        self.loads.forget_attachment(attachment);
         for chats in self.chats.values_mut() {
             chats.map.retain(|_, c| c.attachment != attachment);
         }
@@ -2535,6 +2541,10 @@ impl HostBridge {
         // Each session's newest message as each viewer sees it, once this
         // pass's chat, cards and registrations are in.
         self.last_message_pass(&mut cx);
+        // Once every session was adopted: the first reading has their disks.
+        if !adopting {
+            self.load_pass(&cx);
+        }
         self.frames(&mut cx);
         self.heartbeats(&mut cx);
         let effects = self.r9_call(|r9, parts| r9.reap(parts));

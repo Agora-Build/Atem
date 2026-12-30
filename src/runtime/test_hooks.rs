@@ -69,6 +69,9 @@
 //!   verification, in place of 60 s
 //!   (`op_client::CUSTODY_WAIT`; the custody plan's row 12), so the binary
 //!   test of its "custody pending" path is short.
+//! - `ATEM_TEST_HEALTH_EVERY_MS=<ms>`, read once: how long after a reading
+//!   of the machine's numbers the next comes, in place of a minute
+//!   (`crate::health`), for the binary test of `load`.
 //! - `<profile>/test_fingerprint`, a file the tests' sandbox writes, not a
 //!   variable (a client never passes those to a runtime it starts): the
 //!   machine proof is a fingerprint whatever hardware the machine has
@@ -638,6 +641,15 @@ mod imp {
         })
     }
 
+    pub fn health_every_ms() -> Option<u64> {
+        static CELL: OnceLock<Option<u64>> = OnceLock::new();
+        *CELL.get_or_init(|| {
+            std::env::var("ATEM_TEST_HEALTH_EVERY_MS")
+                .ok()
+                .and_then(|ms| ms.parse().ok())
+        })
+    }
+
     pub fn managed_settings_root() -> Option<&'static PathBuf> {
         static CELL: OnceLock<Option<PathBuf>> = OnceLock::new();
         env_path("ATEM_TEST_MANAGED_SETTINGS", &CELL)
@@ -1160,6 +1172,15 @@ pub fn results_held() -> bool {
 pub fn custody_wait() -> Option<std::time::Duration> {
     #[cfg(debug_assertions)]
     return imp::custody_wait_ms().map(std::time::Duration::from_millis);
+    #[cfg(not(debug_assertions))]
+    None
+}
+
+/// How long after a reading of the machine's numbers the next comes, in
+/// place of a minute (`ATEM_TEST_HEALTH_EVERY_MS`). Release builds: never.
+pub fn health_every() -> Option<std::time::Duration> {
+    #[cfg(debug_assertions)]
+    return imp::health_every_ms().map(std::time::Duration::from_millis);
     #[cfg(not(debug_assertions))]
     None
 }

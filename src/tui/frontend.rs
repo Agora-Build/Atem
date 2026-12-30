@@ -5,6 +5,7 @@
 //! Detaching leaves the session running in its worker.
 
 use super::{clipboard, draw, health, terminal_view};
+use crate::health::Watch;
 use crate::runtime::client::{RuntimeClient, RuntimeWriter, went_away};
 use crate::runtime::host_bridge::TASK;
 use crate::runtime::protocol::{
@@ -79,7 +80,7 @@ pub struct View {
     /// Clear the outer terminal before the next draw.
     pub redraw: bool,
     /// The machine's numbers for the status row, read while attached.
-    health: Option<health::Watch>,
+    health: Option<Watch>,
 }
 
 /// What a runtime message means for the frontend.
@@ -246,9 +247,10 @@ impl View {
         } else {
             " | Notice"
         };
-        let health = self.health.as_ref().map(health::Watch::now);
+        let now = self.health.as_ref().map(Watch::now).unwrap_or_default();
+        let disk = self.summary.as_ref().and_then(|s| now.disks.get(&s.cwd));
         let mut row = vec![Span::raw(format!("Atem | {provider} | {control} | "))];
-        row.extend(health.unwrap_or_default().spans());
+        row.extend(health::spans(&now, disk.copied()));
         row.push(Span::raw(format!(
             " | Station {link}{list}{notice} | {prefix} then ?:help"
         )));
@@ -531,7 +533,7 @@ async fn run_loop<B: Backend>(
             view.health = view
                 .summary
                 .as_ref()
-                .map(|s| health::Watch::start(s.cwd.clone()));
+                .map(|s| Watch::start(std::iter::once(&s.cwd)));
         }
         mouse.set(view.agent_has_mouse())?;
         if view.redraw {

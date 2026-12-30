@@ -21,7 +21,7 @@
 #![allow(dead_code)]
 
 use crate::support::astation::{FakeAstation, write_verified_pairing};
-use crate::support::r9::{Router, client_ms, write_pin};
+use crate::support::r9::{Out, Router, client_ms, write_pin};
 use crate::support::r9log::{MAC, TestLog, auth, enc, host_now, secret};
 use crate::support::{Frontend, Sandbox};
 use atem_client::SignedObject;
@@ -234,10 +234,10 @@ impl<'a> Rig<'a> {
             .router
             .quiet(CHANNEL, deadline.saturating_duration_since(Instant::now()))
         {
-            let events = self
-                .router
-                .events(CHANNEL, &mut self.channel)
-                .expect("the native channel stayed open");
+            let Out::Frame(frame) = self.router.next(CHANNEL) else {
+                panic!("the native channel closed");
+            };
+            let events = self.channel.on_frame(&frame, client_ms()).unwrap();
             for event in events {
                 let message = match event {
                     ChannelEvent::Session(m) => wire::to_value(&wire::Envelope::Session(m)),

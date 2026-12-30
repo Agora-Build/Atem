@@ -1159,6 +1159,10 @@ impl<'a> Host<'a> {
         if family == "terminal" && op == "frame" {
             return;
         }
+        // The machine's numbers come when they were read, in no scenario.
+        if family == "session" && op == "load" {
+            return;
+        }
         if family == "agentChat" && self.heartbeats.take(&mut value, Instant::now()) {
             return;
         }
