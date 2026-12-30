@@ -298,7 +298,7 @@ async fn a_whole_sync_uses_one_agent_connection() {
         allow_tracked: false,
         groups: Default::default(),
         applied: Vec::new(),
-        unread_group: None,
+        unread: Vec::new(),
     };
     let out = run_sync(
         &store,

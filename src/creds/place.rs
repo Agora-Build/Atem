@@ -113,7 +113,8 @@ pub fn of_command(
         None => cwd
             .map(crate::memory::repo::detect_repo)
             .transpose()
-            .map_err(|why| untold(format!("{why:#}")))?
+            // Not [`UNTOLD`]: an unlock wouldn't tell it, so nothing asks again.
+            .map_err(|why| Failure::unavailable(format!("{why:#}")))?
             .flatten()
             .map(|repo| repo.key)
             .unwrap_or_default(),

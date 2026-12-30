@@ -773,17 +773,21 @@ fn workspace_dir_unchanged(spec: &WorkerSpec) -> Result<()> {
 const MEMORY_WAIT: Duration = Duration::from_secs(5);
 
 /// The agents' files for the agent about to start in `cwd`, written from what
-/// this host holds (designs/atem-memory.md "When a sync runs"). It starts
-/// whatever comes of it.
-async fn write_memory(state: &Path, cwd: &Path) {
+/// this host holds (designs/atem-memory.md "When a sync runs"); only the
+/// user's own when Git didn't tell the launch what `cwd` is (`told`). It
+/// starts whatever comes of it.
+async fn write_memory(state: &Path, cwd: &Path, told: bool) {
     let Some(profile) = state.parent().map(Path::to_path_buf) else {
         return;
     };
-    let folder = cwd.to_path_buf();
+    let folder = told.then(|| cwd.to_path_buf());
     // A thread of its own: the worker doesn't wait for it to end either.
     let (tx, written) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(crate::memory::sync::apply_for_start(&profile, &folder));
+        let _ = tx.send(crate::memory::sync::apply_for_start(
+            &profile,
+            folder.as_deref(),
+        ));
     });
     let failed = match tokio::time::timeout(MEMORY_WAIT, written).await {
         Ok(Ok(Ok(()))) => return,
@@ -819,7 +823,7 @@ pub async fn serve(spec: WorkerSpec, listener: UnixListener, options: WorkerOpti
         }
     };
     if workspace_dir_unchanged(&spec).is_ok() {
-        write_memory(&options.state, &spec.cwd).await;
+        write_memory(&options.state, &spec.cwd, spec.repo_key.is_some()).await;
     }
     // A workspace's directory as its launch resolved it (by identity), or
     // nothing starts: never the agent somewhere else (`portable-pty` started

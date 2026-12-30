@@ -3097,7 +3097,7 @@ fn a_plain_row_is_never_sealed_or_applied() {
                 allow_tracked: false,
                 groups: Default::default(),
                 applied: vec![Scope::Global],
-                unread_group: None,
+                unread: Vec::new(),
             };
             std::fs::create_dir_all(ctx.home.join(".claude")).unwrap();
             let outcome = crate::memory::sync::run_sync(

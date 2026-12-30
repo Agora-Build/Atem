@@ -222,6 +222,7 @@ impl Rig {
             cwd: cwd.clone(),
             rows: 24,
             cols: 80,
+            repo_key: None,
             workspace: Some(SpawnWorkspace {
                 id: "ws-aaaaaaaaaaaa".into(),
                 repo: Some("github.com/agora-build/dialf".into()),
@@ -728,6 +729,7 @@ async fn a_credential_of_another_provider_starts_nothing() {
         cwd,
         rows: 24,
         cols: 80,
+        repo_key: None,
         workspace: None,
         no_repo_config: false,
         credentials: true,
@@ -848,6 +850,7 @@ async fn a_credential_goes_with_its_mode_only() {
         cwd: dir.path().to_path_buf(),
         rows: 24,
         cols: 80,
+        repo_key: None,
         workspace: None,
         no_repo_config: false,
         credentials: true,

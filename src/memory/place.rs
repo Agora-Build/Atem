@@ -86,15 +86,14 @@ impl Here {
                     .map(|list| host_groups(list, &atem_id))
                     .unwrap_or_default(),
                 applied: Vec::new(),
-                unread_group: None,
+                unread: Vec::new(),
                 atem_id,
                 allow_tracked,
             },
             list,
             documents,
         };
-        let (applied, unread) = here.applied(profile);
-        (here.ctx.applied, here.ctx.unread_group) = (applied, unread);
+        (here.ctx.applied, here.ctx.unread) = here.applied(profile);
         Ok(here)
     }
 
@@ -120,12 +119,12 @@ impl Here {
 
     /// The scopes that apply here, the closest first: the repo and the
     /// groups that hold it in a checkout inside the host's `folders`, then
-    /// the host and `global`; and a group that may hold it too once its repos
-    /// are read ([`Ctx::unread_group`]).
-    fn applied(&self, profile: &Path) -> (Vec<Scope>, Option<String>) {
+    /// the host and `global`; and the groups that may hold it too once their
+    /// repos are read ([`Ctx::unread`]).
+    fn applied(&self, profile: &Path) -> (Vec<Scope>, Vec<String>) {
         let key = self.repo_key();
         let folders = crate::runtime::host_work::Config::load(profile).roots;
-        let (mut applied, mut unread) = (Vec::new(), None);
+        let (mut applied, mut unread) = (Vec::new(), Vec::new());
         if let Some(repo) = &self.ctx.repo
             && !key.is_empty()
             && folders.hold(&repo.root)
@@ -135,11 +134,16 @@ impl Here {
             applied.extend(groups.iter().map(|p| Scope::Group(p.id.clone())));
             // Each is asked for by name: another that holds it says nothing
             // of this one.
-            let mut named = self.ctx.groups.keys();
-            unread = named.find_map(|id| self.groups().untold(key, Some(id), |of| of == id));
+            let named = self.ctx.groups.keys();
+            let named = named.filter(|id| {
+                self.groups()
+                    .untold(key, Some(id), |of| of == *id)
+                    .is_some()
+            });
+            unread = named.cloned().collect();
         }
         applied.extend([Scope::Host(self.ctx.atem_id.clone()), Scope::Global]);
-        (applied, unread.map(|group| group.address.clone()))
+        (applied, unread)
     }
 
     /// The group this command is in ([`Here::group_of`] its session, as

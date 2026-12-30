@@ -803,7 +803,7 @@ fn skill_with(name: &str, scope: Scope, files: &[(&str, &[u8])], seq: i64) -> Sk
 /// This host in `repo`'s checkout (or outside any), in no group.
 fn ctx(home: std::path::PathBuf, repo: Option<crate::memory::repo::RepoInfo>) -> Ctx {
     let applied = repo.iter().map(|repo| Scope::Repo(repo.key.clone())).chain([Scope::Host("atem-1".into()), Scope::Global]).collect();
-    Ctx { home, repo, labels: BTreeMap::new(), atem_id: "atem-1".into(), allow_tracked: false, groups: BTreeMap::new(), applied, unread_group: None }
+    Ctx { home, repo, labels: BTreeMap::new(), atem_id: "atem-1".into(), allow_tracked: false, groups: BTreeMap::new(), applied, unread: Vec::new() }
 }
 
 /// Two devices of one account (encryption on, the same `K`) and a relay

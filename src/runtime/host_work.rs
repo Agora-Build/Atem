@@ -947,6 +947,7 @@ impl Profile {
                 cwd: dir.to_path_buf(),
                 rows: 24,
                 cols: 100,
+                repo_key: None,
                 workspace: None,
                 no_repo_config,
                 model: model.map(str::to_owned),

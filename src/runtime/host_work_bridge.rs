@@ -2846,6 +2846,10 @@ mod local_tests {
             cwd: cwd.into(),
             rows: 24,
             cols: 80,
+            repo_key: match &workspace {
+                Some(_) => None,
+                None => crate::memory::repo::repo_key_for(cwd),
+            },
             no_repo_config: workspace.as_ref().is_some_and(|w| w.no_repo_config),
             workspace: workspace
                 .as_ref()

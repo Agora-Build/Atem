@@ -1,98 +1,149 @@
 //! Personal memory must never land in a file teammates receive via git.
-use anyhow::{anyhow, Result};
+use anyhow::{Context, Result};
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use crate::memory::repo::git;
 use crate::runtime::workspaces::git::{GitError, MAX_OUTPUT};
+
+/// A place in a checkout where Atem has something, or is about to.
+#[derive(Debug)]
+pub struct Place {
+    /// A file, or a skill's folder.
+    pub path: PathBuf,
+    /// The files Atem has there.
+    pub files: Vec<PathBuf>,
+    /// Nobody else's work is in it: Atem excludes it from commits.
+    pub own: bool,
+}
+
+/// What a commit of everything would do with a [`Place`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum At {
+    /// It is behind a symbolic link: what is there is of another place.
+    Linked,
+    /// Git tracks it, or something in it; also when that isn't known.
+    Tracked,
+    /// It stays out: Git ignores every file of it.
+    Ignored,
+    /// It goes in.
+    Committed,
+    /// Git wasn't asked.
+    Unasked,
+}
 
 /// What Git says of the places in a checkout that Atem writes in. It is
 /// asked here, before the store is locked for the writing, and nowhere later.
 #[derive(Debug)]
 pub struct Checkout {
     pub root: PathBuf,
-    /// Those of the files, and those in the folders, that Git tracks.
-    tracked: Vec<PathBuf>,
-    /// The folders whose tracked files can't be told (there are too many).
-    unknown: Vec<PathBuf>,
-    /// The files an ignore rule is for: whether it ignores them, or says not
-    /// to (`!AGENTS.md`).
-    rules: BTreeMap<PathBuf, bool>,
-    /// Its local-only exclude file, of all its worktrees.
-    exclude: Option<PathBuf>,
+    places: BTreeMap<PathBuf, At>,
 }
 
 impl Checkout {
-    /// The checkout at `root`, where Atem writes `files` and in `folders`; an
-    /// error when Git doesn't answer there.
-    pub fn read(root: &Path, files: &[PathBuf], folders: &[PathBuf]) -> Result<Checkout> {
-        let ask = |args: &[&str], paths: &[PathBuf]| {
-            let paths = paths.iter().filter_map(|path| path.strip_prefix(root).ok()?.to_str());
-            let args: Vec<&str> = args.iter().copied().chain(["--"]).chain(paths).collect();
-            git(root, &args)
-        };
-        let listed = |out: String| out.split_terminator('\0').map(|path| root.join(path)).collect::<Vec<_>>();
-        let mut tracked = listed(ask(&["ls-files", "-z"], files)?.unwrap_or_default());
-        let mut unknown = Vec::new();
-        match ask(&["ls-files", "-z"], folders)? {
-            Ok(out) if out.len() < MAX_OUTPUT => tracked.extend(listed(out)),
-            // No checkout.
-            Err(GitError::Failed { .. }) => {}
-            _ => unknown = folders.to_vec(),
+    /// The checkout at `root` with these `places`, of which it excludes
+    /// Atem's own first; an error when Git doesn't answer there, or its
+    /// exclude file can't be read or written.
+    pub fn read(root: &Path, places: Vec<Place>) -> Result<Checkout> {
+        let (linked, asked): (Vec<_>, Vec<_>) = places.into_iter().partition(|place| linked(root, &place.path));
+        let mut places: BTreeMap<_, _> = linked.into_iter().map(|place| (place.path, At::Linked)).collect();
+        if !asked.is_empty() {
+            let tracked = tracked(root, &asked)?;
+            let (tracked, asked): (Vec<_>, Vec<_>) = asked.into_iter().partition(|place| tracked.contains(&place.path));
+            exclude(root, asked.iter().filter(|place| place.own).map(|place| place.path.as_path()))?;
+            places.extend(tracked.into_iter().map(|place| (place.path, At::Tracked)));
+            for place in asked {
+                let at = if ignored(root, &place.files)? { At::Ignored } else { At::Committed };
+                places.insert(place.path, at);
+            }
         }
-        // Of each path a rule is for: `<the rule's file>:<line>:<pattern>`, a
-        // tab and the path.
-        let rules = ask(&["check-ignore", "-v"], files)?.unwrap_or_default();
-        let rules = rules.lines().filter_map(|line| {
-            let (rule, path) = line.rsplit_once('\t')?;
-            let pattern = rule.split(':').skip_while(|part| part.parse::<u32>().is_err()).nth(1)?;
-            Some((root.join(path), !pattern.starts_with('!')))
+        Ok(Checkout { root: root.to_path_buf(), places })
+    }
+
+    pub fn at(&self, path: &Path) -> At {
+        self.places.get(path).copied().unwrap_or(At::Unasked)
+    }
+}
+
+/// Whether `path`, or a folder between it and `root`, is a symbolic link.
+fn linked(root: &Path, path: &Path) -> bool {
+    path.ancestors().take_while(|at| *at != root).any(Path::is_symlink)
+}
+
+/// `path` in the checkout at `root`, as Git takes it.
+fn within<'a>(root: &Path, path: &'a Path) -> &'a str {
+    path.strip_prefix(root).ok().and_then(Path::to_str).unwrap_or_default()
+}
+
+/// Those of `places` that Git tracks, or something in them.
+fn tracked(root: &Path, places: &[Place]) -> Result<Vec<PathBuf>> {
+    let places = places.iter().map(|place| &place.path);
+    let mut ask = vec!["ls-files", "-z", "--"];
+    ask.extend(places.clone().map(|path| within(root, path)));
+    let files: Vec<PathBuf> = match git(root, &ask)? {
+        Ok(out) if out.len() < MAX_OUTPUT => out.split_terminator('\0').map(|file| root.join(file)).collect(),
+        // No checkout.
+        Err(GitError::Failed { .. }) => Vec::new(),
+        // It can't be told: the safe side.
+        _ => return Ok(places.cloned().collect()),
+    };
+    Ok(places.filter(|path| files.iter().any(|file| file.starts_with(path))).cloned().collect())
+}
+
+/// Whether Git ignores each of `files`. A folder's rule doesn't say it: a
+/// repo may ignore everything but some names (`*`, `!*/`, `!*.md`).
+fn ignored(root: &Path, files: &[PathBuf]) -> Result<bool> {
+    for files in files.chunks(100) {
+        let mut ask = vec!["check-ignore", "-v", "--"];
+        ask.extend(files.iter().map(|file| within(root, file)));
+        // A line for each file a rule is for: `<the rule's file>:<line>:
+        // <pattern>`, a tab and the file. The pattern may say not to ignore.
+        let out = git(root, &ask)?.unwrap_or_default();
+        let ignored = out.lines().filter(|line| {
+            let rule = line.rsplit_once('\t').map_or("", |(rule, _)| rule);
+            let pattern = rule.split(':').skip_while(|part| part.parse::<u32>().is_err()).nth(1);
+            pattern.is_some_and(|pattern| !pattern.starts_with('!'))
         });
-        let exclude = git(root, &["rev-parse", "--git-path", "info/exclude"])?;
-        Ok(Checkout {
-            root: root.to_path_buf(),
-            tracked,
-            unknown,
-            rules: rules.collect(),
-            exclude: exclude.ok().map(|path| root.join(path.trim_end_matches('\n'))),
-        })
-    }
-
-    /// Whether Git tracks `path`, or something in it; also when that isn't
-    /// known (the safe side).
-    pub fn tracks(&self, path: &Path) -> bool {
-        self.tracked.iter().any(|tracked| tracked.starts_with(path)) || self.unknown.iter().any(|folder| path.starts_with(folder))
-    }
-
-    /// Whether what Atem writes in the untracked `file` stays out of a
-    /// commit: Git ignores it, or will once Atem made it (`made`), which it
-    /// excludes first ([`Checkout::exclude`]).
-    pub fn keeps_out(&self, file: &Path, made: bool) -> bool {
-        self.rules.get(file).copied().unwrap_or(made)
-    }
-
-    /// Adds `path` to the checkout's local-only exclude file. Never touches a
-    /// committed .gitignore.
-    pub fn exclude(&self, path: &Path) -> Result<()> {
-        let rel = path.strip_prefix(&self.root)
-            .map_err(|_| anyhow!("{} is outside {}", path.display(), self.root.display()))?;
-        let exclude = self.exclude.as_ref().ok_or_else(|| anyhow!("{} has no info/exclude", self.root.display()))?;
-        let line = format!("/{}", rel.to_string_lossy().replace('\\', "/"));
-        let existing = std::fs::read_to_string(exclude).unwrap_or_default();
-        if existing.lines().any(|l| l.trim() == line) {
-            return Ok(());
+        if ignored.count() < files.len() {
+            return Ok(false);
         }
-        if let Some(dir) = exclude.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let mut body = existing;
-        if !body.is_empty() && !body.ends_with('\n') {
-            body.push('\n');
-        }
-        body.push_str(&line);
-        body.push('\n');
-        std::fs::write(exclude, body)?;
-        Ok(())
     }
+    Ok(true)
+}
+
+/// Adds those of `paths` that aren't in it yet to the checkout's local-only
+/// exclude file, after what is there. Never touches a committed .gitignore.
+fn exclude<'a>(root: &Path, paths: impl Iterator<Item = &'a Path>) -> Result<()> {
+    let mut paths = paths.peekable();
+    if paths.peek().is_none() {
+        return Ok(());
+    }
+    // No checkout: Git ignores nothing there either.
+    let Ok(file) = git(root, &["rev-parse", "--git-path", "info/exclude"])? else { return Ok(()) };
+    let file = root.join(file.trim_end_matches('\n'));
+    let there = match std::fs::read(&file) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        there => there.with_context(|| format!("{} can't be read", file.display()))?,
+    };
+    let mut more = String::new();
+    for path in paths {
+        let line = format!("/{}", within(root, path));
+        if !there.split(|byte| *byte == b'\n').any(|there| there.trim_ascii() == line.as_bytes()) {
+            more.push_str(&line);
+            more.push('\n');
+        }
+    }
+    if more.is_empty() {
+        return Ok(());
+    }
+    if there.last().is_some_and(|byte| *byte != b'\n') {
+        more.insert(0, '\n');
+    }
+    let append = || {
+        std::fs::create_dir_all(file.parent().unwrap_or(root))?;
+        std::fs::OpenOptions::new().append(true).create(true).open(&file)?.write_all(more.as_bytes())
+    };
+    append().with_context(|| format!("{} can't be written", file.display()))
 }
 
 #[cfg(test)]
@@ -111,70 +162,65 @@ mod tests {
         (td, root)
     }
 
-    fn read(root: &Path) -> Checkout {
-        let files = ["CLAUDE.md", "CLAUDE.local.md", "AGENTS.md"].map(|name| root.join(name));
-        Checkout::read(root, &files, &[root.join(".claude/skills")]).unwrap()
+    fn own(root: &Path, path: &str) -> Place {
+        let path = root.join(path);
+        Place { files: vec![path.clone()], path, own: true }
     }
 
     #[test]
-    fn tracked_vs_untracked() {
+    fn a_place_is_tracked_with_any_file_in_it() {
         let (_td, root) = repo();
         std::fs::create_dir_all(root.join(".claude/skills/team")).unwrap();
-        for file in ["CLAUDE.md", "CLAUDE.local.md", ".claude/skills/team/SKILL.md"] {
+        for file in ["CLAUDE.md", ".claude/skills/team/SKILL.md"] {
             std::fs::write(root.join(file), "x").unwrap();
         }
-        run_git(&root, &["add", "CLAUDE.md", ".claude"]);
-        let checkout = read(&root);
-        for (path, tracks) in [
-            ("CLAUDE.md", true),
-            ("CLAUDE.local.md", false),
-            ("AGENTS.md", false),
-            (".claude/skills/team", true),
-            (".claude/skills/tea", false),
-        ] {
-            assert_eq!(checkout.tracks(&root.join(path)), tracks, "{path}");
-        }
+        run_git(&root, &["add", "."]);
+        let places = ["CLAUDE.md", "AGENTS.md", ".claude/skills/team", ".claude/skills/tea"];
+        let read = Checkout::read(&root, places.iter().map(|path| own(&root, path)).collect()).unwrap();
+        let at = places.map(|path| read.at(&root.join(path)));
+        assert_eq!(at, [At::Tracked, At::Ignored, At::Tracked, At::Ignored]);
+        let exclude = std::fs::read_to_string(root.join(".git/info/exclude")).unwrap();
+        assert!(!exclude.contains("CLAUDE.md") && !exclude.contains("team"), "{exclude}");
+        assert_eq!(read.at(&root.join("other")), At::Unasked);
     }
 
-    /// With more tracked files in a folder than Git's answer holds, each
-    /// place in it counts as tracked.
+    /// With more tracked files there than Git's answer holds, each place
+    /// counts as tracked.
     #[test]
-    fn a_folder_with_too_many_tracked_files_counts_as_tracked() {
+    fn places_with_too_many_tracked_files_count_as_tracked() {
         let (_td, root) = repo();
-        let team = root.join(".claude/skills").join("t".repeat(200));
-        std::fs::create_dir_all(&team).unwrap();
+        let team = "t".repeat(200);
+        std::fs::create_dir(root.join(&team)).unwrap();
         for n in 0..=MAX_OUTPUT / 200 {
-            std::fs::write(team.join(n.to_string()), "").unwrap();
+            std::fs::write(root.join(&team).join(n.to_string()), "").unwrap();
         }
         run_git(&root, &["add", "."]);
-        let checkout = read(&root);
-        assert!(checkout.tracks(&root.join(".claude/skills/mine")) && !checkout.tracks(&root.join("AGENTS.md")));
+        let read = Checkout::read(&root, vec![own(&root, &team), own(&root, "AGENTS.md")]).unwrap();
+        assert_eq!(read.at(&root.join("AGENTS.md")), At::Tracked);
     }
 
+    /// Its lines are added after what the user has there, whatever that is;
+    /// where it can't be read or written it stays, and nothing is said.
     #[test]
-    fn exclude_is_local_and_idempotent() {
+    fn the_exclude_file_only_gains_lines() {
         let (_td, root) = repo();
-        let p = root.join("CLAUDE.local.md");
-        for made in [true, false] {
-            let checkout = read(&root);
-            // Ignored once it is in the file.
-            assert_eq!(checkout.keeps_out(&p, false), !made);
-            assert!(checkout.keeps_out(&p, true));
-            checkout.exclude(&p).unwrap();
+        let file = root.join(".git/info/exclude");
+        let read = || Checkout::read(&root, vec![own(&root, "AGENTS.md")]);
+        let theirs = b"# caf\xe9\n*.log";
+        std::fs::write(&file, theirs).unwrap();
+        for _ in 0..2 {
+            assert_eq!(read().unwrap().at(&root.join("AGENTS.md")), At::Ignored);
         }
-        let ex = std::fs::read_to_string(root.join(".git/info/exclude")).unwrap();
-        assert_eq!(ex.lines().filter(|l| *l == "/CLAUDE.local.md").count(), 1);
+        assert_eq!(std::fs::read(&file).unwrap(), [&theirs[..], b"\n/AGENTS.md\n"].concat());
         assert!(!root.join(".gitignore").exists());
-    }
 
-    /// A rule of the repo's that says not to ignore a file stands above the
-    /// local-only ones.
-    #[test]
-    fn a_file_the_repo_wants_is_never_kept_out() {
-        let (_td, root) = repo();
-        std::fs::write(root.join(".gitignore"), "*.md\n!AGENTS.md\n").unwrap();
-        let checkout = read(&root);
-        assert!(!checkout.keeps_out(&root.join("AGENTS.md"), true));
-        assert!(checkout.keeps_out(&root.join("CLAUDE.local.md"), false));
+        std::fs::remove_file(&file).unwrap();
+        read().unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"/AGENTS.md\n");
+
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let why = read().unwrap_err().to_string();
+        assert_eq!(why, format!("{} can't be read", file.display()));
     }
 }

@@ -1,15 +1,15 @@
 //! Atem Memory through the real CLI, runtime and workers. A paired and
 //! verified host syncs by itself with a fake Station, leaves out a folder
 //! where Git hangs, and writes no fact where a commit takes it in; an agent
-//! starts with what its host holds, or without it when that takes long; an
-//! unpaired host gets no file. The commands, without
-//! the network: on a paired, unverified temp profile, `memory rm --purge` and
-//! `skill rm --purge` ask first, naming the id and scope only; `atem sync`
-//! applies the local store even when it refuses to sync, and reports
-//! credentials in the agents' files; `atem status` shows the store and writes
-//! nothing. On a host in a group: the scope of what is added, in a terminal
-//! and in an agent's session, and of what Claude saved by itself, and what
-//! applies where.
+//! starts with what its host holds, or without it when that takes long; a Git
+//! that hangs is asked once; an unpaired host gets no file. The commands,
+//! without the network: on a paired, unverified temp profile, `memory rm
+//! --purge` and `skill rm --purge` ask first, naming the id and scope only;
+//! `atem sync` applies the local store even when it refuses to sync, and
+//! reports credentials in the agents' files; `atem status` shows the store and
+//! writes nothing. On a host in a group: the scope of what is added, in a
+//! terminal and in an agent's session, and of what Claude saved by itself, and
+//! what applies where.
 #![cfg(target_os = "linux")]
 
 mod support;
@@ -378,7 +378,8 @@ fn a_folder_where_git_hangs_holds_up_no_other() {
     arrives("Two");
     let log = rig.runtime_log();
     let stuck = std::fs::canonicalize(&stuck).unwrap();
-    let said = format!("Git doesn't answer in {}", stuck.display());
+    // A pass at work when Git began to hang says it of the files it leaves.
+    let said = format!("by itself: Git doesn't answer in {}", stuck.display());
     assert_eq!(log.matches(&said).count(), 1, "{log}");
     first.send(b"\x1dx");
     rig.sandbox.track();
@@ -410,7 +411,8 @@ fn an_agent_starts_and_ends_without_the_files_that_cannot_be_written() {
             ("MEMORY_STARTED", started.to_str().unwrap()),
         ];
         let mut frontend = sandbox.spawn(&["agent", "launch", "claude"], &sandbox.home, &agent);
-        support::within(name, || started.exists());
+        // Its worker records it just after its start.
+        support::within(name, || started.exists() && !sandbox.records().is_empty());
         sandbox.track();
         let worker = sandbox.records()[0]["worker_pid"].as_u64().unwrap() as u32;
         frontend.send(b"\r");
@@ -593,4 +595,44 @@ while IFS= read -r line; do :; done",
     assert_eq!(facts(&list(&sandbox.home, &[])), 2);
     assert_eq!(facts(&list(&sandbox.home, &["--all"])), 6);
     assert_eq!(facts(&list(&checkout, &["--scope", "repo"])), 1);
+}
+
+/// A command and an agent's start each ask a Git that hangs once: a second
+/// question takes ten seconds more.
+#[test]
+fn a_git_that_hangs_is_asked_once() {
+    let sandbox = Sandbox::new();
+    let _host = group_host(&sandbox, true);
+    let checkout = sandbox.home.join(CHECKOUT);
+    let users = sandbox.home.join(".claude/CLAUDE.md");
+    std::fs::create_dir_all(users.parent().unwrap()).unwrap();
+    let added = run(&sandbox, &["memory", "add", FACT], &sandbox.home, None).0;
+    assert_eq!(added.code, 0, "{added:?}");
+    std::fs::remove_file(&users).unwrap();
+    pipe(&checkout.join(".git/pipe"));
+    std::fs::write(checkout.join(".git/config"), "[include]\n\tpath = pipe\n").unwrap();
+    let twice = std::time::Duration::from_secs(20);
+
+    let began = std::time::Instant::now();
+    let get = ["cred", "get", "OPENAI_API_KEY"];
+    let got = run(&sandbox, &get, &checkout, None).0;
+    assert!(got.stderr.contains("Git doesn't answer in "), "{got:?}");
+    assert!(began.elapsed() < twice, "{:?}", began.elapsed());
+
+    // The agent starts with the user's own files.
+    let started = sandbox.dir.path().join("started");
+    let script = sandbox.script("agent", "touch \"$MEMORY_STARTED\"\nread -r line");
+    let agent = [
+        ("CLAUDE_CLI_BIN", script.to_str().unwrap()),
+        ("MEMORY_STARTED", started.to_str().unwrap()),
+    ];
+    let began = std::time::Instant::now();
+    let mut frontend = sandbox.spawn(&["agent", "launch", "claude"], &checkout, &agent);
+    support::within("the agent's start", || started.exists());
+    assert!(began.elapsed() < twice, "{:?}", began.elapsed());
+    support::within("its record", || !sandbox.records().is_empty());
+    assert!(std::fs::read_to_string(&users).unwrap().contains(FACT));
+    assert!(!checkout.join("CLAUDE.local.md").exists());
+    sandbox.track();
+    frontend.send(b"\r");
 }

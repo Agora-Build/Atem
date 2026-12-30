@@ -36,6 +36,11 @@ impl SkillMarker {
             by_hand: false,
         }
     }
+
+    /// Whether the dir holds this version of `skill`.
+    pub fn holds(&self, skill: &Skill) -> bool {
+        *self == SkillMarker { by_hand: self.by_hand, ..SkillMarker::of(skill) }
+    }
 }
 
 #[derive(Debug, PartialEq)]

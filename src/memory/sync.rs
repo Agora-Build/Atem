@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
-use crate::memory::adapters::{apply_memory, apply_skills, checkout, left, unwritten, Agent, Ctx, Mark, ReportLine};
+use crate::memory::adapters::{apply_memory, apply_skills, as_written, checkout, unreadable, unwritten, Agent, Ctx, Mark, ReportLine};
 use crate::memory::api::{seal_cost, ApiError, ConflictCheck, KnowledgeClient, ModeRefusal, OpResult, SealState, MAX_SKILL_VERSION, PULL_LIMIT, TEMPORARY_REFUSALS};
 use crate::memory::crypto::{require_verified, total, Planner, WireRow};
 use crate::memory::block::contains_reserved;
@@ -14,6 +14,7 @@ use crate::memory::may_hold;
 use crate::memory::harvest::{claude_memory_dir, harvest_dir, origin_prefix, Notes, NoteScopes};
 use crate::memory::model::{content_hash, new_memory_id, now_secs, skill_hash, HeldSkill, Memory, PulledSkill, Scope, Skill, WireMemory};
 use crate::memory::place::Here;
+use crate::memory::repo::detect_repo;
 use crate::memory::secrets::{find_secrets, skill_file_problems};
 use crate::memory::skill_wire::WireSkill;
 use crate::paths::ProfilePaths;
@@ -929,13 +930,10 @@ fn shadowed_note(ctx: &Ctx, skill: &Skill) -> String {
 /// one transaction: a comparison (`may_hold::compare`) comes before it, and
 /// its rows aren't written any more, or after it, and the files are due
 /// again. They stay due when one couldn't be written. Git is asked before it,
-/// since it may take long.
-///
-/// While a group's repos aren't read here (`Ctx::unread_group`), nothing says
-/// that its facts and skills don't belong in the checkout: that stays as it
-/// is, unless it is due.
+/// since it may take long; where it can't be, the checkout stays as it is.
 pub fn apply_all(store: &Store, ctx: &Ctx) -> Result<Vec<ReportLine>> {
-    let checkout = checkout(ctx)?;
+    let ctx = &as_written(ctx);
+    let checkout = checkout(ctx, &store.live_memories()?, &store.all_skills()?);
     let at = ctx.repo.as_ref().and_then(|repo| repo.root.to_str());
     let roots: Vec<&str> = [""].into_iter().chain(at).collect();
     for root in &roots {
@@ -945,12 +943,8 @@ pub fn apply_all(store: &Store, ctx: &Ctx) -> Result<Vec<ReportLine>> {
         let mems = store.live_memories()?;
         let skills = store.all_skills()?;
         let due = store.due_checkouts()?.iter().any(|root| roots.contains(&root.as_str()));
-        let mut report = Vec::new();
-        let mut checkout = checkout.as_ref();
-        if let (Some(group), Some(at), false) = (&ctx.unread_group, checkout, due) {
-            report.push(left(&at.root, group, ctx));
-            checkout = None;
-        }
+        let mut report: Vec<_> = checkout.as_ref().err().map(|why| unreadable(ctx, why)).into_iter().collect();
+        let checkout = checkout.as_ref().ok().and_then(Option::as_ref);
         for agent in Agent::all() {
             if agent.discover(ctx) {
                 report.extend(apply_memory(agent, ctx, checkout, &mems));
@@ -966,17 +960,19 @@ pub fn apply_all(store: &Store, ctx: &Ctx) -> Result<Vec<ReportLine>> {
     })
 }
 
-/// Writes the agents' files where an agent is about to start (`folder`) from
-/// what the host with profile `profile` holds. Nothing on a host that isn't
-/// paired and verified, or has no store. Blocking, without the network.
-pub fn apply_for_start(profile: &Path, folder: &Path) -> Result<()> {
+/// Writes the agents' files where an agent is about to start (`folder`; none:
+/// only the user's own) from what the host with profile `profile` holds.
+/// Nothing on a host that isn't paired and verified, or has no store.
+/// Blocking, without the network.
+pub fn apply_for_start(profile: &Path, folder: Option<&Path>) -> Result<()> {
     let paths = ProfilePaths::in_dir(profile);
     let verified = PairingRecord::load(&paths.pairing)?
         .is_some_and(|paired| require_verified(&paths.cred, &paired.astation_id).is_ok());
     if !verified || !paths.knowledge.exists() {
         return Ok(());
     }
-    let ctx = Here::at(&paths, folder, false)?.ctx;
+    let repo = folder.map(detect_repo).transpose()?.flatten();
+    let ctx = Here::of(&paths, repo, false)?.ctx;
     let report = apply_all(&Store::open(&paths.knowledge)?, &ctx)?;
     unwritten(&report).map_or(Ok(()), |why| Err(anyhow!(why)))
 }
@@ -2899,7 +2895,7 @@ mod tests {
 
     pub(super) fn test_ctx() -> (tempfile::TempDir, Ctx) {
         let td = tempfile::tempdir().unwrap();
-        let ctx = Ctx { home: td.path().to_path_buf(), repo: None, labels: Default::default(), atem_id: "m1".into(), allow_tracked: false, groups: BTreeMap::new(), applied: vec![Scope::Host("m1".into()), Scope::Global], unread_group: None };
+        let ctx = Ctx { home: td.path().to_path_buf(), repo: None, labels: Default::default(), atem_id: "m1".into(), allow_tracked: false, groups: BTreeMap::new(), applied: vec![Scope::Host("m1".into()), Scope::Global], unread: Vec::new() };
         (td, ctx)
     }
 
@@ -2956,7 +2952,8 @@ mod tests {
     }
 
     /// The files an agent starts with come from the store of a paired and
-    /// verified host; any other gets none, and no store.
+    /// verified host; any other gets none, and no store. Where Git didn't say
+    /// what the folder is, only the user's own are written.
     #[test]
     fn an_agent_starts_with_what_its_host_holds() {
         use crate::memory::device_keys::DeviceKeys;
@@ -2968,7 +2965,7 @@ mod tests {
         let claude = profile.join("home/.claude");
         std::fs::create_dir_all(&claude).unwrap();
         let start = || {
-            apply_for_start(profile, &root).unwrap();
+            apply_for_start(profile, Some(&root)).unwrap();
             [claude.join("CLAUDE.md"), root.join("CLAUDE.local.md")].map(|file| std::fs::read_to_string(file).ok())
         };
         let nothing = [None, None];
@@ -2987,9 +2984,14 @@ mod tests {
         let [user, checkout] = start().map(Option::unwrap);
         assert!(user.contains("Prefers ripgrep") && !user.contains("Release with"), "{user}");
         assert!(checkout.contains("Release with a script"), "{checkout}");
+        for file in [claude.join("CLAUDE.md"), root.join("CLAUDE.local.md")] {
+            std::fs::remove_file(file).unwrap();
+        }
+        apply_for_start(profile, None).unwrap();
+        assert!(claude.join("CLAUDE.md").exists() && !root.join("CLAUDE.local.md").exists());
 
         std::fs::write(claude.join("CLAUDE.md"), crate::memory::block::BEGIN).unwrap();
-        let why = apply_for_start(profile, &root).unwrap_err().to_string();
+        let why = apply_for_start(profile, Some(&root)).unwrap_err().to_string();
         assert!(why.contains("CLAUDE.md") && !why.contains("ripgrep"), "{why}");
     }
 

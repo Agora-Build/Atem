@@ -1257,6 +1257,7 @@ impl Server {
                     cwd,
                     rows: rows.clamp(2, 200),
                     cols: cols.clamp(2, 400),
+                    repo_key: None,
                     workspace: None,
                     no_repo_config: false,
                     credentials: false,
@@ -1305,20 +1306,21 @@ impl Server {
                                     cwd: cwd.clone(),
                                 })
                             });
-                            let named = groups.unwrap_or_default().launch(
-                                || match &local.workspace {
-                                    Some(workspace) => workspace.repo.clone(),
-                                    None => crate::memory::repo::repo_key_for(&cwd),
-                                },
-                                group.as_deref(),
-                            );
-                            (local, held, named)
+                            // Read once: the session's worker gets it too.
+                            let repo = match &local.workspace {
+                                Some(workspace) => workspace.repo.clone(),
+                                None => crate::memory::repo::repo_key_for(&cwd),
+                            };
+                            let named = groups
+                                .unwrap_or_default()
+                                .launch(repo.as_deref(), group.as_deref());
+                            (local, held, named.map(|named| (named, repo)))
                         })
                         .await;
                         let held = joined.as_ref().is_ok_and(|(_, held, _)| *held);
                         let named = match &joined {
                             Ok((_, _, named)) => named.clone(),
-                            Err(_) => Ok(None),
+                            Err(_) => Ok((None, None)),
                         };
                         // A check that didn't end (it panicked) starts
                         // nothing: a clone's own configuration never loads
@@ -1328,8 +1330,9 @@ impl Server {
                         );
                         let result = match (local, named) {
                             (Ok(_), Err(refused)) => Err(anyhow::anyhow!("{refused}")),
-                            (Ok(local), Ok(named)) => {
+                            (Ok(local), Ok((named, repo))) => {
                                 request.group_id = named;
+                                request.repo_key = repo;
                                 Ok(local)
                             }
                             (Err(error), _) => Err(error),
@@ -2304,6 +2307,7 @@ impl Server {
                 cwd: launch.workspace.dir.clone(),
                 rows: 24,
                 cols: 100,
+                repo_key: None,
                 workspace: Some(workspace.clone()),
                 no_repo_config: launch.workspace.no_repo_config,
                 credentials: launch.auth == super::agent_auth::AuthMode::Credentials,

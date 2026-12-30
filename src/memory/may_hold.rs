@@ -236,6 +236,7 @@ pub(crate) mod test_store {
 mod tests {
     use super::test_store::{names, open, put};
     use super::*;
+    use crate::memory::adapters::ReportLine;
     use crate::memory::fake_astation::commit_list;
     use crate::memory::model::{Memory, Scope};
     use crate::memory::place::tests::{ATEM, Host};
@@ -558,41 +559,39 @@ mod tests {
         assert_eq!(due(&store), [two]);
     }
 
-    /// While the repos of a group aren't read here, a checkout's files stay
-    /// as they are: they may be the group's. What this host lost goes all the
-    /// same.
+    /// A group whose repos aren't read here stays in the checkouts it was
+    /// written in, and comes to no other; what was deleted goes all the same,
+    /// of that group too.
     #[test]
-    fn a_checkout_is_left_while_a_groups_repos_are_not_read() {
+    fn a_group_whose_repos_are_not_read_applies_where_it_did() {
         let (mut host, [one, _]) = synced();
         let id = host.id.clone();
-        let paths = host.sources().paths.cred.clone();
-        let store = open(&paths);
-        let written = |host: &Host| {
-            let report = apply_all(&store, &host.at(&one).ctx).unwrap();
-            let left = "the repos of group app aren't read on this host yet";
-            (
-                in_files(&one),
-                report.iter().any(|line| line.detail.contains(left)),
-            )
+        let store = open(&host.sources().paths.cred);
+        let written = |host: &Host, root: &Path| {
+            apply_all(&store, &host.at(root).ctx).unwrap();
+            in_files(root)
         };
-        let (both, none) = (vec!["app", "web"], Vec::new());
-        assert_eq!(written(&host), ((both.clone(), both.clone()), false));
+        let both = vec!["app", "web"];
         // Its repos change: the other group holds the repo as before.
         let repos = [ATEM, "github.com/acme/other"];
         host.group("app", &id, &repos, false);
-        std::fs::remove_file(host.dir.path().join("home/.claude/CLAUDE.md")).unwrap();
-        assert_eq!(written(&host), ((both.clone(), both), true));
-        assert!(host.dir.path().join("home/.claude/CLAUDE.md").exists());
+        assert_eq!(written(&host, &one), (both.clone(), both.clone()));
+        store.mark_memory_deleted("mem_app").unwrap();
+        assert_eq!(written(&host, &one), (vec!["web"], both));
+        let new = std::fs::canonicalize(host.checkout("work/three", ATEM)).unwrap();
+        assert_eq!(written(&host, &new), (vec!["web"], vec!["web"]));
+        store.mark_memory_deleted("mem_web").unwrap();
+        assert_eq!(written(&host, &one).0, Vec::<&str>::new());
 
         host.log.set_group("web", &[], false);
         host.commit();
         let pairing = host.sources().paths.pairing;
         let sync = || compare(&store, &pairing);
         store.in_transaction(sync).unwrap();
-        assert_eq!(written(&host), ((none.clone(), none), false));
-
+        assert_eq!(written(&host, &one).1, ["app"]);
+        assert_eq!(written(&host, &new).1, Vec::<&str>::new());
         host.group("app", &id, &repos, true);
-        assert_eq!(written(&host), ((vec!["app"], vec!["app"]), false));
+        assert_eq!(written(&host, &new).1, ["app"]);
     }
 
     /// A removed host's files keep nothing. A checkout that isn't there now
@@ -714,34 +713,48 @@ mod tests {
         assert_eq!(in_files(&root), (vec![], vec![]));
     }
 
-    /// The store isn't locked while Git is asked, and where Git doesn't
-    /// answer nothing is written.
+    /// Where Git doesn't answer, or its exclude file can't be read, the
+    /// checkout stays as it is and the user's own files are written. The
+    /// store isn't locked while Git is asked.
     #[test]
-    fn the_store_is_not_locked_while_git_is_asked() {
-        let (host, [one, _]) = synced();
+    fn a_checkout_that_cannot_be_read_stays_as_it_is() {
+        let (host, [one, two]) = synced();
+        let paths = host.sources().paths.cred.clone();
+        let store = open(&paths);
+        for name in ["app", "global"] {
+            store.mark_memory_deleted(&format!("mem_{name}")).unwrap();
+        }
+        let home = host.dir.path().join("home");
+        let stays = |root: &Path, report: &[ReportLine], why: &str| {
+            let failed = unwritten(report).unwrap();
+            assert!(failed.contains(why), "{failed}");
+            assert_eq!(in_files(root).0, ["app", "web"]);
+            assert_eq!(in_files(&home).0, ["own"]);
+        };
+        let exclude = two.join(".git/info/exclude");
+        std::fs::remove_file(&exclude).unwrap();
+        std::fs::create_dir(&exclude).unwrap();
+        let report = apply_all(&store, &host.at(&two).ctx).unwrap();
+        stays(&two, &report, "exclude can't be read");
+
         let ctx = host.at(&one).ctx;
-        put(&open(&host.sources().paths.cred), &Scope::Global, "later");
+        std::fs::remove_file(home.join(".claude/CLAUDE.md")).unwrap();
         // Git waits for the other end of a pipe its configuration names.
         let pipe = one.join(".git/pipe");
         let path = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
         // SAFETY: a valid path; the mode is this test's own.
         assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
         std::fs::write(one.join(".git/config"), "[include]\n\tpath = pipe\n").unwrap();
-        let store = open(&host.sources().paths.cred);
-        let sync = std::thread::spawn(move || apply_all(&store, &ctx));
-        let store = open(&host.sources().paths.cred);
+        let sync = std::thread::spawn(move || apply_all(&store, &ctx).unwrap());
+        let store = open(&paths);
         store.test_conn().busy_timeout(Default::default()).unwrap();
-        let mut asked = 0;
-        while !sync.is_finished() {
+        for _ in 0..50 {
             store.in_transaction(|| Ok(())).unwrap();
-            asked += 1;
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        assert!(asked > 10, "Git was asked for a while: {asked}");
-        let why = sync.join().unwrap().unwrap_err().to_string();
-        assert_eq!(why, format!("Git doesn't answer in {}", one.display()));
-        let home = std::fs::read_to_string(host.dir.path().join("home/.claude/CLAUDE.md")).unwrap();
-        assert!(!home.contains("a fact of later"));
+        assert!(!sync.is_finished(), "Git is still asked");
+        stays(&one, &sync.join().unwrap(), "Git doesn't answer in ");
+        assert!(home.join(".claude/CLAUDE.md").exists());
         assert!(detect_repo(&one).is_err());
     }
 

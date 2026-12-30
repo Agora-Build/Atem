@@ -502,19 +502,24 @@ credential named in memory is always fetched when it is used, never copied.
 - **Never write into a file tracked by git.** A repo's `CLAUDE.md` and
   `AGENTS.md` are often committed, and this repo commits `CLAUDE.md`. Atem
   skips tracked paths with a warning. Passing `--allow-tracked` overrides this.
-- **Nor into one a commit would take in.** Atem begins a block only in a file
-  it creates or in one Git ignores, and keeps it up to date there. Any other
-  untracked file, as one an agent just wrote for the team, gets none, and the
-  next write takes out a block that is in one.
-- Before atem creates a file or directory in a repo, it adds the path to
-  `.git/info/exclude`. That is a local-only ignore; atem never edits a
-  committed `.gitignore`.
-- **While this host hasn't read the repos of one of its groups**
-  ([groups.md](groups.md)), nothing says whether that group's facts and skills
-  belong in a checkout: its files stay as they are. Only what this host may
-  not hold any more is taken out all the same.
+- **Never through a symbolic link.** A file or skill directory that is a link,
+  or is in a linked folder of the checkout, is left alone: nothing is written
+  there and nothing taken out. Where `.claude/skills` is a link to
+  `.agents/skills`, the skills are written to the real one, and both agents
+  read them there.
+- **Git has the last word on every other place.** Atem first adds the paths
+  that are its own to `.git/info/exclude`: a file with nothing in it but the
+  block, and a skill's directory unless the user made it. That is a local-only
+  ignore. Atem only adds lines there, and never edits a committed `.gitignore`.
+  Then it asks Git whether each file it has or would have there is ignored. If
+  not (the repo has a rule like `!.claude/skills/**`, or the file has a team's
+  text in it), nothing is written there, and what Atem had written is taken
+  out. A directory the user made or edited stays.
 - Atem asks Git before it locks the store, and gives each question 10 seconds.
-  Where Git doesn't answer, nothing is written.
+  A checkout where Git doesn't answer, or whose exclude file can't be read or
+  written, stays as it is; the user's own files are written all the same.
+- **A group whose repos this host hasn't read yet** ([groups.md](groups.md))
+  applies in a checkout that has something of it already, and in no other.
 - **Worktrees:** a new worktree doesn't contain these local files until an
   agent starts or a sync runs in it (see "When a sync runs").
 
@@ -675,8 +680,10 @@ change can then go out twice, with the same id or version, which counts once
 **An agent starts with what its host holds.** Its worker writes the agents'
 files for its folder from the local store just before it starts it. That uses
 no network, holds the start up for 5 seconds at most, and never stops it: a
-failure is a line in the worker's log. On a host that isn't paired and
-verified, or has no store, it writes nothing.
+failure is a line in the worker's log. Where Git didn't tell the launch what
+the folder is, it isn't asked again, and only the user's own files are
+written. On a host that isn't paired and verified, or has no store, it writes
+nothing.
 
 ## Sync algorithm
 
@@ -1017,9 +1024,10 @@ use time with `atem cred run` or `atem cred get`
   memory never pushed, a purge that reaches a second machine, and a purge on
   a locally edited skill that reports instead of deleting.
 - **Adapters:** a temp HOME and a temp git repo. What applies in each scope,
-  the names of skills that share one, tracked-file refusal, no block in a file
-  a commit would take in, `.git/info/exclude` entries, unmanaged-skill clash,
-  drift detection, and no echo to the machine that produced a memory.
+  the names of skills that share one, tracked-file refusal, nothing of
+  Atem's in a commit of everything there (a table of links and ignore rules,
+  with real Git), `.git/info/exclude` entries, unmanaged-skill clash, drift
+  detection, and no echo to the machine that produced a memory.
 - **E2E (headline):** two isolated atem configs, A and B, on one account
   against a relay.
   1. Claude on A saves a `project` memory.

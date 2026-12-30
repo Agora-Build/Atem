@@ -156,11 +156,11 @@ pub struct LocalGroups {
 
 impl LocalGroups {
     /// The id of the group a terminal's launch names by `address` (ASCII
-    /// case ignored), its workspace's repo key read with `repo_key`; or why
-    /// it is refused, with the addresses to choose from.
+    /// case ignored) for a workspace of `repo_key`, if it could be read; or
+    /// why it is refused, with the addresses to choose from.
     pub fn launch(
         &self,
-        repo_key: impl FnOnce() -> Option<String>,
+        repo_key: Option<&str>,
         address: Option<&str>,
     ) -> Result<Option<String>, String> {
         let named = match address {
@@ -173,7 +173,7 @@ impl LocalGroups {
             ),
             None => None,
         };
-        let Some(repo_key) = repo_key() else {
+        let Some(repo_key) = repo_key else {
             return match named {
                 Some(_) => Err("the workspace's repo couldn't be read; try again".into()),
                 None => Ok(None),
@@ -184,7 +184,7 @@ impl LocalGroups {
             repos: &self.repos,
             host_id: &self.host_id,
         };
-        let matches = groups.matching(&repo_key);
+        let matches = groups.matching(repo_key);
         match launch_group(&matches, named.as_deref()) {
             Ok(_) => Ok(named),
             Err(refused) if matches.is_empty() => Err(refused.into()),

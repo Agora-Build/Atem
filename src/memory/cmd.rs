@@ -1180,7 +1180,7 @@ mod tests {
             allow_tracked: false,
             groups: Default::default(),
             applied: vec![dialf(), Scope::Host("nixps-0001".into()), Scope::Global],
-            unread_group: None,
+            unread: Vec::new(),
         };
         (td, ctx)
     }
@@ -1421,7 +1421,7 @@ mod tests {
         let td = tempfile::tempdir().unwrap();
         let ctx = Ctx {
             home: td.path().to_path_buf(), repo: None, labels: Default::default(), atem_id: "m1".into(), allow_tracked: false,
-            groups: Default::default(), applied: vec![Scope::Host("m1".into()), Scope::Global], unread_group: None,
+            groups: Default::default(), applied: vec![Scope::Host("m1".into()), Scope::Global], unread: Vec::new(),
         };
         let l = |target: &str, detail: &str| ReportLine { mark: Mark::Clash, target: target.into(), detail: detail.into() };
         let report = vec![
