@@ -22,6 +22,8 @@ struct Program {
     works: usize,
     /// Up brings something else than what was typed.
     forgets: bool,
+    /// Draws a message in its box before it takes it.
+    shows: bool,
     keys: Vec<&'static [u8]>,
     sent: Vec<String>,
     screen: vt100::Parser,
@@ -42,6 +44,7 @@ impl Program {
             },
             works: usize::MAX,
             forgets: false,
+            shows: false,
             keys: Vec::new(),
             sent: Vec::new(),
             screen: vt100::Parser::new(24, 80, 0),
@@ -143,11 +146,16 @@ fn send(
     let mut now = start;
     let mut aside = Aside::new(7, messages.len(), program.kind, program.look(), None, now);
     let mut drawn: Option<Instant> = None;
+    let mut shown = None;
     let mut going = messages.iter().zip(1..);
     loop {
         // What a key does is on the screen a moment later.
         if drawn.is_some_and(|at| now >= at) {
             drawn = None;
+            if let Some(text) = shown.take() {
+                program.text.clear();
+                program.message(text);
+            }
             aside.on_screen(program.look(), now);
         }
         let held = dialog.is_some_and(|n| program.sent.len() >= n);
@@ -160,8 +168,15 @@ fn send(
                 assert!(aside.takes());
                 aside.writes(seq, now);
                 assert!(!aside.takes(), "one at a time");
-                program.message(text);
                 aside.written(seq, true, now);
+                if program.shows {
+                    program.text = text.to_string();
+                    program.draw();
+                    aside.on_screen(program.look(), now);
+                    shown = Some(text);
+                } else {
+                    program.message(text);
+                }
             }
             Some(Do::Over(draft)) => return (draft, now - start),
             None => {
@@ -198,6 +213,24 @@ fn the_messages_go_alone_and_the_typed_text_is_back() {
                 assert!(took < Duration::from_secs(4), "{case} took {took:?}");
             }
         }
+    }
+}
+
+/// A message with the words of the typed text stands in the box for a moment: it
+/// isn't the typed text.
+#[test]
+fn a_message_with_the_same_words_isnt_the_typed_text() {
+    for (kind, keys) in [
+        (Provider::Claude, &[CTRL_S][..]),
+        // Up brings the message, which has its words.
+        (Provider::Codex, &[CTRL_C, UP]),
+    ] {
+        let mut program = Program::new(kind, "fix it");
+        program.shows = true;
+        assert_eq!(send(&mut program, &["fix it"], None).0, Some(Draft::Back));
+        assert_eq!(program.sent, ["fix it"]);
+        assert_eq!((program.text.as_str(), &program.keys[..]), ("fix it", keys));
+        assert_eq!(program.stash, None);
     }
 }
 

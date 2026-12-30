@@ -310,9 +310,15 @@ impl Aside {
         self.since = now;
     }
 
-    /// The box shows the draft.
+    /// The box shows the draft, and not a message of ours with the same words
+    /// that was just written: Claude Code still holds the draft then, and Codex
+    /// brings it back at a key only.
     fn is_there(&self) -> bool {
         matches!(&self.seen.input, Input::Text(t) if Some(t) == self.draft.as_ref())
+            && match self.program {
+                Provider::Claude => self.seen.stashed != Some(true),
+                Provider::Codex => self.sent == 0 || self.pressed > 0,
+            }
     }
 
     fn set_aside(&mut self, now: Instant) -> Option<Do> {
