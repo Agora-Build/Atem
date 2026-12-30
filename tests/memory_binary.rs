@@ -379,8 +379,8 @@ fn a_host_syncs_by_itself() {
     rig.sandbox.track();
 }
 
-/// A manager writes the agent tools: one rule of its own, `text`, beside the
-/// built-in ones.
+/// A manager writes the agent tools: one rule of its own, `text`, and a
+/// tool whose command no host has, beside the built-in ones.
 fn set_rule(books: &mut Books, text: &str) {
     let rule = ToolsEntry {
         id: "my-rule".into(),
@@ -390,7 +390,8 @@ fn set_rule(books: &mut Books, text: &str) {
         command: None,
         text: Some(text.into()),
     };
-    let tools = AgentTools::new(Vec::new(), vec![rule]).unwrap();
+    let tool = ToolsEntry { id: "my-tool".into(), command: Some("no-such-program-here".into()), ..rule.clone() };
+    let tools = AgentTools::new(vec![tool], vec![rule]).unwrap();
     books.commit(vec![Change::Tools(tools)]);
 }
 
@@ -412,10 +413,18 @@ fn the_agent_tools_come_by_themselves() {
     rig.stop_runtime();
     is_host(&rig.sandbox, HOST);
     rig.start_runtime();
+    let mut router = Router::on(&rig.astation, rig.link);
+    let mut app = Channel::open(&mut router, &rig, MAC);
+    // The app is told which row the host uses, and which commands it hasn't.
+    let mut told = |version: u64| {
+        let cred = app.cred_when(&mut router, |cred| cred.tools.as_ref().is_some_and(|tools| tools.version == version));
+        assert!(cred.tools.unwrap().missing.contains(&"my-tool".into()));
+    };
     let has = |file: &Path, text: &str| std::fs::read_to_string(file).is_ok_and(|all| all.contains(text));
     support::within("the rule", || has(&claude, "\n- One agent merges.\n"));
     support::within("Codex's", || has(&codex, "\n- One agent merges.\n"));
     assert!(has(&codex, "- To save a durable fact") && has(&claude, "- For longer notes"));
+    told(1);
 
     // What an agent reads as it starts.
     let script = rig.sandbox.script("reads", "cp \"$HOME/.claude/CLAUDE.md\" \"$READ.part\"\nmv \"$READ.part\" \"$READ\"\nread -r line");
@@ -430,6 +439,7 @@ fn the_agent_tools_come_by_themselves() {
     set("Two agents merge.");
     let first = read("the first agent's file");
     assert!(first.contains("- Two agents merge.") && !first.contains("One agent"), "{first}");
+    told(2);
     let (listed, _, ok) = rig.sandbox.atem(&["memory", "list"]);
     let (rules, facts) = listed.split_once("\n\n").unwrap();
     assert!(ok && rules.starts_with("Rules from Astation (set there, in Agent Tools):\n- For work that needs a review"), "{listed}");
