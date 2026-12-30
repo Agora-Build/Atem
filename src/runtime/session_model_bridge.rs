@@ -8,7 +8,8 @@ impl HostBridge {
     /// while no turn runs (its chat ready, no prompt out, nothing typed and
     /// unsent at the terminal, no switch's keys still going) and no
     /// approval is open; else refused with nothing written. The worker types `/model <model>` and Enter, and its
-    /// answer completes the receipt (`model_written`).
+    /// answer completes the receipt (`model_written`). `command`: a `/model`
+    /// from the chat asked for it.
     pub(super) fn dispatch_model(
         &mut self,
         request_id: &str,
@@ -16,6 +17,7 @@ impl HostBridge {
         model: &str,
         session: &mut BrokerSession,
         not_after: Option<u64>,
+        command: bool,
     ) -> Option<DispatchReport> {
         let approval_open = !self.host.pending_approvals(sid).is_empty()
             || self.approvals.values().any(|a| a.sid == sid);
@@ -30,10 +32,13 @@ impl HostBridge {
                 detail: detail.into(),
             });
         }
-        match session.switch_model(model, not_after) {
+        match session.switch_model(model, not_after, command.then_some(request_id)) {
             Ok(seq) => {
-                self.pending
-                    .insert((sid.to_string(), seq), Pending::Model(request_id.into()));
+                let detail = command.then_some(DETAIL_SENT_AS_COMMAND);
+                self.pending.insert(
+                    (sid.to_string(), seq),
+                    Pending::Model(request_id.into(), detail),
+                );
                 None
             }
             Err(_) => Some(DispatchReport::FailedNoEffect),
@@ -47,6 +52,7 @@ impl HostBridge {
         &mut self,
         sid: &str,
         request_id: &str,
+        detail: Option<&str>,
         result: WriteOutcome,
         cx: &mut Cx,
     ) {
@@ -64,7 +70,7 @@ impl HostBridge {
             None => {
                 self.sync_model(sid, cx);
                 DispatchReport::Completed {
-                    detail: None,
+                    detail: detail.map(str::to_string),
                     turn_id: None,
                     user_message_id: None,
                 }

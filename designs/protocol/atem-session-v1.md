@@ -440,8 +440,8 @@ Kinds and payloads (v1):
 
 | kind | payload | completes when |
 |---|---|---|
-| `prompt` | `{"text": string, "files"?: [file_id]}` ("Files" below) | the provider confirms the turn ended (chat-v1 `complete`); `detail` is the turn's outcome, `"done"` or `"interrupted"` |
-| `interrupt` | `{}` | the provider reports the turn interrupted, or the turn was already over (`detail`) |
+| `prompt` | `{"text": string, "files"?: [file_id]}` ("Files" below) | the provider confirms the turn ended (chat-v1 `complete`); `detail` is the turn's outcome, `"done"` or `"interrupted"`. A command of the agent's own (`/`): once it was typed ([../agent-chat-api.md](../agent-chat-api.md) §3.7) |
+| `interrupt` | `{}` | the provider reports the turn interrupted, or the turn was already over (`detail`); while a command's menu is open, the menu closed |
 | `stop` | `{}` | the agent process exits |
 | `approval` | `{"approval_id", "decision", "rule_id"?, "message"?}` (§6a) | the agent reports it applied the decision |
 | `approval_rule_revoke` | `{"rule_id"}` (§6a; needs `control`, not the lease) | the runtime dropped the rule |
@@ -1217,8 +1217,9 @@ commit; `SessionHost::submit`):
    - nobody: a **grant** is planned (also with `takeover`: nobody's control
      is taken, so the confirmation isn't needed).
 7. The prompt's static checks: text ≤ 32 768 bytes after trimming, not
-   starting with `/` or `!` (`ChatSession`'s `clean_prompt`), now at
-   admission → `invalid_request`. Dynamic ones (status ready, no unsent
+   starting with `!`, nor for host work with `/` (`ChatSession`'s
+   `clean_prompt`; a device's `/` command: [../agent-chat-api.md](../agent-chat-api.md)
+   §3.7), now at admission → `invalid_request` with the check's text. Dynamic ones (status ready, no unsent
    terminal input, the same generation) stay at dispatch (`rejected` with
    the adapter's text).
 8. `receipt_limit`; the attachment's in-flight bound → `busy`.

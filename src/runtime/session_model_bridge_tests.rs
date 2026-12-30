@@ -614,3 +614,132 @@ async fn a_question_shown_while_ready_holds_every_prompt_and_model_switch() {
     cx.sessions.get_mut(&id).unwrap().held = None;
     stopped(sessions.remove(&id).unwrap()).await;
 }
+
+// ── Commands from the chat (designs/agent-chat-api.md §3.7) ──
+
+/// A prompt of `text`, sent and settled.
+async fn sent(rig: &mut Rig, id: &SessionId, lease: u64, text: &str, cx: &mut Cx<'_>) -> Value {
+    rig.bridge.sync_state(id, cx);
+    let request_id = uuid::Uuid::new_v4().to_string();
+    let binding = rig.binding(id.as_str(), Some(lease));
+    rig.send(
+        json!({"v": 1, "op": "submit", "id": uuid::Uuid::new_v4().to_string(),
+               "binding": binding, "request_id": request_id, "kind": "prompt",
+               "payload": {"text": text}}),
+        cx,
+    );
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let receipt = rig.bridge.host().receipt(&request_id).expect("accepted");
+            if !matches!(
+                receipt.state,
+                ReceiptState::Accepted | ReceiptState::Executing
+            ) {
+                let state = format!("{:?}", receipt.state);
+                return json!({"id": request_id, "state": state, "detail": receipt.detail});
+            }
+            cx.sessions.get_mut(id).unwrap().pump();
+            rig.bridge.worker_reports(cx);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("it settles")
+}
+
+/// The commands in the session's conversation: their text and turn.
+fn commands(session: &BrokerSession) -> Vec<(String, String)> {
+    (session.chat.retained().filter(|m| m.command))
+        .map(|m| match &m.parts[..] {
+            [crate::chat::adapter::Part::Text { markdown, .. }] => {
+                (markdown.clone(), m.turn_id.clone())
+            }
+            other => panic!("{other:?}"),
+        })
+        .collect()
+}
+
+/// Agreed point 7: `/model NAME` is the `model` submission of that name. Its
+/// message comes once the switch was made, here and in the worker (a
+/// restarted broker's); a refused one has none.
+#[tokio::test]
+async fn a_model_command_is_the_switch_and_its_message_follows() {
+    let _profile = crate::test_profile::temp();
+    let dir = short_dir();
+    let dir = dir.path();
+    let model_file = dir.join("model");
+    let session = claude(
+        dir,
+        Some("sonnet"),
+        &["sonnet", "opus"],
+        &[("FAKE_MODEL_FILE", model_file.display().to_string())],
+    )
+    .await;
+    let id = session.id.clone();
+    let mut app = idle_app();
+    let mut rig = Rig::open(dir, &mut app);
+    let mut sessions = BTreeMap::from([(id.clone(), session)]);
+    let mut cx = Cx {
+        client: &app.astation_client,
+        sessions: &mut sessions,
+    };
+    let lease = rig.serve(&id, &mut cx);
+    let refused = sent(&mut rig, &id, lease, "/model haiku", &mut cx).await;
+    assert_eq!(refused["state"], "Rejected", "{refused}");
+    assert_eq!(refused["detail"], session_model::NOT_OFFERED);
+    rig.bridge.prompts.insert("busy".into(), id.to_string());
+    let refused = sent(&mut rig, &id, lease, "/model opus", &mut cx).await;
+    assert_eq!(refused["detail"], session_model::BUSY, "{refused}");
+    rig.bridge.prompts.remove("busy");
+    assert!(!model_file.exists(), "nothing was typed");
+    assert_eq!(commands(&cx.sessions[&id]), []);
+
+    let made = sent(&mut rig, &id, lease, " /model  opus", &mut cx).await;
+    assert_eq!(made["state"], "Completed", "{made}");
+    assert_eq!(made["detail"], "sent as a command");
+    assert_eq!(std::fs::read_to_string(&model_file).unwrap(), "opus\n");
+    assert_eq!(rig.descriptor(id.as_str()).model.as_deref(), Some("opus"));
+    let turn = format!("command-{}", made["id"].as_str().unwrap());
+    let message = [("/model opus".to_string(), turn)];
+    assert_eq!(commands(&cx.sessions[&id]), message);
+    let session = sessions.remove(&id).unwrap();
+    let mut session = adopted(dir, session).await;
+    until(&mut session, "the worker's history", |s| {
+        commands(s) == message
+    })
+    .await;
+    stopped(session).await;
+}
+
+/// A worker of an older build, which can't tell what became of a command,
+/// gets none: it is refused with nothing typed. So is a lone `/`, whose
+/// Enter would take the first command the agent lists.
+#[tokio::test]
+async fn an_older_worker_gets_no_command() {
+    let _profile = crate::test_profile::temp();
+    let dir = short_dir();
+    let dir = dir.path();
+    let mut session = claude(dir, None, &[], &[]).await;
+    assert!(session.commands, "this build's");
+    session.commands = false;
+    let id = session.id.clone();
+    let mut app = idle_app();
+    let mut rig = Rig::open(dir, &mut app);
+    let mut sessions = BTreeMap::from([(id.clone(), session)]);
+    let mut cx = Cx {
+        client: &app.astation_client,
+        sessions: &mut sessions,
+    };
+    let lease = rig.serve(&id, &mut cx);
+    for text in ["/context", "/model opus"] {
+        let refused = sent(&mut rig, &id, lease, text, &mut cx).await;
+        assert_eq!(refused["state"], "Rejected", "{refused}");
+        assert_eq!(refused["detail"], REOPEN_FOR_COMMANDS);
+    }
+    cx.sessions.get_mut(&id).unwrap().commands = true;
+    let refused = sent(&mut rig, &id, lease, " / ", &mut cx).await;
+    assert_eq!(refused["detail"], DETAIL_UNKNOWN_COMMAND, "{refused}");
+    assert!(rig.bridge.pending.is_empty(), "nothing was typed");
+    assert_eq!(commands(&cx.sessions[&id]), []);
+    stopped(sessions.remove(&id).unwrap()).await;
+}

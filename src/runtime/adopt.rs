@@ -257,6 +257,8 @@ pub struct WorkerInfo {
     pub sign_in: bool,
     /// It runs the session's key proxy (the `credentials` launch mode).
     pub credentials: bool,
+    /// It takes commands typed from the chat.
+    pub commands: bool,
 }
 
 /// The broker's connection to one worker. Messages to it go out in the order
@@ -356,22 +358,54 @@ impl WorkerHandle {
             release_approvals,
             force_send: force_send.is_some(),
             request_id: force_send.map(str::to_string),
+            command: false,
         })
     }
 
-    /// A `model` switch to `model` under the same rules → `write_result`.
+    /// The command `text` of the request `request_id`, under the same rule →
+    /// `write_result`, once it is known what became of it.
+    pub fn command_until(
+        &self,
+        seq: u64,
+        text: &str,
+        input_epoch: u64,
+        not_after: Option<u64>,
+        release_approvals: bool,
+        request_id: &str,
+    ) -> Result<()> {
+        self.send(&BrokerMsg::Paste {
+            seq,
+            text: text.into(),
+            input_epoch,
+            not_after,
+            release_approvals,
+            force_send: true,
+            request_id: Some(request_id.to_string()),
+            command: true,
+        })
+    }
+
+    /// Closes the open menu → `write_result`.
+    pub fn close_menu(&self, seq: u64) -> Result<()> {
+        self.send(&BrokerMsg::CloseMenu { seq })
+    }
+
+    /// A `model` switch to `model` under the same rules → `write_result`;
+    /// `command`: the request of a `/model` from the chat.
     pub fn model_until(
         &self,
         seq: u64,
         model: &str,
         input_epoch: u64,
         not_after: Option<u64>,
+        command: Option<&str>,
     ) -> Result<()> {
         self.send(&BrokerMsg::Model {
             seq,
             model: model.into(),
             input_epoch,
             not_after,
+            command: command.map(str::to_string),
         })
     }
 
@@ -574,6 +608,7 @@ impl WorkerHandle {
                 models,
                 sign_in,
                 credentials,
+                commands,
             } => WorkerInfo {
                 session_id,
                 process_gen,
@@ -591,6 +626,7 @@ impl WorkerHandle {
                 models,
                 sign_in,
                 credentials,
+                commands,
             },
             WorkerMsg::Error { text } => bail!("the worker refused: {text}"),
             other => bail!("the worker sent {other:?} before hello"),

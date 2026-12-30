@@ -2517,6 +2517,233 @@ fn a_chat_submit_with_deliver_is_refused() {
     }
 }
 
+// ── Commands of the agent's own (designs/agent-chat-api.md §3.7) ──
+
+/// A prompt submit of `c1` on S1 with `text`, with the lease `epoch` (else
+/// an acquiring Send).
+fn text_submit(rt: &FakeRuntime, epoch: Option<u64>, n: u64, text: &str) -> Value {
+    let mut m = force_send(rt, epoch, n, None);
+    m["data"]["payload"]["text"] = json!(text);
+    m
+}
+
+fn sent_as_a_command() -> DispatchReport {
+    DispatchReport::Completed {
+        detail: Some(DETAIL_SENT_AS_COMMAND.into()),
+        turn_id: None,
+        user_message_id: None,
+    }
+}
+
+/// A command starts at once, beside the executing prompt and before those
+/// queued behind it, whatever `deliver` says; its receipt has a detail and
+/// no `result`.
+#[test]
+fn a_command_starts_beside_the_executing_prompt() {
+    let mut rt = setup();
+    let epoch = hold(&mut rt, "c1", S1);
+    for n in [1, 2] {
+        let m = submit(&rt, "c1", S1, epoch, n, "prompt");
+        rt.send("c1", &m);
+    }
+    for (n, deliver) in [(3, None), (4, Some("force_send"))] {
+        let mut m = text_submit(&rt, Some(epoch), n, "  /context");
+        if let Some(deliver) = deliver {
+            m["data"]["deliver"] = json!(deliver);
+        }
+        rt.send("c1", &m);
+        let state = |rt: &FakeRuntime, n| rt.host.receipt(&rid(n)).unwrap().state;
+        assert_eq!(state(&rt, n), ReceiptState::Executing);
+        rt.dispatch_report(&rid(n), sent_as_a_command());
+        let r = rt.host.receipt(&rid(n)).unwrap();
+        assert_eq!(r.state, ReceiptState::Completed);
+        assert_eq!(r.detail.as_deref(), Some("sent as a command"));
+        assert!(r.result.is_none());
+        assert_eq!(state(&rt, 2), ReceiptState::Accepted);
+    }
+}
+
+/// Agreed point 2: the chat form's `complete` has `outcome: "done"` and no
+/// `turnId`.
+#[test]
+fn a_commands_complete_has_an_outcome_and_no_turn() {
+    let mut rt = setup();
+    let e = hold(&mut rt, "c1", S1);
+    let m = json!({"type": "agentChat", "data": {"v": 1, "op": "submit",
+        "conversationId": "conv-1", "agentId": S1, "generation": P1,
+        "requestId": rid(1), "text": "/context",
+        "binding": binding(&rt, "c1", S1, Some(e))}});
+    rt.send("c1", &m);
+    got(&mut rt, "c1");
+    rt.dispatch_report(&rid(1), sent_as_a_command());
+    let msgs = got(&mut rt, "c1");
+    let complete = msgs.iter().find(|m| m["op"] == "complete");
+    let complete = complete.unwrap_or_else(|| panic!("{msgs:#?}"));
+    assert_eq!(complete["outcome"], "done");
+    assert_eq!(complete["requestId"], json!(rid(1)));
+    assert_eq!(complete.get("turnId"), None);
+}
+
+/// A command is refused where a force send is, and as every prompt is while
+/// a menu is open; nothing is recorded and no lease moves, so the same
+/// request goes in afterwards (agreed point 5).
+#[test]
+fn a_command_is_refused_where_a_force_send_is() {
+    let mut rt = setup();
+    let send = |rt: &mut FakeRuntime| {
+        let m = text_submit(rt, None, 1, "/context");
+        rt.send("c1", &m);
+    };
+    for (force_send, prompt) in [
+        (Some(DETAIL_APPROVAL_WAITING), None),
+        (Some(DETAIL_QUESTION_ON_SCREEN), None),
+        (Some(DETAIL_MENU_OPEN), Some(DETAIL_MENU_OPEN)),
+    ] {
+        rt.host.set_force_send_block(S1, force_send);
+        rt.host.set_prompt_block(S1, prompt);
+        send(&mut rt);
+        let reply = only(&mut rt, "c1");
+        assert_error(&reply, "busy");
+        assert_eq!(reply["detail"], force_send.unwrap());
+        assert!(rt.host.receipt(&rid(1)).is_none());
+        assert_eq!(rt.host.lease_holder(S1), None, "no lease moved");
+    }
+    rt.host.set_force_send_block(S1, None);
+    rt.host.set_prompt_block(S1, None);
+    send(&mut rt);
+    let r = rt.host.receipt(&rid(1)).expect("the same request goes in");
+    assert_eq!(r.state, ReceiptState::Executing);
+}
+
+/// Agreed points 5 and 5b: while a menu is open every prompt and `model`
+/// switch is `busy` with these words, nothing recorded; an `interrupt`, which
+/// closes it, goes in. The menu closed, the same requests go in.
+#[test]
+fn an_open_menu_refuses_every_prompt_and_switch() {
+    let mut rt = setup();
+    let epoch = hold(&mut rt, "c1", S1);
+    rt.host.set_prompt_block(S1, Some(DETAIL_MENU_OPEN));
+    rt.host.set_force_send_block(S1, Some(DETAIL_MENU_OPEN));
+    let sends = [
+        submit(&rt, "c1", S1, epoch, 1, "prompt"),
+        force_send(&rt, Some(epoch), 2, Some("force_send")),
+        text_submit(&rt, Some(epoch), 3, "/context"),
+        submit(&rt, "c1", S1, epoch, 4, "model"),
+    ];
+    let mut n = 0;
+    for m in &sends {
+        n += 1;
+        rt.send("c1", m);
+        let reply = only(&mut rt, "c1");
+        assert_error(&reply, "busy");
+        assert_eq!(
+            reply["detail"],
+            "a menu is open in the agent; close it, then send"
+        );
+        assert!(rt.host.receipt(&rid(n)).is_none(), "{m}");
+    }
+    let m = submit(&rt, "c1", S1, epoch, 9, "interrupt");
+    rt.send("c1", &m);
+    assert!(rt.host.receipt(&rid(9)).is_some());
+    rt.host.set_prompt_block(S1, None);
+    rt.host.set_force_send_block(S1, None);
+    for (n, m) in (1..).zip(&sends) {
+        rt.send("c1", m);
+        assert!(rt.host.receipt(&rid(n)).is_some(), "{m}");
+    }
+}
+
+/// Agreed point 6: by rights, not by name. A service or a browser grant needs
+/// all of `prompt`, `interrupt`, `stop`, `launch` and `approval`; with any of
+/// them missing it is `forbidden`, nothing recorded and no lease moved. A
+/// native device with `control` always may.
+#[test]
+fn only_who_runs_the_session_sends_a_command() {
+    use atem_client::keys::{Alg, PublicKey};
+    use atem_client::principal::{self, Authority, ClientKind, Op, ScopeView};
+    let scoped = |ops: &[Op], browser: bool| Authority {
+        principal: match browser {
+            true => atem_client::channel::Principal::Browser {
+                grant_id: "aaaaaaaa-2222-4222-8222-000000000001".into(),
+                grant_hash: atem_client::Hash32([7; 32]),
+            },
+            false => atem_client::channel::Principal::Service {
+                device_id: "bot".into(),
+            },
+        },
+        client_kind: match browser {
+            true => ClientKind::Browser,
+            false => ClientKind::Service,
+        },
+        key: PublicKey::new(Alg::X25519, &[7; 32]).expect("a key"),
+        permissions: [principal::Permission::Control].into(),
+        scope: Some(ScopeView {
+            ops: ops.iter().copied().collect(),
+            hosts: None,
+            sessions: None,
+            groups: None,
+        }),
+        expires_at: None,
+        issuer: None,
+    };
+    let five = [
+        Op::Prompt,
+        Op::Interrupt,
+        Op::Stop,
+        Op::Launch,
+        Op::Approval,
+    ];
+    let without = |missing: Op| Op::ALL.into_iter().filter(|op| *op != missing).collect();
+    let cases = (five.map(|op| (without(op), false)).into_iter())
+        .chain([(five.to_vec(), true), (Op::ALL.to_vec(), true)]);
+    for ((ops, may), browser) in cases.flat_map(|case| [(case.clone(), false), (case, true)]) {
+        let mut rt = setup();
+        let att = rt.attachment("c1");
+        rt.host.scope_attachment(&att, scoped(&ops, browser));
+        let m = text_submit(&rt, None, 1, "\n /config");
+        rt.send("c1", &m);
+        assert_eq!(rt.host.receipt(&rid(1)).is_some(), may, "{ops:?}");
+        assert_eq!(rt.host.lease_holder(S1).is_some(), may, "{ops:?}");
+        if !may {
+            assert_error(&only(&mut rt, "c1"), "forbidden");
+            // Its prompts go in as before (who may prompt is r9's to say).
+            let m = text_submit(&rt, None, 1, "run the tests");
+            rt.send("c1", &m);
+            assert!(rt.host.receipt(&rid(1)).is_some(), "{ops:?}");
+        }
+    }
+    let mut rt = setup();
+    let m = text_submit(&rt, None, 1, "/config");
+    rt.send("c1", &m);
+    assert!(rt.host.receipt(&rid(1)).is_some(), "a native device");
+    // One that may only look.
+    let mut rt = setup();
+    let mut m = text_submit(&rt, None, 1, "/config");
+    m["data"]["binding"] = binding(&rt, "v", S1, None);
+    rt.send("v", &m);
+    assert_error(&only(&mut rt, "v"), "forbidden");
+}
+
+/// A command takes no files, and shell mode stays refused.
+#[test]
+fn a_command_with_files_and_shell_mode_are_refused() {
+    let mut rt = setup();
+    let mut m = text_submit(&rt, None, 1, "/context");
+    m["data"]["payload"]["files"] = json!([fid(1)]);
+    rt.send("c1", &m);
+    assert_error(&only(&mut rt, "c1"), "invalid_request");
+    let m = text_submit(&rt, None, 1, "!ls");
+    rt.send("c1", &m);
+    let reply = only(&mut rt, "c1");
+    assert_error(&reply, "invalid_request");
+    assert_eq!(
+        reply["detail"],
+        "shell commands (!) are not available from the chat"
+    );
+    assert!(rt.host.receipt(&rid(1)).is_none());
+    assert_eq!(rt.host.lease_holder(S1), None);
+}
+
 // ── A prompt's files (session-v1 §6 "Files") ──
 
 fn fid(n: u64) -> String {

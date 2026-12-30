@@ -177,6 +177,33 @@ fn a_force_send_joins_a_host_work_turn_a_plain_prompt_waits() {
     }
 }
 
+/// A command sent while a task's turn runs is refused as a force send is; and
+/// a task never runs one (designs/agent-chat-api.md §3.7).
+#[test]
+fn a_command_waits_for_no_task_and_no_task_sends_one() {
+    let mut rt = setup();
+    host_work(&mut rt, HW);
+    let mut data = prompt_data(HW, 1);
+    data["payload"]["text"] = json!("/compact");
+    submit_host_work(&mut rt, HW, data, provenance(TASK, SENDER));
+    assert_eq!(
+        error_code(&got(&mut rt, HOST_WORK_PRINCIPAL)),
+        "invalid_request"
+    );
+    assert!(rt.host.receipt(&rid(1)).is_none());
+    submit_host_work(&mut rt, HW, prompt_data(HW, 1), provenance(TASK, SENDER));
+    acquire(&mut rt, "c1", C1, true);
+    got(&mut rt, "c1");
+    let mut data = prompt_data(C1, 2);
+    data["payload"]["text"] = json!("/compact");
+    rt.send("c1", &json!({"type": "session", "data": data}));
+    let refused = got(&mut rt, "c1");
+    assert_eq!(error_code(&refused), "busy");
+    let error = refused.iter().find(|m| m["op"] == "error").unwrap();
+    assert_eq!(error["detail"], DETAIL_TASK_RUNNING);
+    assert!(rt.host.receipt(&rid(2)).is_none());
+}
+
 #[test]
 fn host_work_principal_is_never_fenced_by_a_freeze_or_fault() {
     let mut rt = setup();
