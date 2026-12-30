@@ -13,19 +13,22 @@ use std::sync::{
     Arc, Mutex, PoisonError,
     mpsc::{RecvTimeoutError, Sender, channel},
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const EVERY: Duration = Duration::from_secs(60);
 /// CPU use is the difference of two readings: the second comes early.
 const FIRST: Duration = Duration::from_secs(1);
-/// More memory or disk used shows in red. CPU never does: a build is meant to
-/// use it.
+/// More memory or disk used shows in red; more CPU only once it has lasted
+/// `LONG`, as a build is meant to use it.
 const HIGH: u8 = 90;
+const LONG: Duration = Duration::from_secs(5 * 60);
 
 /// What is used, in percent; `None` for one that isn't known.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Health {
     pub cpu: Option<u8>,
+    /// The CPU has been above `HIGH` for `LONG` without a break.
+    pub cpu_long: bool,
     pub memory: Option<u8>,
     /// Of the disk of the agent's folder.
     pub disk: Option<u8>,
@@ -34,21 +37,22 @@ pub struct Health {
 impl Health {
     /// `C12M43D84`, always nine columns wide.
     pub fn spans(&self) -> [Span<'static>; 3] {
-        let part = |letter: char, percent: Option<u8>, high: u8| {
+        let high = |percent: Option<u8>| percent.is_some_and(|p| p > HIGH);
+        let part = |letter: char, percent: Option<u8>, red: bool| {
             let text = percent.map_or_else(
                 || format!("{letter}--"),
                 |p| format!("{letter}{:02}", p.min(99)),
             );
-            if percent.is_some_and(|p| p > high) {
+            if red {
                 Span::styled(text, Style::default().fg(Color::Red))
             } else {
                 Span::raw(text)
             }
         };
         [
-            part('C', self.cpu, u8::MAX),
-            part('M', self.memory, HIGH),
-            part('D', self.disk, HIGH),
+            part('C', self.cpu, self.cpu_long),
+            part('M', self.memory, high(self.memory)),
+            part('D', self.disk, high(self.disk)),
         ]
     }
 }
@@ -71,11 +75,17 @@ impl Watch {
             .name("health".into())
             .spawn(move || {
                 let mut before = None;
+                let mut read = Instant::now();
+                let mut busy_since = None;
                 let mut wait = FIRST;
                 loop {
                     let ticks = machine::cpu_ticks();
+                    let cpu = before.zip(ticks).and_then(|(b, now)| cpu_used(b, now));
+                    let last = std::mem::replace(&mut read, Instant::now());
+                    busy_since = still_busy(busy_since, cpu, last);
                     let health = Health {
-                        cpu: before.zip(ticks).and_then(|(b, now)| cpu_used(b, now)),
+                        cpu,
+                        cpu_long: busy_since.is_some_and(|since| read - since >= LONG),
                         memory: machine::memory_used(),
                         disk: disk_used(&folder),
                     };
@@ -115,6 +125,12 @@ fn cpu_used(before: Ticks, now: Ticks) -> Option<u8> {
         now.busy.saturating_sub(before.busy),
         now.total.saturating_sub(before.total),
     )
+}
+
+/// Since when the CPU has been above `HIGH` without a break: `cpu` is its use
+/// since the `last` reading.
+fn still_busy(since: Option<Instant>, cpu: Option<u8>, last: Instant) -> Option<Instant> {
+    cpu.filter(|cpu| *cpu > HIGH).map(|_| since.unwrap_or(last))
 }
 
 /// `df`'s number on Linux: the blocks kept for root count neither as used nor
@@ -243,6 +259,7 @@ mod tests {
     fn health(cpu: u8, memory: u8, disk: u8) -> Health {
         Health {
             cpu: Some(cpu),
+            cpu_long: false,
             memory: Some(memory),
             disk: Some(disk),
         }
@@ -261,6 +278,35 @@ mod tests {
         assert_eq!(reds(health(5, 91, 91)), ["M91", "D91"]);
         assert_eq!(reds(health(100, 100, 0)), ["M99"]);
         assert!(reds(Health::default()).is_empty());
+    }
+
+    #[test]
+    fn the_cpu_turns_red_once_it_has_been_busy_for_long() {
+        let start = Instant::now();
+        let at = |minutes: u64| start + Duration::from_secs(60 * minutes);
+        // Each reading is of the minute before it.
+        let red = |readings: &[Option<u8>]| {
+            let mut since = None;
+            let mut red = Vec::new();
+            for (minute, cpu) in (1..).zip(readings) {
+                since = still_busy(since, *cpu, at(minute - 1));
+                red.push(since.is_some_and(|since| at(minute) - since >= LONG));
+            }
+            red
+        };
+        let busy = Some(91);
+        let (no, yes) = (false, true);
+        assert_eq!(red(&[busy; 6]), [no, no, no, no, yes, yes]);
+        // 90 isn't above 90; a break, or an unknown number, starts it over.
+        for quiet in [Some(90), None] {
+            let readings = [busy, busy, busy, busy, quiet, busy, busy, busy, busy, busy];
+            assert_eq!(red(&readings), [no, no, no, no, no, no, no, no, no, yes]);
+        }
+        let long = Health {
+            cpu_long: true,
+            ..health(100, 5, 5)
+        };
+        assert_eq!(reds(long), ["C99"]);
     }
 
     #[test]
@@ -293,9 +339,11 @@ mod tests {
     #[test]
     fn this_machine_answers_every_number() {
         let watch = Watch::start(std::env::temp_dir().join("atem-no-such-folder"));
-        let end = std::time::Instant::now() + Duration::from_secs(20);
+        let end = Instant::now() + Duration::from_secs(20);
         loop {
-            let Health { cpu, memory, disk } = watch.now();
+            let Health {
+                cpu, memory, disk, ..
+            } = watch.now();
             if cpu.is_some() {
                 assert!(memory.is_some_and(|m| m > 0), "{memory:?}");
                 assert!(
@@ -304,7 +352,7 @@ mod tests {
                 );
                 return;
             }
-            assert!(std::time::Instant::now() < end, "no CPU figure");
+            assert!(Instant::now() < end, "no CPU figure");
             std::thread::sleep(Duration::from_millis(50));
         }
     }

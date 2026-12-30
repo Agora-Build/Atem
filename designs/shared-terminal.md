@@ -39,8 +39,9 @@ stream, or additional network listener.
 - The status row shows what is used of the machine as `C12M43D84`: CPU, memory
   (without the file cache) and the disk of the agent's folder, in percent. The
   frontend reads them itself every minute; the runtime and Astation have no
-  part in it. More than 90% of the memory or the disk is red. `--` is a number
-  it can't read.
+  part in it. More than 90% of the memory or the disk is red, and more than
+  90% of the CPU once it has lasted five minutes without a break. `--` is a
+  number it can't read.
 - Reverse-video highlights preserve both explicit and terminal-default colors.
   Codex's own startup animation and status spinner remain visible while active;
   the renderer removes cells when the CLI clears them.

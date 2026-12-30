@@ -136,7 +136,8 @@ The bottom line reads, for example,
   `Integration`, `Browser`, or `Task` while the agent works on a task or a
   message it was sent.
 - `C12M43D84`: 12% of the CPU, 43% of the memory and 84% of the disk used, read
-  once a minute. Memory or disk over 90% turns red.
+  once a minute. Memory or disk over 90% turns red, and so does the CPU after
+  five minutes over 90%.
 - `Station ✓`: this machine is connected to the relay.
 
 On a paired host, your Astation devices see the same sessions. They can start
