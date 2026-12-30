@@ -4359,9 +4359,10 @@ Android):** a floor per host and a release log ("Unlock custody (#234)").
   read-modify-write of it holds an `flock` on `cred/state.lock`, so the cred
   agent and other atem commands never drop each other's changes, and a
   rewrite keeps every top-level field it doesn't know.
-- `cred/cred_names.json`, `cred/cred_defaults.json`: the list of names as
-  last read and the defaults set on this host, in the clear, for the paired
-  account ("The host's read path"); no value, gone with the
+- `cred/cred_names.json`, `cred/cred_defaults.json`, `cred/cred_tools.json`: the
+  list of names as last read, the defaults set on this host, and the agent
+  tools as last read (credentials.md "Agent tools"), in the clear, for the
+  paired account ("The host's read path"); no value, gone with the
   pairing.
 - `cred/cred_floors.json`: the credentials floor per account (`(counter, hash
   or none)`: "Floors"), beside `state.json` and under its lock, written

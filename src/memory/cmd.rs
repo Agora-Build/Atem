@@ -4,12 +4,13 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use crate::auth::PairingProblem;
 use crate::cli::{MemoryCommands, ScopeArgs, SkillCommands};
-use crate::memory::adapters::{skill_targets, valid_skill_name, Agent, Ctx, ReportLine};
+use atem_client::credentials::tools::EntryKind;
+use crate::memory::adapters::{skill_targets, tool_lines, valid_skill_name, Agent, Ctx, ReportLine};
 use crate::memory::api::KnowledgeClient;
 use crate::memory::block::{contains_reserved, one_line};
 use crate::memory::harvest::claude_memory_dir;
 use crate::memory::model::{ago, content_hash, display_id, format_date, format_datetime, new_memory_id, now_secs, parse_confidence, parse_date, skill_hash, HeldSkill, Memory, Scope, Skill};
-use crate::memory::place::Here;
+use crate::memory::place::{agent_tools, Here};
 use crate::memory::repo::detect_repo;
 use crate::memory::secrets::{find_secrets, SecretFinding};
 use crate::memory::skills_fs::{self, DirState};
@@ -301,6 +302,17 @@ fn full_record(m: &Memory, ctx: &Ctx) -> Vec<String> {
     out.push(format!("  content:      {}", lines.next().unwrap_or("")));
     out.extend(lines.map(|l| format!("                {}", l)));
     out
+}
+
+/// What `memory list` shows first: the rules agents on this host read, which
+/// the owner sets in Astation.
+fn rule_lines(ctx: &Ctx) -> Result<Vec<String>> {
+    let rules = tool_lines(&agent_tools(ctx)?, EntryKind::Rule, "");
+    if rules.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rules = rules.into_iter().map(|rule| format!("- {rule}"));
+    Ok(["Rules from Astation (set there, in Agent Tools):".into()].into_iter().chain(rules).chain([String::new()]).collect())
 }
 
 fn print_memories(ms: &[Memory], ctx: &Ctx, full: bool) {
@@ -611,6 +623,9 @@ pub async fn handle_memory(command: MemoryCommands) -> Result<()> {
             let store = Store::open(&store_path())?;
             match history {
                 None => {
+                    for line in rule_lines(ctx)? {
+                        println!("{line}");
+                    }
                     let shown: Vec<Memory> = store.live_memories()?.into_iter().filter(&in_view).collect();
                     print_memories(&shown, ctx, full);
                 }
@@ -1173,6 +1188,7 @@ mod tests {
         let root = base.join("repo");
         std::fs::create_dir_all(&root).unwrap();
         let ctx = Ctx {
+            profile: base.join("profile"),
             home,
             repo: Some(crate::memory::repo::RepoInfo { root, key: "github.com/acme/dialf".into(), label: "github.com/acme/dialf".into() }),
             labels: Default::default(),
@@ -1420,7 +1436,7 @@ mod tests {
         use crate::memory::adapters::{Mark, ReportLine};
         let td = tempfile::tempdir().unwrap();
         let ctx = Ctx {
-            home: td.path().to_path_buf(), repo: None, labels: Default::default(), atem_id: "m1".into(), allow_tracked: false,
+            profile: td.path().join("profile"), home: td.path().to_path_buf(), repo: None, labels: Default::default(), atem_id: "m1".into(), allow_tracked: false,
             groups: Default::default(), applied: vec![Scope::Host("m1".into()), Scope::Global], unread: Vec::new(),
         };
         let l = |target: &str, detail: &str| ReportLine { mark: Mark::Clash, target: target.into(), detail: detail.into() };

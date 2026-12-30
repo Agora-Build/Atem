@@ -159,8 +159,8 @@ pub enum OpenedContent {
     Value(Zeroizing<String>),
     /// A connection's public fields, by name.
     Connection(BTreeMap<String, String>),
-    /// The list of names, as its sealed JSON.
-    Names(String),
+    /// The list of names or the agent tools, as its sealed JSON.
+    Listed(String),
     /// A token an Agora connection signed, and its App ID (`cred_token`).
     Token { token: String, app_id: String },
     /// An MCP server, whole (`cred_server`).
@@ -235,7 +235,7 @@ impl std::fmt::Debug for Opened {
         let kind = match &self.content {
             OpenedContent::Value(_) => "value",
             OpenedContent::Connection(_) => "connection",
-            OpenedContent::Names(_) => "names",
+            OpenedContent::Listed(_) => "listed",
             OpenedContent::Token { .. } => "token",
             OpenedContent::Server(_) => "server",
         };
@@ -472,7 +472,7 @@ impl CredKeyring {
 
     /// `cred_open`: what the row gives its reader ([`Opened`]).
     pub(crate) fn open(&mut self, holder: &Holder, asked: &CredRow) -> Result<Opened> {
-        let (reference, content) = self.content(holder, asked)?;
+        let (_, content) = self.content(holder, asked)?;
         let sessions = content.sessions().to_vec();
         let content = match &content {
             Content::Value(named) => {
@@ -482,10 +482,9 @@ impl CredKeyring {
             Content::Connection(connection) => {
                 OpenedContent::Connection(connection.public().iter().cloned().collect())
             }
-            Content::Names(_) => {
-                OpenedContent::Names(content.to_json().map_err(Coded::refusal)?.to_string())
+            Content::Names(_) | Content::Tools(_) => {
+                OpenedContent::Listed(content.to_json().map_err(Coded::refusal)?.to_string())
             }
-            Content::Tools(_) => return Err(no_secret(&reference, "value")),
         };
         Ok(Opened { content, sessions })
     }

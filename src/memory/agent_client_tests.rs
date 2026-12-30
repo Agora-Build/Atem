@@ -291,6 +291,7 @@ async fn a_whole_sync_uses_one_agent_connection() {
     std::fs::create_dir_all(home.join(".claude")).unwrap();
     std::fs::create_dir_all(home.join(".codex")).unwrap();
     let ctx = Ctx {
+        profile: home.join("profile"),
         home,
         repo: None,
         labels: Default::default(),

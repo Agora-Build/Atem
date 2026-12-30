@@ -789,8 +789,8 @@ fn workspace_dir_unchanged(spec: &WorkerSpec) -> Result<()> {
     Ok(())
 }
 
-/// How long an agent's start waits for [`write_memory`], well within the
-/// broker's wait for the worker's `hello`.
+/// How long an agent's start waits for [`write_memory`], the read of the
+/// agent tools in it, well within the broker's wait for the worker's `hello`.
 const MEMORY_WAIT: Duration = Duration::from_secs(5);
 
 /// The agents' files for the agent about to start in `cwd`, written from what
@@ -808,6 +808,7 @@ async fn write_memory(state: &Path, cwd: &Path, told: bool) {
         let _ = tx.send(crate::memory::sync::apply_for_start(
             &profile,
             folder.as_deref(),
+            crate::creds::cmd::read_tools_for_start,
         ));
     });
     let failed = match tokio::time::timeout(MEMORY_WAIT, written).await {

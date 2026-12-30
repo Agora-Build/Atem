@@ -65,9 +65,9 @@
 //!
 //! Everything else, the upstream's own errors included, passes through as
 //! sent, but for an MCP server's redirect: where it points can hold the
-//! query, so the agent isn't told. An MCP server's requests and streams have
-//! no time limit (`idle_timeout`). Nothing here logs; keys and the token
-//! appear in no `Debug` output.
+//! query, so the agent is told the rest of it only. An MCP server's requests
+//! and streams have no time limit (`idle_timeout`). Nothing here logs; keys
+//! and the token appear in no `Debug` output.
 //!
 //! The upstream client is rebuilt whenever the source hands out a different
 //! key or refuses one, so no pooled connection outlives the key it carried
@@ -719,12 +719,15 @@ async fn serve(shared: &Shared, req: Request<Body>) -> Response<Body> {
         shared.src.invalidate(&key);
     }
     if api == Api::Mcp && resp.status().is_redirection() {
+        let to = redirect_of(&resp).map_or("another address".into(), |to| to.to_string());
         return error(
             api,
             StatusCode::BAD_GATEWAY,
             "api_error",
             "redirected",
-            "Atem key proxy: the MCP server's address points to another one, which Atem doesn't follow; correct the address in Astation",
+            &format!(
+                "Atem key proxy: the MCP server sends calls on to {to}, which Atem doesn't follow; correct the address in Astation"
+            ),
         );
     }
     let mut out = Response::new(Body::empty());
@@ -732,6 +735,18 @@ async fn serve(shared: &Shared, req: Request<Body>) -> Response<Body> {
     *out.headers_mut() = forwardable(resp.headers());
     *out.body_mut() = Body::wrap_stream(streamed(resp, limits.idle_timeout));
     out
+}
+
+/// Where `resp` redirects to: scheme, host, port and path. The rest can hold
+/// what is secret.
+fn redirect_of(resp: &reqwest::Response) -> Option<reqwest::Url> {
+    let to = resp.headers().get(header::LOCATION)?.to_str().ok()?;
+    let mut to = resp.url().join(to).ok()?;
+    to.set_query(None);
+    to.set_fragment(None);
+    to.set_password(None).ok()?;
+    to.set_username("").ok()?;
+    Some(to)
 }
 
 /// The agent's path and query as they go after the key's base URL: whole

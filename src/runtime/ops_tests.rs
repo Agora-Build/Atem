@@ -3090,6 +3090,7 @@ fn a_plain_row_is_never_sealed_or_applied() {
             assert!(pulled.is_empty(), "{case}: {pulled:?}");
             let store = Store::open_in_memory().unwrap();
             let ctx = crate::memory::adapters::Ctx {
+                profile: dir.path().join("profile"),
                 home: dir.path().join("home"),
                 repo: None,
                 labels: Default::default(),

@@ -1,6 +1,7 @@
 //! What this host keeps of credentials' names, in the clear, each one file
 //! under `cred/`, written atomically under `state.lock` and removed by
-//! `atem unpair` (designs/credentials.md "What is stored", "Lookup"):
+//! `atem unpair`, as the agent tools it keeps (`tools`) are
+//! (designs/credentials.md "What is stored", "Lookup"):
 //!
 //! - the last list of names it read and verified (`cred_names.json`), with
 //!   the directory counter it was read at, so an older read never replaces
@@ -48,9 +49,9 @@ pub fn list_of(json: &str) -> CredResult<NamesList> {
     }
 }
 
-/// `atem unpair`: both files go.
+/// `atem unpair`: both files go, and the agent tools'.
 pub fn forget(paths: &CredPaths) -> Result<()> {
-    for path in [&paths.cred_names, &paths.cred_defaults] {
+    for path in [&paths.cred_names, &paths.cred_defaults, &paths.cred_tools] {
         match std::fs::remove_file(path) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
                 return Err(error).with_context(|| format!("{} can't be removed", path.display()));
@@ -62,7 +63,7 @@ pub fn forget(paths: &CredPaths) -> Result<()> {
 }
 
 /// `path` as JSON: none when there is no such file.
-fn read<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+pub(super) fn read<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     match std::fs::read(path) {
         Ok(raw) => serde_json::from_slice(&raw)
             .map(Some)

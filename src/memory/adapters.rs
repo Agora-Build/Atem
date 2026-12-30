@@ -4,8 +4,9 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use anyhow::Result;
+use atem_client::credentials::tools::EntryKind;
 use atem_client::rows::scope::RowScope;
-use crate::memory::block::{self, CODEX_CAPTURE_INSTRUCTION, CODEX_REPLACE_INSTRUCTION, CRED_REQUEST_INSTRUCTION, CRED_RUN_INSTRUCTION, CREDENTIAL_INSTRUCTION};
+use crate::memory::block::{self, CODEX_CAPTURE_INSTRUCTION, CODEX_REPLACE_INSTRUCTION, INSTRUCTIONS, VAULT_INSTRUCTION};
 use crate::memory::gitguard::{At, Checkout, Place, COMMITTED};
 use crate::memory::model::{Memory, Scope, Skill};
 use crate::memory::repo::{display_name, RepoInfo};
@@ -62,6 +63,27 @@ pub struct Ctx {
     /// The groups that may apply there too, by id: which repos they hold
     /// isn't read on this host yet.
     pub unread: Vec<String>,
+    /// Its profile. The agent tools are read there as they are written
+    /// (`place::agent_tools`), and never kept here.
+    pub profile: PathBuf,
+}
+
+/// An entry of the agent tools as this host shows it (credentials.md "Agent
+/// tools", "On the host").
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolEntry {
+    pub kind: EntryKind,
+    /// What it begins with when it isn't for the whole host: `Only in group
+    /// portal: `.
+    pub place: String,
+    /// None for `memory`, which each agent has its own text for.
+    pub text: Option<String>,
+}
+
+/// The entries of `kind`, a line each; `memory`: the text of that one.
+pub fn tool_lines(tools: &[ToolEntry], kind: EntryKind, memory: &str) -> Vec<String> {
+    let line = |entry: &ToolEntry| format!("{}{}", entry.place, entry.text.as_deref().unwrap_or(memory));
+    tools.iter().filter(|entry| entry.kind == kind).map(line).collect()
 }
 
 impl Ctx {
@@ -179,16 +201,11 @@ impl Agent {
         Some(at.join(dot).join("skills"))
     }
 
-    pub fn instructions(&self) -> Vec<&'static str> {
+    /// The text of the agent tool `memory`.
+    fn memory_text(&self) -> String {
         match self {
-            Agent::Claude => vec![CREDENTIAL_INSTRUCTION, CRED_RUN_INSTRUCTION, CRED_REQUEST_INSTRUCTION],
-            Agent::Codex => vec![
-                CODEX_CAPTURE_INSTRUCTION,
-                CODEX_REPLACE_INSTRUCTION,
-                CREDENTIAL_INSTRUCTION,
-                CRED_RUN_INSTRUCTION,
-                CRED_REQUEST_INSTRUCTION,
-            ],
+            Agent::Claude => VAULT_INSTRUCTION.into(),
+            Agent::Codex => [CODEX_CAPTURE_INSTRUCTION, CODEX_REPLACE_INSTRUCTION, VAULT_INSTRUCTION].join(" "),
         }
     }
 
@@ -384,17 +401,17 @@ fn closed(at: Option<At>, ctx: &Ctx) -> Option<&'static str> {
     }
 }
 
-/// Writes the facts `agent` gets ([`facts`]). With no `checkout`, the user's
-/// own file alone.
-pub fn apply_memory(agent: Agent, ctx: &Ctx, checkout: Option<&Checkout>, mems: &[Memory]) -> Vec<ReportLine> {
+/// Writes the facts `agent` gets ([`facts`]), and the agent tools into the
+/// user's own file. With no `checkout`, that file alone.
+pub fn apply_memory(agent: Agent, ctx: &Ctx, checkout: Option<&Checkout>, mems: &[Memory], tools: &[ToolEntry]) -> Vec<ReportLine> {
     let user = facts(agent, ctx, mems, Level::User);
-    let mut report = vec![write_block(&agent.global_memory_file(ctx), None, &user, agent, ctx)];
+    let mut report = vec![write_block(&agent.global_memory_file(ctx), None, &user, tools, agent, ctx)];
     if let Some(checkout) = checkout {
         let (file, mems) = (agent.checkout_memory_file(&checkout.root), facts(agent, ctx, mems, Level::Checkout));
         // With no fact here the block would only repeat the standing
         // instructions of the user's own file: none is begun for that.
         if !mems.is_empty() || block::may_be_in(&file) {
-            report.push(write_block(&file, Some(checkout), &mems, agent, ctx));
+            report.push(write_block(&file, Some(checkout), &mems, &[], agent, ctx));
         }
     }
     report
@@ -447,7 +464,7 @@ fn write_atomic(path: &Path, text: &str, aside: Option<&Path>) -> std::io::Resul
 /// Writes `agent`'s block into the file at `path`. In a `checkout`, it is
 /// taken out of one that a commit would take in, or would but for the line
 /// Atem added, when a team wrote in it: Claude's file is a person's own.
-fn write_block(path: &Path, checkout: Option<&Checkout>, mems: &[Memory], agent: Agent, ctx: &Ctx) -> ReportLine {
+fn write_block(path: &Path, checkout: Option<&Checkout>, mems: &[Memory], tools: &[ToolEntry], agent: Agent, ctx: &Ctx) -> ReportLine {
     let target = display_path(path, ctx);
     let (at, aside) = (checkout.map(|checkout| checkout.at(path)), checkout.and_then(|checkout| checkout.aside.as_deref()));
     if let Some(why) = closed(at, ctx) {
@@ -475,8 +492,10 @@ fn write_block(path: &Path, checkout: Option<&Checkout>, mems: &[Memory], agent:
         let Some(rest) = rest else { return line(Mark::Skipped, target, format!("skipped: {why}")) };
         (rest, format!("taken out: {why}"))
     } else {
-        let sel = block::select_entries(mems, |scope| ctx.label(scope), agent.shows_ids());
-        match block::splice(&current, &block::render_block(&sel, &agent.instructions())) {
+        let mut sel = block::select_entries(mems, |scope| ctx.label(scope), agent.shows_ids());
+        sel.rules = tool_lines(tools, EntryKind::Rule, "");
+        sel.tools = tool_lines(tools, EntryKind::Tool, &agent.memory_text());
+        match block::splice(&current, &block::render_block(&sel, &INSTRUCTIONS)) {
             Ok(next) => (next, format!("{} memories", sel.entries.len())),
             Err(e) => return line(Mark::Failed, target, format!("skipped: {}", e)),
         }
@@ -623,11 +642,16 @@ fn apply_one_skill(dir: &Path, checkout: Option<&Checkout>, s: &Skill, ctx: &Ctx
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::memory::block::CREDENTIAL_INSTRUCTION;
     use crate::memory::model::{content_hash, skill_hash};
     use std::process::Command;
 
     fn apply_memory(agent: Agent, ctx: &Ctx, mems: &[Memory]) -> Vec<ReportLine> {
-        super::apply_memory(agent, ctx, checkout(ctx, mems, &[]).unwrap().as_ref(), mems)
+        apply_tools(agent, ctx, mems, &[])
+    }
+
+    fn apply_tools(agent: Agent, ctx: &Ctx, mems: &[Memory], tools: &[ToolEntry]) -> Vec<ReportLine> {
+        super::apply_memory(agent, ctx, checkout(ctx, mems, &[]).unwrap().as_ref(), mems, tools)
     }
 
     fn apply_skills(agent: Agent, ctx: &Ctx, skills: &[Skill], due: bool) -> Vec<ReportLine> {
@@ -659,6 +683,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         run_git(&root, &["init", "-q"]);
         let ctx = Ctx {
+            profile: base.join("profile"),
             home,
             repo: Some(RepoInfo { root, key: "github.com/acme/dialf".into(), label: "github.com/acme/dialf".into() }),
             labels: Default::default(),
@@ -783,21 +808,66 @@ mod tests {
         assert!(kept(RowScope::read("repo", "", "", &hash)));
     }
 
+    fn entry(kind: EntryKind, place: &str, text: Option<&str>) -> ToolEntry {
+        ToolEntry { kind, place: place.into(), text: text.map(str::to_string) }
+    }
+
+    /// The rules, the tools, the facts, then what every block says: the first
+    /// two only in the user's own files, whole, and in no way the facts'
+    /// limits count them. The same again writes nothing.
     #[test]
-    fn instructions_per_agent() {
+    fn the_agent_tools_stand_before_the_facts_in_the_users_own_files() {
+        use std::os::unix::fs::MetadataExt;
         let (_td, ctx) = setup();
-        apply_memory(Agent::Claude, &ctx, &[]);
-        apply_memory(Agent::Codex, &ctx, &[]);
-        let claude = read(ctx.home.join(".claude/CLAUDE.md"));
-        let codex = read(ctx.home.join(".codex/AGENTS.md"));
-        assert!(claude.contains(CREDENTIAL_INSTRUCTION) && !claude.contains(CODEX_CAPTURE_INSTRUCTION));
-        assert!(codex.contains(CREDENTIAL_INSTRUCTION) && codex.contains(CODEX_CAPTURE_INSTRUCTION));
-        assert!(claude.contains(CRED_RUN_INSTRUCTION) && codex.contains(CRED_RUN_INSTRUCTION));
-        assert!(claude.contains(CRED_REQUEST_INSTRUCTION) && codex.contains(CRED_REQUEST_INSTRUCTION));
+        let long = "a rule ".repeat(140);
+        let tools = [
+            entry(EntryKind::Rule, "", Some(&long)),
+            entry(EntryKind::Rule, "Only in group ops: ", Some("One agent merges.")),
+            entry(EntryKind::Tool, "", Some("To show a file, use atem serv files.")),
+            entry(EntryKind::Tool, "Only in acme/DialF: ", None),
+        ];
+        let mut facts: Vec<Memory> = (0..60).map(|n| m(Scope::Global, &format!("fact {n}"), "cli", "x")).collect();
+        facts.push(m(dialf(), "DialF uses TCP 8765", "cli", "x"));
+        let write = |tools: &[ToolEntry]| Agent::all().map(|agent| {
+            let files = [agent.global_memory_file(&ctx), agent.checkout_memory_file(&ctx.repo.as_ref().unwrap().root)];
+            apply_tools(agent, &ctx, &facts, tools);
+            let made = files.clone().map(|file| std::fs::metadata(file).unwrap().ino());
+            (files.map(read), made)
+        });
+        let written = write(&tools);
+        let codex = [CODEX_CAPTURE_INSTRUCTION, CODEX_REPLACE_INSTRUCTION, VAULT_INSTRUCTION].join(" ");
+        for (([user, checkout], _), memory) in written.iter().zip([VAULT_INSTRUCTION, &codex]) {
+            let tools = format!(
+                "{}\n- {long}\n- Only in group ops: One agent merges.\n\n- To show a file, use atem serv files.\n- Only in acme/DialF: {memory}\n\n- ",
+                block::BEGIN
+            );
+            assert!(user.starts_with(&tools), "{user}");
+            let end = format!("\n\n{}\n\n10 more facts are not shown here.", INSTRUCTIONS.join("\n"));
+            assert!(user.contains(&end), "{user}");
+            assert_eq!(user.matches("(global) fact ").count(), 50);
+            // None of it in the checkout's.
+            let (fact, rest) = checkout.split_once("(repo dialf) DialF uses TCP 8765\n\n").unwrap();
+            assert!(fact.starts_with(&format!("{}\n- ", block::BEGIN)) && fact.lines().count() == 2, "{fact}");
+            assert_eq!(rest, format!("{}\n{}\n", INSTRUCTIONS.join("\n"), block::END));
+        }
+        assert_eq!(write(&tools), written, "no file is written again");
+
+        // Without them, the facts and what every block says stay.
+        for ([user, _], _) in write(&[]) {
+            assert!(user.starts_with(&format!("{}\n- ", block::BEGIN)) && user.contains(&INSTRUCTIONS.join("\n")), "{user}");
+            assert!(!user.contains("a rule") && !user.contains("atem vault") && !user.contains("--agent codex"), "{user}");
+        }
     }
 
     #[test]
-    fn codex_block_shows_short_ids_and_replace_line() {
+    fn the_text_on_memory_and_vaults_is_within_what_the_apps_count_for_it() {
+        for agent in Agent::all() {
+            assert!(agent.memory_text().len() <= atem_client::credentials::tools::MEMORY_BYTES);
+        }
+    }
+
+    #[test]
+    fn codex_block_shows_short_ids() {
         let (_td, ctx) = setup();
         let mut f = m(Scope::Global, "Prefers ripgrep", "cli", "x");
         f.id = "mem_1a2b3c4d5e6f".into();
@@ -805,14 +875,8 @@ mod tests {
         apply_memory(Agent::Claude, &ctx, &[f]);
         let codex = read(ctx.home.join(".codex/AGENTS.md"));
         assert!(codex.contains("- [1a2b3c4d] (global) Prefers ripgrep"), "{codex}");
-        let (cap, rep, cred) = (
-            codex.find(CODEX_CAPTURE_INSTRUCTION).unwrap(),
-            codex.find(CODEX_REPLACE_INSTRUCTION).unwrap(),
-            codex.find(CREDENTIAL_INSTRUCTION).unwrap(),
-        );
-        assert!(cap < rep && rep < cred);
         let claude = read(ctx.home.join(".claude/CLAUDE.md"));
-        assert!(claude.contains("- (global) Prefers ripgrep") && !claude.contains("[1a2b3c4d]") && !claude.contains(CODEX_REPLACE_INSTRUCTION));
+        assert!(claude.contains("- (global) Prefers ripgrep") && !claude.contains("[1a2b3c4d]"));
     }
 
     #[test]
@@ -961,7 +1025,7 @@ mod tests {
                 let apply = || {
                     let checkout = checkout(&ctx, &mems, &skills).unwrap();
                     for agent in Agent::all() {
-                        super::apply_memory(agent, &ctx, checkout.as_ref(), &mems);
+                        super::apply_memory(agent, &ctx, checkout.as_ref(), &mems, &[]);
                         super::apply_skills(agent, &ctx, checkout.as_ref(), &skills, false);
                     }
                 };

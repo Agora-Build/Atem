@@ -15,12 +15,14 @@ use super::Sandbox;
 use super::astation::{
     ASTATION, AuthReply, Ceremony, Event, FakeAstation, RelayEvent, Reply, write_verified_pairing,
 };
+use super::cred_station::scenario::{Account, Books};
 use super::delegated::{WAIT, hosting_toml, private, replace};
 use super::host_clock::HostClock;
 use super::r9::write_pin;
-use super::r9log::{TestLog, secret};
+use super::r9log::{MAC, TestLog, secret};
 use super::station::FakeStation;
 use atem_client::account_key::SignedStatement;
+use atem_client::credentials::verify::Device;
 use atem_client::custody::CustodyObject;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -357,6 +359,21 @@ impl Rig {
     /// Waits for the runtime's new link.
     pub fn until_linked(&mut self) {
         self.link = self.next_link(self.link);
+    }
+
+    /// The books the Mac writes this account's credentials in, for this host.
+    pub fn books(&self) -> Books {
+        let trust = super::profile::CredPaths::in_dir(&self.sandbox.config()).trust;
+        let trust: Value = serde_json::from_slice(&std::fs::read(trust).unwrap()).unwrap();
+        let pinned = &trust["astations"][ASTATION]["device_pub"];
+        let device_pub = STANDARD.decode(pinned.as_str().unwrap()).unwrap();
+        let device = Device {
+            device_id: HOST.into(),
+            device_pub: device_pub.try_into().unwrap(),
+        };
+        let mac = secret("custody astation");
+        let list = self.log.log.clone();
+        Books::new(Account::for_list(list, ACCOUNT, MAC, &mac, device))
     }
 
     /// What the Station answers this host of itself from now on: no

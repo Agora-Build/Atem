@@ -19,6 +19,7 @@ use super::scenario::{
 };
 use super::station::FileStation;
 use super::tests::{Host, private, value};
+use super::tools;
 use crate::memory::cred_keys::OpenedContent;
 use crate::runtime::session_group::{Caller, Place};
 use crate::session_protocol::membership::r9log::{TestLog, group_id, secret};
@@ -597,6 +598,85 @@ fn the_list_of_names_and_the_copy_kept() {
     ] {
         assert_eq!(names::list_of(json).unwrap_err().exit(), 6, "{json}");
     }
+}
+
+/// The agent tools are read as any row is, and this host keeps the last copy
+/// it verified: an older one never replaces it, nor does a row that is
+/// refused. No row holds as much as an empty one, at version 0.
+#[test]
+fn the_agent_tools_and_the_copy_kept() {
+    let mut rig = Rig::new();
+    let at = Place::default();
+    let cred = rig.local.cred.clone();
+    let kept = || {
+        let kept = tools::kept(&cred, "acct-1");
+        let shown = kept.shown().into_iter();
+        (
+            kept.version,
+            shown.map(|entry| entry.id).collect::<Vec<_>>(),
+        )
+    };
+    let row = |id: &str| {
+        let json = r#"{"v":1,"kind":"tools","tools":[{"id":"ID","name":"n","command":"sh","on":true,"scopes":[{"scope":"global"}],"text":"x"}],"rules":[]}"#;
+        tools::row_of(&json.replace("ID", id)).unwrap()
+    };
+    let read = |rig: &Rig| rig.reader(&rig.station(), &at).tools();
+    let built_in = ["review", "files", "memory"];
+    read(&rig).unwrap();
+    assert!(!cred.cred_tools.exists(), "no directory, nothing to keep");
+    assert_eq!(kept(), (0, built_in.map(String::from).to_vec()));
+
+    rig.books
+        .commit(vec![put_value(&Scope::Global, "KEY", "sk-1")]);
+    read(&rig).unwrap();
+    assert!(cred.cred_tools.exists(), "no row is kept too");
+    assert_eq!(kept(), (0, built_in.map(String::from).to_vec()));
+
+    rig.books.commit(vec![Change::Tools(row("my-one"))]);
+    read(&rig).unwrap();
+    let one = [&built_in[..], &["my-one"]].concat();
+    let one: Vec<String> = one.into_iter().map(String::from).collect();
+    assert_eq!(kept(), (1, one.clone()));
+    assert_eq!(tools::kept(&cred, "acct-2").version, 0);
+    use std::os::unix::fs::MetadataExt;
+    let file = || {
+        let file = std::fs::metadata(&cred.cred_tools).unwrap();
+        (file.ino(), file.mode() & 0o777)
+    };
+    let before = file();
+    assert_eq!(before.1, 0o600);
+    read(&rig).unwrap();
+    assert_eq!(file(), before, "the same isn't written again");
+
+    // An older read.
+    tools::keep(&cred, "acct-1", 1, Some((9, row("my-old")))).unwrap();
+    assert_eq!(kept(), (1, one));
+    // Its text is read by nobody as a value.
+    assert_eq!(rig.get(&at, "atem.tools").unwrap_err().0, 2);
+
+    // A copy that was edited is replaced, whatever it says of its age; so is
+    // one that doesn't read.
+    let edited = std::fs::read(&cred.cred_tools).unwrap();
+    let mut edited: serde_json::Value = serde_json::from_slice(&edited).unwrap();
+    (edited["counter"], edited["version"]) = ((1u64 << 60).into(), 99.into());
+    private(&cred.cred_tools, &edited.to_string());
+    assert_eq!(kept().0, 99);
+    read(&rig).unwrap();
+    assert_eq!(kept().0, 1);
+    private(&cred.cred_tools, "{}");
+    assert_eq!(kept().0, 0);
+    rig.books.commit(vec![Change::Tools(row("my-two"))]);
+    read(&rig).unwrap();
+    let two = kept();
+    assert_eq!((two.0, two.1.last().unwrap().as_str()), (2, "my-two"));
+
+    // A row under its name that isn't one, of a newer directory.
+    let refused = scenario::global_doc(&Account::new(), &[("atem.tools", "no tools")]);
+    let failure = (rig.reader(&FileStation::new(refused), &at).tools()).unwrap_err();
+    assert_eq!((failure.exit, failure.scope), (6, Some(Scope::Global)));
+    assert_eq!(kept(), two);
+    names::forget(&cred).unwrap();
+    assert!(!cred.cred_tools.exists());
 }
 
 /// A service alone means its default, the closest one: the session's, the

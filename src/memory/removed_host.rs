@@ -9,7 +9,7 @@ use crate::memory::verification::wipe_file;
 use crate::paths::CredPaths;
 
 /// Deletes this host's device keys, those of earlier pairings too
-/// (`<name>.retired-<stamp>`), its list of repo names, its defaults, its channel key, and what it
+/// (`<name>.retired-<stamp>`), its list of repo names, its defaults, its agent tools, its channel key, and what it
 /// stores of the account's memory and skills, from the agents' files too.
 /// Nothing left to delete is no error: it runs once more each time the
 /// runtime starts.
@@ -51,6 +51,7 @@ mod tests {
             "unlock_auth_key.retired-1700000000",
             "cred_names.json",
             "cred_defaults.json",
+            "cred_tools.json",
             "repo_names.json",
             "repo_names.json.corrupt-1700000000",
             "../pairing/host_channel_key",

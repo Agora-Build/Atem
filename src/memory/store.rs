@@ -290,20 +290,20 @@ impl Store {
     /// Deletes all it holds, cursors and unsent changes included, for this
     /// host's own `remove_host` at `removal` in `account`'s list; nothing
     /// when that was done. `checkouts` says where some of it still is, and
-    /// stays. Returns whether a row went. In the caller's transaction
-    /// (`may_hold::compare`).
+    /// stays. Returns whether this did it, also when it held no row: the
+    /// agents' files have the agent tools all the same. In the caller's
+    /// transaction (`may_hold::compare`).
     pub fn empty_for(&self, account: &str, removal: u64) -> Result<bool> {
         let (key, removal) = (emptied_for_key(account), i64::try_from(removal)?);
         if self.get_state(&key)? == removal {
             return Ok(false);
         }
-        let mut deleted = 0;
         for table in ["pending_ops", "memories", "skills", "held_skills", "replacements", "harvest_map"] {
-            deleted += self.conn.execute(&format!("DELETE FROM {table}"), [])?;
+            self.conn.execute(&format!("DELETE FROM {table}"), [])?;
         }
         self.conn.execute("DELETE FROM sync_state WHERE key NOT LIKE 'emptied_for:%'", [])?;
         self.set_state(&key, removal)?;
-        Ok(deleted > 0)
+        Ok(true)
     }
 
     /// Deletes every row of a group outside `stay`, with its unsent

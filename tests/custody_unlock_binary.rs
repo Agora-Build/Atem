@@ -28,7 +28,6 @@
 mod support;
 
 use atem_client::credentials::Scope;
-use atem_client::credentials::verify::Device;
 use atem_client::custody::unlock::{Ask, AskedBy};
 use atem_client::membership::{Action, Machine};
 use atem_client::push::{CredRequestHintState, CredRequestReason, UnlockReason};
@@ -42,11 +41,11 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::time::Duration;
 use support::astation::Ceremony;
-use support::cred_station::scenario::{Account, Books, for_sessions, put_connection, put_value};
+use support::cred_station::scenario::{Books, for_sessions, put_connection, put_value};
 use support::custodian::{Channel, Cli, Custodian, Link, host_that_asks, locked_host, wall_ms};
 use support::custody::{ACCOUNT, HOST, OLD_KID, Rig, Setup, pair};
 use support::r9::{Router, client_ms};
-use support::r9log::{MAC, enc, secret};
+use support::r9log::{MAC, enc};
 
 const KEEPER: &str = "dev-keeper";
 const PHONE: &str = "dev-phone";
@@ -954,20 +953,7 @@ done"
 
 /// `API_KEY` for every host, as the Station answers this one.
 fn write_credentials(rig: &Rig) -> Books {
-    let trust = support::profile::CredPaths::in_dir(&rig.sandbox.config()).trust;
-    let trust: serde_json::Value = serde_json::from_slice(&std::fs::read(trust).unwrap()).unwrap();
-    let pinned = &trust["astations"][support::astation::ASTATION]["device_pub"];
-    let device = Device {
-        device_id: HOST.into(),
-        device_pub: STANDARD
-            .decode(pinned.as_str().unwrap())
-            .unwrap()
-            .try_into()
-            .unwrap(),
-    };
-    let manager = secret("custody astation");
-    let account = Account::for_list(rig.log.log.clone(), ACCOUNT, MAC, &manager, device);
-    let mut books = Books::new(account);
+    let mut books = rig.books();
     books.commit(vec![put_value(&Scope::Global, "API_KEY", "sk-1")]);
     publish(rig, &books);
     books

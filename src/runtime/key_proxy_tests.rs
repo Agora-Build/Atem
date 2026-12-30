@@ -1897,12 +1897,13 @@ async fn an_mcp_servers_requests_go_with_its_headers_and_query() {
 
 /// An MCP server's secret goes to its address alone: another path, a query
 /// of the agent's, another host, another method or a wrong token gets
-/// nothing from it, and a redirect, which can name the query, is neither
-/// followed nor told. Once the proxy has gone, so has the token.
+/// nothing from it, and a redirect isn't followed, and told without its query.
+/// Once the proxy has gone, so has the token.
 #[tokio::test]
 async fn an_mcp_servers_secret_goes_nowhere_else() {
     let elsewhere = Upstream::ok().await;
-    let to = format!("{}/v2?{MCP_QUERY}", elsewhere.base());
+    let to = format!("{}/v2?{MCP_QUERY}#dummy", elsewhere.base());
+    let to = to.replace("//", "//dummy:dummy@");
     let up = Upstream::start(move |_| {
         let answer = Response::builder().status(307).header("location", &to);
         let answer = answer.body(Body::from(to.clone())).unwrap();
@@ -1946,6 +1947,8 @@ async fn an_mcp_servers_secret_goes_nowhere_else() {
         told.contains("redirected") && !told.contains("dummy"),
         "{told}"
     );
+    let on = format!(" sends calls on to {}/v2, ", elsewhere.base());
+    assert!(told.contains(&on), "{told}");
     assert_eq!((up.seen().len(), elsewhere.seen().len()), (1, 0));
 
     let shown = format!(

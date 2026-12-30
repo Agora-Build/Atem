@@ -5437,7 +5437,7 @@ struct CredRig {
 impl CredRig {
     /// What the Station was asked of credentials, but for the runtime's own
     /// look at this host's lock when its link came up (`GET device`), the
-    /// first.
+    /// first. It looks for the agent tools by itself too, and finds no row.
     fn asked(&self) -> Vec<support::cred_station::fake_http::Asked> {
         cred_asked(&self.station).split_off(1)
     }
@@ -5784,8 +5784,6 @@ fn a_credentials_launch_runs_through_its_key_proxy() {
         assert_eq!(owner(record["agent_pid"].as_u64().unwrap()), me);
     }
     let fetched = support::cred_station::lines(&cred.asked());
-    assert_eq!(fetched[0], "device", "{fetched:?}");
-    assert!(fetched[1].starts_with("manifests "), "{fetched:?}");
     assert_eq!(
         fetched.iter().filter(|f| f.starts_with("row ")).count(),
         1,
@@ -6035,11 +6033,12 @@ fn a_codex_credentials_launch_runs_through_its_key_proxy() {
         json!({"request_id":rid,"auth":{"mode":"credentials","check":"key"}}),
     );
     let fetched = support::cred_station::lines(&cred.asked());
-    assert_eq!(fetched[0], "device", "{fetched:?}");
-    // Up to the next read, which is of the session's MCP servers.
-    let key = fetched[1..].iter().take_while(|f| *f != "device");
+    // From the first row up to the next read, which is of the session's MCP
+    // servers.
+    let is_row = |f: &&String| f.starts_with("row ");
+    let key = fetched.iter().skip_while(|f| !is_row(f));
     assert_eq!(
-        key.filter(|f| f.starts_with("row ")).count(),
+        key.take_while(|f| *f != "device").filter(is_row).count(),
         1,
         "the key's row only: {fetched:?}"
     );

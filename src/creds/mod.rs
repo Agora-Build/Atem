@@ -11,6 +11,8 @@
 //!   launch mode;
 //! - [`names`]: the copy of the list of names and the defaults this host
 //!   keeps;
+//! - [`tools`]: the copy of the agent tools this host keeps, and which of
+//!   them its agents read;
 //! - [`lock`]: this host's newest lock statement, given to the runtime;
 //! - [`station`]: what the read asks of the Station (`GET device`, `POST
 //!   read`) in the agreed wire, over HTTP on the selected Station
@@ -35,6 +37,7 @@ pub mod place;
 pub mod read;
 pub mod run;
 pub mod station;
+pub mod tools;
 
 #[cfg(test)]
 pub(crate) mod fake_http;

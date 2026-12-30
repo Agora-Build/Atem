@@ -152,7 +152,7 @@ with, and approved by, your Astation.
 | Source | Mechanism |
 |---|---|
 | **Claude** | **Harvest.** Claude Code already saves facts on its own. A sync reads them into the store |
-| **Codex** | **Instruction.** The managed block in Codex's `AGENTS.md` includes one line: *"To save a durable fact for future sessions, run `atem memory add --agent codex "<fact>"`."* A second line tells Codex to run `atem memory replace <id> "<new fact>"` when a saved fact is outdated; the block shows each fact's short id (see "Fact validity"). |
+| **Codex** | **Instruction.** The agent tool `memory` in Codex's block (see "Memory targets") says: *"To save a durable fact for future sessions, run `atem memory add --agent codex "<fact>"`."* Then it tells Codex to run `atem memory replace <id> "<new fact>"` when a saved fact is outdated; the block shows each fact's short id (see "Fact validity"). |
 | **Any user** | `atem memory add`, `atem skill add` |
 
 Claude does the learning and Atem moves it around. No LLM is involved in the
@@ -406,8 +406,8 @@ Rules:
 
 There's no per-agent trait object. `enum Agent { Claude, Codex }` carries
 everything that differs between agents as data — `global_memory_file`,
-`checkout_memory_file`, `skills_root` (per scope), and `instructions` (the
-credential line for both, plus the Codex capture line for Codex) — and one
+`checkout_memory_file`, `skills_root` (per scope), and `memory_text` (what the
+agent tool `memory` says to each) — and one
 shared `apply_memory`/`apply_skills` code path does the discovery, writing,
 and safety checks for every agent.
 
@@ -425,8 +425,13 @@ applies"). `global` and `host` facts go to the user's own files, and `repo` and
 
 ```markdown
 <!-- atem:memory:begin (managed by atem — edits here are overwritten) -->
-- (repo DialF) DialF advertises _dialfd._tcp and listens on TCP 8765.
-- (group voice) The OpenAI key is the credential `OPENAI_API_KEY`.
+- Only in group voice: Only the agent on Truck merges pull requests.
+
+- To show the user a file, page or picture, serve only the folder it needs with
+  atem serv files, and give every address it prints.
+
+- (global) Run the tests before a commit.
+- (host) The OpenAI key is the credential `OPENAI_API_KEY`.
 
 Credentials are never stored in memory. Save a credential's name, never its
 value, and never paste a credential value into memory, skills, or instruction
@@ -434,11 +439,20 @@ files.
 <!-- atem:memory:end -->
 ```
 
-Each fact begins with its scope: `global`, `host`, `group <address>` or
-`repo <name>`.
+A block has these parts, in this order, with a blank line between two. One that
+holds nothing is left out:
 
-Every block ends with this standing instruction for Claude and Codex, so a
-credential named in memory is always fetched when it is used, never copied.
+1. **The rules, then the tools** of the account's agent tools, one line each, in
+   the user's own files only ([credentials.md](credentials.md), "Agent tools").
+   The tool `memory` has a text of its own for each agent: for Codex how it saves
+   and replaces a fact, for both how to use a vault. While `memory` is off,
+   that line goes and the facts stay.
+2. **The facts.** Each begins with its scope: `global`, `host`,
+   `group <address>` or `repo <name>`.
+3. **The standing instructions**, the same for Claude and Codex and always
+   there: the one above, so a credential named in memory is always fetched when
+   it is used and never copied, and how to use `atem cred`.
+4. How many facts were left out, if any.
 
 - Nothing outside the markers is ever changed. If the markers are missing,
   the block is appended. If the file doesn't exist, it's created. In a
@@ -450,15 +464,13 @@ credential named in memory is always fetched when it is used, never copied.
   appears in memory content, the content is rejected.
 - Applying the same set twice produces identical output, and the file isn't
   rewritten when nothing changed.
-- **Size cap:** at most 50 entries and 4 KB of entries per block (the
-  markers, instruction lines and the "N more facts" line are not counted).
+- **Size cap:** at most 50 facts and 4 KB of facts per block. Nothing else in
+  it counts, and the rules and tools are never cut.
   Sort by confidence, then newest first. Only valid facts are written. When
   facts are left out, the block's last line says how many and points the
   agent to `atem memory search "<query>"` (see "Search").
-- For Codex, each entry starts with the fact's short id (the first 8
-  characters after `mem_`, e.g. `- [1a2b3c4d] (host) DialF uses TCP 8765`), and
-  the block also includes the capture and replace instruction lines
-  described earlier, placed just before the credential instruction.
+- For Codex, each fact starts with its short id (the first 8 characters after
+  `mem_`, e.g. `- [1a2b3c4d] (host) DialF uses TCP 8765`).
 
 ### Skill targets
 
@@ -642,6 +654,7 @@ atem memory add "<content>" [<scope>] [--confidence high|medium|low] [--valid-at
 atem memory replace <id> "<new>" [--valid-at <date>]   # add new, invalidate old
 atem memory invalidate <id> [--at <date>]
 atem memory list   [<scope> | --all] [--history [<id>]] [--full]
+                                    # the rules from Astation first, not with --history
 atem memory search "<query>" [<scope>] [--history] [--limit <n>] [--full]
                                     # FTS5 + BM25, trigram (works for CJK)
 atem memory rm <id>
@@ -687,10 +700,11 @@ atem status                         # its Memory: lines: pending ops, last sync,
 
 - **By itself**, in the runtime of a paired and verified host whose keys are
   unlocked (`src/runtime/memory_pass.rs`): when its link to the Station comes
-  up, when an agent's session begins or ends, and 5 minutes after the last such
-  pass began. A pass does what `atem sync` does, in each different checkout the
-  open sessions run in, and those that ended since the last pass began ran in,
-  or once outside any. One runs at a time, and what asks for one meanwhile
+  up, every 5 minutes, and when an agent's session begins or ends. Unless only a
+  session asked for it, a pass reads the agent tools first
+  ([credentials.md](credentials.md), "Agent tools"). It does what `atem sync`
+  does, in each different checkout the open sessions run in, and those that ended
+  since the last pass began ran in, or once outside any. One runs at a time, and what asks for one meanwhile
   starts the next when it ends. A folder where Git doesn't answer is left out,
   and the others are synced. `runtime.log` says why a pass didn't sync
   everything, once per reason, and when one does again, never a fact's text.
@@ -699,15 +713,16 @@ atem status                         # its Memory: lines: pending ops, last sync,
 
 A pass and a command may sync at the same time, as two commands may. A queued
 change can then go out twice, with the same id or version, which counts once
-(see "Relay API"), and every file is written whole.
+(see "Relay API"), and every file is written whole, with the facts and the agent
+tools the host has at that moment.
 
 **An agent starts with what its host holds.** Its worker writes the agents'
-files for its folder from the local store just before it starts it. That uses
-no network, holds the start up for 5 seconds at most, and never stops it: a
-failure is a line in the worker's log. Where Git didn't tell the launch what
-the folder is, it isn't asked again, and only the user's own files are
-written. On a host that isn't paired and verified, or has no store, it writes
-nothing.
+files for its folder from the local store just before it starts it. Only the
+agent tools are read from the Station first, for 2 seconds at most. All of it
+holds the start up for 5 seconds at most, and never stops it: a failure is a
+line in the worker's log. Where Git didn't tell the launch what the folder is, it
+isn't asked again, and only the user's own files are written. On a host that
+isn't paired and verified it writes nothing.
 
 ## Sync algorithm
 
@@ -985,10 +1000,13 @@ use time with `atem cred run` or `atem cred get`
 ## Testing
 
 - **Syncing by itself:** what makes a pass due, one at a time, a cause during
-  a pass, and what the log says (`memory_pass.rs`); with the real runtime and
+  a pass, which passes read the agent tools, and what the log says
+  (`memory_pass.rs`); with the real runtime and
   a fake Station (`tests/memory_binary.rs`), another host's fact and a note of
   Claude's move with no command, an agent starts with its block, and an
-  unpaired host gets no file.
+  unpaired host gets no file. So do the agent tools a manager changes, and a
+  Station that doesn't answer holds an agent's start up for a short time only. A
+  pass under way during `atem unpair` brings none of them back.
 - **Pure units:** repo-key normalization, scope defaults and refusals, content
   normalization and hashing, frontmatter parsing, type-to-scope mapping,
   managed-block splice (idempotent, never changes text outside the markers,
@@ -1172,7 +1190,7 @@ LLM.
   - An edited memory file → `replace` (it used to be delete plus add).
   - A deleted memory file → `invalidate`. Claude usually deletes a memory
     because it's outdated, and keeping the history is the safe default.
-- **Codex:** the capture line in `AGENTS.md` gains: *"If a saved fact is
+- **Codex:** what its block says of saving a fact goes on: *"If a saved fact is
   outdated, run `atem memory replace <id> "<new fact>"`."* The managed block
   shows each fact's short id so Codex can do this.
 - **You:** `replace` and `invalidate`.

@@ -145,8 +145,35 @@ fn link<'a>(output: &'a str, label: &str) -> &'a str {
         .unwrap_or_else(|| panic!("missing {label}: {output}"))
 }
 
+/// The command for agents, on the line after the link `label`.
+fn for_agents<'a>(output: &'a str, label: &str) -> &'a str {
+    let at = output.find(&format!("  {label}")).unwrap();
+    let next = output[at..].lines().nth(1).unwrap_or_default().trim();
+    let command = next.strip_prefix("For agents:");
+    command
+        .unwrap_or_else(|| panic!("no command: {output}"))
+        .trim()
+}
+
+/// After each link, the command that reads its page.
+fn check_commands(output: &str, target: &str) {
+    for label in ["Local:", "LAN:", "Cloudflared:", "Ngrok:", "Custom:"] {
+        if label == "Custom:" && !output.contains(label) {
+            continue;
+        }
+        let command = for_agents(output, label);
+        assert!(command.starts_with("curl ") && command.contains(target));
+        let link = format!(" '{}&raw=1'", link(output, label));
+        assert!(command.ends_with(&link), "{command}");
+        // A tunnel's certificate is checked as any other.
+        let tunnel = matches!(label, "Cloudflared:" | "Ngrok:");
+        assert_eq!(command.contains("--pinnedpubkey"), !tunnel, "{command}");
+    }
+}
+
 fn check_links(output: &str, target: &str) {
-    let lines: Vec<_> = output.lines().collect();
+    let is_link = |line: &&str| !line.trim_start().starts_with("For agents:");
+    let lines: Vec<_> = output.lines().filter(is_link).collect();
     let first = lines
         .iter()
         .position(|line| line.trim_start().starts_with("Local:"))
@@ -198,6 +225,7 @@ fn foreground_links_preserve_path_and_code_and_ctrl_c_reaps_tunnels() {
     });
     let output = fixture.read("output");
     check_links(&output, "/spec%20with%20spaces.md");
+    check_commands(&output, "/spec%20with%20spaces.md");
     assert!(
         output
             .lines()
@@ -238,6 +266,19 @@ fn background_parent_prints_daemon_links_and_kill_reaps_tunnels() {
     );
     let output = String::from_utf8(output.stdout).unwrap();
     check_links(&output, "/spec%20with%20spaces.md");
+    check_commands(&output, "/spec%20with%20spaces.md");
+    // The pin is that of the key the daemon made.
+    match Command::new("curl").arg("--version").output() {
+        Ok(_) => {
+            let mut sh = Command::new("sh");
+            let command = for_agents(&output, "Local:");
+            let home = fixture.sandbox.dir.path();
+            let read = sh.args(["-c", command]).env("HOME", home).output();
+            let read = read.unwrap();
+            assert_eq!(read.stdout, b"# Tunnel fixture\n");
+        }
+        Err(_) => eprintln!("not checked: no curl here"),
+    }
     let id = link(&output, "ID:");
     let killed = fixture
         .command()
@@ -469,6 +510,9 @@ fn the_command_for_an_agent_reads_a_page_and_the_files_it_links_to() {
         let command = copied(&format!("{origin}{path}"));
         assert_eq!(run(&command), (Some(0), text.into()), "{path}");
     }
+    // The server prints what the page copies.
+    let page = output.replace("/?t=", "/README.md?t=");
+    assert_eq!(copied(link(&page, "Local:")), for_agents(&page, "Local:"));
     let command = copied(&format!("{origin}/README.md"));
     let linked = command.replace("/README.md?", "/more/my%20notes.md?");
     assert_eq!(run(&linked), (Some(0), "# Notes\n".into()));
@@ -580,6 +624,7 @@ fn background_rtc_releases_parent_listener_before_waiting_for_tunnels() {
     );
     let output = String::from_utf8(output.stdout).unwrap();
     check_links(&output, "/");
+    assert!(!output.contains("For agents:"), "{output}");
     assert!(
         fixture
             .command()

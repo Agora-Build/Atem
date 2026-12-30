@@ -40,14 +40,16 @@ use atem_client::credentials::base_url::{
 };
 use atem_client::credentials::list::Entry;
 use atem_client::credentials::mcp;
-use atem_client::credentials::names::NAMES_LIST;
+use atem_client::credentials::names::{NAMES_LIST, TOOLS_LIST};
 use atem_client::credentials::read::{
     ManifestPin, PinnedManifest, ReadGrants, Signed, VerifiedDirectory, check_directory,
     check_manifest, check_row,
 };
 use atem_client::credentials::statements::Row;
 use atem_client::credentials::verify::{Device, VerifiedGrant, verify_grant};
-use atem_client::credentials::{Floor, NamesList, Reference, Refusal, RefusalClass, Scope};
+use atem_client::credentials::{
+    CredResult, Floor, NamesList, Reference, Refusal, RefusalClass, Scope,
+};
 use atem_client::encoding::Hash32;
 use atem_client::membership::Membership;
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -56,6 +58,7 @@ use zeroize::Zeroizing;
 use super::names::{self, HostDefault};
 use super::place::Words;
 use super::station::{CredStation, RowView, StationError};
+use super::tools;
 use crate::memory::cred_agent::{CredAgentApi, Request};
 use crate::memory::cred_keys::{
     CRED_LOCKED, Coded, CredRow, CredScope, LIST_UNAVAILABLE, MAX_NAMES, NO_SECRET, Opened,
@@ -994,38 +997,65 @@ impl Reader<'_> {
         Ok(Some((checked, content)))
     }
 
-    /// The list of names in `global`, the last of `walk`'s scopes and
-    /// `names[0]` its name's hmac there; empty when there is no such row.
-    /// This host's copy of it is kept (`names::keep`).
-    fn names_list(&self, walk: &mut Walk<'_>) -> Result<NamesList, Stop> {
+    /// The row `name` of `global`, the last of `walk`'s scopes and
+    /// `names[0]` its name's hmac there: its version and what `read` makes of
+    /// its sealed JSON. None when there is no such row.
+    fn listed<T>(
+        &self,
+        walk: &mut Walk<'_>,
+        name: &str,
+        read: impl FnOnce(&str) -> CredResult<T>,
+    ) -> Result<Option<(u64, T)>, Stop> {
         let at = |stop: Stop| stop.at(&Scope::Global, &self.words());
         let Some((scope_hmac, names)) = walk.hmacs.last() else {
-            return Ok(NamesList::empty());
+            return Ok(None);
         };
-        let list = match self.scope_manifest(walk, scope_hmac).map_err(at)? {
+        let (manifest, grant) = match self.scope_manifest(walk, scope_hmac).map_err(at)? {
             Reached::Pinned(manifest, grant) if manifest.entry(&names[0]).is_some() => {
-                let row = self
-                    .row(
-                        &manifest,
-                        &grant,
-                        &names[0],
-                        (&Scope::Global, NAMES_LIST),
-                        &Take::Content,
-                        None,
-                    )
-                    .map_err(at)?;
-                match row {
-                    Some((_, OpenedContent::Names(json))) => names::list_of(&json)
-                        .map_err(|refusal| at(Stop::Fail(Failure::refusal(refusal))))?,
-                    _ => return Err(at(Stop::Fail(another_kind()))),
-                }
+                (manifest, grant)
             }
-            _ => NamesList::empty(),
+            _ => return Ok(None),
         };
+        let row = self
+            .row(
+                &manifest,
+                &grant,
+                &names[0],
+                (&Scope::Global, name),
+                &Take::Content,
+                None,
+            )
+            .map_err(at)?;
+        let Some((row, OpenedContent::Listed(json))) = row else {
+            return Err(at(Stop::Fail(another_kind())));
+        };
+        read(&json)
+            .map(|content| Some((row.version, content)))
+            .map_err(|refusal| at(Stop::Fail(Failure::refusal(refusal))))
+    }
+
+    /// The list of names, [`Reader::listed`]; empty when there is no such
+    /// row. This host's copy of it is kept (`names::keep`).
+    fn names_list(&self, walk: &mut Walk<'_>) -> Result<NamesList, Stop> {
+        let row = self.listed(walk, NAMES_LIST, names::list_of)?;
+        let list = row.map(|(_, list)| list).unwrap_or_default();
         let counter = walk.opened.directory.counter;
         names::keep(self.cred, self.list.account_id(), counter, &list)
             .map_err(|e| Failure::unavailable(format!("the list of names can't be kept: {e:#}")))?;
         Ok(list)
+    }
+
+    /// The agent tools, read as any row is: this host's copy of them is kept
+    /// (`tools::keep`).
+    pub fn tools(&self) -> Result<(), Failure> {
+        self.walk(&[Scope::Global], &[TOOLS_LIST], |reader, mut walk| {
+            let row = reader.listed(&mut walk, TOOLS_LIST, tools::row_of)?;
+            let counter = walk.opened.directory.counter;
+            tools::keep(reader.cred, reader.list.account_id(), counter, row).map_err(|e| {
+                Failure::unavailable(format!("the agent tools can't be kept: {e:#}")).into()
+            })
+        })
+        .map(Option::unwrap_or_default)
     }
 
     /// The commands that show or name credentials: the list of names, read

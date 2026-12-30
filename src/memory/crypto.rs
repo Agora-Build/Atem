@@ -662,6 +662,12 @@ pub fn require_verified(paths: &CredPaths, astation_id: &str) -> Result<String> 
     }
 }
 
+/// Whether the profile at `paths` is paired, and verified with that Astation.
+pub fn is_verified(paths: &crate::paths::ProfilePaths) -> Result<bool> {
+    let paired = crate::records::PairingRecord::load(&paths.pairing)?;
+    Ok(paired.is_some_and(|paired| require_verified(&paths.cred, &paired.astation_id).is_ok()))
+}
+
 /// A protected field already under `kid` (empty, or `<prefix>.<kid>.`):
 /// what the read-back checks (`migration::verify_field`), so a migration
 /// leaves it as it is (re-review 2 of PR B, I-1 (a)). The relay can't forge
