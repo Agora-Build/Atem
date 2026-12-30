@@ -133,7 +133,7 @@ fn the_turn_a_command_starts_has_no_second_message() {
         Some("r1".to_string()),
         true,
     );
-    assert_eq!(users(&s), [one.clone()]);
+    assert_eq!(users(&s), std::slice::from_ref(&one));
     let messages = outs.iter().filter(|o| matches!(o, Out::Message(_))).count();
     assert_eq!(messages, 1, "the answer alone: {outs:?}");
     assert!(outs.contains(&Out::Complete {
