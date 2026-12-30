@@ -3471,6 +3471,59 @@ provider = "claude"
         });
     }
 
+    /// A task's turn refuses force sends for as long as it runs, past the
+    /// day its pause lasts too.
+    #[test]
+    fn a_tasks_turn_refuses_force_sends_past_its_pauses_day() {
+        local_test(async |root| {
+            let mut rig = LocalRig::new(root).await;
+            let sent = rig.task();
+            rig.enqueue(&sent);
+            rig.until(|r| r.work(&sent).state.in_turn()).await;
+            let sid = rig.sid.to_string();
+            for pause in rig.bridge.view_pauses.get_mut(&sid).unwrap() {
+                (pause.until_wall_ms, pause.until_mono_ms) = (0, 0);
+            }
+            rig.until(|r| !r.bridge.view_pauses.contains_key(&sid))
+                .await;
+            for _ in 0..2 {
+                rig.until(|_| true).await;
+                let block = rig.bridge.per[&sid].force_block;
+                assert_eq!(block, Some(DETAIL_TASK_RUNNING));
+            }
+            std::fs::write(rig.fake.join("complete"), "").unwrap();
+            rig.until(|r| r.bridge.per[&sid].force_block.is_none())
+                .await;
+        });
+    }
+
+    /// Host work gives the session back once the agent took a prompt that
+    /// only `delivers` something, whatever an earlier prompt left behind.
+    #[test]
+    fn a_delivery_the_agent_took_holds_no_lease() {
+        local_test(async |root| {
+            let mut rig = LocalRig::new(root).await;
+            let sent = rig.task();
+            rig.enqueue(&sent);
+            rig.until(|r| r.work(&sent).state.in_turn()).await;
+            let sid = rig.sid.to_string();
+            let holder = rig.bridge.host.lease_holder(&sid);
+            assert_eq!(holder, rig.bridge.host_work_attachment());
+            assert!(holder.is_some());
+            let pauses = rig.bridge.view_pauses.get_mut(&sid).unwrap();
+            pauses[0].delivers = true;
+            let left = crate::runtime::prompt_tags::Pause {
+                receipt_id: uuid::Uuid::new_v4().to_string(),
+                tag: "0000-0000-0000".into(),
+                delivers: false,
+                ..pauses[0].clone()
+            };
+            pauses.insert(0, left);
+            rig.until(|r| r.bridge.host.lease_holder(&sid).is_none())
+                .await;
+        });
+    }
+
     /// Counts the rows written to `return_grants`, `results` and `work` from
     /// now on (temporary triggers: inserts, updates, deletes).
     fn count_writes(rig: &LocalRig) {

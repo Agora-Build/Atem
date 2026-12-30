@@ -3080,15 +3080,22 @@ impl HostBridge {
         }
     }
 
-    /// Whether all that host work has under way on `sid` only `delivers`
-    /// something the agent took (its text is written, its turn runs).
+    /// Whether host work's open prompt on `sid` only `delivers` something,
+    /// and the agent took it (its text is written, its turn runs).
     fn delivery_taken(&self, sid: &str, cx: &Cx) -> bool {
         use super::prompt_tags::ChatSigns;
         let session = SessionId::parse(sid).and_then(|id| cx.sessions.get(&id));
+        let open = |p: &&super::prompt_tags::Pause| {
+            (self.host.receipt(&p.receipt_id)).is_some_and(|r| {
+                matches!(r.state, ReceiptState::Accepted | ReceiptState::Executing)
+            })
+        };
         (self.view_pauses.get(sid).zip(session)).is_some_and(|(pauses, s)| {
+            // One at a time: the last one made is the open one.
             pauses
                 .iter()
-                .all(|p| p.delivers && chat_signs(s, &p.tag) == ChatSigns::Running)
+                .rfind(open)
+                .is_some_and(|p| p.delivers && chat_signs(s, &p.tag) == ChatSigns::Running)
         })
     }
 
@@ -4143,7 +4150,11 @@ impl HostBridge {
         // Why a force send is refused now (`busy`): an Enter would answer
         // what the agent shows (an approval waiting, its dialog or a
         // question on the screen).
-        let task = (self.view_pauses.get(sid)).is_some_and(|p| p.iter().any(|p| !p.delivers));
+        let task = match self.view_pauses.get(sid) {
+            Some(pauses) => pauses.iter().any(|p| !p.delivers),
+            // A pause ends after a day at the latest, its turn may not.
+            None => self.host.has_open_request(wire::HOST_WORK_PRINCIPAL, sid),
+        };
         let block = (state == BrokerState::Running)
             .then(|| force_send_block(session, task))
             .flatten();
