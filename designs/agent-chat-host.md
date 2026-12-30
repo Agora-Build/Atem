@@ -264,6 +264,7 @@ them as follows:
 | `UserPromptSubmit`, `PreToolUse` | `working` |
 | `Notification` asking for permission | `waiting` (approve on the card or in the terminal) |
 | `Stop`, or `StopFailure` in its place when an API error ended the turn | `ready` (and `complete`, below), unless read late (below) |
+| transcript: a command's own output (`<local-command-stdout>`: `/model` and others that start no turn, written once their dialog closed) | unchanged; the draft mark is reset, but for text typed since |
 | `SessionStart` `startup`/`clear`, or a different transcript | `ready`; the draft mark is reset, but for text typed and not sent |
 | `SessionStart` `compact`/`resume` on the transcript being read (or any `SessionStart` on it while a turn is in progress) | unchanged: the turn, a prompt waiting for acceptance and the draft mark stay |
 | transcript: assistant entry with `stop_reason: "end_turn"`, or the interrupt marker after Esc | `ready` (and `complete`, outcome `interrupted` for an interrupt), even if `Stop` was missed; not while the next prompt's hook waits for its entry (below) |

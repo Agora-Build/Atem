@@ -1959,6 +1959,12 @@ impl ChatSession {
                 }
                 self.turn_over(now_ms, &mut out);
             }
+            // Only what was typed since may be a draft.
+            LogItem::CommandEnded => {
+                if self.started {
+                    self.input_mark = input_count;
+                }
+            }
             LogItem::Backfill(item) => self.on_backfill(*item),
             // The App handles problems (withdrawing chat when fatal); tool
             // results are the worker's (approvals).
@@ -2515,6 +2521,7 @@ impl ChatSession {
             LogItem::Backfill(item) => self.on_backfill(*item),
             LogItem::TurnStarted { .. }
             | LogItem::TurnEnded { .. }
+            | LogItem::CommandEnded
             | LogItem::Problem { .. }
             | LogItem::ToolResult { .. } => {}
         }
@@ -2652,6 +2659,21 @@ mod tests {
         assert_eq!(s.status().state, State::Ready);
         assert!(s.has_unsent_input(3));
         assert!(s.submit("r", "g1", "remote prompt", 3, false).is_err());
+    }
+
+    /// A command of the agent's own that ended leaves no draft of it, only
+    /// what was typed since.
+    #[test]
+    fn a_command_that_ended_is_no_draft() {
+        let mut s = ready();
+        assert!(s.has_unsent_input(7));
+        s.on_log(LogItem::CommandEnded, 2, 7);
+        assert!(!s.has_unsent_input(7) && s.has_unsent_input(8));
+        assert!(s.submit("r", "g1", "remote prompt", 7, false).is_ok());
+        // One of a log read back says nothing of the input.
+        let mut s = ready();
+        s.on_log(LogItem::Backfill(Box::new(LogItem::CommandEnded)), 2, 7);
+        assert!(s.has_unsent_input(7));
     }
 
     /// Before the session starts, keys that answer a question of the agent's
