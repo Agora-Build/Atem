@@ -79,6 +79,8 @@ Every later message of that conversation has its `sequence` lowered by the numbe
 
 Atem's runner against the real runtime (`tests/runtime_fixtures_binary.rs`) applies both rules (this one and `recover`'s live events before a page); the core runner against the fake runtime meets neither (the fake runtime sends no heartbeat, and its live events come in step order).
 
+**The machine's numbers.** A host sends `load` (session-v1 R9.18) when it read them, about once a minute, and no scenario expects one: a host runner passes over it.
+
 Negative scenarios assert the error and the absence of side effects
 (writes, resizes, stops, dispatch, disclosure, resurrection).
 

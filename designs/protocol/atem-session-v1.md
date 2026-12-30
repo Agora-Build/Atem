@@ -5721,6 +5721,15 @@ status row shows:
   refuses any other `load` as a malformed message, and the channel closes.
 - An app shows memory and a disk above 90 in red, and the CPU while `cpu_long`.
 
+On the host (`src/health.rs`) one thread of the runtime's reads the CPU and the
+memory and asks each session folder's disk, once a minute; the first two
+readings are a second apart, since CPU use is what two readings differ by. Each
+folder is asked once, in a short thread of its own, and a reading takes the
+answers that came within a second. A disk that never answers is left out and
+isn't asked again until its last question has returned, so it holds up neither
+the runtime nor the other numbers. `src/runtime/load_bridge.rs` sends each
+reading.
+
 In the shared core `atem_client::session::load`; a connection hands a `load` up
 as a `session` `Family` event, which the bindings' `load_read` reads
 (atem-client-bindings.md "The machine's numbers").
@@ -5728,4 +5737,6 @@ as a `session` `Family` event, which the bindings' `load_read` reads
 Vectors: `session/load-v1.json`: messages that read, and refused ones with the
 field that breaks its rule. Tests: the core's `tests/session_load.rs` and
 `client_e2e.rs`'s `a_hosts_load_is_handed_up`, the FFI's `tests/load.rs`, the
-Swift, Kotlin and JS conformance suites, and `scripts/check-r9-vectors.py`.
+Swift, Kotlin and JS conformance suites, and `scripts/check-r9-vectors.py`; the
+host's `src/runtime/load_bridge_tests.rs`, `src/health.rs` and
+`tests/r9_services_binary.rs`.

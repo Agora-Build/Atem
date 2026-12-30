@@ -37,6 +37,7 @@ mod status;
 mod version;
 mod chat;
 mod daemon;
+mod health;
 mod runtime;
 mod session_protocol;
 #[cfg(test)]

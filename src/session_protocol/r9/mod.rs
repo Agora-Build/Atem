@@ -99,6 +99,7 @@ use atem_client::principal::{
     Need, Op, Permission, Refusal, RevokedGrants, SessionRef, admission_error,
 };
 use atem_client::push::{KeyPlain, UnlockPlain};
+use atem_client::session::load::Load;
 use atem_client::session::r9::{
     self, Hello, PendingRecovery, R9_FEATURES, REVISION, SessionError, Welcome, code,
 };
@@ -2894,6 +2895,18 @@ impl R9Host {
     /// `attachment`. Nothing when the attachment is gone.
     pub fn creds_reply(&mut self, attachment: &str, bytes: &[u8], now_mono: u64) {
         self.seal_to(attachment, bytes, now_mono);
+    }
+
+    /// Whether `attachment` is a native member's.
+    pub fn is_native(&self, attachment: &str) -> bool {
+        self.authority_of(attachment)
+            .is_some_and(|authority| authority.client_kind == ClientKind::Native)
+    }
+
+    /// The machine's numbers to `attachment` (R9.18). Nothing when it is
+    /// gone.
+    pub fn send_load(&mut self, attachment: &str, load: &Load, now_mono: u64) {
+        self.seal_to(attachment, load.to_json().to_string().as_bytes(), now_mono);
     }
 
     /// `key_get` or `key_put` (K rotation v2, session-v1 R9.16; only with

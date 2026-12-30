@@ -10,8 +10,9 @@
 //! Each test is one focused scenario: approvals reaching a service with
 //! the `approval` op; session and host restrictions; live renewal and
 //! narrowing; a grant's revocation beside a service; a service refused as
-//! the reconciler of a held host; and the current contract that a service
-//! with control may `revoke_grant` a browser companion.
+//! the reconciler of a held host; the current contract that a service
+//! with control may `revoke_grant` a browser companion; and the machine's
+//! numbers (§R9.18), which only a native member gets.
 #![cfg(target_os = "linux")]
 
 mod support;
@@ -68,6 +69,11 @@ impl Rig {
     /// (`approval`) and `svc-view` (`view` only), then `more`. `held`: a
     /// recorded device-list write fault (the start is held, §R9.3).
     fn new(more: impl FnOnce(&mut TestLog), held: bool) -> Rig {
+        Rig::with_env(more, held, &[])
+    }
+
+    /// [`Rig::new`], the runtime's environment with `env`.
+    fn with_env(more: impl FnOnce(&mut TestLog), held: bool, env: &[(&str, &str)]) -> Rig {
         let sandbox = Sandbox::new();
         write_verified_pairing(&sandbox.config(), ACCOUNT, HOST, 1);
         let host_seed = secret("services host seed");
@@ -92,7 +98,7 @@ impl Rig {
             runtime: None,
             log,
         };
-        rig.start();
+        rig.start(env);
         // A held host reads no feed.
         if !held {
             support::station::Online::checked(&rig.sandbox);
@@ -100,7 +106,7 @@ impl Rig {
         rig
     }
 
-    fn start(&mut self) {
+    fn start(&mut self, env: &[(&str, &str)]) {
         let log = std::fs::File::create(self.sandbox.dir.path().join("runtime.log")).unwrap();
         let child = Command::new(env!("CARGO_BIN_EXE_atem"))
             .arg("runtime")
@@ -110,6 +116,7 @@ impl Rig {
             .env("ATEM_SERVICE", "off")
             .env("XDG_RUNTIME_DIR", &self.sandbox.run)
             .env("ASTATION_RELAY_URL", &self.astation.url)
+            .envs(env.iter().copied())
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
             .stderr(log)
@@ -815,4 +822,53 @@ fn a_service_with_control_may_revoke_a_browser_grant_current_contract() {
     assert_eq!(revoked["op"], "grant_revoked", "{revoked}");
     let fence = br.fenced(&mut router);
     assert_eq!(fence["detail"], "grant revoked", "{fence}");
+}
+
+/// §R9.18: a native member that listed the sessions gets the machine's
+/// numbers (`load`), first the newest and then each new reading, with the
+/// disk of its session's folder. A service and a browser grant that see the
+/// same session get none.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs ATEM_TEST_HEALTH_EVERY_MS (debug builds)"
+)]
+fn the_machines_numbers_reach_a_native_member_only() {
+    let every = [("ATEM_TEST_HEALTH_EVERY_MS", "200")];
+    let mut rig = Rig::with_env(|_| {}, false, &every);
+    let (sid, _fake) = rig.agent();
+    let wall = r9log::host_now().wall_ms;
+    let ends = wall + 600_000;
+    let (grant, key) = (rig.log).grant("dev-phone", &uuid(), HOST, 1, None, &["view"], wall, ends);
+    let browser = Identity::browser(grant, key).unwrap();
+    let mut router = Router::new(&rig.astation);
+    let mut connect = |h: &str, who: &Identity| {
+        next_init();
+        Dev::connect(&mut router, h, &rig.log, who)
+    };
+    let mut phone = connect("phone", &phone());
+    let mut others = [
+        connect("view", &service("svc-view")),
+        connect("browser", &browser),
+    ];
+    let load = |v: &Value| v["op"] == "load";
+    let early = phone.gather(&mut router, Duration::from_millis(600));
+    assert!(!early.iter().any(load), "before its list: {early:?}");
+
+    for d in others.iter_mut().chain([&mut phone]) {
+        d.sees(&mut router, &sid);
+    }
+    let whole = |v: &Value| v.as_u64().is_some_and(|n| n <= 100);
+    let first = phone.wait(&mut router, |v| {
+        load(v) && whole(&v["disks"][&sid]) && whole(&v["cpu"])
+    });
+    assert!(whole(&first["memory"]), "{first}");
+    assert_eq!(first["cpu_long"], false, "{first}");
+    assert_eq!(first["disks"].as_object().unwrap().len(), 1, "{first}");
+    let next = phone.wait(&mut router, load);
+    assert_ne!(next["id"], first["id"]);
+    for d in &mut others {
+        let got = d.gather(&mut router, Duration::from_secs(1));
+        assert!(!got.iter().any(load), "{}: {got:?}", d.h);
+    }
 }

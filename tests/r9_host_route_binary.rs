@@ -568,7 +568,7 @@ fn a_routed_host_is_held_for_r9_only_until_astation_authenticates_it() {
     );
     assert!(router.list("ph1", &mut attached).is_empty());
     assert!(
-        router.quiet("ph1", Duration::from_millis(500)),
+        router.stays_open("ph1", Duration::from_millis(500)),
         "ph1 closed"
     );
     assert!(!rig.runtime_log().contains("every channel ended"));

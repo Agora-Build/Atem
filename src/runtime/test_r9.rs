@@ -141,6 +141,11 @@ impl<'a> Link<'a> {
     }
 }
 
+/// Whether `event` is the machine's numbers (`load`, session-v1 R9.18).
+fn is_load(event: &Event) -> bool {
+    matches!(event, Event::Family(f) if f.data.as_ref().is_some_and(|d| d["op"] == "load"))
+}
+
 /// What Atem did next on a channel.
 #[derive(Debug)]
 pub(super) enum Next {
@@ -265,6 +270,8 @@ impl ChannelPeer {
 
     /// Atem's next record on `handle` within `within`, run through the
     /// client's machines; or the router's close with its reason, or a timeout.
+    /// A `load` comes when the machine was read and answers nothing: it is
+    /// passed over.
     pub(super) async fn next(
         &mut self,
         link: &mut Link<'_>,
@@ -272,14 +279,18 @@ impl ChannelPeer {
         attached: &mut Attached,
         within: Duration,
     ) -> Next {
-        match self.raw(link, handle, within).await {
-            None => Next::Timeout,
-            Some(Err(reason)) => Next::Closed(reason),
-            Some(Ok(frame)) => Next::Events(
-                attached
-                    .on_frame(&frame, client_ms())
-                    .expect("a valid record"),
-            ),
+        loop {
+            let frame = match self.raw(link, handle, within).await {
+                None => return Next::Timeout,
+                Some(Err(reason)) => return Next::Closed(reason),
+                Some(Ok(frame)) => frame,
+            };
+            let events = attached
+                .on_frame(&frame, client_ms())
+                .expect("a valid record");
+            if !events.iter().any(is_load) {
+                return Next::Events(events);
+            }
         }
     }
 }

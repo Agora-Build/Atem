@@ -155,6 +155,12 @@ pub enum Out {
     Close(Option<String>),
 }
 
+/// Whether `event` is the machine's numbers (`load`, §R9.18), which a native
+/// member gets between any two other messages once it listed the sessions.
+fn is_load(event: &CEvent) -> bool {
+    matches!(event, CEvent::Family(f) if f.data.as_ref().is_some_and(|d| d["op"] == "load"))
+}
+
 /// The router on the fake Astation's link `link`.
 pub struct Router<'a> {
     pub astation: &'a FakeAstation,
@@ -239,6 +245,22 @@ impl<'a> Router<'a> {
             self.pump(Duration::from_millis(50));
         }
         self.channels.get(handle).is_none_or(VecDeque::is_empty)
+    }
+
+    /// Whether Atem leaves `handle` open for `wait`; what it sends on it
+    /// meanwhile stays to be read.
+    pub fn stays_open(&mut self, handle: &str, wait: Duration) -> bool {
+        let deadline = Instant::now() + wait;
+        loop {
+            let sent = self.channels.get(handle);
+            if sent.is_some_and(|q| q.iter().any(|out| matches!(out, Out::Close(_)))) {
+                return false;
+            }
+            if Instant::now() >= deadline {
+                return true;
+            }
+            self.pump(Duration::from_millis(50));
+        }
     }
 
     /// The next non-envelope message on the link.
@@ -363,15 +385,22 @@ impl<'a> Router<'a> {
         self.events(handle, attached)
     }
 
-    /// Atem's next record on `handle`, as events (or its close).
+    /// Atem's next record on `handle`, as events (or its close). A `load`
+    /// comes when the machine was read and answers nothing: it is passed
+    /// over.
     pub fn events(
         &mut self,
         handle: &str,
         attached: &mut Attached,
     ) -> Result<Vec<CEvent>, Option<String>> {
-        match self.next(handle) {
-            Out::Frame(f) => Ok(attached.on_frame(&f, client_ms()).unwrap()),
-            Out::Close(r) => Err(r),
+        loop {
+            let events = match self.next(handle) {
+                Out::Frame(f) => attached.on_frame(&f, client_ms()).unwrap(),
+                Out::Close(r) => return Err(r),
+            };
+            if !events.iter().any(is_load) {
+                return Ok(events);
+            }
         }
     }
 
