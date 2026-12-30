@@ -2,38 +2,49 @@
 //! (designs/atem-memory.md "When a sync runs"): on a paired and verified
 //! host whose keys are open, with its link to the Station up, a pass syncs
 //! the checkouts of the open sessions, and of those that ended since the last
-//! one began, when that link came up, when a session began or ended, and
-//! [`EVERY`] after the last one. One at a time, on a thread of its own: the
-//! runtime never waits for it. A pass begins with the agent tools, which
-//! stand in the files it writes (designs/credentials.md "Agent tools").
+//! one began, when that link came up, every 5 minutes ([`EVERY`]), and when a
+//! session began or ended. One at a time, on a thread of its own: the runtime
+//! never waits for it. Unless only a session asked for it, a pass begins with
+//! the agent tools, which stand in the files it writes (designs/credentials.md
+//! "Agent tools").
 use super::*;
 use crate::memory::unlock::shown;
-use std::sync::mpsc;
+use std::sync::{Mutex, mpsc};
 
-/// How long after a pass began the next one is due.
+/// How long after the last pass that read the agent tools began the next one
+/// is due.
 const EVERY: Duration = Duration::from_secs(5 * 60);
 
 /// What a pass runs. Blocking.
 pub trait Syncer: Send + Sync {
-    /// Syncs in the checkouts `folders` are in, or outside any when they are
-    /// in none; or why not all of it was synced.
-    fn sync(&self, folders: &[PathBuf]) -> Result<(), String>;
+    /// Reads the agent tools, if `tools`, then syncs in the checkouts
+    /// `folders` are in, or outside any when they are in none; or why not all
+    /// of it was synced.
+    fn sync(&self, folders: &[PathBuf], tools: bool) -> Result<(), String>;
 }
 
 /// The profile's sync with its Station.
-pub struct StationSync;
+#[derive(Default)]
+pub struct StationSync {
+    /// Why the last read of the agent tools failed, if it did: said until one
+    /// succeeds.
+    tools: Mutex<Option<String>>,
+}
 
 impl Syncer for StationSync {
-    fn sync(&self, folders: &[PathBuf]) -> Result<(), String> {
-        let tools = crate::creds::cmd::read_tools()
-            .map_err(|failure| format!("agent tools: {}", crate::creds::cmd::message(&failure)));
+    fn sync(&self, folders: &[PathBuf], tools: bool) -> Result<(), String> {
+        let mut unread = self.tools.lock().unwrap_or_else(|e| e.into_inner());
+        if tools {
+            let read = crate::creds::cmd::read_tools().err();
+            *unread = read.map(|why| format!("agent tools: {}", crate::creds::cmd::message(&why)));
+        }
         let synced = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(anyhow::Error::from)
             .and_then(|runtime| runtime.block_on(crate::memory::cmd::sync_folders(folders)))
             .map_err(|error| format!("{error:#}"));
-        synced.and(tools)
+        synced.and(unread.clone().map_or(Ok(()), Err))
     }
 }
 
@@ -45,10 +56,13 @@ pub struct MemoryPass {
     /// look, each with its folder.
     link: Option<u64>,
     sessions: BTreeMap<SessionId, PathBuf>,
-    /// The link came up, or a session began, since the last pass began; and
-    /// the folders of the sessions that ended since.
+    /// A session began since the last pass began; and the folders of the
+    /// sessions that ended since.
     asked: bool,
     left: BTreeSet<PathBuf>,
+    /// The next pass reads the agent tools, and is due: the link came up, or
+    /// [`EVERY`] went by since the last that did `began`.
+    tools: bool,
     began: Option<Instant>,
     running: Option<mpsc::Receiver<Result<(), String>>>,
     /// Why the last pass didn't sync all, as runtime.log has it.
@@ -63,6 +77,7 @@ impl MemoryPass {
             sessions: BTreeMap::new(),
             asked: false,
             left: BTreeSet::new(),
+            tools: false,
             began: None,
             running: None,
             failed: None,
@@ -82,10 +97,11 @@ impl MemoryPass {
         let began = self.sessions.keys().any(|id| !before.contains_key(id));
         let ended = (before.into_iter()).filter(|(id, _)| !self.sessions.contains_key(id));
         self.left.extend(ended.map(|(_, folder)| folder));
-        self.asked |= link.is_some() && link != self.link || began;
+        self.asked |= began;
+        self.tools |= link.is_some() && link != self.link
+            || self.began.is_some_and(|began| now >= began + EVERY);
         self.link = link.or(self.link);
-        let again = self.began.is_some_and(|began| now >= began + EVERY);
-        let asked = self.asked || !self.left.is_empty() || again;
+        let asked = self.asked || !self.left.is_empty() || self.tools;
         ready && link.is_some() && self.running.is_none() && asked
     }
 
@@ -98,12 +114,15 @@ impl MemoryPass {
         let mut folders = std::mem::take(&mut self.left);
         folders.extend(self.sessions.values().cloned());
         self.asked = false;
-        self.began = Some(now);
+        let tools = std::mem::take(&mut self.tools);
+        if tools {
+            self.began = Some(now);
+        }
         let (tx, rx) = mpsc::channel();
         self.running = Some(rx);
         std::thread::spawn(move || {
             let folders: Vec<PathBuf> = folders.into_iter().collect();
-            let _ = tx.send(syncer.sync(&folders));
+            let _ = tx.send(syncer.sync(&folders, tools));
         });
     }
 
@@ -147,18 +166,20 @@ impl HostBridge {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
 
     /// Ends each pass with the next answer, and none while it has none.
     #[derive(Default)]
     struct Scripted {
         answers: Mutex<VecDeque<Result<(), String>>>,
         ran: Mutex<Vec<Vec<PathBuf>>>,
+        /// Whether each read the agent tools.
+        read: Mutex<Vec<bool>>,
     }
 
     impl Syncer for Scripted {
-        fn sync(&self, folders: &[PathBuf]) -> Result<(), String> {
+        fn sync(&self, folders: &[PathBuf], tools: bool) -> Result<(), String> {
             self.ran.lock().unwrap().push(folders.to_vec());
+            self.read.lock().unwrap().push(tools);
             loop {
                 if let Some(answer) = self.answers.lock().unwrap().pop_front() {
                     return answer;
@@ -229,6 +250,8 @@ mod tests {
     const ONE: &str = "ses-aaaaaaaa2222";
     const TWO: &str = "ses-bbbbbbbb3333";
 
+    /// A session's pass leaves the agent tools out, and the next one with
+    /// them comes no later for it.
     #[test]
     fn a_pass_is_due_for_the_link_for_a_session_and_after_a_while() {
         let mut rig = Rig::new();
@@ -241,6 +264,7 @@ mod tests {
         assert!(rig.due(Some(2), &[]), "a new link");
         rig.runs(Ok(()));
 
+        rig.now += EVERY - Duration::from_secs(1);
         assert!(rig.due(Some(2), &[ONE]), "a session began");
         rig.runs(Ok(()));
         assert!(!rig.due(Some(2), &[ONE]));
@@ -248,10 +272,15 @@ mod tests {
         rig.runs(Ok(()));
         assert!(!rig.due(Some(2), &[]));
 
+        rig.now += Duration::from_secs(1);
+        assert!(rig.due(Some(2), &[]), "a while after the link");
+        rig.runs(Ok(()));
+        let read = [true, true, false, false, true];
+        assert_eq!(*rig.syncer.read.lock().unwrap(), read);
         rig.now += EVERY - Duration::from_secs(1);
         assert!(!rig.due(Some(2), &[]));
         rig.now += Duration::from_secs(1);
-        assert!(rig.due(Some(2), &[]), "a while after the last began");
+        assert!(rig.due(Some(2), &[]), "a while after that one");
     }
 
     /// What asked for a pass is kept until the host may sync.

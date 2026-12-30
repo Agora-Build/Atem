@@ -22,10 +22,11 @@ use atem_client::credentials::{Change, Scope};
 use atem_client::rows::{fact, scope::RowScope};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use support::Sandbox;
 use support::cred_station::fake_http::{Answer, FakeHttp};
-use support::cred_station::scenario::Books;
+use support::cred_station::scenario::{Books, put_names};
 use support::cred_station::{CHECKOUT, group_host, run, serve_doc, station_with_rows};
 use support::custodian::{Channel, grant, key_get, key_put, state};
 use support::custody::{HOST, Rig, Setup, Via};
@@ -142,6 +143,9 @@ fn purge_asks_first_and_status_shows_the_store() {
 /// serves them: none at first. It has no skills.
 struct MemoryStation {
     http: FakeHttp,
+    /// While it is locked, no host gets the rows; and whether one waits.
+    gate: Arc<Mutex<()>>,
+    waits: Arc<AtomicBool>,
     rows: Arc<Mutex<Vec<Value>>>,
     creds: Arc<Mutex<Value>>,
 }
@@ -152,10 +156,16 @@ impl MemoryStation {
         let creds = json!({"device": [{"v": 1, "directory": null, "grants": []}]});
         let creds = Arc::new(Mutex::new(creds));
         let (kept, held) = (rows.clone(), creds.clone());
+        let (gate, waits): (Arc<Mutex<()>>, Arc<AtomicBool>) = Default::default();
+        let (closed, waiting) = (gate.clone(), waits.clone());
         let http = FakeHttp::start(move |asked| {
             if asked.path.starts_with("/api/cred/") {
                 let creds = held.lock().unwrap();
                 return Some(serve_doc(&creds, &Default::default(), asked));
+            }
+            if asked.method == "GET" && asked.path == "/api/memory" {
+                waiting.store(true, SeqCst);
+                drop(closed.lock().unwrap());
             }
             let mut rows = kept.lock().unwrap();
             let answer = match (asked.method.as_str(), asked.path.as_str()) {
@@ -180,7 +190,7 @@ impl MemoryStation {
             };
             Some(Answer::json(200, answer.to_string()))
         });
-        Self { http, rows, creds }
+        Self { http, gate, waits, rows, creds }
     }
 
     /// Another host adds the global fact `text` as `id`.
@@ -197,6 +207,16 @@ impl MemoryStation {
             .unwrap()
             .extend(rest.as_object().unwrap().clone());
         add(&mut self.rows.lock().unwrap(), row);
+    }
+
+    /// Waits for the end of the pass: it asks no more then.
+    fn asks_no_more(&self) {
+        let asked = || self.http.asked().len();
+        support::within("the pass's end", || {
+            let before = asked();
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            asked() == before
+        });
     }
 
     /// The text of each row it has.
@@ -319,13 +339,9 @@ fn a_host_syncs_by_itself() {
     arrives("it at the Station", late);
 
     // One pass runs at a time, so those before this one have written the
-    // agents' files. It ends once it asks no more.
+    // agents' files.
+    station.asks_no_more();
     let asked = || station.http.asked().len();
-    support::within("the pass's end", || {
-        let before = asked();
-        std::thread::sleep(std::time::Duration::from_secs(1));
-        asked() == before
-    });
     let git = |args: &[&str]| {
         let git = std::process::Command::new("git")
             .arg("-C")
@@ -431,19 +447,49 @@ fn the_agent_tools_come_by_themselves() {
     rig.sandbox.track();
 }
 
+/// A pass that is under way when the host is unpaired doesn't write the agent
+/// tools it began with back.
+#[test]
+fn a_pass_under_way_brings_no_agent_tools_back() {
+    let station = MemoryStation::start();
+    let (mut rig, _online) = synced_host(&station);
+    rig.stop_runtime();
+    is_host(&rig.sandbox, HOST);
+    let mut books = rig.books();
+    set_rule(&mut books, "One agent merges.");
+    *station.creds.lock().unwrap() = books.doc();
+    let gate = station.gate.lock().unwrap();
+    station.waits.store(false, SeqCst);
+    rig.start_runtime();
+    support::within("the pass", || station.waits.load(SeqCst));
+    let (listed, _, _) = rig.sandbox.atem(&["memory", "list"]);
+    assert!(listed.contains("- One agent merges."), "it has them: {listed}");
+    let (told, warned, unpaired) = rig.sandbox.atem(&["unpair", "--yes"]);
+    assert!(unpaired, "{told}{warned}");
+    drop(gate);
+    support::within("the skills", || station.http.asked().last().unwrap().path == "/api/skills");
+    station.asks_no_more();
+    let left = std::fs::read_to_string(rig.sandbox.home.join(".claude/CLAUDE.md")).unwrap();
+    assert!(left.contains("Credentials are never stored"), "{left}");
+    assert!(!left.contains("merges") && !left.contains("atem serv files"), "{left}");
+    rig.sandbox.track();
+}
+
 /// An agent's start waits 2 seconds for a Station that doesn't answer, and
-/// that is within the 5 it waits for the agents' files.
+/// that is within the 5 it waits for the agents' files. The MCP servers were
+/// waited for before, 5 seconds too; the terminal waits for all of it.
 #[test]
 fn an_agents_start_waits_shortly_for_the_agent_tools() {
     let sandbox = Sandbox::new();
     let ([agent, runtime], mut books) = listed_host(&sandbox);
     drop(runtime);
     set_rule(&mut books, "One agent merges.");
+    books.commit(vec![put_names(Vec::new(), &[])]);
     let station = station_with_rows(books.doc(), 0);
     std::fs::remove_file(sandbox.config().join("runtime.socket")).unwrap();
     let base = Path::new(&station.base);
     let _runtime = support::cred_station::start_runtime_with(&sandbox, &[("ASTATION_RELAY_URL", base)]);
-    let script = sandbox.script("agent", "touch \"$MEMORY_STARTED\"\nread -r line");
+    let script = sandbox.script("agent", "touch \"$MEMORY_STARTED\"\necho AGENT_READY\nread -r line");
     let waits = |name: &str| {
         let started = sandbox.dir.path().join(name);
         let agent = [("CLAUDE_CLI_BIN", script.to_str().unwrap()), ("MEMORY_STARTED", started.to_str().unwrap())];
@@ -452,8 +498,10 @@ fn an_agents_start_waits_shortly_for_the_agent_tools() {
         support::within("the read", || station.asked().len() > before);
         let asked = std::time::Instant::now();
         support::within(name, || started.exists());
+        let lasted = asked.elapsed().as_secs_f32();
+        frontend.shows("AGENT_READY");
         frontend.send(b"\r");
-        asked.elapsed().as_secs_f32()
+        lasted - 5.0
     };
     let shortly = waits("started");
     assert!((1.0..4.0).contains(&shortly), "{shortly}");

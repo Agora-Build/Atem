@@ -1319,6 +1319,7 @@ async fn sync_run(
         Store::open_in_memory().unwrap()
     };
     let ctx = Ctx {
+        profile: work.join("profile"),
         home: agents_home(work),
         repo: None,
         labels: Default::default(),
@@ -1327,7 +1328,6 @@ async fn sync_run(
         groups: BTreeMap::new(),
         applied: vec![Scope::Global],
         unread: Vec::new(),
-        tools: Vec::new(),
     };
     match scenario {
         Scenario::PushPull => {

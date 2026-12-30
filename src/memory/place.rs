@@ -40,6 +40,31 @@ pub struct Here {
     documents: GroupRepos,
 }
 
+/// The device list this host committed; none while none is pinned.
+fn pinned(paths: &ProfilePaths) -> Result<Option<Membership>> {
+    match committed_head(&paths.pairing) {
+        Ok((list, _)) => Ok(Some(list)),
+        Err(refused) if refused.state == "not_pinned" => Ok(None),
+        Err(refused) => bail!(refused.text),
+    }
+}
+
+/// What agents on this host read of the agent tools (credentials.md "Agent
+/// tools", "On the host"), as its profile has them now, whenever `ctx` was
+/// made: nothing on one that isn't paired, verified and in its account's
+/// device list. Blocking, without the network.
+pub fn agent_tools(ctx: &Ctx) -> Result<Vec<ToolEntry>> {
+    let paths = ProfilePaths::in_dir(&ctx.profile);
+    let here = Here::on(
+        &ctx.profile,
+        pinned(&paths)?,
+        ctx.atem_id.clone(),
+        None,
+        false,
+    )?;
+    here.tools(&paths)
+}
+
 impl Here {
     /// In the folder `cwd`. Blocking; it reads this profile and the checkout,
     /// and asks no other process.
@@ -50,13 +75,8 @@ impl Here {
     /// In the checkout `repo`, or outside one. Blocking, as [`Here::at`].
     pub fn of(paths: &ProfilePaths, repo: Option<RepoInfo>, allow_tracked: bool) -> Result<Here> {
         let atem_id = crate::identity::atem_id(&crate::auth::get_hostname());
-        let list = match committed_head(&paths.pairing) {
-            Ok((list, _)) => Some(list),
-            Err(refused) if refused.state == "not_pinned" => None,
-            Err(refused) => bail!(refused.text),
-        };
         let profile = paths.cred.profile_dir();
-        Here::on(profile, list, atem_id, repo, allow_tracked)
+        Here::on(profile, pinned(paths)?, atem_id, repo, allow_tracked)
     }
 
     /// In the checkout `repo`, or outside one, on this host (`atem_id`) of
@@ -90,7 +110,7 @@ impl Here {
                     .unwrap_or_default(),
                 applied: Vec::new(),
                 unread: Vec::new(),
-                tools: Vec::new(),
+                profile: profile.into(),
                 atem_id,
                 allow_tracked,
             },
@@ -98,7 +118,6 @@ impl Here {
             documents,
         };
         (here.ctx.applied, here.ctx.unread) = here.applied(profile);
-        here.ctx.tools = here.tools(&ProfilePaths::in_dir(profile))?;
         Ok(here)
     }
 
@@ -151,9 +170,7 @@ impl Here {
         (applied, unread)
     }
 
-    /// What agents on this host read of the agent tools (credentials.md
-    /// "Agent tools", "On the host"): nothing on one that isn't paired,
-    /// verified and in its account's device list.
+    /// [`agent_tools`], on this list.
     fn tools(&self, paths: &ProfilePaths) -> Result<Vec<ToolEntry>> {
         let here = |list: &&Membership| list.host(&self.ctx.atem_id).is_some();
         let Some(list) = self.list.as_ref().filter(here) else {
@@ -425,7 +442,7 @@ pub(crate) mod tests {
         let portal = host.group("Portal", &mine, &["github.com/Agora-Build/Portal"], true);
         let there = host.group("there", "dev-2", &[ATEM], true);
         let read = |host: &Host| -> Vec<(String, Option<String>)> {
-            let tools = host.at(host.dir.path()).ctx.tools;
+            let tools = agent_tools(&host.at(host.dir.path()).ctx).unwrap();
             tools.into_iter().map(|t| (t.place, t.text)).collect()
         };
         let keep = |version: u64, json: serde_json::Value| {

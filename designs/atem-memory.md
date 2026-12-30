@@ -700,11 +700,11 @@ atem status                         # its Memory: lines: pending ops, last sync,
 
 - **By itself**, in the runtime of a paired and verified host whose keys are
   unlocked (`src/runtime/memory_pass.rs`): when its link to the Station comes
-  up, when an agent's session begins or ends, and 5 minutes after the last such
-  pass began. A pass reads the agent tools ([credentials.md](credentials.md),
-  "Agent tools"), then does what `atem sync` does, in each different checkout the
-  open sessions run in, and those that ended since the last pass began ran in,
-  or once outside any. One runs at a time, and what asks for one meanwhile
+  up, every 5 minutes, and when an agent's session begins or ends. Unless only a
+  session asked for it, a pass reads the agent tools first
+  ([credentials.md](credentials.md), "Agent tools"). It does what `atem sync`
+  does, in each different checkout the open sessions run in, and those that ended
+  since the last pass began ran in, or once outside any. One runs at a time, and what asks for one meanwhile
   starts the next when it ends. A folder where Git doesn't answer is left out,
   and the others are synced. `runtime.log` says why a pass didn't sync
   everything, once per reason, and when one does again, never a fact's text.
@@ -713,7 +713,8 @@ atem status                         # its Memory: lines: pending ops, last sync,
 
 A pass and a command may sync at the same time, as two commands may. A queued
 change can then go out twice, with the same id or version, which counts once
-(see "Relay API"), and every file is written whole.
+(see "Relay API"), and every file is written whole, with the facts and the agent
+tools the host has at that moment.
 
 **An agent starts with what its host holds.** Its worker writes the agents'
 files for its folder from the local store just before it starts it. Only the
@@ -999,11 +1000,13 @@ use time with `atem cred run` or `atem cred get`
 ## Testing
 
 - **Syncing by itself:** what makes a pass due, one at a time, a cause during
-  a pass, and what the log says (`memory_pass.rs`); with the real runtime and
+  a pass, which passes read the agent tools, and what the log says
+  (`memory_pass.rs`); with the real runtime and
   a fake Station (`tests/memory_binary.rs`), another host's fact and a note of
   Claude's move with no command, an agent starts with its block, and an
   unpaired host gets no file. So do the agent tools a manager changes, and a
-  Station that doesn't answer holds an agent's start up for a short time only.
+  Station that doesn't answer holds an agent's start up for a short time only. A
+  pass under way during `atem unpair` brings none of them back.
 - **Pure units:** repo-key normalization, scope defaults and refusals, content
   normalization and hashing, frontmatter parsing, type-to-scope mapping,
   managed-block splice (idempotent, never changes text outside the markers,

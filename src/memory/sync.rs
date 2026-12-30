@@ -13,7 +13,7 @@ use crate::memory::block::contains_reserved;
 use crate::memory::may_hold;
 use crate::memory::harvest::{claude_memory_dir, harvest_dir, origin_prefix, Notes, NoteScopes};
 use crate::memory::model::{content_hash, new_memory_id, now_secs, skill_hash, HeldSkill, Memory, PulledSkill, Scope, Skill, WireMemory};
-use crate::memory::place::Here;
+use crate::memory::place::{agent_tools, Here};
 use crate::memory::repo::detect_repo;
 use crate::memory::secrets::{find_secrets, skill_file_problems};
 use crate::memory::skill_wire::WireSkill;
@@ -941,6 +941,9 @@ pub fn apply_all(store: &Store, ctx: &Ctx) -> Result<Vec<ReportLine>> {
     store.in_transaction(|| {
         let mems = store.live_memories()?;
         let skills = store.all_skills()?;
+        // In here like the rows: a pass that began before `atem unpair`, or
+        // before a newer copy was kept, brings none of the old ones back.
+        let tools = agent_tools(ctx)?;
         let due = store.due_checkouts()?.iter().any(|root| roots.contains(&root.as_str()));
         let mut report: Vec<_> = checkout.as_ref().err().map(|why| unreadable(ctx, why)).into_iter().collect();
         let checkout = checkout.as_ref().ok().and_then(Option::as_ref);
@@ -951,7 +954,7 @@ pub fn apply_all(store: &Store, ctx: &Ctx) -> Result<Vec<ReportLine>> {
         }
         for agent in Agent::all() {
             if agent.discover(ctx) {
-                report.extend(apply_memory(agent, ctx, checkout, &mems));
+                report.extend(apply_memory(agent, ctx, checkout, &mems, &tools));
                 report.extend(apply_skills(agent, ctx, checkout, &skills, due));
             }
         }
@@ -2913,7 +2916,7 @@ mod tests {
 
     pub(super) fn test_ctx() -> (tempfile::TempDir, Ctx) {
         let td = tempfile::tempdir().unwrap();
-        let ctx = Ctx { home: td.path().to_path_buf(), repo: None, labels: Default::default(), atem_id: "m1".into(), allow_tracked: false, groups: BTreeMap::new(), applied: vec![Scope::Host("m1".into()), Scope::Global], unread: Vec::new(), tools: Vec::new() };
+        let ctx = Ctx { profile: td.path().join("profile"), home: td.path().to_path_buf(), repo: None, labels: Default::default(), atem_id: "m1".into(), allow_tracked: false, groups: BTreeMap::new(), applied: vec![Scope::Host("m1".into()), Scope::Global], unread: Vec::new() };
         (td, ctx)
     }
 

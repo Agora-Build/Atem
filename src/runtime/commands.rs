@@ -17,13 +17,27 @@ use std::time::Duration;
 /// How long a command waits for the runtime's answer.
 const REPLY_WAIT: Duration = Duration::from_secs(10);
 
+/// How long a launch waits: the runtime reads the MCP servers for 5 seconds
+/// at most (`creds::cmd::SERVERS_WAIT`), and its worker writes the agents'
+/// files for 5 more (`worker::MEMORY_WAIT`).
+const LAUNCH_WAIT: Duration = Duration::from_secs(20);
+
 /// The next message `pick` accepts; an error answering `op` fails.
 async fn reply<T>(
     client: &mut RuntimeClient,
     op: &str,
+    pick: impl FnMut(RuntimeMsg) -> Option<T>,
+) -> Result<T> {
+    reply_within(REPLY_WAIT, client, op, pick).await
+}
+
+async fn reply_within<T>(
+    wait: Duration,
+    client: &mut RuntimeClient,
+    op: &str,
     mut pick: impl FnMut(RuntimeMsg) -> Option<T>,
 ) -> Result<T> {
-    tokio::time::timeout(REPLY_WAIT, async {
+    tokio::time::timeout(wait, async {
         loop {
             match client.recv().await? {
                 None => bail!("the atem runtime closed the connection"),
@@ -414,7 +428,7 @@ pub async fn launch_session(
             group,
         })
         .await?;
-    reply(client, "launch", |m| match m {
+    reply_within(LAUNCH_WAIT, client, "launch", |m| match m {
         RuntimeMsg::Launched { session } => Some(session),
         _ => None,
     })

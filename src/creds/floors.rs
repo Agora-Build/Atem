@@ -97,7 +97,6 @@ fn raises(kept: Floor, next: Floor) -> bool {
 /// `account`'s floor as kept (`(0, none)` when none). The outer error is
 /// the file's (it can't be read); the inner, a kept floor that doesn't
 /// read.
-#[cfg(test)]
 pub fn kept(paths: &CredPaths, account: &str) -> Result<CredResult<Floor>> {
     let file = load(&paths.cred_floors)?;
     Ok(floor_of(file.floors.get(account)))

@@ -13,6 +13,7 @@ use atem_client::credentials::tools::{AgentTools, ShownEntry};
 use atem_client::credentials::{CredResult, Refusal, RefusalClass};
 use serde::{Deserialize, Serialize};
 
+use super::floors;
 use super::names::read;
 use crate::memory::trust::TrustStore;
 use crate::paths::CredPaths;
@@ -22,13 +23,18 @@ use crate::runtime::protocol::LaunchEnv;
 #[derive(PartialEq, Serialize, Deserialize)]
 struct File {
     account: String,
-    /// The directory's, as `cred_names.json` has it.
-    counter: u64,
     /// The row's; 0: there was none.
     version: u64,
     /// The row as its sealed JSON.
     tools: serde_json::Value,
     path: String,
+}
+
+impl File {
+    /// The row; none when it doesn't read.
+    fn row(&self) -> Option<AgentTools> {
+        row_of(&self.tools.to_string()).ok()
+    }
 }
 
 /// The row its sealed JSON holds, by the shared core's strict rules.
@@ -86,16 +92,14 @@ fn own_path() -> String {
 pub fn kept(paths: &CredPaths, account: &str) -> Kept {
     let kept = read::<File>(&paths.cred_tools).ok().flatten();
     kept.filter(|kept| kept.account == account)
-        .and_then(|kept| {
-            let tools = row_of(&kept.tools.to_string()).ok()?;
-            Some(Kept::new(kept.version, tools, kept.path))
-        })
+        .and_then(|kept| Some(Kept::new(kept.version, kept.row()?, kept.path)))
         .unwrap_or_else(|| Kept::new(0, AgentTools::empty(), own_path()))
 }
 
 /// Keeps `row`, its version and what it holds (none: there is no such row),
-/// read at the directory's `counter`, unless the copy kept is of a newer
-/// directory. For the runtime and its workers: they have the agents' `PATH`.
+/// read at the directory's `counter`. One read before this host saw a newer
+/// directory (its floor is above `counter`) doesn't replace a copy that reads.
+/// For the runtime and its workers: they have the agents' `PATH`.
 pub fn keep(
     paths: &CredPaths,
     account: &str,
@@ -109,18 +113,15 @@ pub fn keep(
         .map_err(|refusal| anyhow::anyhow!(refusal.reason))?;
     let new = File {
         account: account.into(),
-        counter,
         version,
         tools: serde_json::from_str(&json)?,
         path: own_path(),
     };
-    // One that doesn't read is replaced.
+    let floor = floors::kept(paths, account)?.map_err(|refusal| anyhow::anyhow!(refusal.reason))?;
+    let older = floor.counter() > counter;
     let held = read::<File>(&paths.cred_tools).unwrap_or(None);
     let stays = held.is_some_and(|held| {
-        held == new
-            || held.account == account
-                && held.counter > counter
-                && row_of(&held.tools.to_string()).is_ok()
+        held == new || older && held.account == account && held.row().is_some()
     });
     if stays {
         return Ok(());

@@ -291,6 +291,7 @@ async fn a_whole_sync_uses_one_agent_connection() {
     std::fs::create_dir_all(home.join(".claude")).unwrap();
     std::fs::create_dir_all(home.join(".codex")).unwrap();
     let ctx = Ctx {
+        profile: home.join("profile"),
         home,
         repo: None,
         labels: Default::default(),
@@ -299,7 +300,6 @@ async fn a_whole_sync_uses_one_agent_connection() {
         groups: Default::default(),
         applied: Vec::new(),
         unread: Vec::new(),
-        tools: Vec::new(),
     };
     let out = run_sync(
         &store,

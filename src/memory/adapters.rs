@@ -63,9 +63,9 @@ pub struct Ctx {
     /// The groups that may apply there too, by id: which repos they hold
     /// isn't read on this host yet.
     pub unread: Vec<String>,
-    /// The agent tools that agents on this host read, in their order: none on
-    /// a host that isn't paired and verified.
-    pub tools: Vec<ToolEntry>,
+    /// Its profile. The agent tools are read there as they are written
+    /// (`place::agent_tools`), and never kept here.
+    pub profile: PathBuf,
 }
 
 /// An entry of the agent tools as this host shows it (credentials.md "Agent
@@ -80,10 +80,10 @@ pub struct ToolEntry {
     pub text: Option<String>,
 }
 
-impl ToolEntry {
-    fn line(&self, memory: &str) -> String {
-        format!("{}{}", self.place, self.text.as_deref().unwrap_or(memory))
-    }
+/// The entries of `kind`, a line each; `memory`: the text of that one.
+pub fn tool_lines(tools: &[ToolEntry], kind: EntryKind, memory: &str) -> Vec<String> {
+    let line = |entry: &ToolEntry| format!("{}{}", entry.place, entry.text.as_deref().unwrap_or(memory));
+    tools.iter().filter(|entry| entry.kind == kind).map(line).collect()
 }
 
 impl Ctx {
@@ -117,16 +117,6 @@ impl Ctx {
             Scope::Group(id) => format!("group {}", self.groups.get(id).unwrap_or(id)),
             Scope::Repo(repo) => format!("repo {}", display_name(self.repo_label(repo))),
         }
-    }
-
-    /// The rules of the agent tools, a line each.
-    pub fn rules(&self) -> Vec<String> {
-        self.tool_lines(EntryKind::Rule, "")
-    }
-
-    /// The agent tools of `kind`, a line each; `memory`: the text of that one.
-    fn tool_lines(&self, kind: EntryKind, memory: &str) -> Vec<String> {
-        self.tools.iter().filter(|entry| entry.kind == kind).map(|entry| entry.line(memory)).collect()
     }
 
     /// The options that name `scope` in a command shown here ([`Scope::flag`]).
@@ -411,17 +401,17 @@ fn closed(at: Option<At>, ctx: &Ctx) -> Option<&'static str> {
     }
 }
 
-/// Writes the facts `agent` gets ([`facts`]). With no `checkout`, the user's
-/// own file alone.
-pub fn apply_memory(agent: Agent, ctx: &Ctx, checkout: Option<&Checkout>, mems: &[Memory]) -> Vec<ReportLine> {
+/// Writes the facts `agent` gets ([`facts`]), and the agent tools into the
+/// user's own file. With no `checkout`, that file alone.
+pub fn apply_memory(agent: Agent, ctx: &Ctx, checkout: Option<&Checkout>, mems: &[Memory], tools: &[ToolEntry]) -> Vec<ReportLine> {
     let user = facts(agent, ctx, mems, Level::User);
-    let mut report = vec![write_block(&agent.global_memory_file(ctx), None, &user, agent, ctx)];
+    let mut report = vec![write_block(&agent.global_memory_file(ctx), None, &user, tools, agent, ctx)];
     if let Some(checkout) = checkout {
         let (file, mems) = (agent.checkout_memory_file(&checkout.root), facts(agent, ctx, mems, Level::Checkout));
         // With no fact here the block would only repeat the standing
         // instructions of the user's own file: none is begun for that.
         if !mems.is_empty() || block::may_be_in(&file) {
-            report.push(write_block(&file, Some(checkout), &mems, agent, ctx));
+            report.push(write_block(&file, Some(checkout), &mems, &[], agent, ctx));
         }
     }
     report
@@ -474,7 +464,7 @@ fn write_atomic(path: &Path, text: &str, aside: Option<&Path>) -> std::io::Resul
 /// Writes `agent`'s block into the file at `path`. In a `checkout`, it is
 /// taken out of one that a commit would take in, or would but for the line
 /// Atem added, when a team wrote in it: Claude's file is a person's own.
-fn write_block(path: &Path, checkout: Option<&Checkout>, mems: &[Memory], agent: Agent, ctx: &Ctx) -> ReportLine {
+fn write_block(path: &Path, checkout: Option<&Checkout>, mems: &[Memory], tools: &[ToolEntry], agent: Agent, ctx: &Ctx) -> ReportLine {
     let target = display_path(path, ctx);
     let (at, aside) = (checkout.map(|checkout| checkout.at(path)), checkout.and_then(|checkout| checkout.aside.as_deref()));
     if let Some(why) = closed(at, ctx) {
@@ -503,11 +493,8 @@ fn write_block(path: &Path, checkout: Option<&Checkout>, mems: &[Memory], agent:
         (rest, format!("taken out: {why}"))
     } else {
         let mut sel = block::select_entries(mems, |scope| ctx.label(scope), agent.shows_ids());
-        // The agent tools stand in the user's own files only.
-        if checkout.is_none() {
-            sel.rules = ctx.rules();
-            sel.tools = ctx.tool_lines(EntryKind::Tool, &agent.memory_text());
-        }
+        sel.rules = tool_lines(tools, EntryKind::Rule, "");
+        sel.tools = tool_lines(tools, EntryKind::Tool, &agent.memory_text());
         match block::splice(&current, &block::render_block(&sel, &INSTRUCTIONS)) {
             Ok(next) => (next, format!("{} memories", sel.entries.len())),
             Err(e) => return line(Mark::Failed, target, format!("skipped: {}", e)),
@@ -660,7 +647,11 @@ mod tests {
     use std::process::Command;
 
     fn apply_memory(agent: Agent, ctx: &Ctx, mems: &[Memory]) -> Vec<ReportLine> {
-        super::apply_memory(agent, ctx, checkout(ctx, mems, &[]).unwrap().as_ref(), mems)
+        apply_tools(agent, ctx, mems, &[])
+    }
+
+    fn apply_tools(agent: Agent, ctx: &Ctx, mems: &[Memory], tools: &[ToolEntry]) -> Vec<ReportLine> {
+        super::apply_memory(agent, ctx, checkout(ctx, mems, &[]).unwrap().as_ref(), mems, tools)
     }
 
     fn apply_skills(agent: Agent, ctx: &Ctx, skills: &[Skill], due: bool) -> Vec<ReportLine> {
@@ -692,6 +683,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         run_git(&root, &["init", "-q"]);
         let ctx = Ctx {
+            profile: base.join("profile"),
             home,
             repo: Some(RepoInfo { root, key: "github.com/acme/dialf".into(), label: "github.com/acme/dialf".into() }),
             labels: Default::default(),
@@ -702,7 +694,6 @@ mod tests {
                 .into(),
             applied: vec![dialf(), group(DIALF), group(OPS), Scope::Host("nixps-0001".into()), Scope::Global],
             unread: Vec::new(),
-            tools: Vec::new(),
         };
         (td, ctx)
     }
@@ -827,9 +818,9 @@ mod tests {
     #[test]
     fn the_agent_tools_stand_before_the_facts_in_the_users_own_files() {
         use std::os::unix::fs::MetadataExt;
-        let (_td, mut ctx) = setup();
+        let (_td, ctx) = setup();
         let long = "a rule ".repeat(140);
-        ctx.tools = vec![
+        let tools = [
             entry(EntryKind::Rule, "", Some(&long)),
             entry(EntryKind::Rule, "Only in group ops: ", Some("One agent merges.")),
             entry(EntryKind::Tool, "", Some("To show a file, use atem serv files.")),
@@ -837,13 +828,13 @@ mod tests {
         ];
         let mut facts: Vec<Memory> = (0..60).map(|n| m(Scope::Global, &format!("fact {n}"), "cli", "x")).collect();
         facts.push(m(dialf(), "DialF uses TCP 8765", "cli", "x"));
-        let write = |ctx: &Ctx| Agent::all().map(|agent| {
-            let files = [agent.global_memory_file(ctx), agent.checkout_memory_file(&ctx.repo.as_ref().unwrap().root)];
-            apply_memory(agent, ctx, &facts);
+        let write = |tools: &[ToolEntry]| Agent::all().map(|agent| {
+            let files = [agent.global_memory_file(&ctx), agent.checkout_memory_file(&ctx.repo.as_ref().unwrap().root)];
+            apply_tools(agent, &ctx, &facts, tools);
             let made = files.clone().map(|file| std::fs::metadata(file).unwrap().ino());
             (files.map(read), made)
         });
-        let written = write(&ctx);
+        let written = write(&tools);
         let codex = [CODEX_CAPTURE_INSTRUCTION, CODEX_REPLACE_INSTRUCTION, VAULT_INSTRUCTION].join(" ");
         for (([user, checkout], _), memory) in written.iter().zip([VAULT_INSTRUCTION, &codex]) {
             let tools = format!(
@@ -859,11 +850,10 @@ mod tests {
             assert!(fact.starts_with(&format!("{}\n- ", block::BEGIN)) && fact.lines().count() == 2, "{fact}");
             assert_eq!(rest, format!("{}\n{}\n", INSTRUCTIONS.join("\n"), block::END));
         }
-        assert_eq!(write(&ctx), written, "no file is written again");
+        assert_eq!(write(&tools), written, "no file is written again");
 
         // Without them, the facts and what every block says stay.
-        ctx.tools.clear();
-        for ([user, _], _) in write(&ctx) {
+        for ([user, _], _) in write(&[]) {
             assert!(user.starts_with(&format!("{}\n- ", block::BEGIN)) && user.contains(&INSTRUCTIONS.join("\n")), "{user}");
             assert!(!user.contains("a rule") && !user.contains("atem vault") && !user.contains("--agent codex"), "{user}");
         }
@@ -1035,7 +1025,7 @@ mod tests {
                 let apply = || {
                     let checkout = checkout(&ctx, &mems, &skills).unwrap();
                     for agent in Agent::all() {
-                        super::apply_memory(agent, &ctx, checkout.as_ref(), &mems);
+                        super::apply_memory(agent, &ctx, checkout.as_ref(), &mems, &[]);
                         super::apply_skills(agent, &ctx, checkout.as_ref(), &skills, false);
                     }
                 };

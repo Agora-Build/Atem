@@ -420,6 +420,38 @@ mod tests {
         assert_eq!(store.get_state(&cursor).unwrap(), 50);
     }
 
+    /// The agent tools go from the agents' files of a removed host that
+    /// stored nothing; and a write has them as they are now, not as they were
+    /// when its place was looked at.
+    #[test]
+    fn a_removed_host_that_stored_nothing_loses_the_agent_tools() {
+        use crate::memory::device_keys::DeviceKeys;
+        use crate::memory::fake_astation::{ASTATION_ID, pin};
+        use crate::memory::statements::FakeAstation;
+        let mut host = Host::new();
+        let paths = host.sources().paths;
+        let file = host.dir.path().join("home/.claude/CLAUDE.md");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let has_tools = || {
+            let text = std::fs::read_to_string(&file).unwrap();
+            text.contains("atem serv files")
+        };
+        let before = host.at(host.dir.path()).ctx;
+        crate::pairing::tests::paired_record(ASTATION_ID)
+            .save(&paths.pairing)
+            .unwrap();
+        let astation = FakeAstation::new();
+        pin(&paths.cred, &astation, &DeviceKeys::generate(), true);
+        apply_all(&open(&paths.cred), &before).unwrap();
+        assert!(has_tools());
+
+        let host_id = host.id.clone();
+        host.log.append(MAC, Action::RemoveHost { host_id });
+        host.commit();
+        settle(&paths.cred).unwrap();
+        assert!(!has_tools());
+    }
+
     /// A host that has no store yet and was removed before keeps what is
     /// saved in its first one; one that never was isn't given a store.
     #[test]

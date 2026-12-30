@@ -654,7 +654,15 @@ fn the_agent_tools_and_the_copy_kept() {
     // Its text is read by nobody as a value.
     assert_eq!(rig.get(&at, "atem.tools").unwrap_err().0, 2);
 
-    // A copy that doesn't read is replaced.
+    // A copy that was edited is replaced, whatever it says of its age; so is
+    // one that doesn't read.
+    let edited = std::fs::read(&cred.cred_tools).unwrap();
+    let mut edited: serde_json::Value = serde_json::from_slice(&edited).unwrap();
+    (edited["counter"], edited["version"]) = ((1u64 << 60).into(), 99.into());
+    private(&cred.cred_tools, &edited.to_string());
+    assert_eq!(kept().0, 99);
+    read(&rig).unwrap();
+    assert_eq!(kept().0, 1);
     private(&cred.cred_tools, "{}");
     assert_eq!(kept().0, 0);
     rig.books.commit(vec![Change::Tools(row("my-two"))]);

@@ -1027,7 +1027,7 @@ impl HostBridge {
         // The sync of memory and skills (none in unit tests).
         let syncs = profile.is_some() && !cfg!(test);
         let memory = host_work_bridge::MemoryPass::new(
-            syncs.then(|| Arc::new(host_work_bridge::StationSync) as Arc<_>),
+            syncs.then(|| Arc::new(host_work_bridge::StationSync::default()) as Arc<_>),
         );
         // The groups' repos documents: the Station's, opened by the same
         // agent (neither in unit tests unless one gives its own).

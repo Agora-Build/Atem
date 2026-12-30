@@ -359,7 +359,7 @@ pub fn values_at(
 
 /// The longest a launch waits for its MCP servers ([`servers_at`]): well
 /// within what a terminal waits for a launch
-/// (`runtime::commands::REPLY_WAIT`).
+/// (`runtime::commands::LAUNCH_WAIT`).
 pub const SERVERS_WAIT: Duration = Duration::from_secs(5);
 
 /// The MCP servers a session at `place` should get
