@@ -73,7 +73,7 @@ These stay as defined. This document says only what differs.
 
 **A connection ticked as a whole.** A commit that only adds entries with no scope to the list of names, each for a connection, needs no confirmation. It writes the list and changes nothing else: no other row, no manifest of another scope, no default, and no entry the list already holds. It gives no host access ("The list of names").
 
-**A tick of the agent tools or of an MCP server.** Two commits need no confirmation. One writes only `atem.tools`, and only changes `on`, `scopes` and the order of entries it holds, removes entries, or adds a built-in entry with nothing but `id`, `on` and `scopes`. The other changes only `off` of an MCP server's rows. A new entry of the owner's, and any new, changed or removed `name`, `command` or `text`, ask for one: every agent the entry is for follows it from then on.
+**A tick of the agent tools or of an MCP server.** Two commits need no confirmation. One writes only `atem.tools`, and only changes `on`, `scopes` and the order of entries it holds, removes entries or a built-in entry's `text`, or adds a built-in entry with nothing but `id`, `on` and `scopes`. The other changes only `off` of an MCP server's rows. A new entry of the owner's, and any new or changed `name`, `command` or `text`, ask for one: every agent the entry is for follows it from then on.
 
 **For one session.** A row in a `host` scope may carry one more member, `"sessions": ["ses-…", …]`, with 1 to 32 session ids. The host uses that row only for those sessions while they run, and treats it as absent for everything else. It is a rule the host applies, not a barrier against the user's other processes.
 
@@ -153,9 +153,8 @@ They are one row in the `global` scope, named `atem.tools`. It is signed, sealed
   - One whose words the owner didn't change is written with `id`, `on` and `scopes` only, so a newer core improves its text with no write. To put the original words back, an app removes `text`.
   - `memory` never has a `text`: Atem writes it for each agent, because Claude and Codex keep memory in different ways.
 - **The order** is the row's: an app moves an entry by writing the list in another order, with no confirmation.
-- **An entry that isn't known:** its `id` has no `my-` and isn't a built-in one of this core, so a newer core wrote it. A host leaves it out. An app shows it by its `id`, and keeps it, unchanged and in its place, in every row it writes. Anything else that isn't in the table, such as another member, makes the row refused; an app then writes nothing over it and says it needs an update.
+- **Read strictly.** An `id` with no `my-` that isn't a built-in one, or anything else that isn't in the table, makes the row refused. The host keeps using its last verified copy. An app writes nothing over such a row and says it needs an update.
 - **The limit for all of them.** The texts of the entries that are on, built-in ones included, are at most 8,192 bytes of UTF-8 together, with `memory` counted as 600. The shared core counts them. Every session reads them, and none is ever cut.
-- A manager's app refuses to save what breaks a rule here, and a host refuses such a row as any row that doesn't read strictly. It keeps using its last verified copy.
 
 **On the host:**
 
