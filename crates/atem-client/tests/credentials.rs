@@ -32,6 +32,7 @@ use atem_client::credentials::holders::{
     HostKeys, KeyChanges, ListView, LiveGroup, change_calls_for, keys_called_for,
 };
 use atem_client::credentials::list::{DefaultFor, Entry as ListEntry, NamesList};
+use atem_client::credentials::mcp::{self, McpCode};
 use atem_client::credentials::names::Reference;
 use atem_client::credentials::read::{
     ManifestPin, ReadInput, Signed, VerifiedDirectory, check_directory, check_manifest, check_read,
@@ -42,6 +43,9 @@ use atem_client::credentials::sign::CredStatementRequest;
 use atem_client::credentials::statements::{
     Directory, DirectoryPin, Grant, GrantType, Manifest, ManifestEntry, Row, Statement,
     StatementKind,
+};
+use atem_client::credentials::tools::{
+    AgentTools, BUILT_IN, EntryKind, MAX_TEXTS_BYTES, MEMORY_BYTES, ToolsEntry, ToolsRefusal,
 };
 use atem_client::credentials::value::{
     CredText, TextBinding, open_name, seal_name, seal_name_with_nonce,
@@ -472,7 +476,7 @@ fn references() {
     let (_, repo) = scope_hmacs(&v);
     let r = &v["references"];
     let valid = r["valid"].as_array().unwrap();
-    assert_eq!(valid.len(), 14);
+    assert_eq!(valid.len(), 18);
     for c in valid {
         let reference = Reference::parse(s(&c["ref"])).unwrap();
         assert_eq!(reference.kind().as_str(), s(&c["kind"]), "{c}");
@@ -486,7 +490,7 @@ fn references() {
         );
     }
     let invalid = r["invalid"].as_array().unwrap();
-    assert_eq!(invalid.len(), 17);
+    assert_eq!(invalid.len(), 21);
     for c in invalid {
         let refused = Reference::parse(s(&c["ref"])).unwrap_err();
         assert_eq!(refused.code(), "malformed", "{c}");
@@ -610,26 +614,46 @@ fn list_from(json: &Value) -> CredResult<NamesList> {
     NamesList::new(entries, defaults)
 }
 
+/// The agent tools as the vectors show them, through the core's constructor.
+fn tools_from(json: &Value) -> Result<AgentTools, ToolsRefusal> {
+    let entries = |part: &str| -> Vec<ToolsEntry> {
+        let word = |e: &Value, name: &str| e.get(name).map(|word| s(word).to_owned());
+        let entries = json[part].as_array().unwrap().iter();
+        entries
+            .map(|e| ToolsEntry {
+                id: s(&e["id"]).into(),
+                on: e["on"].as_bool().unwrap(),
+                scopes: scopes_from(&e["scopes"]),
+                name: word(e, "name"),
+                command: word(e, "command"),
+                text: word(e, "text"),
+            })
+            .collect()
+    };
+    AgentTools::new(entries("tools"), entries("rules"))
+}
+
+/// The members of `public` or `secret` as the vectors show them.
+fn fields_from(json: &Value) -> Vec<(String, String)> {
+    let fields = json.as_object().unwrap().iter();
+    fields.map(|(n, v)| (n.clone(), s(v).to_owned())).collect()
+}
+
+fn secrets_from(json: &Value) -> Vec<(String, Secret)> {
+    let fields = fields_from(json).into_iter();
+    fields.map(|(n, v)| (n, Secret::copy_of(&v))).collect()
+}
+
 /// A content as the vectors show one, through the core's constructors.
 fn content_from(json: &Value) -> Content {
     let content = match s(&json["kind"]) {
         "value" => Content::value(Secret::copy_of(s(&json["value"]))).unwrap(),
         "connection" => {
-            let public = json["public"]
-                .as_object()
+            Content::connection(fields_from(&json["public"]), secrets_from(&json["secret"]))
                 .unwrap()
-                .iter()
-                .map(|(n, v)| (n.clone(), s(v).to_owned()))
-                .collect();
-            let secret = json["secret"]
-                .as_object()
-                .unwrap()
-                .iter()
-                .map(|(n, v)| (n.clone(), Secret::copy_of(s(v))))
-                .collect();
-            Content::connection(public, secret).unwrap()
         }
         "names" => Content::names(list_from(json).unwrap()),
+        "tools" => Content::tools(tools_from(json).unwrap()),
         other => panic!("no such kind: {other}"),
     };
     match json.get("sessions") {
@@ -643,7 +667,7 @@ fn sealed_values_are_written_and_read_strictly() {
     let v = vectors();
     let sealed = &v["sealed_values"];
     let valid = sealed["valid"].as_array().unwrap();
-    assert_eq!(valid.len(), 12);
+    assert_eq!(valid.len(), 15);
     for c in valid {
         let content = content_from(&c["content"]);
         let reference = Reference::parse(s(&c["ref"])).unwrap();
@@ -654,14 +678,14 @@ fn sealed_values_are_written_and_read_strictly() {
         assert_eq!(content.sessions(), strings(&c["content"]["sessions"]));
     }
     let reads_as = sealed["reads_as"].as_array().unwrap();
-    assert_eq!(reads_as.len(), 4);
+    assert_eq!(reads_as.len(), 5);
     for c in reads_as {
         let content = Content::parse(s(&c["json"])).unwrap();
         assert_eq!(content, content_from(&c["content"]), "{c}");
         assert_eq!(content.to_json().unwrap().as_str(), s(&c["written"]));
     }
     let invalid = sealed["invalid"].as_array().unwrap();
-    assert_eq!(invalid.len(), 54);
+    assert_eq!(invalid.len(), 56);
     let mut reasons = BTreeSet::new();
     for c in invalid {
         let refused = Content::parse(s(&c["json"])).unwrap_err();
@@ -671,7 +695,7 @@ fn sealed_values_are_written_and_read_strictly() {
     }
     assert_eq!(reasons.len(), 14);
     let refused_for = sealed["refused_for"].as_array().unwrap();
-    assert_eq!(refused_for.len(), 14);
+    assert_eq!(refused_for.len(), 19);
     for c in refused_for {
         let content = Content::parse(s(&c["json"])).unwrap();
         let refused = content
@@ -701,7 +725,7 @@ fn sealed_rows_of_each_kind_reproduce_and_open() {
     let idx = index_keys(&v);
     let account = s(&v["inputs"]["account"]);
     let rows = v["sealed_values"]["rows"].as_array().unwrap();
-    assert_eq!(rows.len(), 3);
+    assert_eq!(rows.len(), 4);
     let binding_of = |r: &Value, scope: &Scope, reference: &str| {
         let scope_hmac = idx.scope_hmac(scope);
         let name_hmac = idx.name_hmac(&scope_hmac, reference).unwrap();
@@ -750,8 +774,8 @@ fn sealed_rows_of_each_kind_reproduce_and_open() {
     }
     assert_eq!(
         kinds.len(),
-        2,
-        "a connection twice (one for a session) and the list"
+        3,
+        "a connection twice (one for a session), the list and the agent tools"
     );
     // A row whose value isn't a sealed value's JSON: an integrity failure.
     let bare = &v["sealed_values"]["not_sealed_json"];
@@ -775,14 +799,14 @@ fn the_names_list_follows_its_table() {
     let v = vectors();
     let names = &v["names_list"];
     let valid = names["valid"].as_array().unwrap();
-    assert_eq!(valid.len(), 2);
+    assert_eq!(valid.len(), 3);
     for c in valid {
         let content = content_from(&c["content"]);
         assert_eq!(content.to_json().unwrap().as_str(), s(&c["json"]));
         assert_eq!(Content::parse(s(&c["json"])).unwrap(), content);
     }
     let invalid = names["invalid"].as_array().unwrap();
-    assert_eq!(invalid.len(), 44);
+    assert_eq!(invalid.len(), 48);
     let mut reasons = BTreeSet::new();
     for c in invalid {
         let refused = Content::parse(s(&c["json"])).unwrap_err();
@@ -790,7 +814,7 @@ fn the_names_list_follows_its_table() {
         assert_eq!(refused.reason, s(&c["reason"]), "{c}");
         reasons.insert(refused.reason);
     }
-    assert_eq!(reasons.len(), 15);
+    assert_eq!(reasons.len(), 17);
     // The counts' bounds: each list by its rule, checked by its JSON's hash.
     let entry = |i: usize| json!({"ref": format!("N{i:04}"), "description": "", "scopes": [{"scope": "global"}]});
     let default = |i: usize| {
@@ -842,6 +866,197 @@ fn the_names_list_follows_its_table() {
             }
         }
     }
+}
+
+fn kind_str(kind: EntryKind) -> &'static str {
+    match kind {
+        EntryKind::Tool => "tool",
+        EntryKind::Rule => "rule",
+    }
+}
+
+#[test]
+fn the_agent_tools_follow_their_table() {
+    let v = vectors();
+    let tools = &v["agent_tools"];
+    let built_in: Vec<Value> = BUILT_IN
+        .iter()
+        .map(|b| {
+            json!({"id": b.id, "kind": kind_str(b.kind), "name": b.name, "command": b.command,
+                   "text": b.text, "on": b.on})
+        })
+        .collect();
+    assert_eq!(tools["built_in"], json!(built_in));
+    let read = |json: &Value| match Content::parse(s(json)).unwrap() {
+        Content::Tools(tools) => tools,
+        other => panic!("not the agent tools: {other:?}"),
+    };
+
+    let rows = tools["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 5);
+    for c in rows {
+        let row = read(&c["json"]);
+        assert_eq!(
+            Content::tools(row.clone()).to_json().unwrap().as_str(),
+            s(&c["json"])
+        );
+        let effective: Vec<Value> = row
+            .effective()
+            .iter()
+            .map(|e| {
+                json!({"id": e.id, "kind": kind_str(e.kind), "built_in": e.built_in,
+                       "text_changed": e.text_changed, "on": e.on,
+                       "scopes": e.scopes.iter().map(scope_json).collect::<Vec<_>>(),
+                       "name": e.name, "command": e.command, "text": e.text})
+            })
+            .collect();
+        assert_eq!(c["effective"], json!(effective));
+        assert_eq!(row.total_bytes() as u64, u(&c["bytes"]));
+        assert_eq!(row.check_to_save(), Ok(()));
+    }
+    assert_eq!(read(&rows[1]["json"]), AgentTools::empty());
+
+    let refused = tools["refused"].as_array().unwrap();
+    assert_eq!(refused.len(), 33);
+    let mut codes = BTreeSet::new();
+    for c in refused {
+        let name = s(&c["name"]);
+        let json: Value = serde_json::from_str(s(&c["json"])).unwrap();
+        let why = tools_from(&json).unwrap_err();
+        assert_eq!(why.code.code(), s(&c["code"]), "{name}");
+        assert_eq!(why.kind.map(kind_str), c["kind"].as_str(), "{name}");
+        assert_eq!(why.index.map(|i| i as u64), c["index"].as_u64(), "{name}");
+        // The reader refuses the row for the same reason.
+        let read = Content::parse(s(&c["json"])).unwrap_err();
+        assert_eq!(
+            (read.code(), read.reason.as_str()),
+            ("malformed", s(&c["reason"]))
+        );
+        codes.insert(why.code.code());
+    }
+    assert_eq!(codes.len(), 9);
+
+    let limit = &tools["limit"];
+    assert_eq!(u(&limit["bytes"]), MAX_TEXTS_BYTES as u64);
+    assert_eq!(u(&limit["memory"]), MEMORY_BYTES as u64);
+    for c in limit["rows"].as_array().unwrap() {
+        let row = read(&c["json"]);
+        assert_eq!(row.total_bytes() as u64, u(&c["bytes"]));
+        let why = row.check_to_save().err();
+        assert_eq!(why.map(|why| why.code.code()), c["code"].as_str());
+    }
+
+    let invalid = tools["invalid"].as_array().unwrap();
+    assert_eq!(invalid.len(), 14);
+    for c in invalid {
+        let refused = Content::parse(s(&c["json"])).unwrap_err();
+        assert_eq!(refused.code(), "malformed", "{c}");
+        assert_eq!(refused.reason, s(&c["reason"]), "{c}");
+    }
+}
+
+#[test]
+fn an_mcp_server_follows_its_table() {
+    let v = vectors();
+    let servers = &v["mcp_servers"];
+    for c in servers["agent_names"].as_array().unwrap() {
+        assert_eq!(mcp::agent_name(s(&c["name"])), s(&c["agent_name"]));
+        let reference = Reference::parse(&format!("MCP:{}", s(&c["name"]))).unwrap();
+        assert_eq!(mcp::server_name(&reference), c["name"].as_str());
+    }
+    let work = Reference::parse("MCP:work").unwrap();
+    let valid = servers["valid"].as_array().unwrap();
+    assert_eq!(valid.len(), 9);
+    for c in valid {
+        let (public, secret) = (fields_from(&c["public"]), secrets_from(&c["secret"]));
+        assert_eq!(mcp::check("work", &public, &secret), Ok(()), "{c}");
+        let content = Content::connection(public, secret).unwrap();
+        content.check(&work, &Scope::Global).unwrap();
+    }
+    let refused = servers["refused"].as_array().unwrap();
+    assert_eq!(refused.len(), 54);
+    let mut codes = BTreeSet::new();
+    for c in refused {
+        let (public, secret) = (fields_from(&c["public"]), secrets_from(&c["secret"]));
+        let why = mcp::check(s(&c["name"]), &public, &secret).unwrap_err();
+        assert_eq!(why.code.code(), s(&c["code"]), "{c}");
+        assert_eq!(why.member.as_deref(), c["member"].as_str(), "{c}");
+        codes.insert(why.code.code());
+        // A row that holds it is refused, for the reason in words.
+        let row = Content::connection(public, secret);
+        let row = match why.code {
+            McpCode::Name => Reference::parse(&format!("MCP:{}", s(&c["name"]))).map(|_| ()),
+            _ => row.and_then(|content| content.check(&work, &Scope::Global)),
+        };
+        // A name that is no display name at all is refused as one first.
+        if !["", " a"].contains(&s(&c["name"])) {
+            let row = row.unwrap_err();
+            assert_eq!(
+                (row.code(), row.reason.as_str()),
+                ("malformed", s(&c["reason"]))
+            );
+        }
+    }
+    let addresses = servers["addresses"].as_array().unwrap();
+    assert_eq!(addresses.len(), 12);
+    for c in addresses {
+        match mcp::split_address(s(&c["address"])) {
+            Ok(split) => {
+                let query = split.query.as_ref().map(Secret::expose);
+                assert_eq!(Some(split.url.as_str()), c["url"].as_str(), "{c}");
+                assert_eq!(query, c["query"].as_str(), "{c}");
+            }
+            Err(why) => {
+                assert_eq!(why.code.code(), s(&c["code"]), "{c}");
+                assert_eq!(why.member.as_deref(), c["member"].as_str(), "{c}");
+            }
+        }
+    }
+    let pasted = servers["pasted"].as_array().unwrap();
+    assert_eq!(pasted.len(), 24);
+    for c in pasted {
+        let read = match mcp::read_pasted(s(&c["text"])) {
+            Ok(read) => read,
+            Err(why) => {
+                assert_eq!((why.code.code(), why.member), (s(&c["code"]), None), "{c}");
+                codes.insert(why.code.code());
+                continue;
+            }
+        };
+        let expect = c["servers"].as_array().unwrap();
+        assert_eq!(read.len(), expect.len(), "{c}");
+        for (server, expect) in read.iter().zip(expect) {
+            assert_eq!(server.name, s(&expect["name"]));
+            let name_code = server.name_refusal.map(McpCode::code);
+            assert_eq!(name_code, expect["name_code"].as_str(), "{expect}");
+            codes.extend(name_code);
+            match &server.members {
+                Ok(members) => {
+                    let secret = members.secret.iter();
+                    let mut secret: Vec<_> = secret
+                        .map(|(name, value)| (name.clone(), value.expose().to_owned()))
+                        .collect();
+                    let mut public = members.public.clone();
+                    public.sort();
+                    secret.sort();
+                    assert_eq!(public, fields_from(&expect["public"]), "{expect}");
+                    assert_eq!(secret, fields_from(&expect["secret"]), "{expect}");
+                }
+                Err(why) => {
+                    assert_eq!(why.code.code(), s(&expect["code"]), "{expect}");
+                    assert_eq!(why.member.as_deref(), expect["member"].as_str(), "{expect}");
+                    assert_eq!(
+                        why.name.as_deref(),
+                        expect["in_member"].as_str(),
+                        "{expect}"
+                    );
+                    codes.insert(why.code.code());
+                }
+            }
+        }
+    }
+    // Every code but the size's, which the module's own test has.
+    assert_eq!(codes.len(), 17);
 }
 
 #[test]
@@ -1993,6 +2208,7 @@ fn change_from(json: &Value) -> Change {
         },
         "new_index_key" => Change::NewIndexKey { key: key() },
         "names" => Change::Names(list_from(&json["content"]).unwrap()),
+        "tools" => Change::Tools(tools_from(&json["content"]).unwrap()),
         "remove_sessions" => Change::RemoveSessions {
             scope: scope(),
             reference: reference(),
@@ -2059,7 +2275,7 @@ fn commits_reproduce_byte_for_byte_and_say_their_confirmation() {
     let list = device_list();
     let keys = signer_keys(&v);
     let cases = v["commits"]["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), 21);
+    assert_eq!(cases.len(), 37);
     let mut routine = Vec::new();
     for case in cases {
         let name = s(&case["name"]);
@@ -2183,7 +2399,11 @@ fn commits_reproduce_byte_for_byte_and_say_their_confirmation() {
             "the_last_session_ended",
             "a_connection_ticked_as_a_whole",
             "another_connection_ticked",
-            "only_the_secret_changed"
+            "only_the_secret_changed",
+            "built_in_tools_ticked",
+            "agent_tools_ticked_moved_and_removed",
+            "a_built_in_tools_text_put_back",
+            "an_mcp_server_off"
         ]
     );
 }
@@ -2193,7 +2413,7 @@ fn the_builder_refuses_a_commit_that_breaks_a_rule() {
     let v = vectors();
     let list = device_list();
     let refused = v["commits"]["refused"].as_array().unwrap();
-    assert_eq!(refused.len(), 42);
+    assert_eq!(refused.len(), 48);
     let mut reasons = BTreeSet::new();
     for case in refused {
         let refusal = build_case(&v, &list, case).expect_err(s(&case["name"]));
@@ -2201,7 +2421,7 @@ fn the_builder_refuses_a_commit_that_breaks_a_rule() {
         assert_eq!(refusal.reason, s(&case["reason"]), "{}", case["name"]);
         reasons.insert(refusal.reason);
     }
-    assert_eq!(reasons.len(), 39);
+    assert_eq!(reasons.len(), 43);
 }
 
 /// The first commit of an account, by the core, with fresh nonces.
@@ -2309,7 +2529,7 @@ fn a_commit_keeps_the_bounds_and_seals_with_fresh_nonces() {
 }
 
 #[test]
-fn only_three_kinds_of_commit_are_routine() {
+fn only_the_documented_commits_are_routine() {
     let v = vectors();
     let list = device_list();
     let case = |name: &str| {
@@ -2477,6 +2697,83 @@ fn only_three_kinds_of_commit_are_routine() {
     beside["changes"] = alone;
     beside["nonces"] = json!(["0c".repeat(24), "0d".repeat(24)]);
     assert_eq!(confirmation(&beside), Ok(Confirmation::Routine));
+
+    // A tick of the agent tools: over the committed ones, no word new.
+    let ticked = case("agent_tools_ticked_moved_and_removed");
+    assert_eq!(confirmation(&ticked), Ok(Confirmation::Routine));
+    let own = |id: &str| {
+        json!({"id": id, "name": "One agent merges", "on": true, "scopes": [{"scope": "global"}],
+               "text": "Only one agent merges pull requests."})
+    };
+    type Edit<'a> = (&'a str, &'a dyn Fn(&mut Value));
+    let edited = |of: &Value, edit: &dyn Fn(&mut Value)| {
+        let mut other = of.clone();
+        edit(&mut other["changes"]);
+        other.as_object_mut().unwrap().remove("expect");
+        confirmation(&other)
+    };
+    let words: [Edit; 6] = [
+        ("another name", &|c| {
+            c[0]["content"]["tools"][0]["name"] = json!("GitHub")
+        }),
+        ("another command", &|c| {
+            c[0]["content"]["tools"][0]["command"] = json!("hub")
+        }),
+        ("another text", &|c| {
+            c[0]["content"]["tools"][0]["text"] = json!("Use hub.")
+        }),
+        ("a text on a built-in entry", &|c| {
+            c[0]["content"]["tools"][2]["text"] = json!("Use dialf.")
+        }),
+        ("another rule", &|c| {
+            c[0]["content"]["rules"] = json!([own("my-other")])
+        }),
+        ("the same words under another id", &|c| {
+            c[0]["content"]["rules"][0]["id"] = json!("my-merge")
+        }),
+    ];
+    for (what, edit) in words {
+        assert_eq!(edited(&ticked, edit), Ok(Confirmation::Fresh), "{what}");
+    }
+    let ticks: [Edit; 3] = [
+        ("nothing left", &|c| {
+            c[0]["content"] = json!({"kind": "tools", "tools": [], "rules": []})
+        }),
+        ("another scope", &|c| {
+            c[0]["content"]["rules"][0]["scopes"] = json!([{"scope": "host", "id": "dev-1"}])
+        }),
+        ("a built-in entry added", &|c| {
+            let review = json!({"id": "review", "on": true, "scopes": [{"scope": "global"}]});
+            c[0]["content"]["rules"]
+                .as_array_mut()
+                .unwrap()
+                .push(review);
+        }),
+    ];
+    for (what, edit) in ticks {
+        assert_eq!(edited(&ticked, edit), Ok(Confirmation::Routine), "{what}");
+    }
+
+    // An MCP server's tick: `off` in its rows, and nothing else.
+    let off = case("an_mcp_server_off");
+    assert_eq!(confirmation(&off), Ok(Confirmation::Routine));
+    let both = |changes: &mut Value, part: &str, member: &str, value: &str| {
+        for i in 0..2 {
+            changes[i]["content"][part][member] = json!(value);
+        }
+    };
+    let members: [Edit; 3] = [
+        ("another address", &|c| {
+            both(c, "public", "url", "https://api.example.com/")
+        }),
+        ("other headers", &|c| {
+            both(c, "secret", "headers", r#"{"Authorization":"Bearer t-9"}"#)
+        }),
+        ("a query", &|c| both(c, "secret", "query", "a=b")),
+    ];
+    for (what, edit) in members {
+        assert_eq!(edited(&off, edit), Ok(Confirmation::Fresh), "{what}");
+    }
 }
 
 #[test]

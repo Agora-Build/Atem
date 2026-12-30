@@ -20,6 +20,7 @@ fn state(state: LockState, cause: CredCause, since: u64) -> CredState {
         by: (cause == CredCause::Grant).then(|| MAC.to_string()),
         lock: 0,
         defaults: Vec::new(),
+        tools: None,
     })
     .unwrap()
 }

@@ -27,14 +27,21 @@ pub(super) enum Json {
     String(Zeroizing<String>),
     /// A number: whether it is the integer literal `1`.
     Number(bool),
-    /// `true`, `false` or `null`.
-    Other,
+    Bool(bool),
+    Null,
 }
 
 impl Json {
     pub(super) fn as_str(&self) -> Option<&str> {
         match self {
             Json::String(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    pub(super) fn as_bool(&self) -> Option<bool> {
+        match self {
+            Json::Bool(b) => Some(*b),
             _ => None,
         }
     }
@@ -268,10 +275,14 @@ impl Parser<'_> {
     }
 
     fn literal(&mut self) -> Option<Json> {
-        for word in ["true", "false", "null"] {
+        for (word, value) in [
+            ("true", Json::Bool(true)),
+            ("false", Json::Bool(false)),
+            ("null", Json::Null),
+        ] {
             if self.s[self.pos..].starts_with(word.as_bytes()) {
                 self.pos += word.len();
-                return Some(Json::Other);
+                return Some(value);
             }
         }
         None
@@ -332,6 +343,41 @@ impl Sink for String {
     fn raw(&mut self, text: &str) {
         self.push_str(text);
     }
+}
+
+/// Writes what `each` writes of every item, with a comma between two.
+fn separated<T>(
+    out: &mut dyn Sink,
+    items: impl IntoIterator<Item = T>,
+    each: impl Fn(&mut dyn Sink, T),
+) {
+    for (i, item) in items.into_iter().enumerate() {
+        if i > 0 {
+            out.raw(",");
+        }
+        each(out, item);
+    }
+}
+
+/// Writes an array of strings.
+pub(super) fn write_array<'a>(out: &mut dyn Sink, items: impl IntoIterator<Item = &'a str>) {
+    out.raw("[");
+    separated(out, items, |out, item| out.string(item));
+    out.raw("]");
+}
+
+/// Writes an object of strings, its members as they come.
+pub(super) fn write_object<'a>(
+    out: &mut dyn Sink,
+    members: impl IntoIterator<Item = (&'a str, &'a str)>,
+) {
+    out.raw("{");
+    separated(out, members, |out, (name, value)| {
+        out.string(name);
+        out.raw(":");
+        out.string(value);
+    });
+    out.raw("}");
 }
 
 /// What `write` writes, in a buffer of exactly its size, wiped when dropped.

@@ -284,6 +284,7 @@ impl Holder {
                 .counter()
                 .min(atem_client::canonical::MAX_SAFE_INTEGER),
             defaults,
+            tools: None,
         };
         // Defaults the reader's rules refuse (a file edited by hand, or too
         // many for the state's bound) never keep the state from being told.

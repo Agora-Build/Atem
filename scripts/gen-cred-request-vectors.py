@@ -121,7 +121,7 @@ def why_ok(text):
 def ref_ok(text):
     """A reference but the list's, or a service; an App ID is a name."""
     try:
-        return cred.reference(text) != "names"
+        return cred.reference(text) in ("value", "connection")
     except cred.Refused:
         return cred.SERVICE_RE.fullmatch(text) is not None
 
@@ -355,7 +355,7 @@ def read_default(d):
         kind = cred.reference(d["ref"])
     except cred.Refused:
         return False
-    if kind == "names":
+    if kind not in ("value", "connection"):
         return False
     # A connection is of the service; which one a named value is of, only the
     # list of names says.
@@ -364,8 +364,19 @@ def read_default(d):
     return ("group_id" not in d or matches(UUID4, d["group_id"])) and ("session_id" not in d or matches(SESSION, d["session_id"]))
 
 
+def read_tools(t):
+    return (
+        isinstance(t, dict)
+        and set(t) == {"version", "missing"}
+        and whole(t["version"])
+        and isinstance(t["missing"], list)
+        and all(isinstance(x, str) and re.fullmatch(r"[a-z0-9-]{1,32}", x) for x in t["missing"])
+        and len(set(t["missing"])) == len(t["missing"])
+    )
+
+
 def read_state(s):
-    members = {"state", "since", "cause", "by", "sessions", "lock", "defaults"}
+    members = {"state", "since", "cause", "by", "sessions", "lock", "defaults", "tools"}
     if not isinstance(s, dict) or not set(s) <= members:
         raise Refused("cred")
     if s.get("state") not in ("locked", "unlocked", "session"):
@@ -397,6 +408,9 @@ def read_state(s):
     order = [(cred.ascii_lower(d["service"]).encode(), (d.get("group_id") or d.get("session_id") or "").encode()) for d in defaults]
     if order != sorted(set(order)):
         raise Refused("defaults")
+    # A host that doesn't send its tools yet has none.
+    if "tools" in s and not read_tools(s["tools"]):
+        raise Refused("tools")
     if len(jcs(s).encode()) > MAX_STATE_BYTES:
         raise Refused("size")
 
@@ -879,6 +893,8 @@ def state_cases(now):
         ("the_highest_counter_json_carries", {**started, "lock": MAX_SAFE}, None),
         ("a_default_of_each_scope", {**started, "defaults": [default, of_group, of_session, fish]}, None),
         ("defaults_sorted_by_service_ignoring_case", {**started, "defaults": [{**default, "service": "agora"}, fish]}, None),
+        ("a_host_that_found_no_agent_tools", {**started, "tools": {"version": 0, "missing": []}}, None),
+        ("a_host_that_misses_two_tools", {**by_hand, "tools": {"version": 7, "missing": ["dialf", "my-gh"]}}, None),
         ("not_an_object", "locked", "cred"),
         ("another_member", {**started, "host_id": "dev-1"}, "cred"),
         ("another_state", {**started, "state": "open"}, "state"),
@@ -902,12 +918,19 @@ def state_cases(now):
         ("a_default_with_no_ref", {**started, "defaults": [but(default, "ref")]}, "defaults"),
         ("a_default_with_another_member", {**started, "defaults": [{**default, "repo": "github.com/agora-build/atem"}]}, "defaults"),
         ("a_default_that_is_the_list_of_names", {**started, "defaults": [{**default, "ref": "atem.names"}]}, "defaults"),
+        ("a_default_that_is_the_agent_tools", {**started, "defaults": [{**default, "ref": "Atem.Tools"}]}, "defaults"),
         ("a_default_outside_the_service_rule", {**started, "defaults": [{**default, "service": "Agora:"}]}, "defaults"),
         ("two_defaults_of_the_host_for_a_service", {**started, "defaults": [default, {**default, "ref": "Agora:Live"}]}, "defaults"),
         ("two_defaults_for_a_service_in_another_case", {**started, "defaults": [default, {"service": "agora", "ref": "agora:Live"}]}, "defaults"),
         ("a_default_whose_ref_is_of_another_service", {**started, "defaults": [{**default, "ref": "Cloudflare:Production"}]}, "defaults"),
         ("defaults_out_of_order_by_service", {**started, "defaults": [fish, default]}, "defaults"),
         ("defaults_out_of_order_by_id", {**started, "defaults": [of_session, of_group]}, "defaults"),
+        ("null_tools", {**started, "tools": None}, "tools"),
+        ("tools_with_no_version", {**started, "tools": {"missing": []}}, "tools"),
+        ("tools_with_another_member", {**started, "tools": {"version": 0, "missing": [], "on": []}}, "tools"),
+        ("a_tools_version_below_0", {**started, "tools": {"version": -1, "missing": []}}, "tools"),
+        ("a_missing_tool_twice", {**started, "tools": {"version": 1, "missing": ["dialf", "dialf"]}}, "tools"),
+        ("a_missing_tool_that_is_no_id", {**started, "tools": {"version": 1, "missing": ["my gh"]}}, "tools"),
     ]
     return [judged(name, value, read_state, why_not) for name, value, why_not in cases]
 
@@ -952,7 +975,7 @@ def build(directory):
         (messages, 5 + 7),
         (asks, 4),
         (proofs, 5),
-        (states, 8),
+        (states, 9),
     ):
         assert len({c["expect"].get("refused") for c in cases} - {None}) == reasons, reasons
     return out

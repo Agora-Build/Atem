@@ -88,11 +88,13 @@
 //!   (row, manifest, scope directory, grant), the index subkeys and the
 //!   `scope_hmac`/`name_hmac` of the four scopes (global, host, group,
 //!   repo), a row's reference and its sealed value (a named value, a
-//!   connection, the list of names), the `c1.` seal, a host's floor, the
-//!   checks across statements of a read, the grant's seal, the base-URL and
-//!   key rules, and the signer rule (any current P-256 manager by the
-//!   device list); a manager's builder and signer, the builder of a whole
-//!   commit (which says the confirmation it asks) and who holds which key.
+//!   connection, the list of names, the agent tools), the `c1.` seal, a
+//!   host's floor, the checks across statements of a read, the grant's
+//!   seal, the base-URL and key rules, an MCP server's members and the
+//!   reader of pasted ones, and the signer rule (any current P-256 manager
+//!   by the device list); a manager's builder and signer, the builder of a
+//!   whole commit (which says the confirmation it asks) and who holds which
+//!   key.
 //!
 //! Unlock custody (e2e-encryption.md "Unlock custody (#234)", agreed with
 //! Astation, #120 7727695614):

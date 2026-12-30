@@ -2977,6 +2977,7 @@ mod creds_ops {
                 by: None,
                 lock: 0,
                 defaults: vec![],
+                tools: None,
             }
         }
         let world = World::new(&L);

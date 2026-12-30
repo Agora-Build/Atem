@@ -412,7 +412,7 @@ impl CredKeyring {
 
     /// `cred_open`: what the row gives its reader ([`Opened`]).
     pub(crate) fn open(&mut self, holder: &Holder, asked: &CredRow) -> Result<Opened> {
-        let (_, content) = self.content(holder, asked)?;
+        let (reference, content) = self.content(holder, asked)?;
         let sessions = content.sessions().to_vec();
         let content = match &content {
             Content::Value(named) => {
@@ -425,6 +425,7 @@ impl CredKeyring {
             Content::Names(_) => {
                 OpenedContent::Names(content.to_json().map_err(Coded::refusal)?.to_string())
             }
+            Content::Tools(_) => return Err(no_secret(&reference, "value")),
         };
         Ok(Opened { content, sessions })
     }
@@ -467,7 +468,7 @@ impl CredKeyring {
                 .filter(|_| is_agora(&reference))
                 .or_else(|| connection.secret_field("api_key").map(|key| key.expose()))
                 .ok_or_else(|| no_secret(&reference, "api_key"))?,
-            Content::Names(_) => return Err(no_secret(&reference, "value")),
+            Content::Names(_) | Content::Tools(_) => return Err(no_secret(&reference, "value")),
         };
         Ok(Opened {
             content: OpenedContent::Value(Zeroizing::new(key.to_owned())),

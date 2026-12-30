@@ -133,10 +133,23 @@ fn path_ok(path: &str) -> bool {
 /// or `#`, at most 2,048 bytes. A single-label name (`localhost` included)
 /// is a DNS name too: TLS to that name is the guard, never the name.
 pub fn base_url_ok(value: &str) -> bool {
+    url_ok(value, "https://", dns_name_ok)
+}
+
+/// The base-URL rule with `http://` to this machine: the host is exactly
+/// `localhost` or `127.0.0.1`. Only for an MCP server with nothing secret
+/// ([`super::mcp`]).
+pub(super) fn local_url_ok(value: &str) -> bool {
+    url_ok(value, "http://", |host| {
+        matches!(host, "localhost" | "127.0.0.1")
+    })
+}
+
+fn url_ok(value: &str, scheme: &str, host_ok: impl Fn(&str) -> bool) -> bool {
     if !(1..=MAX_BASE_URL_BYTES).contains(&value.len()) || !visible_ascii(value) {
         return false;
     }
-    let Some(rest) = value.strip_prefix("https://") else {
+    let Some(rest) = value.strip_prefix(scheme) else {
         return false;
     };
     if value.contains(['?', '#']) {
@@ -153,7 +166,7 @@ pub fn base_url_ok(value: &str) -> bool {
         Some((host, port)) => (host, Some(port)),
         None => (authority, None),
     };
-    if !dns_name_ok(host) {
+    if !host_ok(host) {
         return false;
     }
     match port {
@@ -264,6 +277,29 @@ mod tests {
         assert_eq!(path.len(), MAX_BASE_URL_BYTES);
         assert!(base_url_ok(&path));
         assert!(!base_url_ok(&format!("{path}p")));
+    }
+
+    #[test]
+    fn local_urls() {
+        for ok in [
+            "http://localhost",
+            "http://localhost:8931/mcp",
+            "http://127.0.0.1:3000/",
+        ] {
+            assert!(local_url_ok(ok), "{ok}");
+        }
+        for bad in [
+            "https://localhost",
+            "http://LOCALHOST",
+            "http://127.0.0.2",
+            "http://localhost.example.com",
+            "http://localhost@example.com",
+            "http://[::1]:3000",
+            "http://localhost:0",
+            "http://localhost/mcp?key=1",
+        ] {
+            assert!(!local_url_ok(bad), "{bad}");
+        }
     }
 
     /// Exactly WHATWG's classification for every host the label rules

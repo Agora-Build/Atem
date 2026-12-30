@@ -69,11 +69,11 @@ These stay as defined. This document says only what differs.
 
 **A named value is in one scope.** Copy To makes a separate credential in another scope, with its own row and its own entry in the list. The same name may so exist in several scopes with different values.
 
-**A new key from the service.** When a service hands over a new key, the manager signs the new version of the connection's rows with no confirmation. That holds only while nothing but the secret changes: the same reference, the same scopes and the same public fields, and, for a row with `sessions`, the same sessions. A new version that changes a public field, such as `base_url` or `app_id`, asks for a fresh confirmation: it changes where the key is sent or which app it belongs to. Every other credential write asks for a fresh confirmation, except the three below.
+**A new key from the service.** When a service hands over a new key, the manager signs the new version of the connection's rows with no confirmation. That holds only while nothing but the secret changes: the same reference, the same scopes and the same public fields, and, for a row with `sessions`, the same sessions. A new version that changes a public field, such as `base_url` or `app_id`, asks for a fresh confirmation: it changes where the key is sent or which app it belongs to. It isn't for an MCP server: its secret is typed by the owner, so a new one asks for a confirmation. Every other credential write asks for a fresh confirmation, except the three below.
 
 **A connection ticked as a whole.** A commit that only adds entries with no scope to the list of names, each for a connection, needs no confirmation. It writes the list and changes nothing else: no other row, no manifest of another scope, no default, and no entry the list already holds. It gives no host access ("The list of names").
 
-**A tick of the agent tools or of an MCP server.** Two commits need no confirmation. One writes only `atem.tools`, and only changes `on`, `scopes` and the order of entries it holds, removes entries or a built-in entry's `text`, or adds a built-in entry with nothing but `id`, `on` and `scopes`. The other changes only `off` of an MCP server's rows. A new entry of the owner's, and any new or changed `name`, `command` or `text`, ask for one: every agent the entry is for follows it from then on.
+**A tick of the agent tools or of an MCP server.** Two commits need no confirmation. One writes only `atem.tools`, and only changes `on`, `scopes` and the order of entries it holds, removes entries or a built-in entry's `text`, or adds a built-in entry with nothing but `id`, `on` and `scopes`. The other changes only `off`, in the rows of one MCP server. A new entry of the owner's, and any new or changed `name`, `command` or `text`, ask for one: every agent the entry is for follows it from then on.
 
 **For one session.** A row in a `host` scope may carry one more member, `"sessions": ["ses-…", …]`, with 1 to 32 session ids. The host uses that row only for those sessions while they run, and treats it as absent for everything else. It is a rule the host applies, not a barrier against the user's other processes.
 
@@ -137,7 +137,7 @@ They are one row in the `global` scope, named `atem.tools`. It is signed, sealed
 | `scopes` | 1 to 64 scopes, each once, written as in the list of names: where it applies |
 | `name` | The display-name rule of [atem-identity.md](atem-identity.md). For the apps. Absent on a built-in entry |
 | `command` | Only on a tool: the program's name, 1 to 64 of `[A-Za-z0-9._+-]`, with no path and no arguments. Absent on a built-in entry |
-| `text` | What agents read: 1 to 300 Unicode scalars after NFC for a tool, 1 to 1,000 for a rule, on one line, with no control or format character and no `atem:memory:`. Absent on a built-in entry whose words the owner didn't change |
+| `text` | What agents read, in Unicode NFC: 1 to 300 Unicode scalars for a tool, 1 to 1,000 for a rule, on one line, with no control or format character and no `atem:memory:`. Absent on a built-in entry whose words the owner didn't change |
 
 - **Built-in entries.** The shared core holds their names, commands, texts and defaults, so the apps show what agents read:
 
@@ -154,7 +154,7 @@ They are one row in the `global` scope, named `atem.tools`. It is signed, sealed
   - `memory` never has a `text`: Atem writes it for each agent, because Claude and Codex keep memory in different ways.
 - **The order** is the row's: an app moves an entry by writing the list in another order, with no confirmation.
 - **Read strictly.** An `id` with no `my-` that isn't a built-in one, or anything else that isn't in the table, makes the row refused. The host keeps using its last verified copy. An app writes nothing over such a row and says it needs an update.
-- **The limit for all of them.** The texts of the entries that are on, built-in ones included, are at most 8,192 bytes of UTF-8 together, with `memory` counted as 600. The shared core counts them. Every session reads them, and none is ever cut.
+- **The limit for all of them.** The texts of the entries that are on, built-in ones included, are at most 8,192 bytes of UTF-8 together, with `memory` counted as 600. The shared core counts them when a row is written, not when it is read. Every session reads them, and none is ever cut.
 
 **On the host:**
 
@@ -234,13 +234,18 @@ An MCP server is a connection `MCP:<name>`: its access, its rows and its place i
 |---|---|
 | `<name>` | 1 to 32 of `[A-Za-z0-9 _-]`, the first and last a letter or digit. Agents see `atem_` and the name in lowercase, with `_` for a space: `MCP:GitHub Copilot` is `atem_github_copilot`. Two connections whose names agents would see as the same are refused |
 | `public.url` | The address of a server over streamable HTTP, by the base-URL rule. With no `headers` and no `query`, also `http` to `localhost` or `127.0.0.1` |
-| `public.command`, `public.args` | A program the host starts, by name or absolute path, and its arguments: a JSON array of strings, as text. `args` is absent when there are none |
+| `public.command`, `public.args` | A program the host starts, a bare program name or an absolute path with no control character, and its arguments: a JSON array, as text, of at least one string, none with a NUL. `args` is absent when there are none |
 | `public.off` | `"1"`: not ticked. The rows stay, and no agent gets the server |
-| `secret.headers` | With `url`: a JSON object, as text, of 1 to 16 header names and their values |
-| `secret.query` | With `url`: what stands after the `?` of the address, without it. An app splits the address when it saves, so `public.url` never has one |
-| `secret.env` | With `command`: a JSON object, as text, of 1 to 16 variable names and their values |
+| `secret.headers` | With `url`: a JSON object, as text, of 1 to 16 header names and their values. A name is an HTTP token, there once whatever its case; a value is printable ASCII |
+| `secret.query` | With `url`: what stands after the `?` of the address, without it, in visible ASCII with no `#`. An app splits the address when it saves, so `public.url` never has one |
+| `secret.env` | With `command`: a JSON object, as text, of 1 to 16 variable names and their values. A name is `[A-Za-z_][A-Za-z0-9_]*`; a value is any text without a NUL, line breaks (a private key has them) and the empty value included |
 
-- Exactly one of `url` and `command` is there. All that a server's own instructions put under `headers` or `env`, or after the address's `?`, goes into `secret`, so nobody has to tell a key from a setting.
+- Exactly one of `url` and `command` is there, and any other member is refused, by its name. All that a server's own instructions put under `headers` or `env`, or after the address's `?`, goes into `secret`, so nobody has to tell a key from a setting.
+- **Pasted settings.** An app also takes the settings that a server's own instructions print: strict JSON, `{"mcpServers": {…}}`, `{"servers": {…}}`, the servers by name, or one server alone, for which the app asks a name.
+  - `type` may be `stdio`, `http`, `streamable-http` or `streamableHttp`. `sse` has a refusal of its own; any other `type`, or one that doesn't fit the rest (`stdio` with a `url`), is refused as the member `type`. A member other than `type`, `url`, `headers`, `command`, `args` and `env` is refused by its name, which can be as long as the text: an app shortens it.
+  - A value with a placeholder, such as `${API_KEY}`, is refused too: only the program the settings were written for fills it in. The refusal names the member, and the header or variable. A value typed into the app's own form may hold such text.
+  - A server whose name isn't allowed, or that agents would see as an earlier one's, keeps its settings: the app asks only for another name.
+  - A refused server, or one that isn't an object, doesn't stop the others.
 - **At least one scope.** The secret lives only in the connection's rows, so an app refuses to save an MCP server with no scope. When its last scope goes, with a group or a host that is removed, the change that takes that scope out of the list of names removes the entry too.
 - **The agent never gets the secret.** For a `url` with `headers` or a `query`, the session's key proxy listens on 127.0.0.1, takes a temporary token from the agent and puts them in, to that address only. For a `command`, the agent starts `atem` with the server's name, and `atem` starts the program with `env` in that program's environment alone. Nothing secret stands on a command line, in the agent's environment or in a file. `args` are public and do stand on the program's command line, so a key belongs in `env`.
 - **What that doesn't stop.** Agents run as the host's own user. One that sets out to find a key could ask the cred agent for it as Atem does, or read it from the program's environment. The owner should give each key few rights.

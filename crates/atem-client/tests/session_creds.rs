@@ -12,7 +12,7 @@ use atem_client::principal::Need;
 use atem_client::session::creds::{
     CREDS_FEATURE, CredAnswer, CredAnswerOutcome, CredAnswerResult, CredCause, CredChanged,
     CredRequestsResult, CredState, CredsError, CredsRequest, DefaultScope, HostDefault,
-    HostLockResult, LockState, MAX_REQUESTS, MAX_STATE_BYTES, creds_allowed,
+    HostLockResult, HostTools, LockState, MAX_REQUESTS, MAX_STATE_BYTES, creds_allowed,
 };
 use atem_client::session::r9::Incoming;
 use atem_client::session::unlock::UnlockError;
@@ -236,7 +236,8 @@ const GROUP: &str = "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b";
 fn example() -> Value {
     json!({"state": "locked", "since": 1_793_264_007_000u64, "cause": "manager",
         "by": "dev-phone", "lock": 3,
-        "defaults": [{"service": "Agora", "ref": "Agora:Playground", "group_id": GROUP}]})
+        "defaults": [{"service": "Agora", "ref": "Agora:Playground", "group_id": GROUP}],
+        "tools": {"version": 7, "missing": ["dialf"]}})
 }
 
 fn default(service: &str, scope: DefaultScope) -> HostDefault {
@@ -262,7 +263,20 @@ fn a_cred_state_is_written_and_read() {
             }
         )]
     );
+    assert_eq!(
+        state.tools,
+        Some(HostTools {
+            version: 7,
+            missing: vec!["dialf".into()]
+        })
+    );
     assert_eq!(state.to_json(), example());
+    // A host that doesn't send its tools yet.
+    let mut without = example();
+    without.as_object_mut().unwrap().remove("tools");
+    let state = CredState::from_json(&without).unwrap();
+    assert_eq!(state.tools, None);
+    assert_eq!(state.to_json(), without);
 
     let session = CredState {
         state: LockState::Session {
@@ -282,6 +296,10 @@ fn a_cred_state_is_written_and_read() {
             ),
             default("Fish", DefaultScope::Host),
         ],
+        tools: Some(HostTools {
+            version: 7,
+            missing: vec!["dialf".into(), "my-gh".into()],
+        }),
     };
     let changed = CredChanged::new(session.clone()).unwrap();
     let message = changed.to_json();
@@ -369,6 +387,22 @@ fn a_cred_state_is_read_strictly() {
     edit("a default with no service", "defaults", |s| {
         s["defaults"][0]["service"] = json!("a:service")
     });
+    edit("tools null", "tools", |s| s["tools"] = json!(null));
+    edit("tools with no version", "tools", |s| {
+        s["tools"] = json!({"missing": []})
+    });
+    edit("a tools version past 2^53-1", "tools", |s| {
+        s["tools"]["version"] = json!(1u64 << 53)
+    });
+    edit("a missing tool twice", "tools", |s| {
+        s["tools"]["missing"] = json!(["dialf", "dialf"])
+    });
+    edit("a missing tool with no id", "tools", |s| {
+        s["tools"]["missing"] = json!(["my gh"])
+    });
+    edit("another member of tools", "tools", |s| {
+        s["tools"]["on"] = json!([])
+    });
     for (why, state, member) in cases {
         assert_eq!(CredState::from_json(&state), Err(member), "{why}");
     }
@@ -391,6 +425,7 @@ fn a_cred_state_is_read_strictly() {
 #[test]
 fn a_cred_state_has_one_size_bound() {
     let mut state = CredState::from_json(&example()).unwrap();
+    state.tools = None;
     state.defaults = (0..400)
         .map(|i| HostDefault {
             service: format!("service-{i:03}"),

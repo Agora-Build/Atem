@@ -23,9 +23,14 @@
 //!   commit changes adds and drops exactly the rows the commit writes and
 //!   deletes. A named value in a second scope so needs its own entry
 //!   (Copy To). A row with `sessions` is never named, and a connection
-//!   whose entry has no scope has no other row;
+//!   whose entry has no scope has no other row. The agent tools are no
+//!   credential: the list never names their row;
 //! - **a connection's rows are the same.** A commit that puts a
 //!   connection puts it in every scope its entries name, with one content;
+//! - **the agent tools** are over the committed row, which the commit is
+//!   given and which opens: nothing is written over a row this crate can't
+//!   read. What is on keeps the limit of its texts
+//!   ([`AgentTools::check_to_save`]);
 //! - the bounds (a sealed value's 65,536 bytes, a manifest's 1,024
 //!   entries, a counter's 2^62) and a scope key's kid used once;
 //! - **the size**: what the commit puts into the Station's request
@@ -40,14 +45,24 @@
 //!   the same sessions (none in both included), so only the secret
 //!   changes. A row the manifest doesn't list, a committed row the commit
 //!   lacks, a changed public field (`base_url`, `app_id`) or other
-//!   sessions ask the fresh confirmation;
+//!   sessions ask the fresh confirmation, and so does an MCP server's new
+//!   secret, which the owner types;
 //! - [`Change::RemoveSessions`]: session ids taken from a `sessions` row,
 //!   or that row deleted when none is left ("For one session"), built from
 //!   the committed row, nothing else changed;
 //!
-//! or when its one change is the list of names with entries added, each a
-//! connection's with no scope, and nothing else changed: no entry it held,
-//! their order, or a default ("A connection ticked as a whole").
+//! or when all it does is one of:
+//! - the list of names with entries added, each a connection's with no
+//!   scope, and nothing else changed: no entry it held, their order, or a
+//!   default ("A connection ticked as a whole");
+//! - the agent tools with entries they held ticked, given other scopes,
+//!   moved or removed, a built-in entry's `text` removed, or a built-in
+//!   entry added with no `text` ("A tick of the agent tools or of an MCP
+//!   server"). An entry of the owner's added, or any new or changed `name`,
+//!   `command` or `text`, asks the fresh confirmation;
+//! - one MCP server's new version, in every scope its entries name, each
+//!   row over a committed row the commit was given, with only `off`
+//!   changed: the same secret, sessions and other public fields.
 //!
 //! Every other commit asks the owner's fresh confirmation.
 //!
@@ -68,13 +83,15 @@ use super::grant::{GrantFor, SealedGrant, seal_grant};
 use super::holders::may_be_granted;
 use super::index::{IndexKeys, Scope};
 use super::list::NamesList;
-use super::names::{NAMES_LIST, RefKind, Reference};
+use super::mcp;
+use super::names::{NAMES_LIST, RefKind, Reference, TOOLS_LIST};
 use super::read::{PinnedManifest, Signed, VerifiedDirectory, check_row};
-use super::sealed::{self, Content, open_value};
+use super::sealed::{self, Connection, Content, open_value};
 use super::sign::{CredStatementRequest, check_counter, cred_statement_request};
 use super::statements::{
     Directory, DirectoryPin, Grant, GrantType, Manifest, ManifestEntry, Row, StatementKind, kid_ok,
 };
+use super::tools::AgentTools;
 use super::value::{self, CredText, TextBinding, ct_hash, open_name};
 use super::verify::{Device, signer_key};
 use super::{CredResult, Refusal, RefusalClass};
@@ -145,8 +162,9 @@ pub struct StoredRow {
 /// commit needs: every row of a scope that gets a new key, and of every
 /// scope with a new index key; the row of the list of names (in `global`)
 /// for a commit that puts or deletes a row, deletes a scope or changes the
-/// list; a row whose sessions it changes; a connection's row it puts a new
-/// version of (without it the commit asks the fresh confirmation).
+/// list; the row of the agent tools for a commit that changes them; a row
+/// whose sessions it changes; a connection's row it puts a new version of
+/// (without it the commit asks the fresh confirmation).
 #[derive(Debug, Clone)]
 pub struct ScopeState {
     pub scope: Scope,
@@ -199,6 +217,8 @@ pub enum Change {
     /// The list of names, put or changed: the `atem.names` row of
     /// `global`.
     Names(NamesList),
+    /// The agent tools, put or changed: the `atem.tools` row of `global`.
+    Tools(AgentTools),
     /// Session ids taken from a `sessions` row; the row deleted when none
     /// is left.
     RemoveSessions {
@@ -212,10 +232,11 @@ pub enum Change {
 /// for a host lock statement ([`super::host_lock`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Confirmation {
-    /// No confirmation: the commit only gives a connection a new secret
-    /// (its public fields and its sessions as committed), takes sessions
-    /// away, or lists connections with no scope; the host lock statement
-    /// moves no flag toward access.
+    /// No confirmation: the commit only gives a connection that isn't an
+    /// MCP server a new secret (its public fields and its sessions as
+    /// committed), takes sessions away, lists connections with no scope, or
+    /// ticks agent tools or an MCP server; the host lock statement moves no
+    /// flag toward access.
     Routine,
     /// The owner's fresh confirmation, never a cached approval.
     Fresh,
@@ -545,6 +566,31 @@ fn only_secret_differs(committed: &Content, content: &Content) -> bool {
     }
 }
 
+/// Whether an MCP server's new content is its committed row's with nothing
+/// but `off` changed.
+fn only_off_differs(committed: &Content, content: &Content) -> bool {
+    let (Content::Connection(old), Content::Connection(new)) = (committed, content) else {
+        return false;
+    };
+    let others = |connection: &Connection| -> Vec<(String, String)> {
+        let public = connection.public().iter();
+        public.filter(|(name, _)| name != "off").cloned().collect()
+    };
+    others(old) == others(new)
+        && old.secret() == new.secret()
+        && same_sessions(committed.sessions(), content.sessions())
+}
+
+/// Whether every change puts a row of one MCP server.
+fn one_mcp_server(changes: &[Change]) -> bool {
+    let mut servers = changes.iter().map(|change| match change {
+        Change::Put { reference, .. } => mcp::server_name(reference).and(Some(reference)),
+        _ => None,
+    });
+    let first = servers.next().flatten();
+    first.is_some_and(|first| servers.all(|other| other.is_some_and(|other| other.same(first))))
+}
+
 fn build(
     input: &CommitInput<'_>,
     changes: &[Change],
@@ -680,7 +726,14 @@ fn build(
 
     // The rows put and deleted.
     let names_reference = Reference::parse(NAMES_LIST)?;
-    let as_the_list = || Refusal::malformed("the list of names is changed as the list");
+    let tools_reference = Reference::parse(TOOLS_LIST)?;
+    let is_a_credential = |reference: &Reference| match reference.kind() {
+        RefKind::Value | RefKind::Connection => Ok(()),
+        RefKind::Names => Err(Refusal::malformed(
+            "the list of names is changed as the list",
+        )),
+        RefKind::Tools => Err(Refusal::malformed("the agent tools are changed as a whole")),
+    };
     let mut new_list: Option<&NamesList> = None;
     for change in changes {
         let (scope, reference, asked) = match change {
@@ -689,22 +742,23 @@ fn build(
                 reference,
                 content,
             } => {
-                if reference.kind() == RefKind::Names {
-                    return Err(as_the_list());
-                }
+                is_a_credential(reference)?;
                 content.check(reference, scope)?;
                 (scope, reference, Asked::Put(content.clone()))
             }
             Change::Delete { scope, reference } => {
-                if reference.kind() == RefKind::Names {
-                    return Err(as_the_list());
-                }
+                is_a_credential(reference)?;
                 (scope, reference, Asked::Delete)
             }
             Change::Names(list) => {
                 new_list = Some(list);
                 let content = Content::names(list.clone());
                 (&Scope::Global, &names_reference, Asked::Put(content))
+            }
+            Change::Tools(tools) => {
+                tools.check_to_save()?;
+                let content = Content::tools(tools.clone());
+                (&Scope::Global, &tools_reference, Asked::Put(content))
             }
             Change::RemoveSessions {
                 scope,
@@ -775,18 +829,33 @@ fn build(
     // "A connection ticked as a whole": the list's change, alone.
     let mut ticked = false;
     if listed {
-        let old_list = committed_list(input, &index, &work, &names_reference)?;
+        let old_list = match committed_global(input, &index, &work, &names_reference)? {
+            Some(Content::Names(list)) => list,
+            _ => NamesList::empty(),
+        };
         let list = new_list.unwrap_or(&old_list);
         check_list(changes, &old_list, list, new_list.is_some(), &name_of)?;
         ticked = matches!(changes, [Change::Names(_)]) && only_ticks(&old_list, list);
     }
-
-    // Which confirmation.
-    let mut confirmation = Confirmation::Routine;
+    // The agent tools, over the ones committed.
     for change in changes {
-        let routine = match change {
+        if let Change::Tools(tools) = change {
+            let old = match committed_global(input, &index, &work, &tools_reference)? {
+                Some(Content::Tools(old)) => old,
+                _ => AgentTools::empty(),
+            };
+            ticked = changes.len() == 1 && tools.only_ticks(&old);
+        }
+    }
+
+    // Which confirmation. An MCP server's tick is the commit's one thing,
+    // so nothing else routine is in it.
+    let mut routine = true;
+    let mut switched = one_mcp_server(changes);
+    for change in changes {
+        routine &= match change {
             Change::RemoveSessions { .. } => true,
-            Change::Names(_) => ticked,
+            Change::Names(_) | Change::Tools(_) => ticked,
             Change::Put {
                 scope,
                 reference,
@@ -794,19 +863,25 @@ fn build(
             } if reference.kind() == RefKind::Connection => {
                 let scope_hmac = hmac_of(scope);
                 let scoped = &work[&scope_hmac.0];
-                match scoped.entry(&name_of(scope, reference)?) {
-                    None => false,
-                    Some(entry) => scoped
-                        .open(account, &scope_hmac, entry)?
-                        .is_some_and(|(_, committed)| only_secret_differs(&committed, content)),
-                }
+                let committed = match scoped.entry(&name_of(scope, reference)?) {
+                    None => None,
+                    Some(entry) => scoped.open(account, &scope_hmac, entry)?,
+                };
+                let over = |only: fn(&Content, &Content) -> bool| {
+                    committed
+                        .as_ref()
+                        .is_some_and(|(_, old)| only(old, content))
+                };
+                switched &= over(only_off_differs);
+                mcp::server_name(reference).is_none() && over(only_secret_differs)
             }
             _ => false,
         };
-        if !routine {
-            confirmation = Confirmation::Fresh;
-        }
     }
+    let confirmation = match routine || switched {
+        true => Confirmation::Routine,
+        false => Confirmation::Fresh,
+    };
 
     // The statements.
     let request = |kind: StatementKind, statement: Vec<u8>| {
@@ -1088,21 +1163,21 @@ fn size_of(input: &CommitInput<'_>, commit: &Commit) -> usize {
     statements.chain(texts).chain(grants).sum()
 }
 
-/// The committed list of names: the `atem.names` row of `global`, opened
-/// from the state given; empty with no directory, no `global` scope or no
-/// such row.
-fn committed_list(
+/// The committed row of `global` that `reference` names, the list of names
+/// or the agent tools, opened from the state given; none with no directory,
+/// no `global` scope or no such row.
+fn committed_global(
     input: &CommitInput<'_>,
     index: &IndexKeys,
     work: &BTreeMap<[u8; 32], Work<'_>>,
-    names_reference: &Reference,
-) -> CredResult<NamesList> {
+    reference: &Reference,
+) -> CredResult<Option<Content>> {
     let scope_hmac = index.scope_hmac(&Scope::Global);
     if input
         .directory
         .is_none_or(|directory| directory.pin(&scope_hmac).is_none())
     {
-        return Ok(NamesList::empty());
+        return Ok(None);
     }
     let global = work
         .get(&scope_hmac.0)
@@ -1112,18 +1187,19 @@ fn committed_list(
                 "the commit lacks the state of the global scope, which holds the list of names",
             )
         })?;
-    let name_hmac = index.name_hmac(&scope_hmac, names_reference.as_str())?;
+    let name_hmac = index.name_hmac(&scope_hmac, reference.as_str())?;
     let Some(entry) = global.entry(&name_hmac) else {
-        return Ok(NamesList::empty());
+        return Ok(None);
     };
     match global.open(input.list.account_id(), &scope_hmac, entry)? {
-        Some((_, Content::Names(list))) => Ok(list),
+        Some((_, content)) if content.kind() == reference.kind() => Ok(Some(content)),
         Some(_) => Err(Refusal::mismatch(
             "the sealed value's kind isn't its reference's",
         )),
-        None => Err(Refusal::malformed(
-            "the commit lacks the stored row of the list of names",
-        )),
+        None => Err(Refusal::malformed(match reference.kind() {
+            RefKind::Tools => "the commit lacks the stored row of the agent tools",
+            _ => "the commit lacks the stored row of the list of names",
+        })),
     }
 }
 

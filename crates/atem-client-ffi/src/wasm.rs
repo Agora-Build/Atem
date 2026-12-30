@@ -1009,13 +1009,48 @@ fn ok_big<T: serde::Serialize>(r: Result<T, AtemError>) -> JsResult<JsValue> {
     to_js_big(&r.map_err(js_error)?)
 }
 
+/// The record in the argument `what` of a Credentials export. The refusal
+/// says what it takes ([`shape_of`]), never what was given: that may hold a
+/// secret, and serde's own text repeats it.
 fn from_js<T: serde::de::DeserializeOwned>(v: JsValue, what: &str) -> JsResult<T> {
-    serde_wasm_bindgen::from_value(v).map_err(|e| {
+    serde_wasm_bindgen::from_value(v).map_err(|_| {
         js_error(AtemError::Credential {
             code: "malformed".into(),
-            detail: format!("{what}: {e}"),
+            detail: format!("{what}: expected {}", shape_of(what)),
         })
     })
+}
+
+/// What the argument `what` of a Credentials export takes.
+fn shape_of(what: &str) -> &'static str {
+    match what {
+        "scope" => "{kind, id}",
+        "scopes" => "[{kind, id}]",
+        "binding" => "{account, scopeHmac, kid, nameHmac, version}",
+        "content" => {
+            "{type: \"value\", value, sessions}, {type: \"connection\", publicFields, secretFields, sessions}, {type: \"names\", list} or {type: \"tools\", tools}"
+        }
+        "list" => {
+            "{entries: [{reference, service, description, scopes}], defaults: [{service, reference, groupId}]}"
+        }
+        "tools" => "{tools: [{id, on, scopes, name, command, text}], rules: […]}",
+        "publicFields" | "secretFields" => "[{name, value}]",
+        "statement" => {
+            "{type: \"row\", row}, {type: \"manifest\", manifest}, {type: \"directory\", directory} or {type: \"grant\", grant}"
+        }
+        "device" => "{deviceId, devicePub}",
+        "floor" => "{counter, hash}",
+        "directory" | "manifest" | "row" | "previous" => "{statement, signature}",
+        "a read's input" => {
+            "{device, floor, grants, directory, refetch, scopeHmac, nameHmac, manifest, row, valueC1, nameC1}"
+        }
+        "input" => "{signer, index, floor, directory, scopes}",
+        "changes" => "[{type, …}], each a change",
+        "index" | "key" => "{kid, key}",
+        "grant" => "{grantType, scope, scopeHmac, kid, dirCounter}",
+        "view" | "before" | "after" => "{hosts, groups: [{groupId, hosts, repos}]}",
+        _ => "what its export documents",
+    }
 }
 
 fn cred_kind(name: &str) -> JsResult<crate::credentials::CredStatementKind> {
@@ -1059,8 +1094,8 @@ pub fn cred_service_valid(service: String) -> bool {
     crate::credentials::cred_service_valid(service)
 }
 
-/// A reference read by its rule: `{kind: "value" | "connection" | "names",
-/// service, key}` (`credentials::cred_reference`).
+/// A reference read by its rule: `{kind: "value" | "connection" | "names" |
+/// "tools", service, key}` (`credentials::cred_reference`).
 #[wasm_bindgen(js_name = credReference)]
 pub fn cred_reference(reference: String) -> JsResult<JsValue> {
     ok(crate::credentials::cred_reference(reference))
@@ -1117,10 +1152,11 @@ pub fn cred_associated_data(kind: String, binding: JsValue) -> JsResult<Vec<u8>>
 /// The sealed JSON of what the row named `reference` in `scope` holds
 /// (`credentials::cred_content_json`). `content` is `{type: "value",
 /// value, sessions}`, `{type: "connection", publicFields, secretFields,
-/// sessions}` (fields `[{name, value}]`) or `{type: "names", list}` (`list`
+/// sessions}` (fields `[{name, value}]`), `{type: "names", list}` (`list`
 /// `{entries: [{reference, service, description, scopes}], defaults:
-/// [{service, reference, groupId}]}`); `sessions` is `[]` for a row for
-/// every session.
+/// [{service, reference, groupId}]}`) or `{type: "tools", tools}` (`tools`
+/// `{tools: [{id, on, scopes, name, command, text}], rules: […]}`);
+/// `sessions` is `[]` for a row for every session.
 #[wasm_bindgen(js_name = credContentJson)]
 pub fn cred_content_json(reference: String, scope: JsValue, content: JsValue) -> JsResult<String> {
     err(crate::credentials::cred_content_json(
@@ -1270,6 +1306,81 @@ pub fn cred_names_service_alone(
         service,
         group_id,
     ))
+}
+
+/// The agent tools an argument carries, `undefined` or `null` for no row.
+fn js_tools(tools: JsValue) -> JsResult<Option<crate::credentials::CredAgentTools>> {
+    if tools.is_undefined() || tools.is_null() {
+        return Ok(None);
+    }
+    from_js(tools, "tools").map(Some)
+}
+
+/// The built-in agent tools: `[{id, kind: "tool" | "rule", name, command,
+/// text, on}]` (`credentials::cred_tools_built_in`).
+#[wasm_bindgen(js_name = credToolsBuiltIn)]
+pub fn cred_tools_built_in() -> JsResult<JsValue> {
+    to_js(&crate::credentials::cred_tools_built_in())
+}
+
+/// Every agent tool in the order agents see, of a row (`{tools, rules}`) or
+/// of none: `[{id, kind, builtIn, textChanged, on, scopes, name, command,
+/// text}]` (`credentials::cred_tools_effective`).
+#[wasm_bindgen(js_name = credToolsEffective)]
+pub fn cred_tools_effective(tools: JsValue) -> JsResult<JsValue> {
+    ok(crate::credentials::cred_tools_effective(js_tools(tools)?))
+}
+
+/// The bytes of the texts that are on (`credentials::cred_tools_total`).
+#[wasm_bindgen(js_name = credToolsTotal)]
+pub fn cred_tools_total(tools: JsValue) -> JsResult<u32> {
+    err(crate::credentials::cred_tools_total(js_tools(tools)?))
+}
+
+/// Why the agent tools can't be saved, `{code, kind, index}`, or null
+/// (`credentials::cred_tools_check`).
+#[wasm_bindgen(js_name = credToolsCheck)]
+pub fn cred_tools_check(tools: JsValue) -> JsResult<JsValue> {
+    let tools = from_js(tools, "tools")?;
+    to_js(&crate::credentials::cred_tools_check(tools))
+}
+
+/// Why an MCP server can't be saved, `{code, member, name}`, or null; the
+/// fields as a connection's, `[{name, value}]`
+/// (`credentials::cred_mcp_check`).
+#[wasm_bindgen(js_name = credMcpCheck)]
+pub fn cred_mcp_check(
+    name: String,
+    public_fields: JsValue,
+    secret_fields: JsValue,
+) -> JsResult<JsValue> {
+    to_js(&crate::credentials::cred_mcp_check(
+        name,
+        from_js(public_fields, "publicFields")?,
+        from_js(secret_fields, "secretFields")?,
+    ))
+}
+
+/// The name agents see an MCP server by
+/// (`credentials::cred_mcp_agent_name`).
+#[wasm_bindgen(js_name = credMcpAgentName)]
+pub fn cred_mcp_agent_name(name: String) -> String {
+    crate::credentials::cred_mcp_agent_name(name)
+}
+
+/// An address as typed, split: `{url, query, refusal}`
+/// (`credentials::cred_mcp_split_address`).
+#[wasm_bindgen(js_name = credMcpSplitAddress)]
+pub fn cred_mcp_split_address(address: String) -> JsResult<JsValue> {
+    to_js(&crate::credentials::cred_mcp_split_address(address))
+}
+
+/// The servers of pasted settings: `{servers: [{name, nameRefusal,
+/// publicFields, secretFields, refusal}], refusal}`
+/// (`credentials::cred_mcp_read_pasted`).
+#[wasm_bindgen(js_name = credMcpReadPasted)]
+pub fn cred_mcp_read_pasted(text: String) -> JsResult<JsValue> {
+    to_js(&crate::credentials::cred_mcp_read_pasted(text))
 }
 
 /// SHA-256 (hex) of a `c1.` text.
@@ -1515,7 +1626,7 @@ pub fn cred_check_row(
 pub fn cred_check_read(log: &MembershipLog, input: JsValue) -> JsResult<JsValue> {
     ok_big(crate::credentials::cred_check_read(
         log.0.clone(),
-        from_js(input, "input")?,
+        from_js(input, "a read's input")?,
     ))
 }
 
@@ -1651,10 +1762,11 @@ fn js_byte_arrays(arrays: Vec<Vec<u8>>) -> js_sys::Array {
 /// built from the state the app holds and a list of changes. The core
 /// says which confirmation the commit asks: `signRequests()` carry purpose
 /// `"credentials_routine"` (no confirmation) only for a commit that gives a
-/// connection a new secret (its committed row given, its public fields and
-/// its sessions unchanged), takes ended sessions away or only adds
-/// connections' entries with no scope to the list of names, else
-/// `"credentials"` (a fresh confirmation).
+/// connection a new secret (no MCP server's, its committed row given, its
+/// public fields and its sessions unchanged), takes ended sessions away,
+/// only adds connections' entries with no scope to the list of names, or
+/// only ticks the agent tools or one MCP server, else `"credentials"` (a
+/// fresh confirmation).
 #[wasm_bindgen]
 pub struct CredCommit(crate::credentials::CredCommit);
 
@@ -1666,8 +1778,9 @@ impl CredCommit {
     /// `changes` is a list of `{type: "put", scope, reference, content}`,
     /// `{type: "delete", scope, reference}`, `{type: "add_scope", scope,
     /// key}`, `{type: "delete_scope", scope}`, `{type: "new_key", scope,
-    /// key}`, `{type: "new_index_key", key}`, `{type: "names", list}` and
-    /// `{type: "remove_sessions", scope, reference, sessions}`.
+    /// key}`, `{type: "new_index_key", key}`, `{type: "names", list}`,
+    /// `{type: "tools", tools}` and `{type: "remove_sessions", scope,
+    /// reference, sessions}`.
     #[wasm_bindgen(constructor)]
     pub fn new(
         log: &MembershipLog,
@@ -6754,7 +6867,7 @@ pub fn host_lock_result_message(re: String, counter: u64) -> JsResult<String> {
 pub fn cred_state_json(state: JsValue) -> JsResult<String> {
     err(crate::cred_requests::cred_state_json(io_js(
         state,
-        &["state", "since", "cause", "by", "lock", "defaults"],
+        &["state", "since", "cause", "by", "lock", "defaults", "tools"],
         "state",
     )?))
 }

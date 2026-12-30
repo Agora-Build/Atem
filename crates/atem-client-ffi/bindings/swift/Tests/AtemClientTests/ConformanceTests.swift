@@ -4620,9 +4620,9 @@ final class ConformanceTests: XCTestCase {
         // credentials-v1.json (designs/credentials.md; e2e-encryption "Test
         // vectors (build step 5)"), with credentials/device-list-v1.json, its
         // inputs.device_list signed: the four scopes and the references, a
-        // sealed value of each kind and the list of names, the c1. seals,
-        // the four statements built and verified against that log, the
-        // grants' seals, every refusal (class and reason), the cap, the
+        // sealed value of each kind, the list of names, the agent tools and
+        // the MCP servers, the c1. seals, the four statements built and
+        // verified against that log, the grants' seals, every refusal (class and reason), the cap, the
         // whole reads, the floor, the base-URL and key rules, a manager's
         // CredStatementRequest and synchronous signer, a whole commit
         // through CredCommit (byte for byte, and which confirmation it
@@ -4693,6 +4693,15 @@ final class ConformanceTests: XCTestCase {
             }
             return CredNamesList(entries: entries, defaults: defaults)
         }
+        func credToolsOf(_ v: Any?) -> CredAgentTools {
+            func entries(_ part: String) -> [CredToolsEntry] {
+                a(o(v)[part]).map(o).map {
+                    CredToolsEntry(id: s($0["id"]), on: $0["on"] as! Bool, scopes: credScopesOf($0["scopes"]),
+                        name: $0["name"] as? String, command: $0["command"] as? String, text: $0["text"] as? String)
+                }
+            }
+            return CredAgentTools(tools: entries("tools"), rules: entries("rules"))
+        }
         func credFieldsOf(_ v: Any?) -> [CredField] {
             let fields: [CredField] = o(v).map { CredField(name: $0.key, value: s($0.value)) }
             return fields.sorted { $0.name.utf8.lexicographicallyPrecedes($1.name.utf8) }
@@ -4703,7 +4712,8 @@ final class ConformanceTests: XCTestCase {
             switch s(j["kind"]) {
             case "value": return .value(value: s(j["value"]), sessions: sessions)
             case "connection": return .connection(publicFields: credFieldsOf(j["public"]), secretFields: credFieldsOf(j["secret"]), sessions: sessions)
-            default: return .names(list: credListOf(j))
+            case "names": return .names(list: credListOf(j))
+            default: return .tools(tools: credToolsOf(j))
             }
         }
         func credKeyOf(_ v: Any?) -> CredKey { CredKey(kid: s(o(v)["kid"]), key: unhex(s(o(v)["key"]))) }
@@ -4782,19 +4792,20 @@ final class ConformanceTests: XCTestCase {
             let repo = credScope("repo")
             let r = o(cred["references"])
             let valid = a(r["valid"]).map(o)
-            try eq(valid.count, 14)
+            try eq(valid.count, 18)
             for c in valid {
                 let kind: CredRefKind
                 switch s(c["kind"]) {
                 case "value": kind = .value
                 case "connection": kind = .connection
-                default: kind = .names
+                case "names": kind = .names
+                default: kind = .tools
                 }
                 try eq(try credReference(reference: s(c["ref"])), CredReference(kind: kind, service: c["service"] as? String, key: s(c["lower"])), s(c["ref"]))
                 try eq(try credNameHmac(indexKey: credIndex, scopeHmac: repo, reference: s(c["ref"])), s(c["name_hmac"]), s(c["ref"]))
             }
             let bad = a(r["invalid"]).map(o)
-            try eq(bad.count, 17)
+            try eq(bad.count, 21)
             for c in bad {
                 let parsed = try credRefusal { _ = try credReference(reference: s(c["ref"])) }
                 try eq(parsed.0, "malformed", js(c))
@@ -4816,24 +4827,24 @@ final class ConformanceTests: XCTestCase {
         check("credentials: a sealed value of each kind, written and read strictly") {
             let sv = o(cred["sealed_values"])
             let valid = a(sv["valid"]).map(o)
-            try eq(valid.count, 12)
+            try eq(valid.count, 15)
             for c in valid {
                 let content = credContentOf(c["content"])
                 try eq(try credContentJson(reference: s(c["ref"]), scope: credScopeOf(c["scope"]), content: content), s(c["json"]), s(c["ref"]))
                 try eq(try credContentParse(json: s(c["json"])), content, s(c["json"]))
             }
             let readsAs = a(sv["reads_as"]).map(o)
-            try eq(readsAs.count, 4)
+            try eq(readsAs.count, 5)
             for c in readsAs { try eq(try credContentParse(json: s(c["json"])), credContentOf(c["content"]), s(c["json"])) }
             let invalid = a(sv["invalid"]).map(o)
-            try eq(invalid.count, 54)
+            try eq(invalid.count, 56)
             for c in invalid {
                 let refused = try credRefusal { _ = try credContentParse(json: s(c["json"])) }
                 try eq(refused.0, "malformed", s(c["json"]))
                 try eq(refused.1, s(c["reason"]), s(c["json"]))
             }
             let refusedFor = a(sv["refused_for"]).map(o)
-            try eq(refusedFor.count, 14)
+            try eq(refusedFor.count, 19)
             for c in refusedFor {
                 let content = try credContentParse(json: s(c["json"]))
                 let refused = try credRefusal { _ = try credContentJson(reference: s(c["ref"]), scope: credScopeOf(c["scope"]), content: content) }
@@ -4854,14 +4865,14 @@ final class ConformanceTests: XCTestCase {
             let nl = o(cred["names_list"])
             func listJson(_ content: CredContent) throws -> String { try credContentJson(reference: "atem.names", scope: credGlobal, content: content) }
             let valid = a(nl["valid"]).map(o)
-            try eq(valid.count, 2)
+            try eq(valid.count, 3)
             for c in valid {
                 let content = credContentOf(c["content"])
                 try eq(try listJson(content), s(c["json"]))
                 try eq(try credContentParse(json: s(c["json"])), content)
             }
             let invalid = a(nl["invalid"]).map(o)
-            try eq(invalid.count, 44)
+            try eq(invalid.count, 48)
             for c in invalid {
                 let refused = try credRefusal { _ = try credContentParse(json: s(c["json"])) }
                 try eq(refused.0, "malformed", s(c["json"]))
@@ -4914,6 +4925,126 @@ final class ConformanceTests: XCTestCase {
             let elsewhere = CredScope(kind: .host, id: "host-elsewhere")
             try eq(try credNamesEntry(list: list, reference: list.entries[0].reference, scope: elsewhere), nil as CredListEntry?)
         }
+        check("credentials: the agent tools") {
+            let at = o(cred["agent_tools"])
+            func kind(_ v: Any?) -> CredToolsKind { s(v) == "rule" ? .rule : .tool }
+            let builtIn: [CredBuiltInTool] = a(at["built_in"]).map(o).map {
+                CredBuiltInTool(id: s($0["id"]), kind: kind($0["kind"]), name: s($0["name"]), command: $0["command"] as? String,
+                    text: $0["text"] as? String, on: $0["on"] as! Bool)
+            }
+            try eq(credToolsBuiltIn(), builtIn)
+            func read(_ json: String) throws -> CredAgentTools {
+                guard case let .tools(tools) = try credContentParse(json: json) else { throw Failure(description: "the agent tools") }
+                return tools
+            }
+            let rows = a(at["rows"]).map(o)
+            try eq(rows.count, 5)
+            for c in rows {
+                let json = s(c["json"])
+                let row = try read(json)
+                let effective: [CredShownTool] = a(c["effective"]).map(o).map {
+                    CredShownTool(id: s($0["id"]), kind: kind($0["kind"]), builtIn: $0["built_in"] as! Bool, textChanged: $0["text_changed"] as! Bool,
+                        on: $0["on"] as! Bool, scopes: credScopesOf($0["scopes"]), name: s($0["name"]), command: $0["command"] as? String,
+                        text: $0["text"] as? String)
+                }
+                try eq(try credToolsEffective(tools: row), effective, json)
+                try eq(UInt64(try credToolsTotal(tools: row)), u(c["bytes"]), json)
+                try eq(credToolsCheck(tools: row), nil as CredToolsRefusal?, json)
+                if row.tools.isEmpty && row.rules.isEmpty {
+                    // No row says the same as an empty one.
+                    try eq(try credToolsEffective(tools: nil), effective)
+                    try eq(UInt64(try credToolsTotal(tools: nil)), u(c["bytes"]))
+                }
+            }
+            let refusals = a(at["refused"]).map(o)
+            try eq(refusals.count, 33)
+            for c in refusals {
+                let name = s(c["name"])
+                let row = credToolsOf(try JSONSerialization.jsonObject(with: utf8(s(c["json"]))))
+                guard let why = credToolsCheck(tools: row) else { throw Failure(description: "\(name): not refused") }
+                try eq(snake(String(describing: why.code)), s(c["code"]), name)
+                try eq(why.kind, kind(c["kind"]), name)
+                try eq(why.index, (c["index"] as? NSNumber)?.uint32Value, name)
+                let refusedFor: [() throws -> Void] = [
+                    { _ = try read(s(c["json"])) }, { _ = try credToolsEffective(tools: row) }, { _ = try credToolsTotal(tools: row) },
+                ]
+                for f in refusedFor {
+                    let refused = try credRefusal(f)
+                    try eq(refused.0, "malformed", name)
+                    try eq(refused.1, s(c["reason"]), name)
+                }
+            }
+            // A scope only a record can hold is the entry's `scopes`.
+            var moved = try read(s(rows[0]["json"]))
+            moved.tools[0].scopes = [CredScope(kind: .global, id: "dev-1")]
+            try eq(credToolsCheck(tools: moved), CredToolsRefusal(code: .scopes, kind: .tool, index: 0))
+            // Over the limit a row is read, but not saved.
+            let limited = a(o(at["limit"])["rows"]).map(o)
+            try eq(limited.count, 2)
+            for c in limited {
+                let row = try read(s(c["json"]))
+                try eq(UInt64(try credToolsTotal(tools: row)), u(c["bytes"]))
+                try eq(credToolsCheck(tools: row).map { snake(String(describing: $0.code)) }, c["code"] as? String)
+            }
+            let invalid = a(at["invalid"]).map(o)
+            try eq(invalid.count, 14)
+            for c in invalid {
+                let refused = try credRefusal { _ = try read(s(c["json"])) }
+                try eq(refused.0, "malformed", s(c["json"]))
+                try eq(refused.1, s(c["reason"]), s(c["json"]))
+            }
+        }
+        check("credentials: MCP servers, and the settings pasted for one") {
+            let ms = o(cred["mcp_servers"])
+            for c in a(ms["agent_names"]).map(o) { try eq(credMcpAgentName(name: s(c["name"])), s(c["agent_name"]), s(c["name"])) }
+            let valid = a(ms["valid"]).map(o)
+            try eq(valid.count, 9)
+            for c in valid {
+                let why = credMcpCheck(name: "work", publicFields: credFieldsOf(c["public"]), secretFields: credFieldsOf(c["secret"]))
+                try eq(why, nil as CredMcpRefusal?, js(c))
+            }
+            // A refusal is the case's code and member, or none as the case
+            // has none.
+            func told(_ why: CredMcpRefusal?, _ c: [String: Any], _ what: String) throws {
+                try eq(why.map { snake(String(describing: $0.code)) }, c["code"] as? String, what)
+                try eq(why?.member, c["member"] as? String, what)
+            }
+            let refusals = a(ms["refused"]).map(o)
+            try eq(refusals.count, 54)
+            for c in refusals {
+                let why = credMcpCheck(name: s(c["name"]), publicFields: credFieldsOf(c["public"]), secretFields: credFieldsOf(c["secret"]))
+                try told(why, c, js(c))
+            }
+            func byName(_ fields: [CredField]) -> [CredField] {
+                fields.sorted { $0.name.utf8.lexicographicallyPrecedes($1.name.utf8) }
+            }
+            let addresses = a(ms["addresses"]).map(o)
+            try eq(addresses.count, 12)
+            for c in addresses {
+                let split = credMcpSplitAddress(address: s(c["address"]))
+                try eq(split.url, c["url"] as? String, js(c))
+                try eq(split.query, c["query"] as? String, js(c))
+                try told(split.refusal, c, js(c))
+            }
+            let pasted = a(ms["pasted"]).map(o)
+            try eq(pasted.count, 24)
+            for c in pasted {
+                let text = s(c["text"])
+                let got = credMcpReadPasted(text: text)
+                try told(got.refusal, c, text)
+                let servers = (c["servers"] as? [Any] ?? []).map(o)
+                try eq(got.servers.map { $0.name }, servers.map { s($0["name"]) }, text)
+                for (server, x) in zip(got.servers, servers) {
+                    try told(server.refusal, x, text)
+                    try eq(server.refusal?.name, x["in_member"] as? String, text)
+                    try eq(server.nameRefusal.map { snake(String(describing: $0)) }, x["name_code"] as? String, text)
+                    try eq(byName(server.publicFields), credFieldsOf(x["public"] ?? [String: Any]()), text)
+                    try eq(byName(server.secretFields), credFieldsOf(x["secret"] ?? [String: Any]()), text)
+                }
+            }
+            let long = credMcpReadPasted(text: "{\"a\":{\"command\":\"\(String(repeating: "x", count: 65536))\"}}")
+            try eq(long, CredPasted(servers: [], refusal: CredMcpRefusal(code: .size, member: nil, name: nil)))
+        }
         check("credentials: rows, c1. texts and their statements") {
             let log = try credLog()
             for r in a(cred["rows"]).map(o) {
@@ -4949,9 +5080,10 @@ final class ConformanceTests: XCTestCase {
                 try eq(try verifyCredStatement(log: log, kind: .row, statement: bytes, signature: unhex(s(r["signature"])), device: nil,
                     valueC1: s(r["value_c1"])), row)
             }
-            // A connection, one for a session, and the list of names.
+            // A connection, one for a session, the list of names and the
+            // agent tools.
             let sealedRows = a(o(cred["sealed_values"])["rows"]).map(o)
-            try eq(sealedRows.count, 3)
+            try eq(sealedRows.count, 4)
             for r in sealedRows {
                 let key = unhex(s(r["key"]))
                 let scope = credScopeOf(r["scope"])
@@ -5225,6 +5357,7 @@ final class ConformanceTests: XCTestCase {
             case "new_key": return .newKey(scope: scope!, key: credKeyOf(j))
             case "new_index_key": return .newIndexKey(key: credKeyOf(j))
             case "names": return .names(list: credListOf(j["content"]))
+            case "tools": return .tools(tools: credToolsOf(j["content"]))
             default: return .removeSessions(scope: scope!, reference: s(j["ref"]), sessions: credStrings(j["sessions"]))
             }
         }
@@ -5240,7 +5373,7 @@ final class ConformanceTests: XCTestCase {
             let log = try credLog()
             let managers = try credManagers()
             let cases = a(o(cred["commits"])["cases"]).map(o)
-            try eq(cases.count, 21)
+            try eq(cases.count, 37)
             var routine: [String] = []
             for c in cases {
                 let name = s(c["name"])
@@ -5343,14 +5476,15 @@ final class ConformanceTests: XCTestCase {
             }
             try eq(routine, ["a_new_key_from_the_service", "a_session_ended", "a_new_key_with_its_sessions_row",
                 "the_last_session_ended", "a_connection_ticked_as_a_whole", "another_connection_ticked",
-                "only_the_secret_changed"])
+                "only_the_secret_changed", "built_in_tools_ticked", "agent_tools_ticked_moved_and_removed",
+                "a_built_in_tools_text_put_back", "an_mcp_server_off"])
             #endif
         }
         check("credentials: a commit that breaks a rule, or isn't on a verified state, is refused") {
             let log = try credLog()
             let commits = o(cred["commits"])
             let refused = a(commits["refused"]).map(o)
-            try eq(refused.count, 42)
+            try eq(refused.count, 48)
             // A manifest that isn't the directory's pin, or isn't its
             // scope's, is refused by the binding's own check of the state,
             // in the reader's words.
@@ -6667,8 +6801,9 @@ final class ConformanceTests: XCTestCase {
                     else { scope = .host }
                     return HostDefault(service: s(d["service"]), reference: s(d["ref"]), scope: scope)
                 }
+                let tools = (wire["tools"] as? [String: Any]).map { HostTools(version: u($0["version"]), missing: credStrings($0["missing"])) }
                 let want = CredState(state: lock, since: u(wire["since"]), cause: causes[s(wire["cause"])]!, by: wire["by"] as? String,
-                    lock: u(wire["lock"]), defaults: defaults)
+                    lock: u(wire["lock"]), defaults: defaults, tools: tools)
                 try eq(state, want, s(c["name"]))
                 try eq(try credStateJson(state: state), s(c["json"]), s(c["name"]))
             }
@@ -7060,7 +7195,7 @@ final class ConformanceTests: XCTestCase {
         print("swift conformance: \(passed) passed, \(failures.count) failed")
         for f in failures { print("FAIL \(f)") }
         XCTAssertEqual(failures, [], "conformance failures")
-        XCTAssertEqual(passed, 248)
+        XCTAssertEqual(passed, 250)
     }
 }
 

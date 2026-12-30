@@ -4449,8 +4449,9 @@ all use it, so Swift and Rust can't drift. Vectors: "Test vectors (build step
   another key of its kind in the account.
 - Credential name: `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`, ASCII only.
   `ascii_lowercase` maps `A`–`Z` to `a`–`z` and nothing else. A row's
-  reference is a named value's name, a connection's `Service:name` or the
-  list of names' `atem.names` (`credentials.md` "The two kinds").
+  reference is a named value's name, a connection's `Service:name`, the
+  list of names' `atem.names` or the agent tools' `atem.tools`
+  (`credentials.md` "The two kinds").
 - A scope's id (`credentials.md` "Scopes and keys"): none for `global`; a
   host's device-list `host_id`; a group's id, a lowercase UUID v4; a
   repo's key.
@@ -4770,18 +4771,23 @@ not typed):
 - credentials.md's shapes, each with what a reader refuses and why:
   `scopes` (21 that are no scope, and the lookup order in six cases, with
   and without a repo and a group), `references` (named values,
-  connections and the list of names: 14 that read, 17 that don't, the
-  spellings that share a `name_hmac` and two that don't), `sealed_values`
-  (the sealed JSON of a named value and of a connection: 12 that read, 4
-  that read in another spelling of the same JSON, 54 refused, 14 refused
-  for their reference or scope, the 64 KiB bound, 3 sealed rows, and a row
-  whose plaintext isn't that JSON), `names_list` (2 lists that read, 44
-  refused, the bounds of 1,024 entries and 256 defaults, and the lookup of
-  a service alone and of a word that may be a named value), `commits`
-  (21 commits by the core's commit builder, 18 of them one history, each
-  with its confirmation and its size, 7 of them routine and 2 a new index
-  key: alone, and with a removed host's scope deleted and a new key for
-  `global`; 42 a rule refuses; a commit of exactly 15 MiB and one of 4 bytes
+  connections, the list of names and the agent tools: 18 that read, 21 that
+  don't, the spellings that share a `name_hmac` and two that don't),
+  `sealed_values` (the sealed JSON of a named value, of a connection and of
+  the agent tools: 15 that read, 5 that read in another spelling of the same
+  JSON, 56 refused, 19 refused for their reference or scope, the 64 KiB
+  bound, 4 sealed rows, and a row whose plaintext isn't that JSON),
+  `names_list` (3 lists that read, 48 refused, the bounds of 1,024 entries
+  and 256 defaults, and the lookup of a service alone and of a word that may
+  be a named value), `agent_tools` (the built-in entries, 5 rows with what
+  agents see and the bytes of the texts that are on, 33 rows a rule refuses
+  with its code and entry, a row at the limit and one over it, and 14 whose
+  JSON is no such row), `mcp_servers` (the names agents see, 9 servers taken,
+  54 refused, 12 addresses split or refused, and 24 pasted settings with what
+  is read from them), `commits` (37 commits by the core's commit builder, 34
+  of them one history, each with its confirmation and its size, 11 of them
+  routine and 2 a new index key: alone, and with a removed host's scope
+  deleted and a new key for `global`; 48 a rule refuses; a commit of exactly 15 MiB and one of 4 bytes
   more, refused; a commit's 4 grants and 4 refused; what a host then holds)
   and `holders` (who is granted which scope's key: 10 views refused, 4
   answered, and 6 device-list changes with the scopes that get a new key,

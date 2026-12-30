@@ -1157,12 +1157,14 @@ keys, statements, `c1.` payloads and signatures are bytes. In JS every counter,
 taken as a number or a `bigint`; the enums are strings (`"row"`, `"manifest"`,
 `"directory"`, `"grant"`; `"value"`, `"display_name"`; `"index"`, `"scope"`;
 `"global"`, `"host"`, `"group"`, `"repo"`; `"value"`, `"connection"`,
-`"names"`; `"routine"`, `"fresh"`), and an enum with data is an object with its
-`type` (`CredContent`: `"value"`, `"connection"`, `"names"`; `CredChange`:
-`"put"`, `"delete"`, `"add_scope"`, `"delete_scope"`, `"new_key"`,
-`"new_index_key"`, `"names"`, `"remove_sessions"`). Every refusal is
+`"names"`, `"tools"`; `"tool"`, `"rule"`; `"routine"`, `"fresh"`), and an enum
+with data is an object with its `type` (`CredContent`: `"value"`,
+`"connection"`, `"names"`, `"tools"`; `CredChange`: `"put"`, `"delete"`,
+`"add_scope"`, `"delete_scope"`, `"new_key"`, `"new_index_key"`, `"names"`,
+`"tools"`, `"remove_sessions"`). Every refusal is
 `Credential{code, detail}`: `code` the class, `detail` the reason in the
-vectors' words.
+vectors' words. In JS an argument of another shape is `malformed` too: its
+`detail` names the argument and what it takes, never what was given.
 
 What an app passes:
 
@@ -1174,13 +1176,14 @@ What an app passes:
   outside its rule is `malformed` wherever it is passed: no scope is made
   for it.
 - **A reference**, a string: a named value's name, a connection
-  `Service:name`, or `atem.names` (the list of names, in `global` only).
+  `Service:name`, or, in `global` only, `atem.names` (the list of names) or
+  `atem.tools` (the agent tools).
   Two spellings that differ only in ASCII case are one reference.
 - **A content**, `CredContent`, what a row's sealed value holds, by the
   kind of its reference: `Value{value, sessions}`,
   `Connection{public_fields, secret_fields, sessions}` (each a list of
-  `CredField{name, value}`) or `Names{list}`. `sessions` are the session
-  ids a row in a host scope is for; empty, the row is for every session.
+  `CredField{name, value}`), `Names{list}` or `Tools{tools}`. `sessions` are
+  the session ids a row in a host scope is for; empty, the row is for every session.
 - **The list of names**, `CredNamesList{entries, defaults}`:
   `CredListEntry{reference, service?, description, scopes}` (a named
   value's `service`; a connection's is its reference's; a named value has
@@ -1188,6 +1191,9 @@ What an app passes:
   has no row, so every host sees it and none can use it) and
   `CredListDefault{service, reference, group_id?}` (a service's default
   credential in one group, or everywhere).
+- **The agent tools**, `CredAgentTools{tools, rules}`, each a list of
+  `CredToolsEntry{id, on, scopes, name?, command?, text?}` in the order
+  agents see (credentials.md "Agent tools").
 - **A key**, `CredKey{kid, key}`: the index key or a scope's (32 bytes)
   with its kid.
 
@@ -1200,15 +1206,21 @@ it is shown or used, and hold it no longer.
 | call | what it does |
 |---|---|
 | `cred_name_valid(name)` / `cred_service_valid(service)` | a named value's name rule, `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`, and a service's: 1 to 32 characters of `[A-Za-z0-9 ._-]`, the first and the last a letter or a digit |
-| `cred_reference(reference)` | a reference read by its rule: `CredReference{kind, service?, key}`, `kind` `Value`, `Connection` (a `:`; the first one ends the service, the rest a display name in its canonical form) or `Names` (`atem.names` in any ASCII case), `key` its ASCII-lowercase form, which two spellings of one reference share; `malformed` with the reason for a name, a service or a connection's name outside its rule |
+| `cred_reference(reference)` | a reference read by its rule: `CredReference{kind, service?, key}`, `kind` `Value`, `Connection` (a `:`; the first one ends the service, the rest a display name in its canonical form, an MCP server's by its own rule too), `Names` or `Tools` (`atem.names` and `atem.tools` in any ASCII case), `key` its ASCII-lowercase form, which two spellings of one reference share; `malformed` with the reason for a name, a service or a connection's name outside its rule |
 | `cred_read_order(repo_key?, group_id?, host_id?)` | the scopes a lookup takes, in order: the repo's, the group's, the host's, then `Global`, each present only when the caller has it (a `local:` repo key is no repo) |
 | `cred_scope_hmac(index_key, scope)` | `scope_hmac` of a `CredScope` under the 32-byte index key |
 | `cred_name_hmac(index_key, scope_hmac, reference)` | `name_hmac` of `reference` in that scope (`malformed` outside its rule) |
 | `cred_associated_data(kind, binding)` | a `c1.` text's associated data; `kind` `Value` (`atem-cred-v1`) or `DisplayName` (`atem-cred-name-v1`), `binding: CredTextBinding{account, scope_hmac, kid, name_hmac, version}` |
-| `cred_seal_value(scope_key, binding, reference, scope, content)` / `cred_open_value(scope_key, binding, reference, scope, text)` | a row's value, the `c1.<kid>.<base64>` text of its sealed JSON under the 32-byte scope key `binding.kid` names (XChaCha20-Poly1305, a fresh random nonce). The content must be what the row named `reference` in `scope` may hold (`malformed` otherwise, with the reason): its kind the reference's; `sessions` only in a host scope; the list of names only in `global`; an `Agora` connection's `app_id` (and `certificate`, if any) 32 lowercase hex; a `base_url` by the launch mode's rule and only beside an `api_key`; at most 65,536 bytes of JSON. Open refuses a text that doesn't read (`malformed`), and one naming another kid, not opening under the binding, not the sealed JSON or holding what this row may not (`mismatch`). `cred_seal_value_with_nonce` (feature `test-vectors` only) reproduces the vectors |
+| `cred_seal_value(scope_key, binding, reference, scope, content)` / `cred_open_value(scope_key, binding, reference, scope, text)` | a row's value, the `c1.<kid>.<base64>` text of its sealed JSON under the 32-byte scope key `binding.kid` names (XChaCha20-Poly1305, a fresh random nonce). The content must be what the row named `reference` in `scope` may hold (`malformed` otherwise, with the reason): its kind the reference's; `sessions` only in a host scope; the list of names and the agent tools only in `global`; an MCP server's members by `cred_mcp_check`; an `Agora` connection's `app_id` (and `certificate`, if any) 32 lowercase hex; a `base_url` by the launch mode's rule and only beside an `api_key`; at most 65,536 bytes of JSON. Open refuses a text that doesn't read (`malformed`), and one naming another kid, not opening under the binding, not the sealed JSON or holding what this row may not (`mismatch`). `cred_seal_value_with_nonce` (feature `test-vectors` only) reproduces the vectors |
 | `cred_seal_name(scope_key, binding, reference)` / `cred_open_name(scope_key, binding, text)` | a row's display name: the reference in the spelling it was written with (`mismatch` for a text that doesn't open to a reference). `cred_seal_name_with_nonce` (feature `test-vectors` only) reproduces the vectors |
 | `cred_content_json(reference, scope, content)` / `cred_content_parse(json)` | the sealed JSON itself, as `cred_seal_value` writes it (no white space, the members in the document's order, a connection's fields by name) and as `cred_open_value` reads it (strict: any member order and white space, no member twice or unknown, `v` exactly 1). An app needs neither to write or read a row; the conformance suites run the vectors' JSON through them |
 | `cred_names_entry(list, reference, scope)` / `cred_names_has_name(list, word)` / `cred_names_service_alone(list, service, group_id?)` | the list of names read: the entry that holds `reference` in `scope`; whether a word with no `:` is a named value of the list (else it is read as a service); and what a service alone means for a session of `group_id`: `CredServiceAlone{group_default?, default_everywhere?, credentials, only?}`, its default in that group, its default everywhere, the service's credentials (each reference once, in the list's order) and its one credential when it has exactly one. A list outside its rules is `malformed` |
+| `cred_tools_built_in()` | the built-in agent tools and rules, `CredBuiltInTool{id, kind, name, command?, text?, on}`: their words, and `on`, the tick each has while the row doesn't hold it. `memory` has no `text` |
+| `cred_tools_effective(tools?)` / `cred_tools_total(tools?)` | what agents see, of a row or of none (no such row yet): every entry in their order, `CredShownTool{id, kind, built_in, text_changed, on, scopes, name, command?, text?}`, the rules before the tools, a built-in one with its words filled in; and the bytes of the texts that are on, `memory` as 600. A row outside its rules is `malformed` |
+| `cred_tools_check(tools)` | why a row can't be saved, or none: `CredToolsRefusal{code, kind?, index?}`, `code` a `CredToolsCode` (`Count`, `Id`, `UnknownId`, `IdTwice`, `Member`, `Name`, `Command`, `Text`, `Scopes`, `Total`, `Size`), `kind` and `index` the list and the entry in it, from 0. A row on the way over the 8,192 bytes of `Total` still reads, so an app can show it |
+| `cred_mcp_check(name, public_fields, secret_fields)` / `cred_mcp_agent_name(name)` | why the connection `MCP:<name>` can't be saved, or none: `CredMcpRefusal{code, member?, name?}`, `code` a `CredMcpCode` (`Name`, `Member`, `Length`, `Address`, `Url`, `Command`, `Args`, `Off`, `Headers`, `Query`, `Env`), `member` the member that `Member` or `Length` is about, never a value; and the name agents see it by. The list of names refuses an MCP server with no scope and two that agents would see by one name |
+| `cred_mcp_split_address(address)` | an address as the owner typed it, split at its first `?`: `CredMcpAddress{url?, query?, refusal?}`, ready for `public.url` and `secret.query` (absent with no query), or only the `refusal` when it isn't allowed: `Url`, `Query`, or `Length` with its `member`. `http` to this machine has no query |
+| `cred_mcp_read_pasted(text)` | the settings a server's own instructions print, read: `CredPasted{servers, refusal?}`. The text is one JSON object of at most 65,536 bytes: `{"mcpServers": {…}}`, `{"servers": {…}}`, the servers by name themselves, or one server alone (an object whose `command` or `url` is a string), whose name is then empty and refused as `Name`. Each `CredPastedServer{name, name_refusal?, public_fields, secret_fields, refusal?}` has its connection's fields (its address split as `cred_mcp_split_address` does, all of `headers` and `env` secret), or has none and a `refusal`: a rule of `cred_mcp_check`'s, `Sse`, `Member` with the first member that a connection has no place for, `Placeholder` for a value with `${` … `}` (`member` says where, and `name` which header or variable), or `NotObject`. A `name_refusal` comes with the fields: the server needs another name, because its own isn't allowed (`Name`) or agents would see it as an earlier one's (`NameTwice`). The text itself is refused with `Size`, `Json` or `Servers`; in the bare form what isn't an object, such as `"$schema"`, is left out. The text and the fields hold the owner's keys: keep neither |
 | `cred_ct_hash(text)`, `cred_statement_hash(statement)` | SHA-256 of a `c1.` text's exact bytes (`ct_hash`, `name_ct_hash`), of a statement's (`manifest_hash`, a directory's floor hash) |
 | `cred_statement_encode(statement)` | a `CredStatement` (`Row{row}`, `Manifest{manifest}`, `Directory{directory}`, `Grant{grant}`; records `CredRow`, `CredManifest` with `CredManifestEntry`s, `CredDirectory` with `CredDirectoryPin`s, `CredGrant`) as its exact bytes, each its own signing input: a manifest's entries and a directory's scopes sorted, then the reader's own parse (a name twice, a counter of 0 or above 2^62, more than 1,024 entries, an index grant naming a scope: `malformed`) |
 | `cred_statement_parse(kind, statement)` | the strict parse, in the generator's order (`malformed`, the reason naming the field) |
@@ -1223,8 +1235,8 @@ it is shown or used, and hold it no longer.
 | `cred_check_read(log, input)` | every check of "Reading" over one read's statements (`CredReadInput{device, floor, grants, directory, refetch?, scope_hmac, name_hmac, manifest, row, value_c1, name_c1}`): `CredReadOutcome{exit, code?, reason?, row?, floor}`, the floor after the read whatever its outcome |
 | `cred_key_valid(value)` / `cred_base_url_valid(value)` / `cred_default_upstream()` / `cred_default_openai_base_url()` | the `credentials` launch mode's rules (`OPENAI_API_KEY` and `OPENAI_BASE_URL` under the same ones, Codex's; `OPENAI_BASE_URL` with its `/v1`, as OpenAI's SDKs take it, `https://api.openai.com/v1` without one): a key of 1 to 4,096 bytes of visible ASCII; `ANTHROPIC_BASE_URL` an `https://` DNS name (WHATWG's "ends in a number" on the last label, so never an IP literal in any WHATWG form; the host also run through the WHATWG host parser, so an `xn--` label must be what UTS 46 `domain_to_ascii` takes: `xn--a.com` is refused), an optional port of 1 to 65535 with no leading zero and an optional path of RFC 3986 `pchar` and `/` (no `\`; `%` only before two hex digits), visible ASCII, no `?` or `#`, at most 2,048 bytes; `https://api.anthropic.com` without one. A single-label name, `localhost` included, is a DNS name: TLS to that name is the guard |
 | `cred_check_counter(highest_verified, counter)` / `cred_takeover_counter(highest_read)` | the counter rules a writer keeps: above the highest it can verify, at most 2^33 above, at most 2^62 (`counter_refused`); a takeover's first counter exactly 2^32 above the highest it read |
-| `CredCommit(log, input, changes, key_id)` | **one write, whole**: an immutable handle (UniFFI Object, a WASM class) holding the commit the core built. `input: CredCommitInput{signer, index, floor, directory?, scopes}`: the signer (this app's `device_id`), the index key, the app's floor, the current directory as received (none for an account with none yet) and each scope the commit touches, once, as `CredScopeState{scope, key, manifest, rows}`: its key at its manifest's kid, its manifest as received, and the stored rows the commit needs, each `CredStoredRow{row, value_c1, name_c1}`: every row of a scope that gets a new key; every scope with every row for a new index key; `global`'s `atem.names` row for a commit that puts or deletes a row, deletes a scope or changes the list; a row whose sessions it changes; a connection's committed row for its new version to be routine (without it the commit is `Fresh`). `changes` is a list of `CredChange`: `Put{scope, reference, content}` (a new row, or its next version), `Delete{scope, reference}`, `AddScope{scope, key}` (a scope the directory doesn't hold, with its first key), `DeleteScope{scope}`, `NewKey{scope, key}` (at a new kid: every row sealed again at its version), `NewIndexKey{key}` (the account's new index key, at a new kid: every scope and row written again under its new name, a row at its version, every manifest at the new directory's counter, every old `scope_hmac` deleted and every key to grant again; beside it only `DeleteScope` and `NewKey`), `Names{list}` (the list of names, put or changed) and `RemoveSessions{scope, reference, sessions}` (ids taken from a `sessions` row, the row deleted when none is left). The directory is verified again inside against `log` and `floor`, and each manifest against `log` and exactly the directory's pin, so nothing is taken from unverified bytes; with no directory, the floor must show none existed (`counter_refused`). The core then keeps the rules a writer must: the list of names after the commit names every row it puts that carries no `sessions`, in the entry's own spelling, and none it deletes; a connection's rows are written together, one in each scope of its entries, with the same content (none for a connection whose entry has no scope); a row is changed once; a version is the row's next (1 for a new one); the directory's counter the next, each touched manifest's the next, an added scope's kid and a new key's kid never one the directory pins. Refused, in this order: the binding's own checks of the state (`malformed`, `bad_signature`, `mismatch`, `counter_refused`); a signer that may not sign (`list_frozen`, `signer_unknown`, `signer_not_manager`, `signer_not_p256`); a state that isn't the directory's (`mismatch`); a new index key beside another change (`malformed`), for an account with no directory, at the kid of the index key or a scope key the directory names, without a scope the directory holds, or without a row of a scope (`mismatch` each, the last two naming what is missing); a change that breaks a rule (`malformed`; `not_listed` for a row to delete or take sessions from that its manifest doesn't list); a counter out of its rule (`counter_refused`); for a new index key, a stored row whose display name isn't its name (`mismatch`); a commit over its size (`too_large`, below). `CredCommit.with_nonces(…, nonces)` (feature `test-vectors` only; two nonces per sealed row) reproduces the vectors |
-| `commit.confirmation()` | `Routine` or `Fresh`, **decided by the core from the changes, never by the app** (credentials.md "The two kinds"): `Routine` only when every change is a `RemoveSessions`, or a `Put` of a connection whose row its manifest already lists (a new version in the same scopes, the list of names untouched) and whose committed row was given in `rows` and has the same public fields and the same `sessions` as the new content (none in both included), so that only the secret changes: a changed `base_url` or `app_id`, a row made for every session or for other sessions, and a committed row the commit wasn't given are `Fresh`; or when the one change is `Names` and the new list is the committed one with entries added, each a connection's with no scope (a connection ticked as a whole: the entries it held, in their order, and the defaults as they were); every other commit is `Fresh` |
+| `CredCommit(log, input, changes, key_id)` | **one write, whole**: an immutable handle (UniFFI Object, a WASM class) holding the commit the core built. `input: CredCommitInput{signer, index, floor, directory?, scopes}`: the signer (this app's `device_id`), the index key, the app's floor, the current directory as received (none for an account with none yet) and each scope the commit touches, once, as `CredScopeState{scope, key, manifest, rows}`: its key at its manifest's kid, its manifest as received, and the stored rows the commit needs, each `CredStoredRow{row, value_c1, name_c1}`: every row of a scope that gets a new key; every scope with every row for a new index key; `global`'s `atem.names` row for a commit that puts or deletes a row, deletes a scope or changes the list; `global`'s `atem.tools` row for a commit that changes the agent tools; a row whose sessions it changes; a connection's committed row for its new version to be routine (without it the commit is `Fresh`). `changes` is a list of `CredChange`: `Put{scope, reference, content}` (a new row, or its next version), `Delete{scope, reference}`, `AddScope{scope, key}` (a scope the directory doesn't hold, with its first key), `DeleteScope{scope}`, `NewKey{scope, key}` (at a new kid: every row sealed again at its version), `NewIndexKey{key}` (the account's new index key, at a new kid: every scope and row written again under its new name, a row at its version, every manifest at the new directory's counter, every old `scope_hmac` deleted and every key to grant again; beside it only `DeleteScope` and `NewKey`), `Names{list}` (the list of names, put or changed), `Tools{tools}` (the agent tools, put or changed, by `cred_tools_check`; refused over a committed row that isn't given or doesn't read) and `RemoveSessions{scope, reference, sessions}` (ids taken from a `sessions` row, the row deleted when none is left). The directory is verified again inside against `log` and `floor`, and each manifest against `log` and exactly the directory's pin, so nothing is taken from unverified bytes; with no directory, the floor must show none existed (`counter_refused`). The core then keeps the rules a writer must: the list of names after the commit names every row it puts that carries no `sessions`, in the entry's own spelling, and none it deletes; a connection's rows are written together, one in each scope of its entries, with the same content (none for a connection whose entry has no scope); a row is changed once; a version is the row's next (1 for a new one); the directory's counter the next, each touched manifest's the next, an added scope's kid and a new key's kid never one the directory pins. Refused, in this order: the binding's own checks of the state (`malformed`, `bad_signature`, `mismatch`, `counter_refused`); a signer that may not sign (`list_frozen`, `signer_unknown`, `signer_not_manager`, `signer_not_p256`); a state that isn't the directory's (`mismatch`); a new index key beside another change (`malformed`), for an account with no directory, at the kid of the index key or a scope key the directory names, without a scope the directory holds, or without a row of a scope (`mismatch` each, the last two naming what is missing); a change that breaks a rule (`malformed`; `not_listed` for a row to delete or take sessions from that its manifest doesn't list); a counter out of its rule (`counter_refused`); for a new index key, a stored row whose display name isn't its name (`mismatch`); a commit over its size (`too_large`, below). `CredCommit.with_nonces(…, nonces)` (feature `test-vectors` only; two nonces per sealed row) reproduces the vectors |
+| `commit.confirmation()` | `Routine` or `Fresh`, **decided by the core from the changes, never by the app** (credentials.md "The two kinds"): `Routine` only when every change is a `RemoveSessions`, or a `Put` of a connection whose row its manifest already lists (a new version in the same scopes, the list of names untouched) and whose committed row was given in `rows` and has the same public fields and the same `sessions` as the new content (none in both included), so that only the secret changes: an MCP server's new secret, a changed `base_url` or `app_id`, a row made for every session or for other sessions, and a committed row the commit wasn't given are `Fresh`; or when the one change is `Names` and the new list is the committed one with entries added, each a connection's with no scope (a connection ticked as a whole: the entries it held, in their order, and the defaults as they were); or when the one change is `Tools` and, over the committed row, it only changes `on`, `scopes` or the order, removes an entry or a built-in one's `text`, or adds a built-in one without a `text`; or when every change is a `Put` of one MCP server's committed rows, given in `rows`, in which only `off` differs; every other commit is `Fresh` |
 | `commit.rows()` / `deleted_rows()` / `manifests()` / `deleted_scopes()` / `directory()` / `grants()` / `statements()` | what the commit writes: the rows (`CredCommitRow{scope, scope_hmac, name_hmac, value_c1, name_c1, statement}`, by `scope_hmac` then `name_hmac`), the rows deleted (`CredDeletedRow{scope_hmac, name_hmac}`), each touched scope's next manifest, the `scope_hmac`s the new directory no longer holds, their rows gone with them (the scopes deleted, and with a new index key every one of the directory before: the scopes that stay are written under their new `scope_hmac`), the next directory, the keys the commit made (`CredKeyToGrant{grant_type, scope?, scope_hmac?, kid, dir_counter}`: the index key with the account's first directory, an added scope's key, a scope's new key; every key with a new index key), each to grant to the hosts its scope covers; and every statement to sign, in the commit's order: the rows, the manifests, the directory |
 | `commit.size()` | what the commit puts into the Station's request, in bytes (JS a number), counted as credentials.md "Scopes and keys" says: at most 15 MiB, else the commit is refused `too_large`. The keys to grant are in the count, each at the size of its sealed grant for every host it may go to: a `host` scope's one, a group's own by the device list, every current host for the others (a repo's too, whose groups the list doesn't name) |
 | `commit.sign_requests()` / `commit.finish(signatures)` | the `SignRequest`s for `key_id`, one per statement of `statements()`: purpose **`CredentialsRoutine`** (`fresh_confirmation: false`: no confirmation) for a `Routine` commit, else `Credentials` (`fresh_confirmation: true`; one confirmation may cover this one commit's statements); `label` the statement's, `input` the statement itself, no `body_json`. `finish` gives the signed statements (`CredSigned`, in that order) once each signature verifies under the signer's key over its statement (`bad_signature` otherwise; `malformed` for another number of signatures) |
@@ -1277,9 +1289,12 @@ list closed).
 Tests: `credentials/credentials-v1.json` (every derived value, `c1.` text,
 statement and RFC 6979 signature byte for byte; the four scopes, the
 references, the sealed values of each kind and the list of names with
-their refusals; the 21 commits with their confirmation and size and the 42
-a rule refuses; the commit at its size and the one over it; a commit's
-grants and the 4 refused; who holds which key; the 44 refusals with their
+their refusals; the agent tools' built-in entries, the 5 rows as agents see
+them, the 33 a rule refuses with the code and the entry, and the limit; the 9
+MCP servers taken and the 54 refused, the 12 addresses split and the 24 pasted
+texts; the 37 commits with their confirmation and size and the 48 a rule
+refuses; the commit at its size and the one over it; a commit's grants and
+the 4 refused; who holds which key; the 44 refusals with their
 class and reason, the 3 statements at the cap, the 15 whole reads, the floor
 sequence, and the base-URL and key rules of the `resolve_anthropic` and
 `resolve_openai` cases), with `credentials/device-list-v1.json` as the
@@ -1533,16 +1548,18 @@ names are camelCase, the enums without data are strings (`"session"`,
 `"denied"`; `"recorded"`; `"start"`), the others objects with a `type`.
 
 **The lock state.** `CredState{state: LockState, since, cause: CredCause, by?,
-lock, defaults}`: `LockState` is `Locked`, `Unlocked` or `Session{sessions}`;
-`CredCause` is `Start`, `Command`, `Manager`, `SessionEnd`, `Removed` or
+lock, defaults, tools?}`: `LockState` is `Locked`, `Unlocked` or
+`Session{sessions}`; `CredCause` is `Start`, `Command`, `Manager`, `SessionEnd`, `Removed` or
 `Grant` (`Grant` with the two open states only); `by` is the manager's device
 id, only with `Manager` or `Grant`; `defaults` are `HostDefault{service,
 reference, scope}` with `scope` `Host`, `Group{group_id}` or
 `Session{session_id}`, one for each service and scope, services compared
 ignoring ASCII case and a connection's reference of that service, as in the
-list of names. `WelcomeInfo.cred` gives it (none from a host that
-sent none; one that doesn't read refuses the welcome, `Invalid{malformed}`),
-and each `ClientEvent::CredChanged{cred}` replaces it.
+list of names; `tools` is `HostTools{version, missing}`, the version of the
+`atem.tools` row the host uses and the ids of the tools whose command it
+hasn't (left out by a host that doesn't send it yet). `WelcomeInfo.cred` gives
+it (none from a host that sent none; one that doesn't read refuses the welcome,
+`Invalid{malformed}`), and each `ClientEvent::CredChanged{cred}` replaces it.
 
 **The `host.creds` requests** (R9.17), each refused (`Request` "host feature
 not available", nothing sealed) by a connection whose welcome doesn't list
@@ -1660,7 +1677,7 @@ The host's functions are feature `host`, never in an app build:
 
 Tests: `credentials/cred-requests-v1.json` (48 access requests, 42
 `host.creds` and `unlock_pending` messages, 24 `ask`s, 15 machine proofs, 35
-automatic unlocks and 40 lock states, taken and refused, over
+automatic unlocks and 49 lock states, taken and refused, over
 `credentials/device-list-v1.json` and its keys) runs in the core's
 `tests/cred_requests.rs`, the FFI's `tests/cred_requests.rs` and all three
 suites; `r9-vectors-push-hint`'s `cred_*` in the core's
@@ -2330,7 +2347,7 @@ errors: ProviderError.Cancelled{reason} | UnknownKey | OpenFailed | Failed{reaso
   | `SignerReport` | a native manager's signed report of its control-record signing journal (`atem-signer-report`, §2 "A manager's signed signer report"), for a Station recovering from a rollback; the body built by the core from your journal's bodies (show the plan, the origin, the counts, and that the barrier holds this device's stops of the plan until it ends) | fresh |
   | `StationBinding` | a native manager's Station binding proof (`atem-station-binding`, §2 "A manager's Station binding proof"): it decides which Agora.Build account's state controls whether a Station serves this account's hosts; the body is the Station's challenge, checked by the core (show the Station, the action, the R9 account, the Agora.Build account in `subject`, for a transfer the old owner too, and that line) | fresh, every time: never the 5-minute reuse |
   | `Credentials` | a manager's account Credentials statement (`atem-cred-row-v1`, `atem-cred-manifest-v1`, `atem-scope-directory-v1`, `atem-cred-grant-v1`, §2 "Account Credentials"), signed over its fields by a current manager's P-256 key; no `body_json` (show the request's `statement()` and what the app knows: the scope, the names, what changes; for a grant, the host and the scope); one confirmation may cover one write's statements | fresh, every time: never a cached approval |
-  | `CredentialsRoutine` | a statement of a credentials commit the core found routine (§2 "Account Credentials", credentials.md "The two kinds"): a connection's new secret in the same scopes (its public fields and its sessions as committed), ended sessions taken from a `sessions` row, or connections' entries with no scope added to the list of names, and nothing else; the same labels and input as `Credentials`, no `body_json`. Asked only by `CredCommit.sign_requests()` and `sign_cred_commit`, never chosen by the app | routine: no confirmation; the Mac signs it in the background, a phone while Astation is in the foreground |
+  | `CredentialsRoutine` | a statement of a credentials commit the core found routine (§2 "Account Credentials", credentials.md "The two kinds"): a connection's new secret in the same scopes (no MCP server's, its public fields and its sessions as committed), ended sessions taken from a `sessions` row, connections' entries with no scope added to the list of names, a tick of the agent tools or an MCP server's `off`, and nothing else; the same labels and input as `Credentials`, no `body_json`. Asked only by `CredCommit.sign_requests()` and `sign_cred_commit`, never chosen by the app | routine: no confirmation; the Mac signs it in the background, a phone while Astation is in the foreground |
   | `HostLock` | a manager's host lock statement that moves a flag toward access (`atem-host-lock-v1`, §2 "The host lock statement"): `locked` cleared (a host locked by hand unlocked) or `auto` set (automatic unlock allowed again), or any statement but `locked` set with `auto` clear after a previous statement that can't be checked, signed over its fields by a current manager's P-256 key; no `body_json` (show the request's `statement()`: the host and what changes) | fresh, every time: never a cached approval |
   | `HostLockRoutine` | a host lock statement the core found routine: `locked` set, `auto` cleared, or both flags as the host's previous statement had them (after a previous statement that can't be checked, only `locked` set with `auto` clear); the same label and input as `HostLock`, no `body_json`. Asked only by `HostLockRequest.sign_request()` and `sign_host_lock`, never chosen by the app | routine: no confirmation; the Mac signs it in the background, a phone while Astation is in the foreground |
   | `UnlockGrant` | a custodian's unlock grant (`atem-unlock-grant-v2`, §2 "Unlock custody (#234)"): one host's storage key released to one unlock request, signed over its fields by the custodian's P-256 `auth_key`; `body_json` always present (refuse an `UnlockGrant` request without it): the statement's fields, `confirmations` (`["fresh"]`, or `["fresh","stale_key"]`) and for a copy beyond W `stale_key{days, host, date}`. Ask each confirmation in order and sign only once each was given: the stale-key one is distinct, after the first, states the key's age in days, the host and the date (normative; the wording is the app's: "If <host> was used after <date>, deny and reset it"), never remembered, batched or reused | fresh, every time: never the 5-minute reuse, never in the background or a notification extension |
@@ -2557,7 +2574,7 @@ jar); it can be run on a download the same way.
 `WASM_BINDGEN`); CI: `.github/workflows/atem-client-bindings.yml` (Linux:
 Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
 
-- **Conformance** (246 checks in JS, 248 in Kotlin and in Swift: the same 246
+- **Conformance** (248 checks in JS, 250 in Kotlin and in Swift: the same 248
   in each language, plus two in Kotlin and Swift, whose provider sees the
   signing request and so the purposes of the three device-list actions and
   of control records; five of each language's are the verifier reports',
@@ -2581,7 +2598,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
 - **Unlock custody** (`tests/custody.rs` and `tests/unlock_hints.rs` in
   the FFI, `tests/custody.rs`, `tests/custody_unlock.rs` and
   `tests/unlock_carrier.rs` in the core; thirteen conformance checks per
-  language, of the 246 and 248 above): `custody/custody-v1.json`'s
+  language, of the 248 and 250 above): `custody/custody-v1.json`'s
   custodians at every head, objects (each derived value; the malformed
   ones refused), reads in the two phases (the JDK's and CryptoKit's HPKE
   open between them; JS hands the vector's key) and through the provider,
@@ -2596,7 +2613,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   read or refused, the resend digests).
 - **K rotation v2** (`tests/account_key.rs` in the FFI,
   `tests/account_key.rs` and `tests/key_carrier.rs` in the core; eight
-  conformance checks per language, of the 246 and 248 above):
+  conformance checks per language, of the 248 and 250 above):
   `keys/keys-v1.json`'s order at each head; a manager's states (purpose
   `KeyState`, routine, the vectors' bytes) and grants (purpose `KeyGrant`, routine: a fresh
   one names this host and kid, the vectors' ephemeral gives the vectors'
@@ -2609,13 +2626,13 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   `r9-vectors-push-hint`'s `key_needed` hints (both verifiers, open, acks,
   the 31 refusals with the book, sequences, other kinds).
 - **The field seal and repos documents** (`tests/group_repos.rs` in the
-  core and the FFI; five conformance checks per language, of the 246 and 248
+  core and the FFI; five conformance checks per language, of the 248 and 250
   above): `groups/group-repos-v1.json`'s field seals both ways, the
   fields that don't open, the remotes' keys, the documents built, read, hashed, sealed and
   opened, the ones the builder and the reader refuse, and the acceptance in
   its order.
 - **Memory, skill and vault rows** (`tests/rows.rs` in the core and the FFI;
-  five conformance checks per language, of the 246 and 248 above):
+  five conformance checks per language, of the 248 and 250 above):
   `rows/rows-v1.json`'s scopes built, read and refused; a fact, a skill
   version (one file empty) and a vault, each
   listed text opened, and each freshly sealed one opened as the listed record
@@ -2623,26 +2640,29 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   facts, skill versions and vaults sealed again under a new account key, each
   body compared member by member with its texts opened.
 - **Files in chat** (`tests/session_files.rs` in the core, `tests/files.rs`
-  in the FFI; one conformance check per language, of the 246 and 248 above):
+  in the FFI; one conformance check per language, of the 248 and 250 above):
   `session/files-v1.json`'s limits, described files with the field each breaks,
   and disk names with the name each is sent under; in the core, its messages
   too.
 - **Account Credentials** (`tests/credentials.rs` in the core and the FFI;
-  fifteen conformance checks per language, of the 246 and 248 above):
+  seventeen conformance checks per language, of the 248 and 250 above):
   `credentials/credentials-v1.json` with `credentials/device-list-v1.json`
   as the device list: the derivations, remotes and names; the four scopes
   (the 21 a scope refuses, 19 of them in Kotlin and Swift, whose scope kind
   is typed), the lookup's order and the references; a sealed value of each
   kind, written and read strictly, with its bound; the list of names (its
-  44 refusals, the counts' bounds, what a service alone means); the rows'
+  48 refusals, the counts' bounds, what a service alone means); the agent
+  tools (the built-in entries, what agents see of each row and of none, the
+  limit, the 33 rows a rule refuses with its code and entry); the MCP servers
+  (9 taken, 54 refused, the 12 addresses, the 24 pasted settings); the rows'
   `c1.` texts, associated data and statements; the manifests, the
   directory and the grants' seals; the 44 refusals with their class and
   reason and the 3 statements at the cap; the 15 whole reads and the floor;
   the base-URL and key rules over the `resolve_anthropic` cases; a
-  manager's `CredStatementRequest` and synchronous signer; the 21 commits
+  manager's `CredStatementRequest` and synchronous signer; the 37 commits
   byte for byte through `CredCommit`, two of them a new index key, each with
   the confirmation it asks, its size and the purpose its signer is asked;
-  the 42 commits a rule refuses and what the binding checks of the state
+  the 48 commits a rule refuses and what the binding checks of the state
   itself; a commit at its size and one over it; a commit's keys granted to
   current hosts, a host scope's only to that host; and who holds which key
   (§2 "Account Credentials").
@@ -2652,7 +2672,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   grant without its device (`mismatch`) and through
   `verify_cred_grant_any_device`.
 - **The host lock statement** (`tests/host_lock.rs` in the core and the
-  FFI; five conformance checks per language, of the 246 and 248 above):
+  FFI; five conformance checks per language, of the 248 and 250 above):
   `credentials/host-lock-v1.json` over `credentials/device-list-v1.json`:
   the 10 statements read strictly and the 28 the reader refuses, by
   `host_lock_parse`, the three verifiers and the builder; a manager's
@@ -2672,7 +2692,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
 - **Credential requests, lock states and automatic unlock**
   (`tests/cred_requests.rs` in the core and the FFI, `tests/session_creds.rs`,
   `tests/auto_unlock.rs` and `tests/cred_request_hint.rs` in the core; seven
-  conformance checks per language, of the 246 and 248 above):
+  conformance checks per language, of the 248 and 250 above):
   `credentials/cred-requests-v1.json` over `credentials/device-list-v1.json`:
   the 48 access requests read, written again or refused; the 42 messages of
   `host.creds` and `unlock_pending`, each read or refused by its reader and
@@ -2681,12 +2701,12 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   code; the 35 automatic unlocks (all five conditions met, each failing alone,
   two failing with the first named, and a refusal of the request's checks
   before any condition), a released one's grant built and signed under
-  `UnlockGrantRoutine` with no confirmation; and the 40 lock states read,
+  `UnlockGrantRoutine` with no confirmation; and the 49 lock states read,
   written again or refused; and `r9-vectors-push-hint`'s `cred_requested`
   hints (both verifiers, open, acks, the 31 cases with the book, sequences,
   other kinds).
-- **Host mail** (host role; four conformance checks per language, of the 246 and
-  248 above): every entry of `r9-vectors-host-envelope` extends log L to its
+- **Host mail** (host role; four conformance checks per language, of the 248 and
+  250 above): every entry of `r9-vectors-host-envelope` extends log L to its
   hash, the builders reproduce every `built` object byte for byte (a fresh seal
   opens, a builder refuses a plaintext with `null`, a dropped reply and a key
   that isn't the `enc_kid`'s, and seals a plaintext's canonical form only), and
@@ -2697,7 +2717,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   through their own platform providers (`JdkKeys`, `CryptoKitKeys`), whose
   failed open is `ProviderError.OpenFailed` (§3): the same verdicts.
 - **Device-list actions** (`tests/host_actions.rs`, Rust; eight conformance
-  checks in JS, nine in Kotlin and Swift, of the 246 and 248 above): every
+  checks in JS, nine in Kotlin and Swift, of the 248 and 250 above): every
   chained vector of `r9-vectors-membership-log` (its `P*`, `F*`,
   `H7_machine_*`, `SV7_*`, `U*` and `EK*` labels) through the queries
   (`expect`: the live groups, the removed ones, who may message whom, a
@@ -2715,7 +2735,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   manager signing each action through a recording provider under its own
   purpose and publishing it (the verifier takes the entry).
 - **Control records** (`tests/control.rs`, Rust; five conformance checks
-  in JS, six in Kotlin and Swift, of the 246 and 248 above): every record of
+  in JS, six in Kotlin and Swift, of the 248 and 250 above): every record of
   `r9-vectors-host-work-control` parsed (or refused by the parse with its code)
   and verified on each of its chains as `checks` says, the builders reproducing
   it byte for byte (a software store, and the signing input plus the vector's
@@ -2742,7 +2762,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   `check_control_snapshot_consistency` while its stop is refused as a
   copy.
 - **The Station's side** (`tests/station.rs`, Rust; thirteen conformance
-  checks per language, of the 246 and 248 above): every acknowledgment fixture
+  checks per language, of the 248 and 250 above): every acknowledgment fixture
   (`r9-control-ack-*`, one check each, its `expect_counts` against the state's
   `done`) through `AckLedgerHandle` as a Station persists it (each call's next
   state committed before the reports go and adopted after, restarts from the
@@ -2772,9 +2792,9 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   `relay_decode_host_features` (`host_features_vectors_through_the_bindings`),
   and its `removed` section through `verify_removed_host_route`
   (`removed_host_route_vectors_through_the_bindings`; one conformance check per
-  language, of the 246 and 248 above).
+  language, of the 248 and 250 above).
 - **Task hints** (`tests/task_hint.rs` in the core, `tests/task_hints.rs`
-  in the FFI; two conformance checks per language, of the 246 and 248
+  in the FFI; two conformance checks per language, of the 248 and 250
   above): `r9-vectors-push-hint`'s `task_status` hints through
   `verify_push_hint` by a client and by the relay, each opened by its
   sender only (JDK's and CryptoKit's HPKE open; JS the vector's key) to
@@ -2783,7 +2803,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   verdicts (a later hint dominating); the facts refused at open; the
   unlock verifier refusing a task hint; the ack entries that don't read.
 - **A phone's native mail** (`tests/native_mail.rs`, Rust; five
-  conformance checks per language, of the 246 and 248 above): every entry
+  conformance checks per language, of the 248 and 250 above): every entry
   of `r9-vectors-native-envelope` extends log L to its hash;
   `seal_native_envelope_with_ikm` reproduces every built object byte for
   byte (a task's pad included); every check's verdict through
@@ -2799,7 +2819,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   `relay_mailbox_put` read back by `relay_mailbox_decode_to_station`, and
   no binding lock held while the provider signs
   (`tests/no_lock_during_signing.rs`).
-- **Natives' mailbox** (two conformance checks per language, of the 246 and 248
+- **Natives' mailbox** (two conformance checks per language, of the 248 and 250
   above): `r9-vectors-mailbox-calls`' `heads` read by each reader (`native_mail`
   and `both` take the native mailbox) and the scenarios' native heads, the
   natives' objects' `object_hash`, every native's put of the scenarios read as
@@ -2823,7 +2843,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   of another kind, a refusal, a text of the wrong direction or not JSON
   refused.
 - **Durable log** (`tests/stored_log.rs`, Rust; two conformance checks per
-  language, of the 246 and 248 above): a partly elapsed wait across a same-boot
+  language, of the 248 and 250 above): a partly elapsed wait across a same-boot
   restart and a reboot, the wall clock set back after restore, a wait-ended
   decision at its chain position (with the entry that relies on it), pending,
   approved and vetoed recovery and key-replacement records, a frozen log,
