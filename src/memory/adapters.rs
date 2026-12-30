@@ -550,21 +550,22 @@ fn left(root: &Path, level: Level, installs: &[(String, &Skill)]) -> Vec<(PathBu
 
 /// Removes those of `left` that hold a skill of `skills`. One of a skill this
 /// store doesn't have is left, unless a commit would take it in or these
-/// files are `due`: then this host held the skill and may not any more. Only
-/// a directory the user made stays all the same.
+/// files are `due`: then this host held the skill and may not any more. A
+/// directory the user made stays then, and wherever a commit would take it in.
 fn remove_left(left: Vec<(PathBuf, SkillMarker)>, checkout: Option<&Checkout>, skills: &[Skill], due: bool, ctx: &Ctx) -> Vec<ReportLine> {
     let at = |dir: &Path| checkout.map(|checkout| checkout.at(dir));
     left.iter()
         .filter(|(dir, marker)| {
             let known = skills.iter().any(|s| s.scope == marker.scope && s.name == marker.name);
-            known || !marker.by_hand && (due || matches!(at(dir), Some(At::Committed(_))))
+            let committed = matches!(at(dir), Some(At::Committed(_)));
+            if marker.by_hand { known && !committed } else { known || due || committed }
         })
         .map(|(dir, marker)| kept(dir, at(dir), marker, ctx).unwrap_or_else(|| remove_skill(dir, checkout, "removed", ctx)))
         .collect()
 }
 
 fn remove_skill(dir: &Path, checkout: Option<&Checkout>, why: impl Into<String>, ctx: &Ctx) -> ReportLine {
-    match skills_fs::remove_skill_dir(dir, checkout.and_then(|checkout| checkout.aside.as_deref())) {
+    match skills_fs::remove_skill_dir(dir, checkout.and_then(Checkout::unseen)) {
         Ok(()) => line(Mark::Applied, display_path(dir, ctx), why),
         Err(e) => line(Mark::Failed, display_path(dir, ctx), format!("skipped: {}", e)),
     }

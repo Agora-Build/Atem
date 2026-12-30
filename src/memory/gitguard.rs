@@ -115,6 +115,12 @@ impl Checkout {
         self.places.get(path).copied().unwrap_or(At::Unasked)
     }
 
+    /// Atem's folder, unless a commit may take in what is there.
+    pub fn unseen(&self) -> Option<&Path> {
+        let aside = self.aside.as_deref()?;
+        matches!(self.at(aside), At::Unasked | At::Hidden | At::Ignored).then_some(aside)
+    }
+
     /// Throws away what a write that was stopped left aside. Only while no
     /// other process writes here.
     pub fn clear(&self) {

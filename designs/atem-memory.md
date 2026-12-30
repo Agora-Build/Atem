@@ -477,7 +477,8 @@ credential named in memory is always fetched when it is used, never copied.
   `atem skill add` marks one the user made where the skill goes, with
   `by_hand`, until a sync writes another version there.
 - A directory atem wrote for a skill that is deleted, no longer applies here
-  or has another name now is removed, unless the user edited it.
+  or has another name now is removed, unless the user edited it. So is one the
+  user made and `atem skill add` took in, but not where Git would commit it.
 - When the device list takes a group from this host, or removes the host,
   the agents' files in every recorded checkout are `due` from the transaction
   that deletes the rows. The runtime then writes them again, or a sync that

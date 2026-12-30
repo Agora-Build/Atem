@@ -861,6 +861,32 @@ mod tests {
         }
     }
 
+    /// Where Atem has no folder to move a skill into, it is deleted in its
+    /// place, which Git ignores: what is left of it is in no commit.
+    #[test]
+    fn a_skill_that_cannot_be_moved_is_deleted_out_of_sight() {
+        use std::os::unix::fs::PermissionsExt;
+        let (host, [one, _]) = synced();
+        let Some(_other) = git_on_another_disk(&one) else {
+            return;
+        };
+        let store = open(&host.sources().paths.cred);
+        let apply = || apply_all(&store, &host.at(&one).ctx).unwrap();
+        apply();
+        let skill = one.join(".claude/skills/app");
+        let lock =
+            |mode| std::fs::set_permissions(&skill, std::fs::Permissions::from_mode(mode)).unwrap();
+        std::fs::write(one.join(".atem"), "").unwrap();
+        lock(0o500);
+        let report = apply();
+        assert!(report.iter().any(|line| line.mark == Mark::Failed));
+        assert_eq!(committed(&one), "");
+        lock(0o700);
+        apply();
+        assert!(!skill.exists());
+        assert_eq!(committed(&one), "");
+    }
+
     /// Where Git doesn't answer or can't tell, or its exclude file can't be
     /// read, the checkout stays as it is and the user's own files are written.
     /// The store isn't locked while Git is asked.
@@ -945,6 +971,29 @@ mod tests {
         assert!(dirs[0].exists());
         assert!(!dirs[1].exists());
         assert!(!one.join(".agents/skills/mine").exists(), "Atem's own copy");
+    }
+
+    /// So it does when the skill is deleted on any host, in a repo of its own
+    /// too.
+    #[test]
+    fn a_skill_directory_the_user_made_outlives_the_skill() {
+        let (host, [one, _]) = synced();
+        let store = open(&host.sources().paths.cred);
+        let app = Scope::Group(group_id("app"));
+        let dir = one.join(".claude/skills/mine");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("SKILL.md"), "# mine").unwrap();
+        let mut skill = store.get_skill(&app, "app").unwrap().unwrap();
+        skill.name = "mine".into();
+        skill.files = skills_fs::read_skill_dir(&dir).unwrap();
+        skills_fs::adopt(&dir, &skill).unwrap();
+        skill.deleted = true;
+        store.put_skill(&skill).unwrap();
+        for repo in ["", ".claude/skills"] {
+            git(&one.join(repo), &["init", "-q"]);
+            apply_all(&store, &host.at(&one).ctx).unwrap();
+            assert!(dir.join("SKILL.md").exists(), "{repo:?}");
+        }
     }
 
     /// What Git tracks stays as it is, and is named.
