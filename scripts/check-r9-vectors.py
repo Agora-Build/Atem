@@ -116,15 +116,14 @@ session/descriptors-v1 (session-v1 §4): each descriptor refused, or its
 optional fields as a client reads them (`model`, `models`, `sign_in`, and
 `last_message`, feature `session.last_message`), a value the reader doesn't
 know read as absent. And session/submit-v1 (session-v1 §6, feature
-`chat.force_send`): a submit's `deliver`, a string, `force_send` the only
-mode a host takes (the reserved `queue` and any other value refused), never
-in the payload digest, refused beside a kind other than `prompt`; and a
-prompt's `files`, a list of strings in its payload and digest, 1 to 10
-different UUID v4s. And session/files-v1 (session-v1 §6 "Files"): the
-field a described file breaks, the name a disk name is sent under, and
-which of the files' messages decode. And session/load-v1 (session-v1
-R9.18): the `load` messages that read, and of each other one the field that
-breaks its rule. And
+`chat.queue`): a submit's `deliver`, a string, `queue` the only mode a host
+takes (any other value refused), never in the payload digest, refused beside
+a kind other than `prompt`; and a prompt's `files`, a list of strings in its
+payload and digest, 1 to 10 different UUID v4s. And session/files-v1
+(session-v1 §6 "Files"): the field a described file breaks, the name a disk
+name is sent under, and which of the files' messages decode. And
+session/load-v1 (session-v1 R9.18): the `load` messages that read, and of
+each other one the field that breaks its rule. And
 session/identity-v1 (designs/atem-identity.md, owner decision 2026-12-16):
 the `atem_id` rule (ASCII only) and the `display_name` rule (NFC, trimmed,
 1-64 scalar values, no Cc, Cf (but ZWNJ, ZWJ and tag characters), Zl, Zp
@@ -12022,9 +12021,8 @@ def check_session_descriptors(file, data, report):
 # ----------------------------------------------------- session/submit-v1
 
 SUBMIT_KINDS = ("prompt", "interrupt", "stop", "approval", "approval_rule_revoke", "model")
-# The deliver modes a host takes (`queue` is reserved for a future
-# chat.queue, refused today like any value not listed).
-DELIVER_MODES = ("force_send",)
+# The deliver modes a host takes; any other value is refused.
+DELIVER_MODES = ("queue",)
 MAX_CHAT_FILES = 10
 
 
@@ -12036,7 +12034,7 @@ def submit_verdicts(data):
     """A submit's `deliver` and a prompt's `files` (session-v1 §6), by these
     rules: deliver is absent, or a JSON string, and files, in a prompt's
     payload beside text, absent or a list of strings, else the message
-    doesn't decode; a host refuses a deliver other than force_send, or
+    doesn't decode; a host refuses a deliver other than queue, or
     beside a kind other than prompt, and files that aren't 1 to 10 different
     UUID v4s (invalid_request), before any lease check; a lease epoch nobody
     holds is stale_lease; files, which this host has none of, are
@@ -12068,7 +12066,7 @@ def check_session_submit(file, data, report):
     payload digest (sha256 of the payload's JCS, with files, never with
     deliver), and what the cases cover."""
     with report.case(file, "file") as case:
-        case.equal((data.get("name"), data.get("kind"), data.get("requires")), (file, "vectors", "chat.force_send"), "name, kind, requires")
+        case.equal((data.get("name"), data.get("kind"), data.get("requires")), (file, "vectors", "chat.queue"), "name, kind, requires")
     with report.case(file, "submits") as case:
         for c in data["cases"]:
             d = dict(data["base"], **c["set"])
@@ -12083,7 +12081,7 @@ def check_session_submit(file, data, report):
             digest = hashlib.sha256(jcs(d["payload"]).encode()).hexdigest()
             case.equal(digest, c["payload_digest"], f"{c['name']}: payload digest")
         names = {c["name"] for c in data["cases"]}
-        case.check({"prompt", "prompt_force_send", "deliver_queue_reserved"} <= names, "a prompt with and without deliver, and the reserved queue")
+        case.check({"prompt", "prompt_queue", "deliver_unknown", "deliver_force_send"} <= names, "a prompt with and without deliver, and other values of it")
         undecoded = [c["set"] for c in data["cases"] if not c["decodes"]]
         case.check(sum("deliver" in s for s in undecoded) >= 5, "deliver's other types refused")
         case.check(sum("files" in s.get("payload", {}) for s in undecoded) >= 3, "files' other types refused")

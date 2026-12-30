@@ -107,7 +107,7 @@ async function main() {
   const ses = "ses-aaaaaaaaaaaa";
   const lease = await exchange(conn.acquire(ses, false, mono()), (ev) => ev.some((e) => e.type === "lease"));
   console.log(`LEASE ${lease.find((e) => e.type === "lease").outcome}`);
-  const prompt = await exchange(conn.submitPrompt(ses, crypto.randomUUID(), "ls", mono()), (ev) => receipts(ev).includes("completed"));
+  const prompt = await exchange(conn.submitPrompt(ses, crypto.randomUUID(), "ls", mono(), "queue"), (ev) => receipts(ev).includes("completed"));
   console.log(`PROMPT ${receipts(prompt).join(" ")}`);
   // Files in chat: opened, sent in two pieces and named in a prompt without
   // text; a prompt naming a file dropped since is refused with its id.

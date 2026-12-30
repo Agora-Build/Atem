@@ -989,10 +989,11 @@ impl Attached {
     /// A prompt: under the held lease, or with `acquire` (r8 §F: the
     /// acceptance and the grant are one step; the admitting receipt carries
     /// the lease). With `deliver` it carries that mode, only to a host whose
-    /// welcome lists its feature (`chat.<mode>`): `Deliver::ForceSend`
-    /// (`chat.force_send`) is written to a working agent's input and
-    /// completes once written (`delivered while busy`, no `result`), and to
-    /// a ready one is today's prompt. `files` are the ids of uploaded files
+    /// welcome lists its feature (`chat.<mode>`): `Deliver::Queue`
+    /// (`chat.queue`) is today's prompt to a ready agent, is written to a
+    /// working one's input and completes once written (`delivered while
+    /// busy`, no `result`), and is kept, its receipt `accepted`, while the
+    /// agent can't take it. `files` are the ids of uploaded files
     /// ([`Self::send_file_open`]), usually none; beside them `text` may be
     /// empty.
     pub fn submit_prompt(

@@ -1540,10 +1540,10 @@ impl HostConn {
                     };
                     let accepted = reply(WireOp::Receipt(receipt.clone()));
                     receipt.state = ReceiptState::Completed;
-                    // A force send (`deliver: "force_send"`) as to a
-                    // working agent: written, no turn of its own.
+                    // A `deliver: "queue"` as to a working agent: written,
+                    // no turn of its own.
                     receipt.detail = Some(match deliver.as_deref() {
-                        Some("force_send") => "delivered while busy".into(),
+                        Some("queue") => "delivered while busy".into(),
                         _ => "done".into(),
                     });
                     receipt.lease = None;

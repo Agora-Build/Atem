@@ -2420,7 +2420,7 @@ fn a_force_send_starts_beside_the_executing_prompt() {
         "a plain prompt waits for the executing one"
     );
     rt.effects.clear();
-    let m = force_send(&rt, Some(epoch), 3, Some("force_send"));
+    let m = force_send(&rt, Some(epoch), 3, Some("queue"));
     rt.send("c1", &m);
     assert!(rt.host.is_force_send(&rid(3)));
     assert!(!rt.host.is_force_send(&rid(1)));
@@ -2479,7 +2479,7 @@ fn a_force_send_is_refused_busy_while_the_runtime_says_so() {
         DETAIL_QUESTION_ON_SCREEN,
     ] {
         rt.host.set_force_send_block(S1, Some(block));
-        let m = force_send(&rt, None, 1, Some("force_send"));
+        let m = force_send(&rt, None, 1, Some("queue"));
         rt.send("c1", &m);
         let reply = only(&mut rt, "c1");
         assert_error(&reply, "busy");
@@ -2489,7 +2489,7 @@ fn a_force_send_is_refused_busy_while_the_runtime_says_so() {
     }
     rt.host.set_force_send_block(S1, None);
     let epoch = hold(&mut rt, "c1", S1);
-    let m = force_send(&rt, Some(epoch), 5, Some("force_send"));
+    let m = force_send(&rt, Some(epoch), 5, Some("queue"));
     rt.send("c1", &m);
     assert!(rt.host.receipt(&rid(5)).is_some());
 }

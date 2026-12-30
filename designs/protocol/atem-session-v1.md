@@ -9,7 +9,7 @@ differ:
 | Part | What it has |
 |---|---|
 | §0 to §9 | The base: identities, the session registry, control leases, submissions and receipts, approvals |
-| Appendix "r8" | Features, chat history pages, receipt results, chat Send that takes the lease, approval answers without a lease, force send, the control fence, the one persistence rule |
+| Appendix "r8" | Features, chat history pages, receipt results, chat Send that takes the lease, approval answers without a lease, chat messages that wait, the control fence, the one persistence rule |
 | Appendix "r9" | The signed device list, principals and scopes, the end-to-end channel `atem-ch1`, the host route, recovery, push hints, and the ops that run only there |
 
 Remote sessions are served only over r9: r8's rules are the protocol inside the
@@ -468,11 +468,11 @@ Kinds and payloads (v1):
 - A duplicate `submit` names the current target: one naming an earlier
   `process_gen` of the session is `stale_target`, while `receipt_query` for
   that earlier target still returns its receipts.
-- **Force send** (feature `chat.force_send`, appendix §J): a `prompt` may
-  carry `deliver: "force_send"`, an admission parameter like §F's: to a
+- **Messages that wait** (feature `chat.queue`, appendix §J): a `prompt` may
+  carry `deliver: "queue"`, an admission parameter like §F's: to a
   ready agent it is the prompt above; to a working one it is written at
   once and `completed` with `detail` `delivered while busy` and no
-  `result`.
+  `result`; one the agent can't take yet is kept, its receipt `accepted`.
 - **Scheduling**: `prompt`s are serialized per session (one paste at a time;
   later ones stay `accepted` until the previous one leaves `executing`; a
   command isn't, [../agent-chat-api.md](../agent-chat-api.md) §3.7);
@@ -576,8 +576,8 @@ Every host takes them.
   another file's, or a message's file that is gone from the host: a new
   `file_id` then.
 - **The prompt** carries `files`, 1 to 10 different `file_id`s, in either form
-  (session: in `payload`, so the digest covers them; chat: beside `text`), a
-  force send too. Its `text` may be blank then. Each file must be `ready`,
+  (session: in `payload`, so the digest covers them; chat: beside `text`), one
+  with `deliver` too. Its `text` may be blank then. Each file must be `ready`,
   uploaded for this session by the same principal; else `files_not_ready` with
   the others' ids in `file_ids`: nothing is recorded, no lease moves, and the
   same `request_id` may be sent again. This check comes after the lease's, so
@@ -902,7 +902,7 @@ with r9's.
 | `approval.lease_free` | approval answers need `control`, never the lease (§G) |
 | `session.model` | a `model` submission (§6; [../agent-auth.md](../agent-auth.md) §5). Every host lists it; a session without `models` in its descriptor rejects every `model` submission (`model is not offered by this session`) |
 | `session.last_message` | each descriptor's `last_message` (the session's newest message with text or files), per viewer (§4). Every host lists it; a client that doesn't know it reads the descriptor without it |
-| `chat.force_send` | a `prompt` submit's `deliver: "force_send"` (§J): written to a working agent instead of refused. Every host lists it; a client sends `deliver: "X"` only when the welcome lists `chat.X` |
+| `chat.queue` | a `prompt` submit's `deliver: "queue"` (§J): given to the agent at once when it can be, also while it works, else kept until it can; chat-v1's `waiting`, `waiting_gone`, `cancel` and `cancel_result`. Every host lists it; a client sends `deliver: "X"` only when the welcome lists `chat.X` |
 | `chat.task_turns` | the chat-v1 user message of a task's prompt carries `task: {task_id, prompt}` (§B, "Task turns"). Every host lists it; a client that doesn't know it reads the message without it |
 
 - Refused with `unsupported_version` and no effect, never read as another
@@ -1628,108 +1628,153 @@ executed, the same id returns the receipt),
 crash before the grant: no lease, and after the restart `rejected`
 "authorization history unknown", never executed).
 
-### J. Chat force send (`chat.force_send`)
+### J. Chat messages that wait (`chat.queue`)
 
-A chat message typed while the agent works goes to it at once: Astation marks
-every chat prompt `deliver: "force_send"` when the welcome lists
-`chat.force_send`, and sends a plain `prompt` otherwise. A task's turn refuses
-it.
+The host always takes a chat message. It gives it to the agent at once when it
+can, also while the agent works; else it keeps it and gives it when it can.
+Astation marks every chat prompt `deliver: "queue"` when the welcome lists
+`chat.queue`.
 
-**Wire.** A §6 `submit` of kind `prompt` may carry `deliver`, a JSON
+**Send.** A §6 `submit` of kind `prompt` may carry `deliver`, a JSON
 string naming how the prompt meets a busy agent:
 
 ```json
 {"type":"session","data":{"v":1,"op":"submit","id":"…",
  "binding":{"target":{…},"attachment_gen":"33333333-…"},
  "request_id":"44444444-…","kind":"prompt","payload":{"text":"also run the linter"},
- "acquire":true,"deliver":"force_send"}}
+ "acquire":true,"deliver":"queue"}}
 ```
 
-- `force_send` (feature `chat.force_send`) is the only value a host takes.
-  `queue` is **reserved** for a future feature `chat.queue`. The rule for
+- `queue` (feature `chat.queue`) is the only value a host takes. The rule for
   clients: send `deliver: "X"` only when the welcome lists `chat.X`
   (atem-client refuses before sealing otherwise, "host feature not
   available", a hand-built submit too).
 - **Field rules** (`invalid_request`, nothing recorded, checked before any
-  lease or session state, as §F's are): a value this host doesn't take
-  (`queue` and any other string), or `deliver` beside a kind other than
-  `prompt`. A `deliver` that isn't a JSON string doesn't decode
-  (`unsupported_version`). Without `deliver` the prompt is §6's (refused
-  while the agent works).
+  lease or session state, as §F's are): a value this host doesn't take, or
+  `deliver` beside a kind other than `prompt`. A `deliver` that isn't a JSON
+  string doesn't decode (`unsupported_version`). Without `deliver` the prompt
+  is §6's (refused while the agent works).
 - **Request identity.** `deliver` is an admission parameter like
   `acquire`: in neither the payload digest nor the immutable request. A
   duplicate `request_id` returns the recorded receipt whatever it carries.
-  It combines with §F: `acquire` (and a confirmed `takeover`) work as for
-  any Send; ownership (§F step 6) is checked before the refusals below,
-  and a refused force send moves no lease.
+- Rights, `acquire` (and a confirmed `takeover`, §F) and files (§6 "Files") are
+  as for any prompt. The lease counts when the message is sent. When it is
+  given, the host checks the sender's right again, and that the agent process is
+  the same.
+- **Order.** While a message is kept, later ones line up behind it, whoever sent
+  them. Tasks and other agents' messages wait until none is kept.
+- **Refused as a prompt is** (§6, §F), never kept: a sender without the right
+  (`forbidden`), the lease (`lease_held`, `stale_lease`), a text over 32 KiB and
+  one that starts with `/` or `!` (`invalid_request` with `acquire`, else
+  `rejected`), a session that isn't running or has no chat. And with 20 messages
+  kept for the session, one more: `busy`, detail `20 messages wait already`,
+  nothing recorded, no lease moved.
 - chat-v1's text `submit` takes no `deliver` (Astation sends chat through
   session-v1): one carrying it is refused `invalid_request`, nothing
   recorded.
 - Vectors: `fixtures/session/submit-v1.json` (each case decoded or not,
   `deliver` as read, the payload digest, a host's verdict).
 
-**What the host does**, decided when it dispatches the request, which it
-does at once (a force send never waits in §6's prompt queue behind the
-executing prompt):
+**The receipt:**
 
-| the agent | the force send | its receipt |
-|---|---|---|
-| ready, no prompt pending | exactly §6's prompt: accepted when the agent records it | follows the turn: `completed` with `done`/`interrupted` and its `result` (§D) |
-| working, or a prompt pending | its text written as one paste plus Enter, through the same fenced write (input epoch, lease deadline) | `completed`, `detail` `delivered while busy`, no `result`, once the worker reports the write; `outcome_unknown` (`write interrupted`) when the write's fate is unknown; `rejected` when nothing was written (`could not write to the terminal`, or the worker's reason when it held the write at the write boundary because an approval or a question took the screen meanwhile) |
-
-The receipt makes no claim about which turn handles the text (below).
-
-**Refused** `busy` at admission with its own `detail` (§7), nothing
-recorded, no lease moved, because the Enter would answer something on the
-agent's screen, or the turn isn't the user's. Astation shows the text and
-keeps the message in its composer; the user sends again.
-
-| when | `detail` |
+| the message | its receipt |
 |---|---|
-| a task's turn may run on the session, whoever sent the task (the task prompt's terminal pause holds, kept across a restart). A turn that only takes something in (another agent's message, a reply, a result) refuses none: the message joins it as any working turn | `a task is running; send when it ends` |
-| an approval waits, or the agent's own approval dialog is on the screen (the status `waiting`) | `an approval is waiting; answer it, then send` |
-| Codex 0.173's "Implement this plan?" prompt or its "Approaching rate limits" model switch is on the screen (shown after a turn ended, while Codex reads `ready`; every prompt and `model` switch is refused then, below) | `the agent is asking a question in the terminal; answer it there, then send` |
-| while the agent works, it asks something else on the screen that an Enter would answer: Claude's `AskUserQuestion` or `ExitPlanMode` selector (its PreToolUse read and its call not ended, backed by a screen check); Codex 0.173's `request_user_input` view, its permissions and network-access requests and its prompt to send input to a terminal (a screen check from the binary's UI strings, not a captured screen: Codex's hooks and rollout record none of them; Codex 0.163 has the approval dialogs only). These show only during a turn, where a plain prompt is refused already | `the agent is asking a question in the terminal; answer it there, then send` |
+| given to a ready agent with no prompt pending: exactly §6's prompt, accepted when the agent records it | follows the turn: `completed` with `done`/`interrupted` and its `result` (§D) |
+| given while the agent works, or a prompt is pending: its text written as one paste plus Enter, through the same fenced write | `completed`, `detail` `delivered while busy`, no `result`, once the worker reports the write; `outcome_unknown` (`write interrupted`) when the write's fate is unknown; `rejected` when nothing was written (`could not write to the terminal`, or the worker's reason when it held the write at the write boundary because an approval or a question took the screen meanwhile) |
+| kept | stays `accepted`, for days if need be, until the message is given |
+| cancelled while it was kept | `rejected`, `detail` `cancelled` |
+| the session ended while it was kept | `rejected`, `detail` `the session ended; not sent` |
 
-**Every prompt held**. Codex 0.173's "Implement this plan?" prompt ("Yes,
+The receipt makes no claim about which turn handles the text (below). Receipts
+live for the session's life and 7 days after it closes (§6), so a device that
+was away asks with `receipt_query` when it is back. It puts a text that wasn't
+sent back into its box from its own copy, by `request_id`.
+
+**Why messages wait.** The reason belongs to the agent, not to a message: all
+wait for the same thing.
+
+| `reason` | the agent |
+|---|---|
+| `task` | runs a task's turn: a `host-work` or task prompt's, or a local collaboration task's or a result delivery's |
+| `typing` | has text in its terminal's input that nobody has sent; the message would join it |
+| `approval` | waits for an approval, a card or its own dialog |
+| `question` | asks something else on its screen, which an Enter would answer: Claude's `AskUserQuestion` or `ExitPlanMode` selector; Codex's `request_user_input` view, its "Implement this plan?" and "Approaching rate limits" prompts, its permissions and network-access requests and its prompt to send input to a terminal |
+| `menu` | has a menu open in its terminal. An `interrupt` closes it, and the message then goes by itself |
+| `agent` | isn't ready for another reason, such as starting |
+
+**What an open chat gets** (chat-v1, H→C). These carry `generation` and
+`sequence` like every live event.
+
+```json
+{"op":"opened", …,"status":{"state":"working","since":1760500000000,
+                            "waiting":{"n":2,"reason":"task"}},
+ "waiting":["44444444-…","55555555-…"]}
+{"op":"waiting", …,"requestId":"44444444-…","text":"also run the linter","at":1760500000100}
+{"op":"waiting_gone", …,"requestId":"44444444-…","outcome":"given"}
+```
+
+- `opened.waiting` lists the request ids of the messages that wait, in order,
+  without their texts. It is left out when none waits.
+- `waiting` `{requestId, text, files?, at}` comes once for each of them after
+  `opened`, and whenever another message is kept. `files` is as in `message`.
+- `waiting_gone` `{requestId, outcome}` says that one no longer waits:
+  `given`, `cancelled` or `not_sent` (the session ended). After `given` the
+  `message` with the same `requestId` comes as for any prompt.
+- `status`, live and in `opened`, carries `waiting: {n, reason}` while any
+  waits: how many, and why.
+
+**Cancel** (chat-v1, C→H): takes a waiting message back. It needs the `prompt`
+op and no lease, and carries a read's `binding` (no `lease_epoch`), as `history`
+does.
+
+```json
+{"type":"agentChat","data":{"v":1,"op":"cancel","conversationId":"…","agentId":"ses-aaaaaaaaaaaa",
+ "requestId":"44444444-…","binding":{"target":{…},"attachment_gen":"33333333-…"}}}
+```
+
+- The answer is `cancel_result` `{requestId, outcome}`, only to the one who
+  asked, with `generation` and `sequence`: `cancelled` (the text is the
+  asker's, for its box), `given` (too late, it is in the chat) or `unknown`.
+  The others see `waiting_gone`.
+- An own device with `control` may cancel any message that waits, an integration
+  or a browser grant with `prompt` only its own.
+
+**After a restart of the runtime** the messages that waited still wait, in
+order: the journal has them. An own device's goes on the signed device list's
+word, without that device being back (unlike §H's other recovered work). An
+integration's or a browser grant's waits until it is back.
+
+**Files.** A kept message's files are kept for 7 days from when it is given (§6
+"Files").
+
+**Every other prompt held**. Codex 0.173's "Implement this plan?" prompt ("Yes,
 implement this plan" / "No, stay in Plan mode") and its rate-limit prompt
 ("Approaching rate limits": "Switch to another model now" / "Keep current
 model") show after a turn has ended, while Codex reads `ready`: any Enter picks
 the highlighted answer (on the plan prompt, Codex starts coding). While either
 is on the screen (matched on the whole screen, each pattern needing all of its
 strings; from the binary's UI strings, not a captured screen), every §6 prompt
-(with or without `deliver`), every chat-v1 text `submit` and every `model`
-switch is refused `busy` at admission with `the agent is asking a question in
-the terminal; answer it there, then send`, nothing recorded, no lease moved, as
-an approval dialog holds them; one already on its way is held at the terminal's
+without `deliver`, every chat-v1 text `submit` and every `model` switch is
+refused `busy` at admission with `the agent is asking a question in the
+terminal; answer it there, then send`, nothing recorded, no lease moved, as an
+approval dialog holds them; one already on its way is held at the terminal's
 write boundary and comes back `rejected`. Host work waits meanwhile.
 
-Still refused as a prompt is (§6, §F): view-only callers (`forbidden`), the
-lease (`lease_held`, `stale_lease`), the 32 KiB limit and a `!` first character
-(`invalid_request` with `acquire`, else `rejected` at dispatch; a `/` one is a
-command: [../agent-chat-api.md](../agent-chat-api.md) §3.7), a session that
-isn't running and the end and respawn fences (`session_closed`, `rejected`), no
-chat for this agent (`busy`, §F); and at dispatch, `rejected` with the chat's
-text: unsent terminal input (the text would join it), a terminal viewer holding
-control, and Codex before its first hook (its startup dialogs would take the
-Enter).
-
 **Where the message shows** (chat-v1 history and `session.last_message`). The
-agent records the text as the user's message, `origin: "remote"` with the force
-send's `requestId`, wherever the agent put it; the message neither starts nor
-ends a turn by mistake, and the turn's own prompt still completes at that turn's
-end:
+agent records a text given while it works as the user's message, `origin:
+"remote"` with that submit's `requestId`, wherever the agent put it; the message
+neither starts nor ends a turn by mistake, and the turn's own prompt still
+completes at that turn's end:
 
 - **Claude Code 2.1.302** queues it (its `UserPromptSubmit` hook fires at
   once). Written during a tool, Claude takes it at the next tool boundary:
   a message **inside the running turn** (its record is a `queued_command`
   attachment), answered in the same reply. Written while Claude writes
   text, it waits for the turn's end and becomes **a new turn** of its own
-  (that turn's `requestId` is the force send's); for a force send the
-  session stays `working` across that end (at most 10 s without the
-  entry). Several force sends queued during text may come back as one
-  entry, their texts joined by newlines (from the 2.1.302 binary, not captured):
-  one message each, its own sender's.
+  (that turn's `requestId` is the message's); the session stays `working`
+  across that end (at most 10 s without the entry). Several messages given
+  during text may come back as one entry, their texts joined by newlines (from
+  the 2.1.302 binary, not captured): one message each, its own sender's.
 - **Codex CLI 0.173** steers it **into the running turn**: a user message
   of that turn, answered in the same reply; one `task_complete` ends both.
 
@@ -1737,28 +1782,26 @@ A prompt (§6) the agent takes into a running turn the same way (pasted as
 the agent was ready, but a turn had begun) completes with that turn: the
 turn's own prompt, or beside it, with the same outcome.
 
-After a restart a force send recorded `accepted` that never started runs
-as a plain prompt (the mark is kept in memory only); one `executing` is
-reconciled as §6 says (`outcome_unknown`).
+A message `executing` at a restart is reconciled as §6 says
+(`outcome_unknown`).
 
-Known limits: Esc in Claude's terminal while a force send is queued may put it
-back in Claude's composer (no record of it comes; its mark is forgotten 10 s
-after a turn's end held for it); a long, multi-line force send may come back in
-Claude's `queued_command` as a paste placeholder rather than its text (it then
-shows as `local`).
+Known limits: Esc in Claude's terminal while Claude holds a message in its own
+queue may put it back in Claude's composer (no record of it comes; its mark is
+forgotten 10 s after a turn's end held for it); a long, multi-line message given
+while Claude works may come back in its `queued_command` as a paste placeholder
+rather than its text (it then shows as `local`).
 
 Further known limits:
 
 - A Claude `queued_command` written at a new turn's start with no user
   entry of its own (if Claude does that after Esc) would be placed in the turn
   that just ended.
-- A multi-line terminal prompt whose lines equal the texts of force sends
-  not yet recorded is split into those force sends' messages.
+- A multi-line terminal prompt whose lines equal the texts of messages given
+  while the agent works and not yet recorded is split into those messages.
 - A turn that never ends leaves the receipts of the requests taken into it
   `executing`, as its own request already is.
-- The task refusal fails closed: a force send is refused `a task is
-  running; send when it ends` while a task prompt is queued, or its outcome
-  is unknown, until the task prompt's pause ends.
+- `task` fails closed: messages wait while a task prompt is queued, or its
+  outcome is unknown, until the task prompt's pause ends.
 
 ### E. Errors (with §7's)
 
@@ -1767,8 +1810,8 @@ Further known limits:
 | `unsupported_version` | also: `open.before`/`open.generation`; an op of an unadvertised feature; `acquire` on an approval answer (§G) |
 | `invalid_request` | a well-formed message of a known op whose fields break its rules (history selector count, field formats or lengths; §F's `acquire`/`takeover`/`expected_controller` rules and a prompt's static checks; §J's `deliver` rules, and `deliver` on a chat-v1 `submit`) |
 | `stale_target` | also: a `next` token used out of its context or stale; a `before` no longer retained |
-| `busy` | also: a force send while a task's turn runs, an approval waits or a question is on the screen, each with its `detail` (§J); any prompt or `model` switch while Codex's plan or rate-limit prompt is on the screen (§J) or a command's menu is open ([../agent-chat-api.md](../agent-chat-api.md) §3.7); more than 8 history requests a second in a conversation; an acquiring Send to a session without `chat-v1` (§F); a failed admission write (`detail:"acceptance not recorded"`, a definitive refusal) and every request after it, or after any other failed journal write such as a revocation's (§H), until restart (`journal halted; restart Atem`) (§I) |
-| `rejected` receipt details | `control revoked` (the submitter principal lost `control`, §H), `control not confirmed` (recovered work whose principal wasn't confirmed within 60 s after a clean close, §H), `authorization history unknown` (recovered work not yet executing after a run that didn't end with a clean close, §H; it also covers a lost or older `principals` file: a recovered request whose principal the host's durable control history doesn't name at the request's `control_gen` or higher), `acceptance not confirmed` (a request refused `busy` for a failed write, resolved at restart, §I) |
+| `busy` | also: a message to a session that keeps 20 already (`20 messages wait already`, §J); a prompt without `deliver` or a `model` switch while Codex's plan or rate-limit prompt is on the screen (§J) or a command's menu is open ([../agent-chat-api.md](../agent-chat-api.md) §3.7); more than 8 history requests a second in a conversation; an acquiring Send to a session without `chat-v1` (§F); a failed admission write (`detail:"acceptance not recorded"`, a definitive refusal) and every request after it, or after any other failed journal write such as a revocation's (§H), until restart (`journal halted; restart Atem`) (§I) |
+| `rejected` receipt details | `control revoked` (the submitter principal lost `control`, §H), `control not confirmed` (recovered work whose principal wasn't confirmed within 60 s after a clean close, §H), `authorization history unknown` (recovered work not yet executing after a run that didn't end with a clean close, §H; it also covers a lost or older `principals` file: a recovered request whose principal the host's durable control history doesn't name at the request's `control_gen` or higher), `acceptance not confirmed` (a request refused `busy` for a failed write, resolved at restart, §I), `cancelled` and `the session ended; not sent` (a message that waited, §J) |
 | `lease_held` | carries `controller{controller_session, lease_epoch}` (also for §5 `acquire`); also: an acquiring Send while another holds the lease, or a takeover whose `expected_controller` is no longer the holder (§F) |
 | `forbidden` | also: a Send or approval answer from an attachment without `control`, checked before any lease state (§F, §G); a command from a service or a browser grant without all its ops ([../agent-chat-api.md](../agent-chat-api.md) §3.7) |
 
@@ -3141,9 +3184,10 @@ Each principal has its own §H `control_gen`; `attachment_gen` and
 
 **Ops** (service `scope.ops`, grant `ops`; sets, R9.2): `view` (registry,
 chat open/history, terminal subscribe, `receipt_query`; always
-required), `prompt` (prompt submits, with or without §F acquire; a command
-needs five ops, [../agent-chat-api.md](../agent-chat-api.md) §3.7),
-`interrupt`, `stop`, `terminal` (terminal input/resize), `approval`
+required), `prompt` (prompt submits, with or without §F acquire, and
+chat-v1's `cancel`, §J; a command needs five ops,
+[../agent-chat-api.md](../agent-chat-api.md) §3.7), `interrupt`, `stop`,
+`terminal` (terminal input/resize), `approval`
 (§G answers), `rule_revoke`. Lease ops (`acquire`/`renew`/`release`)
 need one of `prompt`, `interrupt`, `stop`, `terminal`. A request outside
 the ops is `forbidden`. A `deny` with `message` also needs `prompt` (§G, "`message`
@@ -4023,7 +4067,7 @@ readers of its own.
   the channel and its attachment as they were). A client that wants a fresh
   attachment opens a new channel.
 - `features`: §A's: the nine first ones, `session.model`,
-  `session.last_message`, `chat.force_send` and `chat.task_turns`, plus
+  `session.last_message`, `chat.queue` and `chat.task_turns`, plus
   `membership.carry`, `push.sealed`, `approval.seen`, `grant.revoke` and
   `recovery.wait`; with hosting on, host-work-v1's features too
   (host-work-v1 §11).

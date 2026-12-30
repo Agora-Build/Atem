@@ -231,6 +231,10 @@ impl Need {
                     Need::Op(Op::Prompt)
                 }
             }
+            // Taking back a message that waits (`chat.queue`, session-v1 §J).
+            // That a scoped principal cancels only its own is the host's
+            // check.
+            ("agentChat", "cancel") => Need::Op(Op::Prompt),
             ("agentChat", "open" | "close" | "history") => Need::Op(Op::View),
             _ => return unknown,
         })

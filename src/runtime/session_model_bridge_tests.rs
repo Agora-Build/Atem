@@ -506,7 +506,7 @@ async fn a_question_refuses_a_force_send_only_while_the_agent_works() {
         &mut rig,
         json!({"v": 1, "op": "submit", "id": uuid::Uuid::new_v4().to_string(),
                "binding": binding, "request_id": uuid::Uuid::new_v4().to_string(),
-               "kind": "prompt", "payload": {"text": "also this"}, "deliver": "force_send"}),
+               "kind": "prompt", "payload": {"text": "also this"}, "deliver": "queue"}),
         &mut cx,
     );
     assert_eq!(
@@ -531,7 +531,7 @@ async fn a_question_refuses_a_force_send_only_while_the_agent_works() {
     rig.send(
         json!({"v": 1, "op": "submit", "id": uuid::Uuid::new_v4().to_string(),
                "binding": binding, "request_id": request_id, "kind": "prompt",
-               "payload": {"text": "say hi"}, "deliver": "force_send"}),
+               "payload": {"text": "say hi"}, "deliver": "queue"}),
         &mut cx,
     );
     assert!(
@@ -589,7 +589,7 @@ async fn a_question_shown_while_ready_holds_every_prompt_and_model_switch() {
     for data in [
         submit("prompt", json!({"text": "go on"}), None),
         submit("model", json!({"model": "opus"}), None),
-        submit("prompt", json!({"text": "go on"}), Some("force_send")),
+        submit("prompt", json!({"text": "go on"}), Some("queue")),
     ] {
         let request_id = data["request_id"].as_str().unwrap().to_string();
         let reply = submit_reply(&mut rig, data, &mut cx);

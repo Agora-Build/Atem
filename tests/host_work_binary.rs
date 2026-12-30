@@ -4718,13 +4718,7 @@ fn force_send_rig(queue: Option<&str>) -> Rig {
 /// open; the session id.
 fn ready_session(rig: &Rig, r: &mut Router) -> (Dev, String) {
     let mut mac = Dev::new(r, &rig.log, MAC, false);
-    assert!(
-        mac.a
-            .welcome()
-            .features
-            .iter()
-            .any(|f| f == "chat.force_send")
-    );
+    assert!(mac.a.welcome().features.iter().any(|f| f == "chat.queue"));
     let rid = uuid();
     mac.launch(r, &rid, &rig.sandbox.home);
     let sid = mac.launched(r, &rid)["session_id"]
@@ -4757,7 +4751,7 @@ fn a_force_send_while_working_is_written_and_shows_in_the_running_turn() {
         &sid,
         &f1,
         "Also run the linter",
-        Some("force_send"),
+        Some("queue"),
     );
     let delivered = receipt_in(&mut mac, &mut r, &f1, "completed");
     assert_eq!(delivered["detail"], "delivered while busy", "{delivered}");
@@ -4789,14 +4783,7 @@ fn a_force_send_during_claudes_text_is_the_next_turn() {
     send_prompt(&mut mac, &mut r, &sid, &p1, "Count to a hundred", None);
     let first = user_message(&mut mac, &mut r, "Count to a hundred");
     let f1 = uuid();
-    send_prompt(
-        &mut mac,
-        &mut r,
-        &sid,
-        &f1,
-        "Then say done",
-        Some("force_send"),
-    );
+    send_prompt(&mut mac, &mut r, &sid, &f1, "Then say done", Some("queue"));
     let delivered = receipt_in(&mut mac, &mut r, &f1, "completed");
     assert_eq!(delivered["detail"], "delivered while busy", "{delivered}");
     within("queued", || {
@@ -4833,7 +4820,7 @@ fn a_force_send_to_a_ready_agent_is_a_plain_prompt() {
     let mut r = Router::new(&rig.astation);
     let (mut mac, sid) = ready_session(&rig, &mut r);
     let f1 = uuid();
-    send_prompt(&mut mac, &mut r, &sid, &f1, "Say hello", Some("force_send"));
+    send_prompt(&mut mac, &mut r, &sid, &f1, "Say hello", Some("queue"));
     let message = user_message(&mut mac, &mut r, "Say hello");
     assert_eq!(message["requestId"], f1.as_str());
     std::fs::write(rig.fake.join("complete"), "").unwrap();
@@ -4852,7 +4839,7 @@ fn a_force_send_is_refused_where_its_enter_would_answer_something() {
     let (mut mac, sid) = ready_session(&rig, &mut r);
     let busy = |dev: &mut Dev, r: &mut Router, detail: &str| {
         let f = uuid();
-        let id = send_prompt(dev, r, &sid, &f, "Also do this", Some("force_send"));
+        let id = send_prompt(dev, r, &sid, &f, "Also do this", Some("queue"));
         let reply = dev.wait(r, |v| v["re"] == id.as_str());
         assert_eq!(
             (&reply["op"], &reply["code"], &reply["detail"]),
@@ -5076,7 +5063,7 @@ fn a_steered_codex_turn_completes_its_prompt_and_shows_the_force_send() {
     // Before Codex's first prompt a force send is refused as a prompt is
     // (an Enter would answer its startup dialogs).
     let f0 = uuid();
-    send_prompt(&mut mac, &mut r, &sid, &f0, "Hello", Some("force_send"));
+    send_prompt(&mut mac, &mut r, &sid, &f0, "Hello", Some("queue"));
     let refused = receipt_in(&mut mac, &mut r, &f0, "rejected");
     assert!(
         refused["detail"]
@@ -5131,7 +5118,7 @@ fn a_steered_codex_turn_completes_its_prompt_and_shows_the_force_send() {
         &sid,
         &f1,
         "Also answer SECOND",
-        Some("force_send"),
+        Some("queue"),
     );
     let delivered = receipt_in(&mut mac, &mut r, &f1, "completed");
     assert_eq!(delivered["detail"], "delivered while busy", "{delivered}");
@@ -5172,7 +5159,7 @@ fn a_steered_codex_turn_completes_its_prompt_and_shows_the_force_send() {
         v["__type"] == "terminal" && v["op"] == "written" && v["sequence"] == 1
     });
     let f2 = uuid();
-    send_prompt(&mut mac, &mut r, &sid, &f2, "Go on", Some("force_send"));
+    send_prompt(&mut mac, &mut r, &sid, &f2, "Go on", Some("queue"));
     let refused = receipt_in(&mut mac, &mut r, &f2, "rejected");
     assert_eq!(
         refused["detail"],
@@ -5240,14 +5227,14 @@ fn a_force_send_goes_during_a_turn_started_at_the_terminal() {
     });
     let goes = |mac: &mut Dev, r: &mut Router, text: &str| {
         let f = uuid();
-        send_prompt(mac, r, &sid, &f, text, Some("force_send"));
+        send_prompt(mac, r, &sid, &f, text, Some("queue"));
         let delivered = receipt_in(mac, r, &f, "completed");
         assert_eq!(delivered["detail"], "delivered while busy", "{delivered}");
         user_message(mac, r, text);
     };
     let refused = |mac: &mut Dev, r: &mut Router| {
         let f = uuid();
-        send_prompt(mac, r, &sid, &f, "Not now", Some("force_send"));
+        send_prompt(mac, r, &sid, &f, "Not now", Some("queue"));
         let refused = receipt_in(mac, r, &f, "rejected");
         assert_eq!(
             refused["detail"],
@@ -5419,7 +5406,7 @@ fn codexs_prompts_shown_while_ready_hold_every_chat_prompt() {
         busy(
             &mut mac,
             &mut r,
-            submit("prompt", json!({"text": "go on"}), Some("force_send")),
+            submit("prompt", json!({"text": "go on"}), Some("queue")),
         );
         std::fs::remove_file(fake.join("question")).unwrap();
         within("answered", || {
@@ -5494,14 +5481,7 @@ fn a_force_send_after_a_restart_never_goes_into_a_tasks_turn() {
     mac.list(&mut r, &sid);
     std::thread::sleep(Duration::from_millis(500));
     let f1 = uuid();
-    let id = send_prompt(
-        &mut mac,
-        &mut r,
-        &sid,
-        &f1,
-        "Also do this",
-        Some("force_send"),
-    );
+    let id = send_prompt(&mut mac, &mut r, &sid, &f1, "Also do this", Some("queue"));
     let reply = mac.wait(&mut r, |v| v["re"] == id.as_str());
     assert_eq!(
         (&reply["op"], &reply["code"], &reply["detail"]),
@@ -5516,7 +5496,7 @@ fn a_force_send_after_a_restart_never_goes_into_a_tasks_turn() {
     let deadline = Instant::now() + WAIT;
     loop {
         let f = uuid();
-        let id = send_prompt(&mut mac, &mut r, &sid, &f, "Now this", Some("force_send"));
+        let id = send_prompt(&mut mac, &mut r, &sid, &f, "Now this", Some("queue"));
         let reply = mac.wait(&mut r, |v| v["re"] == id.as_str());
         if reply["op"] == "receipt" {
             break;
