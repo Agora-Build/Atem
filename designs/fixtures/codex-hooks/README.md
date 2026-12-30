@@ -15,7 +15,7 @@ Files:
 - `rollout-session-A.jsonl`: the whole main session: turns 1–5, then resume and turn 6.
 - `rollout-session-B-new-and-compact.jsonl`: the session `/new` made: one turn, then `/compact`.
 - `rollout-steered.jsonl` (Codex CLI 0.173.0, captured 2026-12-14 by
-  `tests/force_send_capture.rs`, cut to the records the reader maps and the
+  `tests/mid_turn_capture.rs`, cut to the records the reader maps and the
   user `response_item`s beside them, long texts shortened): input typed
   during a turn, steered into it. Its `UserPromptSubmit` hook (not kept
   here) named the running turn; its user message is that turn's; one

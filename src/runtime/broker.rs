@@ -222,7 +222,7 @@ pub struct BrokerSession {
     pub models: Vec<String>,
     pub sign_in: bool,
     /// Why the worker holds chat prompts back now (`prompts_held`), as it
-    /// last said: a force send is refused meanwhile.
+    /// last said: a chat message waits meanwhile.
     pub held: Option<super::worker_protocol::Held>,
     /// The held question holds every chat prompt and `model` switch, to a
     /// ready agent too (`prompts_held`'s `all`: Codex's plan and rate-limit
@@ -868,9 +868,9 @@ impl BrokerSession {
         self.paste_with(text, not_after, None, false)
     }
 
-    /// A force send's busy write (`chat.force_send`) of `request_id`: as
-    /// `paste`, and the worker's chat pairs the agent's records of it.
-    pub fn paste_force(
+    /// The chat message `request_id` into a running turn: as `paste`, and the
+    /// worker's chat pairs the agent's records of it.
+    pub fn paste_mid_turn(
         &mut self,
         text: &str,
         not_after: Option<u64>,
@@ -879,7 +879,7 @@ impl BrokerSession {
         self.paste_with(text, not_after, Some(request_id), false)
     }
 
-    /// The command `text` of `request_id`, as `paste_force`; answered once
+    /// The command `text` of `request_id`, as `paste_mid_turn`; answered once
     /// it is known what became of it (`worker_command`).
     pub fn command(
         &mut self,
@@ -894,7 +894,7 @@ impl BrokerSession {
         &mut self,
         text: &str,
         not_after: Option<u64>,
-        force_send: Option<&str>,
+        mid_turn: Option<&str>,
         command: bool,
     ) -> anyhow::Result<u64> {
         if !self.is_live() {
@@ -904,11 +904,11 @@ impl BrokerSession {
         let seq = self.next_seq;
         let release = self.releases_approvals();
         let epoch = self.input_epoch;
-        match force_send {
+        match mid_turn {
             Some(request_id) if command => {
                 worker.command_until(seq, text, epoch, not_after, release, request_id)?
             }
-            _ => worker.paste_until(seq, text, epoch, not_after, release, force_send)?,
+            _ => worker.paste_until(seq, text, epoch, not_after, release, mid_turn)?,
         }
         self.next_seq += 1;
         self.in_flight.insert(seq, (text.len(), WriteTag::Host));
@@ -1059,6 +1059,7 @@ impl BrokerSession {
             attached,
             // Remote control leases come with the session host.
             remote_control: None,
+            waiting: 0,
             exited: self.exit_status.clone(),
             rows,
             cols,

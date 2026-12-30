@@ -348,7 +348,7 @@ impl WorkerHandle {
         input_epoch: u64,
         not_after: Option<u64>,
         release_approvals: bool,
-        force_send: Option<&str>,
+        mid_turn: Option<&str>,
     ) -> Result<()> {
         self.send(&BrokerMsg::Paste {
             seq,
@@ -356,8 +356,8 @@ impl WorkerHandle {
             input_epoch,
             not_after,
             release_approvals,
-            force_send: force_send.is_some(),
-            request_id: force_send.map(str::to_string),
+            mid_turn: mid_turn.is_some(),
+            request_id: mid_turn.map(str::to_string),
             command: false,
         })
     }
@@ -379,7 +379,7 @@ impl WorkerHandle {
             input_epoch,
             not_after,
             release_approvals,
-            force_send: true,
+            mid_turn: true,
             request_id: Some(request_id.to_string()),
             command: true,
         })

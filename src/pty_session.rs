@@ -61,9 +61,9 @@ struct WriteRequest {
     /// A chat prompt (`paste_fenced`): held back at the write boundary while
     /// prompts are held.
     prompt: bool,
-    /// A force send's prompt (`paste_fenced_force`): also held while force
-    /// sends are (a question on the agent's screen).
-    force: bool,
+    /// A message that goes into a running turn (`paste_fenced_mid_turn`): also
+    /// held while those are (a question on the agent's screen).
+    mid_turn: bool,
     /// Write half of it, then fail (`runtime::test_hooks`, debug builds).
     partial: bool,
     /// Typed keys (`keys_fenced`): Enter follows this long after them, its own
@@ -99,8 +99,8 @@ fn write_request(writer: &mut impl Write, request: &WriteRequest) -> Result<(), 
 
 /// A fenced write at the write boundary: dropped when `fence` is older than
 /// the current input epoch, or when its `not_after` has passed; a chat
-/// prompt is held back while `prompts_held`, a force send's also while
-/// force sends are.
+/// prompt is held back while `prompts_held`, a mid-turn message's also while
+/// mid-turn messages are.
 fn write_fenced_request(
     writer: &mut impl Write,
     current: &AtomicU64,
@@ -120,7 +120,7 @@ fn write_fenced_request(
     }
     if request.prompt
         && (prompts_held.all.load(Ordering::SeqCst)
-            || (request.force && prompts_held.force.load(Ordering::SeqCst)))
+            || (request.mid_turn && prompts_held.mid_turn.load(Ordering::SeqCst)))
     {
         return FencedOutcome::Held;
     }
@@ -154,12 +154,12 @@ fn write_fenced_request(
 pub const KEYS_WITHOUT_ENTER: &str = "typed, but the Enter was not written";
 
 /// Which chat prompts the writer holds back: every one (`all`: an approval
-/// waits, or its dialog is on the screen), or force sends only (`force`: a
+/// waits, or its dialog is on the screen), or mid-turn messages only (`mid_turn`: a
 /// question is on the screen).
 #[derive(Debug, Default)]
 pub struct PromptHolds {
     all: AtomicBool,
-    force: AtomicBool,
+    mid_turn: AtomicBool,
 }
 
 /// What a chat prompt's paste writes (`PtyInput::paste_fenced`), as one
@@ -180,7 +180,7 @@ pub struct PtyInput {
     /// The current input epoch for fenced writes; only ever rises.
     input_epoch: Arc<AtomicU64>,
     /// Chat prompts are held back at the write boundary (`hold_prompts`,
-    /// `hold_force_sends`).
+    /// `hold_mid_turn`).
     prompts_held: Arc<PromptHolds>,
 }
 
@@ -282,12 +282,12 @@ impl PtyInput {
         self.prompts_held.all.store(held, Ordering::SeqCst);
     }
 
-    /// While `held`, a force send's prompt (`paste_fenced_force`) reaching
-    /// the write boundary is not written (`FencedOutcome::Held`): a question
+    /// While `held`, a mid-turn message (`paste_fenced_mid_turn`) reaching the
+    /// write boundary is not written (`FencedOutcome::Held`): a question
     /// is on the agent's screen, which its Enter would answer. Other
     /// prompts go as before.
-    pub fn hold_force_sends(&self, held: bool) {
-        self.prompts_held.force.store(held, Ordering::SeqCst);
+    pub fn hold_mid_turn(&self, held: bool) {
+        self.prompts_held.mid_turn.store(held, Ordering::SeqCst);
     }
 
     /// Terminal input written only if `epoch` is still current
@@ -328,9 +328,9 @@ impl PtyInput {
         self.enqueue_fenced_request(bytes, epoch, sequence, not_after, partial, (true, false))
     }
 
-    /// A force send's paste (`chat.force_send`): as `paste_fenced`, and held
-    /// while force sends are (`hold_force_sends`).
-    pub fn paste_fenced_force(
+    /// A mid-turn message's paste (`chat.queue`): as `paste_fenced`, and held
+    /// while mid-turn messages are (`hold_mid_turn`).
+    pub fn paste_fenced_mid_turn(
         &self,
         text: &str,
         epoch: u64,
@@ -379,7 +379,7 @@ impl PtyInput {
                 fence: Some(epoch),
                 not_after,
                 prompt: true,
-                force: false,
+                mid_turn: false,
                 partial: false,
                 enter_after: Some(enter_after),
             })
@@ -393,7 +393,7 @@ impl PtyInput {
         sequence: u64,
         not_after: Option<u64>,
         partial: bool,
-        (prompt, force): (bool, bool),
+        (prompt, mid_turn): (bool, bool),
     ) -> Result<()> {
         if data.is_empty() || data.len() > MAX_FENCED {
             bail!("Input must contain 1..={MAX_FENCED} bytes");
@@ -405,7 +405,7 @@ impl PtyInput {
                 fence: Some(epoch),
                 not_after,
                 prompt,
-                force,
+                mid_turn,
                 partial,
                 enter_after: None,
             })
@@ -423,7 +423,7 @@ impl PtyInput {
                 fence: None,
                 not_after: None,
                 prompt: false,
-                force: false,
+                mid_turn: false,
                 partial: false,
                 enter_after: None,
             })
@@ -1188,14 +1188,16 @@ mod tests {
         );
     }
 
-    /// A question on the screen holds force sends only: a force send's
+    /// A question on the screen holds mid-turn messages only: a mid-turn message's
     /// paste is held at the writer, a plain prompt's goes as before.
     #[test]
-    fn a_question_holds_force_sends_only() {
+    fn a_question_holds_mid_turn_messages_only() {
         let (input, mut queued) = PtyInput::test_channel();
-        input.paste_fenced_force("also this", 0, 1, None).unwrap();
+        input
+            .paste_fenced_mid_turn("also this", 0, 1, None)
+            .unwrap();
         input.paste_fenced("go on", 0, 2, None).unwrap();
-        input.hold_force_sends(true);
+        input.hold_mid_turn(true);
         let mut destination = Vec::new();
         let mut outcomes = Vec::new();
         while let Ok(request) = queued.0.try_recv() {
@@ -1213,8 +1215,10 @@ mod tests {
                 FencedOutcome::Written(paste_bytes("go on").len())
             ]
         );
-        input.hold_force_sends(false);
-        input.paste_fenced_force("also this", 0, 3, None).unwrap();
+        input.hold_mid_turn(false);
+        input
+            .paste_fenced_mid_turn("also this", 0, 3, None)
+            .unwrap();
         let request = queued.0.try_recv().unwrap();
         assert!(matches!(
             write_fenced_request(

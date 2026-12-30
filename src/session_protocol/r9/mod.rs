@@ -857,8 +857,13 @@ fn deny_text_of<'a>(family: &str, data: &'a Value) -> Option<&'a Value> {
 /// The family error of a terminal-v1 or chat-v1 request (their r8 shapes).
 fn family_error(family: &str, data: &Value, code: &str) -> Vec<u8> {
     let body = if family == "agentChat" {
-        serde_json::json!({"v": 1, "op": "error", "conversationId": data.get("conversationId"),
-               "agentId": data.get("agentId"), "code": code, "text": code})
+        let mut body = serde_json::json!({"v": 1, "op": "error",
+               "conversationId": data.get("conversationId"),
+               "agentId": data.get("agentId"), "code": code, "text": code});
+        if let Some(id) = data.get("requestId").filter(|_| data["op"] == "cancel") {
+            body["requestId"] = id.clone();
+        }
+        body
     } else {
         serde_json::json!({"v": 1, "op": "error", "terminal_id": data.get("terminal_id"),
                "code": code, "message": code})
@@ -2504,7 +2509,13 @@ impl R9Host {
                     group_id: parts.host.session_group(sid),
                 };
                 let in_scope = authority.session_in_scope(r.host_id, r.session_id, r.group_id);
-                let exists = parts.host.descriptor_of(sid).is_some();
+                // A session out of the list is still there for a sender that
+                // asks what became of its own requests (session-v1 §6).
+                let asks = || {
+                    data.get("op").and_then(Value::as_str) == Some("receipt_query")
+                        && parts.host.has_sent(&authority.name(), sid)
+                };
+                let exists = parts.host.descriptor_of(sid).is_some() || asks();
                 if exists && in_scope {
                     authority.authorize(need, Some(Some(&r)))
                 } else {

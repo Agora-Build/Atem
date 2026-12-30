@@ -218,7 +218,9 @@ Control is a session-v1 lease (`acquire`, `renew`, `release`). While a remote
 viewer holds it, the local status row says who: `Astation` (one of its apps),
 `Integration` or `Browser`; and `Task` during a turn Atem started for a task or a
 message, whoever sent it. Otherwise it says `Local`. Local typing takes control
-back, and so does the Atem prefix followed by `g`, without typing. A takeover, a
+back, and so does the Atem prefix followed by `g`, without typing. `2 waiting`
+beside it is how many chat messages wait for the agent
+([agent-chat-host.md](agent-chat-host.md)). A takeover, a
 release, expiry and the end of the process end the lease too. Taking control
 preserves the CLI's unfinished input.
 

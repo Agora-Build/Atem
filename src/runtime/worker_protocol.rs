@@ -349,17 +349,21 @@ pub enum BrokerMsg {
         not_after: Option<u64>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         release_approvals: bool,
-        /// A force send written while the agent works (`chat.force_send`):
-        /// the worker's chat pairs the agent's records of it
-        /// (`ChatSession::delivered_write`).
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        force_send: bool,
-        /// A force send's request: the worker's chat names it on the
+        /// A chat message written while the agent works: the worker's chat
+        /// pairs the agent's records of it (`ChatSession::delivered_write`).
+        /// `force_send` is what the workers that run know it by.
+        #[serde(
+            rename = "force_send",
+            default,
+            skip_serializing_if = "std::ops::Not::not"
+        )]
+        mid_turn: bool,
+        /// A mid-turn message's request: the worker's chat names it on the
         /// agent's record of it (an adopting broker's history then does).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request_id: Option<String>,
         /// A command of the agent's own (`/`) that a device sent, beside
-        /// `force_send`: its `write_result` says what became of it
+        /// `mid_turn`: its `write_result` says what became of it
         /// (`worker_command`). Only for a worker whose `hello` has
         /// `commands`.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -762,14 +766,14 @@ pub enum WorkerMsg {
         input_count: u64,
     },
     /// Chat prompts are held back now, and why (`None`: no longer): sent on
-    /// every change and on connecting. The broker refuses a force send
-    /// meanwhile (`busy`) rather than have it consumed.
+    /// every change and on connecting. A chat message waits at the broker
+    /// meanwhile rather than be consumed.
     PromptsHeld {
         why: Option<Held>,
         /// A question that holds every chat prompt and `model` switch, to
         /// a ready agent too (Codex's plan and rate-limit prompts, shown
         /// after a turn ended), which the broker refuses too; else a
-        /// question holds force sends only (an approval always holds every
+        /// question holds mid-turn messages only (an approval always holds every
         /// one). Written only when on.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         all: bool,
@@ -1146,7 +1150,7 @@ mod tests {
                 input_epoch: 3,
                 not_after: None,
                 release_approvals: false,
-                force_send: false,
+                mid_turn: false,
                 request_id: None,
                 command: false,
             },
@@ -1157,7 +1161,7 @@ mod tests {
                 input_epoch: 3,
                 not_after: Some(987_654_321),
                 release_approvals: true,
-                force_send: true,
+                mid_turn: true,
                 request_id: Some("f1".into()),
                 command: false,
             },
@@ -1368,7 +1372,7 @@ mod tests {
             input_epoch: 0,
             not_after: None,
             release_approvals: false,
-            force_send: false,
+            mid_turn: false,
             request_id: None,
             command: false,
         };
@@ -1426,7 +1430,7 @@ mod tests {
             input_epoch: 0,
             not_after: None,
             release_approvals: false,
-            force_send: false,
+            mid_turn: false,
             request_id: None,
             command: false,
         };

@@ -202,22 +202,27 @@ pub const DETAIL_REPAIR: &str = "host counters exhausted; pair again";
 /// A completed `prompt` receipt's `detail`: its turn's outcome (chat-v1
 /// `complete.outcome`), kept in the journal as one of these two words.
 pub const DETAIL_TURN_DONE: &str = "done";
-/// A force send (`chat.force_send`) written while the agent worked: its
+/// A chat message (`chat.queue`, §J) given while the agent worked: its
 /// receipt is `completed` once the write is reported, with no `result`
 /// (no turn of its own is known).
 pub const DETAIL_DELIVERED_WHILE_BUSY: &str = "delivered while busy";
-/// A force send refused (`busy`) while a task's turn runs on the session.
-/// The turn of another agent's message, a reply or a result refuses none
-/// (owner decisions 2026-12-13 and 2026-12-30).
+/// The refusals (`busy`) of what is never kept ([`WaitReason::refusal`]): a
+/// command, a `model` switch, a prompt without `deliver`.
 pub const DETAIL_TASK_RUNNING: &str = "a task is running; send when it ends";
-/// A force send refused (`busy`) while an approval waits or the agent's
-/// approval dialog is on the screen: its Enter would answer it.
 pub const DETAIL_APPROVAL_WAITING: &str = "an approval is waiting; answer it, then send";
-/// A force send refused (`busy`) while the agent asks a question on the
-/// screen (Claude's `AskUserQuestion` or plan-mode selector, Codex's
-/// `request_user_input` or plan prompt): its Enter would pick an answer.
 pub const DETAIL_QUESTION_ON_SCREEN: &str =
     "the agent is asking a question in the terminal; answer it there, then send";
+/// `busy` for a prompt without `deliver`, or a command, while chat messages
+/// wait: none passes them (§J).
+pub const DETAIL_MESSAGES_WAIT: &str = "other messages wait";
+/// `busy` for one more chat message than [`MAX_MESSAGES_WAITING`].
+pub const DETAIL_TOO_MANY_WAIT: &str = "20 messages wait already";
+/// A waiting chat message that somebody took back (`rejected`).
+pub const DETAIL_CANCELLED: &str = "cancelled";
+/// One whose session ended while it waited (`rejected`).
+pub const DETAIL_SESSION_ENDED: &str = "the session ended; not sent";
+/// The chat messages a session keeps, at most (§J).
+pub const MAX_MESSAGES_WAITING: usize = 20;
 pub const DETAIL_TURN_INTERRUPTED: &str = "interrupted";
 /// A command of the agent's own (designs/agent-chat-api.md §3.7) that was
 /// typed: `completed`, with no `result`.
@@ -412,6 +417,17 @@ pub enum Effect {
     FilesNamed {
         session_id: String,
         file_ids: Vec<String>,
+    },
+    /// A chat message was taken and waits from now on ([`SessionHost::kept`]).
+    Waiting {
+        session_id: String,
+        request_id: String,
+    },
+    /// It waits no more.
+    WaitingGone {
+        session_id: String,
+        request_id: String,
+        outcome: Gone,
     },
     /// Perform the request (`executing` is already durable). Report back with
     /// `dispatch_report`.
@@ -824,6 +840,8 @@ enum LeasePlan {
     Own,
     Grant,
     Takeover,
+    /// Held by host work: a chat message is taken without it (§J).
+    Without,
 }
 
 /// The §F admission parameters of a submit.
@@ -832,8 +850,8 @@ pub struct SendParams {
     pub acquire: Option<bool>,
     pub takeover: Option<bool>,
     pub expected_controller: Option<Controller>,
-    /// A prompt's `deliver` mode as sent (`force_send`, `chat.force_send`;
-    /// not one of §F's: it never moves the lease).
+    /// A prompt's `deliver` mode as sent (`queue`, `chat.queue`; not one of
+    /// §F's: it never moves the lease).
     pub deliver: Option<String>,
 }
 
@@ -876,13 +894,11 @@ struct Session {
     input_epoch: u64,
     /// Accepted prompts waiting for the executing one (one paste at a time).
     queued: VecDeque<String>,
-    /// Why a force send is refused now, as the runtime last said
-    /// (`set_force_send_block`): a task's turn may run, or an Enter would
-    /// answer something on the agent's screen.
-    force_block: Option<&'static str>,
-    /// Why every prompt and `model` switch is refused now, as the runtime
-    /// last said (`set_prompt_block`).
-    prompt_block: Option<&'static str>,
+    /// The chat messages that wait, in order: the `accepted` receipts marked
+    /// `queue`, and the one being written.
+    kept: Vec<Kept>,
+    /// Why they do, as the runtime last said (`set_wait_reason`).
+    reason: Option<WaitReason>,
 }
 
 #[derive(Debug, Clone)]
@@ -929,14 +945,109 @@ struct Entry {
     chat: Option<String>,
     /// The provider turn a completed prompt ended (chat `complete`).
     turn_id: Option<String>,
-    /// A force send (`deliver: "force_send"`) or a command of the agent's
-    /// own: it starts at once, never queued behind the executing prompt. Kept
-    /// in memory only: recovered after a restart, an accepted one runs as a
-    /// plain prompt.
-    force_send: bool,
+    /// A chat message or a command of the agent's own: it is never queued
+    /// behind the executing prompt.
+    at_once: bool,
 }
 
 pub type IdSource = Box<dyn FnMut() -> String + Send>;
+
+/// Why the agent takes no chat message now (§J), as `status.waiting` names
+/// it. The runtime alone tells it (`runtime::host_bridge::wait_reason`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitReason {
+    /// It runs a task.
+    Task,
+    /// Unsent text is in its terminal's input.
+    Typing,
+    Approval,
+    /// It asks something else on its screen.
+    Question,
+    /// A menu is open in it.
+    Menu,
+    /// It isn't ready for another reason, such as starting.
+    Agent,
+}
+
+impl WaitReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WaitReason::Task => "task",
+            WaitReason::Typing => "typing",
+            WaitReason::Approval => "approval",
+            WaitReason::Question => "question",
+            WaitReason::Menu => "menu",
+            WaitReason::Agent => "agent",
+        }
+    }
+
+    /// The refusal (`busy`) of what is never kept: a command (`command`), else
+    /// a prompt without `deliver` or a `model` switch. None where its dispatch
+    /// says why itself.
+    fn refusal(self, command: bool) -> Option<&'static str> {
+        match self {
+            WaitReason::Menu => Some(DETAIL_MENU_OPEN),
+            WaitReason::Question => Some(DETAIL_QUESTION_ON_SCREEN),
+            WaitReason::Task if command => Some(DETAIL_TASK_RUNNING),
+            WaitReason::Approval if command => Some(DETAIL_APPROVAL_WAITING),
+            _ => None,
+        }
+    }
+}
+
+/// A chat message that waits (§J), as its sender sent it: it stays here until
+/// its text is written, though its receipt is `executing` by then.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Kept {
+    pub request_id: String,
+    pub text: String,
+    pub file_ids: Vec<String>,
+    /// When the host took it (Unix ms).
+    pub at: u64,
+}
+
+impl Kept {
+    fn of(s: &Stored) -> Self {
+        let payload = s.payload.as_ref().unwrap_or(&Value::Null);
+        Self {
+            request_id: s.request_id.clone(),
+            text: payload["text"].as_str().unwrap_or_default().to_string(),
+            file_ids: payload_files(payload),
+            at: s.updated_at,
+        }
+    }
+}
+
+/// How a chat message stopped waiting (`waiting_gone`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gone {
+    /// Its text was written to the agent.
+    Given,
+    Cancelled,
+    /// Any other end; its receipt says why.
+    NotSent,
+}
+
+impl Gone {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Gone::Given => "given",
+            Gone::Cancelled => "cancelled",
+            Gone::NotSent => "not_sent",
+        }
+    }
+}
+
+/// What [`SessionHost::cancel`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cancel {
+    /// `cancel_result`'s outcome.
+    Now(&'static str),
+    /// It is being written: its [`Effect::WaitingGone`] decides.
+    AfterTheWrite,
+    /// It is another's.
+    Forbidden,
+}
 
 /// UUID v4 ids for host messages, controller sessions and streams.
 pub fn random_ids() -> IdSource {
@@ -1003,6 +1114,12 @@ pub struct SessionHost<J: Journal> {
     started_at: u64,
     /// Recovered accepted work waiting for its principal's confirmation.
     waiting: BTreeSet<String>,
+    /// The own devices that the pinned device list gives `control` now
+    /// (`set_members`); none while it can't be read.
+    members: Option<HashSet<String>>,
+    /// A service's or browser grant's principal → its expiry (wall ms), as its
+    /// newest attachment was admitted.
+    expiries: HashMap<String, u64>,
     /// How the request being refused is answered beyond its code.
     refused: Refused,
     out: Vec<Effect>,
@@ -1086,6 +1203,8 @@ impl<J: Journal> SessionHost<J> {
             start_error: None,
             started_at: 0,
             waiting: BTreeSet::new(),
+            members: None,
+            expiries: HashMap::new(),
             refused: Refused::default(),
             out: Vec::new(),
             admitting: None,
@@ -1349,6 +1468,8 @@ impl<J: Journal> SessionHost<J> {
             .unwrap_or(0);
         let sid = spec.session_id.clone();
         let wall = self.wall();
+        // What waited when the last run ended waits on.
+        let kept = self.kept_receipts(&sid);
         self.sessions.insert(
             sid.clone(),
             Session {
@@ -1363,8 +1484,8 @@ impl<J: Journal> SessionHost<J> {
                 epochs_reserved: floor,
                 input_epoch: 0,
                 queued: VecDeque::new(),
-                force_block: None,
-                prompt_block: None,
+                kept,
+                reason: None,
             },
         );
         self.registry_changed(&sid);
@@ -1429,6 +1550,10 @@ impl<J: Journal> SessionHost<J> {
     /// are announced to it (`sees_session`). Set before it is welcomed.
     pub fn scope_attachment(&mut self, att: &str, authority: Authority) {
         if let Some(a) = self.attachments.get_mut(att) {
+            match authority.expires_at {
+                Some(at) => self.expiries.insert(a.principal.clone(), at),
+                None => self.expiries.remove(&a.principal),
+            };
             a.scope = Some(authority);
         }
     }
@@ -1456,9 +1581,13 @@ impl<J: Journal> SessionHost<J> {
 
     /// Forgets session `sid`'s group: once its removal went out (the
     /// runtime's pass, after the removal's effects), or for a session the
-    /// host never registered.
+    /// host never registered. One with receipts keeps it as long as them.
     pub fn forget_group(&mut self, sid: &str) {
-        self.session_groups.remove(sid);
+        // Its senders may still ask what became of their requests, by the
+        // scope they had it in (`receipt_query`).
+        if !self.by_session.contains_key(sid) {
+            self.session_groups.remove(sid);
+        }
     }
 
     /// The principal's link authenticated with (`has`) or without `control`.
@@ -1725,9 +1854,11 @@ impl<J: Journal> SessionHost<J> {
             Some(conversation_id) => Reply::Chat { conversation_id },
             None => Reply::Session(None),
         };
+        let sid = e.stored.target.session_id.clone();
         if let Some(att) = e.submitted_by.clone() {
             self.report_state(&att, reply, rid);
         }
+        self.let_go(&sid, rid, Gone::NotSent);
     }
 
     /// The transport closed. A held lease is not released: it expires.
@@ -1818,6 +1949,9 @@ impl<J: Journal> SessionHost<J> {
             };
             self.finish(&rid, ReceiptState::OutcomeUnknown, Some(detail));
         }
+        for sid in self.sessions_keeping() {
+            self.give_kept(&sid);
+        }
         self.tombstones
             .retain(|_, t| now < t.saturating_add(TOMBSTONE_MS));
         let past: Vec<String> = self
@@ -1843,6 +1977,7 @@ impl<J: Journal> SessionHost<J> {
             self.unindex(sid, &rid);
         }
         self.ended.remove(sid);
+        self.session_groups.remove(sid);
     }
 
     fn index(&mut self, sid: &str, rid: &str) {
@@ -2183,9 +2318,7 @@ impl<J: Journal> SessionHost<J> {
                     ReceiptState::OutcomeUnknown,
                     Some(DETAIL_AGENT_EXITED),
                 ),
-                (ReceiptState::Accepted, _) => {
-                    self.finish(&rid, ReceiptState::Rejected, Some(DETAIL_SESSION_CLOSED))
-                }
+                (ReceiptState::Accepted, _) => self.finish_closed(&rid),
                 _ => {}
             }
         }
@@ -2205,7 +2338,7 @@ impl<J: Journal> SessionHost<J> {
         self.close_pending(session_id, ApprovalCloseReason::ProcessEnded);
         self.clear_rules(session_id);
         self.end_lease(session_id, LeaseChangeReason::Revoked, None);
-        self.reject_accepted(|t| t.session_id == session_id, DETAIL_SESSION_CLOSED);
+        self.reject_closed(session_id);
         if process_gone {
             self.process_gone(session_id);
         }
@@ -2280,7 +2413,7 @@ impl<J: Journal> SessionHost<J> {
         self.close_pending(session_id, ApprovalCloseReason::ProcessEnded);
         self.clear_rules(session_id);
         self.end_lease(session_id, LeaseChangeReason::ProcessEnded, None);
-        self.reject_accepted(|t| t.session_id == session_id, DETAIL_SESSION_CLOSED);
+        self.reject_closed(session_id);
         self.process_gone(session_id);
         let wall = self.wall();
         let s = self.sessions.get_mut(session_id).unwrap();
@@ -2307,7 +2440,7 @@ impl<J: Journal> SessionHost<J> {
         self.close_pending(session_id, ApprovalCloseReason::ProcessEnded);
         self.clear_rules(session_id);
         self.end_lease(session_id, LeaseChangeReason::Revoked, None);
-        self.reject_accepted(|t| t.session_id == session_id, DETAIL_SESSION_CLOSED);
+        self.reject_closed(session_id);
         self.process_gone(session_id);
         self.sessions.get_mut(session_id).unwrap().state = SessionState::Removed;
         self.registry_changed(session_id);
@@ -2348,19 +2481,32 @@ impl<J: Journal> SessionHost<J> {
         for sid in &ids {
             self.end_lease(sid, LeaseChangeReason::Revoked, None);
         }
-        self.reject_accepted(|t| t.host_trust_gen != host_trust_gen, DETAIL_TRUST_CHANGED);
+        for rid in self.accepted(|t| t.host_trust_gen != host_trust_gen) {
+            self.finish(&rid, ReceiptState::Rejected, Some(DETAIL_TRUST_CHANGED));
+        }
         Ok(self.take())
     }
 
-    fn reject_accepted(&mut self, which: impl Fn(&Target) -> bool, detail: &str) {
-        let ids: Vec<String> = self
-            .receipts
+    fn accepted(&self, which: impl Fn(&Target) -> bool) -> Vec<String> {
+        self.receipts
             .values()
             .filter(|e| e.stored.state == ReceiptState::Accepted && which(&e.stored.target))
             .map(|e| e.stored.request_id.clone())
-            .collect();
-        for rid in ids {
-            self.finish(&rid, ReceiptState::Rejected, Some(detail));
+            .collect()
+    }
+
+    /// The accepted request `rid`, whose session accepts none any more.
+    fn finish_closed(&mut self, rid: &str) {
+        let detail = match self.receipts.get(rid) {
+            Some(e) if e.stored.queue => DETAIL_SESSION_ENDED,
+            _ => DETAIL_SESSION_CLOSED,
+        };
+        self.finish(rid, ReceiptState::Rejected, Some(detail));
+    }
+
+    fn reject_closed(&mut self, session_id: &str) {
+        for rid in self.accepted(|t| t.session_id == session_id) {
+            self.finish_closed(&rid);
         }
     }
 
@@ -2444,7 +2590,11 @@ impl<J: Journal> SessionHost<J> {
         // The workers report their rules to the new broker.
         self.rules.clear();
         self.install(replayed);
+        let mut kept: HashMap<String, Vec<Kept>> = (self.sessions.keys())
+            .map(|sid| (sid.clone(), self.kept_receipts(sid)))
+            .collect();
         for (sid, s) in self.sessions.iter_mut() {
+            s.kept = kept.remove(sid).unwrap_or_default();
             let floor = self.lease_floors.get(sid).copied().unwrap_or(0);
             s.lease = None;
             s.lease_epoch = floor;
@@ -2506,7 +2656,7 @@ impl<J: Journal> SessionHost<J> {
                     observe_deadline: None,
                     chat: None,
                     turn_id: None,
-                    force_send: false,
+                    at_once: false,
                 };
                 (rid, entry)
             })
@@ -2582,7 +2732,9 @@ impl<J: Journal> SessionHost<J> {
     /// unknown"); after a clean close a changed trust generation rejects it
     /// ("host trust changed"), a `control_gen` below its principal's durable
     /// one too ("control revoked"), and the rest waits for its principal to
-    /// be welcomed with `control` (`CONFIRM_MS`). `executing` work is never
+    /// be welcomed with `control` (`CONFIRM_MS`). An own device's chat message
+    /// (§J) waits on after either end, for the pinned device list's word
+    /// alone (`control_gate`). `executing` work is never
     /// dispatched again, only reconciled (`Effect::Reconcile`). If a
     /// resolution can't be persisted, remote sessions stay disabled
     /// (`start_error`, the journal halted) and nothing is dispatched or
@@ -2616,6 +2768,19 @@ impl<J: Journal> SessionHost<J> {
         self.resolve_once();
         if self.start_error.is_some() {
             return self.take();
+        }
+        // The runtime adopted every session there is: the messages of one
+        // that is gone, or whose agent is another process now, wait for
+        // nothing.
+        let runs = |t: &Target| {
+            let session = self.sessions.get(&t.session_id);
+            session.is_some_and(|s| s.spec.process_gen == t.process_gen)
+        };
+        for rid in self.accepted(|t| !runs(t)) {
+            if self.receipts[&rid].stored.queue {
+                self.waiting.remove(&rid);
+                self.finish_closed(&rid);
+            }
         }
         let mut executing: Vec<&Entry> = self
             .receipts
@@ -2710,7 +2875,7 @@ impl<J: Journal> SessionHost<J> {
         });
         for (_, rid) in queued {
             debug_assert!(!on_list.contains(&rid));
-            let (principal, control_gen, trust, host_work) = {
+            let (principal, control_gen, trust, host_work, own_message) = {
                 let s = &self.receipts[&rid].stored;
                 let host_work = by_host_work(s);
                 (
@@ -2718,6 +2883,7 @@ impl<J: Journal> SessionHost<J> {
                     s.control_gen,
                     s.target.host_trust_gen,
                     host_work,
+                    s.queue && is_own_device(&s.principal),
                 )
             };
             let detail = if host_work {
@@ -2726,7 +2892,7 @@ impl<J: Journal> SessionHost<J> {
                 // and host-work queues the task again for a new attempt.
                 // §H's rules 2 and 3 don't apply to it.
                 Some(DETAIL_WITHDRAWN_AT_RECOVERY)
-            } else if !self.previous_clean || history_lost {
+            } else if (!self.previous_clean && !own_message) || history_lost {
                 Some(DETAIL_HISTORY_UNKNOWN)
             } else if trust != self.ctx.host_trust_gen {
                 Some(DETAIL_TRUST_CHANGED)
@@ -2741,6 +2907,7 @@ impl<J: Journal> SessionHost<J> {
                         return Err(UNPERSISTED.into());
                     }
                 }
+                None if own_message => {}
                 None => {
                     self.waiting.insert(rid);
                 }
@@ -2781,7 +2948,7 @@ impl<J: Journal> SessionHost<J> {
                 observe_deadline: None,
                 chat: None,
                 turn_id: None,
-                force_send: false,
+                at_once: false,
             },
         );
         Ok(())
@@ -4086,7 +4253,7 @@ impl<J: Journal> SessionHost<J> {
         // `chat.queue`; any other value is refused) and only beside a
         // prompt; field rules as §F's are (`invalid_request`, before any
         // lease state).
-        let force_send = match send.deliver.as_deref() {
+        let queue = match send.deliver.as_deref() {
             None => false,
             Some(value) => match wire::Deliver::parse(value) {
                 Some(wire::Deliver::Queue) if kind == ReceiptKind::Prompt => true,
@@ -4146,8 +4313,8 @@ impl<J: Journal> SessionHost<J> {
             }
             _ => None,
         };
-        // A command of the agent's own: at once, as a force send, and only
-        // from who may send one.
+        // A command of the agent's own: at once, whatever its `deliver`, and
+        // only from who may send one.
         let text = payload["text"].as_str().unwrap_or_default();
         let command =
             kind == ReceiptKind::Prompt && !host_work && crate::chat::session::is_command(text);
@@ -4157,7 +4324,7 @@ impl<J: Journal> SessionHost<J> {
         if command && !self.attachments[att].may_command() {
             return Err(ErrorCode::Forbidden);
         }
-        let force_send = force_send || command;
+        let message = queue && !command;
         let mut plan = None;
         if let Some(expected) = &acquire {
             // §F: `control`, a session that accepts work and runs chat, then
@@ -4173,7 +4340,11 @@ impl<J: Journal> SessionHost<J> {
                 self.refused.detail = Some(DETAIL_NO_CHAT);
                 return Err(ErrorCode::Busy);
             }
-            plan = Some(self.lease_plan(att, &sid, expected.as_ref())?);
+            plan = Some(match self.lease_principal(&sid) {
+                // Nobody takes a task over to send a message (§J).
+                Some(holder) if message && is_host_work(holder) => LeasePlan::Without,
+                _ => self.lease_plan(att, &sid, expected.as_ref())?,
+            });
             let clean = match command {
                 true => crate::chat::session::clean_command(text),
                 false => crate::chat::session::clean_prompt(text, !files.is_empty()),
@@ -4225,19 +4396,24 @@ impl<J: Journal> SessionHost<J> {
                 return Err(ErrorCode::FilesNotReady);
             }
         }
-        // A force send's Enter must never answer something on the agent's
-        // screen, nor go into a task's turn: `busy` with why, nothing
+        // §J: a chat message waits while the agent can't take it, or behind
+        // others. What is never kept is refused then: `busy` with why, nothing
         // recorded, no lease moved (the sender keeps its text).
-        if force_send && let Some(detail) = self.force_send_refusal(&sid) {
-            self.refused.detail = Some(detail);
-            return Err(ErrorCode::Busy);
-        }
-        // Nor any prompt's or `model` switch's, while a command's menu is
-        // open or the agent asks something an Enter would answer as it may
-        // read ready (Codex's plan and rate-limit prompts).
-        if matches!(kind, ReceiptKind::Prompt | ReceiptKind::Model)
-            && let Some(detail) = self.prompt_block(&sid)
-        {
+        let s = &self.sessions[&sid];
+        let busy = match (message, kind) {
+            (true, _) => (s.kept.len() >= MAX_MESSAGES_WAITING).then_some(DETAIL_TOO_MANY_WAIT),
+            (false, ReceiptKind::Prompt | ReceiptKind::Model) => {
+                let others = kind == ReceiptKind::Prompt && !s.kept.is_empty();
+                (s.reason.and_then(|r| r.refusal(command)))
+                    .or(others.then_some(DETAIL_MESSAGES_WAIT))
+            }
+            _ => None,
+        };
+        // One the agent would refuse anyway goes there at once, to hear why.
+        let waits = message
+            && (s.reason.is_some() || !s.kept.is_empty() || self.dispatch_held())
+            && crate::chat::session::clean_prompt(text, !files.is_empty()).is_ok();
+        if let Some(detail) = busy {
             self.refused.detail = Some(detail);
             return Err(ErrorCode::Busy);
         }
@@ -4278,6 +4454,7 @@ impl<J: Journal> SessionHost<J> {
             principal: principal.clone(),
             control_gen,
             provenance: self.admitting.clone(),
+            queue: message,
         };
         // §I.1: accepted only once durable; only then does anything act.
         if !self.append(record) {
@@ -4299,8 +4476,10 @@ impl<J: Journal> SessionHost<J> {
             principal,
             control_gen,
             provenance: self.admitting.clone(),
+            queue: message,
             turn: None,
         };
+        let kept = waits.then(|| Kept::of(&stored));
         let chat = match &reply {
             Reply::Chat { conversation_id } => Some(conversation_id.clone()),
             Reply::Session(_) => None,
@@ -4314,7 +4493,7 @@ impl<J: Journal> SessionHost<J> {
                 observe_deadline: None,
                 chat,
                 turn_id: None,
-                force_send,
+                at_once: queue || command,
             },
         );
         if !files.is_empty() {
@@ -4329,7 +4508,7 @@ impl<J: Journal> SessionHost<J> {
             self.grant(att, &sid, takeover);
             self.lease_announced(&sid, takeover, Some(att));
         }
-        match (plan, reply) {
+        match (plan.filter(|p| *p != LeasePlan::Without), reply) {
             (Some(_), Reply::Session(re)) => {
                 let s = &self.sessions[&sid];
                 let l = s.lease.as_ref().expect("an admitted Send holds the lease");
@@ -4359,7 +4538,18 @@ impl<J: Journal> SessionHost<J> {
             }
             (_, reply) => self.report_state(att, reply, request_id),
         }
-        self.schedule(request_id);
+        let Some(kept) = kept else {
+            self.schedule(request_id);
+            return Ok(());
+        };
+        if let Some(s) = self.sessions.get_mut(&sid) {
+            s.kept.push(kept);
+        }
+        self.out.push(Effect::Waiting {
+            session_id: sid.clone(),
+            request_id: request_id.to_string(),
+        });
+        self.give_kept(&sid);
         Ok(())
     }
 
@@ -4408,7 +4598,7 @@ impl<J: Journal> SessionHost<J> {
                     observe_deadline: None,
                     chat: None,
                     turn_id: None,
-                    force_send: false,
+                    at_once: false,
                 });
                 self.out.push(Effect::Chat {
                     attachment: att.to_string(),
@@ -4442,61 +4632,189 @@ impl<J: Journal> SessionHost<J> {
 
     /// Prompts paste one at a time per session (queued while another prompt
     /// executes); interrupt, stop and a `model` switch go at once (the
-    /// runtime refuses a switch while a turn runs).
+    /// runtime refuses a switch while a turn runs). So does a chat message
+    /// that needn't wait: it goes into the executing prompt's turn, or, the
+    /// agent ready, starts its own.
     fn schedule(&mut self, rid: &str) {
         let e = &self.receipts[rid];
-        // A force send never waits for the executing prompt: it is written
-        // into that turn (or, the agent ready, starts its own).
-        if e.stored.kind != ReceiptKind::Prompt || (e.force_send && !self.dispatch_held()) {
+        let sid = e.stored.target.session_id.clone();
+        if self.keeps(&sid, rid) {
+            self.give_kept(&sid);
+            return;
+        }
+        if e.stored.kind != ReceiptKind::Prompt || (e.at_once && !self.dispatch_held()) {
             self.start(rid);
             return;
         }
-        let sid = e.stored.target.session_id.clone();
         match self.sessions.get_mut(&sid) {
             Some(s) => {
                 s.queued.push_back(rid.to_string());
                 self.pump_queue(&sid);
             }
-            None => self.finish(rid, ReceiptState::Rejected, Some(DETAIL_SESSION_CLOSED)),
+            None => self.finish_closed(rid),
         }
     }
 
-    /// Why a force send to `sid` is refused now: what the runtime last said
-    /// (`set_force_send_block`).
-    fn force_send_refusal(&self, sid: &str) -> Option<&'static str> {
-        self.sessions.get(sid).and_then(|s| s.force_block)
-    }
+    // ── Chat messages that wait (§J) ──
 
-    /// The runtime's word on `sid` for force sends: `Some(detail)` while a
-    /// task's turn may run there, or an Enter would answer something on the
-    /// screen (an approval waiting, the agent's dialog or a question),
-    /// refused `busy` with `detail`; `None` once nothing is.
-    pub fn set_force_send_block(&mut self, sid: &str, block: Option<&'static str>) {
+    /// The runtime's word on why the agent of `sid` takes no chat message now
+    /// (`None`: it takes one). The messages that wait are given once it does
+    /// (`take_effects`).
+    pub fn set_wait_reason(&mut self, sid: &str, reason: Option<WaitReason>) {
         if let Some(s) = self.sessions.get_mut(sid) {
-            s.force_block = block;
+            s.reason = reason;
+        }
+        self.give_kept(sid);
+    }
+
+    pub fn wait_reason(&self, sid: &str) -> Option<WaitReason> {
+        self.sessions.get(sid).and_then(|s| s.reason)
+    }
+
+    /// The chat messages that wait on `sid`, in order.
+    pub fn kept(&self, sid: &str) -> &[Kept] {
+        self.sessions.get(sid).map_or(&[], |s| &s.kept)
+    }
+
+    fn keeps(&self, sid: &str, rid: &str) -> bool {
+        self.kept(sid).iter().any(|k| k.request_id == rid)
+    }
+
+    fn sessions_keeping(&self) -> Vec<String> {
+        (self.sessions.iter())
+            .filter(|(_, s)| !s.kept.is_empty())
+            .map(|(sid, _)| sid.clone())
+            .collect()
+    }
+
+    /// The messages `sid`'s receipts say wait, in order: what the last run
+    /// left.
+    fn kept_receipts(&self, sid: &str) -> Vec<Kept> {
+        let mut kept: Vec<&Stored> = self
+            .receipts_of(sid)
+            .map(|e| &e.stored)
+            .filter(|s| s.queue && s.state == ReceiptState::Accepted)
+            .collect();
+        kept.sort_by_key(|s| s.order);
+        kept.into_iter().map(Kept::of).collect()
+    }
+
+    /// Whether a message that waits names the file `file_id` of `sid`.
+    pub fn file_waits(&self, sid: &str, file_id: &str) -> bool {
+        self.receipts_of(sid)
+            .filter(|e| e.stored.queue)
+            .filter_map(|e| e.stored.payload.as_ref())
+            .any(|p| payload_files(p).iter().any(|f| f == file_id))
+    }
+
+    /// The request `rid` is a chat message (`deliver: "queue"`).
+    pub fn is_message(&self, rid: &str) -> bool {
+        self.receipts.get(rid).is_some_and(|e| e.stored.queue)
+    }
+
+    /// Gives the first message that waits on `sid` when the agent can take it;
+    /// the next once this one's write is reported. One whose sender isn't
+    /// known to be allowed yet, after a restart, holds the others (§H: 60 s at
+    /// most for a sender that is away).
+    fn give_kept(&mut self, sid: &str) {
+        while self.resolved && !self.journal_halted && !self.dispatch_held() {
+            let Some(s) = self.sessions.get(sid).filter(|s| s.reason.is_none()) else {
+                return;
+            };
+            let Some(rid) = s.kept.first().map(|k| k.request_id.clone()) else {
+                return;
+            };
+            let accepted = self
+                .receipts
+                .get(&rid)
+                .is_some_and(|e| e.stored.state == ReceiptState::Accepted);
+            if !accepted || matches!(self.control_gate(&rid), Gate::Wait) {
+                return;
+            }
+            self.start(&rid);
         }
     }
 
-    /// The runtime's word on `sid`'s screen for every prompt and `model`
-    /// switch: `Some(detail)` while a command's menu is open or the agent
-    /// asks something an Enter would answer as it may read ready, refused
-    /// `busy` with `detail`; `None` once nothing does.
-    pub fn set_prompt_block(&mut self, sid: &str, block: Option<&'static str>) {
-        if let Some(s) = self.sessions.get_mut(sid) {
-            s.prompt_block = block;
+    /// The runtime wrote the text of the message `rid`: it waits no more,
+    /// whatever becomes of its turn.
+    pub fn written(&mut self, rid: &str) -> Vec<Effect> {
+        if let Some(e) = self.receipts.get(rid) {
+            let sid = e.stored.target.session_id.clone();
+            self.let_go(&sid, rid, Gone::Given);
+            self.give_kept(&sid);
         }
+        self.take()
     }
 
-    /// Why a prompt or `model` switch to `sid` is refused now
-    /// (`set_prompt_block`); host work waits while it is.
-    pub fn prompt_block(&self, sid: &str) -> Option<&'static str> {
-        self.sessions.get(sid).and_then(|s| s.prompt_block)
+    /// The message `rid` waits no more, if it did.
+    fn let_go(&mut self, sid: &str, rid: &str, outcome: Gone) {
+        let Some(s) = self.sessions.get_mut(sid) else {
+            return;
+        };
+        let Some(at) = s.kept.iter().position(|k| k.request_id == rid) else {
+            return;
+        };
+        s.kept.remove(at);
+        self.out.push(Effect::WaitingGone {
+            session_id: sid.to_string(),
+            request_id: rid.to_string(),
+            outcome,
+        });
     }
 
-    /// The request `rid` is a force send (`deliver: "force_send"`) of this
-    /// run.
-    pub fn is_force_send(&self, rid: &str) -> bool {
-        self.receipts.get(rid).is_some_and(|e| e.force_send)
+    /// Whether a message waits whose sender only the pinned device list can
+    /// vouch for (`set_members`): an own device's, since a restart.
+    pub fn asks_the_list(&self) -> bool {
+        (self.sessions.values())
+            .flat_map(|s| &s.kept)
+            .filter_map(|k| self.receipts.get(&k.request_id))
+            .any(|e| {
+                is_own_device(&e.stored.principal) && !self.principal(&e.stored.principal).confirmed
+            })
+    }
+
+    /// The own devices that the pinned device list gives `control` now, by
+    /// principal; none while the list can't be read.
+    pub fn set_members(&mut self, members: Option<HashSet<String>>) {
+        self.members = members;
+    }
+
+    /// chat-v1 `cancel` of the message `request_id` on `sid`, asked by the
+    /// attachment `att` (it holds `control`, checked with the request): an own
+    /// device may take any back, a service or a browser grant only its own.
+    pub fn cancel(&mut self, att: &str, sid: &str, request_id: &str) -> (Cancel, Vec<Effect>) {
+        let unknown = Cancel::Now("unknown");
+        let Some((a, s)) = self.attachments.get(att).zip(
+            (self.receipts.get(request_id))
+                .map(|e| &e.stored)
+                .filter(|s| s.queue && s.target.session_id == sid),
+        ) else {
+            return (unknown, Vec::new());
+        };
+        let own_device = a.scope.as_ref().is_none_or(|a| a.scope.is_none());
+        if !own_device && a.principal != s.principal {
+            return (Cancel::Forbidden, Vec::new());
+        }
+        let done = match (s.state, self.keeps(sid, request_id)) {
+            (ReceiptState::Executing, true) => Cancel::AfterTheWrite,
+            (ReceiptState::Accepted, true) => {
+                self.waiting.remove(request_id);
+                let rejected = ReceiptState::Rejected;
+                match self.transition(request_id, rejected, Some(DETAIL_CANCELLED)) {
+                    true => Cancel::Now(Gone::Cancelled.as_str()),
+                    // Not recorded: the restart may still give it.
+                    false => unknown,
+                }
+            }
+            (ReceiptState::Rejected, _) if s.detail.as_deref() == Some(DETAIL_CANCELLED) => {
+                Cancel::Now(Gone::Cancelled.as_str())
+            }
+            (ReceiptState::Accepted | ReceiptState::Executing | ReceiptState::Completed, _) => {
+                Cancel::Now(Gone::Given.as_str())
+            }
+            _ => unknown,
+        };
+        (done, self.take())
     }
 
     fn prompt_executing(&self, sid: &str) -> bool {
@@ -4572,14 +4890,24 @@ impl<J: Journal> SessionHost<J> {
     }
 
     /// r8 §H dispatch check: the submitter principal must hold `control`
-    /// now, confirmed in this run, at the recorded `control_gen`.
+    /// now, confirmed in this run, at the recorded `control_gen`. Of an own
+    /// device's chat message the pinned device list says so while the device
+    /// is away (§J), and a message may outlive its sender's grant.
     fn control_gate(&self, rid: &str) -> Gate {
         let s = &self.receipts[rid].stored;
         let p = self.principal(&s.principal);
-        if p.control_gen != s.control_gen || (p.confirmed && !p.control) {
+        let expired = s.queue
+            && (self.expiries.get(&s.principal)).is_some_and(|expires| self.wall() >= *expires);
+        if p.control_gen != s.control_gen || (p.confirmed && !p.control) || expired {
             Gate::Revoked
         } else if p.confirmed {
             Gate::Go
+        } else if s.queue && is_own_device(&s.principal) {
+            match &self.members {
+                Some(members) if members.contains(&s.principal) => Gate::Go,
+                Some(_) => Gate::Revoked,
+                None => Gate::Wait,
+            }
         } else {
             Gate::Wait
         }
@@ -4592,9 +4920,10 @@ impl<J: Journal> SessionHost<J> {
             return;
         }
         let target = self.receipts[rid].stored.target.clone();
-        if let Some(detail) = self.dispatch_blocker(&target) {
-            self.finish(rid, ReceiptState::Rejected, Some(detail));
-            return;
+        match self.dispatch_blocker(&target) {
+            Some(DETAIL_SESSION_CLOSED) => return self.finish_closed(rid),
+            Some(detail) => return self.finish(rid, ReceiptState::Rejected, Some(detail)),
+            None => {}
         }
         match self.control_gate(rid) {
             Gate::Go => {}
@@ -4606,14 +4935,6 @@ impl<J: Journal> SessionHost<J> {
                 self.finish(rid, ReceiptState::Rejected, Some(DETAIL_CONTROL_REVOKED));
                 return;
             }
-        }
-        // A force send that waited (dispatch held) meets the refusals its
-        // admission checked again: `rejected` with the same text.
-        if self.receipts[rid].force_send
-            && let Some(detail) = self.force_send_refusal(&target.session_id)
-        {
-            self.finish(rid, ReceiptState::Rejected, Some(detail));
-            return;
         }
         // R9.14 item 3: a `host-work` request starts only after host-work's
         // start check, in this same step, before its `executing` record and
@@ -5055,8 +5376,18 @@ impl<J: Journal> SessionHost<J> {
         if let (Some(att), Some(reply)) = (e.submitted_by.clone(), reply) {
             self.report_state(&att, reply, rid);
         }
+        if journal::is_final(to) {
+            let cancelled = self.receipts[rid].stored.detail.as_deref() == Some(DETAIL_CANCELLED);
+            let outcome = match to {
+                ReceiptState::Completed => Gone::Given,
+                _ if cancelled => Gone::Cancelled,
+                _ => Gone::NotSent,
+            };
+            self.let_go(&sid, rid, outcome);
+        }
         if from == ReceiptState::Executing && kind == ReceiptKind::Prompt {
             self.pump_queue(&sid);
+            self.give_kept(&sid);
         }
         true
     }
@@ -5082,8 +5413,12 @@ impl<J: Journal> SessionHost<J> {
             return Err(ErrorCode::StaleTarget);
         }
         // Receipts stay addressable by session_id/process_gen (§3), so an
-        // earlier process_gen of a visible session may be queried.
-        if !a.can(Permission::View) || !self.sessions.contains_key(&b.target.session_id) {
+        // earlier process_gen of a visible session may be queried. Of a
+        // session out of the list, a sender hears of its own requests.
+        let listed = self.sessions.contains_key(&b.target.session_id);
+        let principal = a.principal.clone();
+        if !a.can(Permission::View) || !(listed || self.has_sent(&principal, &b.target.session_id))
+        {
             return Err(ErrorCode::UnknownSession);
         }
         let mut seen = Vec::new();
@@ -5095,11 +5430,17 @@ impl<J: Journal> SessionHost<J> {
                 first
             })
             .filter_map(|rid| self.stored_or_listed(rid))
-            .filter(|s| s.target == b.target)
+            .filter(|s| s.target == b.target && (listed || s.principal == principal))
             .map(|s| self.render(&s))
             .collect();
         self.send(att, re, Op::Receipts { receipts });
         Ok(())
+    }
+
+    /// Whether `principal` sent a request to `sid` whose receipt is still here.
+    pub fn has_sent(&self, principal: &str, sid: &str) -> bool {
+        self.receipts_of(sid)
+            .any(|e| e.stored.principal == principal)
     }
 
     // ── terminal-v1 and chat-v1 (§2) ──
@@ -5165,7 +5506,7 @@ impl<J: Journal> SessionHost<J> {
             }
             "agentChat" => {
                 let op = field("op");
-                let submit = op.as_deref() == Some("submit");
+                let names_one = matches!(op.as_deref(), Some("submit" | "cancel"));
                 // A history request's error carries its valid `page_id`.
                 let page_id = field("page_id")
                     .filter(|p| op.as_deref() == Some("history") && valid_page_id(p));
@@ -5174,7 +5515,7 @@ impl<J: Journal> SessionHost<J> {
                     conversation_id: field("conversationId").unwrap_or_default(),
                     session_id: field("agentId").unwrap_or_default(),
                     reply: ChatReply::Error {
-                        request_id: field("requestId").filter(|_| submit),
+                        request_id: field("requestId").filter(|_| names_one),
                         code: code_name(code),
                         text: refused.detail.unwrap_or(code_text(code)).to_string(),
                         sequenced: !f.data.as_ref().is_some_and(refused_chat_form),
@@ -5430,8 +5771,12 @@ impl<J: Journal> SessionHost<J> {
                 )
             }
             // Reads the runtime serves from its chat history (r8 §B: the
-            // runtime checks a `history`'s selector and fields).
-            Some("open" | "close" | "history") => {
+            // runtime checks a `history`'s selector and fields), and a waiting
+            // message taken back (§J): it knows which conversations are open.
+            Some(op @ ("open" | "close" | "history" | "cancel")) => {
+                if op == "cancel" && !self.attachments[att].can(Permission::Control) {
+                    return Err(ErrorCode::Forbidden);
+                }
                 self.out.push(Effect::Forward {
                     attachment: att.to_string(),
                     session_id: sid,
@@ -5448,8 +5793,8 @@ impl<J: Journal> SessionHost<J> {
 /// `takeover`, `expected_controller`); a value of the wrong type fails
 /// decoding (`unsupported_version`), the field rules are `send_rules`'.
 fn chat_send_params(data: &Value) -> Checked<SendParams> {
-    // chat-v1 takes no `deliver` (`chat.force_send` is session-v1's): a
-    // submit carrying one is refused, never run as a plain prompt.
+    // chat-v1 takes no `deliver` (`chat.queue` is session-v1's): a submit
+    // carrying one is refused, never run as a plain prompt.
     if data.get("deliver").is_some() {
         return Err(ErrorCode::InvalidRequest);
     }
@@ -5582,6 +5927,16 @@ fn to_receipt(s: &Stored, with_result: bool) -> Receipt {
     }
 }
 
+/// The files a prompt's payload names.
+fn payload_files(payload: &Value) -> Vec<String> {
+    (payload.get(wire::FILES_FIELD).and_then(wire::file_ids)).unwrap_or_default()
+}
+
+/// A native member of the account's device list (`Principal::Native`).
+fn is_own_device(principal: &str) -> bool {
+    principal.starts_with("member:")
+}
+
 /// The host-local principal of delegated host work (session-v1 R9.14).
 fn is_host_work(principal: &str) -> bool {
     principal == wire::HOST_WORK_PRINCIPAL
@@ -5620,6 +5975,7 @@ fn refused_stored(r: &Refusal, order: u64) -> Stored {
         principal: journal::refused_principal(r.provenance.as_ref()),
         control_gen: 0,
         provenance: r.provenance.clone(),
+        queue: false,
         turn: None,
     }
 }

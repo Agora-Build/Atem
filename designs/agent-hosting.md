@@ -570,8 +570,8 @@ the first of these reasons that holds
 - `agent working`: an earlier task holds the session, a turn runs, or an
   approval is open;
 - `agent not ready`: the session has no chat or isn't `ready`, its terminal
-  has unsent input (a draft) or a question, or another controller holds the
-  lease;
+  has unsent input (a draft) or a question, chat messages wait, or another
+  controller holds the lease;
 - `waiting for attachments`: its screenshots aren't fully uploaded and
   verified.
 

@@ -1,7 +1,6 @@
-//! Chat force send's capture: what the REAL Claude Code and Codex CLIs do
-//! with input typed while a turn runs (a session-v1 `prompt` with `"deliver":
-//! "now"` is written to the agent's input even then; agreed with Astation on
-//! #120). It answers, for each CLI: which hooks fire, what its transcript or
+//! The mid-turn capture: what the REAL Claude Code and Codex CLIs do with
+//! input typed while a turn runs (a chat message is written to the agent's
+//! input even then, session-v1 §J). It answers, for each CLI: which hooks fire, what its transcript or
 //! rollout records, what its screen shows, and whether the input starts a
 //! new turn, joins the running one or waits for its end. A capture, not a
 //! behaviour test: it asserts only that each scenario ended with the
@@ -13,7 +12,7 @@
 //! ```sh
 //! # Only the variables the agents need, never a whole credentials file:
 //! export OSS_API_KEY=… ANTHROPIC_AUTH_TOKEN=… # (and ANTHROPIC_BASE_URL)
-//! ATEM_REAL_AGENTS=1 ATEM_CAPTURE_OUT=<dir> cargo test --test force_send_capture -- --ignored --nocapture --test-threads=1
+//! ATEM_REAL_AGENTS=1 ATEM_CAPTURE_OUT=<dir> cargo test --test mid_turn_capture -- --ignored --nocapture --test-threads=1
 //! ```
 //!
 //! - `ATEM_REAL_AGENTS=1`: run (without it every test skips);
@@ -159,13 +158,13 @@ fn scenarios(agent: Agent) -> [Scenario; 2] {
 
 #[test]
 #[ignore = "real Claude Code; ATEM_REAL_AGENTS=1 ATEM_CAPTURE_OUT=<dir>"]
-fn claude_force_send_capture() {
+fn claude_mid_turn_capture() {
     capture(Agent::Claude);
 }
 
 #[test]
 #[ignore = "real Codex; ATEM_REAL_AGENTS=1 ATEM_CAPTURE_OUT=<dir>"]
-fn codex_force_send_capture() {
+fn codex_mid_turn_capture() {
     capture(Agent::Codex);
 }
 

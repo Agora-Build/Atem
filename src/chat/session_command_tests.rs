@@ -192,7 +192,7 @@ fn nothing_hides_a_command() {
     assert_eq!(clean_command("/x one\ntwo"), Err("a command is one line"));
 }
 
-/// A command is refused where a force send is, working or not.
+/// A command is refused where a mid-turn message is, working or not.
 #[test]
 fn what_refuses_a_command() {
     let err = |r: Result<(), Vec<Out>>| match r.unwrap_err().remove(0) {

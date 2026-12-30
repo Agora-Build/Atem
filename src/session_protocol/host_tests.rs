@@ -1037,6 +1037,7 @@ fn accepted_record(n: u64, trust: u64) -> Record {
         principal: "c1".into(),
         control_gen: 1,
         provenance: None,
+        queue: false,
     }
 }
 
@@ -1525,11 +1526,15 @@ fn receipt_query_is_scoped_to_the_exact_target() {
     rt.send("c1", &q);
     assert_error(&only(&mut rt, "c1"), "stale_target");
     assert_eq!(rt.counter_receipts_visible(), (2, 2, 0));
+    // Of a session out of the list only its senders hear.
     rt.remove_session(S2);
-    got(&mut rt, "c1");
-    let q = query(&rt, "c1", target_with(S2, 1), vec![rid(2)]);
-    rt.send("c1", &q);
-    assert_error(&only(&mut rt, "c1"), "unknown_session");
+    for client in ["c1", "v"] {
+        got(&mut rt, client);
+        let q = query(&rt, client, target_with(S2, 1), vec![rid(2)]);
+        rt.send(client, &q);
+    }
+    assert_eq!(only(&mut rt, "c1")["receipts"][0]["request_id"], rid(2));
+    assert_error(&only(&mut rt, "v"), "unknown_session");
 }
 
 #[test]
@@ -2326,11 +2331,11 @@ fn receipt_result_wire_bounds() {
     assert!(wire::decode(&many(65)).is_err());
 }
 
-// ── `chat.force_send` (session-v1 §6) ──
+// ── A prompt's `deliver` (session-v1 §J; what waits: `waiting_tests`) ──
 
 /// A prompt submit of `c1` on S1 marked `deliver`, with the lease
 /// `epoch` (else an acquiring Send).
-fn force_send(
+fn marked(
     rt: &FakeRuntime<impl Journal + FailFsync>,
     epoch: Option<u64>,
     n: u64,
@@ -2398,12 +2403,12 @@ fn submit_vectors_meet_the_host_as_they_say() {
     assert_eq!(seen, 20);
 }
 
-/// A force send starts at once beside the executing prompt (never queued
+/// A chat message starts at once beside the executing prompt (never queued
 /// behind it, as a plain prompt is) and completes with what the runtime
 /// reports: `delivered while busy`, no `result`. Its digest and immutable
 /// request don't hold the mark: a duplicate without it is the same request.
 #[test]
-fn a_force_send_starts_beside_the_executing_prompt() {
+fn a_message_goes_into_the_running_turn() {
     let mut rt = setup();
     let epoch = hold(&mut rt, "c1", S1);
     let m = submit(&rt, "c1", S1, epoch, 1, "prompt");
@@ -2420,10 +2425,10 @@ fn a_force_send_starts_beside_the_executing_prompt() {
         "a plain prompt waits for the executing one"
     );
     rt.effects.clear();
-    let m = force_send(&rt, Some(epoch), 3, Some("queue"));
+    let m = marked(&rt, Some(epoch), 3, Some("queue"));
     rt.send("c1", &m);
-    assert!(rt.host.is_force_send(&rid(3)));
-    assert!(!rt.host.is_force_send(&rid(1)));
+    assert!(rt.host.is_message(&rid(3)));
+    assert!(!rt.host.is_message(&rid(1)));
     assert!(rt.effects.iter().any(|e| matches!(e,
         Effect::Dispatch { request_id, kind: ReceiptKind::Prompt, .. } if *request_id == rid(3))));
     assert_eq!(
@@ -2453,7 +2458,7 @@ fn a_force_send_starts_beside_the_executing_prompt() {
     );
     // The same request again, without the mark: its receipt, nothing run.
     rt.effects.clear();
-    let m = force_send(&rt, Some(epoch), 3, None);
+    let m = marked(&rt, Some(epoch), 3, None);
     rt.send("c1", &m);
     assert!(
         !rt.effects
@@ -2467,34 +2472,7 @@ fn a_force_send_starts_beside_the_executing_prompt() {
     );
 }
 
-/// Refused `busy` with its own text, nothing recorded and no lease moved,
-/// while the runtime says a task's turn runs or something on the screen
-/// would take the Enter (`set_force_send_block`).
-#[test]
-fn a_force_send_is_refused_busy_while_the_runtime_says_so() {
-    let mut rt = setup();
-    for block in [
-        DETAIL_TASK_RUNNING,
-        DETAIL_APPROVAL_WAITING,
-        DETAIL_QUESTION_ON_SCREEN,
-    ] {
-        rt.host.set_force_send_block(S1, Some(block));
-        let m = force_send(&rt, None, 1, Some("queue"));
-        rt.send("c1", &m);
-        let reply = only(&mut rt, "c1");
-        assert_error(&reply, "busy");
-        assert_eq!(reply["detail"], block);
-        assert!(rt.host.receipt(&rid(1)).is_none());
-        assert_eq!(rt.host.lease_holder(S1), None, "no lease moved");
-    }
-    rt.host.set_force_send_block(S1, None);
-    let epoch = hold(&mut rt, "c1", S1);
-    let m = force_send(&rt, Some(epoch), 5, Some("queue"));
-    rt.send("c1", &m);
-    assert!(rt.host.receipt(&rid(5)).is_some());
-}
-
-/// chat-v1 takes no `deliver` (`chat.force_send` is session-v1's): a chat
+/// chat-v1 takes no `deliver` (`chat.queue` is session-v1's): a chat
 /// `submit` carrying one is refused `invalid_request`, nothing recorded.
 #[test]
 fn a_chat_submit_with_deliver_is_refused() {
@@ -2522,7 +2500,7 @@ fn a_chat_submit_with_deliver_is_refused() {
 /// A prompt submit of `c1` on S1 with `text`, with the lease `epoch` (else
 /// an acquiring Send).
 fn text_submit(rt: &FakeRuntime, epoch: Option<u64>, n: u64, text: &str) -> Value {
-    let mut m = force_send(rt, epoch, n, None);
+    let mut m = marked(rt, epoch, n, None);
     m["data"]["payload"]["text"] = json!(text);
     m
 }
@@ -2584,51 +2562,49 @@ fn a_commands_complete_has_an_outcome_and_no_turn() {
     assert_eq!(complete.get("turnId"), None);
 }
 
-/// A command is refused where a force send is, and as every prompt is while
-/// a menu is open; nothing is recorded and no lease moves, so the same
-/// request goes in afterwards (agreed point 5).
+/// A command is refused where a message waits, but for unsent typing and an
+/// agent that starts (its dispatch says why then); nothing is recorded and no
+/// lease moves, so the same request goes in afterwards (agreed point 5).
 #[test]
-fn a_command_is_refused_where_a_force_send_is() {
+fn a_command_is_refused_where_a_message_waits() {
     let mut rt = setup();
     let send = |rt: &mut FakeRuntime| {
         let m = text_submit(rt, None, 1, "/context");
         rt.send("c1", &m);
     };
-    for (force_send, prompt) in [
-        (Some(DETAIL_APPROVAL_WAITING), None),
-        (Some(DETAIL_QUESTION_ON_SCREEN), None),
-        (Some(DETAIL_MENU_OPEN), Some(DETAIL_MENU_OPEN)),
+    for (reason, detail) in [
+        (WaitReason::Task, DETAIL_TASK_RUNNING),
+        (WaitReason::Approval, DETAIL_APPROVAL_WAITING),
+        (WaitReason::Question, DETAIL_QUESTION_ON_SCREEN),
+        (WaitReason::Menu, DETAIL_MENU_OPEN),
     ] {
-        rt.host.set_force_send_block(S1, force_send);
-        rt.host.set_prompt_block(S1, prompt);
+        rt.host.set_wait_reason(S1, Some(reason));
         send(&mut rt);
         let reply = only(&mut rt, "c1");
         assert_error(&reply, "busy");
-        assert_eq!(reply["detail"], force_send.unwrap());
+        assert_eq!(reply["detail"], detail);
         assert!(rt.host.receipt(&rid(1)).is_none());
         assert_eq!(rt.host.lease_holder(S1), None, "no lease moved");
     }
-    rt.host.set_force_send_block(S1, None);
-    rt.host.set_prompt_block(S1, None);
+    rt.host.set_wait_reason(S1, None);
     send(&mut rt);
     let r = rt.host.receipt(&rid(1)).expect("the same request goes in");
     assert_eq!(r.state, ReceiptState::Executing);
 }
 
-/// Agreed points 5 and 5b: while a menu is open every prompt and `model`
-/// switch is `busy` with these words, nothing recorded; an `interrupt`, which
-/// closes it, goes in. The menu closed, the same requests go in.
+/// Agreed points 5 and 5b: while a menu is open every `model` switch and every
+/// prompt without `deliver` is `busy` with these words, nothing recorded; an
+/// `interrupt`, which closes it, goes in. The menu closed, the same requests
+/// go in.
 #[test]
-fn an_open_menu_refuses_every_prompt_and_switch() {
+fn an_open_menu_refuses_what_never_waits() {
     let mut rt = setup();
     let epoch = hold(&mut rt, "c1", S1);
-    rt.host.set_prompt_block(S1, Some(DETAIL_MENU_OPEN));
-    rt.host.set_force_send_block(S1, Some(DETAIL_MENU_OPEN));
+    rt.host.set_wait_reason(S1, Some(WaitReason::Menu));
     let sends = [
         submit(&rt, "c1", S1, epoch, 1, "prompt"),
-        force_send(&rt, Some(epoch), 2, Some("queue")),
-        text_submit(&rt, Some(epoch), 3, "/context"),
-        submit(&rt, "c1", S1, epoch, 4, "model"),
+        text_submit(&rt, Some(epoch), 2, "/context"),
+        submit(&rt, "c1", S1, epoch, 3, "model"),
     ];
     let mut n = 0;
     for m in &sends {
@@ -2645,8 +2621,7 @@ fn an_open_menu_refuses_every_prompt_and_switch() {
     let m = submit(&rt, "c1", S1, epoch, 9, "interrupt");
     rt.send("c1", &m);
     assert!(rt.host.receipt(&rid(9)).is_some());
-    rt.host.set_prompt_block(S1, None);
-    rt.host.set_force_send_block(S1, None);
+    rt.host.set_wait_reason(S1, None);
     for (n, m) in (1..).zip(&sends) {
         rt.send("c1", m);
         assert!(rt.host.receipt(&rid(n)).is_some(), "{m}");

@@ -2520,6 +2520,8 @@ impl Server {
             .as_ref()
             .and_then(|b| b.controller(sid.as_str()))
             .map(str::to_string);
+        let bridge = self.bridge.as_ref();
+        summary.waiting = bridge.map_or(0, |b| b.messages_waiting(sid.as_str()));
         summary
     }
 

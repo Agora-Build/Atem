@@ -44,7 +44,7 @@ python3 -I scripts/gen-<cred|cred-request|custody|host-lock|key|repos|row>-vecto
 - Each `tests/<name>.rs` starts with a comment that says what it covers.
 - Run these serially (`-- --test-threads=1`): `host_work_binary`, `delegated_binary`, `host_senders_binary`, `host_features_binary`, `service_suspended_binary`, `control_feed_binary`, `custody_binary`, `custody_plumbing_binary`, `custody_unlock_binary`.
 - `ATEM_FIXTURE=<name>` runs one fixture of `runtime_fixtures_binary`.
-- `approvals_real_agents`, `codex_credentials_real` and `force_send_capture` are `#[ignore]` and need `ATEM_REAL_AGENTS=1` and the real `claude` and `codex` CLIs; two of them make real API calls. Don't run them unless asked.
+- `approvals_real_agents`, `codex_credentials_real` and `mid_turn_capture` are `#[ignore]` and need `ATEM_REAL_AGENTS=1` and the real `claude` and `codex` CLIs; two of them make real API calls. Don't run them unless asked.
 - `cargo test --release --bin atem perf_ -- --ignored --nocapture --test-threads=1` prints the encrypted path's numbers for the budgets in `designs/e2e-encryption.md` "Performance".
 - When a timing test fails on a loaded machine, read its captured output, then run it alone. Don't call it a flake without the cause.
 
@@ -77,7 +77,7 @@ The repository is a Cargo workspace: the `atem` binary at the root and four libr
 | Pairing and device verification | `src/pairing.rs`, `pairing_wire.rs`, `pair_verify.rs`, `pair_folders.rs`, `memory/verification.rs`, `runtime/ops.rs` | `astation-connection.md`, `e2e-encryption.md` |
 | Agent PTY and the shared terminal | `src/pty_session.rs`, `pty_open.rs`, `terminal_share.rs`, `tui/` | `shared-terminal.md` |
 | The machine's CPU, memory and disk use, for the terminal's row and the apps | `src/health.rs`, `tui/health.rs`, `runtime/load_bridge.rs` | `shared-terminal.md`, session-v1 R9.18 |
-| Agent chat and approvals (Claude and Codex adapters, the hook script), files sent with a prompt | `src/chat/`, `runtime/worker_chat.rs`, `runtime/worker_approvals.rs`, `runtime/chat_files.rs` | `agent-chat-host.md`, `agent-chat-api.md` |
+| Agent chat and approvals (Claude and Codex adapters, the hook script), files sent with a prompt, messages that wait | `src/chat/`, `runtime/worker_chat.rs`, `runtime/worker_approvals.rs`, `runtime/chat_files.rs`, `runtime/waiting_bridge.rs` | `agent-chat-host.md`, `agent-chat-api.md` |
 | Hosting: `runtime.toml`, remote launch, tasks, messages, attachments | `src/runtime/host_work*.rs`, `host_attachments.rs`, `task_turns_bridge.rs` | `agent-hosting.md`, `protocol/atem-host-work-v1.md`, `task-results.md`, `task-delete.md` |
 | Delegated work, messages between hosts, mailboxes, control feeds | `src/runtime/delegated/`, `host_clock/` | `messages-and-tasks.md`, `offline-tasks.md`, `protocol/atem-host-work-v1.md` |
 | Agent workspaces | `src/runtime/workspaces/`, `workspace_*.rs` | `agent-workspaces.md` |

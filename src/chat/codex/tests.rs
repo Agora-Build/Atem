@@ -1174,7 +1174,9 @@ mod script {
             "theirs"
         );
         assert_eq!(fs::read_to_string(events.join("seq")).unwrap(), "5\n");
-        assert!(leftovers(s.path()).iter().all(|n| n == "seq.lock") || leftovers(s.path()).is_empty());
+        assert!(
+            leftovers(s.path()).iter().all(|n| n == "seq.lock") || leftovers(s.path()).is_empty()
+        );
         fs::write(events.join("ev-0000000006-PreToolUse.json"), "theirs too").unwrap();
         fs::write(events.join("seq"), "5\n").unwrap();
         let (code, _) = run_code(
@@ -1182,7 +1184,11 @@ mod script {
             s.path(),
             &hook_fixture("05-PreToolUse-before-approval.json"),
         );
-        assert_eq!(code, Some(2), "a PreToolUse it can't publish blocks its tool");
+        assert_eq!(
+            code,
+            Some(2),
+            "a PreToolUse it can't publish blocks its tool"
+        );
     }
 
     /// Two SessionEnd hooks at once (Codex quitting after /new), many
@@ -1473,8 +1479,18 @@ mod script {
     fn a_counter_that_cant_advance_publishes_nothing() {
         let fail_seq = r#"case "$2" in */seq) exit 1 ;; esac"#;
         for (event, fixture, code, marker) in [
-            ("PreToolUse", "05-PreToolUse-before-approval.json", Some(2), false),
-            ("PostToolUse", "07-PostToolUse-after-approval.json", Some(0), true),
+            (
+                "PreToolUse",
+                "05-PreToolUse-before-approval.json",
+                Some(2),
+                false,
+            ),
+            (
+                "PostToolUse",
+                "07-PostToolUse-after-approval.json",
+                Some(0),
+                true,
+            ),
         ] {
             let (s, script) = session();
             fs::write(s.path().join("events/seq"), "1\n").unwrap();
@@ -1486,13 +1502,20 @@ mod script {
                 &bin,
             );
             assert_eq!(got, code, "{event}");
-            assert!(event_files(s.path()).is_empty(), "{event}: nothing published");
+            assert!(
+                event_files(s.path()).is_empty(),
+                "{event}: nothing published"
+            );
             assert_eq!(counter(s.path()).as_deref(), Some("1\n"), "{event}");
             assert_eq!(!markers(s.path()).is_empty(), marker, "{event}");
             let mut r = crate::chat::hook_events::EventReader::new(s.path().to_path_buf());
             r.poll();
             let lost = r.take_lost();
-            assert_eq!(lost.contains(&event.to_string()), marker, "{event}: {lost:?}");
+            assert_eq!(
+                lost.contains(&event.to_string()),
+                marker,
+                "{event}: {lost:?}"
+            );
         }
     }
 
@@ -1504,7 +1527,10 @@ mod script {
     fn a_number_without_its_event_is_a_reported_gap() {
         for (what, ln) in [
             ("ln fails", r#"case "$2" in */ev-*) exit 1 ;; esac"#),
-            ("killed between", r#"case "$2" in */ev-*) kill -9 $PPID; exit 1 ;; esac"#),
+            (
+                "killed between",
+                r#"case "$2" in */ev-*) kill -9 $PPID; exit 1 ;; esac"#,
+            ),
         ] {
             let (s, script) = session();
             let bin = shims(s.path(), "", ln);
@@ -1574,7 +1600,7 @@ mod script {
 
     /// The plan-implementation and rate-limit prompts show after a turn
     /// ended, while Codex reads ready: they hold every chat prompt and
-    /// model switch. The others show only during a turn (force sends only).
+    /// model switch. The others show only during a turn (mid-turn messages only).
     #[test]
     fn codexs_prompts_shown_while_ready_hold_every_prompt() {
         use crate::chat::codex::{question_on_screen, ready_question_on_screen};

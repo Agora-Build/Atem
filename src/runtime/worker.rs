@@ -660,7 +660,7 @@ struct Worker {
     dialog_on_screen: bool,
     /// The agent asks a question on the canonical screen
     /// (`chat::claude::question_on_screen`, `chat::codex::question_on_screen`):
-    /// force sends are held (an Enter would pick an answer).
+    /// mid-turn messages are held (an Enter would pick an answer).
     question_on_screen: bool,
     /// The agent asks one while it may read ready
     /// (`chat::codex::ready_question_on_screen`): every chat prompt and
@@ -682,9 +682,9 @@ struct Worker {
     /// The terminal input count when that menu opened, until the input box is
     /// back.
     menu_from: Option<u64>,
-    /// Force sends written to the agent (`paste` with `force_send`): seq →
+    /// Mid-turn messages written to the agent (`paste` with `mid_turn`): seq →
     /// (text, when), until their write's outcome.
-    force_pastes: std::collections::HashMap<u64, (String, i64)>,
+    mid_turn_pastes: std::collections::HashMap<u64, (String, i64)>,
     share: SharedTerminal,
     /// The agent's output for the session log.
     log: super::session_log::SessionLog,
@@ -971,7 +971,7 @@ pub async fn serve(spec: WorkerSpec, listener: UnixListener, options: WorkerOpti
         held: (None, false),
         commands: Commands::default(),
         menu_from: None,
-        force_pastes: Default::default(),
+        mid_turn_pastes: Default::default(),
         offset: 0,
         dropped: 0,
         has_chat: adapter.is_some(),
@@ -1395,7 +1395,7 @@ impl Worker {
                     // Answered once it is known what became of it.
                     return;
                 }
-                if let Some((text, at_ms)) = self.force_pastes.remove(&sequence)
+                if let Some((text, at_ms)) = self.mid_turn_pastes.remove(&sequence)
                     && !matches!(outcome, FencedOutcome::Written(_))
                 {
                     // Not written after all: nothing of the agent's is it.
@@ -1538,16 +1538,10 @@ impl Worker {
         // Enter would answer it (a release or a hook's end not yet passed
         // on is latched first).
         self.latch_dialogs();
-        let force = matches!(
-            &message,
-            BrokerMsg::Paste {
-                force_send: true,
-                ..
-            }
-        );
+        let mid_turn = matches!(&message, BrokerMsg::Paste { mid_turn: true, .. });
         if let BrokerMsg::Paste { seq, .. } | BrokerMsg::Model { seq, .. } = &message
             && let (Some(why), all) = self.holds_now()
-            && (all || force)
+            && (all || mid_turn)
         {
             self.send(&consumed(*seq, why.consumed_text()));
             return false;
@@ -1614,14 +1608,14 @@ impl Worker {
                 text,
                 input_epoch,
                 not_after,
-                force_send,
+                mid_turn,
                 request_id,
                 command,
                 ..
             } => match self.admit(input_epoch) {
-                Ok(()) => match if force_send {
+                Ok(()) => match if mid_turn {
                     self.input
-                        .paste_fenced_force(&text, input_epoch, seq, not_after)
+                        .paste_fenced_mid_turn(&text, input_epoch, seq, not_after)
                 } else {
                     self.input.paste_fenced(&text, input_epoch, seq, not_after)
                 } {
@@ -1629,13 +1623,13 @@ impl Worker {
                         if command {
                             let request_id = request_id.unwrap_or_default();
                             self.commands.typed(seq, request_id, text, now_ms());
-                        } else if force_send {
+                        } else if mid_turn {
                             // Written while the agent works: its records
                             // pair with it here as at the broker.
                             let at_ms = now_ms();
                             self.chat
                                 .delivered_write(&text, at_ms, Instant::now(), request_id);
-                            self.force_pastes.insert(seq, (text, at_ms));
+                            self.mid_turn_pastes.insert(seq, (text, at_ms));
                         }
                         self.input_sent()
                     }
@@ -1875,10 +1869,10 @@ impl Worker {
         let menu = self.commands.menu(now, why.is_some());
         // An approval, a menu, or a question shown while the agent may read
         // ready, holds every chat prompt and `model` switch; any other
-        // question force sends only (a prompt to a ready agent keeps today's
+        // question mid-turn messages only (a prompt to a ready agent keeps today's
         // holds).
         self.input.hold_prompts(all || menu);
-        self.input.hold_force_sends(why == Some(Held::Question));
+        self.input.hold_mid_turn(why == Some(Held::Question));
         let menu_changed = self.chat.set_menu(menu).is_some();
         if menu {
             let input_count = self.input.input_count();
@@ -2644,7 +2638,7 @@ pub async fn run_worker(state: PathBuf, session_id: String) -> Result<()> {
 
 /// Why chat prompts are held, and whether every one (and every `model`
 /// switch) is: an approval always; a question shown while the agent may
-/// read ready (`ready_question`) too; any other question holds force sends
+/// read ready (`ready_question`) too; any other question holds mid-turn messages
 /// only.
 fn holds(approval: bool, question: bool, ready_question: bool) -> (Option<Held>, bool) {
     if approval {
@@ -2998,7 +2992,7 @@ mod hold_tests {
 
     /// An approval holds every chat prompt and `model` switch; a question
     /// shown while the agent may read ready (Codex's plan and rate-limit
-    /// prompts) too; any other question force sends only.
+    /// prompts) too; any other question mid-turn messages only.
     #[test]
     fn what_each_sign_holds() {
         assert_eq!(holds(false, false, false), (None, false));

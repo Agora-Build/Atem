@@ -26,7 +26,7 @@ these (up to 100 KB per line), so the reader must not assume small lines.
   created by `/clear` (new session id; `SessionStart` `source:"clear"`).
 
 - `queued-during-tool.jsonl`, `queued-during-text.jsonl` (Claude Code
-  2.1.302, captured 2026-12-14 by `tests/force_send_capture.rs`; only the
+  2.1.302, captured 2026-12-14 by `tests/mid_turn_capture.rs`; only the
   `user`, `assistant`, `queue-operation`, `queued_command` attachment and
   turn-end `system` lines, each cut to the fields the reader may use, the
   session id replaced, thinking signatures `<redacted>`, long texts

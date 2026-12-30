@@ -155,21 +155,21 @@ fn decodes(message: &Value) {
     wire::decode(&bytes).unwrap_or_else(|e| panic!("{message} does not decode: {e:?}"));
 }
 
-/// Host work's turn itself holds no force send: which of its turns is a
-/// task's the runtime says (`set_force_send_block`).
+/// Host work's turn itself keeps no message: which of its turns is a task's
+/// the runtime says (`set_wait_reason`).
 #[test]
-fn a_force_send_joins_a_host_work_turn_a_plain_prompt_waits() {
+fn a_message_joins_a_host_work_turn_a_plain_prompt_waits() {
     let mut rt = setup();
     host_work(&mut rt, HW);
     submit_host_work(&mut rt, HW, prompt_data(HW, 1), provenance(TASK, SENDER));
     acquire(&mut rt, "c1", C1, true);
     got(&mut rt, "c1");
-    for (n, force, state) in [
+    for (n, message, state) in [
         (2, true, ReceiptState::Executing),
         (3, false, ReceiptState::Accepted),
     ] {
         let mut data = prompt_data(C1, n);
-        if force {
+        if message {
             data["deliver"] = json!("queue");
         }
         rt.send("c1", &json!({"type": "session", "data": data}));
@@ -177,8 +177,8 @@ fn a_force_send_joins_a_host_work_turn_a_plain_prompt_waits() {
     }
 }
 
-/// A command sent while a task's turn runs is refused as a force send is; and
-/// a task never runs one (designs/agent-chat-api.md §3.7).
+/// A command sent while a task's turn runs is refused; and a task never runs
+/// one (designs/agent-chat-api.md §3.7).
 #[test]
 fn a_command_waits_for_no_task_and_no_task_sends_one() {
     let mut rt = setup();
@@ -192,7 +192,7 @@ fn a_command_waits_for_no_task_and_no_task_sends_one() {
     );
     assert!(rt.host.receipt(&rid(1)).is_none());
     // The runtime says that the turn is a task's.
-    rt.host.set_force_send_block(S1, Some(DETAIL_TASK_RUNNING));
+    rt.host.set_wait_reason(S1, Some(WaitReason::Task));
     acquire(&mut rt, "c1", C1, true);
     got(&mut rt, "c1");
     let mut data = prompt_data(C1, 2);

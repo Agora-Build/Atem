@@ -538,11 +538,10 @@ impl HostBridge {
         {
             return Some(Reason::AgentWorking);
         }
-        // Typed input, a question on the screen, a controller at its
-        // terminal.
-        let held = s.chat.has_unsent_input(s.draft_count())
-            || super::super::prompt_block(s).is_some()
-            || self.host.prompt_block(sid).is_some()
+        // Typed input, a question on the screen, chat messages that wait (they
+        // go first), a controller at its terminal.
+        let held = super::super::wait_reason(s, false, false).is_some()
+            || !self.host.kept(sid).is_empty()
             || (self.host.lease_holder(sid))
                 .is_some_and(|h| Some(h) != self.host_work_attachment());
         held.then_some(Reason::AgentNotReady)

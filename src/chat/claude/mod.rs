@@ -176,8 +176,8 @@ const QUESTION_ON_SCREEN: [&[&str]; 3] = [
 ];
 
 /// The screen shows Claude Code's question selector or plan-mode prompt: a
-/// chat prompt's Enter would pick an answer, so prompts are held (and a
-/// force send refused). A backstop beside the question tool call's hooks;
+/// chat prompt's Enter would pick an answer, so a mid-turn message is
+/// held. A backstop beside the question tool call's hooks;
 /// it only ever adds a hold.
 pub fn question_on_screen(text: &str) -> bool {
     let text = text.to_ascii_lowercase();

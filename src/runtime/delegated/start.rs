@@ -45,9 +45,9 @@ use atem_client::channel::Principal;
 use atem_client::encoding::Hash32;
 use atem_client::membership::entry::MemberKind;
 use atem_client::membership::{MemberState, MemberStatus, Membership};
-use atem_client::principal::{Authority, RevokedGrants};
+use atem_client::principal::{Authority, Permission, RevokedGrants};
 use atem_client::session::items::{Aim, Reason};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// What stops a sender's work from starting now (design I.3.3, I.4.3): a
@@ -484,6 +484,30 @@ fn usable(view: &StartView) -> Result<&ListState, Event> {
         return Err(Event::AuthorityChanged);
     }
     Ok(list)
+}
+
+/// The own devices that the device list gives `control` now, by principal;
+/// none while it isn't usable.
+pub fn controllers(view: &StartView) -> Option<HashSet<String>> {
+    let membership = &usable(view).ok()?.membership;
+    let mut devices = HashSet::new();
+    for id in membership.members() {
+        let member = membership.member(id)?;
+        let principal = Principal::Native {
+            device_id: id.to_string(),
+        };
+        // Not a native, or one for the push hints only: nothing it may send.
+        let authority = Authority::of_member(&principal, &member.member, &view.host_id, 0);
+        if authority.is_ok_and(|a| a.permissions.contains(&Permission::Control)) {
+            devices.insert(principal.name());
+        }
+    }
+    let revoked = |name: &String| {
+        let standing = view.standings.get(name);
+        standing.is_some_and(|s| s.revoked.is_some())
+    };
+    devices.retain(|name| !revoked(name));
+    Some(devices)
 }
 
 /// A sender as the committed device list and control state have it now

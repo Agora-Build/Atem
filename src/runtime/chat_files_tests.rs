@@ -96,7 +96,7 @@ impl Rig {
         while out.answers.is_empty() {
             assert!(Instant::now() < until, "no answer");
             std::thread::sleep(Duration::from_millis(1));
-            self.files.pass(self.now, &mut out);
+            self.files.pass(self.now, &|_| false, &mut out);
         }
         assert_eq!(out.answers.len(), 1);
         let (to, answer) = out.answers.remove(0);
@@ -162,9 +162,14 @@ impl Rig {
     }
 
     fn clean_at(&mut self, now: u64) -> Vec<Key> {
+        self.clean_but(now, &|_| false)
+    }
+
+    /// The files of a message that `waits` stay.
+    fn clean_but(&mut self, now: u64, waits: &dyn Fn(&Key) -> bool) -> Vec<Key> {
         let mut out = Pass::default();
         self.now = now;
-        self.files.pass(now, &mut out);
+        self.files.pass(now, waits, &mut out);
         out.gone
     }
 }
@@ -267,7 +272,7 @@ fn two_who_ask_during_the_check_both_hear_its_end() {
     out.answers.clear();
     while out.answers.is_empty() {
         std::thread::sleep(Duration::from_millis(1));
-        rig.files.pass(rig.now, &mut out);
+        rig.files.pass(rig.now, &|_| false, &mut out);
     }
     let heard: Vec<&str> = out.answers.iter().map(|(a, _)| a.re.as_str()).collect();
     assert_eq!(heard, ["put", "open"]);
@@ -464,6 +469,23 @@ fn files_go_after_their_time() {
     assert_eq!(gone, [(SES.into(), id(1))]);
     assert_eq!(rig.on_disk(), [""; 0]);
     assert!(refs[0].removed());
+}
+
+/// A waiting message's file stays however long it waits, and its time counts
+/// from when the message was given.
+#[test]
+fn a_waiting_messages_files_stay() {
+    let mut rig = Rig::new();
+    let start = rig.now;
+    let day = 24 * HOUR_MS;
+    rig.send(1, "waits.txt", b"abc");
+    rig.files.named(SES, &[id(1)], start);
+    let waits = |key: &Key| key.1 == id(1);
+    assert_eq!(rig.clean_but(start + 30 * day, &waits), []);
+    rig.files.named(SES, &[id(1)], start + 30 * day);
+    assert_eq!(rig.clean_at(start + 37 * day - 1), []);
+    let gone = rig.clean_at(start + 37 * day + CLEAN_EVERY_MS);
+    assert_eq!(gone, [(SES.into(), id(1))]);
 }
 
 /// A ready file is the agent's too: its edits stay, and what it put beside

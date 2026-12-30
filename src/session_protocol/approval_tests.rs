@@ -842,6 +842,7 @@ fn unstarted_answer_after_restart(clean: bool) {
             principal: "c1".into(),
             control_gen: 1,
             provenance: None,
+            queue: false,
         })
         .unwrap();
     let ctx = HostContext {

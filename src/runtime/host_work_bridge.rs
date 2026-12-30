@@ -11,6 +11,7 @@ use crate::runtime::host_work::{
     may_send_task,
 };
 use crate::runtime::workspace_launch::ResolvedWorkspace;
+use crate::session_protocol::host::WaitReason;
 use crate::session_protocol::r9::HostWorkError;
 use atem_client::principal::{Authority, Need, Op};
 use atem_client::session::framing;
@@ -2256,8 +2257,8 @@ impl HostBridge {
     /// restart too (`prompt_tags`). A failed write records nothing (the task
     /// waits, `agent not ready`, the error logged by the caller), so an
     /// attempt that can't be made leaves no tag or pause behind; the next one
-    /// draws a fresh tag. Unless the prompt only `delivers` something, a
-    /// force send is refused from here on (`force_send_block`).
+    /// draws a fresh tag. Unless the prompt only `delivers` something, a chat
+    /// message waits from here on (`wait_reason`).
     fn record_prompt_pause(
         &mut self,
         sid: &str,
@@ -2295,9 +2296,8 @@ impl HostBridge {
             return recorded;
         }
         self.view_pauses.insert(sid.to_string(), pauses);
-        if !delivers && let Some(per) = self.per.get_mut(sid) {
-            per.force_block = Some(DETAIL_TASK_RUNNING);
-            self.host.set_force_send_block(sid, per.force_block);
+        if !delivers {
+            self.host.set_wait_reason(sid, Some(WaitReason::Task));
         }
         Ok(())
     }
@@ -3471,10 +3471,10 @@ provider = "claude"
         });
     }
 
-    /// A task's turn refuses force sends for as long as it runs, past the
-    /// day its pause lasts too.
+    /// A task's turn keeps chat messages for as long as it runs, past the day
+    /// its pause lasts too.
     #[test]
-    fn a_tasks_turn_refuses_force_sends_past_its_pauses_day() {
+    fn a_tasks_turn_keeps_messages_past_its_pauses_day() {
         local_test(async |root| {
             let mut rig = LocalRig::new(root).await;
             let sent = rig.task();
@@ -3488,11 +3488,10 @@ provider = "claude"
                 .await;
             for _ in 0..2 {
                 rig.until(|_| true).await;
-                let block = rig.bridge.per[&sid].force_block;
-                assert_eq!(block, Some(DETAIL_TASK_RUNNING));
+                assert_eq!(rig.bridge.host.wait_reason(&sid), Some(WaitReason::Task));
             }
             std::fs::write(rig.fake.join("complete"), "").unwrap();
-            rig.until(|r| r.bridge.per[&sid].force_block.is_none())
+            rig.until(|r| r.bridge.host.wait_reason(&sid).is_none())
                 .await;
         });
     }

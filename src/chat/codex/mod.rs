@@ -138,9 +138,8 @@ fn shows(patterns: &[&[&str]], text: &str) -> bool {
 }
 
 /// The screen shows Codex asking the user a question (or whether to
-/// implement its plan, or switch models): a force send's Enter would pick
-/// an answer, so force sends are held (and refused). It only ever adds a
-/// hold.
+/// implement its plan, or switch models): a mid-turn message's Enter would pick
+/// an answer, so it is held. It only ever adds a hold.
 pub fn question_on_screen(text: &str) -> bool {
     shows(&QUESTION_ON_SCREEN, text) || ready_question_on_screen(text)
 }

@@ -76,9 +76,8 @@ use crate::runtime::session_group::Place;
 use crate::session::{Provider, SessionId};
 use crate::session_protocol::file_journal::FileJournal;
 use crate::session_protocol::host::{
-    AdoptedChat, Attach, ChatReply, DETAIL_APPROVAL_WAITING, DETAIL_DELIVERED_WHILE_BUSY,
-    DETAIL_MENU_CLOSED, DETAIL_MENU_NOT_CLOSED, DETAIL_MENU_OPEN, DETAIL_QUESTION_ON_SCREEN,
-    DETAIL_SENT_AS_COMMAND, DETAIL_TASK_RUNNING, DETAIL_TURN_DONE, DETAIL_TURN_INTERRUPTED,
+    AdoptedChat, Attach, ChatReply, DETAIL_DELIVERED_WHILE_BUSY, DETAIL_MENU_CLOSED,
+    DETAIL_MENU_NOT_CLOSED, DETAIL_SENT_AS_COMMAND, DETAIL_TURN_DONE, DETAIL_TURN_INTERRUPTED,
     DETAIL_UNKNOWN_COMMAND, DispatchReport, Effect, HostConfig, HostContext, HostInterrupt,
     LEASE_EPOCH_BLOCK, LEASE_MS, Origin, RECONCILE_MS, Reconciled, SessionHost, SessionSpec,
     random_ids, reconcile_turn,
@@ -114,6 +113,9 @@ mod last_message_bridge;
 mod load_bridge;
 #[path = "session_model_bridge.rs"]
 mod session_model_bridge;
+#[path = "waiting_bridge.rs"]
+mod waiting_bridge;
+use waiting_bridge::wait_reason;
 
 /// `advance` runs this often.
 const ADVANCE_EVERY: u64 = 100;
@@ -447,9 +449,9 @@ enum Pending {
         process_gen: String,
     },
     Prompt(String),
-    /// A force send written into a working agent's input (`chat.force_send`),
-    /// or a command of the agent's own: its receipt completes once the worker
-    /// reports the write, with this detail and no `result`.
+    /// A chat message written into a working agent's input, or a command of the
+    /// agent's own: its receipt completes once the worker reports the write,
+    /// with this detail and no `result`.
     Delivered(String, &'static str),
     Interrupt(String),
     /// An `interrupt` that closes the open menu, and nothing else.
@@ -560,12 +562,6 @@ struct PerSession {
     state: BrokerState,
     activity: Option<WorkerActivity>,
     remote: VecDeque<RemoteWrite>,
-    /// What the host was last told refuses a force send
-    /// (`set_force_send_block`).
-    force_block: Option<&'static str>,
-    /// What the host was last told refuses every chat prompt and `model`
-    /// switch (`set_prompt_block`).
-    prompt_block: Option<&'static str>,
     /// Its conversations were told that a command's menu is open.
     menu: bool,
 }
@@ -635,6 +631,7 @@ pub struct HostBridge {
     last_messages: last_message_bridge::LastMessages,
     /// The machine's numbers, for the owner's apps (`load_bridge`).
     loads: load_bridge::Loads,
+    waiting: waiting_bridge::Waiting,
     /// Sessions whose terminal frames are held from attachments without
     /// `control` while a framed prompt's turn runs (`view_pause_pass`), as
     /// kept in each session's pause file.
@@ -1120,6 +1117,7 @@ impl HostBridge {
             prompt_tags: Default::default(),
             last_messages: Default::default(),
             loads: Default::default(),
+            waiting: Default::default(),
             view_pauses: Default::default(),
             pauses_loaded: HashSet::new(),
             pauses_dirty: HashSet::new(),
@@ -2282,6 +2280,11 @@ impl HostBridge {
         self.host.lease_principal(session_id).map(controller)
     }
 
+    /// How many chat messages wait for `session_id`'s agent.
+    pub fn messages_waiting(&self, session_id: &str) -> usize {
+        self.host.kept(session_id).len()
+    }
+
     /// An adopted worker's input epoch against the journal (before the
     /// session is registered): one beyond the reserved block was never
     /// granted by a broker of this journal, so the session is
@@ -2395,6 +2398,7 @@ impl HostBridge {
         let client = &app.astation_client;
         let mut cx = Cx { client, sessions };
         self.sync_identity(app_link(app), &mut cx);
+        self.sync_message_senders();
         self.sync_sessions(&mut cx);
         // Before any page or message of this pass goes (task turns, the
         // feature `chat.task_turns`).
@@ -2490,7 +2494,8 @@ impl HostBridge {
         #[cfg(debug_assertions)]
         self.chat_paste_pass(&mut cx);
         let mut files = FilesPass::default();
-        self.files.pass(host_now().wall_ms, &mut files);
+        let waits = |(sid, id): &(String, String)| self.host.file_waits(sid, id);
+        (self.files).pass(host_now().wall_ms, &waits, &mut files);
         self.files_done(files, &mut cx);
         self.worker_reports(&mut cx);
         let now = self.clock.now();
@@ -2551,6 +2556,7 @@ impl HostBridge {
         // Each session's newest message as each viewer sees it, once this
         // pass's chat, cards and registrations are in.
         self.last_message_pass(&mut cx);
+        self.waiting_pass(&mut cx);
         // Once every session was adopted: the first reading has their disks.
         if !adopting {
             self.load_pass(&cx);
@@ -3129,10 +3135,11 @@ impl HostBridge {
     }
 
     /// A chat-v1 envelope to `attachment`'s r9 channel.
-    fn send_chat(&mut self, attachment: &str, env: ChatEnvelope, cx: &mut Cx) {
+    fn send_chat(&mut self, attachment: &str, mut env: ChatEnvelope, cx: &mut Cx) {
         if !self.r9.owns(attachment) {
             return;
         }
+        self.add_waiting(&mut env);
         let sid = env.agent_id.clone();
         let mut text = serde_json::to_string(&AstationMessage::AgentChat(env))
             .expect("chat envelopes serialize");
@@ -3295,17 +3302,29 @@ impl HostBridge {
                     session_id,
                     file_ids,
                 } => self.files.named(&session_id, &file_ids, host_now().wall_ms),
+                Effect::Waiting {
+                    session_id,
+                    request_id,
+                } => self.message_waits(&session_id, &request_id, cx),
+                Effect::WaitingGone {
+                    session_id,
+                    request_id,
+                    outcome,
+                } => self.message_gone(&session_id, &request_id, outcome, cx),
                 Effect::Dispatch {
                     request_id,
                     target,
                     kind,
                     payload,
                 } => {
-                    let report = self.dispatch(&request_id, &target.session_id, kind, &payload, cx);
+                    let sid = &target.session_id;
+                    let report = self.dispatch(&request_id, sid, kind, &payload, cx);
                     if let Some(report) = report {
                         let effects = self.host.dispatch_report(&request_id, report);
                         self.exec(effects, cx);
                     }
+                    // Its keys may be in the way of the next message.
+                    self.sync_wait_reason(sid, cx);
                 }
                 // R9.14 items 5, 6: host-work's prompt, with the turn it
                 // started, is decided from the adopted worker's chat.
@@ -3532,7 +3551,7 @@ impl HostBridge {
     /// prompt is pasted (`BrokerSession::paste`), after the prompt's text
     /// rules but without the chat's other checks (`ChatSession::submit`:
     /// the agent may be busy, nothing is recorded): what a prompt written
-    /// during a turn does (`tests/force_send_capture.rs`). The write's
+    /// during a turn does (`tests/mid_turn_capture.rs`). The write's
     /// answer is reported by `write_result`.
     #[cfg(debug_assertions)]
     fn chat_paste_pass(&mut self, cx: &mut Cx) {
@@ -3847,8 +3866,10 @@ impl HostBridge {
                 let generation = session.chat.generation().to_string();
                 // A `model` switch's keys still going count as typed.
                 let input_count = session.draft_count();
-                if self.host.is_force_send(request_id) {
-                    return self.dispatch_force_send(request_id, sid, text, not_after, cx);
+                if self.host.is_message(request_id) {
+                    // Kept from when it is given for as long as a prompt's.
+                    (self.files).named(sid, &named_files(payload), host_now().wall_ms);
+                    return self.give_message(request_id, sid, text, cx);
                 }
                 let text =
                     match session
@@ -3953,19 +3974,18 @@ impl HostBridge {
         }
     }
 
-    /// A force send (`deliver: "force_send"`): the agent ready, today's
-    /// prompt (its receipt follows the turn); working (or a prompt
-    /// pending), its text written into the agent's input now, through the
-    /// same fenced write (input epoch, lease deadline), its receipt
-    /// completed once the worker reports the write (`write_result`).
-    /// Refused with the chat's text when it can't go (Codex before its first
-    /// prompt, an approval waiting, unsent terminal input).
-    fn dispatch_force_send(
+    /// Gives the agent a chat message (`deliver: "queue"`, §J). The agent
+    /// ready, it is a prompt (its receipt follows the turn); working (or a
+    /// prompt pending), its text is written into the agent's input now, its
+    /// receipt completed once the worker reports the write (`write_result`).
+    /// It may be given long after its sender's lease, so no lease's deadline
+    /// is its. Refused with the chat's text when it can't go (Codex before its
+    /// first prompt).
+    fn give_message(
         &mut self,
         request_id: &str,
         sid: &str,
         text: &str,
-        not_after: Option<u64>,
         cx: &mut Cx,
     ) -> Option<DispatchReport> {
         let session = session_of(cx, sid)?;
@@ -3974,14 +3994,14 @@ impl HostBridge {
         let submitted =
             match session
                 .chat
-                .submit_force(request_id, &generation, text, input_count, false)
+                .submit_message(request_id, &generation, text, input_count, false)
             {
                 Ok(submitted) => submitted,
                 Err(outs) => return Some(not_sent(&outs)),
             };
         let sent_ms = wall_ms() as i64;
         match submitted {
-            ChatSubmitted::Turn(text) => match session.paste(&text, not_after) {
+            ChatSubmitted::Turn(text) => match session.paste(&text, None) {
                 Ok(seq) => {
                     session
                         .chat
@@ -3996,7 +4016,7 @@ impl HostBridge {
                     Some(DispatchReport::FailedNoEffect)
                 }
             },
-            ChatSubmitted::Busy(text) => match session.paste_force(&text, not_after, request_id) {
+            ChatSubmitted::Busy(text) => match session.paste_mid_turn(&text, None, request_id) {
                 Ok(seq) => {
                     session
                         .chat
@@ -4176,8 +4196,6 @@ impl HostBridge {
                 state: BrokerState::Running,
                 activity: None,
                 remote: VecDeque::new(),
-                force_block: None,
-                prompt_block: None,
                 menu: false,
             },
         );
@@ -4238,30 +4256,6 @@ impl HostBridge {
             self.exec(effects, cx);
             return;
         }
-        // Why a force send is refused now (`busy`): an Enter would answer
-        // what the agent shows (an approval waiting, its dialog or a
-        // question on the screen).
-        let task = match self.view_pauses.get(sid) {
-            Some(pauses) => pauses.iter().any(|p| !p.delivers),
-            // A pause ends after a day at the latest, its turn may not.
-            None => self.host.has_open_request(wire::HOST_WORK_PRINCIPAL, sid),
-        };
-        let block = (state == BrokerState::Running)
-            .then(|| force_send_block(session, task))
-            .flatten();
-        if per.force_block != block {
-            per.force_block = block;
-            self.host.set_force_send_block(sid, block);
-        }
-        // Why every chat prompt and `model` switch is refused now: a menu, or
-        // a question an Enter would answer while the agent may read ready.
-        let block = (state == BrokerState::Running)
-            .then(|| prompt_block(session))
-            .flatten();
-        if per.prompt_block != block {
-            per.prompt_block = block;
-            self.host.set_prompt_block(sid, block);
-        }
         if state == BrokerState::Running && per.activity != Some(activity) {
             per.activity = Some(activity);
             if let Ok(effects) =
@@ -4271,6 +4265,7 @@ impl HostBridge {
                 self.exec(effects, cx);
             }
         }
+        self.sync_wait_reason(sid, cx);
     }
 
     // ── Input epochs and remote writes ──
@@ -4470,6 +4465,10 @@ impl HostBridge {
                 } else {
                     failure
                 };
+                if failure.is_none() && self.host.is_message(&request_id) {
+                    let effects = self.host.written(&request_id);
+                    self.exec(effects, cx);
+                }
                 if let Some(report) = failure {
                     self.prompts.remove(&request_id);
                     if let Some(session) = session_of(cx, sid) {
@@ -5247,9 +5246,10 @@ impl HostBridge {
                     return;
                 };
                 let conversation = env.conversation_id.clone();
-                if env.op == "history" {
-                    self.history(attachment, sid, &env, cx);
-                    return;
+                match env.op.as_str() {
+                    "history" => return self.history(attachment, sid, &env, cx),
+                    "cancel" => return self.cancel(attachment, &env, cx),
+                    _ => {}
                 }
                 match chat_wire::parse_inbound(&env) {
                     Ok(Inbound::Open) => self.open_conversation(attachment, sid, &conversation, cx),
@@ -5319,6 +5319,7 @@ impl HostBridge {
         for env in envelopes {
             self.send_chat(attachment, env, cx);
         }
+        self.waiting_opened(sid, conversation, cx);
     }
 
     /// A chat-v1 `history` (r8 §B): a page of the retained history in the
@@ -5981,47 +5982,6 @@ fn reconciled(s: Option<&BrokerSession>, r: &Reconciling, expired: bool) -> Reco
         },
     };
     reconcile_turn(&r.turn, &chat, expired)
-}
-
-/// Why a force send to `session` is refused now (`busy`): a task's turn
-/// may run there (`task`: a task prompt's pause holds, durable across a
-/// restart; one that only `delivers` something is no task's); a command's
-/// menu is open; an approval waits, or the agent's own dialog is on the
-/// screen; a question shown while the agent may read ready
-/// (`prompt_block`); while the agent works (a prompt to a ready one is
-/// today's, with today's holds), any other question on the screen. `None`
-/// while nothing would take the Enter.
-fn force_send_block(session: &BrokerSession, task: bool) -> Option<&'static str> {
-    use super::worker_protocol::Held;
-    if task {
-        return Some(DETAIL_TASK_RUNNING);
-    }
-    if !session.chat_v1 {
-        return None;
-    }
-    if session.menu() {
-        return Some(DETAIL_MENU_OPEN);
-    }
-    let busy = !session.chat.takes_prompt();
-    match session.held {
-        Some(Held::Approval) => Some(DETAIL_APPROVAL_WAITING),
-        Some(Held::Question) if busy || session.held_all => Some(DETAIL_QUESTION_ON_SCREEN),
-        _ if session.chat.status().state == ChatState::Waiting => Some(DETAIL_APPROVAL_WAITING),
-        _ => None,
-    }
-}
-
-/// Why every chat prompt and `model` switch to `session` is refused now
-/// (`busy`), as an approval dialog holds them: a command's menu is open, or
-/// the agent asks a question an Enter would answer while it may read ready
-/// (Codex's plan and rate-limit prompts: `prompts_held`'s `all`). Any other
-/// question holds force sends only (`force_send_block`).
-pub(super) fn prompt_block(session: &BrokerSession) -> Option<&'static str> {
-    use super::worker_protocol::Held;
-    if session.menu() {
-        return Some(DETAIL_MENU_OPEN);
-    }
-    (session.held == Some(Held::Question) && session.held_all).then_some(DETAIL_QUESTION_ON_SCREEN)
 }
 
 /// What the chat session refused, as its submitter hears it: why (the agent

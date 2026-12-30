@@ -28,6 +28,7 @@ fn accepted(id: &str, sid: &str, text: &str) -> Record {
         principal: "astation:account-a:a1".into(),
         control_gen: 1,
         provenance: None,
+        queue: false,
     }
 }
 
@@ -501,6 +502,7 @@ fn compaction_backs_off_as_the_live_state_grows() {
             principal: "p1".into(),
             control_gen: 1,
             provenance: None,
+            queue: false,
         })
         .unwrap();
     }
@@ -819,6 +821,7 @@ fn host_work_accepted(id: &str) -> Record {
             task_id: TASK.into(),
             sender: "member:phone-1".into(),
         }),
+        queue: false,
     }
 }
 
