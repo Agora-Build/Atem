@@ -93,7 +93,7 @@
 //! with a 0600 socket in place of a TCP port, keeping the token as a second
 //! check.
 use anyhow::{Context, bail};
-use atem_client::credentials::base_url::key_ok;
+use atem_client::credentials::base_url::{base_url_ok, key_ok};
 use futures_util::stream;
 use hyper::body::{Bytes, HttpBody};
 use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
@@ -880,50 +880,6 @@ fn http_loopback(_: &ProxyLimits) -> bool {
     false
 }
 
-/// #237's rule for a key's `ANTHROPIC_BASE_URL`: `https://`, a DNS name
-/// (labels of 1 to 63 letters, digits and hyphens, none starting or ending
-/// with one, no empty label or trailing dot, at most 253 bytes, the last
-/// label holding a letter: so no IP literal), an optional `:port` of 1 to
-/// 65535, an optional path; visible ASCII only, no user info, `?` or `#`, at
-/// most 2,048 bytes. The shared core's validator replaces this once
-/// `resolve_anthropic` lands.
-fn base_url_ok(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("https://") else {
-        return false;
-    };
-    if url.len() > 2048 || !url.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
-        return false;
-    }
-    if rest.contains(['?', '#', '@', '\\']) {
-        return false;
-    }
-    let authority = rest.split('/').next().unwrap_or("");
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((host, port)) => (host, Some(port)),
-        None => (authority, None),
-    };
-    if let Some(port) = port
-        && !(port.bytes().all(|b| b.is_ascii_digit())
-            && !port.starts_with('0')
-            && port.parse::<u16>().is_ok())
-    {
-        return false;
-    }
-    host.len() <= 253
-        && host.split('.').all(|label| {
-            (1..=63).contains(&label.len())
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        })
-        && host
-            .rsplit('.')
-            .next()
-            .is_some_and(|last| last.bytes().any(|b| b.is_ascii_alphabetic()))
-}
-
 /// The key's base URL with `target` (an allowed path and its query)
 /// appended, or `None` if the base isn't one to send a key to.
 fn upstream_url(base_url: &str, target: &str, http_loopback: bool) -> Option<reqwest::Url> {
@@ -953,10 +909,6 @@ fn checked_base(base_url: &str, http_loopback: bool) -> Option<reqwest::Url> {
     }
     let base = reqwest::Url::parse(base_url).ok()?;
     if loopback_http && !matches!(base.host_str(), Some("127.0.0.1" | "[::1]" | "localhost")) {
-        return None;
-    }
-    // `url` reads `0x7f000001` and the like as IPv4: only a domain will do.
-    if !loopback_http && base.domain().is_none() {
         return None;
     }
     if base.cannot_be_a_base()

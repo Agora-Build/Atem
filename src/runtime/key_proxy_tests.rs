@@ -1208,16 +1208,6 @@ async fn a_base_url_that_is_not_https_is_refused() {
         assert!(base(refused, true).is_none(), "{refused}");
     }
     assert!(base("http://127.0.0.1:1", false).is_none());
-    let long_path = format!("https://example.com/{}", "a".repeat(2048 - 20));
-    assert_eq!(long_path.len(), 2048);
-    assert!(base_url_ok(&long_path));
-    assert!(!base_url_ok(&format!("{long_path}a")));
-    let label63 = "a".repeat(63);
-    assert!(base_url_ok(&format!("https://{label63}.example")));
-    assert!(!base_url_ok(&format!("https://{label63}a.example")));
-    assert!(base_url_ok("https://api.anthropic.com:8443/gw/x"));
-    assert!(base_url_ok("https://GW-1.Example.COM"));
-    assert!(base_url_ok("https://a.b2"));
     let joined = |url| base(url, true).map(|u| u.to_string());
     assert_eq!(
         joined("https://api.anthropic.com").as_deref(),
@@ -1231,6 +1221,9 @@ async fn a_base_url_that_is_not_https_is_refused() {
         joined("http://localhost:8080/x").as_deref(),
         Some("http://localhost:8080/x/v1/messages?beta=true")
     );
+    let mcp = |url: &str| mcp_url(url, &None, false).map(|url| url.to_string());
+    let address = "https://mcp.example/@owner/server";
+    assert_eq!(mcp(address).as_deref(), Some(address));
 }
 
 #[tokio::test]
