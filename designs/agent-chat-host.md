@@ -461,7 +461,7 @@ Known limits, each failing closed (`working`, so no prompt goes in):
    was started at the terminal. Atem reads the keys, not the input itself: the
    worker (`src/runtime/typed.rs`) follows the text typed until an Enter sends
    it. Keys that go to a dialog or a question during a turn are none of it,
-   once an Enter or a digit answered it. An earlier prompt recalled with Up
+   once an Enter or a lone digit answered it. An earlier prompt recalled with Up
    isn't noticed, nor text put aside with Ctrl+S that Claude Code puts back
    after the next Enter. Letters typed into a command's dialog and not followed
    by an Enter count, and Codex records no end of a command: what was typed for
@@ -470,7 +470,7 @@ Known limits, each failing closed (`working`, so no prompt goes in):
    turns, ends any. Esc, the keys that scroll or only change what is shown, and
    the mouse never count. But at an Esc or a Ctrl+C before the answer's first
    word Claude puts the prompt back into its input and records nothing: that is
-   a draft, until it is sent or a Ctrl+C or Ctrl+U clears it. The app's own
+   a draft, until it is sent or a Ctrl+C clears it. The app's own
    interrupt doesn't count as one, since a phone couldn't clear it. Before the
    session starts, an Enter or a digit answers what the agent asks first, such
    as whether to trust the folder: up to it nothing counts, unless text was

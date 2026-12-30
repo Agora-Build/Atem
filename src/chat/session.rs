@@ -1347,8 +1347,10 @@ impl ChatSession {
                 turn_id,
                 at_ms,
             } => {
-                // A new turn: a held wait goes on into it.
+                // A new turn: a held wait goes on into it, and an Esc may put
+                // its prompt back.
                 self.held_past_turn = false;
+                self.put_back.take_if(|there| !*there);
                 let hook = at_ms.map(|at| PromptMark::new(&text, at, turn_id.clone()));
                 // A force send's hook: the agent took the input written
                 // while it worked (Claude fires it as it queues it, Codex as
@@ -2171,13 +2173,17 @@ impl ChatSession {
 
     /// A key typed at the terminal. At an Esc before the answer's first word
     /// Claude puts the prompt back into its input and records nothing: a
-    /// draft, until it is sent or a Ctrl+C or Ctrl+U clears it.
-    pub fn on_key(&mut self, bytes: &[u8]) {
+    /// draft, until it is sent or a Ctrl+C clears it (then true).
+    pub fn on_key(&mut self, bytes: &[u8]) -> bool {
         match (bytes, self.put_back) {
-            (b"\x03" | b"\x15", Some(true)) => self.put_back = Some(false),
+            (b"\x03", Some(true)) => {
+                self.put_back = Some(false);
+                return true;
+            }
             (b"\x1b" | b"\x03", None) if self.unanswered() => self.put_back = Some(true),
             _ => {}
         }
+        false
     }
 
     /// A turn runs and nothing of its answer was read.

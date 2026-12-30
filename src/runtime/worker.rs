@@ -1275,6 +1275,9 @@ impl Worker {
                         }
                         self.question_on_screen = question(&contents);
                         self.ready_question_on_screen = ready_question(&contents);
+                        if !self.asks_on_screen() {
+                            self.answer_from = None;
+                        }
                         self.hold_prompts();
                     }
                     if self
@@ -1662,6 +1665,11 @@ impl Worker {
         self.hold_prompts();
     }
 
+    /// A dialog or a question is on the screen, and takes the keys.
+    fn asks_on_screen(&self) -> bool {
+        self.dialog_on_screen || self.question_on_screen || self.ready_question_on_screen
+    }
+
     /// Of the terminal inputs counted, those after the `from`th left nothing
     /// in the agent's input: a draft from before them stays one.
     fn typed_nothing(&mut self, from: u64) {
@@ -1685,12 +1693,13 @@ impl Worker {
             }
             return;
         }
-        if self.dialog_on_screen || self.question_on_screen || self.ready_question_on_screen {
-            // An Enter or a digit answers it. What comes before that may be
-            // for the input, had the dialog just gone.
+        if self.asks_on_screen() {
+            // An Enter answers it, or a digit alone. What comes before that
+            // may be for the input, had the dialog just gone.
             if counts {
+                let digit = matches!(bytes, [b'0'..=b'9']) && self.answer_from.is_none();
                 let from = *self.answer_from.get_or_insert(input_count - 1);
-                if bytes.ends_with(b"\r") || matches!(bytes, [b'0'..=b'9']) {
+                if digit || bytes.ends_with(b"\r") {
                     self.answer_from = None;
                     self.typed_nothing(from);
                 }
@@ -1701,10 +1710,12 @@ impl Worker {
             self.answer_from = None;
         }
         let typing = std::mem::replace(&mut self.typing, counts && bytes != b"\x12");
+        let cleared = self.chat.on_key(bytes);
         let emptied = if bytes == b"\x03" {
-            // Between turns it empties the input, whatever that held; else it
-            // may copy a selection or leave a view.
-            state == State::Ready && typing
+            // Between turns it empties the input, whatever that held, and so
+            // it does once a turn was stopped before its answer; else it may
+            // copy a selection or leave a view.
+            cleared || (state == State::Ready && typing)
         } else if counts {
             let tab_sends =
                 state != State::Ready && matches!(self.adapter, Some(ChatAdapter::Codex(_)));

@@ -11,7 +11,8 @@
 # Enter submits it as a prompt ("/new": a new session and rollout, its
 # SessionStart at the next prompt, as Codex does); "/model <name>" switches
 # the model ("Set model to <name>" on the screen, the name in $FAKE_DIR/model);
-# a lone Esc interrupts the running turn (Interrupt hook, turn_aborted).
+# a lone Esc interrupts the running turn (Interrupt hook, turn_aborted);
+# Ctrl+C empties the composer.
 # Control files in $FAKE_DIR (written by the test):
 #   complete       the running turn answers "reply <n>" and ends
 #   ask-<n>.json   a tool call needing approval ({tool_name, tool_input}):
@@ -240,6 +241,8 @@ while True:
             buf = buf[1:]
             if turn and not os.path.exists(os.path.join(ctl, "deaf")):
                 end(True)
+        elif buf[:1] == b"\x03":
+            buf, composer = buf[1:], b""
         elif buf[:1] in (b"\r", b"\n"):
             buf = buf[1:]
             if composer.strip():

@@ -1174,13 +1174,15 @@ fn a_prompt_an_esc_put_back_is_a_draft() {
         assert!(!s.has_unsent_input(2));
         s.on_key(ESC);
         assert!(s.submit_force("f1", "g1", "x", 2, false).is_err());
-        // Text typed after it and deleted again leaves the prompt there.
+        // Text typed after it and deleted again leaves the prompt there, and
+        // Ctrl+U deletes one line of it.
         s.input_emptied(4);
+        assert!(!s.on_key(b"\x15"));
         assert!(s.has_unsent_input(4));
         // Cleared: whatever is pressed then, the agent does nothing.
-        for key in [CTRL_C, CTRL_C, ESC] {
-            s.on_key(key);
-            assert!(!s.has_unsent_input(4), "{key:?}");
+        assert!(s.on_key(CTRL_C));
+        for key in [CTRL_C, ESC] {
+            assert!(!s.has_unsent_input(4) && !s.on_key(key), "{key:?}");
         }
         s.on_event(hook("go on", None, 1_030), 4, 6);
         assert!(!s.has_unsent_input(6));
@@ -1194,6 +1196,21 @@ fn a_prompt_an_esc_put_back_is_a_draft() {
         s.on_log(ended("t2", 1_060), 7, 7);
         assert!(!s.has_unsent_input(7));
     }
+
+    // Cleared, and the next turn is the app's: an Esc may put that one back.
+    let mut s = in_a_turn();
+    s.on_key(ESC);
+    s.on_key(CTRL_C);
+    assert_eq!(
+        s.submit_force("f1", "g1", "from the app", 2, false)
+            .unwrap(),
+        Submitted::Busy("from the app".into())
+    );
+    s.mark_delivered("f1", std::time::Instant::now(), 1_020);
+    s.on_event(hook("from the app", None, 1_030), 3, 2);
+    assert!(!s.has_unsent_input(2));
+    s.on_key(ESC);
+    assert!(s.has_unsent_input(2));
 
     let mut s = in_a_turn();
     s.on_log(entry("u1", "t1", "go", 1_020), 3, 2);

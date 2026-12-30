@@ -5099,7 +5099,8 @@ fn type_keys(
 /// A person starts a turn at the terminal and sends more from the phone: what
 /// they sent there, and the keys that answered the agent's question, are no
 /// draft while that turn runs. Text still in the input is one, and so may be
-/// the prompt after an Esc that no answer came before (Claude puts it back).
+/// the prompt after an Esc that no answer came before (Claude puts it back),
+/// until a Ctrl+C clears it.
 #[test]
 fn a_force_send_goes_during_a_turn_started_at_the_terminal() {
     let (rig, fake) = codex_rig();
@@ -5170,6 +5171,11 @@ fn a_force_send_goes_during_a_turn_started_at_the_terminal() {
 
     type_keys(&mut mac, &mut r, &sid, &attached, 5, b"\x1b");
     refused(&mut mac, &mut r);
+    // Moved about in it, then cleared.
+    type_keys(&mut mac, &mut r, &sid, &attached, 6, b"\x1b[D");
+    refused(&mut mac, &mut r);
+    type_keys(&mut mac, &mut r, &sid, &attached, 7, b"\x03");
+    goes(&mut mac, &mut r, "After all");
     std::fs::write(fake.join("complete"), "").unwrap();
     within("the turn ends", || {
         fake_events(&fake).contains("completed turn-1")
