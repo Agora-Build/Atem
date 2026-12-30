@@ -4007,6 +4007,7 @@ readers of its own.
 | `key_put_result` | H→C | `re`, `state?`, `grants`: one `{outcome, code?, detail?}` per item, the grants in the request's order, `outcome` `applied`, `duplicate`, `pending` or `refused` (R9.16) |
 | `cred_requests`, `cred_answer`, `host_lock`, `unlock_begin` | C→H | designs/credentials.md "Requests" and "Unlock" → `cred_requests_result{re}`, `cred_answer_result{re}`, `host_lock_result{re}`, `unlock_pending{re}` (feature `host.creds`; a custodian at the host's committed head; R9.17) |
 | `cred_changed` | H→C | `id`, `cred`: the host's lock state changed (an event, to each attached native member; R9.17) |
+| `load` | H→C | `id`, `cpu`, `cpu_long`, `memory`, `disks`: what is used of the host's machine (an event, about once a minute, to each attached native member that may view; R9.18) |
 | `workspace_list` | C→H | `id`, `host`, `root?`, `repo?` (filters, `root` exact and `repo` by its key, both together when both are named) → `host_work_result{re}`, `result` `{kind: "workspaces", roots, repos: [{repo, refs}], workspaces: [{id, root, path, kind, repo, state, ref?, branch?, sessions, last_used, dirty, unpushed, reason?}], more}`: the host's bounds and the workspaces it knows that the caller may use, at most 256 (the most recently used), sorted by `id`, `more` only with a full list (feature `host.workspaces`, listed with hosting on; the `launch` op, and a profile the caller may launch; a scoped caller sees only its groups; `busy` "reading the workspaces' repos" while the host reads its directories; host-work-v1 §3 "Workspaces") |
 | `workspace_browse` | C→H | `id`, `host`, `root`, `path` (`""`: the root) → `host_work_result{re}`, `result` `{kind: "browse", root, path, entries: [{name, git, repo?, workspace_id?, in_use}], more}`: one directory's subdirectories under a root, at most 256, the first by name, no cursor (feature `host.workspaces`; the `launch` op, and a profile the caller may launch; a path outside the roots or no directory `forbidden`; `busy` "reading the directory" while the host reads it; host-work-v1 §3 "Workspaces") |
 | `workspace_delete` | C→H | `id`, `host`, `request_id`, `workspace_id`, `discard?` (`true` or absent) → `host_work_result{re}`, `result` `{kind: "workspace_deleted", request_id, workspace_id}` (feature `host.workspaces`; the `view` op; host-work-v1 §3 "Workspaces") |
@@ -5694,3 +5695,37 @@ cases and the lock states. Tests: the core's `tests/session_creds.rs`,
 `tests/cred_requests.rs` and `client_e2e.rs`'s `creds_ops` module, against a
 stand-in host that serves the requests in the order above; the bindings'
 `tests/cred_requests.rs` and their conformance suites.
+
+### R9.18 The machine's numbers (`load`)
+
+A host tells its owner's apps what is used of its machine, the numbers its own
+status row shows:
+
+```json
+{"type":"session","data":{"v":1,"op":"load","id":"…","cpu":12,"cpu_long":false,"memory":43,"disks":{"ses-…":84}}}
+```
+
+| field | value |
+|---|---|
+| `cpu`, `memory` | what is used, a whole percentage from 0 to 100; `null` when it isn't known |
+| `cpu_long` | `true` once the CPU has been above 90 for five minutes without a break; `false` while `cpu` is `null` |
+| `disks` | by session id, what is used of the disk with that session's folder, from 0 to 100. Only sessions the attachment sees, as in `sessions`. One whose disk isn't known is left out: the disk doesn't answer, or the session started after the numbers were read |
+
+- Each attached native member that may view gets it: once after its first
+  `sessions`, with the newest numbers if there are any, then each time the host
+  read them again, about once a minute. Each `load` replaces the one before.
+- Services and browser grants get none: it is about the whole machine.
+- It answers no request and no request asks for it. It is never stored or
+  logged, and no push hint carries it.
+- The reader is strict: exactly these fields, each by its rule. The shared core
+  refuses any other `load` as a malformed message, and the channel closes.
+- An app shows memory and a disk above 90 in red, and the CPU while `cpu_long`.
+
+In the shared core `atem_client::session::load`; a connection hands a `load` up
+as a `session` `Family` event, which the bindings' `load_read` reads
+(atem-client-bindings.md "The machine's numbers").
+
+Vectors: `session/load-v1.json`: messages that read, and refused ones with the
+field that breaks its rule. Tests: the core's `tests/session_load.rs` and
+`client_e2e.rs`'s `a_hosts_load_is_handed_up`, the FFI's `tests/load.rs`, the
+Swift, Kotlin and JS conformance suites, and `scripts/check-r9-vectors.py`.

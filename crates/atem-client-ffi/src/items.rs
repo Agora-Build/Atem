@@ -430,7 +430,7 @@ fn page_info(page: &Activity) -> ActivityPage {
 }
 
 /// A session message's `data`: the message a `ClientEvent::Family` carries.
-fn session_data(message_json: &str) -> Result<serde_json::Value> {
+pub(crate) fn session_data(message_json: &str) -> Result<serde_json::Value> {
     let value = strict(message_json)?;
     match value.as_object() {
         Some(o) if o.len() == 2 && value["type"] == "session" && o.contains_key("data") => {

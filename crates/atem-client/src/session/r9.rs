@@ -994,6 +994,8 @@ pub enum Incoming {
     HostLockResult(crate::session::creds::HostLockResult),
     /// A `cred_changed` (H→C): the host's lock state changed.
     CredChanged(Box<crate::session::creds::CredChanged>),
+    /// A `load` (H→C): what is used of the host's machine.
+    Load(Box<crate::session::load::Load>),
     /// Any other message (r8's session ops, terminal-v1, chat-v1).
     Other,
 }
@@ -1058,6 +1060,7 @@ impl Incoming {
             "cred_changed" => Incoming::CredChanged(Box::new(
                 crate::session::creds::CredChanged::from_data(data)?,
             )),
+            "load" => Incoming::Load(Box::new(crate::session::load::Load::from_data(data)?)),
             _ => Incoming::Other,
         })
     }

@@ -29,6 +29,7 @@
 //!   `host.keys`) and who may call them;
 //! - [`creds`]: a host's credentials' ops (`cred_requests`, `cred_answer`,
 //!   `host_lock`, `unlock_begin`; designs/credentials.md, `host.creds`);
+//! - [`load`]: what is used of the host's machine, in percent (`load`);
 //! - [`items`]: v0.20.0's items (designs/messages-and-tasks.md): kinds,
 //!   statuses, reasons, the status shape and the receipt, addresses, the
 //!   channel target, `work_resume`, `work_done` and the activity list.
@@ -44,6 +45,7 @@ pub mod framing;
 pub mod host_work;
 pub mod items;
 pub mod keys;
+pub mod load;
 pub mod mark;
 pub mod r9;
 pub mod revision;

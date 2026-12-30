@@ -5,7 +5,8 @@
 // (fixtures/host-work/requests-v1.json), the item vectors
 // (fixtures/host-work/items-v1.json) and the session descriptor vectors
 // (fixtures/session/descriptors-v1.json), the files-in-chat vectors
-// (fixtures/session/files-v1.json), the identity vectors
+// (fixtures/session/files-v1.json), the machine's numbers
+// (fixtures/session/load-v1.json), the identity vectors
 // (fixtures/session/identity-v1.json), the account Credentials vectors
 // (fixtures/credentials/credentials-v1.json), the host lock vectors
 // (fixtures/credentials/host-lock-v1.json), the credential request vectors
@@ -3333,6 +3334,22 @@ check("files in chat: limits, checks and names as the vectors say", () => {
   const file = described(chatFiles.files[0].file);
   for (const size of [-1, 1.5, 2 ** 53, "1"]) throwsCode(() => m.chatFileCheck({ ...file, size }), "malformed");
   throwsCode(() => m.chatFileCheck({ ...file, path: "/tmp/x" }), "malformed");
+});
+
+// --------------------------------------------------- the machine's numbers
+// designs/protocol/fixtures/session/load-v1.json (session-v1 R9.18): each
+// `load` read number by number (null: not known), or refused with why.
+const loads = JSON.parse(readFileSync(join(fixturesDir, "session", "load-v1.json"), "utf8"));
+check("a host's load: read and refused as the vectors say", () => {
+  eq(loads.read.length, 5);
+  for (const c of loads.read) {
+    const { cpu, cpu_long: cpuLong, memory, disks } = c.message.data;
+    same(m.loadRead(str(c.message)), { cpu, cpuLong, memory, disks }, c.name);
+  }
+  eq(loads.refused.length, 25);
+  for (const c of loads.refused) refusedFor(() => m.loadRead(str(c.message)), c.why, c.name);
+  refusedFor(() => m.loadRead(str(loads.read[0].message.data)), "not a session message", "its data alone");
+  throwsCode(() => m.loadRead("not json"), "not_strict_json");
 });
 
 // --------------------------------------------------------------- identity

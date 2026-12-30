@@ -122,7 +122,9 @@ in the payload digest, refused beside a kind other than `prompt`; and a
 prompt's `files`, a list of strings in its payload and digest, 1 to 10
 different UUID v4s. And session/files-v1 (session-v1 §6 "Files"): the
 field a described file breaks, the name a disk name is sent under, and
-which of the files' messages decode. And
+which of the files' messages decode. And session/load-v1 (session-v1
+R9.18): the `load` messages that read, and of each other one the field that
+breaks its rule. And
 session/identity-v1 (designs/atem-identity.md, owner decision 2026-12-16):
 the `atem_id` rule (ASCII only) and the `display_name` rule (NFC, trimmed,
 1-64 scalar values, no Cc, Cf (but ZWNJ, ZWJ and tag characters), Zl, Zp
@@ -12199,6 +12201,46 @@ def check_session_files(file, data, report):
         case.equal(codes, {"no_space", "digest_mismatch", "files_not_ready"}, "the three errors")
 
 
+# -------------------------------------------------------- session/load-v1
+
+
+def load_breaks(m):
+    """The field of a `load` (session-v1 R9.18) that breaks its rule, `fields`
+    for a missing or an unknown one or another op or version, or None."""
+    d = m["data"]
+    if set(d) != {"v", "op", "id", "cpu", "cpu_long", "memory", "disks"} or d["v"] != 1 or d["op"] != "load":
+        return "fields"
+    # In Python a boolean is an int.
+    percent = lambda n: type(n) is int and 0 <= n <= 100
+    disks = d["disks"]
+    rules = {
+        "id": is_uuid(d["id"], 4),
+        "cpu": d["cpu"] is None or percent(d["cpu"]),
+        "cpu_long": d["cpu_long"] is False or (d["cpu_long"] is True and d["cpu"] is not None),
+        "memory": d["memory"] is None or percent(d["memory"]),
+        "disks": isinstance(disks, dict) and all(re.fullmatch(SESSION_ID, sid) and percent(n) for sid, n in disks.items()),
+    }
+    return next((field for field, ok in rules.items() if not ok), None)
+
+
+def check_session_load(file, data, report):
+    """session/load-v1: each message's verdict by `load_breaks`, and what the
+    cases cover."""
+    with report.case(file, "file") as case:
+        case.equal((data.get("name"), data.get("kind"), data.get("requires")), (file, "vectors", "load"), "name, kind, requires")
+    with report.case(file, "messages") as case:
+        for c in data["read"]:
+            case.equal(load_breaks(c["message"]), None, f"{c['name']}: read")
+        for c in data["refused"]:
+            case.equal(load_breaks(c["message"]), c["why"], f"{c['name']}: refused")
+        read = [c["message"]["data"] for c in data["read"]]
+        for field in ("cpu", "memory"):
+            case.check({None, 0, 100} <= {d[field] for d in read}, f"{field} not known, 0 and 100")
+        case.check({len(d["disks"]) for d in read} >= {0, 1, 2}, "no disk, one and two")
+        case.check(any(d["cpu_long"] for d in read), "a CPU busy for long")
+        case.equal({c["why"] for c in data["refused"]}, {"fields", "id", "cpu", "cpu_long", "memory", "disks"}, "every field broken")
+
+
 # ---------------------------------------------------- session/identity-v1
 
 MAX_DISPLAY_NAME_CHARS = 64
@@ -12770,6 +12812,8 @@ def main(argv):
     check_session_submit(submits, load_strict(fixtures / f"{submits}.json"), report)
     files = "session/files-v1"
     check_session_files(files, load_strict(fixtures / f"{files}.json"), report)
+    loads = "session/load-v1"
+    check_session_load(loads, load_strict(fixtures / f"{loads}.json"), report)
     identity = "session/identity-v1"
     check_identity(identity, load_strict(fixtures / f"{identity}.json"), report)
     keys_v1 = "keys/keys-v1"

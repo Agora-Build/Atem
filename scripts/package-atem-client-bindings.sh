@@ -229,6 +229,11 @@ FILES+=("$SUBMIT_VECTOR")
 CHAT_FILES_VECTOR="atem-client-${VERSION}-session-files-v1.json"
 cp designs/protocol/fixtures/session/files-v1.json "$OUT/$CHAT_FILES_VECTOR"
 FILES+=("$CHAT_FILES_VECTOR")
+# What is used of a host's machine (session-v1 R9.18): the `load` messages
+# that read and those refused.
+LOAD_VECTOR="atem-client-${VERSION}-session-load-v1.json"
+cp designs/protocol/fixtures/session/load-v1.json "$OUT/$LOAD_VECTOR"
+FILES+=("$LOAD_VECTOR")
 # A host's identity (designs/atem-identity.md): the atem_id rule (ASCII
 # only) and the display_name rule, for apps that check or show them.
 IDENTITY_VECTOR="atem-client-${VERSION}-session-identity-v1.json"
