@@ -82,8 +82,9 @@ no `chat-v1` capability.
   run as a shell heredoc is a command like any other: its rule is
   byte-exact, patch text included. Claude's rules are unchanged.
 - **Never merge with a local draft.** A chat prompt is refused when anyone
-  typed into the terminal since the agent's last turn (or Claude's last
-  command, such as `/model`) ended, or typed before that and didn't send it.
+  typed into the terminal since the agent took a prompt sent there, or since
+  its last turn (or Claude's last command, such as `/model`) ended, or typed
+  before that and didn't send it.
 - **Never resend.** A prompt whose delivery is unknown is reported, not retried.
 - **Honest status.** States come from real events; when Atem can't tell, it
   says `unknown`.
@@ -261,7 +262,7 @@ them as follows:
 
 | Claude source | Status |
 |---|---|
-| `UserPromptSubmit`, `PreToolUse` | `working` |
+| `UserPromptSubmit`, `PreToolUse` | `working`; at the hook of a prompt sent at the terminal, the draft mark is reset, but for text typed since the last Enter |
 | `Notification` asking for permission | `waiting` (approve on the card or in the terminal) |
 | `Stop`, or `StopFailure` in its place when an API error ended the turn | `ready` (and `complete`, below), unless read late (below) |
 | transcript: a command's own output (`<local-command-stdout>` or `-stderr>`: `/model` and others that start no turn, written once their dialog closed) | unchanged; the draft mark is reset, but for text typed since the last Enter |
@@ -453,21 +454,27 @@ Known limits, each failing closed (`working`, so no prompt goes in):
    available from chat": a `/` command fires no hook, and `!` runs a shell
    command without a permission prompt; `#` is allowed);
 4. status is `ready` and no other prompt is waiting for acceptance;
-5. **the terminal's input holds no draft**: nobody typed since the last turn or
-   command of Claude's own (`/model`) ended, and what was typed before was sent
-   (local or Astation terminal input both count). Atem reads the keys, not the
-   input itself: the worker (`src/runtime/typed.rs`) follows the text typed
-   until an Enter sends it. Keys that go to a dialog or a question during a
-   turn are none of it. An earlier prompt recalled with Up isn't noticed, nor
-   text put aside with Ctrl+S that Claude Code puts back after the next Enter.
-   Letters typed into a command's dialog and not followed by an Enter count,
-   and Codex records no end of a command: what was typed for one counts until
-   the next turn ends. Text that Backspace or Ctrl+U surely deleted whole is no
-   draft any more, and a Ctrl+C right after typing, between turns, ends any.
-   Esc, the keys that scroll or only change what is shown, and the mouse never
-   count. Before the session starts, an Enter or a digit answers what the agent
-   asks first, such as whether to trust the folder: up to it nothing counts,
-   unless text was typed;
+5. **the terminal's input holds no draft**: nobody typed since the agent took a
+   prompt sent at the terminal (its hook), or since the last turn or command of
+   Claude's own (`/model`) ended, and what was typed before was sent (local or
+   Astation terminal input both count). So a force send goes during a turn that
+   was started at the terminal. Atem reads the keys, not the input itself: the
+   worker (`src/runtime/typed.rs`) follows the text typed until an Enter sends
+   it. Keys that go to a dialog or a question during a turn are none of it,
+   once an Enter or a lone digit answered it. An earlier prompt recalled with Up
+   isn't noticed, nor text put aside with Ctrl+S that Claude Code puts back
+   after the next Enter. Letters typed into a command's dialog and not followed
+   by an Enter count, and Codex records no end of a command: what was typed for
+   one counts until the next turn ends. Text that Backspace or Ctrl+U surely
+   deleted whole is no draft any more, and a Ctrl+C right after typing, between
+   turns, ends any. Esc, the keys that scroll or only change what is shown, and
+   the mouse never count. But at an Esc or a Ctrl+C before the answer's first
+   word Claude puts the prompt back into its input and records nothing: that is
+   a draft, until it is sent or a Ctrl+C clears it. The app's own
+   interrupt doesn't count as one, since a phone couldn't clear it. Before the
+   session starts, an Enter or a digit answers what the agent asks first, such
+   as whether to trust the folder: up to it nothing counts, unless text was
+   typed;
 6. no Astation viewer holds terminal control.
 
 Then Atem writes the text as one bracketed paste followed by Enter, and

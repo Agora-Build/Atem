@@ -763,11 +763,30 @@ impl BrokerSession {
         self.provider == crate::session::Provider::Codex.as_str()
     }
 
+    /// The app's own Esc, which interrupts the running turn.
+    pub fn interrupt(&mut self, not_after: Option<u64>) -> anyhow::Result<u64> {
+        let seq = self.write_input(b"\x1b", WriteTag::Host, not_after)?;
+        self.chat.on_interrupt();
+        Ok(seq)
+    }
+
+    /// Writes `bytes`, typed at the terminal, here or in an app.
+    pub fn write_tagged(
+        &mut self,
+        bytes: &[u8],
+        tag: WriteTag,
+        not_after: Option<u64>,
+    ) -> anyhow::Result<u64> {
+        let seq = self.write_input(bytes, tag, not_after)?;
+        self.chat.on_key(bytes);
+        Ok(seq)
+    }
+
     /// Writes `bytes` under the current input epoch; its sequence number.
     /// A remote write carries `not_after`, its lease's deadline
     /// (`pty_session::monotonic_ns`): the worker drops it at the PTY write
     /// boundary once that has passed.
-    pub fn write_tagged(
+    fn write_input(
         &mut self,
         bytes: &[u8],
         tag: WriteTag,

@@ -1114,3 +1114,128 @@ fn another_conversation_ends_a_turn_left_open() {
     assert_eq!(completes(&outs), [remote("t1", Outcome::Interrupted)]);
     assert_eq!(s.status().state, State::Ready);
 }
+
+// ── What was typed at the terminal, while its turn runs ──
+
+/// A prompt typed at the terminal and sent leaves nothing there from its hook
+/// on, the one that began the turn and one sent during it: a force send goes.
+/// Before, every one was refused until that turn's end. Text typed since
+/// stays a draft, and a hook of the app's own prompt says nothing of it.
+#[test]
+fn a_prompt_sent_at_the_terminal_is_no_draft_during_its_turn() {
+    let mut s = ChatSession::new("g1".into(), 0);
+    s.on_event(started(), 1, 0);
+    // "go" and an Enter, two inputs.
+    assert!(s.submit_force("f0", "g1", "x", 2, false).is_err());
+    s.on_event(hook("go", None, 1_010), 2, 2);
+    assert!(s.submit_force("f1", "g1", "and this", 2, false).is_ok());
+    s.on_log(entry("u1", "t1", "go", 1_020), 3, 2);
+    // Another one, sent while the agent works.
+    assert!(s.has_unsent_input(4));
+    s.on_event(hook("then that", None, 1_030), 4, 4);
+    assert!(!s.has_unsent_input(4));
+    // A letter more was typed before that hook was read.
+    s.on_event(hook("and more", None, 1_040), 5, 6);
+    assert!(s.has_unsent_input(7));
+    assert!(s.submit_force("f2", "g1", "x", 7, false).is_err());
+
+    let mut s = ChatSession::new("g1".into(), 0);
+    s.on_event(started(), 1, 0);
+    s.submit("r1", "g1", "go", 0, false).unwrap();
+    s.mark_pasted("r1", std::time::Instant::now(), 1_000);
+    s.on_event(hook("go", None, 1_010), 2, 1);
+    assert!(s.has_unsent_input(1));
+    force(&mut s, "f1", "and this", 1_020);
+    s.on_event(hook("and this", None, 1_030), 3, 1);
+    assert!(s.has_unsent_input(1));
+}
+
+/// An Esc before the answer's first word puts the prompt back into Claude's
+/// input, with no record of it: a draft until it is sent again or cleared.
+#[test]
+fn a_prompt_an_esc_put_back_is_a_draft() {
+    const ESC: &[u8] = b"\x1b";
+    const CTRL_C: &[u8] = b"\x03";
+    let in_a_turn = || {
+        let mut s = ChatSession::new("g1".into(), 0);
+        s.on_event(started(), 1, 0);
+        // Between turns it puts nothing back.
+        s.on_key(ESC);
+        assert!(!s.has_unsent_input(0));
+        s.on_event(hook("go", None, 1_010), 2, 2);
+        s
+    };
+    // Its entry read or not yet.
+    for read in [false, true] {
+        let mut s = in_a_turn();
+        if read {
+            s.on_log(entry("u1", "t1", "go", 1_020), 3, 2);
+        }
+        assert!(!s.has_unsent_input(2));
+        s.on_key(ESC);
+        assert!(s.submit_force("f1", "g1", "x", 2, false).is_err());
+        // Text typed after it and deleted again leaves the prompt there, and
+        // Ctrl+U deletes one line of it.
+        s.input_emptied(4);
+        assert!(!s.on_key(b"\x15"));
+        assert!(s.has_unsent_input(4));
+        // Cleared: whatever is pressed then, the agent does nothing.
+        assert!(s.on_key(CTRL_C));
+        for key in [CTRL_C, ESC] {
+            assert!(!s.has_unsent_input(4) && !s.on_key(key), "{key:?}");
+        }
+        s.on_event(hook("go on", None, 1_030), 4, 6);
+        assert!(!s.has_unsent_input(6));
+        s.on_key(CTRL_C);
+        assert!(s.has_unsent_input(6));
+        // Sent again, or its end recorded after all.
+        s.on_event(hook("go on", None, 1_040), 5, 7);
+        assert!(!s.has_unsent_input(7));
+        s.on_key(ESC);
+        s.on_log(entry("u2", "t2", "go on", 1_050), 6, 7);
+        s.on_log(ended("t2", 1_060), 7, 7);
+        assert!(!s.has_unsent_input(7));
+    }
+
+    // Cleared, and the next turn is the app's: an Esc may put that one back.
+    let mut s = in_a_turn();
+    s.on_key(ESC);
+    s.on_key(CTRL_C);
+    assert_eq!(
+        s.submit_force("f1", "g1", "from the app", 2, false)
+            .unwrap(),
+        Submitted::Busy("from the app".into())
+    );
+    s.mark_delivered("f1", std::time::Instant::now(), 1_020);
+    s.on_event(hook("from the app", None, 1_030), 3, 2);
+    assert!(!s.has_unsent_input(2));
+    s.on_key(ESC);
+    assert!(s.has_unsent_input(2));
+
+    // Stopped from the app: nothing pressed at the terminal then holds it up.
+    let mut s = in_a_turn();
+    s.on_interrupt();
+    for key in [CTRL_C, ESC] {
+        assert!(!s.on_key(key) && !s.has_unsent_input(2), "{key:?}");
+    }
+
+    let mut s = in_a_turn();
+    s.on_log(entry("u1", "t1", "go", 1_020), 3, 2);
+    let part = Part::Text {
+        id: "p1".into(),
+        markdown: "Sure".into(),
+    };
+    s.on_log(
+        LogItem::AssistantPart {
+            message_id: "a1".into(),
+            part,
+            turn_id: "t1".into(),
+            created_at_ms: 1_030,
+            error: false,
+        },
+        4,
+        2,
+    );
+    s.on_key(ESC);
+    assert!(!s.has_unsent_input(2));
+}
