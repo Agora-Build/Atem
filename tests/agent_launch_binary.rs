@@ -283,6 +283,59 @@ fn prefix_x_stops_the_session_and_shows_its_end() {
     assert!(dir.join("summary.md").is_file());
 }
 
+/// Continuing a conversation that a running session may have open asks
+/// first: no starts nothing, yes starts the second copy. A new conversation
+/// in the same directory asks nothing.
+#[test]
+fn continuing_a_conversation_that_may_be_running_asks_first() {
+    let sandbox = Sandbox::new();
+    let agent = sandbox.script(
+        "echo-agent",
+        "echo READY\nwhile IFS= read -r line; do echo \"got:$line\"; done",
+    );
+    let launch = |arguments: &[&str]| {
+        sandbox.spawn(
+            &[&["agent", "launch", "codex"], arguments].concat(),
+            &sandbox.home,
+            &[("CODEX_CLI_BIN", agent.to_str().unwrap())],
+        )
+    };
+    let mut first = launch(&["resume", "--last"]);
+    first.shows("READY");
+    let sid = first.detach();
+    sandbox.track();
+
+    let mut refused = launch(&["resume", "--last"]);
+    refused.shows("Start a second copy anyway? [y/N]");
+    let text = refused.text();
+    assert!(
+        text.contains(&format!("may already be running: {sid} (codex, ")),
+        "{text}"
+    );
+    assert!(text.contains(&format!("atem agent attach {sid}")), "{text}");
+    refused.send(b"\r");
+    assert!(refused.exits());
+    assert!(refused.written().contains("Nothing started."));
+    assert_eq!(sandbox.list().len(), 1);
+
+    let mut second = launch(&["resume", "--last"]);
+    second.shows("Start a second copy anyway? [y/N]");
+    second.send(b"y\r");
+    second.shows("READY");
+    let second = second.detach();
+    let mut new = launch(&[]);
+    new.shows("READY");
+    let written = new.written();
+    assert!(!written.contains("second copy"), "{written}");
+    let new = new.detach();
+    sandbox.track();
+    assert_eq!(sandbox.list().len(), 3);
+    for sid in [&sid, &second, &new] {
+        let (_, err, ok) = sandbox.atem(&["agent", "stop", sid]);
+        assert!(ok, "{err}");
+    }
+}
+
 #[test]
 fn a_killed_runtime_is_restarted_by_the_next_command_and_adopts_the_session() {
     let sandbox = Sandbox::new();

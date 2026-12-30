@@ -326,9 +326,11 @@ succeeds (a paired and verified host's `atem pair` installs a missing one),
   restarts it there, each first moving the unit to that build. `atem runtime
   restart` with no runtime running moves the unit too; on macOS that load
   starts the runtime, and the command says so. A frontend
-  that reconnects after a restart starts the service as installed: it never
-  rewrites the unit or restarts a running runtime, so an older build's
-  frontend can't stop a newer runtime. An install that fails over a working
+  whose runtime restarts waits 15 s for the one the restart starts, and only
+  then starts the service itself, waiting another 15 s: two starts at once
+  stop one another, and launchd leaves 10 s between two starts of a job. It
+  starts the service as installed: it never rewrites the unit or restarts a
+  running runtime, so an older build's frontend can't stop a newer runtime. An install that fails over a working
   service keeps the old file.
 - Boot starts only the runtime: no agent restarts, no replayed prompts, no
   credential unlock, no new access.

@@ -13,8 +13,9 @@ use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
-/// How long a client waits for a runtime it started.
-pub const START_WAIT: Duration = Duration::from_secs(5);
+/// How long a client waits for a runtime it started. launchd leaves 10 s
+/// between two starts of a job, so a start soon after another takes that long.
+pub const START_WAIT: Duration = Duration::from_secs(15);
 
 /// The runtime's `welcome`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -155,7 +156,8 @@ enum Failure {
 }
 
 impl RuntimeClient {
-    /// The running runtime, else a new one started detached (waits up to 5 s).
+    /// The running runtime, else a new one started detached
+    /// (waits up to `START_WAIT`).
     /// A runtime of another atem build is replaced by this build first
     /// (`replace_other_build`); what happened is one warning line.
     pub async fn connect_or_start() -> Result<Self> {
@@ -195,18 +197,48 @@ impl RuntimeClient {
         }
     }
 
-    /// The way to the runtime of a frontend after its runtime restarted, and
-    /// of `atem cred`, which agents run inside it: the next runtime
-    /// (started by the client that asked for the restart), never replacing
-    /// it. When none comes up, the service as installed is started, its
-    /// unit neither rewritten nor restarted (a frontend of an older build
-    /// would otherwise stop the newer runtime); with no service, this
-    /// build's runtime.
+    /// The way to the runtime of `atem cred`, which agents run inside it:
+    /// the one running, never replacing it. When there is none, the service
+    /// as installed is started, its unit neither rewritten nor restarted (a
+    /// client of an older build would otherwise stop the newer runtime);
+    /// with no service, this build's runtime.
     pub async fn reconnect() -> Result<Self> {
         let locator = Locator::default_paths();
         let log = locator.log.clone();
-        let start = move || start_by_service(&log, crate::service::Start::Installed);
-        Self::connect_or_start_with(&locator, &start, START_WAIT).await
+        let start = || start_by_service(&log, crate::service::Start::Installed);
+        Self::connect_or_start_with(&locator, start, START_WAIT).await
+    }
+
+    /// The next runtime, for a window whose runtime restarts: as
+    /// [`Self::reconnect`], but it first leaves the start to the client that
+    /// asked for the restart.
+    pub async fn reattach() -> Result<Self> {
+        let locator = Locator::default_paths();
+        let log = locator.log.clone();
+        let start = || start_by_service(&log, crate::service::Start::Installed);
+        Self::reattach_at(&locator, start, START_WAIT).await
+    }
+
+    /// Waits `wait` for a runtime someone else starts, then `start`s one and
+    /// waits `wait` for it. A window that starts one at once races the
+    /// restart's own start: the service manager stops the first of the two,
+    /// and launchd holds the second back for 10 s.
+    pub(crate) async fn reattach_at(
+        locator: &Locator,
+        start: impl FnOnce() -> Result<()>,
+        wait: Duration,
+    ) -> Result<Self> {
+        let deadline = tokio::time::Instant::now() + wait;
+        while tokio::time::Instant::now() < deadline {
+            match Self::connect(locator).await {
+                Ok(client) => return Ok(client),
+                Err(Failure::Other(error)) => return Err(error),
+                Err(Failure::Absent | Failure::Restarting) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        }
+        Self::connect_or_start_with(locator, start, wait).await
     }
 
     /// The runtime at `locator`, if one answers; `passive`: a client that

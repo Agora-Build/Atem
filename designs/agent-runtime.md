@@ -152,6 +152,10 @@ atem pair / cred / list  ─┘  (same user)    └─ one authenticated Astatio
   attach. `--group` names the session's group when several match its
   directory ([groups.md](groups.md) §4); it stands before the provider,
   since everything after goes to the agent.
+  A launch that continues a conversation (Claude's `--continue` or `--resume`,
+  Codex's `resume`) while the same kind of agent runs in this directory names
+  that session and asks before it starts a second copy: the runtime can't tell
+  which conversation a session has open.
   `atem agent attach <id>`, `atem agent list`, `atem agent stop <id>`.
 - A frontend sends keys, paste and resize; the runtime sends a restore
   snapshot followed by output (the canonical-screen frames terminal-v1 uses).

@@ -11,7 +11,7 @@ use crate::runtime::protocol::{
     ClientMsg, MAX_INPUT, MAX_PASTE, RuntimeMsg, SessionSummary, unb64,
 };
 use crate::session::Provider;
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind};
 use ratatui::{
     Frame, Terminal,
@@ -161,7 +161,7 @@ impl View {
                 });
             }
             RuntimeMsg::Restarting => {
-                self.notice("Atem's runtime is restarting; reattaching…".into());
+                self.notice("Atem is restarting; this window waits for it…".into());
                 return Applied::Reattach;
             }
             RuntimeMsg::Station { connected } => self.station = connected,
@@ -447,7 +447,11 @@ pub async fn attach_in<B: Backend>(
             None => {
                 mouse.set(false)?;
                 terminal.draw(|frame| view.draw(frame))?;
-                client = RuntimeClient::reconnect().await?;
+                client = RuntimeClient::reattach().await.with_context(|| {
+                    format!(
+                        "Atem didn't come back; session {sid} keeps running in its worker. Reattach: atem agent attach {sid}"
+                    )
+                })?;
                 view.station = client.welcome.station;
                 view.device_list = client.welcome.device_list.clone();
             }

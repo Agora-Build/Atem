@@ -999,6 +999,67 @@ fn a_start_waits_for_a_runtime_still_exiting() {
     });
 }
 
+/// A window whose runtime restarts leaves the start to the client that asked
+/// for the restart: a second start would have the service manager stop the
+/// first. When no runtime comes, it starts one itself.
+#[test]
+fn a_window_starts_a_runtime_only_when_no_other_comes() {
+    for another_starts in [true, false] {
+        local(async move {
+            let dir = short_dir();
+            let locator = super::client::Locator::in_dir(dir.path());
+            let socket = locator.socket.clone();
+            let root = dir.path().to_path_buf();
+            let (_stop, stopped) = tokio::sync::oneshot::channel::<()>();
+            let run = move || {
+                let listener = tokio::net::UnixListener::bind(&socket)?;
+                tokio::task::spawn_local(serve(
+                    app(&root),
+                    listener,
+                    Options {
+                        idle: Duration::from_secs(600),
+                        uid: own_uid(),
+                        launcher: launcher(&root),
+                        profile: None,
+                        clock: Default::default(),
+                        ops: crate::runtime::ops::OpEnv::unavailable(),
+                    },
+                    async {
+                        let _ = stopped.await;
+                    },
+                ));
+                anyhow::Ok(())
+            };
+            let mut run = Some(run);
+            let wait = if another_starts {
+                let run = run.take().unwrap();
+                tokio::task::spawn_local(async move {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    run().unwrap();
+                });
+                Duration::from_secs(5)
+            } else {
+                Duration::from_millis(500)
+            };
+            let began = Instant::now();
+            let mut started = None;
+            let client = RuntimeClient::reattach_at(
+                &locator,
+                || {
+                    started = Some(began.elapsed());
+                    run.take().expect("another client starts it")()
+                },
+                wait,
+            )
+            .await
+            .unwrap();
+            assert_eq!(client.welcome.pid, std::process::id());
+            assert_eq!(started.is_some(), !another_starts);
+            assert!(started.is_none_or(|at| at >= wait), "{started:?}");
+        });
+    }
+}
+
 /// A lock whose holder never answers nor exits: no start is tried (it
 /// would lose the lock), and the error names the holder.
 #[test]
