@@ -37,7 +37,8 @@ pub enum FrontendExit {
     Exited(String),
     /// The runtime detached this frontend (attached elsewhere, removed).
     DetachedBy(String),
-    /// The runtime went away, and no other came while the window waited.
+    /// The runtime went away and no other came, Ctrl+C ended the wait for
+    /// one, or the runtime closed this window's connection.
     RuntimeGone,
 }
 
@@ -53,7 +54,7 @@ impl FrontendExit {
                 format!("Session {sid} was detached here ({reason}) and is still running. {manage}")
             }
             FrontendExit::RuntimeGone => format!(
-                "The atem runtime went away; session {sid} keeps running in its worker. {manage}"
+                "The connection to the atem runtime ended; session {sid} keeps running in its worker. {manage}"
             ),
         }
     }
@@ -405,6 +406,7 @@ pub async fn attach_in<B: Backend>(
     let mut client = client;
     let mut mouse = super::MouseCapture::default();
     loop {
+        let runtime = client.welcome.pid;
         let (mut reader, mut writer) = client.split();
         let (tx, mut rx) = mpsc::unbounded_channel();
         let reading = tokio::spawn(async move {
@@ -447,8 +449,12 @@ pub async fn attach_in<B: Backend>(
             Some(FrontendExit::RuntimeGone) => false,
             Some(exit) => return Ok(exit),
         };
+        if let Some(status) = view.exited.take() {
+            return Ok(FrontendExit::Exited(status));
+        }
         // The session's worker keeps running: the same session from the next
         // runtime, restored on `attached`.
+        view.ui.reset_view();
         view.notice(WAITING.into());
         mouse.set(false)?;
         terminal.draw(|frame| view.draw(frame))?;
@@ -456,10 +462,14 @@ pub async fn attach_in<B: Backend>(
             Some(next) => next.with_context(|| FrontendExit::RuntimeGone.message(sid))?,
             None => None,
         };
-        let Some(next) = next else {
+        // The same runtime again: it closed this window's connection, and
+        // would do so each time.
+        let Some(next) = next.filter(|next| next.welcome.pid != runtime) else {
             return Ok(FrontendExit::RuntimeGone);
         };
         client = next;
+        // Ctrl+C is the agent's again.
+        view.ui.feedback = None;
         view.station = client.welcome.station;
         view.device_list = client.welcome.device_list.clone();
     }

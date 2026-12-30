@@ -218,7 +218,9 @@ fn an_attached_frontend_waits_for_a_killed_runtimes_successor() {
     sandbox.track();
     frontend.send(b"after\r");
     frontend.shows("got:after");
-    assert!(!frontend.text().contains("away"), "{}", frontend.text());
+    let text = frontend.text();
+    assert!(!text.contains("away"), "{text}");
+    assert!(!text.contains("Waiting for Atem"), "{text}");
 
     sandbox.kill_runtime();
     frontend.shows("Waiting for Atem to come back");

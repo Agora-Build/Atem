@@ -332,8 +332,8 @@ succeeds (a paired and verified host's `atem pair` installs a missing one),
   another 15 s; after a stop or a crash it ends, and the session keeps
   running. What is typed meanwhile is dropped; Ctrl+C leaves. A frontend
   starts the service as installed: it never rewrites the unit or restarts a
-  running runtime, so an older build's frontend can't stop a newer runtime. An install that fails over a working
-  service keeps the old file.
+  running runtime, so an older build's frontend can't stop a newer runtime.
+  An install that fails over a working service keeps the old file.
 - Boot starts only the runtime: no agent restarts, no replayed prompts, no
   credential unlock, no new access.
 - `ATEM_SERVICE=off` installs, removes and calls nothing. Tests set it, and
