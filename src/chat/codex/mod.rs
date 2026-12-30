@@ -81,11 +81,13 @@ pub const SYNC_EVENTS: [&str; 4] = ["PreToolUse", "PostToolUse", "UserPromptSubm
 pub const SYNC_EVENT_TIMEOUT: u64 = 10;
 
 /// Lines Codex's own approval dialog shows (codex-cli 0.162–0.163;
-/// `designs/fixtures/codex-hooks/screen-approval-dialog.txt`).
-const DIALOG_ON_SCREEN: [&str; 3] = [
+/// `designs/fixtures/codex-hooks/screen-approval-dialog.txt`), and the first
+/// answer of its dialog for an MCP server's tool (0.180, from its source).
+const DIALOG_ON_SCREEN: [&str; 4] = [
     "Press enter to confirm or esc to cancel",
     "Would you like to run the following command?",
     "Would you like to make the following edits?",
+    "Run the tool and continue",
 ];
 
 /// The screen shows Codex's own approval dialog: whatever Atem's hooks

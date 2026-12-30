@@ -1555,6 +1555,23 @@ mod script {
         }
     }
 
+    /// Codex's own approval dialogs: a command's, an edit's and an MCP
+    /// tool's (0.180's words, from its source).
+    #[test]
+    fn codexs_approval_dialogs_are_recognized() {
+        use crate::chat::codex::dialog_on_screen;
+        for screen in [
+            "Would you like to run the following command?\n  $ touch made.txt",
+            "Would you like to make the following edits?",
+            "Allow the docs MCP server to run tool \"search\"?\n\u{203a} 1. Allow   Run the tool and continue\n  2. Cancel  Cancel this tool call\n  enter to submit | esc to cancel",
+        ] {
+            assert!(dialog_on_screen(screen), "{screen}");
+        }
+        assert!(!dialog_on_screen(
+            "\u{2022} The docs MCP server ran its tool.\n\u{203a} "
+        ));
+    }
+
     /// The plan-implementation and rate-limit prompts show after a turn
     /// ended, while Codex reads ready: they hold every chat prompt and
     /// model switch. The others show only during a turn (force sends only).

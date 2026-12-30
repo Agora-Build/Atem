@@ -1492,7 +1492,8 @@ whatever `unlock_result` says, and on `refused` the app tells the owner the
 host couldn't open the key it sent.
 
 The cred agent's requests for it (`src/memory/custody_grant.rs`;
-`already_unlocked` once unlocked: the first grant won):
+`already_unlocked` once unlocked, for the whole host or for the session the
+request is for: the first grant won):
 - **`custody_unlock_begin{session?, retry_kid?}`.** A request's single-use `E` and
   nonce for the newest sealed file's kid (`.next` first, then the current
   file, then a lone `.prev`; a current file that doesn't read fails closed),

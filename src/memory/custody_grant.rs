@@ -161,11 +161,21 @@ struct Pending {
     nonce: [u8; 32],
 }
 
+/// A request of a session's unlock that is done.
+struct Granted {
+    session: String,
+    e_pub: [u8; 32],
+    nonce: [u8; 32],
+}
+
 /// The agent's unlocks in flight, by their requests: at most one unlock for
 /// the whole host and one for each session.
 #[derive(Default)]
 pub struct Unlocking {
     requests: Vec<Pending>,
+    /// The requests of each session's unlock that a grant finished (their
+    /// public halves): a second copy of that grant is `already_unlocked`.
+    granted: Vec<Granted>,
     /// The kid a swap of one of them made current, once the names moved
     /// (the exchange, or the three-name swap's second step), though the call
     /// then failed: a resend of that grant finds its file current and keeps
@@ -177,6 +187,7 @@ impl Unlocking {
     /// Drops every `E` (and what a swap of an unlock left).
     pub fn clear(&mut self) {
         self.drop_requests(|_| true);
+        self.granted.clear();
     }
 
     /// Drops the `E` of each request `which` picks; with none left, what a
@@ -191,6 +202,25 @@ impl Unlocking {
     /// The unlock for `session` ended: its `E`s go.
     pub fn end_for(&mut self, session: Option<&str>) {
         self.drop_requests(|pending| pending.session.as_deref() == session);
+        self.granted
+            .retain(|done| Some(done.session.as_str()) != session);
+    }
+
+    /// The unlock for `session` is done: its `E`s go, and its requests are
+    /// kept as granted.
+    fn done_for(&mut self, session: &str) {
+        let granted: Vec<Granted> = self
+            .requests
+            .iter()
+            .filter(|pending| pending.session.as_deref() == Some(session))
+            .map(|pending| Granted {
+                session: session.to_owned(),
+                e_pub: pending.e_pub,
+                nonce: pending.nonce,
+            })
+            .collect();
+        self.end_for(Some(session));
+        self.granted.extend(granted);
     }
 
     /// How many requests are in flight (tests).
@@ -535,11 +565,14 @@ pub fn finish(
     request: &str,
     grant: &UnlockGrantWire,
 ) -> Result<Opened> {
-    if serves.already(None) {
-        return Err(Coded::error(
+    let first_won = || {
+        Coded::error(
             ALREADY_UNLOCKED,
             "this device's keys are already unlocked: the first grant won",
-        ));
+        )
+    };
+    if serves.already(None) {
+        return Err(first_won());
     }
     if let Some(by) = crate::memory::host_lock::load(paths).locked_by() {
         return Err(Coded::error(
@@ -558,6 +591,11 @@ pub fn finish(
     let request = STANDARD.decode(request).map_err(|_| not_in_flight())?;
     // The host's own request, read with the core's one strict reader.
     let sent = UnlockRequest::parse(&request).map_err(|_| not_in_flight())?;
+    if unlocking.granted.iter().any(|done| {
+        done.e_pub == sent.e_pub && done.nonce == sent.nonce && serves.already(Some(&done.session))
+    }) {
+        return Err(first_won());
+    }
     // A swap an earlier grant of this unlock left half done (a failure past
     // its second step) is finished first: that grant's outcome.
     let recovered = recover_swap(paths)?;
@@ -685,7 +723,7 @@ pub fn finish(
     }
     // Done: every E of this unlock goes; for the whole host, every one's.
     match &session {
-        Some(_) => unlocking.end_for(session.as_deref()),
+        Some(session) => unlocking.done_for(session),
         None => unlocking.clear(),
     }
     Ok(Opened {
