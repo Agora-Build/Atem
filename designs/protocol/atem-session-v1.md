@@ -1688,11 +1688,13 @@ string naming how the prompt meets a busy agent:
   as for any prompt. The lease counts when the message is sent. When it is
   given, the host checks the sender's right again, and that the agent process is
   the same.
-- **While host work holds the lease** (as while a task runs, R9.14), the message is taken
-  without it: its `accepted` receipt carries no `lease`, and there is nothing to
-  take over. Held by another device it is `lease_held`, as any Send (§F).
+- **While host work holds the lease** (as while a task runs, R9.14), the message
+  is taken without it: its `accepted` receipt carries no `lease`, and there is
+  nothing to take over. Held by another device it is `lease_held`, as any Send
+  (§F).
 - **Order.** While a message is kept, later ones line up behind it, whoever sent
-  them. Tasks and other agents' messages wait until none is kept.
+  them. Tasks and other agents' messages wait until none is kept. A device that
+  takes control after a message was taken doesn't hold it back.
 - **Never kept**, refused as a prompt is (§6, §F): a sender without the right
   (`forbidden`), the lease (`lease_held`, `stale_lease`), a text over 32 KiB or
   one that starts with `!` (`invalid_request` with `acquire`, else `rejected`),
@@ -1786,7 +1788,8 @@ does.
   asker's, for its box; again `cancelled` when asked again), `given` (too late,
   it is in the chat) or `unknown`. Every open chat, the asker's too, gets
   `waiting_gone` before it. While the message is being written, the answer comes
-  after the write.
+  after the write: `given`, or `unknown` when the write failed (then the sender
+  has the text).
 - An own device with `control` may cancel any message that waits, an integration
   or a browser grant with `prompt` only its own; another's is `forbidden` (an
   `error` with the `requestId`).
@@ -1807,8 +1810,9 @@ read's `binding`, as `cancel` does, and no other field.
   text is put back, once. If a dialog opens halfway, the rest waits for that
   reason.
 - The answer is `send_anyway_result` `{outcome, draft?}`, only to the one who
-  asked, with `generation` and `sequence`. `outcome` is `done`, or
-  `not_possible`, also when the reason isn't `typing` (any more). `draft` says
+  asked, with `generation` and `sequence`. `outcome` is `done` when at least one
+  message went, else `not_possible`, also when the reason isn't `typing` (any
+  more). `draft` says
   where the typed text is: `back` in the input, or `set_aside`, where a key
   brings it back (Ctrl+S in Claude Code, Up in Codex; the app names it).
 - The typed text is never sent, never thrown away and never in an answer.
