@@ -618,10 +618,10 @@ echo hook-done
 while read l; do echo "got:$l"; done
 "#;
 
-/// Claude Code's own permission dialog (2.1.30x), with no hook involved.
+/// Claude Code's own permission dialog (2.1.358), with no hook involved.
 const CLAUDE_DIALOG_ON_SCREEN: &str = r#"#!/bin/sh
 echo ready
-printf ' Bash command\n $ touch made.txt\n Do you want to proceed?\n > 1. Yes\n   4. No\n Esc to cancel · Tab to amend\n'
+printf ' Bash command\n $ touch made.txt\n Do you want to proceed?\n > 1. Yes\n   4. No\n tab to amend · esc to cancel\n'
 while read l; do echo "got:$l"; done
 "#;
 
@@ -788,6 +788,65 @@ fn a_prompt_is_held_while_codexs_dialog_is_on_the_screen() {
     t.assert_held(1, "pasted-at-the-dialog");
 }
 
+/// Codex, through the real hook script: turn `t` of session `s1` starts once
+/// `go.prompt` exists and asks once `go` does, Codex draws its own dialog
+/// when the hook gives way, and the dialog is gone once `go.answered`
+/// exists. The test writes the rollout.
+const CODEX_TURN: &str = r#"#!/bin/sh
+echo ready
+while [ ! -e "$GO.prompt" ]; do sleep 0.02; done
+printf '{"hook_event_name":"UserPromptSubmit","session_id":"s1","transcript_path":"%s","turn_id":"t","prompt":"go"}' "$CODEX_HOME/sessions/rollout-1-s1.jsonl" | /bin/sh "$SCRIPT" event UserPromptSubmit
+while [ ! -e "$GO" ]; do sleep 0.02; done
+printf '%s' "$REQ" | /bin/sh "$SCRIPT" codex 300
+echo "Would you like to run the following command?"
+while [ ! -e "$GO.answered" ]; do sleep 0.02; done
+printf '\033[2J\033[Hcommand-ran\n'
+while read l; do echo "got:$l"; done
+"#;
+
+/// A question answered in Codex's own dialog holds prompts until its turn
+/// is over, without anyone telling Atem.
+#[test]
+fn codexs_dialog_holds_no_prompt_after_its_turn() {
+    let mut t = Approving::start_with("ses-gggggggg6666", CODEX_TURN);
+    let sessions = t.go.parent().unwrap().join("codex").join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let rollout = |event: &str| {
+        use std::io::Write;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        let mut file = std::fs::File::options()
+            .create(true)
+            .append(true)
+            .open(sessions.join("rollout-1-s1.jsonl"))
+            .unwrap();
+        let record = json!({"type": "event_msg", "payload": {"type": event, "turn_id": "t",
+            "completed_at_ms": now.as_millis() as u64}});
+        writeln!(file, "{record}").unwrap();
+    };
+    rollout("task_started");
+    std::fs::write(t.go.with_extension("prompt"), "").unwrap();
+    // The worker follows the session before it asks.
+    t.broker
+        .until(|m, _| m["op"] == "activity" && m["state"] == "working");
+    t.ask();
+    t.broker.send(json!({"op": "write", "seq": 1, "bytes": STANDARD.encode(b"x"), "input_epoch": 0, "release_approvals": true}));
+    assert_eq!(t.broker.result(1)["consumed"], true);
+    t.screen_shows("Would you like to run the following command?");
+    t.paste(2, "pasted-at-the-dialog");
+    t.assert_held(2, "pasted-at-the-dialog");
+    std::fs::write(t.go.with_extension("answered"), "").unwrap();
+    t.screen_shows("command-ran");
+    t.paste(3, "pasted-during-the-turn");
+    t.assert_held(3, "pasted-during-the-turn");
+    rollout("task_complete");
+    t.broker
+        .until(|m, _| m["op"] == "prompts_held" && m["why"].is_null());
+    t.paste(4, "pasted-after-the-turn");
+    t.screen_shows("pasted-after-the-turn");
+}
+
 #[test]
 fn a_dialog_and_its_prompt_hold_outlive_a_broker_restart() {
     // The approval goes to Codex's own dialog; the broker goes away and a
@@ -818,10 +877,48 @@ fn a_prompt_is_held_while_a_claude_approval_is_open() {
     t.assert_held(1, "pasted-into-claudes-dialog");
 }
 
+/// Claude, through the real hook script: its main agent asks once `go`
+/// exists, nobody answers, and it finishes its turn once `go.stop` does.
+const CLAUDE_TURN_ENDS: &str = r#"#!/bin/sh
+dir=$(dirname "$2")
+hook() { ATEM_APPROVAL_DIR="$dir" /bin/sh "$dir/approval-hook.sh" "$@"; }
+echo ready
+while [ ! -e "$GO" ]; do sleep 0.02; done
+printf '%s' '{"hook_event_name":"PermissionRequest","session_id":"s1","tool_name":"Bash","tool_input":{"command":"touch probe.txt"}}' | hook claude 600 &
+while [ ! -e "$GO.stop" ]; do sleep 0.02; done
+printf '%s' '{"hook_event_name":"Stop","session_id":"s1","background_tasks":[]}' | hook event Stop sync
+while read l; do echo "got:$l"; done
+"#;
+
+/// A request nobody told Atem was answered (in Claude's own dialog, or
+/// Claude gave up on it) holds prompts only until the main agent finishes
+/// its turn, not until its hook's 600 s are over.
+#[test]
+fn a_claude_approval_holds_no_prompt_after_its_turn() {
+    let mut t = Approving::start_as("ses-hhhhhhhh5555", CLAUDE_TURN_ENDS, "claude");
+    t.ask();
+    t.paste_claude(1, "pasted-while-it-asks");
+    t.assert_held(1, "pasted-while-it-asks");
+    std::fs::write(t.go.with_extension("stop"), "").unwrap();
+    let seen = t.broker.until(|m, _| m["op"] == "approval_closed");
+    assert_eq!(
+        seen.last().unwrap()["reason"],
+        "answered_terminal",
+        "{seen:?}"
+    );
+    // The worker says that nothing holds prompts before or after that.
+    let released = |m: &Value| m["op"] == "prompts_held" && m["why"].is_null();
+    if !seen.iter().any(released) {
+        t.broker.until(|m, _| released(m));
+    }
+    t.paste_claude(2, "pasted-after-the-turn");
+    t.screen_shows("pasted-after-the-turn");
+}
+
 #[test]
 fn a_prompt_is_held_while_claudes_dialog_is_on_the_screen() {
     let mut t = Approving::start_as("ses-jjjjjjjj3333", CLAUDE_DIALOG_ON_SCREEN, "claude");
-    t.screen_shows("Esc to cancel");
+    t.screen_shows("esc to cancel");
     t.paste_claude(1, "pasted-at-claudes-dialog");
     t.assert_held(1, "pasted-at-claudes-dialog");
 }

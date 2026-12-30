@@ -949,17 +949,35 @@ and a failure is a session notice (Codex starts anyway).
   turn end closing it, its hook ending without one) — each such approval
   until the dialog is dismissed or gone (Interrupt or UserPromptSubmit
   hook, the rollout's next user message or `turn_aborted`, all after it
-  went there), or the person at the terminal says it was answered (the
-  prefix, then `a`: "approval answered"); never a Stop, a plain
-  `task_complete`, a reply or a tool result — `ready` at `task_complete` /
+  went there; its turn over and the dialog off the screen, below), or the
+  person at the terminal says it was answered (the prefix, then `a`:
+  "approval answered"); never a Stop, a `task_complete` alone, a reply or a
+  tool result — `ready` at `task_complete` /
   `turn_aborted` otherwise (not while the next prompt's hook waits for its
   entry: "A `Stop` can be read late" above).
   Codex's waits outlast the turn: Codex (0.163, its exec cell) may end the
-  turn while the approval still waits, or with its dialog still open, so a
+  turn while the approval still waits, and draw its dialog after it, so a
   plain turn end neither closes an open approval nor makes the session
   `ready` (`WaitingForPermission.outlasts_turn`: the turn completes, the
   status stays `waiting`, and the wait's end makes it `ready`); an
-  interrupted turn end does both. While an approval sits in Codex's own
+  interrupted turn end does both.
+  **A dialog goes with its turn.** Codex cancels what a turn still asked
+  when the turn completes and takes the dialog down (its source at
+  rust-v0.180.0; live on 0.180.0, 2026-12-30: 51 ms after
+  `task_complete`, a dialog nobody answered, its command not run). So a
+  dialog's wait ends once the turn that asked (the request's `turn_id`)
+  completed and no dialog has been on the screen for 1 s after that. The
+  worker must have seen a dialog on the screen between the hook giving way
+  and the turn's end: Codex draws one whose hook gave way later after the
+  turn's end (live on 0.163.0, 2026-10-29). Which of several that wait at
+  once is on the screen isn't known, so each of those must also have been
+  handed over 2 s before the turn's end: by then Codex has asked it, unless
+  another PermissionRequest hook of the user's still runs for it (then the
+  dialog's words on the screen hold prompts once it is drawn). One that was
+  on the screen alone and left it, answered most likely, is not beside a
+  later one. A dialog never seen, one of another turn and a subagent's (the request names
+  it, `agent_id`) keep waiting.
+  While an approval sits in Codex's own
   dialog the worker consumes a chat prompt's paste ("Codex's approval
   dialog is open in the terminal; answer it there; not written", the
   prompt `rejected`): its Enter would pick the dialog's default, an allow
@@ -978,14 +996,15 @@ and a failure is a session notice (Codex starts anyway).
   exact call's: Codex lets a failed, timed out or killed hook through (only
   exit 2 blocks), and a PreToolUse hook it never started leaves nothing to
   count, so even a sole candidate is an inference (Astation's review,
-  #81). A wait ends only on evidence that names the dialog itself: a
-  dismissal after it (above), the request's hook ending (timeout, kill,
-  process exit), a remote answer, or the local key `a`. Event collection
-  is still lossless and sequenced (the script advances the counter before
-  publishing under it, either step failing the hook; a start marker until
-  published; a gap or an unreadable event is reported as lost, with a
-  notice and a worker log line), so status and chat never act on a partial
-  history.
+  #81). A wait ends only on evidence that the dialog is gone: a dismissal
+  after it or its turn's end with no dialog on the screen (Codex, above), the
+  asking agent finishing its turn (Claude, below), the request's hook ending
+  (Claude: timeout, kill, process exit), a remote
+  answer, or the local key `a`. Event collection is still lossless and
+  sequenced (the script advances the counter before publishing under it,
+  either step failing the hook; a start marker until published; a gap or an
+  unreadable event is reported as lost, with a notice and a worker log line),
+  so status and chat never act on a partial history.
   Claude (spike on Claude Code 2.1.302): its own dialog shows while our
   hook waits, typed text plus Enter answers it ("1. Yes"), a background
   agent can ask after its parent turn's Stop (Notification ~6 s later),
@@ -998,24 +1017,35 @@ and a failure is a session notice (Codex starts anyway).
   unchanged, as the shared fixtures expect). Claude's hooks run the one
   hook script (`event <Event> sync`), every event published in sequence; a
   lost event makes the status working until the turn ends. A request
-  answered in Claude's own dialog stays open (its card pending, prompts
-  held) until its hook ends (600 s) or the person at the terminal presses
-  the prefix, then `a`, which closes it `answered_terminal` (an allow
-  written for it and not yet taken is withdrawn first). So the key is
-  found when it matters, a result with a waiting request's tool and input
-  (Claude), or a PostToolUse after a dialog went to the terminal (Codex),
-  sends the attached frontend a notice once per request or dialog: "A tool
-  ran while an approval waits: if you answered the agent's dialog here,
-  press <prefix> then a" (the worker writes `{prefix}`, the frontend puts
-  its own). The result still ends nothing. Claude's file
-  dialogs ("Do you want to create …?", "Do you want to make this edit to
-  …?") were checked live for the screen backstop.
-  A refusal in Codex's dialog leaves no evidence Atem can read either:
-  the session stays `waiting` until a prompt typed in the terminal, an
-  interrupt or the key `a` (fail closed). Found live on 2026-10-29: a
-  remote prompt pasted into the dialog approved a command. Upstream asks:
-  a call id in PermissionRequest (Codex and Claude) would let a result end
-  a wait.
+  answered in Claude's own dialog, or one Claude gave up on by itself, stays
+  open (its card pending, prompts held) until the main agent that made it
+  finishes its turn, which it can't while a call of its own waits. That is a
+  `Stop` of the request's `session_id`, without `agent_id`, later than the
+  request, whose `background_tasks` has only `shell`, `monitor` and
+  `subagent`: other background work may still ask in the main agent's name
+  (Code Mode's code makes its calls). It closes the request
+  `answered_terminal`. Nothing else about a turn ends a wait: not a
+  `StopFailure` (no such list), an interrupt or a new prompt. A subagent's
+  request names it (`agent_id`) and stays open until its hook ends (600 s).
+  The person at the terminal ends any of them with the prefix, then `a`
+  (`answered_terminal`). However it closes, an allow written for it and not
+  yet taken is withdrawn first; one the hook took after the turn's end is
+  reported `unknown`. So the key is found when it matters, a result with a
+  waiting request's tool and input (Claude), or a PostToolUse after a dialog
+  went to the terminal (Codex), sends the attached frontend a notice once per
+  request or dialog: "A tool ran while an approval waits. If you answered it
+  here, <prefix> then a lets messages in at once" (the worker writes
+  `{prefix}`, the frontend puts its own). The result still ends nothing.
+  Claude's file dialogs ("Do you want to create …?", "Do you want to make
+  this edit to …?") were checked live for the screen backstop, which ignores case: the
+  line below them is "Esc to cancel · Tab to amend" in 2.1.302 and "tab to
+  amend · esc to cancel" in 2.1.358. With 2.1.358 (live, 2026-12-30) a "Yes"
+  in the dialog closed the request about a second later, at the turn's end,
+  and a background subagent's request named it.
+  A refusal in Codex's dialog (Esc) aborts the turn, which ends the wait
+  (live on 0.180.0). Found live on 2026-10-29: a remote prompt pasted into
+  the dialog approved a command. Upstream asks: a call id in
+  PermissionRequest (Codex and Claude) would let a result end a wait.
 - **Prompts.** Pasted bracketed plus Enter through the worker; accepted when
   UserPromptSubmit and the rollout's UserMessage both name it, with the same
   `turn_id`; completed at that turn's end (interrupted at `turn_aborted`).
@@ -1026,11 +1056,11 @@ and a failure is a session notice (Codex starts anyway).
   with its hooks off, Claude before its SessionStart or after its chat was
   withdrawn), gets `interrupt` `rejected` ("no turn state; use the
   terminal") and never an Esc.
-- **Approvals and chat evidence.** A new prompt or a turn end (stamped with
-  its hook file's or log entry's time) answers only a permission prompt
-  opened before it, for both agents: one read in the same pass as a newer
-  request leaves it open. For Codex only a prompt or an interrupted turn
-  end counts (a plain turn end leaves its approval waiting, see Status).
+- **Approvals and chat evidence.** What ends a wait (for Codex a new prompt or
+  an interrupted turn end, for Claude its main agent finishing the turn, see
+  Status) is stamped with its hook file's or log entry's time and answers only
+  a permission prompt opened before it: one read in the same pass as a newer
+  request leaves it open.
 - **Pairing a remote prompt.** Only a hook (its event file's time) and a log
   entry (its timestamp) from after the paste can be the remote prompt's, and
   only the first of each whose turn isn't known to be another: a local

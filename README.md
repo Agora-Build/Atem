@@ -5,6 +5,7 @@ with. It runs your coding agents (Claude Code and Codex) on your own machines:
 
 - See and drive the agents from [Astation](https://github.com/Agora-Build/Astation),
   the app for Mac, iPhone and Android.
+- Close a window, or restart or update Atem, and the agents keep running.
 - Send messages and tasks between agents, on one machine or on several.
 - Share facts, skills and notes across agents and machines, encrypted.
 - Keep connections to the services you use, such as Agora, OpenAI or Fish Audio,
@@ -103,10 +104,19 @@ atem agent attach <session>
 atem agent stop <session>
 ```
 
-A session keeps running when you hide it, close the terminal or restart the
-runtime; an open window waits for the new runtime. A launch that continues a
-conversation (`--continue`, `--resume`, Codex's `resume`) asks first when the
-same kind of agent already runs in this folder. In a session, press Ctrl+] and then:
+- **Agents keep running** when you hide a session, close the terminal, or
+  restart or update Atem. An open window waits until Atem is back, then carries
+  on.
+- **No second copy by accident.** Continuing a conversation (`--continue`,
+  `--resume`, Codex's `resume`) asks first when the same kind of agent already
+  runs in this folder.
+- **Answer an agent's permission question where you are**, in the terminal or in
+  an Astation app. Messages and tasks for the agent wait meanwhile, so none of
+  them can press "Yes" for you. After an answer in the terminal they go in when
+  the agent finishes its turn. If they still wait then (a subagent asked, say),
+  or you want them in at once, press Ctrl+] and then `a`.
+
+In a session, press Ctrl+] and then:
 
 | Key | Action |
 |---|---|

@@ -44,6 +44,9 @@ pub struct ClaudeAdapter {
     /// whose call hasn't ended (its PostToolUse, the turn's end or an
     /// interrupt): their selector takes the terminal's Enter.
     questions: std::collections::HashSet<String>,
+    /// Turns that ended with nothing of the main agent's left to ask
+    /// (`finished_session`): the session and when. Not yet taken.
+    finished: Vec<(String, i64)>,
 }
 
 impl ClaudeAdapter {
@@ -61,6 +64,7 @@ impl ClaudeAdapter {
             approvals: true,
             files: None,
             questions: Default::default(),
+            finished: Vec::new(),
         }
     }
 
@@ -68,6 +72,13 @@ impl ClaudeAdapter {
     /// chat prompt's Enter would pick an answer.
     pub fn question_open(&self) -> bool {
         !self.questions.is_empty()
+    }
+
+    /// The sessions whose main agent ended a turn, and when (unix ms), since
+    /// the last call: none of its calls made before that still waits for an
+    /// approval.
+    pub fn take_finished(&mut self) -> Vec<(String, i64)> {
+        std::mem::take(&mut self.finished)
     }
 
     /// Follows the question tool calls through the hook events.
@@ -92,16 +103,49 @@ impl ClaudeAdapter {
     }
 }
 
-/// A new chat directory under `root` and the arguments Claude needs for it
-/// (put before the launch arguments `args`), with the approval hook when
-/// `approvals`. On failure nothing is left behind.
-/// The screen shows Claude Code's own permission dialog (2.1.30x: "Do you
-/// want to proceed?" for a command, "Do you want to make this edit to …?"
-/// and the like for files, above "Esc to cancel"): a chat prompt's Enter
-/// would answer it ("1. Yes"), so prompts are held. A backstop beside the
-/// worker's open approvals; it only ever adds a hold.
+/// The screen shows Claude Code's own permission dialog: "Do you want to
+/// proceed?" for a command, "Do you want to make this edit to …?" and the
+/// like for files, above "Esc to cancel" (2.1.302) or "esc to cancel"
+/// (2.1.358), so case is ignored. A chat prompt's Enter would answer it
+/// ("1. Yes"), so prompts are held. A backstop beside the worker's open
+/// approvals; it only ever adds a hold.
 pub fn dialog_on_screen(text: &str) -> bool {
-    text.contains("Esc to cancel") && text.contains("Do you want to")
+    let text = text.to_ascii_lowercase();
+    text.contains("esc to cancel") && text.contains("do you want to")
+}
+
+/// The session a hook's input is about, when its main agent ran the hook: a
+/// subagent's or a teammate's names that agent (`agent_id`).
+pub fn main_session(json: &serde_json::Value) -> Option<&str> {
+    match json.get("agent_id") {
+        None | Some(serde_json::Value::Null) => json.get("session_id")?.as_str(),
+        Some(_) => None,
+    }
+}
+
+/// Background work that can't ask in the main agent's name: a command was
+/// allowed before it started, and a subagent's requests name it.
+const ASKS_NOTHING_AS_MAIN: [&str; 3] = ["shell", "monitor", "subagent"];
+
+/// The session whose main agent finished responding, with none of its calls
+/// left to ask: a `Stop` whose list of background work has only
+/// `ASKS_NOTHING_AS_MAIN`. Other work may still ask (Code Mode's code makes
+/// the main agent's calls, also in the background), and so may any when the
+/// list is missing. `StopFailure` has no list.
+fn finished_session(json: &serde_json::Value) -> Option<&str> {
+    if json.get("hook_event_name")?.as_str()? != "Stop" {
+        return None;
+    }
+    json.get("background_tasks")?
+        .as_array()?
+        .iter()
+        .all(|task| {
+            task.get("type")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|t| ASKS_NOTHING_AS_MAIN.contains(&t))
+        })
+        .then(|| main_session(json))
+        .flatten()
 }
 
 /// Claude Code's tools that ask the user in the terminal: their selector
@@ -112,11 +156,11 @@ pub const QUESTION_TOOLS: [&str; 2] = ["AskUserQuestion", "ExitPlanMode"];
 /// reading, not a captured screen): `AskUserQuestion`'s options end with
 /// "N. Chat about this" above "Enter to select", its review asks "Ready to
 /// submit your answers?", and the plan-mode exit offers "No, keep
-/// planning".
+/// planning". In lower case: case is ignored, as for the permission dialog.
 const QUESTION_ON_SCREEN: [&[&str]; 3] = [
-    &[". Chat about this", "Enter to select"],
-    &["Ready to submit your answers?"],
-    &["No, keep planning"],
+    &[". chat about this", "enter to select"],
+    &["ready to submit your answers?"],
+    &["no, keep planning"],
 ];
 
 /// The screen shows Claude Code's question selector or plan-mode prompt: a
@@ -124,11 +168,15 @@ const QUESTION_ON_SCREEN: [&[&str]; 3] = [
 /// force send refused). A backstop beside the question tool call's hooks;
 /// it only ever adds a hold.
 pub fn question_on_screen(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
     QUESTION_ON_SCREEN
         .iter()
         .any(|lines| lines.iter().all(|line| text.contains(line)))
 }
 
+/// A new chat directory under `root` and the arguments Claude needs for it
+/// (put before the launch arguments `args`), with the approval hook when
+/// `approvals`. On failure nothing is left behind.
 pub fn prepare_chat(
     root: &Path,
     args: &[String],
@@ -222,6 +270,9 @@ impl AgentAdapter for ClaudeAdapter {
         let lost = reader.take_lost();
         for raw in read.into_iter().flatten() {
             self.track_questions(&raw.json);
+            if let Some(session) = finished_session(&raw.json) {
+                self.finished.push((session.to_string(), raw.at_ms));
+            }
             incoming.extend(hooks::read_hook(&raw));
         }
         if !lost.is_empty() {
@@ -425,8 +476,18 @@ mod tests {
             .unwrap();
             assert!(dialog_on_screen(&pane), "{name}");
         }
+        // 2.1.358's words, from the picture in Claude Code's documentation.
+        assert!(dialog_on_screen(
+            "Bash command\nRun the test suite\nnpm test\nDo you want to proceed?\n❯ 1. Yes\n  4. No\n\ntab to amend · esc to cancel"
+        ));
         assert!(!dialog_on_screen("● Done.\n❯ \n? for shortcuts"));
         assert!(!dialog_on_screen("Do you want to continue? I can go on."));
+        for keys in ["Enter to select", "enter to select"] {
+            assert!(question_on_screen(&format!(
+                "Which one?\n❯ 1. A\n  2. B\n  3. Chat about this\n\n{keys}"
+            )));
+        }
+        assert!(!question_on_screen("Chat about this? enter to select"));
     }
 
     #[test]
@@ -509,6 +570,60 @@ mod tests {
             format!("{me} {me}\n{body}"),
         )
         .unwrap();
+    }
+
+    /// Only a `Stop` of a main agent, with nothing in the background that
+    /// may still ask in its name, says that its calls no longer wait.
+    #[test]
+    fn a_finished_turn_is_a_main_agents_stop_with_nothing_left_to_ask() {
+        let (_r, mut a, _plan) = launch(&[]);
+        let dir = a.dir().unwrap().to_path_buf();
+        let stop = |more: &str| format!(r#"{{"hook_event_name":"Stop","session_id":"s1"{more}}}"#);
+        let tasks = |t: &str| {
+            let list: Vec<String> = t
+                .split_whitespace()
+                .map(|t| format!(r#"{{"id":"1","type":"{t}","status":"running"}}"#))
+                .collect();
+            stop(&format!(r#","background_tasks":[{}]"#, list.join(",")))
+        };
+        let cases = [
+            (tasks(""), true),
+            (tasks("shell monitor subagent"), true),
+            (tasks("shell code"), false),
+            (tasks("workflow"), false),
+            (tasks("teammate"), false),
+            (stop(r#","background_tasks":[{"id":"1"}]"#), false),
+            (stop(""), false),
+            (stop(r#","background_tasks":[],"agent_id":null"#), true),
+            (stop(r#","background_tasks":[],"agent_id":"a1""#), false),
+            (
+                r#"{"hook_event_name":"Stop","background_tasks":[]}"#.into(),
+                false,
+            ),
+            (
+                r#"{"hook_event_name":"StopFailure","session_id":"s1","background_tasks":[]}"#
+                    .into(),
+                false,
+            ),
+        ];
+        for (n, (body, ends)) in cases.iter().enumerate() {
+            event(&dir, &format!("ev.{}.json", n + 1), body);
+            assert!(
+                matches!(a.poll_events()[..], [AgentEvent::TurnEnded { .. }]),
+                "{body}"
+            );
+            let sessions: Vec<String> = a.take_finished().into_iter().map(|(s, _)| s).collect();
+            assert_eq!(sessions, vec!["s1"; usize::from(*ends)], "{body}");
+        }
+        // What Claude Code writes.
+        event(
+            &dir,
+            "ev.12.json",
+            include_str!("../../../tests/fixtures/chat/claude/events/05-stop.json"),
+        );
+        a.poll_events();
+        assert_eq!(a.take_finished().len(), 1);
+        assert!(a.take_finished().is_empty());
     }
 
     #[test]

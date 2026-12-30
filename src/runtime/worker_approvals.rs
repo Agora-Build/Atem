@@ -23,13 +23,14 @@
 //! - `not_delivered`: unknown or closed request, a rule that wasn't offered,
 //!   the file couldn't be written, or our decision was withdrawn.
 //!
-//! The terminal answered (Claude, which shows its dialog while the hook
-//! waits): the same tool with the same input ran (`post-<id>.json` from its
-//! PostToolUse hook) or was refused (`LogItem::ToolResult` from the
-//! transcript), a new prompt came or the turn ended → `answered_terminal`;
-//! the turn was interrupted (Esc) → `interrupted`. The hook ended without a
-//! decision (killed, or at its timeout) → `interrupted` / `timed_out`; the
-//! agent exited → `process_ended`.
+//! The terminal answered: the person there says so (the prefix `a`), a new
+//! prompt came (Codex), or the main agent that asked finished its turn
+//! (Claude, which shows its dialog while the hook waits: that agent can't
+//! finish while a call of its own waits; a subagent may still ask then, so
+//! its requests stay) → `answered_terminal`; the turn was interrupted
+//! (Codex) → `interrupted`. A tool result ends none: no request names its
+//! call. The hook ended without a decision (killed, or at its timeout) →
+//! `interrupted` / `timed_out`; the agent exited → `process_ended`.
 //!
 //! "No decision" (an empty decision: the agent asks as usual) goes to every
 //! waiting hook when the broker releases it, says which approvals it knows
@@ -68,6 +69,7 @@
 
 use crate::chat::adapter::ToolResultKind;
 use crate::chat::approvals::{self, Agent, Ancestry, HookAgent, Request, SessionRule};
+use crate::chat::codex::adapter::CodexDialog;
 use crate::runtime::worker_protocol::{ApplyOutcome, HeldRule, RuleGrant};
 use crate::session_protocol::host::ApprovalInfo;
 use crate::session_protocol::wire::{ApprovalCloseReason, ApprovalDecision, MAX_SESSION_RULES};
@@ -140,11 +142,14 @@ pub enum Evidence {
         input: Value,
         at_ms: i64,
     },
-    /// A new prompt or the turn's end; `interrupted`: the user stopped it.
+    /// Codex: a new prompt, or the turn `interrupted` by the user. Claude:
+    /// the main agent of `session` finished its turn; it answers only that
+    /// agent's requests (`Request::main_session`; Codex: `None`, any).
     /// `at_ms`: when the agent reported it (unix ms); it answers only a
     /// request opened by then (unknown: any).
     TurnEnded {
         interrupted: bool,
+        session: Option<String>,
         at_ms: Option<i64>,
     },
 }
@@ -207,7 +212,7 @@ pub struct Approvals {
     /// last `take_released` (released, closed by a prompt or an interrupt,
     /// or their hook ended without one): Codex shows its own dialog for
     /// each.
-    released: usize,
+    released: Vec<CodexDialog>,
     /// Codex: the Atem session rules of this agent process, oldest first.
     rules: Vec<Kept>,
     /// A result like a waiting request's call came (`take_answer_hint`).
@@ -287,7 +292,7 @@ impl Approvals {
             waiting: BTreeMap::new(),
             codex_session: None,
             queued: Vec::new(),
-            released: 0,
+            released: Vec::new(),
             rules: Vec::new(),
             answer_hint: false,
             #[cfg(test)]
@@ -360,8 +365,8 @@ impl Approvals {
             }
             if self.withdraw(&id) {
                 self.write_decision(&id, "");
-                let to_dialog = self.waiting.get(&id).is_some_and(|w| self.to_dialog(w));
-                self.released += usize::from(to_dialog);
+                let to_dialog = self.waiting.get(&id).and_then(|w| self.to_dialog(w));
+                self.released.extend(to_dialog);
             }
         }
     }
@@ -476,7 +481,7 @@ impl Approvals {
         let to_dialog = self.to_dialog(w);
         match w.state.clone() {
             State::Open => {
-                self.released += usize::from(to_dialog);
+                self.released.extend(to_dialog);
                 self.write_decision(id, "");
                 self.set(id, State::Released);
                 if reported {
@@ -488,7 +493,7 @@ impl Approvals {
             }
             State::Decided { allow, deny } => {
                 if self.withdraw(id) {
-                    self.released += usize::from(to_dialog);
+                    self.released.extend(to_dialog);
                     self.write_decision(id, "");
                     self.set(id, State::Released);
                     self.queued.push(Event::Applied {
@@ -531,21 +536,24 @@ impl Approvals {
         }
     }
 
-    pub fn take_released(&mut self) -> usize {
+    pub fn take_released(&mut self) -> Vec<CodexDialog> {
         std::mem::take(&mut self.released)
     }
 
-    /// Codex shows its own dialog once `w` gets no decision: only for this
-    /// session's own Codex hooks.
-    fn to_dialog(&self, w: &Waiting) -> bool {
-        self.agent == Agent::Codex && w.ours
+    /// The dialog Codex shows itself once `w` gets no decision: only for
+    /// this session's own Codex hooks.
+    fn to_dialog(&self, w: &Waiting) -> Option<CodexDialog> {
+        (self.agent == Agent::Codex && w.ours).then(|| CodexDialog {
+            turn: w.request.as_ref().and_then(|r| r.main_turn.clone()),
+        })
     }
 
     /// The person at the terminal says the approvals waiting were answered
     /// there, in the agent's own dialog (the prefix `a`): each hook gets "no
     /// decision" (our decision not taken yet is withdrawn) and a reported
-    /// one closes `answered_terminal`. An explicit human assertion: nothing
-    /// else ends a wait on the strength of the terminal.
+    /// one closes `answered_terminal`. An explicit human assertion: apart
+    /// from it, only the turn ends a wait on the strength of the terminal
+    /// (`Evidence::TurnEnded`), never a tool's result.
     pub fn answered_here(&mut self) -> Vec<Event> {
         let ids: Vec<String> = self.waiting.keys().cloned().collect();
         let mut out = Vec::new();
@@ -977,7 +985,7 @@ impl Approvals {
 
     fn weigh(&mut self, ev: Evidence, out: &mut Vec<Event>) {
         match &ev {
-            Evidence::TurnEnded { at_ms, .. } => {
+            Evidence::TurnEnded { session, at_ms, .. } => {
                 // A request opened after it (read in the same pass) is not
                 // what the turn's end or the new prompt answered. Times are
                 // compared as they are: a millisecond time ending in `.000`
@@ -988,7 +996,13 @@ impl Approvals {
                     .waiting
                     .iter()
                     .filter(|(_, w)| {
-                        w.state != State::Released && at.is_none_or(|at| at >= w.opened_ms)
+                        w.state != State::Released
+                            && at.is_none_or(|at| at >= w.opened_ms)
+                            && session.as_ref().is_none_or(|s| {
+                                w.request
+                                    .as_ref()
+                                    .is_some_and(|r| r.main_session.as_ref() == Some(s))
+                            })
                     })
                     .map(|(id, _)| id.clone())
                     .collect();
@@ -1030,11 +1044,13 @@ impl Approvals {
         };
         // "No decision" after a prompt or a turn end (not a tool that ran):
         // Codex may show its own dialog for it.
-        let to_dialog = self.to_dialog(w) && matches!(ev, Evidence::TurnEnded { .. });
+        let to_dialog = self
+            .to_dialog(w)
+            .filter(|_| matches!(ev, Evidence::TurnEnded { .. }));
         match w.state.clone() {
             State::Released => {}
             State::Open => {
-                self.released += usize::from(to_dialog);
+                self.released.extend(to_dialog);
                 if reported {
                     out.push(Event::Closed {
                         request_id: id.into(),
@@ -1046,7 +1062,7 @@ impl Approvals {
             }
             State::Decided { allow, deny } => {
                 if self.withdraw(id) {
-                    self.released += usize::from(to_dialog);
+                    self.released.extend(to_dialog);
                     out.push(Event::Closed {
                         request_id: id.into(),
                         reason,
@@ -1098,7 +1114,7 @@ impl Approvals {
             let to_dialog = self.to_dialog(w);
             match w.state.clone() {
                 State::Open if !alive => {
-                    self.released += usize::from(to_dialog);
+                    self.released.extend(to_dialog);
                     if w.reported {
                         out.push(Event::Closed {
                             request_id: id.clone(),
@@ -1111,7 +1127,7 @@ impl Approvals {
                 // timeout).
                 State::Decided { allow, deny } if !alive => {
                     if self.withdraw(&id) {
-                        self.released += usize::from(to_dialog);
+                        self.released.extend(to_dialog);
                         out.push(Event::Closed {
                             request_id: id.clone(),
                             reason: gone,
@@ -1173,8 +1189,14 @@ impl Approvals {
 /// agent did next.
 fn judge(allow: bool, deny: Option<&str>, claim_ms: i64, ev: &Evidence) -> ApplyOutcome {
     let (at_ms, carries_deny) = match ev {
-        Evidence::TurnEnded { .. } => return ApplyOutcome::Ok,
-        Evidence::Ran { at_ms, .. } => (*at_ms, false),
+        // Codex holds its prompt while the hook waits.
+        Evidence::TurnEnded { session: None, .. } | Evidence::TurnEnded { at_ms: None, .. } => {
+            return ApplyOutcome::Ok;
+        }
+        Evidence::TurnEnded {
+            at_ms: Some(at_ms), ..
+        }
+        | Evidence::Ran { at_ms, .. } => (*at_ms, false),
         Evidence::Tool { at_ms, text, .. } => (*at_ms, deny.is_some_and(|d| text.contains(d))),
     };
     if at_ms + CROSSED_MS < claim_ms {

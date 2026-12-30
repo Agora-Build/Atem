@@ -806,7 +806,7 @@ mod tests {
             text: crate::runtime::worker_protocol::ANSWER_HINT.into(),
         });
         let (text, _) = view.ui.feedback.clone().unwrap();
-        assert!(text.ends_with("press Ctrl+a then a"), "{text}");
+        assert!(text.contains(", Ctrl+a then a lets messages in"), "{text}");
         assert!(!text.contains("{prefix}"), "{text}");
     }
 
