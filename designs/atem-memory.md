@@ -518,16 +518,22 @@ credential named in memory is always fetched when it is used, never copied.
   there is ignored. If not (the repo has a rule like `!.claude/skills/**`),
   nothing is written there, and what Atem had written is taken out. A directory
   the user made or edited stays.
-- **A file that holds other text too** has the block only where a rule other
-  than Atem's own line ignores it. Once someone writes in the `AGENTS.md` Atem
+- **An `AGENTS.md` that holds other text too** has the block only where a rule
+  other than Atem's own line ignores it: once someone writes in the one Atem
   made, the block is taken out. Atem's line stays and still hides the file from
-  Git, until the user removes it.
+  Git, until the user removes it. `CLAUDE.local.md` keeps the block beside a
+  note, since it is a person's own file by its nature, while `AGENTS.md` is a
+  team's.
 - **Nothing half-made is in the checkout.** Atem makes a file or skill in its
   folder `atem` in the checkout's Git folder, where no commit looks, and moves
-  it into place. What a stop left there goes at the next write. Where the two
-  are on different disks nothing can be moved, so nothing is written, and what
-  Atem had written is taken out. A worktree's Git folder is in its repo's: for
-  a workspace Atem created, that is under `~/.config/atem`.
+  it into place. What a stop left there goes at the next write.
+- **Where the two are on different disks** nothing can be moved, so Atem writes
+  in place. (A worktree's Git folder is in its repo's: for a workspace Atem
+  created, that is under `~/.config/atem`.) Git ignores the place by then, but
+  an agent may read half a file for a moment. A copy is in the Git folder
+  meanwhile: by it the next write knows what a stop left half-written, and
+  writes that again. A file with other text in it, or a skill directory the
+  user made, stays as it is, and the report says so.
 - A skill's own `.gitignore` isn't written into a checkout: it could let a
   commit take the skill in.
 - Atem asks Git before it locks the store, and gives each question 10 seconds.
@@ -1040,11 +1046,12 @@ use time with `atem cred run` or `atem cred get`
   memory never pushed, a purge that reaches a second machine, and a purge on
   a locally edited skill that reports instead of deleting.
 - **Adapters:** a temp HOME and a temp git repo. What applies in each scope,
-  the names of skills that share one, tracked-file refusal, nothing of
-  Atem's in a commit of everything there (a table of links, repos and ignore
-  rules, with real Git) or in the checkout while it is made,
-  `.git/info/exclude` entries, unmanaged-skill clash, drift
-  detection, and no echo to the machine that produced a memory.
+  the names of skills that share one, tracked-file refusal, nothing of Atem's
+  in a commit of everything there (a table of links, repos and ignore rules,
+  with real Git) or in the checkout while it is made, a checkout on another
+  disk than its Git folder (Linux, with `/dev/shm`), `.git/info/exclude`
+  entries, unmanaged-skill clash, drift detection, and no echo to the machine
+  that produced a memory.
 - **E2E (headline):** two isolated atem configs, A and B, on one account
   against a relay.
   1. Claude on A saves a `project` memory.

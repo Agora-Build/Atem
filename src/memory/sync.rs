@@ -945,6 +945,11 @@ pub fn apply_all(store: &Store, ctx: &Ctx) -> Result<Vec<ReportLine>> {
         let due = store.due_checkouts()?.iter().any(|root| roots.contains(&root.as_str()));
         let mut report: Vec<_> = checkout.as_ref().err().map(|why| unreadable(ctx, why)).into_iter().collect();
         let checkout = checkout.as_ref().ok().and_then(Option::as_ref);
+        // What a pass that was stopped left; at the end, what a write that
+        // failed did.
+        if let Some(checkout) = checkout {
+            checkout.clear();
+        }
         for agent in Agent::all() {
             if agent.discover(ctx) {
                 report.extend(apply_memory(agent, ctx, checkout, &mems));

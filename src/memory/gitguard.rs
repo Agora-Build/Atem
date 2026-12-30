@@ -2,7 +2,6 @@
 use anyhow::{anyhow, bail, Context, Result};
 use std::collections::BTreeMap;
 use std::io::Write;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use crate::memory::block::one_line;
 use crate::memory::repo::git;
@@ -29,11 +28,10 @@ pub enum At {
     Tracked,
     /// It stays out: Git ignores every file of it.
     Ignored,
-    /// It goes in; or only a line of Atem's keeps it out, and somebody else's
-    /// work is in it.
+    /// It stays out by the line Atem added.
+    Hidden,
+    /// It goes in.
     Committed,
-    /// Nothing can be moved there from the checkout's Git folder.
-    Apart,
     /// Git wasn't asked.
     Unasked,
 }
@@ -71,19 +69,18 @@ impl Checkout {
             let tracked = tracked(root, &asked)?;
             let (tracked, asked): (Vec<_>, Vec<_>) = asked.into_iter().partition(|place| tracked.contains(&place.path));
             at.extend(tracked.into_iter().map(|place| (place.path, At::Tracked)));
-            let disk = |path: &Path| path.metadata().map(|meta| meta.dev()).ok();
-            if aside.parent().and_then(disk) != disk(root) {
-                at.extend(asked.into_iter().map(|place| (place.path, At::Apart)));
-            } else {
-                exclude(root, &exclude_file, asked.iter().filter(|place| place.own).map(|place| place.path.as_path()))?;
-                let rules = ignored(root, &asked)?;
-                at.extend(asked.into_iter().map(|place| {
-                    let atems = (exclude_file.clone(), line(root, &place.path));
-                    let out = |file| rules.get(file).is_some_and(|rule| place.own || *rule != atems);
-                    let at = if place.files.iter().all(out) { At::Ignored } else { At::Committed };
-                    (place.path, at)
-                }));
-            }
+            exclude(root, &exclude_file, asked.iter().filter(|place| place.own).map(|place| place.path.as_path()))?;
+            let rules = ignored(root, &asked)?;
+            at.extend(asked.into_iter().map(|place| {
+                let atems = (exclude_file.clone(), line(root, &place.path));
+                let rules: Option<Vec<_>> = place.files.iter().map(|file| rules.get(file)).collect();
+                let at = match rules {
+                    None => At::Committed,
+                    Some(rules) if rules.contains(&&atems) => At::Hidden,
+                    Some(_) => At::Ignored,
+                };
+                (place.path, at)
+            }));
         }
         Ok(Checkout { root: root.to_path_buf(), aside: Some(aside), places: at })
     }
@@ -92,12 +89,50 @@ impl Checkout {
         self.places.get(path).copied().unwrap_or(At::Unasked)
     }
 
-    /// Removes what a write that was stopped left aside. Only while no other
-    /// process writes here.
+    /// Where a copy is of what is just written straight into `path`, on
+    /// another disk than the Git folder.
+    pub fn copy(&self, path: &Path) -> Option<PathBuf> {
+        Some(self.aside.as_ref()?.join(COPIES).join(within(&self.root, path)))
+    }
+
+    /// Writes `text` straight into the file at `path`, which holds nothing
+    /// but Atem's.
+    pub fn write_in_place(&self, path: &Path, text: &str) -> std::io::Result<()> {
+        let copy = self.copy(path).ok_or(std::io::ErrorKind::CrossesDevices)?;
+        std::fs::create_dir_all(copy.parent().unwrap_or(&copy))?;
+        for at in [&copy, path] {
+            let mut file = std::fs::File::create(at)?;
+            file.write_all(text.as_bytes())?;
+            file.sync_all()?;
+        }
+        std::fs::remove_file(copy)
+    }
+
+    /// Removes what a write that was stopped left, here and in the Git folder.
+    /// Only while no other process writes here.
     pub fn clear(&self) {
         if let Some(aside) = &self.aside {
+            undo(&self.root, &aside.join(COPIES), &self.root);
             let _ = std::fs::remove_dir_all(aside);
         }
+    }
+}
+
+/// The folder with each [`Checkout::copy`].
+const COPIES: &str = "in-place";
+
+/// Removes what is at `path` of its `copy`: each file that is the copy's or
+/// the beginning of it, so nobody else wrote in it, and each folder that is
+/// empty then.
+fn undo(root: &Path, copy: &Path, path: &Path) {
+    if let Ok(files) = std::fs::read_dir(copy) {
+        for file in files.flatten() {
+            undo(root, &file.path(), &path.join(file.file_name()));
+        }
+        let _ = std::fs::remove_dir(path);
+    } else if let (Ok(copy), Ok(there)) = (std::fs::read(copy), std::fs::read(path))
+        && copy.starts_with(&there) && !elsewhere(root, path) {
+        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -223,7 +258,7 @@ mod tests {
         let places = ["CLAUDE.md", "AGENTS.md", ".claude/skills/team", ".claude/skills/tea"];
         let read = Checkout::read(&root, places.iter().map(|path| own(&root, path)).collect()).unwrap();
         let at = places.map(|path| read.at(&root.join(path)));
-        assert_eq!(at, [At::Tracked, At::Ignored, At::Tracked, At::Ignored]);
+        assert_eq!(at, [At::Tracked, At::Hidden, At::Tracked, At::Hidden]);
         let exclude = std::fs::read_to_string(root.join(".git/info/exclude")).unwrap();
         assert!(!exclude.contains("CLAUDE.md") && !exclude.contains("team"), "{exclude}");
         assert_eq!(read.at(&root.join("other")), At::Unasked);
@@ -236,7 +271,7 @@ mod tests {
         let skill = root.join(".claude/skills/pager");
         let files = (0..5000).map(|n| skill.join(format!("notes/{n}.md"))).collect();
         let read = Checkout::read(&root, vec![own(&root, "AGENTS.md"), Place { path: skill.clone(), files, own: true }]).unwrap();
-        assert_eq!([read.at(&root.join("AGENTS.md")), read.at(&skill)], [At::Ignored; 2]);
+        assert_eq!([read.at(&root.join("AGENTS.md")), read.at(&skill)], [At::Hidden; 2]);
     }
 
     /// Its lines are added after what the user has there, whatever that is;
@@ -249,7 +284,7 @@ mod tests {
         let theirs = b"# caf\xe9\n*.log";
         std::fs::write(&file, theirs).unwrap();
         for _ in 0..2 {
-            assert_eq!(read().unwrap().at(&root.join("AGENTS.md")), At::Ignored);
+            assert_eq!(read().unwrap().at(&root.join("AGENTS.md")), At::Hidden);
         }
         assert_eq!(std::fs::read(&file).unwrap(), [&theirs[..], b"\n/AGENTS.md\n"].concat());
         assert!(!root.join(".gitignore").exists());
