@@ -663,8 +663,9 @@ pub fn proxy_limits(api: super::key_proxy::Api, upstream: &str) -> super::key_pr
 }
 
 /// No core dumps and no ptrace by the same user (Linux): the worker of a
-/// `credentials` session holds the credential, as the cred agent does its
-/// keys and `atem cred run` its command's. The agent's (or command's) own
+/// `credentials` session holds the credential, and one with an MCP server's
+/// proxy what that needs, as the cred agent does its keys and `atem cred run`
+/// its command's. The agent's (or command's) own
 /// process is dumpable again after its `exec`. Memory is locked only where
 /// the key is held ([`lock_key`]), never the whole process: the worker runs
 /// many threads, and `mlockall` with `MCL_FUTURE` would count every later
@@ -681,27 +682,26 @@ pub fn harden() {
     }
 }
 
-/// Keeps `key`'s value out of swap, best effort: `mlock` on its own buffer
+/// Keeps `key`'s values out of swap, best effort: `mlock` on each one's buffer
 /// (the pages it lies on). A failure (`RLIMIT_MEMLOCK`) is logged once and
 /// changes nothing else. The pages stay locked once the key is dropped (a
 /// `munlock` could unlock a page a newer key shares, as locks don't nest);
 /// a key changes rarely, so few pages are ever locked.
 pub fn lock_key(key: &UpstreamKey) {
     static LOGGED: AtomicBool = AtomicBool::new(false);
-    let value = match &key.header {
-        KeyHeader::XApiKey(v) | KeyHeader::Bearer(v) => v.as_bytes(),
-    };
-    if value.is_empty() {
-        return;
-    }
-    // SAFETY: the range is the value's own initialized buffer.
-    if unsafe { libc::mlock(value.as_ptr().cast(), value.len()) } != 0
-        && !LOGGED.swap(true, Ordering::SeqCst)
-    {
-        eprintln!(
-            "atem: the credential's memory couldn't be locked ({}); it could reach swap",
-            std::io::Error::last_os_error()
-        );
+    for value in key.header.secrets() {
+        if value.is_empty() {
+            continue;
+        }
+        // SAFETY: the range is the value's own initialized buffer.
+        if unsafe { libc::mlock(value.as_ptr().cast(), value.len()) } != 0
+            && !LOGGED.swap(true, Ordering::SeqCst)
+        {
+            eprintln!(
+                "atem: the credential's memory couldn't be locked ({}); it could reach swap",
+                std::io::Error::last_os_error()
+            );
+        }
     }
 }
 

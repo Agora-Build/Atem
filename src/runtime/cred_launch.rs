@@ -15,7 +15,7 @@
 use super::broker::BrokerSession;
 use super::protocol::LaunchEnv;
 use super::worker_protocol::{CredentialKind, WireCredential};
-use crate::creds::read::{KeptRows, KeyFamily, KeyKind, LaunchRefusal};
+use crate::creds::read::{KeptRows, KeyFamily, KeyKind, LaunchRefusal, Server};
 use crate::runtime::session_group::Place;
 use crate::session::{Provider, SessionId};
 use atem_client::session::agent_options::Refusal;
@@ -99,6 +99,12 @@ pub trait CredResolver: Send + Sync + 'static {
         place: &Place,
         named: &BTreeMap<String, String>,
     ) -> Result<BTreeMap<String, Zeroizing<String>>, CredRefused>;
+
+    /// The account's MCP servers that are for `place`, each with its members
+    /// or why it can't be had (`creds::cmd::servers_at`).
+    fn servers(&self, _place: &Result<Place, String>) -> Vec<Server> {
+        Vec::new()
+    }
 }
 
 /// The credentials a launch's environment names (`VAR=credential:REF`,
@@ -186,6 +192,20 @@ impl CredResolver for HostResolver {
         let (src, local) = this_host()?;
         crate::creds::cmd::values_at(&src, &local, place, named).map_err(CredRefused::named)
     }
+
+    fn servers(&self, place: &Result<Place, String>) -> Vec<Server> {
+        // Not paired: the account has none here.
+        let Ok((src, local)) = this_host() else {
+            return Vec::new();
+        };
+        #[allow(unused_mut)]
+        let mut servers = crate::creds::cmd::servers_at(src, local, place);
+        #[cfg(debug_assertions)]
+        for members in servers.iter_mut().flat_map(|s| s.members.as_mut()) {
+            test_server(members);
+        }
+        servers
+    }
 }
 
 /// This user's profile and step 1 of "Reading".
@@ -211,6 +231,30 @@ pub fn to_test_upstream(upstream: &mut String, key: &mut zeroize::Zeroizing<Stri
     if let Some(fake) = super::test_hooks::cred_upstream() {
         *upstream = fake;
         *key = test_dummy(key);
+    }
+}
+
+/// [`to_test_upstream`] for an MCP server that needs a secret: its path
+/// stays, and each header's value and the query are their [`test_dummy`]s.
+#[cfg(debug_assertions)]
+fn test_server(members: &mut crate::memory::cred_keys::ServerMembers) {
+    let Some(fake) = super::test_hooks::cred_upstream() else {
+        return;
+    };
+    if let Some(query) = members.secret.get_mut("query") {
+        *query = test_dummy(query);
+    }
+    let headers: BTreeMap<String, String> = (members.headers().iter())
+        .map(|(name, value)| (name.clone(), test_dummy(value).to_string()))
+        .collect();
+    if let Some(sent) = members.secret.get_mut("headers") {
+        *sent = serde_json::to_string(&headers).unwrap_or_default().into();
+    }
+    if !members.secret.is_empty()
+        && let Some(url) = members.public.get_mut("url")
+        && let Ok(real) = reqwest::Url::parse(url)
+    {
+        *url = format!("{fake}{}", real.path());
     }
 }
 

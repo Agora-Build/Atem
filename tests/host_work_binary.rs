@@ -5470,7 +5470,8 @@ fn credentials_rig_with(
 
 /// [`credentials_rig_with`] for Claude Code, or (`codex`) for Codex: the
 /// global scope then holds `CODEX_CRED_KEY` as `OPENAI_API_KEY` and
-/// `OSS_KEY` as `OSS_API_KEY`, and the profiles are Codex's, its CLI
+/// `OSS_KEY` as `OSS_API_KEY`, and an MCP server ([`DOCS_URL`]); and the
+/// profiles are Codex's, its CLI
 /// [`FAKE_CODEX`]: `keyed`, `keyed-c` whose `CODEX_CLI_ARGS` pass `-c`, and
 /// `oss` and `gone` (no sign-in mode), whose environment names
 /// `OSS_API_KEY` and a credential the account doesn't have.
@@ -5509,6 +5510,7 @@ fn credentials_rig_as(
         books.commit(vec![
             scenario::put_value(&global, "OPENAI_API_KEY", CODEX_CRED_KEY),
             scenario::put_value(&global, "OSS_API_KEY", OSS_KEY),
+            scenario::put_connection(&global, "MCP:Docs", &[("url", DOCS_URL)], &[]),
         ]);
         books.doc()
     } else {
@@ -5931,6 +5933,9 @@ fn a_credentials_launch_runs_through_its_key_proxy() {
 /// A dummy value of the account's `OSS_API_KEY` in the Codex tests.
 const OSS_KEY: &str = "oss-dummy-binary-launch-0003";
 
+/// The address of the account's MCP server `Docs` in the Codex tests.
+const DOCS_URL: &str = "https://docs.example.com/mcp";
+
 /// A dummy OpenAI key: the account's credential for Codex in these tests.
 const CODEX_CRED_KEY: &str = "sk-openai-dummy-binary-launch-0001";
 
@@ -6031,8 +6036,10 @@ fn a_codex_credentials_launch_runs_through_its_key_proxy() {
     );
     let fetched = support::cred_station::lines(&cred.asked());
     assert_eq!(fetched[0], "device", "{fetched:?}");
+    // Up to the next read, which is of the session's MCP servers.
+    let key = fetched[1..].iter().take_while(|f| *f != "device");
     assert_eq!(
-        fetched.iter().filter(|f| f.starts_with("row ")).count(),
+        key.filter(|f| f.starts_with("row ")).count(),
         1,
         "the key's row only: {fetched:?}"
     );
@@ -6072,7 +6079,9 @@ fn a_codex_credentials_launch_runs_through_its_key_proxy() {
         .iter()
         .position(|a| a == "--no-daemon")
         .expect("--no-daemon");
-    assert_eq!(args.len(), at + 15, "the provider last: {args:?}");
+    // The provider last, then the account's MCP server.
+    let docs = format!("mcp_servers.atem_docs.url=\"{DOCS_URL}\"");
+    assert_eq!(args[at + 15..], ["-c".to_string(), docs], "{args:?}");
     let id = args[at + 2]
         .strip_prefix("model_provider=\"")
         .and_then(|v| v.strip_suffix('"'))

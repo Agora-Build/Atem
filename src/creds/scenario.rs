@@ -830,6 +830,15 @@ impl Books {
         self.withheld.push(scope);
     }
 
+    /// The Station no longer serves the row of `name` in `scope`.
+    pub fn lose(&mut self, scope: &Scope, name: &str) {
+        let index = &self.account.index;
+        let name_of = index.name_hmac(&index.scope_hmac(scope), name).unwrap();
+        for state in self.scopes.iter_mut().filter(|s| s.scope == *scope) {
+            state.rows.retain(|row| name_hmac(row) != name_of);
+        }
+    }
+
     /// The directory's counter now.
     pub fn counter(&self) -> u64 {
         self.directory.as_ref().map_or(0, |(_, d)| d.counter)

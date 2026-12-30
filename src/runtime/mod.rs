@@ -24,6 +24,7 @@ pub mod host_work;
 pub mod key_proxy;
 pub mod keys;
 pub mod lock_state;
+pub mod mcp_servers;
 pub mod op_client;
 pub mod ops;
 pub mod prompt_tags;

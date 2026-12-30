@@ -40,7 +40,9 @@
 //! closes without an exit leaves the session `interrupted`, its record kept.
 
 use super::adopt::{self, Adoption, SpawnRequest, WorkerHandle};
-use super::protocol::{LaunchEnv, SessionSummary};
+#[cfg(test)]
+use super::protocol::LaunchEnv;
+use super::protocol::SessionSummary;
 use super::worker_approvals::Event as ApprovalEvent;
 use super::worker_protocol::{Activity, WorkerMsg, WorkerRecord, unb64};
 use crate::chat::adapter::{AgentEvent, LogItem};
@@ -234,6 +236,9 @@ pub struct BrokerSession {
     /// A `credentials` session's launch repo and refreshes
     /// (`cred_launch`): its worker runs the key proxy.
     pub cred: Option<super::cred_launch::CredSession>,
+    /// A line for each MCP server its launch left out
+    /// (`mcp_servers::LookedUp`), until a frontend attaches.
+    pub left_out: Vec<String>,
     /// Its worker and agent were confirmed gone (a pid never comes back as
     /// the same process): not asked again.
     gone: std::sync::atomic::AtomicBool,
@@ -325,6 +330,7 @@ impl BrokerSession {
             pending_gap: None,
             processes: None,
             cred: None,
+            left_out: Vec::new(),
             gone: std::sync::atomic::AtomicBool::new(false),
             model: None,
             models: Vec::new(),
@@ -1431,22 +1437,21 @@ impl Launcher {
         }
     }
 
-    /// Starts a worker for `request` with the launch environment `env`;
-    /// also the creation time its record names.
+    /// Starts a worker for `request` with `start` (its launch environment
+    /// alone, or more); also the creation time its record names.
     pub async fn spawn(
         self,
         request: SpawnRequest,
-        env: LaunchEnv,
+        start: impl Into<adopt::Start>,
     ) -> anyhow::Result<(WorkerHandle, u64)> {
         let state = self.state().to_path_buf();
+        let start = start.into();
         let handle = match self {
-            Launcher::Process(paths) => adopt::spawn(&paths, &request, Some(env)).await?,
+            Launcher::Process(paths) => {
+                adopt::spawn_guarded(&paths, &request, start, None, None).await?
+            }
             #[cfg(test)]
             Launcher::InProcess(in_process) => {
-                let start = adopt::Start {
-                    env: Some(env),
-                    credential: None,
-                };
                 in_process.spawn_with(request.clone(), start).await?
             }
         };
@@ -1459,16 +1464,12 @@ impl Launcher {
     pub async fn spawn_guarded(
         self,
         request: SpawnRequest,
-        env: LaunchEnv,
-        credential: Option<super::worker_protocol::WireCredential>,
+        start: impl Into<adopt::Start>,
         guard: adopt::SpawnGuard,
         check: Option<adopt::PreSpawnCheck>,
     ) -> anyhow::Result<(WorkerHandle, u64)> {
         let state = self.state().to_path_buf();
-        let start = adopt::Start {
-            env: Some(env),
-            credential,
-        };
+        let start = start.into();
         let handle = match self {
             Launcher::Process(paths) => {
                 adopt::spawn_guarded(&paths, &request, start, Some(guard), check).await?
@@ -1570,6 +1571,7 @@ impl InProcess {
             // so (tests of Codex without chat).
             approval_script: (!env.0.iter().any(|(k, _)| k == NO_CODEX_HOOKS))
                 .then(|| self.chat_root.join("approval-hook.sh")),
+            atem: "/opt/atem".into(),
             creds: in_process_creds(&env),
         };
         let socket = spec.socket.clone();

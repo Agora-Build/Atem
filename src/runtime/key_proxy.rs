@@ -1,8 +1,10 @@
 //! A key proxy on 127.0.0.1: one a session for the `credentials` sign-in
 //! mode (designs/agent-auth.md §2; designs/e2e-encryption.md "The
-//! `credentials` launch mode", Atem #237), and one a connection for a
+//! `credentials` launch mode", Atem #237), one a connection for a
 //! command of `atem cred run` ([`Api::Connection`], designs/credentials.md
-//! "Connections on the host"; `creds::run`). For a session it speaks its
+//! "Connections on the host"; `creds::run`), and one an MCP server with a
+//! secret for a session ([`Api::Mcp`], "MCP servers" there;
+//! `runtime::mcp_servers`). For a session it speaks its
 //! agent's provider's API ([`Api`]): Claude Code gets `ANTHROPIC_BASE_URL`
 //! pointing here and a random session token as `ANTHROPIC_AUTH_TOKEN`
 //! ([`agent_env`]); Codex gets a custom model provider whose `base_url` is
@@ -15,7 +17,8 @@
 //! Answers the proxy gives itself: Anthropic's error shape,
 //! `{"type":"error","error":{"type":…,"message":…}}`, or OpenAI's,
 //! `{"error":{"message":…,"type":…,"code":…}}` (its `code` #237's code, or
-//! the proxy's own word below; a connection's proxy too), the message naming
+//! the proxy's own word below; a connection's and an MCP server's proxy
+//! too), the message naming
 //! #237's code where there is one. Every 401, 403, 404, 405, 413 and 426
 //! also carries `Connection: close`.
 //!
@@ -33,6 +36,8 @@
 //! | [`ProxyRefusal::Locked`] (`cred_locked`), [`ProxyRefusal::Unavailable`] (`cred_unavailable`) | 503 | `api_error` |
 //! | upstream unreachable | 502 | `api_error` (`upstream_unreachable`) |
 //! | request body stalled for `idle_timeout` | 502 | `api_error` (`upstream_unreachable`) |
+//! | an MCP server's redirect | 502 | `api_error` (`redirected`) |
+//! | an MCP server's connections beyond `max_connections` | 503 | `api_error` (`too_many_connections`) |
 //! | no upstream response head within `idle_timeout` of the request body's last progress, while the body isn't waiting on the agent | 504 | `api_error` (`upstream_timeout`) |
 //!
 //! Anthropic's SDKs don't retry a 401 or 403 and do retry a 503 with backoff,
@@ -44,7 +49,8 @@
 //! query, whole for Anthropic (`ANTHROPIC_BASE_URL` has no `/v1`), without
 //! the leading `/v1` for OpenAI (`OPENAI_BASE_URL` has it, as OpenAI's SDKs
 //! take it: Codex's `/v1/responses` goes to `https://api.openai.com/v1` +
-//! `/responses`), whole for a connection.
+//! `/responses`), whole for a connection. An MCP server's requests all go to
+//! its one address with its query, as the connection has them.
 //!
 //! Paths and methods ([`Api::default_paths`], [`methods_for`]): Anthropic's
 //! `/v1/messages` and `/v1/messages/count_tokens` take POST only,
@@ -54,10 +60,14 @@
 //! `allowed_paths` rule adds takes POST. A connection takes any path under
 //! its base URL (none with a `..` in it, encoded or not) and every method
 //! but `TRACE` (its answer repeats the request, the key included) and
-//! `CONNECT`.
+//! `CONNECT`. An MCP server has the one path [`MCP_PATH`], with no query, for
+//! what streamable HTTP uses: `POST`, `GET` and `DELETE`.
 //!
 //! Everything else, the upstream's own errors included, passes through as
-//! sent. Nothing here logs; keys and the token appear in no `Debug` output.
+//! sent, but for an MCP server's redirect: where it points can hold the
+//! query, so the agent isn't told. An MCP server's requests and streams have
+//! no time limit (`idle_timeout`). Nothing here logs; keys and the token
+//! appear in no `Debug` output.
 //!
 //! The upstream client is rebuilt whenever the source hands out a different
 //! key or refuses one, so no pooled connection outlives the key it carried
@@ -83,6 +93,7 @@
 //! with a 0600 socket in place of a TCP port, keeping the token as a second
 //! check.
 use anyhow::{Context, bail};
+use atem_client::credentials::base_url::{base_url_ok, key_ok};
 use futures_util::stream;
 use hyper::body::{Bytes, HttpBody};
 use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
@@ -90,6 +101,7 @@ use hyper::server::conn::Http;
 use hyper::service::service_fn;
 use hyper::{Body, Request, Response, StatusCode};
 use rand::RngCore;
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::fmt;
 use std::io;
@@ -117,18 +129,47 @@ pub trait KeySource: Send + Sync + 'static {
     fn invalidate(&self, key: &Arc<UpstreamKey>);
 }
 
+/// The one key of a proxy whose key stays the same as long as it runs.
+pub struct Held(pub Arc<UpstreamKey>);
+
+impl KeySource for Held {
+    fn current(&self) -> Result<Arc<UpstreamKey>, ProxyRefusal> {
+        Ok(self.0.clone())
+    }
+
+    /// Whoever the proxy is for keeps what it was given.
+    fn invalidate(&self, _: &Arc<UpstreamKey>) {}
+}
+
 pub struct UpstreamKey {
     /// `https://host[:port][/prefix]`; the request's path and query are
-    /// appended to the prefix.
+    /// appended to the prefix. An MCP server's: its address, whole.
     pub base_url: String,
     pub header: KeyHeader,
 }
 
 /// How the key travels upstream: an API key as `x-api-key`, an auth token as
-/// `Authorization: Bearer`.
+/// `Authorization: Bearer`; what an MCP server's connection has, by the
+/// shared core's rules (`credentials::mcp`).
 pub enum KeyHeader {
     XApiKey(Zeroizing<String>),
     Bearer(Zeroizing<String>),
+    Mcp {
+        /// Each header by its name.
+        headers: BTreeMap<String, Zeroizing<String>>,
+        /// What stands after the `?` of the address.
+        query: Option<Zeroizing<String>>,
+    },
+}
+
+impl KeyHeader {
+    /// Every secret text in it.
+    pub fn secrets(&self) -> Vec<&Zeroizing<String>> {
+        match self {
+            KeyHeader::XApiKey(key) | KeyHeader::Bearer(key) => vec![key],
+            KeyHeader::Mcp { headers, query } => headers.values().chain(query).collect(),
+        }
+    }
 }
 
 /// Why [`KeySource::current`] has no key (the module doc maps each to the
@@ -160,6 +201,9 @@ pub const OPENAI_PATHS: [&str; 2] = ["/v1/responses", "/v1/memories/trace_summar
 /// The `allowed_paths` rule for every path.
 const ANY_PATH: &str = "/**";
 
+/// The one path of an MCP server's proxy.
+pub const MCP_PATH: &str = "/mcp";
+
 /// Codex's custom provider's `env_key`: the variable holding the session
 /// token. Never one of Codex's own key names, so nothing of the user's
 /// login mixes in; and `CODEX_`-prefixed, because Codex loads
@@ -180,6 +224,8 @@ pub enum Api {
     /// The service of a connection with a `base_url` (`atem cred run`):
     /// any path under it.
     Connection,
+    /// An MCP server over streamable HTTP: its one address.
+    Mcp,
 }
 
 impl Api {
@@ -189,6 +235,7 @@ impl Api {
             Api::Anthropic => &DEFAULT_PATHS,
             Api::OpenAi => &OPENAI_PATHS,
             Api::Connection => &[ANY_PATH],
+            Api::Mcp => &[MCP_PATH],
         };
         paths.iter().map(|p| p.to_string()).collect()
     }
@@ -199,6 +246,7 @@ impl Api {
             Api::Anthropic => "Anthropic",
             Api::OpenAi => "OpenAI",
             Api::Connection => "service",
+            Api::Mcp => "MCP server",
         }
     }
 }
@@ -209,7 +257,8 @@ pub struct ProxyLimits {
     pub api: Api,
     /// Largest request body in bytes; a larger one is 413.
     pub max_body_bytes: u64,
-    /// Connections served at once; more wait in the listen backlog.
+    /// Connections served at once; more wait in the listen backlog, or for an
+    /// MCP server, whose streams stay open, get a 503 at once.
     pub max_connections: usize,
     /// The longest wait for the upstream's response head, and the longest gap
     /// between body chunks either way. Never a limit on a whole stream.
@@ -231,13 +280,21 @@ impl Default for ProxyLimits {
 }
 
 impl ProxyLimits {
-    /// The defaults for `api`: its paths ([`Api::default_paths`]).
+    /// The defaults for `api`: its paths ([`Api::default_paths`]). An MCP
+    /// server may say nothing for as long as it likes: a tool runs, or a
+    /// stream waits for its next event.
     pub fn for_api(api: Api) -> Self {
         ProxyLimits {
             api,
             max_body_bytes: 32 << 20,
-            max_connections: 64,
-            idle_timeout: Duration::from_secs(600),
+            max_connections: match api {
+                Api::Mcp => 256,
+                _ => 64,
+            },
+            idle_timeout: match api {
+                Api::Mcp => Duration::MAX,
+                _ => Duration::from_secs(600),
+            },
             allowed_paths: api.default_paths(),
             #[cfg(any(test, debug_assertions))]
             allow_http_loopback: false,
@@ -443,12 +500,16 @@ async fn accept_loop(listener: TcpListener, shared: Arc<Shared>, mut stop: watch
     http.http1_only(true)
         .http1_keep_alive(true)
         .http1_header_read_timeout(HEADER_READ_TIMEOUT);
+    let refuses = shared.limits.api == Api::Mcp;
     loop {
         while conns.try_join_next().is_some() {}
-        let permit = tokio::select! {
-            _ = stop.changed() => break,
-            permit = slots.clone().acquire_owned() => permit.expect("the semaphore is never closed"),
-        };
+        let mut permit = None;
+        if !refuses {
+            permit = tokio::select! {
+                _ = stop.changed() => break,
+                permit = slots.clone().acquire_owned() => permit.ok(),
+            };
+        }
         let stream = tokio::select! {
             _ = stop.changed() => break,
             accepted = listener.accept() => match accepted {
@@ -461,12 +522,20 @@ async fn accept_loop(listener: TcpListener, shared: Arc<Shared>, mut stop: watch
             },
         };
         let _ = stream.set_nodelay(true);
+        let permit = permit.or_else(|| slots.clone().try_acquire_owned().ok());
+        let full = permit.is_none();
         let shared = shared.clone();
         let conn = http.serve_connection(
             stream,
             service_fn(move |req| {
                 let shared = shared.clone();
-                async move { Ok::<_, Infallible>(serve(&shared, req).await) }
+                async move {
+                    Ok::<_, Infallible>(if full {
+                        too_many(shared.limits.api)
+                    } else {
+                        serve(&shared, req).await
+                    })
+                }
             }),
         );
         conns.spawn(async move {
@@ -512,7 +581,9 @@ async fn serve(shared: &Shared, req: Request<Body>) -> Response<Body> {
     }
     let uri = req.uri();
     let origin_form = uri.scheme().is_none() && uri.authority().is_none();
-    if !origin_form || !shared.paths.iter().any(|r| r.allows(uri.path())) {
+    // An MCP server's query is the connection's, never the agent's.
+    let bare = api != Api::Mcp || uri.query().is_none();
+    if !origin_form || !bare || !shared.paths.iter().any(|r| r.allows(uri.path())) {
         return error(
             api,
             StatusCode::NOT_FOUND,
@@ -547,12 +618,18 @@ async fn serve(shared: &Shared, req: Request<Body>) -> Response<Body> {
             return refused(api, refusal);
         }
     };
-    let target = uri.path_and_query().map_or("/", |pq| pq.as_str());
-    let target = upstream_target(api, target);
-    let Some(url) = upstream_url(&key.base_url, target, http_loopback(limits)) else {
+    let url = match &key.header {
+        KeyHeader::Mcp { query, .. } => mcp_url(&key.base_url, query, http_loopback(limits)),
+        _ => {
+            let target = uri.path_and_query().map_or("/", |pq| pq.as_str());
+            let target = upstream_target(api, target);
+            upstream_url(&key.base_url, target, http_loopback(limits))
+        }
+    };
+    let Some(url) = url else {
         return no_key(api, "base_url_invalid", "the key's base URL is not allowed");
     };
-    let Some((name, value)) = key_header(&key.header) else {
+    let Some(put_in) = key_headers(&key.header) else {
         return no_key(api, "key_invalid", "the key is not usable as a header");
     };
     let Some(client) = shared.client_for(Some(&key)) else {
@@ -570,7 +647,9 @@ async fn serve(shared: &Shared, req: Request<Body>) -> Response<Body> {
         headers.remove(name);
     }
     headers.remove("x-api-key");
-    headers.insert(name, value);
+    for (name, value) in put_in {
+        headers.insert(name, value);
+    }
 
     let mut upstream = client.request(parts.method, url).headers(headers);
     let over = Arc::new(AtomicBool::new(false));
@@ -639,6 +718,15 @@ async fn serve(shared: &Shared, req: Request<Body>) -> Response<Body> {
     {
         shared.src.invalidate(&key);
     }
+    if api == Api::Mcp && resp.status().is_redirection() {
+        return error(
+            api,
+            StatusCode::BAD_GATEWAY,
+            "api_error",
+            "redirected",
+            "Atem key proxy: the MCP server's address points to another one, which Atem doesn't follow; correct the address in Astation",
+        );
+    }
     let mut out = Response::new(Body::empty());
     *out.status_mut() = resp.status();
     *out.headers_mut() = forwardable(resp.headers());
@@ -652,7 +740,7 @@ async fn serve(shared: &Shared, req: Request<Body>) -> Response<Body> {
 /// OpenAI's SDKs take it: `/v1/responses` goes to `<base>/responses`).
 fn upstream_target(api: Api, target: &str) -> &str {
     match api {
-        Api::Anthropic | Api::Connection => target,
+        Api::Anthropic | Api::Connection | Api::Mcp => target,
         Api::OpenAi => target
             .strip_prefix("/v1")
             .filter(|rest| rest.starts_with('/'))
@@ -661,12 +749,13 @@ fn upstream_target(api: Api, target: &str) -> &str {
 }
 
 /// The methods a path takes (see the module doc): Anthropic's models
-/// paths GET, a connection's any but `TRACE` and `CONNECT`, every other
-/// path POST.
+/// paths GET, a connection's any but `TRACE` and `CONNECT`, an MCP server's
+/// those of streamable HTTP, every other path POST.
 fn methods_for(api: Api, path: &str) -> &'static [&'static str] {
     match api {
         Api::Anthropic if path == "/v1/models" || path.starts_with("/v1/models/") => &["GET"],
         Api::Connection => &["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        Api::Mcp => &["GET", "POST", "DELETE"],
         _ => &["POST"],
     }
 }
@@ -754,26 +843,31 @@ fn forwardable(headers: &HeaderMap) -> HeaderMap {
     out
 }
 
-/// 1 to 4,096 bytes of visible ASCII (0x21 to 0x7e), #237's key rule.
-fn key_ok(key: &str) -> bool {
-    (1..=4096).contains(&key.len()) && key.bytes().all(|b| (0x21..=0x7e).contains(&b))
-}
-
-/// The header value is a copy hyper and reqwest own, so it isn't zeroized.
-fn key_header(key: &KeyHeader) -> Option<(HeaderName, HeaderValue)> {
-    let (name, mut value) = match key {
-        KeyHeader::XApiKey(k) if key_ok(k) => (
+/// The headers `key` goes in. Their values are copies hyper and reqwest own,
+/// so they aren't zeroized.
+fn key_headers(key: &KeyHeader) -> Option<Vec<(HeaderName, HeaderValue)>> {
+    let mut headers = match key {
+        KeyHeader::XApiKey(k) if key_ok(k) => vec![(
             HeaderName::from_static("x-api-key"),
             HeaderValue::from_str(k).ok()?,
-        ),
+        )],
         KeyHeader::Bearer(t) if key_ok(t) => {
             let line = Zeroizing::new(format!("Bearer {}", t.as_str()));
-            (header::AUTHORIZATION, HeaderValue::from_str(&line).ok()?)
+            vec![(header::AUTHORIZATION, HeaderValue::from_str(&line).ok()?)]
         }
+        KeyHeader::Mcp { headers, .. } => headers
+            .iter()
+            .map(|(name, value)| {
+                let name = HeaderName::from_bytes(name.as_bytes()).ok()?;
+                Some((name, HeaderValue::from_str(value).ok()?))
+            })
+            .collect::<Option<_>>()?,
         _ => return None,
     };
-    value.set_sensitive(true);
-    Some((name, value))
+    for (_, value) in &mut headers {
+        value.set_sensitive(true);
+    }
+    Some(headers)
 }
 
 #[cfg(any(test, debug_assertions))]
@@ -786,63 +880,35 @@ fn http_loopback(_: &ProxyLimits) -> bool {
     false
 }
 
-/// #237's rule for a key's `ANTHROPIC_BASE_URL`: `https://`, a DNS name
-/// (labels of 1 to 63 letters, digits and hyphens, none starting or ending
-/// with one, no empty label or trailing dot, at most 253 bytes, the last
-/// label holding a letter: so no IP literal), an optional `:port` of 1 to
-/// 65535, an optional path; visible ASCII only, no user info, `?` or `#`, at
-/// most 2,048 bytes. The shared core's validator replaces this once
-/// `resolve_anthropic` lands.
-fn base_url_ok(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("https://") else {
-        return false;
-    };
-    if url.len() > 2048 || !url.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
-        return false;
-    }
-    if rest.contains(['?', '#', '@', '\\']) {
-        return false;
-    }
-    let authority = rest.split('/').next().unwrap_or("");
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((host, port)) => (host, Some(port)),
-        None => (authority, None),
-    };
-    if let Some(port) = port
-        && !(port.bytes().all(|b| b.is_ascii_digit())
-            && !port.starts_with('0')
-            && port.parse::<u16>().is_ok())
-    {
-        return false;
-    }
-    host.len() <= 253
-        && host.split('.').all(|label| {
-            (1..=63).contains(&label.len())
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        })
-        && host
-            .rsplit('.')
-            .next()
-            .is_some_and(|last| last.bytes().any(|b| b.is_ascii_alphabetic()))
-}
-
 /// The key's base URL with `target` (an allowed path and its query)
 /// appended, or `None` if the base isn't one to send a key to.
 fn upstream_url(base_url: &str, target: &str, http_loopback: bool) -> Option<reqwest::Url> {
+    let base = checked_base(base_url, http_loopback)?;
+    let mut url = base.as_str().trim_end_matches('/').to_owned();
+    url.push_str(target);
+    reqwest::Url::parse(&url).ok()
+}
+
+/// An MCP server's address as its connection has it, with its `query`, or
+/// `None` if it isn't one to send a key to.
+fn mcp_url(
+    address: &str,
+    query: &Option<Zeroizing<String>>,
+    http_loopback: bool,
+) -> Option<reqwest::Url> {
+    let mut url = checked_base(address, http_loopback)?;
+    url.set_query(query.as_ref().map(|query| query.as_str()));
+    Some(url)
+}
+
+/// `base_url` read, or `None` if it isn't one to send a key to.
+fn checked_base(base_url: &str, http_loopback: bool) -> Option<reqwest::Url> {
     let loopback_http = http_loopback && base_url.starts_with("http://");
     if !base_url_ok(base_url) && !loopback_http {
         return None;
     }
     let base = reqwest::Url::parse(base_url).ok()?;
     if loopback_http && !matches!(base.host_str(), Some("127.0.0.1" | "[::1]" | "localhost")) {
-        return None;
-    }
-    // `url` reads `0x7f000001` and the like as IPv4: only a domain will do.
-    if !loopback_http && base.domain().is_none() {
         return None;
     }
     if base.cannot_be_a_base()
@@ -854,9 +920,7 @@ fn upstream_url(base_url: &str, target: &str, http_loopback: bool) -> Option<req
     {
         return None;
     }
-    let mut url = base.as_str().trim_end_matches('/').to_owned();
-    url.push_str(target);
-    reqwest::Url::parse(&url).ok()
+    Some(base)
 }
 
 enum PathRule {
@@ -1052,16 +1116,29 @@ fn too_large(api: Api) -> Response<Body> {
     )
 }
 
+fn too_many(api: Api) -> Response<Body> {
+    let mut resp = error(
+        api,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "api_error",
+        "too_many_connections",
+        "Atem key proxy: too many calls are open; try again when one has ended",
+    );
+    resp.headers_mut()
+        .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    resp
+}
+
 /// The proxy's own answer in `api`'s error shape: Anthropic's
 /// `{"type":"error","error":{"type","message"}}`, or OpenAI's (a
-/// connection's too) `{"error":{"message","type","code"}}`.
+/// connection's and an MCP server's too) `{"error":{"message","type","code"}}`.
 fn error(api: Api, status: StatusCode, kind: &str, code: &str, message: &str) -> Response<Body> {
     let body = match api {
         Api::Anthropic => serde_json::json!({
             "type": "error",
             "error": {"type": kind, "message": message},
         }),
-        Api::OpenAi | Api::Connection => serde_json::json!({
+        Api::OpenAi | Api::Connection | Api::Mcp => serde_json::json!({
             "error": {"message": message, "type": kind, "code": code},
         }),
     };
@@ -1083,6 +1160,7 @@ impl fmt::Debug for KeyHeader {
         f.write_str(match self {
             KeyHeader::XApiKey(_) => "XApiKey(<redacted>)",
             KeyHeader::Bearer(_) => "Bearer(<redacted>)",
+            KeyHeader::Mcp { .. } => "Mcp(<redacted>)",
         })
     }
 }

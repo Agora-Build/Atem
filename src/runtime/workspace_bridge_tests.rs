@@ -154,7 +154,6 @@ async fn ws_spawn(rig: &mut LocalRig, launch: &RemoteLaunch) -> anyhow::Result<S
         .spawn_guarded(
             request.clone(),
             ws_env(rig, request.session_id.as_str()),
-            None,
             launch.guard.clone(),
             launch.check.clone(),
         )

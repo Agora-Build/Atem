@@ -194,11 +194,7 @@ fn locate(
             .join("Library/LaunchAgents")
             .join(format!("{LABEL}.plist")),
     };
-    // Linux names a replaced executable "<path> (deleted)".
-    let exe = match exe.to_str().and_then(|exe| exe.strip_suffix(" (deleted)")) {
-        Some(path) => PathBuf::from(path),
-        None => exe,
-    };
+    let exe = crate::daemon::replaced(exe);
     Some(Lookup::Here(Service {
         platform,
         file,

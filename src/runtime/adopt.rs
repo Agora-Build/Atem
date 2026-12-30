@@ -486,7 +486,7 @@ impl WorkerHandle {
     ) -> Result<Self> {
         let start = start.map(|env| Start {
             env,
-            credential: None,
+            ..Default::default()
         });
         Self::connect_guarded(socket, expect, start, None).await
     }
@@ -527,14 +527,22 @@ impl WorkerHandle {
             );
         }
         let (read, mut write) = stream.into_split();
-        if let Some(Start { env, credential }) = start {
+        if let Some(Start {
+            env,
+            credential,
+            mcp,
+        }) = start
+        {
             // Check again after connect/peer verification, at the Start boundary.
             if guard.is_some_and(|g| !g()) {
                 bail!("remote launch authorization changed");
             }
             // The line may hold a credential: wiped once written.
-            let line =
-                super::worker_protocol::encode_broker_wiped(&BrokerMsg::Start { env, credential });
+            let line = super::worker_protocol::encode_broker_wiped(&BrokerMsg::Start {
+                env,
+                credential,
+                mcp,
+            });
             write.write_all(line.as_bytes()).await?;
         }
         let mut reader = BufReader::new(read);
@@ -622,11 +630,23 @@ impl WorkerHandle {
 }
 
 /// What a new worker's `start` carries: the launch environment (`None`:
-/// the worker's own) and a `credentials` launch's first credential.
+/// the worker's own), a `credentials` launch's first credential, and the MCP
+/// servers its agent gets.
 #[derive(Clone, Debug, Default)]
 pub struct Start {
     pub env: Option<LaunchEnv>,
     pub credential: Option<super::worker_protocol::WireCredential>,
+    pub mcp: Vec<super::worker_protocol::McpServer>,
+}
+
+/// A launch with nothing but its environment.
+impl From<LaunchEnv> for Start {
+    fn from(env: LaunchEnv) -> Self {
+        Self {
+            env: Some(env),
+            ..Default::default()
+        }
+    }
 }
 
 /// What a worker's `hello` must say.
@@ -663,21 +683,6 @@ impl Expect {
         }
         Ok(())
     }
-}
-
-/// Starts a worker for `request` (detached, own session and log) and
-/// connects to it: the spec goes to disk without the environment, which is
-/// sent in `start`.
-pub async fn spawn(
-    paths: &WorkerPaths,
-    request: &SpawnRequest,
-    env: Option<LaunchEnv>,
-) -> Result<WorkerHandle> {
-    let start = Start {
-        env,
-        credential: None,
-    };
-    spawn_guarded(paths, request, start, None, None).await
 }
 
 /// `request`'s launch repo: its workspace's; outside every root, its
@@ -745,6 +750,10 @@ pub fn before_spawn(guard: Option<&SpawnGuard>, check: Option<&PreSpawnCheck>) -
     }
 }
 
+/// Starts a worker for `request` (detached, own session and log) and
+/// connects to it: the spec goes to disk without the environment, which is
+/// sent in `start`. A remote launch's `guard` and `check` judge it at the
+/// spawn boundary.
 pub async fn spawn_guarded(
     paths: &WorkerPaths,
     request: &SpawnRequest,

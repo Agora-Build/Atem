@@ -6,13 +6,14 @@
 //! `scenario::Books`' (the shared core's own writer, signed by the vectors'
 //! manager), the cred agent the real one in process.
 use std::path::Path;
+use std::sync::Mutex;
 
 use atem_client::credentials::{Change, Scope};
 
 use super::cmd::{self, Here, Listed, Local};
 use super::names::{self, HostDefault, Level, Target};
 use super::place::{self, Told};
-use super::read::{Failure, Found, KeyFamily, Listing, Reader, Take};
+use super::read::{Failure, Found, KeyFamily, Listing, Reader, Server, Take};
 use super::scenario::{
     self, Account, Books, entry, for_sessions, put_connection, put_names, put_value, reference,
 };
@@ -712,6 +713,127 @@ fn a_connection_gives_its_public_fields_only() {
         assert_eq!(public, [("app_id", APP_ID)]);
         assert_eq!(found.reference.as_str().to_lowercase(), "agora:dev");
     }
+}
+
+/// The MCP servers a session gets: those of the list that are for a scope of
+/// its place, each once and with its members, from the closest scope that has
+/// it. One that can't be had doesn't stop the others; one of another place
+/// isn't spoken of. Nothing else gives a server's secret.
+#[test]
+fn the_mcp_servers_of_a_place() {
+    let mut rig = Rig::new();
+    let global = Scope::Global;
+    let other = Scope::host("dev-2").unwrap();
+    let url = [("url", "https://mcp.example.com/mcp")];
+    let headers = r#"{"X-Key":"sk-\"1\"","X-Team":"a"}"#;
+    let program = [
+        ("command", "fetcher"),
+        ("args", r#"["--name","a b"]"#),
+        ("off", "1"),
+    ];
+    let secret = [("headers", headers), ("query", "key=sk-2")];
+    rig.books.commit(vec![
+        put_connection(&group(), "MCP:GitHub Copilot", &url, &secret),
+        put_connection(&global, "MCP:GitHub Copilot", &url, &secret),
+        put_connection(
+            &global,
+            "MCP:fetch",
+            &program,
+            &[("env", r#"{"TOKEN":"line 1\nline 2"}"#)],
+        ),
+        put_connection(&group(), "MCP:gone", &url, &[]),
+        put_connection(&other, "MCP:elsewhere", &url, &[]),
+        put_connection(&global, "Agora:dev", &[("app_id", APP_ID)], &[]),
+        put_names(
+            vec![
+                entry("MCP:GitHub Copilot", None, "", &[&group()]),
+                entry("MCP:GitHub Copilot", None, "", &[&global]),
+                entry("MCP:gone", None, "Lost", &[&group()]),
+                entry("MCP:fetch", None, "", &[&global]),
+                entry("MCP:elsewhere", None, "", &[&other]),
+                entry("Agora:dev", None, "", &[&global]),
+            ],
+            &[],
+        ),
+    ]);
+    rig.books.lose(&group(), "MCP:gone");
+    let servers = |place: &Place| {
+        let order = place.order(HOST).unwrap();
+        let (servers, later) = (Mutex::default(), Failure::unavailable("later"));
+        let station = rig.station();
+        let read = rig
+            .reader(&station, place)
+            .servers(&order, &servers, &later);
+        read.unwrap();
+        servers.into_inner().unwrap()
+    };
+    let found = servers(&in_repo());
+    let names: Vec<&str> = found.iter().map(|s| s.reference.as_str()).collect();
+    assert_eq!(names, ["MCP:GitHub Copilot", "MCP:gone", "MCP:fetch"]);
+    let copilot = found[0].members.as_ref().unwrap();
+    assert_eq!(copilot.url(), Some(url[0].1));
+    assert_eq!(copilot.query().unwrap().as_str(), "key=sk-2");
+    let sent = copilot.headers();
+    assert_eq!(sent["X-Key"].as_str(), "sk-\"1\"");
+    assert_eq!(sent["X-Team"].as_str(), "a");
+    let gone = found[1].members.as_ref().unwrap_err();
+    assert_eq!(
+        (gone.exit, cmd::message(gone)),
+        (
+            1,
+            format!("group {GROUP}: the row of a listed name didn't come")
+        )
+    );
+    let fetch = found[2].members.as_ref().unwrap();
+    assert!(fetch.off() && fetch.url().is_none());
+    assert_eq!(fetch.command(), Some("fetcher"));
+    assert_eq!(fetch.args(), ["--name", "a b"]);
+    assert_eq!(fetch.env()["TOKEN"].as_str(), "line 1\nline 2");
+    for server in &found {
+        let shown = format!("{server:?}");
+        assert!(!shown.contains("sk-") && !shown.contains("line 1"));
+    }
+
+    // Outside the group, those for every host.
+    let found = servers(&Place::default());
+    let names: Vec<&str> = found.iter().map(|s| s.reference.as_str()).collect();
+    assert_eq!(names, ["MCP:GitHub Copilot", "MCP:fetch"]);
+    assert_eq!(found[0].members.as_ref().unwrap(), copilot);
+
+    // Its secret comes by that lookup alone, and no other row by it.
+    let found = rig.find(&in_repo(), "MCP:fetch").unwrap();
+    assert!(matches!(found.content, OpenedContent::Connection(_)));
+    let (exit, text) = rig.take(&in_repo(), "MCP:fetch", &Take::Key).unwrap_err();
+    assert!(exit == 1 && text.ends_with("has no api_key"), "{text}");
+    let (exit, text) = rig
+        .take(&in_repo(), "Agora:dev", &Take::Server)
+        .unwrap_err();
+    assert!(exit == 1 && text.ends_with("has no MCP server"), "{text}");
+
+    // It is listed and asked for as any connection.
+    let listed = rig.listed(&in_repo(), Some("MCP:gone")).unwrap();
+    assert!(listed.text.contains("Lost"), "{}", listed.text);
+    let asked = rig.asked_as(&in_repo(), "mcp:FETCH");
+    assert_eq!(asked.unwrap(), "MCP:fetch");
+
+    // When nothing could be read, the list as last read says which are left
+    // out: those of the place, or, when it can't be told, all that may be.
+    let list = rig.names(&in_repo()).list;
+    let failure = Failure::unavailable("the Station took too long");
+    let left_out = |place: Option<&Place>| {
+        let servers = cmd::servers_not_read(&list, HOST, place, &failure);
+        let named = |s: Server| {
+            let why = s.members.unwrap_err();
+            assert_eq!(why.detail, failure.detail);
+            s.reference.as_str().to_owned()
+        };
+        servers.into_iter().map(named).collect::<Vec<_>>()
+    };
+    let here = ["MCP:GitHub Copilot", "MCP:gone", "MCP:fetch"];
+    assert_eq!(left_out(Some(&in_repo())), here);
+    assert_eq!(left_out(None), here);
+    let outside = left_out(Some(&Place::default()));
+    assert_eq!(outside, ["MCP:GitHub Copilot", "MCP:fetch"]);
 }
 
 /// What a launch's environment gets of the credentials it names, in the

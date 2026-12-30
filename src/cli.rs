@@ -167,6 +167,12 @@ pub enum Commands {
         #[arg(long)]
         session: String,
     },
+    /// Becomes the program of an MCP server (run by the agents Atem starts)
+    #[command(hide = true)]
+    McpServer {
+        /// The server's name, without `MCP:`
+        name: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1201,6 +1207,7 @@ pub async fn handle_cli_command(command: Commands) -> Result<()> {
             command: Some(RuntimeCommands::Restart),
         } => crate::runtime::client::restart().await,
         Commands::Worker { state, session } => crate::runtime::worker::run_worker(state, session).await,
+        Commands::McpServer { name } => crate::creds::mcp_server::run(name).await,
     }
 }
 
@@ -2203,6 +2210,16 @@ mod tests {
         assert!(Cli::try_parse_from(["atem", "worker"]).is_err());
         let help = Cli::command().render_help().to_string();
         assert!(!help.contains("worker"), "{help}");
+    }
+
+    #[test]
+    fn mcp_server_is_a_hidden_subcommand_with_a_name() {
+        use clap::CommandFactory;
+        let cli = Cli::try_parse_from(["atem", "mcp-server", "GitHub Copilot"]).unwrap();
+        assert!(matches!(cli.command, Some(Commands::McpServer { name }) if name == "GitHub Copilot"));
+        assert!(Cli::try_parse_from(["atem", "mcp-server"]).is_err());
+        let help = Cli::command().render_help().to_string();
+        assert!(!help.contains("mcp-server"), "{help}");
     }
 
     #[test]

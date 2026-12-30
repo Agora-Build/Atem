@@ -19,11 +19,13 @@
 //!
 //! Files (the broker's state dir): `<state>/workers/<sid>.spec.json` (the
 //! broker's request, removed once read), `<sid>.json` (the worker record),
-//! `<sid>.lock` (one worker per session), `<sid>.log` (its output) and
-//! `<sid>.tags` and `<sid>.pause` (the broker's: the framing tags of the
-//! prompts it pasted, and the terminal pauses of their turns).
+//! `<sid>.lock` (one worker per session), `<sid>.log` (its output),
+//! `<sid>.mcp` (Claude Code's MCP servers, while it runs) and `<sid>.tags`
+//! and `<sid>.pause` (the broker's: the framing tags of the prompts it
+//! pasted, and the terminal pauses of their turns).
 
 use super::adopt::process_start_time;
+use super::mcp_servers::Servers;
 use super::session_model::SignInWatch;
 use super::typed::Typed;
 use super::worker_approvals::{Approvals, Event as ApprovalEvent};
@@ -97,13 +99,20 @@ pub fn pause_path(state: &Path, session_id: &str) -> PathBuf {
     workers_dir(state).join(format!("{session_id}.pause"))
 }
 
-/// Removes a released worker's lock, log, prompt tags and terminal pauses
-/// (its record is gone).
+/// Where a Claude Code session is told of its MCP servers
+/// (`mcp_servers::Servers`), while its agent runs.
+fn mcp_path(state: &Path, session_id: &str) -> PathBuf {
+    workers_dir(state).join(format!("{session_id}.mcp"))
+}
+
+/// Removes a released worker's lock, log, prompt tags, terminal pauses and
+/// MCP servers (its record is gone).
 pub fn remove_leftovers(state: &Path, session_id: &str) {
     let _ = std::fs::remove_file(lock_path(state, session_id));
     let _ = std::fs::remove_file(log_path(state, session_id));
     let _ = std::fs::remove_file(tags_path(state, session_id));
     let _ = std::fs::remove_file(pause_path(state, session_id));
+    let _ = std::fs::remove_file(mcp_path(state, session_id));
 }
 
 /// Where worker sockets live: `$XDG_RUNTIME_DIR/atem/workers` when the
@@ -297,9 +306,10 @@ fn launch_codex_home(env: Option<&[(OsString, OsString)]>) -> PathBuf {
 /// (Claude Code 2.1.302's `--help`): `--setting-sources user` loads the
 /// user's settings only, not the project's or the local ones (their hooks
 /// and permissions with them); `--strict-mcp-config` takes MCP servers
-/// only from `--mcp-config`, none given, so neither the repo's `.mcp.json`
-/// nor any other source starts one. Atem's own hooks still load: they come
-/// with `--settings`, which no setting source governs.
+/// only from `--mcp-config`, by which it gets the account's
+/// (`mcp_servers`), so neither the repo's `.mcp.json` nor any other source
+/// starts one. Atem's own hooks still load: they come with `--settings`,
+/// which no setting source governs.
 pub const NO_REPO_CONFIG_CLAUDE: [&str; 3] = ["--setting-sources", "user", "--strict-mcp-config"];
 
 /// The binary, arguments and chat adapter for `spec`, exactly as the App
@@ -314,9 +324,9 @@ pub const NO_REPO_CONFIG_CLAUDE: [&str; 3] = ["--setting-sources", "user", "--st
 /// stable script `script` is refreshed here. With the spec's
 /// `no_repo_config` (a clone Atem made of a repo whose agent configuration
 /// stays out, designs/agent-workspaces.md §5), Claude Code loads only the
-/// user's settings and no MCP server ([`NO_REPO_CONFIG_CLAUDE`]); Codex is
-/// refused (its CLI has no flag that keeps a project's configuration out:
-/// owner decision 2026-12-12). A Codex `credentials` session gets
+/// user's settings and none of the MCP servers named in files
+/// ([`NO_REPO_CONFIG_CLAUDE`]); Codex is refused (its CLI has no flag that
+/// keeps a project's configuration out: owner decision 2026-12-12). A Codex `credentials` session gets
 /// `proxy_args` last (`--no-daemon` and its model provider through the key
 /// proxy, [`crate::codex_client::proxy_provider_args`]), and none starts
 /// without them.
@@ -467,6 +477,9 @@ pub struct WorkerOptions {
     /// The stable hook script Codex's hooks.json names, when Atem's Codex
     /// hooks are on (`[codex] hooks = true`).
     pub approval_script: Option<PathBuf>,
+    /// This program, by which an agent starts an MCP server's
+    /// (`atem mcp-server`).
+    pub atem: PathBuf,
     /// A `credentials` session's windows and how the worker asks the cred
     /// agent itself (`worker_creds::WorkerCreds`).
     pub creds: super::worker_creds::WorkerCreds,
@@ -698,6 +711,8 @@ struct Worker {
     /// (`worker_creds`); the proxy lives as long as the worker, so after
     /// the agent's process group.
     cred: Option<WorkerCred>,
+    /// The MCP servers its agent has, until it ends.
+    mcp: Servers,
 }
 
 /// A `credentials` session's key proxy, its credential's refreshes, and a
@@ -710,10 +725,12 @@ struct WorkerCred {
 }
 
 /// What the first broker's `start` carried: the agent's environment
-/// (`None`: the worker's own) and a `credentials` launch's credential.
+/// (`None`: the worker's own), a `credentials` launch's credential and the
+/// agent's MCP servers.
 type Started = (
     Option<Vec<(OsString, OsString)>>,
     Option<super::worker_protocol::WireCredential>,
+    Vec<super::worker_protocol::McpServer>,
 );
 
 /// Waits for the broker that started this worker: its first message must be
@@ -731,8 +748,12 @@ async fn first_broker(listener: &UnixListener, options: &WorkerOptions) -> Resul
         // A silent peer gets `HANDSHAKE`, not the whole window.
         let handshake = deadline.min(tokio::time::Instant::now() + HANDSHAKE);
         match tokio::time::timeout_at(handshake, conn.rx.recv()).await {
-            Ok(Some(Ok(BrokerMsg::Start { env, credential }))) => {
-                return Ok((conn, (env.map(|env| env.to_os()), credential)));
+            Ok(Some(Ok(BrokerMsg::Start {
+                env,
+                credential,
+                mcp,
+            }))) => {
+                return Ok((conn, (env.map(|env| env.to_os()), credential, mcp)));
             }
             Ok(Some(Ok(_))) => conn.send(&WorkerMsg::Error {
                 text: "the agent hasn't started: send start first".into(),
@@ -805,14 +826,20 @@ pub async fn serve(spec: WorkerSpec, listener: UnixListener, options: WorkerOpti
     if SessionId::parse(&spec.session_id).is_none() {
         bail!("{:?} is not a session id", spec.session_id);
     }
-    let (conn, (env, credential)) = first_broker(&listener, &options).await?;
+    let (conn, (env, credential, mcp)) = first_broker(&listener, &options).await?;
     let (rows, cols) = (spec.rows.clamp(2, 200), spec.cols.clamp(2, 400));
     // The `credentials` launch mode: the session's key proxy first, its
     // address and token in the agent's environment in place of any key
     // (Codex: its token, and its address in a model provider of Atem's own
     // among the arguments; designs/agent-auth.md §2). Nothing starts
     // without both.
-    let (env, cred, proxy_args) = match key_proxy_for(&spec, env, credential, &options).await {
+    let started = async {
+        let provider = Provider::from_alias(&spec.provider)
+            .ok_or_else(|| anyhow!("unknown provider {:?}", spec.provider))?;
+        let proxy = key_proxy_for(&spec, env, credential, &options).await?;
+        anyhow::Ok((provider, proxy))
+    };
+    let (provider, (env, cred, proxy_args)) = match started.await {
         Ok(started) => started,
         Err(error) => {
             conn.send(&WorkerMsg::Error {
@@ -825,6 +852,8 @@ pub async fn serve(spec: WorkerSpec, listener: UnixListener, options: WorkerOpti
     if workspace_dir_unchanged(&spec).is_ok() {
         write_memory(&options.state, &spec.cwd, spec.repo_key.is_some()).await;
     }
+    let (mut mcp, mcp_missing) = Servers::start(mcp).await;
+    let env = mcp.env(provider, env);
     // A workspace's directory as its launch resolved it (by identity), or
     // nothing starts: never the agent somewhere else (`portable-pty` started
     // it in `$HOME` for a directory that's gone; `pty_open` refuses one).
@@ -840,7 +869,9 @@ pub async fn serve(spec: WorkerSpec, listener: UnixListener, options: WorkerOpti
                 proxy_args.as_deref(),
             )
         })
-        .and_then(|launch| {
+        .and_then(|mut launch| {
+            let file = mcp_path(&options.state, &spec.session_id);
+            launch.args = mcp.args(provider, launch.args, &options.atem, file)?;
             let codex_dir = launch
                 .approvals
                 .as_ref()
@@ -951,9 +982,10 @@ pub async fn serve(spec: WorkerSpec, listener: UnixListener, options: WorkerOpti
         sign_in_watch,
         model_writes: Default::default(),
         cred,
+        mcp,
     };
     worker.connected(conn);
-    if let Some(text) = notice {
+    for text in notice.into_iter().chain(mcp_missing) {
         worker.send(&WorkerMsg::Notice { text });
     }
     let delivered = worker.run(&listener).await;
@@ -1402,6 +1434,8 @@ impl Worker {
         // removes it.
         self.chat.on_process_exit(now_ms());
         self.adapter = None;
+        // Its MCP servers' tokens are good for nothing now.
+        self.mcp = Servers::default();
         self.set_activity(Activity::Unknown);
         if let Some(provider) = crate::session::Provider::from_alias(&self.spec.provider) {
             let notice = self.log.finish(
@@ -2385,6 +2419,7 @@ pub async fn run_worker(state: PathBuf, session_id: String) -> Result<()> {
         linger: crate::session::EXITED_KEEP,
         claude_approvals: approvals(Agent::Claude),
         approval_script: approvals(Agent::Codex).then(crate::chat::codex::script_path),
+        atem: crate::daemon::own_program().context("cannot find this program's path")?,
         creds: super::worker_creds::WorkerCreds::host(session_id.to_string()),
     };
     let served = serve(spec, listener, options).await;

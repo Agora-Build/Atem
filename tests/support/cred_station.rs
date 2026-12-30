@@ -334,8 +334,22 @@ pub fn run(
 /// manifests or row held, what isn't held left out; `refuse` answers every request with its status and error; a
 /// `POST read` whose `Content-Type` isn't JSON is 400 `invalid_request`.
 pub fn station_over_http(doc: Value) -> fake_http::FakeHttp {
-    let devices = std::sync::atomic::AtomicUsize::new(0);
-    fake_http::FakeHttp::start(move |asked| Some(serve_doc(&doc, &devices, asked)))
+    station_with_rows(doc, usize::MAX)
+}
+
+/// [`station_over_http`] that answers `rows` requests for a row, and the
+/// ones after them never.
+pub fn station_with_rows(doc: Value, rows: usize) -> fake_http::FakeHttp {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let (devices, asked_rows) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    fake_http::FakeHttp::start(move |asked| {
+        let row = lines(std::slice::from_ref(asked))[0].starts_with("row ");
+        if row && asked_rows.fetch_add(1, SeqCst) >= rows {
+            // Longer than any test waits.
+            std::thread::sleep(Duration::from_secs(600));
+        }
+        Some(serve_doc(&doc, &devices, asked))
+    })
 }
 
 fn refusal(status: u16, code: &str, detail: Option<&str>) -> fake_http::Answer {
