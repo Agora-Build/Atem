@@ -143,6 +143,21 @@ impl<'a> Groups<'a> {
             group: session_group(&matches, named).map(|p| p.id.clone()),
         })
     }
+
+    /// [`Groups::place`] of session `sid` whose workspace has `repo_key`
+    /// (none: it couldn't be read).
+    pub fn place_of(
+        &self,
+        sid: &str,
+        repo_key: Option<&str>,
+        named: Option<&str>,
+    ) -> Result<Place, String> {
+        let repo_key = repo_key.ok_or("the repo of the session's workspace couldn't be read")?;
+        Ok(Place {
+            session: Some(sid.into()),
+            ..self.place(repo_key, named)?
+        })
+    }
 }
 
 /// The groups as they stand when a terminal's launch comes in, for its
@@ -155,6 +170,14 @@ pub struct LocalGroups {
 }
 
 impl LocalGroups {
+    pub fn groups(&self) -> Groups<'_> {
+        Groups {
+            list: self.list.as_ref(),
+            repos: &self.repos,
+            host_id: &self.host_id,
+        }
+    }
+
     /// The id of the group a terminal's launch names by `address` (ASCII
     /// case ignored), its workspace's repo key read with `repo_key`; or why
     /// it is refused, with the addresses to choose from.
@@ -179,12 +202,7 @@ impl LocalGroups {
                 None => Ok(None),
             };
         };
-        let groups = Groups {
-            list: self.list.as_ref(),
-            repos: &self.repos,
-            host_id: &self.host_id,
-        };
-        let matches = groups.matching(&repo_key);
+        let matches = self.groups().matching(&repo_key);
         match launch_group(&matches, named.as_deref()) {
             Ok(_) => Ok(named),
             Err(refused) if matches.is_empty() => Err(refused.into()),

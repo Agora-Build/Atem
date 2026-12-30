@@ -1625,11 +1625,7 @@ impl HostBridge {
         repo_key: Option<&str>,
         named: Option<&str>,
     ) -> Result<Place, String> {
-        let repo_key = repo_key.ok_or("the repo of the session's workspace couldn't be read")?;
-        Ok(Place {
-            session: Some(sid.into()),
-            ..self.groups().place(repo_key, named)?
-        })
+        self.groups().place_of(sid, repo_key, named)
     }
 
     /// The groups' repos documents (`group_documents`): those held given

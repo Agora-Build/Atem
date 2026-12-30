@@ -16,9 +16,10 @@ fn credential(value: &str) -> WireCredential {
 
 fn value_of(source: &CredSource) -> Option<String> {
     let key = source.current().ok()?;
-    match &key.header {
-        KeyHeader::XApiKey(v) | KeyHeader::Bearer(v) => Some(v.to_string()),
-    }
+    let [value] = key.header.secrets()[..] else {
+        panic!("not one key")
+    };
+    Some(value.to_string())
 }
 
 /// The launch's credential is handed out as one `Arc` until a refresh

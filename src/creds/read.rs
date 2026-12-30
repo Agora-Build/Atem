@@ -38,6 +38,7 @@ use atem_client::credentials::base_url::{
     DEFAULT_OPENAI_BASE_URL, DEFAULT_UPSTREAM, base_url_ok, key_ok,
 };
 use atem_client::credentials::list::Entry;
+use atem_client::credentials::mcp;
 use atem_client::credentials::names::NAMES_LIST;
 use atem_client::credentials::read::{
     ManifestPin, PinnedManifest, ReadGrants, Signed, VerifiedDirectory, check_directory,
@@ -57,7 +58,7 @@ use super::station::{CredStation, RowView, StationError};
 use crate::memory::cred_agent::{CredAgentApi, Request};
 use crate::memory::cred_keys::{
     CRED_LOCKED, Coded, CredRow, CredScope, LIST_UNAVAILABLE, MAX_NAMES, NO_SECRET, Opened,
-    OpenedContent, is_agora,
+    OpenedContent, ServerMembers, is_agora,
 };
 use crate::memory::grant::GrantWire;
 use crate::memory::repo_names::labels_here;
@@ -205,6 +206,8 @@ pub enum Take {
     Token(TokenSpec),
     /// What a start request carries in place of its reference (`cred_key`).
     Key,
+    /// An MCP server's members, the secret ones too (`cred_server`).
+    Server,
 }
 
 /// A credential found: its reference, the scope and version of its row, the
@@ -240,6 +243,29 @@ impl Found {
             _ => None,
         }
     }
+}
+
+/// An MCP server of the list of names: its members, or why it can't be had.
+#[derive(Debug)]
+pub struct Server {
+    pub reference: Reference,
+    pub members: Result<ServerMembers, Failure>,
+}
+
+/// The MCP servers of `list` that are for a scope that `is_for` takes, each
+/// once.
+pub fn servers_for(list: &NamesList, is_for: impl Fn(&Scope) -> bool) -> Vec<Reference> {
+    let mut servers: Vec<Reference> = Vec::new();
+    for entry in list.entries() {
+        let reference = entry.reference();
+        if mcp::server_name(reference).is_some()
+            && entry.scopes().iter().any(&is_for)
+            && !servers.iter().any(|server| server.same(reference))
+        {
+            servers.push(reference.clone());
+        }
+    }
+    servers
 }
 
 /// The list of names as read, and what of it the caller can use.
@@ -943,6 +969,7 @@ impl Reader<'_> {
                 token: token.clone(),
             },
             Take::Key => Request::CredKey(asked),
+            Take::Server => Request::CredServer(asked),
         };
         let Opened { content, sessions } = self.agent.cred_row(request).map_err(Failure::agent)?;
         if let Some(kept) = kept.as_mut() {
@@ -1072,7 +1099,6 @@ impl Reader<'_> {
         defaults: &[HostDefault],
         take: &Take,
     ) -> Result<Found, Failure> {
-        let words = self.words();
         self.walk(order, &[NAMES_LIST], |reader, mut walk| {
             reader.prefetch(&mut walk)?;
             let list = reader.names_list(&mut walk)?;
@@ -1080,34 +1106,75 @@ impl Reader<'_> {
             if is_denied(reader.denied, reference.as_str()) {
                 return Err(Failure::denied(reference.as_str()).into());
             }
-            let mut listed = Vec::new();
-            for entry in list.entries() {
-                if entry.reference().same(&reference) {
-                    listed.push(words.scopes(entry.scopes()));
-                }
-            }
-            if listed.is_empty() {
-                return Err(Failure::not_listed(reference.as_str()).into());
-            }
-            let is_for = format!("{} is for {}", reference.as_str(), listed.join(", "));
-            let index = reader.index(walk.opened)?;
-            let hmacs = reader.hmacs(&index, order, &[reference.as_str()])?;
-            match reader.lookup(&mut walk, order, &hmacs, &reference, take) {
-                Ok(Some(found)) => Ok(found),
-                Ok(None) => Err(Failure::no_access(is_for).into()),
-                Err(Stop::Fail(Failure {
-                    exit: 3,
-                    scope: Some(scope),
-                    ..
-                })) => Err(Failure::no_access(format!(
-                    "{is_for}; the lookup stops at {}, whose key this host hasn't been given",
-                    words.scope(&scope)
-                ))
-                .into()),
-                Err(stop) => Err(stop),
-            }
+            reader.find_listed(&mut walk, order, &list, &reference, take)
         })?
         .ok_or_else(|| Failure::not_listed(word))
+    }
+
+    /// `reference` of `list`, `take`n in the first scope of `order` that has
+    /// it; where it is for in the words of a refusal.
+    fn find_listed(
+        &self,
+        walk: &mut Walk<'_>,
+        order: &[Scope],
+        list: &NamesList,
+        reference: &Reference,
+        take: &Take,
+    ) -> Result<Found, Stop> {
+        let words = self.words();
+        let mut listed = Vec::new();
+        for entry in list.entries() {
+            if entry.reference().same(reference) {
+                listed.push(words.scopes(entry.scopes()));
+            }
+        }
+        if listed.is_empty() {
+            return Err(Failure::not_listed(reference.as_str()).into());
+        }
+        let is_for = format!("{} is for {}", reference.as_str(), listed.join(", "));
+        let index = self.index(walk.opened)?;
+        let hmacs = self.hmacs(&index, order, &[reference.as_str()])?;
+        match self.lookup(walk, order, &hmacs, reference, take) {
+            Ok(Some(found)) => Ok(found),
+            Ok(None) => Err(Failure::no_access(is_for).into()),
+            Err(Stop::Fail(Failure {
+                exit: 3,
+                scope: Some(scope),
+                ..
+            })) => Err(Failure::no_access(format!(
+                "{is_for}; the lookup stops at {}, whose key this host hasn't been given",
+                words.scope(&scope)
+            ))
+            .into()),
+            Err(stop) => Err(stop),
+        }
+    }
+
+    /// The MCP servers of the list of names that are for a scope of `order`
+    /// (designs/credentials.md "MCP servers"), each with its members or why
+    /// it can't be had: one that fails doesn't stop the others.
+    pub fn servers(&self, order: &[Scope]) -> Result<Vec<Server>, Failure> {
+        let read = self.walk(order, &[NAMES_LIST], |reader, mut walk| {
+            reader.prefetch(&mut walk)?;
+            let list = reader.names_list(&mut walk)?;
+            let mut servers = Vec::new();
+            for reference in servers_for(&list, |scope| order.contains(scope)) {
+                let found = reader.find_listed(&mut walk, order, &list, &reference, &Take::Server);
+                let members = match found {
+                    Ok(found) => match found.content {
+                        OpenedContent::Server(members) => Ok(members),
+                        _ => Err(another_kind()),
+                    },
+                    Err(Stop::Stale(failure)) if !walk.opened.refetched => {
+                        return Err(Stop::Stale(failure));
+                    }
+                    Err(Stop::Stale(failure) | Stop::Fail(failure)) => Err(failure),
+                };
+                servers.push(Server { reference, members });
+            }
+            Ok(servers)
+        })?;
+        Ok(read.unwrap_or_default())
     }
 
     /// The Agora connection whose App ID is `app_id`, among those a lookup

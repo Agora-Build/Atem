@@ -88,6 +88,7 @@ async fn start_with(
         linger: Duration::from_secs(2),
         claude_approvals: true,
         approval_script: Some(dir.path().join("approval-hook.sh")),
+        atem: "/opt/atem".into(),
         creds: crate::runtime::worker_creds::WorkerCreds::from_file(Default::default(), None),
     };
     let served = tokio::spawn(worker::serve(spec.clone(), listener, options));
@@ -659,6 +660,7 @@ async fn a_silent_connection_does_not_use_up_the_first_connect_window() {
         linger: Duration::from_secs(2),
         claude_approvals: true,
         approval_script: Some(dir.path().join("approval-hook.sh")),
+        atem: "/opt/atem".into(),
         creds: crate::runtime::worker_creds::WorkerCreds::from_file(Default::default(), None),
     };
     let served = tokio::spawn(worker::serve(spec.clone(), listener, options));

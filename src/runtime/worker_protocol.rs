@@ -5,7 +5,7 @@
 //!
 //! Connection: the worker speaks first with `hello` — except on the very
 //! first connection, where the broker first sends `start` (the launch
-//! environment, which is never written to disk) and the worker answers with
+//! environment and secrets, never written to disk) and the worker answers with
 //! `hello` once the agent runs. Terminal bytes are base64.
 
 use crate::chat::adapter::{AgentEvent, LogItem};
@@ -15,6 +15,7 @@ use crate::session_protocol::wire::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 /// The worker protocol version.
@@ -280,6 +281,30 @@ impl std::fmt::Debug for WireCredential {
     }
 }
 
+/// An MCP server of the account's a session gets (designs/credentials.md
+/// "MCP servers"): its address and what the session's proxy puts in there,
+/// or a program, which `atem mcp-server` starts. Like a [`WireCredential`]
+/// only ever in memory and in `start`, wiped when dropped, its secrets never
+/// in a `Debug`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpServer {
+    /// What stands after `MCP:`.
+    pub name: String,
+    /// None: a program.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, zeroize::Zeroizing<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<zeroize::Zeroizing<String>>,
+}
+
+impl std::fmt::Debug for McpServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "McpServer({}, ..)", self.name)
+    }
+}
+
 /// Broker → worker.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -293,6 +318,9 @@ pub enum BrokerMsg {
         /// `credentials`): the worker's key proxy holds it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         credential: Option<WireCredential>,
+        /// The MCP servers the agent gets.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        mcp: Vec<McpServer>,
     },
     /// Raw terminal input (base64), written only if `input_epoch` is not
     /// older than the worker's current one and, for a remote write,
@@ -455,10 +483,14 @@ impl std::fmt::Debug for BrokerMsg {
     // Never prints the environment, input bytes or paste text.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            BrokerMsg::Start { env, credential } => {
+            BrokerMsg::Start {
+                env,
+                credential,
+                mcp,
+            } => {
                 write!(
                     f,
-                    "Start({:?}, credential {})",
+                    "Start({:?}, credential {}, {mcp:?})",
                     env.as_ref().map(|e| e.0.len()),
                     credential.is_some()
                 )
@@ -883,7 +915,9 @@ pub fn decode_broker(line: &str) -> Result<BrokerMsg, String> {
         BrokerMsg::Paste { text, .. } if text.len() > MAX_PASTE => {
             return Err(format!("a paste holds at most {MAX_PASTE} bytes"));
         }
-        BrokerMsg::Start { env, credential } => {
+        BrokerMsg::Start {
+            env, credential, ..
+        } => {
             if let Some(env) = env {
                 crate::session::check_env(&env.to_os())?;
             }
@@ -950,6 +984,15 @@ mod tests {
         }
     }
 
+    fn mcp_server() -> McpServer {
+        McpServer {
+            name: "GitHub Copilot".into(),
+            url: Some("https://mcp.example.com/mcp".into()),
+            headers: [("X-Key".to_string(), "sk-\"hunter4\"".to_string().into())].into(),
+            query: Some("key=hunter5".to_string().into()),
+        }
+    }
+
     /// A credential out of #237's forms never reaches a worker: a value
     /// of 0 or 4,097 bytes or with a space, an empty upstream.
     #[test]
@@ -983,6 +1026,7 @@ mod tests {
                 value: String::new().into(),
                 ..credential()
             }),
+            mcp: Vec::new(),
         };
         assert!(decode_broker(&encode_broker(&start)).is_err());
         let line = encode_broker(&BrokerMsg::CredentialRefused {
@@ -1009,6 +1053,7 @@ mod tests {
             let start = BrokerMsg::Start {
                 env: Some(LaunchEnv(env)),
                 credential: Some(credential()),
+                mcp: Vec::new(),
             };
             let wiped = encode_broker_wiped(&start);
             assert_eq!(wiped.as_str(), encode_broker(&start));
@@ -1032,14 +1077,22 @@ mod tests {
             BrokerMsg::Start {
                 env: Some(LaunchEnv(vec![("PATH".into(), "/bin".into())])),
                 credential: None,
+                mcp: Vec::new(),
             },
             BrokerMsg::Start {
                 env: None,
                 credential: None,
+                mcp: Vec::new(),
             },
             BrokerMsg::Start {
                 env: Some(LaunchEnv(vec![("PATH".into(), "/bin".into())])),
                 credential: Some(credential()),
+                mcp: Vec::new(),
+            },
+            BrokerMsg::Start {
+                env: None,
+                credential: None,
+                mcp: vec![mcp_server()],
             },
             BrokerMsg::Credential {
                 seq: 3,
@@ -1304,6 +1357,7 @@ mod tests {
         let start = BrokerMsg::Start {
             env: Some(LaunchEnv(many)),
             credential: None,
+            mcp: Vec::new(),
         };
         assert!(decode_broker(&encode_broker(&start)).is_err());
         let long = format!(r#"{{"v":1,"op":"stop","x":"{}"}}"#, "a".repeat(MAX_LINE));
@@ -1329,6 +1383,7 @@ mod tests {
                 upstream: "https://gateway.example.com/secret-path".into(),
                 value: "sk-ant-hunter3".to_string().into(),
             }),
+            mcp: vec![mcp_server()],
         };
         let paste = BrokerMsg::Paste {
             seq: 1,

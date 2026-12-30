@@ -10,6 +10,7 @@ with. It runs your coding agents (Claude Code and Codex) on your own machines:
 - Share facts, skills and notes across agents and machines, encrypted.
 - Keep connections to the services you use, such as Agora, OpenAI or Fish Audio,
   and let a program use one without showing the agent its key.
+- Give the agents your account's MCP servers, without showing them a key.
 - Test what you build: Agora tokens, voice AI and RTC test pages, a webhook
   receiver and a file server.
 

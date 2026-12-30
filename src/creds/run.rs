@@ -31,15 +31,13 @@ use zeroize::Zeroizing;
 
 use super::Exit;
 use super::agora;
-use super::cmd::{AskUnlock, Lookups};
+use super::cmd::{AskUnlock, Lookups, no_mcp_server, no_mcp_server_named};
 use super::hidden::Hidden;
 use super::names::HostDefault;
 use super::place::Told;
 use super::read::{Failure, Reader, Take};
 use crate::memory::cred_keys::OpenedContent;
-use crate::runtime::key_proxy::{
-    self, Api, KeyHeader, KeyProxy, KeySource, ProxyRefusal, UpstreamKey,
-};
+use crate::runtime::key_proxy::{self, Api, Held, KeyHeader, KeyProxy, UpstreamKey};
 use crate::runtime::{dotenv, worker_creds};
 
 const AGORA_APP_ID: &str = "AGORA_APP_ID";
@@ -92,10 +90,14 @@ async fn ran(
     };
     let referenced = lines.values().filter_map(|t| agora::reference(t.trim()));
     let words = referenced.map(str::to_owned).chain(names.iter().cloned());
+    let words: Vec<String> = words.collect();
+    words
+        .iter()
+        .try_for_each(|word| no_mcp_server_named(word))?;
     let lookups = Lookups::default();
     let (named, lines) = lookups
         .read(
-            words.collect(),
+            words,
             &Told::default(),
             AskUnlock::Session,
             move |reader, order, defaults| {
@@ -158,6 +160,7 @@ impl Credential {
         defaults: &[HostDefault],
     ) -> Result<Self, Failure> {
         let found = reader.find(order, word, defaults, &Take::Content)?;
+        no_mcp_server(&found.reference)?;
         let name = found.reference.as_str();
         let gives = match (&found.content, found.app_id()) {
             (OpenedContent::Value(value), _) => Gives::Value(value.clone()),
@@ -190,18 +193,6 @@ impl Credential {
             gives,
         })
     }
-}
-
-/// The one key of a command's local address.
-struct Held(Arc<UpstreamKey>);
-
-impl KeySource for Held {
-    fn current(&self) -> Result<Arc<UpstreamKey>, ProxyRefusal> {
-        Ok(self.0.clone())
-    }
-
-    /// The command keeps what it was given.
-    fn invalidate(&self, _: &Arc<UpstreamKey>) {}
 }
 
 /// Whether `name` can be a variable's.

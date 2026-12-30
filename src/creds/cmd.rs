@@ -30,9 +30,11 @@ use std::collections::BTreeMap;
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use atem_client::account_key::SignedStatement;
 use atem_client::credentials::list::Entry;
+use atem_client::credentials::mcp;
 use atem_client::credentials::request::why_ok;
 use atem_client::credentials::verify::Device;
 use atem_client::credentials::{CredRequest, NamesList, Reference, Scope};
@@ -44,8 +46,8 @@ use super::Exit;
 use super::names::{self, HostDefault, Level, Target};
 use super::place::{self, Lookup, Told, UNTOLD, Words};
 use super::read::{
-    DENIED, Failure, Found, KeptRows, KeyFamily, LaunchRefusal, Reader, Resolved, Take, Usable,
-    is_denied, meant,
+    DENIED, Failure, Found, KeptRows, KeyFamily, LaunchRefusal, Reader, Resolved, Server, Take,
+    Usable, is_denied, meant, servers_for,
 };
 use super::station::{CredStation, DeviceView, HttpStation, RowView, StationError};
 use crate::memory::cred_agent::CredAgentApi;
@@ -329,6 +331,66 @@ pub fn values_at(
     })
 }
 
+/// The longest a launch waits for its MCP servers ([`servers_at`]): well
+/// within what a terminal waits for a launch
+/// (`runtime::commands::REPLY_WAIT`).
+pub const SERVERS_WAIT: Duration = Duration::from_secs(5);
+
+/// The MCP servers a session at `place` should get
+/// (designs/credentials.md "MCP servers"), read with the keys as they are
+/// now, each with its members or why it can't be had. When nothing could be
+/// read within [`SERVERS_WAIT`], those of the list this host last read, all
+/// with why. Blocking.
+#[cfg_attr(test, allow(dead_code))]
+pub fn servers_at(
+    src: crate::profile::Sources,
+    local: Local,
+    place: &Result<Place, String>,
+) -> Vec<Server> {
+    let local = Arc::new(local);
+    let host_id = &local.device.device_id;
+    let read = match place {
+        Ok(place) => place.order(host_id).and_then(|order| {
+            let (tx, read) = std::sync::mpsc::channel();
+            let (local, place) = (local.clone(), place.clone());
+            // Left to end by itself when it takes longer.
+            std::thread::spawn(move || {
+                let servers = read_now(&src, &local, &place, |reader| reader.servers(&order));
+                let _ = tx.send(servers);
+            });
+            read.recv_timeout(SERVERS_WAIT)
+                .unwrap_or_else(|_| Err(Failure::unavailable("the Station took too long")))
+        }),
+        Err(why) => Err(Failure::new(1, UNTOLD, why.as_str())),
+    };
+    read.unwrap_or_else(|failure| {
+        let list = names::kept(&local.cred, local.list.account_id()).unwrap_or_default();
+        servers_not_read(&list, host_id, place.as_ref().ok(), &failure)
+    })
+}
+
+/// The MCP servers of `list`, none of which could be read (`failure`), that
+/// are for `place` on the host `host_id`, or may be when it can't be told.
+pub(super) fn servers_not_read(
+    list: &NamesList,
+    host_id: &str,
+    place: Option<&Place>,
+    failure: &Failure,
+) -> Vec<Server> {
+    let order = place.and_then(|place| place.order(host_id).ok());
+    let may_be = |scope: &Scope| match (&order, scope) {
+        (Some(order), scope) => order.contains(scope),
+        (None, Scope::Host(id)) => id == host_id,
+        (None, _) => true,
+    };
+    let servers = servers_for(list, may_be).into_iter();
+    let not_read = |reference| Server {
+        reference,
+        members: Err(failure.clone()),
+    };
+    servers.map(not_read).collect()
+}
+
 /// `failure`, naming the variable and the credential it was for.
 fn failure_for((var, word): (&String, &String), failure: Failure) -> Failure {
     Failure {
@@ -533,6 +595,11 @@ impl Lookups {
         self.caller.get().is_none_or(|c| c.place.is_some())
     }
 
+    /// Whether the command is in a session, asked now.
+    pub(super) async fn of_a_session(&self) -> Result<bool, Failure> {
+        Ok(self.started().await?.2.place.is_some())
+    }
+
     /// The caller, from `ask` until it could tell: one whose repo or group
     /// isn't known yet is asked for again at the next read.
     pub(super) async fn caller(
@@ -660,6 +727,7 @@ async fn looked(local: &Arc<Local>, caller: &Caller, told: &Told) -> Result<Look
 /// value's value, or an Agora connection's App ID, on stdout; or the
 /// contract's exit code with the reason on stderr.
 pub async fn get(word: String, told: Told) -> anyhow::Result<()> {
+    no_mcp_server_named(&word).map_err(exit)?;
     let found = Lookups::default()
         .read(
             vec![word.clone()],
@@ -669,6 +737,7 @@ pub async fn get(word: String, told: Told) -> anyhow::Result<()> {
         )
         .await
         .map_err(exit)?;
+    no_mcp_server(&found.reference).map_err(exit)?;
     let reference = found.reference.as_str();
     match (&found.content, found.app_id()) {
         (OpenedContent::Value(value), _) => print_value(value),
@@ -682,6 +751,28 @@ pub async fn get(word: String, told: Told) -> anyhow::Result<()> {
         .into()),
         _ => Err(exit(Failure::not_listed(reference))),
     }
+}
+
+/// The refusal of `atem cred get` and `run` when `reference` is an MCP
+/// server (designs/credentials.md "MCP servers").
+pub(super) fn no_mcp_server(reference: &Reference) -> Result<(), Failure> {
+    match mcp::server_name(reference) {
+        None => Ok(()),
+        Some(_) => Err(Failure::new(
+            1,
+            "mcp_server",
+            format!(
+                "{} is an MCP server: agents started by Atem get it by themselves",
+                reference.as_str()
+            ),
+        )),
+    }
+}
+
+/// [`no_mcp_server`] for a word that is a whole reference: known before
+/// anything is read or an unlock is asked for.
+pub(super) fn no_mcp_server_named(word: &str) -> Result<(), Failure> {
+    Reference::parse(word).map_or(Ok(()), |reference| no_mcp_server(&reference))
 }
 
 /// The value exactly; a newline after it only on a terminal, so `> file`

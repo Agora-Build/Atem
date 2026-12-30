@@ -47,6 +47,20 @@ impl DaemonFiles {
     }
 }
 
+/// The path of a program that runs as `exe`: Linux names a replaced
+/// executable "<path> (deleted)".
+pub fn replaced(exe: PathBuf) -> PathBuf {
+    match exe.to_str().and_then(|exe| exe.strip_suffix(" (deleted)")) {
+        Some(path) => PathBuf::from(path),
+        None => exe,
+    }
+}
+
+/// This program's path, as another one starts it.
+pub fn own_program() -> io::Result<PathBuf> {
+    std::env::current_exe().map(replaced)
+}
+
 fn refuse(message: String) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, message)
 }

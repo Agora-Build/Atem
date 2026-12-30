@@ -8,11 +8,13 @@
 use super::adopt::{Adoption, SpawnRequest, WorkerHandle};
 use super::broker::{BrokerSession, Launcher, SessionState};
 use super::host_bridge::{Clock, HostBridge, Prepared, Ready, RemoteLaunch, SignInWait};
+use super::mcp_servers::{self, LookedUp};
 use super::ops::{BUSY, ClientUi, Op, OpCall, OpCalls, OpEnv, OpId, Waiters};
 use super::protocol::{
     ClientMsg, DecodeError, MAX_OUTPUT, PROTOCOL, RuntimeMsg, SessionSummary, b64, encode_runtime,
     input_bytes, paste_text,
 };
+use super::session_group::Place;
 use super::workspaces::lifecycle::{self, InFlight, LiveSession};
 use crate::app::App;
 use crate::session::{EXITED_KEEP, Provider, SessionId};
@@ -82,6 +84,8 @@ struct LaunchDone {
     /// A remote launch as it was handed out: queued again when its spawn
     /// boundary says to wait (`NotSpawned::Wait`).
     again: Option<RemoteLaunch>,
+    /// A line for each MCP server its agent doesn't get.
+    left_out: Vec<String>,
 }
 
 /// A launch's spawn begun (`on`) or returned: while it runs, its entry in
@@ -92,22 +96,28 @@ fn spawning(in_flight: &mut Option<InFlight>, on: bool) {
     }
 }
 
-/// Spawns `launch`, prepared as `ready`. One that read no credential, its
-/// guard refusing it then, reaches no launcher: refused at the spawn boundary
-/// as any launch, or, let through by now, waiting to be prepared again.
+/// Spawns `launch`, prepared as `ready`, with its MCP servers `mcp`. One that
+/// read no credential, its guard refusing it then, reaches no launcher:
+/// refused at the spawn boundary as any launch, or, let through by now,
+/// waiting to be prepared again.
 pub(crate) async fn spawn_ready(
     launcher: Launcher,
     launch: &RemoteLaunch,
     ready: Ready,
+    mcp: Vec<super::worker_protocol::McpServer>,
 ) -> anyhow::Result<(WorkerHandle, u64)> {
     let (guard, check) = (launch.guard.clone(), launch.check.clone());
     if ready.unread {
         super::adopt::before_spawn(Some(&guard), check.as_ref())?;
         return Err(super::adopt::NotSpawned::Wait.into());
     }
-    let (request, env) = (ready.request, ready.env);
+    let start = super::adopt::Start {
+        env: Some(ready.env),
+        credential: ready.credential,
+        mcp,
+    };
     launcher
-        .spawn_guarded(request, env, ready.credential, guard, check)
+        .spawn_guarded(ready.request, start, guard, check)
         .await
 }
 
@@ -911,6 +921,12 @@ impl Server {
         self.denied_unlocks.remove(sid.as_str());
     }
 
+    /// What a session's credentials are read with.
+    fn cred_resolver(&self) -> super::cred_launch::Resolver {
+        let bridge = self.bridge.as_ref();
+        bridge.map_or_else(super::cred_launch::host_resolver, |b| b.cred_resolver())
+    }
+
     /// A launch's worker started (or didn't).
     fn launched(&mut self, done: LaunchDone) {
         self.launching = self.launching.saturating_sub(1);
@@ -923,6 +939,7 @@ impl Server {
             in_flight,
             auth,
             again,
+            left_out,
         } = done;
         // Out of flight when this ends: its session, if any, is one of the
         // holds' sessions by then.
@@ -954,7 +971,11 @@ impl Server {
                     request.provider.as_str(),
                     handle.info.pid
                 );
-                let session = BrokerSession::launched(handle, &request, created_at_ms);
+                for text in &left_out {
+                    eprintln!("atem runtime: {}: {text}", request.session_id);
+                }
+                let mut session = BrokerSession::launched(handle, &request, created_at_ms);
+                session.left_out = left_out;
                 let summary = session.summary(false);
                 self.insert_session(session);
                 if remote.is_none() {
@@ -1265,6 +1286,7 @@ impl Server {
                 };
                 // What its group is judged by (designs/groups.md §4).
                 let groups = self.bridge.as_ref().map(HostBridge::local_groups);
+                let creds = self.cred_resolver();
                 self.launching += 1;
                 let launcher = self.options.launcher.clone();
                 let (tx, wake) = (self.launches.clone(), self.wake.clone());
@@ -1292,6 +1314,8 @@ impl Server {
                         let state = launcher.state().to_path_buf();
                         let config_dir = state.parent().unwrap_or(&state).to_path_buf();
                         let cwd = request.cwd.clone();
+                        let sid = request.session_id.to_string();
+                        let mut left_out = Vec::new();
                         let joined = tokio::task::spawn_blocking(move || {
                             let local =
                                 super::workspace_launch::local_launch(&config_dir, &state, &cwd);
@@ -1305,20 +1329,32 @@ impl Server {
                                     cwd: cwd.clone(),
                                 })
                             });
-                            let named = groups.unwrap_or_default().launch(
-                                || match &local.workspace {
-                                    Some(workspace) => workspace.repo.clone(),
-                                    None => Some(crate::memory::repo::repo_key_for(&cwd)),
-                                },
-                                group.as_deref(),
-                            );
+                            let repo = match &local.workspace {
+                                Some(workspace) => workspace.repo.clone(),
+                                None => Some(crate::memory::repo::repo_key_for(&cwd)),
+                            };
+                            let groups = groups.unwrap_or_default();
+                            // The group it names, and where its MCP servers
+                            // are looked up from.
+                            let named =
+                                groups
+                                    .launch(|| repo.clone(), group.as_deref())
+                                    .map(|named| {
+                                        let place = groups.groups().place_of(
+                                            &sid,
+                                            repo.as_deref(),
+                                            named.as_deref(),
+                                        );
+                                        (named, place)
+                                    });
                             (local, held, named)
                         })
                         .await;
                         let held = joined.as_ref().is_ok_and(|(_, held, _)| *held);
                         let named = match &joined {
                             Ok((_, _, named)) => named.clone(),
-                            Err(_) => Ok(None),
+                            // Nothing starts.
+                            Err(_) => Ok((None, Ok(Place::default()))),
                         };
                         // A check that didn't end (it panicked) starts
                         // nothing: a clone's own configuration never loads
@@ -1328,9 +1364,9 @@ impl Server {
                         );
                         let result = match (local, named) {
                             (Ok(_), Err(refused)) => Err(anyhow::anyhow!("{refused}")),
-                            (Ok(local), Ok(named)) => {
+                            (Ok(local), Ok((named, place))) => {
                                 request.group_id = named;
-                                Ok(local)
+                                Ok((local, place))
                             }
                             (Err(error), _) => Err(error),
                         };
@@ -1338,7 +1374,7 @@ impl Server {
                             Ok(_) if held => Err(anyhow::anyhow!("{}", lifecycle::BEING_DELETED)),
                             // Codex in a clone whose repo's configuration is
                             // off (owner decision 2026-12-12): refused.
-                            Ok(local)
+                            Ok((local, _))
                                 if super::workspace_launch::codex_refused(
                                     request.provider.as_str(),
                                     local.no_repo_config,
@@ -1349,14 +1385,20 @@ impl Server {
                                     super::workspace_launch::CODEX_REPO_CONFIG_OFF
                                 ))
                             }
-                            Ok(local) => {
+                            Ok((local, place)) => {
                                 request.workspace = local
                                     .workspace
                                     .as_ref()
                                     .map(super::adopt::SpawnWorkspace::of);
                                 request.no_repo_config = local.no_repo_config;
+                                let mcp = mcp_servers::for_launch(creds, place, &env).await;
+                                left_out = mcp.left_out;
+                                let start = super::adopt::Start {
+                                    mcp: mcp.servers,
+                                    ..env.into()
+                                };
                                 spawning(&mut in_flight, true);
-                                let spawned = launcher.spawn(request.clone(), env).await;
+                                let spawned = launcher.spawn(request.clone(), start).await;
                                 spawning(&mut in_flight, false);
                                 spawned
                             }
@@ -1371,6 +1413,7 @@ impl Server {
                             in_flight,
                             auth: None,
                             again: None,
+                            left_out,
                         }
                     };
                     // A task that panicked is still told (the launch
@@ -1388,6 +1431,7 @@ impl Server {
                             in_flight: None,
                             auth: None,
                             again: None,
+                            left_out: Vec::new(),
                         });
                     let _ = tx.send(done);
                     wake.notify_one();
@@ -2246,11 +2290,7 @@ impl Server {
             .values()
             .any(|s| s.cred.as_ref().is_some_and(|c| c.wants()))
         {
-            let resolver = self
-                .bridge
-                .as_ref()
-                .map(|b| b.cred_resolver())
-                .unwrap_or_else(super::cred_launch::host_resolver);
+            let resolver = self.cred_resolver();
             // Where each session's key is looked up from now, if it is
             // still allowed one (its profile, hosting, the pinned list);
             // none is without a session host.
@@ -2332,6 +2372,7 @@ impl Server {
                     // its provider's CLI (designs/agent-auth.md §2); the
                     // credentials it reads are resolved.
                     let ready = prepare_remote(prepared, workspace, held_check).await;
+                    let mut left_out = Vec::new();
                     let (request, result, no_start, auth) = match ready {
                         Ok(Ok(
                             ready @ Ready {
@@ -2340,8 +2381,17 @@ impl Server {
                             },
                         )) => {
                             let checked = ready.request.clone();
+                            // As a credential, not for a launch its guard
+                            // refuses.
+                            let mcp = if (launch.guard)() {
+                                let (creds, place) = (launch.creds.clone(), launch.place.clone());
+                                mcp_servers::for_launch(creds, place, &ready.env).await
+                            } else {
+                                LookedUp::default()
+                            };
+                            left_out = mcp.left_out;
                             spawning(&mut in_flight, true);
-                            let spawned = spawn_ready(launcher, &launch, ready).await;
+                            let spawned = spawn_ready(launcher, &launch, ready, mcp.servers).await;
                             spawning(&mut in_flight, false);
                             (checked, spawned, false, Some(Prepared::Checked(check)))
                         }
@@ -2402,6 +2452,7 @@ impl Server {
                         in_flight,
                         auth,
                         again: Some(launch),
+                        left_out,
                     }
                 };
                 // A task that panicked is still told (its outcome unknown;
@@ -2419,6 +2470,7 @@ impl Server {
                         in_flight: None,
                         auth: None,
                         again: None,
+                        left_out: Vec::new(),
                     });
                 let _ = tx.send(done);
                 wake.notify_one();
@@ -2492,6 +2544,10 @@ impl Server {
             restore: b64(&restore),
             offset,
         });
+        // What the launch left out, to the first who looks.
+        for text in std::mem::take(&mut session.left_out) {
+            client.send(&RuntimeMsg::Notice { text });
+        }
     }
 
     /// Output since the last pass to each attached frontend, a fresh restore

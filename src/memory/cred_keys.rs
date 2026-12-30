@@ -19,7 +19,8 @@
 //! connection's secret is used here: an Agora certificate signs a token
 //! ([`CredKeyring::token`]) and never leaves the agent; an `api_key` goes
 //! only to Atem's own code, for the service it is for
-//! ([`CredKeyring::key`]). A refusal carries a code
+//! ([`CredKeyring::key`]), and so do an MCP server's members, for the
+//! server alone ([`CredKeyring::server`]). A refusal carries a code
 //! (`Coded`, the socket's `code`): `cred_locked`, `list_unavailable`,
 //! `no_secret`, or the shared core's refusal class, so the caller's exit
 //! code is decided by the same class the core gives.
@@ -32,8 +33,9 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use atem_client::credentials::grant::{SealedGrant, open_grant_with_secret};
+use atem_client::credentials::mcp;
 use atem_client::credentials::names::Reference;
-use atem_client::credentials::sealed::{Content, open_value};
+use atem_client::credentials::sealed::{Content, Secret, open_value};
 use atem_client::credentials::statements::GrantType;
 use atem_client::credentials::value::TextBinding;
 use atem_client::credentials::verify::{Device, VerifiedGrant, verify_grant, verify_row};
@@ -161,6 +163,63 @@ pub enum OpenedContent {
     Names(String),
     /// A token an Agora connection signed, and its App ID (`cred_token`).
     Token { token: String, app_id: String },
+    /// An MCP server, whole (`cred_server`).
+    Server(ServerMembers),
+}
+
+/// The members of an MCP server's connection (designs/credentials.md "MCP
+/// servers"), by the shared core's rules (`credentials::mcp`): for what
+/// starts the server or calls it, never for the agent that uses it.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct ServerMembers {
+    pub public: BTreeMap<String, String>,
+    pub secret: BTreeMap<String, Zeroizing<String>>,
+}
+
+impl ServerMembers {
+    pub fn url(&self) -> Option<&str> {
+        self.public.get("url").map(String::as_str)
+    }
+
+    pub fn command(&self) -> Option<&str> {
+        self.public.get("command").map(String::as_str)
+    }
+
+    /// Not ticked: no agent gets it.
+    pub fn off(&self) -> bool {
+        self.public.contains_key("off")
+    }
+
+    pub fn args(&self) -> Vec<String> {
+        let args = self.public.get("args");
+        args.and_then(|args| serde_json::from_str(args).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn query(&self) -> Option<&Zeroizing<String>> {
+        self.secret.get("query")
+    }
+
+    pub fn headers(&self) -> BTreeMap<String, Zeroizing<String>> {
+        self.named("headers")
+    }
+
+    pub fn env(&self) -> BTreeMap<String, Zeroizing<String>> {
+        self.named("env")
+    }
+
+    fn named(&self, member: &str) -> BTreeMap<String, Zeroizing<String>> {
+        let text = self.secret.get(member);
+        text.and_then(|text| serde_json::from_str(text).ok())
+            .unwrap_or_default()
+    }
+}
+
+impl std::fmt::Debug for ServerMembers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let secret: Vec<&String> = self.secret.keys().collect();
+        write!(f, "ServerMembers({:?}, {secret:?}, ..)", self.public)
+    }
 }
 
 /// An opened row: its content, and the sessions a row in a host's scope is
@@ -178,6 +237,7 @@ impl std::fmt::Debug for Opened {
             OpenedContent::Connection(_) => "connection",
             OpenedContent::Names(_) => "names",
             OpenedContent::Token { .. } => "token",
+            OpenedContent::Server(_) => "server",
         };
         write!(f, "Opened({kind}, {:?}, ..)", self.sessions)
     }
@@ -472,6 +532,27 @@ impl CredKeyring {
         };
         Ok(Opened {
             content: OpenedContent::Value(Zeroizing::new(key.to_owned())),
+            sessions: content.sessions().to_vec(),
+        })
+    }
+
+    /// `cred_server`: the MCP server of the row, its secret members too. For
+    /// Atem's own code, which starts the server or calls it; no command
+    /// prints them.
+    pub(crate) fn server(&mut self, holder: &Holder, asked: &CredRow) -> Result<Opened> {
+        let (reference, content) = self.content(holder, asked)?;
+        let connection = match &content {
+            Content::Connection(connection) if mcp::server_name(&reference).is_some() => connection,
+            _ => return Err(no_secret(&reference, "MCP server")),
+        };
+        let secret = |(name, value): &(String, Secret)| {
+            (name.clone(), Zeroizing::new(value.expose().to_owned()))
+        };
+        Ok(Opened {
+            content: OpenedContent::Server(ServerMembers {
+                public: connection.public().iter().cloned().collect(),
+                secret: connection.secret().iter().map(secret).collect(),
+            }),
             sessions: content.sessions().to_vec(),
         })
     }
