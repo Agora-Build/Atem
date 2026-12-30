@@ -954,6 +954,8 @@ struct Entry {
     /// A chat message or a command of the agent's own: it is never queued
     /// behind the executing prompt.
     at_once: bool,
+    /// It was `executing` when the last run ended: `recover` settles it.
+    last_run: bool,
 }
 
 pub type IdSource = Box<dyn FnMut() -> String + Send>;
@@ -2657,6 +2659,7 @@ impl<J: Journal> SessionHost<J> {
             .into_iter()
             .map(|(rid, stored)| {
                 let entry = Entry {
+                    last_run: stored.state == ReceiptState::Executing,
                     stored,
                     submitted_by: None,
                     observe_deadline: None,
@@ -2740,8 +2743,10 @@ impl<J: Journal> SessionHost<J> {
     /// one too ("control revoked"), and the rest waits for its principal to
     /// be welcomed with `control` (`CONFIRM_MS`). An own device's chat message
     /// (§J) waits on after either end, for the pinned device list's word
-    /// alone (`control_gate`). `executing` work is never
-    /// dispatched again, only reconciled (`Effect::Reconcile`). If a
+    /// alone (`control_gate`). Work `executing` when the last run ended is never
+    /// dispatched again, only reconciled (`Effect::Reconcile`); what this run
+    /// started before (a message goes as soon as its session is adopted) isn't
+    /// touched. If a
     /// resolution can't be persisted, remote sessions stay disabled
     /// (`start_error`, the journal halted) and nothing is dispatched or
     /// reconciled.
@@ -2791,7 +2796,7 @@ impl<J: Journal> SessionHost<J> {
         let mut executing: Vec<&Entry> = self
             .receipts
             .values()
-            .filter(|e| e.stored.state == ReceiptState::Executing)
+            .filter(|e| e.last_run && e.stored.state == ReceiptState::Executing)
             .collect();
         executing.sort_by_key(|e| e.stored.order);
         let reconcile: Vec<Effect> = executing
@@ -2955,6 +2960,7 @@ impl<J: Journal> SessionHost<J> {
                 chat: None,
                 turn_id: None,
                 at_once: false,
+                last_run: false,
             },
         );
         Ok(())
@@ -4500,6 +4506,7 @@ impl<J: Journal> SessionHost<J> {
                 chat,
                 turn_id: None,
                 at_once: queue || command,
+                last_run: false,
             },
         );
         if !files.is_empty() {
@@ -4605,6 +4612,7 @@ impl<J: Journal> SessionHost<J> {
                     chat: None,
                     turn_id: None,
                     at_once: false,
+                    last_run: false,
                 });
                 self.out.push(Effect::Chat {
                     attachment: att.to_string(),

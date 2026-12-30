@@ -245,8 +245,8 @@ fn event<J: Journal + FailFsync>(rt: &mut Rt<J>, e: HostEvent) {
 
 /// The runtime again, after an orderly end or a crash; the agents run on.
 fn restart<J: Journal + FailFsync>(rt: &mut Rt<J>, orderly: bool) {
-    let runtime_gen = uuid(77);
     let runtime_epoch = rt.host.context().runtime_epoch + 1;
+    let runtime_gen = uuid(70 + runtime_epoch);
     event(
         rt,
         match orderly {
@@ -710,6 +710,25 @@ fn own_messages_wait_through_a_restart_and_a_crash() {
         assert_eq!(state(&rt, 2), rejected("control revoked"));
         assert!(!rt.host.asks_the_list());
     }
+}
+
+/// A message goes as soon as its session is adopted, and `recover` comes when
+/// every one is: what this run gave isn't the last run's.
+#[test]
+fn a_message_given_before_the_recovery_runs_on() {
+    let mut rt = waiting(WaitReason::Task);
+    send(&mut rt, MAC, 1);
+    restart(&mut rt, true);
+    rt.host.set_members(members(&[MAC]));
+    reason(&mut rt, None);
+    assert_eq!(given(&mut rt), [1]);
+    let settles = |fx: &[Effect]| fx.iter().any(|e| matches!(e, Effect::Reconcile { .. }));
+    assert!(!settles(&rt.host.recover()));
+    assert_eq!(state(&rt, 1).0, ReceiptState::Executing);
+    // The next run settles it.
+    rt.effects.clear();
+    restart(&mut rt, true);
+    assert!(settles(&rt.effects));
 }
 
 /// An integration's or a browser grant's waits 60 s for its sender after an
