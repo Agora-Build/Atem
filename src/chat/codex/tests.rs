@@ -1619,6 +1619,11 @@ mod script {
                 "• Unrecognized command '/nosuchcommand'. Type \"/\" for a list of supported commands.\n› /nosuchcommand\n\n  GPT-6.2 Sol low · ~/cproj",
                 "/nosuchcommand",
             ),
+            // The thread's title names keys.
+            (
+                "› Ask Codex to do anything\n\n  GPT-6.2 Sol low · ~/cproj · make esc close the dialog",
+                hint,
+            ),
         ] {
             assert_eq!(input_box(&screen(rest)), Some(input), "{rest}");
         }
@@ -1628,6 +1633,9 @@ mod script {
             "  >_ Session status\n   Overview   Configuration   Session\n  ←/→ tabs · ↑/↓/j/k select · c copy all · esc close",
             "› Ask Codex to do anything      │\n  GPT-6.2 Sol low · ~/cproj     │\n                                │ esc close · ↑/↓ read · f3 find …",
             "› Ask Codex to do anything\n  Browsing transcript · ↑↓/jk scroll · ↵ rewind · esc back",
+            // 46 columns: the footer's last words are cut.
+            "  >_ Session status\n   Overview   Configuration   Session\n  ←/→ tabs · ↑/↓/j/k select · c copy all · es…",
+            "› /status\n  >_ Session status\n  ←/→ tabs · ↑/↓/j/k select · c copy all · es…",
         ] {
             assert_eq!(input_box(&screen(menu)), None, "{menu}");
         }

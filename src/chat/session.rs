@@ -626,14 +626,28 @@ pub fn clean_prompt(text: &str, beside_files: bool) -> Result<&str, &'static str
     clean_text(text, beside_files)
 }
 
-/// A prompt whose first character that isn't a space is `/`: a command of the
-/// agent's own, which only a device may send (designs/agent-chat-api.md §3.7).
-pub fn is_command(text: &str) -> bool {
-    text.trim_start().starts_with('/')
+/// A character that shows nothing at a text's start: the agents skip U+FEFF
+/// there as a space.
+fn is_blank(c: char) -> bool {
+    c.is_whitespace() || atem_client::session::framing::is_format(c)
 }
 
-/// `clean_prompt`'s rules, for a command too.
-pub fn clean_text(text: &str, beside_files: bool) -> Result<&str, &'static str> {
+/// A prompt whose first character that isn't blank is `/`: a command of the
+/// agent's own, which only a device may send (designs/agent-chat-api.md §3.7).
+pub fn is_command(text: &str) -> bool {
+    text.trim_start_matches(is_blank).starts_with('/')
+}
+
+/// `clean_prompt`'s rules for a command, which is one line: as it is typed.
+pub fn clean_command(text: &str) -> Result<&str, &'static str> {
+    let text = clean_text(text, false)?.trim_matches(is_blank);
+    if text.contains('\n') {
+        return Err("a command is one line");
+    }
+    Ok(text)
+}
+
+fn clean_text(text: &str, beside_files: bool) -> Result<&str, &'static str> {
     if text.len() > MAX_PROMPT_BYTES {
         return Err("prompt too long (max 32768 bytes)");
     }
@@ -647,7 +661,7 @@ pub fn clean_text(text: &str, beside_files: bool) -> Result<&str, &'static str> 
         return Err("prompt is empty");
     }
     // Shell mode runs the command without a permission prompt.
-    if text.trim_start().starts_with('!') {
+    if text.trim_start_matches(is_blank).starts_with('!') {
         return Err("shell commands (!) are not available from the chat");
     }
     Ok(text)
@@ -2077,7 +2091,8 @@ impl ChatSession {
             // command.
             LogItem::Problem { .. }
             | LogItem::ToolResult { .. }
-            | LogItem::UnknownCommand { .. } => {}
+            | LogItem::UnknownCommand { .. }
+            | LogItem::Queued { .. } => {}
         }
         out
     }
@@ -2273,8 +2288,12 @@ impl ChatSession {
 
     /// A key typed at the terminal. At an Esc before the answer's first word
     /// Claude puts the prompt back into its input and records nothing: a
-    /// draft, until it is sent or a Ctrl+C clears it (then true).
+    /// draft, until it is sent or a Ctrl+C clears it (then true). An open
+    /// menu takes the key.
     pub fn on_key(&mut self, bytes: &[u8]) -> bool {
+        if self.status.menu {
+            return false;
+        }
         match (bytes, self.put_back) {
             (b"\x03", Some(true)) => {
                 self.put_back = Some(false);
@@ -2378,9 +2397,9 @@ impl ChatSession {
         Ok(Submitted::Busy(text))
     }
 
-    /// A command of the agent's own (`is_command`): refused as a force send
-    /// is; else its text, to type at once. Its message comes with the
-    /// worker's `LogItem::Command`, and nothing waits for a record of it.
+    /// The command `text` (`clean_command`): refused as a force send is. Its
+    /// message comes with the worker's `LogItem::Command`, and nothing waits
+    /// for a record of it.
     pub fn submit_command(
         &mut self,
         request_id: &str,
@@ -2388,8 +2407,8 @@ impl ChatSession {
         text: &str,
         input_count: u64,
         remote_controlled: bool,
-    ) -> Result<String, Vec<Out>> {
-        let text = self.admit(
+    ) -> Result<(), Vec<Out>> {
+        self.admit(
             request_id,
             generation,
             text,
@@ -2398,7 +2417,7 @@ impl ChatSession {
             Sent::Command,
         )?;
         self.record(request_id, RequestState::Accepted);
-        Ok(text.trim_start().to_string())
+        Ok(())
     }
 
     /// The checks of what is sent to the agent, in order; the cleaned text.
@@ -2450,7 +2469,7 @@ impl ChatSession {
         let (own, files) = files::split(text);
         let force = sent != Sent::Prompt;
         let clean = match sent {
-            Sent::Command => clean_text(&own, false),
+            Sent::Command => clean_command(&own),
             _ => clean_prompt(&own, !files.is_empty()),
         };
         if let Err(e) = clean {
@@ -2708,6 +2727,7 @@ impl ChatSession {
             | LogItem::TurnEnded { .. }
             | LogItem::CommandEnded
             | LogItem::UnknownCommand { .. }
+            | LogItem::Queued { .. }
             | LogItem::Command { .. }
             | LogItem::Problem { .. }
             | LogItem::ToolResult { .. } => {}

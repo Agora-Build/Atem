@@ -9,10 +9,10 @@ fn ms(n: u64) -> Duration {
 }
 
 /// The box was seen, empty, and `/x` was typed and written at `t`.
-fn typed(t: Instant, working: bool) -> Commands {
+fn typed(t: Instant) -> Commands {
     let mut c = Commands::default();
     c.on_screen(Some(""), t);
-    c.typed(1, "r1".into(), "/x one".into(), 5, working);
+    c.typed(1, "r1".into(), "/x one".into(), 5);
     assert!(c.written(1, t));
     assert!(!c.written(2, t), "another write's answer");
     c
@@ -20,7 +20,7 @@ fn typed(t: Instant, working: bool) -> Commands {
 
 /// A menu that opened at `t` and was told.
 fn menu(t: Instant) -> Commands {
-    let mut c = typed(t, false);
+    let mut c = typed(t);
     c.on_screen(None, t);
     assert!(c.looked(t + DRAWN, false).expect("opened").ran);
     assert!(c.menu(t + DRAWN, false));
@@ -56,7 +56,7 @@ fn a_menu_is_the_input_box_gone_after_a_command() {
     // At the terminal: no command from the chat was typed.
     c.on_screen(None, t);
     assert!(!c.menu(t + ms(5000), false));
-    let mut c = typed(t, true);
+    let mut c = typed(t);
     c.on_screen(None, t);
     assert!(!c.menu(t + DRAWN - ms(1), false), "half a frame");
     assert!(c.menu(t + DRAWN, false));
@@ -69,7 +69,7 @@ fn a_menu_is_the_input_box_gone_after_a_command() {
 #[test]
 fn an_answered_approval_leaves_no_menu() {
     let t = Instant::now();
-    let mut c = typed(t, true);
+    let mut c = typed(t);
     c.on_screen(None, t);
     c.held(t + ms(4000));
     assert!(!c.menu(t + ms(4000) + DRAWN - ms(1), false));
@@ -84,7 +84,7 @@ fn a_box_never_seen_makes_no_menu() {
     let t = Instant::now();
     let mut c = Commands::default();
     c.on_screen(None, t);
-    c.typed(1, "r1".into(), "/x".into(), 5, false);
+    c.typed(1, "r1".into(), "/x".into(), 5);
     c.written(1, t);
     c.on_screen(None, t + ms(10));
     assert!(c.waits(t + ms(1000), false));
@@ -93,37 +93,82 @@ fn a_box_never_seen_makes_no_menu() {
     assert!(!c.waits(t + ms(60_000), false));
 }
 
-/// The watch ends once the agent rested with its box there: a view opened at
-/// the terminal later is no menu. A queued command keeps it.
+/// The watch ends once the box stood for 2 s, whether the agent works or not:
+/// a view opened at the terminal later is no menu, and an interrupt stops the
+/// turn. What waits in Claude's queue keeps it, until that is empty.
 #[test]
-fn the_watch_ends_when_the_agent_rests() {
+fn the_watch_ends_when_the_box_stands() {
     let t = Instant::now();
-    let watches = |mut c: Commands, t: Instant| {
+    let watches = |c: &mut Commands, t: Instant| {
         c.on_screen(None, t);
-        c.menu(t + DRAWN, false)
+        let menu = c.menu(t + DRAWN, false);
+        c.on_screen(Some(""), t + DRAWN);
+        menu
     };
-    let looked = |t: Instant| {
-        let mut c = typed(t, true);
+    let looked = || {
+        let mut c = typed(t);
         assert_eq!(ran(&mut c, t + LOOK), Some(true));
+        c.rest(t + LOOK);
         c
     };
-    let t2 = t + LOOK;
-    let mut c = looked(t);
-    c.rest(t2, false);
-    c.rest(t2 + RESTED, false);
-    assert!(!watches(c, t2 + RESTED));
-    // It works, or starts to before the time is over.
-    let mut c = looked(t);
-    c.rest(t2, false);
-    c.rest(t2 + ms(1000), true);
-    c.rest(t2 + RESTED, false);
-    assert!(watches(c, t2 + RESTED));
-    // The command waits in Claude's queue.
-    let mut c = looked(t);
-    c.on_screen(Some(crate::chat::claude::INPUT_QUEUED), t2);
-    c.rest(t2, false);
-    c.rest(t2 + RESTED, false);
-    assert!(watches(c, t2 + RESTED));
+    let at = |n: u64| t + LOOK + ms(n);
+    let mut c = looked();
+    c.rest(at(1999));
+    assert!(watches(&mut c, at(1999)), "not yet");
+    let mut c = looked();
+    c.rest(at(2000));
+    assert!(!watches(&mut c, at(8000)));
+    let queue = |waits| [LogItem::Queued { waits }];
+    let mut c = looked();
+    c.read(&[], &queue(true));
+    c.read(&[], &queue(true));
+    c.read(&[], &queue(false));
+    c.rest(at(60_000));
+    assert!(watches(&mut c, at(60_000)), "one still waits");
+    c.read(&[], &queue(false));
+    c.rest(at(61_000));
+    c.rest(at(63_000));
+    assert!(!watches(&mut c, at(63_000)));
+}
+
+/// A command whose write failed leaves the watch as it was before it.
+#[test]
+fn a_command_that_was_not_written_is_not_watched() {
+    let t = Instant::now();
+    let mut c = Commands::default();
+    c.on_screen(Some(""), t);
+    c.typed(1, "r1".into(), "/x".into(), 5);
+    c.not_written(1);
+    c.on_screen(None, t);
+    assert!(!c.menu(t + ms(5000), false));
+    let mut c = typed(t);
+    assert_eq!(ran(&mut c, t + LOOK), Some(true));
+    c.typed(2, "r2".into(), "/y".into(), 6);
+    c.not_written(2);
+    c.on_screen(None, t + LOOK);
+    assert!(c.menu(t + LOOK + DRAWN, false), "the one before it");
+}
+
+/// The turn of a prompt pasted just before the command isn't the command's:
+/// nothing is decided while the box holds the command, and its menu is told.
+#[test]
+fn another_prompts_turn_decides_nothing() {
+    let t = Instant::now();
+    let turn = LogItem::TurnStarted {
+        turn_id: "t".into(),
+    };
+    let mut c = typed(t);
+    c.on_screen(Some("/x one"), t);
+    c.read(&[], &[turn.clone(), LogItem::CommandEnded]);
+    assert_eq!(ran(&mut c, t + ms(100)), None);
+    c.on_screen(None, t + ms(200));
+    assert!(c.menu(t + ms(200) + DRAWN, false));
+    // Nor with the command not drawn yet.
+    let mut c = typed(t);
+    c.read(&[], &[turn]);
+    assert_eq!(ran(&mut c, t), None);
+    c.on_screen(Some("/x one"), t + ms(50));
+    assert_eq!(ran(&mut c, t + LOOK), Some(false));
 }
 
 /// What hides the box in the turn a command started is no menu; one typed
@@ -131,14 +176,14 @@ fn the_watch_ends_when_the_agent_rests() {
 #[test]
 fn a_command_that_starts_a_turn_opens_no_menu() {
     let t = Instant::now();
-    let mut c = typed(t, false);
+    let mut c = typed(t);
     c.read(&[hook("/x  one")], &[]);
     assert_eq!(ran(&mut c, t), Some(true));
     c.on_screen(None, t);
     assert!(!c.menu(t + ms(1000), false));
-    let mut c = typed(t, true);
+    let mut c = typed(t);
     assert_eq!(ran(&mut c, t + LOOK), Some(true));
-    c.typed(2, "r2".into(), "/y".into(), 7, true);
+    c.typed(2, "r2".into(), "/y".into(), 7);
     c.written(2, t + LOOK);
     c.read(&[], &[user("/y")]);
     c.on_screen(None, t + LOOK);
@@ -154,17 +199,13 @@ fn what_tells_that_a_command_ran() {
         source: "clear".into(),
         same_log: false,
     };
-    let turn = LogItem::TurnStarted {
-        turn_id: "t".into(),
-    };
     for (events, log) in [
         (vec![hook("/x one")], vec![]),
         (vec![session], vec![]),
         (vec![], vec![user("/x one")]),
         (vec![], vec![LogItem::CommandEnded]),
-        (vec![], vec![turn.clone()]),
     ] {
-        let mut c = typed(t, false);
+        let mut c = typed(t);
         assert_eq!(ran(&mut c, t + ms(100)), None);
         c.read(&events, &log);
         assert_eq!(ran(&mut c, t + ms(100)), Some(true), "{events:?} {log:?}");
@@ -172,19 +213,20 @@ fn what_tells_that_a_command_ran() {
     }
     // Another prompt's records, or the running turn's, say nothing: it is
     // queued, or it printed, when the box is empty at the end of the look.
-    let mut c = typed(t, true);
-    c.read(&[hook("go")], &[user("go"), turn]);
+    let mut c = typed(t);
+    c.read(&[hook("go")], &[user("go")]);
     assert_eq!(ran(&mut c, t + LOOK - ms(1)), None);
     assert_eq!(ran(&mut c, t + LOOK), Some(true));
     // One whose agent exited (`/exit`).
-    let mut c = typed(t, false);
+    let mut c = typed(t);
+    c.on_screen(Some("/x one"), t);
     c.exited();
     assert_eq!(ran(&mut c, t), Some(true));
     // One whose write failed is answered as that.
-    let mut c = typed(t, false);
+    let mut c = Commands::default();
+    c.typed(1, "r1".into(), "/x".into(), 5);
     c.not_written(1);
-    assert_eq!(ran(&mut c, t + LOOK), None);
-    assert!(!c.waits(t + LOOK, false));
+    assert!(!c.waits(t, false));
 }
 
 /// Claude says so in its records, with an empty box; Codex leaves the command
@@ -193,13 +235,18 @@ fn what_tells_that_a_command_ran() {
 fn an_unknown_command_is_told_apart() {
     let t = Instant::now();
     let unknown = |name: &str| LogItem::UnknownCommand { name: name.into() };
-    let mut c = typed(t, false);
+    let mut c = typed(t);
     c.read(&[], &[unknown("y")]);
     assert_eq!(ran(&mut c, t), None, "another one, queued before");
     c.read(&[], &[unknown("x")]);
     let looked = c.looked(t, false).expect("told");
     assert_eq!((looked.ran, looked.left), (false, false));
-    let mut c = typed(t, true);
+    let mut c = Commands::default();
+    c.typed(1, "r1".into(), "/x.".into(), 5);
+    c.written(1, t);
+    c.read(&[], &[unknown("x")]);
+    assert_eq!(ran(&mut c, t), Some(false), "the sentence's point");
+    let mut c = typed(t);
     c.on_screen(Some("/x one"), t + ms(100));
     assert!(
         c.looked(t + LOOK - ms(1), false).is_none(),
@@ -207,23 +254,13 @@ fn an_unknown_command_is_told_apart() {
     );
     let looked = c.looked(t + LOOK, false).expect("told");
     assert_eq!((looked.ran, looked.left), (false, true));
-    assert_eq!(looked.look.seq, Some(1));
-    // Its first line, as far as the box shows it; not the box's own hint.
+    assert_eq!(looked.look.answers(), Some(1));
+    // As far as the box shows it; not the box's own hint.
     for (input, left) in [("/x o", true), ("Ask Codex to do anything", false)] {
-        let mut c = typed(t, false);
+        let mut c = typed(t);
         c.on_screen(Some(input), t);
         assert_eq!(c.looked(t + LOOK, false).unwrap().left, left, "{input}");
     }
-}
-
-/// From wherever the cursor is: Codex puts it at the start.
-#[test]
-fn the_keys_that_empty_the_input() {
-    assert_eq!(clear_keys("/x one"), b"\x05\x15");
-    assert_eq!(
-        clear_keys("/x one\ntwo\nthree"),
-        b"\x05\x15\x0b\x0b\x0b\x0b"
-    );
 }
 
 /// Agreed point 8: messages wait for the look, in their order, and one for
@@ -232,7 +269,7 @@ fn the_keys_that_empty_the_input() {
 fn messages_wait_until_it_is_known_what_the_command_did() {
     let t = Instant::now();
     let message = |epoch| BrokerMsg::SetInputEpoch { epoch };
-    let mut c = typed(t, false);
+    let mut c = typed(t);
     assert!(c.waits(t, false));
     c.wait(message(1));
     c.wait(message(2));
@@ -244,11 +281,26 @@ fn messages_wait_until_it_is_known_what_the_command_did() {
     assert!(c.waits(t + ms(2100), false), "behind the one that waits");
     assert_eq!(c.next_waiting(t + ms(2100), false), Some(message(2)));
     assert!(!c.waits(t + ms(2100), false));
-    // A broker that is gone asked for nothing any more.
-    let mut c = typed(t, false);
-    c.wait(message(1));
+}
+
+/// A broker that is gone asked for nothing any more; its command's look ends
+/// all the same, also when the write is done only then. The next broker's
+/// writes have numbers of their own.
+#[test]
+fn a_look_ends_without_its_broker() {
+    let t = Instant::now();
+    let mut c = Commands::default();
+    c.on_screen(Some(""), t);
+    c.typed(1, "r1".into(), "/x".into(), 5);
+    c.wait(BrokerMsg::SetInputEpoch { epoch: 1 });
     c.broker_gone();
-    assert_eq!(c.looked(t + LOOK, false).unwrap().look.seq, None);
+    assert!(c.written(1, t));
+    assert!(!c.written(1, t + ms(10)), "the next broker's");
+    c.not_written(1);
+    let looked = c.looked(t + LOOK, false).expect("over");
+    assert!(looked.ran);
+    assert_eq!(looked.look.answers(), None);
+    assert!(!c.waits(t + LOOK, false));
     assert_eq!(c.next_waiting(t + LOOK, false), None);
 }
 
@@ -323,7 +375,7 @@ fn a_menu_that_does_not_close_is_given_up() {
     assert!(!c.waits(now, false));
     // Until the box is seen and another command is typed.
     c.on_screen(Some(""), now);
-    c.typed(2, "r2".into(), "/y".into(), 9, false);
+    c.typed(2, "r2".into(), "/y".into(), 9);
     c.on_screen(None, now);
     assert!(c.menu(now + DRAWN, false));
 }

@@ -70,7 +70,10 @@ fn cut_item(item: &mut LogItem, max: usize) {
         | LogItem::Command { text, .. } => {
             cut(text, max);
         }
-        LogItem::TurnStarted { .. } | LogItem::TurnEnded { .. } | LogItem::CommandEnded => {}
+        LogItem::TurnStarted { .. }
+        | LogItem::TurnEnded { .. }
+        | LogItem::CommandEnded
+        | LogItem::Queued { .. } => {}
     }
 }
 

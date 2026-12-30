@@ -10,8 +10,8 @@
 //! - an agent whose box was never seen (a version that draws it another way)
 //!   has no menu;
 //! - only a command from the chat starts the watch for one, and the watch
-//!   ends once that command started a turn, or the agent rests with its box on
-//!   the screen;
+//!   ends once that command started a turn, or the box stood for 2 s with
+//!   nothing in Claude's queue;
 //! - the box on the screen again ends the menu, whoever closed it;
 //! - a close that fails forgets the box and the watch.
 //!
@@ -27,8 +27,8 @@ use std::time::{Duration, Instant};
 const LOOK: Duration = Duration::from_secs(2);
 /// A box gone for less may be half a frame.
 const DRAWN: Duration = Duration::from_millis(150);
-/// The agent rested with its box there for this long: a command typed before
-/// opens no menu any more (Claude runs what it queued as its turn ends).
+/// The box stood for this long and nothing is queued: a command typed before
+/// opens no menu any more.
 const RESTED: Duration = Duration::from_secs(2);
 /// Closing: from one Escape to the next, how long the agent may draw nothing
 /// after one, and the whole of it (below the host's 10 s for an interrupt).
@@ -40,14 +40,14 @@ const MAX_ESCAPES: u8 = 8;
 /// A command typed, until it is known what became of it.
 #[derive(Debug)]
 pub struct Look {
-    /// The broker's paste; none once that broker is gone.
-    pub seq: Option<u64>,
+    /// The broker's paste.
+    seq: u64,
+    /// That broker is gone: nobody waits for the answer.
+    orphan: bool,
     pub request_id: String,
     pub text: String,
     /// When it was typed (unix ms).
     pub at_ms: i64,
-    /// The agent worked then: a turn that starts isn't the command's.
-    working: bool,
     /// A command before it may still open a menu.
     watched: bool,
     /// When its Enter was written.
@@ -57,11 +57,14 @@ pub struct Look {
 }
 
 impl Look {
-    /// The input box still holds it: the agent didn't take it. (Its first
-    /// line, as far as the box shows it on one.)
+    /// The paste to answer, unless its broker is gone.
+    pub fn answers(&self) -> Option<u64> {
+        (!self.orphan).then_some(self.seq)
+    }
+
+    /// The input box still holds it, as far as the box shows it on one line.
     fn left_in(&self, input: Option<&str>) -> bool {
-        let line = self.text.lines().next().unwrap_or_default();
-        input.is_some_and(|i| !i.is_empty() && line.starts_with(i))
+        input.is_some_and(|i| !i.is_empty() && self.text.starts_with(i))
     }
 
     fn is(&self, text: &str) -> bool {
@@ -97,6 +100,9 @@ pub struct Commands {
     gone_since: Option<Instant>,
     /// A command typed from the chat may (still) open a menu.
     watching: bool,
+    /// What waits in Claude's queue for its turn's end: a command among it
+    /// opens its menu only then.
+    queued: usize,
     rested_since: Option<Instant>,
     look: Option<Look>,
     closing: Option<Closing>,
@@ -117,6 +123,10 @@ impl Commands {
         if let Some(closing) = &mut self.closing {
             closing.drawn = true;
         }
+    }
+
+    pub fn box_is_there(&self) -> bool {
+        self.input.is_some()
     }
 
     /// An approval or a question holds prompts: the box is gone for it, and
@@ -161,16 +171,16 @@ impl Commands {
         self.waiting.pop_front()
     }
 
-    /// The command `text` goes to the agent, which works now or not.
-    pub fn typed(&mut self, seq: u64, request_id: String, text: String, at_ms: i64, working: bool) {
+    /// The command `text` goes to the agent.
+    pub fn typed(&mut self, seq: u64, request_id: String, text: String, at_ms: i64) {
         let watched = std::mem::replace(&mut self.watching, true);
         self.rested_since = None;
         self.look = Some(Look {
-            seq: Some(seq),
+            seq,
+            orphan: false,
             request_id,
             text,
             at_ms,
-            working,
             watched,
             written: None,
             ran: None,
@@ -180,38 +190,50 @@ impl Commands {
     /// The write `seq` is done. True when it was the command's: its answer
     /// waits for the look.
     pub fn written(&mut self, seq: u64, now: Instant) -> bool {
-        match &mut self.look {
-            Some(look) if look.seq == Some(seq) => {
-                look.written = Some(now);
-                true
-            }
-            _ => false,
-        }
+        // Once: the next broker counts its writes from the start again.
+        let look = self.look.as_mut();
+        let Some(look) = look.filter(|l| l.seq == seq && l.written.is_none()) else {
+            return false;
+        };
+        look.written = Some(now);
+        true
     }
 
     /// The write `seq` didn't reach the agent.
     pub fn not_written(&mut self, seq: u64) {
-        self.look.take_if(|look| look.seq == Some(seq));
+        let not_written = |look: &mut Look| look.seq == seq && look.written.is_none();
+        if let Some(look) = self.look.take_if(not_written) {
+            self.watching = look.watched;
+        }
     }
 
-    /// What the agent reported: whether it tells what the command does.
+    /// What the agent reported: what waits in its queue, and whether it tells
+    /// what the command does.
     pub fn read(&mut self, events: &[AgentEvent], log: &[LogItem]) {
+        let another = (events.iter()).any(|e| matches!(e, AgentEvent::SessionStarted { .. }));
+        if another {
+            self.queued = 0;
+        }
+        for item in log {
+            match item {
+                LogItem::Queued { waits: true } => self.queued += 1,
+                LogItem::Queued { waits: false } => self.queued = self.queued.saturating_sub(1),
+                _ => {}
+            }
+        }
         let Some(look) = &mut self.look else { return };
         let turn = events.iter().any(
             |event| matches!(event, AgentEvent::PromptSubmitted { text, .. } if look.is(text)),
-        ) || log.iter().any(|item| match item {
-            LogItem::UserMessage { text, .. } => look.is(text),
-            LogItem::TurnStarted { .. } => !look.working,
-            _ => false,
-        });
+        ) || log
+            .iter()
+            .any(|item| matches!(item, LogItem::UserMessage { text, .. } if look.is(text)));
         // Another conversation, or it printed.
-        let ran = turn
-            || (events.iter()).any(|event| matches!(event, AgentEvent::SessionStarted { .. }))
-            || (log.iter()).any(|item| matches!(item, LogItem::CommandEnded));
+        let ran = turn || another || log.iter().any(|item| matches!(item, LogItem::CommandEnded));
         let name = look.text.split_whitespace().next().unwrap_or_default();
-        let unknown = log.iter().any(
-            |item| matches!(item, LogItem::UnknownCommand { name: n } if name.strip_prefix('/') == Some(n)),
-        );
+        let name = name.strip_prefix('/').unwrap_or(name).trim_end_matches('.');
+        let unknown = log
+            .iter()
+            .any(|item| matches!(item, LogItem::UnknownCommand { name: n } if n == name));
         if ran || unknown {
             look.ran.get_or_insert(ran);
         }
@@ -226,6 +248,7 @@ impl Commands {
         if let Some(look) = &mut self.look {
             look.ran.get_or_insert(true);
         }
+        self.input = None;
         self.waiting.clear();
         self.closing = None;
     }
@@ -235,31 +258,32 @@ impl Commands {
         self.waiting.clear();
         self.closing = None;
         if let Some(look) = &mut self.look {
-            look.seq = None;
+            look.orphan = true;
         }
     }
 
     /// The command whose look is over, and whether the agent took it. One it
-    /// didn't take is still in its input box when `left` says so.
+    /// didn't take is still in its input box when `left` says so; while it is
+    /// there, nothing is decided before the time is over.
     pub fn looked(&mut self, now: Instant, held: bool) -> Option<Looked> {
         let look = self.look.as_ref()?;
         let written = look.written?;
         let left = look.left_in(self.input.as_deref());
+        let over = now.saturating_duration_since(written) >= LOOK;
         let ran = match look.ran {
+            _ if left && !over => return None,
             Some(ran) => ran,
+            None if over => !left,
             None if self.menu(now, held) => true,
-            None if now.saturating_duration_since(written) >= LOOK => !left,
             None => return None,
         };
         let look = self.look.take().expect("there");
         Some(Looked { look, ran, left })
     }
 
-    /// Ends the watch once the agent, not `working`, rested with its box on
-    /// the screen and nothing queued.
-    pub fn rest(&mut self, now: Instant, working: bool) {
-        let queued = |input: &String| input.starts_with(crate::chat::claude::INPUT_QUEUED);
-        if working || self.look.is_some() || self.input.as_ref().is_none_or(queued) {
+    /// Ends the watch once the box stood long enough with nothing queued.
+    pub fn rest(&mut self, now: Instant) {
+        if self.look.is_some() || self.input.is_none() || self.queued > 0 {
             self.rested_since = None;
         } else if now.saturating_duration_since(*self.rested_since.get_or_insert(now)) >= RESTED {
             self.watching = false;
@@ -325,16 +349,9 @@ pub struct Looked {
     pub left: bool,
 }
 
-/// The keys that empty the agent's input of the command `text`: the cursor
-/// may be at its start (Codex puts it there), so to the end of the line
-/// first; then the lines after it, each with its line break.
-pub fn clear_keys(text: &str) -> Vec<u8> {
-    let mut keys = b"\x05\x15".to_vec();
-    for _ in text.lines().skip(1) {
-        keys.extend_from_slice(b"\x0b\x0b");
-    }
-    keys
-}
+/// The keys that empty the agent's input of a command: the cursor may be at
+/// its start (Codex puts it there), so to the end of the line first.
+pub const CLEAR_KEYS: &[u8] = b"\x05\x15";
 
 #[cfg(test)]
 #[path = "worker_command_tests.rs"]

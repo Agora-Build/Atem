@@ -56,8 +56,10 @@
 #                       in the box, as an unknown one does in Codex, until
 #                       Ctrl+E and Ctrl+U ("emptied"); any other is unknown
 #                       ("unknown <text>"). All but /config, /exit and
-#                       /stuck wait for a running turn's end. What is typed while a menu is
-#                       open goes into it ("into the menu <text>"). An Escape
+#                       /stuck wait for a running turn's end, recorded as
+#                       Claude's queue is. What is typed while a menu is
+#                       open goes into it ("into the menu <text>"). Ctrl+O
+#                       opens a view one Escape deep ("view"). An Escape
 #                       closes one level of the menu ("menu <levels left>"),
 #                       else interrupts the running turn, else opens the
 #                       rewind menu ("rewind"); while a file `deaf` exists, a
@@ -359,6 +361,7 @@ def command(text):
         events.write("stuck %s\n" % text)
     elif turns:
         later_commands.append(text)
+        log({"type": "queue-operation", "operation": "enqueue", "content": text})
         events.write("queued %s\n" % text)
     elif name == "/hello":
         begin_turn(text)
@@ -397,6 +400,11 @@ def keys(data):
     elif data == b"\x05\x15":
         in_box = ""
         events.write("emptied\n")
+    elif menu and data and START not in data:
+        events.write("into the menu %s\n" % data.decode("utf-8", "replace"))
+    elif data == b"\x0f":
+        menu = 1
+        events.write("view\n")
     else:
         return False
     draw()
@@ -575,6 +583,7 @@ while True:
         if not turns:
             waited, later_commands[:] = later_commands[:], []
             for text in waited:
+                log({"type": "queue-operation", "operation": "dequeue"})
                 command(text)
     for name in sorted(os.listdir(ctl)):
         if name.startswith("question-") and name[9:] not in asked:

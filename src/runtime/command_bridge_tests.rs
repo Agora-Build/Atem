@@ -103,6 +103,18 @@ impl Rig {
             .await
     }
 
+    /// Types `keys` at the terminal, on the device's stream of it, after
+    /// `typed` inputs.
+    async fn type_keys(&mut self, stream: &str, typed: &mut u64, keys: &[u8]) {
+        let fields =
+            json!({"stream_id": stream, "sequence": *typed, "bytes": STANDARD.encode(keys)});
+        let peer = &mut self.rt.peer;
+        peer.terminal("input", &self.sid, &self.pg, fields, Some(self.lease));
+        let written = |v: &Value| is_terminal(v, "written") && v["data"]["sequence"] == *typed;
+        peer.wait(written).await;
+        *typed += 1;
+    }
+
     /// `/config` sent and its menu told.
     async fn open_menu(&mut self) {
         let from = self.rt.peer.seen.len();
@@ -139,7 +151,8 @@ fn a_command_completes_and_its_message_stays() {
         let (sid, pg, lease) = (rig.sid.clone(), rig.pg.clone(), rig.lease);
         let rid = uuid::Uuid::new_v4().to_string();
         let peer = &mut rig.rt.peer;
-        let seen = submit_until_complete(peer, "conv-1", &sid, &pg, lease, &rid, "/context").await;
+        let text = "\u{feff}/context \n";
+        let seen = submit_until_complete(peer, "conv-1", &sid, &pg, lease, &rid, text).await;
         let complete = &seen.last().unwrap()["data"];
         assert_eq!(complete["op"], "complete", "{complete}");
         assert_eq!(complete["outcome"], "done");
@@ -271,6 +284,13 @@ fn an_unknown_command_leaves_nothing_in_the_input() {
         assert_eq!(rig.did(), ["stuck /stuck", "emptied"]);
         std::fs::write(rig.control.join("complete"), "").unwrap();
         final_receipt(&mut rig.rt.peer, &prompt).await;
+        for text in ["/context\ngo", "/model opus\ngo"] {
+            let command = rig.prompt(text);
+            assert_eq!(
+                rig.settled(&command).await,
+                refused("a command is one line")
+            );
+        }
         // Claude says it in its records.
         let command = rig.prompt("/nosuch");
         assert_eq!(rig.settled(&command).await, unknown);
@@ -329,6 +349,64 @@ fn a_command_that_ends_the_agent_completes() {
         assert_eq!(rig.settled(&command).await, done("sent as a command"));
         rig.chat_from(0, "message", |d| d["requestId"] == command.as_str())
             .await;
+        rig.rt.shutdown().await;
+    });
+}
+
+/// A person at the terminal, while a turn runs: what they type into the menu
+/// is no draft once they closed it there; a view they open later isn't the
+/// command's menu; what they type into the input box is a draft.
+#[test]
+fn a_menu_used_at_the_terminal_leaves_no_draft() {
+    local(async {
+        let mut rig = Rig::start().await;
+        let (sid, pg) = (rig.sid.clone(), rig.pg.clone());
+        let peer = &mut rig.rt.peer;
+        peer.terminal("subscribe", &sid, &pg, json!({}), None);
+        let attached = peer.wait(|v| is_terminal(v, "attached")).await;
+        let stream = attached["data"]["stream_id"].as_str().unwrap().to_string();
+        let mut typed = 0;
+        rig.prompt("go");
+        rig.chat_from(0, "status", |d| d["state"] == "working")
+            .await;
+        rig.open_menu().await;
+        let from = rig.rt.peer.seen.len();
+        for (keys, did) in [
+            ("auto", "into the menu auto"),
+            ("\x1b", "menu 1"),
+            ("\x1b", "menu 0"),
+        ] {
+            rig.type_keys(&stream, &mut typed, keys.as_bytes()).await;
+            rig.until_it_did(did).await;
+        }
+        rig.chat_from(from, "status", |d| d["menu"].is_null()).await;
+        let command = rig.prompt("/stuck");
+        let unknown = refused("the agent doesn't know this command");
+        assert_eq!(rig.settled(&command).await, unknown, "typed: no draft");
+
+        // The box has to stand for 2 s first.
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        rig.type_keys(&stream, &mut typed, b"\x0f").await;
+        rig.until_it_did("view").await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let opened = open_chat_any(&mut rig.rt.peer, "conv-2", &sid, &pg).await;
+        let status = &opened["data"]["status"];
+        assert_eq!(
+            (&status["state"], &status["menu"]),
+            (&json!("working"), &Value::Null)
+        );
+        rig.type_keys(&stream, &mut typed, b"\x1b").await;
+
+        let from = rig.rt.peer.seen.len();
+        std::fs::write(rig.control.join("complete"), "").unwrap();
+        rig.chat_from(from, "status", |d| d["state"] == "ready")
+            .await;
+        let command = rig.prompt("/context");
+        assert_eq!(rig.settled(&command).await, done("sent as a command"));
+        rig.type_keys(&stream, &mut typed, b"fix").await;
+        let command = rig.prompt("/context");
+        let draft = refused("the terminal has unsent input; finish or clear it there");
+        assert_eq!(rig.settled(&command).await, draft);
         rig.rt.shutdown().await;
     });
 }
