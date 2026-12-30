@@ -1212,6 +1212,13 @@ fn a_prompt_an_esc_put_back_is_a_draft() {
     s.on_key(ESC);
     assert!(s.has_unsent_input(2));
 
+    // Stopped from the app: nothing pressed at the terminal then holds it up.
+    let mut s = in_a_turn();
+    s.on_interrupt();
+    for key in [CTRL_C, ESC] {
+        assert!(!s.on_key(key) && !s.has_unsent_input(2), "{key:?}");
+    }
+
     let mut s = in_a_turn();
     s.on_log(entry("u1", "t1", "go", 1_020), 3, 2);
     let part = Part::Text {

@@ -1275,9 +1275,6 @@ impl Worker {
                         }
                         self.question_on_screen = question(&contents);
                         self.ready_question_on_screen = ready_question(&contents);
-                        if !self.asks_on_screen() {
-                            self.answer_from = None;
-                        }
                         self.hold_prompts();
                     }
                     if self
@@ -2011,6 +2008,9 @@ impl Worker {
     /// ends), keeps the activity from it and forwards what it read.
     fn poll_chat(&mut self) {
         let evidence = self.approvals.is_some();
+        if !self.asks_on_screen() {
+            self.answer_from = None;
+        }
         let codex = matches!(self.adapter, Some(ChatAdapter::Codex(_)));
         let now = now_ms();
         if let Some(ChatAdapter::Codex(codex)) = self.adapter.as_mut() {

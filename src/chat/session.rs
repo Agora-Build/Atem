@@ -2186,6 +2186,14 @@ impl ChatSession {
         false
     }
 
+    /// The app's own Esc: a prompt it puts back holds nothing up, since a
+    /// phone couldn't clear it.
+    pub fn on_interrupt(&mut self) {
+        if self.put_back.is_none() && self.unanswered() {
+            self.put_back = Some(false);
+        }
+    }
+
     /// A turn runs and nothing of its answer was read.
     fn unanswered(&self) -> bool {
         self.status.state == State::Working

@@ -765,7 +765,9 @@ impl BrokerSession {
 
     /// The app's own Esc, which interrupts the running turn.
     pub fn interrupt(&mut self, not_after: Option<u64>) -> anyhow::Result<u64> {
-        self.write_input(b"\x1b", WriteTag::Host, not_after)
+        let seq = self.write_input(b"\x1b", WriteTag::Host, not_after)?;
+        self.chat.on_interrupt();
+        Ok(seq)
     }
 
     /// Writes `bytes`, typed at the terminal, here or in an app.
