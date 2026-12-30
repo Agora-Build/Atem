@@ -481,8 +481,9 @@ Session-v1 `submit` with `kind:"interrupt"` or `kind:"stop"` and `payload: {}`
 - `interrupt` writes Esc only while the status is `working` or `waiting`;
   completes when the turn ends (chat `complete` with outcome `interrupted`).
   In `ready`/`unknown` it completes at once with detail "no turn was running" and
-  nothing written. While a menu is open it only closes that (section 3.7). With no turn state (no chat) it is `rejected`: "no turn
-  state; use the terminal". `outcome_unknown` ("no interrupt observed") after 10 s.
+  nothing written. While a menu is open it only closes that (section 3.7). With
+  no turn state (no chat) it is `rejected`: "no turn state; use the terminal".
+  `outcome_unknown` ("no interrupt observed") after 10 s.
 - `stop` stops the agent; completes at its exit. `rejected` "stop failed", or
   `outcome_unknown` "process still running" after 10 s.
 
@@ -494,8 +495,8 @@ use it), without `files` (`invalid_request`).
 
 - **Who may.** A native device with `control`. A service or a browser grant only
   when its ops have all five of `prompt`, `interrupt`, `stop`, `launch` and
-  `approval`; else `forbidden`, nothing recorded and no lease moved. Messages of other agents, tasks and host work
-  never run one.
+  `approval`; else `forbidden`, nothing recorded and no lease moved. Messages of
+  other agents, tasks and host work never run one.
 - **At once.** It is typed into the agent whether that is ready or works;
   `deliver` changes nothing. It is refused where a force send is (`busy` with
   the same `detail`), and like a prompt with unsent text in the terminal or a
