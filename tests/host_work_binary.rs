@@ -4847,10 +4847,12 @@ fn kept(dev: &mut Dev, r: &mut Router, sid: &str, text: &str) -> String {
     rid
 }
 
-/// `dev`'s chat says that `n` messages wait, and why.
+/// `dev`'s chat says that `n` messages wait, and why: at once, not with the
+/// next of the regular `status`.
 fn waits_for(dev: &mut Dev, r: &mut Router, n: u64, reason: &str) {
-    let waiting = json!({"n": n, "reason": reason});
+    let (waiting, start) = (json!({"n": n, "reason": reason}), Instant::now());
     dev.wait(r, |v| v["op"] == "status" && v["waiting"] == waiting);
+    assert!(start.elapsed() < Duration::from_secs(8), "told at once");
 }
 
 fn waiting_gone(dev: &mut Dev, r: &mut Router, rid: &str, outcome: &str) {
@@ -4967,8 +4969,9 @@ fn a_message_sent_during_a_task_goes_before_the_next_one() {
     });
 }
 
-/// A menu that a command opened keeps a message; an `interrupt` closes it, and
-/// the message goes by itself.
+/// A menu that a command opened keeps a message, also one sent while the
+/// command is on its way; an `interrupt` closes it, and the message goes by
+/// itself.
 #[test]
 fn a_message_goes_once_the_menu_is_closed() {
     let rig = message_rig(None);
@@ -4977,9 +4980,9 @@ fn a_message_goes_once_the_menu_is_closed() {
     let (mut mac, sid) = ready_session(&rig, &mut r);
     let command = uuid();
     send_prompt(&mut mac, &mut r, &sid, &command, "/config", None);
+    let message = kept(&mut mac, &mut r, &sid, "Now do this");
     receipt_in(&mut mac, &mut r, &command, "completed");
     mac.wait(&mut r, |v| v["op"] == "status" && v["menu"] == true);
-    let message = kept(&mut mac, &mut r, &sid, "Now do this");
     waits_for(&mut mac, &mut r, 1, "menu");
     // A command doesn't pass it, and says what is in the way.
     let id = send_prompt(&mut mac, &mut r, &sid, &uuid(), "/context", None);
@@ -5005,6 +5008,37 @@ fn a_message_goes_once_the_menu_is_closed() {
     assert!(!said.contains("into the menu"), "{said}");
     std::fs::write(rig.fake.join("complete"), "").unwrap();
     receipt_in(&mut mac, &mut r, &message, "completed");
+}
+
+/// A session's end sends no message: the open chat hears so, and the sender's
+/// receipt says it, also when a new runtime no longer lists the session.
+#[test]
+fn a_message_isnt_sent_once_its_session_ended() {
+    let mut rig = message_rig(None);
+    let mut r = Router::new(&rig.astation);
+    let (mut mac, sid) = ready_session(&rig, &mut r);
+    send_prompt(&mut mac, &mut r, &sid, &uuid(), "Clean the build", None);
+    user_message(&mut mac, &mut r, "Clean the build");
+    std::fs::write(rig.fake.join("question-1"), "").unwrap();
+    within("asked", || fake_events(&rig.fake).contains("question 1"));
+    std::thread::sleep(Duration::from_millis(800));
+    let message = kept(&mut mac, &mut r, &sid, "Then that");
+    waits_for(&mut mac, &mut r, 1, "question");
+    let mut binding = mac.read(&sid);
+    local_request(&rig, json!({"op":"stop","session_id":sid}), "stopped");
+    waiting_gone(&mut mac, &mut r, &message, "not_sent");
+    let ended = "the session ended; not sent";
+    let receipt = receipt_in(&mut mac, &mut r, &message, "rejected");
+    assert_eq!(receipt["detail"], ended, "{receipt}");
+    r.close(&mac.handle);
+
+    rig.restart();
+    let mut r = Router::new(&rig.astation);
+    let mut mac = Dev::new(&mut r, &rig.log, MAC, false);
+    binding["attachment_gen"] = json!(mac.a.welcome().attachment_gen);
+    let query = json!({"op": "receipt_query", "binding": binding, "request_ids": [message]});
+    let answer = mac.request(&mut r, query);
+    assert_eq!(answer["receipts"][0]["detail"], ended, "{answer}");
 }
 
 /// Every open chat shows the same messages in the same order, one opened later

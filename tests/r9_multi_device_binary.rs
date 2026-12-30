@@ -1538,8 +1538,9 @@ fn a_phones_file_survives_a_cut_and_goes_with_its_prompt() {
 }
 
 /// Files alone are a message of their own, without a text; a chat message
-/// takes files into a working agent's turn; and a prompt whose file went
-/// while it waited is refused before anything is typed.
+/// takes files into a working agent's turn, and keeps them from when it is
+/// given; and a prompt whose file went while it waited is refused before
+/// anything is typed.
 #[test]
 fn files_go_alone_into_a_turn_and_never_half() {
     let rig = Rig::new();
@@ -1602,12 +1603,29 @@ fn files_go_alone_into_a_turn_and_never_half() {
     };
     let refused = up.ask(&mut p, &mut router, "file_drop", json!({ "file_id": gone }));
     assert_eq!(refused["code"], "invalid_request", "{refused}");
+    // The agent asks something, so the chat message waits.
+    std::fs::write(fake.join("question-1"), "").unwrap();
+    agent_event(&fake, "question 1");
+    std::thread::sleep(Duration::from_millis(800));
+    let files = rig.sandbox.config().join("runtime/files").join(&sid);
+    let kept_from = || -> Value {
+        let about = std::fs::read(files.join(format!("{mid_turn}.json"))).unwrap();
+        serde_json::from_slice::<Value>(&about).unwrap()["named_at"].clone()
+    };
     let message = send(&mut p, &mut router, "look at it now", &mid_turn, true);
+    p.wait(&mut router, |v| {
+        v["op"] == "waiting" && v["requestId"] == message.as_str()
+    });
+    let sent = kept_from();
+    std::fs::write(fake.join("answer-1"), "").unwrap();
     let done = receipt(&mut p, &mut router, &message, "completed");
     assert_eq!(done["detail"], "delivered while busy", "{done}");
     agent_input(&fake, "/midturn.png (11 bytes, application/octet-stream)");
+    assert!(
+        kept_from().as_u64() > sent.as_u64(),
+        "from when it is given"
+    );
 
-    let files = rig.sandbox.config().join("runtime/files").join(&sid);
     std::fs::remove_dir_all(files.join(&gone)).unwrap();
     std::fs::write(fake.join("complete"), "").unwrap();
     receipt(&mut p, &mut router, &first, "completed");

@@ -625,6 +625,13 @@ printf ' Bash command\n $ touch made.txt\n Do you want to proceed?\n > 1. Yes\n 
 while read l; do echo "got:$l"; done
 "#;
 
+/// Claude Code's question (`AskUserQuestion`), with no hook involved.
+const CLAUDE_ASKS: &str = r#"#!/bin/sh
+echo ready
+printf ' Tea or coffee?\n > 1. Tea\n   2. Coffee\n   3. Chat about this\n Enter to select\n'
+while read l; do echo "got:$l"; done
+"#;
+
 impl Approving {
     fn start(sid: &str) -> Self {
         Self::start_with(sid, APPROVING)
@@ -712,13 +719,16 @@ impl Approving {
 
     /// The paste's result: consumed with `APPROVAL_IN_DIALOG`, nothing written.
     fn assert_held(&mut self, seq: u64, text: &str) {
+        self.assert_held_by(seq, text, "approval dialog is open");
+    }
+
+    /// Consumed, with `why`.
+    fn assert_held_by(&mut self, seq: u64, text: &str, why: &str) {
         let result = self.broker.result(seq);
         assert_eq!(result["consumed"], true, "{result}");
         assert_eq!(result["bytes_written"], 0, "{result}");
         assert!(
-            result["error"]
-                .as_str()
-                .is_some_and(|e| e.contains("approval dialog is open")),
+            result["error"].as_str().is_some_and(|e| e.contains(why)),
             "{result}"
         );
         // Whatever comes next on the screen, the prompt's bytes never do.
@@ -921,6 +931,19 @@ fn a_prompt_is_held_while_claudes_dialog_is_on_the_screen() {
     t.screen_shows("esc to cancel");
     t.paste_claude(1, "pasted-at-claudes-dialog");
     t.assert_held(1, "pasted-at-claudes-dialog");
+}
+
+/// The last word on a chat message that goes into a turn is the worker's: with
+/// a question on the screen it is given back, nothing written.
+#[test]
+fn a_message_into_a_turn_is_held_while_the_agent_asks() {
+    let mut t = Approving::start_as("ses-mmmmmmmm5555", CLAUDE_ASKS, "claude");
+    t.screen_shows("Enter to select");
+    t.broker.send(
+        json!({"op": "paste", "seq": 1, "text": "pasted-at-the-question", "input_epoch": 0,
+               "force_send": true}),
+    );
+    t.assert_held_by(1, "pasted-at-the-question", "asking a question");
 }
 
 /// Claude, through the real hook script: call A's PreToolUse, A's request,
