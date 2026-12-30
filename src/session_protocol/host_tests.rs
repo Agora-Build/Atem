@@ -2468,12 +2468,16 @@ fn a_force_send_starts_beside_the_executing_prompt() {
 }
 
 /// Refused `busy` with its own text, nothing recorded and no lease moved,
-/// while the runtime says something on the screen would take the Enter
-/// (`set_force_send_block`). While a task's turn runs: `host_work_tests.rs`.
+/// while the runtime says a task's turn runs or something on the screen
+/// would take the Enter (`set_force_send_block`).
 #[test]
-fn a_force_send_is_refused_busy_while_the_screen_holds_it() {
+fn a_force_send_is_refused_busy_while_the_runtime_says_so() {
     let mut rt = setup();
-    for block in [DETAIL_APPROVAL_WAITING, DETAIL_QUESTION_ON_SCREEN] {
+    for block in [
+        DETAIL_TASK_RUNNING,
+        DETAIL_APPROVAL_WAITING,
+        DETAIL_QUESTION_ON_SCREEN,
+    ] {
         rt.host.set_force_send_block(S1, Some(block));
         let m = force_send(&rt, None, 1, Some("force_send"));
         rt.send("c1", &m);

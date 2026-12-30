@@ -4913,6 +4913,54 @@ fn a_force_send_is_refused_where_its_enter_would_answer_something() {
     wait_state(&mut work_dev, &mut r, &t["task_id"], "completed");
 }
 
+/// Another agent's message is no task: its turn takes a force send as any
+/// working turn does, without a takeover, after a restart of the runtime too.
+#[test]
+fn a_force_send_joins_the_turn_of_another_agents_message() {
+    let mut rig = force_send_rig(Some("tool"));
+    let mut r = Router::new(&rig.astation);
+    let (mut mac, sid) = ready_session(&rig, &mut r);
+    let mut target = host();
+    target["session_id"] = json!(sid);
+    target["process_gen"] = json!(mac.a.target(&sid).unwrap().process_gen);
+    let now = r9log::host_now().wall_ms;
+    let id = uuid();
+    let message = json!({"message_id": id, "workflow_id": uuid(), "sender": format!("member:{MAC}"),
+        "created_at": now, "expires_at": now + 60_000, "target": target,
+        "text": "The API moved", "context": []});
+    let sent = mac.request(
+        &mut r,
+        json!({"op": "message_publish", "host": host(), "message": message}),
+    );
+    assert_eq!(sent["result"]["item"]["status"], "delivered", "{sent}");
+    within("the message taken", || {
+        let query = json!({"op": "message_query", "host": host(), "message_id": id});
+        mac.request(&mut r, query)["result"]["item"]["status"] == "consumed"
+    });
+    // Once the agent took it, nobody controls the session: no takeover.
+    mac.wait(&mut r, |v| {
+        v["op"] == "lease_changed" && v["reason"] == "released"
+    });
+    let force = |mac: &mut Dev, r: &mut Router, text: &str| {
+        let f = uuid();
+        send_prompt(mac, r, &sid, &f, text, Some("force_send"));
+        let delivered = receipt_in(mac, r, &f, "completed");
+        assert_eq!(delivered["detail"], "delivered while busy", "{delivered}");
+    };
+    force(&mut mac, &mut r, "Also run the linter");
+    drop((r, mac));
+    rig.restart();
+    let mut r = Router::new(&rig.astation);
+    let mut mac = Dev::new(&mut r, &rig.log, MAC, false);
+    mac.list(&mut r, &sid);
+    std::thread::sleep(Duration::from_millis(500));
+    force(&mut mac, &mut r, "And the tests");
+    within("both queued", || {
+        let events = fake_events(&rig.fake);
+        events.contains("queued Also run the linter") && events.contains("queued And the tests")
+    });
+}
+
 /// The fake Codex of `tests/fixtures/chat/fake-codex.py` behind the
 /// profile (Atem's Codex hooks on), steering input typed during a turn.
 fn codex_rig() -> (Rig, PathBuf) {

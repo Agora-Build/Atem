@@ -155,43 +155,26 @@ fn decodes(message: &Value) {
     wire::decode(&bytes).unwrap_or_else(|e| panic!("{message} does not decode: {e:?}"));
 }
 
-/// A force send is refused `busy` while a task's turn runs, nothing recorded,
-/// though its sender took the lease over. A plain prompt is queued behind the
-/// task's.
+/// Host work's turn itself holds no force send: which of its turns is a
+/// task's the runtime says (`set_force_send_block`).
 #[test]
-fn a_force_send_is_refused_busy_while_a_tasks_turn_runs() {
+fn a_force_send_joins_a_host_work_turn_a_plain_prompt_waits() {
     let mut rt = setup();
     host_work(&mut rt, HW);
     submit_host_work(&mut rt, HW, prompt_data(HW, 1), provenance(TASK, SENDER));
-    assert_eq!(
-        rt.host.receipt(&rid(1)).unwrap().state,
-        ReceiptState::Executing
-    );
     acquire(&mut rt, "c1", C1, true);
     got(&mut rt, "c1");
-    let send = |rt: &mut FakeRuntime, n: u64, force: bool| {
+    for (n, force, state) in [
+        (2, true, ReceiptState::Executing),
+        (3, false, ReceiptState::Accepted),
+    ] {
         let mut data = prompt_data(C1, n);
         if force {
             data["deliver"] = json!("force_send");
         }
         rt.send("c1", &json!({"type": "session", "data": data}));
-        got(rt, "c1")
-    };
-    let refused = send(&mut rt, 2, true);
-    assert_eq!(error_code(&refused), "busy");
-    let error = refused.iter().find(|m| m["op"] == "error").unwrap();
-    assert_eq!(error["detail"], DETAIL_TASK_RUNNING);
-    assert!(rt.host.receipt(&rid(2)).is_none());
-    send(&mut rt, 3, false);
-    assert_eq!(
-        rt.host.receipt(&rid(3)).unwrap().state,
-        ReceiptState::Accepted
-    );
-    // The task's turn over: the force send goes.
-    let fx = rt.host.dispatch_report(&rid(1), done());
-    rt.apply(fx);
-    send(&mut rt, 4, true);
-    assert!(rt.host.receipt(&rid(4)).is_some());
+        assert_eq!(rt.host.receipt(&rid(n)).unwrap().state, state);
+    }
 }
 
 #[test]

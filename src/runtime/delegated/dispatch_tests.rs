@@ -1053,7 +1053,10 @@ fn withdrawals_at_the_start_settle_from_the_event() {
         // The hold released, then a revocation between the dispatch of the
         // other task and its start.
         rig.bridge.start_view().standings.clear();
-        rig.bridge.renew_host_work_leases();
+        rig.bridge.renew_host_work_leases(&Cx {
+            client: &rig.app.astation_client,
+            sessions: &mut rig.sessions,
+        });
         let last = attempt(&rig, &revoked);
         rig.bridge.start_view().standings.insert(
             PHONE.into(),

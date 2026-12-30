@@ -650,7 +650,9 @@ and host work waits ("waiting for the question in the terminal to be
 answered"), since a task prompt refused at admission would leave its
 outcome unknown. A task's turn refuses a force send as well ("a task
 is running; send when it ends"), while the task prompt's terminal pause
-holds (durable across a restart) or its prompt executes. Known limits,
+holds (durable across a restart): the turn's last answer is the task's
+result. The turn of another agent's message, a reply or a result refuses
+none (`Pause::delivers`). Known limits,
 pending a capture: Esc in Claude's terminal with a force send queued, and
 a long multi-line one coming back as a paste placeholder.
 

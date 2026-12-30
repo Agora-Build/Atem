@@ -208,6 +208,9 @@ impl HostBridge {
         let Some((prompt, tag)) = self.render_task_prompt(&item, &paths)? else {
             return self.give(r, Reason::NotAccepted);
         };
+        // A message, or what only hands the session something: no task's turn.
+        let delivers = r.state.kind == Kind::Message
+            || (self.work.store.as_ref().unwrap()).delivers(&r.task.task_id)?;
         // One `BEGIN IMMEDIATE` transaction: the task still waits, and its
         // attempt (no earlier one live); committed before the submit.
         let attempt = {
@@ -242,7 +245,9 @@ impl HostBridge {
         }
         // The start check may be asked about it from here on.
         self.start_view().register(&attempt.attempt_id, task);
-        if let Err((detail, error)) = self.record_prompt_pause(&sid, &attempt.attempt_id, &tag) {
+        if let Err((detail, error)) =
+            self.record_prompt_pause(&sid, &attempt.attempt_id, &tag, delivers)
+        {
             eprintln!("atem runtime: {sid}: {detail}: {error}");
             // Never submitted: the attempt ends, never admitted.
             let wait = Some(Reason::AgentNotReady);
@@ -284,22 +289,17 @@ impl HostBridge {
         match refused {
             // Refused before anything was recorded: never admitted (or its
             // id another submitter's). A request the session host can never
-            // take is Paused, `failed` (a message, or one that only hands the
-            // session something, which no command shows, Cancelled); any other
-            // is tried again with a fresh id.
+            // take is Paused, `failed` (one that only `delivers`, which no
+            // command shows, Cancelled); any other is tried again with a
+            // fresh id.
             Some(code)
                 if self
                     .host
                     .attempt_receipt(&attempt.attempt_id, r.item_id())
                     .is_none() =>
             {
-                let store = self.work.store.as_ref().unwrap();
                 let reason = match code {
-                    ErrorCode::InvalidRequest
-                        if r.state.kind == Kind::Message || store.delivers(&r.task.task_id)? =>
-                    {
-                        Reason::NotAccepted
-                    }
+                    ErrorCode::InvalidRequest if delivers => Reason::NotAccepted,
                     ErrorCode::InvalidRequest => Reason::Failed,
                     _ => Reason::AgentNotReady,
                 };

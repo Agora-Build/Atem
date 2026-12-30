@@ -356,6 +356,10 @@ pub struct Pause {
     /// The bound on `CLOCK_MONOTONIC` (ms) of boot `boot_id`.
     pub until_mono_ms: u64,
     pub boot_id: String,
+    /// The prompt only hands the agent something (another agent's message, a
+    /// reply, a result): its turn is no task's, so a chat message may join it.
+    #[serde(default)]
+    pub delivers: bool,
 }
 
 /// What a pause's end is decided from, each pass.
@@ -393,6 +397,7 @@ impl Pause {
             until_wall_ms: now.wall_ms.saturating_add(PAUSE_BOUND_MS),
             until_mono_ms: now.mono_ms.saturating_add(PAUSE_BOUND_MS),
             boot_id: now.boot_id.clone(),
+            delivers: false,
         }
     }
 
@@ -515,6 +520,7 @@ pub fn load_pauses(state: &Path, sid: &str, now: &HostNow) -> Vec<Pause> {
                 until_wall_ms: written.saturating_add(PAUSE_BOUND_MS),
                 until_mono_ms: now.mono_ms.saturating_add(PAUSE_BOUND_MS),
                 boot_id: now.boot_id.clone(),
+                delivers: false,
             };
             (vec![pause], Some(error.to_string()))
         }
@@ -1100,7 +1106,10 @@ mod tests {
         let now = at(10_000, 20_000);
         let pauses = vec![
             Pause::new("r1", &Tag::parse("7QK2-M9XD-4TPA").unwrap(), &now),
-            Pause::new("r2", &Tag::parse("3RRW-0B9C-KQ1T").unwrap(), &now),
+            Pause {
+                delivers: true,
+                ..Pause::new("r2", &Tag::parse("3RRW-0B9C-KQ1T").unwrap(), &now)
+            },
         ];
         write_pauses(dir.path(), A, &pauses).unwrap();
         assert_eq!(load_pauses(dir.path(), A, &now), pauses);

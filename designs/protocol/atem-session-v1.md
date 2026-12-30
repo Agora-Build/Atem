@@ -1684,7 +1684,7 @@ keeps the message in its composer; the user sends again.
 
 | when | `detail` |
 |---|---|
-| a task's turn may run on the session: a `host-work` or task prompt's turn, or a local collaboration task's or a result delivery's (the task prompt's terminal pause holds, kept across a restart; or its prompt `executing` in this run) | `a task is running; send when it ends` |
+| a task's turn may run on the session, whoever sent the task (the task prompt's terminal pause holds, kept across a restart). A turn that only takes something in (another agent's message, a reply, a result) refuses none: the message joins it as any working turn | `a task is running; send when it ends` |
 | an approval waits, or the agent's own approval dialog is on the screen (the status `waiting`) | `an approval is waiting; answer it, then send` |
 | Codex 0.173's "Implement this plan?" prompt or its "Approaching rate limits" model switch is on the screen (shown after a turn ended, while Codex reads `ready`; every prompt and `model` switch is refused then, below) | `the agent is asking a question in the terminal; answer it there, then send` |
 | while the agent works, it asks something else on the screen that an Enter would answer: Claude's `AskUserQuestion` or `ExitPlanMode` selector (its PreToolUse read and its call not ended, backed by a screen check); Codex 0.173's `request_user_input` view, its permissions and network-access requests and its prompt to send input to a terminal (a screen check from the binary's UI strings, not a captured screen: Codex's hooks and rollout record none of them; Codex 0.163 has the approval dialogs only). These show only during a turn, where a plain prompt is refused already | `the agent is asking a question in the terminal; answer it there, then send` |
@@ -4865,8 +4865,10 @@ natives' gate's part, the native mailbox read to its head (host-work-v1
      keeps the lease while any request of its on that session is open
      (`accepted` or `executing`), not only for one turn: the runtime renews
      it on its own pass every 5 s (a 15 s lease, §5), and releases it at the
-     first pass after the last one settled. If the runtime stops, the lease
-     lapses after 15 s like any other. After a restart a turn still running
+     first pass after the last one settled. For another agent's message, a
+     reply or a result it does so once the agent has taken the prompt: no
+     task runs, and a chat message joins that turn. If the runtime stops,
+     the lease lapses after 15 s like any other. After a restart a turn still running
      and rebound (item 6) holds no lease: leases aren't persisted and
      host-work doesn't acquire again, so a native may acquire it without a
      takeover. A native member may take the lease over under §5 and §F's
