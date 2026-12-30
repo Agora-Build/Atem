@@ -1737,7 +1737,7 @@ wait for the same thing.
 | `reason` | the agent |
 |---|---|
 | `task` | runs a task, whoever sent it (its turn may run, also after a restart). A turn that only takes something in, such as another agent's message, a reply or a result, is no task: the message joins it as any working turn |
-| `typing` | has text in its terminal's input that nobody has sent, which the message would join |
+| `typing` | has text in its terminal's input that nobody has sent, which the message would join; also a draft set aside in Claude Code (Ctrl+S), which it puts back by itself |
 | `approval` | waits for an approval, a card or its own dialog |
 | `question` | asks something else on its screen, which an Enter would answer: Claude's `AskUserQuestion` or `ExitPlanMode` selector; Codex's `request_user_input` view, its "Implement this plan?" and "Approaching rate limits" prompts, its permissions and network-access requests and its prompt to send input to a terminal |
 | `menu` | has a menu open in its terminal ([../agent-chat-api.md](../agent-chat-api.md) §3.7). An `interrupt` closes it, and the message then goes by itself |
@@ -1808,7 +1808,11 @@ read's `binding`, as `cancel` does, and no other field.
   be open, else `stale_target`.
 - Every message that waits when the host gets it goes, in order; then the typed
   text is put back, once. If a dialog opens halfway, the rest waits for that
-  reason.
+  reason. An `interrupt` ends it at once and stops the turn: the rest waits again,
+  and the typed text may stay set aside.
+- What is typed in the terminal meanwhile goes in after the text once that is
+  back. If it isn't, or a dialog is up, only the text of it goes into the input,
+  not its Enter: it is never sent alone, and it answers nothing.
 - The answer is `send_anyway_result` `{outcome, draft?}`, only to the one who
   asked, with `generation` and `sequence`. `outcome` is `done` when at least one
   message went, else `not_possible`, also when the reason isn't `typing` (any

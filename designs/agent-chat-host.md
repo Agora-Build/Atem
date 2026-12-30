@@ -717,9 +717,12 @@ since it alone sees the input box; the text never leaves it.
 - **The time**: after 4 s no other message goes, and bringing the text back takes
   5 s at most. A dialog, a question or a menu ends it at once; so does a Stop from
   an app (an Esc), which waits for nothing: the text may stay set aside then.
-- Known limit: when Claude Code keeps the text set aside, the next message waits
+- Known limits: when Claude Code keeps the text set aside, the next message waits
   for `typing` until somebody sends or clears it at the terminal, since Claude
-  Code would put it back into the message after that.
+  Code would put it back into the message after that. And a text taller than the
+  box, with the cursor inside it, may show other lines when it is back: the answer
+  is `set_aside` then though it is there (in Codex it is emptied again and stays in
+  the history), and of the keys typed meanwhile only the text goes in.
 
 ### Commands of the agent's own
 
