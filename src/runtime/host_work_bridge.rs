@@ -170,8 +170,8 @@ pub struct RemoteLaunch {
     /// The group it names (`host_launch`'s `group_id`), kept with its
     /// session.
     pub named: Option<String>,
-    /// Where a `credentials` launch's credential is looked up from, or why
-    /// that couldn't be told.
+    /// Where its credentials are looked up from (a `credentials` launch's,
+    /// and those its environment names), or why that couldn't be told.
     pub place: Result<crate::runtime::session_group::Place, String>,
     pub session_id: String,
     pub process_gen: String,
@@ -194,8 +194,7 @@ pub struct RemoteLaunch {
     /// The managed settings its settings check reads
     /// ([`crate::runtime::agent_auth::managed_settings`]).
     pub managed: Vec<PathBuf>,
-    /// What resolves a `credentials` launch's credential before its spawn
-    /// (`cred_launch`).
+    /// What resolves those credentials before its spawn (`cred_launch`).
     pub creds: crate::runtime::cred_launch::Resolver,
 }
 

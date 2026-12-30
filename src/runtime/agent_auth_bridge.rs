@@ -99,8 +99,11 @@ pub struct Ready {
     /// A `credentials` launch let through: the account's credential, for
     /// its worker's `start` only (designs/agent-auth.md §2).
     pub credential: Option<crate::runtime::worker_protocol::WireCredential>,
-    /// A `credentials` launch refused: why, in words (never a value).
+    /// A credential of the launch didn't resolve: why, in words (never a
+    /// value).
     pub refused: Option<crate::runtime::cred_launch::CredRefused>,
+    /// It reads credentials, and read none, as its guard refuses it.
+    pub unread: bool,
 }
 
 impl RemoteLaunch {
@@ -127,6 +130,29 @@ impl RemoteLaunch {
         )?;
         request.workspace = Some(workspace);
         request.group_id = self.named.clone();
+        // A launch its guard already refuses (its sender's authority,
+        // hosting, its approval; a delegated launch's fences and expiry)
+        // reads no key: its spawn refuses it as before. (A delegated
+        // launch's own spawn check, which marks the launch let go, runs
+        // once, at the spawn.)
+        let place = || {
+            let place = self.place.as_ref();
+            place.map_err(|why| crate::runtime::cred_launch::no_place(why))
+        };
+        let (mut unread, mut refused) = (false, None);
+        // The credentials its environment names, before anything reads it
+        // (designs/agent-auth.md §1).
+        let named = crate::runtime::cred_launch::named_in(&env.env);
+        if !named.is_empty() {
+            if (self.guard)() {
+                match place().and_then(|place| self.creds.values(place, &named)) {
+                    Ok(values) => env = self.profile.filled_env(self.auth, env.env, values)?,
+                    Err(why) => refused = Some(why),
+                }
+            } else {
+                unread = true;
+            }
+        }
         // Its status check and login may run in a private directory: a
         // relative credential location means the workspace's, as for the
         // agent.
@@ -138,14 +164,18 @@ impl RemoteLaunch {
         ) {
             agent_auth::resolve_identity_paths(&mut env.env, &self.workspace.dir);
         }
-        let place = agent_auth::CheckPlace {
-            workspace: &self.workspace.dir,
-            repo_config_loads: !self.workspace.no_repo_config,
-            private: &self.private,
-            managed: &self.managed,
+        let decision = match &refused {
+            Some(why) => agent_auth::Decision::Refuse(why.refusal),
+            None => {
+                let at = agent_auth::CheckPlace {
+                    workspace: &self.workspace.dir,
+                    repo_config_loads: !self.workspace.no_repo_config,
+                    private: &self.private,
+                    managed: &self.managed,
+                };
+                agent_auth::decide(request.provider, &env, at, self.after_sign_in, timeout)
+            }
         };
-        let decision =
-            agent_auth::decide(request.provider, &env, place, self.after_sign_in, timeout);
         let bin = (decision == agent_auth::Decision::SignIn)
             .then(|| agent_auth::bin(request.provider, &env.env))
             .flatten();
@@ -153,37 +183,29 @@ impl RemoteLaunch {
         // credential looked up from its place, resolved now, before the
         // spawn; a refusal spawns nothing (e2e-encryption.md "The
         // `credentials` launch mode", "Before the spawn").
-        let (decision, credential, refused) = match decision {
-            // A launch its guard already refuses (its sender's authority,
-            // hosting, its approval; a delegated launch's fences and
-            // expiry) reads no key: its spawn refuses it as before. (A
-            // delegated launch's own spawn check, which marks the launch
-            // let go, runs once, at the spawn.)
-            agent_auth::Decision::Spawn(_)
-                if self.auth == agent_auth::AuthMode::Credentials && !(self.guard)() =>
-            {
-                (decision, None, None)
+        let resolves = self.auth == agent_auth::AuthMode::Credentials;
+        let (decision, credential) = match decision {
+            agent_auth::Decision::Spawn(_) if resolves && !(self.guard)() => {
+                unread = true;
+                (decision, None)
             }
-            agent_auth::Decision::Spawn(_) if self.auth == agent_auth::AuthMode::Credentials => {
+            agent_auth::Decision::Spawn(_) if resolves => {
                 let mut rows = crate::creds::read::KeptRows::default();
-                let resolved = self
-                    .place
-                    .as_ref()
-                    .map_err(|why| crate::runtime::cred_launch::no_place(why))
-                    .and_then(|place| self.creds.resolve(request.provider, place, &mut rows));
+                let resolved =
+                    place().and_then(|at| self.creds.resolve(request.provider, at, &mut rows));
                 match resolved {
                     Ok(credential) => {
                         request.cred_rows = rows;
-                        (decision, Some(credential), None)
+                        (decision, Some(credential))
                     }
-                    Err(refused) => (
-                        agent_auth::Decision::Refuse(refused.refusal),
-                        None,
-                        Some(refused),
-                    ),
+                    Err(why) => {
+                        let decision = agent_auth::Decision::Refuse(why.refusal);
+                        refused = Some(why);
+                        (decision, None)
+                    }
                 }
             }
-            decision => (decision, None, None),
+            decision => (decision, None),
         };
         Ok(Ready {
             request,
@@ -192,6 +214,7 @@ impl RemoteLaunch {
             bin,
             credential,
             refused,
+            unread,
         })
     }
 }
@@ -732,15 +755,15 @@ impl HostBridge {
         self.dir.parent().unwrap_or(&self.dir).join("sign-in")
     }
 
-    /// What resolves a `credentials` launch's credential and its session's
+    /// What resolves a launch's credentials and a `credentials` session's
     /// refreshes (`cred_launch`).
     pub fn cred_resolver(&self) -> crate::runtime::cred_launch::Resolver {
         self.work.creds.clone()
     }
 
     /// A launch handed out whose spawn boundary said to wait (a delegated
-    /// launch's check, or a `credentials` launch whose refused guard kept
-    /// its key unread, `adopt::NotSpawned::Wait`): out of the launcher's
+    /// launch's check, or a launch whose refused guard kept its credentials
+    /// unread, `adopt::NotSpawned::Wait`): out of the launcher's
     /// hands, queued again to be prepared again; nothing when it was fenced
     /// meanwhile (its pending entry gone).
     pub fn launch_again(&mut self, launch: RemoteLaunch) {

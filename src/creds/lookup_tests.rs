@@ -714,6 +714,70 @@ fn a_connection_gives_its_public_fields_only() {
     }
 }
 
+/// What a launch's environment gets of the credentials it names, in the
+/// scopes of its place: a named value, an Agora connection's App ID. One
+/// that gives none fails them all, naming its variable.
+#[test]
+fn a_launchs_environment_gets_values() {
+    let mut rig = Rig::new();
+    rig.books.commit(vec![
+        put_value(&repo(), "KEY", "sk-repo"),
+        put_value(&Scope::Global, "KEY", "sk-global"),
+        put_connection(
+            &group(),
+            "Agora:dev",
+            &[("app_id", APP_ID)],
+            &[("certificate", APP_ID)],
+        ),
+        put_connection(
+            &Scope::Global,
+            "Slack:bot",
+            &[("base_url", "https://slack.com")],
+            &[("api_key", "xoxb-1")],
+        ),
+        put_names(
+            vec![
+                entry("KEY", None, "", &[&repo()]),
+                entry("KEY", None, "", &[&Scope::Global]),
+                entry("Agora:dev", None, "", &[&group()]),
+                entry("Slack:bot", None, "", &[&Scope::Global]),
+            ],
+            &[],
+        ),
+    ]);
+    let values = |place: &Place, named: &[(&str, &str)]| {
+        let of = |(var, word): &(&str, &str)| (var.to_string(), word.to_string());
+        let named = named.iter().map(of).collect();
+        let order = place.order(HOST).unwrap();
+        cmd::values(
+            &rig.reader(&rig.station(), place),
+            &order,
+            &rig.defaults(),
+            &named,
+        )
+        .map(|values| {
+            let of =
+                |(var, value): (String, zeroize::Zeroizing<String>)| format!("{var}={}", *value);
+            values.into_iter().map(of).collect::<Vec<_>>().join(" ")
+        })
+        .map_err(|failure| (failure.launch_code(), failure.detail))
+    };
+    let app = format!("A={APP_ID} K=sk-repo");
+    assert_eq!(values(&in_repo(), &[("K", "key"), ("A", "Agora")]), Ok(app));
+    let anywhere = Place::default();
+    assert_eq!(values(&anywhere, &[("K", "KEY")]), Ok("K=sk-global".into()));
+    for (word, code) in [
+        ("NOT_THERE", "no_key"),
+        ("Slack:bot", "no_key"),
+        ("Agora:dev", "cred_no_grant"),
+    ] {
+        let (refused, why) = values(&anywhere, &[("K", "KEY"), ("V", word)]).unwrap_err();
+        assert_eq!(refused, code, "{why}");
+        assert!(why.starts_with(&format!("V=credential:{word}: ")), "{why}");
+        assert!(!why.contains("sk-") && !why.contains("xoxb"), "{why}");
+    }
+}
+
 /// What Atem's own code takes of a credential: a token its Agora connection
 /// signed, with the App ID and never the certificate; and what a start
 /// request carries in place of a reference. A row kept to another session

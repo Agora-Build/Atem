@@ -5339,9 +5339,11 @@ fn credentials_rig_with(
 }
 
 /// [`credentials_rig_with`] for Claude Code, or (`codex`) for Codex: the
-/// global scope then holds `CODEX_CRED_KEY` as `OPENAI_API_KEY`, and the
-/// profiles are Codex's, its CLI [`FAKE_CODEX`]: `keyed`, and `keyed-c`
-/// whose `CODEX_CLI_ARGS` pass `-c`.
+/// global scope then holds `CODEX_CRED_KEY` as `OPENAI_API_KEY` and
+/// `OSS_KEY` as `OSS_API_KEY`, and the profiles are Codex's, its CLI
+/// [`FAKE_CODEX`]: `keyed`, `keyed-c` whose `CODEX_CLI_ARGS` pass `-c`, and
+/// `oss` and `gone` (no sign-in mode), whose environment names
+/// `OSS_API_KEY` and a credential the account doesn't have.
 fn credentials_rig_as(
     codex: bool,
     locked: bool,
@@ -5372,7 +5374,13 @@ fn credentials_rig_as(
     );
     let _ = &v;
     let doc = if codex {
-        scenario::global_doc(&account, &[("OPENAI_API_KEY", CODEX_CRED_KEY)])
+        let global = atem_client::credentials::Scope::Global;
+        let mut books = scenario::Books::new(account);
+        books.commit(vec![
+            scenario::put_value(&global, "OPENAI_API_KEY", CODEX_CRED_KEY),
+            scenario::put_value(&global, "OSS_API_KEY", OSS_KEY),
+        ]);
+        books.doc()
     } else {
         scenario::global_doc(&account, &[("ANTHROPIC_API_KEY", CRED_KEY)])
     };
@@ -5403,6 +5411,19 @@ fn credentials_rig_as(
                     "CODEX_CLI_ARGS": "--search -c model_provider=corp"})
             .to_string(),
         );
+        let named = |file: &str, credential: &str| {
+            let path = dir.join(file);
+            let (bin, fake) = (bin.display(), rig.fake.display());
+            private(
+                &path,
+                &format!(
+                    "CODEX_CLI_BIN={bin}\nFAKE_DIR={fake}\nOSS_API_KEY=credential:{credential}\n"
+                ),
+            );
+            path
+        };
+        let oss_file = named("oss.env", "OSS_API_KEY");
+        let gone_file = named("gone.env", "NOT_THERE");
         private(
             &rig.sandbox.config().join("runtime.toml"),
             &format!(
@@ -5424,10 +5445,27 @@ provider = "codex"
 env_names = ["CODEX_CLI_BIN", "FAKE_DIR", "CODEX_CLI_ARGS"]
 env_file = {args_file:?}
 auth = ["credentials"]
+[[profiles]]
+id = "oss"
+revision = 1
+label = "Codex"
+provider = "codex"
+args = ["--profile", "oss"]
+env_names = ["CODEX_CLI_BIN", "FAKE_DIR", "OSS_API_KEY"]
+env_file = {oss_file:?}
+[[profiles]]
+id = "gone"
+revision = 1
+label = "Gone"
+provider = "codex"
+env_names = ["CODEX_CLI_BIN", "FAKE_DIR", "OSS_API_KEY"]
+env_file = {gone_file:?}
 "#,
                 folders = support::folders_toml(&rig.sandbox.home),
                 env_file = env_file.to_str().unwrap(),
-                args_file = args_file.to_str().unwrap()
+                args_file = args_file.to_str().unwrap(),
+                oss_file = oss_file.to_str().unwrap(),
+                gone_file = gone_file.to_str().unwrap()
             ),
         );
     } else {
@@ -5486,11 +5524,16 @@ fn launch_keyed(dev: &mut Dev, r: &mut Router, home: &Path) -> String {
 /// `dev`'s `credentials` launch of `profile`: its request id, once its
 /// answer came (`starting`).
 fn launch_profile(dev: &mut Dev, r: &mut Router, home: &Path, profile: &str) -> String {
+    launch_in_mode(dev, r, home, profile, "credentials")
+}
+
+/// [`launch_profile`] with the sign-in mode `auth`.
+fn launch_in_mode(dev: &mut Dev, r: &mut Router, home: &Path, profile: &str, auth: &str) -> String {
     let rid = uuid();
     let request = json!({"op":"host_launch","host":host(),"request_id":rid,
         "profile_id":profile,"profile_revision":1,
         "expires_at":r9log::host_now().wall_ms+15*60_000,
-        "workspace":home_workspace(home),"auth":"credentials"});
+        "workspace":home_workspace(home),"auth":auth});
     let answer = launch_answer(|| dev.request(r, request.clone()));
     assert_eq!(answer["result"]["launch"]["state"], "starting", "{answer}");
     rid
@@ -5754,6 +5797,9 @@ fn a_credentials_launch_runs_through_its_key_proxy() {
     }
     drop(dev);
 }
+
+/// A dummy value of the account's `OSS_API_KEY` in the Codex tests.
+const OSS_KEY: &str = "oss-dummy-binary-launch-0003";
 
 /// A dummy OpenAI key: the account's credential for Codex in these tests.
 const CODEX_CRED_KEY: &str = "sk-openai-dummy-binary-launch-0001";
@@ -6261,6 +6307,77 @@ fn a_credentials_launch_with_the_keys_locked_is_refused() {
     );
     assert!(cred.asked().is_empty(), "the Station was asked");
     assert!(!cred.rig.fake.join("argv").exists(), "the agent started");
+}
+
+/// A profile's `env_file` naming a credential (`VAR=credential:REF`,
+/// designs/agent-auth.md §1) end to end with the real runtime, read path
+/// and cred agent, no sign-in mode chosen: the agent's environment holds
+/// the account's value, looked up for this launch, and its arguments the
+/// profile's; the value is in no file of the runtime's. A credential the
+/// account doesn't have fails the launch `no_key` and, the keys locked, any
+/// fails it `cred_locked`, the detail naming the variable and the
+/// credential; nothing is spawned.
+#[test]
+fn a_profiles_environment_gets_the_accounts_credential() {
+    let mut cred = credentials_rig_as(true, false, None, &[], None);
+    let mut r = Router::new(&cred.rig.astation);
+    let mut dev = Dev::new(&mut r, &cred.rig.log, MAC, false);
+    let home = cred.rig.sandbox.home.clone();
+    let fake = cred.rig.fake.clone();
+    let refused = |dev: &mut Dev, r: &mut Router, profile: &str, code: &str, named: &str| {
+        let rid = launch_in_mode(dev, r, &home, profile, "none");
+        let report = report_until(dev, r, &rid, |v| v["auth"]["check"] == "refused");
+        assert_eq!(
+            report,
+            json!({"request_id":rid,"auth":{"mode":"none","check":"refused"},"refusal":code})
+        );
+        let launch = dev.request(
+            r,
+            json!({"op":"host_launch_query","host":host(),"request_id":rid}),
+        )["result"]["launch"]
+            .clone();
+        assert_eq!(launch["state"], "failed", "{launch}");
+        let detail = launch["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains(code) && detail.contains(named), "{launch}");
+    };
+    let named = "OSS_API_KEY=credential:NOT_THERE";
+    refused(&mut dev, &mut r, "gone", "no_key", named);
+    assert!(!fake.join("codex-args.txt").exists(), "the agent started");
+
+    let rid = launch_in_mode(&mut dev, &mut r, &home, "oss", "none");
+    dev.launched(&mut r, &rid);
+    assert_eq!(
+        launch_report(&mut dev, &mut r, &rid)["result"]["report"],
+        json!({"request_id":rid,"auth":{"mode":"none","check":"not_checked"}}),
+    );
+    within("the fake Codex recorded itself", || {
+        fake.join("codex-env.done").exists()
+    });
+    let env = std::fs::read_to_string(fake.join("codex-env.txt")).unwrap();
+    assert_eq!(exported(&env, "OSS_API_KEY").as_deref(), Some(OSS_KEY));
+    let args = std::fs::read_to_string(fake.join("codex-args.txt")).unwrap();
+    assert!(args.starts_with("--profile\noss\n"), "{args}");
+    assert!(!args.contains(OSS_KEY), "{args}");
+    assert!(!runtime_log(&cred.rig).contains(OSS_KEY));
+    for entry in walkdir(&cred.rig.sandbox.config()) {
+        if let Ok(bytes) = std::fs::read(&entry) {
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(!text.contains(OSS_KEY), "{}", entry.display());
+        }
+    }
+
+    std::fs::remove_file(fake.join("codex-args.txt")).unwrap();
+    let locked = Command::new(support::atem_bin())
+        .args(["cred", "lock"])
+        .env_clear()
+        .envs(cred.rig.sandbox.env())
+        .output()
+        .unwrap();
+    assert!(locked.status.success(), "{locked:?}");
+    cred.agent = None;
+    let named = "OSS_API_KEY=credential:OSS_API_KEY";
+    refused(&mut dev, &mut r, "oss", "cred_locked", named);
+    assert!(!fake.join("codex-args.txt").exists(), "the agent started");
 }
 
 /// A worker under a finite `RLIMIT_MEMLOCK` above the cred agent's 512 MiB

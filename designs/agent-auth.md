@@ -90,6 +90,37 @@ rest of the line, taken literally; one pair of matching surrounding quotes
 (refused, naming the line), and no repeated names. Any other name is read as
 JSON, as before. Both follow the same private-file rules.
 
+**A credential in `env_file`.** In either form a value `credential:REF` names
+a credential of the account ([credentials.md](credentials.md)) and is filled
+in at each launch from Astation (a launch from a shell, `atem agent launch`,
+keeps the shell's environment). This profile runs `codex --profile oss`, whose
+provider reads its key from `OSS_API_KEY`, with `OSS_API_KEY=credential:OSS_API_KEY`
+in the file:
+
+```toml
+[[profiles]]
+id = "codex"
+revision = 2
+label = "Codex"
+provider = "codex"
+args = ["--profile", "oss"]
+env_names = ["OSS_API_KEY"]
+env_file = "/home/me/.config/atem/codex-oss.env"
+```
+
+- It is looked up before the launch's checks (§2), in the session's scopes in
+  order (its repo, its group, this host, then `global`). A named value gives
+  its value and an Agora connection its App ID; any other connection gives
+  nothing and is refused.
+- Every mode does this, after it removes the names it takes out: a removed
+  name isn't looked up.
+- The value goes into that agent's environment only, so the agent holds it. It
+  is never in a file, a log, a report or a `runtime.toml` problem.
+- When one can't be filled in, nothing starts: the report is `refused` with
+  `no_key`, `cred_locked`, `cred_no_grant`, `cred_integrity` or
+  `cred_unavailable` (§3), whatever the mode, and the launch's `detail` names
+  the variable and the credential.
+
 ## 2. Modes at launch
 
 Provider key names, removed or required below:
@@ -353,9 +384,10 @@ sign-in just failed), so a launch can be signed in from another device:
   mode: its arguments would take it past the key proxy, §1, §2; the
   launch's `detail` says so),
   `sign_in_failed`, `sign_in_expired`, `sign_in_link_rejected`,
-  `sign_in_canceled`, and for `credentials` `cred_locked`, `cred_no_grant`,
-  `cred_integrity`, `cred_unavailable` (e2e-encryption.md "The
-  `credentials` launch mode", "Refusals").
+  `sign_in_canceled`, and for a credential that didn't resolve
+  `cred_locked`, `cred_no_grant`, `cred_integrity`, `cred_unavailable`
+  (e2e-encryption.md "The `credentials` launch mode", "Refusals"). These and
+  `no_key` come in every mode when `env_file` names a credential (§1).
 - `sign_in`: with `check: "signing_in"` (§4). The sign-in's link and
   user code go only to the principal whose launch started it and to native
   managers; a launch of another principal sharing it sees it as `opening`,
@@ -371,9 +403,10 @@ exactly as for `host_launch_query`. `busy` (the work database not open,
 
 A launch that fails for its sign-in carries a `detail` in `host_launch_query`
 (host-work §3, Stage 2's): `the agent's sign-in ended (<refusal>)`, or for the
-cases below their own. A `credentials` launch refused carries `the account's
-credential wasn't resolved (<refusal>): <words>` (the read's detail, such as
-`both_kinds` or `no_index_grant`, and the scope and name; never a value).
+cases below their own. A launch refused for a credential carries `the
+account's credential wasn't resolved (<refusal>): <words>` (the read's detail,
+such as `both_kinds` or `no_index_grant`, and the scope and name, after
+`VAR=credential:REF: ` for one `env_file` names; never a value).
 
 ### `host_launch_sign_in`
 

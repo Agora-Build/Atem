@@ -60,8 +60,10 @@ folders = ["~/Dev"]
 # or, when its name ends in .env (and it doesn't begin with `{`), NAME=value lines
 # taken literally (no export or expansion; one pair of surrounding quotes is removed).
 # Only names in this profile's env_names may appear; file values override exports.
+# A value `credential:NAME` is filled in from Atem Credentials at each launch, so
+# the file needs no key; here it holds OSS_API_KEY=credential:OSS_API_KEY.
 # Keep the environment file private (0600); do not put credential values here.
-# env_file = "/absolute/private/backend-env.json"
+# env_file = "/absolute/private/backend.env"
 #
 # Claude example: runs `claude --model sonnet` in the launch's workspace.
 # [[profiles]]

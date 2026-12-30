@@ -93,10 +93,10 @@ fn spawning(in_flight: &mut Option<InFlight>, on: bool) {
 }
 
 /// A remote launch prepared for its spawn (`RemoteLaunch::prepare`, off the
-/// async threads; a workspace being removed fails it first). A
-/// `credentials` launch whose guard refused at its preparation reads no
-/// key; when the guard passes again by now (it re-reads `runtime.toml`), it
-/// is prepared again, twice at most, so it reaches its spawn with its key.
+/// async threads; a workspace being removed fails it first). A launch
+/// whose guard refused at its preparation reads no credential; when the
+/// guard passes again by now (it re-reads `runtime.toml`), it is prepared
+/// again, twice at most, so it reaches its spawn with what it reads.
 pub(crate) async fn prepare_remote(
     launch: RemoteLaunch,
     workspace: super::adopt::SpawnWorkspace,
@@ -120,15 +120,7 @@ pub(crate) async fn prepare_remote(
             prepared.prepare(at, super::agent_auth::STATUS_TIMEOUT)
         })
         .await;
-        let unread = matches!(
-            &ready,
-            Ok(Ok(Ready {
-                decision: super::agent_auth::Decision::Spawn(_),
-                credential: None,
-                request,
-                ..
-            })) if request.credentials
-        );
+        let unread = matches!(&ready, Ok(Ok(Ready { unread: true, .. })));
         if !unread || tries >= 2 || !(launch.guard)() {
             return ready;
         }
@@ -924,8 +916,8 @@ impl Server {
                 return;
             }
             // Its spawn boundary says to wait (a delegated launch's check,
-            // or a `credentials` launch whose key its refused guard kept
-            // unread): queued again, prepared again, never `outcome_unknown`.
+            // or a launch whose credentials its refused guard kept unread):
+            // queued again, prepared again, never `outcome_unknown`.
             if let (Err(error), Some(again)) = (&result, again)
                 && error.downcast_ref::<super::adopt::NotSpawned>()
                     == Some(&super::adopt::NotSpawned::Wait)
@@ -2318,8 +2310,8 @@ impl Server {
                 let body = async move {
                     use super::agent_auth::Decision;
                     // Off the async threads: an `oauth` launch's checks run
-                    // its provider's CLI (designs/agent-auth.md §2); a
-                    // `credentials` launch resolves its key.
+                    // its provider's CLI (designs/agent-auth.md §2); the
+                    // credentials it reads are resolved.
                     let ready = prepare_remote(prepared, workspace, held_check).await;
                     let (request, result, no_start, auth) = match ready {
                         Ok(Ok(Ready {
@@ -2327,17 +2319,17 @@ impl Server {
                             env,
                             decision: Decision::Spawn(check),
                             credential,
+                            unread,
                             ..
                         })) => {
+                            let (guard, mut before) = (launch.guard.clone(), launch.check.clone());
+                            if unread {
+                                let waits = super::adopt::waits_for_credentials;
+                                before = Some(waits(guard.clone(), before));
+                            }
                             spawning(&mut in_flight, true);
                             let spawned = launcher
-                                .spawn_guarded(
-                                    checked.clone(),
-                                    env,
-                                    credential,
-                                    launch.guard.clone(),
-                                    launch.check.clone(),
-                                )
+                                .spawn_guarded(checked.clone(), env, credential, guard, before)
                                 .await;
                             spawning(&mut in_flight, false);
                             (checked, spawned, false, Some(Prepared::Checked(check)))
@@ -2347,9 +2339,9 @@ impl Server {
                             refused,
                             ..
                         })) => {
-                            // A `credentials` refusal, `settings_args` and
-                            // `codex_args` say why in the launch's `detail`
-                            // too.
+                            // A credential that didn't resolve,
+                            // `settings_args` and `codex_args` say why in
+                            // the launch's `detail` too.
                             use atem_client::session::agent_options::Refusal;
                             let detail = refused.map(|r| r.detail()).or_else(|| match refusal {
                                 Refusal::SettingsArgs => {

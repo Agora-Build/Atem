@@ -105,6 +105,14 @@ impl CredResolver for Scripted {
         let answers = self.answers.lock().unwrap();
         answers.first().cloned().expect("an answer")
     }
+
+    fn values(
+        &self,
+        _: &Place,
+        _: &BTreeMap<String, String>,
+    ) -> Result<BTreeMap<String, Zeroizing<String>>, CredRefused> {
+        unreachable!("a refresh reads no other credential")
+    }
 }
 
 /// Where these sessions look their key up from.

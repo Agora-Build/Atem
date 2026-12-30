@@ -870,7 +870,11 @@ impl Profile {
             };
             env.extend(values);
         }
-        let env = LaunchEnv(env.into_iter().collect());
+        self.checked_env(LaunchEnv(env.into_iter().collect()))
+    }
+
+    /// `env` as this profile's, when an agent can get it.
+    pub(super) fn checked_env(&self, env: LaunchEnv) -> Result<LaunchEnv> {
         crate::session::check_env(&env.to_os())
             .map_err(|_| anyhow!("profile environment is invalid or too large"))?;
         // The arguments it puts first follow `args`' model rule

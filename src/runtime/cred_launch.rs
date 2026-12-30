@@ -13,6 +13,7 @@
 //! worker (wiped once written), and the worker's key proxy. Nothing here
 //! logs it; a refusal's words name scopes and names, never a value.
 use super::broker::BrokerSession;
+use super::protocol::LaunchEnv;
 use super::worker_protocol::{CredentialKind, WireCredential};
 use crate::creds::read::{KeptRows, KeyFamily, KeyKind, LaunchRefusal};
 use crate::runtime::session_group::Place;
@@ -20,6 +21,7 @@ use crate::session::{Provider, SessionId};
 use atem_client::session::agent_options::Refusal;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use zeroize::Zeroizing;
 
 /// Why no credential resolved: the launch's refusal code (`no_key` or a
 /// `cred_*` one) and words naming the scope and name (never a value).
@@ -90,6 +92,24 @@ pub trait CredResolver: Send + Sync + 'static {
         place: &Place,
         kept: &mut KeptRows,
     ) -> Result<WireCredential, CredRefused>;
+
+    /// The values of the credentials a launch's environment names
+    /// ([`named_in`]), by variable, looked up from `place`.
+    fn values(
+        &self,
+        place: &Place,
+        named: &BTreeMap<String, String>,
+    ) -> Result<BTreeMap<String, Zeroizing<String>>, CredRefused>;
+}
+
+/// The credentials a launch's environment names (`VAR=credential:REF`,
+/// designs/agent-auth.md §1), by variable.
+pub fn named_in(env: &LaunchEnv) -> BTreeMap<String, String> {
+    let named = |(name, value): &(String, String)| {
+        let word = crate::creds::agora::reference(value.trim())?;
+        Some((name.clone(), word.to_string()))
+    };
+    env.0.iter().filter_map(named).collect()
 }
 
 /// Whose key a session of `provider` resolves.
@@ -139,16 +159,7 @@ impl CredResolver for HostResolver {
         place: &Place,
         kept: &mut KeptRows,
     ) -> Result<WireCredential, CredRefused> {
-        let src = crate::profile::Sources::current().map_err(|e| {
-            CredRefused::new(
-                Refusal::CredUnavailable,
-                format!("the atem config can't be read: {e:#}"),
-            )
-        })?;
-        let local = crate::creds::cmd::local(&src).map_err(|failure| CredRefused {
-            drop: true,
-            ..CredRefused::from(crate::creds::read::LaunchRefusal::from(failure))
-        })?;
+        let (src, local) = this_host()?;
         let resolved = crate::creds::cmd::refresh_key_at(
             &src,
             &local,
@@ -167,6 +178,32 @@ impl CredResolver for HostResolver {
             value,
         })
     }
+
+    fn values(
+        &self,
+        place: &Place,
+        named: &BTreeMap<String, String>,
+    ) -> Result<BTreeMap<String, Zeroizing<String>>, CredRefused> {
+        let (src, local) = this_host()?;
+        crate::creds::cmd::values_at(&src, &local, place, named)
+            .map_err(|failure| LaunchRefusal::from(failure).into())
+    }
+}
+
+/// This user's profile and step 1 of "Reading".
+#[cfg_attr(test, allow(dead_code))]
+fn this_host() -> Result<(crate::profile::Sources, crate::creds::cmd::Local), CredRefused> {
+    let src = crate::profile::Sources::current().map_err(|e| {
+        CredRefused::new(
+            Refusal::CredUnavailable,
+            format!("the atem config can't be read: {e:#}"),
+        )
+    })?;
+    let local = crate::creds::cmd::local(&src).map_err(|failure| CredRefused {
+        drop: true,
+        ..CredRefused::from(LaunchRefusal::from(failure))
+    })?;
+    Ok((src, local))
 }
 
 /// Sends `key` to the debug builds' fake upstream, when one is set
@@ -218,6 +255,15 @@ impl CredResolver for Unresolved {
             Refusal::CredUnavailable,
             "no resolver in this test",
         ))
+    }
+
+    fn values(
+        &self,
+        place: &Place,
+        _: &BTreeMap<String, String>,
+    ) -> Result<BTreeMap<String, Zeroizing<String>>, CredRefused> {
+        self.resolve(Provider::Codex, place, &mut KeptRows::default())
+            .map(|_| BTreeMap::new())
     }
 }
 
