@@ -51,26 +51,29 @@ These stay as defined. This document says only what differs.
 
 - In `Service:name`, the first `:` ends the service. `Service` is 1 to 32 characters of `[A-Za-z0-9 ._-]`, the first and last a letter or digit. `name` follows the display-name rule of [atem-identity.md](atem-identity.md): NFC, 1 to 64 characters.
 - Two references that differ only in ASCII case are the same. A rename is a delete and an add.
-- `atem.names` is reserved for the list below, in any case. No credential has that name.
+- `atem.names` and `atem.tools` are reserved for the two lists below, in any case. No credential has either name.
 
 **The sealed value** is strict JSON with exactly the members shown, at most 65,536 bytes in all.
 
 - `value` is the secret: UTF-8, at least 1 byte, with no NUL.
 - `public` and `secret` each hold 0 to 16 members. A member's name is 1 to 32 of `[a-z0-9_]`, and its value is a string of 1 to 4,096 bytes.
-- A row whose `kind` doesn't match its reference is refused as `mismatch` (exit 6). A `:` means a connection, and `atem.names` means the list.
+- A row whose `kind` doesn't match its reference is refused as `mismatch` (exit 6). A `:` means a connection, `atem.names` the list of names and `atem.tools` the agent tools.
 
 | Service | `public` | `secret` |
 |---|---|---|
 | `Agora` | `app_id`: 32 lowercase hex | `certificate`: 32 lowercase hex. Absent when the Agora project has none |
 | A service called from code, such as `OpenRouter` | `base_url`: an `https` URL, by the base-URL rule of "The `credentials` launch mode" | `api_key` |
+| `MCP`: a server whose tools agents use ("MCP servers") | `url`, or `command` and `args`; `off` | `headers` and `query` with a `url`, `env` with a `command`. Each absent when the server needs none |
 
 **A connection in several scopes** is one row per scope, each with the same reference and sealed content. No object links them. The manager writes them, their manifests and one directory in one commit, so Station's commit takes rows and manifests of several scopes at once, all or nothing.
 
 **A named value is in one scope.** Copy To makes a separate credential in another scope, with its own row and its own entry in the list. The same name may so exist in several scopes with different values.
 
-**A new key from the service.** When a service hands over a new key, the manager signs the new version of the connection's rows with no confirmation. That holds only while nothing but the secret changes: the same reference, the same scopes and the same public fields, and, for a row with `sessions`, the same sessions. A new version that changes a public field, such as `base_url` or `app_id`, asks for a fresh confirmation: it changes where the key is sent or which app it belongs to. Every other credential write asks for a fresh confirmation, except the two below.
+**A new key from the service.** When a service hands over a new key, the manager signs the new version of the connection's rows with no confirmation. That holds only while nothing but the secret changes: the same reference, the same scopes and the same public fields, and, for a row with `sessions`, the same sessions. A new version that changes a public field, such as `base_url` or `app_id`, asks for a fresh confirmation: it changes where the key is sent or which app it belongs to. Every other credential write asks for a fresh confirmation, except the three below.
 
 **A connection ticked as a whole.** A commit that only adds entries with no scope to the list of names, each for a connection, needs no confirmation. It writes the list and changes nothing else: no other row, no manifest of another scope, no default, and no entry the list already holds. It gives no host access ("The list of names").
+
+**A tick of the agent tools or of an MCP server.** Two commits need no confirmation. One writes only `atem.tools`, and only changes `on`, `scopes` and the order of entries it holds, removes entries or a built-in entry's `text`, or adds a built-in entry with nothing but `id`, `on` and `scopes`. The other changes only `off` of an MCP server's rows. A new entry of the owner's, and any new or changed `name`, `command` or `text`, ask for one: every agent the entry is for follows it from then on.
 
 **For one session.** A row in a `host` scope may carry one more member, `"sessions": ["ses-…", …]`, with 1 to 32 session ids. The host uses that row only for those sessions while they run, and treats it as absent for everything else. It is a rule the host applies, not a barrier against the user's other processes.
 
@@ -105,6 +108,63 @@ The list is one row in the `global` scope, named `atem.names`. It is signed, sea
 - The list holds no value and no key. The whole of it fits the sealed value's 65,536 bytes.
 - A manager writes it in the same commit as the rows it describes.
 - A host that finds no such row, or no directory yet, reads an empty list. A list that doesn't read strictly is refused as any row is (exit 6).
+
+## Agent tools
+
+What agents know from their start: the commands they may use on their host (tools) and how they work with each other (rules). The owner sets both in Astation, on the page Agent Tools.
+
+They are one row in the `global` scope, named `atem.tools`. It is signed, sealed, pinned and read as any row is, so no host and no agent can write it, and Station can't read it. Its sealed value:
+
+```json
+{"v":1,"kind":"tools",
+ "tools":[
+  {"id":"files","on":true,"scopes":[{"scope":"global"}]},
+  {"id":"memory","on":true,"scopes":[{"scope":"global"}]},
+  {"id":"dialf","on":true,"scopes":[{"scope":"host","id":"<host id>"}]},
+  {"id":"my-gh","name":"GitHub command line","command":"gh","on":true,"scopes":[{"scope":"global"}],
+   "text":"For issues and pull requests on GitHub, use gh. Start with gh --help."}],
+ "rules":[
+  {"id":"review","on":true,"scopes":[{"scope":"global"}]},
+  {"id":"my-merges","name":"One agent merges","on":true,"scopes":[{"scope":"group","id":"<group id>"}],
+   "text":"Only the agent on Truck merges pull requests."}]}
+```
+
+| Field | Rule |
+|---|---|
+| `tools`, `rules` | 0 to 32 entries each, shown to agents in this order |
+| `id` | 1 to 32 of `[a-z0-9-]`, unique in the row. That of an entry the owner made begins with `my-`, and no built-in one's does |
+| `on` | The tick. An entry that is off is kept and shown to no agent |
+| `scopes` | 1 to 64 scopes, each once, written as in the list of names: where it applies |
+| `name` | The display-name rule of [atem-identity.md](atem-identity.md). For the apps. Absent on a built-in entry |
+| `command` | Only on a tool: the program's name, 1 to 64 of `[A-Za-z0-9._+-]`, with no path and no arguments. Absent on a built-in entry |
+| `text` | What agents read: 1 to 300 Unicode scalars after NFC for a tool, 1 to 1,000 for a rule, on one line, with no control or format character and no `atem:memory:`. Absent on a built-in entry whose words the owner didn't change |
+
+- **Built-in entries.** The shared core holds their names, commands, texts and defaults, so the apps show what agents read:
+
+  | `id` | Kind | What it is | `command` | By default |
+  |---|---|---|---|---|
+  | `files` | Tool | Show files: `atem serv files` | | On |
+  | `memory` | Tool | Memory and vaults: `atem memory`, `atem vault` | | On |
+  | `dialf` | Tool | Phone control | `dialf` | Off |
+  | `audictl` | Tool | Audio devices | `audictl` | Off |
+  | `review` | Rule | Review on a web page | | On |
+
+  - One the row doesn't hold has its default, everywhere, and comes before the row's own entries, in the order above. So has each one while there is no such row. A built-in entry added later is off by default.
+  - One whose words the owner didn't change is written with `id`, `on` and `scopes` only, so a newer core improves its text with no write. To put the original words back, an app removes `text`.
+  - `memory` never has a `text`: Atem writes it for each agent, because Claude and Codex keep memory in different ways.
+- **The order** is the row's: an app moves an entry by writing the list in another order, with no confirmation.
+- **Read strictly.** An `id` with no `my-` that isn't a built-in one, or anything else that isn't in the table, makes the row refused. The host keeps using its last verified copy. An app writes nothing over such a row and says it needs an update.
+- **The limit for all of them.** The texts of the entries that are on, built-in ones included, are at most 8,192 bytes of UTF-8 together, with `memory` counted as 600. The shared core counts them. Every session reads them, and none is ever cut.
+
+**On the host:**
+
+- **Where agents read them.** Atem writes them into the block it keeps in the agents' own instruction files for the user (`atem-memory.md`), so an agent reads them however it was started. The rules come first, then the tools, then the memory facts.
+- **An entry applies** on a host when one of its scopes is `global`, that host, a group the host is in, or a repo that a group of the host holds. One that isn't for the whole host begins with its place: `Only in group Portal: …`, `Only in Agora-Build/Portal: …`. Agents working elsewhere on that host see it too, marked as not for them.
+- **A tool is written only where its command is.** Atem looks for `command` on the PATH that the host's runtime gives the agents it starts.
+- **When a host reads it.** When its link to Station comes up, every 5 minutes, and before it starts an agent, for which it waits at most 2 seconds. A locked host uses its last verified copy. An agent that runs keeps what it read at its start.
+- `atem memory list` shows the rules first, marked as from Astation. No `atem memory` command changes one.
+- The text is advice. It gives an agent no permission and takes none away.
+- The block's sentence that no credential goes into memory, skills or instruction files stays, whatever is ticked.
 
 ## Lookup
 
@@ -165,6 +225,29 @@ A session runs in one workspace on one host. Its scopes, in order:
 - **From code.** For a connection with a `base_url`, the host gives the command a local address on 127.0.0.1 and a temporary token that ends with the command. It forwards each call to `base_url` with `Authorization: Bearer <api_key>`, and sends the key nowhere else. Station isn't on this path.
 - **A voice agent.** `atem serv convo` resolves each `credential:` reference in its settings when the voice agent starts. The values go in the start request to the environment the settings name, Agora's own unless a custom one is set, which needs them to call the other services. Atem shows them nowhere, but it doesn't check a custom environment: whoever writes the settings chooses who gets the values, a connection's `api_key` included.
 - The host keeps a connection's secret only in the cred agent's memory, as it does a value.
+
+## MCP servers
+
+An MCP server is a connection `MCP:<name>`: its access, its rows and its place in the list of names are those of any connection. Atem gives it to the Claude and Codex sessions it starts. An agent started without Atem doesn't get it.
+
+| Member | Rule |
+|---|---|
+| `<name>` | 1 to 32 of `[A-Za-z0-9 _-]`, the first and last a letter or digit. Agents see `atem_` and the name in lowercase, with `_` for a space: `MCP:GitHub Copilot` is `atem_github_copilot`. Two connections whose names agents would see as the same are refused |
+| `public.url` | The address of a server over streamable HTTP, by the base-URL rule. With no `headers` and no `query`, also `http` to `localhost` or `127.0.0.1` |
+| `public.command`, `public.args` | A program the host starts, by name or absolute path, and its arguments: a JSON array of strings, as text. `args` is absent when there are none |
+| `public.off` | `"1"`: not ticked. The rows stay, and no agent gets the server |
+| `secret.headers` | With `url`: a JSON object, as text, of 1 to 16 header names and their values |
+| `secret.query` | With `url`: what stands after the `?` of the address, without it. An app splits the address when it saves, so `public.url` never has one |
+| `secret.env` | With `command`: a JSON object, as text, of 1 to 16 variable names and their values |
+
+- Exactly one of `url` and `command` is there. All that a server's own instructions put under `headers` or `env`, or after the address's `?`, goes into `secret`, so nobody has to tell a key from a setting.
+- **At least one scope.** The secret lives only in the connection's rows, so an app refuses to save an MCP server with no scope. When its last scope goes, with a group or a host that is removed, the change that takes that scope out of the list of names removes the entry too.
+- **The agent never gets the secret.** For a `url` with `headers` or a `query`, the session's key proxy listens on 127.0.0.1, takes a temporary token from the agent and puts them in, to that address only. For a `command`, the agent starts `atem` with the server's name, and `atem` starts the program with `env` in that program's environment alone. Nothing secret stands on a command line, in the agent's environment or in a file. `args` are public and do stand on the program's command line, so a key belongs in `env`.
+- **What that doesn't stop.** Agents run as the host's own user. One that sets out to find a key could ask the cred agent for it as Atem does, or read it from the program's environment. The owner should give each key few rights.
+- **At the start of a session** the host looks up each `MCP` connection of the list in the session's scopes ("Lookup"). It passes the ones it finds with settings for that session only. Claude's and Codex's own files stay as they are, and servers the user added there go on working.
+- A server that can't be given, because the host is locked, a check fails or its program isn't there, is left out. The agent starts without it, and the session says which one and why.
+- `atem cred list` shows it with its description. `atem cred get` and `atem cred run` refuse it (exit 1) and say that agents started by Atem get the server by themselves. `atem cred request MCP:<name>` asks for access; it counts for sessions started after the answer.
+- Whether an agent asks before it uses a server's tool is the agent's own setting.
 
 ## `atem cred run`
 
@@ -237,7 +320,8 @@ It is strict JSON with exactly these members, the optional ones absent when they
 
 ```json
 "cred":{"state":"locked","since":1793264007000,"cause":"manager","by":"dev-phone","lock":3,
-        "defaults":[{"service":"Agora","ref":"Agora:Playground","group_id":"<group id>"}]}
+        "defaults":[{"service":"Agora","ref":"Agora:Playground","group_id":"<group id>"}],
+        "tools":{"version":7,"missing":["dialf"]}}
 ```
 
 | Field | Rule |
@@ -248,6 +332,7 @@ It is strict JSON with exactly these members, the optional ones absent when they
 | `sessions` | With `session`: the session ids served |
 | `lock` | The counter of the newest lock statement the host applied, or 0 |
 | `defaults` | The defaults set on this host: `service`, `ref`, and `group_id` or `session_id`, or neither for the host's own |
+| `tools` | `version`: the version of the `atem.tools` row the host uses, or 0. `missing`: the ids of the tools whose command isn't on the host, in the order agents see them, ticked or not. Built-in entries with a command count too, also at version 0. While `version` is lower than the committed row's, the host hasn't looked yet. A change sends `cred_changed` |
 
 ## Unlock
 
@@ -323,7 +408,7 @@ It is strict JSON with exactly these members, the optional ones absent when they
 
 | What the host sees | What it does |
 |---|---|
-| Its own `remove_host`, in the device list it verified | It locks, and deletes its device keys, every scope key and value it holds, its copy of the list and its defaults. Its memory, skills and vault text go too (`memory-and-vault-scopes.md`, "When things change") |
+| Its own `remove_host`, in the device list it verified | It locks, and deletes its device keys, every scope key and value it holds, its copies of the list and of the agent tools, and its defaults. Its memory, skills and vault text go too (`memory-and-vault-scopes.md`, "When things change") |
 | Station refuses it, and its verified list doesn't say why | It locks and keeps its data. It reads the device list as `groups.md`, section 10, says, and then acts on what it verifies |
 | An entry it committed takes it out of one group | It drops that group's scope key, the key of each repo scope it doesn't reach through another group, and what it opened under them |
 
@@ -335,13 +420,14 @@ A removed host gets no grant: Station deletes its custody copies and every custo
 |---|---|
 | A host's memory | Scope keys and values, in the cred agent only, while the state is `unlocked` or `session`. A session's key proxy holds its one credential. A command holds what `cred run` gave it |
 | A host's disk, sealed | Its device keys, under the storage key its custodians hold |
-| A host's disk, in the clear | Its last verified copy of the list, the public fields of the connections it has opened, its defaults, the floor, and its newest lock statement. No value and no key. In its runtime's store, each open access request, with its reason, until it is answered or ends, and each denial until its session ends; both go when the host leaves the pairing |
+| A host's disk, in the clear | Its last verified copies of the list and of the agent tools, the public fields of the connections it has opened, its defaults, the floor, and its newest lock statement. No value and no key. In its runtime's store, each open access request, with its reason, until it is answered or ends, and each denial until its session ends; both go when the host leaves the pairing |
 | Station | The rows' ciphertext, `scope_hmac`s and `name_hmac`s, kids, versions, counters and sizes; each host's sealed grants; which host fetched which row, and when; the lock statements; a keyed hash of the network of each host's link at its last unlock |
 | Station never has | A name, a service, a description, a value, a scope key, or which repo a scope is. From the grants it can tell which hosts hold a scope's key |
 
 ## Not in v0.20.0
 
 - An MCP server for credentials.
+- An MCP server the owner signs in to through a web page. The agent does that itself, with `/mcp` in its terminal.
 - `atem cred add`.
 - A service called from code that needs another header than `Authorization: Bearer`.
 - `atem login`, `atem logout`, `atem project`, and the saved Agora login and project list. The Agora connection does their work.
