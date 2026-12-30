@@ -22,14 +22,16 @@
 //! A host that was removed also deletes what `memory::removed_host` says,
 //! until that succeeded once since the runtime started.
 use super::custody::jobs::AgentSource;
-use crate::creds::names;
+use crate::creds::{names, tools};
 use crate::memory::cred_agent::Opening;
 use crate::memory::host_lock::{self, Applied, InForce, KeptLock};
 use crate::paths::CredPaths;
 use atem_client::account_key::SignedStatement;
 use atem_client::credentials::{RefusalClass, verify_host_lock_for_host};
 use atem_client::membership::Membership;
-use atem_client::session::creds::{CredCause, CredState, DefaultScope, HostDefault, LockState};
+use atem_client::session::creds::{
+    CredCause, CredState, DefaultScope, HostDefault, HostTools, LockState,
+};
 use std::collections::BTreeSet;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
@@ -156,6 +158,7 @@ pub struct Holder {
     /// What the last turn found in `cred/host_lock.json`.
     kept: KeptLock,
     defaults: Vec<names::HostDefault>,
+    tools: HostTools,
     /// No turn has finished since the runtime started.
     starting: bool,
     /// What a removed host deletes is deleted, since the runtime started.
@@ -187,6 +190,7 @@ impl Holder {
             standing: kept.in_force().map_or_else(start, Standing::of),
             kept,
             defaults: Vec::new(),
+            tools: HostTools::default(),
             starting: true,
             deleted: false,
             statements: Vec::new(),
@@ -284,7 +288,7 @@ impl Holder {
                 .counter()
                 .min(atem_client::canonical::MAX_SAFE_INTEGER),
             defaults,
-            tools: None,
+            tools: Some(self.tools.clone()),
         };
         // Defaults the reader's rules refuse (a file edited by hand, or too
         // many for the state's bound) never keep the state from being told.
@@ -386,6 +390,7 @@ impl Holder {
         self.judging = !self.statements.is_empty();
         self.kept = found.kept;
         self.defaults = found.defaults;
+        self.tools = found.tools;
         self.deleted |= matches!(found.deletion, Some(Ok(())));
         self.failing(found.deletion.and_then(Result::err));
         if next != self.standing {
@@ -474,6 +479,7 @@ struct Found {
     open: Option<Opening>,
     kept: KeptLock,
     defaults: Vec<names::HostDefault>,
+    tools: HostTools,
     /// This turn locked keys that were open.
     locked: bool,
     /// The last session the keys were open for ended.
@@ -604,10 +610,14 @@ impl Turn {
         let defaults = paths
             .and_then(|paths| names::defaults(paths, &self.account).ok())
             .unwrap_or_default();
+        let tools = paths
+            .map(|paths| tools::kept(paths, &self.account).told())
+            .unwrap_or_default();
         Ok(Found {
             open,
             kept,
             defaults,
+            tools,
             locked,
             session_end,
             out,

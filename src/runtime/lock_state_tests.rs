@@ -688,3 +688,52 @@ fn the_defaults_are_told_with_the_state() {
         "one of a session that ended is left out"
     );
 }
+
+/// Which row of the agent tools the host uses, and the tools whose command
+/// isn't there, on or not, in the order agents see them: the built-in ones
+/// too, also before any row.
+#[test]
+fn the_agent_tools_are_told_with_the_state() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut rig = Rig::new();
+    let bin = rig.paths.cred_tools.with_file_name("bin");
+    let has = |command: &str| {
+        crate::paths::write_test_file(&bin.join(command), "");
+        let mode = std::fs::Permissions::from_mode(0o700);
+        std::fs::set_permissions(bin.join(command), mode).unwrap();
+    };
+    let keep = |rig: &Rig, version: u64, tools: serde_json::Value| {
+        let kept = serde_json::json!({
+            "account": "acct", "counter": version, "version": version, "path": bin,
+            "tools": {"v": 1, "kind": "tools", "tools": tools, "rules": []},
+        });
+        crate::paths::write_test_file(&rig.paths.cred_tools, kept.to_string());
+    };
+    let told = |rig: &mut Rig| {
+        rig.turn();
+        let cred = rig.holder.cred(&|_| true);
+        // What an app reads.
+        let read = CredState::from_json(&cred.to_json()).unwrap();
+        assert_eq!(read, cred);
+        let tools = cred.tools.unwrap();
+        (tools.version, tools.missing.join(" "))
+    };
+    assert_eq!(told(&mut rig).0, 0, "none was read");
+    keep(&rig, 0, serde_json::json!([]));
+    assert_eq!(told(&mut rig), (0, "dialf audictl".into()));
+    has("dialf");
+    assert_eq!(told(&mut rig), (0, "audictl".into()));
+
+    let own = |id: &str, on: bool| {
+        serde_json::json!({"id": format!("my-{id}"), "name": id, "command": id, "on": on,
+            "scopes": [{"scope": "host", "id": "dev-2"}], "text": id})
+    };
+    has("there");
+    let audictl =
+        serde_json::json!({"id": "audictl", "on": false, "scopes": [{"scope": "global"}]});
+    let row = [own("b", false), audictl, own("there", true), own("a", true)];
+    keep(&rig, 7, row.to_vec().into());
+    assert_eq!(told(&mut rig), (7, "my-b audictl my-a".into()));
+    keep(&rig, 8, serde_json::json!([]));
+    assert_eq!(told(&mut rig), (8, "audictl".into()));
+}

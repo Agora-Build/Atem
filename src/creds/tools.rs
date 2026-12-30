@@ -11,6 +11,7 @@ use anyhow::Result;
 use atem_client::credentials::sealed::Content;
 use atem_client::credentials::tools::{AgentTools, ShownEntry};
 use atem_client::credentials::{CredResult, Refusal, RefusalClass};
+use atem_client::session::creds::HostTools;
 use serde::{Deserialize, Serialize};
 
 use super::floors;
@@ -50,8 +51,7 @@ pub fn row_of(json: &str) -> CredResult<AgentTools> {
 
 /// The agent tools this host keeps, and where their commands are looked for.
 pub struct Kept {
-    /// The version of the row; 0: none was read.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// The version of the row; 0: there is none, or none was read.
     pub version: u64,
     tools: AgentTools,
     path: LaunchEnv,
@@ -79,6 +79,17 @@ impl Kept {
         let mut entries = self.tools.effective();
         entries.retain(|entry| entry.on && self.has(entry));
         entries
+    }
+
+    /// The `cred` state's `tools`: which row this host uses, and the tools
+    /// whose command isn't there, on or not.
+    pub fn told(&self) -> HostTools {
+        let mut entries = self.tools.effective();
+        entries.retain(|entry| !self.has(entry));
+        HostTools {
+            version: self.version,
+            missing: entries.into_iter().map(|entry| entry.id).collect(),
+        }
     }
 }
 
