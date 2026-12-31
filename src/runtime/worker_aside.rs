@@ -122,12 +122,24 @@ pub fn look(screen: &vt100::Screen, program: Provider) -> Seen {
 /// on the box and covers that row.
 fn says_stashed(rows: &[String], lines: &Range<usize>) -> Option<bool> {
     let row = rows[lines.start.checked_sub(2)?].trim_end();
-    let indent = row.len() - row.trim_start().len();
     if row.contains("draft stashed") {
-        Some(true)
-    } else {
-        (!(1..NOTICE).contains(&indent)).then_some(false)
+        return Some(true);
     }
+    let said = row.trim_start();
+    let indent = row.len() - said.len();
+    let visible =
+        said.is_empty() || (!has_a_list(&rows[lines.clone()]) && !(1..NOTICE).contains(&indent));
+    visible.then_some(false)
+}
+
+/// Whether Claude Code may show a list for the text in its `rows`: a command, or
+/// a file named with `@`. The second row of an entry stands as far to the right
+/// as a notice.
+fn has_a_list(rows: &[String]) -> bool {
+    let text = rows.join(" ");
+    let mut words = text.trim_start().trim_start_matches('❯').split_whitespace();
+    let command = words.clone().next().is_some_and(|w| w.starts_with('/'));
+    command || words.any(|w| w.starts_with('@'))
 }
 
 /// The box shows the same since `since`, and the last key went at `typed`: what

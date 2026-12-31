@@ -470,6 +470,39 @@ fn the_row_above_the_box_says_whether_a_draft_is_set_aside() {
     assert!(!see(list, "").is_empty_for_good());
 }
 
+/// What Claude Code's box says of a draft set aside, `above` it, in a terminal
+/// of `cols` columns.
+fn says(above: &str, input: &str, cols: u16) -> Option<bool> {
+    let mut parser = vt100::Parser::new(24, cols, 0);
+    let screen = format!("{above}\n{RULE}\n❯ {input}\n{RULE}\n  ⏵⏵ auto mode on");
+    parser.process(screen.replace('\n', "\r\n").as_bytes());
+    let seen = look(parser.screen(), Provider::Claude);
+    assert!(!seen.can_be_set_aside() || seen.stashed == Some(false));
+    seen.stashed
+}
+
+/// A list's last entry may take two rows, and the second stands as far to the
+/// right as a notice: with a command or a file in the box only a blank row, or the
+/// words, tell.
+#[test]
+fn the_second_row_of_a_lists_last_entry_says_nothing() {
+    let list = format!(
+        "  /review                       Review a pull request, its description\n{:32}and its comments",
+        ""
+    );
+    let notice = format!("{:>119}", "◐ medium · /effort");
+    let stashed = format!("{:>119}", "draft stashed");
+    for input in ["/re", "look at @src/re", "look at\n  @src/re"] {
+        assert_eq!(says(&list, input, 120), None, "{input}");
+        assert_eq!(says(&notice, input, 120), None, "{input}");
+        assert_eq!(says("● pong\n", input, 120), Some(false), "{input}");
+        assert_eq!(says(&stashed, input, 120), Some(true), "{input}");
+    }
+    for input in ["fix it", "mail me@home", "and/or"] {
+        assert_eq!(says(&notice, input, 120), Some(false), "{input}");
+    }
+}
+
 #[test]
 fn what_the_box_shows() {
     let see = |kind, lines: &str, cursor: (u16, u16)| {
