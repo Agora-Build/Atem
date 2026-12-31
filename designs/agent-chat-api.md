@@ -748,7 +748,7 @@ the principal holds `prompt`; show a plan as Markdown.
 | Approval `waiting` | from Notification and open approvals | only from approvals this session has open (no native event) |
 | A message written during a turn (sent with `deliver: "queue"`, or typed in the terminal) | queued: during a tool, a message **in the running turn** (answered in the same reply); during text, **a turn of its own** once the turn ends (for a sent one the status stays `working` across that end; those queued together may come back as one entry, shown as one message each) | steered **into the running turn** (answered in the same reply) |
 | What makes a message wait while the agent works (reason `question`: an Enter would answer it) | `AskUserQuestion`/`ExitPlanMode` (hooks and screen) | `request_user_input`, "Implement this plan?", the rate-limit model switch, the permissions and network-access requests, sending input to a terminal (screen only, 0.173's UI strings) |
-| An approval waits, its card pending | 24 h, also over a restart of the runtime | 300 s |
+| An approval waits, its card pending | at most 24 h, also over a restart of the runtime | 300 s |
 
 A message written during a turn shows as the user's, `origin: "remote"` with
 the submit's `requestId` (`"local"` when typed in the terminal), where

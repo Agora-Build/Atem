@@ -32,7 +32,8 @@
 //! `answered_terminal`; the turn was interrupted (Codex) → `interrupted`. No
 //! other tool's result ends one: no request names its call. The hook ended
 //! without a decision (killed, as Claude Code does at Esc, or at its timeout) →
-//! `interrupted` / `timed_out`; the agent exited → `process_ended`.
+//! `interrupted` / `timed_out`; no dialog came for it (`NEVER_SHOWN`) →
+//! `timed_out`; the agent exited → `process_ended`.
 //!
 //! A card of Claude's that ends `timed_out`, `released` or `not_delivered` says
 //! nothing of its dialog, which would take the Enter of a chat prompt: the request
@@ -97,6 +98,10 @@ const LEFTOVER: Duration = Duration::from_secs(60);
 /// was in its place counts as answered. Between two dialogs, and while the
 /// screen is drawn, it may show for less.
 pub const BOX_BACK: Duration = Duration::from_secs(2);
+/// How long a request of Claude's waits for its dialog, with the input box on
+/// the screen: Claude may show a background agent's only once the hook ended, or
+/// have none.
+const NEVER_SHOWN: Duration = Duration::from_secs(10 * 60);
 /// A hook whose pid can't be checked counts as gone this long after its
 /// timeout.
 const GRACE: Duration = Duration::from_secs(30);
@@ -529,6 +534,23 @@ impl Approvals {
         }
     }
 
+    /// "No decision" for the open request `id`; a reported one closes.
+    fn no_decision(&mut self, id: &str, reason: ApprovalCloseReason) {
+        let Some(w) = self.waiting.get(id) else {
+            return;
+        };
+        let reported = w.reported;
+        self.released.extend(self.to_dialog(w));
+        self.write_decision(id, "");
+        self.unanswered(id);
+        if reported {
+            self.queued.push(Event::Closed {
+                request_id: id.into(),
+                reason,
+            });
+        }
+    }
+
     /// `id` is done for the broker, and nobody answered it.
     fn unanswered(&mut self, id: &str) {
         let reported = self.waiting.get(id).is_some_and(|w| w.reported);
@@ -565,20 +587,9 @@ impl Approvals {
         let Some(w) = self.waiting.get(id) else {
             return;
         };
-        let reported = w.reported;
         let to_dialog = self.to_dialog(w);
         match w.state.clone() {
-            State::Open => {
-                self.released.extend(to_dialog);
-                self.write_decision(id, "");
-                self.unanswered(id);
-                if reported {
-                    self.queued.push(Event::Closed {
-                        request_id: id.into(),
-                        reason: ApprovalCloseReason::Released,
-                    });
-                }
-            }
+            State::Open => self.no_decision(id, ApprovalCloseReason::Released),
             State::Decided { allow, deny } => {
                 if self.withdraw(id) {
                     self.released.extend(to_dialog);
@@ -701,7 +712,8 @@ impl Approvals {
     /// (`dialog`: a permission's, a question's or a plan's), its input box, or
     /// neither. A dialog stands in the box's place, so with the box back every
     /// request whose dialog was up has its answer from the terminal; ours, not
-    /// taken yet, is withdrawn. So are the dialogs that outlived their cards gone.
+    /// taken yet, is withdrawn. So are the dialogs that outlived their cards gone,
+    /// and a request that never had one ends after `NEVER_SHOWN`.
     pub fn on_screen(&mut self, dialog: bool, input_box: bool) -> Vec<Event> {
         if dialog {
             self.waiting.values_mut().for_each(|w| w.shown = true);
@@ -713,7 +725,17 @@ impl Approvals {
         if self.box_since.get_or_insert_with(Instant::now).elapsed() < self.box_back {
             return Vec::new();
         }
-        self.answered(|w| w.shown || w.state == State::Standing)
+        let mut out = self.answered(|w| w.shown || w.state == State::Standing);
+        let late = self
+            .waiting
+            .iter()
+            .filter(|(_, w)| matches!(w.state, State::Open) && !w.shown && w.age() >= NEVER_SHOWN);
+        let late: Vec<String> = late.map(|(id, _)| id.clone()).collect();
+        for id in late {
+            self.no_decision(&id, ApprovalCloseReason::TimedOut);
+        }
+        out.append(&mut self.queued);
+        out
     }
 
     /// The broker's `release_approval` (the host closed it): "no decision".

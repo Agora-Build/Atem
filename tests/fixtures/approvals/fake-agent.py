@@ -7,9 +7,11 @@
 #
 # Control files in $FAKE_DIR (written by the test):
 #   ask-<n>.json        a tool call needing permission ({tool_name, tool_input,
-#                       permission_suggestions?, quiet?}): the hook runs with it
-#                       (quiet: no tool_use entry in the transcript, so a chat
-#                       the shared fixtures model gets no extra message)
+#                       permission_suggestions?, quiet?, later?}): the hook
+#                       runs with it (quiet: no tool_use entry in the
+#                       transcript, so a chat the shared fixtures model gets no
+#                       extra message; later: beside `box`, its dialog comes only
+#                       when the hook ended without an answer)
 #                       An AskUserQuestion or an ExitPlanMode asks as Claude
 #                       Code 2.1.358 does: a yes without `updatedInput` leaves
 #                       it open ("bare <n>"), its PostToolUse has the answers (a
@@ -326,6 +328,9 @@ def answered(n, ask):
     behavior = decision.get("behavior", "none")
     message = decision.get("message", "")
     events.write("answer %d %s %s\n" % (n, behavior, message))
+    if boxed and ask["later"] and behavior == "none":
+        dialogs.append(n)
+        draw()
     if boxed and n not in dialogs:
         return  # answered here meanwhile
     if behavior == "allow" and request["tool_name"] in ASKING:
@@ -735,7 +740,7 @@ while True:
             if n in asks:
                 continue
             request = json.load(open(os.path.join(ctl, name)))
-            quiet = request.pop("quiet", False)
+            quiet, later = request.pop("quiet", False), request.pop("later", False)
             if not quiet:
                 log({"type": "assistant", "uuid": "t-%d" % n, "promptId": turn_id(),
                      "message": {"id": "msg-t-%d" % n, "role": "assistant", "content": [
@@ -753,8 +758,8 @@ while True:
                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
             proc.stdin.write(json.dumps(payload).encode())
             proc.stdin.close()
-            asks[n] = {"proc": proc, "request": request, "done": False}
-            if boxed:
+            asks[n] = {"proc": proc, "request": request, "done": False, "later": later}
+            if boxed and not later:
                 dialogs.append(n)
                 draw()
             events.write("asked %d\n" % n)

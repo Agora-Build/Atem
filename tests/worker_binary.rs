@@ -1019,14 +1019,15 @@ fn a_message_into_a_turn_is_held_while_the_agent_asks() {
 }
 
 /// A question's card that ends without an answer says nothing of its dialog: a
-/// message waits until that is gone, also when a narrow terminal breaks its lines.
+/// message waits until that is gone, also when a narrow terminal breaks its lines,
+/// and when the dialog comes only then (`late`: none came for ten minutes).
 #[test]
 #[cfg_attr(
     not(debug_assertions),
     ignore = "needs a debug build (ATEM_TEST_PTY_FAULTS)"
 )]
 fn a_message_waits_for_the_dialog_that_outlives_its_card() {
-    let ends = ["timed_out", "released", "not_delivered"];
+    let ends = ["timed_out", "released", "not_delivered", "late"];
     std::thread::scope(|scope| {
         for (n, (end, narrow)) in ends
             .into_iter()
@@ -1034,7 +1035,8 @@ fn a_message_waits_for_the_dialog_that_outlives_its_card() {
             .enumerate()
         {
             scope.spawn(move || {
-                outlives_its_card(&format!("ses-qqqqqqqq222{}", n + 2), end, narrow)
+                let sid = format!("ses-qqqqqqqq222{}", char::from(b'a' + n as u8));
+                outlives_its_card(&sid, end, narrow)
             });
         }
     });
@@ -1048,17 +1050,22 @@ fn outlives_its_card(sid: &str, end: &str, narrow: bool) {
     t.marker("hold_approvals", true);
     let question = json!({"question": "Tea or coffee?", "header": "", "multiSelect": false,
         "options": [{"label": "Tea", "description": ""}, {"label": "Coffee", "description": ""}]});
-    let ask = json!({"tool_name": "AskUserQuestion", "tool_input": {"questions": [question]}});
+    let ask = json!({"tool_name": "AskUserQuestion", "tool_input": {"questions": [question]},
+        "later": end == "late"});
     std::fs::write(t.fake("ask-1.new"), ask.to_string()).unwrap();
     std::fs::rename(t.fake("ask-1.new"), t.fake("ask-1.json")).unwrap();
-    t.screen_shows("Type something else");
     let mut request = None;
     assert!(within(5, || {
         request = t.request_file();
         request.is_some()
     }));
-    if end == "timed_out" {
-        let asked = SystemTime::now() - Duration::from_secs(24 * 60 * 60 - 2);
+    let waited = match end {
+        "timed_out" => 24 * 60 * 60 - 2,
+        "late" => 10 * 60,
+        _ => 0,
+    };
+    if waited > 0 {
+        let asked = SystemTime::now() - Duration::from_secs(waited);
         let request = std::fs::File::options().write(true).open(request.unwrap());
         request.unwrap().set_modified(asked).unwrap();
     }
@@ -1066,6 +1073,7 @@ fn outlives_its_card(sid: &str, end: &str, narrow: bool) {
     let seen = t.broker.until(|m, _| m["op"] == "approval_request");
     let id = seen.last().unwrap()["request_id"].clone();
     match end {
+        "late" => {}
         "timed_out" => std::fs::write(t.fake("kill-1"), "").unwrap(),
         "released" => t
             .broker
@@ -1079,9 +1087,11 @@ fn outlives_its_card(sid: &str, end: &str, narrow: bool) {
     let seen = t.broker.until(|m, _| ended(m));
     let last = seen.last().unwrap();
     let how = last.get("reason").or(last.get("outcome"));
-    assert_eq!(how, Some(&json!(end)), "{last}");
+    let expected = if end == "late" { "timed_out" } else { end };
+    assert_eq!(how, Some(&json!(expected)), "{last}");
     t.paste_claude(1, "too early");
     t.assert_held_by(1, "too early", "asking a question");
+    t.screen_shows("Type something else");
     std::fs::write(t.fake("terminal-no-1"), "").unwrap();
     t.broker
         .until(|m, _| m["op"] == "prompts_held" && m["why"].is_null());

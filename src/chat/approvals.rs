@@ -38,8 +38,9 @@ pub const SCRIPT: &str = include_str!("approval_hook.sh");
 pub const ENV: &str = "ATEM_APPROVAL_DIR";
 /// The script's file name in a Claude session directory.
 pub const SCRIPT_NAME: &str = "approval-hook.sh";
-/// Hook timeouts (seconds): Claude shows its dialog meanwhile, so nothing is
-/// held up for a day; Codex holds its prompt until the hook returns.
+/// Hook timeouts (seconds): Claude shows its dialog meanwhile, and a request for
+/// which none comes ends long before (`worker_approvals`); Codex holds its prompt
+/// until the hook returns.
 pub const CLAUDE_TIMEOUT: u64 = 24 * 60 * 60;
 pub const CODEX_TIMEOUT: u64 = 300;
 /// What a deny without a message tells the agent.

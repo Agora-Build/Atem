@@ -720,9 +720,11 @@ lease (appendix §G).
 | `rejected` | the approval closed before the hand-off, the runtime restarted before it, or the decision could not be handed over |
 | `outcome_unknown` | the terminal's answer and the remote answer crossed (`detail:"the terminal answered too; which answer won is unknown"`), the agent ended (`"agent exited"`), or it never confirmed (`"the agent did not confirm the decision"`) |
 
-- **How long it waits.** Claude's request 24 h: its dialog stands in the
-  terminal beside the card all that time. Codex's 300 s: it shows its dialog
-  only afterwards. An answer in the last seconds is `rejected`.
+- **How long it waits.** Claude's request 24 h, its dialog in the terminal
+  beside the card. One whose dialog hasn't come after 10 minutes, while the input
+  box is on the screen, ends then: Claude may show a background agent's dialog
+  only once the hook ended, or have none. Codex's 300 s: it shows its dialog only
+  afterwards. An answer in the last seconds is `rejected`.
 - **Closing without the remote answer** (`approval_closed`, the card goes
   away, push resolved): `answered_terminal` (answered in the agent's own
   prompt first, below), `interrupted` (Esc, or the hook was killed),

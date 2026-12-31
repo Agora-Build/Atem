@@ -667,6 +667,38 @@ fn a_dialog_that_outlives_its_card_stands_on() {
     }
 }
 
+/// A request that no dialog came for doesn't hold everything for a day: it ends
+/// after ten minutes, once the input box is there and no dialog is.
+#[test]
+fn a_request_without_a_dialog_ends_after_ten_minutes() {
+    const MINUTE: u64 = 60 * 1000;
+    let s = Session::new();
+    let mut a = watcher(&s, Agent::Claude).with_box_back(Duration::ZERO);
+    let ask = |a: &mut Approvals, id: &str, ago: u64| {
+        let hook = s.fake_request(id, SECRET_BASH);
+        mtime_ms_ago(&s.approvals().join(format!("req-{id}.json")), ago);
+        events(a, true);
+        hook
+    };
+    let mut hooks = vec![ask(&mut a, "shown", 11 * MINUTE)];
+    a.on_screen(true, false);
+    let shown = closed("shown", ApprovalCloseReason::AnsweredTerminal);
+    hooks.push(ask(&mut a, "old", 10 * MINUTE));
+    hooks.push(ask(&mut a, "young", 9 * MINUTE));
+    assert!(a.on_screen(false, false).is_empty(), "a menu, or a view");
+    let timed_out = closed("old", ApprovalCloseReason::TimedOut);
+    assert_eq!(a.on_screen(false, true), [shown, timed_out]);
+    let decision = std::fs::read(s.approvals().join("dec-old.json"));
+    assert_eq!(decision.unwrap(), b"", "no decision");
+    // Its dialog may come now.
+    assert!(a.stands("old") && a.on_screen(true, false).is_empty());
+    assert!(a.stands("old") && a.stands("young"));
+    for hook in &mut hooks {
+        hook.kill().unwrap();
+        hook.wait().unwrap();
+    }
+}
+
 /// The dialog of a card that ended may come only then: the box that was on the
 /// screen before doesn't say that it is gone.
 #[test]

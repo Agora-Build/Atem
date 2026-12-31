@@ -1178,8 +1178,9 @@ and a failure is a session notice (Codex starts anyway).
   that ends `timed_out`, `released` or `not_delivered` says nothing of the
   dialog, which takes the next Enter: the request holds prompts on
   (`Approvals::stands`) until the box, a question's result, the turn's end or the
-  person at the terminal says that it is gone. A request whose dialog marks
-  nothing waits until the main agent that made it finishes its turn, which it
+  person at the terminal says that it is gone. A request that no dialog marked
+  for 10 minutes ends `timed_out` while the box is there alone (`NEVER_SHOWN`).
+  A request ends, too, when the main agent that made it finishes its turn, which it
   can't while a call of its own waits. That is a
   `Stop` of the request's `session_id`, without `agent_id`, later than the
   request, whose `background_tasks` has only `shell`, `monitor` and
@@ -1188,7 +1189,7 @@ and a failure is a session notice (Codex starts anyway).
   `StopFailure` (no such list), an interrupt or a new prompt. A subagent's
   request names it (`agent_id`), and no turn's end closes it.
   The person at the terminal ends any of them with the prefix, then `a`. All of
-  these close the request `answered_terminal`. However it closes, an allow
+  these but the 10 minutes close the request `answered_terminal`. However it closes, an allow
   written for it and not yet taken is withdrawn first; one the hook took after
   the turn's end is reported `unknown`. So the key is found when it matters, a result with a
   waiting request's tool and input (Claude), or a PostToolUse after a dialog
