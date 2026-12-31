@@ -2355,7 +2355,8 @@ fn marked(
 /// The shared vectors (`fixtures/session/submit-v1.json`) against this
 /// host: each that decodes gets the verdict the file names, from a fresh
 /// host whose S1 runs with chat and whose lease nobody holds (the case's
-/// binding pointed at S1 and `c1`'s attachment).
+/// binding pointed at S1 and `c1`'s attachment). A `!` command, for which the
+/// file names none, is refused, since this host runs none yet.
 #[test]
 fn submit_vectors_meet_the_host_as_they_say() {
     let path = concat!(
@@ -2386,7 +2387,13 @@ fn submit_vectors_meet_the_host_as_they_say() {
             continue;
         }
         seen += 1;
-        match case["host"].as_str().unwrap() {
+        let Some(verdict) = case["host"].as_str() else {
+            assert_eq!(reply["op"], "error", "{name}: {reply}");
+            assert!(rt.host.receipt(&rid(1)).is_none(), "{name}");
+            assert_eq!(rt.host.lease_holder(S1), None, "{name}");
+            continue;
+        };
+        match verdict {
             "accepted" => {
                 assert_eq!(reply["op"], "receipt", "{name}: {reply}");
                 assert_eq!(reply["state"], "accepted", "{name}");
@@ -2400,7 +2407,7 @@ fn submit_vectors_meet_the_host_as_they_say() {
             }
         }
     }
-    assert_eq!(seen, 20);
+    assert_eq!(seen, 39);
 }
 
 /// A chat message starts at once beside the executing prompt (never queued

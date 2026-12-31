@@ -768,6 +768,13 @@ impl ClientConnection {
     /// `None`, today's prompt. `files` are the ids of files uploaded with
     /// `send_file_open` and `send_file_put`, usually none; beside them
     /// `text` may be empty.
+    ///
+    /// A text whose first character that isn't blank is `!` is a command that
+    /// the agent runs. This never sends one from the owner's device (`Request`
+    /// "a ! command needs its confirmation"): that takes
+    /// `chat_command_request` and `submit_chat_command`. A service or a browser
+    /// grant sends it here, with all of the ops prompt, interrupt, stop, launch
+    /// and approval ("a ! command needs all five permissions" otherwise).
     pub fn submit_prompt(
         &self,
         session_id: String,
@@ -1139,6 +1146,36 @@ impl ClientConnection {
         now_ms: u64,
     ) -> Result<Arc<CommandRequest>> {
         self.command_request(|a| a.command_run_request(&log.lock(), &session_id, &text, now_ms))
+    }
+
+    /// The statement of a `!` command of the chat, which the agent of the
+    /// session `session_id` runs and reads, unlike a run's. `text` is the
+    /// whole message with its `!`; the blanks around it are left out, so show
+    /// the person the text of `statement()`. Sign it as
+    /// `commands_on_request`'s, then `submit_chat_command`. Ask only while the
+    /// agent is ready: the host refuses it otherwise, and never keeps it.
+    /// Refused as `command_run_request`, and for a text that doesn't start with
+    /// the `!`, has nothing after it or has more than one line ("a ! command
+    /// starts with the !", "a ! command is empty", "a command is one line").
+    pub fn chat_command_request(
+        &self,
+        log: Arc<MembershipLog>,
+        session_id: String,
+        text: String,
+        now_ms: u64,
+    ) -> Result<Arc<CommandRequest>> {
+        self.command_request(|a| a.chat_command_request(&log.lock(), &session_id, &text, now_ms))
+    }
+
+    /// Sends the signed statement of `chat_command_request` as the prompt it
+    /// says, under the held lease or with `acquire`, as `submit_prompt`. Its
+    /// `request_id` is the statement's `run_id`, by which its receipts come.
+    /// Refused (`Request`) for a statement of another kind, and once the
+    /// session's process is another one. One that the host refused, or that
+    /// never arrived, is used up: build a new one, and ask the person again.
+    pub fn submit_chat_command(&self, command: CredSigned, now_ms: u64) -> Result<Outgoing> {
+        let signed = crate::cred_requests::statement_of(command);
+        self.request(|a| a.submit_chat_command(&signed, now_ms))
     }
 
     /// `commands_set` (feature `host.commands`): turns commands on at this

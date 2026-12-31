@@ -119,7 +119,9 @@ know read as absent. And session/submit-v1 (session-v1 §6, feature
 `chat.queue`): a submit's `deliver`, a string, `queue` the only mode a host
 takes (any other value refused), never in the payload digest, refused beside
 a kind other than `prompt`; and a prompt's `files`, a list of strings in its
-payload and digest, 1 to 10 different UUID v4s. And session/files-v1
+payload and digest, 1 to 10 different UUID v4s; and a `!` command's
+`command`, two strings in them too, with the first rule its submit breaks.
+And session/files-v1
 (session-v1 §6 "Files"): the field a described file breaks, the name a disk
 name is sent under, and which of the files' messages decode. And
 session/approvals-v1 (session-v1 §6a): each approval's card with questions or
@@ -130,8 +132,9 @@ session/load-v1 (session-v1 R9.18): the `load` messages that read, and of
 each other one the field that breaks its rule. And
 session/commands-v1 (session-v1 R9.19): each command statement read,
 verified over the credentials vectors' device list, or refused by the
-reader, the builder or the host; each command's text with what keeps it from
-being run; each statement's age; and `host.commands`' messages read, or
+reader, the builder or the host; a `!` command's statement against the submit
+it came with; each command's text with what keeps it from being run; each
+statement's age; and `host.commands`' messages read, or
 refused with the field that breaks its rule. And
 session/identity-v1 (designs/atem-identity.md, owner decision 2026-12-16):
 the `atem_id` rule (ASCII only) and the `display_name` rule (NFC, trimmed,
@@ -12047,20 +12050,31 @@ def submit_verdicts(data):
     beside a kind other than prompt, and files that aren't 1 to 10 different
     UUID v4s (invalid_request), before any lease check; a lease epoch nobody
     holds is stale_lease; files, which this host has none of, are
-    files_not_ready; else accepted. Returns (decodes, deliver, host)."""
+    files_not_ready; else accepted. command, in a prompt's payload, is absent
+    or exactly two strings, and an interrupt's and a stop's payload is empty,
+    else it doesn't decode; a `!` command has no verdict here (None), only
+    `chat_command_breaks`. Returns (decodes, deliver, host)."""
     if data["kind"] not in SUBMIT_KINDS:
         return False, None, None
     if "deliver" in data and not isinstance(data["deliver"], str):
         return False, None, None
     files = None
     if data["kind"] == "prompt":
-        if not set(data["payload"]) <= {"text", "files"} or not isinstance(data["payload"].get("text"), str):
+        if not set(data["payload"]) <= {"text", "files", "command"} or not isinstance(data["payload"].get("text"), str):
             return False, None, None
         if "files" in data["payload"]:
             files = data["payload"]["files"]
             if not string_list(files):
                 return False, None, None
+        if "command" in data["payload"]:
+            command = data["payload"]["command"]
+            if not isinstance(command, dict) or set(command) != {"statement", "signature"} or not string_list(list(command.values())):
+                return False, None, None
+    elif data["kind"] in ("interrupt", "stop") and data["payload"] != {}:
+        return False, None, None
     deliver = data.get("deliver")
+    if is_chat_command(data):
+        return True, deliver, None
     if deliver is not None and (deliver not in DELIVER_MODES or data["kind"] != "prompt"):
         return True, deliver, "invalid_request"
     if files is not None and not (1 <= len(files) <= MAX_CHAT_FILES and len(set(files)) == len(files) and all(is_uuid(i, 4) for i in files)):
@@ -12068,6 +12082,41 @@ def submit_verdicts(data):
     if "lease_epoch" in data["binding"]:
         return True, deliver, "stale_lease"
     return True, deliver, "accepted" if files is None else "files_not_ready"
+
+
+def is_chat_command(data):
+    """A prompt whose first character that isn't blank (white space, or a format
+    character) is `!`, or that carries a `command`."""
+    if data["kind"] != "prompt":
+        return False
+    seen = [c for c in data["payload"]["text"] if not (c in WHITE_SPACE or unicodedata.category(c) == "Cf")]
+    return seen[:1] == ["!"] or "command" in data["payload"]
+
+
+def chat_command_breaks(data, own_device):
+    """The first rule that the submit of a `!` command breaks (session-v1
+    R9.19), its statement's reader included, or None."""
+    payload = data["payload"]
+    command = payload.get("command")
+    if own_device and command is None:
+        return "a ! command needs its confirmation"
+    why = chat_command_text_breaks(payload["text"])
+    if why:
+        return why
+    if "files" in payload:
+        return "a ! command takes no files"
+    if "deliver" in data:
+        return "a ! command never waits"
+    if command is None:
+        return None
+    raw = {}
+    for field in ("statement", "signature"):
+        try:
+            raw[field] = base64.b64decode(command[field], validate=True)
+        except ValueError:
+            return field
+    fields, why = command_read(raw["statement"])
+    return why or (None if fields["kind"] == "chat" else "the statement's kind isn't chat")
 
 
 def check_session_submit(file, data, report):
@@ -12087,6 +12136,8 @@ def check_session_submit(file, data, report):
                 continue
             case.equal(deliver, c["deliver"], f"{c['name']}: deliver")
             case.equal(host, c["host"], f"{c['name']}: host")
+            rules = {who: chat_command_breaks(d, who == "own_device") for who in ("own_device", "service")} if is_chat_command(d) else None
+            case.equal(rules, c.get("chat_command"), f"{c['name']}: a ! command's rules")
             digest = hashlib.sha256(jcs(d["payload"]).encode()).hexdigest()
             case.equal(digest, c["payload_digest"], f"{c['name']}: payload digest")
         names = {c["name"] for c in data["cases"]}
@@ -12094,6 +12145,11 @@ def check_session_submit(file, data, report):
         undecoded = [c["set"] for c in data["cases"] if not c["decodes"]]
         case.check(sum("deliver" in s for s in undecoded) >= 5, "deliver's other types refused")
         case.check(sum("files" in s.get("payload", {}) for s in undecoded) >= 3, "files' other types refused")
+        case.check(sum("command" in s.get("payload", {}) for s in undecoded) >= 8, "command's other shapes refused")
+        told = {why for c in data["cases"] for why in c.get("chat_command", {}).values()}
+        for why in (None, "needs its confirmation", "starts with the !", "is empty", "takes no files", "never waits"):
+            case.check((why and f"a ! command {why}") in told, f"a ! command: {why}")
+        case.check({"a command is one line", "statement", "signature", "the statement's kind isn't chat"} <= told, "the other rules of a ! command")
         case.check({c.get("host") for c in data["cases"]} >= {"accepted", "invalid_request", "files_not_ready", "stale_lease"}, "every host verdict")
         named = [(c["set"]["payload"], c["host"]) for c in data["cases"] if c["decodes"] and "files" in c["set"].get("payload", {})]
         case.check(any(p["text"] == "" and host == "files_not_ready" for p, host in named), "files without a text")
@@ -12506,6 +12562,19 @@ def command_text_breaks(text):
     return None
 
 
+def chat_command_text_breaks(text):
+    """The text of a `!` command: a command's, and one line with something after
+    its sign."""
+    why = command_text_breaks(text)
+    if why:
+        return why
+    if not text.startswith("!"):
+        return "a ! command starts with the !"
+    if not text[1:].strip():
+        return "a ! command is empty"
+    return "a command is one line" if "\n" in text else None
+
+
 COMMAND_PROBLEMS = {
     "text is empty": "empty",
     "text is over 16 KiB": "too_long",
@@ -12552,14 +12621,15 @@ def command_read(raw):
         (full(r"[0-9a-f]{32}", "channel_id"), "channel_id isn't 32 lowercase hex characters"),
         (len(fields[5]) == 8, "age_ms isn't 8 bytes"),
         (safe_int(c["age_ms"]), "age_ms is above 2^53-1"),
-        (c["kind"] in ("on", "run"), "kind isn't on, run or chat"),
+        (c["kind"] in ("on", "run", "chat"), "kind isn't on, run or chat"),
     ]
     run_id = (is_uuid(c["run_id"], 4), "run_id isn't a lowercase UUID v4")
     if c["kind"] == "on":
         empty = lambda name: (c[name] == "", f"{name} isn't empty with on")
         rules += [empty("session_id"), empty("process_gen"), run_id, empty("text")]
     else:
-        text = "text isn't UTF-8" if c["text"] is None else command_text_breaks(c["text"])
+        breaks = chat_command_text_breaks if c["kind"] == "chat" else command_text_breaks
+        text = "text isn't UTF-8" if c["text"] is None else breaks(c["text"])
         rules += [
             (full(SESSION_ID, "session_id"), "session_id isn't a session id"),
             (is_uuid(c["process_gen"], 4), "process_gen isn't a lowercase UUID v4"),
@@ -12684,11 +12754,11 @@ def check_session_commands(file, data, report, fixtures):
             case.equal(command_read(raw), (c["fields"], None), f"{c['name']}: read")
             principal = {"kind": "native", "device_id": c["fields"]["signer"]}
             case.equal(judged(c["fields"], raw, unhex(c["signature"]), principal, own, False), None, f"{c['name']}: verified")
-        case.equal({c["fields"]["kind"] for c in data["statements"]}, {"on", "run"}, "both kinds")
+        case.equal({c["fields"]["kind"] for c in data["statements"]}, {"on", "run", "chat"}, "every kind")
     with report.case(file, "parse_refused") as case:
         for c in data["parse_refused"]:
             case.equal(command_read(unhex(c["statement"])), (None, c["why"]), c["name"])
-        case.equal(len({c["why"] for c in data["parse_refused"]}), 24, "every reason of the reader")
+        case.equal(len({c["why"] for c in data["parse_refused"]}), 27, "every reason of the reader")
     with report.case(file, "texts") as case:
         for c in data["texts"]:
             case.equal(COMMAND_PROBLEMS.get(command_text_breaks(c["text"])), c["problem"], c["name"])
@@ -12712,6 +12782,20 @@ def check_session_commands(file, data, report, fixtures):
             case.equal(refused, (c["code"], c["detail"]), c["name"])
         details = {c["detail"] for c in data["verify_refused"] if c["code"] == "forbidden"}
         case.equal(details, {"needs control", "needs manage", DOESNT_FIT[1]}, "each refusal but the reader's")
+    with report.case(file, "chat_submits") as case:
+        broken = set()
+        for c in data["chat_submits"]:
+            raw = unhex(c["statement"])
+            fields, why = command_read(raw)
+            refused = ("invalid_request", why) if why else judged(fields, raw, unhex(c["signature"]), c["principal"], (c["host_id"], c["channel_id"]), c["frozen"])
+            if refused is None:
+                named = dict(c["submit"], run_id=c["submit"]["request_id"], kind="chat")
+                off = {field for field in ("kind", "run_id", "session_id", "process_gen", "text") if named[field] != fields[field]}
+                broken |= off
+                refused = DOESNT_FIT if off else (None, None)
+            case.equal(refused, (c["code"], c["detail"]), c["name"])
+        case.equal(broken, {"kind", "run_id", "session_id", "process_gen", "text"}, "each thing the submit says")
+        case.check(any(c["code"] is None for c in data["chat_submits"]), "one that is taken")
     with report.case(file, "ages") as case:
         for c in data["ages"]:
             refused = (None, None)

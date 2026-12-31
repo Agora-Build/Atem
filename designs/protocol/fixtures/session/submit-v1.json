@@ -482,10 +482,554 @@
         }
       },
       "unset": []
+    },
+    {
+      "chat_command": {
+        "own_device": null,
+        "service": null
+      },
+      "decodes": true,
+      "deliver": null,
+      "host": null,
+      "name": "command",
+      "payload_digest": "72abf45c36825889f4d732ee5e1da25c52988bda844b82a13184b2ea81078266",
+      "set": {
+        "payload": {
+          "command": {
+            "signature": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ==",
+            "statement": "AAAAD2F0ZW0tY29tbWFuZC12MQAAAAZhY2N0LTEAAAAFbWdyLTEAAAAGaG9zdC1hAAAAIDAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVmAAAACAAAAAAAAASwAAAABGNoYXQAAAAQc2VzLWFiY2RlZmdoMjM0NQAAACQyMjIyMjIyMi0yMjIyLTQyMjItODIyMi0yMjIyMjIyMjIyMjIAAAAkNDQ0NDQ0NDQtNDQ0NC00NDQ0LTg0NDQtMDAwMDAwMDAwMDAxAAAACyFjYXJnbyB0ZXN0"
+          },
+          "text": "!cargo test"
+        }
+      },
+      "unset": [
+        "deliver"
+      ]
+    },
+    {
+      "chat_command": {
+        "own_device": null,
+        "service": null
+      },
+      "decodes": true,
+      "deliver": null,
+      "host": null,
+      "name": "command_under_the_lease",
+      "payload_digest": "72abf45c36825889f4d732ee5e1da25c52988bda844b82a13184b2ea81078266",
+      "set": {
+        "binding": {
+          "attachment_gen": "33333333-3333-4333-8333-333333333333",
+          "lease_epoch": 1,
+          "target": {
+            "account_id": "acct-1",
+            "atem_device_id": "host-a",
+            "host_trust_gen": 1,
+            "process_gen": "22222222-2222-4222-8222-222222222222",
+            "session_id": "ses-abcdefgh2345"
+          }
+        },
+        "payload": {
+          "command": {
+            "signature": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ==",
+            "statement": "AAAAD2F0ZW0tY29tbWFuZC12MQAAAAZhY2N0LTEAAAAFbWdyLTEAAAAGaG9zdC1hAAAAIDAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVmAAAACAAAAAAAAASwAAAABGNoYXQAAAAQc2VzLWFiY2RlZmdoMjM0NQAAACQyMjIyMjIyMi0yMjIyLTQyMjItODIyMi0yMjIyMjIyMjIyMjIAAAAkNDQ0NDQ0NDQtNDQ0NC00NDQ0LTg0NDQtMDAwMDAwMDAwMDAxAAAACyFjYXJnbyB0ZXN0"
+          },
+          "text": "!cargo test"
+        }
+      },
+      "unset": [
+        "acquire",
+        "deliver"
+      ]
+    },
+    {
+      "chat_command": {
+        "own_device": "a ! command needs its confirmation",
+        "service": null
+      },
+      "decodes": true,
+      "deliver": null,
+      "host": null,
+      "name": "command_alone",
+      "payload_digest": "b337d1a2fce1498b9996bf7ed6afb5e5624decf2061f9dd590751bb50e77b4d7",
+      "set": {
+        "payload": {
+          "text": "!cargo test"
+        }
+      },
+      "unset": [
+        "deliver"
+      ]
+    },
+    {
+      "chat_command": {
+        "own_device": "a ! command needs its confirmation",
+        "service": "a ! command starts with the !"
+      },
+      "decodes": true,
+      "deliver": null,
+      "host": null,
+      "name": "command_alone_with_a_blank_first",
+      "payload_digest": "afe2c6f6e1eb079d10247d0b7057aae574cedf8df05997350db1ade6f73ebb71",
+      "set": {
+        "payload": {
+          "text": " !cargo test"
+        }
+      },
+      "unset": [
+        "deliver"
+      ]
+    },
+    {
+      "chat_command": {
+        "own_device": "a ! command needs its confirmation",
+        "service": "text has a hidden character"
+      },
+      "decodes": true,
+      "deliver": null,
+      "host": null,
+      "name": "command_alone_with_a_hidden_character_first",
+      "payload_digest": "5ad7b0ab6fcc29a263894b6a839442fe6f63225ac90be5a0b7de8a8de9f358eb",
+      "set": {
+        "payload": {
+          "text": "﻿!cargo test"
+        }
+      },
+      "unset": [
+        "deliver"
+      ]
+    },
+    {
+      "chat_command": {
+        "own_device": "a ! command starts with the !",
+        "service": "a ! command starts with the !"
+      },
+      "decodes": true,
+      "deliver": null,
+      "host": null,
+      "name": "command_with_a_blank_first",
+      "payload_digest": "543bd324e23f4edf4beacc2a986d3533174cda46dea36679aa7004d2968c825e",
+      "set": {
+        "payload": {
+          "command": {
+            "signature": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ==",
+            "statement": "AAAAD2F0ZW0tY29tbWFuZC12MQAAAAZhY2N0LTEAAAAFbWdyLTEAAAAGaG9zdC1hAAAAIDAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVmAAAACAAAAAAAAASwAAAABGNoYXQAAAAQc2VzLWFiY2RlZmdoMjM0NQAAACQyMjIyMjIyMi0yMjIyLTQyMjItODIyMi0yMjIyMjIyMjIyMjIAAAAkNDQ0NDQ0NDQtNDQ0NC00NDQ0LTg0NDQtMDAwMDAwMDAwMDAxAAAACyFjYXJnbyB0ZXN0"
+          },
+          "text": " !cargo test"
+        }
+      },
+      "unset": [
+        "deliver"
+      ]
+    },
+    {
+      "chat_command": {
+        "own_device": "a ! command starts with the !",
+        "service": "a ! command starts with the !"
+      },
+      "decodes": true,
+      "deliver": null,
+      "host": null,
+      "name": "command_beside_another_text",
+      "payload_digest": "9c90e7e4fe78e8e440d957599c115fc3d3c3e2420911d7b80a854fc36fc76aea",
+      "set": {
+        "payload": {
+          "command": {
+            "signature": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ==",
+            "statement": "AAAAD2F0ZW0tY29tbWFuZC12MQAAAAZhY2N0LTEAAAAFbWdyLTEAAAAGaG9zdC1hAAAAIDAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVmAAAACAAAAAAAAASwAAAABGNoYXQAAAAQc2VzLWFiY2RlZmdoMjM0NQAAACQyMjIyMjIyMi0yMjIyLTQyMjItODIyMi0yMjIyMjIyMjIyMjIAAAAkNDQ0NDQ0NDQtNDQ0NC00NDQ0LTg0NDQtMDAwMDAwMDAwMDAxAAAACyFjYXJnbyB0ZXN0"
+          },
+          "text": "cargo test"
+        }
+      },
+      "unset": [
+        "deliver"
+      ]
+    },
+    {
+      "chat_command": {
+        "own_device": "text is empty",
+        "service": "text is empty"
+      },
+      "decodes": true,
+      "deliver": null,
+      "host": null,
+      "name": "command_beside_no_text",
+      "payload_digest": "6c8a60671726031c1525776acd170b8c2378a3690dab34e3b2ca837454915145",
+      "set": {
+        "payload": {
+          "command": {
+            "signature": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ==",
+            "statement": "AAAAD2F0ZW0tY29tbWFuZC12MQAAAAZhY2N0LTEAAAAFbWdyLTEAAAAGaG9zdC1hAAAAIDAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVmAAAACAAAAAAAAASwAAAABGNoYXQAAAAQc2VzLWFiY2RlZmdoMjM0NQAAACQyMjIyMjIyMi0yMjIyLTQyMjItODIyMi0yMjIyMjIyMjIyMjIAAAAkNDQ0NDQ0NDQtNDQ0NC00NDQ0LTg0NDQtMDAwMDAwMDAwMDAxAAAACyFjYXJnbyB0ZXN0"
+          },
+          "text": ""
+        }
+      },
+      "unset": [
+        "deliver"
+      ]
+    },
+    {
+      "chat_command": {
+        "own_device": "a ! command is empty",
+        "service": "a ! command is empty"
+      },
+      "decodes": true,
+      "deliver": null,
+      "host": null,
+      "name": "command_of_the_sign_alone",
+      "payload_digest": "e8516df87c88ead57c66d3e72540d2de206a7795b88945ebb61f2ed2738892b6",
+      "set": {
+        "payload": {
+          "command": {
+            "signature": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ==",
+            "statement": "AAAAD2F0ZW0tY29tbWFuZC12MQAAAAZhY2N0LTEAAAAFbWdyLTEAAAAGaG9zdC1hAAAAIDAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVmAAAACAAAAAAAAASwAAAABGNoYXQAAAAQc2VzLWFiY2RlZmdoMjM0NQAAACQyMjIyMjIyMi0yMjIyLTQyMjItODIyMi0yMjIyMjIyMjIyMjIAAAAkNDQ0NDQ0NDQtNDQ0NC00NDQ0LTg0NDQtMDAwMDAwMDAwMDAxAAAACyFjYXJnbyB0ZXN0"
+          },
+          "text": "! "
+        }
+      },
+      "unset": [
+        "deliver"
+      ]
+    },
+    {
+      "chat_command": {
+        "own_device": "a command is one line",
+        "service": "a command is one line"
+      },
+      "decodes": true,
+      "deliver": null,
+      "host": null,
+      "name": "command_of_two_lines",
+      "payload_digest": "48d57cf1fbc326ec60ad37bb334bafd5b9ed4d9ca3a2ec2dda15947e183479d0",
+      "set": {
+        "payload": {
+          "command": {
+            "signature": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ==",
+            "statement": "AAAAD2F0ZW0tY29tbWFuZC12MQAAAAZhY2N0LTEAAAAFbWdyLTEAAAAGaG9zdC1hAAAAIDAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVmAAAACAAAAAAAAASwAAAABGNoYXQAAAAQc2VzLWFiY2RlZmdoMjM0NQAAACQyMjIyMjIyMi0yMjIyLTQyMjItODIyMi0yMjIyMjIyMjIyMjIAAAAkNDQ0NDQ0NDQtNDQ0NC00NDQ0LTg0NDQtMDAwMDAwMDAwMDAxAAAACyFjYXJnbyB0ZXN0"
+          },
+          "text": "!cargo test\nls"
+        }
+      },
+      "unset": [
+        "deliver"
+      ]
+    },
+    {
+      "chat_command": {
+        "own_device": "text has a control character",
+        "service": "text has a control character"
+      },
+      "decodes": true,
+      "deliver": null,
+      "host": null,
+      "name": "command_with_a_control_character",
+      "payload_digest": "82eb009d3bf5bc062138e76221c5df292ca9f812b6c6c051ffb94687ba866a44",
+      "set": {
+        "payload": {
+          "command": {
+            "signature": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ==",
+            "statement": "AAAAD2F0ZW0tY29tbWFuZC12MQAAAAZhY2N0LTEAAAAFbWdyLTEAAAAGaG9zdC1hAAAAIDAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVmAAAACAAAAAAAAASwAAAABGNoYXQAAAAQc2VzLWFiY2RlZmdoMjM0NQAAACQyMjIyMjIyMi0yMjIyLTQyMjItODIyMi0yMjIyMjIyMjIyMjIAAAAkNDQ0NDQ0NDQtNDQ0NC00NDQ0LTg0NDQtMDAwMDAwMDAwMDAxAAAACyFjYXJnbyB0ZXN0"
+          },
+          "text": "!cargo test\r"
+        }
+      },
+      "unset": [
+        "deliver"
+      ]
+    },
+    {
+      "chat_command": {
+        "own_device": "a ! command takes no files",
+        "service": "a ! command takes no files"
+      },
+      "decodes": true,
+      "deliver": null,
+      "host": null,
+      "name": "command_with_files",
+      "payload_digest": "598ca14ce30c74eb7c4c6084eecf5e0dd0056eddfff0a3a22460b43bb3f6be0f",
+      "set": {
+        "payload": {
+          "command": {
+            "signature": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ==",
+            "statement": "AAAAD2F0ZW0tY29tbWFuZC12MQAAAAZhY2N0LTEAAAAFbWdyLTEAAAAGaG9zdC1hAAAAIDAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVmAAAACAAAAAAAAASwAAAABGNoYXQAAAAQc2VzLWFiY2RlZmdoMjM0NQAAACQyMjIyMjIyMi0yMjIyLTQyMjItODIyMi0yMjIyMjIyMjIyMjIAAAAkNDQ0NDQ0NDQtNDQ0NC00NDQ0LTg0NDQtMDAwMDAwMDAwMDAxAAAACyFjYXJnbyB0ZXN0"
+          },
+          "files": [
+            "66666666-6666-4666-8666-000000000001"
+          ],
+          "text": "!cargo test"
+        }
+      },
+      "unset": [
+        "deliver"
+      ]
+    },
+    {
+      "chat_command": {
+        "own_device": "a ! command never waits",
+        "service": "a ! command never waits"
+      },
+      "decodes": true,
+      "deliver": "queue",
+      "host": null,
+      "name": "command_queue",
+      "payload_digest": "72abf45c36825889f4d732ee5e1da25c52988bda844b82a13184b2ea81078266",
+      "set": {
+        "payload": {
+          "command": {
+            "signature": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ==",
+            "statement": "AAAAD2F0ZW0tY29tbWFuZC12MQAAAAZhY2N0LTEAAAAFbWdyLTEAAAAGaG9zdC1hAAAAIDAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVmAAAACAAAAAAAAASwAAAABGNoYXQAAAAQc2VzLWFiY2RlZmdoMjM0NQAAACQyMjIyMjIyMi0yMjIyLTQyMjItODIyMi0yMjIyMjIyMjIyMjIAAAAkNDQ0NDQ0NDQtNDQ0NC00NDQ0LTg0NDQtMDAwMDAwMDAwMDAxAAAACyFjYXJnbyB0ZXN0"
+          },
+          "text": "!cargo test"
+        }
+      },
+      "unset": []
+    },
+    {
+      "chat_command": {
+        "own_device": "a ! command takes no files",
+        "service": "a ! command takes no files"
+      },
+      "decodes": true,
+      "deliver": "queue",
+      "host": null,
+      "name": "command_with_files_queue",
+      "payload_digest": "598ca14ce30c74eb7c4c6084eecf5e0dd0056eddfff0a3a22460b43bb3f6be0f",
+      "set": {
+        "payload": {
+          "command": {
+            "signature": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ==",
+            "statement": "AAAAD2F0ZW0tY29tbWFuZC12MQAAAAZhY2N0LTEAAAAFbWdyLTEAAAAGaG9zdC1hAAAAIDAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVmAAAACAAAAAAAAASwAAAABGNoYXQAAAAQc2VzLWFiY2RlZmdoMjM0NQAAACQyMjIyMjIyMi0yMjIyLTQyMjItODIyMi0yMjIyMjIyMjIyMjIAAAAkNDQ0NDQ0NDQtNDQ0NC00NDQ0LTg0NDQtMDAwMDAwMDAwMDAxAAAACyFjYXJnbyB0ZXN0"
+          },
+          "files": [
+            "66666666-6666-4666-8666-000000000001"
+          ],
+          "text": "!cargo test"
+        }
+      },
+      "unset": []
+    },
+    {
+      "chat_command": {
+        "own_device": "the statement's kind isn't chat",
+        "service": "the statement's kind isn't chat"
+      },
+      "decodes": true,
+      "deliver": null,
+      "host": null,
+      "name": "command_of_a_run",
+      "payload_digest": "9203f8d2994ac8c359310f4bb0a1f4e2293bf12c3453cebd81bf60ee86ce7cb9",
+      "set": {
+        "payload": {
+          "command": {
+            "signature": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ==",
+            "statement": "AAAAD2F0ZW0tY29tbWFuZC12MQAAAAZhY2N0LTEAAAAFbWdyLTEAAAAGaG9zdC1hAAAAIDAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVmAAAACAAAAAAAAASwAAAAA3J1bgAAABBzZXMtYWJjZGVmZ2gyMzQ1AAAAJDIyMjIyMjIyLTIyMjItNDIyMi04MjIyLTIyMjIyMjIyMjIyMgAAACQ0NDQ0NDQ0NC00NDQ0LTQ0NDQtODQ0NC0wMDAwMDAwMDAwMDEAAAALIWNhcmdvIHRlc3Q="
+          },
+          "text": "!cargo test"
+        }
+      },
+      "unset": [
+        "deliver"
+      ]
+    },
+    {
+      "chat_command": {
+        "own_device": "the statement's kind isn't chat",
+        "service": "the statement's kind isn't chat"
+      },
+      "decodes": true,
+      "deliver": null,
+      "host": null,
+      "name": "command_of_the_switch",
+      "payload_digest": "04729ca53f898795ef9b4ed01cac4fcc18d058219f560dbd97b6a1597e42ad4e",
+      "set": {
+        "payload": {
+          "command": {
+            "signature": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ==",
+            "statement": "AAAAD2F0ZW0tY29tbWFuZC12MQAAAAZhY2N0LTEAAAAFbWdyLTEAAAAGaG9zdC1hAAAAIDAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVmAAAACAAAAAAAAASwAAAAAm9uAAAAAAAAAAAAAAAkNDQ0NDQ0NDQtNDQ0NC00NDQ0LTg0NDQtMDAwMDAwMDAwMDAxAAAAAA=="
+          },
+          "text": "!cargo test"
+        }
+      },
+      "unset": [
+        "deliver"
+      ]
+    },
+    {
+      "chat_command": {
+        "own_device": "unexpected label",
+        "service": "unexpected label"
+      },
+      "decodes": true,
+      "deliver": null,
+      "host": null,
+      "name": "command_of_no_statement",
+      "payload_digest": "2d54f303d6aa4317dd9b337e5550224fc03f2706211c047f1041d32f8e46a644",
+      "set": {
+        "payload": {
+          "command": {
+            "signature": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ==",
+            "statement": ""
+          },
+          "text": "!cargo test"
+        }
+      },
+      "unset": [
+        "deliver"
+      ]
+    },
+    {
+      "chat_command": {
+        "own_device": "statement",
+        "service": "statement"
+      },
+      "decodes": true,
+      "deliver": null,
+      "host": null,
+      "name": "command_statement_no_base64",
+      "payload_digest": "1fe04682a11b20535dc73aa38407112edf8f1fdc118f3544a390f080ea4859f8",
+      "set": {
+        "payload": {
+          "command": {
+            "signature": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ==",
+            "statement": "*"
+          },
+          "text": "!cargo test"
+        }
+      },
+      "unset": [
+        "deliver"
+      ]
+    },
+    {
+      "chat_command": {
+        "own_device": "signature",
+        "service": "signature"
+      },
+      "decodes": true,
+      "deliver": null,
+      "host": null,
+      "name": "command_signature_no_base64",
+      "payload_digest": "81736cf3f589affa820878198817999b503549689587d60af6adfc0f43c367e1",
+      "set": {
+        "payload": {
+          "command": {
+            "signature": "*",
+            "statement": "AAAAD2F0ZW0tY29tbWFuZC12MQAAAAZhY2N0LTEAAAAFbWdyLTEAAAAGaG9zdC1hAAAAIDAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVmAAAACAAAAAAAAASwAAAABGNoYXQAAAAQc2VzLWFiY2RlZmdoMjM0NQAAACQyMjIyMjIyMi0yMjIyLTQyMjItODIyMi0yMjIyMjIyMjIyMjIAAAAkNDQ0NDQ0NDQtNDQ0NC00NDQ0LTg0NDQtMDAwMDAwMDAwMDAxAAAACyFjYXJnbyB0ZXN0"
+          },
+          "text": "!cargo test"
+        }
+      },
+      "unset": [
+        "deliver"
+      ]
+    },
+    {
+      "decodes": false,
+      "name": "command_null",
+      "set": {
+        "payload": {
+          "command": null,
+          "text": "!cargo test"
+        }
+      },
+      "unset": []
+    },
+    {
+      "decodes": false,
+      "name": "command_a_string",
+      "set": {
+        "payload": {
+          "command": "AAAAD2F0ZW0tY29tbWFuZC12MQAAAAZhY2N0LTEAAAAFbWdyLTEAAAAGaG9zdC1hAAAAIDAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVmAAAACAAAAAAAAASwAAAABGNoYXQAAAAQc2VzLWFiY2RlZmdoMjM0NQAAACQyMjIyMjIyMi0yMjIyLTQyMjItODIyMi0yMjIyMjIyMjIyMjIAAAAkNDQ0NDQ0NDQtNDQ0NC00NDQ0LTg0NDQtMDAwMDAwMDAwMDAxAAAACyFjYXJnbyB0ZXN0",
+          "text": "!cargo test"
+        }
+      },
+      "unset": []
+    },
+    {
+      "decodes": false,
+      "name": "command_array",
+      "set": {
+        "payload": {
+          "command": [
+            "AAAAD2F0ZW0tY29tbWFuZC12MQAAAAZhY2N0LTEAAAAFbWdyLTEAAAAGaG9zdC1hAAAAIDAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVmAAAACAAAAAAAAASwAAAABGNoYXQAAAAQc2VzLWFiY2RlZmdoMjM0NQAAACQyMjIyMjIyMi0yMjIyLTQyMjItODIyMi0yMjIyMjIyMjIyMjIAAAAkNDQ0NDQ0NDQtNDQ0NC00NDQ0LTg0NDQtMDAwMDAwMDAwMDAxAAAACyFjYXJnbyB0ZXN0",
+            "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ=="
+          ],
+          "text": "!cargo test"
+        }
+      },
+      "unset": []
+    },
+    {
+      "decodes": false,
+      "name": "command_without_a_signature",
+      "set": {
+        "payload": {
+          "command": {
+            "statement": "AAAAD2F0ZW0tY29tbWFuZC12MQAAAAZhY2N0LTEAAAAFbWdyLTEAAAAGaG9zdC1hAAAAIDAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVmAAAACAAAAAAAAASwAAAABGNoYXQAAAAQc2VzLWFiY2RlZmdoMjM0NQAAACQyMjIyMjIyMi0yMjIyLTQyMjItODIyMi0yMjIyMjIyMjIyMjIAAAAkNDQ0NDQ0NDQtNDQ0NC00NDQ0LTg0NDQtMDAwMDAwMDAwMDAxAAAACyFjYXJnbyB0ZXN0"
+          },
+          "text": "!cargo test"
+        }
+      },
+      "unset": []
+    },
+    {
+      "decodes": false,
+      "name": "command_statement_a_number",
+      "set": {
+        "payload": {
+          "command": {
+            "signature": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ==",
+            "statement": 1
+          },
+          "text": "!cargo test"
+        }
+      },
+      "unset": []
+    },
+    {
+      "decodes": false,
+      "name": "command_with_a_third_member",
+      "set": {
+        "payload": {
+          "command": {
+            "kind": "chat",
+            "signature": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ==",
+            "statement": "AAAAD2F0ZW0tY29tbWFuZC12MQAAAAZhY2N0LTEAAAAFbWdyLTEAAAAGaG9zdC1hAAAAIDAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVmAAAACAAAAAAAAASwAAAABGNoYXQAAAAQc2VzLWFiY2RlZmdoMjM0NQAAACQyMjIyMjIyMi0yMjIyLTQyMjItODIyMi0yMjIyMjIyMjIyMjIAAAAkNDQ0NDQ0NDQtNDQ0NC00NDQ0LTg0NDQtMDAwMDAwMDAwMDAxAAAACyFjYXJnbyB0ZXN0"
+          },
+          "text": "!cargo test"
+        }
+      },
+      "unset": []
+    },
+    {
+      "decodes": false,
+      "name": "command_without_a_text",
+      "set": {
+        "payload": {
+          "command": {
+            "signature": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ==",
+            "statement": "AAAAD2F0ZW0tY29tbWFuZC12MQAAAAZhY2N0LTEAAAAFbWdyLTEAAAAGaG9zdC1hAAAAIDAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVmAAAACAAAAAAAAASwAAAABGNoYXQAAAAQc2VzLWFiY2RlZmdoMjM0NQAAACQyMjIyMjIyMi0yMjIyLTQyMjItODIyMi0yMjIyMjIyMjIyMjIAAAAkNDQ0NDQ0NDQtNDQ0NC00NDQ0LTg0NDQtMDAwMDAwMDAwMDAxAAAACyFjYXJnbyB0ZXN0"
+          }
+        }
+      },
+      "unset": []
+    },
+    {
+      "decodes": false,
+      "name": "command_beside_an_interrupt",
+      "set": {
+        "kind": "interrupt",
+        "payload": {
+          "command": {
+            "signature": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ==",
+            "statement": "AAAAD2F0ZW0tY29tbWFuZC12MQAAAAZhY2N0LTEAAAAFbWdyLTEAAAAGaG9zdC1hAAAAIDAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVmAAAACAAAAAAAAASwAAAABGNoYXQAAAAQc2VzLWFiY2RlZmdoMjM0NQAAACQyMjIyMjIyMi0yMjIyLTQyMjItODIyMi0yMjIyMjIyMjIyMjIAAAAkNDQ0NDQ0NDQtNDQ0NC00NDQ0LTg0NDQtMDAwMDAwMDAwMDAxAAAACyFjYXJnbyB0ZXN0"
+          }
+        }
+      },
+      "unset": []
     }
   ],
   "kind": "vectors",
   "name": "session/submit-v1",
-  "note": "session-v1 submits (§6) with and without deliver (queue: feature chat.queue) and files (the ids of uploaded files, in a prompt's payload): a case's message is {type: session, data}, data the base with the fields in set set and those in unset removed. decodes false: the strict decoder refuses it (unsupported_version): deliver decodes only as a JSON string, files only as a list of strings. decodes true: it decodes, deliver as read (null when absent), payload_digest the payload's (sha256 of its JCS form, files included; deliver is an admission parameter, never in it), and host the verdict of a host listing chat.queue on a running session with chat whose lease nobody holds and which has no files, for an attachment with control: accepted; invalid_request (a deliver value other than queue, deliver beside a kind other than prompt, or files that aren't 1 to 10 different lowercase UUID v4s: field rules like acquire's, checked before any lease or session state); files_not_ready (files that keep their rules and aren't there: nothing is accepted); or stale_lease (a lease epoch nobody holds: deliver passed its rules, the lease check refused the submit). A client sends deliver: X only when the welcome lists chat.X.",
+  "note": "session-v1 submits (§6) with and without deliver (queue: feature chat.queue) and files (the ids of uploaded files, in a prompt's payload): a case's message is {type: session, data}, data the base with the fields in set set and those in unset removed. decodes false: the strict decoder refuses it (unsupported_version): deliver decodes only as a JSON string, files only as a list of strings, command only as {statement, signature}, two strings. decodes true: it decodes, deliver as read (null when absent), payload_digest the payload's (sha256 of its JCS form, files and command included; deliver is an admission parameter, never in it), and host the verdict of a host listing chat.queue on a running session with chat whose lease nobody holds and which has no files, for an attachment with control: accepted; invalid_request (a deliver value other than queue, deliver beside a kind other than prompt, or files that aren't 1 to 10 different lowercase UUID v4s: field rules like acquire's, checked before any lease or session state); files_not_ready (files that keep their rules and aren't there: nothing is accepted); or stale_lease (a lease epoch nobody holds: deliver passed its rules, the lease check refused the submit). A prompt that is a ! command (its first character that isn't blank is !) or carries a command (session-v1 R9.19) has host null, since a host's verdict is its statement's and its switch's too (session/commands-v1, chat_submits), and chat_command: the detail of the invalid_request that the submit's own rules come to, or null, for one of the owner's devices (own_device) and for a service or a browser grant with all five ops (service). Its statement is atem-command-v1 in standard base64; its signature stands for one, and nothing here checks it. A client sends deliver: X only when the welcome lists chat.X.",
   "requires": "chat.queue"
 }
