@@ -963,7 +963,8 @@ side.
   after one second. Only the one that asked for the restart
   (`atem runtime restart` as a command) goes on without the runtime: it starts the
   next one. Nobody reads its output any more, so a program in it that writes some
-  ends there. A runtime that is killed can't stop anything. So each command that
+  ends there, its shell too: steps after the restart may not run. A runtime that
+  is killed can't stop anything. So each command that
   runs has a mark, an empty file `runtime/commands/<pid>-<start time>` of its
   shell, and the next runtime ends the sessions of those that still run before it
   takes any command. A program started with `&` whose shell had already ended
