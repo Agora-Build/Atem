@@ -150,8 +150,9 @@ pub struct HostCore {
     /// to a `host.creds` request.
     pub creds_answer_override: Option<fn(&mut Value)>,
     /// v0.20.0's item requests (`work_resume`, `work_done`, `activity_list`;
-    /// designs/messages-and-tasks.md §9, §12). The host's side is a later
-    /// step, so a test gives the answers itself: from the request's `data`
+    /// designs/messages-and-tasks.md §9, §12) and those of `host.commands`
+    /// (session-v1 R9.19). The host's side is the runtime's, so a test gives
+    /// the answers itself: from the request's `data`
     /// and the attachment's `attachment_gen` and `channel_id`, the `session`
     /// messages to send, in order (one given as a string goes as it is
     /// written). None: refused as any op it doesn't know.
@@ -816,6 +817,11 @@ impl HostConn {
                         | "message_publish"
                         | "message_query"
                         | "work_interrupt"
+                        | "commands_set"
+                        | "command_open"
+                        | "command_run"
+                        | "command_stop"
+                        | "command_read"
                 )
             )
         {

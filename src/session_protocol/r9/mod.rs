@@ -45,6 +45,8 @@
 //! [`R9Host::deliver`] and [`R9Host::deliver_family`] (the runtime passes
 //! it) and the session host's own `session_changed` decisions.
 #[cfg(test)]
+mod commands_tests;
+#[cfg(test)]
 mod cred_request_tests;
 #[cfg(test)]
 mod creds_tests;
@@ -804,8 +806,10 @@ fn close_reason(e: &ChannelError) -> &'static str {
 /// `unlock_get` and `unlock_answer` `host.unlock`'s (unlock custody,
 /// session-v1 R9.15), `key_get` and `key_put` `host.keys`' (K rotation v2,
 /// R9.16), `cred_requests`, `cred_answer`, `host_lock` and `unlock_begin`
-/// `host.creds`' (R9.17).
+/// `host.creds`' (R9.17), `commands_set`, `command_open`, `command_run`,
+/// `command_stop` and `command_read` `host.commands`' (R9.19).
 fn features_of(op: &str) -> Option<&'static [&'static str]> {
+    use atem_client::session::commands::{COMMANDS_FEATURE, CommandsRequest};
     use atem_client::session::host_work::{NATIVE_MAIL_FEATURE, SENDERS_FEATURE};
     use atem_client::session::unlock::UNLOCK_FEATURE;
     match op {
@@ -815,6 +819,7 @@ fn features_of(op: &str) -> Option<&'static [&'static str]> {
             Some(&[atem_client::session::creds::CREDS_FEATURE])
         }
         "host_enc_key_get" | "host_enc_key_new" => Some(&[SENDERS_FEATURE, NATIVE_MAIL_FEATURE]),
+        op if CommandsRequest::is_op(op) => Some(&[COMMANDS_FEATURE]),
         _ => None,
     }
 }
