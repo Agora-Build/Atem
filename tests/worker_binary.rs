@@ -1124,6 +1124,45 @@ fn outlives_its_card(sid: &str, end: &str, narrow: bool) {
     assert!(!t.events().contains("into the question in time"));
 }
 
+/// The words of a dialog in the conversation are none: with Claude's box there a
+/// message goes in, also after a card that ended while its dialog was up.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs a debug build (ATEM_TEST_PTY_FAULTS)"
+)]
+fn the_words_of_a_dialog_in_the_conversation_hold_nothing() {
+    let mut t = Approving::boxed("ses-qqqqqqqq333a");
+    let words = "● It asks:\n  Do you want to proceed?\n  3. Type something else\n  esc to cancel";
+    std::fs::write(t.fake("said"), words).unwrap();
+    t.screen_shows("It asks:");
+    let has = |t: &Approving, text: &str| {
+        let typed = std::fs::read(t.fake("input")).unwrap();
+        String::from_utf8_lossy(&typed).contains(text)
+    };
+    t.paste_claude(1, "nothing asked");
+    assert!(within(5, || has(&t, "nothing asked")));
+    std::fs::write(t.fake("complete"), "").unwrap();
+    assert!(within(5, || t.did("completed turn-1")));
+
+    let ask = json!({"tool_name": "Bash", "tool_input": {"command": "date"}});
+    std::fs::write(t.fake("ask-1.new"), ask.to_string()).unwrap();
+    std::fs::rename(t.fake("ask-1.new"), t.fake("ask-1.json")).unwrap();
+    let seen = t.broker.until(|m, _| m["op"] == "approval_request");
+    let id = seen.last().unwrap()["request_id"].clone();
+    t.broker
+        .send(json!({"op": "release_approval", "request_id": id}));
+    t.broker.until(|m, _| m["op"] == "approval_closed");
+    t.paste_claude(2, "too early");
+    t.assert_held(2, "too early");
+    std::fs::write(t.fake("terminal-no-1"), "").unwrap();
+    t.broker
+        .until(|m, _| m["op"] == "prompts_held" && m["why"].is_null());
+    t.paste_claude(3, "in time");
+    assert!(within(5, || has(&t, "in time")));
+    assert!(!has(&t, "too early"));
+}
+
 /// Claude, through the real hook script: call A's PreToolUse, A's request,
 /// then same-command B's PostToolUse note, all while the approvals pass is
 /// held; it draws no dialog (the screen backstop can't help).

@@ -1139,7 +1139,9 @@ and a failure is a session notice (Codex starts anyway).
   paste). Terminal input is still written (whoever types sees the
   dialog). As a backstop for what hooks can't report (a hook the agent
   never started), chat prompts are also held while the agent's own
-  approval dialog is on the canonical screen, for both agents.
+  approval dialog is on the canonical screen, for both agents. Claude's input box
+  is never there together with a dialog or a question: with the box on the screen,
+  the words of one are the conversation's.
   **Invariant, both agents: a permission's tool result never ends its wait.**
   Neither agent's PermissionRequest names its call (no `tool_use_id`, and
   no call identity in the hook's environment; verified on codex-cli
@@ -1190,7 +1192,9 @@ and a failure is a session notice (Codex starts anyway).
   holds prompts on (`Approvals::stands`) until a question's result, the turn's end
   or the person at the terminal says that the dialog is gone, or the box does,
   alone for 2 s after the hook's end. A hook that hangs counts as ended after 10 s
-  (`HOOK_ENDS`).
+  (`HOOK_ENDS`). Known limit: a line drawn at the left edge below the box (vim
+  mode, a mod's own rows; not captured) hides the box, and then only the end of the
+  main agent's turn or the prefix and `a` ends the hold.
   A request ends, too, when the main agent that made it finishes its turn, which it
   can't while a call of its own waits. That is a
   `Stop` of the request's `session_id`, without `agent_id`, later than the

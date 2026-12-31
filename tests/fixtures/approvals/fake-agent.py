@@ -80,6 +80,8 @@
 #                       and what is pasted meanwhile goes into it ("into the
 #                       question <text>")
 #   narrow              beside `box`: a dialog's longest line is broken in two
+#   said                beside `box`: what the conversation shows above the box or
+#                       a dialog
 #   stash               beside `box`: keys typed go into the box, and an Enter
 #                       there sends it ("typed <text>"). A "/" line has the list of commands on
 #                       the box, over the row that says "draft stashed". Ctrl+S sets its text aside ("stashed
@@ -438,10 +440,18 @@ def text_returns():
         in_box, stashed, returns_at = stashed + in_box, "", None
         return True
 RULE = "\u2500" * 40
+drawn_said = ""
+def said():
+    try:
+        return open(os.path.join(ctl, "said")).read()
+    except FileNotFoundError:
+        return ""
 def draw(printed=""):
     """The whole screen, as Claude Code's looks at the bottom."""
+    global drawn_said
     if not boxed or questions:
         return
+    drawn_said = said()
     if dialogs:
         lines = [RULE] + dialog_lines(asks[dialogs[0]]["request"])
     elif menu:
@@ -455,7 +465,7 @@ def draw(printed=""):
         if in_box.startswith("/") and stash_mode():
             above = "  \u276f /model             Switch model"
         lines = [printed, above, RULE, sign + " " + held, RULE, "  ? for shortcuts"]
-    os.write(1, ("\x1b[2J\x1b[H" + "\r\n".join(lines)).encode("utf-8"))
+    os.write(1, ("\x1b[2J\x1b[H" + "\r\n".join(drawn_said.split("\n") + lines)).encode("utf-8"))
 def record_command(text):
     name, _, given = text.partition(" ")
     tags = "<command-name>%s</command-name>\n<command-message>%s</command-message>\n<command-args>%s</command-args>"
@@ -645,6 +655,8 @@ while True:
         draw()
     if os.path.exists(os.path.join(ctl, "exit")):
         break
+    if boxed and said() != drawn_said:
+        draw()
     # A real child of the agent exercises the runtime's peer-pid ancestry.
     for name in sorted(os.listdir(ctl)):
         if name.startswith("run-") and name.endswith(".json") and name not in commands_run:

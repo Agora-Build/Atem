@@ -660,7 +660,8 @@ struct Worker {
     parser: vt100::Parser,
     /// The agent's own approval dialog is on the canonical screen
     /// (`chat::codex::dialog_on_screen`, `chat::claude::dialog_on_screen`):
-    /// chat prompts are held.
+    /// chat prompts are held. Claude Code's box is never there with a dialog or a
+    /// question: with the box, the words are the conversation's.
     dialog_on_screen: bool,
     /// The agent asks a question on the canonical screen
     /// (`chat::claude::question_on_screen`, `chat::codex::question_on_screen`):
@@ -1465,13 +1466,14 @@ impl Worker {
                         let seen = input_box(&contents);
                         self.box_on_screen = seen.is_some();
                         self.commands.on_screen(seen, Instant::now());
-                        self.dialog_on_screen = dialog(&contents);
+                        let claude = matches!(self.adapter, Some(ChatAdapter::Claude(_)));
+                        let boxed = claude && self.box_on_screen;
+                        self.dialog_on_screen = !boxed && dialog(&contents);
                         if let Some(ChatAdapter::Codex(codex)) = self.adapter.as_mut() {
                             codex.screen(self.dialog_on_screen, now_ms());
                         }
-                        self.question_on_screen = question(&contents);
+                        self.question_on_screen = !boxed && question(&contents);
                         self.ready_question_on_screen = ready_question(&contents);
-                        let claude = matches!(self.adapter, Some(ChatAdapter::Claude(_)));
                         self.claudes_dialog = (claude && self.asks_on_screen())
                             .then(|| crate::chat::claude::whose_dialog(&contents));
                         self.hold_prompts();
