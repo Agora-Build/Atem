@@ -269,6 +269,10 @@ impl RolloutReader {
                     self.nested.insert(turn_id.to_string());
                     return;
                 }
+                let mode = payload.get("collaboration_mode_kind");
+                self.signs.push(Sign::Turn {
+                    plan_mode: mode.and_then(Value::as_str) == Some("plan"),
+                });
                 self.active = Some(turn_id.to_string());
                 out.push(LogItem::TurnStarted {
                     turn_id: turn_id.to_string(),

@@ -1079,6 +1079,9 @@ fn events_of(fake: &Path) -> String {
     std::fs::read_to_string(fake.join("events")).unwrap()
 }
 
+/// What keeps Codex waiting for the answer: F12, once.
+const STAYS: &str = r"'\x1b[24~'";
+
 /// The keys the question `n` got, in Python's words.
 fn keys_of(fake: &Path, n: u32) -> Vec<String> {
     after(fake, &format!("key {n} "))
@@ -1171,7 +1174,7 @@ fn codexs_question_is_answered_from_an_app() {
             .unwrap();
         assert_eq!(serde_json::from_str::<Value>(told).unwrap(), got);
         let paste = format!("paste {}", json!(words));
-        let keys = ["'2'", r"'\x1b[A'", &paste, r"'\r'"];
+        let keys = [STAYS, "'2'", r"'\x1b[A'", &paste, r"'\r'"];
         assert_eq!(keys_of(&fake, 1), keys, "{cols}");
         for d in [&mut m, &mut p, &mut s] {
             assert_eq!(d.closed(&mut router, &ap), "answered_remote");
@@ -1209,10 +1212,21 @@ fn codexs_question_is_refused_from_an_app() {
     p.receipt(&mut router, &given, "completed");
     p.card(&mut router, &ap, "denied");
     agent_event(&fake, "interrupted turn-1");
-    assert_eq!(keys_of(&fake, 2), [r"'\x1b'"]);
+    assert_eq!(keys_of(&fake, 2), [STAYS, r"'\x1b'"]);
     p.wait(&mut router, |v| {
         v["op"] == "complete" && v["outcome"] == "interrupted"
     });
+
+    // In Plan mode Codex waits by itself.
+    std::fs::write(fake.join("planning"), "").unwrap();
+    p.prompt(&mut router, &sid, "Plan it");
+    agent_event(&fake, "prompt turn-2 Plan it");
+    codex_asks(&fake, 3);
+    let ap = approval_id(&p.asked(&mut router));
+    let answer = json!({"decision": "answer", "answers": [{"options": [1]}, {"options": [0]}]});
+    let given = p.answer(&mut router, &sid, &ap, answer);
+    p.receipt(&mut router, &given, "completed");
+    assert_eq!(keys_of(&fake, 3), ["'2'", "'1'"]);
 }
 
 /// Somebody at the terminal moved to another option: an app's answer is `busy`,
@@ -1233,7 +1247,7 @@ fn codexs_question_is_answered_in_the_terminal() {
     let busy = p.refused(&mut router);
     assert_eq!(busy["code"], "busy", "{busy}");
     assert_eq!(busy["detail"], "somebody is answering in the terminal");
-    assert_eq!(keys_of(&fake, 1), [r"'\x1b[B'"]);
+    assert_eq!(keys_of(&fake, 1), [STAYS, r"'\x1b[B'"]);
     terminal.send(b"\t");
     terminal.shows("clear notes");
     terminal.send(b"iced\r");
@@ -1259,7 +1273,7 @@ fn codexs_question_is_answered_in_the_terminal() {
     std::thread::sleep(Duration::from_millis(500));
     let given = p.answer(&mut router, &sid, &ap, answer);
     p.receipt(&mut router, &given, "completed");
-    assert_eq!(keys_of(&fake, 2), ["'1'", "'1'"]);
+    assert_eq!(keys_of(&fake, 2), [STAYS, "'1'", "'1'"]);
 
     // An Escape there ends the turn.
     codex_asks(&fake, 3);
@@ -1320,7 +1334,8 @@ fn codexs_question_may_end_without_an_answer() {
 }
 
 /// Codex's question doesn't depend on the runtime: after a restart it is the same
-/// approval, and an answer is typed. One that ended meanwhile is closed.
+/// approval, long after Codex would have gone on by itself, and an answer is typed.
+/// One that ended meanwhile is closed.
 #[test]
 fn codexs_question_outlives_a_restart_of_the_runtime() {
     let (mut rig, sid, fake, mut terminal) = codex_rig(110);
@@ -1328,8 +1343,10 @@ fn codexs_question_outlives_a_restart_of_the_runtime() {
     let mut router = Router::new(&rig.astation);
     let mut p = on(&mut router, &rig.log, "phone", &phone(), &sid);
     let answer = json!({"decision": "answer", "answers": [{"options": [2]}, {"options": [1]}]});
+    std::fs::write(fake.join("countdown"), "1").unwrap();
     codex_asks(&fake, 1);
     let first = p.asked(&mut router);
+    std::thread::sleep(Duration::from_millis(1_200));
     for n in [1, 2] {
         drop(router);
         rig.stop();
@@ -1347,7 +1364,7 @@ fn codexs_question_outlives_a_restart_of_the_runtime() {
             let ap = approval_id(&again);
             let given = p.answer(&mut router, &sid, &ap, answer.clone());
             p.receipt(&mut router, &given, "completed");
-            assert_eq!(keys_of(&fake, 1), ["'3'", "'2'"]);
+            assert_eq!(keys_of(&fake, 1), [STAYS, "'3'", "'2'"]);
             codex_asks(&fake, 2);
             let ap = approval_id(&p.asked(&mut router));
             p.card(&mut router, &ap, "pending");
@@ -1381,7 +1398,7 @@ fn an_answer_that_is_a_message_never_goes_into_another_question() {
     assert_eq!(stops["tool"], "request_user_input", "{}", events_of(&fake));
     p.receipt(&mut router, &given, "rejected");
     let drink = approval_id(&p.asked(&mut router));
-    assert_eq!(keys_of(&fake, 2), Vec::<String>::new());
+    assert_eq!(keys_of(&fake, 2), [STAYS]);
     let answers = json!({"decision": "answer", "answers": [{"options": [0]}, {"options": [1]}]});
     let given = p.answer(&mut router, &sid, &approval_id(&stops), answers);
     p.receipt(&mut router, &given, "completed");
@@ -1463,7 +1480,7 @@ fn no_answer_goes_behind_a_key_codex_hasnt_taken() {
         }
     }
     assert_eq!(refused["detail"], stuck);
-    assert_eq!(keys_of(&fake, 1), ["'2'"]);
+    assert_eq!(keys_of(&fake, 1), [STAYS, "'2'"]);
     terminal.send(b"1");
     assert_eq!(p.closed(&mut router, &ap), "answered_terminal");
     let card = p.card(&mut router, &ap, "answered_terminal");

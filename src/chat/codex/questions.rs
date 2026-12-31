@@ -43,6 +43,8 @@ pub enum Sign {
     },
     /// The call ended with this answer.
     Got { call: String, response: Value },
+    /// A turn began.
+    Turn { plan_mode: bool },
     /// The turn ended (`None`: whichever ran).
     TurnOver {
         turn: Option<String>,

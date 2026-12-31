@@ -1292,6 +1292,13 @@ so the session's worker types the answer.
   out again if the person pressed no key: with Tab, only while the view says that it
   clears the notes, then Down to the first option. Not with Escape, which ends the
   turn when the notes are gone.
+- **It waits.** Outside Plan mode Codex gives its question up after 2 minutes: the
+  heading counts the last minute down ("auto-resolves in 57s"), and `PostToolUse`
+  then has no answers (`{"answers":{}}`), which closes the card as `timed_out`. Any
+  key stops the countdown, and F12 does nothing else, among the options or in the
+  notes. So the worker presses it once when the card opens, also when the runtime is
+  away. Not in Plan mode, which has no countdown (`collaboration_mode_kind` of the
+  rollout's `task_started`), nor for a question without a card.
 - **Prompts** wait from the hook on, at most 5 s for a question that never comes
   (a call Codex refuses has no `PostToolUse`), and while its view is on the screen.
 - **The plan** is the rollout's item `Plan`; its menu

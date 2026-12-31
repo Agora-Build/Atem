@@ -86,6 +86,7 @@ impl Codex {
             b"\x1b[B" => self.marked = (self.marked + 1) % 3,
             b"\t" if self.notes.is_some() => self.notes = None,
             b"\x1b" => self.escaped = true,
+            F12 => {}
             b"\r" => self.gives(),
             [digit @ b'1'..=b'3'] => {
                 self.marked = usize::from(digit - b'1');
@@ -138,18 +139,24 @@ impl T {
         }
     }
 
-    /// The question is on the screen, its card out.
+    /// The question is on the screen, its card out, and Codex waits.
     fn new() -> T {
         let mut t = T::idle();
-        t.sign(Sign::Asked {
+        t.asked();
+        assert!(t.events.is_empty() && t.asks.holds(t.now));
+        t.draws();
+        assert!(t.step());
+        assert_eq!(t.pressed.pop().unwrap(), F12);
+        t
+    }
+
+    fn asked(&mut self) {
+        self.sign(Sign::Asked {
             call: "call-1".into(),
             turn: Some("turn-1".into()),
             input: input(),
             at_ms: 1_000,
         });
-        assert!(t.events.is_empty() && t.asks.holds(t.now));
-        t.draws();
-        t
     }
 
     fn sign(&mut self, sign: Sign) {
@@ -312,6 +319,31 @@ fn no_key_goes_before_the_last_one_is_seen() {
     t.draws();
     t.runs(SOON);
     assert_eq!(t.pressed.len(), 2);
+}
+
+/// Outside Plan mode Codex would go on without an answer: one key, once, whatever
+/// the person did before.
+#[test]
+fn a_question_waits_until_it_is_answered() {
+    for (plan_mode, marked, keys) in [
+        (false, 0, vec![F12, b"2", b"1"]),
+        (true, 0, vec![b"2", b"1"]),
+        (false, 1, vec![F12]),
+    ] {
+        let mut t = T::idle();
+        t.asked();
+        t.sign(Sign::Turn { plan_mode });
+        t.codex.marked = marked;
+        t.asks.person_types(t.now, 4_000);
+        t.draws();
+        t.runs(PERSONS_KEY);
+        // For another broker it is the same question.
+        t.events = t.asks.again(4_000);
+        t.draws();
+        t.answers(&[option(1), option(0)]);
+        t.runs(SOON);
+        assert_eq!(t.pressed, keys, "{plan_mode} {marked}");
+    }
 }
 
 /// It is not pressed again, and the question has a new card. Codex may take the

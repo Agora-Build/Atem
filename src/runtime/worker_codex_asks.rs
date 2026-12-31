@@ -14,8 +14,9 @@
 //! those, and closes with what Codex got, whoever answered. A plan is known from
 //! Codex's record, and what became of it from the next prompt.
 //!
-//! A card is out from when its question is on the screen. The worker keeps it
-//! while the runtime restarts (`again`).
+//! A card is out from when its question is on the screen, and one key then keeps
+//! Codex waiting for the answer ([`F12`]). The worker keeps the card while the
+//! runtime restarts (`again`).
 //!
 //! No clock and no PTY here: the worker gives the time and presses the keys.
 
@@ -50,6 +51,9 @@ const COMES: Duration = Duration::from_secs(5);
 const UP: &[u8] = b"\x1b[A";
 const DOWN: &[u8] = b"\x1b[B";
 const TAB: &[u8] = b"\t";
+/// Does nothing in Codex's view of a question, whatever the person did there, but
+/// ends its countdown as any key does.
+const F12: &[u8] = b"\x1b[24~";
 const ESCAPE: &[u8] = b"\x1b";
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -94,6 +98,8 @@ struct Question {
     busy: Option<InTheWay>,
     otherwise: Option<Instant>,
     left: Option<Left>,
+    /// Codex may go on without an answer: Atem pressed no key yet to keep it.
+    counts_down: bool,
     /// Since when the input box stands in its place.
     box_since: Option<Instant>,
 }
@@ -160,6 +166,8 @@ pub struct Asks {
     typing: Option<Typing>,
     /// When a key of the person's went to the terminal.
     persons_key: Option<Instant>,
+    /// The turn is one of Plan mode: Codex waits by itself.
+    plan_mode: bool,
     /// Those Codex doesn't wait for.
     later: AsyncAsks,
 }
@@ -247,6 +255,7 @@ impl Question {
             _ => return None,
         };
         Some(Question {
+            counts_down: matches!(what, What::Question(_)),
             request_id: new_id(),
             call,
             turn,
@@ -348,6 +357,13 @@ impl Question {
         }
     }
 
+    /// The key that lets the question wait for its answer, once, when the card
+    /// opens.
+    fn stays(&mut self) -> Option<&'static [u8]> {
+        let shown = self.state == State::Open && self.view.is_some();
+        (shown && std::mem::take(&mut self.counts_down)).then_some(F12)
+    }
+
     /// Ended without the card's answer being the one.
     fn ends(&self, reason: ApprovalCloseReason) -> Option<Event> {
         let known = matches!(self.state, State::Open | State::Answered);
@@ -374,6 +390,10 @@ impl Asks {
                 };
                 self.questions.push(new);
                 events
+            }
+            Sign::Turn { plan_mode } => {
+                self.plan_mode = plan_mode;
+                Vec::new()
             }
             Sign::Got { call, response } => self.got(&call, &response),
             Sign::Prompt { text } => {
@@ -747,8 +767,10 @@ impl Asks {
         let (mut keys, more) = self.next_key(free, now, now_ms);
         events.extend(more);
         if keys.is_none() && self.typing.is_none() {
-            let undo = self.questions.iter_mut().find_map(Question::undo);
-            keys = undo.map(<[u8]>::to_vec);
+            let plan_mode = self.plan_mode;
+            let mut questions = self.questions.iter_mut();
+            let own = questions.find_map(|q| q.undo().or_else(|| q.stays().filter(|_| !plan_mode)));
+            keys = own.map(<[u8]>::to_vec);
         }
         // The person's last key may have opened a question in the terminal.
         let rests = |at: Instant| now.duration_since(at) >= PERSONS_KEY;

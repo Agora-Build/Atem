@@ -112,14 +112,15 @@ atem agent stop <session>
   `--resume`, Codex's `resume`) asks first when the same kind of agent already
   runs in this folder.
 - **Answer an agent where you are**, in the terminal or in an Astation app: its
-  permission questions, what Claude and Codex ask you, and their plans. Messages
-  and tasks for the agent wait meanwhile, so none of them can press "Yes" for
-  you; nothing waits for a question that Codex asks while it works on. After an
-  answer in the terminal they go in within seconds with Claude Code, and after a
-  permission of Codex's when it finishes its turn. If they still wait then, or
-  you want them in at once, press Ctrl+] and then `a`. A permission that a
-  background agent of Claude Code asks for shows in the terminal only after 10
-  minutes, or after Ctrl+] and `a`; until then answer it from an app.
+  permission questions, what Claude and Codex ask you, and their plans. A
+  question that stops Codex waits until you answer it. Messages and tasks for the
+  agent wait meanwhile, so none of them can press "Yes" for you; nothing waits for
+  a question that Codex asks while it works on. After an answer in the terminal
+  they go in within seconds with Claude Code, and after a permission of Codex's
+  when it finishes its turn. If they still wait then, or you want them in at once,
+  press Ctrl+] and then `a`. A permission that a background agent of Claude Code
+  asks for shows in the terminal only after 10 minutes, or after Ctrl+] and `a`;
+  until then answer it from an app.
 - **Run a shell command in a session's folder** from an Astation app, also while
   the agent works. It is off until you turn it on in Astation, on the host's
   page, and you confirm each command.

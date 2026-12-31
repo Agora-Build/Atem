@@ -712,8 +712,9 @@ lease (appendix §G).
     next kind too.
   - The chat card has what Codex got, `answers` beside `answered_terminal` too.
     There an entry may be an option with words, or nothing.
-  - Outside Plan mode Codex goes on without an answer after about 2 minutes. That
-    is `timed_out`.
+  - It waits until it is answered. Outside Plan mode Codex would go on after 2
+    minutes; Atem stops that countdown when the card comes. If Codex goes on all
+    the same, that is `timed_out`.
 - **A question Codex doesn't wait for** (`tool: "request_user_input_async"`) leaves
   it at work, and the answer goes to it as a message. So:
   - Each question with choices has a card of its own: several at once for one turn,
@@ -787,7 +788,7 @@ lease (appendix §G).
   the wait: 10 minutes, and the input box on the screen, or the prefix and `a`
   there (below). Until then it is answered from an app. A permission request of
   Codex's 300 s: it shows its dialog only afterwards. An answer in the last seconds
-  is `rejected`. Codex's question and plan wait as long as Codex does; the
+  is `rejected`. Codex's question and plan wait until they are answered; the
   card of a question it doesn't wait for stays for 24 h.
 - **Closing without the remote answer** (`approval_closed`, the card goes
   away, push resolved): `answered_terminal` (answered in the agent's own

@@ -40,8 +40,11 @@
 #                  nothing, and goes on with what was typed once it is gone
 #   mark           while a view stands: the number of the option to mark, as if
 #                  chosen by a key Atem didn't see
-#   resolve        the view is given up without an answer, as Codex does after
-#                  two minutes outside Plan mode
+#   resolve        the view is given up without an answer
+#   countdown      so many seconds after the question came it is given up, unless
+#                  a key was pressed (without the file: 120, as Codex 0.180). Not
+#                  in Plan mode
+#   planning       turns begin in Plan mode
 #   plan-<n>       the running turn ends with this plan ("planned <n>"), and
 #                  Codex 0.180's "Implement this plan?" takes every key
 #                  ("menu <n> <key>")
@@ -174,7 +177,7 @@ def item(turn, it):
                          "started_at_ms": ms, "completed_at_ms": ms})
 
 
-turn, n_turns = None, 0
+turn, n_turns, plans = None, 0, False
 
 
 def allowed(n, request):
@@ -194,14 +197,16 @@ def replied(text):
 
 
 def submit(text):
-    global started, turn, n_turns
+    global started, turn, n_turns, plans
     replied(text)
     if not started:
         started = True
         fire("SessionStart", {"source": "startup"})
     n_turns += 1
     turn = "turn-%d" % n_turns
+    plans = os.path.exists(os.path.join(ctl, "planning"))
     record("event_msg", {"type": "task_started", "turn_id": turn,
+                         "collaboration_mode_kind": "plan" if plans else "default",
                          "turn_attribution": {"turn_id": turn, "turn_trigger": "user"}})
     fire("UserPromptSubmit", {"turn_id": turn, "prompt": text, "permission_mode": "default"})
     item(turn, {"type": "UserMessage", "id": "user-%d" % n_turns,
@@ -291,6 +296,11 @@ class View:
         self.marked = [0] * len(questions)
         self.notes = [None] * len(questions)
         self.given = [None] * len(questions)
+        try:
+            self.wait = float(open(os.path.join(ctl, "countdown")).read())
+        except FileNotFoundError:
+            self.wait = 120.0
+        self.until = None if plans else time.time() + self.wait
 
     def labels(self):
         return [o["label"] for o in self.questions[self.at]["options"]] + ["None of the above"]
@@ -301,6 +311,9 @@ class View:
         of, open_ = len(self.questions), self.given.count(None)
         text = [l for t in q["question"].split("\n") for l in textwrap.wrap(t, wide - 4) or [""]]
         head = "Question %d/%d" % (self.at + 1, of) + (" (%d unanswered)" % open_ if open_ else "")
+        left = self.until - time.time() if self.until else self.wait
+        if left <= self.wait / 2:
+            head += " \u00b7 auto-resolves in %ds" % left
         if len(text) > 8:
             head += " \u00b7 page 1/%d (\u2325pgup/\u2325pgdn)" % -(-len(text) // 8)
         out = [head] + text[:8] + [""]
@@ -360,6 +373,7 @@ class View:
             if e < 0:
                 return None
             text, rest = buf[len(START):e].decode("utf-8", "replace"), buf[e + len(END):]
+            self.until = None
             self.notes[self.at] = (self.notes[self.at] or "") + text
             events.write("key %d paste %s\n" % (self.n, json.dumps(text)))
             return rest
@@ -367,6 +381,7 @@ class View:
         if key is None:
             return None
         rest, count = buf[len(key):], len(self.labels())
+        self.until = None
         events.write("key %d %r\n" % (self.n, key.decode("latin-1")))
         step = {b"\x1b[A": -1, b"\x1b[B": 1}.get(key)
         page = {b"\x1b[5~": -1, b"\x1b[6~": 1}.get(key)
@@ -650,8 +665,10 @@ while True:
     if view and os.path.exists(mark):
         view.marked[view.at] = int(open(mark).read()) - 1
         os.remove(mark)
-    if view and os.path.exists(resolve):
-        os.remove(resolve)
+    gone = isinstance(view, View) and not held and view.until and time.time() >= view.until
+    if gone or view and os.path.exists(resolve):
+        if not gone:
+            os.remove(resolve)
         view.tell({})
         os.write(1, b"\x1b[2J\x1b[H\xe2\x80\xba \r\n")
     if os.path.exists(os.path.join(ctl, "reply")):
