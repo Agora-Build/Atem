@@ -325,11 +325,14 @@ fn mcp_input(input: &Value) -> Option<String> {
             Value::Object(fields) => {
                 let mut clean = serde_json::Map::new();
                 for (name, value) in fields {
-                    let mut name = redact_secrets(name);
-                    while clean.contains_key(&name) {
-                        name.push('*');
+                    let name = redact_secrets(name);
+                    // Two that look the same now both stay.
+                    let (mut unique, mut n) = (name.clone(), clean.len());
+                    while clean.contains_key(&unique) {
+                        n += 1;
+                        unique = format!("{name}*{n}");
                     }
-                    clean.insert(name, redact(value));
+                    clean.insert(unique, redact(value));
                 }
                 clean.into()
             }
@@ -349,10 +352,12 @@ pub fn summary(tool: &str, input: &Value) -> String {
     let s = |k: &str| input.get(k).and_then(Value::as_str);
     if is_mcp(tool) {
         let alone = input.as_object().is_some_and(|fields| fields.len() == 1);
-        let text = mcp_text(input).filter(|_| alone);
-        return match text.is_none().then(|| mcp_input(input)).flatten() {
-            Some(line) => bounded(&line, MAX_APPROVAL_SUMMARY_BYTES),
-            None => redacted(text.unwrap_or(tool), MAX_APPROVAL_SUMMARY_BYTES),
+        return match mcp_text(input).filter(|_| alone) {
+            Some(text) => redacted(text, MAX_APPROVAL_SUMMARY_BYTES),
+            None => bounded(
+                &mcp_input(input).unwrap_or_else(|| tool.to_string()),
+                MAX_APPROVAL_SUMMARY_BYTES,
+            ),
         };
     }
     let text = match tool {

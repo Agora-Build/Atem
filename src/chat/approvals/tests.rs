@@ -772,12 +772,22 @@ fn the_card_of_an_mcp_call_shows_its_whole_input() {
     let hidden = s(json!({"query": "x", "text": format!("a\n{key}")}));
     assert_eq!(hidden, r#"{"query":"x","text":"a\n[redacted]"}"#);
     let names = s(json!({ key: 1, format!("{key}G"): 2 }));
-    assert_eq!(names, r#"{"[redacted]":1,"[redacted]*":2}"#);
+    assert_eq!(names, r#"{"[redacted]":1,"[redacted]*2":2}"#);
     let long = s(json!({"query": "x", "text": "é".repeat(400)}));
     assert!(long.len() <= MAX_APPROVAL_SUMMARY_BYTES && long.ends_with('…'));
-    // As much as Codex keeps of a call, all of it secrets.
+    // As much as Codex keeps of a call, all of it secrets, also as names.
     let much = json!({ "a": format!("{key} ").repeat(8000) });
     assert!(s(much).starts_with(r#"{"a":"[redacted] [redacted]"#));
+    let names: serde_json::Map<_, _> = (0..8000).map(|n| (format!("{key}{n}"), json!(n))).collect();
+    let began = Instant::now();
+    assert!(s(names.into()).starts_with(r#"{"[redacted]":0,"[redacted]*10":"#));
+    assert!(
+        began.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        began.elapsed()
+    );
+    let named = "mcp__s3_gateway__GetObjectVersionTorrentById";
+    assert_eq!(summary(named, &json!({})), named);
 }
 
 #[test]
