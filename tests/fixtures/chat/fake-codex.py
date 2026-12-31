@@ -37,7 +37,10 @@
 #                  0.180.0: a turn of its own that runs it in `sh` ("shell
 #                  <turn> <text>") and records it, with its output, when it is
 #                  over ("ran <turn>"); an Esc ends the shell alone, recorded as
-#                  aborted, or on the "!" alone turns shell mode off
+#                  aborted, or on the "!" alone turns shell mode off. A message
+#                  sent meanwhile is queued ("queued <text>"): it goes once the
+#                  shell is over, but an Esc puts it back into the composer
+#                  ("back <text>")
 #                  A paste of more than 1,000 characters is folded, as in 0.180.0
 #                  (LARGE_PASTE_CHAR_THRESHOLD): it goes whole with its Enter, and
 #                  a "!" in it turns nothing on, so it is a message then
@@ -186,6 +189,7 @@ def submit(text):
 
 
 shell = None  # the "!" command that runs: its text, its process and its output
+behind = []  # the messages sent while it runs, which Codex keeps in a queue
 
 
 def run_shell(text):
@@ -204,8 +208,9 @@ def run_shell(text):
 
 
 def shell_over(aborted):
-    """What Codex 0.180.0 records: with the output, or as aborted."""
-    global shell, turn
+    """What Codex 0.180.0 records: with the output, or as aborted. What was sent
+    behind the command goes after it, or back into the composer."""
+    global shell, turn, composer
     ran, shell, over, turn = shell, None, turn, None
     if aborted:
         ran["proc"].kill()
@@ -230,6 +235,13 @@ def shell_over(aborted):
     else:
         record("event_msg", {"type": "task_complete", "turn_id": over, "last_agent_message": None})
     events.write("%s %s\n" % ("interrupted" if aborted else "ran", over))
+    sent = "\n".join(behind)
+    del behind[:]
+    if sent and aborted:
+        composer = sent.encode("utf-8") + (b"\n" + composer if composer else b"")
+        events.write("back %s\n" % sent)
+    elif sent:
+        submit(sent)
 
 
 n_steered = 0
@@ -384,6 +396,9 @@ while True:
                     events.write("forgot %s\n" % text)
                 elif turn is None and box_mode() and bang:
                     run_shell(text)
+                elif shell:
+                    behind.append(text)
+                    events.write("queued %s\n" % text)
                 elif turn is None:
                     submit(text)
                 elif os.path.exists(os.path.join(ctl, "steer")):

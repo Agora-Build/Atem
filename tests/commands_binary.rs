@@ -597,21 +597,24 @@ fn a_command_of_the_chat(program: &str) {
     assert_eq!(answer["state"], "accepted", "{answer}");
     assert_eq!(phone.settled(router, &id), typed);
     phone.is(router, "working");
-    // A message waits on the host: a Stop would leave it in Claude's box, beside
-    // the command. Codex takes it.
-    let said = uuid::Uuid::new_v4().to_string();
-    let deliver = Some(wire::Deliver::Queue);
-    let sent = (phone.a).submit_prompt(&sid, &said, "hello", &[], deliver, client_ms());
-    let answer = phone.answer(router, sent.unwrap());
-    assert_eq!(answer["state"], "accepted", "{answer}");
-    if program == "claude" {
-        phone.wait(router, |data| {
-            data["op"] == "waiting" && data["requestId"] == *said
-        });
-    } else {
-        let taken = [json!("completed"), json!("delivered while busy")];
-        assert_eq!(phone.settled(router, &said), taken);
-    }
+    // A message waits on the host: a Stop would leave it in the agent's box. A
+    // `/` command never waits, so it is refused.
+    let mut sends = |phone: &mut Dev, text: &str| {
+        let (id, deliver) = (uuid::Uuid::new_v4().to_string(), Some(wire::Deliver::Queue));
+        let sent = (phone.a).submit_prompt(&sid, &id, text, &[], deliver, client_ms());
+        let answer = phone.answer(router, sent.unwrap());
+        assert_eq!(answer["state"], "accepted", "{answer}");
+        id
+    };
+    let slash = sends(&mut phone, "/status");
+    let said = sends(&mut phone, "hello");
+    assert_eq!(
+        phone.settled(router, &slash),
+        [json!("rejected"), json!(why)]
+    );
+    phone.wait(router, |data| {
+        data["op"] == "waiting" && data["requestId"] == *said
+    });
     let stop = uuid::Uuid::new_v4().to_string();
     let binding = phone.a.binding(&sid, client_ms()).unwrap();
     let interrupt = json!({"type": "session", "data": {"v": 1, "op": "submit",
@@ -622,28 +625,25 @@ fn a_command_of_the_chat(program: &str) {
     assert_eq!(phone.settled(router, &stop)[0], "completed");
     assert_eq!(phone.over(router, &id), "interrupted");
     phone.is(router, "ready");
-    if program == "claude" {
-        // It goes by itself.
-        phone.message(router, &said, |_| true);
+    // It goes by itself, and alone.
+    let hello = phone.message(router, &said, |_| true);
+    assert_eq!(hello["parts"][0]["markdown"], "hello", "{hello}");
+    let ended = if program == "claude" {
+        "emptied"
+    } else {
+        "interrupted "
+    };
+    let before = did(&ctl);
+    let mut before = before.lines().filter(|line| !line.starts_with("input "));
+    assert!(before.any(|line| line.starts_with(ended)), "{}", did(&ctl));
+    if program == "codex" {
+        let aborted = |data: &Value| data["parts"][1]["text"] == "command aborted by user";
+        let message = phone.message(router, &id, aborted);
+        assert!(message["parts"][1]["exit_code"].is_null(), "{message}");
     }
-    let last = did(&ctl);
-    let last = last
-        .lines()
-        .rfind(|line| !line.starts_with("input "))
-        .unwrap();
-    match program {
-        "claude" => {
-            assert_eq!(last, "emptied");
-            File::create(ctl.join("complete")).unwrap();
-            let done = [json!("completed"), json!("done")];
-            assert_eq!(phone.settled(router, &said), done);
-        }
-        _ => {
-            assert!(last.starts_with("interrupted "), "{last}");
-            let aborted = |data: &Value| data["parts"][1]["text"] == "command aborted by user";
-            assert!(phone.message(router, &id, aborted)["parts"][1]["exit_code"].is_null());
-        }
-    }
+    File::create(ctl.join("complete")).unwrap();
+    let done = [json!("completed"), json!("done")];
+    assert_eq!(phone.settled(router, &said), done);
 
     let written = std::fs::read_to_string(sandbox.dir.path().join("runtime.log")).unwrap();
     for private in ["out-42", "until [", "sleep 600", "aborted by user"] {

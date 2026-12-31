@@ -81,17 +81,16 @@ pub(super) fn wait_reason(session: &BrokerSession, task: bool, keys: bool) -> Op
         ChatState::Unknown => {
             (status.detail.as_deref() != Some(FIRST_PROMPT)).then_some(WaitReason::Agent)
         }
-        _ if keys || claude_runs_shell(session) => Some(WaitReason::Agent),
+        _ if keys || runs_shell(session) => Some(WaitReason::Agent),
         _ => (session.chat.has_unsent_input(session.draft_count())).then_some(WaitReason::Typing),
     }
 }
 
-/// Claude Code runs a `!` command from the chat, whose output isn't recorded yet.
-/// What is sent then would only wait in its queue, and a Stop puts that back into
-/// the box, beside the command.
-pub(super) fn claude_runs_shell(session: &BrokerSession) -> bool {
-    session.provider == Provider::Claude.as_str()
-        && matches!(session.chat.open_shell(), Some((_, false)))
+/// The agent runs a `!` command from the chat, whose output isn't recorded yet.
+/// What is sent then would only wait in the agent's own queue, and a Stop puts that
+/// back into its box, unsent.
+pub(super) fn runs_shell(session: &BrokerSession) -> bool {
+    matches!(session.chat.open_shell(), Some((_, false)))
 }
 
 impl HostBridge {
