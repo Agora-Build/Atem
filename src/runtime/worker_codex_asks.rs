@@ -26,7 +26,9 @@ use super::worker_codex_async::AsyncAsks;
 use super::worker_protocol::{ApplyOutcome, InTheWay};
 use crate::chat::approvals::{ASK, PLAN, asked, shown_answers, summary};
 use crate::chat::codex::plan::{self, Menu, menu};
-use crate::chat::codex::questions::{Ask, Got, Place, Sign, TOOL, View, look, plain, same};
+use crate::chat::codex::questions::{
+    Ask, Got, Place, Sign, TOOL, View, is_blank, look, plain, same,
+};
 use crate::pty_session::paste_bytes;
 use crate::session_protocol::host::ApprovalInfo;
 use crate::session_protocol::wire::{ApprovalCloseReason, ApprovalDecision};
@@ -570,6 +572,7 @@ impl Asks {
         now: Instant,
         now_ms: i64,
     ) -> Option<Vec<Event>> {
+        let message = message.filter(|words| !is_blank(words));
         let later = self
             .later
             .decide(request_id, decision, message, answers, now);

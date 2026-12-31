@@ -1262,7 +1262,8 @@ so the session's worker types the answer.
   `request_user_input` outside Plan mode without it, and
   `-c suppress_unstable_features_warning=true`, since Codex warns of such a feature
   at every start (it then warns of none in that session). They come before the
-  person's own arguments, which win; `config.toml` isn't touched.
+  person's own arguments, which win. They win over the same settings in the
+  person's `config.toml`, which isn't touched.
 - **What is asked and answered** comes from the hooks: `PreToolUse` has the call and
   its questions, `PostToolUse` what Codex got. The card opens with the question on
   the screen and ends with what Codex got, whoever answered; or with the turn, the
@@ -1275,7 +1276,8 @@ so the session's worker types the answer.
   without spaces and line breaks, so it reads the same in a narrow terminal, and of
   emoji beside each other by the first one: Codex draws a joined emoji as one
   character, the terminal's model as several. A view that isn't clearly the question
-  counts as somebody answering.
+  counts as somebody answering, also one that may be either of two, because a
+  question's own text looks like the heading of another.
 - **Typing** (`worker_codex_asks`) is one key at a time, each only when the screen
   shows what the key before had to do, at most 2 s later: the digit of an option;
   for own words Up (to "None of the above"), the paste, then Enter, with the words
@@ -1323,7 +1325,6 @@ so the session's worker types the answer.
   without an input box below. Then every prompt is held, and an answer.
 
 The words and keys of the view and the menu, and the message with an answer, are from
-a capture of Codex 0.180.0. Only from its source: the 2 minutes, "Submit with
-unanswered questions?", the paging of a long question, the placeholder of a long
-paste, Tab and Down after words that don't read back, how Codex draws a joined emoji,
-and the look of a question that is open in the terminal.
+captures of Codex 0.180.0. Only from its source: the paging of a long question, Tab
+and Down after words that don't read back, how it draws a joined emoji, and the look
+of a question that is open in the terminal.

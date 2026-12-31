@@ -141,10 +141,11 @@ use super::wire::{
     ReceiptLease, ReceiptResult, ReceiptState, RuleRevoke, SessionMessage, SessionState, Target,
     TerminalRequest,
 };
+use crate::chat::codex;
 use crate::chat::history::valid_page_id;
 use atem_client::principal::{Authority, Op as ScopeOp};
 use atem_client::session::files::{ChatFile, FileState, check_file_ids};
-use atem_client::session::questions::Question;
+use atem_client::session::questions::{AnswerProblem, Question};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
@@ -4452,8 +4453,20 @@ impl<J: Journal> SessionHost<J> {
                 self.refused.detail = Some(why);
                 return Err(ErrorCode::InvalidRequest);
             }
+            // Codex takes blanks for no answer.
+            let later = approval.request.tool == codex::async_questions::TOOL;
+            let codexs = later || approval.request.tool == codex::questions::TOOL;
+            let mut texts = answer
+                .answers
+                .iter()
+                .flatten()
+                .filter_map(|a| a.text.as_deref());
+            if codexs && texts.any(codex::questions::is_blank) {
+                self.refused.detail = Some(AnswerProblem::TextEmpty.detail());
+                return Err(ErrorCode::InvalidRequest);
+            }
             // What a no to Codex's plan says goes in as a prompt.
-            let prompt = (approval.request.tool == crate::chat::codex::plan::TOOL)
+            let prompt = (approval.request.tool == codex::plan::TOOL)
                 .then_some(answer.message.as_deref())
                 .flatten();
             if let Some(Err(why)) = prompt.map(|p| crate::chat::session::clean_prompt(p, false)) {
@@ -4466,8 +4479,7 @@ impl<J: Journal> SessionHost<J> {
             }
             // An answer to a question Codex doesn't wait for goes in as a
             // message, but isn't kept as one: what is in its way now refuses it.
-            let message = approval.request.tool == crate::chat::codex::async_questions::TOOL
-                && (answer.answers.is_some() || answer.message.is_some());
+            let message = later && (answer.answers.is_some() || answer.message.is_some());
             let reason = self.sessions[&sid].reason.filter(|_| message);
             if let Some(detail) = reason.and_then(WaitReason::refuses_an_answer) {
                 self.refused.detail = Some(detail);

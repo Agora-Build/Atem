@@ -1,6 +1,6 @@
 //! The question that stops Codex (`request_user_input`): what its hooks say of
 //! it, and what of it stands on the screen (codex-cli 0.180.0, captured; the
-//! pages, the countdown and a long paste's placeholder from its source).
+//! pages of a long question from its source).
 //!
 //! No hook answers it, so the worker types the answer
 //! (`runtime::worker_codex_asks`). [`look`] is what it types by: it says nothing
@@ -135,12 +135,18 @@ impl Ask {
                 options: Vec::new(),
                 text: None,
             };
+            let mut other = false;
             for given in given.filter_map(Value::as_str) {
                 if let Some(at) = asked.labels.iter().position(|l| l == given) {
                     answer.options.push(at as u32);
+                    other = given == OTHER;
                 } else if let Some(words) = given.strip_prefix(NOTE) {
                     answer.text = Some(words.to_string());
                 }
+            }
+            // An option called like Codex's own: words come with that one.
+            if other && answer.text.is_some() {
+                answer.options.clear();
             }
             answer
         };
@@ -242,6 +248,11 @@ pub fn plain(text: &str) -> String {
             || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{feff}' | '\u{fe00}'..='\u{fe0f}')
     };
     text.chars().filter(|c| !unseen(*c)).collect()
+}
+
+/// No screen shows anything of `text`.
+pub fn is_blank(text: &str) -> bool {
+    plain(text).is_empty()
 }
 
 /// `text` as far as the screen can be trusted with it: of emoji beside each other
@@ -353,9 +364,15 @@ pub fn look(screen: &str, ask: &Ask) -> Option<View> {
     }
     // The conversation above and the question itself may hold such a line.
     let headers = (0..end).rev().filter_map(|n| Some((n, header(lines[n])?)));
-    headers
+    let mut views = headers
         .filter(|(_, header)| header.of == ask.count())
-        .find_map(|(n, header)| view(&lines[n + 1..end], &keys, header, ask))
+        .filter_map(|(n, header)| view(&lines[n + 1..end], &keys, header, ask));
+    let mut view = views.next()?;
+    if views.any(|other| other.question != view.question) {
+        // It may be either: no key goes in.
+        view.marked = None;
+    }
+    Some(view)
 }
 
 fn view(lines: &[&str], keys: &[&str], header: Header, ask: &Ask) -> Option<View> {

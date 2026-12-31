@@ -707,6 +707,9 @@ lease (appendix §G).
     shows otherwise; the rest is for the person at the terminal.
   - `deny` is an Escape: Codex ends its turn. The `message` of a `deny` is the
     answer to each question of the card, as own words, and Codex works on.
+  - Own words of blanks only are `invalid_request` with `the text is empty`, and a
+    `message` of blanks is none: Codex takes them for no answer. So it is for the
+    next kind too.
   - The chat card has what Codex got, `answers` beside `answered_terminal` too.
     There an entry may be an option with words, or nothing.
   - Outside Plan mode Codex goes on without an answer after about 2 minutes. That

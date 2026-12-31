@@ -828,6 +828,40 @@ fn an_answer_that_is_a_message_is_refused_while_one_would_wait() {
     accepted(&mut rt, 13, chosen(&later));
 }
 
+/// Codex takes blanks for no answer.
+#[test]
+fn an_answer_of_blanks_is_none_to_codex() {
+    let mut rt = setup();
+    let e = list_and_hold(&mut rt, "c1");
+    for (n, tool) in ["request_user_input", "request_user_input_async"]
+        .into_iter()
+        .enumerate()
+    {
+        let info = ApprovalInfo {
+            tool: tool.into(),
+            questions: Some(vec![question("Tea?")]),
+            ..info(Vec::new())
+        };
+        let now = rt.now();
+        let (id, fx) = rt.host.open_approval(S1, P1, info, now);
+        rt.apply(fx);
+        got(&mut rt, "c1");
+        let id = id.unwrap();
+        for (at, text) in [" ", "\n\t", "\u{200b}"].into_iter().enumerate() {
+            let n = 10 * (n + 1) + at;
+            let blank = json!({"approval_id": id, "decision": "answer", "answers": [{"options": [], "text": text}]});
+            let m = answer(&rt, "c1", e, n as u64, blank);
+            rt.send("c1", &m);
+            let refused = got(&mut rt, "c1").remove(0);
+            assert_eq!(
+                (&refused["code"], &refused["detail"]),
+                (&json!("invalid_request"), &json!("the text is empty"))
+            );
+            assert!(rt.host.receipt(&rid(n as u64)).is_none());
+        }
+    }
+}
+
 // ── host: closing ──
 
 #[test]

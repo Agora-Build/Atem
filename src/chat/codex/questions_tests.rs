@@ -136,6 +136,23 @@ fn codex_says_what_it_got() {
         ]))
     );
     assert_eq!(got(json!({})), Some(Got::Nobody));
+    // An option may be called like the one Codex adds.
+    let mut input = input();
+    input["questions"][1]["options"][1]["label"] = json!("None of the above");
+    let got = |answers: Value| Ask::read(&input).unwrap().got(&json!({"answers": answers}));
+    let mine = json!({"answers": ["None of the above", "user_note: Mine"]});
+    assert_eq!(
+        got(json!({"drink": {"answers": []}, "size": mine})),
+        Some(Got::Answers(vec![
+            answer(&[], None),
+            answer(&[], Some("Mine"))
+        ]))
+    );
+    let option = json!({"answers": ["None of the above"]});
+    assert_eq!(
+        got(json!({"drink": {"answers": []}, "size": option})),
+        Some(Got::Answers(vec![answer(&[], None), answer(&[1], None)]))
+    );
     assert_eq!(ask().got(&json!("aborted by user")), None);
     assert!(same(&answer(&[], Some("so \n")), &answer(&[], Some("so"))));
     assert!(!same(&answer(&[1], None), &answer(&[0], None)));
@@ -304,6 +321,37 @@ fn another_screen_is_not_the_question() {
         &format!("  {}", quoted.replace('\n', "\n  ")),
     );
     assert!(look(&shown, &quoting).unwrap().untouched(0, 2));
+}
+
+/// The second question holds the first one's lines, and its options are the same:
+/// what stands on the screen may be either. It is seen, but no key goes in.
+#[test]
+fn a_question_that_looks_like_another_takes_no_key() {
+    let mut input = input();
+    let quoted = "Question 1/2 (2 unanswered)\nWhich drink should the example use?";
+    input["questions"][1]["question"] = json!(quoted);
+    let read = |input: &Value| Ask::read(input).unwrap();
+    let options = std::mem::take(&mut input["questions"][1]["options"]);
+    let second = wide(FIRST).replace(
+        "  Question 1/2 (2 unanswered)",
+        &format!(
+            "  Question 2/2 (1 unanswered)\n  {}",
+            "Question 1/2 (2 unanswered)"
+        ),
+    );
+    // With other options it is only itself.
+    input["questions"][1]["options"] = options;
+    let size = second
+        .replace("1. Tea (Recommended)", "1. Small            ")
+        .replace("2. Coffee", "2. Large ")
+        .replace("    3. Water              Nothing to prepare at all, only a clean glass and a tap that works.\n", "")
+        .replace("4. None", "3. None");
+    assert!(look(&size, &read(&input)).unwrap().untouched(1, 2));
+    input["questions"][1]["options"] = input["questions"][0]["options"].clone();
+    let view = look(&second, &read(&input)).unwrap();
+    for at in [0, 1] {
+        assert!(!view.untouched(at, 2) && !view.takes_words(at), "{view:?}");
+    }
 }
 
 /// Codex's characters: emoji with what is joined to them, else one each.

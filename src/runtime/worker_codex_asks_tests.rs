@@ -461,6 +461,12 @@ fn a_refusal_is_escape_and_words_with_it_are_the_answer() {
     });
     assert_eq!(t.heard(), ["card 2500", "applied Ok"]);
 
+    // Blanks are no words.
+    let mut t = T::new();
+    t.decides(ApprovalDecision::Deny, Some(" \n\u{200b}"), None);
+    t.runs(SOON);
+    assert_eq!(t.pressed, [ESCAPE]);
+
     let mut t = T::new();
     t.decides(ApprovalDecision::Deny, Some("Water"), None);
     t.runs(SOON);
