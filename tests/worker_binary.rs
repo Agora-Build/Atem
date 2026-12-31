@@ -1496,7 +1496,7 @@ fn keys_typed_meanwhile_outlive_a_change_of_control() {
 /// message goes, and of the keys typed meanwhile the text is kept.
 #[test]
 fn a_stop_ends_a_send_anyway() {
-    let mut t = Approving::boxed("ses-bbbbbbbb7777");
+    let mut t = Approving::boxed("ses-bbbbbbbb7735");
     t.types(1, b"fix the login");
     t.offered(true);
     t.set_aside(2, 1);
@@ -1730,7 +1730,8 @@ fn a_command_that_starts_with_its_own_sign_keeps_it() {
 }
 
 /// From the `!` on, a key typed at the terminal ends it: nothing of the command
-/// goes in then. The mouse and the window's focus are no keys.
+/// goes in then, and the box is somebody's until it is seen empty for a while. The
+/// mouse and the window's focus are no keys.
 #[test]
 fn a_key_at_the_terminal_ends_the_typing() {
     for (sid, key, did, left) in [
@@ -1754,13 +1755,65 @@ fn a_key_at_the_terminal_ends_the_typing() {
         let goes = did.len() == 2;
         assert_eq!(t.said(1), if goes { SENT } else { NOT_TAKEN }, "{key:?}");
         t.did_only(0, did);
-        // What stands there is somebody's, and no message joins it.
-        if !goes {
+        // What stands there is somebody's, and no message joins it (after an Escape
+        // it would wait for that).
+        if !goes && key != b"\x1b" {
             t.paste_claude(3, "hello");
-            assert_eq!(t.said(3), if left { UNSENT } else { SENT }, "{key:?}");
+            assert_eq!(t.said(3), UNSENT, "{key:?}");
             t.did_only(0, did);
         }
+        if !goes && !left {
+            t.broker
+                .until(|m, _| m["op"] == "input_emptied" && m["all"] == true);
+            t.paste_claude(4, "hello");
+            assert_eq!(t.said(4), SENT, "{key:?}");
+        }
     }
+}
+
+/// An agent that is slow to read the `!` still shows an empty box when the worker
+/// gives up, by itself or for a key: the next message is one all the same.
+#[test]
+fn a_sign_that_is_read_late_takes_no_message() {
+    for (sid, key) in [("ses-bbbbbbbb7777", false), ("ses-bbbbbbbb7722", true)] {
+        let mut t = Approving::boxed(sid);
+        t.tell("hold-sign", "draws");
+        t.bang(1, "!touch it");
+        t.got(b"!");
+        if key {
+            t.types(2, b"\x1b[5~");
+        }
+        assert_eq!(t.said(1), NOT_TAKEN);
+        t.paste_claude(3, "hello");
+        assert_eq!(t.said(3), if key { UNSENT } else { SENT });
+        t.untell("hold-sign");
+        if !key {
+            t.tell("complete", "");
+            t.did_only(0, &["emptied", "completed turn-1"]);
+        }
+    }
+}
+
+/// A dialog takes the box's place right after the `!`, for as long as it likes:
+/// the `!` is taken out once the box is there again.
+#[test]
+fn a_dialog_over_the_sign_leaves_nothing_behind() {
+    let mut t = Approving::boxed("ses-bbbbbbbb7733");
+    t.tell("undrawn", "");
+    t.bang(1, "!touch it");
+    t.got(b"!");
+    let ask = json!({"tool_name": "Bash", "tool_input": {"command": "ls"}});
+    t.tell("ask-1.new", &ask.to_string());
+    std::fs::rename(t.fake("ask-1.new"), t.fake("ask-1.json")).unwrap();
+    assert!(within(10, || t.did("asked 1")));
+    t.untell("undrawn");
+    t.tell("said", "drawn again");
+    t.screen_shows("drawn again");
+    std::thread::sleep(Duration::from_millis(3500));
+    t.did_only(0, &["asked 1"]);
+    t.tell("terminal-yes-1", "");
+    assert_eq!(t.said(1), NOT_TAKEN);
+    assert!(within(10, || t.did("emptied")), "{}", t.events());
 }
 
 /// The runtime ends between the `!` and the rest: that is never typed.
@@ -1798,6 +1851,48 @@ fn a_command_that_stands_in_the_box_never_ran() {
         t.tell("complete", "");
         t.did_only(0, &[left, "emptied", "completed turn-1"]);
     }
+}
+
+/// Somebody types right behind the command's Enter: what the agent shows then is
+/// that text, and that it runs the command.
+#[test]
+fn a_command_that_runs_behind_a_text_is_told_as_sent() {
+    let mut t = Approving::boxed("ses-cccccccc7777");
+    t.tell("stash", "");
+    t.tell("hold-prompt", "");
+    t.bang(1, "!sleep 600");
+    t.got(b"sleep 600\x1b[201~\r");
+    t.tell("undrawn", "");
+    t.types(2, b"abc");
+    t.untell("hold-prompt");
+    t.got(b"abc");
+    t.untell("undrawn");
+    assert_eq!(t.said(1), SENT);
+    t.did_only(0, &["shell !sleep 600"]);
+}
+
+/// The app's Stop before the worker saw that the command runs: its text is taken
+/// out as after any Stop.
+#[test]
+fn a_stop_right_behind_a_command_leaves_nothing() {
+    let mut t = Approving::boxed("ses-cccccccc7722");
+    t.tell("hold-prompt", "");
+    t.tell("hold-stop", "");
+    t.bang(1, "!sleep 600");
+    t.got(b"sleep 600\x1b[201~\r");
+    t.broker.send(
+        json!({"op": "write", "seq": 2, "bytes": STANDARD.encode(b"\x1b"),
+        "input_epoch": 0, "interrupt": true}),
+    );
+    assert_eq!(t.said(2), SENT);
+    t.untell("hold-prompt");
+    assert_eq!(t.said(1), SENT);
+    t.untell("hold-stop");
+    assert_eq!(t.command_over(), "interrupted");
+    let did = ["shell !sleep 600", "stopped !sleep 600", "emptied"];
+    t.did_only(0, &did);
+    t.paste_claude(3, "hello");
+    assert_eq!(t.said(3), SENT);
 }
 
 /// The agent ended while nothing told yet whether it took the command: that
@@ -1868,6 +1963,30 @@ fn no_message_goes_into_a_box_in_shell_mode() {
     let typed = "typed !sleep 600";
     let shell = ["shell !sleep 600", "stopped !sleep 600", "emptied"];
     t.did_only(0, &[&[typed], &shell[..], &["completed turn-2"]].concat());
+}
+
+/// Right after that Escape the box is still as it was before: nothing goes in, no
+/// message and no command of the chat, and the text stays the person's.
+#[test]
+fn what_comes_right_after_an_escape_waits_for_the_box() {
+    for (sid, message) in [("ses-dddddddd7223", true), ("ses-dddddddd7224", false)] {
+        let mut t = Approving::boxed(sid);
+        t.types(1, b"!sleep 600");
+        t.types(2, b"\r");
+        emptied(&mut t);
+        assert!(within(10, || t.did("shell !sleep 600")));
+        t.tell("hold-stop", "");
+        t.types(3, b"\x1b");
+        assert_eq!(t.said(3), SENT);
+        match message {
+            true => t.paste_claude(4, "; touch it"),
+            false => t.bang(4, "!touch it"),
+        }
+        t.untell("hold-stop");
+        assert_eq!(t.said(4), UNSENT, "{message}");
+        let shell = ["shell !sleep 600", "stopped !sleep 600"];
+        t.did_only(0, &[&["typed !sleep 600"], &shell[..]].concat());
+    }
 }
 
 /// What waited in Claude Code's queue comes back into the box with a stopped

@@ -234,7 +234,7 @@ pub struct BrokerSession {
     /// The agent holds a draft that was set aside (`prompts_held`'s
     /// `draft_aside`): its input is empty, and may have text again after the next
     /// Enter.
-    draft_aside: bool,
+    pub draft_aside: bool,
     aside_steps: Vec<(u64, AsideStep)>,
     /// The worker follows commands typed from the chat (an older one gets
     /// none).

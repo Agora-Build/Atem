@@ -101,6 +101,10 @@ fn a_command_is_typed_in_two_steps() {
     assert!(!typing.is_ours());
     assert_eq!(typing.step(on().as_ref(), true, drawn, t), Some(true));
     assert!(typing.is_ours());
+    // Also where the `!` is no sign, and is taken out then.
+    let mut typing = Typing::new(false, t);
+    assert_eq!(typing.step(Some(&InBox::Sign), true, drawn, t), None);
+    assert!(typing.is_ours());
     // Another text in shell mode, or no shell mode at all.
     for seen in [
         None,
@@ -166,15 +170,14 @@ fn another_text_stays_in_the_box() {
     let t = Instant::now();
     let left = Some(Step::Over { left: true });
     for held in [
-        Some(InBox::Other),
-        Some(shell("!sleep 23.72; echo out; ls")),
-        Some(shell("!sleep")),
-        None,
+        InBox::Other,
+        shell("!sleep 23.72; echo out; ls"),
+        shell("!sleep"),
     ] {
         let mut clear = Clear::new(only(), Provider::Claude, t);
-        assert_eq!(clear.step(held.as_ref(), t), None);
-        assert_eq!(clear.step(held.as_ref(), t + KEY - ms(1)), None);
-        assert_eq!(clear.step(held.as_ref(), t + KEY), left);
+        assert_eq!(clear.step(Some(&held), t), None);
+        assert_eq!(clear.step(Some(&held), t + KEY - ms(1)), None);
+        assert_eq!(clear.step(Some(&held), t + KEY), left);
     }
     let mut clear = Clear::new(only(), Provider::Claude, t);
     clear.typed();
@@ -297,11 +300,23 @@ fn clearing_ends_where_the_command_does() {
         keys[..3],
         [press(b"\x05\x15"), press(BACKSPACE), press(b"\x05\x15")]
     );
-    // A `!` that is no sign, in a box that was empty.
-    let mut clear = new();
-    assert_eq!(clear.step(Some(&InBox::Sign), t), press(BACKSPACE));
+    // A `!` that is no sign, in a box that was empty; or one that the agent didn't
+    // read yet.
     let over = Some(Step::Over { left: false });
-    assert_eq!(clear.step(Some(&InBox::Empty), t + ms(20)), over);
+    for seen in [InBox::Sign, InBox::Empty] {
+        let mut clear = new();
+        assert_eq!(clear.step(Some(&seen), t), press(BACKSPACE));
+        assert_eq!(clear.step(Some(&InBox::Empty), t + ms(20)), over);
+    }
+    let mut clear = new();
+    clear.typed();
+    assert_eq!(clear.step(Some(&InBox::Empty), t), left);
+    // Under a dialog the time doesn't count.
+    let (mut clear, later) = (new(), t + CLEARING * 2);
+    assert_eq!(clear.step(None, t), None);
+    assert_eq!(clear.step(None, later), None);
+    assert_eq!(clear.step(Some(&shell("")), later), press(BACKSPACE));
+    assert_eq!(clear.step(Some(&InBox::Empty), later), over);
 }
 
 /// A command that runs since `t`, and says so.

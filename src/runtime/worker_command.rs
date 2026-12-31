@@ -318,7 +318,9 @@ impl Commands {
             None if look.shell => {
                 let after = |at: Option<Instant>| at.is_some_and(|at| at > written);
                 match in_box? {
-                    InBox::Empty if over || after(self.works) => true,
+                    // Another text was typed behind the command.
+                    InBox::Empty | InBox::Other if after(self.works) => true,
+                    InBox::Empty if over => true,
                     // What stands there never ran, once the agent drew it.
                     InBox::Empty => return None,
                     _ if over && (after(self.drawn) || since >= HANGS) => false,

@@ -99,7 +99,11 @@
 #                       line <text>")
 #   untaken             beside `box`: a "!" prompt stays in the box, its Enter
 #                       not taken ("left <text>"); "row": with one more line
-#   hold-sign           beside `box`: while it exists, a "!" typed isn't read
+#   hold-sign           beside `box`: while it exists, a "!" typed isn't read;
+#                       "draws": it draws all the same
+#   hold-stop           beside `box`: while it exists, an Escape that ends a "!"
+#                       command isn't read
+#   undrawn             beside `box`: while it exists, nothing is drawn
 #   narrow              beside `box`: a dialog's longest line is broken in two
 #   said                beside `box`: what the conversation shows above the box or
 #                       a dialog
@@ -472,7 +476,7 @@ def said():
 def draw(printed=""):
     """The whole screen, as Claude Code's looks at the bottom."""
     global drawn_said
-    if not boxed or questions:
+    if not boxed or questions or os.path.exists(os.path.join(ctl, "undrawn")):
         return
     drawn_said = said()
     if dialogs:
@@ -610,9 +614,14 @@ def keys(data):
         menu -= 1
         events.write("menu %d\n" % menu)
     elif data == b"\x1b" and shell:
+        while os.path.exists(os.path.join(ctl, "hold-stop")):
+            time.sleep(0.02)
         stop_shell()
     elif data == b"!" and not (menu or in_box):
-        while os.path.exists(os.path.join(ctl, "hold-sign")):
+        sign = os.path.join(ctl, "hold-sign")
+        while os.path.exists(sign):
+            if open(sign).read():
+                draw()
             time.sleep(0.02)
         in_box = "!"
     elif data == b"\x1b" and in_box == "!":
@@ -700,6 +709,8 @@ while True:
             e = buf.find(END, s + 1) if s >= 0 else -1
             if e < 0:
                 break
+            if boxed and s:
+                keys(buf[:s])  # pressed right before it
             text = buf[s + len(START):e].decode("utf-8", "replace")
             buf = buf[e + len(END):]
             while os.path.exists(os.path.join(ctl, "hold-prompt")):

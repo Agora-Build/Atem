@@ -446,6 +446,12 @@ fn a_shell_command_that_was_taken() {
     );
     c.works(t + ms(150));
     assert_eq!(bang(&mut c, t + ms(150), empty()), Some(true));
+    // Somebody typed right behind it: what works is the command.
+    let mut c = shell(t);
+    c.on_screen(None, t + ms(20));
+    assert_eq!(bang(&mut c, t + ms(20), Some(InBox::Other)), None);
+    c.works(t + ms(30));
+    assert_eq!(bang(&mut c, t + ms(30), Some(InBox::Other)), Some(true));
     // The record comes first, whatever the box shows yet.
     for item in [begins(false), wrote("! ls -l")] {
         for seen in [empty(), stands("ls-l"), None] {
@@ -505,7 +511,9 @@ fn a_shell_command_that_was_left() {
     ] {
         let mut c = shell(t);
         c.on_screen(Some("ls -l"), t + ms(50));
-        c.works(t + ms(60));
+        if seen != Some(InBox::Other) {
+            c.works(t + ms(60));
+        }
         assert!(c.waits(t + ms(100), false), "messages wait");
         assert_eq!(bang(&mut c, t + LOOK - ms(1), seen.clone()), None);
         assert_eq!(bang(&mut c, t + LOOK, seen.clone()), Some(false));

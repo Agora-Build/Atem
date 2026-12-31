@@ -390,6 +390,41 @@ fn what_is_sent_while_claude_runs_a_command_waits_here() {
     });
 }
 
+/// A draft that was set aside with Ctrl+S is somebody's unsent input for a `!`. A
+/// message goes in beside it, also right after a `!` was refused.
+#[test]
+fn a_shell_command_beside_a_draft_holds_up_no_message() {
+    local_test(async |root| {
+        let (mut rig, mut a) = with_shell(root).await;
+        let sid = rig.sid.clone();
+        tell(&rig, "stash");
+        for keys in [&b"abc"[..], b"\x13"] {
+            rig.sessions.get_mut(&sid).unwrap().write(keys).unwrap();
+        }
+        rig.until(|r| {
+            let session = &r.sessions[&sid];
+            session.draft_aside && !session.chat.has_unsent_input(session.draft_count())
+        })
+        .await;
+        let (_, refused) = a.bang(&mut rig, "phone", "!echo x");
+        let client = a.client("phone");
+        let sent = client.submit_prompt(sid.as_str(), &id(), "hello", &[], None, 1);
+        let said = a.answer(&mut rig, "phone", sent.unwrap());
+        assert_eq!(
+            (&refused["op"], &said["op"]),
+            (&json!("error"), &json!("receipt"))
+        );
+        assert_eq!(
+            error(&refused),
+            (
+                "busy",
+                Some(crate::session_protocol::host::DETAIL_UNSENT_INPUT)
+            )
+        );
+        rig.until(|r| input(r).contains("hello")).await;
+    });
+}
+
 /// One that the agent leaves in its input is taken out, and never ran, nor does
 /// one that Claude Code wouldn't take.
 #[test]

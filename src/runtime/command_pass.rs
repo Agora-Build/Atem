@@ -265,7 +265,9 @@ impl HostBridge {
             (held == Some(Held::Question), DETAIL_QUESTION_ON_SCREEN),
             (session.menu(), DETAIL_MENU_OPEN),
             (
-                session.chat.has_unsent_input(session.draft_count()),
+                // One set aside too, before it counts as text in the box
+                // (`paste_with`).
+                session.chat.has_unsent_input(session.draft_count()) || session.draft_aside,
                 DETAIL_UNSENT_INPUT,
             ),
             (!session.shell, REOPEN_FOR_SHELL),

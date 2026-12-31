@@ -822,7 +822,8 @@ typed.
 message never reaches one as a command, and what is told as sent did run.
 
 **Typing** (`src/runtime/worker_shell.rs`, `Typing`). The worker looks once more:
-the agent is ready, nobody typed, and the input box is on the screen and empty.
+the agent is ready, nobody typed, no draft is set aside (Ctrl+S; the runtime looks
+at that too), and the input box is on the screen and empty.
 Then the `!` goes alone, as a key. Both agents fold a long paste (Codex one of more
 than 1,000 characters) into a placeholder, and a `!` in it turns no shell mode on:
 Codex would take the whole for a message. Once the box shows shell mode with
@@ -841,18 +842,21 @@ that ends in one is `rejected` before anything is typed. Codex takes it.
 whose `turn_trigger` isn't `user` and Claude's entry say that it ran, a message of
 the person with the command's text that it didn't. Without one the input box tells,
 once the agent has drawn since: it ran when the box is empty and Claude says that it
-works, or empty after the 2 s of a `/` command. What still stands in the box then
-didn't run, whatever it looks like. When the agent ends before it is known, nothing
-says that it ran: `outcome_unknown`. For one that ran the message is made
-(`LogItem::Command`), the state is `working`, and the agent's record joins this
-message, by the text.
+works, or empty after the 2 s of a `/` command. It ran also when Claude says that it
+works and a text stands there without shell mode: somebody typed that right behind
+the command. Anything else in the box then didn't run, whatever it looks like. When
+the agent ends before it is known, nothing says that it ran: `outcome_unknown`. For
+one that ran the message is made (`LogItem::Command`), the state is `working`, and
+the agent's record joins this message, by the text.
 
 **One that wasn't taken** leaves nothing in the box while the app believes that it
 runs. The worker takes out whatever stands there in shell mode, folded, changed or
 with one more line: Ctrl+U and Backspace in turn, since each of them does nothing
-where the other is needed, until shell mode is off, for 3 s at most. Only then the
-receipt is `rejected`. It does so only if nothing else was in the box and nobody
-pressed a key since; otherwise the text stays, and the terminal has unsent input.
+where the other is needed, until shell mode is off, for 3 s at most; the time in
+which a dialog covers the box doesn't count. Into a box that shows nothing goes one
+Backspace: the agent may not have read the `!` yet. Only then the receipt is
+`rejected`. It does so only if nothing else was in the box and nobody pressed a key
+since; otherwise the text stays, and the terminal has unsent input.
 
 **Its end.** Codex records the begin and the end of each command. Claude records
 one only when it is over, and one that was stopped not at all, so for Claude the
@@ -879,7 +883,11 @@ Stop the worker takes it out before it says that the turn is over, as one that
 wasn't taken, if nobody typed since the Stop. What was typed or sent since the
 command may be back in the box with it: then it takes out only what is exactly
 this command. In every other case the text stays, and the terminal has unsent
-input. From an Escape until the box is known, messages wait in the worker.
+input. From an Escape until the box is known, messages wait in the worker, also
+when the Stop came before the worker saw the command run. A command that somebody
+typed at the terminal the worker doesn't follow, so after every Escape or Ctrl+C
+there messages and commands for Claude wait until the box is in shell mode, or for
+1 s.
 
 **What is sent while it runs.** Codex takes a message as during any turn. Claude
 would only keep it in its queue, and a Stop puts that back into the box, beside the

@@ -704,6 +704,9 @@ struct Worker {
     /// One that the agent didn't take is taken out of its input box: the paste
     /// to answer then, unless its broker is gone.
     untaken: Option<(Option<u64>, worker_shell::Clear)>,
+    /// The last Escape or Ctrl+C typed at Claude Code's terminal
+    /// (`may_come_back`).
+    escaped: Option<Instant>,
     /// The input box holds text that can be set aside, as last told to the
     /// broker.
     aside_offered: bool,
@@ -788,6 +791,9 @@ struct Sign {
     typing: worker_shell::Typing,
     /// What follows it, until that is written or never will be.
     rest: Option<Rest>,
+    /// An Escape since then, and whether it was the app's Stop and nobody typed
+    /// after it: for the command that runs (`worker_shell::Run`).
+    escaped: Option<bool>,
 }
 
 /// A `!` command's paste, as the broker sent it.
@@ -1059,6 +1065,7 @@ pub async fn serve(spec: WorkerSpec, listener: UnixListener, options: WorkerOpti
         sign: None,
         run: None,
         untaken: None,
+        escaped: None,
         aside_offered: false,
         stashed: false,
         stash_told: false,
@@ -1420,6 +1427,7 @@ impl Worker {
         if let Some(Sign {
             typing,
             rest: Some(rest),
+            ..
         }) = &mut self.sign
         {
             typing.end(false);
@@ -1749,7 +1757,9 @@ impl Worker {
         }
         let held = self.held_why().is_some();
         if matches!(message, BrokerMsg::Paste { .. } | BrokerMsg::Model { .. })
-            && (self.commands.waits(Instant::now(), held) || self.clears_a_command())
+            && (self.commands.waits(Instant::now(), held)
+                || self.clears_a_command()
+                || self.may_come_back())
         {
             self.commands.wait(message, self.input.input_count());
             return false;
@@ -1816,7 +1826,9 @@ impl Worker {
         if let BrokerMsg::Paste { seq, .. } | BrokerMsg::Model { seq, .. } = &message
             && !shell
         {
-            if self.box_in_shell_mode() {
+            // Or what the broker may not have heard of yet stands in the box.
+            let put_back = self.aside.is_none() && self.chat.has_put_back();
+            if self.box_in_shell_mode() || put_back {
                 self.send(&consumed(*seq, DETAIL_UNSENT_INPUT));
                 return false;
             }
@@ -2120,8 +2132,12 @@ impl Worker {
         let state = self.chat.status().state;
         let input_count = self.input.input_count();
         let counts = crate::pty_session::may_leave_a_draft(bytes);
+        let escape = bytes == b"\x1b";
+        if !interrupt && (escape || bytes == b"\x03") && self.program() == Some(Provider::Claude) {
+            self.escaped = Some(Instant::now());
+        }
         if let Some(run) = &mut self.run {
-            if bytes == b"\x1b" {
+            if escape {
                 run.escape(interrupt, Instant::now());
             } else if counts {
                 run.typed();
@@ -2130,6 +2146,10 @@ impl Worker {
         if !crate::pty_session::is_no_key(bytes) {
             if let Some(sign) = &mut self.sign {
                 sign.typing.end(!interrupt);
+                if sign.rest.is_none() {
+                    let app = escape && interrupt;
+                    sign.escaped = (escape || sign.escaped.is_some()).then_some(app);
+                }
             }
             if let Some((_, clear)) = self.untaken.as_mut().filter(|_| !interrupt) {
                 clear.typed();
@@ -2529,17 +2549,15 @@ impl Worker {
         self.box_in_shell_mode();
         self.commands.rest(Instant::now());
         self.close_menu();
-        while !self.clears_a_command() {
+        while !self.clears_a_command() && !self.may_come_back() {
             let held = self.held_why().is_some();
             let next = self.commands.next_waiting(Instant::now(), held);
             let Some((message, input_count)) = next else {
                 return;
             };
             self.hold_prompts();
-            // Or a command's text stands in the box.
-            let unsent = self.typed.since(input_count) || self.chat.has_put_back();
             if let BrokerMsg::Paste { seq, .. } | BrokerMsg::Model { seq, .. } = &message
-                && unsent
+                && self.typed.since(input_count)
             {
                 // The text would be joined to what was typed meanwhile.
                 self.send(&consumed(*seq, DETAIL_UNSENT_INPUT));
@@ -2567,8 +2585,12 @@ impl Worker {
         if ran {
             let run = self.program().zip(self.sign.take());
             let run = run.map(|(program, sign)| {
-                let ours = sign.typing.is_ours();
-                worker_shell::Run::new(&look.text, program, ours, Instant::now())
+                let (ours, now) = (sign.typing.is_ours(), Instant::now());
+                let mut run = worker_shell::Run::new(&look.text, program, ours, now);
+                if let Some(app) = sign.escaped {
+                    run.escape(app, now);
+                }
+                run
             });
             self.command_ran(look.request_id, look.text, look.at_ms);
             if run.is_some() {
@@ -2639,7 +2661,7 @@ impl Worker {
             Some(DETAIL_ENDS_IN_BACKSLASH)
         } else if !self.chat.takes_prompt() {
             Some(DETAIL_AGENT_BUSY)
-        } else if self.chat.has_unsent_input(self.input.input_count()) {
+        } else if self.stashed || self.chat.has_unsent_input(self.input.input_count()) {
             Some(DETAIL_UNSENT_INPUT)
         } else {
             match self.in_box() {
@@ -2661,6 +2683,7 @@ impl Worker {
                 self.sign = Some(Sign {
                     typing,
                     rest: Some(rest),
+                    escaped: None,
                 });
                 self.input_sent();
             }
@@ -2741,6 +2764,14 @@ impl Worker {
         self.sign.is_some()
             || self.untaken.is_some()
             || self.run.as_ref().is_some_and(|run| run.holds_messages())
+    }
+
+    /// Whether a command that somebody ended at the terminal may come back into
+    /// the box yet, as `clears_a_command` has it for the chat's: a frame drawn
+    /// before that may still come.
+    fn may_come_back(&self) -> bool {
+        (self.escaped).is_some_and(|at| at.elapsed() < worker_shell::GONE)
+            && !matches!(self.in_box(), Some(InBox::Shell(_)))
     }
 
     /// The `!` command that runs, or one whose text is taken out of the box.

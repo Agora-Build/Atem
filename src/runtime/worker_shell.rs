@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 /// What an Escape did to a command stands on the screen after this long; without
 /// the text in the box after `GONE`.
 const STOPPED: Duration = Duration::from_millis(300);
-const GONE: Duration = Duration::from_secs(1);
+pub const GONE: Duration = Duration::from_secs(1);
 /// An Escape after which the agent still works, this long later, ended nothing.
 const FORGOTTEN: Duration = Duration::from_secs(2);
 /// Nothing is said to run, and nothing was drawn for this long: it is over. Once
@@ -125,8 +125,10 @@ impl Typing {
         now: Instant,
     ) -> Option<bool> {
         let goes = free && !self.ended;
-        if matches!(seen, Some(InBox::Shell(text)) if text.is_empty()) {
-            self.empty = true;
+        // The `!` stands there alone, as a sign or not.
+        let sign = matches!(seen, Some(InBox::Shell(text)) if text.is_empty());
+        self.empty |= sign || seen == Some(&InBox::Sign);
+        if sign {
             return Some(goes);
         }
         // Until it drew, the box may still show what was there before the `!`.
@@ -187,8 +189,15 @@ impl Clear {
             Provider::Codex => super::worker_command::CLEAR_KEYS,
         };
         let all = self.only.is_none();
+        if seen.is_none() {
+            // A dialog over the box, say: that takes its time.
+            self.began = now;
+        }
         let key = match seen {
-            Some(InBox::Empty) => return over(false),
+            // The agent may not have read the `!` yet: a Backspace comes after it,
+            // and does nothing in an empty box.
+            Some(InBox::Empty) if all && self.pressed.is_none() && !self.typed => Some(BACKSPACE),
+            Some(InBox::Empty) => return over(self.typed),
             Some(InBox::Other) if all => return over(true),
             Some(InBox::Sign) if all => Some(BACKSPACE),
             Some(InBox::Shell(text)) if text.is_empty() => Some(BACKSPACE),

@@ -452,7 +452,7 @@ Reported as `rejected`/`error` with these texts. A message sent with `deliver:
 | `this session was started by an older Atem; reopen the session to send commands` | a command to an agent whose worker is of an older build; for a `!` command it ends `to send ! commands` |
 | `the agent didn't take the command`, `Claude Code reads a \ at the end as a new line`, `Atem restarted before the command was typed` | a `!` command (section 3.8) |
 | `the agent is busy; wait for the current turn to finish` | status not `ready`, or another prompt waits for acceptance |
-| `the terminal has unsent input; finish or clear it there` | someone typed in the terminal and didn't send it, a command typed there (`/model`) is still open, or an Esc before the answer began put the prompt back |
+| `the terminal has unsent input; finish or clear it there` | someone typed in the terminal and didn't send it, a command typed there (`/model`) is still open, or an Esc before the answer began put the prompt back; for a `!` command also a draft that was set aside there (Ctrl+S) |
 | `type a first prompt in the terminal: Codex reports nothing before it (and Atem's Codex hooks must be trusted in its /hooks)` | Codex before its first hook (status `unknown`) |
 | `cancelled` | the message waited, and somebody took it back (section 3.2) |
 | `the session ended; not sent` | the message still waited then |
