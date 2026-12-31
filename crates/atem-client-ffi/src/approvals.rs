@@ -52,7 +52,7 @@ record! {
 io_record! {
     /// A question of Claude's.
     pub struct ApprovalQuestion {
-        /// Its topic in a word or two.
+        /// Its topic in a word or two. May be empty.
         pub header: String,
         pub question: String,
         /// Any number of options may be chosen.
@@ -136,9 +136,15 @@ fn answer_of(answer: QuestionAnswer) -> core::QuestionAnswer {
     }
 }
 
-/// The `answers` of an approval's payload.
-pub(crate) fn answers_json(answers: Vec<QuestionAnswer>) -> Value {
-    json!(answers.into_iter().map(answer_of).collect::<Vec<_>>())
+/// The `answers` of an approval's payload. One that no question could take is
+/// refused as one that doesn't fit its card is.
+pub(crate) fn answers_json(answers: Vec<QuestionAnswer>) -> Result<Value> {
+    let answers: Vec<_> = answers.into_iter().map(answer_of).collect();
+    let problem = (answers.iter()).find_map(core::QuestionAnswer::problem_anywhere);
+    match problem {
+        Some(problem) => Err(AtemError::request(problem.detail())),
+        None => Ok(json!(answers)),
+    }
 }
 
 /// Reads an `approval_request` from the `json` of a `ClientEvent::Session`.

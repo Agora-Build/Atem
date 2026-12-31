@@ -29,6 +29,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use atem_client::push::HintPlain;
+use atem_client::session::wire::{self, ApprovalRequest, Envelope, Op, SessionMessage};
 use serde_json::Value;
 use support::host::{HostConn, HostCore, HostSession};
 use support::{Book, Clock, Vectors, genesis_hash, unhex32};
@@ -224,6 +225,20 @@ fn fixtures() -> PathBuf {
     support::fixtures_dir()
 }
 
+/// Claude's question of `ses-a…` in `session/approvals-v1.json`.
+fn question_card() -> ApprovalRequest {
+    let file = fixtures().join("session/approvals-v1.json");
+    let vectors: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    let message = vectors["read"][0]["message"].to_string();
+    match wire::decode(message.as_bytes()).unwrap() {
+        Envelope::Session(SessionMessage {
+            op: Op::ApprovalRequest(card),
+            ..
+        }) => card,
+        other => panic!("{other:?}"),
+    }
+}
+
 /// Kotlin phone + WASM browser against the host, over loopback TCP.
 ///
 /// Proves, through the bindings (not the crate's Rust API):
@@ -232,6 +247,8 @@ fn fixtures() -> PathBuf {
 ///   `member:dev-phone` (revision 9, control+view, head (6, E6));
 /// - it lists both sessions, acquires `ses-a…` (lease applied), submits a
 ///   prompt (accepted, then completed), queries the receipt, releases;
+/// - it reads the card of a question, is refused two answers that don't fit
+///   it before they are sent, and answers it;
 /// - it issues a browser grant through the Kotlin provider (purpose
 ///   `BROWSER_GRANT`, fresh confirmation) for the browser's WebCrypto key;
 /// - the browser connects with that grant through the deferred handshake
@@ -260,6 +277,7 @@ fn kotlin_phone_and_wasm_browser_use_the_host_over_tcp() {
     host.core.lock().unwrap().welcome_override = Some(|w| {
         w.verifier = Some(atem_client::membership::VerifierInventory::ours());
     });
+    host.core.lock().unwrap().cards = vec![question_card()];
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let host_port = listener.local_addr().unwrap().port();
     host.serve(listener);
@@ -339,6 +357,10 @@ fn kotlin_phone_and_wasm_browser_use_the_host_over_tcp() {
     assert_eq!(
         next("phone", "FILE"),
         "0:false 90000:false 90007:true completed files_not_ready"
+    );
+    assert_eq!(
+        next("phone", "QUESTION"),
+        "Should I merge both pull requests? | a question needs an answer | no such option | answered_remote"
     );
     assert_eq!(
         next("phone", "REQUESTS"),

@@ -5,7 +5,8 @@
 // (fixtures/host-work/requests-v1.json), the item vectors
 // (fixtures/host-work/items-v1.json) and the session descriptor vectors
 // (fixtures/session/descriptors-v1.json), the files-in-chat vectors
-// (fixtures/session/files-v1.json), the machine's numbers
+// (fixtures/session/files-v1.json), questions and plans
+// (fixtures/session/approvals-v1.json), the machine's numbers
 // (fixtures/session/load-v1.json), the identity vectors
 // (fixtures/session/identity-v1.json), the account Credentials vectors
 // (fixtures/credentials/credentials-v1.json), the host lock vectors
@@ -3938,6 +3939,49 @@ fun main(args: Array<String>) {
         val names = chatFiles["names"].arr()
         eq(names.size, 29)
         for (c in names) eq(chatFileName(c["disk"].s()), c["sent"].s(), c["name"].s())
+    }
+
+    // --------------------------------------------------- questions and plans
+    // designs/protocol/fixtures/session/approvals-v1.json (session-v1 §6a):
+    // each approval_request read, or refused with why (null: any reason), and
+    // each answer against its question.
+    val cards = Json.parse(File(File(dir, "session"), "approvals-v1.json").readText())
+    fun questionOf(q: Any?) = ApprovalQuestion(
+        q["header"].s(), q["question"].s(), q["multi_select"] == true,
+        q["options"].arr().map { ApprovalOption(it["label"].s(), it["description"].s()) },
+    )
+    check("approval cards: questions and plans read and refused as the vectors say") {
+        val read = cards["read"].arr()
+        eq(read.size, 12)
+        for (c in read) {
+            val d = c["message"]["data"]
+            val want = ApprovalRequest(
+                d["approval_id"].s(), d["session_id"].s(), d["process_gen"].s(), d["tool"].s(), d["summary"].s(),
+                d["created_at"].l().toULong(),
+                d["always_rules"].arr().map { ApprovalRule(it["rule_id"].s(), it["label"].s(), it["scope"].s()) },
+                d["questions"]?.arr()?.map { questionOf(it) }, d["plan"]?.s(),
+            )
+            eq(approvalRequestRead(Json.write(c["message"])), want, c["name"].s())
+        }
+        val refused = cards["refused"].arr()
+        eq(refused.size, 33)
+        for (c in refused) {
+            val message = Json.write(c["message"])
+            val why = c["why"]
+            if (why == null) throwsCode("malformed") { approvalRequestRead(message) }
+            else refusedFor(why.s(), c["name"].s()) { approvalRequestRead(message) }
+        }
+        val alone = Json.write(read[0]["message"]["data"])
+        refusedFor("not a session message", "its data alone") { approvalRequestRead(alone) }
+    }
+    check("an answer to a question: what keeps it from being sent") {
+        val problems = cards["problems"].arr()
+        eq(problems.size, 25)
+        for (c in problems) {
+            val a = c["answer"]
+            val answer = QuestionAnswer(a["options"].arr().map { it.l().toUInt() }, a["text"]?.s())
+            eq(questionAnswerProblem(questionOf(c["question"]), answer)?.name?.lowercase(), c["problem"], c["name"].s())
+        }
     }
 
     // -------------------------------------------------- the machine's numbers

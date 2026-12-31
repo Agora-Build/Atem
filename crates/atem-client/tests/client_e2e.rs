@@ -30,7 +30,9 @@ use atem_client::push::{
 use atem_client::restore::{Enrollment, Freshness, RestoreError, RestoreFlow, UserNotice};
 use atem_client::session::client::ReplyOutcome;
 use atem_client::session::files::{ChatFile, FileState};
-use atem_client::session::wire::{Deliver, Op, ReceiptState, SessionMessage};
+use atem_client::session::wire::{
+    self, Deliver, Envelope, Op, ReceiptKind, ReceiptState, SessionMessage,
+};
 use atem_client::{KeyId, SignedObject};
 use serde_json::{Value, json};
 use support::host::{HostConn, HostCore, HostSession};
@@ -693,6 +695,67 @@ fn a_receipt_query_reaches_a_session_out_of_the_list() {
         [ReceiptState::Completed]
     );
     assert!(query(&mut p, &mut wire, other).is_empty());
+}
+
+/// Claude's questions (session-v1 §6a): an answer is checked against its card
+/// while the client holds it, and nothing is sent that doesn't fit; without
+/// the card the host is asked, which says what became of it.
+#[test]
+fn an_answer_is_checked_against_its_card() {
+    let world = World::new(&L);
+    let phone = Device::native(&world, "dev-phone", world.log(&L));
+    let vectors = load("session/approvals-v1");
+    let example = vectors["read"][0]["message"].to_string();
+    let Ok(Envelope::Session(m)) = wire::decode(example.as_bytes()) else {
+        panic!("{example}");
+    };
+    let Op::ApprovalRequest(mut card) = m.op else {
+        panic!("{example}");
+    };
+    let id = card.approval_id.clone();
+    let now = || world.mono();
+    let mut wire = world.tcp();
+    let mut p = phone.connect(&mut wire).unwrap();
+    list(&mut p, &mut wire, now());
+    card.process_gen = p.target(SES_A).unwrap().process_gen;
+    world.core.lock().unwrap().cards = vec![card.clone()];
+    let (_, frame) = p.list(now()).unwrap();
+    exchange(&mut p, &mut wire, &frame, now(), |e| {
+        let card =
+            |e: &Event| matches!(e, Event::Session(m) if matches!(m.op, Op::ApprovalRequest(_)));
+        e.iter().any(card)
+    });
+    assert_eq!(p.registry().pending_approval(&id), Some(&card));
+
+    let mut submit = |p: &mut Attached, decision: &str, answers: Option<Value>| {
+        let mut payload = json!({"approval_id": id, "decision": decision});
+        if let Some(answers) = answers {
+            payload["answers"] = answers;
+        }
+        let rid = "bbbbbbbb-0000-4000-8000-0000000000f7";
+        p.submit(SES_A, ReceiptKind::Approval, rid, payload, now())
+    };
+    let refused = |why| Some(ConnectError::Request(why));
+    let first = || Some(json!([{"options": [0]}]));
+    assert_eq!(
+        submit(&mut p, "allow_once", None).err(),
+        refused("a question needs an answer")
+    );
+    assert_eq!(
+        submit(&mut p, "answer", Some(json!([{"options": [2]}]))).err(),
+        refused("no such option")
+    );
+    assert_eq!(
+        submit(&mut p, "answer", None).err(),
+        refused("invalid approval answer")
+    );
+    let (_, frame) = submit(&mut p, "answer", first()).unwrap();
+    exchange(&mut p, &mut wire, &frame, now(), |e| {
+        has_receipt(e, ReceiptState::Completed)
+    });
+    // Answered: the card is gone, here and at the host, which is asked again.
+    assert_eq!(p.registry().pending_approval(&id), None);
+    assert!(submit(&mut p, "answer", first()).is_ok());
 }
 
 /// `chat.queue` (session-v1 §6): a prompt marked `deliver: "queue"` goes

@@ -5,7 +5,8 @@
 // (fixtures/host-work/requests-v1.json), the item vectors
 // (fixtures/host-work/items-v1.json) and the session descriptor vectors
 // (fixtures/session/descriptors-v1.json), the files-in-chat vectors
-// (fixtures/session/files-v1.json), the machine's numbers
+// (fixtures/session/files-v1.json), questions and plans
+// (fixtures/session/approvals-v1.json), the machine's numbers
 // (fixtures/session/load-v1.json), the owner's commands
 // (fixtures/session/commands-v1.json), the identity vectors
 // (fixtures/session/identity-v1.json), the account Credentials vectors
@@ -3335,6 +3336,48 @@ check("files in chat: limits, checks and names as the vectors say", () => {
   const file = described(chatFiles.files[0].file);
   for (const size of [-1, 1.5, 2 ** 53, "1"]) throwsCode(() => m.chatFileCheck({ ...file, size }), "malformed");
   throwsCode(() => m.chatFileCheck({ ...file, path: "/tmp/x" }), "malformed");
+});
+
+// ---------------------------------------------------- questions and plans
+// designs/protocol/fixtures/session/approvals-v1.json (session-v1 §6a): each
+// approval_request read, or refused with why (null: any reason), and each
+// answer against its question.
+const cards = JSON.parse(readFileSync(join(fixturesDir, "session", "approvals-v1.json"), "utf8"));
+const questionOf = (q) => ({
+  header: q.header,
+  question: q.question,
+  multiSelect: q.multi_select,
+  options: q.options.map(({ label, description }) => ({ label, description })),
+});
+check("approval cards: questions and plans read and refused as the vectors say", () => {
+  eq(cards.read.length, 12);
+  for (const c of cards.read) {
+    const d = c.message.data;
+    const want = {
+      approvalId: d.approval_id,
+      sessionId: d.session_id,
+      processGen: d.process_gen,
+      tool: d.tool,
+      summary: d.summary,
+      createdAt: d.created_at,
+      alwaysRules: d.always_rules.map((r) => ({ ruleId: r.rule_id, label: r.label, scope: r.scope })),
+      questions: d.questions?.map(questionOf) ?? null,
+      plan: d.plan ?? null,
+    };
+    same(m.approvalRequestRead(str(c.message)), want, c.name);
+  }
+  eq(cards.refused.length, 33);
+  for (const c of cards.refused) {
+    const read = () => m.approvalRequestRead(str(c.message));
+    if (c.why === null) throwsCode(read, "malformed");
+    else refusedFor(read, c.why, c.name);
+  }
+  refusedFor(() => m.approvalRequestRead(str(cards.read[0].message.data)), "not a session message", "its data alone");
+});
+check("an answer to a question: what keeps it from being sent", () => {
+  eq(cards.problems.length, 25);
+  for (const c of cards.problems) eq(m.questionAnswerProblem(questionOf(c.question), c.answer), c.problem, c.name);
+  throwsCode(() => m.questionAnswerProblem(questionOf(cards.problems[0].question), { options: [-1] }), "malformed");
 });
 
 // --------------------------------------------------- the machine's numbers
