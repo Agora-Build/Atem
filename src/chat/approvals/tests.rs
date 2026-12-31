@@ -743,6 +743,67 @@ fn the_summary_is_short_and_redacted() {
     assert_eq!(summary("Bash", &j(r#"{"command":"a\tb\u0007c"}"#)), "a b c");
 }
 
+/// Who allows an MCP call sees all that goes out, not one field of it.
+#[test]
+fn the_card_of_an_mcp_call_shows_its_whole_input() {
+    let s = |input: Value| summary("mcp__docs__search", &input);
+    assert_eq!(s(json!({"query": "token\nserver"})), "token server");
+    for nothing in [json!({}), json!(null)] {
+        assert_eq!(s(nothing), "mcp__docs__search");
+    }
+    // All else as it is: another field, an empty one, one whose name says what it
+    // does, a path that isn't all.
+    for whole in [
+        r#"{"query":"tea","text":"and this too\nall of it"}"#,
+        r#"{"filter":{}}"#,
+        r#"{"assignee":null,"labels":[],"text":"Done"}"#,
+        r#"{"remove":[{"url":"https://a.example"}]}"#,
+        r#"{"queries":[{"query":"token server"}]}"#,
+        r#"{"content":"x","path":"/w/a"}"#,
+        r#"{"query":" "}"#,
+        r#"{"link":"https://meet.example","to":"bob@x.example"}"#,
+        r#"["a",1]"#,
+    ] {
+        assert_eq!(s(serde_json::from_str(whole).unwrap()), whole);
+    }
+    // A secret alone, behind a line break (`\n` in JSON), as a field's name; a cut.
+    let key = "sk-proj-abcdef1234567890ABCDEF";
+    assert_eq!(s(json!({ "query": key })), "[redacted]");
+    let hidden = s(json!({"query": "x", "text": format!("a\n{key}")}));
+    assert_eq!(hidden, r#"{"query":"x","text":"a\n[redacted]"}"#);
+    let names = s(json!({ key: 1, format!("{key}G"): 2 }));
+    assert_eq!(names, r#"{"[redacted]":1,"[redacted]*2":2}"#);
+    let long = s(json!({"query": "x", "text": "é".repeat(400)}));
+    assert!(long.len() <= MAX_APPROVAL_SUMMARY_BYTES && long.ends_with('…'));
+    // What the apps take: they refuse the whole approval otherwise. JSON leaves
+    // U+007F to U+009F as they are.
+    let odd: String = (0..0xa0).filter_map(char::from_u32).collect();
+    for input in [
+        json!({ "query": odd }),
+        json!({ "query": odd, "text": odd }),
+        json!({ &odd: 1 }),
+        json!({ "query": odd.repeat(9) }),
+        json!({ "query": "x", "text": "é\u{85}".repeat(400) }),
+    ] {
+        let shown = s(input);
+        let valid = atem_client::session::wire::validate_approval_info("mcp__a__b", &shown, &[]);
+        assert_eq!(valid, Ok(()), "{shown:?}");
+    }
+    // As much as Codex keeps of a call, all of it secrets, also as names.
+    let much = json!({ "a": format!("{key} ").repeat(8000) });
+    assert!(s(much).starts_with(r#"{"a":"[redacted] [redacted]"#));
+    let names: serde_json::Map<_, _> = (0..8000).map(|n| (format!("{key}{n}"), json!(n))).collect();
+    let began = Instant::now();
+    assert!(s(names.into()).starts_with(r#"{"[redacted]":0,"[redacted]*10":"#));
+    assert!(
+        began.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        began.elapsed()
+    );
+    let named = "mcp__s3_gateway__GetObjectVersionTorrentById";
+    assert_eq!(summary(named, &json!({})), named);
+}
+
 #[test]
 fn rules_are_the_agents_own_allow_suggestions() {
     let input = serde_json::json!({

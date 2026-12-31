@@ -286,11 +286,80 @@ pub fn asks<'a>(tool: &str, input: &'a Value) -> Option<&'a str> {
     }
 }
 
+/// The tool of an MCP server, as both agents name it: `mcp__<server>__<tool>`.
+pub fn is_mcp(tool: &str) -> bool {
+    tool.starts_with("mcp__")
+}
+
+/// What an MCP call asks, for its tool part: the first line of its text, or of one in
+/// an object of a list (`queries[0].query`), else its whole input; empty when it has
+/// none. Redacted.
+pub fn mcp_asks(input: &Value) -> String {
+    let text = mcp_text(input).or_else(|| {
+        let lists = input.as_object()?.values().filter_map(Value::as_array);
+        lists.flatten().find_map(mcp_text)
+    });
+    match text.and_then(|text| text.lines().find(|line| !line.trim().is_empty())) {
+        Some(line) => crate::memory::secrets::redact_secrets(line.trim()),
+        None => mcp_input(input).unwrap_or_default(),
+    }
+}
+
+/// The first text of `input` under a usual name that isn't blank.
+fn mcp_text(input: &Value) -> Option<&str> {
+    ["query", "q", "search", "question", "prompt", "text", "url"]
+        .iter()
+        .filter_map(|name| input.get(name)?.as_str())
+        .find(|text| !text.trim().is_empty())
+}
+
+/// The whole input of an MCP call as one line of JSON; `None` when it has no fields.
+/// Redacted text by text: in the line a break is `\n`, which joins what follows it,
+/// and an address would seem to go on into the next field.
+fn mcp_input(input: &Value) -> Option<String> {
+    use crate::memory::secrets::redact_secrets;
+    fn redact(value: &Value) -> Value {
+        match value {
+            Value::String(text) => redact_secrets(text).into(),
+            Value::Array(values) => values.iter().map(redact).collect(),
+            Value::Object(fields) => {
+                let mut clean = serde_json::Map::new();
+                for (name, value) in fields {
+                    let name = redact_secrets(name);
+                    // Two that look the same now both stay.
+                    let (mut unique, mut n) = (name.clone(), clean.len());
+                    while clean.contains_key(&unique) {
+                        n += 1;
+                        unique = format!("{name}*{n}");
+                    }
+                    clean.insert(unique, redact(value));
+                }
+                clean.into()
+            }
+            other => other.clone(),
+        }
+    }
+    let empty = input.is_null() || input.as_object().is_some_and(|fields| fields.is_empty());
+    (!empty).then(|| redact(input).to_string())
+}
+
 /// The card's summary: Bash's command's first line, a file tool's path,
 /// `apply_patch`'s files, the first question, a plan's first line, else the
-/// tool's name. Redacted, never full inputs.
+/// tool's name; never their full inputs. Redacted. Of an MCP call all that goes out,
+/// since all of it is allowed: its text when that is the only field, else the whole
+/// input.
 pub fn summary(tool: &str, input: &Value) -> String {
     let s = |k: &str| input.get(k).and_then(Value::as_str);
+    if is_mcp(tool) {
+        let alone = input.as_object().is_some_and(|fields| fields.len() == 1);
+        return match mcp_text(input).filter(|_| alone) {
+            Some(text) => redacted(text, MAX_APPROVAL_SUMMARY_BYTES),
+            None => bounded(
+                &mcp_input(input).unwrap_or_else(|| tool.to_string()),
+                MAX_APPROVAL_SUMMARY_BYTES,
+            ),
+        };
+    }
     let text = match tool {
         "Bash" | "shell" | "exec_command" => s("command")
             .map(|c| c.lines().find(|l| !l.trim().is_empty()).unwrap_or(""))

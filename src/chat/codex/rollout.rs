@@ -11,8 +11,8 @@
 //!   `LogItem::UserMessage`, `AgentMessage` (either phase, empty text
 //!   skipped) → a text part, and a `Sign::Later` when it asks something with
 //!   choices (`take_signs`), `CommandExecution` → a tool part, or, from the
-//!   source `user_shell`, a person's `!` command and what it printed, `Plan` →
-//!   a `Sign::Plan`; every other item (`Reasoning`, `ContextCompaction`, …) is
+//!   source `user_shell`, a person's `!` command and what it printed,
+//!   `McpToolCall` → a tool part, `Plan` → a `Sign::Plan`; every other item (`Reasoning`, `ContextCompaction`, …) is
 //!   skipped;
 //! - `event_msg task_complete{turn_id}` → `TurnEnded` done, `turn_aborted`
 //!   → `TurnEnded` interrupted.
@@ -318,7 +318,7 @@ impl RolloutReader {
         let item = item.unwrap();
         if !matches!(
             kind,
-            "UserMessage" | "AgentMessage" | "CommandExecution" | "Plan"
+            "UserMessage" | "AgentMessage" | "CommandExecution" | "McpToolCall" | "Plan"
         ) {
             return;
         }
@@ -404,16 +404,20 @@ impl RolloutReader {
                 });
             }
             _ => {
-                let command = command_text(item);
+                let (name, input) = if kind == "McpToolCall" {
+                    let arguments = item.get("arguments").cloned();
+                    (mcp_name(item), arguments.unwrap_or_default())
+                } else {
+                    let command = command_text(item);
+                    let input = serde_json::json!({ "command": command });
+                    (COMMAND_TOOL.to_string(), input)
+                };
                 out.push(LogItem::AssistantPart {
                     message_id: id.to_string(),
                     part: Part::Tool {
                         id: id.to_string(),
-                        name: COMMAND_TOOL.to_string(),
-                        summary: summarize_tool(
-                            COMMAND_TOOL,
-                            &serde_json::json!({ "command": command }),
-                        ),
+                        summary: summarize_tool(&name, &input),
+                        name,
                     },
                     turn_id,
                     created_at_ms: ts,
@@ -440,6 +444,20 @@ fn texts(item: &Value) -> Vec<&str> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// The name of a called MCP tool as Codex's hooks and approvals have it (its
+/// `sanitize_responses_api_tool_name` and `join_tool_name`).
+fn mcp_name(item: &Value) -> String {
+    let of = |field: &str| -> String {
+        let name = item.get(field).and_then(Value::as_str).unwrap_or_default();
+        (name.chars())
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect()
+    };
+    let (server, tool) = (of("server"), of("tool"));
+    let (server, tool) = (server.trim_end_matches('_'), tool.trim_start_matches('_'));
+    format!("mcp__{server}__{tool}")
 }
 
 /// The command a `CommandExecution` ran: the script of `<shell> -lc
@@ -514,6 +532,47 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// The item that Codex 0.180 writes for a call to an MCP server (from its
+    /// source, `McpToolCallItem`), named as in its hooks.
+    #[test]
+    fn a_call_to_an_mcp_server_is_a_tool_part() {
+        let call = |id: &str, server: &str, tool: &str, arguments: Value| {
+            let item = serde_json::json!({
+                "type": "McpToolCall", "id": id, "server": server, "tool": tool,
+                "arguments": arguments, "status": "completed",
+                "result": {"content": [{"type": "text", "text": "the answer"}]},
+            });
+            let payload = serde_json::json!({"type": "item_completed", "turn_id": "t1", "item": item,
+                                             "completed_at_ms": 5});
+            format!(
+                "{}\n",
+                serde_json::json!({"type": "event_msg", "payload": payload})
+            )
+        };
+        let asked = serde_json::json!({"queries": [{"query": "token server"}]});
+        let lines = [
+            call("c1", "agora-docs_", "_search.en", asked),
+            call("c2", "docs", "list", Value::Null),
+        ];
+        let (_d, mut r) = reader_with(&lines.concat());
+        let part = |id: &str, name: &str, summary: &str| L::AssistantPart {
+            message_id: id.into(),
+            part: Part::Tool {
+                id: id.into(),
+                name: name.into(),
+                summary: summary.into(),
+            },
+            turn_id: "t1".into(),
+            created_at_ms: 5,
+            error: false,
+        };
+        let expected = [
+            part("c1", "mcp__agora_docs__search_en", "token server"),
+            part("c2", "mcp__docs__list", ""),
+        ];
+        assert_eq!(r.poll(), expected);
     }
 
     /// What Codex 0.180 records for `!` commands (captured): one that went to

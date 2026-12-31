@@ -130,7 +130,7 @@ and keep the command byte-identical across sessions (any change re-triggers revi
   dir named by the worker env; only hooks whose `session_id` is the pinned session count (same rule as
   approvals; `/new` re-pins on its SessionStart `startup`).
 - **Content:** tail the rollout named by `transcript_path`; take `item_completed` `UserMessage`,
-  `AgentMessage` (both phases; skip empty text), `CommandExecution` (as tool items); ignore `response_item`s,
+  `AgentMessage` (both phases; skip empty text), `CommandExecution` and `McpToolCall` (as tool items); ignore `response_item`s,
   developer messages, Reasoning, `world_state`, `turn_context`, `token_*`, `thread_settings_applied`,
   `compacted`/`ContextCompaction` (the compaction summary is never an `AgentMessage`).
 - **Status:** `working` from UserPromptSubmit / `task_started`; `waiting` from PermissionRequest until

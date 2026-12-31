@@ -723,6 +723,8 @@ fn redact_part(part: Part) -> Part {
             id,
             markdown: redact(&markdown),
         },
+        // Redacted when it was read, field by field.
+        Part::Tool { ref name, .. } if crate::chat::approvals::is_mcp(name) => part,
         Part::Tool { id, name, summary } => Part::Tool {
             id,
             name: redact(&name),
@@ -5273,6 +5275,16 @@ mod tests {
         assert!(!dump.contains("abcdef1234567890"), "{dump}");
         assert!(dump.contains("[redacted]"));
         assert_eq!(redact("cred get OpenAI:dialf"), "cred get OpenAI:dialf");
+
+        // An MCP call's was redacted text by text: as a whole it would lose a field.
+        let call = Part::Tool {
+            id: "p3".into(),
+            name: "mcp__s3_gateway__GetObjectVersionTorrentById".into(),
+            summary: r#"{"link":"https://x.example","to":"bob@x.example"}"#.into(),
+        };
+        s.on_log(asst("m2", call.clone(), "t1"), 5, 0);
+        let page = format!("{:?}", s.history(None, 10, usize::MAX));
+        assert!(page.contains(&format!("{call:?}")), "{page}");
     }
 
     fn restart(source: &str, same_log: bool) -> AgentEvent {
