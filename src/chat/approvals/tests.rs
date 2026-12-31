@@ -365,11 +365,16 @@ fn a_question_that_does_not_fit_gets_no_card() {
             false,
             json!({"questions": [question("Same?", &["a"]), question("Same?", &["b"])]}),
         ),
+        (
+            true,
+            json!({"questions": [question("One?", &["a"]), question("Two?", &["a"])]}),
+        ),
         (true, changed("/header", json!(""))),
         (false, changed("/header", json!(7))),
         (true, changed("/options/0/description", json!(""))),
         (false, changed("/question", json!(" \n"))),
         (false, changed("/options/1/label", json!(""))),
+        (false, changed("/options/1/label", json!("a"))),
         (false, changed("/options/1", json!("b"))),
         (false, changed("/multiSelect", json!("yes"))),
     ] {

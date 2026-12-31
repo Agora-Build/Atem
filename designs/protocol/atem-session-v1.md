@@ -674,7 +674,8 @@ lease (appendix §G).
   The terminal asks alone, without a card, when a card couldn't show all there
   is to choose or an answer couldn't name it: more questions or options than the
   bounds, none of either, an empty question, label or plan, two questions with
-  the same text, or a form the host doesn't know.
+  the same text, two options of a question with the same label, or a form the host
+  doesn't know.
 
   A question is answered with `decision: "answer"` and `answers`, one `{options,
   text?}` for each question in the card's order. `options` holds the numbers of

@@ -199,8 +199,9 @@ pub const PLAN: &str = "ExitPlanMode";
 /// texts redacted, then cut to the contract's bounds (session-v1 §6a
 /// "Questions and plans"). `None`: a form the card can't show, so the
 /// terminal asks alone: more or fewer questions or options than fit, two
-/// questions with the same text (Claude's answers are keyed by it), an empty
-/// text that may not be, another type. An option's other fields are left out.
+/// questions with the same text (Claude's answers are keyed by it) or options
+/// with the same label (an answer names it alone), an empty text that may not
+/// be, another type. An option's other fields are left out.
 fn asked(tool: &str, input: &Value) -> Option<(Option<Vec<Question>>, Option<String>)> {
     // Never an empty text: what is left of it would be nothing to choose.
     let filled = |t: String| (!t.is_empty()).then_some(t);
@@ -228,6 +229,10 @@ fn asked(tool: &str, input: &Value) -> Option<(Option<Vec<Question>>, Option<Str
         texts.push(text);
         let options = q.get("options")?.as_array()?;
         if !(1..=MAX_OPTIONS).contains(&options.len()) {
+            return None;
+        }
+        let labels: Vec<_> = options.iter().map(|o| o.get("label")).collect();
+        if (1..labels.len()).any(|n| labels[..n].contains(&labels[n])) {
             return None;
         }
         questions.push(Question {
