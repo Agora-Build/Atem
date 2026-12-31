@@ -4,17 +4,20 @@
 The contract is designs/protocol/atem-session-v1.md R9.19:
 
   atem-command-v1 = enc(["atem-command-v1", account, signer, host_id,
-                         channel_id, kind, session_id, process_gen, run_id,
-                         text])
+                         channel_id, u64(age_ms), kind, session_id,
+                         process_gen, run_id, text])
 
-signed by the signer's `auth_key` over its exact bytes, and the messages of
+signed by the signer's P-256 `auth_key` over its exact bytes, and the messages of
 the feature `host.commands`. This script writes them down a second time, from
 that text, with Python's standard library and the `cryptography` package only,
 and no code of this repository:
 
 - `enc`: a 4-byte big-endian length before every field, label first;
 - P-256 ECDSA with SHA-256: the nonce of RFC 6979 §3.2 written here, the
-  signature as 64-byte r||s with low S (what atem requires); Ed25519.
+  signature as 64-byte r||s with low S (what atem requires); Ed25519, which a
+  host refuses;
+- the characters a text can't have, from Python's `unicodedata` and Unicode's
+  lists of variation selectors and other default-ignorable characters.
 
 The device list is the credentials vectors' (credentials/device-list-v1.json)
 and its members' keys are credentials-v1.json's `inputs.device_list`, both
@@ -41,6 +44,7 @@ import json
 import os
 import re
 import sys
+import unicodedata
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
@@ -146,15 +150,22 @@ def public_of(alg, secret):
 # ------------------------------------------------------- the statement
 
 LABEL = "atem-command-v1"
-FIELDS = ["account", "signer", "host_id", "channel_id", "kind", "session_id", "process_gen", "run_id", "text"]
+FIELDS = ["account", "signer", "host_id", "channel_id", "age_ms", "kind", "session_id", "process_gen", "run_id", "text"]
 MAX_STATEMENT_BYTES = 32 * 1024
 MAX_TEXT_BYTES = 16 * 1024
 MAX_SAFE_INTEGER = 2**53 - 1
+MAX_DELAY_MS = 5 * 60 * 1000
+MAX_AHEAD_MS = 30 * 1000
 ID_RE = re.compile(r"[A-Za-z0-9._:-]{1,128}")
 SESSION_RE = re.compile(r"ses-[a-z2-7]{12}")
 CHANNEL_RE = re.compile(r"[0-9a-f]{32}")
 UUID4_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
-DIRECTION = {*range(0x202A, 0x202F), *range(0x2066, 0x206A)}
+# Variation selectors, and Unicode's Other_Default_Ignorable_Code_Point.
+SELECTORS = [(0x180B, 0x180D), (0x180F, 0x180F), (0xFE00, 0xFE0F), (0xE0100, 0xE01EF)]
+IGNORABLE = [
+    *[(0x034F, 0x034F), (0x115F, 0x1160), (0x17B4, 0x17B5), (0x2065, 0x2065), (0x3164, 0x3164), (0xFFA0, 0xFFA0)],
+    *[(0xFFF0, 0xFFF8), (0xE0000, 0xE0000), (0xE0002, 0xE001F), (0xE0080, 0xE00FF), (0xE01F0, 0xE0FFF)],
+]
 
 
 class Refused(Exception):
@@ -174,8 +185,13 @@ def doesnt_fit():
     return Refused("forbidden", "the signature doesn't fit")
 
 
+def raw_fields(fields):
+    """The statement's fields as `enc` takes them: `age_ms` in 8 bytes."""
+    return [fields[f].to_bytes(8, "big") if f == "age_ms" else fields[f] for f in FIELDS]
+
+
 def encode(fields):
-    return enc([LABEL] + [fields[f] for f in FIELDS])
+    return enc([LABEL] + raw_fields(fields))
 
 
 def dec(data):
@@ -202,6 +218,42 @@ def has_control(text):
     return any((ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F) and c not in "\n\t" for c in text)
 
 
+def within(c, ranges):
+    return any(low <= ord(c) <= high for low, high in ranges)
+
+
+def shows_nothing(c):
+    """A format character, a line or paragraph separator, a variation
+    selector, another default-ignorable character, U+2800."""
+    listed = within(c, SELECTORS) or within(c, IGNORABLE) or c == "\u2800"
+    return listed or unicodedata.category(c) in ("Cf", "Zl", "Zp")
+
+
+def goes_with_the_one_before(c):
+    return within(c, SELECTORS) or unicodedata.category(c) in ("Mn", "Me")
+
+
+def is_seen(c):
+    """A visible character a joiner or a selector may stand beside: none of
+    ASCII's."""
+    return ord(c) > 0x7F and not shows_nothing(c) and unicodedata.category(c) != "Zs" and not goes_with_the_one_before(c)
+
+
+def is_hidden(text, i):
+    """The character at `i` shows as nothing, where no text needs it."""
+    c, before, after = text[i], text[:i], text[i + 1 :]
+    if not shows_nothing(c):
+        return False
+    if c in "\u200c\u200d":
+        base = next((b for b in reversed(before) if not goes_with_the_one_before(b)), "")
+        return not (base and is_seen(base) and after and is_seen(after[0]))
+    if within(c, SELECTORS):
+        return not (before and is_seen(before[-1]))
+    # The tags of a flag: U+1F3F4, one or more of them, U+E007F.
+    flags = re.finditer("\U0001f3f4[\U000e0020-\U000e007e]+\U000e007f", text)
+    return not any(flag.start() < i < flag.end() for flag in flags)
+
+
 def check_text(text):
     if not text:
         raise invalid("text is empty")
@@ -209,20 +261,22 @@ def check_text(text):
         raise invalid("text is over 16 KiB")
     if has_control(text):
         raise invalid("text has a control character")
-    if any(ord(c) in DIRECTION for c in text):
-        raise invalid("text has a character that changes the reading direction")
+    if any(is_hidden(text, i) for i in range(len(text))):
+        raise invalid("text has a hidden character")
+    if any(c != " " and unicodedata.category(c) == "Zs" for c in text):
+        raise invalid("text has a space other than the ordinary one")
 
 
 def parse(statement):
-    """The strict reader: the size, `enc`, the label, the ten fields, then
+    """The strict reader: the size, `enc`, the label, the eleven fields, then
     each field in the statement's order."""
     if len(statement) > MAX_STATEMENT_BYTES:
         raise invalid("a command statement is at most 32 KiB")
     f = dec(statement)
     if not f or f[0] != LABEL.encode():
         raise invalid("unexpected label")
-    if len(f) != 10:
-        raise invalid("a command statement has 10 fields")
+    if len(f) != 11:
+        raise invalid("a command statement has 11 fields")
     out = {name: text_of(field) for name, field in zip(FIELDS, f[1:])}
 
     def rule(name, ok, why):
@@ -233,14 +287,21 @@ def parse(statement):
     rule("signer", ID_RE.fullmatch, "signer is outside the id rule")
     rule("host_id", ID_RE.fullmatch, "host_id is outside the id rule")
     rule("channel_id", CHANNEL_RE.fullmatch, "channel_id isn't 32 lowercase hex characters")
+    if len(f[5]) != 8:
+        raise invalid("age_ms isn't 8 bytes")
+    out["age_ms"] = int.from_bytes(f[5], "big")
+    rule("age_ms", lambda n: n <= MAX_SAFE_INTEGER, "age_ms is above 2^53-1")
     rule("kind", lambda k: k in ("on", "run"), "kind isn't on or run")
     if out["kind"] == "on":
-        for name in FIELDS[5:]:
+        for name in ("session_id", "process_gen"):
             rule(name, lambda t: t == "", f"{name} isn't empty with on")
-        return out
-    rule("session_id", SESSION_RE.fullmatch, "session_id isn't a session id")
-    rule("process_gen", UUID4_RE.fullmatch, "process_gen isn't a lowercase UUID v4")
+    else:
+        rule("session_id", SESSION_RE.fullmatch, "session_id isn't a session id")
+        rule("process_gen", UUID4_RE.fullmatch, "process_gen isn't a lowercase UUID v4")
     rule("run_id", UUID4_RE.fullmatch, "run_id isn't a lowercase UUID v4")
+    if out["kind"] == "on":
+        rule("text", lambda t: t == "", "text isn't empty with on")
+        return out
     rule("text", lambda _: True, "text isn't UTF-8")
     check_text(out["text"])
     return out
@@ -279,12 +340,12 @@ def device_key(lst, device_id, manage):
 def verify_command(lst, principal, host_id, channel_id, statement, signature):
     """The host's check, in the contract's order: the reader's rules; the
     list isn't frozen and the signer is this channel's device; its rights;
-    the signature; the account, the host and the channel."""
+    the signature, by a P-256 key; the account, the host and the channel."""
     c = parse(statement)
     if lst["frozen"] or principal != {"kind": "native", "device_id": c["signer"]}:
         raise doesnt_fit()
     key = device_key(lst, c["signer"], c["kind"] == "on")
-    if not verify(key["alg"], key["pub"], signature, statement):
+    if key["alg"] != "p256" or not verify(key["alg"], key["pub"], signature, statement):
         raise doesnt_fit()
     if (c["account"], c["host_id"], c["channel_id"]) != (lst["account"], host_id, channel_id):
         raise doesnt_fit()
@@ -298,8 +359,18 @@ def command_request(lst, fields):
     c = parse(statement)
     if lst["frozen"] or c["account"] != lst["account"]:
         raise doesnt_fit()
-    device_key(lst, c["signer"], c["kind"] == "on")
+    if device_key(lst, c["signer"], c["kind"] == "on")["alg"] != "p256":
+        raise Refused("forbidden", "the signer's auth_key isn't P-256")
     return statement
+
+
+def check_age(age_ms, elapsed_ms):
+    """The host's check of a statement it hasn't taken yet, `elapsed_ms` after
+    its welcome."""
+    if elapsed_ms > age_ms + MAX_DELAY_MS:
+        raise Refused("stale_target", "confirmed too long ago")
+    if age_ms > elapsed_ms + MAX_AHEAD_MS:
+        raise Refused("stale_target", "its time doesn't fit")
 
 
 # --------------------------------------------------------- the messages
@@ -426,20 +497,24 @@ def message_breaks(message):
 NAME = "session/commands-v1"
 NOTE = (
     "The owner's commands (session-v1 R9.19). atem-command-v1 = enc([label, account, signer, host_id, "
-    "channel_id, kind, session_id, process_gen, run_id, text]), signed over its exact bytes by the "
-    "signer's auth_key: 64 bytes, for P-256 ECDSA over SHA-256 with low S (RFC 6979, so the p256 crate "
+    "channel_id, u64(age_ms), kind, session_id, process_gen, run_id, text]), signed over its exact bytes "
+    "by the signer's P-256 auth_key: ECDSA over SHA-256, 64 bytes with low S (RFC 6979, so the p256 crate "
     "reproduces each signature byte for byte, while CryptoKit's are randomized). Statements and "
     "signatures are lowercase hex; within a message they are standard base64, as on the wire. The device "
     "list is credentials/device-list-v1.json "
     "(a frozen case carries its fork first); inputs.signers are its members' keys, as in "
     "credentials-v1.json, and one the list never held. statements: read and written exactly; a builder "
     "makes each on the list, and the host accepts each with its signature over the channel of its signer. "
-    "parse_refused: refused by the reader, with why. requests_refused: what a builder refuses before the "
+    "parse_refused: refused by the reader, with why. texts: a command's text and the problem that keeps "
+    "it from being run (empty, too_long, control_character, hidden_character or other_space), or null. "
+    "requests_refused: what a builder refuses before the "
     "person is asked. verify_refused: what the host refuses, of the statement that came over the channel "
-    "channel_id of principal to host_id. code and detail are the session error's. requests and "
+    "channel_id of principal to host_id. ages: a statement built age_ms after the welcome that comes "
+    "elapsed_ms after it, taken or refused. code and detail are the session error's. requests and "
     "requests_malformed: messages an app sends, read or refused by the host; read and refused: messages a "
     "host sends, read or refused by an app; why is the field that breaks its rule, fields for a missing or "
-    "an unknown one, or the statement's own reason. Generated by scripts/gen-command-vectors.py, which "
+    "an unknown one, or the statement's own reason. not_strict: messages, as text, that aren't strict JSON, "
+    "for a number above 2^53-1. Generated by scripts/gen-command-vectors.py, which "
     "derives every expectation from the readers and rules written in it."
 )
 
@@ -476,11 +551,11 @@ def build(directory):
     assert absent["device_id"] not in lst["members"]
 
     def on(signer="mgr-1", **changes):
-        fields = {"account": lst["account"], "signer": signer, "host_id": HOST, "channel_id": CHANNEL, "kind": "on"}
-        return dict(fields, session_id="", process_gen="", run_id="", text="") | changes
+        fields = {"account": lst["account"], "signer": signer, "host_id": HOST, "channel_id": CHANNEL, "age_ms": 1200}
+        return dict(fields, kind="on", session_id="", process_gen="", run_id=RUN, text="") | changes
 
     def run(signer="mgr-1", **changes):
-        return on(signer, kind="run", session_id=SES, process_gen=GEN, run_id=RUN, text="git status") | changes
+        return on(signer, kind="run", session_id=SES, process_gen=GEN, text="git status") | changes
 
     def sign_as(device_id, statement):
         alg, secret = secrets[device_id]
@@ -499,11 +574,11 @@ def build(directory):
     statements = []
     for name, fields in [
         ("on", on()),
-        ("on_by_an_ed25519_manager", on("mgr-ed")),
+        ("on_at_once", on(age_ms=0)),
         ("run", run()),
         ("run_by_a_device_without_manage", run("viewer-1", text="cargo test")),
-        ("run_by_an_ed25519_device", run("mgr-ed")),
-        ("run_of_many_lines", run(text="cd crates\n\tcargo test -- \"naïve 日本\" \U0001f680\n\n# \u200e done\n")),
+        ("run_of_the_highest_age", run(age_ms=MAX_SAFE_INTEGER)),
+        ("run_of_many_lines", run(text="cd crates\n\tcargo test -- \"naïve 日本\" \U0001f680\n\n# \u2764\ufe0f done\n")),
         ("run_of_one_byte", run(text="w")),
         ("run_of_the_longest_text", run(text="x" * MAX_TEXT_BYTES)),
     ]:
@@ -514,8 +589,8 @@ def build(directory):
         statements.append({"name": name, "fields": fields, "statement": statement.hex(), "signature": signature.hex()})
 
     good = encode(run())
-    bidi = "text has a character that changes the reading direction"
-    raw = lambda index, value: enc([LABEL] + [value if i == index else run()[f] for i, f in enumerate(FIELDS)])
+    hidden = "text has a hidden character"
+    raw = lambda name, value: enc([LABEL] + [value if f == name else v for f, v in zip(FIELDS, raw_fields(run()))])
     parse_refused = [
         {"name": name, "statement": statement.hex(), "why": derived(why, parse, statement)["detail"]}
         for name, statement, why in [
@@ -523,42 +598,138 @@ def build(directory):
             ("cut_short", good[:-1], "truncated"),
             ("bytes_after_it", good + b"\x00\x00", "truncated"),
             ("nothing", b"", "unexpected label"),
-            ("another_label", enc(["atem-host-lock-v1"] + [run()[f] for f in FIELDS]), "unexpected label"),
-            ("nine_fields", enc([LABEL] + [run()[f] for f in FIELDS[:-1]]), "a command statement has 10 fields"),
-            ("eleven_fields", good + enc([""]), "a command statement has 10 fields"),
+            ("another_label", enc(["atem-host-lock-v1"] + raw_fields(run())), "unexpected label"),
+            ("ten_fields", enc([LABEL] + raw_fields(run())[:-1]), "a command statement has 11 fields"),
+            ("twelve_fields", good + enc([""]), "a command statement has 11 fields"),
             ("account_empty", encode(run(account="")), "account is empty or not UTF-8"),
-            ("account_not_utf8", raw(0, b"\xff"), "account is empty or not UTF-8"),
+            ("account_not_utf8", raw("account", b"\xff"), "account is empty or not UTF-8"),
             ("signer_with_a_space", encode(run(signer="mgr 1")), "signer is outside the id rule"),
             ("host_id_empty", encode(run(host_id="")), "host_id is outside the id rule"),
             ("channel_id_upper_case", encode(run(channel_id=CHANNEL.upper())), "channel_id isn't 32 lowercase hex characters"),
             ("channel_id_31_characters", encode(run(channel_id=CHANNEL[1:])), "channel_id isn't 32 lowercase hex characters"),
+            ("age_ms_of_7_bytes", raw("age_ms", b"\x00" * 7), "age_ms isn't 8 bytes"),
+            ("age_ms_as_text", raw("age_ms", b"1200"), "age_ms isn't 8 bytes"),
+            ("age_ms_above_2_53", encode(run(age_ms=MAX_SAFE_INTEGER + 1)), "age_ms is above 2^53-1"),
             ("kind_off", encode(on(kind="off")), "kind isn't on or run"),
             ("on_with_a_session", encode(on(session_id=SES)), "session_id isn't empty with on"),
             ("on_with_a_process_gen", encode(on(process_gen=GEN)), "process_gen isn't empty with on"),
-            ("on_with_a_run_id", encode(on(run_id=RUN)), "run_id isn't empty with on"),
+            ("on_without_a_run_id", encode(on(run_id="")), "run_id isn't a lowercase UUID v4"),
             ("on_with_a_text", encode(on(text="ls")), "text isn't empty with on"),
             ("run_without_a_session", encode(run(session_id="")), "session_id isn't a session id"),
             ("session_id_upper_case", encode(run(session_id="ses-AAAAAAAAAAAA")), "session_id isn't a session id"),
             ("process_gen_v1", encode(run(process_gen=V1)), "process_gen isn't a lowercase UUID v4"),
             ("run_id_upper_case", encode(run(run_id=RUN.upper())), "run_id isn't a lowercase UUID v4"),
             ("run_id_v1", encode(run(run_id=V1)), "run_id isn't a lowercase UUID v4"),
-            ("text_not_utf8", raw(8, b"ls \xc3"), "text isn't UTF-8"),
+            ("text_not_utf8", raw("text", b"ls \xc3"), "text isn't UTF-8"),
             ("text_empty", encode(run(text="")), "text is empty"),
             ("text_over_16_kib", encode(run(text="x" * (MAX_TEXT_BYTES + 1))), "text is over 16 KiB"),
             *(
                 (f"text_with_u{ord(c):04x}", encode(run(text=f"ls{c}-l")), "text has a control character")
                 for c in "\x00\r\x1b\x7f\x85"
             ),
-            *((f"text_with_u{c:04x}", encode(run(text=f"ls {chr(c)}-l")), bidi) for c in sorted(DIRECTION)),
+            ("text_with_a_hidden_character", encode(run(text="ls \u202e-l")), hidden),
+            ("text_with_another_space", encode(run(text="ls\u00a0-l")), "text has a space other than the ordinary one"),
             ("the_first_field_decides", encode(run(host_id="", text="")), "host_id is outside the id rule"),
         ]
     ]
 
+    # The review's text: X shows as nothing or as a space, so a person reads a
+    # comment, and the shell runs the rest.
+    def comment(c):
+        return f"echo done {c}# ; echo RAN"
+
+    def named(problem, characters):
+        return [(f"{problem}_u{ord(c):04x}", problem, comment(c)) for c in characters]
+
+    formats = "\u00ad\u0600\u061c\u180e\u200b\u200c\u200d\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2060\u2061\u2062\u2063\u2064"
+    formats += "\u2066\u2067\u2068\u2069\u206a\ufeff\ufff9\U000e0001\U000e0020\U000e007f"
+    others = "\u2028\u2029\u034f\u115f\u17b4\u2065\u2800\u3164\uffa0\ufff0\U000e0000\U000e0080\U000e0fff"
+    selectors = "\u180b\u180f\ufe00\ufe0e\ufe0f\U000e0100"
+    spaces = "\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u202f\u205f\u3000"
+    flag = "\U0001f3f4\U000e0067\U000e0062\U000e0073\U000e0063\U000e0074\U000e007f"
+    texts = []
+    for name, problem, text in [
+        ("lines_and_tabs", None, "cd crates\n\tcargo test\n"),
+        ("a_heart", None, "\u2764\ufe0f"),
+        ("a_heart_before_ascii", None, "git commit -m \"\u2764\ufe0f ok\u2764\ufe0f\""),
+        ("a_family", None, "echo \U0001f468\u200d\U0001f469\u200d\U0001f467 ok"),
+        ("a_rainbow_flag", None, "echo \U0001f3f3\ufe0f\u200d\U0001f308"),
+        ("a_skin_tone_and_a_joiner", None, "echo \U0001f469\U0001f3fd\u200d\U0001f4bb"),
+        ("a_flag_of_letters", None, "echo \U0001f1ef\U0001f1f5"),
+        ("a_flag_of_tags", None, f"echo {flag}"),
+        ("a_flag_of_tags_before_ascii", None, f"echo {flag}# ok"),
+        ("persian_with_a_non_joiner", None, "ls \u062e\u0627\u0646\u0647\u200c\u06cc"),
+        ("a_name_with_its_selector", None, "ls \u845b\U000e0100"),
+        ("a_decomposed_accent", None, "ls e\u0301cole"),
+        ("hebrew", None, "ls \u05e9\u05dc\u05d5\u05dd"),
+        ("chinese", None, "ls \u4e2d\u6587"),
+        ("thai", None, "ls \u0e20\u0e32\u0e29\u0e32\u0e17\u0e35\u0e48"),
+        ("a_letter_that_looks_like_another", None, "\u0435cho ok"),
+        ("a_private_use_character", None, "echo \ue001"),
+        ("the_longest", None, "x" * MAX_TEXT_BYTES),
+        ("empty", "empty", ""),
+        ("one_byte_too_long", "too_long", "x" * (MAX_TEXT_BYTES + 1)),
+        ("too_long_in_bytes", "too_long", "\u00e9" * (MAX_TEXT_BYTES // 2 + 1)),
+        *named("control_character", "\x00\x0b\r\x1b\x7f\x85"),
+        *named("hidden_character", formats + others + selectors),
+        *named("other_space", spaces),
+        ("a_joiner_first", "hidden_character", "\u200d\u4e2d"),
+        ("a_joiner_last", "hidden_character", "ls \u4e2d\u200d"),
+        ("a_joiner_twice", "hidden_character", "ls \u4e2d\u200d\u200d\u6587"),
+        ("a_joiner_after_ascii", "hidden_character", "ls x\u200d\u4e2d"),
+        ("a_joiner_before_ascii", "hidden_character", "ls \u4e2d\u200dx"),
+        ("a_joiner_after_an_accent_on_ascii", "hidden_character", "ls e\u0301\u200d\u4e2d"),
+        ("a_joiner_before_a_line_feed", "hidden_character", "ls \u4e2d\u200c\nls"),
+        ("a_selector_first", "hidden_character", "\ufe0fls"),
+        ("a_selector_after_ascii", "hidden_character", "echo 1\ufe0f\u20e3"),
+        ("a_selector_twice", "hidden_character", "echo \u2764\ufe0f\ufe0f"),
+        ("a_selector_after_an_accent", "hidden_character", "echo \u0439\u0301\ufe0f"),
+        ("a_flag_of_tags_without_its_end", "hidden_character", f"echo {flag[:-1]}"),
+        ("a_flag_with_an_end_and_no_tag", "hidden_character", "echo \U0001f3f4\U000e007f"),
+        ("a_tag_after_the_flags_end", "hidden_character", f"echo {flag}\U000e007f"),
+        ("too_long_before_a_control_character", "too_long", "\r" * (MAX_TEXT_BYTES + 1)),
+        ("a_control_character_before_a_hidden_one", "control_character", "\u200bls\r"),
+        ("a_hidden_character_before_a_space", "hidden_character", "ls\u00a0-l\u200b"),
+    ]:
+        try:
+            check_text(text)
+            got = None
+        except Refused as refused:
+            got = {
+                "text is empty": "empty",
+                "text is over 16 KiB": "too_long",
+                "text has a control character": "control_character",
+                hidden: "hidden_character",
+            }.get(refused.detail, "other_space")
+        assert got == problem, (name, got)
+        texts.append({"name": name, "text": text, "problem": problem})
+
+    ages = []
+    late, ahead = "confirmed too long ago", "its time doesn't fit"
+    for name, age_ms, elapsed_ms, detail in [
+        ("at_once", 0, 0, None),
+        ("after_five_minutes", 1200, 1200 + MAX_DELAY_MS, None),
+        ("a_millisecond_later", 1200, 1201 + MAX_DELAY_MS, late),
+        ("held_back_for_hours", 60_000, 8 * 3_600_000, late),
+        ("30_seconds_ahead", 1000 + MAX_AHEAD_MS, 1000, None),
+        ("a_millisecond_more", 1001 + MAX_AHEAD_MS, 1000, ahead),
+        ("the_highest_age", MAX_SAFE_INTEGER, MAX_SAFE_INTEGER, None),
+        ("the_highest_age_at_once", MAX_SAFE_INTEGER, 0, ahead),
+    ]:
+        if detail:
+            verdict = derived(detail, check_age, age_ms, elapsed_ms)
+        else:
+            check_age(age_ms, elapsed_ms)
+            verdict = {"code": None, "detail": None}
+        ages.append({"name": name, "age_ms": age_ms, "elapsed_ms": elapsed_ms, **verdict})
+
     fit = "the signature doesn't fit"
+    not_p256 = "the signer's auth_key isn't P-256"
     requests_refused = [
         {"name": name, "frozen": frozen, "fields": fields, **derived(detail, command_request, lists[frozen], fields)}
         for name, frozen, fields, detail in [
-            ("text_that_changes_the_direction", False, run(text="ls \u202e"), bidi),
+            ("text_with_a_hidden_character", False, run(text=comment("\u200b")), hidden),
+            ("text_with_another_space", False, run(text=comment("\u3000")), "text has a space other than the ordinary one"),
             ("text_empty", False, run(text=""), "text is empty"),
             ("another_account", False, run(account="acct-2"), fit),
             ("a_frozen_list", True, run(), fit),
@@ -566,6 +737,8 @@ def build(directory):
             ("a_removed_device", False, run("mgr-old"), "needs control"),
             ("a_service", False, run("svc-1"), "needs control"),
             ("a_device_the_list_never_held", False, on("mgr-new"), "needs control"),
+            ("on_by_an_ed25519_manager", False, on("mgr-ed"), not_p256),
+            ("run_by_an_ed25519_device", False, run("mgr-ed"), not_p256),
         ]
     ]
 
@@ -575,6 +748,7 @@ def build(directory):
     verify_refused = []
     for name, detail, fields, how in [
         ("a_text_outside_the_rule", "text has a control character", run(text="ls\r"), {}),
+        ("a_text_with_a_hidden_character", hidden, run(text=comment("\u200b")), {}),
         ("a_bad_text_before_another_device", "text is empty", run("mgr-new", text=""), {"principal": native("mgr-1")}),
         ("another_devices_channel", fit, run(), {"principal": native("viewer-1")}),
         ("a_services_channel", fit, run(), {"principal": {"kind": "service", "device_id": "mgr-1"}}),
@@ -589,6 +763,8 @@ def build(directory):
         ("another_devices_signature", fit, run(), {"signature": sign_as("viewer-1", good)}),
         ("the_signature_of_another_text", fit, run(), {"signature": sign_as("mgr-1", encode(run(text="git log")))}),
         ("a_high_s", fit, run(), {"signature": high_s(sign_as("mgr-1", good))}),
+        ("on_by_an_ed25519_manager", fit, on("mgr-ed"), {}),
+        ("run_by_an_ed25519_device", fit, run("mgr-ed"), {}),
         ("a_signature_of_63_bytes", fit, run(), {"signature": sign_as("mgr-1", good)[:63]}),
         ("no_signature", fit, run(), {"signature": b""}),
         ("another_account", fit, run(account="acct-2"), {}),
@@ -725,7 +901,8 @@ def build(directory):
                     ("device_id_with_a_space", a_run(device_id="mgr 1"), "device_id"),
                     ("text_empty", a_run(text=""), "text"),
                     ("text_with_a_control_character", a_run(text="ls\x1b"), "text"),
-                    ("text_that_changes_the_direction", a_run(text="ls \u202e"), "text"),
+                    ("text_with_a_hidden_character", a_run(text=comment("\u200b")), "text"),
+                    ("text_with_another_space", a_run(text=comment("\u3000")), "text"),
                     ("started_at_null", a_run(started_at=None), "started_at"),
                     ("running_with_ended_at", a_run(ended_at=AT), "ended_at"),
                     ("exited_without_ended_at", ended(ended_at=None), "ended_at"),
@@ -748,9 +925,21 @@ def build(directory):
             ("command_text_a_bad_run", dict(text, run_id="run-1"), "run_id"),
             ("command_text_with_a_colour", dict(text, text="\x1b[0m", next=11), "text"),
             ("command_text_next_counts_characters", dict(text, next=12), "next"),
+            ("command_text_over_64_kib", dict(text, text="x" * (MAX_READ_BYTES + 1), next=MAX_READ_BYTES + 8), "text"),
         ],
         refused=True,
     )
+
+    high = MAX_SAFE_INTEGER + 1
+    not_strict = [
+        {"name": name, "sender": sender, "message_json": json.dumps({"type": "session", "data": d})}
+        for name, sender, d in [
+            ("command_read_from_above_2_53", "app", dict(read, **{"from": high})),
+            ("command_size_above_2_53", "host", dict(command, run=a_run(size=high))),
+            ("command_started_at_above_2_53", "host", dict(command, run=a_run(started_at=high))),
+            ("command_text_from_above_2_53", "host", dict(text, **{"from": high}, text="", next=high)),
+        ]
+    ]
 
     standing = {
         "mgr-1": "a current manager, P-256",
@@ -777,12 +966,15 @@ def build(directory):
         },
         "statements": statements,
         "parse_refused": parse_refused,
+        "texts": texts,
         "requests_refused": requests_refused,
         "verify_refused": verify_refused,
+        "ages": ages,
         "requests": requests,
         "requests_malformed": requests_malformed,
         "read": sent,
         "refused": refused,
+        "not_strict": not_strict,
     }
 
 

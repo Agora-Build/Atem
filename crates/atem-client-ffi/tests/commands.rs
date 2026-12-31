@@ -73,10 +73,11 @@ fn statement_of(fields: &Value) -> CommandStatement {
         signer: s(&fields["signer"]),
         host_id: s(&fields["host_id"]),
         channel_id: s(&fields["channel_id"]),
+        age_ms: u(&fields["age_ms"]),
+        run_id: s(&fields["run_id"]),
         run: (fields["kind"] == "run").then(|| CommandRunStatement {
             session_id: s(&fields["session_id"]),
             process_gen: s(&fields["process_gen"]),
-            run_id: s(&fields["run_id"]),
             text: s(&fields["text"]),
         }),
     }
@@ -136,14 +137,17 @@ fn shared_statements_through_the_production_binding() {
 
 #[test]
 fn a_text_says_why_it_cant_run() {
-    for (text, problem) in [
-        ("cargo test\n\tnaïve", None),
-        ("", Some(CommandTextProblem::Empty)),
-        (&"é".repeat(8 * 1024 + 1), Some(CommandTextProblem::TooLong)),
-        ("ls\r", Some(CommandTextProblem::ControlCharacter)),
-        ("ls \u{202E}", Some(CommandTextProblem::DirectionCharacter)),
-    ] {
-        assert_eq!(command_text_problem(text.to_owned()), problem);
+    for case in all(&vectors()["texts"]) {
+        let problem = case["problem"].as_str().map(|name| match name {
+            "empty" => CommandTextProblem::Empty,
+            "too_long" => CommandTextProblem::TooLong,
+            "control_character" => CommandTextProblem::ControlCharacter,
+            "hidden_character" => CommandTextProblem::HiddenCharacter,
+            "other_space" => CommandTextProblem::OtherSpace,
+            other => panic!("{other}"),
+        });
+        let got = command_text_problem(s(&case["text"]));
+        assert_eq!(got, problem, "{}", case["name"]);
     }
 }
 
@@ -212,8 +216,8 @@ fn shared_messages_through_the_production_binding() {
         let refused = command_message_read(case["message"].to_string()).unwrap_err();
         assert_eq!(refused.to_string(), "malformed: op", "{}", case["name"]);
     }
-    assert_eq!(
-        command_message_read("not json".into()).unwrap_err().code(),
-        "not_strict_json"
-    );
+    for case in all(&v["not_strict"]) {
+        let refused = command_message_read(s(&case["message_json"])).unwrap_err();
+        assert_eq!(refused.code(), "not_strict_json", "{}", case["name"]);
+    }
 }

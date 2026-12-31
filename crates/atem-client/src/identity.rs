@@ -75,7 +75,7 @@ pub fn is_joiner(c: char) -> bool {
 
 /// A variation selector (U+180B–U+180D, U+180F, U+FE00–U+FE0F,
 /// U+E0100–U+E01EF).
-fn is_variation_selector(c: char) -> bool {
+pub(crate) fn is_variation_selector(c: char) -> bool {
     matches!(c, '\u{180b}'..='\u{180d}' | '\u{180f}' | '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}')
 }
 
@@ -111,7 +111,7 @@ pub fn is_blank_like(c: char) -> bool {
 
 /// A combining mark (Mn, Me) or a variation selector: it belongs to the
 /// character before it.
-fn is_attached(c: char) -> bool {
+pub(crate) fn is_attached(c: char) -> bool {
     is_variation_selector(c)
         || matches!(
             c.general_category(),
@@ -121,14 +121,14 @@ fn is_attached(c: char) -> bool {
 
 /// A character a joiner may stand beside: one a reader sees (not blank-like,
 /// not attached to another).
-fn is_visible(c: char) -> bool {
+pub(crate) fn is_visible(c: char) -> bool {
     !is_blank_like(c) && !is_attached(c)
 }
 
 /// Whether the joiner at `i` stands where it belongs: ZWJ and ZWNJ between
 /// two visible characters (the one before found past any marks attached to
 /// it), a tag character inside a flag tag sequence (`tags[i]`).
-fn joiner_in_place(chars: &[char], tags: &[bool], i: usize) -> bool {
+pub(crate) fn joiner_in_place(chars: &[char], tags: &[bool], i: usize) -> bool {
     match chars[i] {
         '\u{200c}' | '\u{200d}' => {
             let before = chars[..i].iter().rev().find(|c| !is_attached(**c));
@@ -141,7 +141,7 @@ fn joiner_in_place(chars: &[char], tags: &[bool], i: usize) -> bool {
 
 /// Which positions hold a flag tag sequence's tags: U+1F3F4 WAVING BLACK
 /// FLAG, then one or more of U+E0020–U+E007E, ended by U+E007F CANCEL TAG.
-fn tag_sequences(chars: &[char]) -> Vec<bool> {
+pub(crate) fn tag_sequences(chars: &[char]) -> Vec<bool> {
     let mut tags = vec![false; chars.len()];
     for (i, c) in chars.iter().enumerate() {
         if *c != '\u{1f3f4}' {

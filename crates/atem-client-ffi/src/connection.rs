@@ -1103,9 +1103,15 @@ impl ClientConnection {
     /// app's, at its head. Refused (`Request`) before the person is asked: to
     /// a host that doesn't list `host.commands` ("host feature not
     /// available"), and as [`CommandRequest`] says, for a device without
-    /// `manage` above all ("needs manage").
-    pub fn commands_on_request(&self, log: Arc<MembershipLog>) -> Result<Arc<CommandRequest>> {
-        self.command_request(|a| a.commands_on_request(&log.lock()))
+    /// `manage` above all ("needs manage"). The host takes the statement for
+    /// five minutes from `now_ms` on, the time of this call by the clock of
+    /// every other one.
+    pub fn commands_on_request(
+        &self,
+        log: Arc<MembershipLog>,
+        now_ms: u64,
+    ) -> Result<Arc<CommandRequest>> {
+        self.command_request(|a| a.commands_on_request(&log.lock(), now_ms))
     }
 
     /// The statement that runs `text` in the folder of the session
@@ -1120,8 +1126,9 @@ impl ClientConnection {
         log: Arc<MembershipLog>,
         session_id: String,
         text: String,
+        now_ms: u64,
     ) -> Result<Arc<CommandRequest>> {
-        self.command_request(|a| a.command_run_request(&log.lock(), &session_id, &text))
+        self.command_request(|a| a.command_run_request(&log.lock(), &session_id, &text, now_ms))
     }
 
     /// `commands_set` (feature `host.commands`): turns commands on at this

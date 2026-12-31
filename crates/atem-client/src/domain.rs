@@ -121,9 +121,9 @@ pub enum SignLabel {
     GrantV2,
     /// `atem-command-v1` (`commands`; session-v1 R9.19): a shell command of
     /// the owner's, or the switch that allows them on a host, over fields
-    /// (`enc([label, account, signer, host_id, channel_id, kind, session_id,
-    /// process_gen, run_id, text])`, no JSON body), by the device's
-    /// `auth_key`, with a fresh confirmation every time.
+    /// (`enc([label, account, signer, host_id, channel_id, u64(age_ms), kind,
+    /// session_id, process_gen, run_id, text])`, no JSON body), by the
+    /// device's P-256 `auth_key`, with a fresh confirmation every time.
     Command,
 }
 

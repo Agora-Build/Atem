@@ -1330,7 +1330,7 @@ fn commands_through_the_binding() {
                 let atem_client::commands::CommandKind::Run(run) = command.kind else {
                     panic!("a run");
                 };
-                changed(&run.run_id, run.text, RunState::Running)
+                changed(&command.run_id, run.text, RunState::Running)
             }
             CommandsRequest::Stop { run_id, .. } => {
                 changed(run_id, "make".into(), RunState::Stopped)
@@ -1371,11 +1371,11 @@ fn commands_through_the_binding() {
         other => panic!("not a request refusal: {other:?}"),
     };
     let run_request = |conn: &ClientConnection, text: &str| {
-        conn.command_run_request(log.clone(), SES.into(), text.into())
+        conn.command_run_request(log.clone(), SES.into(), text.into(), 1_000)
     };
     let (_, _, conn) = attach(false);
     for refused in [
-        conn.commands_on_request(log.clone()).map(|_| ()),
+        conn.commands_on_request(log.clone(), 1_000).map(|_| ()),
         run_request(&conn, "make").map(|_| ()),
         conn.send_commands_set(None, 1_000).map(|_| ()),
         conn.send_command_open(None, 1_000).map(|_| ()),
@@ -1397,11 +1397,13 @@ fn commands_through_the_binding() {
     provider.set_probe(Box::new(move || {
         let _ = (l.head(), c.state(), c.sessions());
     }));
-    let on = conn.commands_on_request(log.clone()).unwrap();
+    let on = conn.commands_on_request(log.clone(), 1_250).unwrap();
     assert!(on.statement().run.is_none());
     assert_eq!(on.statement().host_id, "host-a");
+    assert_eq!(on.statement().age_ms, 250, "since the welcome");
     let on = sign_command(provider.clone(), on).unwrap();
     let run = run_request(&conn, "make test").unwrap();
+    let run_id = run.statement().run_id;
     let asked = run.statement().run.unwrap();
     assert_eq!(
         (asked.session_id.as_str(), asked.text.as_str()),
@@ -1444,7 +1446,7 @@ fn commands_through_the_binding() {
         );
     }
     let started = answer(conn.send_command_run(run, 1_000).unwrap(), "command");
-    let stop = conn.send_command_stop(SES.into(), asked.run_id.clone(), 1_000);
+    let stop = conn.send_command_stop(SES.into(), run_id.clone(), 1_000);
     let stopped = answer(stop.unwrap(), "command");
     for ((id, got), want) in [
         (started, CommandRunState::Running),
@@ -1459,7 +1461,7 @@ fn commands_through_the_binding() {
             panic!("a run: {got:?}");
         };
         assert_eq!((re, session_id.as_str()), (Some(id), SES));
-        assert_eq!((run.run_id, run.state), (asked.run_id.clone(), want));
+        assert_eq!((run.run_id, run.state), (run_id.clone(), want));
     }
     let read = conn.send_command_read(SES.into(), RUN.into(), 7, 1_000);
     let (re, got) = answer(read.unwrap(), "command_text");
