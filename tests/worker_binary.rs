@@ -1052,6 +1052,51 @@ fn a_draft_set_aside_before_is_remembered_under_a_list() {
     assert_eq!(stashed, ["stashed an older one"]);
 }
 
+/// What the worker says until it answers this: whether it told that the input is
+/// empty.
+fn told_empty(t: &mut Approving) -> bool {
+    t.broker.send(json!({"op": "request_screen"}));
+    let said = t.broker.until(|m, _| m["op"] == "screen");
+    said.iter().any(|m| m["op"] == "input_emptied")
+}
+
+fn emptied(t: &mut Approving) -> Value {
+    let said = t.broker.until(|m, _| m["op"] == "input_emptied");
+    said.last().unwrap().clone()
+}
+
+fn agent_signal(t: &Approving, signal: libc::c_int) {
+    let (pid, started) = t._cleanup.agent.unwrap();
+    assert_eq!(start_time(pid), Some(started));
+    unsafe { libc::kill(pid as libc::pid_t, signal) };
+}
+
+/// A box seen empty holds nothing, whatever the keys left in it: here a draft that
+/// Claude Code brought back by itself and the person deleted. An agent that
+/// hangs shows the box before the last key, which says nothing.
+#[test]
+fn a_box_seen_empty_holds_nothing() {
+    let mut t = Approving::boxed("ses-dddddddd2222");
+    t.types(1, b"half a thought");
+    t.types(2, b"\x13");
+    t.types(3, b"do this first");
+    t.types(4, b"\r");
+    t.screen_shows("❯ half a thought");
+    std::thread::sleep(Duration::from_millis(1500));
+    t.types(5, &[0x7f; 14]);
+    let told = emptied(&mut t);
+    assert_eq!(
+        (&told["input_count"], &told["all"]),
+        (&json!(5), &json!(true))
+    );
+    agent_signal(&t, libc::SIGSTOP);
+    t.types(6, b"and then");
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(!told_empty(&mut t));
+    agent_signal(&t, libc::SIGCONT);
+    t.screen_shows("❯ and then");
+}
+
 /// A message that waits in the worker, until it is known what a command just
 /// typed does, isn't joined to what somebody types at the terminal meanwhile.
 #[test]

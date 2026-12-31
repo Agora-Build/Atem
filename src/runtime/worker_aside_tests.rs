@@ -467,7 +467,6 @@ fn the_row_above_the_box_says_whether_a_draft_is_set_aside() {
     /auto-mode-setup            Teach auto mode about your environment";
     assert_eq!(see(list, "/mod").stashed, None);
     assert!(!see(list, "/mod").can_be_set_aside());
-    assert!(!see(list, "").is_empty_for_good());
 }
 
 /// What Claude Code's box says of a draft set aside, `above` it, in a terminal
@@ -523,6 +522,22 @@ fn a_narrow_terminal_says_only_what_it_shows() {
     assert_eq!(says("● pong\n", "fix it", 52), Some(false));
     let cut = format!("{:>60}", "◐ medium · /effort · draft restored · dra…");
     assert_eq!(says(&cut, "fix it", 60), None);
+}
+
+/// What the box shows counts once the agent drew what the last key did.
+#[test]
+fn a_box_that_wasnt_drawn_since_the_last_key_says_nothing() {
+    let start = Instant::now();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    let since = |ms: u64| Some(at(ms));
+    assert!(rests(at(0), None, None, at(100)));
+    assert!(!rests(at(0), None, None, at(99)), "half a frame");
+    // The key at 1000, drawn at 1010.
+    assert!(!rests(at(0), since(1000), since(1010), at(1999)));
+    assert!(rests(at(0), since(1000), since(1010), at(2000)));
+    // The agent hangs, or the key changed nothing.
+    assert!(!rests(at(0), since(1000), since(990), at(5999)));
+    assert!(rests(at(0), since(1000), since(990), at(6000)));
 }
 
 #[test]

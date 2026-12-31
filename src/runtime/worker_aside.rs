@@ -40,6 +40,8 @@ const STAYS: Duration = Duration::from_millis(500);
 const DRAWN: Duration = Duration::from_millis(100);
 /// How long a key may take to change the box.
 const KEY: Duration = Duration::from_secs(1);
+/// An agent that drew nothing for this long after a key has nothing to draw.
+const SILENT: Duration = Duration::from_secs(5);
 /// How long bringing the draft back may take.
 const BACK: Duration = Duration::from_secs(4);
 
@@ -90,11 +92,6 @@ pub struct Seen {
 }
 
 impl Seen {
-    /// Nothing is in the input, and nothing comes back into it by itself.
-    pub fn is_empty_for_good(&self) -> bool {
-        self.input == Input::Empty && self.stashed == Some(false)
-    }
-
     /// There is text that can be set aside without losing anything.
     pub fn can_be_set_aside(&self) -> bool {
         matches!(self.input, Input::Text(_)) && self.stashed == Some(false)
@@ -147,11 +144,15 @@ fn has_a_list(rows: &[String]) -> bool {
     command || words.any(|w| w.starts_with('@'))
 }
 
-/// The box shows the same since `since`, and the last key went at `typed`: what
-/// it shows is what that key did, not half a frame.
-pub fn rests(since: Instant, typed: Option<Instant>, now: Instant) -> bool {
-    now.saturating_duration_since(since) >= DRAWN
-        && typed.is_none_or(|at| now.saturating_duration_since(at) >= KEY)
+/// The box shows the same since `since`, the last key went at `typed`, and the
+/// agent drew last at `drawn`: what the box shows is what that key did, not half
+/// a frame, nor the box before it. A key that changes nothing draws nothing.
+pub fn rests(since: Instant, typed: Option<Instant>, drawn: Option<Instant>, now: Instant) -> bool {
+    let done = |at: Instant| {
+        let waited = now.saturating_duration_since(at);
+        waited >= KEY && (drawn.is_some_and(|drawn| drawn > at) || waited >= SILENT)
+    };
+    now.saturating_duration_since(since) >= DRAWN && typed.is_none_or(done)
 }
 
 fn box_input(

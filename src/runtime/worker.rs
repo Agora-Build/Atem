@@ -29,7 +29,7 @@ use super::mcp_servers::Servers;
 use super::session_model::SignInWatch;
 use super::typed::Typed;
 use super::worker_approvals::{Approvals, Event as ApprovalEvent};
-use super::worker_aside::{self, Aside, Do, Seen};
+use super::worker_aside::{self, Aside, Do, Input, Seen};
 use super::worker_command::{CLEAR_KEYS, Close, Commands, Looked};
 use super::worker_protocol::{
     APPROVAL_HANDED, APPROVAL_IN_DIALOG, Activity, AsideStep, BrokerMsg, Draft, Held, MAX_LINE,
@@ -691,9 +691,6 @@ struct Worker {
     /// The input box holds text that can be set aside, as last told to the
     /// broker.
     aside_offered: bool,
-    /// A text set aside may be gone from the agent's input for good: it is
-    /// empty once the box shows that.
-    left_aside: bool,
     /// Claude Code holds a draft that was set aside, by a Send Anyway or by a
     /// Ctrl+S typed at the terminal: true until its screen says otherwise.
     stashed: bool,
@@ -707,6 +704,8 @@ struct Worker {
     /// When the last key went to the agent's input, typed at the terminal or
     /// the worker's own.
     typed_at: Option<Instant>,
+    /// When the agent drew last.
+    drawn_at: Option<Instant>,
     /// Mid-turn messages written to the agent (`paste` with `mid_turn`): seq →
     /// (text, when), until their write's outcome.
     mid_turn_pastes: std::collections::HashMap<u64, (String, i64)>,
@@ -1005,12 +1004,12 @@ pub async fn serve(spec: WorkerSpec, listener: UnixListener, options: WorkerOpti
         menu_from: None,
         aside: None,
         aside_offered: false,
-        left_aside: false,
         stashed: false,
         next_asked: false,
         seen: None,
         kept_text: Vec::new(),
         typed_at: None,
+        drawn_at: None,
         mid_turn_pastes: Default::default(),
         offset: 0,
         dropped: 0,
@@ -1383,6 +1382,7 @@ impl Worker {
             Some(PtyEvent::Output(bytes)) => {
                 let start = self.offset;
                 let text = self.share.process(&mut self.parser, &self.input, &bytes);
+                self.drawn_at = Some(Instant::now());
                 self.log.append(&text);
                 type Check = fn(&str) -> bool;
                 type InputBox = fn(&str) -> Option<&str>;
@@ -1900,6 +1900,7 @@ impl Worker {
         let input_count = self.input.input_count();
         if self.chat.input_mark() >= from {
             self.chat.input_emptied(input_count);
+            self.tell_draft();
             self.send(&WorkerMsg::InputEmptied {
                 input_count,
                 all: false,
@@ -1940,8 +1941,6 @@ impl Worker {
         }
         if counts {
             self.answer_from = None;
-            // The box may hold something from now on.
-            self.left_aside = false;
         }
         // Ctrl+S, before the screen shows what it did.
         self.stashed |= bytes.contains(&0x13) && self.program() == Some(Provider::Claude);
@@ -1967,6 +1966,7 @@ impl Worker {
         } else if emptied {
             self.typed = Typed::default();
             self.chat.input_emptied(input_count);
+            self.tell_draft();
             self.send(&WorkerMsg::InputEmptied {
                 input_count,
                 all: false,
@@ -2048,11 +2048,16 @@ impl Worker {
         } else if free {
             self.box_rests(now);
         }
+        self.tell_draft();
+    }
+
+    /// Tells the broker of the draft in the box, if that is new.
+    fn tell_draft(&mut self) {
         let offered = self.aside.is_none()
             && !self.stashed
             && self.kept_text.is_empty()
-            && free
-            && seen.is_some_and(|seen| seen.can_be_set_aside());
+            && self.input_takes_keys()
+            && (self.seen.as_ref()).is_some_and(|(seen, _)| seen.can_be_set_aside());
         if offered != self.aside_offered {
             self.aside_offered = offered;
             self.send(&self.prompts_held());
@@ -2060,33 +2065,33 @@ impl Worker {
     }
 
     /// What the box shows once the last key is done: whether a draft is still
-    /// set aside, and whether nothing is left.
+    /// set aside, and whether anything is left.
     fn box_rests(&mut self, now: Instant) {
         let Some((seen, since)) = &self.seen else {
             return;
         };
-        if !worker_aside::rests(*since, self.typed_at, now) {
+        let rests = worker_aside::rests(*since, self.typed_at, self.drawn_at, now);
+        if !rests {
             return;
         }
         if !self.kept_text.is_empty() {
             return self.write_kept_text();
         }
-        let empty = seen.is_empty_for_good();
-        if self.stashed && seen.stashed == Some(false) {
+        if seen.stashed == Some(false) {
             self.stashed = false;
-            self.left_aside = true;
         }
-        if self.left_aside && !self.stashed && empty {
-            self.input_is_empty();
+        let input_count = self.input.input_count();
+        let unsent = self.typed.is_there() || self.chat.has_unsent_input(input_count);
+        if unsent && !self.stashed && seen.input == Input::Empty {
+            self.input_is_empty(input_count);
         }
     }
 
     /// The box was seen empty: nothing typed is left in it.
-    fn input_is_empty(&mut self) {
-        self.left_aside = false;
+    fn input_is_empty(&mut self, input_count: u64) {
         self.typed = Typed::default();
-        let input_count = self.input.input_count();
         self.chat.input_is_empty(input_count);
+        self.tell_draft();
         self.send(&WorkerMsg::InputEmptied {
             input_count,
             all: true,
@@ -2150,10 +2155,7 @@ impl Worker {
                 self.typed.is_back(input_count);
                 self.stashed = false;
             }
-            Some(Draft::SetAside) => {
-                self.left_aside = true;
-                self.stashed = self.program() == Some(Provider::Claude);
-            }
+            Some(Draft::SetAside) => self.stashed = self.program() == Some(Provider::Claude),
             None => {}
         }
         self.send(&WorkerMsg::Aside {
@@ -2245,7 +2247,6 @@ impl Worker {
         for KeptText { text, fence } in std::mem::take(&mut self.kept_text) {
             let valid = |(epoch, deadline)| epoch >= self.input.input_epoch() && deadline > now;
             if fence.is_none_or(valid) {
-                self.left_aside = false;
                 self.press_until(&text, fence);
             }
         }

@@ -63,6 +63,10 @@ impl Typed {
         }
     }
 
+    pub fn is_there(&self) -> bool {
+        self.from.is_some()
+    }
+
     /// Text typed after the `input_count`th input is there.
     pub fn since(&self, input_count: u64) -> bool {
         self.from.is_some_and(|from| from >= input_count)

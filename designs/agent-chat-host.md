@@ -468,12 +468,13 @@ all hold; a chat message waits for 4 and 5 ("Messages that wait"):
    worker (`src/runtime/typed.rs`) follows the text typed until an Enter sends
    it. Keys that go to a dialog or a question during a turn are none of it,
    once an Enter or a lone digit answered it. An earlier prompt recalled with Up
-   isn't noticed, nor text put aside with Ctrl+S that Claude Code puts back
-   after the next Enter. Letters typed into a command's dialog and not followed
-   by an Enter count, and Codex records no end of a command: what was typed for
-   one counts until the next turn ends. Text that Backspace or Ctrl+U surely
-   deleted whole is no draft any more, and a Ctrl+C right after typing, between
-   turns, ends any. Esc, the keys that scroll or only change what is shown, and
+   isn't noticed; a text set aside with Ctrl+S is ("Send Anyway"). Letters typed
+   into a command's dialog and not followed by an Enter count. Text that Backspace
+   or Ctrl+U surely deleted whole is no draft any more, and a Ctrl+C right after
+   typing, between turns, ends any. And whatever the keys say, an input box that
+   is seen empty holds none: unchanged for 0.1 s, and drawn at least once since the
+   last key, which is 1 s ago or more (5 s when the agent drew nothing since: it may
+   hang). Esc, the keys that scroll or only change what is shown, and
    the mouse never count. But at an Esc or a Ctrl+C before the answer's first
    word Claude puts the prompt back into its input and records nothing: that is
    a draft, until it is sent or a Ctrl+C clears it. The app's own
