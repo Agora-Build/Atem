@@ -81,6 +81,8 @@ Atem's runner against the real runtime (`tests/runtime_fixtures_binary.rs`) appl
 
 **The machine's numbers.** A host sends `load` (session-v1 R9.18) when it read them, about once a minute, and no scenario expects one: a host runner passes over it.
 
+**The switch of the owner's commands.** A host sends `commands` (session-v1 R9.19) once after its first `sessions`, and no scenario expects one: a host runner passes over it.
+
 Negative scenarios assert the error and the absence of side effects
 (writes, resizes, stops, dispatch, disclosure, resurrection).
 

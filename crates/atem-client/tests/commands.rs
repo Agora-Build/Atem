@@ -1,17 +1,21 @@
-//! The owner's commands (session-v1 R9.19) through the public API: the
-//! statement and its text rule, the app's request, the host's verifier and
-//! its order, the five requests with their answers and events, and who may
-//! send them. The ops over a channel are in `tests/client_e2e.rs`
-//! (`commands_ops`).
+//! The owner's commands (session-v1 R9.19) through the public API, over
+//! `designs/protocol/fixtures/session/commands-v1.json` (written and checked
+//! by `scripts/gen-command-vectors.py`): each statement written, signed, read
+//! and verified byte for byte, each refusal of its reader, of the app's
+//! builder and of the host's verifier, and each message both ways, read or
+//! refused with its reason. What the vectors don't hold is tested by itself:
+//! the text's rule at its limits, rights a list takes away, what answers
+//! what, and what the host's builders refuse. The ops over a channel are in
+//! `tests/client_e2e.rs` (`commands_ops`).
 mod support;
 
 use atem_client::account_key::SignedStatement;
 use atem_client::channel::Principal;
 use atem_client::commands::{
-    Command, CommandKind, CommandRequest, CommandRun, MAX_TEXT_BYTES, Refusal, check_rights,
+    Command, CommandKind, CommandRun, MAX_TEXT_BYTES, Refusal, TextProblem, check_rights,
     check_text, command_request, verify_command,
 };
-use atem_client::encoding::{Hash32, enc};
+use atem_client::encoding::Hash32;
 use atem_client::membership::{Action, Entry, HostNow, Membership, Role, RolesChange, sign_entry};
 use atem_client::principal::Need;
 use atem_client::provider::sign;
@@ -21,6 +25,8 @@ use atem_client::session::commands::{
 };
 use atem_client::session::r9::Incoming;
 use atem_client::{KeyId, KeyProvider, SoftwareKeys};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 use support::{load, unhex32};
 
@@ -36,6 +42,65 @@ const OTHER_ID: &str = "aaaaaaaa-0000-4000-8000-0000000000e2";
 
 fn s(v: &Value) -> &str {
     v.as_str().unwrap_or_else(|| panic!("not a string: {v}"))
+}
+
+fn vectors() -> Value {
+    load("session/commands-v1")
+}
+
+fn all(v: &Value) -> &Vec<Value> {
+    v.as_array().unwrap_or_else(|| panic!("not a list: {v}"))
+}
+
+fn unhex(v: &Value) -> Vec<u8> {
+    let text = s(v);
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+/// A case's `statement` and `signature`.
+fn signed_in(case: &Value) -> SignedStatement {
+    SignedStatement {
+        statement: unhex(&case["statement"]),
+        signature: unhex(&case["signature"]),
+    }
+}
+
+/// The command a case's `fields` are of.
+fn command_of(fields: &Value) -> Command {
+    let text = |key: &str| s(&fields[key]).to_owned();
+    Command {
+        account: text("account"),
+        signer: text("signer"),
+        host_id: text("host_id"),
+        channel_id: text("channel_id"),
+        kind: match s(&fields["kind"]) {
+            "on" => CommandKind::On,
+            _ => CommandKind::Run(CommandRun {
+                session_id: text("session_id"),
+                process_gen: text("process_gen"),
+                run_id: text("run_id"),
+                text: text("text"),
+            }),
+        },
+    }
+}
+
+fn expected(case: &Value) -> (&str, &str) {
+    (s(&case["code"]), s(&case["detail"]))
+}
+
+fn words(refusal: Refusal) -> (&'static str, &'static str) {
+    (refusal.code(), refusal.detail())
+}
+
+fn list_of(case: &Value) -> Membership {
+    match case["frozen"].as_bool().unwrap() {
+        true => frozen_list(),
+        false => device_list(),
+    }
 }
 
 fn list_now(f: &Value) -> HostNow {
@@ -161,56 +226,7 @@ fn native(device_id: &str) -> Principal {
     }
 }
 
-/// The host's verdict on `signed`, which came over `device`'s channel.
-fn judge(list: &Membership, device: &str, signed: &SignedStatement) -> Result<Command, Refusal> {
-    verify_command(list, &native(device), HOST, CHANNEL, signed)
-}
-
 // ------------------------------------------------------------ statement
-
-#[test]
-fn a_statement_reads_back_as_it_was_written() {
-    for command in [on("mgr-1"), run("viewer-1", "git log\t-1\ncargo test é")] {
-        let bytes = command.encode();
-        assert_eq!(command.signing_input().as_bytes(), bytes);
-        assert_eq!(Command::parse(&bytes), Ok(command));
-    }
-}
-
-/// Its fields' bytes, and `on`'s four empty ones.
-#[test]
-fn the_fields_are_in_the_contracts_order() {
-    assert_eq!(
-        run("mgr-1", "ls").encode(),
-        enc(&[
-            b"atem-command-v1",
-            b"acct-1",
-            b"mgr-1",
-            HOST.as_bytes(),
-            CHANNEL.as_bytes(),
-            b"run",
-            SES.as_bytes(),
-            GEN.as_bytes(),
-            RUN.as_bytes(),
-            b"ls",
-        ])
-    );
-    assert_eq!(
-        on("mgr-1").encode(),
-        enc(&[
-            b"atem-command-v1",
-            b"acct-1",
-            b"mgr-1",
-            HOST.as_bytes(),
-            CHANNEL.as_bytes(),
-            b"on",
-            b"",
-            b"",
-            b"",
-            b"",
-        ])
-    );
-}
 
 /// What the person reads is what runs.
 #[test]
@@ -224,203 +240,138 @@ fn the_texts_rule() {
     ] {
         assert_eq!(check_text(text), Ok(()));
     }
-    assert_eq!(check_text(""), Err("text is empty"));
+    assert_eq!(check_text(""), Err(TextProblem::Empty));
     assert_eq!(
         check_text(&"é".repeat(MAX_TEXT_BYTES / 2 + 1)),
-        Err("text is over 16 KiB")
+        Err(TextProblem::TooLong)
     );
     for c in ['\0', '\r', '\u{1b}', '\u{7f}', '\u{85}'] {
         assert_eq!(
             check_text(&format!("ls{c}")),
-            Err("text has a control character"),
+            Err(TextProblem::ControlCharacter),
             "{c:?}"
         );
     }
     for c in ('\u{202A}'..='\u{202E}').chain('\u{2066}'..='\u{2069}') {
         assert_eq!(
             check_text(&format!("ls{c}")),
-            Err("text has a character that changes the reading direction"),
+            Err(TextProblem::DirectionCharacter),
             "{c:?}"
         );
     }
+    // Of two problems, the first.
+    assert_eq!(check_text("\u{202E}\r"), Err(TextProblem::ControlCharacter));
 }
 
-// -------------------------------------------------------------- the app
+/// Every statement of the vectors: the builder writes its bytes, the reader
+/// reads its fields, its signer's signature is the file's (Ed25519 and
+/// RFC 6979 are deterministic) and the host takes it.
+#[test]
+fn the_vectors_statements() {
+    let v = vectors();
+    let list = device_list();
+    for case in all(&v["statements"]) {
+        let name = s(&case["name"]);
+        let command = command_of(&case["fields"]);
+        let vector = signed_in(case);
+        let request = command_request(&list, command.clone()).unwrap();
+        assert_eq!(request.statement(), &command, "{name}");
+        assert_eq!(request.bytes(), vector.statement, "{name}");
+        assert_eq!(Command::parse(&vector.statement).as_ref(), Ok(&command));
+        let key = KeyId::new(&command.signer);
+        let signature = keys().sign(&key, request.signing_input()).unwrap();
+        assert_eq!(request.finish(&signature).as_ref(), Ok(&vector), "{name}");
+        let judged = verify_command(&list, &native(&command.signer), HOST, CHANNEL, &vector);
+        assert_eq!(judged, Ok(command), "{name}");
+    }
+    assert_eq!(all(&v["statements"]).len(), 8);
+}
 
 #[test]
-fn a_request_is_signed_and_verifies_at_the_host() {
-    let list = device_list();
-    for command in [
-        on("mgr-1"),
-        on("mgr-ed"),
-        run("mgr-ed", "make"),
-        run("viewer-1", "make test"),
-    ] {
-        let request = command_request(&list, command.clone()).unwrap();
-        assert_eq!(request.statement(), &command);
-        assert_eq!(request.bytes(), command.encode());
-        let signature = keys()
-            .sign(&KeyId::new(&command.signer), request.signing_input())
-            .unwrap();
-        // A device's signature has either S; the finished one a low S.
-        let signed = request.finish(&signature).unwrap();
-        assert_eq!(signed.statement, request.bytes());
-        assert_eq!(judge(&list, &command.signer, &signed), Ok(command));
+fn the_vectors_statements_the_reader_refuses() {
+    let v = vectors();
+    for case in all(&v["parse_refused"]) {
+        let read = Command::parse(&unhex(&case["statement"]));
+        assert_eq!(read, Err(s(&case["why"])), "{}", case["name"]);
     }
+    assert_eq!(all(&v["parse_refused"]).len(), 41);
 }
 
 /// Refused before the person is asked.
 #[test]
-fn the_request_is_refused_as_the_host_would_refuse_it() {
-    let list = device_list();
-    let refused =
-        |list: &Membership, command| command_request(list, command).map(|_| ()).unwrap_err();
-    assert_eq!(
-        refused(&list, run("mgr-1", "ls\u{202E}")),
-        Refusal::Invalid("text has a character that changes the reading direction")
-    );
-    assert_eq!(refused(&list, on("viewer-1")), Refusal::NeedsManage);
-    assert_eq!(refused(&list, run("mgr-old", "ls")), Refusal::NeedsControl);
-    assert_eq!(
-        refused(&frozen_list(), run("mgr-1", "ls")),
-        Refusal::SignatureDoesntFit
-    );
-    let elsewhere = Command {
-        account: "acct-2".into(),
-        ..run("mgr-1", "ls")
-    };
-    assert_eq!(refused(&list, elsewhere), Refusal::SignatureDoesntFit);
+fn the_vectors_requests_the_builder_refuses() {
+    let v = vectors();
+    for case in all(&v["requests_refused"]) {
+        let built = command_request(&list_of(case), command_of(&case["fields"]));
+        assert_eq!(
+            words(built.unwrap_err()),
+            expected(case),
+            "{}",
+            case["name"]
+        );
+    }
+    assert_eq!(all(&v["requests_refused"]).len(), 8);
 }
 
 #[test]
+fn the_vectors_statements_the_host_refuses() {
+    let v = vectors();
+    for case in all(&v["verify_refused"]) {
+        let device_id = s(&case["principal"]["device_id"]).to_owned();
+        let principal = match s(&case["principal"]["kind"]) {
+            "native" => Principal::Native { device_id },
+            _ => Principal::Service { device_id },
+        };
+        let (host_id, channel_id) = (s(&case["host_id"]), s(&case["channel_id"]));
+        let list = list_of(case);
+        let judged = verify_command(&list, &principal, host_id, channel_id, &signed_in(case));
+        assert_eq!(
+            words(judged.unwrap_err()),
+            expected(case),
+            "{}",
+            case["name"]
+        );
+    }
+    assert_eq!(all(&v["verify_refused"]).len(), 20);
+}
+
+/// A signature with either S is finished with the low one; one of another key
+/// or of other bytes isn't taken.
+#[test]
 fn finish_takes_only_the_signers_signature_of_these_bytes() {
-    let request: CommandRequest = command_request(&device_list(), run("mgr-1", "ls")).unwrap();
+    let request = command_request(&device_list(), run("mgr-1", "ls")).unwrap();
+    let good = signed(&run("mgr-1", "ls"));
+    assert_eq!(request.finish(&high_s(&good.signature)), Ok(good.clone()));
     for bad in [
         signed_by(&run("mgr-1", "ls"), "viewer-1").signature,
         signed(&run("mgr-1", "ls -l")).signature,
-        vec![1; 64],
-        vec![1; 63],
+        good.signature[..63].to_vec(),
         Vec::new(),
     ] {
         assert_eq!(request.finish(&bad), Err(Refusal::SignatureDoesntFit));
     }
 }
 
-// ------------------------------------------------------------- the host
-
-/// Each check alone.
+/// The rights are those of the list's head: a device that may only view now
+/// runs nothing, whatever it signed before; and a browser runs nothing.
 #[test]
-fn the_host_refuses_each_thing_that_isnt_right() {
-    let list = device_list();
-    let ls = run("mgr-1", "ls");
-    assert_eq!(judge(&list, "mgr-1", &signed(&ls)), Ok(ls.clone()));
-    // Another device's statement on this channel, signed right.
-    assert_eq!(
-        judge(&list, "viewer-1", &signed(&ls)),
-        Err(Refusal::SignatureDoesntFit)
-    );
-    for principal in [
-        Principal::Service {
-            device_id: "mgr-1".into(),
-        },
-        Principal::Browser {
-            grant_id: "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b".into(),
-            grant_hash: Hash32([0; 32]),
-        },
-    ] {
-        assert_eq!(
-            verify_command(&list, &principal, HOST, CHANNEL, &signed(&ls)),
-            Err(Refusal::SignatureDoesntFit)
-        );
-    }
-    assert_eq!(
-        judge(&frozen_list(), "mgr-1", &signed(&ls)),
-        Err(Refusal::SignatureDoesntFit)
-    );
-    // The rights at the head it is judged at.
-    let viewer = signed(&run("viewer-1", "ls"));
-    assert!(judge(&list, "viewer-1", &viewer).is_ok());
-    assert_eq!(
-        judge(&list_with_a_viewer(&keys()), "viewer-1", &viewer),
-        Err(Refusal::NeedsControl)
-    );
-    assert_eq!(
-        judge(&list, "viewer-1", &signed(&on("viewer-1"))),
-        Err(Refusal::NeedsManage)
-    );
-    for gone in ["mgr-old", "svc-1", "mgr-new"] {
-        assert_eq!(
-            judge(&list, gone, &signed(&run(gone, "ls"))),
-            Err(Refusal::NeedsControl),
-            "{gone}"
-        );
-    }
-    // The signature: another key's, of another text, and with a high S.
-    let mut other_text = signed(&ls);
-    other_text.statement = run("mgr-1", "ls -l").encode();
-    let mut high = signed(&ls);
-    high.signature = high_s(&high.signature);
-    for bad in [signed_by(&ls, "mgr-ed"), other_text, high] {
-        assert_eq!(
-            judge(&list, "mgr-1", &bad),
-            Err(Refusal::SignatureDoesntFit)
-        );
-    }
-    // Signed right, for another account, host or channel.
-    for elsewhere in [
-        Command {
-            account: "acct-2".into(),
-            ..ls.clone()
-        },
-        Command {
-            host_id: "dev-2".into(),
-            ..ls.clone()
-        },
-        Command {
-            channel_id: CHANNEL.replace('0', "1"),
-            ..ls.clone()
-        },
-    ] {
-        assert_eq!(
-            judge(&list, "mgr-1", &signed(&elsewhere)),
-            Err(Refusal::SignatureDoesntFit)
-        );
-    }
-}
-
-/// Of two things that are wrong, the one that is checked first is the one
-/// named.
-#[test]
-fn the_hosts_checks_come_in_their_order() {
-    let list = device_list();
-    let forged = |command: &Command| SignedStatement {
-        statement: command.encode(),
-        signature: vec![1; 64],
+fn the_rights_are_those_of_the_lists_head() {
+    let command = run("viewer-1", "ls");
+    let signed = signed(&command);
+    let judge = |list: &Membership| {
+        let principal = native("viewer-1");
+        verify_command(list, &principal, HOST, CHANNEL, &signed)
     };
-    // The reader's rules, before the channel's device.
-    let bad_text = forged(&run("mgr-new", ""));
+    assert_eq!(judge(&device_list()), Ok(command));
+    let demoted = list_with_a_viewer(&keys());
+    assert_eq!(judge(&demoted), Err(Refusal::NeedsControl));
+    let browser = Principal::Browser {
+        grant_id: ID.into(),
+        grant_hash: Hash32([0; 32]),
+    };
     assert_eq!(
-        judge(&list, "mgr-1", &bad_text),
-        Err(Refusal::Invalid("text is empty"))
-    );
-    // The channel's device, before the signer's rights.
-    assert_eq!(
-        judge(&list, "mgr-1", &forged(&run("mgr-old", "ls"))),
+        verify_command(&device_list(), &browser, HOST, CHANNEL, &signed),
         Err(Refusal::SignatureDoesntFit)
-    );
-    // The rights, before the signature.
-    assert_eq!(
-        judge(&list, "mgr-old", &forged(&run("mgr-old", "ls"))),
-        Err(Refusal::NeedsControl)
-    );
-    assert_eq!(
-        judge(&list, "viewer-1", &forged(&on("viewer-1"))),
-        Err(Refusal::NeedsManage)
-    );
-    // `control`, before `manage`.
-    assert_eq!(
-        judge(&list, "mgr-old", &forged(&on("mgr-old"))),
-        Err(Refusal::NeedsControl)
     );
 }
 
@@ -480,8 +431,7 @@ fn a_refusal_is_a_session_error() {
 // ------------------------------------------------------------- messages
 
 fn requests() -> Vec<(CommandsRequest, Value)> {
-    use base64::Engine;
-    let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+    let b64 = |b: &[u8]| STANDARD.encode(b);
     let (on, ls) = (signed(&on("mgr-1")), signed(&run("mgr-1", "ls")));
     let id = || ID.to_owned();
     vec![
@@ -574,28 +524,37 @@ fn each_request_is_written_and_read() {
     }
 }
 
-/// A statement goes with the request of its kind only, and its reader's
-/// reason is the request's.
+/// Every message of the vectors, read and written back whole, or refused with
+/// its reason.
 #[test]
-fn a_statement_goes_with_its_kind() {
-    let (on, ls) = (signed(&on("mgr-1")), signed(&run("mgr-1", "ls")));
-    let decode = |request: CommandsRequest| CommandsRequest::decode(&bytes(&request.to_json()));
-    let run_with = |signed| CommandsRequest::Run {
-        id: ID.into(),
-        signed,
-    };
-    assert_eq!(decode(run_with(on)), Err("the statement's kind isn't run"));
-    assert_eq!(
-        decode(CommandsRequest::Set {
-            id: ID.into(),
-            on: Some(ls)
-        }),
-        Err("the statement's kind isn't on")
-    );
-    assert_eq!(
-        decode(run_with(signed(&run("mgr-1", "ls\r")))),
-        Err("text has a control character")
-    );
+fn the_vectors_messages() {
+    let v = vectors();
+    for case in all(&v["requests"]) {
+        let read = CommandsRequest::decode(&bytes(&case["message"]));
+        let request = read.unwrap_or_else(|why| panic!("{}: {why}", case["name"]));
+        assert_eq!(request.to_json(), case["message"], "{}", case["name"]);
+    }
+    for case in all(&v["requests_malformed"]) {
+        let read = CommandsRequest::decode(&bytes(&case["message"]));
+        assert_eq!(read, Err(s(&case["why"])), "{}", case["name"]);
+    }
+    for case in all(&v["read"]) {
+        let read = Incoming::parse(&bytes(&case["message"]));
+        let written = match read.unwrap_or_else(|why| panic!("{}: {why}", case["name"])) {
+            Incoming::Commands(message) => message.to_json(),
+            Incoming::Command(message) => message.to_json(),
+            Incoming::CommandRuns(message) => message.to_json(),
+            Incoming::CommandText(message) => message.to_json(),
+            other => panic!("{}: {other:?}", case["name"]),
+        };
+        assert_eq!(written, case["message"], "{}", case["name"]);
+    }
+    for case in all(&v["refused"]) {
+        let read = Incoming::parse(&bytes(&case["message"]));
+        assert_eq!(read, Err(s(&case["why"])), "{}", case["name"]);
+    }
+    let counts = ["requests", "requests_malformed", "read", "refused"].map(|k| all(&v[k]).len());
+    assert_eq!(counts, [8, 20, 17, 37]);
 }
 
 fn a_run(run_id: &str, state: RunState) -> Run {

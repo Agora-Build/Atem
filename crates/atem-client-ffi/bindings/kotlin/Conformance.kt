@@ -4970,6 +4970,81 @@ fun main(args: Array<String>) {
         eq(onFrozen.toList(), listOf(3, 8))
     }
 
+    // The owner's commands over designs/protocol/fixtures/session/
+    // commands-v1.json (session-v1 R9.19), against the credentials vectors'
+    // device list and signers: the statement read strictly, a device's
+    // CommandRequest (its bytes, the fresh confirmation it asks, its finish
+    // and the synchronous signer), what the builder refuses before the person
+    // is asked, a text's problem, and each message a host sends, read or
+    // refused with why.
+    val cmd = Json.parse(File(File(dir, "session"), "commands-v1.json").readText())
+    fun cmdStatement(f: Any?) = CommandStatement(f["account"].s(), f["signer"].s(), f["host_id"].s(), f["channel_id"].s(),
+        if (f["kind"] == "on") null
+        else CommandRunStatement(f["session_id"].s(), f["process_gen"].s(), f["run_id"].s(), f["text"].s()))
+    check("commands: each statement read, signed with a fresh confirmation and finished, or refused with why") {
+        val log = credLog()
+        val signers = hlManagers()
+        eq(cmd["statements"].arr().size, 8)
+        for (c in cmd["statements"].arr()) {
+            val name = c["name"].s()
+            val statement = cmdStatement(c["fields"])
+            eq(commandStatementRead(unhex(c["statement"].s())), statement, name)
+            val request = CommandRequest(log, statement, statement.signer)
+            eq(request.statement(), statement, name)
+            eq(hex(request.statementBytes()), c["statement"], name)
+            val sr = request.signRequest()
+            eq(listOf(sr.keyId, sr.purpose, sr.freshConfirmation, sr.label, hex(sr.input), sr.bodyJson),
+                listOf(statement.signer, SigningPurpose.COMMAND, true, "atem-command-v1", c["statement"], null), name)
+            val signed = request.finish(unhex(c["signature"].s()))
+            eq(listOf(hex(signed.statement), hex(signed.signature)), listOf(c["statement"], c["signature"]), name)
+            // JDK ECDSA is randomized: what it signs verifies.
+            val asked = signers.requests.size
+            val synced = signCommand(signers, request)
+            eq(hex(request.finish(synced.signature).signature), hex(synced.signature), name)
+            eq(listOf(signers.requests.size, signers.requests[asked].purpose), listOf(asked + 1, SigningPurpose.COMMAND), name)
+            statement.run?.let { eq(commandTextProblem(it.text), null, name) }
+            throwsCode("bad_signature") { request.finish(ByteArray(64) { 1 }) }
+            throwsCode("bad_signature") { signCommand(signers, CommandRequest(log, statement, "mgr-old")) }
+        }
+        eq(cmd["parse_refused"].arr().size, 41)
+        for (c in cmd["parse_refused"].arr()) refusedFor(c["why"].s(), c["name"].s()) { commandStatementRead(unhex(c["statement"].s())) }
+        val frozen = hlFrozen()
+        eq(cmd["requests_refused"].arr().size, 8)
+        for (c in cmd["requests_refused"].arr()) {
+            val refused = try {
+                CommandRequest(if (c["frozen"] == true) frozen else log, cmdStatement(c["fields"]), "k")
+                null
+            } catch (e: AtemException.Request) {
+                e.detail
+            }
+            eq(refused, c["detail"], c["name"].s())
+        }
+        for ((text, problem) in listOf("" to CommandTextProblem.EMPTY, "\u00e9".repeat(8193) to CommandTextProblem.TOO_LONG,
+            "ls\r" to CommandTextProblem.CONTROL_CHARACTER, "ls \u202e" to CommandTextProblem.DIRECTION_CHARACTER)) {
+            eq(commandTextProblem(text), problem)
+        }
+    }
+    check("commands: each message a host sends, read or refused with why") {
+        fun run(r: Any?) = CommandRun(r["run_id"].s(), r["device_id"].s(), r["text"].s(), r["started_at"].l().toULong(),
+            r["ended_at"]?.l()?.toULong(), r["elapsed_ms"].l().toULong(), CommandRunState.valueOf(r["state"].s().uppercase()),
+            r["exit_code"]?.l()?.toUByte(), r["size"].l().toULong())
+        eq(cmd["read"].arr().size, 17)
+        for (c in cmd["read"].arr()) {
+            val d = c["message"]["data"]
+            val want = when (d["op"].s()) {
+                "commands" -> CommandMessage.Commands(d["re"]?.s(), d["on"] as Boolean)
+                "command" -> CommandMessage.Command(d["re"]?.s(), d["session_id"].s(), run(d["run"]))
+                "command_runs" -> CommandMessage.CommandRuns(d["re"].s(), d["session_id"]?.s(), d["runs"].arr().map { run(it) })
+                else -> CommandMessage.CommandText(d["re"].s(), d["run_id"].s(), d["from"].l().toULong(), d["text"].s(), d["next"].l().toULong())
+            }
+            eq(commandMessageRead(Json.write(c["message"])), want, c["name"].s())
+        }
+        eq(cmd["refused"].arr().size, 37)
+        for (c in cmd["refused"].arr()) refusedFor(c["why"].s(), c["name"].s()) { commandMessageRead(Json.write(c["message"])) }
+        for (c in cmd["requests"].arr()) refusedFor("op", c["name"].s()) { commandMessageRead(Json.write(c["message"])) }
+        throwsCode("not_strict_json") { commandMessageRead("not json") }
+    }
+
     // Unlock custody (#234) over designs/protocol/fixtures/custody/
     // custody-v1.json, r9-vectors-push-hint's unlock part and
     // r9-vectors-station-calls' custody section: the custodians at every

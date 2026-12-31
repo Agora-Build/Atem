@@ -2457,6 +2457,91 @@ pub fn load_read(message_json: String) -> JsResult<JsValue> {
     ok(crate::load::load_read(message_json))
 }
 
+// ------------------------------------------------- the owner's commands
+
+/// Why a text can't be run (`commands::command_text_problem`): `"empty"`,
+/// `"too_long"`, `"control_character"` or `"direction_character"`, the first
+/// that applies; `null`: it can.
+#[wasm_bindgen(js_name = commandTextProblem)]
+pub fn command_text_problem(text: String) -> JsResult<JsValue> {
+    to_js(&crate::commands::command_text_problem(text))
+}
+
+/// A command statement read strictly (`commands::command_statement_read`):
+/// `{account, signer, hostId, channelId, run}`, `run` `{sessionId,
+/// processGen, runId, text}`, or `null` for the switch.
+#[wasm_bindgen(js_name = commandStatementRead)]
+pub fn command_statement_read(statement: Vec<u8>) -> JsResult<JsValue> {
+    ok(crate::commands::command_statement_read(statement))
+}
+
+/// A command statement waiting for its signature
+/// (`commands::CommandRequest`): an immutable handle. A connection's
+/// `commandsOnRequest` and `commandRunRequest` make one.
+#[wasm_bindgen]
+pub struct CommandRequest(std::sync::Arc<crate::commands::CommandRequest>);
+
+#[wasm_bindgen]
+impl CommandRequest {
+    /// For a statement given whole, as `commandStatementRead` returns it: for
+    /// tests.
+    #[wasm_bindgen(constructor)]
+    pub fn new(log: &MembershipLog, statement: JsValue, key_id: String) -> JsResult<Self> {
+        let fields = &["account", "signer", "hostId", "channelId", "run"];
+        let statement = io_js(statement, fields, "statement")?;
+        err(crate::commands::CommandRequest::new(
+            log.0.clone(),
+            statement,
+            key_id,
+        ))
+        .map(CommandRequest)
+    }
+
+    /// `{keyId, purpose: "command", freshConfirmation: true, label, input,
+    /// bodyJson: null}`.
+    #[wasm_bindgen(js_name = signRequest)]
+    pub fn sign_request(&self) -> JsResult<JsValue> {
+        to_js(&self.0.sign_request())
+    }
+
+    /// The held statement's fields: what the person reads and confirms.
+    pub fn statement(&self) -> JsResult<JsValue> {
+        to_js(&self.0.statement())
+    }
+
+    /// The held statement's exact bytes.
+    #[wasm_bindgen(js_name = statementBytes)]
+    pub fn statement_bytes(&self) -> Vec<u8> {
+        self.0.statement_bytes()
+    }
+
+    /// `{statement, signature}`, ready to send, once the signature verifies
+    /// over the held statement under the signer's key (low S).
+    pub fn finish(&self, signature: Vec<u8>) -> JsResult<JsValue> {
+        ok(self.0.finish(signature))
+    }
+}
+
+/// A command statement signed at once with a key of a software store (tests
+/// and tools: a device's key is never a software key): `{statement,
+/// signature}`.
+#[cfg(feature = "software-keys")]
+#[wasm_bindgen(js_name = signCommand)]
+pub fn sign_command(store: &SoftwareKeyStore, request: &CommandRequest) -> JsResult<JsValue> {
+    ok(request.0.sign_through(&*store.0))
+}
+
+/// A `commands`, `command`, `command_runs` or `command_text` from a `Family`
+/// event's message (`commands::command_message_read`): `{type: "commands",
+/// re, on}`, `{type: "command", re, sessionId, run}`, `{type:
+/// "command_runs", re, sessionId, runs}` or `{type: "command_text", re,
+/// runId, from, text, next}`, a run `{runId, deviceId, text, startedAt,
+/// endedAt, elapsedMs, state, exitCode, size}`.
+#[wasm_bindgen(js_name = commandMessageRead)]
+pub fn command_message_read(message_json: String) -> JsResult<JsValue> {
+    ok(crate::commands::command_message_read(message_json))
+}
+
 // ------------------------------------------------------------ framing
 
 #[wasm_bindgen(js_name = framingUnicodeVersion)]
@@ -5025,6 +5110,69 @@ impl ClientConnection {
     #[wasm_bindgen(js_name = sendUnlockBegin)]
     pub fn send_unlock_begin(&self, now_ms: f64) -> JsResult<JsValue> {
         ok(self.0.send_unlock_begin(ms(now_ms)?))
+    }
+    /// The statement that turns commands on at this host, for this
+    /// connection: a `CommandRequest`.
+    #[wasm_bindgen(js_name = commandsOnRequest)]
+    pub fn commands_on_request(&self, log: &MembershipLog) -> JsResult<CommandRequest> {
+        err(self.0.commands_on_request(log.0.clone())).map(CommandRequest)
+    }
+    /// The statement that runs `text` in the folder of the session: a
+    /// `CommandRequest` with a new run id.
+    #[wasm_bindgen(js_name = commandRunRequest)]
+    pub fn command_run_request(
+        &self,
+        log: &MembershipLog,
+        session_id: String,
+        text: String,
+    ) -> JsResult<CommandRequest> {
+        err(self.0.command_run_request(log.0.clone(), session_id, text)).map(CommandRequest)
+    }
+    /// `commands_set`: on with a signed statement `{statement, signature}`,
+    /// off with `null`: `{id, frame}`; only to a host listing
+    /// `host.commands`, as the four below.
+    #[wasm_bindgen(js_name = sendCommandsSet)]
+    pub fn send_commands_set(&self, on: JsValue, now_ms: f64) -> JsResult<JsValue> {
+        ok(self
+            .0
+            .send_commands_set(io_js_opt(on, SIGNED, "on")?, ms(now_ms)?))
+    }
+    /// `command_open`, `null` for no session any more: `{id, frame}`.
+    #[wasm_bindgen(js_name = sendCommandOpen)]
+    pub fn send_command_open(&self, session_id: Option<String>, now_ms: f64) -> JsResult<JsValue> {
+        ok(self.0.send_command_open(session_id, ms(now_ms)?))
+    }
+    /// `command_run` with a signed statement `{statement, signature}`: `{id,
+    /// frame}`.
+    #[wasm_bindgen(js_name = sendCommandRun)]
+    pub fn send_command_run(&self, signed: JsValue, now_ms: f64) -> JsResult<JsValue> {
+        ok(self
+            .0
+            .send_command_run(io_js(signed, SIGNED, "signed")?, ms(now_ms)?))
+    }
+    /// `command_stop`: `{id, frame}`.
+    #[wasm_bindgen(js_name = sendCommandStop)]
+    pub fn send_command_stop(
+        &self,
+        session_id: String,
+        run_id: String,
+        now_ms: f64,
+    ) -> JsResult<JsValue> {
+        ok(self.0.send_command_stop(session_id, run_id, ms(now_ms)?))
+    }
+    /// `command_read`, `from` a number (a byte of the whole output): `{id,
+    /// frame}`.
+    #[wasm_bindgen(js_name = sendCommandRead)]
+    pub fn send_command_read(
+        &self,
+        session_id: String,
+        run_id: String,
+        from: f64,
+        now_ms: f64,
+    ) -> JsResult<JsValue> {
+        ok(self
+            .0
+            .send_command_read(session_id, run_id, count(from, "from")?, ms(now_ms)?))
     }
     /// `work_resume` (a task Paused with its turn over goes to its agent
     /// again): `{id, frame}`; only to a host listing `host.work`.

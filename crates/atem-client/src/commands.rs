@@ -82,26 +82,48 @@ impl CommandKind {
     }
 }
 
+/// What keeps a text from being run: the first that applies, in this order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextProblem {
+    Empty,
+    /// Over 16 KiB.
+    TooLong,
+    /// A control character other than line feed and tab.
+    ControlCharacter,
+    /// A character that changes the reading direction.
+    DirectionCharacter,
+}
+
+impl TextProblem {
+    /// The reader's reason.
+    pub const fn reason(self) -> &'static str {
+        match self {
+            TextProblem::Empty => "text is empty",
+            TextProblem::TooLong => "text is over 16 KiB",
+            TextProblem::ControlCharacter => "text has a control character",
+            TextProblem::DirectionCharacter => {
+                "text has a character that changes the reading direction"
+            }
+        }
+    }
+}
+
 /// The rule of a command's text, so that what the person reads is what runs:
 /// 1 byte to 16 KiB, no control character but line feed and tab, none that
-/// changes the reading direction. `Err` is the reader's reason.
-pub fn check_text(text: &str) -> Result<(), &'static str> {
+/// changes the reading direction.
+pub fn check_text(text: &str) -> Result<(), TextProblem> {
+    let direction = |c| matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
     if text.is_empty() {
-        return Err("text is empty");
+        Err(TextProblem::Empty)
+    } else if text.len() > MAX_TEXT_BYTES {
+        Err(TextProblem::TooLong)
+    } else if has_control(text) {
+        Err(TextProblem::ControlCharacter)
+    } else if text.chars().any(direction) {
+        Err(TextProblem::DirectionCharacter)
+    } else {
+        Ok(())
     }
-    if text.len() > MAX_TEXT_BYTES {
-        return Err("text is over 16 KiB");
-    }
-    if has_control(text) {
-        return Err("text has a control character");
-    }
-    if text
-        .chars()
-        .any(|c| matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'))
-    {
-        return Err("text has a character that changes the reading direction");
-    }
-    Ok(())
 }
 
 /// A control character other than line feed and tab.
@@ -209,7 +231,7 @@ impl Command {
                     run_id: field(run_id, is_uuid_v4, "run_id isn't a lowercase UUID v4")?,
                     text: {
                         let text = field(text, |_| true, "text isn't UTF-8")?;
-                        check_text(&text)?;
+                        check_text(&text).map_err(TextProblem::reason)?;
                         text
                     },
                 }),
