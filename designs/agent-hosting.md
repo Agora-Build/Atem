@@ -955,7 +955,8 @@ side.
   off send its process group TERM, and KILL three seconds later. When the
   runtime ends or restarts, KILL comes after one second. A program that left the
   group goes on, and nobody waits for it. A runtime that is killed can't stop
-  anything: a command it leaves behind ends when it next writes.
+  anything: a command it leaves behind ends when it next writes. The time the
+  machine sleeps doesn't count for the 30 minutes, but `elapsed_ms` has it.
 - **The output** is cleaned as it comes: no escape sequences, no control
   character but line feed and tab. Values of credentials are replaced as in the
   chat, line by line. An unfinished line is shown after a quarter of a second
@@ -967,9 +968,10 @@ side.
   second. `atem config show` shows it, and `atem config set commands off`
   removes it, also when the runtime doesn't run.
 - **The devices.** A request is judged at the committed device list as it
-  comes. A device whose roles change loses its channel, and what it had sent
-  and wasn't carried out goes with it. Runs belong to the session, so losing a
-  channel stops none.
+  comes, and a statement's age by a clock that counts the machine's sleep
+  (`host_clock::os::boot_ns`). A device whose roles change loses its channel, and
+  what it had sent and wasn't carried out goes with it. Runs belong to the
+  session, so losing a channel stops none, nor does a device list that froze.
 
 Tests: `src/runtime/command_runs_tests.rs` (running, stopping and the output),
 `command_pass_tests.rs` (the switch, every refusal, the events) and
