@@ -61,7 +61,7 @@ pub(super) struct Rig {
     pub next_steps: BTreeMap<String, atem_client::connect::NextStep>,
 }
 
-/// The hook's wait the rig's approvals get (Claude's, 600 s).
+/// How long the rig's approvals wait: ten minutes, less than a hint may live.
 pub(super) const WAIT_MS: u64 = 600_000;
 
 pub(super) fn now_at(wall: u64, mono: u64) -> Now {

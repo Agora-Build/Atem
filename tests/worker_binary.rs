@@ -974,7 +974,7 @@ while read l; do echo "got:$l"; done
 
 /// A request nobody told Atem was answered (in Claude's own dialog, or
 /// Claude gave up on it) holds prompts only until the main agent finishes
-/// its turn, not until its hook's 600 s are over.
+/// its turn, not until its hook's time is over.
 #[test]
 fn a_claude_approval_holds_no_prompt_after_its_turn() {
     let mut t = Approving::start_as("ses-hhhhhhhh5555", CLAUDE_TURN_ENDS, "claude");
