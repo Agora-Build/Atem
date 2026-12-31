@@ -747,30 +747,37 @@ fn the_summary_is_short_and_redacted() {
 #[test]
 fn the_card_of_an_mcp_call_shows_its_whole_input() {
     let s = |input: Value| summary("mcp__docs__search", &input);
-    assert_eq!(s(json!({"query": "token server"})), "token server");
-    assert_eq!(
-        s(json!({"queries": [{"query": "token\nserver"}], "page": null})),
-        "token server"
-    );
-    assert_eq!(
-        s(json!({"query": "tea", "text": "and this too\nall of it"})),
-        r#"{"query":"tea","text":"and this too\nall of it"}"#
-    );
-    // A path isn't all of it either.
-    assert_eq!(
-        s(json!({"path": "/w/a", "content": "x"})),
-        r#"{"content":"x","path":"/w/a"}"#
-    );
-    assert_eq!(s(json!({"id": "a1"})), r#"{"id":"a1"}"#);
+    assert_eq!(s(json!({"query": "token\nserver"})), "token server");
     for nothing in [json!({}), json!(null)] {
         assert_eq!(s(nothing), "mcp__docs__search");
     }
-    // A secret behind a line break, which JSON writes as `\n`; and a cut.
+    // All else as it is: another field, an empty one, one whose name says what it
+    // does, a path that isn't all.
+    for whole in [
+        r#"{"query":"tea","text":"and this too\nall of it"}"#,
+        r#"{"filter":{}}"#,
+        r#"{"assignee":null,"labels":[],"text":"Done"}"#,
+        r#"{"remove":[{"url":"https://a.example"}]}"#,
+        r#"{"queries":[{"query":"token server"}]}"#,
+        r#"{"content":"x","path":"/w/a"}"#,
+        r#"{"query":" "}"#,
+        r#"{"link":"https://meet.example","to":"bob@x.example"}"#,
+        r#"["a",1]"#,
+    ] {
+        assert_eq!(s(serde_json::from_str(whole).unwrap()), whole);
+    }
+    // A secret alone, behind a line break (`\n` in JSON), as a field's name; a cut.
     let key = "sk-proj-abcdef1234567890ABCDEF";
+    assert_eq!(s(json!({ "query": key })), "[redacted]");
     let hidden = s(json!({"query": "x", "text": format!("a\n{key}")}));
     assert_eq!(hidden, r#"{"query":"x","text":"a\n[redacted]"}"#);
+    let names = s(json!({ key: 1, format!("{key}G"): 2 }));
+    assert_eq!(names, r#"{"[redacted]":1,"[redacted]*":2}"#);
     let long = s(json!({"query": "x", "text": "é".repeat(400)}));
     assert!(long.len() <= MAX_APPROVAL_SUMMARY_BYTES && long.ends_with('…'));
+    // As much as Codex keeps of a call, all of it secrets.
+    let much = json!({ "a": format!("{key} ").repeat(8000) });
+    assert!(s(much).starts_with(r#"{"a":"[redacted] [redacted]"#));
 }
 
 #[test]

@@ -291,66 +291,70 @@ pub fn is_mcp(tool: &str) -> bool {
     tool.starts_with("mcp__")
 }
 
-/// What an MCP call asks, for its tool part: the first line of its text, else its
-/// whole input; empty when it has none. Redacted.
+/// What an MCP call asks, for its tool part: the first line of its text, or of one in
+/// an object of a list (`queries[0].query`), else its whole input; empty when it has
+/// none. Redacted.
 pub fn mcp_asks(input: &Value) -> String {
-    let line = mcp_text(input).and_then(|text| text.lines().find(|line| !line.trim().is_empty()));
-    match line {
+    let text = mcp_text(input).or_else(|| {
+        let lists = input.as_object()?.values().filter_map(Value::as_array);
+        lists.flatten().find_map(mcp_text)
+    });
+    match text.and_then(|text| text.lines().find(|line| !line.trim().is_empty())) {
         Some(line) => crate::memory::secrets::redact_secrets(line.trim()),
         None => mcp_input(input).unwrap_or_default(),
     }
 }
 
-/// The text of an MCP call: the first that isn't blank under a usual name, in the
-/// input or in an object of a list there (`queries[0].query`).
+/// The first text of `input` under a usual name that isn't blank.
 fn mcp_text(input: &Value) -> Option<&str> {
-    fn named(value: &Value) -> Option<&str> {
-        ["query", "q", "search", "question", "prompt", "text", "url"]
-            .iter()
-            .filter_map(|name| value.get(name)?.as_str())
-            .find(|text| !text.trim().is_empty())
-    }
-    named(input).or_else(|| {
-        let lists = input.as_object()?.values().filter_map(Value::as_array);
-        lists.flatten().find_map(named)
-    })
+    ["query", "q", "search", "question", "prompt", "text", "url"]
+        .iter()
+        .filter_map(|name| input.get(name)?.as_str())
+        .find(|text| !text.trim().is_empty())
 }
 
-/// The whole input of an MCP call as one line of JSON; `None` for an empty one.
+/// The whole input of an MCP call as one line of JSON; `None` when it has no fields.
+/// Redacted text by text: in the line a break is `\n`, which joins what follows it,
+/// and an address would seem to go on into the next field.
 fn mcp_input(input: &Value) -> Option<String> {
-    /// Before JSON writes a line break as `\n`, which would join what follows it.
-    fn redact(value: &mut Value) {
+    use crate::memory::secrets::redact_secrets;
+    fn redact(value: &Value) -> Value {
         match value {
-            Value::String(text) => *text = crate::memory::secrets::redact_secrets(text),
-            Value::Array(values) => values.iter_mut().for_each(redact),
-            Value::Object(fields) => fields.values_mut().for_each(redact),
-            _ => {}
+            Value::String(text) => redact_secrets(text).into(),
+            Value::Array(values) => values.iter().map(redact).collect(),
+            Value::Object(fields) => {
+                let mut clean = serde_json::Map::new();
+                for (name, value) in fields {
+                    let mut name = redact_secrets(name);
+                    while clean.contains_key(&name) {
+                        name.push('*');
+                    }
+                    clean.insert(name, redact(value));
+                }
+                clean.into()
+            }
+            other => other.clone(),
         }
     }
-    (values(input) > 0).then(|| {
-        let mut input = input.clone();
-        redact(&mut input);
-        input.to_string()
-    })
-}
-
-/// How many values an input holds, however deep.
-fn values(input: &Value) -> usize {
-    match input {
-        Value::Null => 0,
-        Value::Array(list) => list.iter().map(values).sum(),
-        Value::Object(fields) => fields.values().map(values).sum(),
-        _ => 1,
-    }
+    let empty = input.is_null() || input.as_object().is_some_and(|fields| fields.is_empty());
+    (!empty).then(|| redact(input).to_string())
 }
 
 /// The card's summary: Bash's command's first line, a file tool's path,
 /// `apply_patch`'s files, the first question, a plan's first line, else the
-/// tool's name; never their full inputs. Of an MCP call all that goes out, since
-/// all of it is allowed: its text, or the whole input when that holds more.
-/// Redacted.
+/// tool's name; never their full inputs. Redacted. Of an MCP call all that goes out,
+/// since all of it is allowed: its text when that is the only field, else the whole
+/// input.
 pub fn summary(tool: &str, input: &Value) -> String {
     let s = |k: &str| input.get(k).and_then(Value::as_str);
+    if is_mcp(tool) {
+        let alone = input.as_object().is_some_and(|fields| fields.len() == 1);
+        let text = mcp_text(input).filter(|_| alone);
+        return match text.is_none().then(|| mcp_input(input)).flatten() {
+            Some(line) => bounded(&line, MAX_APPROVAL_SUMMARY_BYTES),
+            None => redacted(text.unwrap_or(tool), MAX_APPROVAL_SUMMARY_BYTES),
+        };
+    }
     let text = match tool {
         "Bash" | "shell" | "exec_command" => s("command")
             .map(|c| c.lines().find(|l| !l.trim().is_empty()).unwrap_or(""))
@@ -371,9 +375,6 @@ pub fn summary(tool: &str, input: &Value) -> String {
             }
         }),
         ASK | PLAN => asks(tool, input).map(str::to_string),
-        _ if is_mcp(tool) => (mcp_text(input).filter(|_| values(input) == 1))
-            .map(str::to_string)
-            .or_else(|| mcp_input(input)),
         _ => s("file_path")
             .or_else(|| s("notebook_path"))
             .or_else(|| s("path"))

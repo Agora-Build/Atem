@@ -284,7 +284,8 @@ Message parts (`kind`):
  "always_rules":[],"state":"auto_allowed","rule_id":"s-0123456789abcdef"}
 ```
 
-The `name` of an MCP server's tool is `mcp__<server>__<tool>`, as the agent has it.
+The `name` of an MCP server's tool is `mcp__<server>__<tool>`. Codex may name one a
+little differently on the approval card (a connector's tool, a very long name).
 Its `summary` in a tool part is what the call asks: the first text that isn't blank
 under `query`, `q`, `search`, `question`, `prompt`, `text` or `url`, in the input or
 in an object of a list there (`queries[0].query`), else the input as one line of
@@ -683,9 +684,9 @@ Session-v1 form (after each `sessions` snapshot, and live):
 
 `summary` is redacted and shows the first line of the command or a file path,
 never file contents. For an MCP server's tool it shows all that the call sends,
-since all of it is allowed: the text, when the input holds nothing else, or the
-input as one line of JSON, and the tool's name when it is empty. A cut one ends in
-`…`. Key by `approval_id`; a repeat replaces.
+since all of it is allowed: the text, when that is the input's only field, else the
+input as one line of JSON, and the tool's name when it has no fields. A cut one ends
+in `…`. Key by `approval_id`; a repeat replaces.
 
 ### 5.2 Answering
 
