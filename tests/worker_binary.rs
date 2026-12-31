@@ -1629,6 +1629,9 @@ impl Approving {
         t.screen_shows("Ask Codex");
         t.paste_claude(1, "hello");
         assert!(within(10, || t.did("prompt turn-1 hello")));
+        // It may be ready for a moment before its first turn, too.
+        t.broker
+            .until(|m, _| m["op"] == "activity" && m["state"] == "working");
         t.tell("complete", "");
         t.broker
             .until(|m, _| m["op"] == "activity" && m["state"] == "ready");
