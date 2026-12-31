@@ -6160,6 +6160,54 @@ fn codexs_prompts_shown_while_ready_hold_every_chat_prompt() {
     });
 }
 
+/// A question Codex doesn't wait for has a card for up to a day: the task that
+/// asked it stays Working and ends, and the next one runs. One that stops Codex
+/// pauses its task.
+#[test]
+fn a_question_codex_doesnt_wait_for_is_in_no_tasks_way() {
+    let (rig, fake) = codex_rig();
+    let mut r = Router::new(&rig.astation);
+    let mut mac = Dev::new(&mut r, &rig.log, MAC, false);
+    let (sid, binding) = codex_ready(&rig, &fake, &mut r, &mut mac);
+    mac.request(&mut r, json!({"op": "release", "binding": binding}));
+    let mut work_dev = Dev::new(&mut r, &rig.log, "svc-work", true);
+    work_dev.list(&mut r, &sid);
+    let launch = json!({"session_id": sid, "process_gen":
+        work_dev.a.target(&sid).unwrap().process_gen});
+    // Renamed into place: the fake reads it as soon as it is there.
+    let asks = |name: &str, questions: Value| {
+        let asks = json!({"questions": questions}).to_string();
+        std::fs::write(fake.join("asks"), asks).unwrap();
+        std::fs::rename(fake.join("asks"), fake.join(name)).unwrap();
+    };
+    let first = long_task(&launch, "Run the migration");
+    enqueue(&mut work_dev, &mut r, &first);
+    wait_stored(&rig, &first["task_id"], "working", "");
+    asks(
+        "later-1.json",
+        json!([{"title": "Which table?", "options": ["Users", "Orders"]}]),
+    );
+    let card = mac.wait(&mut r, |v| v["op"] == "approval_request");
+    assert_eq!(card["tool"], "request_user_input_async", "{card}");
+    std::thread::sleep(Duration::from_millis(800));
+    let now = stored(&rig, &first["task_id"]);
+    assert_eq!(now, ("working".into(), String::new()));
+    std::fs::write(fake.join("complete"), "").unwrap();
+    wait_stored(&rig, &first["task_id"], "completed", "");
+
+    let second = long_task(&launch, "Check the migration");
+    enqueue(&mut work_dev, &mut r, &second);
+    wait_stored(&rig, &second["task_id"], "working", "");
+    let option = |label: &str| json!({"label": label, "description": "d"});
+    asks(
+        "request-2.json",
+        json!([{"id": "which", "header": "Which", "question": "Which one?",
+            "options": [option("Red"), option("Blue")]}]),
+    );
+    let reason = "waiting for an answer";
+    wait_stored(&rig, &second["task_id"], "paused", reason);
+}
+
 /// After a broker restart while a task's turn runs (the adopted worker's
 /// turn goes on, its receipt no longer `executing`), a message still waits:
 /// the task prompt's pause, durable across the restart, holds until its turn

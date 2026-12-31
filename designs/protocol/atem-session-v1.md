@@ -725,8 +725,9 @@ lease (appendix §G).
     answered in any order. One without choices has none: it is a message of Codex's
     in the chat, and any message answers it. A session has 8 of these cards at most;
     a question beyond them is in the chat only.
-  - The status stays `working` or `ready`, and no message waits for the card. It
-    stays when the turn ends, and when the terminal shows the question no more.
+  - The status stays `working` or `ready`, a task's `working`, and no message, `!`
+    command or task waits for the card. It stays when the turn ends, and when the
+    terminal shows the question no more.
   - The answer goes into the running turn, or starts one. The chat shows it as the
     user's message: `> ` with the question, an empty line, the answer. `completed`
     says that it was written.

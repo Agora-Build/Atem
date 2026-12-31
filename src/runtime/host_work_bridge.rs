@@ -2416,7 +2416,7 @@ impl HostBridge {
         }
         let approval = s.held == Some(Held::Approval)
             || s.chat.status().state == ChatState::Waiting
-            || self.approvals.values().any(|p| p.sid == sid);
+            || self.host.waits_for_an_answer(sid);
         approval.then_some(Reason::WaitingForApproval)
     }
 

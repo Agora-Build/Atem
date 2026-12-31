@@ -520,9 +520,9 @@ impl HostBridge {
     }
 
     /// Condition 6 (design I.4.3): the session is live, with chat, `ready`, no
-    /// draft, no lease held, no approval open, and is the one the task was
-    /// admitted to (its process and its launch repo: `""` matches a session
-    /// recorded with none, ruling R10, only for a task admitted under no
+    /// draft, no lease held, no approval open that its agent waits for, and is the
+    /// one the task was admitted to (its process and its launch repo: `""` matches
+    /// a session recorded with none, ruling R10, only for a task admitted under no
     /// `groups` scope; a scoped sender's task never reaches such a session).
     /// What it waits for, if it waits.
     pub(super) fn delegated_session_blocker(&self, r: &WorkRecord, cx: &Cx) -> Option<Reason> {
@@ -551,9 +551,11 @@ impl HostBridge {
             }
             _ => return Some(Reason::AgentNotReady),
         }
-        // An approval open here, its dialog on the agent's screen, or a menu
-        // that a command opened.
-        if self.approvals.values().any(|p| p.sid == sid)
+        // An approval its agent waits for, an answer on its way in, the dialog on
+        // the agent's screen, or a menu that a command opened.
+        let answered = |p: &OpenApproval| p.sid == sid && p.receipt.is_some();
+        if self.host.waits_for_an_answer(sid)
+            || self.approvals.values().any(answered)
             || s.menu()
             || s.held == Some(crate::runtime::worker_protocol::Held::Approval)
         {
