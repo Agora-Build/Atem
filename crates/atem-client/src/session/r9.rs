@@ -996,6 +996,16 @@ pub enum Incoming {
     CredChanged(Box<crate::session::creds::CredChanged>),
     /// A `load` (H→C): what is used of the host's machine.
     Load(Box<crate::session::load::Load>),
+    /// A `commands` (H→C, feature `host.commands`): whether commands are on,
+    /// the answer to `commands_set` or an event.
+    Commands(crate::session::commands::Commands),
+    /// A `command` (H→C): a run as it is now, the answer to `command_run` and
+    /// `command_stop` or an event.
+    Command(Box<crate::session::commands::CommandChanged>),
+    /// A `command_runs` (H→C), the answer to `command_open`.
+    CommandRuns(Box<crate::session::commands::CommandRuns>),
+    /// A `command_text` (H→C), the answer to `command_read`.
+    CommandText(Box<crate::session::commands::CommandText>),
     /// Any other message (r8's session ops, terminal-v1, chat-v1).
     Other,
 }
@@ -1061,6 +1071,16 @@ impl Incoming {
                 crate::session::creds::CredChanged::from_data(data)?,
             )),
             "load" => Incoming::Load(Box::new(crate::session::load::Load::from_data(data)?)),
+            "commands" => Incoming::Commands(crate::session::commands::Commands::from_data(data)?),
+            "command" => Incoming::Command(Box::new(
+                crate::session::commands::CommandChanged::from_data(data)?,
+            )),
+            "command_runs" => Incoming::CommandRuns(Box::new(
+                crate::session::commands::CommandRuns::from_data(data)?,
+            )),
+            "command_text" => Incoming::CommandText(Box::new(
+                crate::session::commands::CommandText::from_data(data)?,
+            )),
             _ => Incoming::Other,
         })
     }

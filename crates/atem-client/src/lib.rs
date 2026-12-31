@@ -96,6 +96,13 @@
 //!   whole commit (which says the confirmation it asks) and who holds which
 //!   key.
 //!
+//! Commands of the owner (session-v1 R9.19):
+//!
+//! - [`commands`]: the statement a shell command from an app, and the switch
+//!   that allows them, are signed with: its strict reader, the app's request
+//!   for a fresh confirmation, the host's verifier; the messages are
+//!   [`session::commands`].
+//!
 //! Unlock custody (e2e-encryption.md "Unlock custody (#234)", agreed with
 //! Astation, #120 7727695614):
 //!
@@ -156,6 +163,7 @@ pub mod backup_writer;
 pub mod canonical;
 pub mod ceremony;
 pub mod channel;
+pub mod commands;
 pub mod connect;
 pub mod control;
 pub mod credentials;

@@ -238,6 +238,17 @@ unit_enum! {
         /// foreground. The host and the kid are
         /// `KeyStatementRequest.statement()` (no `body_json`).
         KeyGrant,
+        /// A device's statement for the owner's commands
+        /// (`atem-command-v1`; session-v1 R9.19): turn commands on at a
+        /// host (`on`), or run one text in a session's folder (`run`).
+        /// Signed over its fields by the device's `auth_key`. **A fresh
+        /// confirmation every time**: never the 5-minute reuse, never in the
+        /// background, a notification or a watch. The app shows the whole
+        /// text with the host and the session on its own page first, from
+        /// `CommandRequest.statement()`, whose bytes are what is signed; the
+        /// system's window shows the start of it. For `on` both name the
+        /// host. The statement isn't JSON: `body_json` is absent.
+        Command,
     }
 }
 
@@ -310,6 +321,9 @@ unit_enum! {
         /// `atem-grant-v2`: a manager's grant of one account key to one
         /// host (over fields).
         GrantV2,
+        /// `atem-command-v1`: a device's statement for the owner's commands
+        /// (over fields: its bytes are its own signing input).
+        Command,
     }
 }
 

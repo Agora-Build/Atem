@@ -30,6 +30,9 @@
 //! - [`creds`]: a host's credentials' ops (`cred_requests`, `cred_answer`,
 //!   `host_lock`, `unlock_begin`; designs/credentials.md, `host.creds`);
 //! - [`load`]: what is used of the host's machine, in percent (`load`);
+//! - [`commands`]: the owner's shell commands in a session's folder
+//!   (`commands_set`, `command_open`, `command_run`, `command_stop`,
+//!   `command_read` and what the host answers and tells; `host.commands`);
 //! - [`items`]: v0.20.0's items (designs/messages-and-tasks.md): kinds,
 //!   statuses, reasons, the status shape and the receipt, addresses, the
 //!   channel target, `work_resume`, `work_done` and the activity list.
@@ -39,6 +42,7 @@ pub mod agent_options;
 pub mod attachments;
 pub mod chat;
 pub mod client;
+pub mod commands;
 pub mod creds;
 pub mod files;
 pub mod framing;

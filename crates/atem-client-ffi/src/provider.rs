@@ -174,6 +174,7 @@ impl From<SignLabelKind> for SignLabel {
             SignLabelKind::UnlockGrantV2 => SignLabel::UnlockGrantV2,
             SignLabelKind::AccountStateV2 => SignLabel::AccountStateV2,
             SignLabelKind::GrantV2 => SignLabel::GrantV2,
+            SignLabelKind::Command => SignLabel::Command,
         }
     }
 }
@@ -240,6 +241,10 @@ pub fn describe(input: &SigningInput) -> (SigningPurpose, Option<String>) {
         // (`KeyStatementRequest.statement()` shows them).
         SignLabel::AccountStateV2 => (SigningPurpose::KeyState, None),
         SignLabel::GrantV2 => (SigningPurpose::KeyGrant, None),
+        // A statement of the owner's commands (session-v1 R9.19): a fresh
+        // confirmation every time. Over fields, so no body
+        // (`CommandRequest.statement()` shows them).
+        SignLabel::Command => (SigningPurpose::Command, None),
         // A host's unlock request, by its unlock-auth key: the host's own
         // signing (the cred agent's key), never an app's; over fields.
         SignLabel::UnlockRequest => (SigningPurpose::HostSigning, None),
@@ -843,6 +848,20 @@ mod tests {
         assert_eq!(request.body_json, None);
         assert!(SigningPurpose::HostLock.needs_fresh_confirmation());
         assert!(!SigningPurpose::HostLockRoutine.needs_fresh_confirmation());
+    }
+
+    /// A statement of the owner's commands (session-v1 R9.19), signed over
+    /// its fields: a fresh confirmation every time.
+    #[test]
+    fn a_command_statement_asks_a_fresh_confirmation() {
+        assert_eq!(SignLabel::from(SignLabelKind::Command), SignLabel::Command);
+        let input = SigningInput::fields(SignLabel::Command, &[b"acct-1", b"mgr-1"]);
+        let request = sign_request(&KeyId::new("k"), &input);
+        assert_eq!(request.purpose, SigningPurpose::Command);
+        assert!(request.fresh_confirmation);
+        assert_eq!(request.label, "atem-command-v1");
+        assert_eq!(request.input, input.as_bytes());
+        assert_eq!(request.body_json, None);
     }
 
     /// Unlock custody's statements (e2e-encryption.md "Unlock custody
