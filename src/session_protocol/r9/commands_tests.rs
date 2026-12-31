@@ -61,5 +61,36 @@ fn a_devices_request_reaches_the_runtime() {
         (&*calls[0].device_id, &calls[0].request),
         ("dev-phone", &open)
     );
+    assert_eq!(calls[0].elapsed_ms, 1000, "since its channel's welcome");
     assert!(rig.engine.take_command_calls().is_empty());
+}
+
+/// At most 64 requests wait for the runtime; what stops a command always gets
+/// a place, and takes none.
+#[test]
+fn a_stop_waits_for_no_place() {
+    let mut rig = Rig::new();
+    rig.link_up();
+    rig.connect("ch-phone", phone());
+    let id = || uuid::Uuid::new_v4().to_string();
+    let open = || CommandsRequest::Open {
+        id: id(),
+        session_id: None,
+    };
+    let stop = CommandsRequest::Stop {
+        id: id(),
+        session_id: "ses-aaaaaaaaaaaa".into(),
+        run_id: id(),
+    };
+    for _ in 0..63 {
+        send(&mut rig, "ch-phone", &open().to_json());
+    }
+    send(&mut rig, "ch-phone", &stop.to_json());
+    send(&mut rig, "ch-phone", &open().to_json());
+    let refused = error(&mut rig, "ch-phone", &open().to_json());
+    assert_eq!(refused, ("busy".to_owned(), None));
+    send(&mut rig, "ch-phone", &stop.to_json());
+    let calls = rig.engine.take_command_calls();
+    assert_eq!(calls.len(), 66);
+    assert_eq!(calls[65].request, stop);
 }

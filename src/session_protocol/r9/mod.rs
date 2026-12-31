@@ -94,7 +94,7 @@ use atem_client::canonical::StrictValue;
 use atem_client::channel::responder::{AwaitFinish, HostContext, InitLimiter, Responder};
 use atem_client::channel::wire::{self as chwire, Frame};
 use atem_client::channel::{Channel, ChannelError, ClearCode, Principal};
-use atem_client::commands::{self as commands, CommandKind, CommandRun};
+use atem_client::commands::{self, Command};
 use atem_client::credentials::CredRequest;
 use atem_client::membership::{Admission, HostNow, MemberStatus};
 use atem_client::principal::{
@@ -468,8 +468,8 @@ pub struct CommandCall {
     pub attachment: String,
     pub device_id: String,
     pub request: CommandsRequest,
-    /// What the statement of a `command_run` says.
-    pub run: Option<CommandRun>,
+    /// What its statement says, if it has one.
+    pub command: Option<Command>,
     /// How long before it came its channel was welcomed, the machine's sleep
     /// included.
     pub elapsed_ms: u64,
@@ -2964,23 +2964,24 @@ impl R9Host {
             let host_id = &parts.host.context().atem_device_id;
             let list = m.membership();
             let command = commands::verify_command(list, principal, host_id, channel_id, signed)?;
-            Ok(match command.kind {
-                CommandKind::On => (command.signer, None),
-                CommandKind::Run(run) => (command.signer, Some(run)),
-            })
+            Ok((device_id.clone(), Some(command)))
         };
         let judged = CommandsRequest::decode(plain)
             .map_err(commands::Refusal::Invalid)
             .and_then(|request| judge(&request).map(|by| (request, by)));
+        let calls = self.command_calls.iter();
+        let waiting = calls.filter(|call| !call.request.only_stops()).count();
         let refusal = match judged {
             Err(refusal) => refusal.to_error(re),
-            Ok(_) if self.command_calls.len() >= MAX_UNLOCK_CALLS => error(code::BUSY, re, None),
-            Ok((request, (device_id, run))) => {
+            Ok((request, _)) if !request.only_stops() && waiting >= MAX_UNLOCK_CALLS => {
+                error(code::BUSY, re, None)
+            }
+            Ok((request, (device_id, command))) => {
                 return self.command_calls.push_back(CommandCall {
                     attachment: att.to_owned(),
                     device_id,
                     request,
-                    run,
+                    command,
                     elapsed_ms: parts.now.boot_ms.saturating_sub(welcomed),
                 });
             }

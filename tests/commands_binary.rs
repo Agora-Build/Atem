@@ -124,7 +124,7 @@ impl Dev {
     }
 
     fn turn_on(&mut self, router: &mut Router, log: &TestLog) {
-        let request = self.a.commands_on_request(&log.log).unwrap();
+        let request = self.a.commands_on_request(&log.log, client_ms()).unwrap();
         let signature = log.keys.sign(&auth(self.device), request.signing_input());
         let signed = request.finish(&signature.unwrap()).unwrap();
         let sent = self.a.send_commands_set(Some(&signed), client_ms());
@@ -133,7 +133,7 @@ impl Dev {
 
     /// Signs and sends `text`: the answer.
     fn run(&mut self, router: &mut Router, log: &TestLog, sid: &str, text: &str) -> Value {
-        let request = self.a.command_run_request(&log.log, sid, text).unwrap();
+        let request = (self.a.command_run_request(&log.log, sid, text, client_ms())).unwrap();
         let signature = log.keys.sign(&auth(self.device), request.signing_input());
         let signed = request.finish(&signature.unwrap()).unwrap();
         let sent = self.a.send_command_run(&signed, client_ms());

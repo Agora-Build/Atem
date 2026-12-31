@@ -4,8 +4,9 @@
 // the shared core. The commands are real ones, in `/bin/sh`.
 
 use crate::runtime::command_runs::Terms;
+use crate::session_protocol::wire::ErrorCode;
 use atem_client::account_key::SignedStatement;
-use atem_client::commands::{Command, CommandKind, CommandRun};
+use atem_client::commands::{Command, CommandKind};
 use atem_client::session::commands::{CommandsRequest, RunState};
 
 const DEVICES: [&str; 4] = ["mac", "phone", "tablet", "viewer"];
@@ -153,7 +154,7 @@ impl Astation {
 
     /// What `handle`'s device signs to turn commands on.
     fn on(&self, handle: &str) -> Command {
-        let request = self.clients[handle].commands_on_request(&self.log.log);
+        let request = self.clients[handle].commands_on_request(&self.log.log, 1);
         request.unwrap().statement().clone()
     }
 
@@ -166,7 +167,7 @@ impl Astation {
     /// What `handle`'s device signs to run `text` in the rig's session.
     fn command(&self, rig: &LocalRig, handle: &str, text: &str) -> Command {
         let client = &self.clients[handle];
-        let request = client.command_run_request(&self.log.log, rig.sid.as_str(), text);
+        let request = client.command_run_request(&self.log.log, rig.sid.as_str(), text, 1);
         request.unwrap().statement().clone()
     }
 
@@ -180,7 +181,7 @@ impl Astation {
         let command = self.command(rig, handle, text);
         let signed = self.sign_as(device_of(handle), &command);
         let answer = self.send(rig, handle, &signed);
-        (run_of(&command).run_id.clone(), answer)
+        (command.run_id.clone(), answer)
     }
 
     fn open(&mut self, rig: &mut LocalRig, handle: &str, session: Option<&str>) -> Value {
@@ -221,13 +222,6 @@ impl Astation {
             assert!(start.elapsed() < Duration::from_secs(15), "{got:?}");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-    }
-}
-
-fn run_of(command: &Command) -> &CommandRun {
-    match &command.kind {
-        CommandKind::Run(run) => run,
-        CommandKind::On => panic!("no run"),
     }
 }
 
@@ -460,7 +454,7 @@ fn a_statement_that_isnt_right_runs_nothing() {
         });
         let signed = a.sign_as("dev-phone", &text);
         let answer = a.ask(&mut rig, "phone", run_with(&signed));
-        let why = Some("text has a character that changes the reading direction");
+        let why = Some("text has a hidden character");
         assert_eq!(error(&answer), ("invalid_request", why));
         let by_viewer = Command {
             signer: "dev-viewer".into(),
@@ -470,10 +464,77 @@ fn a_statement_that_isnt_right_runs_nothing() {
         let signed = a.sign_as("dev-viewer", &by_viewer);
         let answer = a.ask(&mut rig, "viewer", run_with(&signed));
         assert_eq!(error(&answer), NEEDS_CONTROL);
+        // One for a run turns nothing on.
+        let request = CommandsRequest::Set {
+            id: id(),
+            on: Some(a.sign_as("dev-phone", &good)),
+        };
+        let answer = a.ask(&mut rig, "phone", request);
+        let why = Some("the statement's kind isn't on");
+        assert_eq!(error(&answer), ("invalid_request", why));
         assert!(rig.bridge.commands.runs.list(rig.sid.as_str()).is_empty());
         // And the good one runs.
         let signed = a.sign_as("dev-phone", &good);
         assert_eq!(a.send(&mut rig, "phone", &signed)["op"], "command");
+    });
+}
+
+/// A statement held back on its way for more than five minutes does nothing,
+/// nor does one of more than half a minute from now; one that was taken is
+/// still answered.
+#[test]
+fn a_statement_counts_for_five_minutes() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let mut a = Astation::new(&mut rig, root);
+        let sid = rig.sid.to_string();
+        // The host's answer to `request` when it comes `later` ms later.
+        let mut held = |a: &mut Astation, handle: &str, request: CommandsRequest, later: u64| {
+            let frame = a.client(handle).seal_unchecked(&request.to_json(), 1);
+            envelope_in(&mut rig, &envelope::frame(handle, &frame.unwrap()));
+            let mut calls = rig.bridge.r9.take_command_calls();
+            calls[0].elapsed_ms += later;
+            let mut cx = Cx {
+                client: &rig.app.astation_client,
+                sessions: &mut rig.sessions,
+            };
+            let answer = rig.bridge.command_call(&calls[0], &mut cx);
+            answer.map(|answer| answer["data"]["op"].clone())
+        };
+        const MINUTES: u64 = 5 * 60 * 1000;
+        let late = Err((ErrorCode::StaleTarget, Some("confirmed too long ago")));
+        let early = Err((ErrorCode::StaleTarget, Some("its time doesn't fit")));
+        let on = |a: &Astation, age_ms: u64| {
+            let on = Command {
+                age_ms,
+                ..a.on("mac")
+            };
+            CommandsRequest::Set {
+                id: id(),
+                on: Some(a.sign_as(MAC, &on)),
+            }
+        };
+        let now = on(&a, 0);
+        assert_eq!(held(&mut a, "mac", now.clone(), MINUTES + 1), late);
+        let ahead = on(&a, 60_000);
+        assert_eq!(held(&mut a, "mac", ahead, 0), early);
+        assert_eq!(
+            held(&mut a, "mac", now, MINUTES - 60_000),
+            Ok(json!("commands"))
+        );
+
+        let run = |a: &Astation, age_ms: u64| {
+            let request = a.clients["phone"].command_run_request(&a.log.log, &sid, "true", 1);
+            let run = request.unwrap().statement().clone();
+            run_with(&a.sign_as("dev-phone", &Command { age_ms, ..run }))
+        };
+        let now = run(&a, 0);
+        assert_eq!(held(&mut a, "phone", now.clone(), MINUTES + 1), late);
+        let ahead = run(&a, 60_000);
+        assert_eq!(held(&mut a, "phone", ahead, 0), early);
+        let taken = Ok(json!("command"));
+        assert_eq!(held(&mut a, "phone", now.clone(), MINUTES - 60_000), taken);
+        assert_eq!(held(&mut a, "phone", now, MINUTES + 1), taken);
     });
 }
 
@@ -488,17 +549,12 @@ fn a_request_for_what_isnt_there_is_refused() {
         let sid = rig.sid.to_string();
         let good = a.command(&rig, "phone", "echo x");
         let of = |session: &str, process_gen: Option<String>| {
-            let run = run_of(&good).clone();
-            let kind = CommandKind::Run(CommandRun {
-                session_id: session.into(),
-                process_gen: process_gen.unwrap_or(run.process_gen),
-                run_id: id(),
-                ..run
-            });
-            let command = Command {
-                kind,
-                ..good.clone()
-            };
+            let mut command = good.clone();
+            command.run_id = id();
+            if let CommandKind::Run(run) = &mut command.kind {
+                run.session_id = session.into();
+                run.process_gen = process_gen.unwrap_or(run.process_gen.clone());
+            }
             a.sign_as("dev-phone", &command)
         };
         let process = of(&sid, Some(id()));
@@ -654,8 +710,8 @@ fn a_run_is_told_to_the_devices_that_have_its_session_open() {
 }
 
 /// The same statement again answers with its run and starts nothing, also
-/// once that run isn't kept any more. An id is good for one statement, on
-/// every connection.
+/// once that run isn't kept any more, and turns commands on once. An id is
+/// good for one statement, on every connection.
 #[test]
 fn a_statement_runs_once() {
     local_test(async |root| {
@@ -665,16 +721,14 @@ fn a_statement_runs_once() {
         let sid = rig.sid.to_string();
         a.open(&mut rig, "phone", Some(&sid));
         let command = a.command(&rig, "phone", "echo x >> ran; sleep 0.3");
-        let run = run_of(&command).run_id.clone();
+        let run = command.run_id.clone();
         let signed = a.sign_as("dev-phone", &command);
         a.send(&mut rig, "phone", &signed);
         // Another text under its id, here and on another connection: also
         // while it runs.
         let another = |a: &Astation, handle: &str| {
             let mut command = a.command(&rig, handle, "echo y");
-            if let CommandKind::Run(new) = &mut command.kind {
-                new.run_id = run.clone();
-            }
+            command.run_id = run.clone();
             a.sign_as(device_of(handle), &command)
         };
         let (here, there) = (another(&a, "phone"), another(&a, "tablet"));
@@ -700,7 +754,24 @@ fn a_statement_runs_once() {
         a.set(&mut rig, "mac", false);
         assert_eq!(a.send(&mut rig, "phone", &signed)["run"]["state"], "exited");
         assert_eq!(error(&a.send(&mut rig, "phone", &here)), IS_OFF);
+        // The same for turning commands on; its id is good for no run either.
+        let on = a.on("mac");
+        let signed_on = a.sign_as(MAC, &on);
+        let turn_on = |a: &mut Astation, rig: &mut LocalRig| {
+            let sent = a.client("mac").send_commands_set(Some(&signed_on), 1);
+            a.answer(rig, "mac", sent.unwrap())
+        };
+        assert_eq!(turn_on(&mut a, &mut rig)["on"], true);
+        a.set(&mut rig, "mac", false);
+        assert_eq!(error(&turn_on(&mut a, &mut rig)).0, "request_id_reused");
         a.set(&mut rig, "mac", true);
+        let run_id = on.run_id;
+        let of_mac = a.command(&rig, "mac", "true");
+        let of_mac = a.sign_as(MAC, &Command { run_id, ..of_mac });
+        assert_eq!(
+            error(&a.send(&mut rig, "mac", &of_mac)).0,
+            "request_id_reused"
+        );
 
         for _ in 0..20 {
             let (run, _) = a.run(&mut rig, "phone", "true");
@@ -741,7 +812,7 @@ fn a_device_that_loses_control_leaves_its_command_to_the_others() {
 
         a.connect(&mut rig, "phone-2");
         let list = &a.log.log;
-        let mine = a.clients["phone-2"].command_run_request(list, &sid, "echo x");
+        let mine = a.clients["phone-2"].command_run_request(list, &sid, "echo x", 1);
         assert!(mine.is_err(), "the app doesn't ask");
         let of_tablet = a.command(&rig, "tablet", "echo x");
         let signed = Command {
@@ -779,7 +850,7 @@ fn a_lost_connection_stops_nothing() {
         let sid = rig.sid.to_string();
         a.open(&mut rig, "phone", Some(&sid));
         let command = a.command(&rig, "phone", "echo before; sleep 0.4; echo after");
-        let run = run_of(&command).run_id.clone();
+        let run = command.run_id.clone();
         let signed = a.sign_as("dev-phone", &command);
         a.send(&mut rig, "phone", &signed);
         assert_eq!(rig.bridge.commands.connections.len(), 3);
@@ -898,7 +969,7 @@ fn a_device_that_falls_behind_is_told_the_newest_only() {
         let sent = a.client("phone").send_command_run(&signed, 1).unwrap();
         envelope_in(&mut rig, &envelope::frame("phone", &sent.1));
         let ended = |rig: &LocalRig| {
-            let run = (rig.bridge.commands.runs).get(&sid, &run_of(&command).run_id);
+            let run = (rig.bridge.commands.runs).get(&sid, &command.run_id);
             run.is_some_and(|run| run.ended_at.is_some())
         };
         while !ended(&rig) {

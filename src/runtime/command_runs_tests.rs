@@ -34,8 +34,10 @@ struct Host {
 impl Host {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let mut runs = CommandRuns::default();
-        runs.terms = Some(Terms::of_a_test(dir.path()));
+        let runs = CommandRuns {
+            terms: Some(Terms::of_a_test(dir.path())),
+            ..CommandRuns::default()
+        };
         Self { runs, dir }
     }
 
