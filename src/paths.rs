@@ -94,6 +94,9 @@ pub struct PairingPaths {
     pub enclave_key: PathBuf,
     /// Authenticated selected-Station routing metadata (not credentials).
     pub station_route: PathBuf,
+    /// `commands.json`: commands from Astation are on, in this pairing
+    /// (`runtime::command_switch`; deleted by `atem unpair`).
+    pub commands: PathBuf,
 }
 
 impl PairingPaths {
@@ -114,6 +117,7 @@ impl PairingPaths {
             enclave_key: dir.join("enclave_key"),
             host_enc_generated: dir.join("host_enc_generated"),
             station_route: dir.join("station_route.json"),
+            commands: dir.join("commands.json"),
         }
     }
 

@@ -136,18 +136,15 @@ fn read_no_follow(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
     Ok(raw)
 }
 
-/// Removes the record (nothing when there is none).
+/// Removes the record and what belongs to it (nothing when there is none).
 fn remove_record(paths: &PairingPaths) -> Result<()> {
-    match std::fs::remove_file(&paths.station_route) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
+    for path in [&paths.commands, &paths.station_route, &paths.record] {
+        match std::fs::remove_file(path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+            _ => {}
+        }
     }
-    match std::fs::remove_file(&paths.record) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
-    }
+    Ok(())
 }
 
 /// One pairing binding.
