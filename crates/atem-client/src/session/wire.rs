@@ -19,6 +19,7 @@
 //! doesn't decode.
 
 use super::files::{ChatFile, FileState};
+use super::questions::{self, Question, QuestionAnswer};
 use crate::canonical::{self, MAX_SAFE_INTEGER, Numbers};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
@@ -31,12 +32,13 @@ pub const MAX_REQUEST_IDS: usize = 64;
 pub const MAX_DETAIL_BYTES: usize = 512;
 pub const MAX_OPAQUE_ID_BYTES: usize = 128;
 /// Approvals (r7): `tool` 1–128 bytes, `summary` ≤ 512 bytes, each offered
-/// rule's `label`/`scope` 1–256 bytes, ≤ 8 rules, a deny `message` ≤ 512 bytes.
+/// rule's `label`/`scope` 1–256 bytes, ≤ 8 rules, a deny `message` ≤ 2048
+/// bytes. Those of questions and plans are in `questions`.
 pub const MAX_APPROVAL_TOOL_BYTES: usize = 128;
 pub const MAX_APPROVAL_SUMMARY_BYTES: usize = 512;
 pub const MAX_RULE_TEXT_BYTES: usize = 256;
 pub const MAX_ALWAYS_RULES: usize = 8;
-pub const MAX_APPROVAL_MESSAGE_BYTES: usize = 512;
+pub const MAX_APPROVAL_MESSAGE_BYTES: usize = 2048;
 /// Atem session rules (r7.2) a session holds at once.
 pub const MAX_SESSION_RULES: usize = 32;
 /// In-flight requests per attachment (enforced by the host; excess → `busy`).
@@ -95,7 +97,7 @@ pub fn is_digest(s: &str) -> bool {
             .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
 
-fn check(ok: bool, what: &str) -> Result<(), String> {
+pub(super) fn check(ok: bool, what: &str) -> Result<(), String> {
     if ok {
         Ok(())
     } else {
@@ -114,7 +116,13 @@ fn safe(n: u64, what: &str) -> Result<(), String> {
 
 /// Display text: bounded, and no control characters (C0, DEL, C1) except
 /// the ones `allowed` (none for one-line text).
-fn text(s: &str, min: usize, max: usize, allowed: &[char], what: &str) -> Result<(), String> {
+pub(super) fn text(
+    s: &str,
+    min: usize,
+    max: usize,
+    allowed: &[char],
+    what: &str,
+) -> Result<(), String> {
     let clean = s.chars().all(|c| !c.is_control() || allowed.contains(&c));
     check((min..=max).contains(&s.len()) && clean, what)
 }
@@ -252,6 +260,8 @@ pub enum ApprovalDecision {
     /// Applies one of the rules the agent offered (`rule_id`).
     AllowAlways,
     Deny,
+    /// Answers Claude's questions (`answers`).
+    Answer,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -613,11 +623,25 @@ pub struct ApprovalRequest {
     pub summary: String,
     pub created_at: u64,
     pub always_rules: Vec<AlwaysRule>,
+    /// Claude's questions, 1 to 4. A card has these, a plan, or neither.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub questions: Option<Vec<Question>>,
+    /// Claude's plan, in Markdown.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub plan: Option<String>,
 }
 
 /// The payload of a `kind:"approval"` submission. Exactly these fields:
-/// `rule_id` iff `allow_always`, `message` only with `deny`. r7's
-/// `acquire` is removed in r8 (§A, §G) and refused.
+/// `rule_id` iff `allow_always`, `message` only with `deny`, `answers` iff
+/// `answer`. r7's `acquire` is removed in r8 (§A, §G) and refused.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApprovalAnswer {
@@ -635,10 +659,18 @@ pub struct ApprovalAnswer {
         skip_serializing_if = "Option::is_none"
     )]
     pub message: Option<String>,
+    /// One for each question, in the card's order.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub answers: Option<Vec<QuestionAnswer>>,
 }
 
 impl ApprovalAnswer {
-    /// The validated answer in an approval payload.
+    /// The validated answer in an approval payload. Whether it fits its card
+    /// is [`ApprovalRequest::check`]'s.
     pub fn parse(payload: &Value) -> Result<Self, String> {
         if payload.get("acquire").is_some() {
             return Err(format!("approval: {REMOVED_IN_R8}"));
@@ -654,9 +686,23 @@ impl ApprovalAnswer {
         }
         match (a.decision, &a.message) {
             (ApprovalDecision::Deny, Some(m)) => {
-                text(m, 0, MAX_APPROVAL_MESSAGE_BYTES, &['\n'], "message")?
+                text(m, 0, MAX_APPROVAL_MESSAGE_BYTES, &['\n', '\t'], "message")?
             }
             (_, Some(_)) => return Err("message only with deny".into()),
+            (_, None) => {}
+        }
+        match (a.decision, &a.answers) {
+            (ApprovalDecision::Answer, Some(answers)) => {
+                check(
+                    (1..=questions::MAX_QUESTIONS).contains(&answers.len()),
+                    "answers count",
+                )?;
+                if let Some(problem) = answers.iter().find_map(QuestionAnswer::problem_anywhere) {
+                    return Err(problem.detail().into());
+                }
+            }
+            (ApprovalDecision::Answer, None) => return Err("answers missing".into()),
+            (_, Some(_)) => return Err("answers only with answer".into()),
             (_, None) => {}
         }
         Ok(a)
@@ -714,12 +760,20 @@ pub fn validate_approval_info(
 }
 
 impl ApprovalRequest {
-    fn validate(&self) -> Result<(), String> {
+    /// Every rule of a card, as an app's reader checks it: a host opens none
+    /// that breaks one.
+    pub fn validate(&self) -> Result<(), String> {
         uuid(&self.approval_id, "approval_id")?;
         check(is_session_id(&self.session_id), "session_id")?;
         uuid(&self.process_gen, "process_gen")?;
         safe(self.created_at, "created_at")?;
-        validate_approval_info(&self.tool, &self.summary, &self.always_rules)
+        validate_approval_info(&self.tool, &self.summary, &self.always_rules)?;
+        let asks = self.questions.is_some() || self.plan.is_some();
+        check(
+            !asks || self.always_rules.is_empty(),
+            "always_rules beside a question or a plan",
+        )?;
+        questions::validate(self.questions.as_deref(), self.plan.as_deref())
     }
 }
 
@@ -1621,7 +1675,9 @@ pub fn encode(env: &Envelope) -> Vec<u8> {
 // ── serde helpers ─────────────────────────────────────────────────────────
 
 /// Optional field: absent → `None`; present must be a value (`null` refused).
-fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
+pub(super) fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
     T::deserialize(d).map(Some)
 }
 

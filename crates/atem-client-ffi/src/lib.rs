@@ -124,6 +124,9 @@
 //!   describes it, its rules, a disk name made valid, and the limits
 //!   (`ClientConnection::send_file_open`, `send_file_put` and
 //!   `send_file_drop` send them, `submit_prompt` names them);
+//! - [`approvals`]: an approval's card with Claude's questions or plan
+//!   (session-v1 §6a), its reader, and the check of an answer to a question
+//!   (`ClientConnection::submit_approval` sends it);
 //! - [`load`]: what is used of a host's machine (session-v1 R9.18): the `load`
 //!   message's reader;
 //! - [`commands`]: the owner's commands (session-v1 R9.19): the signed
@@ -157,6 +160,7 @@ uniffi::setup_scaffolding!();
 mod macros;
 
 pub mod account_key;
+pub mod approvals;
 pub mod auto_unlock;
 pub mod commands;
 pub mod connection;

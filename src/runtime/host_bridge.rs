@@ -4889,6 +4889,7 @@ impl HostBridge {
             ApprovalDecision::AllowOnce => ApprovalCardState::Allowed,
             ApprovalDecision::AllowAlways => ApprovalCardState::AlwaysAllowed,
             ApprovalDecision::Deny => ApprovalCardState::Denied,
+            ApprovalDecision::Answer => ApprovalCardState::Answered,
         };
         self.card_state(approval_id, state, cx);
     }

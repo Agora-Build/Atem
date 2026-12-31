@@ -56,6 +56,8 @@ pub enum ApprovalCardState {
     Allowed,
     AlwaysAllowed,
     Denied,
+    /// Claude's questions were answered from an app.
+    Answered,
     AnsweredTerminal,
     Expired,
     Closed,

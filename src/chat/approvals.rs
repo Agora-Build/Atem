@@ -489,6 +489,7 @@ pub fn decision_output(
     message: Option<&str>,
 ) -> Option<String> {
     Some(match decision {
+        ApprovalDecision::Answer => return None,
         ApprovalDecision::AllowOnce => allow_output(),
         ApprovalDecision::AllowAlways => {
             let id = rule_id?;

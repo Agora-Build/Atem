@@ -54,7 +54,8 @@ use crate::session::files::{ChatFile, PIECE_BYTES, check_file_ids};
 use crate::session::new_id;
 use crate::session::r9::{Incoming, PendingRecovery, REVISION, SessionError, Welcome, code};
 use crate::session::wire::{
-    self, Binding, Deliver, Envelope, FamilyMessage, Op, ReceiptKind, SessionMessage, Target,
+    self, ApprovalAnswer, Binding, Deliver, Envelope, FamilyMessage, Op, ReceiptKind,
+    SessionMessage, Target,
 };
 
 /// Who connects, and with which key (behind the platform's provider).
@@ -1149,7 +1150,9 @@ impl Attached {
     /// Another submission (`interrupt`, `stop`, `model` with the lease;
     /// `approval`, `approval_rule_revoke` lease-free): the binding is a
     /// mutation one when the lease is held, else a read one. `model` only
-    /// to a host listing `session.model`.
+    /// to a host listing `session.model`. An approval's answer is checked
+    /// against its card (`ApprovalRequest::check`) while the registry holds
+    /// it; without the card the host says what became of it.
     pub fn submit(
         &mut self,
         session_id: &str,
@@ -1160,6 +1163,13 @@ impl Attached {
     ) -> Result<(String, Vec<u8>), ConnectError> {
         if kind == ReceiptKind::Model && !self.lists_session_model() {
             return Err(ConnectError::Request("host feature not available"));
+        }
+        if kind == ReceiptKind::Approval {
+            let answer = ApprovalAnswer::parse(&payload)
+                .map_err(|_| ConnectError::Request("invalid approval answer"))?;
+            if let Some(card) = self.registry.pending_approval(&answer.approval_id) {
+                card.check(&answer).map_err(ConnectError::Request)?;
+            }
         }
         let id = new_id();
         let binding = self

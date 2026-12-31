@@ -572,6 +572,11 @@ impl RegistryClient {
         self.approvals.values()
     }
 
+    /// The pending approval `approval_id`, while it is held here.
+    pub fn pending_approval(&self, approval_id: &str) -> Option<&ApprovalRequest> {
+        self.approvals.get(approval_id)
+    }
+
     pub fn runtime_epoch(&self) -> Option<u64> {
         self.epoch.as_ref().map(|(e, _)| *e)
     }
@@ -1317,6 +1322,8 @@ mod tests {
                 summary: "ls".into(),
                 created_at: 1,
                 always_rules: vec![],
+                questions: None,
+                plan: None,
             })
         };
         assert_eq!(r.on_message(&ask(A, "ap-a")), RegistryOutcome::Applied);
