@@ -12230,6 +12230,10 @@ def files_message_decodes(d):
         return files_binding_ok(d.get("binding")) and text("file_id")
     if d["op"] == "file_state":
         return is_uuid(d.get("file_id"), 4) and safe_int(d.get("received")) and isinstance(d.get("ready"), bool)
+    if d["op"] == "file_get":
+        return files_binding_ok(d.get("binding")) and text("file_id") and safe_int(d.get("offset"))
+    if d["op"] == "file_data":
+        return is_uuid(d.get("file_id"), 4) and safe_int(d.get("offset")) and text("data")
     return d["op"] == "error" and text("code") and string_list(d.get("file_ids", []))
 
 
@@ -12259,11 +12263,11 @@ def check_session_files(file, data, report):
     with report.case(file, "messages") as case:
         for c in data["messages"]:
             case.equal(files_message_decodes(c["data"]), c["decodes"], f"{c['name']}: {'decodes' if c['decodes'] else 'refused'}")
-        for op in ("file_open", "file_put", "file_drop", "file_state", "error"):
+        for op in ("file_open", "file_put", "file_drop", "file_state", "file_get", "file_data", "error"):
             verdicts = {c["decodes"] for c in data["messages"] if c["data"]["op"] == op}
             case.equal(verdicts, {True, False}, f"{op}: read and refused")
         codes = {c["data"]["code"] for c in data["messages"] if c["data"]["op"] == "error" and c["decodes"]}
-        case.equal(codes, {"no_space", "digest_mismatch", "files_not_ready"}, "the three errors")
+        case.equal(codes, {"no_space", "digest_mismatch", "files_not_ready", "file_gone", "file_changed"}, "the five errors")
 
 
 # --------------------------------------------------- session/approvals-v1

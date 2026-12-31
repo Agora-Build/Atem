@@ -144,7 +144,8 @@ pub enum Need {
     /// `native` member; the host also checks `manage` at its current head
     /// when it handles the request (roles change under a live channel, and
     /// `manage` is no permission here). chat-v1's `send_anyway` (`chat.queue`,
-    /// session-v1 §J) too: an own device's, whose `control` the host checks.
+    /// session-v1 §J) too: an own device's, whose `control` the host checks;
+    /// and `file_get` (§6 "Files"), whose `view` it checks.
     Manage,
     /// `unlock_get` and `unlock_answer` (unlock custody's carrier,
     /// e2e-encryption.md "Unlock custody (#234)", feature `host.unlock`),
@@ -199,6 +200,8 @@ impl Need {
             }),
             // Files for a prompt (`crate::session::files`).
             ("session", "file_open" | "file_put" | "file_drop") => Need::Op(Op::Prompt),
+            // A message's file, to a device that hasn't it.
+            ("session", "file_get") => Need::Manage,
             ("session", "approval_seen") => Need::Seen,
             ("session", "revoke_grant") => Need::RevokeGrant,
             ("session", "host_enc_key_get" | "host_enc_key_new" | "activity_list") => Need::Manage,

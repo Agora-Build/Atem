@@ -409,6 +409,27 @@ impl HostCore {
         self.file_state(key)
     }
 
+    /// `file_get`: a piece of a whole file, whoever sent it.
+    fn file_get(&self, file_id: &str, offset: u64) -> Result<WireOp, ErrorCode> {
+        let mut files = self.files.iter();
+        let held = files.find(|(key, held)| key.2 == file_id && held.whole());
+        let data = &held.ok_or(ErrorCode::FileGone)?.1.data;
+        if offset >= data.len() as u64 {
+            return Err(ErrorCode::InvalidRequest);
+        }
+        let rest = &data[offset as usize..];
+        let piece = &rest[..rest.len().min(PIECE_BYTES)];
+        // Standard padded base64, by the core's base64url writer.
+        let url = atem_client::encoding::b64u(piece);
+        let mut text = url.replace('-', "+").replace('_', "/");
+        text.push_str(["", "", "==", "="][text.len() % 4]);
+        Ok(WireOp::FileData {
+            file_id: file_id.into(),
+            offset,
+            data: text,
+        })
+    }
+
     /// How far the file is; a whole one whose bytes aren't the file named is
     /// dropped.
     fn file_state(&mut self, key: &FileKey) -> Result<FileState, ErrorCode> {
@@ -1509,6 +1530,12 @@ impl HostConn {
                         ready: false,
                     }))
                 }
+                WireOp::FileGet {
+                    file_id, offset, ..
+                } => match core.file_get(&file_id, offset) {
+                    Ok(piece) => vec![reply(piece)],
+                    Err(code) => vec![wire_error(code, None)],
+                },
                 WireOp::Submit {
                     binding,
                     request_id,

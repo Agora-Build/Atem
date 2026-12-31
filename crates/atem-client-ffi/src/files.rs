@@ -44,7 +44,7 @@ record! {
         pub file_bytes: u64,
         /// The files of one prompt.
         pub files: u32,
-        /// The bytes of one piece (`send_file_put`).
+        /// The bytes of one piece (`send_file_put`, `send_file_get`).
         pub piece_bytes: u32,
     }
 }

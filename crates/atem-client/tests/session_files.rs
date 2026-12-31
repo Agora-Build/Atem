@@ -2,8 +2,8 @@
 //! (session-v1 §6 "Files"): the limits; files as their sender describes
 //! them, each with the field that breaks its rule; names on a disk and the
 //! names they are sent under; and the messages (`file_open`, `file_put`,
-//! `file_drop`, their answer `file_state`, and the errors) with what the
-//! strict decoder makes of each. A prompt's `files` are in
+//! `file_drop`, their answer `file_state`, `file_get`, its answer
+//! `file_data`, and the errors) with what the strict decoder makes of each. A prompt's `files` are in
 //! `session/submit-v1.json`.
 //!
 //! `write_files_vectors` (ignored) writes the file from `files_vectors`,
@@ -25,7 +25,7 @@ use support::{fixtures_dir, load};
 
 const FILE: &str = "session/files-v1";
 
-const NOTE: &str = "Files in chat (session-v1 §6 Files). limits: file_bytes the bytes of one file, files the files of one prompt, piece_bytes the bytes of one file_put before base64. files: a file as its sender describes it; breaks is the first field, in the order file_id, name, size, digest, media_type, that breaks its rule (a host refuses the file invalid_request, an app doesn't send it), null when none does. file_id: a lowercase UUID v4. name: 1 to 255 bytes of UTF-8 in NFC, not . or .., without / and without a character of General Category Cc, Cf, Zl or Zp. size: 0 to file_bytes. digest: 64 lowercase hex, the SHA-256 of the whole file. media_type: 1 to 127 bytes of U+0020 to U+007E. names: disk, a file's name on the sender's disk, and sent, the name it is sent under: the characters of Cc, Cf, Zl and Zp left out, each / as _, the rest in NFC, White_Space trimmed at both ends, file when that leaves nothing, . or .., and at most 255 bytes: a longer one is cut at a character, its extension (from the last ., unless that is the first character or it is over 32 bytes long with its dot) kept. Every character in these vectors is assigned in Unicode 15.0. messages: data is the data of a {type: session} message, decodes whether the strict decoder takes it. What a message needs to decode is its shape: binding without lease_epoch, a file with its five fields (others are ignored), strings and integers from 0 to 2^53-1 where they belong; a file_state's file_id is a UUID v4, an error's file_ids a list of strings. The other rules are the host's: a file that breaks one, a piece that isn't base64 of 1 to piece_bytes bytes, or an offset other than what the host has decodes and is refused invalid_request.";
+const NOTE: &str = "Files in chat (session-v1 §6 Files). limits: file_bytes the bytes of one file, files the files of one prompt, piece_bytes the bytes of one file_put or file_data before base64. files: a file as its sender describes it; breaks is the first field, in the order file_id, name, size, digest, media_type, that breaks its rule (a host refuses the file invalid_request, an app doesn't send it), null when none does. file_id: a lowercase UUID v4. name: 1 to 255 bytes of UTF-8 in NFC, not . or .., without / and without a character of General Category Cc, Cf, Zl or Zp. size: 0 to file_bytes. digest: 64 lowercase hex, the SHA-256 of the whole file. media_type: 1 to 127 bytes of U+0020 to U+007E. names: disk, a file's name on the sender's disk, and sent, the name it is sent under: the characters of Cc, Cf, Zl and Zp left out, each / as _, the rest in NFC, White_Space trimmed at both ends, file when that leaves nothing, . or .., and at most 255 bytes: a longer one is cut at a character, its extension (from the last ., unless that is the first character or it is over 32 bytes long with its dot) kept. Every character in these vectors is assigned in Unicode 15.0. messages: data is the data of a {type: session} message, decodes whether the strict decoder takes it. What a message needs to decode is its shape: binding without lease_epoch, a file with its five fields (others are ignored), strings and integers from 0 to 2^53-1 where they belong; a file_state's and a file_data's file_id is a UUID v4, an error's file_ids a list of strings. The other rules are the host's: a file that breaks one, a piece that isn't base64 of 1 to piece_bytes bytes, or an offset other than what the host has (at or after the file's end for a file_get) decodes and is refused invalid_request.";
 
 const ID: &str = "66666666-6666-4666-8666-000000000001";
 
@@ -218,6 +218,11 @@ fn messages() -> Vec<Value> {
             json!({"file_id": ID, "received": 98_304, "ready": false}),
         )
     };
+    let get = || request("file_get", json!({"file_id": ID, "offset": 98_304}));
+    let data = || {
+        let piece = json!({"file_id": ID, "offset": 98_304, "data": "aGVsbG8="});
+        answer("file_data", piece)
+    };
     let error = |set: Value| answer("error", set);
     let other = "66666666-6666-4666-8666-000000000002";
     let not_ready = |ids: Value| error(json!({"code": "files_not_ready", "file_ids": ids}));
@@ -252,6 +257,10 @@ fn messages() -> Vec<Value> {
             error(json!({"code": "digest_mismatch"})),
         ),
         ok("error_files_not_ready", not_ready(json!([ID, other]))),
+        ok("file_get", get()),
+        ok("file_data", data()),
+        ok("error_file_gone", error(json!({"code": "file_gone"}))),
+        ok("error_file_changed", error(json!({"code": "file_changed"}))),
         no(
             "file_open_without_binding",
             without(open(report()), "binding"),
@@ -307,6 +316,25 @@ fn messages() -> Vec<Value> {
         no(
             "file_state_file_id_no_uuid_v4",
             with(state(), json!({"file_id": "report.pdf"})),
+        ),
+        no("file_get_without_binding", without(get(), "binding")),
+        no(
+            "file_get_with_a_lease_epoch",
+            with(get(), json!({"binding": leased})),
+        ),
+        no("file_get_without_an_offset", without(get(), "offset")),
+        no(
+            "file_get_offset_negative",
+            with(get(), json!({"offset": -1})),
+        ),
+        no("file_data_without_data", without(data(), "data")),
+        no(
+            "file_data_data_a_list",
+            with(data(), json!({"data": [104, 101]})),
+        ),
+        no(
+            "file_data_file_id_no_uuid_v4",
+            with(data(), json!({"file_id": "report.pdf"})),
         ),
         no("error_file_ids_a_string", not_ready(json!(ID))),
         no("error_file_ids_a_number", not_ready(json!([1]))),
@@ -382,7 +410,7 @@ fn disk_names_are_sent_as_the_vectors_say() {
 /// files it names.
 #[test]
 fn messages_decode_as_the_vectors_say() {
-    for (name, case) in cases(&load(FILE), "messages", 30) {
+    for (name, case) in cases(&load(FILE), "messages", 41) {
         let message = json!({"type": "session", "data": case["data"]});
         let bytes = serde_json::to_vec(&message).unwrap();
         let decoded = wire::decode(&bytes);
@@ -419,7 +447,10 @@ fn messages_decode_as_the_vectors_say() {
                     name == "file_open_of_a_file_a_host_refuses"
                 );
             }
-            (Incoming::Other, Op::FilePut { .. } | Op::FileDrop { .. }) => {}
+            (
+                Incoming::Other,
+                Op::FilePut { .. } | Op::FileDrop { .. } | Op::FileGet { .. } | Op::FileData { .. },
+            ) => {}
             other => panic!("{name}: {other:?}"),
         }
     }

@@ -3104,7 +3104,9 @@ fn whoever_may_prompt_a_session_may_send_it_files() {
         ready: true,
     };
     let re = put["data"]["id"].as_str().unwrap().to_string();
-    let fx = rt.host.file_answer(&att, re.clone(), Ok(state));
+    let fx = rt
+        .host
+        .file_answer(&att, re.clone(), Ok(wire::Op::FileState(state)));
     rt.apply(fx);
     let m = only(&mut rt, "c1");
     assert_eq!((&m["op"], &m["re"]), (&json!("file_state"), &json!(re)));
@@ -3131,6 +3133,51 @@ fn whoever_may_prompt_a_session_may_send_it_files() {
     rt.send("c1", &m);
     assert_error(&only(&mut rt, "c1"), "invalid_request");
     assert_eq!(file_effects(&rt).len(), before);
+}
+
+/// A message's file is every own device's to read that sees the chat: with
+/// `view` alone, whoever holds the lease, also once the session ended.
+#[test]
+fn whoever_sees_a_chat_may_read_its_files() {
+    let mut rt = setup();
+    hold(&mut rt, "c2", S1);
+    got(&mut rt, "v");
+    let get = |rt: &FakeRuntime, file_id: &str| {
+        let fields = json!({"file_id": file_id, "offset": 98_304});
+        file_message(rt, "v", S1, "file_get", fields)
+    };
+    let m = get(&rt, &fid(1));
+    rt.send("v", &m);
+    let asked = file_effects(&rt).pop().unwrap();
+    let file_id = fid(1);
+    let offset = 98_304;
+    assert_eq!(
+        (asked.0.as_str(), asked.2),
+        (S1, FileRequest::Get { file_id, offset })
+    );
+
+    let att = rt.attachment("v");
+    let re = m["data"]["id"].as_str().unwrap().to_string();
+    let piece = wire::Op::FileData {
+        file_id: fid(1),
+        offset,
+        data: "YWJj".into(),
+    };
+    let fx = rt.host.file_answer(&att, re.clone(), Ok(piece));
+    rt.apply(fx);
+    let m = only(&mut rt, "v");
+    assert_eq!((&m["op"], &m["re"]), (&json!("file_data"), &json!(re)));
+    assert_eq!((&m["offset"], &m["data"]), (&json!(offset), &json!("YWJj")));
+
+    let m = get(&rt, "x");
+    rt.send("v", &m);
+    assert_error(&only(&mut rt, "v"), "invalid_request");
+    rt.process_exited(S1);
+    got(&mut rt, "v");
+    let before = file_effects(&rt).len();
+    let m = get(&rt, &fid(1));
+    rt.send("v", &m);
+    assert_eq!(file_effects(&rt).len(), before + 1);
 }
 
 /// An accepted prompt's files are a message's from then on, also while it

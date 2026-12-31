@@ -1237,6 +1237,26 @@ impl Attached {
         self.send_file(op, now_ms)
     }
 
+    /// `file_get`: the piece of a message's file that starts at `offset`,
+    /// for an own device. The host answers `file_data`. At most 2 may wait
+    /// for theirs; `busy`: ask again once those before it have come. The
+    /// whole file has the `digest` of the message's `files`, or it is
+    /// dropped.
+    pub fn send_file_get(
+        &mut self,
+        session_id: &str,
+        file_id: &str,
+        offset: u64,
+        now_ms: u64,
+    ) -> Result<(String, Vec<u8>), ConnectError> {
+        let op = Op::FileGet {
+            binding: self.read_binding(session_id)?,
+            file_id: file_id.into(),
+            offset,
+        };
+        self.send_file(op, now_ms)
+    }
+
     fn send_file(&mut self, op: Op, now_ms: u64) -> Result<(String, Vec<u8>), ConnectError> {
         let id = new_id();
         let frame = self.seal_op(&id, op, now_ms)?;

@@ -1,5 +1,6 @@
-//! The files a device sends beside a prompt (designs/agent-chat-host.md
-//! "Files"; wire: designs/protocol/atem-session-v1.md §6 "Files").
+//! The files a device sends beside a prompt, and those of messages that
+//! another device reads (designs/agent-chat-host.md "Files"; wire:
+//! designs/protocol/atem-session-v1.md §6 "Files").
 //!
 //! A file stands at `<state>/files/<session>/<file id>/<name>` (0600, in
 //! directories of 0700, all this user's), its record beside its directory
@@ -15,10 +16,15 @@
 //! to change: the store only looks whether it is there, and removes its
 //! directory when its time is over.
 //!
+//! A piece of a message's file goes out only while the file is the one that
+//! was sent: its digest is compared once, on a thread, and what the disk
+//! says of it ([`Stamp`]) before and after each read. Nothing is kept for
+//! the device that reads.
+//!
 //! [`Effect::File`]: crate::session_protocol::host::Effect::File
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
@@ -30,7 +36,7 @@ use sha2::{Digest, Sha256};
 use crate::chat::files::{FOLDER, FileRef};
 use crate::paths::create_private_dir;
 use crate::session_protocol::host::FileRequest;
-use crate::session_protocol::wire::{ErrorCode, is_session_id, is_uuid_v4};
+use crate::session_protocol::wire::{ErrorCode, Op, is_session_id, is_uuid_v4};
 
 const GIB: u64 = 1 << 30;
 const HOUR_MS: u64 = 60 * 60 * 1000;
@@ -81,9 +87,9 @@ pub struct Asked {
     pub re: String,
 }
 
-/// A request's answer: the file as it is now, or why not (a code and, for
-/// a person, a detail).
-pub type Answer = Result<FileState, Refusal>;
+/// A request's answer: `file_state` or `file_data`, or why not (a code and,
+/// for a person, a detail).
+pub type Answer = Result<Op, Refusal>;
 
 type Refusal = (ErrorCode, &'static str);
 
@@ -118,7 +124,39 @@ struct Kept {
     about: About,
     received: u64,
     /// Those who wait for the digest's check, while it runs.
-    checking: Option<Vec<Asked>>,
+    checking: Option<Vec<(Asked, Want)>>,
+    /// The last check: whether the bytes that stood there then are the file
+    /// that was sent.
+    judged: Option<(Stamp, bool)>,
+}
+
+/// What waits for a check.
+#[derive(Debug, Clone, Copy)]
+enum Want {
+    /// The end of an upload.
+    State,
+    /// The piece at this offset.
+    Piece(u64),
+}
+
+/// What the disk says of a file. The same twice: nothing wrote to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    file: (u64, u64),
+    size: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl Stamp {
+    fn of(meta: &std::fs::Metadata) -> Self {
+        Self {
+            file: (meta.dev(), meta.ino()),
+            size: meta.len(),
+            modified: (meta.mtime(), meta.mtime_nsec()),
+            changed: (meta.ctime(), meta.ctime_nsec()),
+        }
+    }
 }
 
 impl Kept {
@@ -139,12 +177,18 @@ pub struct ChatFiles {
     cleaned_at: u64,
 }
 
-/// Whether the bytes are the file named.
-type Checked = (Key, io::Result<bool>);
+/// Whether the bytes are the file named, and what the disk said before they
+/// were read.
+type Checked = (Key, io::Result<(Stamp, bool)>);
 
 const NOT_OPEN: &str = "no such upload; send file_open again";
 const WRONG_OFFSET: &str = "not the next piece; send file_open again";
 const NOT_SAVED: &str = "the file could not be saved";
+const GONE: Refusal = (ErrorCode::FileGone, "the file is no longer on this host");
+const CHANGED: Refusal = (
+    ErrorCode::FileChanged,
+    "the file was changed on this host after it was sent",
+);
 
 impl ChatFiles {
     /// The files under the runtime's state directory `state`, as an earlier
@@ -202,6 +246,12 @@ impl ChatFiles {
         out: &mut Pass,
     ) {
         let answer = match request {
+            FileRequest::Get { file_id, offset } => {
+                if let Some(answer) = self.get(session, file_id, offset, &asked).transpose() {
+                    out.answers.push((asked, answer));
+                }
+                return;
+            }
             FileRequest::Open(file) => self.start(session, owner, file, &asked, now_ms, out),
             FileRequest::Put {
                 file_id,
@@ -217,8 +267,93 @@ impl ChatFiles {
             }
         };
         if let Some(answer) = answer.transpose() {
-            out.answers.push((asked, answer));
+            out.answers.push((asked, answer.map(Op::FileState)));
         }
+    }
+
+    /// `file_get`, for an own device that sees `session`. A conversation
+    /// continued in a new session still shows its older messages: a file
+    /// that isn't this session's is any session's with its id, which only
+    /// someone who read its message has.
+    fn get(
+        &mut self,
+        session: &str,
+        file_id: String,
+        offset: u64,
+        asked: &Asked,
+    ) -> Result<Option<Op>, Refusal> {
+        let key = (session.to_string(), file_id);
+        let mut keys = self.kept.keys();
+        let key = match self.kept.contains_key(&key) {
+            true => key,
+            false => keys.find(|k| k.1 == key.1).cloned().ok_or(GONE)?,
+        };
+        self.piece(&key, offset, asked)
+    }
+
+    /// The piece of a message's file at `offset`; none while the file is
+    /// compared with the one that was sent (the check's end answers `asked`).
+    fn piece(&mut self, key: &Key, offset: u64, asked: &Asked) -> Result<Option<Op>, Refusal> {
+        let kept = self.kept.get_mut(key).ok_or(GONE)?;
+        let file = &kept.about.file;
+        if !kept.about.ready || kept.about.named_at.is_none() {
+            return Err(GONE);
+        }
+        if offset >= file.size {
+            return Err((ErrorCode::InvalidRequest, "the file ends before this piece"));
+        }
+        if let Some(waiting) = &mut kept.checking {
+            waiting.push((asked.clone(), Want::Piece(offset)));
+            return Ok(None);
+        }
+        let path = self.root.join(&key.0).join(&key.1).join(&file.name);
+        let (disk, stamp) = open(&path).map_err(|error| not_read(&error))?;
+        if stamp.size != file.size {
+            return Err(CHANGED);
+        }
+        if let Some((judged, same)) = kept.judged
+            && judged == stamp
+        {
+            if !same {
+                return Err(CHANGED);
+            }
+            let mut bytes = vec![0; (file.size - offset).min(PIECE_BYTES as u64) as usize];
+            let read = disk.read_exact_at(&mut bytes, offset);
+            let after = disk.metadata().map(|meta| Stamp::of(&meta));
+            // Else it changed under the read.
+            if read.is_ok() && after.is_ok_and(|after| after == stamp) {
+                return Ok(Some(Op::FileData {
+                    file_id: key.1.clone(),
+                    offset,
+                    data: STANDARD.encode(bytes),
+                }));
+            }
+        }
+        self.check(key, asked, Want::Piece(offset))?;
+        Ok(None)
+    }
+
+    /// Starts the check of a file's digest, which `asked` waits for.
+    fn check(&mut self, key: &Key, asked: &Asked, want: Want) -> Result<(), Refusal> {
+        let Some(kept) = self.kept.get(key) else {
+            return Err((ErrorCode::Busy, NOT_SAVED));
+        };
+        let digest = kept.about.file.digest.clone();
+        // An upload's bytes are written through to the disk first.
+        let sync = !kept.about.ready;
+        let path = self.path(key, &kept.about.file);
+        let (of, done) = (key.clone(), self.checks.0.clone());
+        let thread = std::thread::Builder::new().name("file check".into());
+        thread
+            .spawn(move || {
+                let checked = check(&path, &digest, sync);
+                let _ = done.send((of, checked));
+            })
+            .map_err(|error| not_saved("check", &error))?;
+        if let Some(kept) = self.kept.get_mut(key) {
+            kept.checking = Some(vec![(asked.clone(), want)]);
+        }
+        Ok(())
     }
 
     /// `file_open`.
@@ -307,6 +442,7 @@ impl ChatFiles {
             about,
             received: 0,
             checking: None,
+            judged: None,
         };
         self.kept.insert(key.clone(), kept);
         Ok(())
@@ -377,22 +513,10 @@ impl ChatFiles {
             return Ok(Some(kept.state()));
         }
         if let Some(waiting) = &mut kept.checking {
-            waiting.push(asked.clone());
+            waiting.push((asked.clone(), Want::State));
             return Ok(None);
         }
-        let digest = kept.about.file.digest.clone();
-        let path = self.path(key, &self.kept[key].about.file);
-        let (of, done) = (key.clone(), self.checks.0.clone());
-        let thread = std::thread::Builder::new().name("file check".into());
-        thread
-            .spawn(move || {
-                let checked = check(&path, &digest);
-                let _ = done.send((of, checked));
-            })
-            .map_err(|error| not_saved("check", &error))?;
-        if let Some(kept) = self.kept.get_mut(key) {
-            kept.checking = Some(vec![asked.clone()]);
-        }
+        self.check(key, asked, Want::State)?;
         Ok(None)
     }
 
@@ -408,12 +532,26 @@ impl ChatFiles {
         }
     }
 
-    fn checked(&mut self, key: &Key, checked: io::Result<bool>, out: &mut Pass) {
+    fn checked(&mut self, key: &Key, checked: io::Result<(Stamp, bool)>, out: &mut Pass) {
         let Some(kept) = self.kept.get_mut(key) else {
             return;
         };
         let waiting = kept.checking.take().unwrap_or_default();
-        let answer = match checked {
+        kept.judged = checked.as_ref().ok().copied();
+        if kept.about.ready {
+            for (asked, want) in waiting {
+                let answer = match (&checked, want) {
+                    (Err(error), _) => Err(not_read(error)),
+                    (Ok(_), Want::Piece(offset)) => self.piece(key, offset, &asked),
+                    (Ok(_), Want::State) => Ok(Some(Op::FileState(self.kept[key].state()))),
+                };
+                if let Some(answer) = answer.transpose() {
+                    out.answers.push((asked, answer));
+                }
+            }
+            return;
+        }
+        let answer = match checked.map(|(_, same)| same) {
             Ok(true) => {
                 kept.about.ready = true;
                 let (about, state) = (kept.about.clone(), kept.state());
@@ -421,7 +559,7 @@ impl ChatFiles {
                     not_saved("record", &error);
                 }
                 out.ready.push((key.clone(), about.owner));
-                Ok(state)
+                Ok(Op::FileState(state))
             }
             Ok(false) => {
                 self.forget(key, out);
@@ -432,8 +570,11 @@ impl ChatFiles {
             }
             Err(error) => Err(not_saved("check", &error)),
         };
-        out.answers
-            .extend(waiting.into_iter().map(|asked| (asked, answer.clone())));
+        out.answers.extend(
+            waiting
+                .into_iter()
+                .map(|(asked, _)| (asked, answer.clone())),
+        );
     }
 
     fn clean(&mut self, now_ms: u64, waits: &dyn Fn(&Key) -> bool, out: &mut Pass) {
@@ -575,6 +716,7 @@ impl ChatFiles {
             about,
             received,
             checking: None,
+            judged: None,
         })
     }
 }
@@ -615,13 +757,27 @@ fn append(path: &Path, offset: u64, bytes: &[u8]) -> io::Result<()> {
     })
 }
 
-/// The file's bytes are on the disk and have `digest`.
-fn check(path: &Path, digest: &str) -> io::Result<bool> {
-    let mut file = std::fs::OpenOptions::new()
+/// The plain file at `path`, open for reading.
+fn open(path: &Path) -> io::Result<(std::fs::File, Stamp)> {
+    let file = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        // Not blocked by a pipe the agent put there.
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
-    file.sync_all()?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    Ok((file, Stamp::of(&meta)))
+}
+
+/// Whether the file's bytes have `digest`, and its stamp from before they
+/// were read; `sync`: they are written through to the disk first.
+fn check(path: &Path, digest: &str, sync: bool) -> io::Result<(Stamp, bool)> {
+    let (mut file, stamp) = open(path)?;
+    if sync {
+        file.sync_all()?;
+    }
     let mut hash = Sha256::new();
     let mut buffer = vec![0; 256 * 1024];
     loop {
@@ -630,7 +786,19 @@ fn check(path: &Path, digest: &str) -> io::Result<bool> {
             n => hash.update(&buffer[..n]),
         }
     }
-    Ok(atem_client::encoding::hex(&hash.finalize()) == digest)
+    let same = atem_client::encoding::hex(&hash.finalize()) == digest;
+    Ok((stamp, same))
+}
+
+/// The refusal for a file that couldn't be read (its reason in runtime.log,
+/// without the file's name).
+fn not_read(error: &io::Error) -> Refusal {
+    let gone = [Some(libc::ENOENT), Some(libc::ELOOP), Some(libc::ENOTDIR)];
+    if error.kind() == io::ErrorKind::NotFound || gone.contains(&error.raw_os_error()) {
+        return GONE;
+    }
+    eprintln!("atem runtime: a message's file: {error}");
+    (ErrorCode::Busy, "the file could not be read")
 }
 
 /// The refusal for a failed write (its reason in runtime.log, without the

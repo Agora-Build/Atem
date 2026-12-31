@@ -427,6 +427,11 @@ Two equivalent forms; the chat form answers in chat ops.
   `no_space`: the host is full. Cancel with `file_drop`. Files are kept for 7
   days from when the message was given to the agent; its `files` say
   `removed: true` after that. The rules: [session-v1 §6](protocol/atem-session-v1.md#files).
+- **Opening a message's file** is for the account's own devices, not for an
+  integration or a browser grant (`forbidden`). Each file of a `message` has its
+  `digest` (SHA-256): a device that has no such file reads it with `file_get`,
+  piece by piece, `view` being enough. `file_gone`: it isn't on the host any
+  more; `file_changed`: the agent changed it. The same section has the rules.
 
 ### 3.3 Receipt states and their chat form
 
@@ -942,8 +947,8 @@ Ops: the channel's `hello` (`revision: 9`), `list`, chat `open`/`submit` or sess
 ## 8. Limits and what's not there yet
 
 - No output of a `/` command (section 3.7).
-- **Not implemented:** reading a message's files back from the host, and files
-  in a prompt while the host is offline.
+- **Not implemented:** files in a prompt while the host is offline, and files
+  the agent made.
 - A host without a pinned device list serves no chat at all. A host with one
   (`designs/account-trust.md`) admits several devices, services and browsers at once, each in its own
   end-to-end `atem-ch1` channel the relay can't read.

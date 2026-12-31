@@ -132,6 +132,9 @@ async function main() {
     await fileState(conn.sendFilePut(ses, file.fileId, 90_000, pieces[1], mono())),
   ];
   const named = await submitFile();
+  // Reading a message's file back is an own device's.
+  const get = await exchange(conn.sendFileGet(ses, file.fileId, 0, mono()), (ev) => ev.some((e) => e.type === "error" || e.op === "file_data"));
+  expect(get.some((e) => e.type === "error" && e.code === "forbidden"), "a browser grant reads no file back");
   states.push(await fileState(conn.sendFileDrop(ses, file.fileId, mono())));
   const notReady = (await submitFile()).find((e) => e.type === "error");
   expect(JSON.stringify(JSON.parse(notReady.json).data.file_ids) === JSON.stringify([file.fileId]), `the file that isn't there: ${notReady.json}`);

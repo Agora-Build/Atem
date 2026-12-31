@@ -3806,7 +3806,16 @@ impl HostBridge {
         for (sid, file_id) in done.gone {
             self.host.file_gone(&sid, &file_id);
         }
-        for (Asked { attachment, re }, answer) in done.answers {
+        for (Asked { attachment, re }, mut answer) in done.answers {
+            // More pieces than the device's channel takes would close it.
+            if matches!(answer, Ok(wire::Op::FileData { .. }))
+                && self.r9.backlog(&attachment) > R9_FRAME_BACKLOG
+            {
+                answer = Err((
+                    wire::ErrorCode::Busy,
+                    "ask again once the pieces before it came",
+                ));
+            }
             let effects = self.host.file_answer(&attachment, re, answer);
             self.exec(effects, cx);
         }

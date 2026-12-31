@@ -6,6 +6,10 @@
 //! (`files`, their ids). An upload that was cut goes on from the `received`
 //! that `file_open` answers. `file_drop` removes a file no message named.
 //!
+//! An own device that hasn't a message's file asks for it piece by piece
+//! (`file_get`, answered by `file_data`) and compares the whole with the
+//! `digest` the message gives.
+//!
 //! The rules here are the app's to check before it sends and the host's to
 //! enforce (`invalid_request`). A name is only ever shown, and used as one
 //! path component on the host.
@@ -19,7 +23,7 @@ use super::wire::{is_digest, is_uuid_v4};
 pub const MAX_FILE_BYTES: u64 = 50 * 1024 * 1024;
 /// Files per message.
 pub const MAX_FILES: usize = 10;
-/// The bytes one `file_put` carries, before base64.
+/// The bytes one `file_put` or `file_data` carries, before base64.
 pub const PIECE_BYTES: usize = 96 * 1024;
 pub const MAX_NAME_BYTES: usize = 255;
 pub const MAX_MEDIA_TYPE_BYTES: usize = 127;

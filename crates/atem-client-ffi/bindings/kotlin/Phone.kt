@@ -10,6 +10,7 @@ import java.io.DataOutputStream
 import java.io.File
 import java.net.Socket
 import java.security.MessageDigest
+import java.util.Base64
 import java.util.UUID
 import uniffi.atem_client_ffi.*
 
@@ -140,6 +141,18 @@ private fun run(args: Array<String>) {
         receipts(ev).contains("completed") || ev.any { it is ClientEvent.Error }
     }
     val named = prompt(listOf(file.fileId))
+    // Read back, as a device that hasn't it does.
+    val read = listOf(0uL, 98_304uL).map { offset ->
+        val out = conn.sendFileGet(ses, file.fileId, offset, mono())
+        val events = exchange(out) { ev -> ev.any { it is ClientEvent.Session && it.re == out.id || it is ClientEvent.Error } }
+        when (val answer = events.last { it is ClientEvent.Session && it.re == out.id || it is ClientEvent.Error }) {
+            is ClientEvent.Session -> Base64.getDecoder().decode(Json.parse(answer.json)["data"]["data"].s())
+            is ClientEvent.Error -> answer.code.toByteArray()
+            else -> fail("file_data")
+        }
+    }
+    expect(read[0].contentEquals(whole), "the file read back")
+    expect(String(read[1]) == "invalid_request", "nothing after its end")
     val unknown = UUID.randomUUID().toString()
     val notReady = prompt(listOf(file.fileId, unknown)).filterIsInstance<ClientEvent.Error>().single()
     expect(Json.parse(notReady.json)["data"]["file_ids"] == listOf(unknown), "the file that isn't there: ${notReady.json}")
