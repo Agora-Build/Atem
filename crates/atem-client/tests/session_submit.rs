@@ -6,7 +6,9 @@
 //! `invalid_request`); it is never part of the payload digest. A prompt's
 //! `files` decode only as a list of strings, in its payload and so in its
 //! digest; a host takes 1 to 10 different UUID v4s (else `invalid_request`),
-//! each a file it has (else `files_not_ready`).
+//! each a file it has (else `files_not_ready`). The `command` of a `!` command
+//! (R9.19) decodes only as two strings beside a prompt, in its digest too; what
+//! the host's reader says of the submit is `chat_command`.
 //!
 //! `write_submit_vectors` (ignored) writes the file from `submit_vectors`,
 //! whose expected verdicts are written here by hand. The other tests read
@@ -17,14 +19,18 @@
 mod support;
 
 use atem_client::canonical;
+use atem_client::commands::{Command, CommandKind, CommandRun, is_chat_command};
+use atem_client::session::commands::read_chat_command;
 use atem_client::session::files::check_file_ids;
 use atem_client::session::wire::{self, Deliver, Envelope, Op};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use serde_json::{Map, Value, json};
 use support::{fixtures_dir, load};
 
 const FILE: &str = "session/submit-v1";
 
-const NOTE: &str = "session-v1 submits (§6) with and without deliver (queue: feature chat.queue) and files (the ids of uploaded files, in a prompt's payload): a case's message is {type: session, data}, data the base with the fields in set set and those in unset removed. decodes false: the strict decoder refuses it (unsupported_version): deliver decodes only as a JSON string, files only as a list of strings. decodes true: it decodes, deliver as read (null when absent), payload_digest the payload's (sha256 of its JCS form, files included; deliver is an admission parameter, never in it), and host the verdict of a host listing chat.queue on a running session with chat whose lease nobody holds and which has no files, for an attachment with control: accepted; invalid_request (a deliver value other than queue, deliver beside a kind other than prompt, or files that aren't 1 to 10 different lowercase UUID v4s: field rules like acquire's, checked before any lease or session state); files_not_ready (files that keep their rules and aren't there: nothing is accepted); or stale_lease (a lease epoch nobody holds: deliver passed its rules, the lease check refused the submit). A client sends deliver: X only when the welcome lists chat.X.";
+const NOTE: &str = "session-v1 submits (§6) with and without deliver (queue: feature chat.queue) and files (the ids of uploaded files, in a prompt's payload): a case's message is {type: session, data}, data the base with the fields in set set and those in unset removed. decodes false: the strict decoder refuses it (unsupported_version): deliver decodes only as a JSON string, files only as a list of strings, command only as {statement, signature}, two strings. decodes true: it decodes, deliver as read (null when absent), payload_digest the payload's (sha256 of its JCS form, files and command included; deliver is an admission parameter, never in it), and host the verdict of a host listing chat.queue on a running session with chat whose lease nobody holds and which has no files, for an attachment with control: accepted; invalid_request (a deliver value other than queue, deliver beside a kind other than prompt, or files that aren't 1 to 10 different lowercase UUID v4s: field rules like acquire's, checked before any lease or session state); files_not_ready (files that keep their rules and aren't there: nothing is accepted); or stale_lease (a lease epoch nobody holds: deliver passed its rules, the lease check refused the submit). A prompt that is a ! command (its first character that isn't blank is !) or carries a command (session-v1 R9.19) has host null, since a host's verdict is its statement's and its switch's too (session/commands-v1, chat_submits), and chat_command: the detail of the invalid_request that the submit's own rules come to, or null, for one of the owner's devices (own_device) and for a service or a browser grant with all five ops (service). Its statement is atem-command-v1 in standard base64; its signature stands for one, and nothing here checks it. A client sends deliver: X only when the welcome lists chat.X.";
 
 /// The base: an acquiring Send marked `deliver: "queue"`.
 fn base() -> Value {
@@ -89,6 +95,183 @@ fn with_files(name: &str, ids: Vec<String>, host: &str) -> Value {
     ok(name, set, &["deliver"], None, host)
 }
 
+/// The two strings a `!` command's prompt carries: the statement of `kind` for
+/// this prompt, or other bytes, and a signature nothing here checks.
+fn signed(statement: &[u8]) -> Value {
+    json!({"statement": STANDARD.encode(statement), "signature": STANDARD.encode([1; 64])})
+}
+
+/// The statement that the base's submit of `!cargo test` carries.
+fn statement(kind: fn(CommandRun) -> CommandKind) -> Vec<u8> {
+    let base = base();
+    let target = &base["binding"]["target"];
+    let text = |v: &Value| v.as_str().unwrap().to_owned();
+    Command {
+        account: text(&target["account_id"]),
+        signer: "mgr-1".into(),
+        host_id: text(&target["atem_device_id"]),
+        channel_id: "0123456789abcdef0123456789abcdef".into(),
+        age_ms: 1200,
+        run_id: text(&base["request_id"]),
+        kind: kind(CommandRun {
+            session_id: text(&target["session_id"]),
+            process_gen: text(&target["process_gen"]),
+            text: "!cargo test".into(),
+        }),
+    }
+    .encode()
+}
+
+/// A prompt that is a `!` command or carries `command`, and the detail its own
+/// rules come to: for one of the owner's devices and for a service.
+fn chat_command(
+    name: &str,
+    payload: Value,
+    own_device: Option<&str>,
+    service: Option<&str>,
+) -> Value {
+    let mut case = ok(name, json!({"payload": payload}), &["deliver"], None, "");
+    case["host"] = Value::Null;
+    case["chat_command"] = json!({"own_device": own_device, "service": service});
+    case
+}
+
+/// Refused alike whoever sent it.
+fn chat_command_refused(name: &str, payload: Value, why: &str) -> Value {
+    chat_command(name, payload, Some(why), Some(why))
+}
+
+/// The cases of `!` commands.
+fn chat_commands() -> Vec<Value> {
+    let good = signed(&statement(CommandKind::Chat));
+    let of = |text: &str| json!({"text": text, "command": good});
+    let with = |field: &str, value: Value| {
+        let mut payload = of("!cargo test");
+        payload[field] = value;
+        payload
+    };
+    let changed = |field: &str, value: Value| {
+        let mut command = good.clone();
+        command[field] = value;
+        with("command", command)
+    };
+    let alone = |text: &str| json!({"text": text});
+    let queued = |name: &str, payload: Value, why: &str| {
+        let mut case = chat_command_refused(name, payload, why);
+        case["unset"] = json!([]);
+        case["deliver"] = json!("queue");
+        case
+    };
+    let confirmation = Some("a ! command needs its confirmation");
+    let starts = "a ! command starts with the !";
+    let mut leased_one = chat_command("command_under_the_lease", of("!cargo test"), None, None);
+    leased_one["set"]["binding"] = leased();
+    leased_one["unset"] = json!(["acquire", "deliver"]);
+    let undecoded =
+        |name: &str, command: Value| refused(name, json!({"payload": with("command", command)}));
+    vec![
+        chat_command("command", of("!cargo test"), None, None),
+        leased_one,
+        chat_command("command_alone", alone("!cargo test"), confirmation, None),
+        chat_command(
+            "command_alone_with_a_blank_first",
+            alone(" !cargo test"),
+            confirmation,
+            Some(starts),
+        ),
+        chat_command(
+            "command_alone_with_a_hidden_character_first",
+            alone("\u{feff}!cargo test"),
+            confirmation,
+            Some("text has a hidden character"),
+        ),
+        chat_command_refused("command_with_a_blank_first", of(" !cargo test"), starts),
+        chat_command_refused("command_beside_another_text", of("cargo test"), starts),
+        chat_command_refused("command_beside_no_text", of(""), "text is empty"),
+        chat_command_refused(
+            "command_of_the_sign_alone",
+            of("! "),
+            "a ! command is empty",
+        ),
+        chat_command_refused(
+            "command_of_two_lines",
+            of("!cargo test\nls"),
+            "a command is one line",
+        ),
+        chat_command_refused(
+            "command_with_a_control_character",
+            of("!cargo test\r"),
+            "text has a control character",
+        ),
+        chat_command_refused(
+            "command_with_files",
+            with("files", json!([file_id(1)])),
+            "a ! command takes no files",
+        ),
+        queued(
+            "command_queue",
+            of("!cargo test"),
+            "a ! command never waits",
+        ),
+        queued(
+            "command_with_files_queue",
+            with("files", json!([file_id(1)])),
+            "a ! command takes no files",
+        ),
+        chat_command_refused(
+            "command_of_a_run",
+            with("command", signed(&statement(CommandKind::Run))),
+            "the statement's kind isn't chat",
+        ),
+        chat_command_refused(
+            "command_of_the_switch",
+            with("command", signed(&statement(|_| CommandKind::On))),
+            "the statement's kind isn't chat",
+        ),
+        chat_command_refused(
+            "command_of_no_statement",
+            with("command", signed(b"")),
+            "unexpected label",
+        ),
+        chat_command_refused(
+            "command_statement_no_base64",
+            changed("statement", json!("*")),
+            "statement",
+        ),
+        chat_command_refused(
+            "command_signature_no_base64",
+            changed("signature", json!("*")),
+            "signature",
+        ),
+        undecoded("command_null", Value::Null),
+        undecoded("command_a_string", good["statement"].clone()),
+        undecoded(
+            "command_array",
+            json!([good["statement"], good["signature"]]),
+        ),
+        undecoded(
+            "command_without_a_signature",
+            json!({"statement": good["statement"]}),
+        ),
+        refused(
+            "command_statement_a_number",
+            json!({"payload": changed("statement", json!(1))}),
+        ),
+        refused(
+            "command_with_a_third_member",
+            json!({"payload": changed("kind", json!("chat"))}),
+        ),
+        refused(
+            "command_without_a_text",
+            json!({"payload": {"command": good}}),
+        ),
+        refused(
+            "command_beside_an_interrupt",
+            json!({"kind": "interrupt", "payload": {"command": good}}),
+        ),
+    ]
+}
+
 /// A kind other than `prompt` under a held lease, with `deliver`.
 fn other_kind(name: &str, kind: &str, payload: Value) -> Value {
     ok(
@@ -101,7 +284,7 @@ fn other_kind(name: &str, kind: &str, payload: Value) -> Value {
 }
 
 fn submit_vectors() -> Value {
-    let cases = vec![
+    let mut cases = vec![
         ok("prompt", json!({}), &["deliver"], None, "accepted"),
         ok("prompt_queue", json!({}), &[], Some("queue"), "accepted"),
         ok(
@@ -203,6 +386,7 @@ fn submit_vectors() -> Value {
         ),
         refused("files_null", files("read this", Value::Null)),
     ];
+    cases.extend(chat_commands());
     json!({
         "name": FILE,
         "kind": "vectors",
@@ -211,42 +395,6 @@ fn submit_vectors() -> Value {
         "base": base(),
         "cases": cases,
     })
-}
-
-/// `command`, a `!` command's signed statement, decodes as exactly two strings
-/// beside a prompt; what they hold, and that nothing stands beside it, are the
-/// host's rules. The payload's digest covers it.
-#[test]
-fn a_prompts_command_is_two_strings() {
-    let decodes = |set: Value| {
-        let case = json!({"set": set, "unset": []});
-        let message = message_of(&case, &base()).to_string();
-        wire::decode(message.as_bytes()).is_ok()
-    };
-    let with = |command: Value| json!({"payload": {"text": "!ls", "command": command}});
-    let signed = json!({"statement": "", "signature": "no base64"});
-    assert!(decodes(with(signed.clone())));
-    let mut beside_files = with(signed.clone());
-    beside_files["payload"]["files"] = json!([file_id(1)]);
-    assert!(decodes(beside_files));
-    for command in [
-        Value::Null,
-        json!("x"),
-        json!([]),
-        json!({}),
-        json!({"statement": ""}),
-        json!({"statement": "", "signature": 1}),
-        json!({"statement": "", "signature": "", "more": ""}),
-    ] {
-        assert!(!decodes(with(command.clone())), "{command}");
-    }
-    let alone = json!({"payload": {"command": signed}});
-    assert!(!decodes(alone), "a prompt has its text");
-    let interrupt = json!({"kind": "interrupt", "payload": {"command": signed}});
-    assert!(!decodes(interrupt));
-    let digest = |payload: &Value| canonical::payload_digest(payload).unwrap();
-    let payload = &with(signed)["payload"];
-    assert_ne!(digest(payload), digest(&json!({"text": "!ls"})));
 }
 
 /// A case's session message.
@@ -288,7 +436,7 @@ fn submit_file_is_what_the_generator_makes() {
 fn submits_decode_as_the_vectors_say() {
     let file = load(FILE);
     let cases = file["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), 28);
+    assert_eq!(cases.len(), 55);
     for case in cases {
         let name = case["name"].as_str().unwrap();
         let bytes = serde_json::to_vec(&message_of(case, &file["base"])).unwrap();
@@ -318,7 +466,19 @@ fn submits_decode_as_the_vectors_say() {
         );
         // Only `queue` names a mode; a host refuses any other.
         let mode = deliver.as_deref().map(Deliver::parse);
-        if mode == Some(None) {
+        let text = payload["text"].as_str().unwrap_or_default();
+        let is_command = is_chat_command(text) || payload.get(wire::COMMAND_FIELD).is_some();
+        assert_eq!(case["host"].is_null(), is_command, "{name}");
+        if is_command {
+            for (who, own_device) in [("own_device", true), ("service", false)] {
+                let read = read_chat_command(payload, deliver.is_some(), own_device);
+                assert_eq!(
+                    read.err(),
+                    case["chat_command"][who].as_str(),
+                    "{name}: {who}"
+                );
+            }
+        } else if mode == Some(None) {
             assert_eq!(case["host"], "invalid_request", "{name}");
         } else if let Some(files) = payload.get(wire::FILES_FIELD) {
             let good = check_file_ids(&wire::file_ids(files).unwrap());
@@ -348,5 +508,5 @@ fn submits_decode_as_the_vectors_say() {
     ] {
         assert!(hosts.contains(&verdict), "{verdict}");
     }
-    assert_eq!(cases.iter().filter(|c| c["decodes"] == false).count(), 8);
+    assert_eq!(cases.iter().filter(|c| c["decodes"] == false).count(), 16);
 }

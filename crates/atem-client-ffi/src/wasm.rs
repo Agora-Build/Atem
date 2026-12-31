@@ -2494,7 +2494,8 @@ pub fn command_text_problem(text: String) -> JsResult<JsValue> {
 
 /// A command statement read strictly (`commands::command_statement_read`):
 /// `{account, signer, hostId, channelId, ageMs, runId, run}`, `run`
-/// `{sessionId, processGen, text}`, or `null` for the switch.
+/// `{sessionId, processGen, text, inChat}` (`inChat`: a `!` command of the
+/// chat, which the agent runs), or `null` for the switch.
 #[wasm_bindgen(js_name = commandStatementRead)]
 pub fn command_statement_read(statement: Vec<u8>) -> JsResult<JsValue> {
     ok(crate::commands::command_statement_read(statement))
@@ -2502,7 +2503,7 @@ pub fn command_statement_read(statement: Vec<u8>) -> JsResult<JsValue> {
 
 /// A command statement waiting for its signature
 /// (`commands::CommandRequest`): an immutable handle. A connection's
-/// `commandsOnRequest` and `commandRunRequest` make one.
+/// `commandsOnRequest`, `commandRunRequest` and `chatCommandRequest` make one.
 #[wasm_bindgen]
 pub struct CommandRequest(std::sync::Arc<crate::commands::CommandRequest>);
 
@@ -4890,7 +4891,9 @@ impl ClientConnection {
         ok(self.0.release(session_id, ms(now_ms)?))
     }
     /// The two optional arguments are last: `deliver` (`"queue"`), then
-    /// `files` (the ids of uploaded files, an array of strings).
+    /// `files` (the ids of uploaded files, an array of strings). A text that is
+    /// a `!` command goes from a service or a browser grant with all five ops
+    /// only; a device's goes with `submitChatCommand`.
     #[wasm_bindgen(js_name = submitPrompt)]
     pub fn submit_prompt(
         &self,
@@ -5175,6 +5178,31 @@ impl ClientConnection {
             .0
             .command_run_request(log.0.clone(), session_id, text, ms(now_ms)?))
         .map(CommandRequest)
+    }
+    /// The statement of a `!` command of the chat, which the agent of the
+    /// session runs: a `CommandRequest`. `text` is the whole message with its
+    /// `!`; the blanks around it are left out.
+    #[wasm_bindgen(js_name = chatCommandRequest)]
+    pub fn chat_command_request(
+        &self,
+        log: &MembershipLog,
+        session_id: String,
+        text: String,
+        now_ms: f64,
+    ) -> JsResult<CommandRequest> {
+        err(self
+            .0
+            .chat_command_request(log.0.clone(), session_id, text, ms(now_ms)?))
+        .map(CommandRequest)
+    }
+    /// The signed statement `{statement, signature}` of `chatCommandRequest`,
+    /// sent as the prompt it says, its request id the statement's `runId`:
+    /// `{id, frame}`.
+    #[wasm_bindgen(js_name = submitChatCommand)]
+    pub fn submit_chat_command(&self, command: JsValue, now_ms: f64) -> JsResult<JsValue> {
+        ok(self
+            .0
+            .submit_chat_command(io_js(command, SIGNED, "command")?, ms(now_ms)?))
     }
     /// `commands_set`: on with a signed statement `{statement, signature}`,
     /// off with `null`: `{id, frame}`; only to a host listing

@@ -11,6 +11,9 @@
 //!   returns (`send_commands_set`, `send_command_run`); `sign_command` signs
 //!   and finishes in one call. A statement fits only the connection it was
 //!   built on, and the host takes it for five minutes.
+//! - **A `!` command of the chat**, which the agent runs and reads, is the same
+//!   with `ClientConnection::chat_command_request` and `submit_chat_command`,
+//!   whose answers are a prompt's receipts.
 //! - `ClientConnection::send_command_open`, `send_command_stop` and
 //!   `send_command_read` need no statement, nor does turning commands off.
 //! - [`command_text_problem`] says while the person types why a text can't

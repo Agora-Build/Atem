@@ -26,8 +26,9 @@ anything it reproduces a known answer the Rust code computed: the signature
 of the credentials vectors' directory by `mgr-1`.
 
 Every expectation is derived, not hand-typed: a strict reader of the
-statement, the host's verifier, the app's builder, and a strict reader of each
-message, each refusing in its fixed order. A case is refused unless its
+statement, the host's verifier, its check of a `!` command against the submit
+it came with, the app's builder, and a strict reader of each message, each
+refusing in its fixed order. A case is refused unless its
 outcome is the one it was built for.
 
 Usage:
@@ -296,6 +297,17 @@ def check_text(text):
         raise invalid("text has a space after the \\ at a line's end")
 
 
+def check_chat_text(text):
+    """A `!` command of the chat: a command's text first."""
+    check_text(text)
+    if text[0] != "!":
+        raise invalid("a ! command starts with the !")
+    if not text[1:].strip(" \t\n"):
+        raise invalid("a ! command is empty")
+    if "\n" in text:
+        raise invalid("a command is one line")
+
+
 def parse(statement):
     """The strict reader: the size, `enc`, the label, the eleven fields, then
     each field in the statement's order."""
@@ -320,7 +332,7 @@ def parse(statement):
         raise invalid("age_ms isn't 8 bytes")
     out["age_ms"] = int.from_bytes(f[5], "big")
     rule("age_ms", lambda n: n <= MAX_SAFE_INTEGER, "age_ms is above 2^53-1")
-    rule("kind", lambda k: k in ("on", "run"), "kind isn't on, run or chat")
+    rule("kind", lambda k: k in ("on", "run", "chat"), "kind isn't on, run or chat")
     if out["kind"] == "on":
         for name in ("session_id", "process_gen"):
             rule(name, lambda t: t == "", f"{name} isn't empty with on")
@@ -332,7 +344,7 @@ def parse(statement):
         rule("text", lambda t: t == "", "text isn't empty with on")
         return out
     rule("text", lambda _: True, "text isn't UTF-8")
-    check_text(out["text"])
+    (check_chat_text if out["kind"] == "chat" else check_text)(out["text"])
     return out
 
 
@@ -379,6 +391,15 @@ def verify_command(lst, principal, host_id, channel_id, statement, signature):
     if (c["account"], c["host_id"], c["channel_id"]) != (lst["account"], host_id, channel_id):
         raise doesnt_fit()
     return c
+
+
+def verify_chat_command(lst, principal, host_id, channel_id, statement, signature, submit):
+    """The host's check of a `!` command: `verify_command`, and that the
+    statement is of kind chat and says what the submit does."""
+    c = verify_command(lst, principal, host_id, channel_id, statement, signature)
+    says = {"request_id": c["run_id"], **{f: c[f] for f in ("session_id", "process_gen", "text")}}
+    if c["kind"] != "chat" or says != submit:
+        raise doesnt_fit()
 
 
 def command_request(lst, fields):
@@ -539,7 +560,9 @@ NOTE = (
     "blank_after_backslash), or null. "
     "requests_refused: what a builder refuses before the "
     "person is asked. verify_refused: what the host refuses, of the statement that came over the channel "
-    "channel_id of principal to host_id. ages: a statement built age_ms after the welcome that comes "
+    "channel_id of principal to host_id. chat_submits: the same check for a ! command of the chat, which "
+    "came with a prompt submit: submit is the submit's request_id, its binding's session_id and "
+    "process_gen, and its prompt; code and detail are null when the host takes it. ages: a statement built age_ms after the welcome that comes "
     "elapsed_ms after it, taken or refused. code and detail are the session error's. requests and "
     "requests_malformed: messages an app sends, read or refused by the host; read and refused: messages a "
     "host sends, read or refused by an app; why is the field that breaks its rule, fields for a missing or "
@@ -587,6 +610,9 @@ def build(directory):
     def run(signer="mgr-1", **changes):
         return on(signer, kind="run", session_id=SES, process_gen=GEN, text="git status") | changes
 
+    def chat(signer="mgr-1", **changes):
+        return run(signer, kind="chat", text="!git status") | changes
+
     def sign_as(device_id, statement):
         alg, secret = secrets[device_id]
         return p256_sign(secret, statement) if alg == "p256" else ed25519.Ed25519PrivateKey.from_private_bytes(secret).sign(statement)
@@ -611,6 +637,11 @@ def build(directory):
         ("run_of_many_lines", run(text="cd crates\n\tcargo test -- \"naïve 日本\" \U0001f680\n\n# \u2764\ufe0f done\n")),
         ("run_of_one_byte", run(text="w")),
         ("run_of_the_longest_text", run(text="x" * MAX_TEXT_BYTES)),
+        ("chat", chat()),
+        ("chat_by_a_device_without_manage", chat("viewer-1", text="!cargo test")),
+        ("chat_with_blanks_in_it", chat(text="! ls\t\"naïve 日本\" ")),
+        ("chat_of_two_signs", chat(text="!!")),
+        ("chat_of_the_longest_text", chat(text="!" + "x" * (MAX_TEXT_BYTES - 1))),
     ]:
         statement = command_request(lst, fields)
         signature = sign_as(fields["signer"], statement)
@@ -621,6 +652,7 @@ def build(directory):
     good = encode(run())
     hidden = "text has a hidden character"
     blank = "text has a space after the \\ at a line's end"
+    starts = "a ! command starts with the !"
     raw = lambda name, value: enc([LABEL] + [value if f == name else v for f, v in zip(FIELDS, raw_fields(run()))])
     parse_refused = [
         {"name": name, "statement": statement.hex(), "why": derived(why, parse, statement)["detail"]}
@@ -662,6 +694,30 @@ def build(directory):
             ("text_with_another_space", encode(run(text="ls\u00a0-l")), "text has a space other than the ordinary one"),
             ("text_with_a_blank_after_a_backslash", encode(run(text="ls \\ \n-l")), blank),
             ("the_first_field_decides", encode(run(host_id="", text="")), "host_id is outside the id rule"),
+            ("kind_in_upper_case", encode(chat(kind="CHAT")), "kind isn't on, run or chat"),
+            ("chat_without_a_session", encode(chat(session_id="")), "session_id isn't a session id"),
+            ("chat_without_a_process_gen", encode(chat(process_gen="")), "process_gen isn't a lowercase UUID v4"),
+            ("chat_without_a_run_id", encode(chat(run_id="")), "run_id isn't a lowercase UUID v4"),
+            *(
+                (f"chat_{name}", encode(chat(text=text)), why)
+                for name, text, why in [
+                    ("text_empty", "", "text is empty"),
+                    ("text_over_16_kib", "!" + "x" * MAX_TEXT_BYTES, "text is over 16 KiB"),
+                    ("with_a_control_character", "!ls\r", "text has a control character"),
+                    ("with_a_hidden_character_first", "\ufeff!ls", hidden),
+                    ("with_another_space_first", "\u00a0!ls", "text has a space other than the ordinary one"),
+                    ("with_a_blank_after_a_backslash", "!ls \\ \n-l", blank),
+                    ("without_its_sign", "git status", starts),
+                    ("with_a_blank_first", " !git status", starts),
+                    ("with_a_line_feed_first", "\n!git status", starts),
+                    ("with_a_wide_sign", "\uff01git status", starts),
+                    ("of_the_sign_alone", "!", "a ! command is empty"),
+                    ("of_blanks_after_the_sign", "! \t", "a ! command is empty"),
+                    ("of_a_line_feed_after_the_sign", "!\n", "a ! command is empty"),
+                    ("of_two_lines", "!git status\ngit log", "a command is one line"),
+                    ("with_a_line_feed_last", "!git status\n", "a command is one line"),
+                ]
+            ),
         ]
     ]
 
@@ -813,11 +869,33 @@ def build(directory):
             ("a_device_the_list_never_held", False, on("mgr-new"), "needs control"),
             ("on_by_an_ed25519_manager", False, on("mgr-ed"), not_p256),
             ("run_by_an_ed25519_device", False, run("mgr-ed"), not_p256),
+            ("chat_without_its_sign", False, chat(text="git status"), starts),
+            ("chat_of_the_sign_alone", False, chat(text="!"), "a ! command is empty"),
+            ("chat_of_two_lines", False, chat(text="!ls\npwd"), "a command is one line"),
+            ("chat_by_a_removed_device", False, chat("mgr-old"), "needs control"),
+            ("chat_by_a_service", False, chat("svc-1"), "needs control"),
+            ("chat_by_an_ed25519_device", False, chat("mgr-ed"), not_p256),
         ]
     ]
 
     def native(device_id):
         return {"kind": "native", "device_id": device_id}
+
+    def arrived(name, fields, how):
+        """A statement as it came to a host, and what the host's check takes of
+        it; `how` is what isn't as usual."""
+        statement = encode(fields)
+        signature = how["signature"] if "signature" in how else sign_as(fields["signer"], statement)
+        case = {
+            "name": name,
+            "frozen": how.get("frozen", False),
+            "principal": how.get("principal", native(fields["signer"])),
+            "host_id": how.get("host_id", HOST),
+            "channel_id": how.get("channel_id", CHANNEL),
+            "statement": statement.hex(),
+            "signature": signature.hex(),
+        }
+        return case, (lists[case["frozen"]], case["principal"], case["host_id"], case["channel_id"], statement, signature)
 
     verify_refused = []
     for name, detail, fields, how in [
@@ -844,19 +922,40 @@ def build(directory):
         ("another_account", fit, run(account="acct-2"), {}),
         ("another_host", fit, run(), {"host_id": "dev-2"}),
         ("another_channel", fit, run(), {"channel_id": CHANNEL[::-1]}),
+        ("a_chat_with_a_blank_first", starts, chat(text=" !ls"), {}),
+        ("a_chat_by_a_removed_device", "needs control", chat("mgr-old"), {}),
+        ("a_run_signed_as_a_chat", fit, run(text="!ls"), {"signature": sign_as("mgr-1", encode(chat(text="!ls")))}),
+        ("a_chat_signed_as_a_run", fit, chat(text="!ls"), {"signature": sign_as("mgr-1", encode(run(text="!ls")))}),
     ]:
-        statement = encode(fields)
-        case = {
-            "name": name,
-            "frozen": how.get("frozen", False),
-            "principal": how.get("principal", native(fields["signer"])),
-            "host_id": how.get("host_id", HOST),
-            "channel_id": how.get("channel_id", CHANNEL),
-            "statement": statement.hex(),
-        }
-        signature = how["signature"] if "signature" in how else sign_as(fields["signer"], statement)
-        args = lists[case["frozen"]], case["principal"], case["host_id"], case["channel_id"], statement, signature
-        verify_refused.append({**case, "signature": signature.hex(), **derived(detail, verify_command, *args)})
+        case, args = arrived(name, fields, how)
+        verify_refused.append({**case, **derived(detail, verify_command, *args)})
+
+    chat_submits = []
+    for name, detail, fields, submit, how in [
+        ("fits", None, chat(), {}, {}),
+        ("from_a_device_without_manage", None, chat("viewer-1"), {}, {}),
+        ("another_request_id", fit, chat(), {"request_id": OTHER_RUN}, {}),
+        ("another_session", fit, chat(), {"session_id": "ses-bbbbbbbbbbbb"}, {}),
+        ("another_process", fit, chat(), {"process_gen": OTHER_RUN}, {}),
+        ("another_text", fit, chat(), {"text": "!git status -s"}, {}),
+        ("a_blank_more_in_the_text", fit, chat(), {"text": "!git status "}, {}),
+        ("a_run_of_the_same_text", fit, run(text="!git status"), {}, {}),
+        ("the_switch", fit, on(), {"session_id": SES, "process_gen": GEN, "text": "!git status"}, {}),
+        ("a_bad_text", starts, chat(text=" !git status"), {}, {}),
+        ("a_removed_device", "needs control", chat("mgr-old"), {}, {}),
+        ("a_services_channel", fit, chat(), {}, {"principal": {"kind": "service", "device_id": "svc-1"}}),
+        ("another_devices_signature", fit, chat(), {}, {"signature": sign_as("viewer-1", encode(chat()))}),
+        ("another_channel", fit, chat(), {}, {"channel_id": CHANNEL[::-1]}),
+        ("a_frozen_list", fit, chat(), {}, {"frozen": True}),
+    ]:
+        case, args = arrived(name, fields, how)
+        submit = {"request_id": fields["run_id"], **{f: fields[f] for f in ("session_id", "process_gen", "text")}, **submit}
+        if detail:
+            verdict = derived(detail, verify_chat_command, *args, submit)
+        else:
+            verify_chat_command(*args, submit)
+            verdict = {"code": None, "detail": None}
+        chat_submits.append({**case, "submit": submit, **verdict})
 
     # The messages: each good one, and it with one thing changed.
     def data(op, **fields):
@@ -908,7 +1007,9 @@ def build(directory):
             ("commands_set_off_with_a_statement", dict(turn_on, on=False), "fields"),
             ("commands_set_on_a_string", dict(turn_off, on="true"), "on"),
             ("commands_set_with_a_run", dict(turn_on, **signed(run())), "the statement's kind isn't on"),
+            ("commands_set_with_a_chat", dict(turn_on, **signed(chat())), "the statement's kind isn't on"),
             ("command_run_with_an_on", dict(start, **signed(on())), "the statement's kind isn't run"),
+            ("command_run_with_a_chat", dict(start, **signed(chat())), "the statement's kind isn't run"),
             ("command_run_no_base64", dict(start, statement="*"), "statement"),
             ("command_run_signature_no_base64", dict(start, signature="*"), "signature"),
             ("command_run_a_bad_text", dict(start, **signed(run(text="ls\r"))), "text has a control character"),
@@ -1043,6 +1144,7 @@ def build(directory):
         "texts": texts,
         "requests_refused": requests_refused,
         "verify_refused": verify_refused,
+        "chat_submits": chat_submits,
         "ages": ages,
         "requests": requests,
         "requests_malformed": requests_malformed,

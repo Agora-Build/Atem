@@ -440,7 +440,7 @@ Kinds and payloads (v1):
 
 | kind | payload | completes when |
 |---|---|---|
-| `prompt` | `{"text": string, "files"?: [file_id]}` ("Files" below) | the provider confirms the turn ended (chat-v1 `complete`); `detail` is the turn's outcome, `"done"` or `"interrupted"`. A command of the agent's own (`/`): once it was typed ([../agent-chat-api.md](../agent-chat-api.md) §3.7) |
+| `prompt` | `{"text": string, "files"?: [file_id], "command"?: {"statement", "signature"}}` ("Files" below; `command`, two strings: a `!` command, R9.19) | the provider confirms the turn ended (chat-v1 `complete`); `detail` is the turn's outcome, `"done"` or `"interrupted"`. A command of the agent's own (`/`) or a `!` command: once it was typed ([../agent-chat-api.md](../agent-chat-api.md) §3.7) |
 | `interrupt` | `{}` | the provider reports the turn interrupted, or the turn was already over (`detail`); while a command's menu is open, the menu closed |
 | `stop` | `{}` | the agent process exits |
 | `approval` | `{"approval_id", "decision", "rule_id"?, "message"?, "answers"?}` (§6a) | the agent reports it applied the decision |
@@ -449,7 +449,8 @@ Kinds and payloads (v1):
 
 - **Digest**: the host computes `payload_digest = sha256(JCS(payload))`, JCS =
   RFC 8785 over the supported domain (objects, arrays, strings, booleans, null,
-  integers in the safe range; no floats). A client-supplied digest is not used.
+  integers in the safe range; no floats). It covers a prompt's `files` and
+  `command`. A client-supplied digest is not used.
   Known-answer vectors: `fixtures/digest-vectors.json`.
 - **Immutable request**: (`request_id`, `account_id`, `atem_device_id`,
   `host_trust_gen`, `session_id`, `process_gen`, `kind`, `payload_digest`).
@@ -1301,10 +1302,11 @@ commit; `SessionHost::submit`):
    - held by another, `takeover` matching: a **takeover** is planned;
    - nobody: a **grant** is planned (also with `takeover`: nobody's control
      is taken, so the confirmation isn't needed).
-7. The prompt's static checks: text ≤ 32 768 bytes after trimming, not
-   starting with `!`, nor for host work with `/` (`ChatSession`'s
-   `clean_prompt`; a device's `/` command: [../agent-chat-api.md](../agent-chat-api.md)
-   §3.7), now at admission → `invalid_request` with the check's text.
+7. The prompt's static checks: text ≤ 32 768 bytes after trimming, and for host
+   work not starting with `!` or `/` (`ChatSession`'s `clean_prompt`; another
+   sender's `/` command: [../agent-chat-api.md](../agent-chat-api.md) §3.7, its
+   `!` command: R9.19), now at admission → `invalid_request` with the check's
+   text.
    Dynamic ones (status ready, no unsent terminal input, the same
    generation) stay at dispatch (`rejected` with the adapter's text; a
    `deliver: "queue"` waits instead, §J).
@@ -1734,8 +1736,8 @@ crash before the grant: no lease, and after the restart `rejected`
 
 The host always takes a chat message. It gives it to the agent at once when it
 can, also while the agent works; else it keeps it and gives it when it can.
-Astation marks every chat prompt `deliver: "queue"` when the welcome lists
-`chat.queue`.
+Astation marks every chat prompt but a `!` command `deliver: "queue"` when the
+welcome lists `chat.queue`.
 
 **Send.** A §6 `submit` of kind `prompt` may carry `deliver`, a JSON
 string naming how the prompt meets a busy agent:
@@ -1781,8 +1783,8 @@ string naming how the prompt meets a busy agent:
   of control after a message was taken doesn't hold it back, and drops nothing
   of it while it is being written.
 - **Never kept**, refused as a prompt is (§6, §F): a sender without the right
-  (`forbidden`), the lease (`lease_held`, `stale_lease`), a text over 32 KiB or
-  one that starts with `!` (`invalid_request` with `acquire`, else `rejected`),
+  (`forbidden`), the lease (`lease_held`, `stale_lease`), a text over 32 KiB
+  (`invalid_request` with `acquire`, else `rejected`),
   a session that isn't running (`session_closed`) or has no chat (`busy`), and
   Codex before its first prompt at the terminal (`rejected`: the message would
   wait for somebody at the machine). And with 20 messages kept for the session,
@@ -1791,13 +1793,16 @@ string naming how the prompt meets a busy agent:
 - **A text that starts with `/`** is a command of the agent: it is typed at once
   or refused, never kept, and `deliver` changes nothing
   ([../agent-chat-api.md](../agent-chat-api.md) §3.7).
+- **A text that starts with `!`** is a command for the agent's shell: it is never
+  kept either, and one with `deliver` is refused (R9.19 "`!` in the chat").
 - A prompt without `deliver` is never kept, and neither it nor a command passes
   the messages that wait: `busy`, detail `other messages wait`.
 - chat-v1's text `submit` takes no `deliver` (Astation sends chat through
   session-v1): one carrying it is refused `invalid_request`, nothing
   recorded.
 - Vectors: `fixtures/session/submit-v1.json` (each case decoded or not,
-  `deliver` as read, the payload digest, a host's verdict).
+  `deliver` as read, the payload digest, a host's verdict; for a `!` command, the
+  first rule its submit breaks).
 
 **The receipt:**
 
@@ -1983,7 +1988,7 @@ Further known limits:
 | `busy` | also: a message to a session that keeps 20 already (`20 messages wait already`, §J); a prompt without `deliver`, or a command, while messages wait (`other messages wait`, §J); a prompt without `deliver`, a command or a `model` switch while Codex's plan or rate-limit prompt is on the screen (§J) or a command's menu is open ([../agent-chat-api.md](../agent-chat-api.md) §3.7); more than 8 history requests a second in a conversation; an acquiring Send to a session without `chat-v1` (§F); a failed admission write (`detail:"acceptance not recorded"`, a definitive refusal) and every request after it, or after any other failed journal write such as a revocation's (§H), until restart (`journal halted; restart Atem`) (§I) |
 | `rejected` receipt details | `control revoked` (the submitter principal lost `control`, §H), `control not confirmed` (recovered work whose principal wasn't confirmed within 60 s after a clean close, §H), `authorization history unknown` (recovered work not yet executing after a run that didn't end with a clean close, §H; it also covers a lost or older `principals` file: a recovered request whose principal the host's durable control history doesn't name at the request's `control_gen` or higher), `acceptance not confirmed` (a request refused `busy` for a failed write, resolved at restart, §I), `cancelled` and `the session ended; not sent` (a message that waited, §J) |
 | `lease_held` | carries `controller{controller_session, lease_epoch}` (also for §5 `acquire`); also: an acquiring Send while another holds the lease, or a takeover whose `expected_controller` is no longer the holder (§F). A `deliver: "queue"` isn't refused for host work's lease (§F) |
-| `forbidden` | also: a Send or approval answer from an attachment without `control`, checked before any lease state (§F, §G); a command from a service or a browser grant without all its ops ([../agent-chat-api.md](../agent-chat-api.md) §3.7); a service's or a browser grant's `cancel` of a message that isn't its own, and a `send_anyway` from anyone but an own device with `control` (§J) |
+| `forbidden` | also: a Send or approval answer from an attachment without `control`, checked before any lease state (§F, §G); a command (`/`, or `!`: R9.19) from a service or a browser grant without all its ops ([../agent-chat-api.md](../agent-chat-api.md) §3.7); a service's or a browser grant's `cancel` of a message that isn't its own, and a `send_anyway` from anyone but an own device with `control` (§J) |
 
 ## Appendix: r9
 
@@ -2073,7 +2078,7 @@ session comes through its own `atem-ch1` channel, which authenticates both ends.
 | `atem-station-binding` (a native manager's Station binding proof; delegated host-work III.5 (b)) | `atem-station-binding-v1` | a current native member holding `manage` at the verifier's head (`member:<device_id>`), its `auth_key`, with a fresh confirmation every time; the body is the Station's challenge, exactly (`atem_client::station_binding`). A host signs none |
 | (account Credentials' statements; e2e-encryption.md "Credentials formats (build step 5)"; `atem_client::credentials`) | `atem-cred-row-v1`, `atem-cred-manifest-v1`, `atem-scope-directory-v1`, `atem-cred-grant-v1`, each over fields, never a body: the statement is `enc([label, f1, …])` exactly as that section lists its fields | a current native member holding `manage` at the verifier's committed head, whose `auth_key` is P-256, named by the statement's `signer`, with a fresh confirmation every time. The exception is a commit the shared core's builder found routine, whose statements are signed with no confirmation: one of the writes credentials.md says need none ("A new key from the service", "A connection ticked as a whole", "A tick of the agent tools or of an MCP server", and the ended sessions taken away under "For one session"), and nothing else in it. A host signs none |
 | (`atem-host-lock-v1`, a host's lock by hand and its automatic unlock's off switch; designs/credentials.md "Unlock", "Lock by hand, and the off switch"; `atem_client::credentials::host_lock`) | `atem-host-lock-v1` over fields, never a body: `enc([label, account, signer, host_id, u64(counter), locked, auto, u64(time)])` | a current native member holding `manage` at the verifier's committed head, whose `auth_key` is P-256, named by the statement's `signer`: with no confirmation when no flag moves toward access against the host's previous statement (`locked` set, `auto` cleared, or both as they were), with a fresh confirmation when one does (`locked` cleared, or `auto` set), as the shared core's builder says. The host judges at its committed head whatever its list's state (a frozen list too), and also takes a statement with `locked` set or `auto` clear from a device that held `manage` at an earlier entry of its list. A host signs none |
-| (`atem-command-v1`, a shell command of the owner's, or the switch that allows them on a host; R9.19; `atem_client::commands`) | `atem-command-v1` over fields, never a body: `enc([label, account, signer, host_id, channel_id, u64(age_ms), kind, session_id, process_gen, run_id, text])` | the device of the channel it goes over: a current native member holding `control` at the host's committed head, and `manage` too for the switch, whose `auth_key` is P-256, named by the statement's `signer`, with a fresh confirmation every time. A host signs none |
+| (`atem-command-v1`, a shell command of the owner's, in the CMD tab or with `!` in the chat, or the switch that allows them on a host; R9.19; `atem_client::commands`) | `atem-command-v1` over fields, never a body: `enc([label, account, signer, host_id, channel_id, u64(age_ms), kind, session_id, process_gen, run_id, text])` | the device of the channel it goes over: a current native member holding `control` at the host's committed head, and `manage` too for the switch, whose `auth_key` is P-256, named by the statement's `signer`, with a fresh confirmation every time. A host signs none |
 | `atem-custody` (a host's copy of its storage key for one unlock custodian; e2e-encryption.md "Unlock custody (#234)"; `atem_client::custody`) | `atem-custody-v1`; its sealed part's HPKE `info` begins with the seal label `atem-custody-seal-v1` | the host's `host_channel_key`: the `host_key` of its newest `add_host`, whose generation the body names (an older generation's copy is refused by the Station and by custodians) |
 | (`atem-unlock-grant-v2`, an unlock custodian's grant; the same section; `atem_client::custody::unlock`) | `atem-unlock-grant-v2` over fields, never a body: `enc([label, account, signer, device_id, storage_kid, request_hash, sealed_hash])` | a custodian: a current native member holding `manage` at the host's committed head, whose `auth_key` is P-256, named by the statement's `signer`, with a fresh confirmation every time. A host signs none |
 | (`atem-unlock-request-v1`, a host's unlock request; e2e-encryption.md "Wire messages (build step 2a)"; `atem_client::custody::unlock`) | `atem-unlock-request-v1` over fields, never a body: `enc([label, account, device_id, boot_id, ticket, e_pub, nonce, u64(time), storage_kid])` | the host's unlock-auth key (Ed25519), which a custodian takes from the copy it holds (`unlock_auth_pub`) |
@@ -3358,7 +3363,7 @@ Each principal has its own §H `control_gen`; `attachment_gen` and
 **Ops** (service `scope.ops`, grant `ops`; sets, R9.2): `view` (registry,
 chat open/history, terminal subscribe, `receipt_query`; always
 required), `prompt` (prompt submits, with or without §F acquire, and
-chat-v1's `cancel`, §J; a command needs five ops,
+chat-v1's `cancel`, §J; a command, `/` or `!`, needs five ops,
 [../agent-chat-api.md](../agent-chat-api.md) §3.7), `interrupt`, `stop`,
 `terminal` (terminal input/resize), `approval`
 (§G answers), `rule_revoke`. chat-v1's `send_anyway` (§J) and the five requests of
@@ -3473,9 +3478,10 @@ observe them; the shared core exposes signing as an effect):
 5. Services hold a software key in their own secret store; their
    enrollment shows what they may do and that output posted to a third
    party (Discord) is disclosed to it.
-6. A command of the owner's, and turning commands on at a host (R9.19), needs a
-   fresh confirmation for each statement, bound to the exact text shown, never
-   the 5 minutes of rule 3 and never in the background.
+6. A command of the owner's, a `!` command of the chat too, and turning commands
+   on at a host (R9.19), needs a fresh confirmation for each statement, bound to
+   the exact text shown, never the 5 minutes of rule 3 and never in the
+   background.
 
 ### R9.7 Channel `atem-ch1`
 
@@ -5986,7 +5992,9 @@ The owner runs a shell command in a session's folder from an app. The host runs
 it, not the agent, and the agent sees nothing of it. A manager turns this on
 for each host, and it is off until then. Each command is signed by the device
 it comes from, after a fresh confirmation. The switch and the rights are read
-at the committed head at every request.
+at the committed head at every request. A command that the agent runs, a chat
+message that starts with `!`, has the same switch and the same statement ("`!`
+in the chat" below).
 
 **Who may.** A native member with `control`. `commands_set` needs `manage` too.
 A device without `control` gets none of the events, and `forbidden` (`needs
@@ -6017,10 +6025,10 @@ atem-command-v1 = enc(["atem-command-v1", account, signer, host_id, channel_id,
 | `host_id` | the host's `host_id` |
 | `channel_id` | the welcome's, 32 lowercase hex characters. It is new with every connection, so a statement works on no other one, nor after a restart of the host |
 | `age_ms` | how many milliseconds after this connection's welcome the app built the statement, by the app's own clock. At most 2^53 − 1 |
-| `kind` | `on`: turn the switch on; `run`: run `text` |
+| `kind` | `on`: turn the switch on; `run`: run `text`; `chat`: `text` is a `!` command of the chat. A statement of one kind never counts as another |
 | `session_id`, `process_gen` | the session as the app shows it. Empty with `on` |
-| `run_id` | a new UUID v4 of the app's, with `on` too |
-| `text` | exactly what runs, 1 byte to 16 KiB of UTF-8. Empty with `on` |
+| `run_id` | a new UUID v4 of the app's, with `on` too. With `chat` it is the submit's `request_id` |
+| `text` | exactly what runs, 1 byte to 16 KiB of UTF-8, with `chat` the whole prompt with its `!`. Empty with `on` |
 
 What the owner reads is what runs: `echo done X# ; echo RAN`, with a character
 for X that nobody sees, would read as a comment and run the rest. The core
@@ -6169,6 +6177,71 @@ so.
 | `unknown_session`, `session_closed` | | as for a prompt |
 | `invalid_request` | the reader's reason, or the field | the message or the statement breaks a rule, or `from` is above `size` |
 
+**`!` in the chat.** A prompt whose first character that isn't blank is `!` is a
+shell command that the agent runs, as if typed at its terminal, and whose output
+the agent reads (blank as in [../agent-chat-api.md](../agent-chat-api.md) §3.7).
+It has no message of its own: it is a §6 `submit` of kind `prompt`, with the
+statement in the payload, beside `text`:
+
+```json
+{"kind":"prompt","payload":{"text":"!cargo test",
+ "command":{"statement":"…","signature":"…"}}}
+```
+
+`statement` (of kind `chat`) and `signature` are standard base64. The payload
+digest covers both. The decoder takes `command` only as these two strings and
+only in a prompt (`unsupported_version` otherwise).
+
+What differs from a run:
+
+- **Who may.** A native member with `control`, which signs every one. A service or
+  a browser grant with all five of `prompt`, `interrupt`, `stop`, `launch` and
+  `approval` has nobody to ask, and sends the prompt alone. Neither while the
+  switch is off. Messages of other agents, tasks and host work never start one.
+- **The text** follows the rules above, and three more: it starts with `!`,
+  something that isn't blank follows, and it is one line. The app leaves out the
+  spaces, tabs and line feeds around it before it shows and signs it. The host
+  changes nothing: a text with a blank before its `!` is refused, never given to
+  the agent as an ordinary message, since an agent may run such a one by itself.
+- **The host's check** has the first four steps above, and its reader takes a
+  statement of kind `chat` only. Then the statement's `run_id` is the submit's
+  `request_id`, its session and process are those of the binding, and its `text`
+  is the prompt byte for byte; else `the signature doesn't fit`. Its age, and the
+  older connection that stays ended, count as for a run (step 6). An id works
+  once, also when it was refused; one that was accepted gets its receipt again
+  (§6).
+- **The lease** is needed as for any prompt, with `acquire` where the app uses it
+  (§F).
+- **It never waits**, on no side: a confirmed command must not run an hour later.
+  So it has no `deliver`, and the app asks for the confirmation only while the
+  agent is `ready`.
+- **Only in this form.** chat-v1's text `submit` has no `command`, so a device's
+  `!` in it is refused for its missing confirmation. A device sends every `!`
+  command as the session-v1 `submit` above, also in an app that sends its other
+  messages through chat-v1.
+
+A refusal comes before anything is typed, as an error; there is no receipt, and
+no lease moves. The first that applies is told: those of this table in its order,
+then the statement's, then the ones about the agent.
+
+| code | detail | when |
+|---|---|---|
+| `forbidden` | `commands are off on this host` | the switch is off |
+| `forbidden` | `a ! command needs all five permissions` | a service or a browser grant lacks one |
+| `invalid_request` | `a ! command needs its confirmation` | a native member sent no `command` |
+| `invalid_request` | the text's problem, as for a run | |
+| `invalid_request` | `a ! command starts with the !` | something stands before it, if only a blank; or a `command` came with another text |
+| `invalid_request` | `a ! command is empty` | nothing but blanks after the `!` |
+| `invalid_request` | `a command is one line` | it has a line feed |
+| `invalid_request` | `a ! command takes no files` | `files` beside it |
+| `invalid_request` | `a ! command never waits` | `deliver` beside it |
+
+The statement's are those of "What is refused" (`the signature doesn't fit`, its
+age, the reader's reason, `the statement's kind isn't chat`). The ones about the
+agent are `busy`, as for a `/` command; a working agent refuses it too. To try
+again takes a new `request_id`, a new statement and a new confirmation, also when
+the first never arrived.
+
 **On the host.**
 
 - The user's login shell runs `text` with `-lc`, in the session's folder, with
@@ -6195,17 +6268,22 @@ so.
 
 In the shared core: `atem_client::commands` (the statement, its reader, the
 app's request and the host's `verify_command`, `Command::check_age` and
-`check_rights`), `atem_client::session::commands` (the messages),
+`check_rights`; for the chat `check_chat_text` and `verify_chat_command`),
+`atem_client::session::commands` (the messages, and `read_chat_command`),
 `principal::Need::Command`, and the connection's requests and sends
-(`connect::Attached`). A connection hands the host's four messages up as
+(`connect::Attached`, for the chat `chat_command_request` and
+`submit_chat_command`). A connection hands the host's four messages up as
 `session` `Family` events, which the bindings' `command_message_read` reads
 (atem-client-bindings.md "Commands of the owner").
 
 Vectors: `session/commands-v1.json` (written by
 `scripts/gen-command-vectors.py`), over the credentials vectors' device list:
 statements read, signed and verified; the ones the reader refuses, the builder
-refuses and the host refuses; texts with their problem, or none; ages; and every
-message read, or refused with the field that breaks its rule. Tests: the core's
-`tests/commands.rs` and `client_e2e.rs`'s `commands_ops`, the FFI's
+refuses and the host refuses; `!` commands' statements against their submits;
+texts with their problem, or none; ages; and every message read, or refused with
+the field that breaks its rule. The submits of `!` commands, with the first rule
+each breaks: `session/submit-v1.json`. Tests: the core's
+`tests/commands.rs`, `tests/session_submit.rs` and `client_e2e.rs`'s
+`commands_ops`, the FFI's
 `tests/commands.rs` and `tests/no_lock_during_signing.rs`, the Swift, Kotlin and
 JS conformance suites, and `scripts/check-r9-vectors.py`.
