@@ -1906,35 +1906,37 @@ impl Worker {
                     input_epoch,
                     not_after,
                 }),
-                Ok(epoch) => match {
+                Ok(epoch) => {
                     // Claude Code reads a `\` before the Enter as a new line; the
                     // chat shows the text without this blank (`user_message`).
                     let claude = self.program() == Some(Provider::Claude);
                     let blank = claude && text.ends_with('\\');
                     let typed = format!("{text}{}", if blank { " " } else { "" });
-                    if mid_turn {
+                    // Before the write: the agent may record it at once.
+                    let at_ms = now_ms();
+                    let sent = if mid_turn {
                         self.input
                             .paste_fenced_mid_turn(&typed, epoch, seq, not_after)
                     } else {
                         self.input.paste_fenced(&typed, epoch, seq, not_after)
-                    }
-                } {
-                    Ok(()) => {
-                        if command {
-                            let request_id = request_id.unwrap_or_default();
-                            self.commands.typed(seq, request_id, text, now_ms());
-                        } else if mid_turn {
-                            // Written while the agent works: its records
-                            // pair with it here as at the broker.
-                            let at_ms = now_ms();
-                            self.chat
-                                .delivered_write(&text, at_ms, Instant::now(), request_id);
-                            self.mid_turn_pastes.insert(seq, (text, at_ms));
+                    };
+                    match sent {
+                        Ok(()) => {
+                            if command {
+                                let request_id = request_id.unwrap_or_default();
+                                self.commands.typed(seq, request_id, text, at_ms);
+                            } else if mid_turn {
+                                // Written while the agent works: its records
+                                // pair with it here as at the broker.
+                                self.chat
+                                    .delivered_write(&text, at_ms, Instant::now(), request_id);
+                                self.mid_turn_pastes.insert(seq, (text, at_ms));
+                            }
+                            self.input_sent()
                         }
-                        self.input_sent()
+                        Err(error) => self.send(&failed(seq, error.to_string())),
                     }
-                    Err(error) => self.send(&failed(seq, error.to_string())),
-                },
+                }
                 Err(error) => self.refused(seq, error),
             },
             BrokerMsg::Model {
@@ -2710,10 +2712,12 @@ impl Worker {
             // is nothing.
             text.insert(0, ' ');
         }
+        // Before the write: the agent may record the command at once.
+        let at_ms = now_ms();
         let paste = |seq| (self.input).paste_fenced(&text, rest.input_epoch, seq, rest.not_after);
         match rest.seq.filter(|_| goes) {
             Some(seq) if paste(seq).is_ok() => {
-                (self.commands).typed(seq, rest.request_id, rest.text, now_ms());
+                (self.commands).typed(seq, rest.request_id, rest.text, at_ms);
                 self.input_sent();
             }
             _ => self.not_taken(rest.seq),
