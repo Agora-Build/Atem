@@ -235,13 +235,15 @@ pub const QUESTION_TOOLS: [&str; 2] = [super::approvals::ASK, super::approvals::
 
 /// What Claude Code draws for a question or a plan, in lower case: case is
 /// ignored, as for the permission dialog. 2.1.358 (captured screens): the
-/// question's options end with "Type something else" above "↑/↓ to navigate ·
-/// … · esc to cancel", the plan's "Would you like to proceed?" with "Tell
+/// question's options end with "Type something else", or with the words typed
+/// there, above "… · enter to select · esc to cancel" or "enter to submit · … ·
+/// esc to cancel"; the plan's "Would you like to proceed?" with "Tell
 /// Claude what to change". 2.1.302 (its UI strings, not a captured screen):
 /// "N. Chat about this" above "Enter to select", the review's "Ready to submit
 /// your answers?", and the plan's "No, keep planning".
-const QUESTION_ON_SCREEN: [&[&str]; 5] = [
-    &["type something else", "to navigate", "esc to cancel"],
+const QUESTION_ON_SCREEN: [&[&str]; 6] = [
+    &["type something else", "esc to cancel"],
+    &["enter to submit", "esc to cancel"],
     &["would you like to proceed?", "tell claude what to change"],
     &[". chat about this", "enter to select"],
     &["ready to submit your answers?"],
@@ -627,23 +629,18 @@ mod tests {
         screen.replace(' ', "\n  ")
     }
 
+    /// A captured screen.
+    fn pane(name: &str) -> String {
+        let panes = Path::new(env!("CARGO_MANIFEST_DIR")).join("designs/fixtures/permission-hook");
+        fs::read_to_string(panes.join(name)).unwrap()
+    }
+
     #[test]
     fn claudes_dialog_on_screen_is_recognized() {
-        let pane = fs::read_to_string(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/designs/fixtures/permission-hook/pane-none.txt"
-        ))
-        .unwrap();
-        assert!(dialog_on_screen(&pane));
+        assert!(dialog_on_screen(&pane("pane-none.txt")));
         // Claude Code 2.1.302's file dialogs (captured live): create, edit.
         for name in ["pane-write.txt", "pane-edit.txt"] {
-            let pane = fs::read_to_string(
-                Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("designs/fixtures/permission-hook")
-                    .join(name),
-            )
-            .unwrap();
-            assert!(dialog_on_screen(&pane), "{name}");
+            assert!(dialog_on_screen(&pane(name)), "{name}");
         }
         // 2.1.358's words, from the picture in Claude Code's documentation.
         let asks = "Bash command\nRun the test suite\nnpm test\nDo you want to proceed?\n❯ 1. Yes\n  4. No\n\ntab to amend · esc to cancel";
@@ -674,6 +671,15 @@ mod tests {
                 assert!(!dialog_on_screen(screen), "{screen}");
             }
         }
+        for name in ["pane-question-narrow.txt", "pane-question-own-words.txt"] {
+            let pane = pane(name);
+            assert!(question_on_screen(&pane), "{name}");
+            assert!(!dialog_on_screen(&pane) && box_lines(&pane).is_none());
+        }
+        // The transcript view shows neither the dialog that waits nor the box.
+        let view = pane("pane-view.txt");
+        assert!(!question_on_screen(&view) && !dialog_on_screen(&view));
+        assert!(box_lines(&view).is_none());
         assert!(!question_on_screen(
             "● Would you like to proceed?\n───\n❯ \n───\n  ⏸ manual mode on · ? for shortcuts"
         ));
@@ -692,10 +698,6 @@ mod tests {
         for (title, whose) in [
             ("Bash command", Dialog::Main),
             (
-                "Bash command · from the general-purpose agent",
-                Dialog::Subagent,
-            ),
-            (
                 "Bash command · from the\n general-purpose agent",
                 Dialog::Subagent,
             ),
@@ -704,11 +706,11 @@ mod tests {
             assert!(dialog_on_screen(&dialog(title)));
             assert_eq!(whose_dialog(&dialog(title)), whose, "{title}");
         }
-        let before = dialog("Bash command · from the general-purpose agent");
-        assert_eq!(
-            whose_dialog(&(before + "\n" + &dialog("Bash command"))),
-            Dialog::Main
-        );
+        let background = pane("pane-background.txt");
+        assert!(dialog_on_screen(&background) && box_lines(&background).is_none());
+        assert_eq!(whose_dialog(&background), Dialog::Subagent);
+        let next = background + &dialog("Bash command");
+        assert_eq!(whose_dialog(&next), Dialog::Main);
         assert_eq!(whose_dialog("no rule at all"), Dialog::Main);
     }
 

@@ -32,3 +32,13 @@ pane-write.txt, pane-edit.txt: Claude Code 2.1.302's own dialogs for the Write t
 note.txt?") and the Edit tool ("Do you want to make this edit to note.txt?"), captured live (default permission
 mode, no hooks; paths anonymized). Like the Bash dialog they end with "Esc to cancel · Tab to amend". 2.1.358 ends
 them with "tab to amend · esc to cancel"; `chat::claude::dialog_on_screen` recognizes both.
+
+pane-background.txt, pane-question-narrow.txt, pane-question-own-words.txt, pane-view.txt: Claude Code 2.1.358
+(2026-12-31, blank rows left out, paths anonymized). In that version:
+
+- A background agent's dialog is drawn only when its hook has ended without an answer; its title says that it is
+  from an agent. The main agent's is drawn at once (2. above).
+- A plain No ends the hook as Esc does (6. above); a No with words doesn't. Ctrl+C at a dialog does nothing.
+- In 44 columns a question says no "to navigate"; words typed as the answer stand in the place of "Type something
+  else".
+- The transcript view (Ctrl+O) says "dialog waiting" and shows neither the dialog nor the input box.

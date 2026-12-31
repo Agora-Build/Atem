@@ -1,0 +1,15 @@
+❯ Use the AskUserQuestion tool once, to ask
+  me exactly this: one question, "Tea or
+  coffee?", with the two options Tea and
+  Coffee. After my answer, use no tool;
+  reply with one line: PICKED, then my
+  answer in the words you got.
+────────────────────────────────────────────
+  Ask · Drink
+  Tea or coffee?
+  ❯ 1. Tea
+       Tea
+    2. Coffee
+       Coffee
+    3. Type something else
+  enter to select · esc to cancel
