@@ -46,6 +46,12 @@
 //! orders "end" against "finish" and no `E` outlives a run that ended
 //! otherwise.
 //!
+//! **A grant ahead of its lock statement.** The two paths aren't ordered: a
+//! grant on the link may come before the statement that clears a lock by
+//! hand, which its app stores at the Station first. [`Unlocks::judge`] has
+//! the agent judge such a grant once more, with the Station's newest
+//! statement, for which it waits [`LOCK_READ_WAIT`] at most.
+//!
 //! **Expiry.** Each request lasts `UNLOCK_TTL_MS` (300 s) from its
 //! `created_at` on the host clock (`host_now`, §R9.5's wall ms, the clock
 //! push hints are signed on), and the run ends `expired` when none is open
@@ -72,7 +78,8 @@
 //! help: `E` lives in the agent's memory, and a request whose `E` is gone
 //! can never be granted.
 use std::collections::{BTreeSet, VecDeque};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::Duration;
 
 use atem_client::custody::unlock::{
     Answer, Ask, AskedBy, DeniedCode, Ended, HeldKid, Step, UnlockRun, request_hash,
@@ -83,6 +90,12 @@ use atem_client::session::unlock::{AnswerMemo, Final, UnlockAnswer, UnlockOutcom
 use tokio::sync::watch;
 
 use crate::memory::cred_agent::CredAgentApi;
+use crate::memory::cred_keys::Coded;
+use crate::memory::custody_grant::{LOCKED_BY_MANAGER, Unlocked};
+use crate::memory::storage_key::UnlockGrantWire;
+
+/// How long a grant waits for the Station's newest lock statement, at most.
+const LOCK_READ_WAIT: Duration = Duration::from_secs(10);
 
 /// The clock requests expire on: the host clock's wall ms (§R9.5).
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
@@ -277,9 +290,6 @@ pub enum GrantEnd {
     Unlocked { signer: String, storage_kid: String },
     /// The keys were unlocked already (`already_unlocked`).
     AlreadyUnlocked,
-    /// The newest lock statement this host applied has `locked` set: only a
-    /// newer one that clears it lets a grant open the keys.
-    LockedByManager,
     /// It didn't unlock: refused by its bytes, or a fault of the host's.
     NotTaken,
 }
@@ -441,14 +451,22 @@ struct State {
     orders: VecDeque<Order>,
     /// Held denials' outcomes, for the bridge.
     resolved: Vec<Resolved>,
-    /// A grant was refused for a manager's lock: the bridge asks the Station
-    /// for the statement that clears it.
-    lock_due: bool,
+    lock_read: LockRead,
+}
+
+/// The read of the Station's newest lock statement that a grant refused for
+/// a lock by hand waits for: asked for, under way in the bridge, or none.
+#[derive(Default, PartialEq, Eq)]
+enum LockRead {
+    #[default]
+    None,
+    Due,
+    UnderWay,
 }
 
 impl State {
     /// Resolves every unlock of the runs that ended not resolved yet; the
-    /// ones whose operation left are forgotten.
+    /// ones whose operation left are forgotten once no grant of them is out.
     fn close_ended(&mut self) {
         for run in &mut self.runs {
             let Some(outcome) = &run.outcome else {
@@ -470,7 +488,8 @@ impl State {
                 reason,
             });
         }
-        self.runs.retain(|run| run.outcome.is_none() || !run.left);
+        self.runs
+            .retain(|run| run.outcome.is_none() || !run.left || run.out > 0);
     }
 
     /// Held denials' final judgements: recorded in the memo, kept for the
@@ -560,6 +579,8 @@ fn deny_now(
 struct Inner {
     state: Mutex<State>,
     version: watch::Sender<u64>,
+    /// `version`, for a grant's thread.
+    told: Condvar,
     clock: Clock,
 }
 
@@ -590,6 +611,7 @@ impl Unlocks {
             inner: Arc::new(Inner {
                 state: Mutex::new(State::default()),
                 version: watch::channel(0).0,
+                told: Condvar::new(),
                 clock,
             }),
         }
@@ -611,6 +633,7 @@ impl Unlocks {
     /// Tells the operation (and anyone else waiting) something changed.
     fn changed(&self) {
         self.inner.version.send_modify(|v| *v += 1);
+        self.inner.told.notify_all();
     }
 
     /// A receiver that wakes at every change.
@@ -803,6 +826,55 @@ impl Unlocks {
         })
     }
 
+    /// `agent`'s judgement of `grant` for `unlock_id`, whose statement is
+    /// `request`, while [`Unlocks::begin_grant`] counts it. One refused for a
+    /// lock by hand is judged a second and last time when this host has the
+    /// Station's newest lock statement ([`Unlocks::newest_lock`]). Blocking.
+    pub fn judge(
+        &self,
+        agent: &dyn CredAgentApi,
+        unlock_id: &str,
+        request: &str,
+        grant: &UnlockGrantWire,
+    ) -> anyhow::Result<Unlocked> {
+        let judged = agent.custody_unlock_finish(request, grant);
+        let by_hand = |error: &anyhow::Error| {
+            let coded = error.downcast_ref::<Coded>();
+            coded.is_some_and(|coded| coded.code == LOCKED_BY_MANAGER)
+        };
+        if !judged.as_ref().is_err_and(by_hand) {
+            return judged;
+        }
+        eprintln!(
+            "atem runtime: unlock custody: unlock {unlock_id}: a grant is refused ({LOCKED_BY_MANAGER}); the Station's newest lock statement is read"
+        );
+        if !self.newest_lock(unlock_id, LOCK_READ_WAIT) {
+            return judged;
+        }
+        agent.custody_unlock_finish(request, grant)
+    }
+
+    /// Has the bridge read the Station's newest lock statement, and waits
+    /// until this host judged it, the read failed, `at_most` passed or the
+    /// run of `unlock_id` ends. Whether a grant of that run may be judged
+    /// then: not when another end of it waits or it was cancelled. Of a run
+    /// that another grant ended the agent says so (`already_unlocked`).
+    fn newest_lock(&self, unlock_id: &str, at_most: Duration) -> bool {
+        let mut state = self.state();
+        state.lock_read = LockRead::Due;
+        let waits = |state: &mut State| {
+            state.lock_read != LockRead::None && state.run_of(unlock_id).is_some_and(|r| r.live())
+        };
+        let (mut state, _) = self
+            .inner
+            .told
+            .wait_timeout_while(state, at_most, waits)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state
+            .run_of(unlock_id)
+            .is_some_and(|run| run.live() || matches!(run.outcome, Some(Outcome::Granted { .. })))
+    }
+
     /// The agent's answer to a grant [`Unlocks::begin_grant`] counted: its
     /// step. A grant the agent accepted ends the run `Granted`, named by its
     /// signer, whatever else waited (a denial held, the operation gone, or
@@ -849,9 +921,8 @@ impl Unlocks {
                 run.saw_unlocked = true;
                 Step::Closed
             }
-            GrantEnd::LockedByManager | GrantEnd::NotTaken => Step::Closed,
+            GrantEnd::NotTaken => Step::Closed,
         };
-        state.lock_due |= matches!(end, GrantEnd::LockedByManager);
         if whole {
             for run in &mut state.runs {
                 run.saw_unlocked = true;
@@ -1172,9 +1243,26 @@ impl Unlocks {
         judged
     }
 
-    /// Whether a grant was refused for a manager's lock since the last call.
+    /// Whether a grant asked for the Station's newest lock statement since
+    /// the last call: [`Unlocks::lock_read`] says when it was read.
     pub fn take_lock_due(&self) -> bool {
-        std::mem::take(&mut self.state().lock_due)
+        let mut state = self.state();
+        let due = state.lock_read == LockRead::Due;
+        if due {
+            state.lock_read = LockRead::UnderWay;
+        }
+        due
+    }
+
+    /// The statement the last [`Unlocks::take_lock_due`] asked for was
+    /// judged, or couldn't be read: the grants that wait for it go on.
+    pub fn lock_read(&self) {
+        let mut state = self.state();
+        if state.lock_read == LockRead::UnderWay {
+            state.lock_read = LockRead::None;
+            drop(state);
+            self.changed();
+        }
     }
 
     /// Held denials' outcomes the run's settling gave since the last call.

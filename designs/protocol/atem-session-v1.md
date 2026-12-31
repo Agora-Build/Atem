@@ -5714,7 +5714,10 @@ e2e-encryption.md use):
   refused, the end that waited applies (the denial `accepted`). The hold lasts
   while any grant of the run is with the agent or queued for it: up to 16
   judgements one after another, each bounded by the agent client's 30 s wait for
-  a reply. A grant whose judgement can't finish still releases the hold: the
+  a reply. One refused only for a lock by hand is judged twice, with up to 10 s
+  between for the Station's newest lock statement (credentials.md, "Lock by
+  hand, and the off switch"); it isn't judged again once another end of the run
+  waits. A grant whose judgement can't finish still releases the hold: the
   command's going away releases its link grant, and a judgement that fails (a
   panic included) answers `refused`, recorded nowhere. During the hold a request
   whose time has passed takes no new grant and is no longer handed out: only the
