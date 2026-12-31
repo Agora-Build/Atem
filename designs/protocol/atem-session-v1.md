@@ -728,8 +728,8 @@ lease (appendix §G).
 - **How long it waits.** Claude's request 24 h, its dialog in the terminal
   beside the card. A background agent's dialog comes to the terminal only after
   the wait: 10 minutes, and the input box on the screen, or the prefix and `a`
-  there (below). Until then it is answered from an app. Codex's 300 s: it shows its dialog only afterwards. An
-  answer in the last seconds is `rejected`.
+  there (below). Until then it is answered from an app. Codex's 300 s: it shows
+  its dialog only afterwards. An answer in the last seconds is `rejected`.
 - **Closing without the remote answer** (`approval_closed`, the card goes
   away, push resolved): `answered_terminal` (answered in the agent's own
   prompt first, below), `interrupted` (Esc or a plain no there, or the hook was

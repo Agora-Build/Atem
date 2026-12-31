@@ -2503,8 +2503,8 @@ impl Worker {
 
     /// A chat prompt must not be written now: the agent waits for an
     /// approval (Codex: a remote answer or its own dialog; Claude: one of
-    /// the worker's open approvals, whose dialog is up, or for a background
-    /// agent's may come at any time, also after its parent's turn ended), or
+    /// the worker's open approvals: its dialog is up, or a background agent's
+    /// may come at any time, also after its parent's turn ended), or
     /// its dialog is on the screen. The session's status is the agent's own
     /// (for Claude, its Notification ~6 s later): a prompt the broker
     /// admits meanwhile is refused here, with nothing written.

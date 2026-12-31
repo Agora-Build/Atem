@@ -1161,20 +1161,21 @@ and a failure is a session notice (Codex starts anyway).
   counter before publishing under it, either step failing the hook; a start marker until published; a gap or an
   unreadable event is reported as lost, with a notice and a worker log line),
   so status and chat never act on a partial history.
-  Claude (checked on Claude Code 2.1.302 and 2.1.358): the main agent's dialog
-  shows while our hook waits, typed text plus Enter answers it ("1. Yes"),
-  a background agent can ask after its parent turn's Stop and its dialog shows
-  only once its hook has ended without an answer, PreToolUse exit 1 is let
-  through, and parallel calls ask one after another (never two dialogs of one
-  agent at once). So for Claude: chat
+  Claude (checked on Claude Code 2.1.302, the dialogs also on 2.1.358): the main
+  agent's dialog shows while our hook waits, typed text plus Enter answers it
+  ("1. Yes"), a background agent can ask after its parent turn's Stop and its
+  dialog shows only once its hook has ended without an answer, PreToolUse exit 1
+  is let through, and parallel calls ask one after another (never two dialogs of
+  one agent at once). So for Claude: chat
   prompts are held at paste and at the PTY writer while any of its
   approvals is open or Claude's dialog is on the screen (a prompt the
   broker admits while the status still says `ready`, before Claude's
   Notification, is `rejected` with nothing written; the status itself is
   unchanged, as the shared fixtures expect). Claude's hooks run the one
   hook script (`event <Event> sync`), every event published in sequence; a
-  lost event makes the status working until the turn ends. A request
-  answered in Claude's own dialog, or one Claude gave up on by itself, stays
+  lost event makes the status working until the turn ends. A plain no
+  or Esc in Claude's own dialog ends the hook, and so the request. One answered
+  there with a yes or a no with words, or one Claude gave up on by itself, stays
   open (its card pending, prompts held) until Claude's input box is back on the
   screen. The worker looks at every pass (`Approvals::on_screen`): a dialog marks
   the requests that it may belong to as shown, and the box alone, without a
