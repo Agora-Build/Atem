@@ -6,7 +6,7 @@
 use super::*;
 use crate::paths::PairingPaths;
 use crate::runtime::command_runs::{Busy, CommandRuns, NewRun};
-use crate::runtime::command_switch::{self as switch, On};
+use crate::runtime::command_switch as switch;
 use crate::session_protocol::host::code_name;
 use crate::session_protocol::membership::HostPin;
 use crate::session_protocol::r9::CommandCall;
@@ -32,6 +32,8 @@ pub(super) struct OwnerCommands {
     /// The switch as it was last read, and when.
     on: bool,
     looked: Option<Instant>,
+    /// Turned off, which couldn't be stored: off as long as this runtime runs.
+    kept_off: bool,
     pub(super) connections: HashMap<String, Connection>,
 }
 
@@ -180,8 +182,8 @@ impl HostBridge {
     pub fn commands_on(&mut self) -> bool {
         let on = self
             .switch_place()
-            .and_then(|(paths, account, pin)| switch::load(paths, account, pin))
-            .is_some();
+            .is_some_and(|(paths, account, pin)| switch::is_on(paths, account, pin))
+            && !self.commands.kept_off;
         if !on {
             self.commands.runs.stop_all();
         }
@@ -204,6 +206,13 @@ impl HostBridge {
         cx: &mut Cx,
     ) -> Result<Value, Refused> {
         let (attachment, re) = (&call.attachment, call.request.id());
+        // Also with a request that is refused: its device has a newer
+        // connection now.
+        if matches!(call.request, CommandsRequest::Open { .. }) {
+            for earlier in self.r9.earlier_of_device(attachment) {
+                self.commands.connection(&earlier).ended = true;
+            }
+        }
         match &call.request {
             CommandsRequest::Set { on, .. } => {
                 let on = self.set_switch(call, on.as_ref())?;
@@ -232,9 +241,6 @@ impl HostBridge {
                     };
                     runs.iter().for_each(|run| open.tell(run));
                     self.commands.connection(attachment).open = Some(open);
-                }
-                for earlier in self.r9.earlier_of_device(attachment) {
-                    self.commands.connection(&earlier).ended = true;
                 }
                 let answer = wire::CommandRuns::new(re, session_id.as_deref(), runs);
                 Ok(answer.map_err(unreadable)?.to_json())
@@ -285,16 +291,19 @@ impl HostBridge {
         }
         let (paths, account, pin) = self.switch_place().ok_or(NOT_STORED)?;
         let stored = match on {
-            Some(_) => {
-                let on = On::new(&call.device_id, host_now().wall_ms, account, pin);
-                switch::turn_on(paths, &on)
-            }
+            Some(_) => switch::turn_on(paths, account, pin),
             None => switch::turn_off(paths),
         };
-        stored.map_err(|error| {
+        if let Err(error) = stored {
             eprintln!("atem runtime: commands from Astation: {error:#}");
-            NOT_STORED
-        })?;
+            // Off it is all the same, until this runtime ends.
+            if on.is_none() {
+                self.commands.kept_off = true;
+                self.commands_on();
+            }
+            return Err(NOT_STORED);
+        }
+        self.commands.kept_off = false;
         let now = self.commands_on();
         self.commands.connection(&call.attachment).told = Some(now);
         let (now_on, device) = (if now { "on" } else { "off" }, &call.device_id);

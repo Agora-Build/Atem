@@ -962,11 +962,13 @@ side.
   chat, line by line. An unfinished line is shown after a quarter of a second
   without output, up to its last word when that may be the start of such a
   value.
-- **The switch** is `pairing/commands.json`: who turned it on, when, and in
-  which pairing. Without the file, with one that doesn't read, and in any other
-  pairing commands are off. The runtime reads it at each request and once a
-  second. `atem config show` shows it, and `atem config set commands off`
-  removes it, also when the runtime doesn't run.
+- **The switch** is `pairing/commands.json`: the pairing in which it was turned
+  on. Without the file, with one that doesn't read, and in any other pairing
+  commands are off. The runtime reads it at each request and once a second. When
+  it can't remove the file, commands are off until it ends, and the device is
+  told that this isn't stored. `atem config show` shows the switch, and
+  `atem config set commands off` removes the file, also when the runtime doesn't
+  run. The runtime's log says which device turned it on or off.
 - **The devices.** A request is judged at the committed device list as it
   comes, and a statement's age by a clock that counts the machine's sleep
   (`host_clock::os::boot_ns`). A device whose roles change loses its channel, and

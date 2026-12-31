@@ -3,31 +3,24 @@
 //! turns it on; without the file, with one that doesn't read and in another
 //! pairing it is off.
 use crate::memory::crypto::write_private;
+use crate::memory::custody::remove_synced;
 use crate::paths::PairingPaths;
 use crate::session_protocol::membership::HostPin;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::io::ErrorKind;
 
-/// Commands are on.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// The pairing in which commands were turned on.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct On {
-    /// The device that turned it on.
-    pub by: String,
-    /// When, in ms on the host's clock.
-    pub at: u64,
-    /// The pairing it was turned on in.
+struct On {
     account_id: String,
     host_id: String,
     host_trust_gen: u64,
 }
 
 impl On {
-    pub fn new(by: &str, at: u64, account_id: &str, pin: &HostPin) -> Self {
+    fn of(account_id: &str, pin: &HostPin) -> Self {
         Self {
-            by: by.into(),
-            at,
             account_id: account_id.into(),
             host_id: pin.host_id.clone(),
             host_trust_gen: pin.host_trust_gen,
@@ -35,27 +28,25 @@ impl On {
     }
 }
 
-/// The switch in the pairing of `account_id` and `pin`; `None`: off.
-pub fn load(paths: &PairingPaths, account_id: &str, pin: &HostPin) -> Option<On> {
-    let on: On = serde_json::from_slice(&std::fs::read(&paths.commands).ok()?).ok()?;
-    (on == On::new(&on.by, on.at, account_id, pin)).then_some(on)
+/// Whether they are on in the pairing of `account_id` and `pin`.
+pub fn is_on(paths: &PairingPaths, account_id: &str, pin: &HostPin) -> bool {
+    let read = || serde_json::from_slice(&std::fs::read(&paths.commands).ok()?).ok();
+    read().is_some_and(|on: On| on == On::of(account_id, pin))
 }
 
-/// [`load`] in the pairing this host has.
-pub fn load_pinned(paths: &PairingPaths) -> Option<On> {
-    let (account_id, pin) = crate::session_protocol::membership::peek_pin(paths)?;
-    load(paths, &account_id, &pin)
+/// [`is_on`] in the pairing this host has.
+pub fn is_on_here(paths: &PairingPaths) -> bool {
+    crate::session_protocol::membership::peek_pin(paths)
+        .is_some_and(|(account_id, pin)| is_on(paths, &account_id, &pin))
 }
 
-pub fn turn_on(paths: &PairingPaths, on: &On) -> Result<()> {
-    write_private(&paths.commands, &serde_json::to_vec_pretty(on)?)
+pub fn turn_on(paths: &PairingPaths, account_id: &str, pin: &HostPin) -> Result<()> {
+    let on = serde_json::to_vec_pretty(&On::of(account_id, pin))?;
+    write_private(&paths.commands, &on)
 }
 
 pub fn turn_off(paths: &PairingPaths) -> Result<()> {
-    match std::fs::remove_file(&paths.commands) {
-        Err(error) if error.kind() != ErrorKind::NotFound => Err(error.into()),
-        _ => Ok(()),
-    }
+    remove_synced(&paths.commands).map(|_| ())
 }
 
 #[cfg(test)]
@@ -72,7 +63,7 @@ mod tests {
         let src = Sources::current().unwrap();
         let pin = pin("host", 3);
         pin_to(&src.paths.pairing, "acct-1", &pin);
-        turn_on(&src.paths.pairing, &On::new("phone", 7, "acct-1", &pin)).unwrap();
+        turn_on(&src.paths.pairing, "acct-1", &pin).unwrap();
         (src, held)
     }
 
@@ -96,8 +87,7 @@ mod tests {
     fn it_is_on_only_in_the_pairing_it_was_turned_on_in() {
         let (src, _held) = on();
         let paths = &src.paths.pairing;
-        let on = load_pinned(paths).unwrap();
-        assert_eq!((&*on.by, on.at), ("phone", 7));
+        assert!(is_on_here(paths));
         use std::os::unix::fs::PermissionsExt;
         let mode = std::fs::metadata(&paths.commands).unwrap().permissions();
         assert_eq!(mode.mode() & 0o777, 0o600);
@@ -107,13 +97,13 @@ mod tests {
             ("acct-1", pin("other", 3)),
             ("acct-2", pin("host", 3)),
         ] {
-            assert_eq!(load(paths, account, &pin), None);
+            assert!(!is_on(paths, account, &pin));
             pin_to(paths, account, &pin);
-            assert_eq!(load_pinned(paths), None);
+            assert!(!is_on_here(paths));
         }
         // Not paired.
         std::fs::remove_file(&paths.membership).unwrap();
-        assert_eq!(load_pinned(paths), None);
+        assert!(!is_on_here(paths));
     }
 
     #[test]
@@ -125,17 +115,35 @@ mod tests {
             String::new(),
             text[..text.len() - 2].into(),
             text.replacen('{', "{\"more\": 1,", 1),
-            text.replace("\"by\"", "\"off_by\""),
+            text.replace("\"host_id\"", "\"host\""),
         ] {
             write_test_file(&paths.commands, damaged);
-            assert_eq!(load_pinned(paths), None);
+            assert!(!is_on_here(paths));
         }
         write_test_file(&paths.commands, &text);
-        assert!(load_pinned(paths).is_some());
+        assert!(is_on_here(paths));
         turn_off(paths).unwrap();
         assert!(!paths.commands.exists());
-        assert_eq!(load_pinned(paths), None);
+        assert!(!is_on_here(paths));
         turn_off(paths).unwrap();
+    }
+
+    /// Off is stored once the folder is: one that can't be opened for that is
+    /// an error.
+    #[test]
+    fn turning_it_off_syncs_the_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let (src, _held) = on();
+        let paths = &src.paths.pairing;
+        let mode = |mode| {
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(paths.dir(), mode).unwrap();
+        };
+        mode(0o300);
+        let turned = turn_off(paths);
+        mode(0o700);
+        assert!(turned.is_err());
+        assert!(!is_on_here(paths));
     }
 
     #[test]
@@ -166,7 +174,7 @@ mod tests {
                 "{refused}"
             );
         }
-        assert!(load_pinned(&src.paths.pairing).is_some());
+        assert!(is_on_here(&src.paths.pairing));
         // Also with settings that don't read.
         write_test_file(&src.paths.config, "not toml [");
         set("off").await.unwrap();

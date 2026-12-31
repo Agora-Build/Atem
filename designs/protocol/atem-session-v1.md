@@ -6079,11 +6079,12 @@ so.
 | `forbidden` | `commands are off on this host` | the switch is off; for every request but `commands_set` |
 | `forbidden` | `the signature doesn't fit` | the signature, the signer, the account, the host or the channel isn't right, the signer's key isn't P-256, or the list is frozen |
 | `busy` | `a command runs already` | one at a time in a session |
-| `busy` | `the switch can't be stored`, or none | the host couldn't write its switch, or 64 requests wait already (`command_stop` and turning the switch off always get a place) |
+| `busy` | `the switch can't be stored` | the host couldn't write its switch. One turned off is off all the same, until the host's runtime ends |
+| `busy` | | 64 requests wait already. Only `command_open` and `command_read` get this: what stops a command and every verified statement always have a place |
 | `stale_target` | `confirmed too long ago` | the statement came more than 5 minutes after its `age_ms` |
 | `stale_target` | `its time doesn't fit` | its `age_ms` is more than 30 seconds ahead of the host's count |
 | `stale_target` | | the session's process is another one; there is no such run, or no longer; the statement was refused before; or the device has sent `command_open` on a newer connection |
-| `request_id_reused` | | the `run_id` was used for another statement, on this connection or of a run the host still has, or this `on` was taken before |
+| `request_id_reused` | | the `run_id` was used for another statement, on this connection or of a run the host still has, or this `on` came before, also when it was refused then (one that is too old or on an earlier connection gets `stale_target`) |
 | `unknown_session`, `session_closed` | | as for a prompt |
 | `invalid_request` | the reader's reason, or the field | the message or the statement breaks a rule, or `from` is above `size` |
 

@@ -402,6 +402,43 @@ fn nothing_runs_while_commands_are_off() {
     });
 }
 
+/// An off that can't be stored is one all the same: what runs stops, the
+/// devices are told and nothing runs. Only the answer says that it isn't
+/// stored. A later on counts.
+#[test]
+fn an_off_that_cant_be_stored_is_off() {
+    use std::os::unix::fs::PermissionsExt;
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let mut a = Astation::new(&mut rig, root);
+        a.set(&mut rig, "mac", true);
+        let sid = rig.sid.to_string();
+        a.open(&mut rig, "phone", Some(&sid));
+        let (run, _) = a.run(&mut rig, "phone", "sleep 30");
+        a.events(&mut rig);
+        let paths = rig.bridge.pairing.clone().unwrap();
+        let mode = |mode| {
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(paths.dir(), mode).unwrap();
+        };
+        mode(0o500);
+        let answer = a.set(&mut rig, "mac", false);
+        mode(0o700);
+        assert_eq!(error(&answer), ("busy", Some("the switch can't be stored")));
+        assert!(paths.commands.exists());
+        let told = a.until(&mut rig, "phone", &run, "stopped").await;
+        let mut told = switches(&told);
+        told.sort();
+        assert_eq!(told, [("mac", false), ("phone", false), ("tablet", false)]);
+        // Nor when the file is looked at again.
+        rig.bridge.commands_on();
+        assert_eq!(a.events(&mut rig), []);
+        assert_eq!(error(&a.run(&mut rig, "phone", "echo x").1), IS_OFF);
+        assert_eq!(a.set(&mut rig, "mac", true)["on"], true);
+        assert_eq!(a.run(&mut rig, "phone", "echo x").1["op"], "command");
+    });
+}
+
 /// What the statement of a run is refused for: the reader's rules, whose
 /// device it is, its rights, its signature, and what it is for.
 #[test]
@@ -968,6 +1005,34 @@ fn a_devices_newer_connection_ends_the_earlier_ones() {
         assert_eq!(a.set(&mut rig, "mac", false)["on"], false);
         let folder = &rig.sessions[&rig.sid].cwd;
         assert!(!folder.join("late").exists() && !folder.join("later").exists());
+    });
+}
+
+/// The same when the newer connection's question is refused: with commands off,
+/// or for a session that isn't there.
+#[test]
+fn a_question_that_is_refused_ends_the_earlier_connections() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let mut a = Astation::new(&mut rig, root);
+        let sid = rig.sid.to_string();
+        let nowhere = SessionId::new().to_string();
+        for (earlier, newer, on, session) in [
+            ("phone", "phone-2", false, &sid),
+            ("tablet", "tablet-2", true, &nowhere),
+        ] {
+            a.set(&mut rig, "mac", on);
+            a.connect(&mut rig, newer);
+            let refused = a.open(&mut rig, newer, Some(session));
+            assert_eq!(refused["op"], "error", "{refused}");
+            a.set(&mut rig, "mac", true);
+            let (_, answer) = a.run(&mut rig, earlier, "echo x");
+            assert_eq!(error(&answer), ("stale_target", None), "{earlier}");
+            assert_eq!(a.run(&mut rig, newer, "true").1["op"], "command");
+            let sid = sid.clone();
+            rig.until(|r| r.bridge.commands.runs.list(&sid)[0].ended_at.is_some())
+                .await;
+        }
     });
 }
 
