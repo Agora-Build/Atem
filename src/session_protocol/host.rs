@@ -956,6 +956,8 @@ struct Entry {
     at_once: bool,
     /// It was `executing` when the last run ended: `recover` settles it.
     last_run: bool,
+    /// A chat message whose text is being written (`written`).
+    on_its_way: bool,
 }
 
 pub type IdSource = Box<dyn FnMut() -> String + Send>;
@@ -1051,7 +1053,7 @@ impl Gone {
 pub enum Cancel {
     /// `cancel_result`'s outcome.
     Now(&'static str),
-    /// It is being written: its [`Effect::WaitingGone`] decides.
+    /// It is being written: [`SessionHost::cancel_outcome`] says, after that.
     AfterTheWrite,
     /// It is another's.
     Forbidden,
@@ -2687,6 +2689,7 @@ impl<J: Journal> SessionHost<J> {
             .map(|(rid, stored)| {
                 let entry = Entry {
                     last_run: stored.state == ReceiptState::Executing,
+                    on_its_way: false,
                     stored,
                     submitted_by: None,
                     observe_deadline: None,
@@ -2988,6 +2991,7 @@ impl<J: Journal> SessionHost<J> {
                 turn_id: None,
                 at_once: false,
                 last_run: false,
+                on_its_way: false,
             },
         );
         Ok(())
@@ -4536,6 +4540,7 @@ impl<J: Journal> SessionHost<J> {
                 turn_id: None,
                 at_once: queue || command,
                 last_run: false,
+                on_its_way: false,
             },
         );
         if !files.is_empty() {
@@ -4642,6 +4647,7 @@ impl<J: Journal> SessionHost<J> {
                     turn_id: None,
                     at_once: false,
                     last_run: false,
+                    on_its_way: false,
                 });
                 self.out.push(Effect::Chat {
                     attachment: att.to_string(),
@@ -4800,7 +4806,8 @@ impl<J: Journal> SessionHost<J> {
     /// The runtime wrote the text of the message `rid`: it waits no more,
     /// whatever becomes of its turn.
     pub fn written(&mut self, rid: &str) -> Vec<Effect> {
-        if let Some(e) = self.receipts.get(rid) {
+        if let Some(e) = self.receipts.get_mut(rid) {
+            e.on_its_way = false;
             let sid = e.stored.target.session_id.clone();
             self.let_go(&sid, rid, Gone::Given);
             self.give_kept(&sid);
@@ -4856,26 +4863,32 @@ impl<J: Journal> SessionHost<J> {
         if !a.is_own_device() && a.principal != s.principal {
             return (Cancel::Forbidden, Vec::new());
         }
-        let done = match (s.state, self.keeps(sid, request_id)) {
-            (ReceiptState::Executing, true) => Cancel::AfterTheWrite,
-            (ReceiptState::Accepted, true) => {
-                self.waiting.remove(request_id);
-                let rejected = ReceiptState::Rejected;
-                match self.transition(request_id, rejected, Some(DETAIL_CANCELLED)) {
-                    true => Cancel::Now(Gone::Cancelled.as_str()),
-                    // Not recorded: the restart may still give it.
-                    false => unknown,
-                }
+        let waits = s.state == ReceiptState::Accepted && self.keeps(sid, request_id);
+        if waits {
+            self.waiting.remove(request_id);
+            let rejected = ReceiptState::Rejected;
+            if !self.transition(request_id, rejected, Some(DETAIL_CANCELLED)) {
+                // Not recorded: the restart may still give it.
+                return (unknown, self.take());
             }
-            (ReceiptState::Rejected, _) if s.detail.as_deref() == Some(DETAIL_CANCELLED) => {
-                Cancel::Now(Gone::Cancelled.as_str())
-            }
-            (ReceiptState::Accepted | ReceiptState::Executing | ReceiptState::Completed, _) => {
-                Cancel::Now(Gone::Given.as_str())
-            }
-            _ => unknown,
+        }
+        let done = self.cancel_outcome(request_id);
+        (done.map_or(Cancel::AfterTheWrite, Cancel::Now), self.take())
+    }
+
+    /// What a `cancel` of the message `rid`, which waits no more, is answered;
+    /// none while it is being written.
+    pub fn cancel_outcome(&self, rid: &str) -> Option<&'static str> {
+        let Some(e) = self.receipts.get(rid) else {
+            return Some("unknown");
         };
-        (done, self.take())
+        let cancelled = e.stored.detail.as_deref() == Some(DETAIL_CANCELLED);
+        match e.stored.state {
+            ReceiptState::Executing if e.on_its_way => None,
+            ReceiptState::Rejected if cancelled => Some(Gone::Cancelled.as_str()),
+            ReceiptState::Rejected | ReceiptState::OutcomeUnknown => Some("unknown"),
+            _ => Some(Gone::Given.as_str()),
+        }
     }
 
     fn prompt_executing(&self, sid: &str) -> bool {
@@ -5052,6 +5065,7 @@ impl<J: Journal> SessionHost<J> {
         }
         let now = self.now;
         let e = self.receipts.get_mut(rid).unwrap();
+        e.on_its_way = e.stored.queue;
         if matches!(e.stored.kind, ReceiptKind::Interrupt | ReceiptKind::Stop) {
             e.observe_deadline = Some(now.saturating_add(OBSERVE_MS));
         }

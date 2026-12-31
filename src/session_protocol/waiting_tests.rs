@@ -523,22 +523,28 @@ fn who_takes_a_waiting_message_back() {
 }
 
 /// While a message is being written its `cancel` waits for the write; one that
-/// failed is the sender's again.
+/// failed is the sender's again. So it is with one that never waited.
 #[test]
 fn a_message_being_written_is_not_taken_back() {
-    let mut rt = waiting(WaitReason::Task);
-    rt.hold_messages = true;
-    send(&mut rt, MAC, 1);
-    send(&mut rt, MAC, 2);
-    reason(&mut rt, None);
-    assert_eq!(cancel(&mut rt, MAC, 1), Cancel::AfterTheWrite);
-    report(&mut rt, 1, while_busy());
-    assert_eq!(gone(&mut rt), [(1, Gone::Given)]);
-    assert_eq!(cancel(&mut rt, MAC, 1), Cancel::Now("given"));
-    assert_eq!(cancel(&mut rt, MAC, 2), Cancel::AfterTheWrite);
-    report(&mut rt, 2, DispatchReport::FailedNoEffect);
-    assert_eq!(gone(&mut rt), [(2, Gone::NotSent)]);
-    assert_eq!(cancel(&mut rt, MAC, 2), Cancel::Now("unknown"));
+    for waited in [true, false] {
+        let mut rt = waiting(WaitReason::Task);
+        rt.hold_messages = true;
+        if !waited {
+            reason(&mut rt, None);
+        }
+        send(&mut rt, MAC, 1);
+        send(&mut rt, MAC, 2);
+        reason(&mut rt, None);
+        let told = |all: Vec<(u64, Gone)>| if waited { all } else { vec![] };
+        assert_eq!(cancel(&mut rt, MAC, 1), Cancel::AfterTheWrite);
+        report(&mut rt, 1, while_busy());
+        assert_eq!(gone(&mut rt), told(vec![(1, Gone::Given)]));
+        assert_eq!(cancel(&mut rt, MAC, 1), Cancel::Now("given"));
+        assert_eq!(cancel(&mut rt, MAC, 2), Cancel::AfterTheWrite);
+        report(&mut rt, 2, DispatchReport::FailedNoEffect);
+        assert_eq!(gone(&mut rt), told(vec![(2, Gone::NotSent)]));
+        assert_eq!(cancel(&mut rt, MAC, 2), Cancel::Now("unknown"));
+    }
 }
 
 /// `cancel` needs `control`: one that may only look is refused, with the

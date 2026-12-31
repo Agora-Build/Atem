@@ -4901,6 +4901,42 @@ fn chat_ask(dev: &mut Dev, r: &mut Router, sid: &str, chat: &str, op: &str, rid:
     })
 }
 
+/// A `cancel` that finds the message on its way to the terminal is answered
+/// after that, also one that never waited.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release builds leave the debug hooks out"
+)]
+fn a_cancel_of_a_message_on_its_way_is_answered_after_the_write() {
+    let (mut rig, _) = hooked_rig(|_| {});
+    rig.start();
+    let mut r = Router::new(&rig.astation);
+    let (mut mac, sid) = ready_session(&rig, &mut r);
+    let mut other = Dev::new(&mut r, &rig.log, MAC, false);
+    other.list(&mut r, &sid);
+    let chat = other.open_chat(&mut r, &sid, true);
+    let hold = rig.faults().join("hold");
+    private(&hold, "");
+    let f = uuid();
+    let id = send_prompt(&mut mac, &mut r, &sid, &f, "Say hello", Some("queue"));
+    mac.wait(&mut r, |v| v["re"] == id.as_str());
+    let binding = other.read(&sid);
+    other.send_raw(
+        &mut r,
+        json!({"type":"agentChat","data":{"v":1,"op":"cancel","conversationId":chat,
+            "agentId":sid,"requestId":f,"binding":binding}}),
+    );
+    // Asked after it and answered: the `cancel` was read.
+    other.list(&mut r, &sid);
+    let answered = |v: &Value| v["op"] == "cancel_result";
+    assert!(!other.backlog.iter().any(answered));
+    std::fs::remove_file(&hold).unwrap();
+    let done = other.wait(&mut r, answered);
+    assert_eq!(done["outcome"], "given", "{done}");
+    user_message(&mut mac, &mut r, "Say hello");
+}
+
 /// Whatever an Enter would answer keeps a chat message, and says so in the
 /// open chat; it goes by itself once that is over: an approval, a question.
 #[test]

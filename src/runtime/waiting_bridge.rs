@@ -36,7 +36,8 @@ pub(super) struct Waiting {
     offered: HashSet<String>,
     /// By session.
     anyway: HashMap<String, Anyway>,
-    /// `cancel`s of a message that is being written, by its request.
+    /// `cancel`s of a message that is being written, by its request: answered
+    /// after that.
     cancels: Vec<(String, Asker)>,
     /// The messages whose `waiting` an open chat is still to get, for want of
     /// room in its channel: by session and conversation.
@@ -175,9 +176,16 @@ impl HostBridge {
         self.host.wait_reason(sid).unwrap_or(WaitReason::Agent)
     }
 
-    /// A new `status` wherever what `status.waiting` says changed; and the
-    /// `waiting` events there is room for again.
+    /// The `cancel`s whose message was written or refused; a new `status`
+    /// wherever what `status.waiting` says changed; and the `waiting` events
+    /// there is room for again.
     pub(super) fn waiting_pass(&mut self, cx: &mut Cx) {
+        for (id, asker) in std::mem::take(&mut self.waiting.cancels) {
+            match self.host.cancel_outcome(&id) {
+                Some(outcome) => self.cancel_result(asker, &id, outcome, cx),
+                None => self.waiting.cancels.push((id, asker)),
+            }
+        }
         let sids: Vec<String> = self.per.keys().cloned().collect();
         let known = |sid: &String| self.per.contains_key(sid);
         self.waiting.told.retain(|sid, _| known(sid));
@@ -266,8 +274,7 @@ impl HostBridge {
         (self.files.refs(sid, &kept.file_ids, &mut gone)).unwrap_or_default()
     }
 
-    /// `Effect::WaitingGone`, then the answers to who wanted it back while it
-    /// was being written.
+    /// `Effect::WaitingGone`.
     pub(super) fn message_gone(&mut self, sid: &str, request_id: &str, gone: Gone, cx: &mut Cx) {
         for conversation in self.conversations_of(sid) {
             let asker = self.asker(sid, &conversation);
@@ -278,16 +285,6 @@ impl HostBridge {
             && let Some(anyway) = self.waiting.anyway.get_mut(sid)
         {
             anyway.went |= anyway.messages.iter().any(|m| m == request_id);
-        }
-        let outcome = match gone {
-            Gone::Given => "given",
-            _ => "unknown",
-        };
-        let cancels = std::mem::take(&mut self.waiting.cancels);
-        let (now, later) = cancels.into_iter().partition(|(id, _)| id == request_id);
-        self.waiting.cancels = later;
-        for (id, asker) in now {
-            self.cancel_result(asker, &id, outcome, cx);
         }
     }
 
