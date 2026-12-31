@@ -77,11 +77,11 @@ use crate::runtime::session_group::Place;
 use crate::session::{Provider, SessionId};
 use crate::session_protocol::file_journal::FileJournal;
 use crate::session_protocol::host::{
-    AdoptedChat, Attach, ChatReply, DETAIL_DELIVERED_WHILE_BUSY, DETAIL_MENU_CLOSED,
-    DETAIL_MENU_NOT_CLOSED, DETAIL_SENT_AS_COMMAND, DETAIL_TURN_DONE, DETAIL_TURN_INTERRUPTED,
-    DETAIL_UNKNOWN_COMMAND, DispatchReport, Effect, HostConfig, HostContext, HostInterrupt,
-    LEASE_EPOCH_BLOCK, LEASE_MS, Origin, RECONCILE_MS, Reconciled, SessionHost, SessionSpec,
-    random_ids, reconcile_turn,
+    AdoptedChat, Attach, ChatReply, DETAIL_AGENT_BUSY, DETAIL_DELIVERED_WHILE_BUSY,
+    DETAIL_MENU_CLOSED, DETAIL_MENU_NOT_CLOSED, DETAIL_SENT_AS_COMMAND, DETAIL_TURN_DONE,
+    DETAIL_TURN_INTERRUPTED, DETAIL_UNKNOWN_COMMAND, DispatchReport, Effect, HostConfig,
+    HostContext, HostInterrupt, LEASE_EPOCH_BLOCK, LEASE_MS, Origin, RECONCILE_MS, Reconciled,
+    SessionHost, SessionSpec, random_ids, reconcile_turn,
 };
 use crate::session_protocol::journal::TurnIds;
 use crate::session_protocol::membership::{
@@ -119,7 +119,7 @@ mod load_bridge;
 mod session_model_bridge;
 #[path = "waiting_bridge.rs"]
 mod waiting_bridge;
-use waiting_bridge::wait_reason;
+use waiting_bridge::{claude_runs_shell, wait_reason};
 
 /// `advance` runs this often.
 const ADVANCE_EVERY: u64 = 100;
@@ -4051,6 +4051,9 @@ impl HostBridge {
         };
         if !session.commands {
             return refused(REOPEN_FOR_COMMANDS);
+        }
+        if claude_runs_shell(session) {
+            return refused(DETAIL_AGENT_BUSY);
         }
         let text = match crate::chat::session::clean_command(text) {
             Ok(text) => text,

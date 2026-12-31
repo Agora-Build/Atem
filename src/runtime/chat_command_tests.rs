@@ -353,6 +353,43 @@ fn a_stop_leaves_nothing_of_a_shell_command() {
     });
 }
 
+/// What is sent while Claude Code runs a command waits here, not in its queue:
+/// from there a Stop would put it back into the box, beside the command. A `/`
+/// command never waits, so it is refused. Once the output is there Claude answers,
+/// and takes a message as in any turn.
+#[test]
+fn what_is_sent_while_claude_runs_a_command_waits_here() {
+    local_test(async |root| {
+        let (mut rig, mut a) = with_shell(root).await;
+        let text = "!until [ -e go ]; do sleep 0.05; done";
+        let (shell, answer) = a.bang(&mut rig, "phone", text);
+        assert_eq!(receipt(&answer), "accepted");
+        assert_eq!(as_strs(&a.settled(&mut rig, "phone", &shell).await), TYPED);
+        let sends = |a: &mut Astation, rig: &mut LocalRig, text: &str| {
+            let (request_id, sid) = (id(), rig.sid.to_string());
+            let queue = Some(session_wire::Deliver::Queue);
+            let sent = (a.client("phone")).submit_prompt(&sid, &request_id, text, &[], queue, 1);
+            assert_eq!(receipt(&a.answer(rig, "phone", sent.unwrap())), "accepted");
+            request_id
+        };
+        let slash = sends(&mut a, &mut rig, "/context");
+        let settled = a.settled(&mut rig, "phone", &slash).await;
+        assert_eq!(as_strs(&settled), ("rejected", BUSY));
+        let said = sends(&mut a, &mut rig, "hello");
+        let waits = |data: &Value| data["waiting"]["reason"] == "agent";
+        let status = a.hears(&mut rig, "phone", waits).await;
+        assert_eq!(status["state"], "working", "{status}");
+        assert_eq!(status["waiting"], json!({"n": 1, "reason": "agent"}));
+        assert!(!input(&rig).contains("hello"));
+
+        std::fs::write(rig.sessions[&rig.sid].cwd.join("go"), "").unwrap();
+        let settled = a.settled(&mut rig, "phone", &said).await;
+        assert_eq!(as_strs(&settled), ("completed", "delivered while busy"));
+        let ran = [format!("shell {text}"), format!("ran {text}")];
+        it_did(&mut rig, &[&ran[0], &ran[1]]).await;
+    });
+}
+
 /// One that the agent leaves in its input is taken out, and never ran, nor does
 /// one that Claude Code wouldn't take.
 #[test]

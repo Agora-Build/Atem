@@ -597,6 +597,21 @@ fn a_command_of_the_chat(program: &str) {
     assert_eq!(answer["state"], "accepted", "{answer}");
     assert_eq!(phone.settled(router, &id), typed);
     phone.is(router, "working");
+    // A message waits on the host: a Stop would leave it in Claude's box, beside
+    // the command. Codex takes it.
+    let said = uuid::Uuid::new_v4().to_string();
+    let deliver = Some(wire::Deliver::Queue);
+    let sent = (phone.a).submit_prompt(&sid, &said, "hello", &[], deliver, client_ms());
+    let answer = phone.answer(router, sent.unwrap());
+    assert_eq!(answer["state"], "accepted", "{answer}");
+    if program == "claude" {
+        phone.wait(router, |data| {
+            data["op"] == "waiting" && data["requestId"] == *said
+        });
+    } else {
+        let taken = [json!("completed"), json!("delivered while busy")];
+        assert_eq!(phone.settled(router, &said), taken);
+    }
     let stop = uuid::Uuid::new_v4().to_string();
     let binding = phone.a.binding(&sid, client_ms()).unwrap();
     let interrupt = json!({"type": "session", "data": {"v": 1, "op": "submit",
@@ -607,13 +622,22 @@ fn a_command_of_the_chat(program: &str) {
     assert_eq!(phone.settled(router, &stop)[0], "completed");
     assert_eq!(phone.over(router, &id), "interrupted");
     phone.is(router, "ready");
+    if program == "claude" {
+        // It goes by itself.
+        phone.message(router, &said, |_| true);
+    }
     let last = did(&ctl);
     let last = last
         .lines()
         .rfind(|line| !line.starts_with("input "))
         .unwrap();
     match program {
-        "claude" => assert_eq!(last, "emptied"),
+        "claude" => {
+            assert_eq!(last, "emptied");
+            File::create(ctl.join("complete")).unwrap();
+            let done = [json!("completed"), json!("done")];
+            assert_eq!(phone.settled(router, &said), done);
+        }
         _ => {
             assert!(last.starts_with("interrupted "), "{last}");
             let aborted = |data: &Value| data["parts"][1]["text"] == "command aborted by user";

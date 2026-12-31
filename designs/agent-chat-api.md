@@ -551,7 +551,7 @@ command is one line`).
   screen (`the agent is asking a question in the terminal; answer it there, then
   send`), an open menu (below) and while messages wait (`other messages wait`);
   and like a prompt with unsent text in the terminal or a terminal viewer in
-  control.
+  control, and while Claude runs a `!` command (section 3.8).
 - **`/model NAME`** is the `model` submission of that name, or its refusal.
   `/model` alone opens the agent's menu.
 - **Its receipt** is `completed` with the detail `sent as a command` and no
@@ -619,8 +619,10 @@ in the order, and what to do after a lost connection are in session-v1
   output.
 - **`status` is `working`** until the command is over and Claude's answer, if one
   comes, has ended. Then come `complete` with its `requestId`, in both forms, and
-  `ready`. A chat message (`deliver: "queue"`) sent meanwhile goes to the agent
-  as during any turn.
+  `ready`. A chat message (`deliver: "queue"`) sent meanwhile goes to Codex as
+  during any turn. For Claude it waits, with the reason `agent`, until the output
+  is there or the command was stopped, and then goes by itself; a `/` command is
+  `rejected` meanwhile (`the agent is busy; …`).
 - **Stop** is `interrupt` (section 3.6): `complete` with the outcome
   `interrupted`. In Claude the message then has no part. In Codex the part says
   `command aborted by user`, and a program that the command started may go on:

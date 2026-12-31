@@ -876,8 +876,15 @@ Stop the worker takes it out before it says that the turn is over, as one that
 wasn't taken, if nobody typed since the Stop. What was typed or sent since the
 command may be back in the box with it: then it takes out only what is exactly
 this command. In every other case the text stays, and the terminal has unsent
-input. From an Escape until the box is known, messages wait in the worker. While
-the command runs they don't: both agents take them as during any turn.
+input. From an Escape until the box is known, messages wait in the worker.
+
+**What is sent while it runs.** Codex takes a message as during any turn. Claude
+would only keep it in its queue, and a Stop puts that back into the box, beside the
+command, where nobody can clear it from a phone. So until Claude has recorded the
+output, a message waits on the host (`wait_reason`, reason `agent`) and a `/`
+command is refused. After a Stop only the command is in the box, and the message
+goes by itself. The host knows this of a command from the chat; one typed at the
+terminal it doesn't see before it is over, and messages go to Claude then.
 
 **A box in shell mode takes no message**, whoever left it so, also a command that
 somebody typed and stopped at the terminal: a message, a `/` command, a task or a
