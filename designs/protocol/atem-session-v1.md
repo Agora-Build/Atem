@@ -1998,7 +1998,7 @@ session comes through its own `atem-ch1` channel, which authenticates both ends.
 | `atem-station-binding` (a native manager's Station binding proof; delegated host-work III.5 (b)) | `atem-station-binding-v1` | a current native member holding `manage` at the verifier's head (`member:<device_id>`), its `auth_key`, with a fresh confirmation every time; the body is the Station's challenge, exactly (`atem_client::station_binding`). A host signs none |
 | (account Credentials' statements; e2e-encryption.md "Credentials formats (build step 5)"; `atem_client::credentials`) | `atem-cred-row-v1`, `atem-cred-manifest-v1`, `atem-scope-directory-v1`, `atem-cred-grant-v1`, each over fields, never a body: the statement is `enc([label, f1, …])` exactly as that section lists its fields | a current native member holding `manage` at the verifier's committed head, whose `auth_key` is P-256, named by the statement's `signer`, with a fresh confirmation every time. The exception is a commit the shared core's builder found routine, whose statements are signed with no confirmation: one of the writes credentials.md says need none ("A new key from the service", "A connection ticked as a whole", "A tick of the agent tools or of an MCP server", and the ended sessions taken away under "For one session"), and nothing else in it. A host signs none |
 | (`atem-host-lock-v1`, a host's lock by hand and its automatic unlock's off switch; designs/credentials.md "Unlock", "Lock by hand, and the off switch"; `atem_client::credentials::host_lock`) | `atem-host-lock-v1` over fields, never a body: `enc([label, account, signer, host_id, u64(counter), locked, auto, u64(time)])` | a current native member holding `manage` at the verifier's committed head, whose `auth_key` is P-256, named by the statement's `signer`: with no confirmation when no flag moves toward access against the host's previous statement (`locked` set, `auto` cleared, or both as they were), with a fresh confirmation when one does (`locked` cleared, or `auto` set), as the shared core's builder says. The host judges at its committed head whatever its list's state (a frozen list too), and also takes a statement with `locked` set or `auto` clear from a device that held `manage` at an earlier entry of its list. A host signs none |
-| (`atem-command-v1`, a shell command of the owner's, or the switch that allows them on a host; R9.19; `atem_client::commands`) | `atem-command-v1` over fields, never a body: `enc([label, account, signer, host_id, channel_id, kind, session_id, process_gen, run_id, text])` | the device of the channel it goes over: a current native member holding `control` at the host's committed head, and `manage` too for the switch, named by the statement's `signer`, with a fresh confirmation every time. A host signs none |
+| (`atem-command-v1`, a shell command of the owner's, or the switch that allows them on a host; R9.19; `atem_client::commands`) | `atem-command-v1` over fields, never a body: `enc([label, account, signer, host_id, channel_id, u64(age_ms), kind, session_id, process_gen, run_id, text])` | the device of the channel it goes over: a current native member holding `control` at the host's committed head, and `manage` too for the switch, whose `auth_key` is P-256, named by the statement's `signer`, with a fresh confirmation every time. A host signs none |
 | `atem-custody` (a host's copy of its storage key for one unlock custodian; e2e-encryption.md "Unlock custody (#234)"; `atem_client::custody`) | `atem-custody-v1`; its sealed part's HPKE `info` begins with the seal label `atem-custody-seal-v1` | the host's `host_channel_key`: the `host_key` of its newest `add_host`, whose generation the body names (an older generation's copy is refused by the Station and by custodians) |
 | (`atem-unlock-grant-v2`, an unlock custodian's grant; the same section; `atem_client::custody::unlock`) | `atem-unlock-grant-v2` over fields, never a body: `enc([label, account, signer, device_id, storage_kid, request_hash, sealed_hash])` | a custodian: a current native member holding `manage` at the host's committed head, whose `auth_key` is P-256, named by the statement's `signer`, with a fresh confirmation every time. A host signs none |
 | (`atem-unlock-request-v1`, a host's unlock request; e2e-encryption.md "Wire messages (build step 2a)"; `atem_client::custody::unlock`) | `atem-unlock-request-v1` over fields, never a body: `enc([label, account, device_id, boot_id, ticket, e_pub, nonce, u64(time), storage_kid])` | the host's unlock-auth key (Ed25519), which a custodian takes from the copy it holds (`unlock_auth_pub`) |
@@ -5908,10 +5908,11 @@ it comes from, after a fresh confirmation. The switch and the rights are read
 at the committed head at every request.
 
 **Who may.** A native member with `control`. `commands_set` needs `manage` too.
-A service, a browser grant and a device without `control` get none of the
-events, and `forbidden` (`needs control`) for each request. No lease is needed:
-a command may run while another device holds the chat, and while the agent works
-or waits at a question.
+A device without `control` gets none of the events, and `forbidden` (`needs
+control`) for each request. A service and a browser grant get none of them
+either, and `forbidden` without a detail. No lease is needed: a command may run
+while another device holds the chat, and while the agent works or waits at a
+question.
 
 **The feature** `host.commands` is in the welcome of every host that serves
 these messages, on or off. A host that doesn't list it refuses the five
@@ -5924,8 +5925,8 @@ the switch only to a manager, and only once the event came.
 **The statement.**
 
 ```text
-atem-command-v1 = enc(["atem-command-v1", account, signer, host_id, channel_id, kind,
-                       session_id, process_gen, run_id, text])
+atem-command-v1 = enc(["atem-command-v1", account, signer, host_id, channel_id,
+                       u64(age_ms), kind, session_id, process_gen, run_id, text])
 ```
 
 | field | value |
@@ -5934,34 +5935,75 @@ atem-command-v1 = enc(["atem-command-v1", account, signer, host_id, channel_id, 
 | `signer` | the `device_id` of this channel's device |
 | `host_id` | the host's `host_id` |
 | `channel_id` | the welcome's, 32 lowercase hex characters. It is new with every connection, so a statement works on no other one, nor after a restart of the host |
+| `age_ms` | how many milliseconds after this connection's welcome the app built the statement, by the app's own clock. At most 2^53 − 1 |
 | `kind` | `on`: turn the switch on; `run`: run `text` |
 | `session_id`, `process_gen` | the session as the app shows it. Empty with `on` |
-| `run_id` | a new UUID v4 of the app's. Empty with `on` |
+| `run_id` | a new UUID v4 of the app's, with `on` too |
 | `text` | exactly what runs, 1 byte to 16 KiB of UTF-8. Empty with `on` |
 
-What the owner reads is what runs. So `text` has no control character (general
-category Cc) but line feed and tab, and none that changes the reading direction
-(U+202A to U+202E, U+2066 to U+2069). The core refuses the others when an app
-builds the statement, and again on the host. A statement is at most 32 KiB.
+What the owner reads is what runs: `echo done X# ; echo RAN`, with a character
+for X that nobody sees, would read as a comment and run the rest. The core
+refuses such a text when an app builds the statement, and again on the host. The
+first of these that applies is its problem:
 
-It is its own signing input, signed with the signer's `auth_key` (64 bytes; a
-P-256 signature has low S). The purpose is `Command`, with a fresh confirmation
-every time.
+| problem | the text |
+|---|---|
+| `empty` | has no byte |
+| `too_long` | is over 16 KiB of UTF-8 |
+| `control_character` | has a control character (general category Cc) but line feed and tab |
+| `hidden_character` | has a character that shows as nothing or changes how the others are read: any format character (Cf, so every direction mark, U+200B, U+FEFF and the tags), U+2028, U+2029, any other default-ignorable character, U+2800, or a variation selector. The exceptions are below |
+| `other_space` | has a space separator (Zs) other than U+0020. An app can offer to put ordinary ones in their place |
+
+Three of the hidden ones belong to what people write, and are taken where a
+`display_name` may have them ([atem-identity.md](../atem-identity.md)): U+200C
+and U+200D between two visible characters (Persian, family emoji), a variation
+selector right after a visible one (`❤️`), and tags inside a flag. In a command
+the characters on both sides of a U+200C or U+200D aren't ASCII, and neither is
+the one before a variation selector; what follows a variation selector may be.
+Letters that look like others and private-use characters are taken: they show.
+
+A statement is at most 32 KiB. It is its own signing input, signed with the
+signer's `auth_key`, which must be P-256 (64 bytes, low S). The purpose is
+`Command`, with a fresh confirmation every time.
+
+**Its age.** The host counts the time since the same welcome. It refuses a
+statement that comes more than 5 minutes after its `age_ms`, so one that was
+confirmed and then held back on the way can't run hours later. It also refuses
+one whose `age_ms` is more than 30 seconds ahead of its own count. No clock has
+to be right for this, but both must go on while the machine sleeps and must not
+jump when the time is set: `ContinuousClock` and `elapsedRealtime` in the apps,
+the boot-time counter (host-work-v1 §11.6 "Clocks") on the host.
 
 **Where the owner reads it.** The system's window for a fingerprint or a face
 shows only a few lines. So the app shows the whole text on a page of its own,
-scrollable, with the host and the session, and signs exactly that text. The
-system's window names the host and the session and shows the start of the
-command, with "…" when it is longer. Nobody counts on that window for the whole
-text. For `on` both name the host.
+scrollable, with the host and the session, and signs exactly that text. The page
+writes the command from left to right in every language, wraps long lines, and
+says how many lines there are when they don't all fit. The system's window names
+the host and the session and shows the start of the command, with "…" when it is
+longer. Nobody counts on that window for the whole text. For `on` both name the
+host.
 
-**The host's check**, the first that fails deciding:
+**The host's check**, the first that fails deciding. The shared core's verifier
+does the first four:
 
 1. the reader's rules;
 2. the device list isn't frozen and the signer is this channel's device, with
    `control` at the committed head, then for `on` with `manage` too;
-3. the signature over the statement's exact bytes;
-4. the account, the host and the channel.
+3. the signature over the statement's exact bytes, by a P-256 key;
+4. the account, the host and the channel;
+5. for `run`: a statement this connection has sent before gets its run as it is
+   now, and nothing starts. When the run is no longer in the session's list, it
+   gets `stale_target`;
+6. its age. For `run` also: this device has sent no `command_open` on a newer
+   connection;
+7. for `run`: the switch is on;
+8. for `run`: the session is there, and its process is the statement's;
+9. the `run_id` is new on this connection, and no run the host still has uses
+   it;
+10. for `run`: no command runs in the session.
+
+The host remembers every `run_id` of a connection, those of `on` too, for as
+long as the connection lives, and runs none of them twice.
 
 **The messages.**
 
@@ -5975,7 +6017,7 @@ readers are strict: exactly these fields, each by its rule. `statement` and
 | `commands_set` | C→H | `on`; with `on: true` also `statement` (of kind `on`) and `signature` → `commands{re}`. Turning it off needs no statement |
 | `command_open` | C→H | `session_id` → `command_runs{re}`. From then on this connection gets the `command` events of that session. The next `command_open` replaces it; `session_id: null` ends it, answered with `session_id: null` and no runs |
 | `command_runs` | H→C | `re`, `session_id`, `runs`: the session's last runs, the oldest first, at most 20 |
-| `command_run` | C→H | `statement` (of kind `run`), `signature` → `command{re}`. The session, the run's id and the text are in the statement and nowhere else |
+| `command_run` | C→H | `statement` (of kind `run`), `signature` → `command{re}`, whose run has the statement's `run_id` and `text` and this device's id. The session, the run's id and the text are in the statement and nowhere else |
 | `command_stop` | C→H | `session_id`, `run_id` → `command{re}`. Any device that may run commands may stop any run |
 | `command` | H→C | `re?`, `session_id`, `run`: a run as it is now. The answer to `command_run` and `command_stop`; an event when a run starts, has new output (joined to at most four a second) and ends |
 | `command_read` | C→H | `session_id`, `run_id`, `from` → `command_text{re}` |
@@ -5991,9 +6033,9 @@ readers are strict: exactly these fields, each by its rule. `statement` and
 | field | value |
 |---|---|
 | `device_id` | the device it came from |
-| `state` | `running`; `exited`, it ended by itself; `stopped`; `timed_out`, after 30 minutes; `failed`, it couldn't be started |
+| `state` | `running`; `exited`, it ended by itself; `stopped`; `timed_out`, after 30 minutes in which the machine was awake; `failed`, it couldn't be started |
 | `exit_code` | 0 to 255 with `exited`, else `null` |
-| `elapsed_ms` | how long it has run, or took, by the host's monotonic clock. An app counts on from it, since its own clock and the host's may differ |
+| `elapsed_ms` | how long it has run, or took, by the same clock of the host as a statement's age. An app counts on from it, since its own clock and the host's may differ |
 | `started_at`, `ended_at` | the host's clock, only for the time of day. `ended_at` is `null` exactly while the run runs |
 | `size` | how many bytes of output there were so far |
 
@@ -6003,7 +6045,8 @@ the app reads what it shows.
 - `from`, `next` and `size` count bytes of UTF-8 in the whole output. A text is
   always cut between two characters, also at both edges of a part left out.
   `next` is `from` and the text's bytes. The app asks with `next` until it
-  equals `size`.
+  equals `size`, or until a `text` is empty: then there is no more before the
+  run's next event.
 - The host keeps the first 128 KiB and the last 128 KiB of a run. When the
   answer's `from` is higher than the one asked for, the bytes between were left
   out, and the app says so in that place.
@@ -6014,21 +6057,25 @@ the app reads what it shows.
 **No doubt whether it ran.** The same statement twice on one connection answers
 with the run and starts nothing. After a lost connection the app sends
 `command_open` again and takes the list as the truth: its run is in it, or it
-never started and never will, since its statement belongs to the old connection.
-Only when the host restarted meanwhile (another `runtime_gen`) the app can't
-know, and says so.
+never started and never will. For the host may still hold the old connection,
+with a statement on its way: a device's `command_open` on a newer connection
+ends `command_run` on all its earlier ones (`stale_target`). Only when the host
+restarted meanwhile (another `runtime_gen`) the app can't know, and says so.
 
 **What is refused.**
 
 | code | detail | when |
 |---|---|---|
 | `forbidden` | `needs control`, `needs manage` | the device lacks the right |
+| `forbidden` | | a service or a browser grant asked |
 | `forbidden` | `commands are off on this host` | the switch is off; for every request but `commands_set` |
-| `forbidden` | `the signature doesn't fit` | the signature, the signer, the account, the host or the channel isn't right, or the list is frozen |
+| `forbidden` | `the signature doesn't fit` | the signature, the signer, the account, the host or the channel isn't right, the signer's key isn't P-256, or the list is frozen |
 | `busy` | `a command runs already` | one at a time in a session |
-| `busy` | `the switch can't be stored`, or none | the host couldn't write its switch, or too many requests wait |
-| `stale_target` | | the session's process is another one, or there is no such run (any more) |
-| `request_id_reused` | | the `run_id` was used for another statement |
+| `busy` | `the switch can't be stored`, or none | the host couldn't write its switch, or 64 requests wait already (`command_stop` and turning the switch off always get a place) |
+| `stale_target` | `confirmed too long ago` | the statement came more than 5 minutes after its `age_ms` |
+| `stale_target` | `its time doesn't fit` | its `age_ms` is more than 30 seconds ahead of the host's count |
+| `stale_target` | | the session's process is another one; there is no such run, or no longer; or the device has sent `command_open` on a newer connection |
+| `request_id_reused` | | the `run_id` was used for another statement, on this connection or of a run the host still has, or this `on` was taken before |
 | `unknown_session`, `session_closed` | | as for a prompt |
 | `invalid_request` | the reader's reason, or the field | the message or the statement breaks a rule, or `from` is above `size` |
 
@@ -6045,6 +6092,8 @@ know, and says so.
 - Turning the switch off stops what runs. A device that loses `control` loses
   its channel (R9.8) and can start nothing more; what it started goes on, and
   another device can stop it.
+- A device list that freezes closes the channels. What runs goes on until it
+  ends or the 30 minutes are over.
 - The switch is state of the host, in no file the owner edits. A new pairing
   turns it off. `atem config show` shows it, and `atem config set commands off`
   turns it off; nothing on the host turns it on.
@@ -6052,17 +6101,18 @@ know, and says so.
   never the command or its output.
 
 In the shared core: `atem_client::commands` (the statement, its reader, the
-app's request and the host's `verify_command` and `check_rights`),
-`atem_client::session::commands` (the messages), `principal::Need::Command`, and
-the connection's requests and sends (`connect::Attached`). A connection hands
-the host's four messages up as `session` `Family` events, which the bindings'
-`command_message_read` reads (atem-client-bindings.md "Commands of the owner").
+app's request and the host's `verify_command`, `Command::check_age` and
+`check_rights`), `atem_client::session::commands` (the messages),
+`principal::Need::Command`, and the connection's requests and sends
+(`connect::Attached`). A connection hands the host's four messages up as
+`session` `Family` events, which the bindings' `command_message_read` reads
+(atem-client-bindings.md "Commands of the owner").
 
 Vectors: `session/commands-v1.json` (written by
 `scripts/gen-command-vectors.py`), over the credentials vectors' device list:
 statements read, signed and verified; the ones the reader refuses, the builder
-refuses and the host refuses; and every message read, or refused with the field
-that breaks its rule. Tests: the core's `tests/commands.rs` and
-`client_e2e.rs`'s `commands_ops`, the FFI's `tests/commands.rs` and
-`tests/no_lock_during_signing.rs`, the Swift, Kotlin and JS conformance suites,
-and `scripts/check-r9-vectors.py`.
+refuses and the host refuses; texts with their problem, or none; ages; and every
+message read, or refused with the field that breaks its rule. Tests: the core's
+`tests/commands.rs` and `client_e2e.rs`'s `commands_ops`, the FFI's
+`tests/commands.rs` and `tests/no_lock_during_signing.rs`, the Swift, Kotlin and
+JS conformance suites, and `scripts/check-r9-vectors.py`.
