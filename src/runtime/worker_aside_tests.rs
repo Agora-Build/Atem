@@ -613,6 +613,18 @@ fn what_the_box_shows() {
     assert_eq!(codex("› draft one", (3, 11)), text("draftone"));
     assert_eq!(codex("› one\n\n  two", (5, 5)), text("onetwo"));
     assert_eq!(codex("! echo draft", (3, 12)), text("!echodraft"));
+    // Codex doesn't know the terminal's colors: a rule above the box and one below.
+    let ruled = |input: &str, cursor| {
+        let rule = "─".repeat(60);
+        let above = "• Queued follow-up inputs\n  ? 1 question\n    shift+← to answer\n";
+        let footer = "  GPT-6.2 Sol low · ~/p\n  ← for agents · ? for shortcuts";
+        let screen = format!("{above}{rule}\n{input}\n{rule}\n{footer}");
+        see(Provider::Codex, &screen, cursor)
+    };
+    assert_eq!(ruled("› Ask Codex to do anything", (4, 2)), Input::Empty);
+    assert_eq!(ruled("› one\n  two", (5, 5)), text("onetwo"));
+    assert_eq!(ruled("› one\n\n  two", (6, 5)), text("onetwo"));
+    assert_eq!(ruled("›\n  two", (5, 5)), text("two"));
     // Another hint than this version's, or the cursor moved to the start.
     assert_eq!(codex("› Explain this codebase", (3, 2)), Input::Unclear);
     assert_eq!(codex("› Explain this codebase", (0, 5)), Input::Unclear);
