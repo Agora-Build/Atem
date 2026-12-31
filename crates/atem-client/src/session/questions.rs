@@ -22,7 +22,7 @@ pub const MAX_ANSWER_TEXT_BYTES: usize = 2048;
 /// A question of Claude's.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Question {
-    /// Its topic in a word or two, one line.
+    /// Its topic in a word or two, one line. May be empty.
     pub header: String,
     pub question: String,
     /// Any number of options may be chosen.
@@ -88,8 +88,8 @@ impl QuestionAnswer {
         self.problem_among(question.options.len(), question.multi_select)
     }
 
-    /// What holds whatever the question.
-    pub(super) fn problem_anywhere(&self) -> Option<AnswerProblem> {
+    /// Why it can't be the answer to any question.
+    pub fn problem_anywhere(&self) -> Option<AnswerProblem> {
         self.problem_among(MAX_OPTIONS, true)
     }
 
@@ -128,7 +128,7 @@ pub fn validate(questions: Option<&[Question]>, plan: Option<&str>) -> Result<()
         "questions count",
     )?;
     questions.iter().try_for_each(|q| {
-        text(&q.header, 1, MAX_HEADER_BYTES, &[], "header")?;
+        text(&q.header, 0, MAX_HEADER_BYTES, &[], "header")?;
         text(&q.question, 1, MAX_QUESTION_BYTES, &['\n'], "question")?;
         check(
             (1..=MAX_OPTIONS).contains(&q.options.len()),

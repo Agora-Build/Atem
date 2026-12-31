@@ -112,7 +112,7 @@ async function main() {
 
   // Outside the ops (approval, stop, terminal input): forbidden at the host.
   const refusals = [];
-  const approval = conn.submitApproval(ses, crypto.randomUUID(), "8c3e9d6b-1f40-4b52-8dae-4f5a6b7c8d9e", "allow_once", undefined, undefined, mono());
+  const approval = conn.submitApproval(ses, crypto.randomUUID(), "8c3e9d6b-1f40-4b52-8dae-4f5a6b7c8d9e", "answer", undefined, undefined, [{ options: [0] }], mono());
   const a = await exchange(approval.frame, replyTo(approval.id));
   refusals.push(`approval:${a.find((e) => e.type === "error")?.code}`);
   const stop = conn.submitStop(ses, crypto.randomUUID(), mono());

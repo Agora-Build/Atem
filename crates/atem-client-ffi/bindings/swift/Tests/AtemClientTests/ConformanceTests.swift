@@ -5,7 +5,8 @@
 // (fixtures/host-work/requests-v1.json), the item vectors
 // (fixtures/host-work/items-v1.json), the session descriptor vectors
 // (fixtures/session/descriptors-v1.json), the files-in-chat vectors
-// (fixtures/session/files-v1.json), the machine's numbers
+// (fixtures/session/files-v1.json), questions and plans
+// (fixtures/session/approvals-v1.json), the machine's numbers
 // (fixtures/session/load-v1.json), the identity vectors
 // (fixtures/session/identity-v1.json), the account Credentials vectors
 // (fixtures/credentials/credentials-v1.json), the host lock vectors
@@ -4587,6 +4588,56 @@ final class ConformanceTests: XCTestCase {
             for c in names { try eq(utf8(chatFileName(name: s(c["disk"]))), utf8(s(c["sent"])), s(c["name"])) }
         }
 
+        // Claude Code's questions and plans over designs/protocol/fixtures/
+        // session/approvals-v1.json (session-v1 §6a): each approval_request
+        // read, or refused with why (null: any reason), and each answer
+        // against its question.
+        let cards = o(try decodeVectors(Data(contentsOf: dir.appendingPathComponent("session").appendingPathComponent("approvals-v1.json"))))
+        func questionOf(_ q: [String: Any]) -> ApprovalQuestion {
+            ApprovalQuestion(header: s(q["header"]), question: s(q["question"]), multiSelect: q["multi_select"] as! Bool,
+                options: a(q["options"]).map(o).map { ApprovalOption(label: s($0["label"]), description: s($0["description"])) })
+        }
+        check("approval cards: questions and plans read and refused as the vectors say") {
+            let read = a(cards["read"]).map(o)
+            try eq(read.count, 12)
+            for c in read {
+                let d = o(o(c["message"])["data"])
+                let rules = a(d["always_rules"]).map(o)
+                let want = ApprovalRequest(approvalId: s(d["approval_id"]), sessionId: s(d["session_id"]),
+                    processGen: s(d["process_gen"]), tool: s(d["tool"]), summary: s(d["summary"]),
+                    createdAt: (d["created_at"] as! NSNumber).uint64Value,
+                    alwaysRules: rules.map { ApprovalRule(ruleId: s($0["rule_id"]), label: s($0["label"]), scope: s($0["scope"])) },
+                    questions: (d["questions"] as? [Any])?.map { questionOf(o($0)) }, plan: d["plan"] as? String)
+                try eq(approvalRequestRead(messageJson: js(c["message"]!)), want, s(c["name"]))
+            }
+            let refused = a(cards["refused"]).map(o)
+            try eq(refused.count, 33)
+            for c in refused {
+                let message = js(c["message"]!)
+                if let why = c["why"] as? String {
+                    try refusedFor(why, s(c["name"])) { _ = try approvalRequestRead(messageJson: message) }
+                } else {
+                    try throwsCode("malformed") { _ = try approvalRequestRead(messageJson: message) }
+                }
+            }
+            let alone = js(o(read[0]["message"])["data"]!)
+            try refusedFor("not a session message", "its data alone") { _ = try approvalRequestRead(messageJson: alone) }
+        }
+        check("an answer to a question: what keeps it from being sent") {
+            let names: [String: QuestionAnswerProblem] = ["unknown_option": .unknownOption, "nothing": .nothing,
+                "text_empty": .textEmpty, "text_too_long": .textTooLong, "text_character": .textCharacter,
+                "too_many": .tooMany]
+            let problems = a(cards["problems"]).map(o)
+            try eq(problems.count, 25)
+            for c in problems {
+                let given = o(c["answer"])
+                let answer = QuestionAnswer(options: a(given["options"]).map { ($0 as! NSNumber).uint32Value },
+                    text: given["text"] as? String)
+                let want = (c["problem"] as? String).map { names[$0]! }
+                try eq(questionAnswerProblem(question: questionOf(o(c["question"])), answer: answer), want, s(c["name"]))
+            }
+        }
+
         // What is used of a host's machine over designs/protocol/fixtures/
         // session/load-v1.json (session-v1 R9.18): each `load` read number by
         // number (nil: not known), or refused with why.
@@ -7339,7 +7390,7 @@ final class ConformanceTests: XCTestCase {
         print("swift conformance: \(passed) passed, \(failures.count) failed")
         for f in failures { print("FAIL \(f)") }
         XCTAssertEqual(failures, [], "conformance failures")
-        XCTAssertEqual(passed, 253)
+        XCTAssertEqual(passed, 255)
     }
 }
 

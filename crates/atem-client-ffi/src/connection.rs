@@ -901,7 +901,7 @@ impl ClientConnection {
             payload["message"] = json!(message);
         }
         if let Some(answers) = answers {
-            payload["answers"] = crate::approvals::answers_json(answers);
+            payload["answers"] = crate::approvals::answers_json(answers)?;
         }
         wire::ApprovalAnswer::parse(&payload).map_err(|e| AtemError::malformed(&e))?;
         self.request(|a| {

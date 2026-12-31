@@ -39,11 +39,11 @@ no `chat-v1` capability.
   [§6a](protocol/atem-session-v1.md)). A permission request appears as an
   approval card in the conversations of attachments with `control` (never a
   view-only one); answering it — allow once, always allow with one of the
-  rules Claude itself suggested, or deny with an optional message — is an
-  `approval` submission bound to that one prompt and process, under the
-  current lease or taking it with `acquire: true`. The deny message (owner decision 2026-11-08, #129) is accepted only from a
-  principal that also holds `prompt`, since the agent shows it to the model as
-  the denial reason (contract §G). The terminal can always
+  rules Claude itself suggested, deny with an optional message, or answer
+  Claude's question — is an `approval` submission bound to that one prompt and
+  process, without the lease. The person's own words, in a deny or an answer
+  (owner decision 2026-11-08, #129), are accepted only from a principal that
+  also holds `prompt`, since the model reads them (contract §G). The terminal can always
   answer instead (first answer wins), and anything else — a failure, a
   timeout, nobody answering — is "no decision": Claude asks in its own
   dialog. `[claude] approvals_hook = false` in Atem's config.toml (default
@@ -812,8 +812,10 @@ message {
   parts: [ { id, kind: "text", markdown } | { id, kind: "tool", name, summary }
          | { id: "approval", kind: "approval", approval_id, tool, summary,
              always_rules: [{rule_id, label, scope}],
-             state: pending|allowed|always_allowed|denied|answered_terminal|expired|closed
-                    |auto_allowed,
+             questions? | plan?,  // Claude's (contract §6a)
+             state: pending|allowed|always_allowed|denied|answered|answered_terminal
+                    |expired|closed|auto_allowed,
+             answers?,       // answered: what was chosen or written
              rule_id?,       // auto_allowed: the Atem session rule that allowed it
              reason?,        // final cards (r8 approval.card_reason): the
                              // approval_closed reason (answered_remote, …)

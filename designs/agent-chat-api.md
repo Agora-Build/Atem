@@ -274,6 +274,9 @@ Message parts (`kind`):
  "always_rules":[],"state":"auto_allowed","rule_id":"s-0123456789abcdef"}
 ```
 
+Claude's questions and plans come as approval parts with `questions` or `plan`,
+and an answered question with `answers` too (section 5.6).
+
 An approval part may also carry `reason` (every final card, r8
 `approval.card_reason`: the `approval_closed` reason, e.g. `answered_remote`
 on an `allowed` card), `rule_id` (an `auto_allowed` card: the Atem
@@ -607,7 +610,7 @@ Answering needs `control`, never the lease (r8 `approval.lease_free`).
 A chat card is an assistant message `approval-<approval_id>` with one `approval`
 part (section 2.3). When its state changes the whole message is sent again with
 the same `messageId`: replace it. `state`: `pending`, `allowed`,
-`always_allowed`, `denied`, `answered_terminal`, `expired`, `closed`, and
+`always_allowed`, `denied`, `answered`, `answered_terminal`, `expired`, `closed`, and
 `auto_allowed` (final on arrival: an Atem session rule allowed the request
 without asking; nothing to answer, section 5.5).
 
@@ -636,8 +639,8 @@ A `kind:"approval"` submission, from chat with `approval` in place of `text`:
 ```
 
 - `decision`: `allow_once`, `allow_always` (needs `rule_id` from the card's
-  `always_rules`), `deny` (optional `message`, <= 512 bytes, handed to the agent
-  with the denial). `rule_id` only with `allow_always`; `message` only with
+  `always_rules`), `deny` (optional `message`, <= 2048 bytes, handed to the agent
+  with the denial), `answer` (section 5.6). `rule_id` only with `allow_always`; `message` only with
   `deny`; anything else is refused. A submit carries `text` or `approval`, never both.
   `message` (owner decision 2026-11-08, #129) is
   accepted only from a principal that also holds `prompt` (a native member
@@ -714,6 +717,23 @@ a tap returns `stale_target`.
   same identity and trust: meanwhile a matching request asks as usual (a
   normal card), and rules of another identity (`atem unpair` then
   `atem pair`, another account or device) are dropped, not listed again.
+
+### 5.6 Questions and plans
+
+When Claude asks the person something (`AskUserQuestion`) or shows its plan
+(`ExitPlanMode`), the card carries it: `questions` or `plan` (session-v1 §6a
+"Questions and plans" has the fields, their bounds and the answer's form). Show
+a question's options as choices, with a text field for the person's own words if
+the principal holds `prompt`; show a plan as Markdown.
+
+- A question: `"approval":{"approval_id":"…","decision":"answer",
+  "answers":[{"options":[1]}]}`, one entry for each question, in order. Several
+  options only with `multi_select`. `allow_once` is refused `invalid_request`.
+- A plan: `allow_once` is the yes; what the person wants changed goes as the
+  `message` of a `deny`, and Claude plans again.
+- `deny` without a `message`: the person doesn't answer.
+- `invalid_request` leaves the card pending, its `detail` says what doesn't fit.
+- The final card's state is `answered` with the `answers`, `allowed` or `denied`.
 
 ## 6. Per-agent differences
 
@@ -807,7 +827,7 @@ the bot.
   Do not echo your own prompt back: its user `message` has `origin:"remote"`
   and your `requestId`.
 - Approval card -> a message with buttons (Allow once, Deny, and one button per
-  `always_rules` entry when present). A click is an approval submit (no
+  `always_rules` entry when present; for a question one button per option). A click is an approval submit (no
   lease); edit the message when the card state changes (`allowed`,
   `denied`, `answered_terminal`, ...). Authorize who may click: the bot's
   attachment has `control`, so any click acts with it.
@@ -872,7 +892,8 @@ Ops: the channel's `hello` (`revision: 9`), `list`, chat `open`/`submit` or sess
   closed); 500 messages / 8 MiB kept per agent process; 64 in-flight requests per
   attachment; inbound chat/session messages 1 MiB (larger are dropped with an
   `unsupported_version` error); `receipt_query` 64 ids; 16 pending approvals per
-  session; deny `message` 512 bytes.
+  session; deny `message` 2048 bytes; questions, plans and their answers:
+  session-v1 §6a.
 - No semantic turn-completion signal beyond the agent's own turn end; no
   reasoning; no Discord adapter in Atem (the bridge above is yours).
 - Approvals do not survive a broker restart. Their cards stay in history; one

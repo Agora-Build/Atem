@@ -155,13 +155,25 @@ private fun run(args: Array<String>) {
     expect(Json.parse(conn.bindingJson(ses, false, mono())!!).obj()["lease_epoch"] == null, "a read binding carries no lease epoch")
     fun completes(out: Outgoing) = exchange(out) { ev -> receipts(ev).contains("completed") }
     completes(conn.submitInterrupt(ses, UUID.randomUUID().toString(), mono()))
-    completes(conn.submitApproval(ses, UUID.randomUUID().toString(), "6f0c1a2b-3c4d-4e5f-8a9b-0c1d2e3f4a5b", ApprovalChoice.ALLOW_ONCE, null, null, mono()))
+    completes(conn.submitApproval(ses, UUID.randomUUID().toString(), "6f0c1a2b-3c4d-4e5f-8a9b-0c1d2e3f4a5b", ApprovalChoice.ALLOW_ONCE, null, null, null, mono()))
     completes(conn.submitRuleRevoke(ses, UUID.randomUUID().toString(), "s-0123456789abcdef", mono()))
     completes(conn.submitStop(ses, UUID.randomUUID().toString(), mono()))
     try {
-        conn.submitApproval(ses, UUID.randomUUID().toString(), "6f0c1a2b-3c4d-4e5f-8a9b-0c1d2e3f4a5b", ApprovalChoice.ALLOW_ALWAYS, null, null, mono())
+        conn.submitApproval(ses, UUID.randomUUID().toString(), "6f0c1a2b-3c4d-4e5f-8a9b-0c1d2e3f4a5b", ApprovalChoice.ALLOW_ALWAYS, null, null, null, mono())
         fail("allow_always without a rule_id must be refused before sending")
     } catch (e: AtemException.Invalid) {}
+    // Claude's question on a card the host sends after its list: an answer
+    // that doesn't fit isn't sent, one that does closes the card.
+    val asked = exchange(conn.list(mono())) { ev -> ev.any { it is ClientEvent.Session && it.op == "approval_request" } }
+    val card = approvalRequestRead(asked.filterIsInstance<ClientEvent.Session>().single { it.op == "approval_request" }.json)
+    fun answer(vararg options: UInt) = listOf(QuestionAnswer(options.toList(), null))
+    fun answered(choice: ApprovalChoice, answers: List<QuestionAnswer>?) =
+        conn.submitApproval(ses, UUID.randomUUID().toString(), card.approvalId, choice, null, null, answers, mono())
+    val unfit = listOf<() -> Outgoing>({ answered(ApprovalChoice.ALLOW_ONCE, null) }, { answered(ApprovalChoice.ANSWER, answer(9u)) })
+        .map { send -> try { send(); fail("an answer that doesn't fit") } catch (e: AtemException.Request) { e.detail } }
+    val closed = completes(answered(ApprovalChoice.ANSWER, answer(1u))).filterIsInstance<ClientEvent.Session>()
+        .single { it.op == "approval_closed" }
+    println("QUESTION ${card.questions!!.single().question} | ${unfit.joinToString(" | ")} | ${Json.parse(closed.json)["data"]["reason"].s()}")
     // terminal-v1 and chat-v1 requests decode and are authorized at the host
     // (the test host has no terminal or chat behind them, so no reply): the
     // next request's reply is the first thing back, with no error before it.

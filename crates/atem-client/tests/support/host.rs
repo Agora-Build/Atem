@@ -21,8 +21,8 @@ use atem_client::channel::wire::{self as chwire, Frame, Parsed};
 use atem_client::channel::{Channel, Principal};
 use atem_client::membership::{Effect, HostNow, Membership};
 use atem_client::principal::{
-    Authority, Denied, GRANT_ISSUED_AHEAD_MS, GRANT_MAX_LIFETIME_MS, JournalFull, Need, Refusal,
-    RevokedGrants, SessionRef, admission_error,
+    Authority, ClientKind, Denied, GRANT_ISSUED_AHEAD_MS, GRANT_MAX_LIFETIME_MS, JournalFull, Need,
+    Refusal, RevokedGrants, SessionRef, admission_error,
 };
 use atem_client::push::{self, HintPlain, HostApproval, Outbox, SeenOutcome};
 use atem_client::session::files::{ChatFile, FileState, PIECE_BYTES, check_file_ids};
@@ -31,8 +31,9 @@ use atem_client::session::r9::{
 };
 use atem_client::session::revision::FEATURES;
 use atem_client::session::wire::{
-    self, Activity, Binding, Descriptor, Envelope, ErrorCode, Op as WireOp, Receipt, ReceiptLease,
-    ReceiptState, SessionMessage, SessionState, Target,
+    self, Activity, ApprovalAnswer, ApprovalCloseReason, ApprovalRequest, Binding, Descriptor,
+    Envelope, ErrorCode, Op as WireOp, Receipt, ReceiptKind, ReceiptLease, ReceiptState,
+    SessionMessage, SessionState, Target,
 };
 use atem_client::{KeyId, SoftwareKeys};
 use serde_json::{Value, json};
@@ -105,6 +106,8 @@ pub struct HostCore {
     receipts: BTreeMap<String, Receipt>,
     files: BTreeMap<FileKey, HostFile>,
     pub approvals: BTreeMap<String, HostApproval>,
+    /// The approvals sent after each `sessions`, until they are answered.
+    pub cards: Vec<ApprovalRequest>,
     pub outbox: Outbox,
     /// Relay messages the host sent (push_hint, push_seen), in order.
     pub relay_sent: Vec<Value>,
@@ -283,6 +286,7 @@ impl HostCore {
             receipts: BTreeMap::new(),
             files: BTreeMap::new(),
             approvals: BTreeMap::new(),
+            cards: Vec::new(),
             outbox: Outbox::new(),
             relay_sent: Vec::new(),
             next_conn: 0,
@@ -1423,6 +1427,13 @@ impl HostConn {
                 op,
             }))
         };
+        let event = |op: WireOp| {
+            wire::encode(&Envelope::Session(SessionMessage {
+                id: uuid(0xc000 + core_rand()),
+                re: None,
+                op,
+            }))
+        };
         let wire_error = |code: ErrorCode, detail: Option<&str>| {
             wire::encode(&Envelope::Session(SessionMessage {
                 id: uuid(0xb000 + core_rand()),
@@ -1451,12 +1462,17 @@ impl HostConn {
                         .filter(|s| core.in_scope(&authority, s))
                         .map(|s| core.descriptor(s))
                         .collect();
-                    vec![reply(WireOp::Sessions {
+                    let mut sent = vec![reply(WireOp::Sessions {
                         runtime_gen: core.runtime_gen.clone(),
                         runtime_epoch: 1,
                         seq: 1,
                         sessions,
-                    })]
+                    })];
+                    if authority.client_kind == ClientKind::Native {
+                        let cards = core.cards.iter().cloned();
+                        sent.extend(cards.map(|c| event(WireOp::ApprovalRequest(c))));
+                    }
+                    sent
                 }
                 WireOp::Acquire { binding, .. } => match self.grant(core, &binding) {
                     Ok((epoch, _)) => {
@@ -1518,6 +1534,21 @@ impl HostConn {
                             })];
                         }
                     }
+                    let mut closed = None;
+                    if kind == ReceiptKind::Approval
+                        && let Ok(answer) = ApprovalAnswer::parse(&payload)
+                        && let Some(i) =
+                            (core.cards.iter()).position(|c| c.approval_id == answer.approval_id)
+                    {
+                        if let Err(why) = core.cards[i].check(&answer) {
+                            return vec![wire_error(ErrorCode::InvalidRequest, Some(why))];
+                        }
+                        core.cards.remove(i);
+                        closed = Some(event(WireOp::ApprovalClosed {
+                            approval_id: answer.approval_id,
+                            reason: ApprovalCloseReason::AnsweredRemote,
+                        }));
+                    }
                     let mut lease = None;
                     if acquire == Some(true) && core.host_work && deliver.is_some() {
                         let waits = Receipt {
@@ -1545,7 +1576,7 @@ impl HostConn {
                             }
                             Err(e) => return vec![wire_error(e, None)],
                         }
-                    } else {
+                    } else if kind != ReceiptKind::Approval {
                         let held = core.leases.get(&binding.target.session_id);
                         if held.map(|l| (l.conn, l.epoch))
                             != binding.lease_epoch.map(|e| (self.id, e))
@@ -1575,12 +1606,10 @@ impl HostConn {
                     });
                     receipt.lease = None;
                     core.receipts.insert(request_id, receipt.clone());
-                    let completed = wire::encode(&Envelope::Session(SessionMessage {
-                        id: uuid(0xc000 + core_rand()),
-                        re: None,
-                        op: WireOp::Receipt(receipt),
-                    }));
-                    vec![accepted, completed]
+                    let mut sent = vec![accepted];
+                    sent.extend(closed);
+                    sent.push(event(WireOp::Receipt(receipt)));
+                    sent
                 }
                 WireOp::Renew { binding } => {
                     let mono = core.now.mono_ms;
