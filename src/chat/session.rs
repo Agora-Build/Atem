@@ -18,7 +18,7 @@
 use crate::chat::adapter::{AgentEvent, ApprovalCard, LogItem, Outcome, Part};
 use crate::chat::claude::transcript::without_tag_escape;
 use crate::chat::files::{self, FileRef};
-use atem_client::commands::is_chat_command;
+use atem_client::commands::{check_chat_text, is_chat_command};
 use atem_client::identity::is_blank_like;
 use atem_client::session::framing::is_format;
 use serde::{Deserialize, Serialize};
@@ -42,10 +42,13 @@ pub const MAX_PARTS: usize = MAX_MESSAGE_BYTES / PART_OVERHEAD;
 const MAX_PROMPT_BYTES: usize = 32_768;
 const ACCEPT_TIMEOUT: Duration = Duration::from_secs(10);
 const TRUNCATED: &str = "… (truncated)";
+/// Why nothing can be sent before the agent said anything.
+pub const NOT_READY: &str = "chat is not ready yet";
 /// The detail of a permission wait.
 const WAITING_DETAIL: &str = "approve in the terminal";
-/// Starts the id of a `/` command's message, which stands for the turn it has
-/// none of.
+/// Starts the id of the message of a command from the chat, which also stands
+/// for its turn: a `/` command has none, and a `!` command's gets the agent's
+/// name once that is known.
 const COMMAND_ID: &str = "command-";
 /// Reserved part id; adapters never produce ids with this prefix.
 pub(crate) const TRUNCATED_ID: &str = "atem:truncated";
@@ -107,8 +110,8 @@ pub struct ChatMessage {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<FileRef>,
     /// A command of the agent's own sent from the chat (`LogItem::Command`),
-    /// no turn's message: its `turn_id` names none. Or a `!` command
-    /// (`LogItem::Shell`), which is one.
+    /// no turn's message: its `turn_id` names none. Or a `!` command, from the
+    /// chat too or read (`LogItem::Shell`), which begins a turn.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub command: bool,
 }
@@ -335,6 +338,9 @@ pub struct ChatSnapshot {
     /// Commands from the chat whose turn, if they start one, isn't read yet.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub commands: Vec<DeliveredMark>,
+    /// Text came back into the agent's input (`ChatSession::put_back`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub put_back: bool,
 }
 
 fn is_zero(n: &usize) -> bool {
@@ -379,7 +385,8 @@ pub struct ChatSession {
     expired: Option<(String, String)>,
     input_mark: u64,
     /// The running turn was stopped before its answer (`on_key`), and whether
-    /// its prompt may still be back in the agent's input.
+    /// its prompt may still be back in the agent's input. Or a `!` command's
+    /// text is (`LogItem::LeftInInput`).
     put_back: Option<bool>,
     /// What was typed is set aside (Send Anyway): the input is empty.
     aside: bool,
@@ -432,7 +439,8 @@ pub struct ChatSession {
     /// When `tick` first saw `delivery_hold`.
     hold_seen: Option<Instant>,
     /// Commands from the chat (`LogItem::Command`), oldest first (at most
-    /// `MAX_DELIVERED`): the turn one starts gets no second user message.
+    /// `MAX_DELIVERED`): the turn one starts gets no second user message, nor
+    /// does the record of a `!` command (`shell_mark`) until its turn ended.
     commands: VecDeque<DeliveredMark>,
 }
 
@@ -524,6 +532,8 @@ enum Sent {
     Prompt,
     Message,
     Command,
+    /// A `!` command.
+    Shell,
 }
 
 /// Prompt hooks kept waiting for their entries; the oldest go first. In
@@ -782,6 +792,12 @@ fn shell_message(id: String, turn_id: String, text: &str, created_at_ms: i64) ->
     }
 }
 
+/// What a `!` command and its record share: an agent may leave out the blanks
+/// after the `!`.
+fn shell_mark(text: &str) -> String {
+    format!("! {}", text.strip_prefix('!').unwrap_or(text))
+}
+
 /// The text a part's size counts beyond its fixed cost.
 fn text_len(part: &Part) -> usize {
     match part {
@@ -938,6 +954,7 @@ impl ChatSession {
             delivered: self.delivered.iter().cloned().collect(),
             delivery_hold: self.delivery_hold,
             commands: self.commands.iter().cloned().collect(),
+            put_back: self.put_back == Some(true),
         }
     }
 
@@ -966,9 +983,12 @@ impl ChatSession {
         session.delivered = snapshot.delivered.into_iter().collect();
         session.delivery_hold = snapshot.delivery_hold;
         session.commands = snapshot.commands.into();
+        session.put_back = snapshot.put_back.then_some(true);
         for message in snapshot.history {
             session.push_message(message);
         }
+        // The request of a `!` command that runs, which the worker knows.
+        session.name_shell_request();
         session.truncated |= snapshot.truncated;
         if snapshot.last_evicted_turn.is_some() {
             session.last_evicted_turn = snapshot.last_evicted_turn;
@@ -1223,6 +1243,13 @@ impl ChatSession {
             return out;
         }
         self.started |= snapshot.started;
+        // The turn of a `!` command that runs may have got its name meanwhile.
+        if let Some(open) = self.open_turn()
+            && let Some(at) = self.shell_at(&open, &open)
+            && let Some((turn, _)) = &mut self.current_turn
+        {
+            *turn = self.history[at].turn_id.clone();
+        }
         let mut done = (snapshot.last_completed.clone())
             .filter(|done| self.last_completed.as_ref() != Some(done));
         let outcome = snapshot.last_outcome.unwrap_or(Outcome::Done);
@@ -1247,6 +1274,8 @@ impl ChatSession {
         self.entry_ahead = snapshot.entry_ahead.clone();
         self.turn_hook_at = snapshot.turn_hook_at;
         self.commands = snapshot.commands.clone().into();
+        self.put_back = snapshot.put_back.then_some(true);
+        self.name_shell_request();
         out.extend(self.set_menu(snapshot.menu));
         self.set_status(
             snapshot.state,
@@ -1815,6 +1844,9 @@ impl ChatSession {
             if self.pending.as_ref().is_some_and(|p| p.request_id == *r) {
                 self.pending = None;
             }
+            // A `!` command that ended without a record gets none later: the
+            // same text may run again, from the terminal.
+            self.commands.retain(|c| c.request_id.as_ref() != Some(r));
         }
         out.push(Out::Complete {
             turn_id: turn_id.clone(),
@@ -2023,6 +2055,14 @@ impl ChatSession {
                 text,
                 created_at_ms,
             } => {
+                let mark = shell_mark(&text);
+                let sent = |c: &DeliveredMark| c.pairs_entry(&mark, created_at_ms);
+                if let Some(i) = self.commands.iter().position(sent) {
+                    // One from the chat, whose message is there.
+                    self.commands.remove(i);
+                    self.name_shell_turn(&turn_id, &mut out);
+                    return out;
+                }
                 // In a turn of its own, or in the running one (Codex).
                 let known = [self.current_turn_id(), self.last_completed_turn()];
                 if !known.contains(&Some(turn_id.as_str())) {
@@ -2035,9 +2075,13 @@ impl ChatSession {
             }
             LogItem::ShellOutput {
                 id,
+                turn_id,
                 text,
                 exit_code,
-            } => out.extend(self.shell_output(&id, Part::Output { text, exit_code })),
+            } => {
+                let output = Part::Output { text, exit_code };
+                out.extend(self.shell_output(&id, &turn_id, output));
+            }
             LogItem::AssistantPart {
                 message_id,
                 part,
@@ -2048,7 +2092,8 @@ impl ChatSession {
                 let part = redact_part(part);
                 self.assistant_part(message_id, part, turn_id, created_at_ms, error, &mut out);
             }
-            LogItem::TurnStarted { .. } => {
+            LogItem::TurnStarted { turn_id } => {
+                self.name_shell_turn(&turn_id, &mut out);
                 self.held_past_turn = false;
                 if self.live() {
                     self.set_status(State::Working, None, now_ms, &mut out);
@@ -2063,6 +2108,12 @@ impl ChatSession {
                 self.expired = None;
                 // A late prompt hook is read before its turn ends.
                 self.entry_ahead = None;
+                // An earlier turn's end read late: a `!` command from the
+                // chat runs, which no hook told.
+                let shell = self.open_turn().filter(|t| t.starts_with(COMMAND_ID));
+                if shell.is_some_and(|open| open != turn_id) {
+                    return out;
+                }
                 // Interrupted: nothing of the turn waits on (its tool call
                 // was cancelled, a dialog dismissed).
                 if outcome == Outcome::Interrupted {
@@ -2094,6 +2145,13 @@ impl ChatSession {
                 at_ms,
             } => {
                 let id = format!("{COMMAND_ID}{request_id}");
+                let shell = is_chat_command(&text);
+                if shell {
+                    self.begin_turn(id.clone(), Some(request_id.clone()), &mut out);
+                    self.turn_hook_at = None;
+                    self.record(&request_id, RequestState::Accepted);
+                    self.user_messages.insert(request_id.clone(), id.clone());
+                }
                 let message = ChatMessage {
                     command: true,
                     ..user_message(id.clone(), id, &text, Some(request_id.clone()), at_ms)
@@ -2101,12 +2159,17 @@ impl ChatSession {
                 while self.commands.len() >= MAX_DELIVERED {
                     self.commands.pop_front();
                 }
-                let mut mark = DeliveredMark::new(Some(request_id), &text);
+                let recorded = if shell { shell_mark(&text) } else { text };
+                let mut mark = DeliveredMark::new(Some(request_id), &recorded);
                 mark.at_ms = at_ms;
                 self.commands.push_back(mark);
                 self.push_message(message.clone());
                 out.push(Out::Message(message));
+                if shell && self.live() {
+                    self.set_status(State::Working, None, now_ms, &mut out);
+                }
             }
+            LogItem::LeftInInput => self.put_back = Some(true),
             LogItem::Backfill(item) => self.on_backfill(*item),
             // The App handles problems (withdrawing chat when fatal); tool
             // results are the worker's (approvals), and so is an unknown
@@ -2139,10 +2202,62 @@ impl ChatSession {
         }
     }
 
+    /// The turn of the `!` command from the chat that runs is the agent's
+    /// `turn_id`: so its message says from now on.
+    fn name_shell_turn(&mut self, turn_id: &str, out: &mut Vec<Out>) {
+        let open = self.open_turn().filter(|t| t.starts_with(COMMAND_ID));
+        let (Some(open), Some((turn, _))) = (open, &mut self.current_turn) else {
+            return;
+        };
+        *turn = turn_id.to_string();
+        let message = self.history.iter_mut().rev();
+        if let Some(m) = message.into_iter().find(|m| m.message_id == open) {
+            let old = m.bytes();
+            m.turn_id = turn_id.to_string();
+            self.history_bytes = self.history_bytes - old + m.bytes();
+            self.version = next_version();
+            out.push(Out::Message(m.clone()));
+        }
+    }
+
+    /// The message of the `!` command that the agent recorded as `id`, in the
+    /// turn `turn_id`: one from the chat has its own id.
+    fn shell_at(&self, id: &str, turn_id: &str) -> Option<usize> {
+        let of = |is: &dyn Fn(&ChatMessage) -> bool| {
+            (self.history.iter()).rposition(|m| m.command && is(m))
+        };
+        of(&|m| m.message_id == id)
+            .or_else(|| of(&|m| m.turn_id == turn_id && m.message_id.starts_with(COMMAND_ID)))
+    }
+
+    /// A session that got its current turn from a snapshot: the request of the
+    /// `!` command from the chat whose turn that is.
+    fn name_shell_request(&mut self) {
+        let Some((turn, None)) = &self.current_turn else {
+            return;
+        };
+        let request =
+            (self.shell_at(turn, turn)).and_then(|at| self.history[at].request_id.clone());
+        if let (Some(request), Some((_, own))) = (request, &mut self.current_turn) {
+            *own = Some(request);
+        }
+    }
+
+    /// The `!` command from the chat whose turn is the current one and hasn't
+    /// ended: the turn, and whether the agent recorded it, which it does when
+    /// it is over.
+    pub fn open_shell(&self) -> Option<(String, bool)> {
+        let turn = self.open_turn()?;
+        let m = &self.history[self.shell_at(&turn, &turn)?];
+        let recorded = |p: &Part| matches!(p, Part::Output { .. }) || p.id() == TRUNCATED_ID;
+        let sent = m.message_id.starts_with(COMMAND_ID);
+        sent.then(|| (turn, m.parts.iter().any(recorded)))
+    }
+
     /// The output joins its `!` command's message, which goes out whole again.
-    fn shell_output(&mut self, message_id: &str, mut output: Part) -> Option<Out> {
-        let of_command = |m: &&mut ChatMessage| m.command && m.message_id == message_id;
-        let m = self.history.iter_mut().rev().find(of_command)?;
+    fn shell_output(&mut self, id: &str, turn_id: &str, mut output: Part) -> Option<Out> {
+        let at = self.shell_at(id, turn_id)?;
+        let m = &mut self.history[at];
         // The message has its output, or was cut.
         if (m.parts.iter()).any(|p| [output.id(), TRUNCATED_ID].contains(&p.id())) {
             return None;
@@ -2381,6 +2496,11 @@ impl ChatSession {
             }
     }
 
+    /// A text came back into the agent's input, and nothing took it since.
+    pub fn has_put_back(&self) -> bool {
+        self.put_back == Some(true)
+    }
+
     /// Terminal input (`input_count`) arrived since the agent took a prompt
     /// typed there or its last turn ended, or a draft was left of it then
     /// (`runtime::typed`): a pasted prompt would submit it.
@@ -2472,6 +2592,27 @@ impl ChatSession {
         Ok(())
     }
 
+    /// The `!` command `text`: as `submit_command`, but only to an agent that
+    /// is ready. Its text is judged already (`SessionHost::receive_command`).
+    pub fn submit_shell(
+        &mut self,
+        request_id: &str,
+        generation: &str,
+        text: &str,
+        input_count: u64,
+    ) -> Result<(), Vec<Out>> {
+        self.admit(
+            request_id,
+            generation,
+            text,
+            input_count,
+            false,
+            Sent::Shell,
+        )?;
+        self.record(request_id, RequestState::Accepted);
+        Ok(())
+    }
+
     /// The checks of what is sent to the agent, in order; the cleaned text.
     fn admit(
         &mut self,
@@ -2519,9 +2660,10 @@ impl ChatSession {
         // The rules are the sender's text's; Atem's own lines after it name
         // its files.
         let (own, files) = files::split(text);
-        let mid_turn = sent != Sent::Prompt;
+        let mid_turn = matches!(sent, Sent::Message | Sent::Command);
         let clean = match sent {
             Sent::Command => clean_command(&own),
+            Sent::Shell => check_chat_text(text).map(|()| text),
             _ => clean_prompt(&own, !files.is_empty()),
         };
         if let Err(e) = clean {
@@ -2529,13 +2671,13 @@ impl ChatSession {
         }
         if self.status.state == State::Unknown {
             let detail = self.status.detail.clone();
-            return err(detail.as_deref().unwrap_or("chat is not ready yet"));
+            return err(detail.as_deref().unwrap_or(NOT_READY));
         }
-        if mid_turn && self.status.state == State::Waiting {
+        if sent != Sent::Prompt && self.status.state == State::Waiting {
             return err(crate::session_protocol::host::DETAIL_APPROVAL_WAITING);
         }
-        if !mid_turn && (self.status.state != State::Ready || self.pending.is_some()) {
-            return err("the agent is busy; wait for the current turn to finish");
+        if !mid_turn && !self.takes_prompt() {
+            return err(crate::session_protocol::host::DETAIL_AGENT_BUSY);
         }
         if self.has_unsent_input(input_count) {
             return err(crate::session_protocol::host::DETAIL_UNSENT_INPUT);
@@ -2760,16 +2902,17 @@ impl ChatSession {
                 text,
                 created_at_ms,
             } => {
-                if !self.retains(&id) {
+                if self.shell_at(&id, &turn_id).is_none() {
                     self.push_message(shell_message(id, turn_id, &text, created_at_ms));
                 }
             }
             LogItem::ShellOutput {
                 id,
+                turn_id,
                 text,
                 exit_code,
             } => {
-                self.shell_output(&id, Part::Output { text, exit_code });
+                self.shell_output(&id, &turn_id, Part::Output { text, exit_code });
             }
             LogItem::AssistantPart {
                 message_id,
@@ -2798,6 +2941,7 @@ impl ChatSession {
             | LogItem::UnknownCommand { .. }
             | LogItem::Queued { .. }
             | LogItem::Command { .. }
+            | LogItem::LeftInInput
             | LogItem::Problem { .. }
             | LogItem::ToolResult { .. } => {}
         }

@@ -810,10 +810,14 @@ same. Neither agent records one before it is over.
   `<bash-exit-code>` at the end). It answers in the command's turn. The entry
   must be such a tag from start to end, and an output must be the next entry
   with text after a command: any other text with such tags is a message like all
-  others. A person who sends exactly `<bash-input>ls</bash-input>` can't be told
-  from the command. Whether Claude writes `<`, `>` and `&` in the tags as
-  entities isn't captured: they are undone in a text that has no other `<`, `>`
-  or `&`.
+  others. So is an entry with an `origin` or a `promptSource`, which a message
+  has, typed or sent, and a command never: somebody wrote
+  `<bash-input>ls</bash-input>`. The command stands there as it was typed. In
+  the output Claude writes `<`, `>` and `&` as entities, always and once, and
+  the reader undoes that. Of a long output it keeps the start in
+  `<persisted-output>…</persisted-output>`, with a line that says how much there
+  was and in which file it is: the tag goes, its text stays. Of a command that
+  failed both streams are in `<bash-stderr>`, in their order.
 - **Codex** records a `CommandExecution` item with `source: "user_shell"`: the
   command, both streams as one output and the exit code. It is a turn of its own
   without an answer, or a part of the turn that runs. One that was stopped has

@@ -213,11 +213,18 @@ impl TranscriptReader {
             if !self.remember(uuid) {
                 return;
             }
+            // A message says where it came from, also one that has the tags
+            // of a `!` command for its text; a command and its output don't.
+            let message = ["origin", "promptSource"]
+                .iter()
+                .any(|k| v.get(k).is_some());
             if let Some(id) = self.shell.take()
+                && !message
                 && let Some((text, exit_code)) = shell_output(&text)
             {
                 out.push(LogItem::ShellOutput {
                     id,
+                    turn_id: self.turn_id.clone(),
                     text: shell::output(&text),
                     exit_code,
                 });
@@ -238,12 +245,13 @@ impl TranscriptReader {
                 return;
             }
             self.turn_id = prompt_id.unwrap_or(uuid).to_string();
-            if let Some(command) = tagged(&text, "bash-input") {
+            if let Some(command) = tagged(&text, "bash-input").filter(|_| !message) {
                 self.shell = Some(uuid.to_string());
                 out.push(LogItem::Shell {
                     id: uuid.to_string(),
                     turn_id: self.turn_id.clone(),
-                    text: format!("!{}", without_entities(command)),
+                    // As it was typed: only the output is escaped.
+                    text: format!("!{command}"),
                     created_at_ms: ts,
                 });
                 return;
@@ -347,7 +355,10 @@ fn shell_output(text: &str) -> Option<(String, Option<u8>)> {
             .strip_suffix("</bash-stderr>")?
             .rsplit_once("</bash-stdout><bash-stderr>")?,
     };
-    let mut printed = without_entities(out);
+    // Of a long output Claude Code keeps the start, and says so.
+    let kept = (out.strip_prefix("<persisted-output>\n"))
+        .and_then(|text| text.strip_suffix("</persisted-output>"));
+    let mut printed = without_entities(kept.unwrap_or(out));
     if !printed.is_empty() && !printed.ends_with('\n') && !err.is_empty() {
         printed.push('\n');
     }
@@ -355,13 +366,9 @@ fn shell_output(text: &str) -> Option<(String, Option<u8>)> {
     Some((printed, code))
 }
 
-/// `text` with the characters Claude Code may write as entities in its `!`
-/// tags: only where none of them stands there as itself.
+/// `text` as a command printed it: Claude Code escapes these three in every
+/// output (2.1.358, captured).
 fn without_entities(text: &str) -> String {
-    let written = |part: &str| ["amp;", "lt;", "gt;"].iter().any(|e| part.starts_with(e));
-    if text.contains(['<', '>']) || !text.split('&').skip(1).all(written) {
-        return text.to_string();
-    }
     (text.replace("&lt;", "<").replace("&gt;", ">")).replace("&amp;", "&")
 }
 
@@ -702,6 +709,7 @@ mod tests {
     fn printed(id: &str, text: &str, exit_code: Option<u8>) -> LogItem {
         L::ShellOutput {
             id: id.into(),
+            turn_id: id.into(),
             text: text.into(),
             exit_code,
         }
@@ -770,12 +778,24 @@ mod tests {
         // The code, where Claude records one.
         let coded = both("a", "") + "<bash-exit-code>3</bash-exit-code>";
         assert_eq!(out(&coded), ("a".into(), Some(3)));
-        // The tags in what was printed.
+        // What was printed is escaped once, whatever it was: one that failed
+        // has both its outputs in stderr (captured).
         assert_eq!(
-            out(&both(&both("x", "y"), "")),
-            (both("x", "y"), None),
-            "printed by the command"
+            out(&both(
+                "",
+                "&lt;a&amp;b&gt;out&lt;/a&gt;\n&lt;a&amp;b&gt;err&lt;/a&gt;\n"
+            )),
+            ("<a&b>out</a>\n<a&b>err</a>\n".into(), None)
         );
+        assert_eq!(
+            out(&both("&amp;lt;x&amp;gt; &amp;amp;amp;", "")),
+            ("&lt;x&gt; &amp;amp;".into(), None)
+        );
+        // A long one: its start, and what Claude Code says of it (captured).
+        let kept = "Output too large (164.9KB). Full output saved to: /tmp/results/b1.txt\n\n\
+                    Preview (first 2KB):\n1\n2\n3\n...\n";
+        let long = format!("<persisted-output>\n{kept}</persisted-output>");
+        assert_eq!(out(&both(&long, "")), (kept.into(), None));
         for text in [
             "",
             "a",
@@ -786,14 +806,49 @@ mod tests {
         }
     }
 
+    /// A command is read as it was typed, with what looks like an entity too
+    /// (captured).
     #[test]
-    fn entities_go_only_from_a_text_that_has_all_of_them() {
-        assert_eq!(
-            without_entities("a &amp;&amp; b &gt; c &lt;d&gt; &amp;lt;"),
-            "a && b > c <d> &lt;"
-        );
-        for text in ["", "a", "a && b", "a &lt; b > c", "&lt; &quot;", "&lt; &"] {
-            assert_eq!(without_entities(text), text);
+    fn a_shell_command_is_not_unescaped() {
+        for command in ["echo '<a&b>out</a>'; exit 3", "echo '&lt;x&gt; &amp;amp;'"] {
+            let text = format!("<bash-input>{command}</bash-input>");
+            let (_d, mut r) = reader_with(&shell_line("u1", "06:00:00", &text));
+            let items = r.poll();
+            let text = match &items[..] {
+                [L::Shell { text, .. }] => text,
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(*text, format!("!{command}"));
+        }
+    }
+
+    /// A message that is such a tag, typed or sent, says so in its entry, now
+    /// and when it was queued (captured): it is shown as it is, also the
+    /// output's after a command.
+    #[test]
+    fn a_typed_tag_is_a_message() {
+        let typed = "<bash-input>echo typed</bash-input>";
+        let output = "<bash-stdout>a</bash-stdout><bash-stderr></bash-stderr>";
+        for source in ["typed", "queued"] {
+            let message = |id: &str, text: &str| {
+                let mut entry: Value =
+                    serde_json::from_str(&shell_line(id, "07:22:48.243", text)).unwrap();
+                entry["permissionMode"] = "auto".into();
+                entry["origin"] = serde_json::json!({"kind": "human"});
+                entry["promptSource"] = source.into();
+                format!("{entry}\n")
+            };
+            let lines = message("u1", typed)
+                + &shell_line("u2", "07:22:49", "<bash-input>ls</bash-input>")
+                + &message("u3", output);
+            let (_d, mut r) = reader_with(&lines);
+            let items = r.poll();
+            let said = |item: &LogItem| match item {
+                L::UserMessage { text, .. } => Some(text.clone()),
+                _ => None,
+            };
+            let said: Vec<_> = items.iter().map(said).collect();
+            assert_eq!(said, [Some(typed.into()), None, Some(output.into())]);
         }
     }
 

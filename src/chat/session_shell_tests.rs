@@ -30,9 +30,12 @@ fn shell(id: &str, turn: &str, text: &str) -> LogItem {
     }
 }
 
+/// What the last command of the turn `id` printed, whose record is its turn's
+/// (Claude), or `i-` and that (Codex).
 fn printed(id: &str, text: &str, exit_code: Option<u8>) -> LogItem {
     LogItem::ShellOutput {
         id: id.into(),
+        turn_id: id.strip_prefix("i-").unwrap_or(id).into(),
         text: text.into(),
         exit_code,
     }
@@ -175,7 +178,7 @@ fn a_command_in_a_running_turn_ends_nothing() {
     read(&mut s, [prompt("u1", "t1", "hi")]);
     let outs = read(
         &mut s,
-        [shell("i1", "t1", "!ls"), printed("i1", "a", Some(0))],
+        [shell("i-t1", "t1", "!ls"), printed("i-t1", "a", Some(0))],
     );
     assert_eq!(completes(&outs), []);
     assert_eq!(s.current_turn_id(), Some("t1"));
@@ -258,4 +261,226 @@ fn a_commands_turn_can_be_evicted() {
     read(&mut s, [shell("u1", "u1", "!ls"), answer("a1", "u1")]);
     s.evict(1);
     assert_eq!(s.last_evicted_turn(), Some("u1"));
+}
+
+// ── Sent from the chat ──
+
+/// The worker's word that `text` of the request `id` was typed at `T0`.
+fn sent(id: &str, text: &str) -> LogItem {
+    LogItem::Command {
+        request_id: id.into(),
+        text: text.into(),
+        at_ms: T0,
+    }
+}
+
+/// The messages in `outs`: id, turn, request and how many parts.
+fn messages(outs: &[Out]) -> Vec<(&str, &str, Option<&str>, usize)> {
+    (outs.iter())
+        .filter_map(|out| match out {
+            Out::Message(m) => Some((
+                m.message_id.as_str(),
+                m.turn_id.as_str(),
+                m.request_id.as_deref(),
+                m.parts.len(),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The `!` command from the chat runs, and no record tells its end.
+fn runs(s: &ChatSession) -> bool {
+    s.open_shell().is_some_and(|(_, recorded)| !recorded)
+}
+
+/// It is there at once and works until its end; the record joins it, and the
+/// answer's end, whichever log or hook tells it, is its `complete`.
+#[test]
+fn a_sent_command_runs_until_its_answer_ends() {
+    let mut s = ready();
+    let outs = read(&mut s, [sent("r1", "!cargo test")]);
+    let id = "command-r1";
+    assert_eq!(messages(&outs), [(id, id, Some("r1"), 1)]);
+    let Out::Message(m) = &outs[0] else {
+        panic!("{outs:?}")
+    };
+    assert!(m.command && m.origin == Some(Origin::Remote) && m.created_at_ms == T0);
+    assert_eq!(s.status().state, State::Working);
+    assert_eq!(s.open_shell(), Some((id.to_string(), false)));
+
+    let outs = read(&mut s, [shell("u1", "u1", "!cargo test")]);
+    assert_eq!(messages(&outs), [(id, "u1", Some("r1"), 1)]);
+    assert!(runs(&s), "its output comes next");
+    let outs = read(&mut s, [printed("u1", "ok", None)]);
+    assert_eq!(messages(&outs), [(id, "u1", Some("r1"), 2)]);
+    assert_eq!(s.open_shell(), Some(("u1".to_string(), true)));
+    assert_eq!(s.status().state, State::Working, "it answers");
+
+    let outs = read(&mut s, [answer("a1", "u1"), end("u1", Outcome::Done)]);
+    let complete = Out::Complete {
+        turn_id: "u1".into(),
+        request_id: Some("r1".into()),
+        outcome: Outcome::Done,
+    };
+    assert!(outs.contains(&complete), "{outs:?}");
+    assert_eq!(s.status().state, State::Ready);
+    assert_eq!(s.open_shell(), None);
+    assert_eq!(s.retained().count(), 2);
+    let bytes: usize = s.retained().map(ChatMessage::bytes).sum();
+    assert_eq!(s.history_bytes, bytes);
+}
+
+/// Codex names the turn when it begins, and the record as an item of it.
+#[test]
+fn a_sent_commands_turn_gets_codexs_name() {
+    let started = |turn: &str| LogItem::TurnStarted {
+        turn_id: turn.into(),
+    };
+    for (outcome, code) in [(Outcome::Done, Some(1)), (Outcome::Interrupted, None)] {
+        let mut s = ready();
+        let outs = read(&mut s, [sent("r1", "! sleep 4"), started("t1")]);
+        assert_eq!(messages(&outs)[1], ("command-r1", "t1", Some("r1"), 1));
+        assert!(runs(&s));
+        let outs = read(
+            &mut s,
+            [
+                shell("i-t1", "t1", "!sleep 4"),
+                printed("i-t1", "", code),
+                end("t1", outcome),
+            ],
+        );
+        assert_eq!(messages(&outs), [("command-r1", "t1", Some("r1"), 2)]);
+        assert_eq!(completes(&outs), [("t1", outcome)]);
+        assert_eq!(s.status().state, State::Ready);
+        // The next one is another turn.
+        let outs = read(&mut s, [started("t2")]);
+        assert_eq!(messages(&outs), []);
+    }
+}
+
+/// A command that nothing was recorded of, and the same text run again at the
+/// terminal: that is another one.
+#[test]
+fn a_record_joins_only_the_command_that_runs() {
+    let mut s = ready();
+    read(&mut s, [sent("r1", "!ls")]);
+    let outs = read(&mut s, [end("command-r1", Outcome::Interrupted)]);
+    assert_eq!(completes(&outs), [("command-r1", Outcome::Interrupted)]);
+    assert_eq!(s.status().state, State::Ready);
+    let outs = read(&mut s, [shell("u1", "u1", "!ls"), printed("u1", "a", None)]);
+    assert_eq!(
+        messages(&outs),
+        [("u1", "u1", None, 1), ("u1", "u1", None, 2)]
+    );
+
+    // Nor one from before it was typed, nor another text.
+    read(&mut s, [sent("r2", "!ls -l")]);
+    let mut early = shell("u2", "u2", "!ls -l");
+    if let LogItem::Shell { created_at_ms, .. } = &mut early {
+        *created_at_ms = T0 - 1;
+    }
+    let outs = read(&mut s, [early]);
+    assert_eq!(messages(&outs), [("u2", "u2", None, 1)]);
+}
+
+/// An end that belongs to the turn before, read late, ends nothing.
+#[test]
+fn an_earlier_turns_end_leaves_the_command_running() {
+    let mut s = ready();
+    read(&mut s, [prompt("u0", "t0", "hi"), answer("a0", "t0")]);
+    let stop = |at_ms| AgentEvent::TurnEnded { at_ms: Some(at_ms) };
+    s.on_event(stop(T0 - 100), 2, 0);
+    read(&mut s, [sent("r1", "!sleep 60")]);
+    assert_eq!(read(&mut s, [end("t0", Outcome::Done)]), []);
+    assert_eq!(s.on_event(stop(T0 - 50), 3, 0), []);
+    assert_eq!(s.status().state, State::Working);
+    assert!(runs(&s));
+}
+
+/// The text back in the input is a draft until the input is seen empty.
+#[test]
+fn a_text_left_in_the_input_is_a_draft() {
+    let mut s = ready();
+    let ended = [
+        sent("r1", "!ls"),
+        end("command-r1", Outcome::Interrupted),
+        LogItem::LeftInInput,
+    ];
+    read(&mut s, ended);
+    assert!(s.has_unsent_input(0));
+    let snapshot = s.snapshot(100, usize::MAX);
+    let mut restored = ChatSession::restore("g2".into(), snapshot.clone());
+    assert!(restored.has_unsent_input(0));
+    restored.input_is_empty(0);
+    assert!(!restored.has_unsent_input(0));
+    restored.catch_up(&snapshot);
+    assert!(restored.has_unsent_input(0));
+}
+
+/// A broker that comes back while it runs still knows whose it is, and one
+/// that missed something catches up without ending it.
+#[test]
+fn a_restart_keeps_the_running_command() {
+    let mut worker = ready();
+    read(&mut worker, [sent("r1", "!sleep 60")]);
+    let snapshot = worker.snapshot(100, usize::MAX);
+    let snapshot = serde_json::from_str(&serde_json::to_string(&snapshot).unwrap()).unwrap();
+    let mut broker = ChatSession::restore("g2".into(), snapshot);
+    assert!(runs(&broker));
+    assert_eq!(broker.current_request_id(), Some("r1"));
+
+    // The record is lost on the way to it.
+    let items = [
+        shell("u1", "u1", "!sleep 60"),
+        printed("u1", "", None),
+        answer("a1", "u1"),
+    ];
+    read(&mut worker, items);
+    let mut ended = ChatSession::restore("g3".into(), worker.snapshot(100, usize::MAX));
+    let snapshot = worker.snapshot(100, usize::MAX);
+    broker.reload(snapshot.history.clone());
+    let outs = broker.catch_up(&snapshot);
+    assert_eq!(completes(&outs), []);
+    for s in [&mut broker, &mut ended] {
+        let outs = read(s, [end("u1", Outcome::Done)]);
+        let complete = Out::Complete {
+            turn_id: "u1".into(),
+            request_id: Some("r1".into()),
+            outcome: Outcome::Done,
+        };
+        assert!(outs.contains(&complete), "{outs:?}");
+    }
+}
+
+/// Only a ready agent with an empty input gets one.
+#[test]
+fn a_command_goes_only_to_a_ready_agent() {
+    let refused = |s: &mut ChatSession, id: &str, text: &str, inputs| {
+        let outs = s.submit_shell(id, "g1", text, inputs).unwrap_err();
+        match &outs[..] {
+            [Out::Error { text, .. }] => text.clone(),
+            other => panic!("{other:?}"),
+        }
+    };
+    let mut s = ready();
+    assert_eq!(
+        refused(&mut s, "r1", "!ls", 1),
+        "the terminal has unsent input; finish or clear it there"
+    );
+    assert_eq!(
+        refused(&mut s, "r1", " !ls", 0),
+        "a ! command starts with the !"
+    );
+    s.submit_shell("r1", "g1", "!ls", 0).unwrap();
+    read(&mut s, [sent("r1", "!ls")]);
+    let busy = "the agent is busy; wait for the current turn to finish";
+    assert_eq!(refused(&mut s, "r2", "!ls", 0), busy);
+    // A prompt that nobody has recorded yet.
+    let mut s = ready();
+    s.submit("r1", "g1", "hi", 0, false).unwrap();
+    assert_eq!(refused(&mut s, "r2", "!ls", 0), busy);
+    // Every other way refuses one.
+    let outs = s.submit_message("r3", "g1", "!ls", 0, false).unwrap_err();
+    assert!(matches!(&outs[..], [Out::Error { .. }]));
 }

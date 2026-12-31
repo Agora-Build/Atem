@@ -199,6 +199,16 @@ pub fn input_box(text: &str) -> Option<&str> {
     line.strip_prefix(['❯', '!']).map(str::trim)
 }
 
+/// The line under Claude Code's input box says that it works, on an answer or a
+/// `!` command (2.1.358, captured).
+pub fn works_on_screen(text: &str) -> bool {
+    let below = box_lines(text).map(|lines| text.lines().skip(lines.end));
+    below.is_some_and(|below| {
+        let below: Vec<&str> = below.collect();
+        words(&below.join(" ")).contains("esc to interrupt")
+    })
+}
+
 /// The session a hook's input is about, when its main agent ran the hook: a
 /// subagent's or a teammate's names that agent (`agent_id`).
 pub fn main_session(json: &serde_json::Value) -> Option<&str> {

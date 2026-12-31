@@ -352,7 +352,7 @@ impl RolloutReader {
                 let started = payload.get("started_at_ms").and_then(Value::as_i64);
                 out.push(LogItem::Shell {
                     id: id.to_string(),
-                    turn_id,
+                    turn_id: turn_id.clone(),
                     text: format!("!{}", command_text(item)),
                     created_at_ms: started.unwrap_or(ts),
                 });
@@ -360,6 +360,7 @@ impl RolloutReader {
                 let code = item.get("exit_code").and_then(Value::as_u64);
                 out.push(LogItem::ShellOutput {
                     id: id.to_string(),
+                    turn_id,
                     text: shell::output(printed.unwrap_or_default()),
                     // A command that was stopped has -1.
                     exit_code: code.and_then(|code| u8::try_from(code).ok()),
@@ -549,8 +550,9 @@ mod tests {
             text: text.into(),
             created_at_ms: 1_798_697_257_635,
         };
-        let printed = |id: &str, text: &str, exit_code: Option<u8>| L::ShellOutput {
+        let printed = |id: &str, turn: &str, text: &str, exit_code: Option<u8>| L::ShellOutput {
             id: id.into(),
+            turn_id: turn.into(),
             text: text.into(),
             exit_code,
         };
@@ -558,14 +560,14 @@ mod tests {
             items[1..3],
             [
                 shell("i1", "t1", "!echo started; echo end"),
-                printed("i1", "started\nend\n", Some(0)),
+                printed("i1", "t1", "started\nend\n", Some(0)),
             ]
         );
         assert_eq!(
             items[5..7],
             [
                 shell("i2", "t2", "!sleep 23.72"),
-                printed("i2", "command aborted by user", None),
+                printed("i2", "t2", "command aborted by user", None),
             ]
         );
         assert_eq!(items.len(), 8, "{items:?}");

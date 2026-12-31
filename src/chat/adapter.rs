@@ -193,6 +193,8 @@ pub enum LogItem {
     /// What the `!` command recorded as `id` printed (`chat::shell::output`).
     ShellOutput {
         id: String,
+        /// The command's.
+        turn_id: String,
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         exit_code: Option<u8>,
@@ -229,12 +231,16 @@ pub enum LogItem {
     /// end, or one left it. For the worker only, as `UnknownCommand`.
     Queued { waits: bool },
     /// A command sent from the chat ran, or waits in the agent's queue: made
-    /// by the worker, never by an adapter. `at_ms` is when it was typed.
+    /// by the worker, never by an adapter. `at_ms` is when it was typed. A `!`
+    /// command runs from now on.
     Command {
         request_id: String,
         text: String,
         at_ms: i64,
     },
+    /// The text of a `!` command that doesn't run is still in the agent's
+    /// input, after the turn's end: made by the worker, as `Command`.
+    LeftInInput,
     /// Content that was already in a log the adapter switched to (a resume of
     /// another session): history only, never live events. Never nested.
     Backfill(Box<LogItem>),
