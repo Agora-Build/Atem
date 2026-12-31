@@ -1371,13 +1371,9 @@ impl HostBridge {
         // and the key needs it tracked (review 2 of PR B, M1).
         self.r9.reset_push();
         self.keys.reset_identity();
-        let before = self.r9_attachments();
         // The closes are queued in the engine with the ones already there
         // and sent on this socket by the pass's flush.
         let effects = self.r9_call(|r9, parts| r9.restart(parts));
-        for gone in &before {
-            self.forget_r9(gone);
-        }
         if let Some(link_gen) = self.channel_link {
             let up = self.r9_call(|r9, parts| r9.link_up(link_gen, parts));
             self.r9_exec(up, cx);
@@ -1501,6 +1497,7 @@ impl HostBridge {
             },
         };
         let out = f(&mut self.r9, &mut parts);
+        self.forget_ended();
         // A channel opened or closed: the natives' gates follow it.
         self.refresh_gates();
         out
@@ -1547,15 +1544,9 @@ impl HostBridge {
         }
     }
 
-    /// The session host's effects of an r9 call; attachments the r9 host
-    /// let go are forgotten here too.
+    /// The session host's effects of an r9 call.
     fn r9_exec(&mut self, effects: Vec<Effect>, cx: &mut Cx) {
-        let before: HashSet<String> = self.r9_attachments();
         self.exec(effects, cx);
-        let after = self.r9_attachments();
-        for gone in before.difference(&after) {
-            self.forget_r9(gone);
-        }
         self.sync_all(cx);
     }
 
@@ -1735,21 +1726,19 @@ impl HostBridge {
         }
     }
 
-    fn r9_attachments(&self) -> HashSet<String> {
-        self.r9.attachments().into_iter().map(|(a, _)| a).collect()
-    }
-
-    /// The broker's side of a closed r9 attachment: its streams,
-    /// conversations and remote writes go.
-    fn forget_r9(&mut self, attachment: &str) {
-        self.streams.retain(|(att, _), _| att != attachment);
-        self.last_messages.forget_attachment(attachment);
-        self.loads.forget_attachment(attachment);
-        for chats in self.chats.values_mut() {
-            chats.map.retain(|_, c| c.attachment != attachment);
-        }
-        for per in self.per.values_mut() {
-            per.remote.retain(|w| w.attachment != attachment);
+    /// The broker's side of the r9 attachments that ended, however they did:
+    /// their streams, conversations and remote writes go.
+    fn forget_ended(&mut self) {
+        for attachment in self.r9.take_ended() {
+            self.streams.retain(|(att, _), _| *att != attachment);
+            self.last_messages.forget_attachment(&attachment);
+            self.loads.forget_attachment(&attachment);
+            for chats in self.chats.values_mut() {
+                chats.map.retain(|_, c| c.attachment != attachment);
+            }
+            for per in self.per.values_mut() {
+                per.remote.retain(|w| w.attachment != attachment);
+            }
         }
     }
 
@@ -1772,7 +1761,6 @@ impl HostBridge {
         // socket now, before anything of the new generation; what it can't
         // take now is dropped and counted (N9). A socket that is gone takes
         // everything with it.
-        let before = self.r9_attachments();
         // Live: the generation's own socket is still up (a reconnect made a
         // new socket, and the old generation's closes never go on it).
         let live = !cx.client.is_ws_closed() && cx.client.socket_id() == self.channel_socket;
@@ -1784,9 +1772,6 @@ impl HostBridge {
                 r9.link_down(parts)
             }
         });
-        for gone in &before {
-            self.forget_r9(gone);
-        }
         if let Some(link_gen) = want {
             effects.extend(self.r9_call(|r9, parts| r9.link_up(link_gen, parts)));
         }
@@ -3217,7 +3202,7 @@ impl HostBridge {
                     }
                     if self.r9.owns(&attachment) {
                         self.r9.close_attachment(&attachment, host_now().mono_ms);
-                        self.forget_r9(&attachment);
+                        self.forget_ended();
                     }
                 }
                 Effect::PtyWrite {

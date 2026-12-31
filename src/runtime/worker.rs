@@ -2035,6 +2035,11 @@ impl Worker {
             let on_its_way = (self.entered.as_ref()).is_some_and(|e| e.at.is_none());
             if bytes.contains(&b'\r') && !on_its_way {
                 self.entered_already();
+                // Sending a text is drawn, however late.
+                let text = |(s, _): &(Seen, _)| matches!(s.input, Input::Text(_));
+                if self.seen.as_ref().is_some_and(text) {
+                    self.undrawn = Some(seq);
+                }
             }
         } else if emptied {
             self.typed = Typed::default();

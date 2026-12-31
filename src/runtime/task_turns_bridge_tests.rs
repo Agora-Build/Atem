@@ -116,6 +116,37 @@ fn messages_of<'a>(seen: &'a [Value], id: &str) -> Vec<&'a Value> {
         .collect()
 }
 
+/// Nothing is kept for a channel that ended: not when the phone closes it, nor
+/// when Atem does, for a phone too slow to take what it is sent.
+#[test]
+fn a_channel_that_ended_leaves_nothing_behind() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let os = ManualOs::at(host_now().wall_ms);
+        let (_, log) = delegated(&mut rig, root, &os, true);
+        let open = |rig: &LocalRig| {
+            let chats = rig.bridge.chats.values().map(|c| c.map.len());
+            chats.sum::<usize>()
+        };
+        phone_chat(&mut rig, &log, "ph-1");
+        assert_eq!(open(&rig), 1);
+        envelope_in(&mut rig, &envelope::close("ph-1", None));
+        assert_eq!(open(&rig), 0);
+
+        phone_chat(&mut rig, &log, "ph-2");
+        assert_eq!(open(&rig), 1);
+        let (sid, much) = (rig.sid.to_string(), "x".repeat(500_000));
+        let host_id = rig.bridge.host.context().atem_device_id.clone();
+        while let Some((phone, _)) = rig.bridge.r9.attachments().pop() {
+            let groups = r9host::HostGroups(&rig.bridge.host);
+            let now = host_now().mono_ms;
+            (rig.bridge.r9).deliver_family(&phone, &sid, &much, &groups, &host_id, now);
+        }
+        one_pass(&mut rig);
+        assert_eq!(open(&rig), 0);
+    });
+}
+
 /// §3.1, §3.2: the user message a local task's prompt became carries the
 /// task's id and the sender's text (Atem's framing is in the message, not
 /// in the mark), from the moment the chat pairs it, the noted prompt spent

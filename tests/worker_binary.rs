@@ -1174,6 +1174,28 @@ fn a_draft_that_comes_back_late_isnt_missed() {
     comes_back(&mut t);
 }
 
+/// An agent that hangs at the person's own Enter still shows the text it is to
+/// send: what the box shows says nothing until it draws.
+#[test]
+fn an_enter_that_isnt_drawn_yet_says_nothing_of_the_draft() {
+    let mut t = Approving::boxed("ses-dddddddd7777");
+    std::fs::write(t.fake("stash"), "late").unwrap();
+    t.types(1, b"half a thought");
+    t.types(2, b"\x13");
+    assert_eq!(emptied(&mut t)["input_count"], 2);
+    t.types(3, b"now this");
+    t.screen_shows("❯ now this");
+    std::thread::sleep(Duration::from_millis(1200));
+    agent_signal(&t, libc::SIGSTOP);
+    t.types(4, b"\r");
+    std::thread::sleep(Duration::from_millis(5500));
+    agent_signal(&t, libc::SIGCONT);
+    let there = |m: &Value| m["op"] == "prompts_held" && m["aside"] == true;
+    let said = t.broker.until(|m, _| there(m));
+    let empty = said.iter().any(|m| m["op"] == "input_emptied");
+    assert!(!empty, "{said:?}");
+}
+
 /// A Send Anyway that a Stop ends right after its message: the draft comes back
 /// later all the same.
 #[test]
