@@ -2492,6 +2492,13 @@ pub fn command_text_problem(text: String) -> JsResult<JsValue> {
     to_js(&crate::commands::command_text_problem(text))
 }
 
+/// Whether a prompt is a `!` command of the chat
+/// (`commands::is_chat_command`).
+#[wasm_bindgen(js_name = isChatCommand)]
+pub fn is_chat_command(text: String) -> bool {
+    crate::commands::is_chat_command(text)
+}
+
 /// A command statement read strictly (`commands::command_statement_read`):
 /// `{account, signer, hostId, channelId, ageMs, runId, run}`, `run`
 /// `{sessionId, processGen, text, inChat}` (`inChat`: a `!` command of the

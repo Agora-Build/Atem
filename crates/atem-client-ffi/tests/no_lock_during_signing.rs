@@ -1374,6 +1374,236 @@ fn a_chat_command_through_the_binding() {
     assert_eq!(receipts, [statement.run_id.clone(), statement.run_id]);
 }
 
+/// `send_json` of a `!` command, whose submit an app builds itself (it adds
+/// `takeover`, or goes under its lease): only with the statement that says it;
+/// chat-v1's submit never, which has no place for it.
+#[test]
+fn a_chat_command_through_send_json() {
+    use atem_client::account_key::SignedStatement;
+    use atem_client::session::commands::{COMMANDS_FEATURE, CommandsRequest};
+    use atem_client_ffi::AtemError;
+    use atem_client_ffi::commands::sign_command;
+    use atem_client_ffi::credentials::CredSigned;
+    use atem_client_ffi::types::ClientEvent;
+    use serde_json::{Value, json};
+    const SES: &str = "ses-aaaaaaaaaaaa";
+    const OTHER: &str = "bbbbbbbb-0000-4000-8000-0000000000c1";
+    const UNCONFIRMED: &str = "a ! command needs its confirmation";
+    const UNFIT: &str = "the signature doesn't fit";
+    let log = log_l();
+    let mut core = host_core();
+    core.welcome_override = Some(|w| w.features.push(COMMANDS_FEATURE.into()));
+    let mut host = HostConn::new(&mut core);
+    let conn = phone();
+    let init = conn.start(log.clone(), 1_000).unwrap();
+    let accept = host.on_frame(&mut core, &init).frames.remove(0);
+    let finish = conn
+        .on_accept(accept, log.clone(), Prompting::new(), 1_000)
+        .unwrap();
+    let first = host.on_frame(&mut core, &finish).frames.remove(0);
+    let welcome = conn.on_welcome(first, log.clone(), 1_000).unwrap();
+    let listing = conn.list(1_000).unwrap();
+    for frame in host.on_frame(&mut core, &listing.frame).frames {
+        conn.on_frame(frame, 1_000).unwrap();
+    }
+    let target = json!({"account_id": welcome.account_id,
+        "atem_device_id": welcome.atem_device_id, "host_trust_gen": welcome.host_trust_gen,
+        "session_id": SES, "process_gen": "22222222-2222-4222-8222-222222222222"});
+    let binding = |lease_epoch: Option<u64>| {
+        let mut binding = json!({"target": target, "attachment_gen": welcome.attachment_gen});
+        if let Some(epoch) = lease_epoch {
+            binding["lease_epoch"] = json!(epoch);
+        }
+        binding
+    };
+    // A prompt's submit, `more` beside its payload.
+    let prompt = |request_id: &str, payload: Value, lease: Option<u64>, more: Value| {
+        let mut data = json!({"v": 1, "op": "submit", "id": atem_client::session::new_id(),
+            "request_id": request_id, "kind": "prompt", "binding": binding(lease),
+            "payload": payload});
+        let more = more.as_object().unwrap().clone();
+        data.as_object_mut().unwrap().extend(more);
+        json!({"type": "session", "data": data}).to_string()
+    };
+    let signed = |text: &str| {
+        let asked = conn.chat_command_request(log.clone(), SES.into(), text.into(), 1_000);
+        let asked = asked.unwrap();
+        let id = asked.statement().run_id;
+        (id, sign_command(Prompting::new(), asked).unwrap())
+    };
+    let carrying = |text: &str, signed: &CredSigned| {
+        let run = CommandsRequest::Run {
+            id: OTHER.into(),
+            signed: SignedStatement {
+                statement: signed.statement.clone(),
+                signature: signed.signature.clone(),
+            },
+        };
+        let run = run.to_json();
+        let (statement, signature) = (&run["data"]["statement"], &run["data"]["signature"]);
+        json!({"text": text, "command": {"statement": statement, "signature": signature}})
+    };
+    let refusal = |message: String| match conn.send_json(message.clone(), 1_000) {
+        Err(AtemError::Request { detail }) => detail,
+        Err(other) => panic!("not a request refusal: {other:?}"),
+        Ok(_) => panic!("sent: {message}"),
+    };
+
+    let (id, command) = signed("!ls");
+    let good = carrying("!ls", &command);
+    let with = |field: &str, value: Value| {
+        let mut payload = good.clone();
+        payload[field] = value;
+        payload
+    };
+    let acquire = json!({"acquire": true});
+    let waits = json!({"acquire": true, "deliver": "queue"});
+    for (request_id, payload, more, why) in [
+        (&*id, json!({"text": "!ls"}), &acquire, UNCONFIRMED),
+        (&*id, json!({"text": " !ls"}), &acquire, UNCONFIRMED),
+        (&*id, json!({"text": "!ls"}), &waits, UNCONFIRMED),
+        (
+            &*id,
+            json!({"text": "!ls", "files": [OTHER]}),
+            &acquire,
+            UNCONFIRMED,
+        ),
+        (
+            &*id,
+            json!({"text": "!ls", "command": {}}),
+            &acquire,
+            "command",
+        ),
+        (
+            &*id,
+            with("text", json!("ls")),
+            &acquire,
+            "a ! command starts with the !",
+        ),
+        (&*id, with("text", json!("!ls -a")), &acquire, UNFIT),
+        (&*id, good.clone(), &waits, "a ! command never waits"),
+        (
+            &*id,
+            with("files", json!([OTHER])),
+            &acquire,
+            "a ! command takes no files",
+        ),
+        (OTHER, good.clone(), &acquire, UNFIT),
+    ] {
+        let message = prompt(request_id, payload.clone(), None, more.clone());
+        assert_eq!(refusal(message), why, "{payload}");
+    }
+    for more in [json!({}), json!({"command": good["command"]})] {
+        let mut data = json!({"v": 1, "op": "submit", "conversationId": "c1",
+            "agentId": SES, "generation": "g1", "requestId": "r1", "text": "!ls",
+            "binding": binding(None)});
+        let more = more.as_object().unwrap().clone();
+        data.as_object_mut().unwrap().extend(more);
+        let message = json!({"type": "agentChat", "data": data}).to_string();
+        assert_eq!(refusal(message), UNCONFIRMED);
+    }
+
+    // The forms an app builds, each with its own statement; the last goes under
+    // the lease the first got.
+    let mut lease_epoch = None;
+    let takeover = json!({"acquire": true, "takeover": true,
+        "expected_controller": {"controller_session": OTHER, "lease_epoch": 1}});
+    for (more, under_lease) in [(acquire, false), (takeover, false), (json!({}), true)] {
+        let (id, command) = signed("!ls");
+        let lease = lease_epoch.filter(|_| under_lease);
+        assert_eq!(lease.is_some(), under_lease);
+        let message = prompt(&id, carrying("!ls", &command), lease, more);
+        let frame = conn.send_json(message, 1_000).unwrap();
+        let mut states = Vec::new();
+        for frame in host.on_frame(&mut core, &frame).frames {
+            for event in conn.on_frame(frame, 1_000).unwrap() {
+                let ClientEvent::Session { op, json, .. } = event else {
+                    continue;
+                };
+                assert_eq!(op, "receipt", "{json}");
+                let receipt: Value = serde_json::from_str(&json).unwrap();
+                let data = &receipt["data"];
+                assert_eq!(data["request_id"], *id);
+                states.push(data["state"].as_str().unwrap().to_owned());
+                lease_epoch = lease_epoch.or(data["lease"]["lease_epoch"].as_u64());
+            }
+        }
+        assert_eq!(states, ["accepted", "completed"]);
+    }
+}
+
+/// A service's and a browser grant's `!` command through `send_json`, in both
+/// forms: only with all five ops, and never with a `command`.
+#[test]
+fn a_services_chat_command_through_send_json() {
+    use atem_client_ffi::AtemError;
+    use serde_json::json;
+    const RUN: &str = "bbbbbbbb-0000-4000-8000-0000000000c1";
+    let grant = support::load("r9-vectors-browser-grant")["grant"].to_string();
+    let service = ClientIdentity {
+        kind: PrincipalKind::Service,
+        device_id: Some("svc-discord".into()),
+        key_id: "svc-discord/auth".into(),
+        grant_json: None,
+    };
+    let browser = ClientIdentity {
+        kind: PrincipalKind::Browser,
+        device_id: None,
+        key_id: "browser/auth".into(),
+        grant_json: Some(grant),
+    };
+    for (identity, all_five) in [
+        (service.clone(), false),
+        (service, true),
+        (browser.clone(), false),
+        (browser, true),
+    ] {
+        let log = log_l();
+        let mut core = host_core();
+        if all_five {
+            core.authority_override = Some(|authority| {
+                let scope = authority.scope.as_mut().unwrap();
+                scope.ops.extend(atem_client::principal::COMMAND_OPS);
+            });
+        }
+        let mut host = HostConn::new(&mut core);
+        let conn = ClientConnection::new("host-a".into(), identity, None).unwrap();
+        let init = conn.start(log.clone(), 1_000).unwrap();
+        let accept = host.on_frame(&mut core, &init).frames.remove(0);
+        let finish = conn
+            .on_accept(accept, log.clone(), Prompting::new(), 1_000)
+            .unwrap();
+        let first = host.on_frame(&mut core, &finish).frames.remove(0);
+        let welcome = conn.on_welcome(first, log.clone(), 1_000).unwrap();
+        let binding = json!({"attachment_gen": welcome.attachment_gen, "target": {
+            "account_id": welcome.account_id, "atem_device_id": welcome.atem_device_id,
+            "host_trust_gen": welcome.host_trust_gen, "session_id": "ses-aaaaaaaaaaaa",
+            "process_gen": "22222222-2222-4222-8222-222222222222"}});
+        let prompt = |payload: serde_json::Value| {
+            json!({"type": "session", "data": {"v": 1, "op": "submit", "id": RUN,
+                "request_id": RUN, "kind": "prompt", "binding": binding,
+                "payload": payload, "acquire": true}})
+        };
+        let command = json!({"statement": "AAAA", "signature": "AAAA"});
+        let signed = prompt(json!({"text": "!ls", "command": command}));
+        let chat_v1 = json!({"type": "agentChat", "data": {"v": 1, "op": "submit",
+            "conversationId": "c1", "agentId": "ses-aaaaaaaaaaaa", "generation": "g1",
+            "requestId": "r1", "text": "!ls", "binding": binding}});
+        let forms = [prompt(json!({"text": "!ls"})), chat_v1, signed];
+        let got = forms.map(|message| match conn.send_json(message.to_string(), 1_000) {
+            Ok(_) => None,
+            Err(AtemError::Request { detail }) => Some(detail),
+            Err(other) => panic!("not a request refusal: {other:?}"),
+        });
+        let missing = Some("a ! command needs all five permissions");
+        let want = match all_five {
+            true => [None, None, Some("the signature doesn't fit")],
+            false => [missing; 3],
+        };
+        assert_eq!(got.each_ref().map(Option::as_deref), want);
+    }
+}
+
 /// The owner's commands (session-v1 R9.19) through the binding, the test host
 /// answering as a host will: nothing built for or sent to a host that doesn't
 /// list `host.commands`; the statements built on the open connection and

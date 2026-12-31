@@ -6084,6 +6084,9 @@ final class ConformanceTests: XCTestCase {
                 let problem = commandTextProblem(text: s(c["text"])).map { snake("\($0)") }
                 try eq(problem, c["problem"] as? String, s(c["name"]))
             }
+            let chats = a(cmd["chat_texts"]).map(o)
+            try eq(chats.count, 31)
+            for c in chats { try eq(isChatCommand(text: s(c["text"])), hlFlag(c["chat"]), s(c["name"])) }
             // A `!` command's two calls on a connection.
             _ = ClientConnection.chatCommandRequest(log:sessionId:text:nowMs:)
             _ = ClientConnection.submitChatCommand(command:nowMs:)

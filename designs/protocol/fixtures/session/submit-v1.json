@@ -600,6 +600,25 @@
     },
     {
       "chat_command": {
+        "own_device": "a ! command needs its confirmation",
+        "service": "text has a hidden character"
+      },
+      "decodes": true,
+      "deliver": null,
+      "host": null,
+      "name": "command_alone_with_a_braille_blank_first",
+      "payload_digest": "ac4a56606c69e45116d8a2ea7608db23aad5ad10526607cc9ebecd1d497b903e",
+      "set": {
+        "payload": {
+          "text": "⠀!cargo test"
+        }
+      },
+      "unset": [
+        "deliver"
+      ]
+    },
+    {
+      "chat_command": {
         "own_device": "a ! command starts with the !",
         "service": "a ! command starts with the !"
       },

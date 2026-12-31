@@ -4399,6 +4399,8 @@ check("commands: each statement read, signed with a fresh confirmation and finis
   }
   eq(cmd.texts.length, 164);
   for (const c of cmd.texts) eq(m.commandTextProblem(c.text) ?? null, c.problem, c.name);
+  eq(cmd.chat_texts.length, 31);
+  for (const c of cmd.chat_texts) eq(m.isChatCommand(c.text), c.chat, c.name);
   // A `!` command's two calls on a connection.
   for (const call of ["chatCommandRequest", "submitChatCommand"]) eq(typeof m.ClientConnection.prototype[call], "function", call);
 });

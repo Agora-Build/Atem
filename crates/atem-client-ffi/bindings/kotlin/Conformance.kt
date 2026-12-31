@@ -5064,6 +5064,8 @@ fun main(args: Array<String>) {
         }
         eq(cmd["texts"].arr().size, 164)
         for (c in cmd["texts"].arr()) eq(commandTextProblem(c["text"].s())?.name?.lowercase(), c["problem"], c["name"].s())
+        eq(cmd["chat_texts"].arr().size, 31)
+        for (c in cmd["chat_texts"].arr()) eq(isChatCommand(c["text"].s()), c["chat"], c["name"].s())
         // A `!` command's two calls on a connection.
         val ask: (ClientConnection, MembershipLog, String, String, ULong) -> CommandRequest = ClientConnection::chatCommandRequest
         val submit: (ClientConnection, CredSigned, ULong) -> Outgoing = ClientConnection::submitChatCommand

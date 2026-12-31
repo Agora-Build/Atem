@@ -769,8 +769,9 @@ impl ClientConnection {
     /// `send_file_open` and `send_file_put`, usually none; beside them
     /// `text` may be empty.
     ///
-    /// A text whose first character that isn't blank is `!` is a command that
-    /// the agent runs. This never sends one from the owner's device (`Request`
+    /// A text whose first character that isn't blank is `!` (`is_chat_command`)
+    /// is a command that the agent runs. This never sends one from the owner's
+    /// device (`Request`
     /// "a ! command needs its confirmation"): that takes
     /// `chat_command_request` and `submit_chat_command`. A service or a browser
     /// grant sends it here, with all of the ops prompt, interrupt, stop, launch
@@ -1171,8 +1172,10 @@ impl ClientConnection {
     /// says, under the held lease or with `acquire`, as `submit_prompt`. Its
     /// `request_id` is the statement's `run_id`, by which its receipts come.
     /// Refused (`Request`) for a statement of another kind, and once the
-    /// session's process is another one. One that the host refused, or that
-    /// never arrived, is used up: build a new one, and ask the person again.
+    /// session's process is another one. One that the host refused is used up:
+    /// build a new one, and ask the person again. One that got no answer before
+    /// the connection was lost may have run: on the new one `send_command_open`
+    /// first, then `receipt_query`; ask again only when there is no receipt.
     pub fn submit_chat_command(&self, command: CredSigned, now_ms: u64) -> Result<Outgoing> {
         let signed = crate::cred_requests::statement_of(command);
         self.request(|a| a.submit_chat_command(&signed, now_ms))
@@ -1371,7 +1374,10 @@ impl ClientConnection {
     }
 
     /// Any other session-family message the app built (terminal-v1 input,
-    /// chat-v1 history and cancel, …), sealed as one record.
+    /// chat-v1 history and cancel, …), sealed as one record. A prompt that is a
+    /// `!` command goes out only with the statement that says it, as
+    /// `payload.command`; an unsigned one is refused as by `submit_prompt`, also
+    /// chat-v1's.
     pub fn send_json(&self, message_json: String, now_ms: u64) -> Result<Vec<u8>> {
         let message = strict(&message_json)?;
         let mut inner = self.lock();

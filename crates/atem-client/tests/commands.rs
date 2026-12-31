@@ -435,32 +435,19 @@ fn a_request_without_a_statement_needs_control_and_the_switch_manage() {
 
 // ------------------------------------------------------ `!` in the chat
 
-/// Its first character that isn't blank is `!`, whatever kind of blank: what
+/// The first character of it that shows is `!`, whatever stands before it: what
 /// isn't a `!` command may go to the agent as an ordinary message.
 #[test]
-fn what_is_a_chat_command() {
-    for text in [
-        "!ls",
-        "!",
-        "!!",
-        " !ls",
-        "\n\t!ls",
-        "\u{feff}!ls",
-        "\u{a0}\u{200b} !ls",
-    ] {
-        assert!(is_chat_command(text), "{text:?}");
+fn the_vectors_chat_texts() {
+    let v = vectors();
+    for case in all(&v["chat_texts"]) {
+        let is = is_chat_command(s(&case["text"]));
+        assert_eq!(json!(is), case["chat"], "{}", case["name"]);
     }
-    for text in [
-        "",
-        " ",
-        "ls",
-        "ls !",
-        "/config",
-        "\\!ls",
-        "\u{ff01}ls",
-        "\u{1b}!ls",
-    ] {
-        assert!(!is_chat_command(text), "{text:?}");
+    assert_eq!(all(&v["chat_texts"]).len(), 31);
+    let blank = atem_client::identity::is_blank_like;
+    for c in ('\0'..=char::MAX).filter(|c| *c != '!') {
+        assert_eq!(is_chat_command(&format!("{c}!ls")), blank(c), "{c:?}");
     }
 }
 

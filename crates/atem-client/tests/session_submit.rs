@@ -185,6 +185,12 @@ fn chat_commands() -> Vec<Value> {
             confirmation,
             Some("text has a hidden character"),
         ),
+        chat_command(
+            "command_alone_with_a_braille_blank_first",
+            alone("\u{2800}!cargo test"),
+            confirmation,
+            Some("text has a hidden character"),
+        ),
         chat_command_refused("command_with_a_blank_first", of(" !cargo test"), starts),
         chat_command_refused("command_beside_another_text", of("cargo test"), starts),
         chat_command_refused("command_beside_no_text", of(""), "text is empty"),
@@ -436,7 +442,7 @@ fn submit_file_is_what_the_generator_makes() {
 fn submits_decode_as_the_vectors_say() {
     let file = load(FILE);
     let cases = file["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), 55);
+    assert_eq!(cases.len(), 56);
     for case in cases {
         let name = case["name"].as_str().unwrap();
         let bytes = serde_json::to_vec(&message_of(case, &file["base"])).unwrap();

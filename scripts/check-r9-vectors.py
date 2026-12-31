@@ -133,8 +133,8 @@ each other one the field that breaks its rule. And
 session/commands-v1 (session-v1 R9.19): each command statement read,
 verified over the credentials vectors' device list, or refused by the
 reader, the builder or the host; a `!` command's statement against the submit
-it came with; each command's text with what keeps it from being run; each
-statement's age; and `host.commands`' messages read, or
+it came with; each command's text with what keeps it from being run; whether a
+prompt is a `!` command; each statement's age; and `host.commands`' messages read, or
 refused with the field that breaks its rule. And
 session/identity-v1 (designs/atem-identity.md, owner decision 2026-12-16):
 the `atem_id` rule (ASCII only) and the `display_name` rule (NFC, trimmed,
@@ -12085,12 +12085,14 @@ def submit_verdicts(data):
 
 
 def is_chat_command(data):
-    """A prompt whose first character that isn't blank (white space, or a format
-    character) is `!`, or that carries a `command`."""
-    if data["kind"] != "prompt":
-        return False
-    seen = [c for c in data["payload"]["text"] if not (c in WHITE_SPACE or unicodedata.category(c) == "Cf")]
-    return seen[:1] == ["!"] or "command" in data["payload"]
+    """A prompt whose text is a `!` command, or that carries a `command`."""
+    return data["kind"] == "prompt" and (is_chat_command_text(data["payload"]["text"]) or "command" in data["payload"])
+
+
+def is_chat_command_text(text):
+    """The first character that shows something is `!`."""
+    seen = [c for c in text if not display_name_blank_like(c)]
+    return seen[:1] == ["!"]
 
 
 def chat_command_breaks(data, own_device):
@@ -12763,6 +12765,19 @@ def check_session_commands(file, data, report, fixtures):
         for c in data["texts"]:
             case.equal(COMMAND_PROBLEMS.get(command_text_breaks(c["text"])), c["problem"], c["name"])
         case.equal({c["problem"] for c in data["texts"]}, {None, *COMMAND_PROBLEMS.values()}, "every problem, and none")
+    with report.case(file, "chat_texts") as case:
+        for c in data["chat_texts"]:
+            case.equal(is_chat_command_text(c["text"]), c["chat"], c["name"])
+        before = {t[0] for t in (c["text"] for c in data["chat_texts"] if c["chat"]) if t[0] != "!"}
+        for what, some in {
+            "white space": WHITE_SPACE,
+            "a format character": [c for c in before if unicodedata.category(c) == "Cf"],
+            "a variation selector": [c for c in before if in_ranges(c, VARIATION_SELECTORS)],
+            "another that shows nothing": [c for c in before if in_ranges(c, OTHER_DEFAULT_IGNORABLE)],
+            "U+2800": "\u2800",
+        }.items():
+            case.check(before & set(some), f"{what} before the !")
+        case.equal({c["chat"] for c in data["chat_texts"]}, {True, False}, "a ! command, and none")
     with report.case(file, "requests_refused") as case:
         for c in data["requests_refused"]:
             fields, why = command_read(command_statement(c["fields"]))

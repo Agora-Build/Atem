@@ -19,7 +19,8 @@ use crate::chat::adapter::{AgentEvent, ApprovalCard, LogItem, Outcome, Part};
 use crate::chat::claude::transcript::without_tag_escape;
 use crate::chat::files::{self, FileRef};
 use atem_client::commands::is_chat_command;
-use atem_client::session::framing::is_blank;
+use atem_client::identity::is_blank_like;
+use atem_client::session::framing::is_format;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -617,12 +618,14 @@ pub fn clean_prompt(text: &str, beside_files: bool) -> Result<&str, &'static str
 /// A prompt whose first character that isn't blank is `/`: a command of the
 /// agent's own, which only a device may send (designs/agent-chat-api.md §3.7).
 pub fn is_command(text: &str) -> bool {
-    text.trim_start_matches(is_blank).starts_with('/')
+    text.trim_start_matches(is_blank_like).starts_with('/')
 }
 
 /// `clean_prompt`'s rules for a command, which is one line: as it is typed.
 pub fn clean_command(text: &str) -> Result<&str, &'static str> {
-    let text = clean_text(text, false)?.trim_matches(is_blank);
+    let text = clean_text(text, false)?.trim_start_matches(is_blank_like);
+    // At the end a variation selector belongs to the character before it.
+    let text = text.trim_end_matches(|c: char| c.is_whitespace() || is_format(c));
     if text.contains('\n') {
         return Err("a command is one line");
     }

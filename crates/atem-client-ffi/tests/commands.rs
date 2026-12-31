@@ -153,6 +153,14 @@ fn a_text_says_why_it_cant_run() {
     }
 }
 
+#[test]
+fn a_text_says_whether_it_is_a_chat_command() {
+    for case in all(&vectors()["chat_texts"]) {
+        let is = is_chat_command(s(&case["text"]));
+        assert_eq!(Value::Bool(is), case["chat"], "{}", case["name"]);
+    }
+}
+
 /// A run as the file writes it.
 fn run_of(run: &Value) -> CommandRun {
     CommandRun {

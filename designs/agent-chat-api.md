@@ -524,11 +524,11 @@ Session-v1 `submit` with `kind:"interrupt"` or `kind:"stop"` and `payload: {}`
 ### 3.7 Commands of the agent (`/`)
 
 A prompt whose first character that isn't blank is `/` is a command of the
-agent's own; blank is white space and what shows nothing (Unicode's Cf, such as
-U+FEFF). It is sent as any prompt is (either form, with `acquire` where you use
-it), without `files` (`invalid_request`). It is one line, typed without what is
-blank around it; one with a line break in it is refused (`a command is one
-line`).
+agent's own; blank is white space and what shows nothing (such as U+FEFF or
+U+2800; session-v1 R9.19). It is sent as any prompt is (either form, with
+`acquire` where you use it), without `files` (`invalid_request`). It is one line,
+typed without what is blank around it; one with a line break in it is refused (`a
+command is one line`).
 
 - **Who may.** A native device with `control`. A service or a browser grant only
   when its ops have all five of `prompt`, `interrupt`, `stop`, `launch` and
