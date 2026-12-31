@@ -512,6 +512,19 @@ fn a_tip_covers_no_notice() {
     assert_eq!(says(tip, "/mem", 120), None);
 }
 
+/// The longest notice takes 51 columns: where it doesn't fit, its last words may
+/// be missing.
+#[test]
+fn a_narrow_terminal_says_only_what_it_shows() {
+    for cols in [45, 51] {
+        assert_eq!(says("● pong\n", "fix it", cols), None);
+        assert_eq!(says("  draft stashed", "fix it", cols), Some(true));
+    }
+    assert_eq!(says("● pong\n", "fix it", 52), Some(false));
+    let cut = format!("{:>60}", "◐ medium · /effort · draft restored · dra…");
+    assert_eq!(says(&cut, "fix it", 60), None);
+}
+
 #[test]
 fn what_the_box_shows() {
     let see = |kind, lines: &str, cursor: (u16, u16)| {

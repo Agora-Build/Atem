@@ -698,7 +698,9 @@ since it alone sees the input box; the text never leaves it.
   then. The row is taken for a list's when it is indented by 1 to 7 columns, but
   for a `⎿` (a tip, `Interrupted`); with a command (`/`) or a word with `@` in the
   box only a blank row is none, as the second row of an entry stands further to the
-  right. So the worker remembers such a draft, from the Ctrl+S on, until it sees the
+  right. Nor can the row be trusted in a terminal narrower than 52 columns, where
+  the longest notice doesn't fit, or when it ends in `…`: Send Anyway isn't offered
+  there. So the worker remembers such a draft, from the Ctrl+S on, until it sees the
   row without the words. Until then there is typed text, also after an Enter:
   Claude Code brings the draft back by itself after the next prompt, whoever sends
   it, and a message written meanwhile would be joined to it.

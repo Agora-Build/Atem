@@ -49,6 +49,9 @@ const UP: &[u8] = b"\x1b[A";
 
 /// Claude Code's lists start left of this column, its notices right of it.
 const NOTICE: usize = 8;
+/// Its longest notice has room in a terminal this wide: `◐ medium · /effort ·
+/// draft restored · draft stashed`.
+const NOTICES_FIT: u16 = 52;
 
 /// What the programs write into an empty box themselves.
 const HINTS: [&str; 2] = [
@@ -82,7 +85,7 @@ impl std::fmt::Debug for Input {
 pub struct Seen {
     pub input: Input,
     /// Claude Code holds a draft that was set aside. `None`: the row that says
-    /// so can't be seen.
+    /// so is covered, or too narrow for it.
     pub stashed: Option<bool>,
 }
 
@@ -106,7 +109,7 @@ pub fn look(screen: &vt100::Screen, program: Provider) -> Seen {
     let (lines, stashed) = match program {
         Provider::Claude => {
             let lines = crate::chat::claude::box_lines(&text);
-            let stashed = lines.as_ref().and_then(|lines| says_stashed(&rows, lines));
+            let stashed = (lines.as_ref()).and_then(|lines| says_stashed(&rows, lines, cols));
             (lines, stashed)
         }
         Provider::Codex => (crate::chat::codex::box_lines(&text), Some(false)),
@@ -120,17 +123,18 @@ pub fn look(screen: &vt100::Screen, program: Provider) -> Seen {
 /// What the row above Claude Code's box, over its rule, says of a draft set
 /// aside. Its notices stand at the right; a list (of commands, of files) stands
 /// on the box and covers that row.
-fn says_stashed(rows: &[String], lines: &Range<usize>) -> Option<bool> {
+fn says_stashed(rows: &[String], lines: &Range<usize>, cols: u16) -> Option<bool> {
     let row = rows[lines.start.checked_sub(2)?].trim_end();
     if row.contains("draft stashed") {
         return Some(true);
     }
     let said = row.trim_start();
     let indent = row.len() - said.len();
+    let cut = cols < NOTICES_FIT || row.ends_with('…');
     let visible = said.is_empty()
         || (!has_a_list(&rows[lines.clone()])
             && (!(1..NOTICE).contains(&indent) || said.starts_with('⎿')));
-    visible.then_some(false)
+    (visible && !cut).then_some(false)
 }
 
 /// Whether Claude Code may show a list for the text in its `rows`: a command, or
