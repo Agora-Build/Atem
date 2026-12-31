@@ -155,10 +155,15 @@ pub enum Out {
     Close(Option<String>),
 }
 
-/// Whether `event` is the machine's numbers (`load`, §R9.18), which a native
-/// member gets between any two other messages once it listed the sessions.
-fn is_load(event: &CEvent) -> bool {
-    matches!(event, CEvent::Family(f) if f.data.as_ref().is_some_and(|d| d["op"] == "load"))
+/// Whether `event` comes unasked between any two other messages once a native
+/// member listed the sessions: the machine's numbers (`load`, §R9.18) and
+/// whether the owner's commands are on (`commands`, §R9.19).
+fn is_unasked(event: &CEvent) -> bool {
+    let data = match event {
+        CEvent::Family(f) => f.data.as_ref(),
+        _ => None,
+    };
+    data.is_some_and(|d| d["op"] == "load" || d["op"] == "commands" && d.get("re").is_none())
 }
 
 /// The router on the fake Astation's link `link`.
@@ -385,9 +390,8 @@ impl<'a> Router<'a> {
         self.events(handle, attached)
     }
 
-    /// Atem's next record on `handle`, as events (or its close). A `load`
-    /// comes when the machine was read and answers nothing: it is passed
-    /// over.
+    /// Atem's next record on `handle`, as events (or its close). One that
+    /// answers nothing ([`is_unasked`]) is passed over.
     pub fn events(
         &mut self,
         handle: &str,
@@ -398,7 +402,7 @@ impl<'a> Router<'a> {
                 Out::Frame(f) => attached.on_frame(&f, client_ms()).unwrap(),
                 Out::Close(r) => return Err(r),
             };
-            if !events.iter().any(is_load) {
+            if !events.iter().any(is_unasked) {
                 return Ok(events);
             }
         }
