@@ -2932,9 +2932,15 @@ fn a_shell_commands_refusals_come_in_their_order() {
 }
 
 /// One that was accepted and not typed when Atem stopped is `rejected` after
-/// the restart, though the stop was a clean one, and a new one goes in.
+/// the restart, a clean one or a crash, and says why.
 #[test]
 fn a_restart_types_no_shell_command() {
+    for clean in [true, false] {
+        restarts_without_a_shell_command(clean);
+    }
+}
+
+fn restarts_without_a_shell_command(clean: bool) {
     let mut j = MemJournal::default();
     j.append_ok(control_record());
     let mut record = accepted_record(1, 1);
@@ -2942,7 +2948,7 @@ fn a_restart_types_no_shell_command() {
         *payload = json!({"text": "!ls"});
     }
     j.append_ok(record);
-    let mut host = start_host(j, 1, true);
+    let mut host = start_host(j, 1, clean);
     host.restore_session(spec(S1, P1)).unwrap();
     let mut fx = host.recover();
     fx.extend(welcome_principal(&mut host, "c1", C1));

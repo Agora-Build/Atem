@@ -39,12 +39,12 @@ use super::worker_protocol::{
 use super::worker_shell::{self, InBox};
 use crate::chat::adapter::{AgentAdapter, AgentEvent, Capabilities, LogItem, Outcome};
 use crate::chat::approvals::Agent;
-use crate::chat::session::{ChatSession, State};
+use crate::chat::session::{COMMAND_ID, ChatSession, State};
 use crate::pty_session::{FencedOutcome, PtyEvent, PtyHandle, PtyInput, SpawnSpec};
 use crate::session::{Provider, SessionId};
 use crate::session_protocol::host::{
-    DETAIL_AGENT_BUSY, DETAIL_COMMAND_NOT_TAKEN, DETAIL_MENU_NOT_CLOSED, DETAIL_MENU_OPEN,
-    DETAIL_UNKNOWN_COMMAND, DETAIL_UNSENT_INPUT,
+    DETAIL_AGENT_BUSY, DETAIL_COMMAND_NOT_TAKEN, DETAIL_ENDS_IN_BACKSLASH, DETAIL_MENU_NOT_CLOSED,
+    DETAIL_MENU_OPEN, DETAIL_UNKNOWN_COMMAND, DETAIL_UNSENT_INPUT,
 };
 use crate::terminal_share::SharedTerminal;
 use anyhow::{Context, Result, anyhow, bail};
@@ -696,7 +696,10 @@ struct Worker {
     menu_from: Option<u64>,
     /// A Send Anyway that runs.
     aside: Option<Aside>,
-    /// The `!` command from the chat that Claude Code runs.
+    /// The `!` command from the chat being typed, until it is known what became
+    /// of it.
+    sign: Option<Sign>,
+    /// One that the agent runs.
     run: Option<worker_shell::Run>,
     /// One that the agent didn't take is taken out of its input box: the paste
     /// to answer then, unless its broker is gone.
@@ -778,6 +781,23 @@ struct Entered {
     /// When it went in: the agent's first drawing after it, if that is later.
     /// None: it is on its way.
     at: Option<Instant>,
+}
+
+/// A `!` command whose `!` was written.
+struct Sign {
+    typing: worker_shell::Typing,
+    /// What follows it, until that is written or never will be.
+    rest: Option<Rest>,
+}
+
+/// A `!` command's paste, as the broker sent it.
+struct Rest {
+    /// The paste to answer, unless its broker is gone.
+    seq: Option<u64>,
+    text: String,
+    request_id: String,
+    input_epoch: u64,
+    not_after: Option<u64>,
 }
 
 /// Text typed during a Send Anyway that the agent's input couldn't take yet.
@@ -1036,6 +1056,7 @@ pub async fn serve(spec: WorkerSpec, listener: UnixListener, options: WorkerOpti
         commands: Commands::default(),
         menu_from: None,
         aside: None,
+        sign: None,
         run: None,
         untaken: None,
         aside_offered: false,
@@ -1396,6 +1417,14 @@ impl Worker {
         if let Some((seq, _)) = &mut self.untaken {
             *seq = None;
         }
+        if let Some(Sign {
+            typing,
+            rest: Some(rest),
+        }) = &mut self.sign
+        {
+            typing.end(false);
+            rest.seq = None;
+        }
         self.next_asked = false;
         if let Some(entered) = &mut self.entered
             && entered.at.is_none()
@@ -1495,6 +1524,7 @@ impl Worker {
                             .then(|| crate::chat::claude::whose_dialog(&contents));
                         self.hold_prompts();
                         self.follow_draft();
+                        self.follow_a_shell_command();
                     }
                     if self
                         .sign_in_watch
@@ -1524,7 +1554,22 @@ impl Worker {
                     self.not_typed(OWN_KEYS);
                 }
             }
-            Some(PtyEvent::Fenced { sequence, outcome }) => {
+            Some(PtyEvent::Fenced {
+                sequence: SIGN,
+                outcome: FencedOutcome::Written(_),
+            }) => {}
+            Some(PtyEvent::Fenced {
+                mut sequence,
+                outcome,
+            }) => {
+                if sequence == SIGN {
+                    // Nothing of the command was typed.
+                    let rest = self.sign.take().and_then(|sign| sign.rest);
+                    let Some(seq) = rest.and_then(|rest| rest.seq) else {
+                        return;
+                    };
+                    sequence = seq;
+                }
                 if let Some(entered) = &mut self.entered
                     && entered.write == sequence
                     && matches!(outcome, FencedOutcome::Written(_))
@@ -1538,7 +1583,16 @@ impl Worker {
                     aside.written(sequence, ok, Instant::now());
                 }
                 if !matches!(outcome, FencedOutcome::Written(_)) {
-                    self.commands.not_written(sequence);
+                    let command = self.commands.not_written(sequence);
+                    if let Some(command) = command.filter(|c| is_chat_command(&c.text)) {
+                        // Its `!` is in the box. How much of it, nobody knows, when
+                        // the write failed.
+                        let failed = matches!(outcome, FencedOutcome::Failed(_));
+                        self.not_taken(command.answers().filter(|_| !failed));
+                        if !failed {
+                            return;
+                        }
+                    }
                 } else if self.commands.written(sequence, Instant::now()) {
                     // Answered once it is known what became of it.
                     return;
@@ -1610,7 +1664,9 @@ impl Worker {
         self.commands.exited();
         self.aside = None;
         self.run = None;
-        if let Some((Some(seq), _)) = self.untaken.take() {
+        let untaken = self.untaken.take().and_then(|(seq, _)| seq);
+        let rest = self.sign.take().and_then(|sign| sign.rest);
+        if let Some(seq) = untaken.or(rest.and_then(|rest| rest.seq)) {
             self.send(&consumed(seq, DETAIL_COMMAND_NOT_TAKEN));
         }
         self.entered = None;
@@ -1750,12 +1806,23 @@ impl Worker {
             self.send(&consumed(*seq, DETAIL_MENU_OPEN));
             return false;
         }
-        if let BrokerMsg::Paste { seq, .. } = &message
+        if let BrokerMsg::Paste { seq, text, .. } = &message
             && shell
-            && let Some(why) = self.takes_no_shell_command()
+            && let Some(why) = self.takes_no_shell_command(text)
         {
             self.send(&consumed(*seq, why));
             return false;
+        }
+        if let BrokerMsg::Paste { seq, .. } | BrokerMsg::Model { seq, .. } = &message
+            && !shell
+        {
+            if self.box_in_shell_mode() {
+                self.send(&consumed(*seq, DETAIL_UNSENT_INPUT));
+                return false;
+            }
+            if let Some(run) = &mut self.run {
+                run.message();
+            }
         }
         match message {
             BrokerMsg::Start { .. } => self.send(&WorkerMsg::Error {
@@ -1820,6 +1887,13 @@ impl Worker {
                 command,
                 ..
             } => match self.admit(if message { OWN_EPOCH } else { input_epoch }) {
+                Ok(input_epoch) if shell => self.type_a_sign(Rest {
+                    seq: Some(seq),
+                    text,
+                    request_id: request_id.unwrap_or_default(),
+                    input_epoch,
+                    not_after,
+                }),
                 Ok(epoch) => match if mid_turn {
                     self.input
                         .paste_fenced_mid_turn(&text, epoch, seq, not_after)
@@ -2046,8 +2120,13 @@ impl Worker {
                 run.typed();
             }
         }
-        if let Some((_, clear)) = self.untaken.as_mut().filter(|_| counts) {
-            clear.typed();
+        if !crate::pty_session::is_no_key(bytes) {
+            if let Some(sign) = &mut self.sign {
+                sign.typing.end(!interrupt);
+            }
+            if let Some((_, clear)) = self.untaken.as_mut().filter(|_| !interrupt) {
+                clear.typed();
+            }
         }
         if state == State::Unknown {
             if counts {
@@ -2285,6 +2364,7 @@ impl Worker {
         self.follow_draft();
         let free = self.aside.is_none()
             && !self.stashed
+            && !self.clears_a_command()
             && self.kept_text.is_empty()
             && self.exited.is_none();
         let (Some(program), Some(seen), true) = (self.program(), self.seen.clone(), free) else {
@@ -2437,8 +2517,9 @@ impl Worker {
     /// The commands typed from the chat: what became of one, the messages
     /// that waited for that, and the menu being closed.
     fn follow_commands(&mut self) {
+        self.follow_a_shell_command();
         self.command_looked();
-        self.follow_shell();
+        self.box_in_shell_mode();
         self.commands.rest(Instant::now());
         self.close_menu();
         while !self.clears_a_command() {
@@ -2465,27 +2546,32 @@ impl Worker {
     /// One the agent doesn't know leaves nothing in its input.
     fn command_looked(&mut self) {
         let held = self.held_why().is_some();
-        let Some(looked) = self.commands.looked(Instant::now(), held) else {
+        let looks = self.sign.is_some();
+        let in_box = looks.then(|| self.in_box()).flatten();
+        let looked = (self.commands).looked(Instant::now(), held, in_box.as_ref());
+        let Some(looked) = looked else {
             return;
         };
         // A menu it opened is told before the answer.
         self.hold_prompts();
         let Looked { look, ran, left } = looked;
         let answers = look.answers();
-        let program = self.program().filter(|_| is_chat_command(&look.text));
+        let shell = is_chat_command(&look.text);
         if ran {
-            let runs = program == Some(Provider::Claude);
-            let run = runs.then(|| worker_shell::Run::new(&look.text, Instant::now()));
+            let run = self.program().zip(self.sign.take());
+            let run = run.map(|(program, sign)| {
+                let ours = sign.typing.is_ours();
+                worker_shell::Run::new(&look.text, program, ours, Instant::now())
+            });
             self.command_ran(look.request_id, look.text, look.at_ms);
             if run.is_some() {
                 self.run = run;
-                self.claude_works(&self.parser.screen().contents());
+                if self.program() == Some(Provider::Claude) {
+                    self.claude_works(&self.parser.screen().contents());
+                }
             }
-        } else if let Some(program) = program {
-            // Answered once its text is out of the box.
-            let clear = worker_shell::Clear::new(&look.text, program, Instant::now());
-            self.untaken = Some((answers, clear));
-            return self.follow_shell();
+        } else if shell {
+            return self.not_taken(answers);
         } else if left {
             self.press(CLEAR_KEYS);
         }
@@ -2520,22 +2606,112 @@ impl Worker {
 
     // ── `!` commands from the chat (`worker_shell`) ──
 
+    /// What the agent's input box holds, for a `!` command.
+    fn in_box(&self) -> Option<InBox> {
+        // The screen of an agent that is gone says nothing.
+        self.events.as_ref()?;
+        worker_shell::in_box(self.parser.screen(), self.program()?)
+    }
+
+    /// Whether the box is in shell mode, where a message would run as a command. If
+    /// that is none of the chat's doing, the box counts as somebody's until it is
+    /// seen empty.
+    fn box_in_shell_mode(&mut self) -> bool {
+        let shell = matches!(self.in_box(), Some(InBox::Shell(_)));
+        let known = || self.chat.has_unsent_input(self.input.input_count());
+        if shell && !self.clears_a_command() && !known() {
+            self.tell_chat(vec![LogItem::LeftInInput]);
+        }
+        shell
+    }
+
     /// Why the agent takes no `!` command now, if so: it would keep it for later,
     /// or run something else.
-    fn takes_no_shell_command(&self) -> Option<&'static str> {
-        let in_box = || worker_shell::in_box(self.parser.screen(), self.program()?);
-        if !self.chat.takes_prompt() {
+    fn takes_no_shell_command(&self, text: &str) -> Option<&'static str> {
+        if self.program() == Some(Provider::Claude) && text.ends_with('\\') {
+            Some(DETAIL_ENDS_IN_BACKSLASH)
+        } else if !self.chat.takes_prompt() {
             Some(DETAIL_AGENT_BUSY)
         } else if self.chat.has_unsent_input(self.input.input_count()) {
             Some(DETAIL_UNSENT_INPUT)
         } else {
-            match in_box() {
+            match self.in_box() {
                 Some(InBox::Empty) => None,
                 Some(_) => Some(DETAIL_UNSENT_INPUT),
                 // Something took the box's place.
                 None => Some(DETAIL_MENU_OPEN),
             }
         }
+    }
+
+    /// Types the `!` of a command alone (`worker_shell::Typing`).
+    fn type_a_sign(&mut self, rest: Rest) {
+        let empty = self.input_box().is_some_and(|b| b.input == Input::Empty);
+        let sent = (self.input).sign_fenced(rest.input_epoch, SIGN, rest.not_after);
+        match (sent, rest.seq) {
+            (Ok(()), _) => {
+                let typing = worker_shell::Typing::new(empty, Instant::now());
+                self.sign = Some(Sign {
+                    typing,
+                    rest: Some(rest),
+                });
+                self.input_sent();
+            }
+            (Err(error), Some(seq)) => self.send(&failed(seq, error.to_string())),
+            (Err(_), None) => {}
+        }
+    }
+
+    /// The `!` turned the agent's shell mode on, and the rest of the command goes;
+    /// or it didn't, and nothing does.
+    fn follow_sign(&mut self) {
+        if self.sign.as_ref().is_none_or(|sign| sign.rest.is_none()) {
+            return;
+        }
+        let (seen, free) = (self.in_box(), self.input_takes_keys());
+        let Some(sign) = &mut self.sign else { return };
+        let step = (sign.typing).step(seen.as_ref(), free, self.drawn_at, Instant::now());
+        let Some(goes) = step else { return };
+        let Some(rest) = sign.rest.take() else { return };
+        let (_, text) = rest.text.split_once('!').unwrap_or_default();
+        let mut text = text.to_owned();
+        if text.starts_with('!') && self.program() == Some(Provider::Claude) {
+            // It may take a pasted `!` for its sign, too. To the shell a blank more
+            // is nothing.
+            text.insert(0, ' ');
+        }
+        let paste = |seq| (self.input).paste_fenced(&text, rest.input_epoch, seq, rest.not_after);
+        match rest.seq.filter(|_| goes) {
+            Some(seq) if paste(seq).is_ok() => {
+                (self.commands).typed(seq, rest.request_id, rest.text, now_ms());
+                self.input_sent();
+            }
+            _ => self.not_taken(rest.seq),
+        }
+    }
+
+    /// The agent didn't take the command: what is in the box of it is taken out,
+    /// then the paste is answered, if any is to be.
+    fn not_taken(&mut self, answers: Option<u64>) {
+        let sign = self.sign.take();
+        let Some(program) = self.program() else {
+            return;
+        };
+        let mut clear = worker_shell::Clear::new(None, program, Instant::now());
+        if !sign.is_some_and(|sign| sign.typing.is_ours()) {
+            clear.typed();
+        }
+        self.untaken = Some((answers, clear));
+        self.follow_shell();
+    }
+
+    /// Goes on with the `!` command from the chat, from its `!` to its end.
+    fn follow_a_shell_command(&mut self) {
+        self.follow_sign();
+        if self.sign.is_some() {
+            self.command_looked();
+        }
+        self.follow_shell();
     }
 
     /// Claude Code drew `contents`.
@@ -2555,16 +2731,17 @@ impl Worker {
     /// A `!` command's text is, or may come back, in the input box: a message
     /// for the agent would join it, and run.
     fn clears_a_command(&self) -> bool {
-        self.untaken.is_some() || self.run.as_ref().is_some_and(|run| run.holds_messages())
+        self.sign.is_some()
+            || self.untaken.is_some()
+            || self.run.as_ref().is_some_and(|run| run.holds_messages())
     }
 
     /// The `!` command that runs, or one whose text is taken out of the box.
     fn follow_shell(&mut self) {
-        let now = Instant::now();
-        let in_box = |program| worker_shell::in_box(self.parser.screen(), program);
-        let seen = (self.untaken.is_some() || self.run.is_some())
-            .then(|| self.program().and_then(in_box))
-            .flatten();
+        if self.untaken.is_none() && self.run.is_none() {
+            return;
+        }
+        let (seen, now) = (self.in_box(), Instant::now());
         if let Some((_, clear)) = &mut self.untaken {
             match clear.step(seen.as_ref(), now) {
                 Some(worker_shell::Step::Press(key)) => self.press(key),
@@ -2586,6 +2763,11 @@ impl Worker {
             self.run = None;
             return;
         };
+        if self.program() == Some(Provider::Codex) && !turn_id.starts_with(COMMAND_ID) {
+            // It began, and Codex records the end of what it began.
+            self.run = None;
+            return;
+        }
         let step = (self.run.as_mut()).and_then(|run| run.step(seen, recorded, now));
         match step {
             Some(worker_shell::Do::Press(key)) => self.press(key),
@@ -3230,6 +3412,9 @@ struct Consume {
 
 /// The sequence number of the keys the worker presses itself.
 const OWN_KEYS: u64 = u64::MAX;
+
+/// That of a `!` command's `!`.
+const SIGN: u64 = u64::MAX - 1;
 
 /// The input epoch of what no change of control drops: the worker's own keys and
 /// chat messages.

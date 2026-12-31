@@ -49,7 +49,7 @@ const WAITING_DETAIL: &str = "approve in the terminal";
 /// Starts the id of the message of a command from the chat, which also stands
 /// for its turn: a `/` command has none, and a `!` command's gets the agent's
 /// name once that is known.
-const COMMAND_ID: &str = "command-";
+pub(crate) const COMMAND_ID: &str = "command-";
 /// Reserved part id; adapters never produce ids with this prefix.
 pub(crate) const TRUNCATED_ID: &str = "atem:truncated";
 
@@ -2092,8 +2092,10 @@ impl ChatSession {
                 let part = redact_part(part);
                 self.assistant_part(message_id, part, turn_id, created_at_ms, error, &mut out);
             }
-            LogItem::TurnStarted { turn_id } => {
-                self.name_shell_turn(&turn_id, &mut out);
+            LogItem::TurnStarted { turn_id, by_user } => {
+                if !by_user {
+                    self.name_shell_turn(&turn_id, &mut out);
+                }
                 self.held_past_turn = false;
                 if self.live() {
                     self.set_status(State::Working, None, now_ms, &mut out);
@@ -3026,6 +3028,7 @@ mod tests {
         s.on_log(
             LogItem::TurnStarted {
                 turn_id: "t1".into(),
+                by_user: true,
             },
             2,
             0,
@@ -3253,6 +3256,7 @@ mod tests {
     fn a_log_turn_start_means_working() {
         let start = || LogItem::TurnStarted {
             turn_id: "t".into(),
+            by_user: true,
         };
         let mut s = ChatSession::new("g".into(), 0);
         assert!(s.on_log(start(), 1, 0).is_empty(), "not started yet");

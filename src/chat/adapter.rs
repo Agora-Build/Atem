@@ -212,7 +212,12 @@ pub enum LogItem {
     },
     /// A turn started according to the log (Codex's `task_started`): the
     /// agent is working, also on a turn without a prompt (compaction).
-    TurnStarted { turn_id: String },
+    /// `by_user`: a message started it, no `!` command.
+    TurnStarted {
+        turn_id: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        by_user: bool,
+    },
     /// The turn ended according to the log (end_turn or interrupt), at
     /// `at_ms` (the entry's time, unix ms; 0 when it has none).
     TurnEnded {

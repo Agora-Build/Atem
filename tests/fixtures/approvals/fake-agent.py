@@ -86,11 +86,20 @@
 #                       then the command, its output, and the turn goes on to its
 #                       answer. During a turn it waits for its end. An Escape
 #                       ends it, nothing is recorded, and its text is back in the
-#                       box, in shell mode ("stopped <text>"), where a paste
-#                       joins it; Ctrl+U takes the text, a Backspace then the
-#                       sign ("emptied")
+#                       box, in shell mode ("stopped <text>"), and under it what
+#                       was queued meanwhile; a paste joins it
+#                       A "!" typed into the empty box turns shell mode on, and
+#                       what is typed or pasted then joins it. An Escape turns it
+#                       off while the box is empty. Ctrl+U empties the row the
+#                       cursor stands on, a Backspace takes one character or a
+#                       line's end, and then the sign ("emptied")
+#                       A paste of more than 1,000 characters is folded: a "!" in
+#                       it turns nothing on, and with its Enter it goes whole. A
+#                       "\" before an Enter makes that another line ("another
+#                       line <text>")
 #   untaken             beside `box`: a "!" prompt stays in the box, its Enter
-#                       not taken ("left <text>")
+#                       not taken ("left <text>"); "row": with one more line
+#   hold-sign           beside `box`: while it exists, a "!" typed isn't read
 #   narrow              beside `box`: a dialog's longest line is broken in two
 #   said                beside `box`: what the conversation shows above the box or
 #                       a dialog
@@ -453,6 +462,7 @@ def text_returns():
         in_box, stashed, returns_at = stashed + in_box, "", None
         return True
 RULE = "\u2500" * 40
+FOLDED = 1000
 drawn_said = ""
 def said():
     try:
@@ -474,7 +484,8 @@ def draw(printed=""):
     else:
         waits = later_commands or any(q[2] == "behind" for q in queued)
         held = in_box or ("Press up to edit queued messages" if waits else "")
-        sign, held = ("!", held[1:].lstrip()) if held.startswith("!") else ("\u276f", held)
+        sign, held = ("!", held[1:].lstrip(" ")) if held.startswith("!") else ("\u276f", held)
+        held = "[Pasted text #1]" if len(held) > FOLDED else held.replace("\n", "\r\n  ")
         above = "%40s" % ("draft stashed" if stashed else "")
         if in_box.startswith("/") and stash_mode():
             above = "  \u276f /model             Switch model"
@@ -490,8 +501,9 @@ shell = None  # the "!" command that runs
 def run_shell(text):
     """A "!" prompt, taken once no turn runs."""
     global shell, in_box, n_turns
-    if os.path.exists(os.path.join(ctl, "untaken")):
-        in_box = text
+    untaken = os.path.join(ctl, "untaken")
+    if os.path.exists(untaken):
+        in_box = text + ("\n" if open(untaken).read() == "row" else "")
         events.write("left %s\n" % text)
         draw()
         return
@@ -531,10 +543,13 @@ def follow_shell():
     events.write("ran %s\n" % ran["text"])
     draw()
 def stop_shell():
-    global shell, in_box
+    global shell, in_box, queued
     os.killpg(shell["proc"].pid, signal.SIGKILL)
     shell["proc"].wait()
-    in_box, shell, stopped = shell["text"], None, shell["text"]
+    in_box, shell, stopped = "\n".join([shell["text"]] + [q[0] for q in queued]), None, shell["text"]
+    for _ in queued:
+        log({"type": "queue-operation", "operation": "remove"})
+    queued = []
     events.write("stopped %s\n" % stopped)
 def record_command(text):
     name, _, given = text.partition(" ")
@@ -596,11 +611,23 @@ def keys(data):
         events.write("menu %d\n" % menu)
     elif data == b"\x1b" and shell:
         stop_shell()
-    elif data == b"\x15" and in_box.startswith("!"):
+    elif data == b"!" and not (menu or in_box):
+        while os.path.exists(os.path.join(ctl, "hold-sign")):
+            time.sleep(0.02)
         in_box = "!"
-    elif data == b"\x7f" and in_box == "!":
+    elif data == b"\x1b" and in_box == "!":
         in_box = ""
         events.write("emptied\n")
+    elif in_box.startswith("!") and set(data) <= {0x05, 0x15, 0x7f}:
+        for key in data:
+            if key == 0x15:
+                in_box = in_box[:max(in_box.rfind("\n") + 1, 1)]
+            elif key == 0x7f and in_box:
+                in_box = in_box[:-1]
+                if not in_box:
+                    events.write("emptied\n")
+    elif in_box.startswith("!") and data.isalnum():
+        in_box += data.decode()
     elif data == b"\x1b" and turns:
         open(os.path.join(ctl, "interrupt"), "w").close()
     elif data == b"\x1b":
@@ -683,12 +710,20 @@ while True:
             if dialogs:
                 events.write("into the question %s\n" % text)
                 continue
+            if in_box == "!" and text.startswith("!"):
+                text = text[1:]  # for the sign that is there, as older versions did
+            bang = boxed and (in_box.startswith("!") or text.startswith("!") and len(text) <= FOLDED)
             text, in_box = in_box + text, ""
+            if boxed and text.endswith("\\"):
+                in_box = text[:-1] + "\n"
+                events.write("another line %s\n" % text)
+                draw()
+                continue
             text_taken()
             if boxed and text.startswith("/"):
                 command(text)
                 continue
-            if boxed and text.startswith("!") and not (turns or shell):
+            if bang and not (turns or shell):
                 run_shell(text)
                 continue
             # Like a real agent's interface, show the prompt on the screen
@@ -696,7 +731,7 @@ while True:
             if os.path.exists(os.path.join(ctl, "echo")):
                 os.write(1, text.replace("\n", "\r\n").encode("utf-8") + b"\r\n")
             queue = os.path.join(ctl, "queue")
-            if shell or boxed and text.startswith("!"):
+            if shell or bang:
                 # 2.1.358: no hook before it is taken out again.
                 log({"type": "queue-operation", "operation": "enqueue"})
                 queued.append((text, stamp_now(), "behind"))

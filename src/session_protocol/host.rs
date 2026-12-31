@@ -239,6 +239,8 @@ const DETAIL_NOT_FROM_THE_CHAT: &str = "shell commands (!) are not available her
 pub const DETAIL_COMMAND_NOT_TYPED: &str = "Atem restarted before the command was typed";
 /// One that the agent left in its input (`rejected`).
 pub const DETAIL_COMMAND_NOT_TAKEN: &str = "the agent didn't take the command";
+/// A `!` command that Claude Code wouldn't run at its Enter (`rejected`).
+pub const DETAIL_ENDS_IN_BACKSLASH: &str = "Claude Code reads a \\ at the end as a new line";
 /// `busy` for a `!` command while the agent works, as the chat says it.
 pub const DETAIL_AGENT_BUSY: &str = "the agent is busy; wait for the current turn to finish";
 /// One the agent refused (`rejected`), nothing of it left in its input.
@@ -2946,7 +2948,10 @@ impl<J: Journal> SessionHost<J> {
                         && s.payload.as_ref().is_some_and(chat_command::is_one),
                 )
             };
-            let detail = if host_work {
+            let detail = if shell {
+                // It never waits, whatever that history says.
+                Some(DETAIL_COMMAND_NOT_TYPED)
+            } else if host_work {
                 // R9.14 item 6: never confirmed, so never scheduled (nor
                 // when `welcome_r9` confirms the principal): no side effect,
                 // and host-work queues the task again for a new attempt.
@@ -2958,9 +2963,6 @@ impl<J: Journal> SessionHost<J> {
                 Some(DETAIL_TRUST_CHANGED)
             } else if control_gen < self.principal(&principal).control_gen {
                 Some(DETAIL_CONTROL_REVOKED)
-            } else if shell {
-                // It never waits, not for its principal either.
-                Some(DETAIL_COMMAND_NOT_TYPED)
             } else {
                 None
             };

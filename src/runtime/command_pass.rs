@@ -167,6 +167,13 @@ impl HostBridge {
         if looked.is_none_or(|at| at.elapsed() >= LOOK_EVERY) {
             self.commands_on();
         }
+        self.command_calls(cx);
+        self.tell_switch();
+        self.tell_runs();
+    }
+
+    /// Carries out what the devices asked of the commands, and answers it.
+    fn command_calls(&mut self, cx: &mut Cx) {
         for call in self.r9.take_command_calls() {
             let answer = self.command_call(&call, cx);
             let bytes = match answer {
@@ -180,16 +187,16 @@ impl HostBridge {
             };
             self.send_commands(&call.attachment, &bytes);
         }
-        self.tell_switch();
-        self.tell_runs();
     }
 
     /// One envelope of the router's. A `!` command in it goes to the session
-    /// host with its door, before the next envelope is read.
+    /// host with its door, before the next envelope is read, and after what was
+    /// asked before it: the switch may be off now.
     pub(super) fn channel_envelope(&mut self, text: &str, cx: &mut Cx) {
         let effects = self.r9_call(|r9, parts| r9.on_envelope(text, parts));
         self.r9_exec(effects, cx);
         for call in self.r9.take_chat_commands() {
+            self.command_calls(cx);
             self.chat_command(call, cx);
         }
     }
@@ -238,7 +245,8 @@ impl HostBridge {
     /// R9.19. A command given then would wait in Claude Code, and end what Codex
     /// does.
     fn busy_for_shell(&self, sid: &str, cx: &mut Cx) -> Option<&'static str> {
-        let (task, keys) = (self.task_runs(sid), self.keys_go(sid));
+        let task = self.task_runs(sid) || self.rollback_next(sid);
+        let keys = self.keys_go(sid);
         // Also a question's or a plan's card.
         let card = !self.host.pending_approvals(sid).is_empty();
         let session = session_of(cx, sid).filter(|s| s.chat_v1)?;

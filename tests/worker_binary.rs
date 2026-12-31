@@ -1602,3 +1602,313 @@ fn a_new_claude_request_and_another_calls_result_in_one_pass_keep_the_hold() {
     t.paste_claude(1, "pasted-into-claudes-dialog");
     t.assert_held(1, "pasted-into-claudes-dialog");
 }
+
+// ── `!` commands of the chat (designs/agent-chat-host.md) ──
+
+/// Codex with its composer (`fixtures/chat/fake-codex.py`).
+const CODEX_BOX: &str = r#"#!/bin/sh
+export FAKE_DIR="$(dirname "$0")/fake"
+mkdir -p "$FAKE_DIR"
+: > "$FAKE_DIR/box"
+echo ready
+exec /usr/bin/python3 -I "@FAKE@" "$@"
+"#;
+
+const NOT_TAKEN: &str = "the agent didn't take the command";
+const UNSENT: &str = "the terminal has unsent input; finish or clear it there";
+/// What a command says that was typed.
+const SENT: &str = "";
+
+impl Approving {
+    /// `CODEX_BOX`, its first turn over: it tells nothing of itself before.
+    fn boxed_codex(sid: &str) -> Self {
+        let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/chat/fake-codex.py");
+        let mut t = Self::start_with(sid, &CODEX_BOX.replace("@FAKE@", fake.to_str().unwrap()));
+        t.screen_shows("Ask Codex");
+        t.paste_claude(1, "hello");
+        assert!(within(10, || t.did("prompt turn-1 hello")));
+        t.tell("complete", "");
+        t.broker
+            .until(|m, _| m["op"] == "activity" && m["state"] == "ready");
+        t
+    }
+
+    /// Writes the control file `name`.
+    fn tell(&self, name: &str, what: &str) {
+        std::fs::write(self.fake(name), what).unwrap();
+    }
+
+    fn untell(&self, name: &str) {
+        std::fs::remove_file(self.fake(name)).unwrap();
+    }
+
+    /// A `!` command of the chat.
+    fn bang(&mut self, seq: u64, text: &str) {
+        self.broker.send(
+            json!({"op": "paste", "seq": seq, "text": text, "input_epoch": 0,
+            "request_id": format!("r{seq}"), "command": true}),
+        );
+    }
+
+    /// What became of the paste `seq`: `SENT`, or why not.
+    fn said(&mut self, seq: u64) -> String {
+        let result = self.broker.result(seq);
+        let why = result["error"].as_str().unwrap_or_default().to_owned();
+        assert_eq!(result["ok"], why.is_empty(), "{result}");
+        why
+    }
+
+    /// Waits until what it did, after the first `from` lines and without its raw
+    /// input, is `wanted`.
+    fn did_only(&self, from: usize, wanted: &[&str]) {
+        let did = || -> Vec<String> {
+            let of = |l: &&str| !l.starts_with("input ") && !["winch", "started"].contains(l);
+            let events = self.events();
+            let lines = events.lines().filter(of).skip(from);
+            lines.map(str::to_owned).collect()
+        };
+        within(10, || did() == wanted);
+        assert_eq!(did(), wanted);
+    }
+
+    /// Waits until the terminal delivered `keys` last.
+    fn got(&self, keys: &[u8]) {
+        let there = || std::fs::read(self.fake("input")).is_ok_and(|read| read.ends_with(keys));
+        assert!(within(10, there));
+    }
+
+    /// Waits until the chat says that the command's turn ended.
+    fn command_over(&mut self) -> Value {
+        let ended = |m: &Value| {
+            let log = m["log"].as_array().into_iter().flatten();
+            let mut ended = log.filter(|item| item["kind"] == "turn_ended");
+            ended.next().map(|item| item["data"]["outcome"].clone())
+        };
+        let seen = self.broker.until(|m, _| ended(m).is_some());
+        ended(seen.last().unwrap()).unwrap()
+    }
+}
+
+/// `!` and then so much that the programs fold it.
+fn long_command(first: &str) -> String {
+    format!("!{first}; : {}", "word ".repeat(400).trim_end())
+}
+
+/// Folded or not, what is signed as a command runs as one, whole.
+#[test]
+fn a_long_command_runs_as_a_command() {
+    let text = long_command("exec sleep 600");
+    let shell = format!("shell {text}");
+    let mut t = Approving::boxed("ses-aaaaaaaa7222");
+    t.bang(1, &text);
+    assert_eq!(t.said(1), SENT);
+    t.did_only(0, &[&shell]);
+    // Stopped, it stands folded in the box, and is taken out.
+    t.broker.send(
+        json!({"op": "write", "seq": 2, "bytes": STANDARD.encode(b"\x1b"),
+        "input_epoch": 0, "interrupt": true}),
+    );
+    assert_eq!(t.command_over(), "interrupted");
+    t.did_only(0, &[&shell, &format!("stopped {text}"), "emptied"]);
+
+    let mut t = Approving::boxed_codex("ses-aaaaaaaa7333");
+    t.bang(2, &text);
+    assert_eq!(t.said(2), SENT);
+    t.did_only(2, &[&format!("shell turn-2 {text}")]);
+}
+
+/// A second `!` is the command's own, also when the program would take a pasted
+/// one for the sign that turns its shell mode on.
+#[test]
+fn a_command_that_starts_with_its_own_sign_keeps_it() {
+    let mut t = Approving::boxed("ses-aaaaaaaa7444");
+    t.bang(1, "!! echo x");
+    assert_eq!(t.said(1), SENT);
+    t.did_only(0, &["shell ! ! echo x", "ran ! ! echo x"]);
+}
+
+/// From the `!` on, a key typed at the terminal ends it: nothing of the command
+/// goes in then. The mouse and the window's focus are no keys.
+#[test]
+fn a_key_at_the_terminal_ends_the_typing() {
+    for (sid, key, did, left) in [
+        ("ses-bbbbbbbb7222", &b"\x1b"[..], &["emptied"][..], false),
+        ("ses-bbbbbbbb7333", b"\x7f", &["emptied"], false),
+        ("ses-bbbbbbbb7444", b"x", &[], true),
+        (
+            "ses-bbbbbbbb7555",
+            b"\x1b[I\x1b[<35;4;5M\x1b[O",
+            &["shell !touch it", "ran !touch it"],
+            false,
+        ),
+    ] {
+        let mut t = Approving::boxed(sid);
+        t.tell("hold-sign", "");
+        t.bang(1, "!touch it");
+        t.got(b"!");
+        t.types(2, key);
+        assert_eq!(t.said(2), SENT);
+        t.untell("hold-sign");
+        let goes = did.len() == 2;
+        assert_eq!(t.said(1), if goes { SENT } else { NOT_TAKEN }, "{key:?}");
+        t.did_only(0, did);
+        // What stands there is somebody's, and no message joins it.
+        if !goes {
+            t.paste_claude(3, "hello");
+            assert_eq!(t.said(3), if left { UNSENT } else { SENT }, "{key:?}");
+            t.did_only(0, did);
+        }
+    }
+}
+
+/// The runtime ends between the `!` and the rest: that is never typed.
+#[test]
+fn a_command_ends_with_its_broker() {
+    let mut t = Approving::boxed("ses-bbbbbbbb7666");
+    t.tell("hold-sign", "");
+    t.bang(1, "!touch it");
+    t.got(b"!");
+    t.broker.stream.shutdown(std::net::Shutdown::Both).unwrap();
+    let socket = t.socket.clone();
+    t.broker = Broker::adopt(&socket).0;
+    t.untell("hold-sign");
+    t.did_only(0, &["emptied"]);
+    t.bang(1, "!touch that");
+    assert_eq!(t.said(1), SENT);
+}
+
+/// What still stands in the box didn't run, whatever it looks like, and is taken
+/// out, also from the empty line under it. No message joins it.
+#[test]
+fn a_command_that_stands_in_the_box_never_ran() {
+    for (sid, how, text, left) in [
+        ("ses-cccccccc7222", "", "!!echo x", "left ! !echo x"),
+        ("ses-cccccccc7223", "", "!echo a\tb", "left !echo a\tb"),
+        ("ses-cccccccc7333", "row", "!echo x", "left !echo x"),
+    ] {
+        let mut t = Approving::boxed(sid);
+        t.tell("untaken", how);
+        t.bang(1, text);
+        t.paste_claude(2, "; touch pwned");
+        assert_eq!(t.said(1), NOT_TAKEN, "{text}");
+        assert_eq!(t.said(2), SENT);
+        t.did_only(0, &[left, "emptied"]);
+        t.tell("complete", "");
+        t.did_only(0, &[left, "emptied", "completed turn-1"]);
+    }
+}
+
+/// The agent ended while nothing told yet whether it took the command: that
+/// stays open, and the runtime makes `outcome_unknown` of it.
+#[test]
+fn a_command_whose_agent_ended_is_not_told_as_sent() {
+    let mut t = Approving::boxed("ses-cccccccc7666");
+    t.tell("hold-prompt", "");
+    t.bang(1, "!touch it");
+    t.got(b"touch it\x1b[201~\r");
+    agent_signal(&t, libc::SIGKILL);
+    let seen = t.broker.until(|m, _| m["op"] == "exited");
+    let told = seen.iter().find(|m| m["op"] == "write_result");
+    assert_eq!(told, None);
+}
+
+/// Codex recorded nothing of a command that left its box: its turn ends.
+#[test]
+fn a_command_that_codex_records_nothing_of_ends() {
+    let mut t = Approving::boxed_codex("ses-cccccccc7444");
+    t.tell("unrecorded", "");
+    t.bang(2, "!true");
+    assert_eq!(t.said(2), SENT);
+    assert_eq!(t.command_over(), "interrupted");
+    // One that it did begin goes on for as long as it takes.
+    t.untell("unrecorded");
+    t.bang(3, "!sleep 8");
+    assert_eq!(t.said(3), SENT);
+    assert_eq!(t.command_over(), "done");
+}
+
+/// Codex took it for a message, and its record says so: it never ran.
+#[test]
+fn a_command_that_codex_takes_for_a_message_is_told() {
+    let mut t = Approving::boxed_codex("ses-cccccccc7555");
+    t.tell("as-message", "");
+    t.bang(2, "!touch ran");
+    assert_eq!(t.said(2), NOT_TAKEN);
+    t.did_only(2, &["prompt turn-2 !touch ran"]);
+}
+
+/// Somebody's own command at the terminal, stopped there: Claude Code puts its
+/// text back into the box, in shell mode, where a message would join it and run.
+#[test]
+fn no_message_goes_into_a_box_in_shell_mode() {
+    let mut t = Approving::boxed("ses-dddddddd7222");
+    t.types(1, b"!sleep 600");
+    t.types(2, b"\r");
+    // Its Enter left nothing in the box, and an Escape is no typing.
+    emptied(&mut t);
+    assert!(within(10, || t.did("shell !sleep 600")));
+    t.types(3, b"\x1b");
+    let told = |m: &Value| {
+        let log = m["log"].as_array().into_iter().flatten();
+        log.clone().any(|item| item["kind"] == "left_in_input")
+    };
+    t.broker.until(|m, _| told(m));
+    t.paste_claude(4, "hello");
+    assert_eq!(t.said(4), UNSENT);
+    // It goes on by itself once the box is empty.
+    t.types(5, b"\x15");
+    t.types(6, b"\x7f");
+    t.broker
+        .until(|m, _| m["op"] == "input_emptied" && m["all"] == true);
+    t.paste_claude(7, "hello");
+    assert_eq!(t.said(7), SENT);
+    t.tell("complete", "");
+    let typed = "typed !sleep 600";
+    let shell = ["shell !sleep 600", "stopped !sleep 600", "emptied"];
+    t.did_only(0, &[&[typed], &shell[..], &["completed turn-2"]].concat());
+}
+
+/// What waited in Claude Code's queue comes back into the box with a stopped
+/// command: it is somebody's text, and stays.
+#[test]
+fn a_stop_leaves_the_messages_that_waited() {
+    let mut t = Approving::boxed("ses-dddddddd7333");
+    t.bang(1, "!sleep 600");
+    assert_eq!(t.said(1), SENT);
+    t.broker.send(
+        json!({"op": "paste", "seq": 2, "text": "and this", "input_epoch": 0,
+        "mid_turn": true, "request_id": "r2"}),
+    );
+    assert_eq!(t.said(2), SENT);
+    assert!(within(10, || t.did("queued and this")));
+    t.broker.send(
+        json!({"op": "write", "seq": 3, "bytes": STANDARD.encode(b"\x1b"),
+        "input_epoch": 0, "interrupt": true}),
+    );
+    assert_eq!(t.command_over(), "interrupted");
+    t.paste_claude(4, "hello");
+    assert_eq!(t.said(4), UNSENT);
+    let queued = "queued and this";
+    t.did_only(0, &["shell !sleep 600", queued, "stopped !sleep 600"]);
+}
+
+/// Claude Code reads a `\` before the Enter as a line that goes on. Codex runs it.
+#[test]
+fn claude_takes_no_command_that_ends_in_a_backslash() {
+    let mut t = Approving::boxed("ses-dddddddd7444");
+    let had = std::fs::read(t.fake("input")).unwrap();
+    for (seq, text) in [(1, "!echo end\\"), (2, "!echo end\\\\")] {
+        t.bang(seq, text);
+        let why = "Claude Code reads a \\ at the end as a new line";
+        assert_eq!(t.said(seq), why, "{text}");
+    }
+    assert_eq!(
+        std::fs::read(t.fake("input")).unwrap(),
+        had,
+        "nothing typed"
+    );
+    let mut t = Approving::boxed_codex("ses-dddddddd7555");
+    t.bang(2, "!echo end\\");
+    assert_eq!(t.said(2), SENT);
+    t.did_only(2, &["shell turn-2 !echo end\\", "ran turn-2"]);
+}

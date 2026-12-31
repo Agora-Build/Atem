@@ -262,6 +262,7 @@ impl RolloutReader {
                 self.active = Some(turn_id.to_string());
                 out.push(LogItem::TurnStarted {
                     turn_id: turn_id.to_string(),
+                    by_user,
                 });
             }
             "task_complete" | "turn_aborted" => {
@@ -463,7 +464,7 @@ mod tests {
         items
             .iter()
             .filter_map(|i| match i {
-                L::TurnStarted { turn_id } => Some((turn_id.clone(), "start")),
+                L::TurnStarted { turn_id, .. } => Some((turn_id.clone(), "start")),
                 L::TurnEnded {
                     turn_id,
                     outcome: Outcome::Done,
@@ -687,7 +688,7 @@ mod tests {
         // the summary (a response_item assistant message) is never chat
         let after: Vec<&LogItem> = items
             .iter()
-            .skip_while(|i| !matches!(i, L::TurnStarted { turn_id } if turn_id == "<turn-8>"))
+            .skip_while(|i| !matches!(i, L::TurnStarted { turn_id, .. } if turn_id == "<turn-8>"))
             .collect();
         assert_eq!(after.len(), 2, "{after:?}");
         assert!(!format!("{items:?}").contains("Current Prog"));

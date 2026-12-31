@@ -216,6 +216,15 @@ fn did(rig: &LocalRig) -> Vec<String> {
         .collect()
 }
 
+/// Passes until the agent did `wanted`, and nothing else. It writes the line of
+/// a turn's end after the record that the host knows the end from.
+async fn it_did(rig: &mut LocalRig, wanted: &[&str]) {
+    let late = Instant::now() + Duration::from_secs(20);
+    rig.until(|r| did(r) == wanted || Instant::now() > late)
+        .await;
+    assert_eq!(did(rig), wanted);
+}
+
 fn tell(rig: &LocalRig, what: &str) {
     std::fs::write(rig.fake.join(what), "").unwrap();
 }
@@ -264,7 +273,7 @@ fn a_shell_command_runs_and_is_told_to_its_end() {
             a.is(&mut rig, handle, "working").await;
             messages.push(message["messageId"].clone());
         }
-        assert_eq!(did(&rig), [format!("shell {text}")]);
+        it_did(&mut rig, &[&format!("shell {text}")]).await;
         assert_eq!(messages[0], messages[1]);
         // One more while it runs, and the same one again.
         assert_eq!(
@@ -298,8 +307,8 @@ fn a_shell_command_runs_and_is_told_to_its_end() {
             a.is(&mut rig, handle, "ready").await;
         }
         // It wasn't typed again, and the other one still runs.
-        let shells = did(&rig).into_iter().filter(|l| l.starts_with("shell "));
-        assert_eq!(shells.count(), 1);
+        let lines = ["shell", "ran"].map(|did| format!("{did} {text}"));
+        it_did(&mut rig, &[&lines[0], &lines[1], "completed turn-1"]).await;
         let sid = rig.sid.to_string();
         assert_eq!(a.stop(&mut rig, "mac", &sid, &run)["op"], "command");
     });
@@ -324,10 +333,8 @@ fn a_stop_leaves_nothing_of_a_shell_command() {
             let ready = a.is(&mut rig, handle, "ready").await;
             assert!(ready["detail"].is_null(), "{ready}");
         }
-        assert_eq!(
-            did(&rig),
-            ["shell !sleep 600", "stopped !sleep 600", "emptied"]
-        );
+        let stopped = ["shell !sleep 600", "stopped !sleep 600", "emptied"];
+        it_did(&mut rig, &stopped).await;
         let (after, sid) = (id(), rig.sid.to_string());
         let sent = a
             .client("phone")
@@ -339,11 +346,12 @@ fn a_stop_leaves_nothing_of_a_shell_command() {
         rig.until(|r| input(r).contains("hello")).await;
         tell(&rig, "complete");
         a.over(&mut rig, "phone", &after).await;
-        assert_eq!(did(&rig).last().unwrap(), "completed turn-2");
+        it_did(&mut rig, &[&stopped[..], &["completed turn-2"]].concat()).await;
     });
 }
 
-/// One that the agent leaves in its input is taken out, and never ran.
+/// One that the agent leaves in its input is taken out, and never ran, nor does
+/// one that Claude Code wouldn't take.
 #[test]
 fn a_shell_command_that_isnt_taken_is_rejected() {
     local_test(async |root| {
@@ -354,8 +362,13 @@ fn a_shell_command_that_isnt_taken_is_rejected() {
         let settled = a.settled(&mut rig, "phone", &id).await;
         let why = "the agent didn't take the command";
         assert_eq!(as_strs(&settled), ("rejected", why));
-        assert_eq!(did(&rig), ["left !echo x", "emptied"]);
+        it_did(&mut rig, &["left !echo x", "emptied"]).await;
         std::fs::remove_file(rig.fake.join("untaken")).unwrap();
+        let (id, answer) = a.bang(&mut rig, "phone", "!echo x\\");
+        assert_eq!(receipt(&answer), "accepted", "{answer}");
+        let settled = a.settled(&mut rig, "phone", &id).await;
+        let why = "Claude Code reads a \\ at the end as a new line";
+        assert_eq!(as_strs(&settled), ("rejected", why));
         let (id, answer) = a.bang(&mut rig, "phone", "!echo x");
         assert_eq!(receipt(&answer), "accepted", "{answer}");
         assert_eq!(as_strs(&a.settled(&mut rig, "phone", &id).await), TYPED);
@@ -455,7 +468,7 @@ fn the_refusals_of_a_shell_command_come_in_their_order() {
         tell(&rig, "complete");
         a.is(&mut rig, "phone", "ready").await;
         assert_eq!(error(&a.submit(&mut rig, "phone", &busy)), used);
-        assert_eq!(did(&rig), ["completed turn-1"]);
+        it_did(&mut rig, &["completed turn-1"]).await;
 
         // Nothing is wrong now.
         let (shell, answer) = a.bang(&mut rig, "phone", "!touch ran");
@@ -463,6 +476,27 @@ fn the_refusals_of_a_shell_command_come_in_their_order() {
         a.settled(&mut rig, "phone", &shell).await;
         let ran = rig.sessions[&rig.sid].cwd.join("ran");
         rig.until(|_| ran.exists()).await;
+    });
+}
+
+/// The switch turned off, and a `!` of another device right behind it: both are
+/// read in one pass, and the second doesn't run.
+#[test]
+fn the_switch_counts_for_what_is_read_after_it() {
+    local_test(async |root| {
+        let (mut rig, mut a) = with_shell(root).await;
+        let off = a.client("mac").send_commands_set(None, 1).unwrap();
+        let signed = a.sign_shell(&rig, "phone", "!touch ran");
+        let bang = a.client("phone").submit_chat_command(&signed, 1).unwrap();
+        for (handle, frame) in [("mac", &off.1), ("phone", &bang.1)] {
+            envelope_in(&mut rig, &envelope::frame(handle, frame));
+        }
+        passes(&mut rig, 1);
+        a.read(&mut rig);
+        let mut got = a.heard.iter().chain(&a.events);
+        let of = |(to, data): &&(&str, Value)| *to == "phone" && data["re"] == *bang.0;
+        assert_eq!(error(&got.find(of).expect("an answer").1), IS_OFF);
+        assert_eq!(did(&rig), [""; 0]);
     });
 }
 
@@ -702,7 +736,7 @@ fn a_question_on_a_new_connection_ends_the_older_one_at_once() {
         let of = |(to, data): &&(&str, Value)| *to == "phone-6" && data["re"] == *open.0;
         let runs = &a.events.iter().find(of).expect("the runs").1["runs"];
         assert_eq!(runs[0]["run_id"], *run.run_id);
-        rig.until(|r| did(r) == ["shell !sleep 600"]).await;
+        it_did(&mut rig, &["shell !sleep 600"]).await;
     });
 }
 
@@ -742,7 +776,11 @@ fn an_integration_needs_all_five_permissions() {
             let answer = a.prompt_as(&mut rig, handle, &id(), plain(), |_| {});
             assert_eq!(error(&answer), all_five, "{handle}");
         }
-        for (handle, client) in [("full", 0), ("web-full", 1)] {
+        let mut lines = Vec::new();
+        for (handle, turn) in [
+            ("full", "completed turn-1"),
+            ("web-full", "completed turn-2"),
+        ] {
             let of_phone = shell_payload("!echo x", &a.sign_shell(&rig, "phone", "!echo x"));
             let answer = a.prompt_as(&mut rig, handle, &id(), of_phone, |_| {});
             assert_eq!(error(&answer), DOESNT_FIT, "{handle}");
@@ -756,20 +794,15 @@ fn an_integration_needs_all_five_permissions() {
             let answer = a.answer(&mut rig, handle, sent.unwrap());
             assert_eq!(receipt(&answer), "accepted", "{handle}");
             assert_eq!(as_strs(&a.settled(&mut rig, handle, &shell).await), TYPED);
-            rig.until(|r| did(r).len() == 2 + 3 * client).await;
+            lines.extend(["shell !echo x", "ran !echo x"]);
+            it_did(&mut rig, &lines).await;
             tell(&rig, "complete");
             a.over(&mut rig, "phone", &shell).await;
             a.is(&mut rig, "phone", "ready").await;
+            lines.push(turn);
+            it_did(&mut rig, &lines).await;
             a.release(&mut rig, handle);
         }
-        let one = |turn| {
-            [
-                "shell !echo x".into(),
-                "ran !echo x".into(),
-                format!("completed turn-{turn}"),
-            ]
-        };
-        assert_eq!(did(&rig), [one(1), one(2)].concat());
     });
 }
 
@@ -815,7 +848,7 @@ fn a_shell_command_in_chat_v1_completes_at_its_end() {
         submit(&mut a, &mut rig, "full", &shell);
         let answer = a.hears(&mut rig, "full", its(&shell)).await;
         assert_eq!(answer["op"], "accepted", "{answer}");
-        rig.until(|r| did(r).len() == 2).await;
+        it_did(&mut rig, &["shell !echo x", "ran !echo x"]).await;
         passes(&mut rig, 3);
         a.read(&mut rig);
         assert!(
@@ -858,6 +891,10 @@ fn a_shell_command_needs_an_agent_that_is_ready() {
             let sent = (a.client("tablet")).submit_prompt(&sid, &request_id, text, &[], None, 1);
             assert_eq!(receipt(&a.answer(rig, "tablet", sent.unwrap())), "accepted");
         };
+        // A rollback goes before all that waits.
+        rig.bridge.waiting.rollbacks = Some([sid.clone()].into());
+        refused(&mut a, &mut rig, "a task is running; send when it ends");
+        rig.bridge.waiting.rollbacks = None;
         sends(&mut a, &mut rig, "hello").await;
         a.is(&mut rig, "phone", "working").await;
         a.release(&mut rig, "tablet");

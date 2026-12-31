@@ -37,9 +37,15 @@
 #                  0.180.0: a turn of its own that runs it in `sh` ("shell
 #                  <turn> <text>") and records it, with its output, when it is
 #                  over ("ran <turn>"); an Esc ends the shell alone, recorded as
-#                  aborted
+#                  aborted, or on the "!" alone turns shell mode off
+#                  A paste of more than 1,000 characters is folded, as in 0.180.0
+#                  (LARGE_PASTE_CHAR_THRESHOLD): it goes whole with its Enter, and
+#                  a "!" in it turns nothing on, so it is a message then
 #   untaken        beside `box`: a "!" prompt stays in the composer, its Enter not
 #                  taken ("left <text>"), until Ctrl+E, Ctrl+U and a Backspace
+#   unrecorded     beside `box`: a "!" prompt leaves the composer, and nothing is
+#                  recorded ("forgot <text>")
+#   as-message     beside `box`: a "!" prompt goes as a message
 #   exit           the agent exits (SessionEnd)
 # What it saw, in $FAKE_DIR/events: "started", "new <session>",
 # "prompt <turn> <text>", "model <name>", "emptied <text>", "quit",
@@ -278,6 +284,11 @@ os.write(1, b"READY\r\n")
 START, END = b"\x1b[200~", b"\x1b[201~"
 buf, composer = b"", b""
 history, up, drawn = [], 0, None
+pasted = {}  # what stands in the composer for a folded paste -> its text
+
+
+def there(name):
+    return os.path.exists(os.path.join(ctl, name))
 
 
 def box_mode():
@@ -320,8 +331,12 @@ while True:
             e = buf.find(END)
             if e < 0:
                 break
-            composer += buf[len(START):e]
+            text = buf[len(START):e]
             buf = buf[e + len(END):]
+            if box_mode() and len(text) > 1000:
+                folded = b"[Pasted Content %d chars]" % len(text)
+                pasted[folded], text = text, folded
+            composer += text
         elif box_mode() and buf.startswith(b"\x1b[A"):
             buf, up = buf[3:], min(up + 1, len(history))
             composer = history[-up] if up else composer
@@ -331,6 +346,8 @@ while True:
             buf = buf[1:]
             if shell:
                 shell_over(True)
+            elif composer == b"!" and box_mode():
+                composer = b""
             elif turn and not os.path.exists(os.path.join(ctl, "deaf")):
                 end(True)
         elif buf[:1] == b"\x03":
@@ -349,18 +366,23 @@ while True:
             buf = buf[1:]
         elif buf[:1] in (b"\r", b"\n"):
             buf = buf[1:]
-            if composer.startswith(b"!") and os.path.exists(os.path.join(ctl, "untaken")):
+            if composer.startswith(b"!") and there("untaken"):
                 events.write("left %s\n" % composer.decode("utf-8", "replace"))
             elif composer.strip():
+                bang = composer.startswith(b"!") and not there("as-message")
+                for folded, whole in pasted.items():
+                    composer = composer.replace(folded, whole)
                 text = composer.decode("utf-8", "replace")
                 history.append(composer)
-                composer, up = b"", 0
+                composer, up, pasted = b"", 0, {}
                 if text == "/new":
                     new_session()
                     events.write("new %s\n" % session)
                 elif text.startswith("/model "):
                     switch_model(text[len("/model "):])
-                elif turn is None and box_mode() and text.startswith("!"):
+                elif turn is None and box_mode() and bang and there("unrecorded"):
+                    events.write("forgot %s\n" % text)
+                elif turn is None and box_mode() and bang:
                     run_shell(text)
                 elif turn is None:
                     submit(text)

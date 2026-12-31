@@ -153,6 +153,7 @@ fn a_codex_command_is_a_turn_that_completes() {
     for (turn, outcome) in [("t1", Outcome::Done), ("t2", Outcome::Interrupted)] {
         let started = LogItem::TurnStarted {
             turn_id: turn.into(),
+            by_user: false,
         };
         let outs = read(&mut s, [started]);
         assert_eq!(s.status().state, State::Working);
@@ -336,6 +337,7 @@ fn a_sent_command_runs_until_its_answer_ends() {
 fn a_sent_commands_turn_gets_codexs_name() {
     let started = |turn: &str| LogItem::TurnStarted {
         turn_id: turn.into(),
+        by_user: false,
     };
     for (outcome, code) in [(Outcome::Done, Some(1)), (Outcome::Interrupted, None)] {
         let mut s = ready();
@@ -353,7 +355,15 @@ fn a_sent_commands_turn_gets_codexs_name() {
         assert_eq!(messages(&outs), [("command-r1", "t1", Some("r1"), 2)]);
         assert_eq!(completes(&outs), [("t1", outcome)]);
         assert_eq!(s.status().state, State::Ready);
-        // The next one is another turn.
+        // A message's turn is none of a command's, nor is the next one.
+        read(&mut s, [sent("r2", "!ls")]);
+        let by_user = LogItem::TurnStarted {
+            turn_id: "t3".into(),
+            by_user: true,
+        };
+        assert_eq!(messages(&read(&mut s, [by_user])), []);
+        assert_eq!(s.open_shell(), Some(("command-r2".to_string(), false)));
+        read(&mut s, [end("command-r2", Outcome::Interrupted)]);
         let outs = read(&mut s, [started("t2")]);
         assert_eq!(messages(&outs), []);
     }

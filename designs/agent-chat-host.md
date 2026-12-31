@@ -815,20 +815,46 @@ runtime writes itself start with Atem's own line in any case. One that was
 accepted and not typed when Atem stopped is `rejected` at the restart, never
 typed.
 
-**Typing.** The text goes to the agent byte for byte as it was signed, as a paste
-with its Enter, in one write. The worker looks once more right before it: the
-agent is ready, nobody typed, and the input box is on the screen and empty. The
-agent took the command as soon as a hook or its record shows it, Claude says
-under its box that it works, or the box is empty again after the 2 s of a `/`
-command. When the box still holds it, the worker takes the text out and the
-receipt is `rejected`: no command is left lying there while the app believes it
-runs. The message is made then (`LogItem::Command`), the state is `working`, and
-the agent's record joins this message, by the text.
+**The rule**: what was signed as a command never reaches an agent as a message, a
+message never reaches one as a command, and what is told as sent did run.
+
+**Typing** (`src/runtime/worker_shell.rs`, `Typing`). The worker looks once more:
+the agent is ready, nobody typed, and the input box is on the screen and empty.
+Then the `!` goes alone, as a key. Both agents fold a long paste (Codex one of more
+than 1,000 characters) into a placeholder, and a `!` in it turns no shell mode on:
+Codex would take the whole for a message. Once the box shows shell mode with
+nothing in it, and no dialog, question or menu is there, the rest goes as a paste
+with its Enter, in one write, under the fences of the first (`input_epoch`,
+`not_after`). It is as it was signed; only for Claude a rest that starts with `!`
+gets a blank before it, which is nothing to a shell, since Claude may take a pasted
+`!` for its sign too. Any key at the terminal from the `!` on ends it, but the mouse
+and the window's focus, and so does a runtime that goes. Then, and when shell mode
+isn't there within 3 s, the rest is never typed. Messages wait from the `!` on.
+
+Claude reads a `\` before the Enter as a line that goes on, so for Claude a command
+that ends in one is `rejected` before anything is typed. Codex takes it.
+
+**What became of it.** The agent's record comes first: Codex's `task_started`
+whose `turn_trigger` isn't `user` and Claude's entry say that it ran, a message of
+the person with the command's text that it didn't. Without one the input box tells,
+once the agent has drawn since: it ran when the box is empty and Claude says that it
+works, or empty after the 2 s of a `/` command. What still stands in the box then
+didn't run, whatever it looks like. When the agent ends before it is known, nothing
+says that it ran: `outcome_unknown`. For one that ran the message is made
+(`LogItem::Command`), the state is `working`, and the agent's record joins this
+message, by the text.
+
+**One that wasn't taken** leaves nothing in the box while the app believes that it
+runs. The worker takes out whatever stands there in shell mode, folded, changed or
+with one more line: Ctrl+U and Backspace in turn, since each of them does nothing
+where the other is needed, until shell mode is off, for 3 s at most. Only then the
+receipt is `rejected`. It does so only if nothing else was in the box and nobody
+pressed a key since; otherwise the text stays, and the terminal has unsent input.
 
 **Its end.** Codex records the begin and the end of each command. Claude records
 one only when it is over, and one that was stopped not at all, so for Claude the
-worker follows the screen (`src/runtime/worker_shell.rs`): the line under the
-input box says `esc to interrupt` while the command runs, and how long it has run
+worker follows the screen (`worker_shell.rs`, `Run`): the line under the input box
+says `esc to interrupt` while the command runs, and how long it has run
 is drawn anew every second. What ends the state `working`:
 
 | What happened | Claude Code | Codex |
@@ -836,7 +862,7 @@ is drawn anew every second. What ends the state `working`:
 | The command ended | the end of Claude's answer, as for any turn. When it doesn't answer (its setting `respondToBashCommands`): the record is there, the line is gone and nothing was drawn for 2 s | `task_complete` |
 | Stop from an app | the line is gone, and 0.3 s after the Escape the text is back in the box, or 1 s after it no text is: `interrupted` | `turn_aborted`: `interrupted` |
 | Escape at the terminal | the same | the same |
-| It ended another way and nothing was recorded (Ctrl+C at the terminal) | the line is gone and nothing was drawn for 5 s: `interrupted` | its record |
+| It ended another way and nothing was recorded (Ctrl+C at the terminal) | the line is gone and nothing was drawn for 5 s: `interrupted` | no record that it began, and nothing was drawn for 5 s: `interrupted` |
 | The agent ended | the end of the session | the same |
 | The runtime restarted | nothing: the worker goes on, and the next runtime takes the message, its request and the state from it | the same |
 
@@ -846,12 +872,18 @@ comes after such an end is a message of its own, without a `requestId`.
 
 **The text that came back.** After an Escape Claude puts the command back into its
 box, in shell mode, where the next message would join it and run. After an app's
-Stop the worker takes it out before it says that the turn is over: Ctrl+U, then
-Backspace, each only while the box holds just this command, or only its `!`, and
-nobody typed since the Stop; each key gets 1 s, both 2 s. In every other case the
-text stays, and the terminal has unsent input. From an Escape until the box is
-known, messages wait in the worker. While the command runs they don't: both
-agents take them as during any turn.
+Stop the worker takes it out before it says that the turn is over, as one that
+wasn't taken, if nobody typed since the Stop. What was typed or sent since the
+command may be back in the box with it: then it takes out only what is exactly
+this command. In every other case the text stays, and the terminal has unsent
+input. From an Escape until the box is known, messages wait in the worker. While
+the command runs they don't: both agents take them as during any turn.
+
+**A box in shell mode takes no message**, whoever left it so, also a command that
+somebody typed and stopped at the terminal: a message, a `/` command, a task or a
+`model` switch is refused with `the terminal has unsent input; …`, nothing typed.
+The worker tells the chat (`LogItem::LeftInInput`), so what waits on the host goes
+on by itself once the box is empty.
 
 The logs carry the ids and the outcome of a command, never its text or output.
 

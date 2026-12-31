@@ -142,7 +142,7 @@ impl HostBridge {
     /// Whether a rollback task runs next on `sid`. None does while host work
     /// starts nothing, nor while a device has control, as an open chat keeps it:
     /// the rollback waits for that, and holds no message meanwhile.
-    fn rollback_next(&self, sid: &str) -> bool {
+    pub(super) fn rollback_next(&self, sid: &str) -> bool {
         let next = self.waiting.rollbacks.as_ref();
         next.is_some_and(|next| next.contains(sid))
             && self.hosting_enabled()

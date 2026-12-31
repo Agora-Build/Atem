@@ -6202,6 +6202,9 @@ What differs from a run:
   `approval` has nobody to ask, and sends the prompt alone; with a `command` it
   is refused (`the signature doesn't fit`). Neither while the switch is off.
   Messages of other agents, tasks and host work never start one.
+- **Who sees it.** Whoever sees the chat sees the command and its output there, as
+  in the terminal, also a service with `view` alone. (What a run of the CMD tab
+  printed goes only to own devices with `control`.)
 - **The text** follows the rules above, and three more: it starts with `!`,
   something that isn't blank follows, and it is one line. The app leaves out the
   spaces, tabs and line feeds around it before it shows and signs it. The host
@@ -6215,10 +6218,14 @@ What differs from a run:
 - **An id works once.** It is used up by every submit whose statement has passed
   the first four steps, whatever the answer was: `lease_held`, `stale_lease` and
   `busy` too, and also when a refusal of the table below (the switch is off,
-  `files`, `deliver`) is the one that is told. One that was accepted gets its
-  receipt again (§6).
+  `files`, `deliver`) is the one that is told. Not by one for a session that the
+  host doesn't know (`unknown_session`). One that was accepted gets its receipt
+  again (§6).
 - **The lease** is needed as for any prompt: the one held, `acquire`, or
   `takeover` with `expected_controller` (§F).
+- **Its receipt** (§6) is `completed` once the agent took the command, and says
+  nothing of its end. `rejected`: it never ran, and never will. `outcome_unknown`:
+  it may have. The words are in [../agent-chat-api.md](../agent-chat-api.md) §3.8.
 - **It never waits**, on no side: a confirmed command must not run an hour later.
   So it has no `deliver`, and the app asks for the confirmation only while the
   agent is `ready`.
@@ -6248,9 +6255,12 @@ same words.
 | `invalid_request` | `a ! command never waits` | `deliver` beside it |
 
 The statement's are those of "What is refused" (`the signature doesn't fit`, its
-age, the reader's reason, `the statement's kind isn't chat`). The ones about the
-agent are `busy`, as for a `/` command; a working agent refuses it too. To try
-again takes a new `request_id`, a new statement and a new confirmation.
+age, the reader's reason, `the statement's kind isn't chat`). A device without
+`control` gets `forbidden` without a detail, as for any prompt. The ones about
+the agent are `busy`, as for a `/` command; a working agent refuses it too. With
+the chat gone (its hooks are off, say) nothing about the agent is known: the
+command is accepted, takes the lease, and is then `rejected`. To try again takes
+a new `request_id`, a new statement and a new confirmation.
 
 **After a lost connection** the app sends `command_open` on the new one first,
 and then `receipt_query` for a `!` command that got no answer. From the

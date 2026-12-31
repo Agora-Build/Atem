@@ -450,7 +450,7 @@ Reported as `rejected`/`error` with these texts. A message sent with `deliver:
 | `the agent doesn't know this command` | a command (section 3.7) the agent refused |
 | `a command is one line` | a command with a line break in it |
 | `this session was started by an older Atem; reopen the session to send commands` | a command to an agent whose worker is of an older build; for a `!` command it ends `to send ! commands` |
-| `the agent didn't take the command`, `Atem restarted before the command was typed` | a `!` command (section 3.8) |
+| `the agent didn't take the command`, `Claude Code reads a \ at the end as a new line`, `Atem restarted before the command was typed` | a `!` command (section 3.8) |
 | `the agent is busy; wait for the current turn to finish` | status not `ready`, or another prompt waits for acceptance |
 | `the terminal has unsent input; finish or clear it there` | someone typed in the terminal and didn't send it, a command typed there (`/model`) is still open, or an Esc before the answer began put the prompt back |
 | `type a first prompt in the terminal: Codex reports nothing before it (and Atem's Codex hooks must be trusted in its /hooks)` | Codex before its first hook (status `unknown`) |
@@ -598,15 +598,18 @@ in the order, and what to do after a lost connection are in session-v1
 
 - **Only to an agent that is `ready`**, with nothing in the way: `busy`
   otherwise, with the words of section 3.4 (`the agent is busy; …`, `the terminal
-  has unsent input; …`) and 3.7 (a task, an approval, a question, an open menu,
-  messages that wait). It never waits, so ask for the confirmation only while
-  `status` is `ready`. A command in the CMD tab may run beside it.
+  has unsent input; …`) and 3.7 (a task, also a rollback that runs next, an
+  approval, a question, an open menu, messages that wait). It never waits, so ask
+  for the confirmation only while `status` is `ready`. A command in the CMD tab may
+  run beside it.
 - **Its receipt** is `completed` with the detail `sent as a command` and no
   `result`, as soon as the agent took it; it doesn't say that the command is
   over. In the chat form that is `accepted`. `rejected` means that it never ran:
-  `the agent didn't take the command`, known after a few seconds at most, or `Atem
-  restarted before the command was typed`. Atem takes the text out of the agent's
-  input then; where it can't, the terminal has unsent input.
+  `the agent didn't take the command`, known after a few seconds as a rule, `Claude
+  Code reads a \ at the end as a new line` (a command to Claude that ends in `\`;
+  nothing was typed), or `Atem restarted before the command was typed`. Atem takes
+  the text out of the agent's input then; where it can't, the terminal has unsent
+  input. `outcome_unknown`: the agent ended, or Atem did, before it was known.
 - **In the conversation** its `message` is there at once, on every device:
   `role: "user"`, `origin: "remote"`, its `requestId`, `command: true`, the text
   as it was sent. It comes again, whole and with the same `messageId`, when the

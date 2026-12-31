@@ -205,6 +205,18 @@ pub fn is_mouse(bytes: &[u8]) -> bool {
     rest.is_empty() && !bytes.is_empty()
 }
 
+/// Whether `bytes` press no key: the mouse's and the window's focus, in and out.
+pub fn is_no_key(bytes: &[u8]) -> bool {
+    let mut rest = bytes;
+    while let Some(length) = mouse_event(rest).or(match rest {
+        [0x1b, b'[', b'I' | b'O', ..] => Some(3),
+        _ => None,
+    }) {
+        rest = &rest[length..];
+    }
+    rest.is_empty()
+}
+
 /// The text of `bytes`, typed at the terminal: what is printed, and each paste as
 /// one. No Enter, no control key, no escape sequence.
 pub fn typed_text(bytes: &[u8]) -> Vec<u8> {
@@ -393,6 +405,13 @@ impl PtyInput {
         }
         let partial = crate::runtime::test_hooks::fail_next_partial();
         self.enqueue_fenced_request(bytes, epoch, sequence, not_after, partial, (true, true))
+    }
+
+    /// The `!` that turns the agent's shell mode on, as a key: held back like a
+    /// chat prompt, and not counted as terminal input.
+    pub fn sign_fenced(&self, epoch: u64, sequence: u64, not_after: Option<u64>) -> Result<()> {
+        let sign = b"!".to_vec();
+        self.enqueue_fenced_request(sign, epoch, sequence, not_after, false, (true, false))
     }
 
     /// `text` typed as keystrokes (never a paste), then Enter `enter_after`
@@ -1176,7 +1195,18 @@ mod tests {
             b"\x1b[M`!!",
         ] {
             assert!(!may_leave_a_draft(bytes), "{bytes:?}");
-            assert!(is_mouse(bytes), "{bytes:?}");
+            assert!(is_mouse(bytes) && is_no_key(bytes), "{bytes:?}");
+        }
+        assert!(is_no_key(b"\x1b[I\x1b[<35;1;1M\x1b[O"));
+        for key in [
+            &b"\x1b"[..],
+            b"\x03",
+            b"\x0f",
+            b"\x1b[5~",
+            b"\x1b[H",
+            b"\x1b[Ia",
+        ] {
+            assert!(!is_no_key(key), "{key:?}");
         }
         for bytes in [
             &b"a"[..],

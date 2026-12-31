@@ -95,6 +95,16 @@ impl Rig {
         }
     }
 
+    /// Waits until it did `wanted`, and nothing else. It may write a line after
+    /// what the host knows it from.
+    async fn it_did(&self, wanted: &[&str]) {
+        let start = Instant::now();
+        while self.did() != wanted && start.elapsed() < WAIT {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(self.did(), wanted);
+    }
+
     /// The index of the first message from `from` on that `pick` accepts.
     async fn chat_from(&mut self, from: usize, op: &str, pick: impl Fn(&Value) -> bool) -> usize {
         self.rt
@@ -171,7 +181,7 @@ fn a_command_completes_and_its_message_stays() {
             assert_eq!(live[key], value, "{live}");
         }
         assert_eq!(live["parts"][0]["markdown"], "/context", "{live}");
-        assert_eq!(rig.did(), ["printed /context"]);
+        rig.it_did(&["printed /context"]).await;
         // A prompt after it is another turn.
         let prompt = rig.prompt("go");
         std::fs::write(rig.control.join("complete"), "").unwrap();
@@ -222,7 +232,7 @@ fn an_open_menu_is_told_refuses_and_is_closed() {
         let at = rig.chat_from(from, "status", |d| d["menu"].is_null()).await;
         assert_eq!(rig.rt.peer.seen[at]["data"]["state"], "ready");
         let closed = ["menu 2", "menu 1", "menu 0"];
-        assert_eq!(rig.did(), closed);
+        rig.it_did(&closed).await;
         let again = rig.submit("interrupt", json!({}));
         assert_eq!(rig.settled(&again).await, done("the menu is closed"));
         assert_eq!(rig.did(), closed, "no key pressed");
@@ -281,7 +291,7 @@ fn an_unknown_command_leaves_nothing_in_the_input() {
             .await;
         let message = rig.rt.peer.seen[at]["data"].clone();
         assert_eq!(message["parts"][0]["markdown"], "go", "{message}");
-        assert_eq!(rig.did(), ["stuck /stuck", "emptied"]);
+        rig.it_did(&["stuck /stuck", "emptied"]).await;
         std::fs::write(rig.control.join("complete"), "").unwrap();
         final_receipt(&mut rig.rt.peer, &prompt).await;
         for text in ["/context\ngo", "/model opus\ngo"] {
@@ -423,7 +433,7 @@ fn a_menu_that_does_not_close_holds_nothing_for_good() {
         let interrupt = rig.submit("interrupt", json!({}));
         let refusal = refused("the menu didn't close; use the terminal");
         assert_eq!(rig.settled(&interrupt).await, refusal);
-        assert_eq!(rig.did(), ["menu 2", "deaf"]);
+        rig.it_did(&["menu 2", "deaf"]).await;
         rig.chat_from(from, "status", |d| d["menu"].is_null()).await;
         let prompt = rig.prompt("go");
         rig.until_it_did("into the menu go").await;
