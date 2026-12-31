@@ -5947,8 +5947,9 @@ first of these that applies is its problem:
 | `empty` | has no byte |
 | `too_long` | is over 16 KiB of UTF-8 |
 | `control_character` | has a control character (general category Cc) but line feed and tab |
-| `hidden_character` | has a character that shows as nothing or changes how the others are read: any format character (Cf, so every direction mark, U+200B, U+FEFF and the tags), U+2028, U+2029, any other default-ignorable character, U+2800, or a variation selector. The exceptions are below |
+| `hidden_character` | has a character that shows as nothing or changes how the others are read: any format character (Cf, so every direction mark, U+200B, U+FEFF and the tags), U+2028, U+2029, any other default-ignorable character, U+2800, or a variation selector, with the exceptions below. Also one whose glyph is empty (U+1D159, U+13441, U+13442, U+16FE4, U+FFFC and the noncharacters), and a combining mark (M) at the start or after a space, a tab or a line feed, but for a pause mark of the Quran (U+06D6 to U+06DC) between two spaces |
 | `other_space` | has a space separator (Zs) other than U+0020. An app can offer to put ordinary ones in their place |
+| `blank_after_backslash` | has spaces or tabs between an odd number of backslashes and a line feed: the owner reads the line as joined to the next, and the shell doesn't join them |
 
 Three of the hidden ones belong to what people write, and are taken where a
 `display_name` may have them ([atem-identity.md](../atem-identity.md)): U+200C
@@ -5968,16 +5969,19 @@ confirmed and then held back on the way can't run hours later. It also refuses
 one whose `age_ms` is more than 30 seconds ahead of its own count. No clock has
 to be right for this, but both must go on while the machine sleeps and must not
 jump when the time is set: `ContinuousClock` and `elapsedRealtime` in the apps,
-`CLOCK_BOOTTIME` on the host, on macOS `CLOCK_MONOTONIC_RAW`.
+on the host its one clock that counts sleep (`src/runtime/host_clock/os.rs`).
 
 **Where the owner reads it.** The system's window for a fingerprint or a face
 shows only a few lines. So the app shows the whole text on a page of its own,
 scrollable, with the host and the session, and signs exactly that text. The page
 writes the command from left to right in every language, wraps long lines, and
-says how many lines there are when they don't all fit. The system's window names
-the host and the session and shows the start of the command, with "…" when it is
-longer. Nobody counts on that window for the whole text. For `on` both name the
-host.
+says how many lines there are when they don't all fit. A real line end looks
+different from a wrapped line (a number at each real line, say): else a comment
+that fills the width would seem to go on in the next line, which runs. Where the
+command is typed, smart quotes, smart dashes and autocorrect are off, since a
+curly quote is no quote to the shell. The system's window names the host and the
+session and shows the start of the command, with "…" when it is longer. Nobody
+counts on that window for the whole text. For `on` both name the host.
 
 **The host's check**, the first that fails deciding. The shared core's verifier
 does the first four:
@@ -5987,18 +5991,20 @@ does the first four:
    `control` at the committed head, then for `on` with `manage` too;
 3. the signature over the statement's exact bytes, by a P-256 key;
 4. the account, the host and the channel;
-5. for `run`: a statement this connection has sent before gets its run as it is
-   now, and nothing starts. When the run is no longer in the session's list, it
-   gets `stale_target`;
-6. its age. For `run` also: this device has sent no `command_open` on a newer
-   connection;
+5. for `run`: a statement that has passed the first four on this connection
+   before is used up. It gets its run as it is now, or `stale_target` when it has
+   none (a later step refused it, or the run is no longer in the list);
+6. its age; and this device has sent no `command_open` on a newer connection,
+   also when that one has closed since;
 7. for `run`: the switch is on;
 8. for `run`: the session is there, and its process is the statement's;
 9. the `run_id` is new on this connection;
 10. for `run`: no command runs in the session.
 
-The host remembers every `run_id` of a connection, those of `on` too, for as
-long as the connection lives, and runs none of them twice.
+The host remembers every `run_id` of a connection, those of `on` and of refused
+statements too, for as long as the connection lives, and runs none of them twice.
+Steps 5 to 10 and the start of the run are one step, or two devices could start
+two runs in one session.
 
 **The messages.**
 
@@ -6049,13 +6055,14 @@ the app reads what it shows.
   Both streams are in one, in the order they came. The value of a credential is
   replaced as in any output Atem relays.
 
-**No doubt whether it ran.** The same statement twice on one connection answers
-with the run and starts nothing. After a lost connection the app sends
-`command_open` again and takes the list as the truth: its run is in it, or it
-never started and never will. For the host may still hold the old connection,
-with a statement on its way: a device's `command_open` on a newer connection
-ends `command_run` on all its earlier ones (`stale_target`). Only when the host
-restarted meanwhile (another `runtime_gen`) the app can't know, and says so.
+**No doubt whether it ran.** The same statement twice on one connection starts
+nothing, also when the first was refused (`busy`, say). After a lost connection
+the app sends `command_open` again and takes the list as the truth: its run is in
+it, or it never started and never will. For the host may still hold the old
+connection, with a statement on its way: a device's `command_open` on a newer
+connection ends statements on all its earlier ones (`stale_target`). Only when
+the host restarted meanwhile (another `runtime_gen`) the app can't know, and says
+so.
 
 **What is refused.**
 
@@ -6068,7 +6075,7 @@ restarted meanwhile (another `runtime_gen`) the app can't know, and says so.
 | `busy` | `a command runs already` | one at a time in a session |
 | `stale_target` | `confirmed too long ago` | the statement came more than 5 minutes after its `age_ms` |
 | `stale_target` | `its time doesn't fit` | its `age_ms` is more than 30 seconds ahead of the host's count |
-| `stale_target` | | the session's process is another one; there is no such run, or no longer; or the device has sent `command_open` on a newer connection |
+| `stale_target` | | the session's process is another one; there is no such run, or no longer; the statement was refused before; or the device has sent `command_open` on a newer connection |
 | `request_id_reused` | | the `run_id` was used for another statement on this connection, or this `on` was taken before |
 | `unknown_session`, `session_closed` | | as for a prompt |
 | `invalid_request` | the reader's reason, or the field | the message or the statement breaks a rule, or `from` is above `size` |

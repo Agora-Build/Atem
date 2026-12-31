@@ -1688,8 +1688,8 @@ impl Attached {
     /// `command_run`: runs the signed statement of
     /// [`Attached::command_run_request`]. The answer is a `command`
     /// ([`crate::session::commands::CommandChanged`]) with the run. The same
-    /// statement again on this connection answers with the run and starts
-    /// nothing. As [`Attached::send_commands_set`].
+    /// statement again on this connection starts nothing. As
+    /// [`Attached::send_commands_set`].
     pub fn send_command_run(
         &mut self,
         signed: &SignedStatement,

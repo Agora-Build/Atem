@@ -6011,13 +6011,13 @@ final class ConformanceTests: XCTestCase {
                 try throwsCode("bad_signature") { _ = try request.finish(signature: Data(repeating: 1, count: 64)) }
             }
             let unread = a(cmd["parse_refused"]).map(o)
-            try eq(unread.count, 37)
+            try eq(unread.count, 38)
             for c in unread {
                 try refusedFor(s(c["why"]), s(c["name"])) { _ = try commandStatementRead(statement: unhex(s(c["statement"]))) }
             }
             let frozen = try hlFrozen()
             let refused = a(cmd["requests_refused"]).map(o)
-            try eq(refused.count, 11)
+            try eq(refused.count, 12)
             for c in refused {
                 var detail: String? = nil
                 do {
@@ -6028,7 +6028,7 @@ final class ConformanceTests: XCTestCase {
                 try eq(detail, s(c["detail"]), s(c["name"]))
             }
             let texts = a(cmd["texts"]).map(o)
-            try eq(texts.count, 108)
+            try eq(texts.count, 144)
             for c in texts {
                 let problem = commandTextProblem(text: s(c["text"])).map { snake("\($0)") }
                 try eq(problem, c["problem"] as? String, s(c["name"]))

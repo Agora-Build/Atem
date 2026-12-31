@@ -166,6 +166,17 @@ IGNORABLE = [
     *[(0x034F, 0x034F), (0x115F, 0x1160), (0x17B4, 0x17B5), (0x2065, 0x2065), (0x3164, 0x3164), (0xFFA0, 0xFFA0)],
     *[(0xFFF0, 0xFFF8), (0xE0000, 0xE0000), (0xE0002, 0xE001F), (0xE0080, 0xE00FF), (0xE01F0, 0xE0FFF)],
 ]
+# Characters whose glyph is empty, the noncharacters among them.
+EMPTY_GLYPHS = [
+    *[(ord(c), ord(c)) for c in "\U0001d159\U00013441\U00013442\U00016fe4\ufffc"],
+    (0xFDD0, 0xFDEF),
+    *[(plane << 16 | 0xFFFE, plane << 16 | 0xFFFF) for plane in range(17)],
+]
+# A line's last backslash (an odd number of them), blanks, the line's end.
+BLANK_AFTER_BACKSLASH = re.compile(r"(?<!\\)(?:\\\\)*\\[ \t]+\n")
+# A combining mark that starts the text or stands after a blank, but for a pause
+# mark of the Quran between two spaces.
+STRAY_MARK = re.compile(r"(?:^|(?<=[ \t\n]))(?!(?<= )[\u06d6-\u06dc] )(.)", re.DOTALL)
 
 
 class Refused(Exception):
@@ -242,6 +253,8 @@ def is_seen(c):
 def is_hidden(text, i):
     """The character at `i` shows as nothing, where no text needs it."""
     c, before, after = text[i], text[:i], text[i + 1 :]
+    if within(c, EMPTY_GLYPHS):
+        return True
     if not shows_nothing(c):
         return False
     if c in "\u200c\u200d":
@@ -261,10 +274,13 @@ def check_text(text):
         raise invalid("text is over 16 KiB")
     if has_control(text):
         raise invalid("text has a control character")
-    if any(is_hidden(text, i) for i in range(len(text))):
+    stray = any(unicodedata.category(m[1]).startswith("M") for m in STRAY_MARK.finditer(text))
+    if stray or any(is_hidden(text, i) for i in range(len(text))):
         raise invalid("text has a hidden character")
     if any(c != " " and unicodedata.category(c) == "Zs" for c in text):
         raise invalid("text has a space other than the ordinary one")
+    if BLANK_AFTER_BACKSLASH.search(text):
+        raise invalid("text has a space after the \\ at a line's end")
 
 
 def parse(statement):
@@ -506,7 +522,8 @@ NOTE = (
     "credentials-v1.json, and one the list never held. statements: read and written exactly; a builder "
     "makes each on the list, and the host accepts each with its signature over the channel of its signer. "
     "parse_refused: refused by the reader, with why. texts: a command's text and the problem that keeps "
-    "it from being run (empty, too_long, control_character, hidden_character or other_space), or null. "
+    "it from being run (empty, too_long, control_character, hidden_character, other_space or "
+    "blank_after_backslash), or null. "
     "requests_refused: what a builder refuses before the "
     "person is asked. verify_refused: what the host refuses, of the statement that came over the channel "
     "channel_id of principal to host_id. ages: a statement built age_ms after the welcome that comes "
@@ -590,6 +607,7 @@ def build(directory):
 
     good = encode(run())
     hidden = "text has a hidden character"
+    blank = "text has a space after the \\ at a line's end"
     raw = lambda name, value: enc([LABEL] + [value if f == name else v for f, v in zip(FIELDS, raw_fields(run()))])
     parse_refused = [
         {"name": name, "statement": statement.hex(), "why": derived(why, parse, statement)["detail"]}
@@ -629,6 +647,7 @@ def build(directory):
             ),
             ("text_with_a_hidden_character", encode(run(text="ls \u202e-l")), hidden),
             ("text_with_another_space", encode(run(text="ls\u00a0-l")), "text has a space other than the ordinary one"),
+            ("text_with_a_blank_after_a_backslash", encode(run(text="ls \\ \n-l")), blank),
             ("the_first_field_decides", encode(run(host_id="", text="")), "host_id is outside the id rule"),
         ]
     ]
@@ -645,6 +664,7 @@ def build(directory):
     formats += "\u2066\u2067\u2068\u2069\u206a\ufeff\ufff9\U000e0001\U000e0020\U000e007f"
     others = "\u2028\u2029\u034f\u115f\u17b4\u2065\u2800\u3164\uffa0\ufff0\U000e0000\U000e0080\U000e0fff"
     selectors = "\u180b\u180f\ufe00\ufe0e\ufe0f\U000e0100"
+    empty = "\U0001d159\U00013441\U00013442\U00016fe4\ufffc\ufdd0\ufdef\ufffe\uffff\U0001fffe\U0010ffff"
     spaces = "\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u202f\u205f\u3000"
     flag = "\U0001f3f4\U000e0067\U000e0062\U000e0073\U000e0063\U000e0074\U000e007f"
     texts = []
@@ -664,6 +684,15 @@ def build(directory):
         ("hebrew", None, "ls \u05e9\u05dc\u05d5\u05dd"),
         ("chinese", None, "ls \u4e2d\u6587"),
         ("thai", None, "ls \u0e20\u0e32\u0e29\u0e32\u0e17\u0e35\u0e48"),
+        ("hebrew_with_points", None, "ls \u05e9\u05c1\u05b8\u05dc\u05d5\u05b9\u05dd"),
+        ("hindi", None, "ls \u0939\u093f\u0928\u094d\u0926\u0940"),
+        ("the_quran_with_pause_marks", None, "grep '\u0631\u064e\u064a\u0652\u0628\u064e \u06db \u0641\u0650\u064a\u0647\u0650 \u06db \u0647' q"),
+        ("a_line_joined_to_the_next", None, "cargo test \\\n  --all"),
+        ("two_backslashes_and_a_blank", None, "echo \\\\ \nls"),
+        ("four_backslashes_and_a_blank", None, "echo \\\\\\\\\t\nls"),
+        ("a_blank_after_a_backslash_in_a_line", None, "ls a\\ b\nls"),
+        ("a_blank_after_the_last_lines_backslash", None, "ls\nls a\\ "),
+        ("a_blank_before_a_line_feed", None, "ls \t\nls"),
         ("a_letter_that_looks_like_another", None, "\u0435cho ok"),
         ("a_private_use_character", None, "echo \ue001"),
         ("the_longest", None, "x" * MAX_TEXT_BYTES),
@@ -671,7 +700,21 @@ def build(directory):
         ("one_byte_too_long", "too_long", "x" * (MAX_TEXT_BYTES + 1)),
         ("too_long_in_bytes", "too_long", "\u00e9" * (MAX_TEXT_BYTES // 2 + 1)),
         *named("control_character", "\x00\x0b\r\x1b\x7f\x85"),
-        *named("hidden_character", formats + others + selectors),
+        *named("hidden_character", formats + others + selectors + empty),
+        ("a_space_after_a_joining_backslash", "blank_after_backslash", "echo cleaning \\ \nrm x"),
+        ("a_tab_after_a_joining_backslash", "blank_after_backslash", "echo cleaning \\\t\nrm x"),
+        ("blanks_after_a_joining_backslash", "blank_after_backslash", "ls\necho cleaning \\ \t \n\nls"),
+        ("three_backslashes_and_a_blank", "blank_after_backslash", "echo \\\\\\ \nrm x"),
+        ("a_mark_first", "hidden_character", "\u0301ls"),
+        ("a_mark_after_a_space", "hidden_character", comment("\u0301")),
+        ("a_mark_after_a_tab", "hidden_character", "ls\t\u05b8"),
+        ("a_mark_after_a_line_feed", "hidden_character", "ls\n\u0e35ls"),
+        ("a_mark_between_two_spaces", "hidden_character", "ls \u0301 -l"),
+        ("an_enclosing_mark_after_a_space", "hidden_character", comment("\u20dd")),
+        ("a_spacing_mark_after_a_space", "hidden_character", comment("\u0903")),
+        ("a_pause_mark_before_a_comments_sign", "hidden_character", comment("\u06db")),
+        ("a_pause_mark_first", "hidden_character", "\u06db ls"),
+        ("two_pause_marks_after_a_space", "hidden_character", "ls \u06db\u06db -l"),
         *named("other_space", spaces),
         ("a_joiner_first", "hidden_character", "\u200d\u4e2d"),
         ("a_joiner_last", "hidden_character", "ls \u4e2d\u200d"),
@@ -690,6 +733,8 @@ def build(directory):
         ("too_long_before_a_control_character", "too_long", "\r" * (MAX_TEXT_BYTES + 1)),
         ("a_control_character_before_a_hidden_one", "control_character", "\u200bls\r"),
         ("a_hidden_character_before_a_space", "hidden_character", "ls\u00a0-l\u200b"),
+        ("a_hidden_character_before_a_blank_after_a_backslash", "hidden_character", "ls \\ \n-l\u200b"),
+        ("another_space_before_a_blank_after_a_backslash", "other_space", "ls \\ \n-l\u00a0x"),
     ]:
         try:
             check_text(text)
@@ -700,6 +745,7 @@ def build(directory):
                 "text is over 16 KiB": "too_long",
                 "text has a control character": "control_character",
                 hidden: "hidden_character",
+                blank: "blank_after_backslash",
             }.get(refused.detail, "other_space")
         assert got == problem, (name, got)
         texts.append({"name": name, "text": text, "problem": problem})
@@ -730,6 +776,7 @@ def build(directory):
         for name, frozen, fields, detail in [
             ("text_with_a_hidden_character", False, run(text=comment("\u200b")), hidden),
             ("text_with_another_space", False, run(text=comment("\u3000")), "text has a space other than the ordinary one"),
+            ("text_with_a_blank_after_a_backslash", False, run(text="echo cleaning \\ \nrm x"), blank),
             ("text_empty", False, run(text=""), "text is empty"),
             ("another_account", False, run(account="acct-2"), fit),
             ("a_frozen_list", True, run(), fit),

@@ -12292,6 +12292,33 @@ def command_hidden(text):
     return False
 
 
+COMMAND_EMPTY_GLYPHS = {0x1D159, 0x13441, 0x13442, 0x16FE4, 0xFFFC, *range(0xFDD0, 0xFDF0)}
+
+
+def command_blank_after_backslash(text):
+    """A line that seems joined to the next, but has blanks after its last
+    backslash."""
+    for line in text.split("\n")[:-1]:
+        end = line.rstrip(" \t")
+        if end != line and (len(end) - len(end.rstrip("\\"))) % 2:
+            return True
+    return False
+
+
+def command_misread(text):
+    """An empty glyph, or a combining mark on no character (a Quran's pause mark
+    has its place between two spaces)."""
+    before = "\n"
+    for i, c in enumerate(text):
+        if ord(c) in COMMAND_EMPTY_GLYPHS or ord(c) % 0x10000 >= 0xFFFE:
+            return True
+        if before in " \t\n" and unicodedata.category(c) in ("Mn", "Mc", "Me"):
+            if not ("\u06d6" <= c <= "\u06dc" and i and before + text[i + 1 : i + 2] == "  "):
+                return True
+        before = c
+    return False
+
+
 def command_text_breaks(text):
     if not text:
         return "text is empty"
@@ -12299,10 +12326,12 @@ def command_text_breaks(text):
         return "text is over 16 KiB"
     if command_control(text):
         return "text has a control character"
-    if command_hidden(text):
+    if command_misread(text) or command_hidden(text):
         return "text has a hidden character"
     if any(c != " " and unicodedata.category(c) == "Zs" for c in text):
         return "text has a space other than the ordinary one"
+    if command_blank_after_backslash(text):
+        return "text has a space after the \\ at a line's end"
     return None
 
 
@@ -12312,6 +12341,7 @@ COMMAND_PROBLEMS = {
     "text has a control character": "control_character",
     "text has a hidden character": "hidden_character",
     "text has a space other than the ordinary one": "other_space",
+    "text has a space after the \\ at a line's end": "blank_after_backslash",
 }
 
 
@@ -12487,7 +12517,7 @@ def check_session_commands(file, data, report, fixtures):
     with report.case(file, "parse_refused") as case:
         for c in data["parse_refused"]:
             case.equal(command_read(unhex(c["statement"])), (None, c["why"]), c["name"])
-        case.equal(len({c["why"] for c in data["parse_refused"]}), 23, "every reason of the reader")
+        case.equal(len({c["why"] for c in data["parse_refused"]}), 24, "every reason of the reader")
     with report.case(file, "texts") as case:
         for c in data["texts"]:
             case.equal(COMMAND_PROBLEMS.get(command_text_breaks(c["text"])), c["problem"], c["name"])
