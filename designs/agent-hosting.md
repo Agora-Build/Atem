@@ -981,6 +981,9 @@ side.
   told that this isn't stored. `atem config show` shows the switch, and
   `atem config set commands off` removes the file, also when the runtime doesn't
   run. The runtime's log says which device turned it on or off.
+- **Atem's own commands.** Those that ask the runtime who is calling
+  (`atem message`, `atem cred request`, `atem cred unlock`) are refused inside a
+  command: it is neither one of the host's agents nor a terminal.
 - **The devices.** A request is judged at the committed device list as it
   comes, and a statement's age by a clock that counts the machine's sleep
   (`host_clock::os::boot_ns`). A device whose roles change loses its channel, and
