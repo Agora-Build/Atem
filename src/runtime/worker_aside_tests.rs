@@ -503,6 +503,15 @@ fn the_second_row_of_a_lists_last_entry_says_nothing() {
     }
 }
 
+/// Claude Code writes a tip, or that it was interrupted, right over the box.
+#[test]
+fn a_tip_covers_no_notice() {
+    let tip =
+        "✻ Bloviating… (7s · ↓ 82 tokens)\n  ⎿  Tip: Use /memory to view and manage Claude memory";
+    assert_eq!(says(tip, "fix it", 120), Some(false));
+    assert_eq!(says(tip, "/mem", 120), None);
+}
+
 #[test]
 fn what_the_box_shows() {
     let see = |kind, lines: &str, cursor: (u16, u16)| {

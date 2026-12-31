@@ -127,8 +127,9 @@ fn says_stashed(rows: &[String], lines: &Range<usize>) -> Option<bool> {
     }
     let said = row.trim_start();
     let indent = row.len() - said.len();
-    let visible =
-        said.is_empty() || (!has_a_list(&rows[lines.clone()]) && !(1..NOTICE).contains(&indent));
+    let visible = said.is_empty()
+        || (!has_a_list(&rows[lines.clone()])
+            && (!(1..NOTICE).contains(&indent) || said.starts_with('⎿')));
     visible.then_some(false)
 }
 
