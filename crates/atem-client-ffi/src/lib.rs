@@ -126,6 +126,13 @@
 //!   `send_file_drop` send them, `submit_prompt` names them);
 //! - [`load`]: what is used of a host's machine (session-v1 R9.18): the `load`
 //!   message's reader;
+//! - [`commands`]: the owner's commands (session-v1 R9.19): the signed
+//!   statement (`CommandRequest`, purpose `Command`, a fresh confirmation
+//!   every time; the connection builds it) with its synchronous signer, the
+//!   check of a text and the reader of the host's messages
+//!   (`ClientConnection::send_commands_set`, `send_command_open`,
+//!   `send_command_run`, `send_command_stop` and `send_command_read` send the
+//!   requests);
 //! - [`encoding`]: canonical JSON, `enc`, signing inputs and hashes;
 //! - [`framing`]: the prompt framing's escaping and marker check, the
 //!   Unicode version pinned for them and a task's preflight size check
@@ -151,6 +158,7 @@ mod macros;
 
 pub mod account_key;
 pub mod auto_unlock;
+pub mod commands;
 pub mod connection;
 pub mod control;
 pub mod cred_requests;

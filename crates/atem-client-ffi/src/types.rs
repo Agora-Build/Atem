@@ -1541,7 +1541,8 @@ data_enum! {
         Lease { session_id: String, outcome: String },
         /// terminal-v1 or chat-v1 (`family` `terminal` / `agentChat`), or a
         /// `session` message with a reader of its own (`op` `load`:
-        /// `load_read`).
+        /// `load_read`; `commands`, `command`, `command_runs` and
+        /// `command_text`: `command_message_read`).
         Family { family: String, op: Option<String>, json: String },
         /// Send this frame now (a chat resync `open`).
         Outgoing {
