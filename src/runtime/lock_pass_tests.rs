@@ -284,6 +284,32 @@ fn the_stations_statement_is_read_when_the_link_comes_up() {
     });
 }
 
+/// `atem cred lock && atem cred unlock`: the command ends the unlocks that
+/// were open, and the copy of its lock that a manager's app then signs leaves
+/// the new one open.
+#[test]
+fn an_unlock_right_after_a_lock_by_command_stays_open() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let (log, agent, _station) = lock_rig(&mut rig, root);
+        pass_until_state(&mut rig, LockState::Unlocked, CredCause::Grant);
+        let before = waiting_unlock_of(&mut rig, AskedBy::Person);
+        let paths = crate::paths::CredPaths::in_dir(&root.join("profile"));
+        crate::memory::host_lock::update(&paths, |kept| kept.command_since = Some(180)).unwrap();
+        agent.lock_keys().unwrap();
+        rig.bridge.locked_by_command();
+        assert!(before());
+
+        let ended = waiting_unlock_of(&mut rig, AskedBy::Person);
+        pass_until_state(&mut rig, LockState::Locked, CredCause::Command);
+        let copy = log.host_lock(MAC, "host", 1, (true, true));
+        rig.bridge.lock_statement(copy, 1).unwrap();
+        pass_until(&mut rig, "the copy", |rig| cred(rig).lock == 1);
+        assert_eq!(cred(&rig).cause, CredCause::Command);
+        assert!(!ended(), "the unlock asked for after the lock goes on");
+    });
+}
+
 /// One that doesn't answer is asked again until it does: a lock signed while
 /// the host was away holds although the Station restarts as it comes back.
 #[test]
