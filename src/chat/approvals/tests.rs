@@ -743,6 +743,36 @@ fn the_summary_is_short_and_redacted() {
     assert_eq!(summary("Bash", &j(r#"{"command":"a\tb\u0007c"}"#)), "a b c");
 }
 
+/// Who allows an MCP call sees all that goes out, not one field of it.
+#[test]
+fn the_card_of_an_mcp_call_shows_its_whole_input() {
+    let s = |input: Value| summary("mcp__docs__search", &input);
+    assert_eq!(s(json!({"query": "token server"})), "token server");
+    assert_eq!(
+        s(json!({"queries": [{"query": "token\nserver"}], "page": null})),
+        "token server"
+    );
+    assert_eq!(
+        s(json!({"query": "tea", "text": "and this too\nall of it"})),
+        r#"{"query":"tea","text":"and this too\nall of it"}"#
+    );
+    // A path isn't all of it either.
+    assert_eq!(
+        s(json!({"path": "/w/a", "content": "x"})),
+        r#"{"content":"x","path":"/w/a"}"#
+    );
+    assert_eq!(s(json!({"id": "a1"})), r#"{"id":"a1"}"#);
+    for nothing in [json!({}), json!(null)] {
+        assert_eq!(s(nothing), "mcp__docs__search");
+    }
+    // A secret behind a line break, which JSON writes as `\n`; and a cut.
+    let key = "sk-proj-abcdef1234567890ABCDEF";
+    let hidden = s(json!({"query": "x", "text": format!("a\n{key}")}));
+    assert_eq!(hidden, r#"{"query":"x","text":"a\n[redacted]"}"#);
+    let long = s(json!({"query": "x", "text": "é".repeat(400)}));
+    assert!(long.len() <= MAX_APPROVAL_SUMMARY_BYTES && long.ends_with('…'));
+}
+
 #[test]
 fn rules_are_the_agents_own_allow_suggestions() {
     let input = serde_json::json!({

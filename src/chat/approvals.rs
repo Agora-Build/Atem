@@ -286,9 +286,69 @@ pub fn asks<'a>(tool: &str, input: &'a Value) -> Option<&'a str> {
     }
 }
 
+/// The tool of an MCP server, as both agents name it: `mcp__<server>__<tool>`.
+pub fn is_mcp(tool: &str) -> bool {
+    tool.starts_with("mcp__")
+}
+
+/// What an MCP call asks, for its tool part: the first line of its text, else its
+/// whole input; empty when it has none. Redacted.
+pub fn mcp_asks(input: &Value) -> String {
+    let line = mcp_text(input).and_then(|text| text.lines().find(|line| !line.trim().is_empty()));
+    match line {
+        Some(line) => crate::memory::secrets::redact_secrets(line.trim()),
+        None => mcp_input(input).unwrap_or_default(),
+    }
+}
+
+/// The text of an MCP call: the first that isn't blank under a usual name, in the
+/// input or in an object of a list there (`queries[0].query`).
+fn mcp_text(input: &Value) -> Option<&str> {
+    fn named(value: &Value) -> Option<&str> {
+        ["query", "q", "search", "question", "prompt", "text", "url"]
+            .iter()
+            .filter_map(|name| value.get(name)?.as_str())
+            .find(|text| !text.trim().is_empty())
+    }
+    named(input).or_else(|| {
+        let lists = input.as_object()?.values().filter_map(Value::as_array);
+        lists.flatten().find_map(named)
+    })
+}
+
+/// The whole input of an MCP call as one line of JSON; `None` for an empty one.
+fn mcp_input(input: &Value) -> Option<String> {
+    /// Before JSON writes a line break as `\n`, which would join what follows it.
+    fn redact(value: &mut Value) {
+        match value {
+            Value::String(text) => *text = crate::memory::secrets::redact_secrets(text),
+            Value::Array(values) => values.iter_mut().for_each(redact),
+            Value::Object(fields) => fields.values_mut().for_each(redact),
+            _ => {}
+        }
+    }
+    (values(input) > 0).then(|| {
+        let mut input = input.clone();
+        redact(&mut input);
+        input.to_string()
+    })
+}
+
+/// How many values an input holds, however deep.
+fn values(input: &Value) -> usize {
+    match input {
+        Value::Null => 0,
+        Value::Array(list) => list.iter().map(values).sum(),
+        Value::Object(fields) => fields.values().map(values).sum(),
+        _ => 1,
+    }
+}
+
 /// The card's summary: Bash's command's first line, a file tool's path,
 /// `apply_patch`'s files, the first question, a plan's first line, else the
-/// tool's name. Redacted, never full inputs.
+/// tool's name; never their full inputs. Of an MCP call all that goes out, since
+/// all of it is allowed: its text, or the whole input when that holds more.
+/// Redacted.
 pub fn summary(tool: &str, input: &Value) -> String {
     let s = |k: &str| input.get(k).and_then(Value::as_str);
     let text = match tool {
@@ -311,6 +371,9 @@ pub fn summary(tool: &str, input: &Value) -> String {
             }
         }),
         ASK | PLAN => asks(tool, input).map(str::to_string),
+        _ if is_mcp(tool) => (mcp_text(input).filter(|_| values(input) == 1))
+            .map(str::to_string)
+            .or_else(|| mcp_input(input)),
         _ => s("file_path")
             .or_else(|| s("notebook_path"))
             .or_else(|| s("path"))

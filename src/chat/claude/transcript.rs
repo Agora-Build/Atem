@@ -605,6 +605,9 @@ pub(crate) fn parse_rfc3339_ms(s: &str) -> Option<i64> {
 /// One-line, bounded description of a tool call (≤120 chars).
 pub fn summarize_tool(name: &str, input: &Value) -> String {
     let s = |k: &str| input.get(k).and_then(Value::as_str);
+    if crate::chat::approvals::is_mcp(name) {
+        return truncate(&crate::chat::approvals::mcp_asks(input), 120);
+    }
     let raw = match name {
         "Bash" => s("command").map(|c| c.lines().next().unwrap_or("")),
         "Read" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => {
@@ -617,7 +620,7 @@ pub fn summarize_tool(name: &str, input: &Value) -> String {
             .and_then(|t| t.lines().find(|line| !line.trim().is_empty())),
     }
     .unwrap_or("");
-    truncate(raw, 120)
+    truncate(&crate::memory::secrets::redact_secrets(raw), 120)
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -1343,6 +1346,28 @@ mod tests {
             "# Make tea"
         );
         assert_eq!(summarize_tool("Bash", &json!({})), "");
+        // Redacted before the cut, which would leave a part of it.
+        let key = "sk-proj-abcdef1234567890ABCDEF";
+        let command = format!("{} {key}", "x".repeat(105));
+        let cut = summarize_tool("Bash", &json!({ "command": command }));
+        assert!(!cut.contains("sk-"), "{cut}");
+    }
+
+    #[test]
+    fn the_part_of_an_mcp_call_says_what_it_asks() {
+        use serde_json::json;
+        let s = |input: Value| summarize_tool("mcp__docs__search", &input);
+        assert_eq!(s(json!({"text": "b", "query": "a"})), "a");
+        assert_eq!(s(json!({"query": " ", "url": "http://x"})), "http://x");
+        assert_eq!(s(json!({"question": "\n Tea?\nHot."})), "Tea?");
+        let queries = json!({"limit": 5, "queries": [{"index": "en"}, {"query": "token server"}]});
+        assert_eq!(s(queries), "token server");
+        assert_eq!(
+            s(json!({"id": 7, "tags": ["a"]})),
+            r#"{"id":7,"tags":["a"]}"#
+        );
+        assert_eq!(s(json!({})), "");
+        assert_eq!(s(json!({"id": "x".repeat(200)})).chars().count(), 120);
     }
 
     #[test]

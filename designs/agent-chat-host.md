@@ -248,8 +248,9 @@ one-line `mktemp`/`mv` writer read by file time until 2026-10-29.)
     id is the entry `uuid`. Content blocks map to parts:
     - `text` → `{kind: "text", markdown}`;
     - `tool_use` → `{kind: "tool", name, summary}`: `summary` is a file path
-      for file tools, the first line of the command for `Bash` (both cut at
-      120 characters), or empty;
+      for file tools, the first line of the command for `Bash`, what is asked for
+      an MCP tool ([agent-chat-api.md](agent-chat-api.md) §2.3), or empty. It is
+      redacted, then cut at 120 characters;
     - `thinking` → not sent.
   - A `user` entry whose text (a string, or a text block) starts with
     `[Request interrupted by user` ends the current turn as `interrupted` and
