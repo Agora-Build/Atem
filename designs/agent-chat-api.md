@@ -463,8 +463,8 @@ terminal and comes back `rejected`. Keep the text in the composer. Atem's
 reading, for Astation's agreement; the strings come from the Codex 0.173
 binary, not a captured screen. Codex's other questions (its
 `request_user_input` view, its permissions, network-access and
-send-input-to-terminal prompts) and Claude's show only during a turn,
-where a plain prompt is already refused.
+send-input-to-terminal prompts) and Claude's show only during a turn and
+refuse only commands (section 3.7).
 
 ### 3.5 Unsure? Query, do not resend
 

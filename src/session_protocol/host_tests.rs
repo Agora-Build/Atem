@@ -2576,6 +2576,7 @@ fn a_command_is_refused_where_a_message_waits() {
         (WaitReason::Task, DETAIL_TASK_RUNNING),
         (WaitReason::Approval, DETAIL_APPROVAL_WAITING),
         (WaitReason::Question, DETAIL_QUESTION_ON_SCREEN),
+        (WaitReason::ReadyQuestion, DETAIL_QUESTION_ON_SCREEN),
         (WaitReason::Menu, DETAIL_MENU_OPEN),
     ] {
         rt.host.set_wait_reason(S1, Some(reason));
@@ -2625,6 +2626,41 @@ fn an_open_menu_refuses_what_never_waits() {
     for (n, m) in (1..).zip(&sends) {
         rt.send("c1", m);
         assert!(rt.host.receipt(&rid(n)).is_some(), "{m}");
+    }
+}
+
+/// A question of a running turn refuses commands only: a prompt without
+/// `deliver` and a `model` switch are taken as while the agent works, the
+/// second prompt behind the first (§6). A question shown while the agent reads
+/// ready refuses them (§J).
+#[test]
+fn a_question_refuses_a_plain_prompt_only_while_the_agent_is_ready() {
+    for refused in [true, false] {
+        let mut rt = setup();
+        let epoch = hold(&mut rt, "c1", S1);
+        let reason = match refused {
+            true => WaitReason::ReadyQuestion,
+            false => WaitReason::Question,
+        };
+        rt.host.set_wait_reason(S1, Some(reason));
+        for (n, kind) in [(1, "prompt"), (2, "prompt"), (3, "model")] {
+            let m = submit(&rt, "c1", S1, epoch, n, kind);
+            rt.send("c1", &m);
+            let replies = got(&mut rt, "c1");
+            if refused {
+                assert_error(&replies[0], "busy");
+                assert_eq!(replies[0]["detail"], DETAIL_QUESTION_ON_SCREEN);
+            } else {
+                assert_eq!(replies[0]["op"], "receipt", "{kind}: {replies:#?}");
+            }
+        }
+        let state = |n| rt.host.receipt(&rid(n)).map(|r| r.state);
+        let taken = [Some(ReceiptState::Executing), Some(ReceiptState::Accepted)];
+        assert_eq!(
+            [state(1), state(2)],
+            if refused { [None; 2] } else { taken }
+        );
+        assert_eq!(state(3).is_some(), !refused);
     }
 }
 

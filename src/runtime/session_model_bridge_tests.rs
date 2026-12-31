@@ -499,9 +499,18 @@ async fn a_question_keeps_a_message_only_while_the_agent_works() {
         );
         assert_eq!(wait_reason(session, true, false), Some(WaitReason::Task));
     }
-    // Through the host: taken, and kept while the agent works.
+    // Through the host: taken, and kept while the agent works. A plain prompt is
+    // taken as in any working turn.
     rig.bridge.sync_state(&id, &mut cx);
     let binding = rig.binding(&sid, Some(lease));
+    let reply = submit_reply(
+        &mut rig,
+        json!({"v": 1, "op": "submit", "id": uuid::Uuid::new_v4().to_string(),
+               "binding": binding, "request_id": uuid::Uuid::new_v4().to_string(),
+               "kind": "prompt", "payload": {"text": "a plain one"}}),
+        &mut cx,
+    );
+    assert_eq!(reply["state"], "accepted", "{reply}");
     let request_id = uuid::Uuid::new_v4().to_string();
     let reply = submit_reply(
         &mut rig,
@@ -561,7 +570,7 @@ async fn a_question_shown_while_ready_holds_every_prompt_and_model_switch() {
         session.held_all = true;
         assert_eq!(
             wait_reason(session, false, false),
-            Some(WaitReason::Question),
+            Some(WaitReason::ReadyQuestion),
             "ready too"
         );
     }

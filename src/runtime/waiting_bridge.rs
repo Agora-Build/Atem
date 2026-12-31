@@ -68,9 +68,10 @@ pub(super) fn wait_reason(session: &BrokerSession, task: bool, keys: bool) -> Op
     let status = session.chat.status();
     match session.held {
         Some(Held::Approval) => return Some(WaitReason::Approval),
+        Some(Held::Question) if session.held_all => return Some(WaitReason::ReadyQuestion),
         // A question that only a running turn asks takes no prompt's Enter
         // once the agent is ready again.
-        Some(Held::Question) if session.held_all || !session.chat.takes_prompt() => {
+        Some(Held::Question) if !session.chat.takes_prompt() => {
             return Some(WaitReason::Question);
         }
         _ => {}

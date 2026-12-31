@@ -629,11 +629,13 @@ the agent at once, or waits on the host until it can go.
 **Whether it can** is decided in one place, `wait_reason`
 (`src/runtime/waiting_bridge.rs`), from what the agent does: `task`, `menu`,
 `approval`, `question`, `agent`, `typing`, the first that holds. The bridge tells
-the session host at every change (`SessionHost::set_wait_reason`). A prompt
-without `deliver`, a command and a `model` switch are refused `busy` for the
-same reasons, each with its text (`WaitReason::refusal`); host work and other
-agents' messages wait for them too, and while any chat message waits. Only a
-rollback task goes before the messages.
+the session host at every change (`SessionHost::set_wait_reason`). What is never
+kept is refused `busy` for some of them, each with its text
+(`WaitReason::refusal`): a command during a `task`, an `approval`, a `question`
+and a `menu`; a prompt without `deliver` and a `model` switch only while a menu
+is open or a question shows with the agent ready (`WaitReason::ReadyQuestion`).
+Host work and other agents' messages wait for them too, and while any chat
+message waits. Only a rollback task goes before the messages.
 
 - `task` holds while the task prompt's terminal pause does (durable across a
   restart, `Pause::delivers` for the turns that are no task's): the turn's last

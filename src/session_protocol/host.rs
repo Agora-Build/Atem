@@ -971,8 +971,10 @@ pub enum WaitReason {
     /// Unsent text is in its terminal's input.
     Typing,
     Approval,
-    /// It asks something else on its screen.
+    /// Its running turn asks something else on its screen.
     Question,
+    /// It asks something while it reads ready: any prompt's Enter answers it.
+    ReadyQuestion,
     /// A menu is open in it.
     Menu,
     /// It isn't ready for another reason, such as starting.
@@ -985,7 +987,7 @@ impl WaitReason {
             WaitReason::Task => "task",
             WaitReason::Typing => "typing",
             WaitReason::Approval => "approval",
-            WaitReason::Question => "question",
+            WaitReason::Question | WaitReason::ReadyQuestion => "question",
             WaitReason::Menu => "menu",
             WaitReason::Agent => "agent",
         }
@@ -997,7 +999,8 @@ impl WaitReason {
     fn refusal(self, command: bool) -> Option<&'static str> {
         match self {
             WaitReason::Menu => Some(DETAIL_MENU_OPEN),
-            WaitReason::Question => Some(DETAIL_QUESTION_ON_SCREEN),
+            WaitReason::ReadyQuestion => Some(DETAIL_QUESTION_ON_SCREEN),
+            WaitReason::Question if command => Some(DETAIL_QUESTION_ON_SCREEN),
             WaitReason::Task if command => Some(DETAIL_TASK_RUNNING),
             WaitReason::Approval if command => Some(DETAIL_APPROVAL_WAITING),
             _ => None,

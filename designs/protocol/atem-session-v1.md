@@ -1847,7 +1847,9 @@ without `deliver`, every chat-v1 text `submit` and every `model` switch is
 refused `busy` at admission with `the agent is asking a question in the
 terminal; answer it there, then send`, nothing recorded, no lease moved, as an
 approval dialog holds them; one already on its way is held at the terminal's
-write boundary and comes back `rejected`. Host work waits meanwhile.
+write boundary and comes back `rejected`. Host work waits meanwhile. A question of a
+running turn refuses only commands: such a prompt or `model` switch is taken as
+at any time while the agent works (§6).
 
 **Where the message shows** (chat-v1 history and `session.last_message`). The
 agent records a text given while it works as the user's message, `origin:

@@ -279,11 +279,12 @@ fn members(names: &[&str]) -> Option<HashSet<String>> {
     Some(names.iter().map(|n| n.to_string()).collect())
 }
 
-const REASONS: [WaitReason; 6] = [
+const REASONS: [WaitReason; 7] = [
     WaitReason::Task,
     WaitReason::Typing,
     WaitReason::Approval,
     WaitReason::Question,
+    WaitReason::ReadyQuestion,
     WaitReason::Menu,
     WaitReason::Agent,
 ];
