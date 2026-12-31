@@ -27,6 +27,9 @@ async fn with_shell(root: &Path) -> (LocalRig, Astation) {
     std::fs::create_dir_all(root.join("fake")).unwrap();
     std::fs::write(root.join("fake/box"), "").unwrap();
     let mut rig = LocalRig::new(root).await;
+    // The agent is ready before it draws its box, whose last line this is.
+    let drawn = |r: &LocalRig| r.sessions[&r.sid].screen().contents();
+    rig.until(|r| drawn(r).contains("? for shortcuts")).await;
     let mut a = Astation::new(&mut rig, root);
     assert_eq!(a.set(&mut rig, "mac", true)["on"], true);
     for handle in ["phone", "tablet"] {

@@ -651,6 +651,8 @@ impl Approving {
         let mut t = Self::start_as(sid, &agent, "claude");
         t.broker
             .until(|m, _| m["op"] == "activity" && m["state"] == "ready");
+        // Its hook says so before it draws the box, whose last line this is.
+        t.screen_shows("? for shortcuts");
         t
     }
 

@@ -298,10 +298,14 @@ fn boxed_agent(sandbox: &Sandbox, program: &str) -> (String, PathBuf) {
     ];
     let launch = ["agent", "launch", program];
     let mut frontend = sandbox.spawn(&launch, &sandbox.home, &env);
-    within("the agent's start", || did(&ctl).contains("started"));
+    // Claude's box is there once its last line is.
+    let shows = match program {
+        "claude" => "? for shortcuts",
+        _ => "Ask Codex",
+    };
+    within("its box", || frontend.text().contains(shows));
     if program == "codex" {
         // It says nothing of itself before its first prompt.
-        within("its box", || frontend.text().contains("Ask Codex"));
         frontend.send(b"hello\r");
         within("its first turn", || {
             did(&ctl).contains("prompt turn-1 hello")
