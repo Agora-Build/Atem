@@ -5969,9 +5969,9 @@ final class ConformanceTests: XCTestCase {
         func cmdStatement(_ v: Any?) -> CommandStatement {
             let f = o(v)
             let run: CommandRunStatement? = s(f["kind"]) == "on" ? nil : CommandRunStatement(sessionId: s(f["session_id"]), processGen: s(f["process_gen"]),
-                runId: s(f["run_id"]), text: s(f["text"]))
+                text: s(f["text"]))
             return CommandStatement(account: s(f["account"]), signer: s(f["signer"]), hostId: s(f["host_id"]), channelId: s(f["channel_id"]),
-                run: run)
+                ageMs: u(f["age_ms"]), runId: s(f["run_id"]), run: run)
         }
         check("commands: each statement read, signed with a fresh confirmation and finished, or refused with why") {
             let log = try credLog()
@@ -6008,17 +6008,16 @@ final class ConformanceTests: XCTestCase {
                 let other = try CommandRequest(log: log, statement: statement, keyId: "mgr-old")
                 try throwsCode("bad_signature") { _ = try signCommand(provider: signers, request: other) }
                 #endif
-                if let run = statement.run { try eq(commandTextProblem(text: run.text), nil as CommandTextProblem?, name) }
                 try throwsCode("bad_signature") { _ = try request.finish(signature: Data(repeating: 1, count: 64)) }
             }
             let unread = a(cmd["parse_refused"]).map(o)
-            try eq(unread.count, 41)
+            try eq(unread.count, 37)
             for c in unread {
                 try refusedFor(s(c["why"]), s(c["name"])) { _ = try commandStatementRead(statement: unhex(s(c["statement"]))) }
             }
             let frozen = try hlFrozen()
             let refused = a(cmd["requests_refused"]).map(o)
-            try eq(refused.count, 8)
+            try eq(refused.count, 11)
             for c in refused {
                 var detail: String? = nil
                 do {
@@ -6028,10 +6027,12 @@ final class ConformanceTests: XCTestCase {
                 }
                 try eq(detail, s(c["detail"]), s(c["name"]))
             }
-            try eq(commandTextProblem(text: ""), CommandTextProblem.empty)
-            try eq(commandTextProblem(text: String(repeating: "\u{e9}", count: 8193)), CommandTextProblem.tooLong)
-            try eq(commandTextProblem(text: "ls\r"), CommandTextProblem.controlCharacter)
-            try eq(commandTextProblem(text: "ls \u{202e}"), CommandTextProblem.directionCharacter)
+            let texts = a(cmd["texts"]).map(o)
+            try eq(texts.count, 108)
+            for c in texts {
+                let problem = commandTextProblem(text: s(c["text"])).map { snake("\($0)") }
+                try eq(problem, c["problem"] as? String, s(c["name"]))
+            }
         }
         check("commands: each message a host sends, read or refused with why") {
             func number(_ v: Any?) -> UInt64? { (v as? NSNumber)?.uint64Value }
@@ -6068,12 +6069,14 @@ final class ConformanceTests: XCTestCase {
                 try eq(try commandMessageRead(messageJson: js(c["message"]!)), try want(o(o(c["message"])["data"])), s(c["name"]))
             }
             let refused = a(cmd["refused"]).map(o)
-            try eq(refused.count, 37)
+            try eq(refused.count, 39)
             for c in refused { try refusedFor(s(c["why"]), s(c["name"])) { _ = try commandMessageRead(messageJson: js(c["message"]!)) } }
             for c in a(cmd["requests"]).map(o) {
                 try refusedFor("op", s(c["name"])) { _ = try commandMessageRead(messageJson: js(c["message"]!)) }
             }
-            try throwsCode("not_strict_json") { _ = try commandMessageRead(messageJson: "not json") }
+            let loose = a(cmd["not_strict"]).map(o)
+            try eq(loose.count, 4)
+            for c in loose { try throwsCode("not_strict_json") { _ = try commandMessageRead(messageJson: s(c["message_json"])) } }
         }
 
         // Unlock custody (#234) over designs/protocol/fixtures/custody/
