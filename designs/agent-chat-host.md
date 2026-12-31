@@ -240,7 +240,8 @@ one-line `mktemp`/`mv` writer read by file time until 2026-10-29.)
     the entry's `promptId`; tool results (`tool_result`) are not shown.
     The entry of a skill or a command that starts a turn
     (`<command-message>…<command-name>/NAME</command-name>`) is the message
-    `/NAME arguments`.
+    `/NAME arguments`. A `!` command and its output are one message ("Shell
+    commands" below).
   - `assistant` entries → parts of an `assistant` message. Claude writes one
     reply as several lines sharing `message.id` (one per content block); the
     chat `messageId` is that `message.id`, and each line is one **part** whose
@@ -453,10 +454,10 @@ all hold; a chat message waits for 4 and 5 ("Messages that wait"):
    and contains only printable characters,
    `\n` and `\t` (anything else, including ESC, is refused, not stripped: an
    embedded paste-end marker could otherwise inject keystrokes), and its first
-   non-whitespace character is not `!` ("shell commands (!) are not available
-   from the chat": it runs a shell command without a permission prompt; `#` is
-   allowed). One with `/` is a command ("Commands of the agent's own"); in a
-   message of another agent, a task or host work it is refused ("commands and
+   character that isn't blank is not `!`, which runs a shell command without a
+   permission prompt (`#` is allowed): such a one goes the way of "A `!` command
+   from the chat". One with `/` is a command ("Commands of the agent's own"); in a
+   message of another agent, a task or host work both are refused ("commands and
    shell mode are not available from chat");
 4. status is `ready` and no other prompt is waiting for acceptance;
 5. **the terminal's input holds no draft**: nobody typed since the agent took a
@@ -492,7 +493,10 @@ records a paste of several lines between tags of its own (2.1.358:
 `<pasted_content id="9957">` and `</pasted_content id="9957">`), and puts a
 backslash after the `<` of such a tag in the paste itself: Atem takes both
 off as it reads the hook and the transcript (`without_paste_tags`), so
-acceptance and the chat both see the text as sent. No acceptance within 10 s
+acceptance and the chat both see the text as sent. It also reads a backslash
+right before the Enter as a new line and sends nothing, so for Claude the worker
+puts a blank after a text that ends in one, which the chat doesn't show
+(`user_message`). No acceptance within 10 s
 → `error {requestId, "delivery unknown; check the terminal"}`; it is never
 resent.
 
@@ -800,15 +804,158 @@ broker refuses them, nothing typed. Known limits: a command that Codex turns
 into a prompt of its own (`/init`) shows that prompt as well; one executing
 across a broker restart is `outcome_unknown`.
 
+### A `!` command from the chat
+
+What a client sees is in [agent-chat-api.md](agent-chat-api.md) §3.8, the
+message, the statement and the refusals in
+[session-v1](protocol/atem-session-v1.md) R9.19.
+
+**One way in** (`src/session_protocol/chat_command.rs`). The r9 host takes a
+prompt that is a `!` command, or that carries a statement, out of a session's
+other messages and judges it at the committed device list. The runtime
+(`HostBridge::chat_command`, `src/runtime/command_pass.rs`) adds the switch, the
+used ids, which it keeps with those of the CMD tab, the age, and whether the
+agent takes one now. `SessionHost::receive_command` lets in this one message;
+the lease and the journal follow as for any prompt. A submit that comes to the
+session host in another way is refused, and so is the text of a task, of another
+agent's message and of a message that would wait (`clean_prompt`); those that the
+runtime writes itself start with Atem's own line in any case. One that was
+accepted and not typed when Atem stopped is `rejected` at the restart, never
+typed.
+
+**The rule**: what was signed as a command never reaches an agent as a message, a
+message never reaches one as a command, and what is told as sent did run.
+
+**Typing** (`src/runtime/worker_shell.rs`, `Typing`). The worker looks once more:
+the agent is ready, nobody typed, no draft is set aside (Ctrl+S; the runtime looks
+at that too), and the input box is on the screen and empty.
+Then the `!` goes alone, as a key. Both agents fold a long paste (Codex one of more
+than 1,000 characters) into a placeholder, and a `!` in it turns no shell mode on:
+Codex would take the whole for a message. Once the box shows shell mode with
+nothing in it, and no dialog, question or menu is there, the rest goes as a paste
+with its Enter, in one write, under the fences of the first (`input_epoch`,
+`not_after`). It is as it was signed; only for Claude a rest that starts with `!`
+gets a blank before it, which is nothing to a shell, since Claude may take a pasted
+`!` for its sign too. Any key at the terminal from the `!` on ends it, but the mouse
+and the window's focus, and so does a runtime that goes. Then, and when shell mode
+isn't there within 3 s, the rest is never typed. Messages wait from the `!` on.
+
+Claude reads a `\` before the Enter as a line that goes on, so for Claude a command
+that ends in one is `rejected` before anything is typed. Codex takes it.
+
+**What became of it.** The agent's record comes first: Codex's `task_started`
+whose `turn_trigger` isn't `user` and Claude's entry say that it ran, a message of
+the person with the command's text that it didn't. Without one the input box tells,
+once the agent has drawn since: it ran when the box is empty and Claude says that it
+works, or empty after the 2 s of a `/` command. It ran also when Claude says that it
+works and a text stands there without shell mode: somebody typed that right behind
+the command. Anything else in the box then didn't run, whatever it looks like. When
+the agent ends before it is known, nothing says that it ran: `outcome_unknown`. For
+one that ran the message is made (`LogItem::Command`), the state is `working`, and
+the agent's record joins this message, by the text.
+
+**One that wasn't taken** leaves nothing in the box while the app believes that it
+runs. The worker takes out whatever stands there in shell mode, folded, changed or
+with one more line: Ctrl+U and Backspace in turn, since each of them does nothing
+where the other is needed, until shell mode is off, for 3 s at most; the time in
+which a dialog covers the box doesn't count. Into a box that shows nothing goes one
+Backspace: the agent may not have read the `!` yet. Only then the receipt is
+`rejected`. It does so only if nothing else was in the box and nobody pressed a key
+since; otherwise the text stays, and the terminal has unsent input.
+
+**Its end.** Codex records the begin and the end of each command. Claude records
+one only when it is over, and one that was stopped not at all, so for Claude the
+worker follows the screen (`worker_shell.rs`, `Run`): the line under the input box
+says `esc to interrupt` while the command runs, and how long it has run
+is drawn anew every second. What ends the state `working`:
+
+| What happened | Claude Code | Codex |
+|---|---|---|
+| The command ended | the end of Claude's answer, as for any turn. When it doesn't answer (its setting `respondToBashCommands`): the record is there, the line is gone and nothing was drawn for 2 s | `task_complete` |
+| Stop from an app | the line is gone, and 0.3 s after the Escape the text is back in the box, or 1 s after it no text is: `interrupted` | `turn_aborted`: `interrupted` |
+| Escape at the terminal | the same | the same |
+| It ended another way and nothing was recorded (Ctrl+C at the terminal) | the line is gone and nothing was drawn for 5 s: `interrupted` | no record that it began, and nothing was drawn for 5 s: `interrupted` |
+| The agent ended | the end of the session | the same |
+| The runtime restarted | nothing: the worker goes on, and the next runtime takes the message, its request and the state from it | the same |
+
+While the line is there the state stays `working`, however long it takes. An
+Escape after which the line is still there 2 s later ended nothing. A record that
+comes after such an end is a message of its own, without a `requestId`.
+
+**The text that came back.** After an Escape Claude puts the command back into its
+box, in shell mode, where the next message would join it and run. After an app's
+Stop the worker takes it out before it says that the turn is over, as one that
+wasn't taken, if nobody typed since the Stop. What was typed or sent since the
+command may be back in the box with it: then it takes out only what is exactly
+this command. In every other case the text stays, and the terminal has unsent
+input. From an Escape until the box is known, messages wait in the worker, also
+when the Stop came before the worker saw the command run. A command that somebody
+typed at the terminal the worker doesn't follow, so after every Escape or Ctrl+C
+there messages and commands for Claude wait until the box is in shell mode, or for
+1 s.
+
+**What is sent while it runs.** Codex takes a message as during any turn. Claude
+would only keep it in its queue, and a Stop puts that back into the box, beside the
+command, where nobody can clear it from a phone. So until Claude has recorded the
+output, a message waits on the host (`wait_reason`, reason `agent`) and a `/`
+command is refused. After a Stop only the command is in the box, and the message
+goes by itself. The host knows this of a command from the chat; one typed at the
+terminal it doesn't see before it is over, and messages go to Claude then.
+
+**A box in shell mode takes no message**, whoever left it so, also a command that
+somebody typed and stopped at the terminal: a message, a `/` command, a task or a
+`model` switch is refused with `the terminal has unsent input; …`, nothing typed.
+The worker tells the chat (`LogItem::LeftInInput`), so what waits on the host goes
+on by itself once the box is empty.
+
+The logs carry the ids and the outcome of a command, never its text or output.
+
+### Shell commands
+
+A `!` command that the agent ran in its own shell is a person's message with
+`command: true` and the text `!…`. What it printed joins that message as the
+part `output`, so the message goes out again whole. Both come from the agent's
+own record, also for older messages, so a page and a restarted runtime have the
+same. Neither agent records one before it is over.
+
+- **Claude Code** records a `user` entry `<bash-input>…</bash-input>` and then one
+  `<bash-stdout>…</bash-stdout><bash-stderr>…</bash-stderr>` (captured with
+  2.1.358; its program also knows `<bash-stderr>…</bash-stderr>` alone, and a
+  `<bash-exit-code>` at the end). It answers in the command's turn. The entry
+  must be such a tag from start to end, and an output must be the next entry
+  with text after a command: any other text with such tags is a message like all
+  others. So is an entry with an `origin` or a `promptSource`, which a message
+  has, typed or sent, and a command never: somebody wrote
+  `<bash-input>ls</bash-input>`. The command stands there as it was typed. In
+  the output Claude writes `<`, `>` and `&` as entities, always and once, and
+  the reader undoes that. Of a long output it keeps the start in
+  `<persisted-output>…</persisted-output>`, with a line that says how much there
+  was and in which file it is: the tag goes, its text stays. Of a command that
+  failed both streams are in `<bash-stderr>`, in their order.
+- **Codex** records a `CommandExecution` item with `source: "user_shell"`: the
+  command, both streams as one output and the exit code. It is a turn of its own
+  without an answer, or a part of the turn that runs. One that was stopped has
+  the output `command aborted by user` and the code -1, which isn't passed on.
+  The message `<user_shell_command>` that it writes for the model is a
+  `response_item`, which the reader never shows.
+
+The output's text (`src/chat/shell.rs`) is what the CMD tab would show
+([agent-hosting.md](agent-hosting.md) section 15): plain, without credentials'
+values. It is at most 16 KiB; of a longer one the middle is cut and a line there
+says how many bytes are missing. A command's preview in `last_message` is its
+text as sent, never the output.
+
 ## Message model (client-neutral)
 
 ```
 message {
-  messageId,          // Claude message.id (assistant) or entry uuid (user)
+  messageId,          // Claude message.id (assistant) or entry uuid (user);
+                      // a command's from the chat is Atem's
   role: "user" | "assistant",
   origin?: "local" | "remote",   // user messages only
   turnId,             // the prompt this message belongs to (Claude promptId)
-  command?: true,     // a command sent from the chat; its turnId is its own
+  command?: true,     // a `/` command sent from the chat, whose turnId is its
+                      // own, or a `!` command, from the chat or typed
   files?: [ { file_id, name, size, media_type, removed?: true } ],
                       // on user messages sent with files ("Files"); one of
                       // files alone has no parts
@@ -816,6 +963,7 @@ message {
                       // assistant messages and `complete` of that turn
   createdAt,          // RFC 3339 / unix ms, from the transcript
   parts: [ { id, kind: "text", markdown } | { id, kind: "tool", name, summary }
+         | { id: "output", kind: "output", text, exit_code? }   // of a `!` command
          | { id: "approval", kind: "approval", approval_id, tool, summary,
              always_rules: [{rule_id, label, scope}],
              questions? | plan?,  // Claude's (contract §6a)

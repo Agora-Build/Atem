@@ -11,12 +11,14 @@
 //! ```
 //!
 //! `kind` is `on` (turn the switch on; `session_id`, `process_gen` and `text`
-//! are empty) or `run`. `signer` is the device of the channel it goes over
-//! and `channel_id` that channel's, which is new with every connection: a
-//! statement fits no other one. `age_ms` is how long after the channel's
-//! welcome it was built, so a host refuses one that was held back
-//! ([`Command::check_age`]). The statement is its own signing input, signed by
-//! the signer's P-256 `auth_key`: 64 bytes, low S.
+//! are empty), `run`, or `chat`: a message of the chat that starts with `!`,
+//! which the agent runs itself. `text` is then the whole prompt and `run_id`
+//! the submit's `request_id` ([`verify_chat_command`]). `signer` is the device
+//! of the channel it goes over and `channel_id` that channel's, which is new
+//! with every connection: a statement fits no other one. `age_ms` is how long
+//! after the channel's welcome it was built, so a host refuses one that was
+//! held back ([`Command::check_age`]). The statement is its own signing input,
+//! signed by the signer's P-256 `auth_key`: 64 bytes, low S.
 //!
 //! **The app** builds it on the open connection
 //! ([`crate::connect::Attached::command_run_request`]), shows the person the
@@ -80,10 +82,13 @@ pub struct Command {
 pub enum CommandKind {
     /// `on`: the switch.
     On,
+    /// `run`: the host runs it.
     Run(CommandRun),
+    /// `chat`: the agent runs it, a prompt with its `!`.
+    Chat(CommandRun),
 }
 
-/// What a `run` statement asks for.
+/// What a `run` or a `chat` statement asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandRun {
     pub session_id: String,
@@ -97,6 +102,7 @@ impl CommandKind {
         match self {
             CommandKind::On => "on",
             CommandKind::Run(_) => "run",
+            CommandKind::Chat(_) => "chat",
         }
     }
 }
@@ -260,6 +266,49 @@ pub(crate) fn has_control(text: &str) -> bool {
         .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
 }
 
+// ------------------------------------------------------ `!` in the chat
+
+/// A `!` command of a service or a browser grant that lacks one of
+/// [`crate::principal::COMMAND_OPS`] (`forbidden`).
+pub const CHAT_NEEDS_ALL_FIVE: &str = "a ! command needs all five permissions";
+/// One of the owner's devices sent it without its statement
+/// (`invalid_request`, as the ones below).
+pub const CHAT_NEEDS_CONFIRMATION: &str = "a ! command needs its confirmation";
+/// Something stands before the `!`, if only a blank.
+pub const CHAT_STARTS_WITH: &str = "a ! command starts with the !";
+/// Nothing but blanks after the `!`.
+pub const CHAT_EMPTY: &str = "a ! command is empty";
+/// It has a line feed.
+pub const CHAT_ONE_LINE: &str = "a command is one line";
+/// `files` beside it.
+pub const CHAT_NO_FILES: &str = "a ! command takes no files";
+/// `deliver` beside it.
+pub const CHAT_NEVER_WAITS: &str = "a ! command never waits";
+
+/// Whether a prompt's text is a `!` command: the first character that a person
+/// sees of it (not [`is_blank_like`]) is `!`. It may still break
+/// [`check_chat_text`]: an agent takes ` !ls` for an ordinary message and may
+/// run it by itself, so such a text is refused and never passed on.
+pub fn is_chat_command(text: &str) -> bool {
+    text.trim_start_matches(is_blank_like).starts_with('!')
+}
+
+/// The rule of a `!` command's text, the whole prompt: a command's
+/// ([`check_text`]), then it starts with `!`, has something after it that isn't
+/// blank, and is one line. `Err` is the first one broken, fit for the error's
+/// `detail`.
+pub fn check_chat_text(text: &str) -> Result<(), &'static str> {
+    check_text(text).map_err(TextProblem::reason)?;
+    let command = text.strip_prefix('!').ok_or(CHAT_STARTS_WITH)?;
+    if command.trim().is_empty() {
+        Err(CHAT_EMPTY)
+    } else if command.contains('\n') {
+        Err(CHAT_ONE_LINE)
+    } else {
+        Ok(())
+    }
+}
+
 fn is_channel_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
@@ -282,7 +331,9 @@ impl Command {
     pub fn signing_input(&self) -> SigningInput {
         let (session_id, process_gen, text) = match &self.kind {
             CommandKind::On => ("", "", ""),
-            CommandKind::Run(run) => (&*run.session_id, &*run.process_gen, &*run.text),
+            CommandKind::Run(run) | CommandKind::Chat(run) => {
+                (&*run.session_id, &*run.process_gen, &*run.text)
+            }
         };
         SigningInput::fields(
             SignLabel::Command,
@@ -345,11 +396,11 @@ impl Command {
         if age_ms > MAX_SAFE_INTEGER {
             return Err("age_ms is above 2^53-1");
         }
-        let session = match kind {
+        let asked = match kind {
             b"on" if !session_id.is_empty() => return Err("session_id isn't empty with on"),
             b"on" if !process_gen.is_empty() => return Err("process_gen isn't empty with on"),
             b"on" => None,
-            b"run" => Some((
+            b"run" | b"chat" => Some((
                 field(session_id, is_session_id, "session_id isn't a session id")?,
                 field(
                     process_gen,
@@ -357,20 +408,28 @@ impl Command {
                     "process_gen isn't a lowercase UUID v4",
                 )?,
             )),
-            _ => return Err("kind isn't on or run"),
+            _ => return Err("kind isn't on, run or chat"),
         };
         let run_id = field(run_id, is_uuid_v4, "run_id isn't a lowercase UUID v4")?;
-        let kind = match session {
+        let kind = match asked {
             None if text.is_empty() => CommandKind::On,
             None => return Err("text isn't empty with on"),
             Some((session_id, process_gen)) => {
                 let text = field(text, |_| true, "text isn't UTF-8")?;
-                check_text(&text).map_err(TextProblem::reason)?;
-                CommandKind::Run(CommandRun {
+                let chat = kind == b"chat";
+                match chat {
+                    true => check_chat_text(&text)?,
+                    false => check_text(&text).map_err(TextProblem::reason)?,
+                }
+                let run = CommandRun {
                     session_id,
                     process_gen,
                     text,
-                })
+                };
+                match chat {
+                    true => CommandKind::Chat(run),
+                    false => CommandKind::Run(run),
+                }
             }
         };
         Ok(Command {
@@ -533,6 +592,51 @@ pub fn verify_command(
         return Err(Refusal::SignatureDoesntFit);
     }
     Ok(command)
+}
+
+/// The prompt submit a `!` command came with, as the host read it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChatSubmit<'a> {
+    pub request_id: &'a str,
+    pub session_id: &'a str,
+    pub process_gen: &'a str,
+    /// The prompt.
+    pub text: &'a str,
+}
+
+/// [`verify_command`] for the statement of a `!` command, then that it is of
+/// kind `chat` and says what `submit` does: its text, its `request_id` as the
+/// `run_id`, its session and process (else `the signature doesn't fit`). Its age
+/// is [`Command::check_age`]'s here too.
+pub fn verify_chat_command(
+    list: &Membership,
+    principal: &Principal,
+    host_id: &str,
+    channel_id: &str,
+    signed: &SignedStatement,
+    submit: &ChatSubmit<'_>,
+) -> Result<Command, Refusal> {
+    let command = verify_command(list, principal, host_id, channel_id, signed)?;
+    if !command.says(submit) {
+        return Err(Refusal::SignatureDoesntFit);
+    }
+    Ok(command)
+}
+
+impl Command {
+    /// Whether it is of kind `chat` and says what `submit` does.
+    pub(crate) fn says(&self, submit: &ChatSubmit<'_>) -> bool {
+        let CommandKind::Chat(chat) = &self.kind else {
+            return false;
+        };
+        let said = ChatSubmit {
+            request_id: &self.run_id,
+            session_id: &chat.session_id,
+            process_gen: &chat.process_gen,
+            text: &chat.text,
+        };
+        said == *submit
+    }
 }
 
 // -------------------------------------------------------------- the app

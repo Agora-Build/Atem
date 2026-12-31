@@ -101,6 +101,17 @@ impl Op {
     }
 }
 
+/// The ops a service or a browser grant needs, all of them, for a command of
+/// the agent's own, `/` or `!` (designs/agent-chat-api.md §3.7): it can do
+/// whatever the agent's menus and its shell do.
+pub const COMMAND_OPS: [Op; 5] = [
+    Op::Prompt,
+    Op::Interrupt,
+    Op::Stop,
+    Op::Launch,
+    Op::Approval,
+];
+
 /// Op names as a wire set: sorted by bytes (§R9.2), whatever the enum
 /// order.
 pub fn op_names(ops: &BTreeSet<Op>) -> Vec<&'static str> {
@@ -628,6 +639,11 @@ pub struct ScopeView {
 }
 
 impl ScopeView {
+    /// Whether it has all of [`COMMAND_OPS`].
+    pub fn may_command(&self) -> bool {
+        COMMAND_OPS.iter().all(|op| self.ops.contains(op))
+    }
+
     /// `welcome.scope`.
     pub fn to_json(&self) -> Value {
         let mut out = json!({ "ops": op_names(&self.ops) });

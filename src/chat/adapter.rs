@@ -14,6 +14,14 @@ pub enum Part {
         name: String,
         summary: String,
     },
+    /// What a `!` command printed, on the message that has the command
+    /// (`chat::shell`). Its text is empty when it printed nothing.
+    Output {
+        text: String,
+        /// Where the agent says it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<u8>,
+    },
     /// An approval card (r7 §6a): the agent's permission prompt and where it
     /// stands. Made by the broker, never by an adapter.
     Approval(ApprovalCard),
@@ -22,6 +30,7 @@ impl Part {
     pub fn id(&self) -> &str {
         match self {
             Part::Text { id, .. } | Part::Tool { id, .. } => id,
+            Part::Output { .. } => "output",
             Part::Approval(card) => &card.id,
         }
     }
@@ -174,6 +183,23 @@ pub enum LogItem {
         text: String,
         created_at_ms: i64,
     },
+    /// A `!` command as recorded in the log, once it is over; `text` has the
+    /// `!`. It is no prompt: no hook tells of it, and nothing waits for it.
+    Shell {
+        id: String,
+        turn_id: String,
+        text: String,
+        created_at_ms: i64,
+    },
+    /// What the `!` command recorded as `id` printed (`chat::shell::output`).
+    ShellOutput {
+        id: String,
+        /// The command's.
+        turn_id: String,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<u8>,
+    },
     /// One part of an assistant message (`message_id` groups parts).
     AssistantPart {
         message_id: String,
@@ -187,7 +213,12 @@ pub enum LogItem {
     },
     /// A turn started according to the log (Codex's `task_started`): the
     /// agent is working, also on a turn without a prompt (compaction).
-    TurnStarted { turn_id: String },
+    /// `by_user`: a message started it, no `!` command.
+    TurnStarted {
+        turn_id: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        by_user: bool,
+    },
     /// The turn ended according to the log (end_turn or interrupt), at
     /// `at_ms` (the entry's time, unix ms; 0 when it has none).
     TurnEnded {
@@ -206,12 +237,16 @@ pub enum LogItem {
     /// end, or one left it. For the worker only, as `UnknownCommand`.
     Queued { waits: bool },
     /// A command sent from the chat ran, or waits in the agent's queue: made
-    /// by the worker, never by an adapter. `at_ms` is when it was typed.
+    /// by the worker, never by an adapter. `at_ms` is when it was typed. A `!`
+    /// command runs from now on.
     Command {
         request_id: String,
         text: String,
         at_ms: i64,
     },
+    /// The text of a `!` command that doesn't run is still in the agent's
+    /// input, after the turn's end: made by the worker, as `Command`.
+    LeftInInput,
     /// Content that was already in a log the adapter switched to (a resume of
     /// another session): history only, never live events. Never nested.
     Backfill(Box<LogItem>),

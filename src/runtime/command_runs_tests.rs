@@ -467,10 +467,11 @@ fn a_stopped_run_ends_without_what_left_its_session() {
 fn a_command_that_takes_too_long_is_stopped() {
     let mut host = Host::new();
     host.terms().longest = Duration::from_millis(200);
-    host.start("r1", "echo $$; sleep 30").unwrap();
-    let pid = host.printed_pid("r1");
+    host.start("r1", "sleep 30 & sleep 30").unwrap();
+    // The shell and all that it started, however far it got by then.
+    let group = -(host.shell("s1", "r1") as i32);
     assert_eq!(host.ended("r1").state, RunState::TimedOut);
-    gone(pid);
+    gone(group);
 }
 
 #[test]

@@ -1516,6 +1516,7 @@ impl FakeWorker {
             build: "b".into(),
             credentials: false,
             commands: false,
+            shell: false,
         });
         let (lines, mut to_send) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
         let (heard_tx, heard) = tokio::sync::mpsc::unbounded_channel();

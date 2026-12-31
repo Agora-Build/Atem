@@ -433,18 +433,33 @@ fn nothing_passes_the_messages_that_wait() {
 #[test]
 fn a_text_that_cant_be_sent_never_waits() {
     let mut rt = waiting(WaitReason::Task);
-    let shell = |d: &mut Value| d["payload"]["text"] = json!("!ls");
-    let m = send_to(&mut rt, MAC, S1, 1, shell);
+    let empty = |d: &mut Value| d["payload"]["text"] = json!(" \n");
+    let m = send_to(&mut rt, MAC, S1, 1, empty);
     assert_eq!(m["code"], "invalid_request", "{m}");
     lease(&mut rt, MAC, "acquire", S1);
     let epoch = rt.host.lease_epoch(S1);
     let held = |d: &mut Value| {
-        shell(d);
+        empty(d);
         d.as_object_mut().unwrap().remove("acquire");
         d["binding"]["lease_epoch"] = json!(epoch);
     };
     accepted(&send_to(&mut rt, MAC, S1, 1, held));
     assert_eq!((kept(&rt), given(&mut rt)), (vec![], vec![1]));
+}
+
+/// A `!` command is refused, whatever its rights and its blanks, and never
+/// kept.
+#[test]
+fn a_shell_command_never_waits() {
+    for text in ["!ls", " \n!ls", "\u{feff}!ls"] {
+        for client in [MAC, BOT, WEB] {
+            let mut rt = waiting(WaitReason::Task);
+            let shell = |d: &mut Value| d["payload"]["text"] = json!(text);
+            let m = send_to(&mut rt, client, S1, 1, shell);
+            assert_eq!(m["code"], "invalid_request", "{m}");
+            assert_eq!((kept(&rt), given(&mut rt)), (vec![], vec![]));
+        }
+    }
 }
 
 /// 20 at most: one more is `busy`, nothing recorded and no lease moved, so the

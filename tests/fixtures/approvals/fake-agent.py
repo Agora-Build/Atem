@@ -79,6 +79,31 @@
 #                       box's place until it is answered, by the hook or here,
 #                       and what is pasted meanwhile goes into it ("into the
 #                       question <text>")
+#                       A prompt that starts with "!" is a shell command, as in
+#                       Claude Code 2.1.358 (captured): it runs in `sh`
+#                       ("shell <text>"), with "esc to interrupt" under the box;
+#                       nothing is recorded before it is over ("ran <text>"),
+#                       then the command, its output, and the turn goes on to its
+#                       answer. During a turn it waits for its end. An Escape
+#                       ends it, nothing is recorded, and its text is back in the
+#                       box, in shell mode ("stopped <text>"), and under it what
+#                       was queued meanwhile; a paste joins it
+#                       A "!" typed into the empty box turns shell mode on, and
+#                       what is typed or pasted then joins it. An Escape turns it
+#                       off while the box is empty. Ctrl+U empties the row the
+#                       cursor stands on, a Backspace takes one character or a
+#                       line's end, and then the sign ("emptied")
+#                       A paste of more than 1,000 characters is folded: a "!" in
+#                       it turns nothing on, and with its Enter it goes whole. A
+#                       "\" before an Enter makes that another line ("another
+#                       line <text>")
+#   untaken             beside `box`: a "!" prompt stays in the box, its Enter
+#                       not taken ("left <text>"); "row": with one more line
+#   hold-sign           beside `box`: while it exists, a "!" typed isn't read;
+#                       "draws": it draws all the same
+#   hold-stop           beside `box`: while it exists, an Escape that ends a "!"
+#                       command isn't read
+#   undrawn             beside `box`: while it exists, nothing is drawn
 #   narrow              beside `box`: a dialog's longest line is broken in two
 #   said                beside `box`: what the conversation shows above the box or
 #                       a dialog
@@ -397,6 +422,7 @@ def signed_out(turn):
 
 boxed = os.path.exists(os.path.join(ctl, "box"))
 menu, in_box, later_commands = 0, "", []
+queued = []  # (text, stamp, mode) of input Claude queued during the turn
 stashed = ""
 returns_at = None
 def stash_mode():
@@ -415,7 +441,7 @@ def box_keys(data):
             line, in_box = in_box, ""
             text_taken()
             events.write("typed %s\n" % line)
-            begin_turn(line)
+            (run_shell if line.startswith("!") else begin_turn)(line)
         elif c == "\x7f":
             in_box = in_box[:-1]
         elif c == "\x13" and stash_mode() != "stuck":
@@ -440,6 +466,7 @@ def text_returns():
         in_box, stashed, returns_at = stashed + in_box, "", None
         return True
 RULE = "\u2500" * 40
+FOLDED = 1000
 drawn_said = ""
 def said():
     try:
@@ -449,7 +476,7 @@ def said():
 def draw(printed=""):
     """The whole screen, as Claude Code's looks at the bottom."""
     global drawn_said
-    if not boxed or questions:
+    if not boxed or questions or os.path.exists(os.path.join(ctl, "undrawn")):
         return
     drawn_said = said()
     if dialogs:
@@ -459,13 +486,75 @@ def draw(printed=""):
                  "    Theme                                       Dark mode \u203a",
                  "  \u2193 to navigate \u00b7 esc to go back"]
     else:
-        held = in_box or ("Press up to edit queued messages" if later_commands else "")
-        sign, held = ("!", held[1:]) if held.startswith("!") else ("\u276f", held)
+        waits = later_commands or any(q[2] == "behind" for q in queued)
+        held = in_box or ("Press up to edit queued messages" if waits else "")
+        sign, held = ("!", held[1:].lstrip(" ")) if held.startswith("!") else ("\u276f", held)
+        held = "[Pasted text #1]" if len(held) > FOLDED else held.replace("\n", "\r\n  ")
         above = "%40s" % ("draft stashed" if stashed else "")
         if in_box.startswith("/") and stash_mode():
             above = "  \u276f /model             Switch model"
-        lines = [printed, above, RULE, sign + " " + held, RULE, "  ? for shortcuts"]
+        under = "  ! for shell mode" if sign == "!" else "  ? for shortcuts"
+        if shell:
+            seconds = int(time.time() - shell["began"])
+            printed = "! %s\r\n  \u23bf  Running\u2026 (%ds)" % (shell["command"], seconds)
+        if shell or turns:
+            under = "  \u23f5\u23f5 auto mode on (shift+tab to cycle) \u00b7 esc to interrupt"
+        lines = [printed, above, RULE, sign + " " + held, RULE, under]
     os.write(1, ("\x1b[2J\x1b[H" + "\r\n".join(drawn_said.split("\n") + lines)).encode("utf-8"))
+shell = None  # the "!" command that runs
+def run_shell(text):
+    """A "!" prompt, taken once no turn runs."""
+    global shell, in_box, n_turns
+    untaken = os.path.join(ctl, "untaken")
+    if os.path.exists(untaken):
+        in_box = text + ("\n" if open(untaken).read() == "row" else "")
+        events.write("left %s\n" % text)
+        draw()
+        return
+    n_turns += 1
+    out, err = (open(os.path.join(ctl, "shell-" + name), "w+b") for name in ("out", "err"))
+    proc = subprocess.Popen(["sh", "-c", text[1:]], stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+                            start_new_session=True)
+    shell = {"proc": proc, "out": out, "err": err, "text": text, "command": text[1:].strip(),
+             "turn": "turn-%d" % n_turns, "stamp": stamp_now(), "began": time.time(), "second": 0}
+    events.write("shell %s\n" % text)
+    draw()
+def follow_shell():
+    """It is over, or another second went by."""
+    global shell
+    if shell["proc"].poll() is None:
+        second = int(time.time() - shell["began"])
+        if second != shell["second"]:
+            shell["second"] = second
+            draw()
+        return
+    ran, shell = shell, None
+    texts = []
+    for f in (ran["out"], ran["err"]):
+        f.seek(0)
+        text = f.read().decode("utf-8", "replace")
+        texts.append(text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))
+        f.close()
+    out, err = texts
+    # One that failed has both in the second.
+    out, err = ("", out + err) if ran["proc"].returncode else (out.rstrip("\n"), err)
+    turn = ran["turn"]
+    log({"type": "user", "uuid": "b-" + turn, "promptId": turn, "timestamp": ran["stamp"],
+         "message": {"role": "user", "content": "<bash-input>%s</bash-input>" % ran["command"]}})
+    log({"type": "user", "uuid": "o-" + turn, "promptId": turn, "message": {"role": "user", "content":
+         "<bash-stdout>%s</bash-stdout><bash-stderr>%s</bash-stderr>" % (out, err)}})
+    turns.append(turn)
+    events.write("ran %s\n" % ran["text"])
+    draw()
+def stop_shell():
+    global shell, in_box, queued
+    os.killpg(shell["proc"].pid, signal.SIGKILL)
+    shell["proc"].wait()
+    in_box, shell, stopped = "\n".join([shell["text"]] + [q[0] for q in queued]), None, shell["text"]
+    for _ in queued:
+        log({"type": "queue-operation", "operation": "remove"})
+    queued = []
+    events.write("stopped %s\n" % stopped)
 def record_command(text):
     name, _, given = text.partition(" ")
     tags = "<command-name>%s</command-name>\n<command-message>%s</command-message>\n<command-args>%s</command-args>"
@@ -524,6 +613,30 @@ def keys(data):
             return True
         menu -= 1
         events.write("menu %d\n" % menu)
+    elif data == b"\x1b" and shell:
+        while os.path.exists(os.path.join(ctl, "hold-stop")):
+            time.sleep(0.02)
+        stop_shell()
+    elif data == b"!" and not (menu or in_box):
+        sign = os.path.join(ctl, "hold-sign")
+        while os.path.exists(sign):
+            if open(sign).read():
+                draw()
+            time.sleep(0.02)
+        in_box = "!"
+    elif data == b"\x1b" and in_box == "!":
+        in_box = ""
+        events.write("emptied\n")
+    elif in_box.startswith("!") and set(data) <= {0x05, 0x15, 0x7f}:
+        for key in data:
+            if key == 0x15:
+                in_box = in_box[:max(in_box.rfind("\n") + 1, 1)]
+            elif key == 0x7f and in_box:
+                in_box = in_box[:-1]
+                if not in_box:
+                    events.write("emptied\n")
+    elif in_box.startswith("!") and data.isalnum():
+        in_box += data.decode()
     elif data == b"\x1b" and turns:
         open(os.path.join(ctl, "interrupt"), "w").close()
     elif data == b"\x1b":
@@ -545,7 +658,6 @@ asked, questions = set(), set()
 draw()
 transcribed = 0
 commands_run = set()
-queued = []  # (text, stamp, mode) of input Claude queued during the turn
 
 def begin_turn(text):
     global n_turns
@@ -597,6 +709,8 @@ while True:
             e = buf.find(END, s + 1) if s >= 0 else -1
             if e < 0:
                 break
+            if boxed and s:
+                keys(buf[:s])  # pressed right before it
             text = buf[s + len(START):e].decode("utf-8", "replace")
             buf = buf[e + len(END):]
             while os.path.exists(os.path.join(ctl, "hold-prompt")):
@@ -607,16 +721,34 @@ while True:
             if dialogs:
                 events.write("into the question %s\n" % text)
                 continue
+            if in_box == "!" and text.startswith("!"):
+                text = text[1:]  # for the sign that is there, as older versions did
+            bang = boxed and (in_box.startswith("!") or text.startswith("!") and len(text) <= FOLDED)
             text, in_box = in_box + text, ""
+            if boxed and text.endswith("\\"):
+                in_box = text[:-1] + "\n"
+                events.write("another line %s\n" % text)
+                draw()
+                continue
             text_taken()
             if boxed and text.startswith("/"):
                 command(text)
+                continue
+            if bang and not (turns or shell):
+                run_shell(text)
                 continue
             # Like a real agent's interface, show the prompt on the screen
             # (only when the test asks: `echo` in the control directory).
             if os.path.exists(os.path.join(ctl, "echo")):
                 os.write(1, text.replace("\n", "\r\n").encode("utf-8") + b"\r\n")
             queue = os.path.join(ctl, "queue")
+            if shell or bang:
+                # 2.1.358: no hook before it is taken out again.
+                log({"type": "queue-operation", "operation": "enqueue"})
+                queued.append((text, stamp_now(), "behind"))
+                events.write("queued %s\n" % text)
+                draw()
+                continue
             if settings and turns and os.path.exists(queue):
                 # Claude Code 2.1.302 queues input written during a turn.
                 mode = open(queue).read().strip() or "tool"
@@ -678,6 +810,8 @@ while True:
             if line.strip():
                 log(json.loads(line))
         events.write("transcribed %d\n" % transcribed)
+    if shell:
+        follow_shell()
     interrupt = os.path.join(ctl, "interrupt")
     if turns and os.path.exists(interrupt):
         os.remove(interrupt)
@@ -699,8 +833,8 @@ while True:
             pass
         os.remove(complete)
         turn = turns.pop(0)
-        later = [q for q in queued if q[2] == "text"]
-        for k, (text, stamp, _) in enumerate([q for q in queued if q[2] != "text"]):
+        later = [q for q in queued if q[2] in ("text", "behind")]
+        for k, (text, stamp, _) in enumerate([q for q in queued if q[2] not in ("text", "behind")]):
             # Taken at a tool boundary, inside the turn: no user entry.
             log({"type": "queue-operation", "operation": "remove", "content": tagged(text).strip(),
                  "reason": "absorbed_mid_turn"})
@@ -716,9 +850,14 @@ while True:
         else:
             api_error(turn, error)
         events.write("completed %s\n" % turn)
-        for text, _, _ in later:
+        for text, _, mode in later:
             # Queued during the text: the next turn's prompt, no hook.
             log({"type": "queue-operation", "operation": "dequeue"})
+            if mode == "behind" and text.startswith("!"):
+                run_shell(text)
+                continue
+            if mode == "behind":
+                fire("UserPromptSubmit", {"prompt": tagged(text), "prompt_id": "turn-%d" % (n_turns + 1)})
             n_turns += 1
             turn = "turn-%d" % n_turns
             log({"type": "user", "uuid": "u-%d" % n_turns, "promptId": turn, "promptSource": "queued",

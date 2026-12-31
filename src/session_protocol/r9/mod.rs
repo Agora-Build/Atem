@@ -79,6 +79,7 @@ mod tests;
 #[cfg(test)]
 mod unlock_tests;
 
+use super::chat_command::{ChatCommand, Judged};
 use super::host::{Attach, Effect, SessionHost};
 use super::journal::Journal;
 #[cfg(test)]
@@ -371,6 +372,9 @@ struct Attached {
     caught_up: bool,
     /// When it was welcomed ([`Now::boot_ms`]).
     welcomed: u64,
+    /// Its device sent `command_open` on a newer connection, and takes the
+    /// answer as the truth: no statement that is read here later counts.
+    ended: bool,
 }
 
 enum Phase {
@@ -473,6 +477,22 @@ pub struct CommandCall {
     /// How long before it came its channel was welcomed, the machine's sleep
     /// included.
     pub elapsed_ms: u64,
+    /// Its device had sent `command_open` on a newer connection before.
+    pub ended: bool,
+}
+
+/// A `!` command of the chat (session-v1 R9.19), judged here at the host's
+/// committed head. The runtime lets it in (`runtime::command_pass`), before
+/// the next message is read.
+pub struct ChatCommandCall {
+    pub attachment: String,
+    /// The submit it came as.
+    pub message: R8Envelope,
+    pub command: ChatCommand,
+    pub judged: Judged,
+    /// As [`CommandCall`]'s.
+    pub elapsed_ms: u64,
+    pub ended: bool,
 }
 
 /// A `host.keys` op of a custodian at the host's committed head (K rotation
@@ -513,6 +533,7 @@ pub struct R9Host {
     creds_calls: VecDeque<CredsCall>,
     /// The `host.commands` requests waiting for the runtime.
     command_calls: VecDeque<CommandCall>,
+    chat_commands: VecDeque<ChatCommandCall>,
     /// A custodian's channel was welcomed ([`R9Host::take_custodian_came`]).
     custodian_came: bool,
     /// K rotation v2's carrier (`host.keys`, session-v1 R9.16): served on a
@@ -1164,6 +1185,7 @@ impl R9Host {
             cred: None,
             creds_calls: VecDeque::new(),
             command_calls: VecDeque::new(),
+            chat_commands: VecDeque::new(),
             custodian_came: false,
             keys: false,
             keys_calls: VecDeque::new(),
@@ -2192,6 +2214,7 @@ impl R9Host {
             grant: hello.grant.clone(),
             caught_up,
             welcomed: parts.now.boot_ms,
+            ended: false,
         }));
         self.by_attachment.insert(attachment, handle.to_string());
         effects
@@ -2679,7 +2702,47 @@ impl R9Host {
                 _ => {}
             }
         }
-        parts.host.receive(att, plain, parts.now.mono)
+        let message = r8::decode(plain);
+        if let Ok(message) = &message
+            && let Some(command) = ChatCommand::of(message)
+        {
+            self.chat_command(att, authority, message.clone(), command, parts);
+            return Vec::new();
+        }
+        parts.host.receive_decoded(att, message, parts.now.mono)
+    }
+
+    /// A `!` command of the chat: judged, then handed to the runtime.
+    fn chat_command<J: Journal>(
+        &mut self,
+        att: &str,
+        authority: &Authority,
+        message: R8Envelope,
+        command: ChatCommand,
+        parts: &mut Parts<'_, J>,
+    ) {
+        let Some(channel) = self.attached(att) else {
+            return;
+        };
+        let list = match &parts.list {
+            DeviceList::Open { m, .. } => Some(m.membership()),
+            _ => None,
+        };
+        let host_id = &parts.host.context().atem_device_id;
+        let judged = command.judge(authority, list, host_id, channel.channel.channel_id());
+        self.chat_commands.push_back(ChatCommandCall {
+            attachment: att.to_owned(),
+            message,
+            command,
+            judged,
+            elapsed_ms: parts.now.boot_ms.saturating_sub(channel.welcomed),
+            ended: channel.ended,
+        });
+    }
+
+    /// The `!` commands that came with the last message.
+    pub fn take_chat_commands(&mut self) -> Vec<ChatCommandCall> {
+        std::mem::take(&mut self.chat_commands).into()
     }
 
     /// `host_enc_key_get` → `host_enc_key{re}` (session-v1 R9.14 item 8;
@@ -2955,6 +3018,7 @@ impl R9Host {
             return;
         };
         let (channel_id, welcomed) = (channel.channel.channel_id(), channel.welcomed);
+        let ended = channel.ended;
         let judge = |request: &CommandsRequest| {
             let principal = &authority.principal;
             let (DeviceList::Open { m, .. }, Principal::Native { device_id }) =
@@ -2981,6 +3045,11 @@ impl R9Host {
         let judged = CommandsRequest::decode(plain)
             .map_err(commands::Refusal::Invalid)
             .and_then(|request| judge(&request).map(|by| (request, by)));
+        // At once, and whatever becomes of the request: nothing that is read
+        // after it on an older connection may still run.
+        if matches!(judged, Ok((CommandsRequest::Open { .. }, _))) {
+            self.end_earlier_of_device(att);
+        }
         let calls = self.command_calls.iter();
         let waiting = calls.filter(|call| !call.request.only_stops()).count();
         let refusal = match judged {
@@ -2997,6 +3066,7 @@ impl R9Host {
                     request,
                     command,
                     elapsed_ms: parts.now.boot_ms.saturating_sub(welcomed),
+                    ended,
                 });
             }
         };
@@ -3012,18 +3082,22 @@ impl R9Host {
         calls.into()
     }
 
-    /// The attachments of `attachment`'s device that were there before it.
-    pub fn earlier_of_device(&self, attachment: &str) -> Vec<String> {
+    /// On the attachments of `attachment`'s device that were there before it no
+    /// statement counts from now on ([`Attached::ended`]).
+    fn end_earlier_of_device(&mut self, attachment: &str) {
         let Some(this) = self.attached(attachment) else {
-            return Vec::new();
+            return;
         };
-        self.by_attachment
-            .keys()
-            .filter(|&other| other != attachment)
-            .filter_map(|other| self.attached(other))
-            .filter(|a| a.authority.name() == this.authority.name() && a.welcomed <= this.welcomed)
-            .map(|a| a.attachment.clone())
-            .collect()
+        let (device, welcomed) = (this.authority.name(), this.welcomed);
+        for chan in self.chans.values_mut() {
+            if let Phase::Open(a) = &mut chan.phase
+                && a.attachment != attachment
+                && a.authority.name() == device
+                && a.welcomed <= welcomed
+            {
+                a.ended = true;
+            }
+        }
     }
 
     /// Whether `attachment` may see the owner's commands at the committed

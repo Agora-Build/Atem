@@ -6020,7 +6020,7 @@ final class ConformanceTests: XCTestCase {
         func cmdStatement(_ v: Any?) -> CommandStatement {
             let f = o(v)
             let run: CommandRunStatement? = s(f["kind"]) == "on" ? nil : CommandRunStatement(sessionId: s(f["session_id"]), processGen: s(f["process_gen"]),
-                text: s(f["text"]))
+                text: s(f["text"]), inChat: s(f["kind"]) == "chat")
             return CommandStatement(account: s(f["account"]), signer: s(f["signer"]), hostId: s(f["host_id"]), channelId: s(f["channel_id"]),
                 ageMs: u(f["age_ms"]), runId: s(f["run_id"]), run: run)
         }
@@ -6034,7 +6034,7 @@ final class ConformanceTests: XCTestCase {
             }
             #endif
             let statements = a(cmd["statements"]).map(o)
-            try eq(statements.count, 8)
+            try eq(statements.count, 13)
             for c in statements {
                 let name = s(c["name"])
                 let statement = cmdStatement(c["fields"])
@@ -6062,13 +6062,13 @@ final class ConformanceTests: XCTestCase {
                 try throwsCode("bad_signature") { _ = try request.finish(signature: Data(repeating: 1, count: 64)) }
             }
             let unread = a(cmd["parse_refused"]).map(o)
-            try eq(unread.count, 38)
+            try eq(unread.count, 57)
             for c in unread {
                 try refusedFor(s(c["why"]), s(c["name"])) { _ = try commandStatementRead(statement: unhex(s(c["statement"]))) }
             }
             let frozen = try hlFrozen()
             let refused = a(cmd["requests_refused"]).map(o)
-            try eq(refused.count, 12)
+            try eq(refused.count, 18)
             for c in refused {
                 var detail: String? = nil
                 do {
@@ -6084,6 +6084,12 @@ final class ConformanceTests: XCTestCase {
                 let problem = commandTextProblem(text: s(c["text"])).map { snake("\($0)") }
                 try eq(problem, c["problem"] as? String, s(c["name"]))
             }
+            let chats = a(cmd["chat_texts"]).map(o)
+            try eq(chats.count, 31)
+            for c in chats { try eq(isChatCommand(text: s(c["text"])), hlFlag(c["chat"]), s(c["name"])) }
+            // A `!` command's two calls on a connection.
+            _ = ClientConnection.chatCommandRequest(log:sessionId:text:nowMs:)
+            _ = ClientConnection.submitChatCommand(command:nowMs:)
         }
         check("commands: each message a host sends, read or refused with why") {
             func number(_ v: Any?) -> UInt64? { (v as? NSNumber)?.uint64Value }

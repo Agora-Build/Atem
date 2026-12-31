@@ -3,12 +3,12 @@
 //! host with a pinned list: `host.creds`' requests answered, or handed to
 //! [`Holder`] or to the runtime's unlock; the Station's newest lock
 //! statement asked for when Atem's link to it came up, and again until it
-//! answered (after the pause of the other reads there); the groups the
-//! host left, and what it stores and may not hold any more
-//! (`memory::may_hold`); the sessions that ended; the holder's turn; and what
-//! that changed: the unlocks that end, the unlock the host opens by itself
-//! ("Automatic unlock"), the key proxies that drop what they hold, the state
-//! the r9 host gives its native members. The access requests'
+//! answered (after the pause of the other reads there), and when a grant
+//! waits for it; the groups the host left, and what it stores and may not
+//! hold any more (`memory::may_hold`); the sessions that ended; the holder's
+//! turn; and what that changed: the unlocks that end, the unlock the host
+//! opens by itself ("Automatic unlock"), the key proxies that drop what they
+//! hold, the state the r9 host gives its native members. The access requests'
 //! pass goes with it (`cred_requests.rs`).
 use super::*;
 use crate::runtime::cred_launch;
@@ -191,6 +191,11 @@ impl Locks {
         self.link.is_some() && self.ask.is_none() && self.asking.is_none()
     }
 
+    /// The Station's statement is being read, or is to be read now.
+    fn reading(&self) -> bool {
+        self.asking.is_some() || self.ask.is_some_and(|at| at <= Instant::now())
+    }
+
     /// The Station's statement, when it was asked for and has come.
     fn asked(&mut self) -> Option<SignedStatement> {
         if let Some(asking) = &self.asking {
@@ -283,8 +288,8 @@ impl HostBridge {
             self.locks.link = link;
             self.locks.ask = link.is_some().then(Instant::now);
         }
-        // A grant came while a manager's lock is in force: the statement
-        // that clears it may be there.
+        // A grant waits for the statement that clears a manager's lock: it
+        // may be there.
         if self.unlock.unlocks.take_lock_due() {
             self.locks.ask = Some(Instant::now());
         }
@@ -366,6 +371,12 @@ impl HostBridge {
             |by| session_of(by).is_some_and(|sid| !runs(sid)),
             SESSION_ENDED,
         );
+        // After the unlocks that end: a grant that waited for the Station's
+        // statement goes on, once that is judged or the lock is cleared.
+        let holder = &self.locks.holder;
+        if holder.judged() && !(self.locks.reading() && holder.locked_by_manager()) {
+            unlocks.lock_read();
+        }
         if !self.locks.begins.is_empty()
             && let Some(asked) = unlocks.open_for_host(host.wall_ms)
         {

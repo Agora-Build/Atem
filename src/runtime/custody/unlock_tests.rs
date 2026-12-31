@@ -868,8 +868,7 @@ fn a_whole_host_grant_ends_every_sessions_unlock() {
 }
 
 /// The host ends its unlocks: a session's end that session's, a lock all of
-/// them. A grant refused for a manager's lock leaves its unlock open and
-/// asks for the statement that clears it, once.
+/// them.
 #[test]
 fn the_host_withdraws_its_unlocks() {
     let rig = Rig::new();
@@ -889,19 +888,168 @@ fn the_host_withdraws_its_unlocks() {
     );
     assert!(rig.unlocks.is_open(host, U1));
 
-    assert!(!rig.unlocks.take_lock_due());
-    assert_eq!(
-        agent(&rig, U1, GrantEnd::LockedByManager),
-        Some(Step::Closed)
-    );
-    assert!(rig.unlocks.is_open(host, U1), "the unlock stays open");
-    assert!(rig.unlocks.take_lock_due());
-    assert!(!rig.unlocks.take_lock_due());
-
     rig.unlocks.withdraw(|_| true, "this host was locked");
     assert_eq!(
         rig.unlocks.outcome(host),
         Some(Outcome::Withdrawn("this host was locked"))
     );
     assert_eq!(rig.unlocks.pending(U1, rig.at()), None);
+}
+
+/// The agent of a host locked by hand: how often it judged a grant, and
+/// whether the lock is cleared. It opens the keys once.
+#[derive(Default)]
+struct LockedHost {
+    judged: AtomicU64,
+    cleared: std::sync::atomic::AtomicBool,
+    open: std::sync::atomic::AtomicBool,
+}
+
+impl CredAgentApi for LockedHost {
+    fn call(
+        &self,
+        _: crate::memory::cred_agent::Request,
+    ) -> anyhow::Result<crate::memory::cred_agent::Reply> {
+        use crate::memory::custody_grant::ALREADY_UNLOCKED;
+        self.judged.fetch_add(1, Ordering::SeqCst);
+        if !self.cleared.load(Ordering::SeqCst) {
+            return Err(Coded::error(LOCKED_BY_MANAGER, "locked by hand"));
+        }
+        if self.open.swap(true, Ordering::SeqCst) {
+            return Err(Coded::error(ALREADY_UNLOCKED, "the first grant won"));
+        }
+        Ok(crate::memory::cred_agent::Reply::CustodyUnlocked(
+            Unlocked {
+                storage_kid: "5c6d7e8f".into(),
+                signer: "dev-mac".into(),
+                file: "current".into(),
+                via_prev: false,
+            },
+        ))
+    }
+}
+
+/// A grant for `unlock_id` judged by `agent` on a thread of its own, once
+/// the first refusal asked for the Station's statement: its answer's code.
+fn judged_again(
+    rig: &Rig,
+    agent: &Arc<LockedHost>,
+    unlock_id: &'static str,
+) -> std::sync::mpsc::Receiver<Result<Unlocked, String>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (unlocks, judge) = (rig.unlocks.clone(), agent.clone());
+    std::thread::spawn(move || {
+        let grant = serde_json::from_value(serde_json::json!({
+            "grant": {"statement": "", "signature": ""}, "encapped_key": "", "ciphertext": "",
+        }))
+        .unwrap();
+        let judged = unlocks.judge(judge.as_ref(), unlock_id, "", &grant);
+        let _ = tx.send(judged.map_err(|e| e.downcast_ref::<Coded>().unwrap().code.clone()));
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !rig.unlocks.take_lock_due() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no statement asked for"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    rx
+}
+
+/// A thread's answer (a wait that never ends fails the test).
+fn told<T>(rx: &std::sync::mpsc::Receiver<T>) -> T {
+    rx.recv_timeout(Duration::from_secs(9)).expect("an answer")
+}
+
+/// A grant refused for a lock by hand asks for the Station's newest lock
+/// statement and is judged once more when that was judged: taken when it
+/// cleared the lock, refused when the lock stands, and no third time.
+#[test]
+fn a_grant_refused_for_a_lock_by_hand_is_judged_once_more() {
+    let rig = Rig::new();
+    let run = rig.start();
+    let agent = Arc::new(LockedHost::default());
+    assert!(!rig.unlocks.take_lock_due());
+    let stands = judged_again(&rig, &agent, U1);
+    assert!(!rig.unlocks.take_lock_due(), "asked for once");
+    assert!(stands.try_recv().is_err(), "it waits");
+    rig.unlocks.lock_read();
+    assert_eq!(told(&stands), Err(LOCKED_BY_MANAGER.into()));
+    assert_eq!(agent.judged.load(Ordering::SeqCst), 2);
+    assert!(!rig.unlocks.take_lock_due());
+    assert!(rig.unlocks.is_open(run, U1), "the unlock stays open");
+
+    let cleared = judged_again(&rig, &agent, U1);
+    agent.cleared.store(true, Ordering::SeqCst);
+    rig.unlocks.lock_read();
+    assert_eq!(told(&cleared).unwrap().signer, "dev-mac");
+    assert_eq!(agent.judged.load(Ordering::SeqCst), 4);
+}
+
+/// The wait for the statement ends by itself.
+#[test]
+fn a_grant_waits_for_the_statement_only_so_long() {
+    let rig = Rig::new();
+    rig.start();
+    assert!(rig.unlocks.newest_lock(U1, Duration::from_millis(20)));
+    assert!(!rig.unlocks.newest_lock(U2, Duration::MAX), "no such run");
+}
+
+/// An owner's denial, a lock and the operation's going away while a grant
+/// waits for the statement: the wait ends, and the grant isn't judged again
+/// although the lock is cleared by then.
+#[test]
+fn a_grant_isnt_judged_again_once_its_unlock_ends() {
+    type End = fn(&Rig, RunId);
+    let ends: [(&str, End); 3] = [
+        ("denied", |rig, _| {
+            let denied = denied(U1, DeniedCode::OwnerDenied);
+            let AnswerBody::Denied(body) = &denied.body else {
+                unreachable!()
+            };
+            let judged = rig.unlocks.judge_denied("dev-phone", &denied, body);
+            assert_eq!(judged, Judged::Held);
+        }),
+        ("locked", |rig, _| rig.unlocks.withdraw(|_| true, "locked")),
+        ("left", |rig, run| assert_eq!(rig.unlocks.leave(run), None)),
+    ];
+    for (what, end) in ends {
+        let rig = Rig::new();
+        let run = rig.start();
+        let agent = Arc::new(LockedHost::default());
+        let ticket = rig.unlocks.begin_grant(U1, rig.at()).unwrap();
+        let waits = judged_again(&rig, &agent, U1);
+        agent.cleared.store(true, Ordering::SeqCst);
+        end(&rig, run);
+        assert_eq!(told(&waits), Err(LOCKED_BY_MANAGER.into()), "{what}");
+        assert_eq!(agent.judged.load(Ordering::SeqCst), 1, "{what}");
+        rig.unlocks.end_grant(&ticket, GrantEnd::NotTaken);
+        assert_eq!(rig.unlocks.open_runs(), 0, "{what}");
+    }
+}
+
+/// Another grant that opens the keys meanwhile ends the wait, and the agent
+/// says that the first grant won, also when the operation has read its end.
+#[test]
+fn a_waiting_grant_finds_that_the_other_copy_won() {
+    let rig = Rig::new();
+    let run = rig.start();
+    let agent = Arc::new(LockedHost::default());
+    let [waiting, other] = [(); 2].map(|()| rig.unlocks.begin_grant(U1, rig.at()).unwrap());
+    let waits = judged_again(&rig, &agent, U1);
+    agent.cleared.store(true, Ordering::SeqCst);
+    agent.open.store(true, Ordering::SeqCst);
+    let mac = unlocked("dev-mac", "5c6d7e8f");
+    assert_eq!(rig.unlocks.end_grant(&other, mac), Step::Ended);
+    let outcome = rig.unlocks.leave(run);
+    assert!(matches!(outcome, Some(Outcome::Granted { .. })));
+    assert_eq!(told(&waits), Err("already_unlocked".into()));
+    let ended = rig.unlocks.end_grant(&waiting, GrantEnd::AlreadyUnlocked);
+    assert_eq!(ended, Step::Closed);
+    assert_eq!(
+        rig.unlocks.outcome(run),
+        None,
+        "forgotten once it is judged"
+    );
 }

@@ -407,6 +407,13 @@ impl PtyInput {
         self.enqueue_fenced_request(bytes, epoch, sequence, not_after, partial, (true, true))
     }
 
+    /// The `!` that turns the agent's shell mode on, as a key: held back like a
+    /// chat prompt, and not counted as terminal input.
+    pub fn sign_fenced(&self, epoch: u64, sequence: u64, not_after: Option<u64>) -> Result<()> {
+        let sign = b"!".to_vec();
+        self.enqueue_fenced_request(sign, epoch, sequence, not_after, false, (true, false))
+    }
+
     /// `text` typed as keystrokes (never a paste), then Enter `enter_after`
     /// later, as one fenced write held back like a chat prompt: a
     /// session-v1 `model` switch's `/model <name>` (designs/agent-auth.md

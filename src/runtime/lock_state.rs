@@ -246,6 +246,17 @@ impl Holder {
             && self.auto()
     }
 
+    /// Every statement given was judged, and [`Holder::locked_by_manager`]
+    /// says what they came to.
+    pub fn judged(&self) -> bool {
+        !self.judging
+    }
+
+    /// The newest statement applied has `locked` set.
+    pub fn locked_by_manager(&self) -> bool {
+        self.kept.locked_by().is_some()
+    }
+
     /// No lock by hand, nor the off switch, keeps the host from asking for
     /// its unlock by itself.
     pub fn auto(&self) -> bool {

@@ -8,20 +8,27 @@
 //! log. One that restarts the runtime goes on, and what a killed runtime left
 //! ends with the next one's start. The rules one by one are in
 //! `src/runtime/command_pass_tests.rs`.
+//!
+//! And a `!` command of the chat, which the agent runs, with a fake Claude and a
+//! fake Codex that do what the real ones were seen to do: from its message to
+//! its output and the answer, over a restart of the runtime, and stopped. The
+//! rules are in `src/runtime/chat_command_tests.rs`.
 #![cfg(target_os = "linux")]
 
 mod support;
 
 use atem_client::KeyProvider;
 use atem_client::connect::{Attached, Event, Identity};
+use atem_client::session::wire;
 use serde_json::{Value, json};
 use std::fs::File;
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 use support::astation::{FakeAstation, write_verified_pairing};
 use support::r9::{Out, Router, client_ms, write_pin};
 use support::r9log::{MAC, TestLog, auth, secret};
-use support::{Sandbox, start_time, within};
+use support::{Sandbox, python_ready, start_time, within};
 
 const HOST: &str = "host-commands";
 const WAIT: Duration = Duration::from_secs(60);
@@ -91,7 +98,7 @@ impl Dev {
         }
     }
 
-    /// The next message of the owner's commands (or error) `wanted` accepts.
+    /// The next message `wanted` accepts.
     fn wait(&mut self, router: &mut Router, wanted: impl Fn(&Value) -> bool) -> Value {
         let start = Instant::now();
         loop {
@@ -107,6 +114,10 @@ impl Dev {
                     Event::Family(family) => family.data,
                     Event::Error(e) => {
                         Some(json!({"re": e.re, "code": e.code, "detail": e.detail}))
+                    }
+                    Event::Session(message) => {
+                        let message = wire::to_value(&wire::Envelope::Session(message));
+                        Some(message["data"].clone())
                     }
                     _ => None,
                 });
@@ -164,6 +175,75 @@ impl Dev {
         };
         self.wait(router, ended)["run"].clone()
     }
+
+    /// Opens a chat on `sid`: the state it says, and its messages.
+    fn open_chat(&mut self, router: &mut Router, sid: &str) -> (Value, Vec<Value>) {
+        let binding = self.a.binding(sid, client_ms()).unwrap();
+        let open = json!({"type": "agentChat", "data": {"v": 1, "op": "open",
+            "conversationId": format!("c-{}", self.handle), "agentId": sid, "binding": binding}});
+        let frame = self.a.send(&open, client_ms()).unwrap();
+        router.frame(self.handle, &frame);
+        let opened = self.wait(router, |data| data["op"] == "opened");
+        self.wait(router, |data| data["op"] == "history_end");
+        let (page, rest) = (self.inbox.drain(..)).partition(|data| data["history"] == true);
+        self.inbox = rest;
+        (opened["status"]["state"].clone(), page)
+    }
+
+    /// `text` confirmed and sent as a message: the request's id and the answer.
+    fn bang(
+        &mut self,
+        router: &mut Router,
+        log: &TestLog,
+        sid: &str,
+        text: &str,
+    ) -> (String, Value) {
+        let request = (self
+            .a
+            .chat_command_request(&log.log, sid, text, client_ms()))
+        .unwrap();
+        let signature = log.keys.sign(&auth(self.device), request.signing_input());
+        let id = request.statement().run_id.clone();
+        let signed = request.finish(&signature.unwrap()).unwrap();
+        let sent = self.a.submit_chat_command(&signed, client_ms()).unwrap();
+        (id, self.answer(router, sent))
+    }
+
+    /// The final receipt of `request_id`: its state and its detail.
+    fn settled(&mut self, router: &mut Router, request_id: &str) -> [Value; 2] {
+        let settled = |data: &Value| {
+            let state = data["state"].as_str().unwrap_or_default();
+            data["op"] == "receipt"
+                && data["request_id"] == request_id
+                && !["accepted", "executing"].contains(&state)
+        };
+        let receipt = self.wait(router, settled);
+        [receipt["state"].clone(), receipt["detail"].clone()]
+    }
+
+    /// The next version of the message of `request_id` that `is` accepts.
+    fn message(
+        &mut self,
+        router: &mut Router,
+        request_id: &str,
+        is: impl Fn(&Value) -> bool,
+    ) -> Value {
+        self.wait(router, |data| {
+            data["op"] == "message" && data["requestId"] == request_id && is(data)
+        })
+    }
+
+    fn is(&mut self, router: &mut Router, state: &str) {
+        self.wait(router, |data| {
+            data["op"] == "status" && data["state"] == state
+        });
+    }
+
+    /// How the turn of `request_id` ended.
+    fn over(&mut self, router: &mut Router, request_id: &str) -> Value {
+        let over = |data: &Value| data["op"] == "complete" && data["requestId"] == request_id;
+        self.wait(router, over)["outcome"].clone()
+    }
 }
 
 /// The switch, as `atem config show` has it.
@@ -197,6 +277,50 @@ fn session(sandbox: &Sandbox) -> String {
     let sid = frontend.detach();
     sandbox.track();
     sid
+}
+
+/// A session of the fake Claude or the fake Codex, each with its input box, ready
+/// for a message, and the directory that its test speaks to it with.
+fn boxed_agent(sandbox: &Sandbox, program: &str) -> (String, PathBuf) {
+    let (fake, bin) = match program {
+        "claude" => ("approvals/fake-agent.py", "CLAUDE_CLI_BIN"),
+        _ => ("chat/fake-codex.py", "CODEX_CLI_BIN"),
+    };
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let (fake, ctl) = (fixtures.join(fake), sandbox.dir.path().join("agent"));
+    let codex_home = sandbox.dir.path().join("codex-home");
+    std::fs::create_dir(&ctl).unwrap();
+    File::create(ctl.join("box")).unwrap();
+    let env = [
+        (bin, fake.to_str().unwrap()),
+        ("FAKE_DIR", ctl.to_str().unwrap()),
+        ("CODEX_HOME", codex_home.to_str().unwrap()),
+    ];
+    let launch = ["agent", "launch", program];
+    let mut frontend = sandbox.spawn(&launch, &sandbox.home, &env);
+    // Claude's box is there once its last line is.
+    let shows = match program {
+        "claude" => "? for shortcuts",
+        _ => "Ask Codex",
+    };
+    within("its box", || frontend.text().contains(shows));
+    if program == "codex" {
+        // It says nothing of itself before its first prompt.
+        frontend.send(b"hello\r");
+        within("its first turn", || {
+            did(&ctl).contains("prompt turn-1 hello")
+        });
+        File::create(ctl.join("complete")).unwrap();
+        within("its end", || did(&ctl).contains("completed turn-1"));
+    }
+    let sid = frontend.detach();
+    sandbox.track();
+    (sid, ctl)
+}
+
+/// What the fake agent did, a line each.
+fn did(ctl: &std::path::Path) -> String {
+    std::fs::read_to_string(ctl.join("events")).unwrap_or_default()
 }
 
 /// The marks of the commands that run.
@@ -387,4 +511,154 @@ fn what_a_killed_runtime_left_ends_with_the_next_start() {
         read().iter().all(|pid| start_time(*pid).is_none())
     });
     within("no mark", || marks(&sandbox) == 0);
+}
+
+/// Claude answers in the command's turn and tells no exit code.
+#[test]
+fn claude_runs_a_command_of_the_chat() {
+    a_command_of_the_chat("claude");
+}
+
+/// Codex tells the exit code and doesn't answer.
+#[test]
+fn codex_runs_a_command_of_the_chat() {
+    a_command_of_the_chat("codex");
+}
+
+fn a_command_of_the_chat(program: &str) {
+    python_ready();
+    let (sandbox, log, astation) = paired();
+    let settings = sandbox.config().join("config.toml");
+    std::fs::write(settings, "[codex]\nhooks = true\n").unwrap();
+    let _station = support::station::Online::unproved(&astation, &log, HOST, 1);
+    let runtime = Runtime::start(&sandbox, &astation);
+    let (sid, ctl) = boxed_agent(&sandbox, program);
+    let router = &mut Router::new(&astation);
+    let mut mac = Dev::connect(router, &log, "mac", MAC);
+    let mut phone = Dev::connect(router, &log, "phone", "dev-phone");
+    phone.open_chat(router, &sid);
+    let (_, refused) = phone.bang(router, &log, &sid, "!echo x");
+    assert_eq!(refused["detail"], "commands are off on this host");
+    mac.turn_on(router, &log);
+
+    // Its message and the state are there while it runs, and after a restart.
+    let text = "!echo out-$((6 * 7)); until [ -e go ]; do sleep 0.05; done; echo end";
+    let (id, answer) = phone.bang(router, &log, &sid, text);
+    assert_eq!(answer["state"], "accepted", "{answer}");
+    let typed = [json!("completed"), json!("sent as a command")];
+    assert_eq!(phone.settled(router, &id), typed);
+    let message = phone.message(router, &id, |_| true);
+    let (command, shown) = (&message["command"], &message["parts"][0]["markdown"]);
+    assert_eq!((command, shown), (&json!(true), &json!(text)));
+    phone.is(router, "working");
+    within("the command", || did(&ctl).contains(text));
+    let (_, busy) = phone.bang(router, &log, &sid, "!echo x");
+    let why = "the agent is busy; wait for the current turn to finish";
+    assert_eq!(
+        (&busy["code"], &busy["detail"]),
+        (&json!("busy"), &json!(why))
+    );
+
+    runtime.stop();
+    let _runtime = Runtime::start(&sandbox, &astation);
+    let router = &mut Router::new(&astation);
+    let mut phone = Dev::connect(router, &log, "phone-2", "dev-phone");
+    let (state, page) = phone.open_chat(router, &sid);
+    let of_id = page.iter().filter(|data| data["requestId"] == *id);
+    let [again] = of_id.collect::<Vec<_>>()[..] else {
+        panic!("{page:?}")
+    };
+    assert_eq!(
+        (&state, &again["messageId"]),
+        (&json!("working"), &message["messageId"])
+    );
+    assert_eq!(again["parts"].as_array().unwrap().len(), 1, "{again}");
+    assert_eq!(queried(&mut phone, router, &sid, &id), typed);
+
+    File::create(sandbox.home.join("go")).unwrap();
+    let whole = phone.message(router, &id, |data| data["parts"][1]["kind"] == "output");
+    assert_eq!(whole["messageId"], message["messageId"]);
+    let output = &whole["parts"][1];
+    let printed = output["text"].as_str().unwrap();
+    assert_eq!(printed.trim_end(), "out-42\nend");
+    match program {
+        "claude" => {
+            assert!(output["exit_code"].is_null(), "{output}");
+            File::create(ctl.join("complete")).unwrap();
+        }
+        _ => assert_eq!(output["exit_code"], 0),
+    }
+    assert_eq!(phone.over(router, &id), "done");
+    phone.is(router, "ready");
+
+    // Stopped, it leaves nothing in the agent's input.
+    let text = "!exec sleep 600";
+    let (id, answer) = phone.bang(router, &log, &sid, text);
+    assert_eq!(answer["state"], "accepted", "{answer}");
+    assert_eq!(phone.settled(router, &id), typed);
+    phone.is(router, "working");
+    // A message waits on the host: a Stop would leave it in Claude's box, beside
+    // the command. Codex takes it.
+    let said = uuid::Uuid::new_v4().to_string();
+    let deliver = Some(wire::Deliver::Queue);
+    let sent = (phone.a).submit_prompt(&sid, &said, "hello", &[], deliver, client_ms());
+    let answer = phone.answer(router, sent.unwrap());
+    assert_eq!(answer["state"], "accepted", "{answer}");
+    if program == "claude" {
+        phone.wait(router, |data| {
+            data["op"] == "waiting" && data["requestId"] == *said
+        });
+    } else {
+        let taken = [json!("completed"), json!("delivered while busy")];
+        assert_eq!(phone.settled(router, &said), taken);
+    }
+    let stop = uuid::Uuid::new_v4().to_string();
+    let binding = phone.a.binding(&sid, client_ms()).unwrap();
+    let interrupt = json!({"type": "session", "data": {"v": 1, "op": "submit",
+        "id": uuid::Uuid::new_v4().to_string(), "binding": binding, "request_id": stop,
+        "kind": "interrupt", "payload": {}}});
+    let frame = phone.a.send(&interrupt, client_ms()).unwrap();
+    router.frame(phone.handle, &frame);
+    assert_eq!(phone.settled(router, &stop)[0], "completed");
+    assert_eq!(phone.over(router, &id), "interrupted");
+    phone.is(router, "ready");
+    if program == "claude" {
+        // It goes by itself.
+        phone.message(router, &said, |_| true);
+    }
+    let last = did(&ctl);
+    let last = last
+        .lines()
+        .rfind(|line| !line.starts_with("input "))
+        .unwrap();
+    match program {
+        "claude" => {
+            assert_eq!(last, "emptied");
+            File::create(ctl.join("complete")).unwrap();
+            let done = [json!("completed"), json!("done")];
+            assert_eq!(phone.settled(router, &said), done);
+        }
+        _ => {
+            assert!(last.starts_with("interrupted "), "{last}");
+            let aborted = |data: &Value| data["parts"][1]["text"] == "command aborted by user";
+            assert!(phone.message(router, &id, aborted)["parts"][1]["exit_code"].is_null());
+        }
+    }
+
+    let written = std::fs::read_to_string(sandbox.dir.path().join("runtime.log")).unwrap();
+    for private in ["out-42", "until [", "sleep 600", "aborted by user"] {
+        assert!(
+            !written.contains(private),
+            "{private} in the log:\n{written}"
+        );
+    }
+}
+
+/// What `receipt_query` says of `request_id`: its state and its detail.
+fn queried(phone: &mut Dev, router: &mut Router, sid: &str, request_id: &str) -> [Value; 2] {
+    let ids = [request_id.to_owned()];
+    let sent = phone.a.receipt_query(sid, &ids, client_ms(), None).unwrap();
+    let answer = phone.answer(router, sent);
+    let receipt = &answer["receipts"][0];
+    [receipt["state"].clone(), receipt["detail"].clone()]
 }

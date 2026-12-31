@@ -5774,6 +5774,8 @@ fn a_draft_set_aside_holds_no_message() {
     type_keys(&mut mac, &mut r, &sid, &attached, 1, b"\x13");
     let [_, second] = sends(&mut mac, &mut r, ["First", "Second"]);
     user_message(&mut mac, &mut r, "First");
+    // Not an offer from before the box was seen empty.
+    mac.backlog.retain(|v| v["op"] != "status");
     offered(&mut mac, &mut r, 1);
     assert!(!input(&rig).contains("Second"));
     send_anyway(&mut mac, &mut r, &sid, &chat);

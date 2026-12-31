@@ -4368,12 +4368,12 @@ const cmd = JSON.parse(readFileSync(join(fixturesDir, "session", "commands-v1.js
 const cmdStatement = (f) => ({
   account: f.account, signer: f.signer, hostId: f.host_id, channelId: f.channel_id,
   ageMs: f.age_ms, runId: f.run_id,
-  run: f.kind === "on" ? null : { sessionId: f.session_id, processGen: f.process_gen, text: f.text },
+  run: f.kind === "on" ? null : { sessionId: f.session_id, processGen: f.process_gen, text: f.text, inChat: f.kind === "chat" },
 });
 check("commands: each statement read, signed with a fresh confirmation and finished, or refused with why", () => {
   const log = credLog();
   const store = hlStore();
-  eq(cmd.statements.length, 8);
+  eq(cmd.statements.length, 13);
   for (const c of cmd.statements) {
     const statement = cmdStatement(c.fields);
     same(m.commandStatementRead(unhex(c.statement)), statement, c.name);
@@ -4389,16 +4389,20 @@ check("commands: each statement read, signed with a fresh confirmation and finis
     throwsCode(() => request.finish(new Uint8Array(64).fill(1)), "bad_signature");
     throwsCode(() => m.signCommand(store, new m.CommandRequest(log, statement, "mgr-old")), "bad_signature");
   }
-  eq(cmd.parse_refused.length, 38);
+  eq(cmd.parse_refused.length, 57);
   for (const c of cmd.parse_refused) refusedFor(() => m.commandStatementRead(unhex(c.statement)), c.why, c.name);
   const frozen = hlFrozen();
-  eq(cmd.requests_refused.length, 12);
+  eq(cmd.requests_refused.length, 18);
   for (const c of cmd.requests_refused) {
     const e = throwsCode(() => new m.CommandRequest(c.frozen ? frozen : log, cmdStatement(c.fields), "k"), c.detail);
     eq(e.kind, "request", c.name);
   }
   eq(cmd.texts.length, 164);
   for (const c of cmd.texts) eq(m.commandTextProblem(c.text) ?? null, c.problem, c.name);
+  eq(cmd.chat_texts.length, 31);
+  for (const c of cmd.chat_texts) eq(m.isChatCommand(c.text), c.chat, c.name);
+  // A `!` command's two calls on a connection.
+  for (const call of ["chatCommandRequest", "submitChatCommand"]) eq(typeof m.ClientConnection.prototype[call], "function", call);
 });
 check("commands: each message a host sends, read or refused with why", () => {
   const camel = (k) => k.replace(/_./g, (c) => c[1].toUpperCase());

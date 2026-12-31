@@ -5024,11 +5024,11 @@ fun main(args: Array<String>) {
     val cmd = Json.parse(File(File(dir, "session"), "commands-v1.json").readText())
     fun cmdStatement(f: Any?) = CommandStatement(f["account"].s(), f["signer"].s(), f["host_id"].s(), f["channel_id"].s(),
         f["age_ms"].l().toULong(), f["run_id"].s(),
-        if (f["kind"] == "on") null else CommandRunStatement(f["session_id"].s(), f["process_gen"].s(), f["text"].s()))
+        if (f["kind"] == "on") null else CommandRunStatement(f["session_id"].s(), f["process_gen"].s(), f["text"].s(), f["kind"] == "chat"))
     check("commands: each statement read, signed with a fresh confirmation and finished, or refused with why") {
         val log = credLog()
         val signers = hlManagers()
-        eq(cmd["statements"].arr().size, 8)
+        eq(cmd["statements"].arr().size, 13)
         for (c in cmd["statements"].arr()) {
             val name = c["name"].s()
             val statement = cmdStatement(c["fields"])
@@ -5049,10 +5049,10 @@ fun main(args: Array<String>) {
             throwsCode("bad_signature") { request.finish(ByteArray(64) { 1 }) }
             throwsCode("bad_signature") { signCommand(signers, CommandRequest(log, statement, "mgr-old")) }
         }
-        eq(cmd["parse_refused"].arr().size, 38)
+        eq(cmd["parse_refused"].arr().size, 57)
         for (c in cmd["parse_refused"].arr()) refusedFor(c["why"].s(), c["name"].s()) { commandStatementRead(unhex(c["statement"].s())) }
         val frozen = hlFrozen()
-        eq(cmd["requests_refused"].arr().size, 12)
+        eq(cmd["requests_refused"].arr().size, 18)
         for (c in cmd["requests_refused"].arr()) {
             val refused = try {
                 CommandRequest(if (c["frozen"] == true) frozen else log, cmdStatement(c["fields"]), "k")
@@ -5064,6 +5064,12 @@ fun main(args: Array<String>) {
         }
         eq(cmd["texts"].arr().size, 164)
         for (c in cmd["texts"].arr()) eq(commandTextProblem(c["text"].s())?.name?.lowercase(), c["problem"], c["name"].s())
+        eq(cmd["chat_texts"].arr().size, 31)
+        for (c in cmd["chat_texts"].arr()) eq(isChatCommand(c["text"].s()), c["chat"], c["name"].s())
+        // A `!` command's two calls on a connection.
+        val ask: (ClientConnection, MembershipLog, String, String, ULong) -> CommandRequest = ClientConnection::chatCommandRequest
+        val submit: (ClientConnection, CredSigned, ULong) -> Outgoing = ClientConnection::submitChatCommand
+        check(ask != submit)
     }
     check("commands: each message a host sends, read or refused with why") {
         fun run(r: Any?) = CommandRun(r["run_id"].s(), r["device_id"].s(), r["text"].s(), r["started_at"].l().toULong(),

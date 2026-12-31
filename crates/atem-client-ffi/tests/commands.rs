@@ -75,10 +75,11 @@ fn statement_of(fields: &Value) -> CommandStatement {
         channel_id: s(&fields["channel_id"]),
         age_ms: u(&fields["age_ms"]),
         run_id: s(&fields["run_id"]),
-        run: (fields["kind"] == "run").then(|| CommandRunStatement {
+        run: (fields["kind"] != "on").then(|| CommandRunStatement {
             session_id: s(&fields["session_id"]),
             process_gen: s(&fields["process_gen"]),
             text: s(&fields["text"]),
+            in_chat: fields["kind"] == "chat",
         }),
     }
 }
@@ -149,6 +150,14 @@ fn a_text_says_why_it_cant_run() {
         });
         let got = command_text_problem(s(&case["text"]));
         assert_eq!(got, problem, "{}", case["name"]);
+    }
+}
+
+#[test]
+fn a_text_says_whether_it_is_a_chat_command() {
+    for case in all(&vectors()["chat_texts"]) {
+        let is = is_chat_command(s(&case["text"]));
+        assert_eq!(Value::Bool(is), case["chat"], "{}", case["name"]);
     }
 }
 

@@ -37,16 +37,19 @@ use super::worker_protocol::{
     MAX_OUTPUT, WorkerMsg, WorkerRecord, WorkerSpec, b64, decode_broker, encode_worker,
     write_bytes,
 };
-use crate::chat::adapter::{AgentAdapter, AgentEvent, Capabilities, LogItem};
+use super::worker_shell::{self, InBox};
+use crate::chat::adapter::{AgentAdapter, AgentEvent, Capabilities, LogItem, Outcome};
 use crate::chat::approvals::Agent;
-use crate::chat::session::{ChatSession, State};
+use crate::chat::session::{COMMAND_ID, ChatSession, State};
 use crate::pty_session::{FencedOutcome, PtyEvent, PtyHandle, PtyInput, SpawnSpec};
 use crate::session::{Provider, SessionId};
 use crate::session_protocol::host::{
-    DETAIL_MENU_NOT_CLOSED, DETAIL_MENU_OPEN, DETAIL_UNKNOWN_COMMAND, DETAIL_UNSENT_INPUT,
+    DETAIL_AGENT_BUSY, DETAIL_COMMAND_NOT_TAKEN, DETAIL_ENDS_IN_BACKSLASH, DETAIL_MENU_NOT_CLOSED,
+    DETAIL_MENU_OPEN, DETAIL_UNKNOWN_COMMAND, DETAIL_UNSENT_INPUT,
 };
 use crate::terminal_share::SharedTerminal;
 use anyhow::{Context, Result, anyhow, bail};
+use atem_client::commands::is_chat_command;
 use std::ffi::OsString;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -701,6 +704,17 @@ struct Worker {
     menu_from: Option<u64>,
     /// A Send Anyway that runs.
     aside: Option<Aside>,
+    /// The `!` command from the chat being typed, until it is known what became
+    /// of it.
+    sign: Option<Sign>,
+    /// One that the agent runs.
+    run: Option<worker_shell::Run>,
+    /// One that the agent didn't take is taken out of its input box: the paste
+    /// to answer then, unless its broker is gone.
+    untaken: Option<(Option<u64>, worker_shell::Clear)>,
+    /// The last Escape or Ctrl+C typed at Claude Code's terminal
+    /// (`may_come_back`).
+    escaped: Option<Instant>,
     /// The input box holds text that can be set aside, as last told to the
     /// broker.
     aside_offered: bool,
@@ -780,6 +794,26 @@ struct Entered {
     /// When it went in: the agent's first drawing after it, if that is later.
     /// None: it is on its way.
     at: Option<Instant>,
+}
+
+/// A `!` command whose `!` was written.
+struct Sign {
+    typing: worker_shell::Typing,
+    /// What follows it, until that is written or never will be.
+    rest: Option<Rest>,
+    /// An Escape since then, and whether it was the app's Stop and nobody typed
+    /// after it: for the command that runs (`worker_shell::Run`).
+    escaped: Option<bool>,
+}
+
+/// A `!` command's paste, as the broker sent it.
+struct Rest {
+    /// The paste to answer, unless its broker is gone.
+    seq: Option<u64>,
+    text: String,
+    request_id: String,
+    input_epoch: u64,
+    not_after: Option<u64>,
 }
 
 /// Text typed during a Send Anyway that the agent's input couldn't take yet.
@@ -1038,6 +1072,10 @@ pub async fn serve(spec: WorkerSpec, listener: UnixListener, options: WorkerOpti
         commands: Commands::default(),
         menu_from: None,
         aside: None,
+        sign: None,
+        run: None,
+        untaken: None,
+        escaped: None,
         aside_offered: false,
         stashed: false,
         stash_told: false,
@@ -1238,6 +1276,7 @@ impl Worker {
             sign_in: self.record.sign_in,
             credentials: self.cred.is_some(),
             commands: true,
+            shell: true,
         }
     }
 
@@ -1395,6 +1434,18 @@ impl Worker {
         }
         self.consume = None;
         self.commands.broker_gone();
+        if let Some((seq, _)) = &mut self.untaken {
+            *seq = None;
+        }
+        if let Some(Sign {
+            typing,
+            rest: Some(rest),
+            ..
+        }) = &mut self.sign
+        {
+            typing.end(false);
+            rest.seq = None;
+        }
         self.next_asked = false;
         if let Some(entered) = &mut self.entered
             && entered.at.is_none()
@@ -1480,6 +1531,9 @@ impl Worker {
                         self.box_on_screen = seen.is_some();
                         self.commands.on_screen(seen, Instant::now());
                         let claude = matches!(self.adapter, Some(ChatAdapter::Claude(_)));
+                        if claude {
+                            self.claude_works(&contents);
+                        }
                         let boxed = claude && self.box_on_screen;
                         self.dialog_on_screen = !boxed && dialog(&contents);
                         if let Some(ChatAdapter::Codex(codex)) = self.adapter.as_mut() {
@@ -1496,6 +1550,7 @@ impl Worker {
                             .then(|| crate::chat::claude::whose_dialog(&contents));
                         self.hold_prompts();
                         self.follow_draft();
+                        self.follow_a_shell_command();
                     }
                     if self
                         .sign_in_watch
@@ -1525,7 +1580,22 @@ impl Worker {
                     self.not_typed(OWN_KEYS);
                 }
             }
-            Some(PtyEvent::Fenced { sequence, outcome }) => {
+            Some(PtyEvent::Fenced {
+                sequence: SIGN,
+                outcome: FencedOutcome::Written(_),
+            }) => {}
+            Some(PtyEvent::Fenced {
+                mut sequence,
+                outcome,
+            }) => {
+                if sequence == SIGN {
+                    // Nothing of the command was typed.
+                    let rest = self.sign.take().and_then(|sign| sign.rest);
+                    let Some(seq) = rest.and_then(|rest| rest.seq) else {
+                        return;
+                    };
+                    sequence = seq;
+                }
                 if let Some(entered) = &mut self.entered
                     && entered.write == sequence
                     && matches!(outcome, FencedOutcome::Written(_))
@@ -1539,7 +1609,16 @@ impl Worker {
                     aside.written(sequence, ok, Instant::now());
                 }
                 if !matches!(outcome, FencedOutcome::Written(_)) {
-                    self.commands.not_written(sequence);
+                    let command = self.commands.not_written(sequence);
+                    if let Some(command) = command.filter(|c| is_chat_command(&c.text)) {
+                        // Its `!` is in the box. How much of it, nobody knows, when
+                        // the write failed.
+                        let failed = matches!(outcome, FencedOutcome::Failed(_));
+                        self.not_taken(command.answers().filter(|_| !failed));
+                        if !failed {
+                            return;
+                        }
+                    }
                 } else if self.commands.written(sequence, Instant::now()) {
                     // Answered once it is known what became of it.
                     return;
@@ -1610,6 +1689,12 @@ impl Worker {
         self.events = None;
         self.commands.exited();
         self.aside = None;
+        self.run = None;
+        let untaken = self.untaken.take().and_then(|(seq, _)| seq);
+        let rest = self.sign.take().and_then(|sign| sign.rest);
+        if let Some(seq) = untaken.or(rest.and_then(|rest| rest.seq)) {
+            self.send(&consumed(seq, DETAIL_COMMAND_NOT_TAKEN));
+        }
         self.entered = None;
         self.kept_text.clear();
         self.poll_chat();
@@ -1692,7 +1777,9 @@ impl Worker {
         }
         let held = self.held_why().is_some();
         if matches!(message, BrokerMsg::Paste { .. } | BrokerMsg::Model { .. })
-            && self.commands.waits(Instant::now(), held)
+            && (self.commands.waits(Instant::now(), held)
+                || self.clears_a_command()
+                || self.may_come_back())
         {
             self.commands.wait(message, self.input.input_count());
             return false;
@@ -1734,14 +1821,16 @@ impl Worker {
         // on is latched first).
         self.latch_dialogs();
         let mid_turn = matches!(&message, BrokerMsg::Paste { mid_turn: true, .. });
-        if mid_turn && matches!(self.adapter, Some(ChatAdapter::Codex(_))) {
+        let shell = matches!(&message, BrokerMsg::Paste { text, command: true, .. }
+            if is_chat_command(text));
+        if (mid_turn || shell) && matches!(self.adapter, Some(ChatAdapter::Codex(_))) {
             // Codex waits for its hook, then asks: a question that comes on the
             // screen while the message is on its way is known now.
             self.poll_chat();
         }
         if let BrokerMsg::Paste { seq, .. } | BrokerMsg::Model { seq, .. } = &message
             && let (Some(why), all) = self.holds_now()
-            && (all || mid_turn)
+            && (all || mid_turn || shell)
         {
             self.send(&consumed(*seq, why.consumed_text()));
             return false;
@@ -1751,6 +1840,26 @@ impl Worker {
         {
             self.send(&consumed(*seq, DETAIL_MENU_OPEN));
             return false;
+        }
+        if let BrokerMsg::Paste { seq, text, .. } = &message
+            && shell
+            && let Some(why) = self.takes_no_shell_command(text)
+        {
+            self.send(&consumed(*seq, why));
+            return false;
+        }
+        if let BrokerMsg::Paste { seq, .. } | BrokerMsg::Model { seq, .. } = &message
+            && !shell
+        {
+            // Or what the broker may not have heard of yet stands in the box.
+            let put_back = self.aside.is_none() && self.chat.has_put_back();
+            if self.box_in_shell_mode() || put_back {
+                self.send(&consumed(*seq, DETAIL_UNSENT_INPUT));
+                return false;
+            }
+            if let Some(run) = &mut self.run {
+                run.message();
+            }
         }
         match message {
             BrokerMsg::Start { .. } => self.send(&WorkerMsg::Error {
@@ -1787,6 +1896,7 @@ impl Worker {
                 bytes,
                 input_epoch,
                 not_after,
+                interrupt,
                 ..
             } => {
                 let result = write_bytes(&bytes)
@@ -1794,7 +1904,7 @@ impl Worker {
                     .and_then(|bytes| self.admit(input_epoch).map(|_| bytes));
                 match result {
                     Ok(bytes) => {
-                        self.typed_at_the_terminal(seq, &bytes);
+                        self.typed_at_the_terminal(seq, &bytes, interrupt);
                         match self.input.write_fenced(bytes, input_epoch, seq, not_after) {
                             Ok(()) => self.input_sent(),
                             Err(error) => self.send(&failed(seq, error.to_string())),
@@ -1814,28 +1924,44 @@ impl Worker {
                 command,
                 ..
             } => match self.admit(if message { OWN_EPOCH } else { input_epoch }) {
-                Ok(epoch) => match if mid_turn {
-                    self.input
-                        .paste_fenced_mid_turn(&text, epoch, seq, not_after)
-                } else {
-                    self.input.paste_fenced(&text, epoch, seq, not_after)
-                } {
-                    Ok(()) => {
-                        if command {
-                            let request_id = request_id.unwrap_or_default();
-                            self.commands.typed(seq, request_id, text, now_ms());
-                        } else if mid_turn {
-                            // Written while the agent works: its records
-                            // pair with it here as at the broker.
-                            let at_ms = now_ms();
-                            self.chat
-                                .delivered_write(&text, at_ms, Instant::now(), request_id);
-                            self.mid_turn_pastes.insert(seq, (text, at_ms));
+                Ok(input_epoch) if shell => self.type_a_sign(Rest {
+                    seq: Some(seq),
+                    text,
+                    request_id: request_id.unwrap_or_default(),
+                    input_epoch,
+                    not_after,
+                }),
+                Ok(epoch) => {
+                    // Claude Code reads a `\` before the Enter as a new line; the
+                    // chat shows the text without this blank (`user_message`).
+                    let claude = self.program() == Some(Provider::Claude);
+                    let blank = claude && text.ends_with('\\');
+                    let typed = format!("{text}{}", if blank { " " } else { "" });
+                    // Before the write: the agent may record it at once.
+                    let at_ms = now_ms();
+                    let sent = if mid_turn {
+                        self.input
+                            .paste_fenced_mid_turn(&typed, epoch, seq, not_after)
+                    } else {
+                        self.input.paste_fenced(&typed, epoch, seq, not_after)
+                    };
+                    match sent {
+                        Ok(()) => {
+                            if command {
+                                let request_id = request_id.unwrap_or_default();
+                                self.commands.typed(seq, request_id, text, at_ms);
+                            } else if mid_turn {
+                                // Written while the agent works: its records
+                                // pair with it here as at the broker.
+                                self.chat
+                                    .delivered_write(&text, at_ms, Instant::now(), request_id);
+                                self.mid_turn_pastes.insert(seq, (text, at_ms));
+                            }
+                            self.input_sent()
                         }
-                        self.input_sent()
+                        Err(error) => self.send(&failed(seq, error.to_string())),
                     }
-                    Err(error) => self.send(&failed(seq, error.to_string())),
-                },
+                }
                 Err(error) => self.refused(seq, error),
             },
             BrokerMsg::Model {
@@ -2044,7 +2170,8 @@ impl Worker {
     /// Terminal input on its way to the agent, counted already: whether it
     /// leaves a draft. Before the session starts `ChatSession::on_input` tells
     /// too, and a dialog or a question on the screen takes its answer.
-    fn typed_at_the_terminal(&mut self, seq: u64, bytes: &[u8]) {
+    /// `interrupt`: the app's Stop.
+    fn typed_at_the_terminal(&mut self, seq: u64, bytes: &[u8], interrupt: bool) {
         self.types(seq, bytes);
         if !crate::pty_session::is_no_key(bytes) {
             let events = self.asks.person_types(Instant::now(), now_ms());
@@ -2053,6 +2180,29 @@ impl Worker {
         let state = self.chat.status().state;
         let input_count = self.input.input_count();
         let counts = crate::pty_session::may_leave_a_draft(bytes);
+        let escape = bytes == b"\x1b";
+        if !interrupt && (escape || bytes == b"\x03") && self.program() == Some(Provider::Claude) {
+            self.escaped = Some(Instant::now());
+        }
+        if let Some(run) = &mut self.run {
+            if escape {
+                run.escape(interrupt, Instant::now());
+            } else if counts {
+                run.typed();
+            }
+        }
+        if !crate::pty_session::is_no_key(bytes) {
+            if let Some(sign) = &mut self.sign {
+                sign.typing.end(!interrupt);
+                if sign.rest.is_none() {
+                    let app = escape && interrupt;
+                    sign.escaped = (escape || sign.escaped.is_some()).then_some(app);
+                }
+            }
+            if let Some((_, clear)) = self.untaken.as_mut().filter(|_| !interrupt) {
+                clear.typed();
+            }
+        }
         if state == State::Unknown {
             if counts {
                 self.typed.on_input(bytes, input_count, false);
@@ -2082,7 +2232,13 @@ impl Worker {
         // Ctrl+S, before the screen shows what it did.
         self.stashed |= bytes.contains(&0x13) && self.program() == Some(Provider::Claude);
         let typing = std::mem::replace(&mut self.typing, counts && bytes != b"\x12");
-        let cleared = self.chat.on_key(bytes);
+        let cleared = match interrupt {
+            true => {
+                self.chat.on_interrupt();
+                false
+            }
+            false => self.chat.on_key(bytes),
+        };
         let emptied = if bytes == b"\x03" {
             // Between turns it empties the input, whatever that held, and so
             // it does once a turn was stopped before its answer; else it may
@@ -2283,6 +2439,7 @@ impl Worker {
         self.follow_draft();
         let free = self.aside.is_none()
             && !self.stashed
+            && !self.clears_a_command()
             && self.kept_text.is_empty()
             && self.exited.is_none();
         let (Some(program), Some(seen), true) = (self.program(), self.seen.clone(), free) else {
@@ -2435,10 +2592,12 @@ impl Worker {
     /// The commands typed from the chat: what became of one, the messages
     /// that waited for that, and the menu being closed.
     fn follow_commands(&mut self) {
+        self.follow_a_shell_command();
         self.command_looked();
+        self.box_in_shell_mode();
         self.commands.rest(Instant::now());
         self.close_menu();
-        loop {
+        while !self.clears_a_command() && !self.may_come_back() {
             let held = self.held_why().is_some();
             let next = self.commands.next_waiting(Instant::now(), held);
             let Some((message, input_count)) = next else {
@@ -2460,15 +2619,36 @@ impl Worker {
     /// One the agent doesn't know leaves nothing in its input.
     fn command_looked(&mut self) {
         let held = self.held_why().is_some();
-        let Some(looked) = self.commands.looked(Instant::now(), held) else {
+        let looks = self.sign.is_some();
+        let in_box = looks.then(|| self.in_box()).flatten();
+        let looked = (self.commands).looked(Instant::now(), held, in_box.as_ref());
+        let Some(looked) = looked else {
             return;
         };
         // A menu it opened is told before the answer.
         self.hold_prompts();
         let Looked { look, ran, left } = looked;
         let answers = look.answers();
+        let shell = is_chat_command(&look.text);
         if ran {
+            let run = self.program().zip(self.sign.take());
+            let run = run.map(|(program, sign)| {
+                let (ours, now) = (sign.typing.is_ours(), Instant::now());
+                let mut run = worker_shell::Run::new(&look.text, program, ours, now);
+                if let Some(app) = sign.escaped {
+                    run.escape(app, now);
+                }
+                run
+            });
             self.command_ran(look.request_id, look.text, look.at_ms);
+            if run.is_some() {
+                self.run = run;
+                if self.program() == Some(Provider::Claude) {
+                    self.claude_works(&self.parser.screen().contents());
+                }
+            }
+        } else if shell {
+            return self.not_taken(answers);
         } else if left {
             self.press(CLEAR_KEYS);
         }
@@ -2484,15 +2664,216 @@ impl Worker {
     /// A command sent from the chat ran: its message, here and at the
     /// broker, before what the agent does for it.
     fn command_ran(&mut self, request_id: String, text: String, at_ms: i64) {
-        let item = LogItem::Command {
+        self.tell_chat(vec![LogItem::Command {
             request_id,
             text,
             at_ms,
-        };
+        }]);
+    }
+
+    /// What the worker itself has to say of the chat, here and at the broker.
+    fn tell_chat(&mut self, items: Vec<LogItem>) {
         let input_count = self.typed.sent(self.input.input_count());
-        self.chat.on_log(item.clone(), now_ms(), input_count);
-        self.chat_backlog.push(Vec::new(), vec![item], input_count);
+        for item in &items {
+            self.chat.on_log(item.clone(), now_ms(), input_count);
+        }
+        self.chat_backlog.push(Vec::new(), items, input_count);
         self.flush_chat(false);
+    }
+
+    // ── `!` commands from the chat (`worker_shell`) ──
+
+    /// What the agent's input box holds, for a `!` command.
+    fn in_box(&self) -> Option<InBox> {
+        // The screen of an agent that is gone says nothing.
+        self.events.as_ref()?;
+        worker_shell::in_box(self.parser.screen(), self.program()?)
+    }
+
+    /// Whether the box is in shell mode, where a message would run as a command. If
+    /// that is none of the chat's doing, the box counts as somebody's until it is
+    /// seen empty.
+    fn box_in_shell_mode(&mut self) -> bool {
+        let shell = matches!(self.in_box(), Some(InBox::Shell(_)));
+        let known = || self.chat.has_unsent_input(self.input.input_count());
+        if shell && !self.clears_a_command() && !known() {
+            self.tell_chat(vec![LogItem::LeftInInput]);
+        }
+        shell
+    }
+
+    /// Why the agent takes no `!` command now, if so: it would keep it for later,
+    /// or run something else.
+    fn takes_no_shell_command(&self, text: &str) -> Option<&'static str> {
+        if self.program() == Some(Provider::Claude) && text.ends_with('\\') {
+            Some(DETAIL_ENDS_IN_BACKSLASH)
+        } else if !self.chat.takes_prompt() {
+            Some(DETAIL_AGENT_BUSY)
+        } else if self.stashed || self.chat.has_unsent_input(self.input.input_count()) {
+            Some(DETAIL_UNSENT_INPUT)
+        } else {
+            match self.in_box() {
+                Some(InBox::Empty) => None,
+                Some(_) => Some(DETAIL_UNSENT_INPUT),
+                // Something took the box's place.
+                None => Some(DETAIL_MENU_OPEN),
+            }
+        }
+    }
+
+    /// Types the `!` of a command alone (`worker_shell::Typing`).
+    fn type_a_sign(&mut self, rest: Rest) {
+        let empty = self.input_box().is_some_and(|b| b.input == Input::Empty);
+        let sent = (self.input).sign_fenced(rest.input_epoch, SIGN, rest.not_after);
+        match (sent, rest.seq) {
+            (Ok(()), _) => {
+                let typing = worker_shell::Typing::new(empty, Instant::now());
+                self.sign = Some(Sign {
+                    typing,
+                    rest: Some(rest),
+                    escaped: None,
+                });
+                self.input_sent();
+            }
+            (Err(error), Some(seq)) => self.send(&failed(seq, error.to_string())),
+            (Err(_), None) => {}
+        }
+    }
+
+    /// The `!` turned the agent's shell mode on, and the rest of the command goes;
+    /// or it didn't, and nothing does.
+    fn follow_sign(&mut self) {
+        if self.sign.as_ref().is_none_or(|sign| sign.rest.is_none()) {
+            return;
+        }
+        let (seen, free) = (self.in_box(), self.input_takes_keys());
+        let Some(sign) = &mut self.sign else { return };
+        let step = (sign.typing).step(seen.as_ref(), free, self.drawn_at, Instant::now());
+        let Some(goes) = step else { return };
+        let Some(rest) = sign.rest.take() else { return };
+        let (_, text) = rest.text.split_once('!').unwrap_or_default();
+        let mut text = text.to_owned();
+        if text.starts_with('!') && self.program() == Some(Provider::Claude) {
+            // It may take a pasted `!` for its sign, too. To the shell a blank more
+            // is nothing.
+            text.insert(0, ' ');
+        }
+        // Before the write: the agent may record the command at once.
+        let at_ms = now_ms();
+        let paste = |seq| (self.input).paste_fenced(&text, rest.input_epoch, seq, rest.not_after);
+        match rest.seq.filter(|_| goes) {
+            Some(seq) if paste(seq).is_ok() => {
+                (self.commands).typed(seq, rest.request_id, rest.text, at_ms);
+                self.input_sent();
+            }
+            _ => self.not_taken(rest.seq),
+        }
+    }
+
+    /// The agent didn't take the command: what is in the box of it is taken out,
+    /// then the paste is answered, if any is to be.
+    fn not_taken(&mut self, answers: Option<u64>) {
+        let sign = self.sign.take();
+        let Some(program) = self.program() else {
+            return;
+        };
+        let mut clear = worker_shell::Clear::new(None, program, Instant::now());
+        if !sign.is_some_and(|sign| sign.typing.is_ours()) {
+            clear.typed();
+        }
+        self.untaken = Some((answers, clear));
+        self.follow_shell();
+    }
+
+    /// Goes on with the `!` command from the chat, from its `!` to its end.
+    fn follow_a_shell_command(&mut self) {
+        self.follow_sign();
+        if self.sign.is_some() {
+            self.command_looked();
+        }
+        self.follow_shell();
+    }
+
+    /// Claude Code drew `contents`.
+    fn claude_works(&mut self, contents: &str) {
+        let (works, now) = (
+            crate::chat::claude::works_on_screen(contents),
+            Instant::now(),
+        );
+        if works {
+            self.commands.works(now);
+        }
+        if let Some(run) = &mut self.run {
+            run.on_screen(works, now);
+        }
+    }
+
+    /// A `!` command's text is, or may come back, in the input box: a message
+    /// for the agent would join it, and run.
+    fn clears_a_command(&self) -> bool {
+        self.sign.is_some()
+            || self.untaken.is_some()
+            || self.run.as_ref().is_some_and(|run| run.holds_messages())
+    }
+
+    /// Whether a command that somebody ended at the terminal may come back into
+    /// the box yet, as `clears_a_command` has it for the chat's: a frame drawn
+    /// before that may still come.
+    fn may_come_back(&self) -> bool {
+        (self.escaped).is_some_and(|at| at.elapsed() < worker_shell::GONE)
+            && !matches!(self.in_box(), Some(InBox::Shell(_)))
+    }
+
+    /// The `!` command that runs, or one whose text is taken out of the box.
+    fn follow_shell(&mut self) {
+        if self.untaken.is_none() && self.run.is_none() {
+            return;
+        }
+        let (seen, now) = (self.in_box(), Instant::now());
+        if let Some((_, clear)) = &mut self.untaken {
+            match clear.step(seen.as_ref(), now) {
+                Some(worker_shell::Step::Press(key)) => self.press(key),
+                Some(worker_shell::Step::Over { left }) => {
+                    let answers = self.untaken.take().and_then(|(seq, _)| seq);
+                    if left {
+                        self.tell_chat(vec![LogItem::LeftInInput]);
+                    }
+                    if let Some(seq) = answers {
+                        self.send(&consumed(seq, DETAIL_COMMAND_NOT_TAKEN));
+                    }
+                }
+                None => {}
+            }
+            return;
+        }
+        let Some((turn_id, recorded)) = self.chat.open_shell() else {
+            // Its end was read.
+            self.run = None;
+            return;
+        };
+        if self.program() == Some(Provider::Codex) && !turn_id.starts_with(COMMAND_ID) {
+            // It began, and Codex records the end of what it began.
+            self.run = None;
+            return;
+        }
+        let step = (self.run.as_mut()).and_then(|run| run.step(seen, recorded, now));
+        match step {
+            Some(worker_shell::Do::Press(key)) => self.press(key),
+            Some(worker_shell::Do::Over { stopped, left }) => {
+                self.run = None;
+                let mut ended = vec![LogItem::TurnEnded {
+                    turn_id,
+                    outcome: match stopped {
+                        true => Outcome::Interrupted,
+                        false => Outcome::Done,
+                    },
+                    at_ms: now_ms(),
+                }];
+                ended.extend(left.then_some(LogItem::LeftInInput));
+                self.tell_chat(ended);
+            }
+            None => {}
+        }
     }
 
     /// Goes on closing the menu, if that was asked.
@@ -3216,6 +3597,9 @@ struct Consume {
 
 /// The sequence number of the keys the worker presses itself.
 const OWN_KEYS: u64 = u64::MAX;
+
+/// That of a `!` command's `!`.
+const SIGN: u64 = u64::MAX - 1;
 
 /// The input epoch of what no change of control drops: the worker's own keys and
 /// chat messages.

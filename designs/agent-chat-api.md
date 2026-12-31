@@ -36,6 +36,14 @@ Atem runtime (host) ── Atem's link ── relay ── your client
   in the terminal) or `remote` (a chat/session-v1 prompt, then also with
   `requestId`). The user message of a task's prompt also carries `task`
   (feature `chat.task_turns`, section 2.2).
+- **A `!` command** is a user message with `command: true` and the text `!…`; what
+  it printed is one more part of it, `{"kind":"output","id":"output","text":"…",
+  "exit_code":0}`. `text` is plain (line breaks and tabs only), stderr after
+  stdout where the agent keeps them apart, without credentials' values, and at
+  most 16 KiB: of a longer one the middle is cut, with a line that says how much
+  is missing. It is empty when nothing was printed. `exit_code` (0 to 255) is
+  there only where the agent says it. Without the part the host doesn't know the
+  output.
 - Content comes from the agent's own session log (Claude transcript, Codex
   rollout), never from the screen. Atem never infers "done" from silence.
 - Chat rides your channel's session-v1 attachment. The channel is end to end
@@ -97,7 +105,8 @@ with text or files (files alone preview their names) as your chat history shows 
 `"last_message":{"message_id":"…","role":"assistant","at":1760500100000,"preview":"All 42 tests pass."}`.
 `preview` is one line of plain text, at most 160 Unicode scalar values cut
 back to a whole character (add your own ellipsis); a remote prompt reads as
-its sender's text (Atem's framing lines left out). A message of tool use
+its sender's text (Atem's framing lines left out), and a command as it was
+sent, never what it printed. A message of tool use
 only and an approval card, pending or final, never count: they move
 neither `message_id`, `at` nor the preview, and send no update, so a
 working agent's tool steps don't mark a chat unread (`activity` shows it
@@ -231,8 +240,9 @@ Reply, in order: `opened` (sequence 0), the newest page as
   restart the host marks the adopted history again (such a message then
   reads `origin: local`, without `requestId`); a task turn whose user
   message the host never saw carries none.
-- **Commands** (section 3.7): the user message of a command sent from a
-  device carries `"command": true` and a `turnId` of its own.
+- **Commands**: the user message of a `/` command sent from a device
+  (section 3.7) carries `"command": true` and a `turnId` of its own; that of a
+  `!` command (section 3.8) `"command": true` and its turn's `turnId`.
 - If chat is not available for a running session the answer is
   `error{code:"busy", text:"chat is not available for this agent: <reason>"}`
   and no conversation. An exited agent's history stays readable.
@@ -415,7 +425,7 @@ Two equivalent forms; the chat form answers in chat ops.
 | Receipt state | chat-v1 | Meaning |
 |---|---|---|
 | `accepted`, `executing` | `accepted{requestId}` | admitted and durable (and then pasted, or kept while the agent can't take it, section 3.2); not yet seen by the agent |
-| `completed` | `complete{requestId, turnId, outcome}` | the agent's turn ended; a command was typed (no `turnId`, section 3.7) |
+| `completed` | `complete{requestId, turnId, outcome}` | the agent's turn ended; a `/` command was typed (no `turnId`, section 3.7). A `!` command's receipt says that it was typed, its `complete` that it is over (section 3.8) |
 | `rejected` | `error{requestId, code:"rejected", text}` | refused with proof nothing was typed |
 | `outcome_unknown` | `error{requestId, code:"outcome_unknown", text}` | may or may not have been typed (write interrupted, agent exited, restart, no acceptance in 10 s: "delivery unknown; check the terminal") |
 
@@ -437,12 +447,12 @@ Reported as `rejected`/`error` with these texts. A message sent with `deliver:
 | `prompt contains control characters` | only printable, `\n`, `\t` (ESC is refused, not stripped) |
 | `prompt is empty` | blank, and without files |
 | `a file is no longer on this host; send it again` | it went between the prompt's acceptance and its turn |
-| `shell commands (!) are not available from the chat` | the first char that isn't blank (section 3.7) is `!` (`#` is fine) |
 | `the agent doesn't know this command` | a command (section 3.7) the agent refused |
 | `a command is one line` | a command with a line break in it |
-| `this session was started by an older Atem; reopen the session to send commands` | a command to an agent whose worker is of an older build |
+| `this session was started by an older Atem; reopen the session to send commands` | a command to an agent whose worker is of an older build; for a `!` command it ends `to send ! commands` |
+| `the agent didn't take the command`, `Claude Code reads a \ at the end as a new line`, `Atem restarted before the command was typed` | a `!` command (section 3.8) |
 | `the agent is busy; wait for the current turn to finish` | status not `ready`, or another prompt waits for acceptance |
-| `the terminal has unsent input; finish or clear it there` | someone typed in the terminal and didn't send it, a command typed there (`/model`) is still open, or an Esc before the answer began put the prompt back |
+| `the terminal has unsent input; finish or clear it there` | someone typed in the terminal and didn't send it, a command typed there (`/model`) is still open, or an Esc before the answer began put the prompt back; for a `!` command also a draft that was set aside there (Ctrl+S) |
 | `type a first prompt in the terminal: Codex reports nothing before it (and Atem's Codex hooks must be trusted in its /hooks)` | Codex before its first hook (status `unknown`) |
 | `cancelled` | the message waited, and somebody took it back (section 3.2) |
 | `the session ended; not sent` | the message still waited then |
@@ -466,7 +476,7 @@ the terminal; answer it there, then send`; one already on its way is held at
 the terminal and comes back `rejected`. Keep the text in the composer.
 Codex's other questions (its `request_user_input` view, its permissions,
 network-access and send-input-to-terminal prompts) and Claude's show only
-during a turn and refuse only commands (section 3.7).
+during a turn and refuse only commands (sections 3.7 and 3.8).
 
 ### 3.5 Unsure? Query, do not resend
 
@@ -483,7 +493,7 @@ message. A session-v1 `receipt` has `request_id`, `target`,
 `kind`, `state`, `detail?`, `updated_at`. A `completed` `prompt` receipt's
 `detail` is the turn's outcome: `"done"` or `"interrupted"` (the same as the
 chat `complete.outcome`; the journal keeps only that word, never prompt or
-reply text), a command's `"sent as a command"`. A prompt's also carries
+reply text), a `/` or `!` command's `"sent as a command"`. A prompt's also carries
 `result` (r8 `receipt.result`):
 
 ```json
@@ -522,11 +532,11 @@ Session-v1 `submit` with `kind:"interrupt"` or `kind:"stop"` and `payload: {}`
 ### 3.7 Commands of the agent (`/`)
 
 A prompt whose first character that isn't blank is `/` is a command of the
-agent's own; blank is white space and what shows nothing (Unicode's Cf, such as
-U+FEFF). It is sent as any prompt is (either form, with `acquire` where you use
-it), without `files` (`invalid_request`). It is one line, typed without what is
-blank around it; one with a line break in it is refused (`a command is one
-line`).
+agent's own; blank is white space and what shows nothing (such as U+FEFF or
+U+2800; session-v1 R9.19). It is sent as any prompt is (either form, with
+`acquire` where you use it), without `files` (`invalid_request`). It is one line,
+typed without what is blank around it; one with a line break in it is refused (`a
+command is one line`).
 
 - **Who may.** A native device with `control`. A service or a browser grant only
   when its ops have all five of `prompt`, `interrupt`, `stop`, `launch` and
@@ -539,7 +549,7 @@ line`).
   screen (`the agent is asking a question in the terminal; answer it there, then
   send`), an open menu (below) and while messages wait (`other messages wait`);
   and like a prompt with unsent text in the terminal or a terminal viewer in
-  control.
+  control, and while Claude runs a `!` command (section 3.8).
 - **`/model NAME`** is the `model` submission of that name, or its refusal.
   `/model` alone opens the agent's menu.
 - **Its receipt** is `completed` with the detail `sent as a command` and no
@@ -574,7 +584,50 @@ line`).
   closed, or is `rejected` with `the menu didn't close; use the terminal`.
 - A menu that somebody opened at the terminal isn't told; it refuses a prompt,
   and makes a message wait, as unsent input does (section 3.4).
-- `!` stays refused: `shell commands (!) are not available from the chat`.
+
+### 3.8 Shell commands (`!`)
+
+A prompt whose first character that isn't blank (as in section 3.7) is `!` is a
+shell command: the agent runs it, as if typed at its terminal, and reads what it
+printed. Claude Code then answers; Codex only keeps it for the next message. What
+is sent, who may send it, the owner's confirmation, every refusal with its place
+in the order, and what to do after a lost connection are in session-v1
+[R9.19](protocol/atem-session-v1.md) ("`!` in the chat"). The rest:
+
+- **Only to an agent that is `ready`**, with nothing in the way: `busy`
+  otherwise, with the words of section 3.4 (`the agent is busy; …`, `the terminal
+  has unsent input; …`) and 3.7 (a task, also a rollback that runs next, an
+  approval, a question, an open menu, messages that wait). It never waits, so ask
+  for the confirmation only while `status` is `ready`. A command in the CMD tab may
+  run beside it.
+- **Its receipt** is `completed` with the detail `sent as a command` and no
+  `result`, as soon as the agent took it; it doesn't say that the command is
+  over. In the chat form that is `accepted`. `rejected` means that it never ran:
+  `the agent didn't take the command`, known after a few seconds as a rule, `Claude
+  Code reads a \ at the end as a new line` (a command to Claude that ends in `\`;
+  nothing was typed), or `Atem restarted before the command was typed`. Atem takes
+  the text out of the agent's input then; where it can't, the terminal has unsent
+  input. `outcome_unknown`: the agent ended, or Atem did, before it was known.
+- **In the conversation** its `message` is there at once, on every device:
+  `role: "user"`, `origin: "remote"`, its `requestId`, `command: true`, the text
+  as it was sent. It comes again, whole and with the same `messageId`, when the
+  agent has named its turn (another `turnId`) and with what the command printed
+  (the part `output`, section 1): replace what you had. Both agents write a
+  command down only when it is over. Without the part the host doesn't know the
+  output.
+- **`status` is `working`** until the command is over and Claude's answer, if one
+  comes, has ended. Then come `complete` with its `requestId`, in both forms, and
+  `ready`. A chat message (`deliver: "queue"`) sent meanwhile goes to Codex as
+  during any turn. For Claude it waits, with the reason `agent`, until the output
+  is there or the command was stopped, and then goes by itself; a `/` command is
+  `rejected` meanwhile (`the agent is busy; …`).
+- **Stop** is `interrupt` (section 3.6): `complete` with the outcome
+  `interrupted`. In Claude the message then has no part. In Codex the part says
+  `command aborted by user`, and a program that the command started may go on:
+  Codex ends only the shell.
+- **Typed at the terminal**, a command shows in the same way, with `origin:
+  "local"` and no `requestId`, once it is over. One that was ended with Escape in
+  Claude doesn't show at all.
 
 ## 4. Status semantics
 
@@ -876,7 +929,7 @@ Ops: the channel's `hello` (`revision: 9`), `list`, chat `open`/`submit` or sess
 
 ## 8. Limits and what's not there yet
 
-- No `!` shell mode from chat, and no output of a command (section 3.7).
+- No output of a `/` command (section 3.7).
 - **Not implemented:** reading a message's files back from the host, and files
   in a prompt while the host is offline.
 - A host without a pinned device list serves no chat at all. A host with one

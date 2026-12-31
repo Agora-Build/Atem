@@ -5,7 +5,7 @@
 //! judged off the pass, the memo, and the hints' timing.
 use super::*;
 use crate::memory::cred_agent::{
-    Reply as AgentReply, Request as AgentRequest, build_unlock_request, test_agent,
+    CredAgentApi, Reply as AgentReply, Request as AgentRequest, build_unlock_request, test_agent,
 };
 use crate::memory::device_keys::UnlockAuthKey;
 use crate::memory::fake_astation::{FakeCustodian, FakeKeyServer, custodian_list, sealed_device};

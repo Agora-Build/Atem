@@ -79,11 +79,11 @@ use crate::runtime::session_group::Place;
 use crate::session::{Provider, SessionId};
 use crate::session_protocol::file_journal::FileJournal;
 use crate::session_protocol::host::{
-    AdoptedChat, Attach, ChatReply, DETAIL_DELIVERED_WHILE_BUSY, DETAIL_MENU_CLOSED,
-    DETAIL_MENU_NOT_CLOSED, DETAIL_SENT_AS_COMMAND, DETAIL_TURN_DONE, DETAIL_TURN_INTERRUPTED,
-    DETAIL_UNKNOWN_COMMAND, DispatchReport, Effect, HostConfig, HostContext, HostInterrupt,
-    LEASE_EPOCH_BLOCK, LEASE_MS, Origin, RECONCILE_MS, Reconciled, SessionHost, SessionSpec,
-    random_ids, reconcile_turn,
+    AdoptedChat, Attach, ChatReply, DETAIL_AGENT_BUSY, DETAIL_DELIVERED_WHILE_BUSY,
+    DETAIL_MENU_CLOSED, DETAIL_MENU_NOT_CLOSED, DETAIL_SENT_AS_COMMAND, DETAIL_TURN_DONE,
+    DETAIL_TURN_INTERRUPTED, DETAIL_UNKNOWN_COMMAND, DispatchReport, Effect, HostConfig,
+    HostContext, HostInterrupt, LEASE_EPOCH_BLOCK, LEASE_MS, Origin, RECONCILE_MS, Reconciled,
+    SessionHost, SessionSpec, random_ids, reconcile_turn,
 };
 use crate::session_protocol::journal::TurnIds;
 use crate::session_protocol::membership::{
@@ -100,6 +100,7 @@ use crate::session_protocol::wire::{
 use crate::terminal_share::{FrameStream, Message as TerminalMessage};
 use crate::websocket_client::{AstationClient, AstationMessage};
 use atem_client::canonical::StrictValue;
+use atem_client::commands::is_chat_command;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
@@ -120,7 +121,7 @@ mod load_bridge;
 mod session_model_bridge;
 #[path = "waiting_bridge.rs"]
 mod waiting_bridge;
-use waiting_bridge::wait_reason;
+use waiting_bridge::{claude_runs_shell, wait_reason};
 
 /// `advance` runs this often.
 const ADVANCE_EVERY: u64 = 100;
@@ -140,6 +141,9 @@ const NO_TURN: &str = "no turn was running";
 /// of it.
 const REOPEN_FOR_COMMANDS: &str =
     "this session was started by an older Atem; reopen the session to send commands";
+/// The same for a `!` command.
+pub(super) const REOPEN_FOR_SHELL: &str =
+    "this session was started by an older Atem; reopen the session to send ! commands";
 /// An interrupt on a session without chat: nothing knows whether a turn runs.
 const NO_TURN_STATE: &str = "no turn state; use the terminal";
 /// An interrupt whose Esc only handed a waiting Codex approval to Codex's
@@ -2468,8 +2472,7 @@ impl HostBridge {
                     self.r9.reset_init_limiter();
                 }
                 if Some(link_gen) == self.channel_link {
-                    let effects = self.r9_call(|r9, parts| r9.on_envelope(&text, parts));
-                    self.r9_exec(effects, &mut cx);
+                    self.channel_envelope(&text, &mut cx);
                 } else {
                     self.stale_envelope(link_gen);
                 }
@@ -3852,7 +3855,10 @@ impl HostBridge {
                     };
                     return Some(DispatchReport::Refused { detail });
                 }
-                // Host work never gets here with one (`SessionHost::submit`).
+                // Host work never gets here with either (`SessionHost::submit`).
+                if is_chat_command(text) {
+                    return self.dispatch_shell(request_id, sid, text, not_after, cx);
+                }
                 if crate::chat::session::is_command(text) {
                     return self.dispatch_command(request_id, sid, text, not_after, cx);
                 }
@@ -4048,6 +4054,9 @@ impl HostBridge {
         if !session.commands {
             return refused(REOPEN_FOR_COMMANDS);
         }
+        if claude_runs_shell(session) {
+            return refused(DETAIL_AGENT_BUSY);
+        }
         let text = match crate::chat::session::clean_command(text) {
             Ok(text) => text,
             Err(why) => return refused(why),
@@ -4067,6 +4076,42 @@ impl HostBridge {
         if let Err(outs) = chat.submit_command(request_id, &generation, text, input_count, false) {
             return Some(not_sent(&outs));
         }
+        self.type_command(request_id, sid, text, not_after, cx)
+    }
+
+    /// A `!` command of the chat, which only `SessionHost::receive_command`
+    /// lets in: typed as it was signed, byte for byte.
+    fn dispatch_shell(
+        &mut self,
+        request_id: &str,
+        sid: &str,
+        text: &str,
+        not_after: Option<u64>,
+        cx: &mut Cx,
+    ) -> Option<DispatchReport> {
+        let session = session_of(cx, sid)?;
+        if !self.host.is_shell(request_id) {
+            return Some(DispatchReport::FailedNoEffect);
+        }
+        let generation = session.chat.generation().to_string();
+        let input_count = session.draft_count();
+        let chat = &mut session.chat;
+        if let Err(outs) = chat.submit_shell(request_id, &generation, text, input_count) {
+            return Some(not_sent(&outs));
+        }
+        self.type_command(request_id, sid, text, not_after, cx)
+    }
+
+    /// Gives an admitted command to the worker, which says what became of it.
+    fn type_command(
+        &mut self,
+        request_id: &str,
+        sid: &str,
+        text: &str,
+        not_after: Option<u64>,
+        cx: &mut Cx,
+    ) -> Option<DispatchReport> {
+        let session = session_of(cx, sid)?;
         match session.command(text, not_after, request_id) {
             Ok(seq) => {
                 self.pending.insert(
@@ -5502,7 +5547,12 @@ impl HostBridge {
                 } => {
                     if let Some(request_id) = request_id {
                         self.task_turns.ended(request_id);
-                        except = self.submitters.get(request_id).map(|(_, c)| c.clone());
+                        // Its receipt says no more than that a `!` command
+                        // was typed.
+                        except = match self.host.is_shell(request_id) {
+                            true => self.submitters.remove(request_id).and(None),
+                            false => self.submitters.get(request_id).map(|(_, c)| c.clone()),
+                        };
                         if self.prompts.remove(request_id).is_some() {
                             let detail = match outcome {
                                 crate::chat::adapter::Outcome::Done => DETAIL_TURN_DONE,

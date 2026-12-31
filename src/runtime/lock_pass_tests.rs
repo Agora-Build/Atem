@@ -14,6 +14,8 @@ use atem_client::session::creds::{CredCause, CredState, LockState};
 struct KeepsLock {
     lock: std::sync::Mutex<Option<SignedStatement>>,
     down: std::sync::atomic::AtomicBool,
+    /// It keeps a request waiting for its answer.
+    slow: std::sync::atomic::AtomicBool,
     asked: std::sync::atomic::AtomicUsize,
     /// What was read again, after an approval.
     read: std::sync::Mutex<Vec<String>>,
@@ -28,6 +30,9 @@ impl KeepsLock {
 impl CredReads for KeepsLock {
     fn newest_lock(&self) -> Result<Option<SignedStatement>, String> {
         self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        while self.slow.load(std::sync::atomic::Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
         if self.down.load(std::sync::atomic::Ordering::SeqCst) {
             return Err("HTTP 503".into());
         }
@@ -135,6 +140,113 @@ fn waiting_unlock_of(rig: &mut LocalRig, by: AskedBy) -> impl Fn() -> bool + use
     }
     let run = unlocks.start(Arc::new(NoAgent), request);
     move || matches!(unlocks.outcome(run), Some(Outcome::Withdrawn(_)))
+}
+
+/// The cred agent as it judges the grants of a host that may be locked by
+/// hand: by what `cred/host_lock.json` keeps.
+struct ByTheLock(crate::paths::CredPaths);
+
+impl CredAgentApi for ByTheLock {
+    fn call(
+        &self,
+        _: crate::memory::cred_agent::Request,
+    ) -> anyhow::Result<crate::memory::cred_agent::Reply> {
+        use crate::memory::cred_keys::Coded;
+        use crate::memory::custody_grant::{LOCKED_BY_MANAGER, Unlocked};
+        if crate::memory::host_lock::load(&self.0)
+            .locked_by()
+            .is_some()
+        {
+            return Err(Coded::error(LOCKED_BY_MANAGER, "locked by hand"));
+        }
+        Ok(crate::memory::cred_agent::Reply::CustodyUnlocked(
+            Unlocked {
+                storage_kid: "0a1b2c3d".into(),
+                signer: MAC.into(),
+                file: "current".into(),
+                via_prev: false,
+            },
+        ))
+    }
+}
+
+/// A grant that comes ahead of the statement that clears a lock by hand is
+/// judged again once the host has that: from the Station, or over a channel
+/// while the Station doesn't answer. It is refused after one read when the
+/// lock stands, and when the Station can't be read.
+#[test]
+fn a_grant_ahead_of_its_lock_statement_waits_for_it() {
+    use crate::runtime::custody::unlock::{Unlocks, ask};
+    use std::sync::atomic::Ordering::SeqCst;
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let (log, _agent, station) = lock_rig(&mut rig, root);
+        let lock = |counter, locked| log.host_lock(MAC, "host", counter, (locked, true));
+        let unlocks = Unlocks::new();
+        rig.bridge.set_unlocks(unlocks.clone());
+        let agent = ByTheLock(crate::paths::CredPaths::in_dir(&root.join("profile")));
+        let agent: Arc<dyn CredAgentApi> = Arc::new(agent);
+        // A grant for a new unlock, judged on a thread of its own: whether
+        // it was taken.
+        let grant = || {
+            let request = unlocks.request(
+                uuid::Uuid::new_v4().to_string(),
+                b"a request".to_vec(),
+                [7; 64],
+                ask(None),
+                "0a1b2c3d".into(),
+                300_000,
+            );
+            let unlock_id = request.unlock_id.clone();
+            unlocks.start(agent.clone(), request);
+            let (unlocks, agent) = (unlocks.clone(), agent.clone());
+            std::thread::spawn(move || {
+                let grant = serde_json::from_value(serde_json::json!({
+                    "grant": {"statement": "", "signature": ""},
+                    "encapped_key": "", "ciphertext": "",
+                }))
+                .unwrap();
+                let judged = unlocks.judge(agent.as_ref(), &unlock_id, "", &grant);
+                judged.is_ok()
+            })
+        };
+        let judged = |rig: &mut LocalRig, grant: std::thread::JoinHandle<bool>| {
+            pass_until(rig, "the judgement", |_| grant.is_finished());
+            grant.join().unwrap()
+        };
+        let locked_at = |rig: &mut LocalRig, counter| {
+            rig.bridge.lock_statement(lock(counter, true), 1).unwrap();
+            pass_until(rig, "the lock", |rig| cred(rig).lock == counter);
+        };
+
+        locked_at(&mut rig, 1);
+        *station.lock.lock().unwrap() = Some(lock(1, true));
+        let stands = grant();
+        assert!(!judged(&mut rig, stands), "the lock stands");
+        assert_eq!(station.asked(), 1);
+
+        station.down.store(true, SeqCst);
+        let unread = grant();
+        assert!(!judged(&mut rig, unread), "the Station can't be read");
+        assert_eq!(station.asked(), 2);
+        assert!(rig.bridge.locks.ask.is_none(), "no link: not asked again");
+        station.down.store(false, SeqCst);
+
+        *station.lock.lock().unwrap() = Some(lock(2, false));
+        let cleared = grant();
+        assert!(judged(&mut rig, cleared), "cleared at the Station");
+        assert_eq!((station.asked(), cred(&rig).lock), (3, 2));
+
+        locked_at(&mut rig, 3);
+        station.slow.store(true, SeqCst);
+        let ahead = grant();
+        pass_until(&mut rig, "the read", |_| station.asked() == 4);
+        pass(&mut rig);
+        assert!(!ahead.is_finished(), "it waits");
+        rig.bridge.lock_statement(lock(4, false), 1).unwrap();
+        assert!(judged(&mut rig, ahead), "cleared over the channel");
+        station.slow.store(false, SeqCst);
+    });
 }
 
 /// `GET device` is asked once for each Station link, and a statement in it

@@ -81,29 +81,48 @@ pub(super) fn wait_reason(session: &BrokerSession, task: bool, keys: bool) -> Op
         ChatState::Unknown => {
             (status.detail.as_deref() != Some(FIRST_PROMPT)).then_some(WaitReason::Agent)
         }
-        _ if keys => Some(WaitReason::Agent),
+        _ if keys || claude_runs_shell(session) => Some(WaitReason::Agent),
         _ => (session.chat.has_unsent_input(session.draft_count())).then_some(WaitReason::Typing),
     }
 }
 
+/// Claude Code runs a `!` command from the chat, whose output isn't recorded yet.
+/// What is sent then would only wait in its queue, and a Stop puts that back into
+/// the box, beside the command.
+pub(super) fn claude_runs_shell(session: &BrokerSession) -> bool {
+    session.provider == Provider::Claude.as_str()
+        && matches!(session.chat.open_shell(), Some((_, false)))
+}
+
 impl HostBridge {
-    /// Tells the session host why the agent of `sid` takes no chat message
-    /// now, when that changed.
-    pub(super) fn sync_wait_reason(&mut self, sid: &str, cx: &mut Cx) {
-        let task = match self.view_pauses.get(sid) {
+    /// A task's turn may run on `sid`.
+    pub(super) fn task_runs(&self, sid: &str) -> bool {
+        match self.view_pauses.get(sid) {
             Some(pauses) => pauses.iter().any(|p| !p.delivers),
             // A pause ends after a day at the latest, its turn may not.
             None => self.host.has_open_request(wire::HOST_WORK_PRINCIPAL, sid),
-        };
-        let rollback = self.rollback_next(sid);
-        let keys = self.pending.iter().any(|((s, _), pending)| {
+        }
+    }
+
+    /// A command, a `model` switch or a menu's Escape is on its way to the
+    /// terminal of `sid`.
+    pub(super) fn keys_go(&self, sid: &str) -> bool {
+        self.pending.iter().any(|((s, _), pending)| {
             let typed = match pending {
                 Pending::Delivered(_, detail) => *detail == DETAIL_SENT_AS_COMMAND,
                 Pending::Model(..) | Pending::CloseMenu(_) => true,
                 _ => false,
             };
             s == sid && typed
-        });
+        })
+    }
+
+    /// Tells the session host why the agent of `sid` takes no chat message
+    /// now, when that changed.
+    pub(super) fn sync_wait_reason(&mut self, sid: &str, cx: &mut Cx) {
+        let task = self.task_runs(sid);
+        let rollback = self.rollback_next(sid);
+        let keys = self.keys_go(sid);
         let Some(session) = session_of(cx, sid) else {
             return;
         };
@@ -131,7 +150,7 @@ impl HostBridge {
     /// Whether a rollback task runs next on `sid`. None does while host work
     /// starts nothing, nor while a device has control, as an open chat keeps it:
     /// the rollback waits for that, and holds no message meanwhile.
-    fn rollback_next(&self, sid: &str) -> bool {
+    pub(super) fn rollback_next(&self, sid: &str) -> bool {
         let next = self.waiting.rollbacks.as_ref();
         next.is_some_and(|next| next.contains(sid))
             && self.hosting_enabled()

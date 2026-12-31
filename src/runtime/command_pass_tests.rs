@@ -10,12 +10,16 @@ use atem_client::commands::{Command, CommandKind};
 use atem_client::session::commands::{CommandsRequest, RunState};
 
 const DEVICES: [&str; 4] = ["mac", "phone", "tablet", "viewer"];
+/// What a service needs for a `!` command, and `view`.
+const FULL_OPS: [&str; 6] = ["approval", "interrupt", "launch", "prompt", "stop", "view"];
 
 /// The clients attached to a rig, and what they got that nobody asked for.
 struct Astation {
     log: TestLog,
     clients: Clients,
     events: Vec<(&'static str, Value)>,
+    /// The other messages, for the tests of the chat (`chat_command_tests.rs`).
+    heard: Vec<(&'static str, Value)>,
 }
 
 fn device_of(handle: &str) -> &'static str {
@@ -29,10 +33,10 @@ fn device_of(handle: &str) -> &'static str {
 }
 
 /// A `host.commands` message or an error, as the owner's app reads it.
-fn commands_message(event: atem_client::connect::Event) -> Option<Value> {
+fn commands_message(event: &atem_client::connect::Event) -> Option<Value> {
     use atem_client::connect::Event;
     match event {
-        Event::Family(family) => family.data.filter(|data| {
+        Event::Family(family) => family.data.clone().filter(|data| {
             let op = data["op"].as_str().unwrap_or_default();
             op.starts_with("command")
         }),
@@ -54,6 +58,7 @@ impl Astation {
         log.add_native("dev-viewer", &["view"]);
         let ends = host_now().wall_ms + HOUR;
         log.add_service("svc-bot", &["host"], None, &BOT_OPS, ends);
+        log.add_service("svc-full", &["host"], None, &FULL_OPS, ends);
         let profile = root.join("profile");
         rig.pin(&profile, &log, "commands host");
         rig.bridge.work.controls_stood_in = true;
@@ -64,6 +69,7 @@ impl Astation {
             log,
             clients: Clients::new(),
             events: Vec::new(),
+            heard: Vec::new(),
         };
         for handle in DEVICES {
             astation.connect(rig, handle);
@@ -105,9 +111,12 @@ impl Astation {
             let Some((handle, client)) = clients.find(|(handle, _)| ***handle == *channel) else {
                 continue;
             };
-            let got = client.on_frame(&frame, 1).unwrap();
-            let got = got.into_iter().filter_map(commands_message);
-            self.events.extend(got.map(|data| (*handle, data)));
+            for event in client.on_frame(&frame, 1).unwrap() {
+                match commands_message(&event) {
+                    Some(data) => self.events.push((*handle, data)),
+                    None => (self.heard).extend(other_message(event).map(|data| (*handle, data))),
+                }
+            }
         }
     }
 
@@ -129,8 +138,12 @@ impl Astation {
         passes(rig, 1);
         self.read(rig);
         let of = |(to, data): &(&str, Value)| *to == handle && data["re"] == *id;
-        let at = self.events.iter().position(of).expect("an answer");
-        self.events.remove(at).1
+        for got in [&mut self.events, &mut self.heard] {
+            if let Some(at) = got.iter().position(of) {
+                return got.remove(at).1;
+            }
+        }
+        panic!("no answer to {id}: {:?}", self.heard)
     }
 
     /// `request` as it is, with none of the core's own checks before.
