@@ -2973,7 +2973,9 @@ impl R9Host {
         let waiting = calls.filter(|call| !call.request.only_stops()).count();
         let refusal = match judged {
             Err(refusal) => refusal.to_error(re),
-            Ok((request, _)) if !request.only_stops() && waiting >= MAX_UNLOCK_CALLS => {
+            // What stops a command always gets a place. So does a statement:
+            // once verified it counts as come, whatever becomes of it.
+            Ok((request, (_, None))) if !request.only_stops() && waiting >= MAX_UNLOCK_CALLS => {
                 error(code::BUSY, re, None)
             }
             Ok((request, (device_id, command))) => {

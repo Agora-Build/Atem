@@ -2,7 +2,9 @@
 //! the rig's real device list and session host, the relay played by the test.
 //! What the runtime does with them is in `runtime/command_pass_tests.rs`.
 use super::tests::{Rig, bot, phone};
-use atem_client::connect::Event as CEvent;
+use crate::session_protocol::membership::r9log::{MAC, auth};
+use atem_client::KeyProvider;
+use atem_client::connect::{Event as CEvent, Identity};
 use atem_client::session::commands::{COMMANDS_FEATURE, CommandsRequest};
 use serde_json::{Value, json};
 
@@ -65,13 +67,17 @@ fn a_devices_request_reaches_the_runtime() {
     assert!(rig.engine.take_command_calls().is_empty());
 }
 
-/// At most 64 requests wait for the runtime; what stops a command always gets
-/// a place, and takes none.
+/// At most 64 requests wait for the runtime. What stops a command always gets
+/// a place, and takes none, and a verified statement gets one: once it came it
+/// counts, so the runtime has to know it.
 #[test]
-fn a_stop_waits_for_no_place() {
+fn a_stop_and_a_statement_wait_for_no_place() {
     let mut rig = Rig::new();
     rig.link_up();
     rig.connect("ch-phone", phone());
+    rig.advance(1000);
+    let mac = Identity::native(MAC, auth(MAC));
+    rig.connect("ch-mac", mac);
     let id = || uuid::Uuid::new_v4().to_string();
     let open = || CommandsRequest::Open {
         id: id(),
@@ -90,7 +96,17 @@ fn a_stop_waits_for_no_place() {
     let refused = error(&mut rig, "ch-phone", &open().to_json());
     assert_eq!(refused, ("busy".to_owned(), None));
     send(&mut rig, "ch-phone", &stop.to_json());
+    let list = rig.log.log.clone();
+    let mono = rig.now.host.mono_ms;
+    let on = rig.attached("ch-mac").commands_on_request(&list, mono);
+    let on = on.unwrap();
+    let signature = rig.log.keys.sign(&auth(MAC), on.signing_input()).unwrap();
+    let on = CommandsRequest::Set {
+        id: id(),
+        on: Some(on.finish(&signature).unwrap()),
+    };
+    send(&mut rig, "ch-mac", &on.to_json());
     let calls = rig.engine.take_command_calls();
-    assert_eq!(calls.len(), 66);
-    assert_eq!(calls[65].request, stop);
+    assert_eq!(calls.len(), 67);
+    assert_eq!((&calls[65].request, &calls[66].request), (&stop, &on));
 }

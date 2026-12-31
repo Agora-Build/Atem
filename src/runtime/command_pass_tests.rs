@@ -514,8 +514,8 @@ fn a_statement_counts_for_five_minutes() {
                 on: Some(a.sign_as(MAC, &on)),
             }
         };
-        let now = on(&a, 0);
-        assert_eq!(held(&mut a, "mac", now.clone(), MINUTES + 1), late);
+        let [old, now] = [on(&a, 0), on(&a, 0)];
+        assert_eq!(held(&mut a, "mac", old, MINUTES + 1), late);
         let ahead = on(&a, 60_000);
         assert_eq!(held(&mut a, "mac", ahead, 0), early);
         assert_eq!(
@@ -528,8 +528,8 @@ fn a_statement_counts_for_five_minutes() {
             let run = request.unwrap().statement().clone();
             run_with(&a.sign_as("dev-phone", &Command { age_ms, ..run }))
         };
-        let now = run(&a, 0);
-        assert_eq!(held(&mut a, "phone", now.clone(), MINUTES + 1), late);
+        let [old, now] = [run(&a, 0), run(&a, 0)];
+        assert_eq!(held(&mut a, "phone", old, MINUTES + 1), late);
         let ahead = run(&a, 60_000);
         assert_eq!(held(&mut a, "phone", ahead, 0), early);
         let taken = Ok(json!("command"));
@@ -726,19 +726,20 @@ fn a_statement_runs_once() {
         a.send(&mut rig, "phone", &signed);
         // Another text under its id, here and on another connection: also
         // while it runs.
-        let another = |a: &Astation, handle: &str| {
-            let mut command = a.command(&rig, handle, "echo y");
+        let another = |a: &Astation, handle: &str, text: &str| {
+            let mut command = a.command(&rig, handle, text);
             command.run_id = run.clone();
             a.sign_as(device_of(handle), &command)
         };
-        let (here, there) = (another(&a, "phone"), another(&a, "tablet"));
+        let here = another(&a, "phone", "echo y");
+        let there = ["echo y", "echo z"].map(|text| another(&a, "tablet", text));
         let again = a.send(&mut rig, "phone", &signed);
         assert_eq!(
             (&again["op"], &again["run"]["state"]),
             (&json!("command"), &json!("running"))
         );
-        for state in ["running", "exited"] {
-            if state == "exited" {
+        for (state, there) in ["running", "exited"].iter().zip(&there) {
+            if *state == "exited" {
                 a.until(&mut rig, "phone", &run, state).await;
             }
             assert_eq!(
@@ -746,7 +747,7 @@ fn a_statement_runs_once() {
                 "request_id_reused"
             );
             assert_eq!(
-                error(&a.send(&mut rig, "tablet", &there)).0,
+                error(&a.send(&mut rig, "tablet", there)).0,
                 "request_id_reused"
             );
         }
@@ -784,6 +785,54 @@ fn a_statement_runs_once() {
         );
         let ran = std::fs::read_to_string(rig.sessions[&rig.sid].cwd.join("ran"));
         assert_eq!(ran.unwrap(), "x\n");
+    });
+}
+
+/// Nothing that was refused runs later: a statement counts as come the first
+/// time, whatever it was refused for. And of two devices' commands that come at
+/// once one runs.
+#[test]
+fn what_was_refused_never_runs() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let mut a = Astation::new(&mut rig, root);
+        let sid = rig.sid.to_string();
+        let statement = |a: &Astation, rig: &LocalRig, handle: &str, text: &str| {
+            let command = a.command(rig, handle, text);
+            let signed = a.sign_as(device_of(handle), &command);
+            (command.run_id, signed)
+        };
+        let gone = ("stale_target", None);
+        let (_, while_off) = statement(&a, &rig, "phone", "echo x > off");
+        assert_eq!(error(&a.send(&mut rig, "phone", &while_off)), IS_OFF);
+        a.set(&mut rig, "mac", true);
+        assert_eq!(error(&a.send(&mut rig, "phone", &while_off)), gone);
+
+        // Both in one pass.
+        a.open(&mut rig, "phone", Some(&sid));
+        let (first, of_phone) = statement(&a, &rig, "phone", "sleep 0.2");
+        let (_, of_tablet) = statement(&a, &rig, "tablet", "echo x > busy");
+        let sent = a.client("phone").send_command_run(&of_phone, 1).unwrap();
+        envelope_in(&mut rig, &envelope::frame("phone", &sent.1));
+        let busy = a.send(&mut rig, "tablet", &of_tablet);
+        assert_eq!(error(&busy), ("busy", Some("a command runs already")));
+        a.until(&mut rig, "phone", &first, "exited").await;
+        assert_eq!(error(&a.send(&mut rig, "tablet", &of_tablet)), gone);
+
+        // Nor does one whose id another device's run has get that run.
+        let mut same_id = a.command(&rig, "tablet", "echo x > id");
+        same_id.run_id = first.clone();
+        let same_id = a.sign_as("dev-tablet", &same_id);
+        assert_eq!(
+            error(&a.send(&mut rig, "tablet", &same_id)).0,
+            "request_id_reused"
+        );
+        assert_eq!(error(&a.send(&mut rig, "tablet", &same_id)), gone);
+
+        assert_eq!(rig.bridge.commands.runs.list(&sid).len(), 1);
+        for file in ["off", "busy", "id"] {
+            assert!(!rig.sessions[&rig.sid].cwd.join(file).exists(), "{file}");
+        }
     });
 }
 
@@ -869,9 +918,9 @@ fn a_lost_connection_stops_nothing() {
     });
 }
 
-/// What a device's newer connection was told of a session is the truth: an
-/// earlier one of it, whose messages may still be on their way, starts nothing
-/// more. It gets what it started, and other devices go on.
+/// What a device's newer connection was told of a session is the truth: on an
+/// earlier one of it, whose messages may still be on their way, no statement
+/// counts any more. It gets what it started, and other devices go on.
 #[test]
 fn a_devices_newer_connection_ends_the_earlier_ones() {
     local_test(async |root| {
@@ -910,6 +959,13 @@ fn a_devices_newer_connection_ends_the_earlier_ones() {
             ("stale_target", None)
         );
         assert_eq!(a.send(&mut rig, "tablet", &of_tablet)["op"], "command");
+        // Nor does it turn commands on.
+        a.connect(&mut rig, "mac-2");
+        a.open(&mut rig, "mac-2", Some(&sid));
+        a.disconnect(&mut rig, "mac-2");
+        let on = a.set(&mut rig, "mac", true);
+        assert_eq!(error(&on), ("stale_target", None));
+        assert_eq!(a.set(&mut rig, "mac", false)["on"], false);
         let folder = &rig.sessions[&rig.sid].cwd;
         assert!(!folder.join("late").exists() && !folder.join("later").exists());
     });

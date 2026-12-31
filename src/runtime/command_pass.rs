@@ -18,6 +18,7 @@ use atem_client::session::commands::{
     self as wire, CommandChanged, CommandText, Commands, CommandsRequest, RunState,
 };
 use atem_client::session::r9::SessionError;
+use std::collections::hash_map::Entry;
 
 /// The switch's file is read this often for what changed it without the
 /// runtime, and at each request.
@@ -40,18 +41,58 @@ pub(super) struct Connection {
     /// The switch as it was last told.
     told: Option<bool>,
     open: Option<Open>,
-    /// The statements taken here, by their ids. Each counts once, also when
-    /// its run isn't kept any more.
-    taken: HashMap<String, Hash32>,
+    /// The statements that came here, by their ids. Each counts once, also one
+    /// that was refused, or whose run isn't kept any more.
+    taken: HashMap<String, Taken>,
     /// Its device asked for a session's runs on a newer connection, and takes
-    /// that answer as the truth: nothing starts here any more.
+    /// that answer as the truth: no statement counts here any more.
     ended: bool,
 }
 
+struct Taken {
+    statement: Hash32,
+    /// It started its run.
+    ran: bool,
+}
+
+/// What a statement is to the connection it came on.
+enum Seen {
+    New,
+    /// It came before.
+    Again {
+        ran: bool,
+    },
+    /// Another one had its id.
+    IdUsed,
+}
+
 impl Connection {
-    fn take(&mut self, command: &Command, signed: &SignedStatement) {
+    /// Takes a statement the core verified: from now on it came before.
+    fn take(&mut self, command: &Command, signed: &SignedStatement) -> Seen {
         let statement = Hash32::of(&signed.statement);
-        self.taken.insert(command.run_id.clone(), statement);
+        match self.taken.entry(command.run_id.clone()) {
+            Entry::Occupied(taken) if taken.get().statement == statement => Seen::Again {
+                ran: taken.get().ran,
+            },
+            Entry::Occupied(_) => Seen::IdUsed,
+            Entry::Vacant(place) => {
+                place.insert(Taken {
+                    statement,
+                    ran: false,
+                });
+                Seen::New
+            }
+        }
+    }
+
+    /// Whether a statement may still count here: not on an earlier connection
+    /// of its device, and not when it was held back on its way.
+    fn in_time(&self, command: &Command, call: &CommandCall) -> Result<(), Refused> {
+        if self.ended {
+            return Err(NO_SUCH_RUN);
+        }
+        let checked = command.check_age(call.elapsed_ms);
+        checked.map_err(|refusal| (ErrorCode::StaleTarget, Some(refusal.detail())))
     }
 }
 
@@ -89,12 +130,6 @@ const RUNS_ALREADY: Refused = (ErrorCode::Busy, Some("a command runs already"));
 const NOT_STORED: Refused = (ErrorCode::Busy, Some("the switch can't be stored"));
 const NO_SUCH_RUN: Refused = (ErrorCode::StaleTarget, None);
 const ID_REUSED: Refused = (ErrorCode::RequestIdReused, None);
-
-/// Refuses a statement that was held back on its way.
-fn in_time(command: &Command, call: &CommandCall) -> Result<(), Refused> {
-    let checked = command.check_age(call.elapsed_ms);
-    checked.map_err(|refusal| (ErrorCode::StaleTarget, Some(refusal.detail())))
-}
 
 /// A message no reader would take; never sent, as an app would close its
 /// channel on it.
@@ -240,10 +275,11 @@ impl HostBridge {
         call: &CommandCall,
         on: Option<&SignedStatement>,
     ) -> Result<bool, Refused> {
-        if let Some(command) = &call.command {
-            in_time(command, call)?;
+        if let (Some(command), Some(signed)) = (&call.command, on) {
             let connection = self.commands.connection(&call.attachment);
-            if connection.taken.contains_key(&command.run_id) {
+            let seen = connection.take(command, signed);
+            connection.in_time(command, call)?;
+            if !matches!(seen, Seen::New) {
                 return Err(ID_REUSED);
             }
         }
@@ -260,18 +296,15 @@ impl HostBridge {
             NOT_STORED
         })?;
         let now = self.commands_on();
-        let connection = self.commands.connection(&call.attachment);
-        connection.told = Some(now);
-        if let (Some(command), Some(signed)) = (&call.command, on) {
-            connection.take(command, signed);
-        }
+        self.commands.connection(&call.attachment).told = Some(now);
         let (now_on, device) = (if now { "on" } else { "off" }, &call.device_id);
         eprintln!("atem runtime: commands from Astation: {now_on}, by {device}");
         Ok(now)
     }
 
-    /// Starts what a statement says, once: the same one again gets its run.
-    /// The run with its session.
+    /// Starts what a statement says, if it may the first time it comes; the
+    /// same one again gets the run it started. The run with its session. All
+    /// of it is one step: no other request comes between.
     fn command_run(
         &mut self,
         call: &CommandCall,
@@ -284,21 +317,17 @@ impl HostBridge {
         };
         let (session, run_id) = (&run.session_id, &command.run_id);
         let connection = self.commands.connection(&call.attachment);
-        let taken = connection.taken.get(run_id);
-        if taken == Some(&Hash32::of(&signed.statement)) {
-            let known = self.commands.runs.get(session, run_id);
+        let seen = connection.take(command, signed);
+        if let Seen::Again { ran } = seen {
+            let known = self.commands.runs.get(session, run_id).filter(|_| ran);
             return Ok((session.clone(), known.ok_or(NO_SUCH_RUN)?));
         }
-        let taken = taken.is_some();
-        if connection.ended {
-            return Err(NO_SUCH_RUN);
-        }
-        in_time(command, call)?;
+        connection.in_time(command, call)?;
         if !self.commands_on() {
             return Err(OFF);
         }
         self.running_session(session, Some(&run.process_gen))?;
-        if taken || self.commands.runs.is_taken(run_id) {
+        if matches!(seen, Seen::IdUsed) || self.commands.runs.is_taken(run_id) {
             return Err(ID_REUSED);
         }
         let folder = session_of(cx, session).ok_or((ErrorCode::UnknownSession, None))?;
@@ -311,7 +340,9 @@ impl HostBridge {
         let now = self.commands.runs.start(session, new);
         let now = now.map_err(|Busy| RUNS_ALREADY)?;
         let connection = self.commands.connection(&call.attachment);
-        connection.take(command, signed);
+        if let Some(taken) = connection.taken.get_mut(run_id) {
+            taken.ran = true;
+        }
         Ok((session.clone(), now))
     }
 
