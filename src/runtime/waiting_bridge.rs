@@ -33,7 +33,7 @@ pub(super) struct Waiting {
     /// Send Anyway is offered.
     told: HashMap<String, (usize, WaitReason, bool)>,
     /// The sessions whose typed text can be set aside.
-    offered: HashSet<String>,
+    pub(super) offered: HashSet<String>,
     /// By session.
     anyway: HashMap<String, Anyway>,
     /// `cancel`s of a message that is being written, by its request: answered
@@ -94,7 +94,8 @@ impl HostBridge {
             Some(pauses) => pauses.iter().any(|p| !p.delivers),
             // A pause ends after a day at the latest, its turn may not.
             None => self.host.has_open_request(wire::HOST_WORK_PRINCIPAL, sid),
-        } || self.rollback_next(sid);
+        };
+        let rollback = self.rollback_next(sid);
         let keys = self.pending.iter().any(|((s, _), pending)| {
             let typed = match pending {
                 Pending::Delivered(_, detail) => *detail == DETAIL_SENT_AS_COMMAND,
@@ -107,8 +108,11 @@ impl HostBridge {
             return;
         };
         let runs = session.state == BrokerState::Running;
-        let reason = runs.then(|| wait_reason(session, task, keys)).flatten();
-        let typing = reason == Some(WaitReason::Typing);
+        // What is in the rollback's way too is told, since somebody has to act on it.
+        let reason = wait_reason(session, task, keys)
+            .or(rollback.then_some(WaitReason::Task))
+            .filter(|_| runs);
+        let typing = reason == Some(WaitReason::Typing) && !rollback;
         if typing && session.can_set_aside && !self.waiting.anyway.contains_key(sid) {
             self.waiting.offered.insert(sid.to_string());
         } else {
@@ -124,11 +128,19 @@ impl HostBridge {
         }
     }
 
-    /// Whether a rollback task runs next on `sid`; none does while host work
-    /// starts nothing.
+    /// Whether a rollback task runs next on `sid`. None does while host work
+    /// starts nothing, nor while a device has control, as an open chat keeps it:
+    /// the rollback waits for that, and holds no message meanwhile.
     fn rollback_next(&self, sid: &str) -> bool {
         let next = self.waiting.rollbacks.as_ref();
-        next.is_some_and(|next| next.contains(sid)) && self.hosting_enabled()
+        next.is_some_and(|next| next.contains(sid))
+            && self.hosting_enabled()
+            && !self.device_has_control(sid)
+    }
+
+    /// Another than host work holds the lease of `sid`.
+    pub(super) fn device_has_control(&self, sid: &str) -> bool {
+        (self.host.lease_holder(sid)).is_some_and(|h| Some(h) != self.host_work_attachment())
     }
 
     /// The pinned device list's word on the own devices whose messages wait

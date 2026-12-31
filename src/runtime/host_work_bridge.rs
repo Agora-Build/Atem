@@ -3517,8 +3517,7 @@ provider = "claude"
     /// `principal`'s chat message to the rig's session, its rights as
     /// `authority` has them.
     fn message_from(rig: &mut LocalRig, principal: &str, authority: Option<Authority>) {
-        let (att, id) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4().to_string());
-        let att = att.to_string();
+        let att = uuid::Uuid::new_v4().to_string();
         let attach = Attach {
             client: principal.into(),
             principal: principal.into(),
@@ -3527,20 +3526,28 @@ provider = "claude"
             authorization_ms: 60_000,
         };
         let now = rig.bridge.clock.now();
-        let mut effects = rig.bridge.host.connect(attach).unwrap();
+        let effects = rig.bridge.host.connect(attach).unwrap();
         if let Some(authority) = authority {
             rig.bridge.host.scope_attachment(&att, authority);
         }
         rig.bridge.host.welcome_r9(&att, now).unwrap();
+        rig.run(effects);
+        chat_message(rig, &att);
+    }
+
+    /// The attachment `att` sends FROM_THE_CHAT, which waits.
+    fn chat_message(rig: &mut LocalRig, att: &str) {
+        let id = uuid::Uuid::new_v4().to_string();
+        let now = rig.bridge.clock.now();
         let (mut binding, _) = (rig.bridge.host)
-            .binding_for_work(&att, &rig.agent())
+            .binding_for_work(att, &rig.agent())
             .unwrap();
         binding.lease_epoch = None;
         let submit = json!({"type": "session", "data": {"v": 1, "op": "submit",
             "id": uuid::Uuid::new_v4().to_string(), "binding": binding, "request_id": id,
             "kind": "prompt", "payload": {"text": "FROM_THE_CHAT"},
             "acquire": true, "deliver": "queue"}});
-        effects.extend((rig.bridge.host).receive(&att, submit.to_string().as_bytes(), now));
+        let effects = (rig.bridge.host).receive(att, submit.to_string().as_bytes(), now);
         rig.run(effects);
         assert_eq!(rig.bridge.host.kept(rig.sid.as_str()).len(), 1);
     }

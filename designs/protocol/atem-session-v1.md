@@ -1699,7 +1699,9 @@ string naming how the prompt meets a busy agent:
   (§F).
 - **Order.** While a message is kept, later ones line up behind it, whoever sent
   them. Tasks and other agents' messages wait until none is kept; only a
-  rollback task goes before the messages (host-work-v1 §4 "Dispatch"). A change
+  rollback task goes before the messages (host-work-v1 §4 "Dispatch"). Not
+  while another device has control, as an open chat keeps it: the rollback waits for
+  that itself, and the messages go. A change
   of control after a message was taken doesn't hold it back, and drops nothing
   of it while it is being written.
 - **Never kept**, refused as a prompt is (§6, §F): a sender without the right
@@ -1743,7 +1745,7 @@ wait for the same thing.
 
 | `reason` | the agent |
 |---|---|
-| `task` | runs a task, whoever sent it (its turn may run, also after a restart). A turn that only takes something in, such as another agent's message, a reply or a result, is no task: the message joins it as any working turn. Also while a rollback task runs next, which goes before the messages |
+| `task` | runs a task, whoever sent it (its turn may run, also after a restart). A turn that only takes something in, such as another agent's message, a reply or a result, is no task: the message joins it as any working turn. Also, when no reason below applies, while a rollback task is next, which goes before the messages ("Order") |
 | `typing` | has text in its terminal's input that nobody has sent, which the message would join. A draft set aside in Claude Code (Ctrl+S) holds nothing up while the input is empty. Claude Code may put it back after the next message, so the one after that waits until the input is seen: with the draft, which is such text, or still empty |
 | `approval` | waits for an approval, a card or its own dialog |
 | `question` | asks something else on its screen, which an Enter would answer: Claude's `AskUserQuestion` or `ExitPlanMode` selector; Codex's `request_user_input` view, its "Implement this plan?" and "Approaching rate limits" prompts, its permissions and network-access requests and its prompt to send input to a terminal |
@@ -1777,8 +1779,9 @@ wait for the same thing.
     The sender asks for its receipt, which says why, and puts the text back.
 - `status`, live and in `opened`, carries `waiting: {n, reason}` while any
   waits: how many, and why. It is sent at once when one of them changes.
-  `waiting` also has `anyway: true`, only while the reason is `typing` and the
-  typed text can be set aside without losing anything ("Send Anyway").
+  `waiting` also has `anyway: true`, only while the reason is `typing`, the
+  typed text can be set aside without losing anything ("Send Anyway") and no
+  rollback task is next.
 
 **Cancel** (chat-v1, C→H): takes a waiting message back. It needs the `prompt`
 op and no lease, and carries a read's `binding` (no `lease_epoch`), as `history`

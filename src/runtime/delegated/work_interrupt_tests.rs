@@ -970,6 +970,63 @@ fn a_rollback_task_runs_before_the_chat_messages_that_wait() {
     });
 }
 
+/// A rollback waits while an open chat keeps control, and holds none of the
+/// messages meanwhile. Where it runs next, typed text is still the reason they
+/// hear of, as it is in the rollback's way too, but without Send Anyway: no
+/// message would go.
+#[test]
+fn a_rollback_that_waits_for_control_holds_no_chat_message() {
+    use crate::session_protocol::host::WaitReason;
+    use atem_client::session::framing;
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let (phone, _) = delegated(&mut rig, root, &os, true);
+        let task = phone_task(&mut rig, &phone, "ROLLBACK_OPEN", start + HOUR);
+        turn_journaled(&mut rig, &task, "ROLLBACK_OPEN").await;
+        complete(&mut rig, &task).await;
+        let mac = native_controller(&mut rig);
+        take_over(&mut rig, &mac);
+        let rb = rollback_id();
+        status(ask(&mut rig, &phone, Q::InterruptRollback(&task, &rb)));
+        waits(&mut rig, &rb, "agent not ready").await;
+
+        let types = |rig: &mut LocalRig, keys: &[u8]| {
+            let session = rig.sessions.get_mut(&rig.sid).unwrap();
+            session.write(keys).unwrap();
+            session.can_set_aside = true;
+        };
+        let told = |rig: &LocalRig| {
+            let sid = rig.sid.as_str();
+            let anyway = rig.bridge.waiting.offered.contains(sid);
+            (rig.bridge.host.wait_reason(sid), anyway)
+        };
+        let let_go = |rig: &mut LocalRig| {
+            let client = &rig.app.astation_client;
+            let sessions = &mut rig.sessions;
+            (rig.bridge)
+                .local_input(&rig.sid, vec![], client, sessions)
+                .unwrap();
+        };
+        types(&mut rig, b"ab");
+        rig.until(|r| told(r) == (Some(WaitReason::Typing), true))
+            .await;
+        chat_message(&mut rig, &mac);
+        let_go(&mut rig);
+        idle(&mut rig, 300).await;
+        assert_eq!(told(&rig), (Some(WaitReason::Typing), false));
+        take_over(&mut rig, &mac);
+        types(&mut rig, b"\x7f\x7f");
+        rig.until(|r| input(r).contains("FROM_THE_CHAT")).await;
+        let line = framing::rollback_line(&task, true);
+        assert!(!input(&rig).contains(&line));
+        std::fs::write(rig.fake.join("complete"), "").unwrap();
+        let_go(&mut rig);
+        turn_journaled(&mut rig, &rb, &line).await;
+    });
+}
+
 /// A rollback task can't be rolled back (it would stay ahead of its
 /// session's queue): `forbidden`, `rollback task refused: a rollback task
 /// can't be rolled back`, nothing stored. A plain `work_interrupt` of it is

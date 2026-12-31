@@ -547,8 +547,7 @@ impl HostBridge {
         // go first, but after a rollback), a controller at its terminal.
         let held = super::super::wait_reason(s, false, false).is_some()
             || (r.rollback_of.is_none() && !self.host.kept(sid).is_empty())
-            || (self.host.lease_holder(sid))
-                .is_some_and(|h| Some(h) != self.host_work_attachment());
+            || self.device_has_control(sid);
         held.then_some(Reason::AgentNotReady)
     }
 }

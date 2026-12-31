@@ -61,6 +61,9 @@ otherwise (`host feature not available`) before anything is sealed.
   "Stops"), so the stop also lands when the turn isn't shown running yet (its
   prompt just pasted) or is being rebound after a restart: once per turn, and
   an Esc that wrote nothing is written again.
+- **The chat's messages** go before the rollback task while a device has control of
+  the session, as an open chat keeps it: the rollback task waits for that, `agent
+  not ready` (session-v1 §J, "Order").
 - **A task whose turn is over:** no Esc. The rollback task goes
   the same way. This is the owner's "done means a new task".
 - **A task that never started** (no attempt of it reached `executing`), or

@@ -924,7 +924,8 @@ the later tasks of its session while it waits there or its turn is alive.
 These hold nothing: a task Paused with its turn over; one Working only until
 its explicit reply is published; one that waits for its sender or for the
 host (`sender on hold`, `host not ready`: §11.6, "The start check"); one whose
-session is gone. When a task may start, how its prompt is submitted and what
+session is gone. The chat messages go before a rollback task while a device has
+control of the session (session-v1 §J, "Order"). When a task may start, how its prompt is submitted and what
 its receipt makes of it is §11.6's, for every sender.
 
 ### Query, cancel, resume, done
