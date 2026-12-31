@@ -1133,9 +1133,15 @@ fn outlives_its_card(sid: &str, end: &str, narrow: bool) {
 )]
 fn the_words_of_a_dialog_in_the_conversation_hold_nothing() {
     let mut t = Approving::boxed("ses-qqqqqqqq333a");
-    let words = "● It asks:\n  Do you want to proceed?\n  3. Type something else\n  esc to cancel";
-    std::fs::write(t.fake("said"), words).unwrap();
-    t.screen_shows("It asks:");
+    let says = |t: &mut Approving, words: &str| {
+        std::fs::write(t.fake("said.new"), words).unwrap();
+        std::fs::rename(t.fake("said.new"), t.fake("said")).unwrap();
+        t.screen_shows(words.lines().next().unwrap());
+    };
+    says(
+        &mut t,
+        "● It asks\n  Do you want to proceed?\n  esc to cancel",
+    );
     let has = |t: &Approving, text: &str| {
         let typed = std::fs::read(t.fake("input")).unwrap();
         String::from_utf8_lossy(&typed).contains(text)
@@ -1145,6 +1151,10 @@ fn the_words_of_a_dialog_in_the_conversation_hold_nothing() {
     std::fs::write(t.fake("complete"), "").unwrap();
     assert!(within(5, || t.did("completed turn-1")));
 
+    says(
+        &mut t,
+        "● It says\n  3. Type something else\n  esc to cancel",
+    );
     let ask = json!({"tool_name": "Bash", "tool_input": {"command": "date"}});
     std::fs::write(t.fake("ask-1.new"), ask.to_string()).unwrap();
     std::fs::rename(t.fake("ask-1.new"), t.fake("ask-1.json")).unwrap();
