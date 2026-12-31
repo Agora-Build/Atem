@@ -454,12 +454,8 @@ impl Asks {
     }
 
     /// A key of the person's goes to the terminal. While an answer is typed, the
-    /// person goes on instead, if the key `types` something.
-    pub fn person_types(&mut self, types: bool, now: Instant, now_ms: i64) -> Vec<Event> {
-        self.any_key = Some(now);
-        if !types {
-            return Vec::new();
-        }
+    /// person goes on instead.
+    pub fn person_types(&mut self, now: Instant, now_ms: i64) -> Vec<Event> {
         self.persons_key = Some(now);
         match &self.typing {
             Some(typing) if typing.next != Next::Told => {
@@ -641,7 +637,7 @@ impl Asks {
             && keys.is_none()
             && self.typing.is_none()
             && !self.holds(now)
-            && self.any_key.is_none_or(rests);
+            && self.persons_key.is_none_or(rests);
         let (message, more) = self.later.step(free, now, now_ms);
         events.extend(more);
         (keys.or(message), events)

@@ -1370,6 +1370,49 @@ fn an_answer_that_is_a_message_never_goes_into_another_question() {
     assert_eq!(replies_of(&fake, 1), [coffee]);
 }
 
+/// A key at the terminal that Codex hasn't drawn yet, one that types no text: the
+/// app's answer isn't typed behind it.
+#[test]
+fn every_key_at_the_terminal_keeps_an_answer_out() {
+    let (rig, sid, fake, mut terminal) = codex_rig(110);
+    let mut router = Router::new(&rig.astation);
+    let mut p = on(&mut router, &rig.log, "phone", &phone(), &sid);
+    let answer = json!({"decision": "answer", "answers": [{"options": [1]}, {"options": [1]}]});
+    for (n, key) in [(1, &b"\x1b[6~"[..]), (2, b"\x03")] {
+        codex_asks(&fake, n);
+        let ap = approval_id(&p.asked(&mut router));
+        std::fs::write(fake.join("hold"), "").unwrap();
+        terminal.send(key);
+        std::thread::sleep(Duration::from_millis(100));
+        let given = p.answer(&mut router, &sid, &ap, answer.clone());
+        // However long the answer takes, a key was pressed just before.
+        for _ in 0..10 {
+            terminal.send(b"\x1b[5;2~");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let refused = p.receipt(&mut router, &given, "rejected");
+        assert_eq!(refused["detail"], "somebody is answering in the terminal");
+        std::fs::remove_file(fake.join("hold")).unwrap();
+        let ap = approval_id(&p.asked(&mut router));
+        if n == 1 {
+            terminal.shows("Question 2/2");
+            assert!(!keys_of(&fake, 1).contains(&"'2'".into()));
+            terminal.send(b"\x1b[5~");
+            terminal.shows("Question 1/2");
+            // The mouse and the window's focus are no keys.
+            std::thread::sleep(Duration::from_millis(800));
+            terminal.send(b"\x1b[<35;4;4M\x1b[O");
+            let given = p.answer(&mut router, &sid, &ap, answer.clone());
+            p.receipt(&mut router, &given, "completed");
+        } else {
+            assert_eq!(p.closed(&mut router, &ap), "interrupted");
+        }
+    }
+    agent_event(&fake, "interrupted turn-1");
+    p.prompt(&mut router, &sid, "Hurry");
+    agent_event(&fake, "prompt turn-2 Hurry");
+}
+
 /// "Implement this plan?": its card comes after the turn's end, the status is
 /// `waiting` and a message waits. A yes is Codex's first entry. A no with words
 /// sends them ahead of what waits.

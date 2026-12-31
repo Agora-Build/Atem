@@ -1276,8 +1276,9 @@ so the session's worker types the answer.
 - **Typing** (`worker_codex_asks`) is one key at a time, each only when the screen
   shows what the key before had to do, at most 2 s later: the digit of an option;
   for own words Up (to "None of the above"), the paste, then Enter, with the words
-  read back from the notes first. A key of the person's stops it. A paste over 1000
-  characters shows as "[Pasted Content … chars]", which counts too.
+  read back from the notes first. Any key of the person's stops it, not the mouse
+  or the window's focus. A paste over 1000 characters shows as "[Pasted Content …
+  chars]", which counts too.
 - **Prompts** wait from the hook on, at most 5 s for a question that never comes
   (a call Codex refuses has no `PostToolUse`), and while its view is on the screen.
 - **The plan** is the rollout's item `Plan`; its menu

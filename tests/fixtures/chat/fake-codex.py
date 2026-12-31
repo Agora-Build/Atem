@@ -62,7 +62,7 @@
 # Its arguments: $FAKE_DIR/argv. What it saw, in $FAKE_DIR/events: "started", "new <session>",
 # "prompt <turn> <text>", "model <name>", "emptied <text>", "quit",
 # "completed <turn>", "interrupted <turn>", "asked <n>", "answer <n> <behavior>", "dialog <n> allow".
-import json, os, select, subprocess, sys, textwrap, time, tty, uuid
+import json, os, re, select, subprocess, sys, textwrap, time, tty, uuid
 
 # `login status` is answered first, as Codex CLI 0.177.3 answers it (on
 # stderr), by $FAKE_AUTH_STATUS: signed_in (default), signed_out, key or
@@ -272,6 +272,14 @@ def box_mode():
         return None
 
 
+def key_of(buf):
+    """The first key of `buf`; None while the rest of its sequence is to come."""
+    if buf[:2] not in (b"\x1b[", b"\x1bO"):
+        return buf[:1]
+    whole = re.match(rb"\x1b\[[0-?]*[@-~]|\x1bO.", buf)
+    return whole and whole.group()
+
+
 NOTES, SUBMIT = "tab to add notes", "enter to submit "
 
 
@@ -309,6 +317,7 @@ class View:
         if notes is not None:
             shown = notes if len(notes) <= 1000 else "[Pasted Content %d chars]" % len(notes)
             rows = [l for t in shown.split("\n") for l in textwrap.wrap(t, wide - 6) or [""]]
+            rows = rows[-6:]
             rule = "\u2500" * (wide - 4)
             out += [rule, "\u203a " + rows[0]] + ["  " + r for r in rows[1:]] + [rule, ""]
         last = of > 1 and self.at + 1 == of
@@ -354,14 +363,24 @@ class View:
             self.notes[self.at] = (self.notes[self.at] or "") + text
             events.write("key %d paste %s\n" % (self.n, json.dumps(text)))
             return rest
-        if len(buf) > 1 and START.startswith(buf):
+        key = key_of(buf)
+        if key is None:
             return None
-        count = len(self.labels())
-        step = {b"\x1b[A": -1, b"\x1b[B": 1}.get(buf[:3])
-        key, rest = (buf[:3], buf[3:]) if step else (buf[:1], buf[1:])
+        rest, count = buf[len(key):], len(self.labels())
         events.write("key %d %r\n" % (self.n, key.decode("latin-1")))
+        step = {b"\x1b[A": -1, b"\x1b[B": 1}.get(key)
+        page = {b"\x1b[5~": -1, b"\x1b[6~": 1}.get(key)
         if step:
             self.marked[self.at] = (self.marked[self.at] + step) % count
+        elif page:
+            self.at = (self.at + page) % len(self.questions)
+        elif len(key) > 1:
+            pass
+        elif key == b"\x03" and self.notes[self.at]:
+            self.notes[self.at] = ""
+        elif key == b"\x03":
+            view = None
+            end(True)
         elif key == b"\x1b" and self.notes[self.at] is not None:
             self.notes[self.at] = None
         elif key == b"\x1b":
@@ -369,10 +388,10 @@ class View:
             end(True)
         elif key == b"\r":
             self.give()
+        elif key == b"\t":
+            self.notes[self.at] = "" if self.notes[self.at] is None else None
         elif self.notes[self.at] is not None:
             self.notes[self.at] += key.decode("latin-1")
-        elif key == b"\t":
-            self.notes[self.at] = ""
         elif key.isdigit() and 1 <= int(key) <= count:
             self.marked[self.at] = int(key) - 1
             self.give()
@@ -554,6 +573,8 @@ while True:
         elif box_mode() and buf.startswith(b"\x1b[A"):
             buf, up = buf[3:], min(up + 1, len(history))
             composer = history[-up] if up else composer
+        elif function := re.match(rb"\x1b\[[0-9;]+~", buf):
+            buf = buf[function.end():]
         elif buf.startswith(b"\x1b"):
             if len(buf) > 1 and START.startswith(buf):
                 break  # the rest of a paste start follows

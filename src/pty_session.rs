@@ -205,6 +205,18 @@ pub fn is_mouse(bytes: &[u8]) -> bool {
     rest.is_empty() && !bytes.is_empty()
 }
 
+/// Whether `bytes` press no key: the mouse's and the window's focus, in and out.
+pub fn is_no_key(bytes: &[u8]) -> bool {
+    let mut rest = bytes;
+    while let Some(length) = mouse_event(rest).or(match rest {
+        [0x1b, b'[', b'I' | b'O', ..] => Some(3),
+        _ => None,
+    }) {
+        rest = &rest[length..];
+    }
+    rest.is_empty()
+}
+
 /// The text of `bytes`, typed at the terminal: what is printed, and each paste as
 /// one. No Enter, no control key, no escape sequence.
 pub fn typed_text(bytes: &[u8]) -> Vec<u8> {
@@ -1176,7 +1188,18 @@ mod tests {
             b"\x1b[M`!!",
         ] {
             assert!(!may_leave_a_draft(bytes), "{bytes:?}");
-            assert!(is_mouse(bytes), "{bytes:?}");
+            assert!(is_mouse(bytes) && is_no_key(bytes), "{bytes:?}");
+        }
+        assert!(is_no_key(b"\x1b[I\x1b[<35;1;1M\x1b[O"));
+        for key in [
+            &b"\x1b"[..],
+            b"\x03",
+            b"\x0f",
+            b"\x1b[5~",
+            b"\x1b[H",
+            b"\x1b[Ia",
+        ] {
+            assert!(!is_no_key(key), "{key:?}");
         }
         for bytes in [
             &b"a"[..],

@@ -251,7 +251,7 @@ fn it_holds_nothing_and_waits_for_what_holds() {
     };
     sign(&mut asks, got);
     // The person's last key may open the question in the terminal.
-    asks.person_types(false, now, ASKED_MS);
+    asks.person_types(now, ASKED_MS);
     assert_eq!(asks.step(true, now, ASKED_MS), (None, vec![]));
     let then = now + Duration::from_millis(500);
     let (keys, _) = asks.step(true, then, ASKED_MS);

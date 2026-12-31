@@ -2043,9 +2043,10 @@ impl Worker {
     /// too, and a dialog or a question on the screen takes its answer.
     fn typed_at_the_terminal(&mut self, seq: u64, bytes: &[u8]) {
         self.types(seq, bytes);
-        let types = bytes == b"\x1b" || crate::pty_session::may_leave_a_draft(bytes);
-        let events = self.asks.person_types(types, Instant::now(), now_ms());
-        self.tell_of_asks(events);
+        if !crate::pty_session::is_no_key(bytes) {
+            let events = self.asks.person_types(Instant::now(), now_ms());
+            self.tell_of_asks(events);
+        }
         let state = self.chat.status().state;
         let input_count = self.input.input_count();
         let counts = crate::pty_session::may_leave_a_draft(bytes);
