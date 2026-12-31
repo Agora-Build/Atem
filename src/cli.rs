@@ -251,7 +251,7 @@ pub enum ConfigCommands {
     Show,
     /// Set a configuration value
     Set {
-        /// Config key (astation_relay_url, display_name)
+        /// Config key (astation_relay_url, display_name; commands: off)
         key: String,
         /// Config value
         value: String,
@@ -950,9 +950,9 @@ pub async fn handle_cli_command(command: Commands) -> Result<()> {
                 Ok(())
             }
             ConfigCommands::Set { key, value } => {
-                let mut config = crate::config::AtemConfig::load()?;
                 match key.as_str() {
                     "astation_relay_url" => {
+                        let mut config = crate::config::AtemConfig::load()?;
                         config.astation_relay_url = Some(value.clone());
                         config.save_to_disk()?;
                         println!("astation_relay_url = {}", value);
@@ -968,9 +968,22 @@ pub async fn handle_cli_command(command: Commands) -> Result<()> {
                         // A running runtime's next welcome names it.
                         reload_runtime().await;
                     }
+                    "commands" => {
+                        // Only a device turns them on.
+                        match value.as_str() {
+                            "off" => {}
+                            "on" => anyhow::bail!("turn it on in Astation, on the host's page"),
+                            _ => anyhow::bail!("commands can only be set to off"),
+                        }
+                        let paths = crate::paths::ProfilePaths::default_paths();
+                        crate::runtime::command_switch::turn_off(&paths.pairing)?;
+                        println!("commands from Astation: off");
+                        // A running runtime stops what runs.
+                        reload_runtime().await;
+                    }
                     _ => {
                         anyhow::bail!(
-                            "Unknown config key '{}'. Available keys: astation_relay_url, display_name",
+                            "Unknown config key '{}'. Available keys: astation_relay_url, display_name, commands",
                             key
                         );
                     }

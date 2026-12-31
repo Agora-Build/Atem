@@ -5958,6 +5958,127 @@ final class ConformanceTests: XCTestCase {
             try eq(onFrozen, [3, 8])
         }
 
+        // The owner's commands over designs/protocol/fixtures/session/
+        // commands-v1.json (session-v1 R9.19), against the credentials
+        // vectors' device list and signers: the statement read strictly, a
+        // device's CommandRequest (its bytes, the fresh confirmation it asks,
+        // its finish and the synchronous signer), what the builder refuses
+        // before the person is asked, a text's problem, and each message a
+        // host sends, read or refused with why.
+        let cmd = o(try decodeVectors(Data(contentsOf: dir.appendingPathComponent("session").appendingPathComponent("commands-v1.json"))))
+        func cmdStatement(_ v: Any?) -> CommandStatement {
+            let f = o(v)
+            let run: CommandRunStatement? = s(f["kind"]) == "on" ? nil : CommandRunStatement(sessionId: s(f["session_id"]), processGen: s(f["process_gen"]),
+                text: s(f["text"]))
+            return CommandStatement(account: s(f["account"]), signer: s(f["signer"]), hostId: s(f["host_id"]), channelId: s(f["channel_id"]),
+                ageMs: u(f["age_ms"]), runId: s(f["run_id"]), run: run)
+        }
+        check("commands: each statement read, signed with a fresh confirmation and finished, or refused with why") {
+            let log = try credLog()
+            #if canImport(CryptoKit)
+            let signers = CryptoKitKeys()
+            for mem in a(hlInputs["signers"]).map(o) {
+                if s(mem["alg"]) == "p256" { try signers.addP256(s(mem["device_id"]), secret: unhex(s(mem["secret"]))) }
+                else { try signers.addEd25519(s(mem["device_id"]), seed: unhex(s(mem["secret"]))) }
+            }
+            #endif
+            let statements = a(cmd["statements"]).map(o)
+            try eq(statements.count, 8)
+            for c in statements {
+                let name = s(c["name"])
+                let statement = cmdStatement(c["fields"])
+                try eq(try commandStatementRead(statement: unhex(s(c["statement"]))), statement, name)
+                let request = try CommandRequest(log: log, statement: statement, keyId: statement.signer)
+                try eq(request.statement(), statement, name)
+                try eq(hex(request.statementBytes()), s(c["statement"]), name)
+                let sr = request.signRequest()
+                try eq(sr.keyId, statement.signer, name)
+                try eq(sr.purpose, SigningPurpose.command, name)
+                try eq(sr.freshConfirmation, true, name)
+                try eq(sr.label, "atem-command-v1", name)
+                try eq(hex(sr.input), s(c["statement"]), name)
+                try eq(sr.bodyJson, nil as String?, name)
+                let signed = try request.finish(signature: unhex(s(c["signature"])))
+                try eq(signed, CredSigned(statement: unhex(s(c["statement"])), signature: unhex(s(c["signature"]))), name)
+                #if canImport(CryptoKit)
+                // CryptoKit's ECDSA is randomized: what it signs verifies.
+                let synced = try signCommand(provider: signers, request: request)
+                try eq(try request.finish(signature: synced.signature), synced, name)
+                try eq(signers.requests.last?.purpose, SigningPurpose.command, name)
+                let other = try CommandRequest(log: log, statement: statement, keyId: "mgr-old")
+                try throwsCode("bad_signature") { _ = try signCommand(provider: signers, request: other) }
+                #endif
+                try throwsCode("bad_signature") { _ = try request.finish(signature: Data(repeating: 1, count: 64)) }
+            }
+            let unread = a(cmd["parse_refused"]).map(o)
+            try eq(unread.count, 38)
+            for c in unread {
+                try refusedFor(s(c["why"]), s(c["name"])) { _ = try commandStatementRead(statement: unhex(s(c["statement"]))) }
+            }
+            let frozen = try hlFrozen()
+            let refused = a(cmd["requests_refused"]).map(o)
+            try eq(refused.count, 12)
+            for c in refused {
+                var detail: String? = nil
+                do {
+                    _ = try CommandRequest(log: hlFlag(c["frozen"]) ? frozen : log, statement: cmdStatement(c["fields"]), keyId: "k")
+                } catch let AtemError.Request(why) {
+                    detail = why
+                }
+                try eq(detail, s(c["detail"]), s(c["name"]))
+            }
+            let texts = a(cmd["texts"]).map(o)
+            try eq(texts.count, 164)
+            for c in texts {
+                let problem = commandTextProblem(text: s(c["text"])).map { snake("\($0)") }
+                try eq(problem, c["problem"] as? String, s(c["name"]))
+            }
+        }
+        check("commands: each message a host sends, read or refused with why") {
+            func number(_ v: Any?) -> UInt64? { (v as? NSNumber)?.uint64Value }
+            func state(_ name: String) throws -> CommandRunState {
+                switch name {
+                case "running": return .running
+                case "exited": return .exited
+                case "stopped": return .stopped
+                case "timed_out": return .timedOut
+                case "failed": return .failed
+                default: throw Failure(description: "not a state: \(name)")
+                }
+            }
+            func run(_ v: Any?) throws -> CommandRun {
+                let r = o(v)
+                return CommandRun(runId: s(r["run_id"]), deviceId: s(r["device_id"]), text: s(r["text"]), startedAt: u(r["started_at"]),
+                    endedAt: number(r["ended_at"]), elapsedMs: u(r["elapsed_ms"]), state: try state(s(r["state"])),
+                    exitCode: number(r["exit_code"]).map { UInt8($0) }, size: u(r["size"]))
+            }
+            func want(_ d: [String: Any]) throws -> CommandMessage {
+                let re = d["re"] as? String
+                switch s(d["op"]) {
+                case "commands": return .commands(re: re, on: hlFlag(d["on"]))
+                case "command": return .command(re: re, sessionId: s(d["session_id"]), run: try run(d["run"]))
+                case "command_runs":
+                    return .commandRuns(re: s(d["re"]), sessionId: d["session_id"] as? String, runs: try a(d["runs"]).map { try run($0) })
+                default:
+                    return .commandText(re: s(d["re"]), runId: s(d["run_id"]), from: u(d["from"]), text: s(d["text"]), next: u(d["next"]))
+                }
+            }
+            let read = a(cmd["read"]).map(o)
+            try eq(read.count, 17)
+            for c in read {
+                try eq(try commandMessageRead(messageJson: js(c["message"]!)), try want(o(o(c["message"])["data"])), s(c["name"]))
+            }
+            let refused = a(cmd["refused"]).map(o)
+            try eq(refused.count, 39)
+            for c in refused { try refusedFor(s(c["why"]), s(c["name"])) { _ = try commandMessageRead(messageJson: js(c["message"]!)) } }
+            for c in a(cmd["requests"]).map(o) {
+                try refusedFor("op", s(c["name"])) { _ = try commandMessageRead(messageJson: js(c["message"]!)) }
+            }
+            let loose = a(cmd["not_strict"]).map(o)
+            try eq(loose.count, 4)
+            for c in loose { try throwsCode("not_strict_json") { _ = try commandMessageRead(messageJson: s(c["message_json"])) } }
+        }
+
         // Unlock custody (#234) over designs/protocol/fixtures/custody/
         // custody-v1.json, r9-vectors-push-hint's unlock part and
         // r9-vectors-station-calls' custody section: the custodians at every
@@ -7218,7 +7339,7 @@ final class ConformanceTests: XCTestCase {
         print("swift conformance: \(passed) passed, \(failures.count) failed")
         for f in failures { print("FAIL \(f)") }
         XCTAssertEqual(failures, [], "conformance failures")
-        XCTAssertEqual(passed, 251)
+        XCTAssertEqual(passed, 253)
     }
 }
 

@@ -7,12 +7,14 @@
 # (fixtures/host-work/requests-v1.json), the account
 # Credentials vectors (fixtures/credentials/credentials-v1.json, with
 # credentials/device-list-v1.json as the device list), the host lock vectors
-# (fixtures/credentials/host-lock-v1.json, over the same list) and the
+# (fixtures/credentials/host-lock-v1.json, over the same list), the owner's
+# commands (fixtures/session/commands-v1.json, over the same list) and the
 # credential request, lock state and automatic unlock vectors
 # (fixtures/credentials/cred-requests-v1.json, over that list with hosts of
 # their own):
 #
-#   kotlin  UniFFI-generated Kotlin + JNA on the JVM (Linux, macOS)
+#   kotlin  UniFFI-generated Kotlin + JNA on the JVM (Linux, macOS), and the
+#           Swift package's C header read by a C compiler
 #   wasm    the wasm-bindgen build under Node (vectors, then the stateful flows)
 #   swift   the UniFFI-generated Swift package (macOS only: swift test)
 #   e2e     the binding end-to-end tests: a Kotlin phone and a Node/WASM
@@ -28,6 +30,7 @@
 #   JNA_JAR       jna-<version>.jar
 #   JAVA          java (default: java on PATH; JDK 17+)
 #   NODE          node (default: node on PATH; Node 20+)
+#   CC            a C compiler (default: cc on PATH), for the Swift header
 #   WASM_BINDGEN  wasm-bindgen CLI, the exact version the crate pins (0.2.101)
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -47,6 +50,7 @@ BINDINGS=$ROOT/crates/atem-client-ffi/bindings
 FEATURES=software-keys,test-vectors,host
 JAVA=${JAVA:-java}
 NODE=${NODE:-node}
+CC=${CC:-cc}
 case "$(uname)" in
   Darwin) DYLIB=libatem_client_ffi.dylib ;;
   *) DYLIB=libatem_client_ffi.so ;;
@@ -58,9 +62,14 @@ if want kotlin || want e2e; then
   : "${KOTLINC:?set KOTLINC to kotlinc of the Kotlin compiler}"
   : "${JNA_JAR:?set JNA_JAR to jna-<version>.jar}"
   cargo build -p atem-client-ffi --features "bindgen,$FEATURES"
-  rm -rf "$OUT/kotlin-gen" "$OUT/kotlin-classes"
+  rm -rf "$OUT/kotlin-gen" "$OUT/kotlin-classes" "$OUT/swift-gen"
   "$TARGET/debug/uniffi-bindgen" generate --no-format --library "$TARGET/debug/$DYLIB" \
     --language kotlin --out-dir "$OUT/kotlin-gen"
+  # The Swift package's C header has the parameters' names: one that is a word
+  # of C (`signed`) breaks the Apple build, so any C compiler reads it here.
+  "$TARGET/debug/uniffi-bindgen" generate --no-format --library "$TARGET/debug/$DYLIB" \
+    --language swift --out-dir "$OUT/swift-gen"
+  "$CC" -w -fsyntax-only -D_Nonnull= -D_Nullable= -x c "$OUT/swift-gen/atem_client_ffiFFI.h"
   "$KOTLINC" -nowarn -cp "$JNA_JAR" -d "$OUT/kotlin-classes" \
     "$OUT/kotlin-gen/uniffi/atem_client_ffi/atem_client_ffi.kt" "$BINDINGS"/kotlin/*.kt
   STDLIB=$(cd "$(dirname "$KOTLINC")/../lib" && pwd)/kotlin-stdlib.jar

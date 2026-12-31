@@ -116,6 +116,9 @@ atem agent stop <session>
   them can press "Yes" for you. After an answer in the terminal they go in when
   the agent finishes its turn. If they still wait then (a subagent asked, say),
   or you want them in at once, press Ctrl+] and then `a`.
+- **Run a shell command in a session's folder** from an Astation app, also while
+  the agent works. It is off until you turn it on in Astation, on the host's
+  page, and you confirm each command.
 
 In a session, press Ctrl+] and then:
 
@@ -339,6 +342,7 @@ mistake, and `atem status` shows the mistake.
 atem config show
 atem config set display_name "My laptop"      # what Astation calls this host, in any script
 atem config set astation_relay_url <url>
+atem config set commands off                  # no shell commands from Astation on this host
 ```
 
 These variables win over the files:

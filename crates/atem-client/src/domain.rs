@@ -119,6 +119,12 @@ pub enum SignLabel {
     /// account key `K` to one host, sealed to its device key, over fields,
     /// P-256 by its device-list `auth_key`. It replaces `atem-grant-v1`.
     GrantV2,
+    /// `atem-command-v1` (`commands`; session-v1 R9.19): a shell command of
+    /// the owner's, or the switch that allows them on a host, over fields
+    /// (`enc([label, account, signer, host_id, channel_id, u64(age_ms), kind,
+    /// session_id, process_gen, run_id, text])`, no JSON body), by the
+    /// device's P-256 `auth_key`, with a fresh confirmation every time.
+    Command,
 }
 
 impl SignLabel {
@@ -151,6 +157,7 @@ impl SignLabel {
             SignLabel::UnlockGrantV2 => "atem-unlock-grant-v2",
             SignLabel::AccountStateV2 => "atem-account-state-v2",
             SignLabel::GrantV2 => "atem-grant-v2",
+            SignLabel::Command => "atem-command-v1",
         }
     }
 
@@ -329,7 +336,7 @@ mod tests {
 
     /// Every label, in one list. The match fails to compile until a new
     /// label is listed here too, so the distinctness test covers it.
-    const LABELS: [SignLabel; 27] = [
+    const LABELS: [SignLabel; 28] = [
         SignLabel::MembershipEntry,
         SignLabel::RecoveryCosign,
         SignLabel::BrowserGrant,
@@ -357,6 +364,7 @@ mod tests {
         SignLabel::GrantV2,
         SignLabel::HostLock,
         SignLabel::MachineProof,
+        SignLabel::Command,
     ];
 
     const fn listed(label: SignLabel) -> usize {
@@ -388,6 +396,7 @@ mod tests {
             SignLabel::GrantV2 => 24,
             SignLabel::HostLock => 25,
             SignLabel::MachineProof => 26,
+            SignLabel::Command => 27,
         }
     }
 
@@ -540,6 +549,15 @@ mod tests {
         assert_eq!(SignLabel::of_body_type("atem-host-lock-v1"), None);
         assert_eq!(SignLabel::of_body_type("atem-host-lock"), None);
         assert_eq!(SignLabel::HostLock.body_version(), 1);
+    }
+
+    /// The owner's commands (session-v1 R9.19): a signing input over fields
+    /// with a label of its own, no JSON body.
+    #[test]
+    fn the_command_statement_has_its_own_label() {
+        assert_eq!(SignLabel::Command.as_str(), "atem-command-v1");
+        assert_eq!(SignLabel::of_body_type("atem-command-v1"), None);
+        assert_eq!(SignLabel::of_body_type("atem-command"), None);
     }
 
     /// Unlock custody's copy (e2e-encryption.md "Unlock custody (#234)"):

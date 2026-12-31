@@ -128,6 +128,8 @@ and a group's repos document, designs/groups.md §3), `rows-rows-v1.json`
 `session-descriptors-v1.json`, `session-submit-v1.json`,
 `session-files-v1.json` (files in chat, §2 "Files in chat"),
 `session-load-v1.json` (the `load` messages, §2 "The machine's numbers"),
+`session-commands-v1.json` (the owner's commands, over the device list of
+account Credentials, §2 "Commands of the owner"),
 `session-identity-v1.json` (a host's identity, designs/atem-identity.md: the
 `atem_id` rule, ASCII only, and the `display_name` rule, any script, which
 `atem_id_ok` and `display_name_check` export and the welcome's optional
@@ -159,8 +161,9 @@ and its digest; 1 to 10 different UUID v4s) from
 `fixtures/session/submit-v1.json`, files in chat (the limits, the field a
 described file breaks, the name a disk name is sent under, and the messages that
 decode) from `fixtures/session/files-v1.json`, the `load` messages that read and
-those refused from `fixtures/session/load-v1.json`, the prompt
-framing's vectors from `fixtures/host-work/prompt-framing-v1.json` (tags,
+those refused from `fixtures/session/load-v1.json`, the owner's command
+statements and messages, read, signed, verified or refused, from
+`fixtures/session/commands-v1.json`, the prompt framing's vectors from `fixtures/host-work/prompt-framing-v1.json` (tags,
 escaping, rendered prompts and the size check), the preflight size cases from
 `fixtures/host-work/framing-size-v1.json` (each with its complete inputs and the
 expected checked length), the host-result header's prompts from
@@ -192,7 +195,8 @@ control records', the push hints', the envelopes' and results' and the Station
 calls' vectors, the acknowledgment fixtures, the session descriptors (through
 `session_descriptor_read`), files in chat (through `chat_file_limits`,
 `chat_file_check` and `chat_file_name`), the `load` messages (through
-`load_read`) and the hello refusals' next steps
+`load_read`), the owner's commands (through `CommandRequest` and
+`command_message_read`) and the hello refusals' next steps
 (`r9-vectors-held-tail`'s `hello_refusals`, through `refused_next_step`), and
 `scripts/check-atem-client-packages.sh` runs the framing vectors through the
 packaged WASM build. They are fixture data, not a live integration test: the
@@ -590,6 +594,96 @@ malformed host message, and closes the channel.
 
 Tests: `session/load-v1.json` in the core's `tests/session_load.rs`, the FFI's
 `tests/load.rs` and one check of each conformance suite.
+
+### Commands of the owner
+
+A shell command that the host runs in a session's folder (session-v1 R9.19),
+signed by this device after a fresh confirmation each time, and the switch that
+allows them on a host. A host that lists `host.commands` says with a `commands`
+whether they are on, after its first `sessions` and at each change. Without one,
+or with `on` false, show no place for commands.
+
+**Run one, or turn them on:**
+
+1. While the person types, `command_text_problem(text)` says why a text can't
+   run: `Empty`, `TooLong` (over 16 KiB), `ControlCharacter`, `HiddenCharacter`
+   (one that nobody sees), `OtherSpace` (offer to put ordinary spaces in place
+   of the others) or `BlankAfterBackslash` (a space or a tab after the backslash
+   at a line's end), or none.
+2. Ask the open connection for the statement: `command_run_request(log,
+   session_id, text, now)`, or `commands_on_request(log, now)` for the switch.
+   The core fills in the rest, a new run id too.
+3. Show the person `request.statement()`: the whole text on a page of its own,
+   with the host and the session (for the switch, the host). Write it from left
+   to right in every language, wrap long lines, mark where a real line begins
+   (a number, say), and say how many lines there are when they don't all fit.
+   Smart quotes, smart dashes and autocorrect are off where it is typed.
+4. `sign_command(provider, request)`. The provider is asked with purpose
+   `Command`, a fresh confirmation every time. For a signer that answers later,
+   sign `request.sign_request()` yourself, then `request.finish(signature)`.
+5. `send_command_run(command, now)`, or `send_commands_set(signed, now)`. Keep
+   the statement's `run_id`: the runs are listed by it. A statement the host
+   refused is used up: build a new one, and ask the person again.
+
+A statement fits only the connection it was built on, and the host takes it for
+5 minutes after it was built: build it when the person asks for the page, and a
+new one when the page was open for longer. The host counts from the welcome, and
+the core from the `now` of the call that attached. So `now` must come from a
+clock that goes on while the device sleeps and doesn't jump when the time is
+set (`ContinuousClock`, `elapsedRealtime`).
+
+After a lost connection, send `send_command_open` again and take its list as the
+truth.
+
+| call | effect |
+|---|---|
+| `connection.command_run_request(log, session_id, text, now)`, `connection.commands_on_request(log, now)` | a `CommandRequest` for this channel and this connection's key. Refused (`Request`) before the person is asked: `host feature not available`, `unknown session`, `the signer's auth_key isn't P-256`, and with the host's words a text outside the rule (`text has a hidden character`), a device without the right (`needs control`, `needs manage`) and another account's or a frozen log (`the signature doesn't fit`) |
+| `request.statement()`, `request.statement_bytes()` | `CommandStatement{account, signer, host_id, channel_id, age_ms, run_id, run}`, `run` `CommandRunStatement{session_id, process_gen, text}` or none for the switch: what is signed and what runs; its exact bytes |
+| `request.sign_request()`, `request.finish(signature)` | the `SignRequest`: purpose `Command`, `label` `atem-command-v1`, `input` the statement itself, no `body_json`; the `CredSigned{statement, signature}` to send, low S, once the signature verifies (`Invalid{bad_signature}` otherwise) |
+| `sign_command(provider, request)` | both in one call. `Invalid{cancelled}` when the person declined, `Invalid{signing_failed}` when the provider failed otherwise. In JS `signCommand(store, request)` with a `SoftwareKeyStore`, for tests and tools only |
+| `connection.send_commands_set(on, now)` | the switch: on with a signed statement, off with none (`nil`, `null`), which asks nobody. Answered with a `commands` |
+| `connection.send_command_run(command, now)` | answered with a `command`. The same statement again starts nothing |
+| `connection.send_command_open(session_id, now)` | the session's runs, a `command_runs`, and from then on its `command` events on this connection, in place of the session before; none ends them |
+| `connection.send_command_stop(session_id, run_id, now)` | stops a run, any device's. Answered with a `command` |
+| `connection.send_command_read(session_id, run_id, from, now)` | a part of the output from the byte `from`, 0 or the `next` of the answer before. Answered with a `command_text` |
+| `command_message_read(message_json)` | the host's four messages, from a `session` `Family` event whose `op` is `commands`, `command`, `command_runs` or `command_text`: a `CommandMessage` |
+| `command_statement_read(statement)` | the fields of a sign request's `input`, for a key provider that shows the text. Nothing is verified |
+
+Each send is refused (`Request` `host feature not available`, nothing sealed)
+to a host that doesn't list `host.commands`. The host's refusals arrive as
+`ClientEvent::Error` with `re` the request's `id` (R9.19, "What is refused").
+With 64 requests waiting for their answer the next is refused (`too many
+host.commands requests`), but never `send_command_stop` nor turning the switch
+off.
+
+`CommandMessage` has four cases: `Commands{re, on}`, `Command{re, session_id,
+run}`, `CommandRuns{re, session_id, runs}` and `CommandText{re, run_id, from,
+text, next}`. `re` is the `id` of the request it answers; none: an event. A run
+is `CommandRun{run_id, device_id, text, started_at, ended_at, elapsed_ms, state,
+exit_code, size}`, its `state` `Running`, `Exited` (the only one with an
+`exit_code`), `Stopped`, `TimedOut` or `Failed`.
+
+- Count a running command's time on from `elapsed_ms`, never from `started_at`,
+  which is the host's clock.
+- To show the output, ask from `next` until `next` is the run's `size`, or a
+  `text` is empty: then wait for the run's next event. An answer whose `from` is
+  higher than the one asked for: say there that a part was left out.
+- A malformed message fails `on_frame`, as any malformed host message, and so
+  does an answer that doesn't fit what was asked: one to `send_command_run` must
+  have the run id, the text and the device that were signed. Both close the
+  channel.
+
+In JS the names are camelCase (`commandTextProblem`, `commandRunRequest`,
+`sendCommandsSet`, `commandMessageRead`, …). A problem and a state are texts
+(`"hidden_character"`, `"timed_out"`), and a message is an object with `type`:
+`"commands"`, `"command"`, `"command_runs"` or `"command_text"`. An app never
+makes a `CommandRequest` itself; its constructor is for tests.
+
+Tests: `session/commands-v1.json` in the core's `tests/commands.rs`, the FFI's
+`tests/commands.rs` and two checks of each conformance suite. The connection's
+requests and sends run in the core's `tests/client_e2e.rs` and in the FFI's
+`tests/no_lock_during_signing.rs`. `python3 -I scripts/gen-command-vectors.py
+--check` checks the file independently.
 
 ### EntryPublisher (§R9.4 client rules 1–5)
 
@@ -2251,7 +2345,7 @@ hostTrustGen}`).
 `RecoveryCosign`, `BrowserGrant`, `PushHint`, `Seen`, `ChannelHost`,
 `ChannelClient`, `HostWorkControl`, `VerifierReport`, `SignerReport`,
 `StationBinding`, `CredRow`, `CredManifest`, `ScopeDirectory`, `CredGrant`,
-`HostLock`, `Custody`, `UnlockGrantV2`, `AccountStateV2`, `GrantV2`),
+`HostLock`, `Custody`, `UnlockGrantV2`, `AccountStateV2`, `GrantV2`, `Command`),
 `signed_object_info`, `verify_signed_object`, `enc_kid`,
 `ed25519_public_to_x25519` (the kit's HPKE key; CryptoKit lacks it),
 `check_public_key`.
@@ -2393,6 +2487,7 @@ errors: ProviderError.Cancelled{reason} | UnknownKey | OpenFailed | Failed{reaso
   | `UnlockGrantRoutine` | an unlock grant `unlock_check_request_auto` released (§2 "Credential requests, lock states and automatic unlock"): the same label, input and `body_json` as `UnlockGrant`, its `confirmations` empty. Asked only by `UnlockGrantRequest.sign_request()` and `sign_unlock_grant` for an `AutoRelease` verdict, never chosen by the app | routine: no confirmation; the Mac signs it in the background, its screen locked too, a phone while Astation is in the foreground |
   | `KeyState` | a manager's `atem-account-state-v2` (§2 "K rotation v2 (#234)"): `enabling` starts a kid's migration on every host, `on` finishes it; signed over its fields by the manager's P-256 `auth_key`; no `body_json` (the statement isn't JSON): the kid and the mode are `KeyStatementRequest.statement()` | routine: no confirmation; the Mac signs it in the background, a phone while Astation is in the foreground |
   | `KeyGrant` | a manager's `atem-grant-v2`: one listed kid's `K` sealed to one host's device key, answering its `key_needed` hint over its channel; no `body_json`: show the host and the kid from `statement()` | routine: it hands a key the account already shares to a host the device list holds current, so the Mac signs it in the background, a phone while Astation is in the foreground |
+  | `Command` | a shell command of the owner's, or turning commands on at a host (`atem-command-v1`, §2 "Commands of the owner"), signed over its fields by this device's P-256 `auth_key`; no `body_json`: show `statement()`, or read `input` with `command_statement_read`. Show the whole text on a page of the app's own; the system's window shows only its start | fresh, every time: never the 5-minute reuse |
 
   `fresh_confirmation` is true for every purpose but `Channel`,
   `NativeMail`, `HostSigning`, `ServiceControl`, `VerifierReport`,
@@ -2613,7 +2708,7 @@ jar); it can be run on a download the same way.
 `WASM_BINDGEN`); CI: `.github/workflows/atem-client-bindings.yml` (Linux:
 Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
 
-- **Conformance** (249 checks in JS, 251 in Kotlin and in Swift: the same 249
+- **Conformance** (251 checks in JS, 253 in Kotlin and in Swift: the same 251
   in each language, plus two in Kotlin and Swift, whose provider sees the
   signing request and so the purposes of the three device-list actions and
   of control records; five of each language's are the verifier reports',
@@ -2637,7 +2732,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
 - **Unlock custody** (`tests/custody.rs` and `tests/unlock_hints.rs` in
   the FFI, `tests/custody.rs`, `tests/custody_unlock.rs` and
   `tests/unlock_carrier.rs` in the core; thirteen conformance checks per
-  language, of the 249 and 251 above): `custody/custody-v1.json`'s
+  language, of the 251 and 253 above): `custody/custody-v1.json`'s
   custodians at every head, objects (each derived value; the malformed
   ones refused), reads in the two phases (the JDK's and CryptoKit's HPKE
   open between them; JS hands the vector's key) and through the provider,
@@ -2652,7 +2747,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   read or refused, the resend digests).
 - **K rotation v2** (`tests/account_key.rs` in the FFI,
   `tests/account_key.rs` and `tests/key_carrier.rs` in the core; eight
-  conformance checks per language, of the 249 and 251 above):
+  conformance checks per language, of the 251 and 253 above):
   `keys/keys-v1.json`'s order at each head; a manager's states (purpose
   `KeyState`, routine, the vectors' bytes) and grants (purpose `KeyGrant`, routine: a fresh
   one names this host and kid, the vectors' ephemeral gives the vectors'
@@ -2665,13 +2760,13 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   `r9-vectors-push-hint`'s `key_needed` hints (both verifiers, open, acks,
   the 31 refusals with the book, sequences, other kinds).
 - **The field seal and repos documents** (`tests/group_repos.rs` in the
-  core and the FFI; five conformance checks per language, of the 249 and 251
+  core and the FFI; five conformance checks per language, of the 251 and 253
   above): `groups/group-repos-v1.json`'s field seals both ways, the
   fields that don't open, the remotes' keys, the documents built, read, hashed, sealed and
   opened, the ones the builder and the reader refuse, and the acceptance in
   its order.
 - **Memory, skill and vault rows** (`tests/rows.rs` in the core and the FFI;
-  five conformance checks per language, of the 249 and 251 above):
+  five conformance checks per language, of the 251 and 253 above):
   `rows/rows-v1.json`'s scopes built, read and refused; a fact, a skill
   version (one file empty) and a vault, each
   listed text opened, and each freshly sealed one opened as the listed record
@@ -2679,16 +2774,24 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   facts, skill versions and vaults sealed again under a new account key, each
   body compared member by member with its texts opened.
 - **Files in chat** (`tests/session_files.rs` in the core, `tests/files.rs`
-  in the FFI; one conformance check per language, of the 249 and 251 above):
+  in the FFI; one conformance check per language, of the 251 and 253 above):
   `session/files-v1.json`'s limits, described files with the field each breaks,
   and disk names with the name each is sent under; in the core, its messages
   too.
 - **The machine's numbers** (`tests/session_load.rs` in the core,
-  `tests/load.rs` in the FFI; one conformance check per language, of the 249 and
-  251 above): `session/load-v1.json`'s messages, read number by number or refused
+  `tests/load.rs` in the FFI; one conformance check per language, of the 251 and
+  253 above): `session/load-v1.json`'s messages, read number by number or refused
   with the field that breaks its rule.
+- **Commands of the owner** (`tests/commands.rs` in the core and the FFI; two
+  conformance checks per language, of the 251 and 253 above):
+  `session/commands-v1.json`'s 8 statements, read, built, signed with a fresh
+  confirmation and finished, the 38 the reader refuses and the 12 the builder
+  refuses before the person is asked; its 164 texts with their problem, or none;
+  and the 17 messages of a host read, the 39 refused with the field that breaks
+  its rule and those that aren't strict JSON; in the core, the 23 refusals of
+  the host's check, the 8 ages and the app's messages too.
 - **Account Credentials** (`tests/credentials.rs` in the core and the FFI;
-  seventeen conformance checks per language, of the 249 and 251 above):
+  seventeen conformance checks per language, of the 251 and 253 above):
   `credentials/credentials-v1.json` with `credentials/device-list-v1.json`
   as the device list: the derivations, remotes and names; the four scopes
   (the 21 a scope refuses, 19 of them in Kotlin and Swift, whose scope kind
@@ -2715,7 +2818,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   grant without its device (`mismatch`) and through
   `verify_cred_grant_any_device`.
 - **The host lock statement** (`tests/host_lock.rs` in the core and the
-  FFI; five conformance checks per language, of the 249 and 251 above):
+  FFI; five conformance checks per language, of the 251 and 253 above):
   `credentials/host-lock-v1.json` over `credentials/device-list-v1.json`:
   the 10 statements read strictly and the 28 the reader refuses, by
   `host_lock_parse`, the three verifiers and the builder; a manager's
@@ -2735,7 +2838,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
 - **Credential requests, lock states and automatic unlock**
   (`tests/cred_requests.rs` in the core and the FFI, `tests/session_creds.rs`,
   `tests/auto_unlock.rs` and `tests/cred_request_hint.rs` in the core; seven
-  conformance checks per language, of the 249 and 251 above):
+  conformance checks per language, of the 251 and 253 above):
   `credentials/cred-requests-v1.json` over `credentials/device-list-v1.json`:
   the 48 access requests read, written again or refused; the 42 messages of
   `host.creds` and `unlock_pending`, each read or refused by its reader and
@@ -2748,8 +2851,8 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   written again or refused; and `r9-vectors-push-hint`'s `cred_requested`
   hints (both verifiers, open, acks, the 31 cases with the book, sequences,
   other kinds).
-- **Host mail** (host role; four conformance checks per language, of the 249 and
-  251 above): every entry of `r9-vectors-host-envelope` extends log L to its
+- **Host mail** (host role; four conformance checks per language, of the 251 and
+  253 above): every entry of `r9-vectors-host-envelope` extends log L to its
   hash, the builders reproduce every `built` object byte for byte (a fresh seal
   opens, a builder refuses a plaintext with `null`, a dropped reply and a key
   that isn't the `enc_kid`'s, and seals a plaintext's canonical form only), and
@@ -2760,7 +2863,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   through their own platform providers (`JdkKeys`, `CryptoKitKeys`), whose
   failed open is `ProviderError.OpenFailed` (§3): the same verdicts.
 - **Device-list actions** (`tests/host_actions.rs`, Rust; eight conformance
-  checks in JS, nine in Kotlin and Swift, of the 249 and 251 above): every
+  checks in JS, nine in Kotlin and Swift, of the 251 and 253 above): every
   chained vector of `r9-vectors-membership-log` (its `P*`, `F*`,
   `H7_machine_*`, `SV7_*`, `U*` and `EK*` labels) through the queries
   (`expect`: the live groups, the removed ones, who may message whom, a
@@ -2778,7 +2881,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   manager signing each action through a recording provider under its own
   purpose and publishing it (the verifier takes the entry).
 - **Control records** (`tests/control.rs`, Rust; five conformance checks
-  in JS, six in Kotlin and Swift, of the 249 and 251 above): every record of
+  in JS, six in Kotlin and Swift, of the 251 and 253 above): every record of
   `r9-vectors-host-work-control` parsed (or refused by the parse with its code)
   and verified on each of its chains as `checks` says, the builders reproducing
   it byte for byte (a software store, and the signing input plus the vector's
@@ -2805,7 +2908,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   `check_control_snapshot_consistency` while its stop is refused as a
   copy.
 - **The Station's side** (`tests/station.rs`, Rust; thirteen conformance
-  checks per language, of the 249 and 251 above): every acknowledgment fixture
+  checks per language, of the 251 and 253 above): every acknowledgment fixture
   (`r9-control-ack-*`, one check each, its `expect_counts` against the state's
   `done`) through `AckLedgerHandle` as a Station persists it (each call's next
   state committed before the reports go and adopted after, restarts from the
@@ -2835,9 +2938,9 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   `relay_decode_host_features` (`host_features_vectors_through_the_bindings`),
   and its `removed` section through `verify_removed_host_route`
   (`removed_host_route_vectors_through_the_bindings`; one conformance check per
-  language, of the 249 and 251 above).
+  language, of the 251 and 253 above).
 - **Task hints** (`tests/task_hint.rs` in the core, `tests/task_hints.rs`
-  in the FFI; two conformance checks per language, of the 249 and 251
+  in the FFI; two conformance checks per language, of the 251 and 253
   above): `r9-vectors-push-hint`'s `task_status` hints through
   `verify_push_hint` by a client and by the relay, each opened by its
   sender only (JDK's and CryptoKit's HPKE open; JS the vector's key) to
@@ -2846,7 +2949,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   verdicts (a later hint dominating); the facts refused at open; the
   unlock verifier refusing a task hint; the ack entries that don't read.
 - **A phone's native mail** (`tests/native_mail.rs`, Rust; five
-  conformance checks per language, of the 249 and 251 above): every entry
+  conformance checks per language, of the 251 and 253 above): every entry
   of `r9-vectors-native-envelope` extends log L to its hash;
   `seal_native_envelope_with_ikm` reproduces every built object byte for
   byte (a task's pad included); every check's verdict through
@@ -2862,7 +2965,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   `relay_mailbox_put` read back by `relay_mailbox_decode_to_station`, and
   no binding lock held while the provider signs
   (`tests/no_lock_during_signing.rs`).
-- **Natives' mailbox** (two conformance checks per language, of the 249 and 251
+- **Natives' mailbox** (two conformance checks per language, of the 251 and 253
   above): `r9-vectors-mailbox-calls`' `heads` read by each reader (`native_mail`
   and `both` take the native mailbox) and the scenarios' native heads, the
   natives' objects' `object_hash`, every native's put of the scenarios read as
@@ -2886,7 +2989,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   of another kind, a refusal, a text of the wrong direction or not JSON
   refused.
 - **Durable log** (`tests/stored_log.rs`, Rust; two conformance checks per
-  language, of the 249 and 251 above): a partly elapsed wait across a same-boot
+  language, of the 251 and 253 above): a partly elapsed wait across a same-boot
   restart and a reboot, the wall clock set back after restore, a wait-ended
   decision at its chain position (with the entry that relies on it), pending,
   approved and vetoed recovery and key-replacement records, a frozen log,

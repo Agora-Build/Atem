@@ -1010,6 +1010,8 @@ impl<'a> Host<'a> {
             .iter()
             .chain(r9::R9_FEATURES)
             .copied()
+            // The owner's commands, on or off.
+            .chain([atem_client::session::commands::COMMANDS_FEATURE])
             // Host work's: every pinned host hosts.
             .chain([
                 hw::LAUNCH_FEATURE,
@@ -1159,8 +1161,9 @@ impl<'a> Host<'a> {
         if family == "terminal" && op == "frame" {
             return;
         }
-        // The machine's numbers come when they were read, in no scenario.
-        if family == "session" && op == "load" {
+        // The machine's numbers come when they were read, and the switch of
+        // the owner's commands after the first `sessions`: in no scenario.
+        if family == "session" && (op == "load" || op == "commands") {
             return;
         }
         if family == "agentChat" && self.heartbeats.take(&mut value, Instant::now()) {

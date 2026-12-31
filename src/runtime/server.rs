@@ -258,6 +258,9 @@ struct Server {
     idle_since: Option<Instant>,
     /// Exit at the end of this pass (a restart for another protocol).
     restart: bool,
+    /// The session (`setsid`) of the client that asked for it: a command from
+    /// Astation may be that client's, and must not end with this runtime.
+    restarter: Option<u32>,
     wake: Arc<Notify>,
     /// The session host (`None` when its journal could not be opened:
     /// remote session messages are refused then).
@@ -380,6 +383,9 @@ pub async fn serve(
                 (None, Some(text))
             }
         };
+    if let Some(bridge) = &bridge {
+        bridge.end_left_commands().await;
+    }
     app.hosted = Some(crate::app::hosted::Hosted::default());
     // §R9.7b: the relay link (already connecting) answers the relay's
     // challenge from the device list as opened, then as each pass leaves it.
@@ -404,6 +410,7 @@ pub async fn serve(
         next_client: 0,
         idle_since: None,
         restart: false,
+        restarter: None,
         wake: wake.clone(),
         bridge,
         host_error,
@@ -461,6 +468,7 @@ pub async fn serve(
     // Admission has stopped: an orderly stop records it (r8 §H).
     if let Some(bridge) = server.bridge.as_mut() {
         bridge.close_cleanly();
+        bridge.end_commands(server.restarter).await;
     }
     // Let writers send what's queued (a restart's error) before the
     // connections close. Workers outlive this broker: the next one adopts them.
@@ -1732,6 +1740,10 @@ impl Server {
                     }
                     self.app.config = config;
                 }
+                // `atem config set commands off`.
+                if let Some(bridge) = self.bridge.as_mut() {
+                    bridge.commands_on();
+                }
                 // `atem unpair` (or a re-pair) replaced the pairing this link
                 // authenticated under: drop it and its attachments. With no
                 // link, try again now; a live one (Astation authenticating it
@@ -1906,8 +1918,15 @@ impl Server {
             }
         }
         eprintln!("atem runtime: restarting for a client");
-        self.restart = true;
+        self.restart_by(id);
         self.send(id, &RuntimeMsg::Restarting);
+    }
+
+    fn restart_by(&mut self, id: u64) {
+        let peer = self.clients.get(&id).and_then(|client| client.peer);
+        self.restarter =
+            peer.and_then(|(pid, started)| super::command_session::session_of(pid, started));
+        self.restart = true;
     }
 
     /// Starts an Astation operation for client `id`, or lets it wait for the
@@ -2212,7 +2231,7 @@ impl Server {
     fn refuse_protocol(&mut self, id: u64, version: u64) {
         let live = self.live_count() + self.launching;
         let text = if live == 0 {
-            self.restart = true;
+            self.restart_by(id);
             format!("{RESTARTING} for another protocol (protocol {PROTOCOL}, client {version})")
         } else {
             format!(

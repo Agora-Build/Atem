@@ -327,6 +327,11 @@ impl AtemConfig {
             Ok(None) => lines.push("Paired:   none".to_string()),
             Err(error) => lines.push(format!("Paired:   unknown ({error:#})")),
         }
+        let commands = crate::runtime::command_switch::is_on_here(&paths.pairing);
+        lines.push(format!(
+            "commands from Astation: {}",
+            if commands { "on" } else { "off" }
+        ));
 
         // Show env var overrides if set
         let env_app_id = std::env::var("AGORA_APP_ID").ok().filter(|s| !s.is_empty());

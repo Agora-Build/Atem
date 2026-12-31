@@ -31,7 +31,7 @@ cargo test -p atem-core -p atem-core-ffi       # token library and C ABI
 cargo test                         # everything (slow)
 
 python3 -I scripts/check-r9-vectors.py designs/protocol/fixtures    # independent check of the shared vectors
-python3 -I scripts/gen-<cred|cred-request|custody|host-lock|key|repos|row>-vectors.py --check <file>   # a generator's vectors (without --check it writes the file)
+python3 -I scripts/gen-<command|cred|cred-request|custody|host-lock|key|repos|row>-vectors.py --check <file>   # a generator's vectors (without --check it writes the file)
 ./scripts/check-atem-client-bindings.sh [kotlin] [wasm] [swift] [e2e]   # binding conformance (KOTLINC, JNA_JAR, WASM_BINDGEN from env)
 ./scripts/check-atem-core-ffi.sh                # atem-core's C ABI from C (and Swift on macOS)
 ./scripts/ci-debug-hooks.sh <1|2> [--dry-run]   # CI's debug-only tests, in two shards
@@ -79,6 +79,7 @@ The repository is a Cargo workspace: the `atem` binary at the root and four libr
 | The machine's CPU, memory and disk use, for the terminal's row and the apps | `src/health.rs`, `tui/health.rs`, `runtime/load_bridge.rs` | `shared-terminal.md`, session-v1 R9.18 |
 | Agent chat and approvals (Claude and Codex adapters, the hook script), files sent with a prompt, messages that wait | `src/chat/`, `runtime/worker_chat.rs`, `runtime/worker_approvals.rs`, `runtime/chat_files.rs`, `runtime/waiting_bridge.rs`, `runtime/worker_aside.rs` | `agent-chat-host.md`, `agent-chat-api.md` |
 | Hosting: `runtime.toml`, remote launch, tasks, messages, attachments | `src/runtime/host_work*.rs`, `host_attachments.rs`, `task_turns_bridge.rs` | `agent-hosting.md`, `protocol/atem-host-work-v1.md`, `task-results.md`, `task-delete.md` |
+| The owner's shell commands in a session's folder, from Astation | `src/runtime/command_{runs,session,switch,pass}.rs` | `agent-hosting.md` section 15, session-v1 R9.19 |
 | Delegated work, messages between hosts, mailboxes, control feeds | `src/runtime/delegated/`, `host_clock/` | `messages-and-tasks.md`, `offline-tasks.md`, `protocol/atem-host-work-v1.md` |
 | Agent workspaces | `src/runtime/workspaces/`, `workspace_*.rs` | `agent-workspaces.md` |
 | Sign-in modes, models, the `credentials` launch mode | `src/runtime/{agent_auth*,sign_in,session_model*,cred_launch,worker_creds,key_proxy}.rs` | `agent-auth.md` |

@@ -1313,8 +1313,9 @@ impl Runner {
     }
 
     fn deliver(&mut self, client: &str, fields: Value) {
-        // The machine's numbers come at any time (schema.md): passed over.
-        if fields["op"] == "load" {
+        // The machine's numbers come at any time, and the switch of the
+        // owner's commands after the first `sessions` (schema.md): passed over.
+        if fields["op"] == "load" || fields["op"] == "commands" {
             return;
         }
         if fields

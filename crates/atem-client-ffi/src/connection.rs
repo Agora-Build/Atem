@@ -40,6 +40,8 @@ use crate::encoding::{canonical_lossy, not_attached, signed, strict};
 fn moved() -> AtemError {
     AtemError::state("the connection changed while the provider was signing")
 }
+use crate::commands::CommandRequest;
+use crate::credentials::CredSigned;
 use crate::error::{AtemError, Result};
 use crate::files::ChatFile;
 use crate::log::{MembershipLog, objects_of};
@@ -479,6 +481,23 @@ impl ClientConnection {
         let r = f(attached);
         let (id, frame) = inner.on_err(r)?;
         Ok(Outgoing { id, frame })
+    }
+
+    /// A command statement built on the open channel, to be signed by this
+    /// connection's key.
+    fn command_request(
+        &self,
+        f: impl FnOnce(
+            &Attached,
+        ) -> std::result::Result<
+            atem_client::commands::CommandRequest,
+            atem_client::connect::ConnectError,
+        >,
+    ) -> Result<Arc<CommandRequest>> {
+        let mut inner = self.lock();
+        let request = f(inner.attached()?)?;
+        let key_id = inner.identity.key.0.clone();
+        Ok(Arc::new(CommandRequest::of(request, key_id)))
     }
 
     /// A read binding (no `lease_epoch`: subscribe, open, history), or a
@@ -1063,7 +1082,7 @@ impl ClientConnection {
         lock: crate::credentials::CredSigned,
         now_ms: u64,
     ) -> Result<Outgoing> {
-        let lock = crate::cred_requests::lock_of(lock);
+        let lock = crate::cred_requests::statement_of(lock);
         self.request(|a| a.send_host_lock(&lock, now_ms))
     }
 
@@ -1075,6 +1094,94 @@ impl ClientConnection {
     /// host than the channel's fails `on_frame` `malformed`. `stale_target` from a host that is `unlocked`.
     pub fn send_unlock_begin(&self, now_ms: u64) -> Result<Outgoing> {
         self.request(|a| a.send_unlock_begin(now_ms))
+    }
+
+    /// The statement that turns commands on at this host (session-v1 R9.19),
+    /// for this connection only: show the person `statement()`, which names
+    /// the host, sign `sign_request()` (purpose `Command`, a fresh
+    /// confirmation), then `finish` and `send_commands_set`. `log` is the
+    /// app's, at its head. Refused (`Request`) before the person is asked: to
+    /// a host that doesn't list `host.commands` ("host feature not
+    /// available"), and as [`CommandRequest`] says, for a device without
+    /// `manage` above all ("needs manage"). The host takes the statement for
+    /// five minutes from `now_ms` on, the time of this call by the clock of
+    /// every other one.
+    pub fn commands_on_request(
+        &self,
+        log: Arc<MembershipLog>,
+        now_ms: u64,
+    ) -> Result<Arc<CommandRequest>> {
+        self.command_request(|a| a.commands_on_request(&log.lock(), now_ms))
+    }
+
+    /// The statement that runs `text` in the folder of the session
+    /// `session_id`, one the registry holds ("unknown session" otherwise),
+    /// under a new run id. Show the person the whole text of `statement()`,
+    /// with the host and the session, and sign it as
+    /// `commands_on_request`'s; then `send_command_run`. Refused as
+    /// `commands_on_request` (`control` is enough), and for a text outside
+    /// the rule (`command_text_problem`).
+    pub fn command_run_request(
+        &self,
+        log: Arc<MembershipLog>,
+        session_id: String,
+        text: String,
+        now_ms: u64,
+    ) -> Result<Arc<CommandRequest>> {
+        self.command_request(|a| a.command_run_request(&log.lock(), &session_id, &text, now_ms))
+    }
+
+    /// `commands_set` (feature `host.commands`): turns commands on at this
+    /// host with the signed statement of `commands_on_request`, or off, which
+    /// needs no signature (none). The answer, a `commands`, arrives as a
+    /// `session` `Family` event (`command_message_read`), as every message
+    /// below does. Refused (`Request` "host feature not available", nothing
+    /// sealed) to a host that doesn't list `host.commands`, as the four
+    /// below. Refusals of the host arrive as `ClientEvent::Error` with `re`
+    /// this `id`.
+    pub fn send_commands_set(&self, on: Option<CredSigned>, now_ms: u64) -> Result<Outgoing> {
+        let on = on.map(crate::cred_requests::statement_of);
+        self.request(|a| a.send_commands_set(on.as_ref(), now_ms))
+    }
+
+    /// `command_open`: the runs of a session, and its `command` events on
+    /// this connection from then on, in place of the session before; none
+    /// ends them. The answer is a `command_runs`. Send it again after a new
+    /// connection.
+    pub fn send_command_open(&self, session_id: Option<String>, now_ms: u64) -> Result<Outgoing> {
+        self.request(|a| a.send_command_open(session_id.as_deref(), now_ms))
+    }
+
+    /// `command_run`: runs the signed statement of `command_run_request`. The
+    /// answer is a `command` with the run. The same statement again on this
+    /// connection starts nothing.
+    pub fn send_command_run(&self, command: CredSigned, now_ms: u64) -> Result<Outgoing> {
+        let signed = crate::cred_requests::statement_of(command);
+        self.request(|a| a.send_command_run(&signed, now_ms))
+    }
+
+    /// `command_stop`: stops a run, whichever device it came from. The answer
+    /// is a `command` with it.
+    pub fn send_command_stop(
+        &self,
+        session_id: String,
+        run_id: String,
+        now_ms: u64,
+    ) -> Result<Outgoing> {
+        self.request(|a| a.send_command_stop(&session_id, &run_id, now_ms))
+    }
+
+    /// `command_read`: a run's output from the byte `from` on, 0 or the
+    /// `next` of the answer before. The answer is a `command_text`, of at
+    /// most 64 KiB.
+    pub fn send_command_read(
+        &self,
+        session_id: String,
+        run_id: String,
+        from: u64,
+        now_ms: u64,
+    ) -> Result<Outgoing> {
+        self.request(|a| a.send_command_read(&session_id, &run_id, from, now_ms))
     }
 
     /// `work_resume` (feature `host.work`; designs/messages-and-tasks.md

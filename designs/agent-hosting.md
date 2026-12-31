@@ -29,8 +29,9 @@ account's other hosts, by an address:
   from a private local file.
 
 Everything travels inside admitted, end-to-end encrypted r9 `atem-ch1`
-channels on the runtime's existing Astation link. Atem opens no port and runs
-no shell command a client sends.
+channels on the runtime's existing Astation link. Atem opens no port. It runs a
+shell command only for one of the owner's own devices, and only once a manager
+turned that on for this host (section 15).
 
 Hosting needs:
 
@@ -933,3 +934,62 @@ host-work-v1 §11.5). Each host is set up as above, plus:
    - On the receiving host the task runs as a task of
      `host:<sending host>`: its prompt names that host, and one Paused with
      its turn over counts in `atem status`'s `Tasks:` line like any other.
+
+## 15. Commands in a session's folder
+
+The owner runs a shell command in a session's folder from an Astation app. The
+runtime runs it, not the agent, which sees nothing of it. Who may, the
+signature, the messages, what is refused and how much of the output is kept are
+in [atem-session-v1.md](protocol/atem-session-v1.md) R9.19. This is the host's
+side.
+
+- **What runs.** The user's login shell, `<shell> -lc <text>`, in the session's
+  folder. It has no input and no terminal; its output and its errors come
+  through one pipe, in their order. Its environment has the basic names an agent
+  gets too (`HOME`, `PATH`, `LANG` and the like, without a profile's
+  `env_names`), with `SHELL` the login shell and `TERM` `dumb`. What the shell's
+  own startup files set comes on top. `SSH_AUTH_SOCK` isn't among them, so `ssh`
+  and `git` use no ssh agent. While it runs, `ps` shows the command's text to the
+  machine's other users too, as it does for any command.
+- **How it ends.** A run is over when its shell ended and its output is closed.
+  So a program started with `&` keeps the run open, unless its output goes
+  somewhere else. Its shell leads a session (`setsid`) of its own. Stop, the 30
+  minutes, the end of the agent's session and the switch turned off send every
+  process of the shell's session TERM, whatever process group it is in, and KILL
+  three seconds later. A program that starts a session of its own goes on, and
+  nobody waits for it. The time the machine sleeps doesn't count for the 30
+  minutes, but `elapsed_ms` has it.
+- **When the runtime ends** or restarts, its commands end the same way, with KILL
+  after one second. Only the one that asked for the restart
+  (`atem runtime restart` as a command) goes on without the runtime: it starts the
+  next one. Nobody reads its output any more, so a program in it that writes some
+  ends there. A runtime that is killed can't stop anything. So each command that
+  runs has a mark, an empty file `runtime/commands/<pid>-<start time>` of its
+  shell, and the next runtime ends the sessions of those that still run before it
+  takes any command. A program started with `&` whose shell had already ended
+  before the runtime was killed isn't found that way and goes on.
+- **The output** is cleaned as it comes: no escape sequences, no control
+  character but line feed and tab. Values of credentials are replaced as in the
+  chat, line by line. An unfinished line is shown after a quarter of a second
+  without output, up to its last word when that may be the start of such a
+  value. A title or another string sequence without an end hides the rest of its
+  line and no more.
+- **The switch** is `pairing/commands.json`: the pairing in which it was turned
+  on. Without the file, with one that doesn't read, and in any other pairing
+  commands are off. The runtime reads it at each request and once a second. When
+  it can't remove the file, commands are off until it ends, and the device is
+  told that this isn't stored. `atem config show` shows the switch, and
+  `atem config set commands off` removes the file, also when the runtime doesn't
+  run. The runtime's log says which device turned it on or off.
+- **Atem's own commands.** Those that ask the runtime who is calling
+  (`atem message`, `atem cred request`, `atem cred unlock`) are refused inside a
+  command: it is neither one of the host's agents nor a terminal.
+- **The devices.** A request is judged at the committed device list as it
+  comes, and a statement's age by a clock that counts the machine's sleep
+  (`host_clock::os::boot_ns`). A device whose roles change loses its channel, and
+  what it had sent and wasn't carried out goes with it. Runs belong to the
+  session, so losing a channel stops none, nor does a device list that froze.
+
+Tests: `src/runtime/command_runs_tests.rs` (running, stopping and the output),
+`command_pass_tests.rs` (the switch, every refusal, the events) and
+`tests/commands_binary.rs` (the real runtime with two devices).

@@ -124,6 +124,11 @@ payload and digest, 1 to 10 different UUID v4s. And session/files-v1
 name is sent under, and which of the files' messages decode. And
 session/load-v1 (session-v1 R9.18): the `load` messages that read, and of
 each other one the field that breaks its rule. And
+session/commands-v1 (session-v1 R9.19): each command statement read,
+verified over the credentials vectors' device list, or refused by the
+reader, the builder or the host; each command's text with what keeps it from
+being run; each statement's age; and `host.commands`' messages read, or
+refused with the field that breaks its rule. And
 session/identity-v1 (designs/atem-identity.md, owner decision 2026-12-16):
 the `atem_id` rule (ASCII only) and the `display_name` rule (NFC, trimmed,
 1-64 scalar values, no Cc, Cf (but ZWNJ, ZWJ and tag characters), Zl, Zp
@@ -12239,6 +12244,329 @@ def check_session_load(file, data, report):
         case.equal({c["why"] for c in data["refused"]}, {"fields", "id", "cpu", "cpu_long", "memory", "disks"}, "every field broken")
 
 
+# ---------------------------------------------------- session/commands-v1
+
+COMMAND_FIELDS = (
+    "account", "signer", "host_id", "channel_id", "age_ms", "kind", "session_id", "process_gen", "run_id", "text",
+)
+COMMAND_RUN_FIELDS = {"run_id", "device_id", "text", "started_at", "ended_at", "elapsed_ms", "state", "exit_code", "size"}
+COMMAND_ID = r"[A-Za-z0-9._:-]{1,128}"
+DOESNT_FIT = ("forbidden", "the signature doesn't fit")
+# Each message's fields after `v`, `op` and `id`; `commands` and `command`
+# have a `re` too when they answer.
+COMMAND_KEYS = {
+    "command_open": {"session_id"},
+    "command_run": {"statement", "signature"},
+    "command_stop": {"session_id", "run_id"},
+    "command_read": {"session_id", "run_id", "from"},
+    "commands": {"on"},
+    "command": {"session_id", "run"},
+    "command_runs": {"re", "session_id", "runs"},
+    "command_text": {"re", "run_id", "from", "text", "next"},
+}
+
+
+def command_control(text):
+    """A control character other than line feed and tab."""
+    return any(unicodedata.category(c) == "Cc" and c not in "\n\t" for c in text)
+
+
+def command_hidden(text):
+    """A character that shows as nothing, a space aside, where a display name
+    has none either; or a joiner or a variation selector beside ASCII."""
+    tags = display_name_tags(text)
+    for i, c in enumerate(text):
+        if c in "\n\t" or unicodedata.category(c) == "Zs" or not display_name_blank_like(c):
+            continue
+        base = i - 1
+        if c in "\u200c\u200d":
+            in_place = display_name_joiner_in_place(text, tags, i) and not text[i + 1].isascii()
+            while in_place and display_name_attached(text[base]):
+                base -= 1
+        elif in_ranges(c, VARIATION_SELECTORS):
+            in_place = i > 0 and display_name_visible(text[base])
+        else:
+            in_place = tags[i]
+        if not in_place or not tags[i] and text[base].isascii():
+            return True
+    return False
+
+
+COMMAND_EMPTY_GLYPHS = {0x1D159, 0x13441, 0x13442, 0x16FE4, 0xFFFC, *range(0xFDD0, 0xFDF0)}
+
+
+def command_blank_after_backslash(text):
+    """A line that seems joined to the next, but has blanks after its last
+    backslash."""
+    for line in text.split("\n")[:-1]:
+        end = line.rstrip(" \t")
+        if end != line and (len(end) - len(end.rstrip("\\"))) % 2:
+            return True
+    return False
+
+
+def command_misread(text):
+    """An empty glyph; a combining mark on no character, or on one of ASCII's
+    that is no letter or digit (a Quran's pause mark has its place between two
+    spaces); or a mark that only joins letters, on any of ASCII's."""
+    base = "\n"
+    for i, c in enumerate(text):
+        if ord(c) in COMMAND_EMPTY_GLYPHS or ord(c) % 0x10000 >= 0xFFFE:
+            return True
+        if unicodedata.category(c) not in ("Mn", "Mc", "Me"):
+            base = c
+        elif ord(base) < 128 and (ord(c) in (0x1039, 0x17D2, 0x2D7F, 0x1107F) or not re.match("[0-9A-Za-z]", base)):
+            if not ("\u06d6" <= c <= "\u06dc" and i and text[i - 1] + text[i + 1 : i + 2] == "  "):
+                return True
+    return False
+
+
+def command_text_breaks(text):
+    if not text:
+        return "text is empty"
+    if len(text.encode()) > 16384:
+        return "text is over 16 KiB"
+    if command_control(text):
+        return "text has a control character"
+    if command_misread(text) or command_hidden(text):
+        return "text has a hidden character"
+    if any(c != " " and unicodedata.category(c) == "Zs" for c in text):
+        return "text has a space other than the ordinary one"
+    if command_blank_after_backslash(text):
+        return "text has a space after the \\ at a line's end"
+    return None
+
+
+COMMAND_PROBLEMS = {
+    "text is empty": "empty",
+    "text is over 16 KiB": "too_long",
+    "text has a control character": "control_character",
+    "text has a hidden character": "hidden_character",
+    "text has a space other than the ordinary one": "other_space",
+    "text has a space after the \\ at a line's end": "blank_after_backslash",
+}
+
+
+def command_statement(fields):
+    """The bytes of the statement with these fields: `age_ms` is 8 of them."""
+    return enc(["atem-command-v1"] + [u64(fields[f]) if f == "age_ms" else fields[f] for f in COMMAND_FIELDS])
+
+
+def command_read(raw):
+    """A command statement (session-v1 R9.19): (its fields, None) or (None,
+    the reason it is refused with)."""
+    if len(raw) > 32768:
+        return None, "a command statement is at most 32 KiB"
+    fields, rest = [], raw
+    while rest:
+        size = int.from_bytes(rest[:4], "big")
+        if len(rest) < 4 + size:
+            return None, "truncated"
+        fields.append(rest[4 : 4 + size])
+        rest = rest[4 + size :]
+    if fields[:1] != [b"atem-command-v1"]:
+        return None, "unexpected label"
+    if len(fields) != 11:
+        return None, "a command statement has 11 fields"
+    c = {}
+    for name, field in zip(COMMAND_FIELDS, fields[1:]):
+        try:
+            c[name] = field.decode()
+        except UnicodeDecodeError:
+            c[name] = None
+    c["age_ms"] = int.from_bytes(fields[5], "big")
+    full = lambda pattern, name: c[name] is not None and re.fullmatch(pattern, c[name]) is not None
+    rules = [
+        (bool(c["account"]), "account is empty or not UTF-8"),
+        (full(COMMAND_ID, "signer"), "signer is outside the id rule"),
+        (full(COMMAND_ID, "host_id"), "host_id is outside the id rule"),
+        (full(r"[0-9a-f]{32}", "channel_id"), "channel_id isn't 32 lowercase hex characters"),
+        (len(fields[5]) == 8, "age_ms isn't 8 bytes"),
+        (safe_int(c["age_ms"]), "age_ms is above 2^53-1"),
+        (c["kind"] in ("on", "run"), "kind isn't on or run"),
+    ]
+    run_id = (is_uuid(c["run_id"], 4), "run_id isn't a lowercase UUID v4")
+    if c["kind"] == "on":
+        empty = lambda name: (c[name] == "", f"{name} isn't empty with on")
+        rules += [empty("session_id"), empty("process_gen"), run_id, empty("text")]
+    else:
+        text = "text isn't UTF-8" if c["text"] is None else command_text_breaks(c["text"])
+        rules += [
+            (full(SESSION_ID, "session_id"), "session_id isn't a session id"),
+            (is_uuid(c["process_gen"], 4), "process_gen isn't a lowercase UUID v4"),
+            run_id,
+            (text is None, text),
+        ]
+    why = next((why for ok, why in rules if not ok), None)
+    return (None, why) if why else (c, None)
+
+
+def command_rights(members, frozen, c):
+    """Why the list's head refuses the signer of `c`, or None."""
+    roles = members.get(c["signer"], {"roles": []})["roles"]
+    if frozen:
+        return DOESNT_FIT
+    if "control" not in roles:
+        return ("forbidden", "needs control")
+    if c["kind"] == "on" and "manage" not in roles:
+        return ("forbidden", "needs manage")
+    return None
+
+
+def command_run_breaks(run):
+    if not isinstance(run, dict) or set(run) != COMMAND_RUN_FIELDS:
+        return "run"
+    state, code, ended = run["state"], run["exit_code"], run["ended_at"]
+    rules = {
+        "state": state in ("running", "exited", "stopped", "timed_out", "failed"),
+        "exit_code": safe_int(code) and code < 256 if state == "exited" else code is None,
+        "ended_at": ended is None if state == "running" else safe_int(ended),
+        "run_id": is_uuid(run["run_id"], 4),
+        "device_id": isinstance(run["device_id"], str) and re.fullmatch(COMMAND_ID, run["device_id"]) is not None,
+        "text": isinstance(run["text"], str) and command_text_breaks(run["text"]) is None,
+        **{field: safe_int(run[field]) for field in ("started_at", "elapsed_ms", "size")},
+    }
+    return next((field for field, ok in rules.items() if not ok), None)
+
+
+def command_message_breaks(message):
+    """The field of a `host.commands` message that breaks its rule, `fields`
+    for a missing or an unknown one or another version, its statement's
+    reason, or None."""
+    d = message["data"]
+    op = d["op"]
+    if op == "commands_set":
+        keys = {"on", "statement", "signature"} if d.get("on") is True else {"on"}
+    else:
+        keys = COMMAND_KEYS[op] | ({"re"} & set(d) if op in ("commands", "command") else set())
+    if set(d) != {"v", "op", "id"} | keys or d["v"] != 1:
+        return "fields"
+    none = op in ("command_open", "command_runs") and d["session_id"] is None
+    rules = {
+        "id": lambda v: is_uuid(v, 4),
+        "re": lambda v: is_uuid(v, 4),
+        "run_id": lambda v: is_uuid(v, 4),
+        "session_id": lambda v: none or (isinstance(v, str) and re.fullmatch(SESSION_ID, v) is not None),
+        "on": lambda v: isinstance(v, bool),
+        "from": safe_int,
+    }
+    for field, ok in rules.items():
+        if field in d and not ok(d[field]):
+            return field
+    if "statement" in d:
+        raw = {}
+        for field in ("statement", "signature"):
+            try:
+                raw[field] = base64.b64decode(d[field], validate=True)
+            except (TypeError, ValueError):
+                return field
+        kind = "run" if op == "command_run" else "on"
+        c, why = command_read(raw["statement"])
+        return why or (None if c["kind"] == kind else f"the statement's kind isn't {kind}")
+    if op == "command":
+        return command_run_breaks(d["run"])
+    if op == "command_runs":
+        runs = d["runs"]
+        if not isinstance(runs, list) or len(runs) > 20 or (none and runs):
+            return "runs"
+        broken = [b for b in map(command_run_breaks, runs) if b]
+        if broken:
+            return broken[0]
+        return "runs" if len({r["run_id"] for r in runs}) < len(runs) else None
+    if op == "command_text":
+        text = d["text"]
+        if not isinstance(text, str) or len(text.encode()) > 65536 or command_control(text):
+            return "text"
+        return None if d["next"] == d["from"] + len(text.encode()) else "next"
+    return None
+
+
+def check_session_commands(file, data, report, fixtures):
+    """session/commands-v1: every statement read, its signature and rights by
+    the credentials vectors' device list, each refusal of the reader, the
+    builder and the host, each text's problem, each age, each message's
+    verdict, and what the cases cover."""
+    entries = load_strict(fixtures / f"{data['inputs']['device_list']}")["entries"]
+    members = {}
+    for body in (entry["body"] for entry in entries):
+        if body["action"] in ("genesis", "add"):
+            members[body["member"]["device_id"]] = body["member"]
+        elif body["action"] == "remove":
+            del members[body["device_id"]]
+    account, own = data["inputs"]["account"], (data["inputs"]["host_id"], data["inputs"]["channel_id"])
+
+    def judged(c, raw, signature, principal, host, frozen):
+        if frozen or principal != {"kind": "native", "device_id": c["signer"]}:
+            return DOESNT_FIT
+        refused = command_rights(members, frozen, c)
+        if refused:
+            return refused
+        key = members[c["signer"]]["auth_key"]
+        good = key["alg"] == "p256" and verify(key["alg"], b64u_decode(key["pub"]), signature, raw)
+        fits = good and (c["account"], c["host_id"], c["channel_id"]) == (account, *host)
+        return None if fits else DOESNT_FIT
+
+    with report.case(file, "file") as case:
+        case.equal((data.get("name"), data.get("kind"), data.get("requires")), (file, "vectors", "commands"), "name, kind, requires")
+    with report.case(file, "statements") as case:
+        for c in data["statements"]:
+            raw = unhex(c["statement"])
+            case.equal(raw, command_statement(c["fields"]), f"{c['name']}: its bytes")
+            case.equal(command_read(raw), (c["fields"], None), f"{c['name']}: read")
+            principal = {"kind": "native", "device_id": c["fields"]["signer"]}
+            case.equal(judged(c["fields"], raw, unhex(c["signature"]), principal, own, False), None, f"{c['name']}: verified")
+        case.equal({c["fields"]["kind"] for c in data["statements"]}, {"on", "run"}, "both kinds")
+    with report.case(file, "parse_refused") as case:
+        for c in data["parse_refused"]:
+            case.equal(command_read(unhex(c["statement"])), (None, c["why"]), c["name"])
+        case.equal(len({c["why"] for c in data["parse_refused"]}), 24, "every reason of the reader")
+    with report.case(file, "texts") as case:
+        for c in data["texts"]:
+            case.equal(COMMAND_PROBLEMS.get(command_text_breaks(c["text"])), c["problem"], c["name"])
+        case.equal({c["problem"] for c in data["texts"]}, {None, *COMMAND_PROBLEMS.values()}, "every problem, and none")
+    with report.case(file, "requests_refused") as case:
+        for c in data["requests_refused"]:
+            fields, why = command_read(command_statement(c["fields"]))
+            if why:
+                refused = ("invalid_request", why)
+            else:
+                refused = DOESNT_FIT if fields["account"] != account else command_rights(members, c["frozen"], fields)
+            if refused is None and members[fields["signer"]]["auth_key"]["alg"] != "p256":
+                refused = ("forbidden", "the signer's auth_key isn't P-256")
+            case.equal(refused, (c["code"], c["detail"]), c["name"])
+    with report.case(file, "verify_refused") as case:
+        for c in data["verify_refused"]:
+            raw = unhex(c["statement"])
+            fields, why = command_read(raw)
+            host = (c["host_id"], c["channel_id"])
+            refused = ("invalid_request", why) if why else judged(fields, raw, unhex(c["signature"]), c["principal"], host, c["frozen"])
+            case.equal(refused, (c["code"], c["detail"]), c["name"])
+        details = {c["detail"] for c in data["verify_refused"] if c["code"] == "forbidden"}
+        case.equal(details, {"needs control", "needs manage", DOESNT_FIT[1]}, "each refusal but the reader's")
+    with report.case(file, "ages") as case:
+        for c in data["ages"]:
+            refused = (None, None)
+            if c["elapsed_ms"] - c["age_ms"] > 300_000:
+                refused = ("stale_target", "confirmed too long ago")
+            elif c["age_ms"] - c["elapsed_ms"] > 30_000:
+                refused = ("stale_target", "its time doesn't fit")
+            case.equal(refused, (c["code"], c["detail"]), c["name"])
+        case.equal(len({c["detail"] for c in data["ages"]}), 3, "taken, too late and too early")
+    with report.case(file, "not_strict") as case:
+        for c in data["not_strict"]:
+            numbers = [int(n) for n in re.findall(r"(?<=: )[0-9]+(?=[,}])", c["message_json"])]
+            case.equal([n for n in numbers if not safe_int(n)] != [], True, f"{c['name']}: a number above 2^53-1")
+        case.equal({c["sender"] for c in data["not_strict"]}, {"app", "host"}, "both ways")
+    for group in ("requests", "requests_malformed", "read", "refused"):
+        with report.case(file, group) as case:
+            for c in data[group]:
+                case.equal(command_message_breaks(c["message"]), c.get("why"), f"{c['name']}: {'refused' if 'why' in c else 'read'}")
+            ops = {c["message"]["data"]["op"] for c in data[group]}
+            sent = {"commands_set", "command_open", "command_run", "command_stop", "command_read"}
+            case.equal(ops, sent if group.startswith("requests") else set(COMMAND_KEYS) - sent, "every message")
+            case.equal({"why" in c for c in data[group]}, {group in ("requests_malformed", "refused")}, "read or refused")
+
+
 # ---------------------------------------------------- session/identity-v1
 
 MAX_DISPLAY_NAME_CHARS = 64
@@ -12812,6 +13140,8 @@ def main(argv):
     check_session_files(files, load_strict(fixtures / f"{files}.json"), report)
     loads = "session/load-v1"
     check_session_load(loads, load_strict(fixtures / f"{loads}.json"), report)
+    commands = "session/commands-v1"
+    check_session_commands(commands, load_strict(fixtures / f"{commands}.json"), report, fixtures)
     identity = "session/identity-v1"
     check_identity(identity, load_strict(fixtures / f"{identity}.json"), report)
     keys_v1 = "keys/keys-v1"

@@ -7,8 +7,8 @@
 //! (`KeyHint.open`) and a phone's native mail. Before the fix, the grant and the handshake held the log's lock
 //! through the prompt and a UI thread reading the log blocked. The same
 //! native handshake also checks `WelcomeInfo.verifier`,
-//! `send_host_enc_key_new` and what an app hears of the chat messages that
-//! wait.
+//! `send_host_enc_key_new`, the owner's commands and what an app hears of the
+//! chat messages that wait.
 // The provider-taking calls are the UniFFI layer's (default feature).
 #![cfg(feature = "uniffi")]
 
@@ -121,6 +121,7 @@ impl AppKeyProvider for Prompting {
             atem_client::SignLabel::AccountStateV2,
             atem_client::SignLabel::GrantV2,
             atem_client::SignLabel::HostLock,
+            atem_client::SignLabel::Command,
         ]
         .into_iter()
         .find(|l| l.as_str().as_bytes() == fields[0])
@@ -1277,6 +1278,247 @@ fn send_creds_ops_through_the_binding() {
     let refused = conn.on_frame(reply, 1_000).unwrap_err();
     assert_eq!(refused.code(), "malformed");
     assert_eq!(refused.to_string(), "malformed: unbound host.creds answer");
+}
+
+/// The owner's commands (session-v1 R9.19) through the binding, the test host
+/// answering as a host will: nothing built for or sent to a host that doesn't
+/// list `host.commands`; the statements built on the open connection and
+/// signed by its key with no lock held (purpose `Command`, a fresh
+/// confirmation); the five sends, each answer read from its family event; the
+/// person's refusal; and an answer to nothing asked refused by `on_frame`.
+#[test]
+fn commands_through_the_binding() {
+    use atem_client::session::commands::{
+        COMMANDS_FEATURE, CommandChanged, CommandRuns, CommandText, Commands, CommandsRequest, Run,
+        RunState,
+    };
+    use atem_client_ffi::AtemError;
+    use atem_client_ffi::commands::{
+        CommandMessage, CommandRunState, command_message_read, sign_command,
+    };
+    use atem_client_ffi::types::{ClientEvent, SigningPurpose};
+    use serde_json::Value;
+    const SES: &str = "ses-aaaaaaaaaaaa";
+    const RUN: &str = "aaaaaaaa-0000-4000-8000-0000000000c1";
+    // The switch as asked; the run asked for; no runs; a stopped run; three
+    // bytes of output.
+    fn serve(data: &Value, _: &str, _: &str) -> Vec<Value> {
+        let message = serde_json::json!({"type": "session", "data": data}).to_string();
+        let request = CommandsRequest::decode(message.as_bytes()).unwrap();
+        let re = Some(request.id());
+        let changed = |run_id: &str, text: String, state| {
+            let run = Run {
+                run_id: run_id.into(),
+                device_id: "dev-phone".into(),
+                text,
+                started_at: WALL,
+                ended_at: (state != RunState::Running).then_some(WALL),
+                elapsed_ms: 0,
+                state,
+                size: 0,
+            };
+            CommandChanged::new(re, SES, run).unwrap().to_json()
+        };
+        vec![match &request {
+            CommandsRequest::Set { on, .. } => Commands::new(re, on.is_some()).to_json(),
+            CommandsRequest::Open { id, session_id } => {
+                let runs = CommandRuns::new(id, session_id.as_deref(), Vec::new());
+                runs.unwrap().to_json()
+            }
+            CommandsRequest::Run { signed, .. } => {
+                let command = atem_client::commands::Command::parse(&signed.statement).unwrap();
+                let atem_client::commands::CommandKind::Run(run) = command.kind else {
+                    panic!("a run");
+                };
+                changed(&command.run_id, run.text, RunState::Running)
+            }
+            CommandsRequest::Stop { run_id, .. } => {
+                changed(run_id, "make".into(), RunState::Stopped)
+            }
+            CommandsRequest::Read {
+                id, run_id, from, ..
+            } => CommandText::new(id, run_id, *from, "ok\n".into())
+                .unwrap()
+                .to_json(),
+        }]
+    }
+    let attach = |listed: bool| {
+        let log = log_l();
+        let mut core = host_core();
+        if listed {
+            core.welcome_override = Some(|w| w.features.push(COMMANDS_FEATURE.into()));
+            core.items = Some(serve);
+        }
+        let mut host = HostConn::new(&mut core);
+        let conn = phone();
+        let init = conn.start(log.clone(), 1_000).unwrap();
+        let accept = host.on_frame(&mut core, &init).frames.remove(0);
+        let finish = conn
+            .on_accept(accept, log.clone(), Prompting::new(), 1_000)
+            .unwrap();
+        let first = host.on_frame(&mut core, &finish).frames.remove(0);
+        conn.on_welcome(first, log, 1_000).unwrap();
+        let listing = conn.list(1_000).unwrap();
+        for frame in host.on_frame(&mut core, &listing.frame).frames {
+            conn.on_frame(frame, 1_000).unwrap();
+        }
+        (core, host, conn)
+    };
+
+    let log = log_l();
+    let detail = |e: AtemError| match e {
+        AtemError::Request { detail } => detail,
+        other => panic!("not a request refusal: {other:?}"),
+    };
+    let run_request = |conn: &ClientConnection, text: &str| {
+        conn.command_run_request(log.clone(), SES.into(), text.into(), 1_000)
+    };
+    let (_, _, conn) = attach(false);
+    for refused in [
+        conn.commands_on_request(log.clone(), 1_000).map(|_| ()),
+        run_request(&conn, "make").map(|_| ()),
+        conn.send_commands_set(None, 1_000).map(|_| ()),
+        conn.send_command_open(None, 1_000).map(|_| ()),
+        conn.send_command_stop(SES.into(), RUN.into(), 1_000)
+            .map(|_| ()),
+        conn.send_command_read(SES.into(), RUN.into(), 0, 1_000)
+            .map(|_| ()),
+    ] {
+        assert_eq!(detail(refused.unwrap_err()), "host feature not available");
+    }
+
+    let (mut core, mut host, conn) = attach(true);
+    assert_eq!(
+        detail(run_request(&conn, "ls\r").map(|_| ()).unwrap_err()),
+        "text has a control character"
+    );
+    let provider = Prompting::new();
+    let (l, c) = (log.clone(), conn.clone());
+    provider.set_probe(Box::new(move || {
+        let _ = (l.head(), c.state(), c.sessions());
+    }));
+    let on = conn.commands_on_request(log.clone(), 1_250).unwrap();
+    assert!(on.statement().run.is_none());
+    assert_eq!(on.statement().host_id, "host-a");
+    assert_eq!(on.statement().age_ms, 250, "since the welcome");
+    let on = sign_command(provider.clone(), on).unwrap();
+    let run = run_request(&conn, "make test").unwrap();
+    let run_id = run.statement().run_id;
+    let asked = run.statement().run.unwrap();
+    assert_eq!(
+        (asked.session_id.as_str(), asked.text.as_str()),
+        (SES, "make test")
+    );
+    let run = sign_command(provider.clone(), run).unwrap();
+    for prompt in provider.prompts.lock().unwrap().iter() {
+        assert_eq!(prompt.purpose, SigningPurpose::Command);
+        assert!(prompt.fresh_confirmation);
+        assert_eq!(prompt.key_id, "dev-phone/auth");
+    }
+    assert_eq!(provider.prompts.lock().unwrap().len(), 2);
+
+    let mut answer = |out: atem_client_ffi::types::Outgoing, want: &str| {
+        let reply = host.on_frame(&mut core, &out.frame).frames.remove(0);
+        let events = conn.on_frame(reply, 1_000).unwrap();
+        let [ClientEvent::Family { family, op, json }] = events.as_slice() else {
+            panic!("one family event: {events:?}");
+        };
+        assert_eq!((family.as_str(), op.as_deref()), ("session", Some(want)));
+        (out.id, command_message_read(json.clone()).unwrap())
+    };
+    for signed in [Some(on), None] {
+        let turned_on = signed.is_some();
+        let (id, got) = answer(conn.send_commands_set(signed, 1_000).unwrap(), "commands");
+        let re = Some(id);
+        assert_eq!(got, CommandMessage::Commands { re, on: turned_on });
+    }
+    for session_id in [Some(SES.to_owned()), None] {
+        let out = conn.send_command_open(session_id.clone(), 1_000).unwrap();
+        let (re, got) = answer(out, "command_runs");
+        let runs = Vec::new();
+        assert_eq!(
+            got,
+            CommandMessage::CommandRuns {
+                re,
+                session_id,
+                runs
+            }
+        );
+    }
+    let started = answer(conn.send_command_run(run, 1_000).unwrap(), "command");
+    let stop = conn.send_command_stop(SES.into(), run_id.clone(), 1_000);
+    let stopped = answer(stop.unwrap(), "command");
+    for ((id, got), want) in [
+        (started, CommandRunState::Running),
+        (stopped, CommandRunState::Stopped),
+    ] {
+        let CommandMessage::Command {
+            re,
+            session_id,
+            run,
+        } = got
+        else {
+            panic!("a run: {got:?}");
+        };
+        assert_eq!((re, session_id.as_str()), (Some(id), SES));
+        assert_eq!((run.run_id, run.state), (run_id.clone(), want));
+    }
+    let read = conn.send_command_read(SES.into(), RUN.into(), 7, 1_000);
+    let (re, got) = answer(read.unwrap(), "command_text");
+    assert_eq!(
+        got,
+        CommandMessage::CommandText {
+            re,
+            run_id: RUN.into(),
+            from: 7,
+            text: "ok\n".into(),
+            next: 10
+        }
+    );
+
+    // The person declined, and a key that isn't this device's.
+    struct Other(Option<Vec<u8>>);
+    impl AppKeyProvider for Other {
+        fn public_key(&self, _: String) -> Result<PublicKeyData, ProviderError> {
+            Err(ProviderError::UnknownKey)
+        }
+        fn sign(&self, _: SignRequest) -> Result<Vec<u8>, ProviderError> {
+            self.0.clone().ok_or(ProviderError::Cancelled {
+                reason: "no".into(),
+            })
+        }
+        fn x25519(&self, _: String, _: Vec<u8>) -> Result<Vec<u8>, ProviderError> {
+            Err(ProviderError::UnknownKey)
+        }
+        fn hpke_open(
+            &self,
+            _: String,
+            _: Vec<u8>,
+            _: Vec<u8>,
+            _: Vec<u8>,
+            _: Vec<u8>,
+        ) -> Result<Vec<u8>, ProviderError> {
+            Err(ProviderError::UnknownKey)
+        }
+    }
+    for (signature, code) in [(None, "cancelled"), (Some(vec![1; 64]), "bad_signature")] {
+        let request = run_request(&conn, "make").unwrap();
+        let refused = sign_command(Arc::new(Other(signature)), request).unwrap_err();
+        assert_eq!(refused.code(), code);
+    }
+
+    // An answer to nothing asked: never handed to the app.
+    core.items = Some(|_, _, _| vec![Commands::new(Some(RUN), true).to_json()]);
+    let out = conn.send_commands_set(None, 1_000).unwrap();
+    let reply = host.on_frame(&mut core, &out.frame).frames.remove(0);
+    let refused = conn.on_frame(reply, 1_000).unwrap_err();
+    assert_eq!(
+        refused.to_string(),
+        "malformed: unbound host.commands answer"
+    );
+    assert!(conn.is_closed());
+    let closed = run_request(&conn, "make").map(|_| ()).unwrap_err();
+    assert_eq!(detail(closed), "not attached");
 }
 
 /// `ClientConnection::send_work_resume`, `send_work_done` and

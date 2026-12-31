@@ -34,6 +34,9 @@ pub struct ProfilePaths {
     pub knowledge: PathBuf,
     /// `servers/`: the `atem serv` servers that run, and their logs.
     pub servers: PathBuf,
+    /// `runtime/commands/`: an empty file for each command from Astation that
+    /// runs, `<pid>-<start time>` of its shell (`runtime::command_session`).
+    pub running_commands: PathBuf,
 }
 
 impl ProfilePaths {
@@ -46,6 +49,7 @@ impl ProfilePaths {
             cred: CredPaths::in_dir(dir),
             knowledge: dir.join("knowledge.db"),
             servers: dir.join("servers"),
+            running_commands: dir.join("runtime").join("commands"),
         }
     }
 }
@@ -94,6 +98,9 @@ pub struct PairingPaths {
     pub enclave_key: PathBuf,
     /// Authenticated selected-Station routing metadata (not credentials).
     pub station_route: PathBuf,
+    /// `commands.json`: commands from Astation are on, in this pairing
+    /// (`runtime::command_switch`; deleted by `atem unpair`).
+    pub commands: PathBuf,
 }
 
 impl PairingPaths {
@@ -114,6 +121,7 @@ impl PairingPaths {
             enclave_key: dir.join("enclave_key"),
             host_enc_generated: dir.join("host_enc_generated"),
             station_route: dir.join("station_route.json"),
+            commands: dir.join("commands.json"),
         }
     }
 
@@ -278,6 +286,7 @@ mod tests {
         assert_eq!(profile.mark, dir.join("layout"));
         assert_eq!(profile.config, dir.join("config.toml"));
         assert_eq!(profile.servers, dir.join("servers"));
+        assert_eq!(profile.running_commands, dir.join("runtime/commands"));
         assert_eq!(profile.pairing.record, dir.join("pairing/pairing.enc"));
         assert_eq!(profile.pairing.trust_gen, dir.join("pairing/trust_gen"));
         assert_eq!(profile.cred.dir, dir.join("cred"));

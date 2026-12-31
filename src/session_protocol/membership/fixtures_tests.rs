@@ -117,6 +117,7 @@ impl HostRt {
             now: R9Now {
                 mono,
                 host: self.now.clone(),
+                boot_ms: self.now.mono_ms,
             },
         };
         f(&mut self.engine, &mut parts)

@@ -6,7 +6,8 @@
 // (fixtures/host-work/items-v1.json) and the session descriptor vectors
 // (fixtures/session/descriptors-v1.json), the files-in-chat vectors
 // (fixtures/session/files-v1.json), the machine's numbers
-// (fixtures/session/load-v1.json), the identity vectors
+// (fixtures/session/load-v1.json), the owner's commands
+// (fixtures/session/commands-v1.json), the identity vectors
 // (fixtures/session/identity-v1.json), the account Credentials vectors
 // (fixtures/credentials/credentials-v1.json), the host lock vectors
 // (fixtures/credentials/host-lock-v1.json), the credential request vectors
@@ -4310,6 +4311,70 @@ check("host lock: the host verifies its own, a past manager's only when it takes
   }
   eq(accepted, 13);
   eq(onFrozen, [3, 8]);
+});
+
+// ------------------------------------------------- the owner's commands
+// The owner's commands over designs/protocol/fixtures/session/
+// commands-v1.json (session-v1 R9.19), against the credentials vectors' device
+// list and signers: the statement read strictly, a device's CommandRequest
+// (its bytes, the fresh confirmation it asks, its finish and the synchronous
+// signer), what the builder refuses before the person is asked, a text's
+// problem, and each message a host sends, read or refused with why. (The
+// connection's requests and sends: tests/no_lock_during_signing.rs.)
+const cmd = JSON.parse(readFileSync(join(fixturesDir, "session", "commands-v1.json"), "utf8"));
+const cmdStatement = (f) => ({
+  account: f.account, signer: f.signer, hostId: f.host_id, channelId: f.channel_id,
+  ageMs: f.age_ms, runId: f.run_id,
+  run: f.kind === "on" ? null : { sessionId: f.session_id, processGen: f.process_gen, text: f.text },
+});
+check("commands: each statement read, signed with a fresh confirmation and finished, or refused with why", () => {
+  const log = credLog();
+  const store = hlStore();
+  eq(cmd.statements.length, 8);
+  for (const c of cmd.statements) {
+    const statement = cmdStatement(c.fields);
+    same(m.commandStatementRead(unhex(c.statement)), statement, c.name);
+    const request = new m.CommandRequest(log, statement, statement.signer);
+    same(request.statement(), statement, c.name);
+    eq(hex(request.statementBytes()), c.statement, c.name);
+    const sr = request.signRequest();
+    eq([sr.keyId, sr.purpose, sr.freshConfirmation, sr.label, hex(sr.input), sr.bodyJson ?? null],
+      [statement.signer, "command", true, "atem-command-v1", c.statement, null], c.name);
+    for (const signed of [request.finish(unhex(c.signature)), m.signCommand(store, request)]) {
+      eq([hex(signed.statement), hex(signed.signature)], [c.statement, c.signature], c.name);
+    }
+    throwsCode(() => request.finish(new Uint8Array(64).fill(1)), "bad_signature");
+    throwsCode(() => m.signCommand(store, new m.CommandRequest(log, statement, "mgr-old")), "bad_signature");
+  }
+  eq(cmd.parse_refused.length, 38);
+  for (const c of cmd.parse_refused) refusedFor(() => m.commandStatementRead(unhex(c.statement)), c.why, c.name);
+  const frozen = hlFrozen();
+  eq(cmd.requests_refused.length, 12);
+  for (const c of cmd.requests_refused) {
+    const e = throwsCode(() => new m.CommandRequest(c.frozen ? frozen : log, cmdStatement(c.fields), "k"), c.detail);
+    eq(e.kind, "request", c.name);
+  }
+  eq(cmd.texts.length, 164);
+  for (const c of cmd.texts) eq(m.commandTextProblem(c.text) ?? null, c.problem, c.name);
+});
+check("commands: each message a host sends, read or refused with why", () => {
+  const camel = (k) => k.replace(/_./g, (c) => c[1].toUpperCase());
+  const run = (r) => Object.fromEntries(Object.entries(r).map(([k, v]) => [camel(k), v]));
+  eq(cmd.read.length, 17);
+  for (const c of cmd.read) {
+    const { v, op, id, ...data } = c.message.data;
+    const want = { type: op, ...run(data) };
+    // An event has no `re`.
+    if (op === "commands" || op === "command") want.re ??= null;
+    if (want.run) want.run = run(want.run);
+    if (want.runs) want.runs = want.runs.map(run);
+    same(m.commandMessageRead(str(c.message)), want, c.name);
+  }
+  eq(cmd.refused.length, 39);
+  for (const c of cmd.refused) refusedFor(() => m.commandMessageRead(str(c.message)), c.why, c.name);
+  for (const c of cmd.requests) refusedFor(() => m.commandMessageRead(str(c.message)), "op", c.name);
+  eq(cmd.not_strict.length, 4);
+  for (const c of cmd.not_strict) throwsCode(() => m.commandMessageRead(c.message_json), "not_strict_json");
 });
 
 // ------------------------------------------------------- unlock custody
