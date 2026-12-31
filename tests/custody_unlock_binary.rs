@@ -1246,7 +1246,10 @@ impl FakeClaude {
                 ("ATEM_TEST_CRED_STATION", station.to_str().unwrap()),
             ],
         );
-        support::within("the fake agent", || dir.join("events").exists());
+        // The agent runs a moment before the runtime lists its session.
+        support::within("the fake agent", || {
+            dir.join("events").exists() && !rig.sandbox.list().is_empty()
+        });
         FakeClaude {
             _frontend: frontend,
             dir,
