@@ -1268,7 +1268,8 @@ so the session's worker types the answer.
   the screen and ends with what Codex got, whoever answered; or with the turn, the
   process, or the input box back on the screen for 2 s. The hooks are read again
   before each key, so the answer to a question Codex doesn't wait for never goes
-  into one that has just come.
+  into one that has just come. Codex asks one at a time: a new call takes the place
+  of one that never came on the screen, and a new plan that of the one before.
 - **The screen** (`chat::codex::questions::look`) shows which question of the call
   stands there, which option is marked and what the notes hold. It is compared
   without spaces and line breaks, so it reads the same in a narrow terminal, and of

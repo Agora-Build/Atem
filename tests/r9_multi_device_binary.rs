@@ -1270,7 +1270,7 @@ fn codexs_question_is_answered_in_the_terminal() {
 }
 
 /// Codex goes on by itself, or refuses its own call: the card goes, or none
-/// comes, and messages go in.
+/// comes, and messages go in. One that is asked again has one card.
 #[test]
 fn codexs_question_may_end_without_an_answer() {
     let (rig, sid, fake, _terminal) = codex_rig(110);
@@ -1284,11 +1284,34 @@ fn codexs_question_may_end_without_an_answer() {
 
     let question = json!({"id": "q", "header": "", "question": "Which one?",
         "options": [{"label": "This", "description": ""}]});
-    codex_calls(&fake, 2, json!({"questions": [question], "refused": true}));
+    codex_calls(
+        &fake,
+        2,
+        json!({"questions": [question.clone()], "refused": true}),
+    );
     agent_event(&fake, "refused 2");
     let sent = p.prompt(&mut router, &sid, "Go on");
     p.receipt(&mut router, &sent, "completed");
     agent_event(&fake, "steered turn-1 Go on");
+    let seen = p.gather(&mut router, Duration::from_millis(300));
+    assert!(
+        seen.iter().all(|v| v["op"] != "approval_request"),
+        "{seen:?}"
+    );
+
+    // Refused, and asked again: one card.
+    codex_calls(
+        &fake,
+        3,
+        json!({"questions": [question.clone()], "refused": true}),
+    );
+    agent_event(&fake, "refused 3");
+    codex_calls(&fake, 4, json!({"questions": [question]}));
+    let ap = approval_id(&p.asked(&mut router));
+    let lines = "1\n2\n3\n4\n5\n6\n7\n8";
+    let words = json!({"decision": "answer", "answers": [{"options": [], "text": lines}]});
+    let given = p.answer(&mut router, &sid, &ap, words);
+    p.receipt(&mut router, &given, "completed");
     let seen = p.gather(&mut router, Duration::from_millis(300));
     assert!(
         seen.iter().all(|v| v["op"] != "approval_request"),

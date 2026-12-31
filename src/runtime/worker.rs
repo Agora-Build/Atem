@@ -1487,6 +1487,9 @@ impl Worker {
                         }
                         self.question_on_screen = !boxed && question(&contents);
                         self.ready_question_on_screen = ready_question(&contents);
+                        if self.asks.comes(&contents) {
+                            self.poll_chat();
+                        }
                         let asked = self.asks_look(&contents);
                         self.tell_of_asks(asked);
                         self.claudes_dialog = (claude && self.asks_on_screen())

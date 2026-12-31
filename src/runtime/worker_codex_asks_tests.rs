@@ -427,6 +427,28 @@ fn words_of_many_short_lines_go_in() {
     assert_eq!(t.heard(), ["card 2500", "applied Ok"]);
 }
 
+/// Codex refuses a call and asks again, with a question that is the same or
+/// begins like it: one card for what stands on the screen.
+#[test]
+fn a_question_asked_again_has_one_card() {
+    let mut t = T::idle();
+    for call in ["call-0", "call-1"] {
+        t.sign(Sign::Asked {
+            call: call.into(),
+            turn: Some("turn-1".into()),
+            input: input(),
+            at_ms: 1_000,
+        });
+    }
+    t.draws();
+    assert_eq!(t.heard(), ["card 2500"]);
+    t.answers(&[option(1), option(0)]);
+    t.runs(SOON);
+    t.sign(t.codex.told());
+    assert_eq!(t.heard(), ["applied Ok"]);
+    assert!(t.asks.again(4_000).is_empty());
+}
+
 #[test]
 fn a_refusal_is_escape_and_words_with_it_are_the_answer() {
     let mut t = T::new();
@@ -777,6 +799,29 @@ fn an_answer_to_the_plan_in_the_terminal_closes_its_card() {
         t.heard(),
         ["card 3000", "busy Some(Somebody)", "closed Interrupted"]
     );
+}
+
+/// Codex asks about the last plan of a turn only: one menu, one card.
+#[test]
+fn a_new_plan_takes_the_place_of_the_one_before() {
+    let mut t = T::idle();
+    t.sign(plan());
+    t.sign(Sign::Plan {
+        id: "plan-2".into(),
+        turn: "turn-1".into(),
+        text: "# Write another\n".into(),
+        at_ms: 1_000,
+    });
+    t.sign(over(false));
+    t.shows(MENU);
+    t.runs(RESTS);
+    let [Event::Request { info, .. }] = &t.events[..] else {
+        panic!("{:?}", t.events)
+    };
+    assert_eq!(info.summary, "# Write another");
+    // One whose card is out is over too.
+    t.sign(plan());
+    assert_eq!(t.heard(), ["card 3000", "closed AnsweredTerminal"]);
 }
 
 /// Codex shows no menu when a message waits for the turn's end, nor after a turn

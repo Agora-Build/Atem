@@ -357,12 +357,21 @@ impl Asks {
     pub fn sign(&mut self, sign: Sign, now: Instant, now_ms: i64) -> Vec<Event> {
         match sign {
             Sign::Asked { .. } | Sign::Plan { .. } => {
-                if let Some(new) = Question::new(sign, now)
-                    && !self.questions.iter().any(|q| q.call == new.call)
-                {
-                    self.questions.push(new);
-                }
-                Vec::new()
+                let known = |new: &Question| self.questions.iter().any(|q| q.call == new.call);
+                let Some(new) = Question::new(sign, now).filter(|new| !known(new)) else {
+                    return Vec::new();
+                };
+                // Codex asks one at a time, and only about the turn's last plan: it
+                // refused the call that isn't on the screen yet.
+                let events = if new.is_plan() {
+                    self.over(Question::is_plan, ApprovalCloseReason::AnsweredTerminal)
+                } else {
+                    let stays = |q: &Question| q.is_plan() || q.state != State::Coming;
+                    self.questions.retain(stays);
+                    Vec::new()
+                };
+                self.questions.push(new);
+                events
             }
             Sign::Got { call, response } => self.got(&call, &response),
             Sign::Prompt { text } => {
@@ -494,6 +503,13 @@ impl Asks {
             answers: shown_answers(&answers),
         });
         answers.into_iter().chain([closed]).collect()
+    }
+
+    /// A question comes on this screen: read the hooks before `on_screen`. It may be
+    /// a call they tell of and nobody read yet, that looks like one Codex refused.
+    pub fn comes(&self, screen: &str) -> bool {
+        let mut coming = self.questions.iter().filter(|q| q.state == State::Coming);
+        coming.any(|q| !q.is_plan() && q.what.look(screen).is_some())
     }
 
     /// The terminal's screen changed. A question that comes on it gets its card, a
