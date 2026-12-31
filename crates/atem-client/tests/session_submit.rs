@@ -1,9 +1,8 @@
 //! `designs/protocol/fixtures/session/submit-v1.json`: session-v1 `submit`s
-//! with and without `deliver` (session-v1 §6; `force_send`, feature
-//! `chat.force_send`) and `files` (§6 "Files"), and what the shared core's
-//! strict decoder and a host make of each: `deliver` decodes only as a JSON
-//! string; a host takes only `force_send`, and only beside a `prompt` (any
-//! other value, the reserved `queue` included, or another kind:
+//! with and without `deliver` (session-v1 §6; `queue`, feature `chat.queue`)
+//! and `files` (§6 "Files"), and what the shared core's strict decoder and a
+//! host make of each: `deliver` decodes only as a JSON string; a host takes
+//! only `queue`, and only beside a `prompt` (any other value or another kind:
 //! `invalid_request`); it is never part of the payload digest. A prompt's
 //! `files` decode only as a list of strings, in its payload and so in its
 //! digest; a host takes 1 to 10 different UUID v4s (else `invalid_request`),
@@ -25,9 +24,9 @@ use support::{fixtures_dir, load};
 
 const FILE: &str = "session/submit-v1";
 
-const NOTE: &str = "session-v1 submits (§6) with and without deliver (force_send: feature chat.force_send; queue reserved for a future chat.queue) and files (the ids of uploaded files, in a prompt's payload): a case's message is {type: session, data}, data the base with the fields in set set and those in unset removed. decodes false: the strict decoder refuses it (unsupported_version): deliver decodes only as a JSON string, files only as a list of strings. decodes true: it decodes, deliver as read (null when absent), payload_digest the payload's (sha256 of its JCS form, files included; deliver is an admission parameter, never in it), and host the verdict of a host listing chat.force_send on a running session with chat whose lease nobody holds and which has no files, for an attachment with control: accepted; invalid_request (a deliver value other than force_send, the reserved queue included, deliver beside a kind other than prompt, or files that aren't 1 to 10 different lowercase UUID v4s: field rules like acquire's, checked before any lease or session state); files_not_ready (files that keep their rules and aren't there: nothing is accepted); or stale_lease (a lease epoch nobody holds: deliver passed its rules, the lease check refused the submit). A client sends deliver: X only when the welcome lists chat.X.";
+const NOTE: &str = "session-v1 submits (§6) with and without deliver (queue: feature chat.queue) and files (the ids of uploaded files, in a prompt's payload): a case's message is {type: session, data}, data the base with the fields in set set and those in unset removed. decodes false: the strict decoder refuses it (unsupported_version): deliver decodes only as a JSON string, files only as a list of strings. decodes true: it decodes, deliver as read (null when absent), payload_digest the payload's (sha256 of its JCS form, files included; deliver is an admission parameter, never in it), and host the verdict of a host listing chat.queue on a running session with chat whose lease nobody holds and which has no files, for an attachment with control: accepted; invalid_request (a deliver value other than queue, deliver beside a kind other than prompt, or files that aren't 1 to 10 different lowercase UUID v4s: field rules like acquire's, checked before any lease or session state); files_not_ready (files that keep their rules and aren't there: nothing is accepted); or stale_lease (a lease epoch nobody holds: deliver passed its rules, the lease check refused the submit). A client sends deliver: X only when the welcome lists chat.X.";
 
-/// The base: an acquiring Send marked `deliver: "force_send"`.
+/// The base: an acquiring Send marked `deliver: "queue"`.
 fn base() -> Value {
     json!({
         "v": 1,
@@ -47,7 +46,7 @@ fn base() -> Value {
         "kind": "prompt",
         "payload": {"text": "also run the linter"},
         "acquire": true,
-        "deliver": "force_send"
+        "deliver": "queue"
     })
 }
 
@@ -96,7 +95,7 @@ fn other_kind(name: &str, kind: &str, payload: Value) -> Value {
         name,
         json!({"kind": kind, "payload": payload, "binding": leased()}),
         &["acquire"],
-        Some("force_send"),
+        Some("queue"),
         "invalid_request",
     )
 }
@@ -104,41 +103,35 @@ fn other_kind(name: &str, kind: &str, payload: Value) -> Value {
 fn submit_vectors() -> Value {
     let cases = vec![
         ok("prompt", json!({}), &["deliver"], None, "accepted"),
+        ok("prompt_queue", json!({}), &[], Some("queue"), "accepted"),
         ok(
-            "prompt_force_send",
-            json!({}),
-            &[],
-            Some("force_send"),
-            "accepted",
-        ),
-        ok(
-            "prompt_force_send_under_the_lease",
+            "prompt_queue_under_the_lease",
             json!({"binding": leased()}),
             &["acquire"],
-            Some("force_send"),
+            Some("queue"),
             // Nobody holds the lease, so its epoch is stale; deliver passes
             // its rules and the lease check refuses it.
             "stale_lease",
         ),
         ok(
-            "deliver_queue_reserved",
-            json!({"deliver": Deliver::RESERVED_QUEUE}),
+            "deliver_unknown",
+            json!({"deliver": "later"}),
             &[],
-            Some("queue"),
+            Some("later"),
             "invalid_request",
         ),
         ok(
-            "deliver_hyphen",
-            json!({"deliver": "force-send"}),
+            "deliver_force_send",
+            json!({"deliver": "force_send"}),
             &[],
-            Some("force-send"),
+            Some("force_send"),
             "invalid_request",
         ),
         ok(
             "deliver_upper_case",
-            json!({"deliver": "FORCE_SEND"}),
+            json!({"deliver": "QUEUE"}),
             &[],
-            Some("FORCE_SEND"),
+            Some("QUEUE"),
             "invalid_request",
         ),
         ok(
@@ -151,19 +144,19 @@ fn submit_vectors() -> Value {
         refused("deliver_null", json!({"deliver": null})),
         refused("deliver_true", json!({"deliver": true})),
         refused("deliver_number", json!({"deliver": 1})),
-        refused("deliver_array", json!({"deliver": ["force_send"]})),
-        refused("deliver_object", json!({"deliver": {"force_send": true}})),
-        other_kind("interrupt_force_send", "interrupt", json!({})),
-        other_kind("stop_force_send", "stop", json!({})),
-        other_kind("model_force_send", "model", json!({"model": "sonnet"})),
+        refused("deliver_array", json!({"deliver": ["queue"]})),
+        refused("deliver_object", json!({"deliver": {"queue": true}})),
+        other_kind("interrupt_queue", "interrupt", json!({})),
+        other_kind("stop_queue", "stop", json!({})),
+        other_kind("model_queue", "model", json!({"model": "sonnet"})),
         other_kind(
-            "approval_force_send",
+            "approval_queue",
             "approval",
             json!({"approval_id": "55555555-5555-4555-8555-555555555555",
                    "decision": "allow_once"}),
         ),
         other_kind(
-            "rule_revoke_force_send",
+            "rule_revoke_queue",
             "approval_rule_revoke",
             json!({"rule_id": "s-0123456789abcdef"}),
         ),
@@ -176,10 +169,10 @@ fn submit_vectors() -> Value {
             "files_not_ready",
         ),
         ok(
-            "files_one_force_send",
+            "files_one_queue",
             files("read this", json!([file_id(1)])),
             &[],
-            Some("force_send"),
+            Some("queue"),
             "files_not_ready",
         ),
         with_files(
@@ -213,7 +206,7 @@ fn submit_vectors() -> Value {
     json!({
         "name": FILE,
         "kind": "vectors",
-        "requires": "chat.force_send",
+        "requires": "chat.queue",
         "note": NOTE,
         "base": base(),
         "cases": cases,
@@ -287,7 +280,7 @@ fn submits_decode_as_the_vectors_say() {
             case["deliver"].as_str(),
             "{name}: deliver as read"
         );
-        // Only `force_send` names a mode; a host refuses any other.
+        // Only `queue` names a mode; a host refuses any other.
         let mode = deliver.as_deref().map(Deliver::parse);
         if mode == Some(None) {
             assert_eq!(case["host"], "invalid_request", "{name}");

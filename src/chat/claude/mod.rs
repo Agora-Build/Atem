@@ -4,6 +4,7 @@ pub mod hooks;
 pub mod transcript;
 
 use std::collections::VecDeque;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -114,16 +115,23 @@ pub fn dialog_on_screen(text: &str) -> bool {
     text.contains("esc to cancel") && text.contains("do you want to")
 }
 
-/// What Claude Code's input box holds (its first line, empty when nothing),
-/// while the box is on the screen: the `❯` line between two rules (2.1.357).
-/// A menu's `❯` stands under no rule.
-pub fn input_box(text: &str) -> Option<&str> {
+/// The lines of Claude Code's input box, while it is on the screen: from the
+/// `❯` (a `!` for a shell command) under a rule to the rule under them
+/// (2.1.357). A menu's `❯` stands under no rule.
+pub fn box_lines(text: &str) -> Option<Range<usize>> {
     let lines: Vec<&str> = text.lines().map(str::trim).collect();
-    let rule = |line: &&str| line.starts_with("────────");
-    let last = lines.iter().rposition(rule)?;
-    let above =
-        (lines[..last].windows(2).rev()).find(|pair| rule(&pair[0]) && pair[1].starts_with('❯'))?;
-    above[1].strip_prefix('❯').map(str::trim)
+    let rule = |line: &str| line.starts_with("────────");
+    let last = lines.iter().rposition(|line| rule(line))?;
+    let first = (1..last)
+        .rev()
+        .find(|&i| rule(lines[i - 1]) && lines[i].starts_with(['❯', '!']))?;
+    Some(first..last)
+}
+
+/// What the box holds: its first line, empty when nothing.
+pub fn input_box(text: &str) -> Option<&str> {
+    let line = text.lines().nth(box_lines(text)?.start)?.trim();
+    line.strip_prefix(['❯', '!']).map(str::trim)
 }
 
 /// The session a hook's input is about, when its main agent ran the hook: a
@@ -176,8 +184,8 @@ const QUESTION_ON_SCREEN: [&[&str]; 3] = [
 ];
 
 /// The screen shows Claude Code's question selector or plan-mode prompt: a
-/// chat prompt's Enter would pick an answer, so prompts are held (and a
-/// force send refused). A backstop beside the question tool call's hooks;
+/// chat prompt's Enter would pick an answer, so a mid-turn message is
+/// held. A backstop beside the question tool call's hooks;
 /// it only ever adds a hold.
 pub fn question_on_screen(text: &str) -> bool {
     let text = text.to_ascii_lowercase();

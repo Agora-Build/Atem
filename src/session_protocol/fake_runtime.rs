@@ -179,6 +179,8 @@ pub struct FakeRuntime<J: Journal = MemJournal> {
     /// Hold remote PTY writes in a queue instead of writing them at once
     /// (`flush_writes` writes them through the write boundary).
     pub hold_writes: bool,
+    /// Keep the writes of chat messages unreported (`SessionHost::written`).
+    pub hold_messages: bool,
     /// Whether the clock runs the host's timers (`advance`); off, the host
     /// sees time only through `receive` and `admit_write`.
     pub ticks: bool,
@@ -428,6 +430,7 @@ impl<J: Journal> FakeRuntime<J> {
             host,
             pty: Pty::default(),
             hold_writes: false,
+            hold_messages: false,
             ticks: true,
             queued_writes: Vec::new(),
             reconcile_answer: DispatchReport::Unknown,
@@ -714,6 +717,8 @@ impl<J: Journal> FakeRuntime<J> {
                 }
                 // Kept in `effects`: a test answers it (`file_answer`).
                 Effect::File { .. } | Effect::FilesNamed { .. } => {}
+                // Kept in `effects` too: the runtime tells the open chats.
+                Effect::Waiting { .. } | Effect::WaitingGone { .. } => {}
                 Effect::Resize { .. } => self.pty.resizes += 1,
                 Effect::Stop { .. } => self.pty.stops += 1,
                 Effect::Dispatch {
@@ -742,6 +747,9 @@ impl<J: Journal> FakeRuntime<J> {
                             self.turns
                                 .insert(target.session_id.clone(), request_id.clone());
                             self.agent_takes(&target.session_id, &request_id);
+                            if self.host.is_message(&request_id) && !self.hold_messages {
+                                work.extend(self.host.written(&request_id));
+                            }
                         }
                         if kind == ReceiptKind::ApprovalRuleRevoke {
                             // The worker drops the rule at once: it answers,

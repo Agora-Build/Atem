@@ -889,6 +889,7 @@ mod tests {
             status: "ready".into(),
             attached: state == "running",
             remote_control: None,
+            waiting: 0,
             exited: exited.map(str::to_string),
             rows: 24,
             cols: 80,

@@ -924,6 +924,155 @@ fn a_rollback_task_runs_next_on_its_session() {
     });
 }
 
+/// A rollback goes before the chat messages that wait on its session: they wait
+/// for it with the reason `task`, also over a restart, and go once its turn is
+/// over.
+#[test]
+fn a_rollback_task_runs_before_the_chat_messages_that_wait() {
+    use crate::session_protocol::host::WaitReason;
+    use atem_client::session::framing;
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let (phone, _) = delegated(&mut rig, root, &os, true);
+        let sid = rig.sid.to_string();
+        let task = phone_task(&mut rig, &phone, "ROLLBACK_BEFORE", start + HOUR);
+        turn_journaled(&mut rig, &task, "ROLLBACK_BEFORE").await;
+        message_from(&mut rig, "member:dev-phone", None);
+        let rb = rollback_id();
+        status(ask(&mut rig, &phone, Q::InterruptRollback(&task, &rb)));
+        settle(&mut rig).await;
+        rig.until(|r| escs(r) == 1).await;
+        // The stopped turn is over, and the rollback not on its way yet.
+        hold_host_work(&mut rig);
+        turn_interrupted(&mut rig, &task).await;
+        rig.until(|r| !r.bridge.view_pauses.contains_key(&sid))
+            .await;
+        // As the next runtime starts too: it reads its store first.
+        for read in [true, false] {
+            if !read {
+                rig.bridge.waiting.rollbacks = None;
+            }
+            idle(&mut rig, 300).await;
+            assert_eq!(rig.bridge.host.kept(&sid).len(), 1, "{read}");
+            assert_eq!(rig.bridge.host.wait_reason(&sid), Some(WaitReason::Task));
+        }
+
+        rig.bridge.work.scheduled = Instant::now();
+        let line = framing::rollback_line(&task, true);
+        turn_journaled(&mut rig, &rb, &line).await;
+        idle(&mut rig, 300).await;
+        assert_eq!(rig.bridge.host.wait_reason(&sid), Some(WaitReason::Task));
+        assert!(!input(&rig).contains("FROM_THE_CHAT"));
+        complete(&mut rig, &rb).await;
+        rig.until(|r| input(r).contains("FROM_THE_CHAT")).await;
+    });
+}
+
+/// A rollback waits while an open chat keeps control, and holds none of the
+/// messages meanwhile. Where it runs next, typed text is still the reason they
+/// hear of, as it is in the rollback's way too, but without Send Anyway: no
+/// message would go.
+#[test]
+fn a_rollback_that_waits_for_control_holds_no_chat_message() {
+    use crate::session_protocol::host::WaitReason;
+    use atem_client::session::framing;
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let (phone, _) = delegated(&mut rig, root, &os, true);
+        let task = phone_task(&mut rig, &phone, "ROLLBACK_OPEN", start + HOUR);
+        turn_journaled(&mut rig, &task, "ROLLBACK_OPEN").await;
+        complete(&mut rig, &task).await;
+        let mac = native_controller(&mut rig);
+        take_over(&mut rig, &mac);
+        let rb = rollback_id();
+        status(ask(&mut rig, &phone, Q::InterruptRollback(&task, &rb)));
+        waits(&mut rig, &rb, "agent not ready").await;
+
+        let types = |rig: &mut LocalRig, keys: &[u8]| {
+            let session = rig.sessions.get_mut(&rig.sid).unwrap();
+            session.write(keys).unwrap();
+            session.can_set_aside = true;
+        };
+        let told = |rig: &LocalRig| {
+            let sid = rig.sid.as_str();
+            let anyway = rig.bridge.waiting.offered.contains(sid);
+            (rig.bridge.host.wait_reason(sid), anyway)
+        };
+        let let_go = |rig: &mut LocalRig| {
+            let client = &rig.app.astation_client;
+            let sessions = &mut rig.sessions;
+            (rig.bridge)
+                .local_input(&rig.sid, vec![], client, sessions)
+                .unwrap();
+        };
+        types(&mut rig, b"ab");
+        rig.until(|r| told(r) == (Some(WaitReason::Typing), true))
+            .await;
+        chat_message(&mut rig, &mac);
+        let_go(&mut rig);
+        idle(&mut rig, 300).await;
+        assert_eq!(told(&rig), (Some(WaitReason::Typing), false));
+        take_over(&mut rig, &mac);
+        types(&mut rig, b"\x7f\x7f");
+        rig.until(|r| input(r).contains("FROM_THE_CHAT")).await;
+        let line = framing::rollback_line(&task, true);
+        assert!(!input(&rig).contains(&line));
+        std::fs::write(rig.fake.join("complete"), "").unwrap();
+        let_go(&mut rig);
+        turn_journaled(&mut rig, &rb, &line).await;
+    });
+}
+
+/// While the host isn't ready (after a start or a reconnect: its Station isn't
+/// synced, its clock not read) a rollback keeps its place before the chat
+/// messages. One whose sender is on hold holds none.
+#[test]
+fn a_rollback_that_waits_for_the_host_goes_before_the_chat_messages() {
+    use crate::session_protocol::host::WaitReason;
+    use atem_client::session::framing;
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let (phone, _) = delegated(&mut rig, root, &os, true);
+        let sid = rig.sid.to_string();
+        let task = phone_task(&mut rig, &phone, "ROLLBACK_SYNC", start + HOUR);
+        turn_journaled(&mut rig, &task, "ROLLBACK_SYNC").await;
+        message_from(&mut rig, "member:dev-phone", None);
+        let rb = rollback_id();
+        status(ask(&mut rig, &phone, Q::InterruptRollback(&task, &rb)));
+        settle(&mut rig).await;
+        rig.until(|r| escs(r) == 1).await;
+        rig.bridge.start_view().gates.close_stations();
+        turn_interrupted(&mut rig, &task).await;
+        waits(&mut rig, &rb, "host not ready").await;
+        for clock in [true, false] {
+            if !clock {
+                no_reading(&mut rig, root);
+            }
+            // As the next runtime starts.
+            rig.bridge.waiting.rollbacks = None;
+            idle(&mut rig, 300).await;
+            assert_eq!(said(&rig, &rb), "delivered (host not ready)");
+            assert_eq!(rig.bridge.host.kept(&sid).len(), 1, "{clock}");
+            assert_eq!(rig.bridge.host.wait_reason(&sid), Some(WaitReason::Task));
+        }
+        manual_clock(&mut rig, &os);
+        let held = SenderStanding {
+            held: true,
+            ..SenderStanding::default()
+        };
+        rig.bridge.start_view().standings.insert(PHONE.into(), held);
+        waits(&mut rig, &rb, "sender on hold").await;
+        rig.until(|r| input(r).contains("FROM_THE_CHAT")).await;
+        assert!(!input(&rig).contains(&framing::rollback_line(&task, true)));
+    });
+}
+
 /// A rollback task can't be rolled back (it would stay ahead of its
 /// session's queue): `forbidden`, `rollback task refused: a rollback task
 /// can't be rolled back`, nothing stored. A plain `work_interrupt` of it is

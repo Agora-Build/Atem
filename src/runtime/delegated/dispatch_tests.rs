@@ -1202,6 +1202,77 @@ fn a_model_switch_going_holds_a_delegated_task() {
     });
 }
 
+/// A chat message that waits goes before a task, also while nothing but the
+/// message is in the way.
+#[test]
+fn a_chat_message_that_waits_holds_a_delegated_task() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let os = ManualOs::at(host_now().wall_ms);
+        let (phone, _) = delegated(&mut rig, root, &os, true);
+        let sid = rig.sid.clone();
+        rig.until(|r| r.sessions[&sid].chat.status().state == ChatState::Ready)
+            .await;
+        let mac = uuid::Uuid::new_v4().to_string();
+        let host = &mut rig.bridge.host;
+        host.connect(Attach {
+            client: "mac".into(),
+            principal: "mac".into(),
+            attachment_gen: mac.clone(),
+            permissions: vec![Permission::View, Permission::Control],
+            authorization_ms: 60 * 60 * 1000,
+        })
+        .unwrap();
+        host.welcome_r9(&mac, rig.bridge.clock.now()).unwrap();
+        host.hold_dispatch(true);
+        let send = |rig: &mut LocalRig, mut data: Value, lease: Option<u64>| {
+            let ctx = rig.bridge.host.context();
+            let session = rig.bridge.host.descriptor_of(sid.as_str()).unwrap();
+            let mut binding = json!({"attachment_gen": mac,
+                "target": {"account_id": ctx.account_id, "atem_device_id": ctx.atem_device_id,
+                    "host_trust_gen": ctx.host_trust_gen, "session_id": sid.as_str(),
+                    "process_gen": session.process_gen}});
+            if let Some(epoch) = lease {
+                binding["lease_epoch"] = epoch.into();
+            }
+            data["binding"] = binding;
+            data["v"] = 1.into();
+            data["id"] = json!(uuid::Uuid::new_v4().to_string());
+            let message = json!({"type": "session", "data": data}).to_string();
+            let now = rig.bridge.clock.now();
+            let effects = rig.bridge.host.receive(&mac, message.as_bytes(), now);
+            rig.bridge.exec(
+                effects,
+                &mut Cx {
+                    client: &rig.app.astation_client,
+                    sessions: &mut rig.sessions,
+                },
+            );
+        };
+        let message = json!({"op": "submit", "kind": "prompt", "acquire": true,
+            "request_id": uuid::Uuid::new_v4().to_string(), "deliver": "queue",
+            "payload": {"text": "BEFORE_THE_TASK"}});
+        send(&mut rig, message, None);
+        let lease = rig.bridge.host.lease_epoch(sid.as_str());
+        send(&mut rig, json!({"op": "release"}), lease);
+        assert!(rig.bridge.host.lease_holder(sid.as_str()).is_none());
+        assert_eq!(rig.bridge.host.kept(sid.as_str()).len(), 1);
+
+        let req = phone_enqueue(&rig, "HELD_BY_A_MESSAGE");
+        as_phone(&mut rig, &phone, &req).unwrap();
+        let record = stored_record(&rig, &enqueued(&req));
+        let cx = Cx {
+            client: &rig.app.astation_client,
+            sessions: &mut rig.sessions,
+        };
+        let blocker = rig.bridge.delegated_session_blocker(&record, &cx);
+        assert_eq!(blocker, Some(Reason::AgentNotReady));
+        rig.bridge.host.hold_dispatch(false);
+        rig.until(|r| input(r).contains("BEFORE_THE_TASK")).await;
+        assert!(!input(&rig).contains("HELD_BY_A_MESSAGE"));
+    });
+}
+
 /// A native's delegated task runs in any session, whatever `runtime.toml`
 /// holds: a session in no workspace, whose profile is another provider's. The
 /// process generation and the recorded repo still count.

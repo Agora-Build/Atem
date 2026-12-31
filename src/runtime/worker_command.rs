@@ -106,8 +106,9 @@ pub struct Commands {
     rested_since: Option<Instant>,
     look: Option<Look>,
     closing: Option<Closing>,
-    /// Messages that came while it wasn't known what a command does.
-    waiting: VecDeque<BrokerMsg>,
+    /// Messages that came while it wasn't known what a command does, each with
+    /// the terminal inputs counted until then.
+    waiting: VecDeque<(BrokerMsg, u64)>,
 }
 
 impl Commands {
@@ -159,12 +160,13 @@ impl Commands {
         self.look.is_some() || (self.gone(held).is_some() && !self.menu(now, held))
     }
 
-    pub fn wait(&mut self, message: BrokerMsg) {
-        self.waiting.push_back(message);
+    pub fn wait(&mut self, message: BrokerMsg, input_count: u64) {
+        self.waiting.push_back((message, input_count));
     }
 
-    /// The next message whose wait is over.
-    pub fn next_waiting(&mut self, now: Instant, held: bool) -> Option<BrokerMsg> {
+    /// The next message whose wait is over, and the terminal inputs there were
+    /// when it came.
+    pub fn next_waiting(&mut self, now: Instant, held: bool) -> Option<(BrokerMsg, u64)> {
         if self.undecided(now, held) {
             return None;
         }

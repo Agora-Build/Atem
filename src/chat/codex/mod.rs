@@ -33,6 +33,7 @@
 
 use std::collections::BTreeMap;
 use std::io::Write;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -138,9 +139,8 @@ fn shows(patterns: &[&[&str]], text: &str) -> bool {
 }
 
 /// The screen shows Codex asking the user a question (or whether to
-/// implement its plan, or switch models): a force send's Enter would pick
-/// an answer, so force sends are held (and refused). It only ever adds a
-/// hold.
+/// implement its plan, or switch models): a mid-turn message's Enter would pick
+/// an answer, so it is held. It only ever adds a hold.
 pub fn question_on_screen(text: &str) -> bool {
     shows(&QUESTION_ON_SCREEN, text) || ready_question_on_screen(text)
 }
@@ -163,16 +163,13 @@ const MENU_KEYS: [&str; 5] = [
     "enter session",
 ];
 
-/// What Codex's input box holds (its first line, or its hint when empty),
-/// while the box is on the screen: the last `›` line, with no menu's footer
-/// after it (a menu's choice has a `›` too), nor anything of the conversation
-/// or a view's title (then it is a prompt sent before).
-pub fn input_box(text: &str) -> Option<&str> {
-    let start = text.rfind("\n›").map(|at| at + 1);
-    let start = start.or_else(|| text.starts_with('›').then_some(0))?;
-    let (line, after) = text[start..]
-        .split_once('\n')
-        .unwrap_or((&text[start..], ""));
+/// The lines of Codex's input box, while it is on the screen: from the last
+/// `›` line (a `!` for a shell command) to the empty line above its footer.
+/// With no menu's footer after it (a menu's choice has a `›` too), nor anything
+/// of the conversation or a view's title (then it is a prompt sent before).
+pub fn box_lines(text: &str) -> Option<Range<usize>> {
+    let lines: Vec<&str> = text.lines().collect();
+    let first = lines.iter().rposition(|l| l.starts_with(['›', '!']))?;
     // A pane beside the box has its footer on the box's lines.
     let not_below_it = |line: &str| {
         line.starts_with('•')
@@ -180,10 +177,19 @@ pub fn input_box(text: &str) -> Option<&str> {
             || (line.split('│').flat_map(|half| half.split(" · ")))
                 .any(|part| MENU_KEYS.contains(&part.trim()))
     };
-    if after.lines().any(not_below_it) {
+    if lines[first + 1..].iter().any(|l| not_below_it(l)) {
         return None;
     }
-    line.strip_prefix('›').map(str::trim)
+    let blank = |i: &usize| lines[*i].trim().is_empty();
+    let last = (first..lines.len()).rev().find(|i| !blank(i))?;
+    let footer = (first..last).rev().find(blank);
+    Some(first..footer.unwrap_or(first + 1))
+}
+
+/// What the box holds: its first line, or its hint when empty.
+pub fn input_box(text: &str) -> Option<&str> {
+    let line = text.lines().nth(box_lines(text)?.start)?;
+    line.strip_prefix(['›', '!']).map(str::trim)
 }
 
 /// `$CODEX_HOME`, else `~/.codex`.

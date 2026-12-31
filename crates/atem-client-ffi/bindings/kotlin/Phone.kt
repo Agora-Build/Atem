@@ -111,12 +111,12 @@ private fun run(args: Array<String>) {
     val requestId = UUID.randomUUID().toString()
     val prompt = exchange(conn.submitPrompt(ses, requestId, "npm test", listOf(), null, mono())) { ev -> receipts(ev).contains("completed") }
     println("PROMPT ${receipts(prompt).joinToString(" ")}")
-    // chat.force_send: `deliver: "force_send"`, written to a working agent; its
+    // chat.queue: `deliver: "queue"`, written to a working agent; its
     // receipt says so (`delivered while busy`, no `result`).
-    val forced = exchange(conn.submitPrompt(ses, UUID.randomUUID().toString(), "also lint", listOf(), Deliver.FORCE_SEND, mono())) { ev -> receipts(ev).contains("completed") }
-    val delivered = forced.filterIsInstance<ClientEvent.Session>().filter { it.op == "receipt" }
+    val queued = exchange(conn.submitPrompt(ses, UUID.randomUUID().toString(), "also lint", listOf(), Deliver.QUEUE, mono())) { ev -> receipts(ev).contains("completed") }
+    val delivered = queued.filterIsInstance<ClientEvent.Session>().filter { it.op == "receipt" }
         .map { Json.parse(it.json)["data"] }.last()
-    println("FORCE_SEND ${delivered["state"].s()} ${delivered["detail"].s()} result=${delivered.obj().containsKey("result")}")
+    println("QUEUE ${delivered["state"].s()} ${delivered["detail"].s()} result=${delivered.obj().containsKey("result")}")
     // Files in chat: opened, sent in two pieces and named in a prompt without
     // text; a prompt naming a file the host doesn't have is refused with its id.
     val pieces = listOf(ByteArray(90_000) { 7 }, "the end".toByteArray())
@@ -144,7 +144,7 @@ private fun run(args: Array<String>) {
     val notReady = prompt(listOf(file.fileId, unknown)).filterIsInstance<ClientEvent.Error>().single()
     expect(Json.parse(notReady.json)["data"]["file_ids"] == listOf(unknown), "the file that isn't there: ${notReady.json}")
     println("FILE ${states.joinToString(" ")} ${receipts(named).last()} ${notReady.code}")
-    val query = exchange(conn.receiptQuery(ses, listOf(requestId), mono())) { ev -> ev.any { it is ClientEvent.Session && it.op == "receipts" } }
+    val query = exchange(conn.receiptQuery(ses, listOf(requestId), mono(), null)) { ev -> ev.any { it is ClientEvent.Session && it.op == "receipts" } }
     expect(query.any { it is ClientEvent.Session && it.json.contains(requestId) }, "receipt_query names the request")
 
     // The rest of the session requests under the lease.

@@ -308,12 +308,12 @@ fn claudes_input_queued_during_text_is_the_next_turn() {
     );
 }
 
-// ── Force sends (`deliver: "force_send"`) ──
+// ── Mid-turn messages (`deliver: "queue"`) ──
 
-/// A force send while the agent works: written (`Submitted::Busy`), nothing
+/// A mid-turn message while the agent works: written (`Submitted::Busy`), nothing
 /// pending; ready and nothing pending: today's prompt (`Turn`).
-fn force(s: &mut ChatSession, rid: &str, text: &str, sent_ms: i64) -> Submitted {
-    let submitted = s.submit_force(rid, "g1", text, 0, false).unwrap();
+fn message(s: &mut ChatSession, rid: &str, text: &str, sent_ms: i64) -> Submitted {
+    let submitted = s.submit_message(rid, "g1", text, 0, false).unwrap();
     match &submitted {
         Submitted::Busy(_) => s.mark_delivered(rid, std::time::Instant::now(), sent_ms),
         Submitted::Turn(_) => s.mark_pasted(rid, std::time::Instant::now(), sent_ms),
@@ -321,12 +321,12 @@ fn force(s: &mut ChatSession, rid: &str, text: &str, sent_ms: i64) -> Submitted 
     submitted
 }
 
-/// Codex steers a force send into the running turn: its message is the
-/// user's (`remote`, the force send's request) in that turn; the turn's
-/// own prompt completes at its end, the force send's nothing (its receipt
+/// Codex steers a mid-turn message into the running turn: its message is the
+/// user's (`remote`, the mid-turn message's request) in that turn; the turn's
+/// own prompt completes at its end, the mid-turn message's nothing (its receipt
 /// followed its write).
 #[test]
-fn a_force_send_steered_into_a_codex_turn_is_the_users_message_there() {
+fn a_mid_turn_message_steered_into_a_codex_turn_is_the_users_message_there() {
     let mut items = codex_items("rollout-steered");
     let mut s = ChatSession::new("g1".into(), 0);
     s.on_event(started(), 1, 0);
@@ -340,7 +340,7 @@ fn a_force_send_steered_into_a_codex_turn_is_the_users_message_there() {
         1,
     );
     assert_eq!(
-        force(&mut s, "f1", SECOND, 1_797_232_590_400),
+        message(&mut s, "f1", SECOND, 1_797_232_590_400),
         Submitted::Busy(SECOND.into())
     );
     let steered = take_through(&mut items, |i| matches!(i, LogItem::UserMessage { .. }));
@@ -376,11 +376,11 @@ fn a_force_send_steered_into_a_codex_turn_is_the_users_message_there() {
     assert!(snap.delivered.is_empty() && snap.waiting_prompts.is_empty());
 }
 
-/// Claude takes a force send written during a tool at the next tool
+/// Claude takes a mid-turn message written during a tool at the next tool
 /// boundary: the user's message in the running turn, its hook never left
 /// waiting.
 #[test]
-fn a_force_send_claude_takes_at_a_tool_boundary_is_in_the_turn() {
+fn a_mid_turn_message_claude_takes_at_a_tool_boundary_is_in_the_turn() {
     let mut items = claude_items("queued-during-tool");
     let mut s = ChatSession::new("g1".into(), 0);
     s.on_event(started(), 1, 0);
@@ -396,7 +396,7 @@ fn a_force_send_claude_takes_at_a_tool_boundary_is_in_the_turn() {
         first,
         1,
     );
-    force(&mut s, "f1", SECOND, 1_797_229_470_300);
+    message(&mut s, "f1", SECOND, 1_797_229_470_300);
     pass(
         &mut s,
         vec![hook(SECOND, None, 1_797_229_470_374)],
@@ -434,12 +434,12 @@ fn a_force_send_claude_takes_at_a_tool_boundary_is_in_the_turn() {
     );
 }
 
-/// Claude makes a force send written during its text the next turn's
+/// Claude makes a mid-turn message written during its text the next turn's
 /// prompt as the turn ends: the session stays working across that end (it
 /// never reads ready while Claude runs the queued turn), the new turn is
-/// the force send's, and it then ends ready.
+/// the mid-turn message's, and it then ends ready.
 #[test]
-fn a_force_send_queued_during_claudes_text_keeps_it_working_into_its_turn() {
+fn a_mid_turn_message_queued_during_claudes_text_keeps_it_working_into_its_turn() {
     let mut items = claude_items("queued-during-text");
     let mut s = ChatSession::new("g1".into(), 0);
     s.on_event(started(), 1, 0);
@@ -452,7 +452,7 @@ fn a_force_send_queued_during_claudes_text_keeps_it_working_into_its_turn() {
         first,
         1,
     );
-    force(&mut s, "f1", SECOND, 1_797_229_503_700);
+    message(&mut s, "f1", SECOND, 1_797_229_503_700);
     pass(
         &mut s,
         vec![hook(SECOND, None, 1_797_229_503_731)],
@@ -516,11 +516,11 @@ fn a_force_send_queued_during_claudes_text_keeps_it_working_into_its_turn() {
     assert!(snap.delivered.is_empty() && !snap.delivery_hold);
 }
 
-/// A taken force send whose record never comes (Esc cleared Claude's
+/// A taken mid-turn message whose record never comes (Esc cleared Claude's
 /// queue) holds a turn's end for `DELIVERY_HOLD` only; one the agent never
 /// took (no hook) is forgotten after it, holding nothing.
 #[test]
-fn a_force_send_without_its_record_holds_nothing_for_long() {
+fn a_mid_turn_message_without_its_record_holds_nothing_for_long() {
     let t = std::time::Instant::now();
     let mut s = ChatSession::new("g1".into(), 0);
     s.on_event(started(), 1, 0);
@@ -535,9 +535,9 @@ fn a_force_send_without_its_record_holds_nothing_for_long() {
         }],
         2,
     );
-    force(&mut s, "f1", "second", 2_000);
+    message(&mut s, "f1", "second", 2_000);
     pass(&mut s, vec![hook("second", None, 2_100)], vec![], 3);
-    force(&mut s, "f2", "never taken", 2_200);
+    message(&mut s, "f2", "never taken", 2_200);
     pass(
         &mut s,
         vec![AgentEvent::TurnEnded { at_ms: Some(3_000) }],
@@ -561,11 +561,11 @@ fn a_force_send_without_its_record_holds_nothing_for_long() {
     assert!(!snap.delivery_hold);
 }
 
-/// `submit_force`'s refusals, as a prompt's but for a busy agent: before
+/// `submit_message`'s refusals, as a prompt's but for a busy agent: before
 /// the first prompt (its detail), while an approval waits, with unsent
 /// terminal input. A busy agent takes it; a ready one runs it as today.
 #[test]
-fn a_force_send_is_refused_only_where_its_enter_would_land_wrongly() {
+fn a_mid_turn_message_is_refused_only_where_its_enter_would_land_wrongly() {
     let err = |r: Result<Submitted, Vec<Out>>| match r {
         Err(outs) => outs
             .into_iter()
@@ -585,21 +585,21 @@ fn a_force_send_is_refused_only_where_its_enter_would_land_wrongly() {
         0,
     );
     assert_eq!(
-        err(s.submit_force("f0", "g1", "hi", 0, false)),
+        err(s.submit_message("f0", "g1", "hi", 0, false)),
         "type a first prompt in the terminal"
     );
     s.on_event(started(), 2, 0);
     assert_eq!(
-        s.submit_force("f1", "g1", "hi", 0, false).unwrap(),
+        s.submit_message("f1", "g1", "hi", 0, false).unwrap(),
         Submitted::Turn("hi".into())
     );
-    // Pending: written as a force send.
+    // Pending: written as a mid-turn message.
     assert_eq!(
-        s.submit_force("f2", "g1", "and more", 0, false).unwrap(),
+        s.submit_message("f2", "g1", "and more", 0, false).unwrap(),
         Submitted::Busy("and more".into())
     );
     assert_eq!(
-        err(s.submit_force("f3", "g1", "x", 1, false)),
+        err(s.submit_message("f3", "g1", "x", 1, false)),
         "the terminal has unsent input; finish or clear it there"
     );
     s.on_event(
@@ -611,11 +611,11 @@ fn a_force_send_is_refused_only_where_its_enter_would_land_wrongly() {
         0,
     );
     assert_eq!(
-        err(s.submit_force("f4", "g1", "x", 0, false)),
+        err(s.submit_message("f4", "g1", "x", 0, false)),
         crate::session_protocol::host::DETAIL_APPROVAL_WAITING
     );
     assert_eq!(
-        err(s.submit_force("f5", "g1", "/compact", 0, false)),
+        err(s.submit_message("f5", "g1", "/compact", 0, false)),
         "commands and shell mode are not available from chat"
     );
 }
@@ -705,12 +705,12 @@ fn a_pending_prompt_taken_mid_turn_completes_with_that_turn() {
     assert!(s.submit("r3", "g1", "third", 0, false).is_ok(), "not held");
 }
 
-/// A task pasted as a turn ends, just after a force send whose hook comes
-/// late: the force send's hook pairs its mark, never closing the task's
-/// own pairing; Claude runs the force send's turn, takes the task into it
+/// A task pasted as a turn ends, just after a mid-turn message whose hook comes
+/// late: the mid-turn message's hook pairs its mark, never closing the task's
+/// own pairing; Claude runs the mid-turn message's turn, takes the task into it
 /// at a tool boundary, and both complete with that turn.
 #[test]
-fn a_task_pasted_as_a_turn_ends_after_a_force_send_completes_with_it() {
+fn a_task_pasted_as_a_turn_ends_after_a_mid_turn_message_completes_with_it() {
     let mut s = ChatSession::new("g1".into(), 0);
     s.on_event(started(), 1, 0);
     s.submit("r1", "g1", "first", 0, false).unwrap();
@@ -721,8 +721,8 @@ fn a_task_pasted_as_a_turn_ends_after_a_force_send_completes_with_it() {
         vec![user_entry("u1", "T1", "first", 1_000_050)],
         1,
     );
-    force(&mut s, "f1", "also this", 1_004_900);
-    // T1 ends before the force send's hook is read: nothing holds.
+    message(&mut s, "f1", "also this", 1_004_900);
+    // T1 ends before the mid-turn message's hook is read: nothing holds.
     pass(
         &mut s,
         vec![AgentEvent::TurnEnded {
@@ -771,11 +771,11 @@ fn a_task_pasted_as_a_turn_ends_after_a_force_send_completes_with_it() {
     assert_eq!(s.status().state, State::Ready);
 }
 
-/// A force send's record read after its turn's end (a log lagging the
+/// A mid-turn message's record read after its turn's end (a log lagging the
 /// hooks): a message in that ended turn, the turn-end hold released at
 /// once; nothing is left working.
 #[test]
-fn a_force_send_record_after_its_turn_ended_releases_the_hold() {
+fn a_mid_turn_message_record_after_its_turn_ended_releases_the_hold() {
     let mut s = ChatSession::new("g1".into(), 0);
     s.on_event(started(), 1, 0);
     s.submit("r1", "g1", "first", 0, false).unwrap();
@@ -787,7 +787,7 @@ fn a_force_send_record_after_its_turn_ended_releases_the_hold() {
         1,
     );
     assert!(matches!(
-        force(&mut s, "f1", "second", 1_001_000),
+        message(&mut s, "f1", "second", 1_001_000),
         Submitted::Busy(_)
     ));
     pass(&mut s, vec![hook("second", None, 1_001_200)], vec![], 2);
@@ -823,11 +823,11 @@ fn a_force_send_record_after_its_turn_ended_releases_the_hold() {
     assert!(!s.snapshot(10, 1 << 20).delivery_hold);
 }
 
-/// Two force sends during Claude's text that Claude dequeues as one user
+/// Two mid-turn messages during Claude's text that Claude dequeues as one user
 /// entry (their texts joined by a newline): one message each, its own
 /// sender's, and no extra hold.
 #[test]
-fn two_force_sends_folded_into_one_entry_are_two_messages() {
+fn two_mid_turn_messages_folded_into_one_entry_are_two_messages() {
     let mut s = ChatSession::new("g1".into(), 0);
     s.on_event(started(), 1, 0);
     s.submit("r1", "g1", "first", 0, false).unwrap();
@@ -838,8 +838,8 @@ fn two_force_sends_folded_into_one_entry_are_two_messages() {
         vec![user_entry("u1", "T1", "first", 1_000_050)],
         1,
     );
-    force(&mut s, "f1", "a", 1_001_000);
-    force(&mut s, "f2", "b", 1_001_500);
+    message(&mut s, "f1", "a", 1_001_000);
+    message(&mut s, "f2", "b", 1_001_500);
     pass(
         &mut s,
         vec![hook("a", None, 1_001_200), hook("b", None, 1_001_700)],
@@ -961,11 +961,11 @@ fn only_a_turn_on_a_prompt_the_agent_took_reads_working_from_its_entry() {
     assert_eq!(s.status().state, State::Working, "T2 runs");
 }
 
-/// A record stamped 0 (its time unknown) never pairs a force send by its
+/// A record stamped 0 (its time unknown) never pairs a mid-turn message by its
 /// text alone; one the worker wrote carries its request (an adopted
-/// worker's force-sent messages are the sender's).
+/// worker's mid-turn messages are the sender's).
 #[test]
-fn a_force_sends_record_needs_its_time_and_the_worker_knows_its_request() {
+fn a_mid_turn_messages_record_needs_its_time_and_the_worker_knows_its_request() {
     let mut s = ChatSession::new("g1".into(), 0);
     s.on_event(started(), 1, 0);
     pass(
@@ -1118,7 +1118,7 @@ fn another_conversation_ends_a_turn_left_open() {
 // ── What was typed at the terminal, while its turn runs ──
 
 /// A prompt typed at the terminal and sent leaves nothing there from its hook
-/// on, the one that began the turn and one sent during it: a force send goes.
+/// on, the one that began the turn and one sent during it: a mid-turn message goes.
 /// Before, every one was refused until that turn's end. Text typed since
 /// stays a draft, and a hook of the app's own prompt says nothing of it.
 #[test]
@@ -1126,9 +1126,9 @@ fn a_prompt_sent_at_the_terminal_is_no_draft_during_its_turn() {
     let mut s = ChatSession::new("g1".into(), 0);
     s.on_event(started(), 1, 0);
     // "go" and an Enter, two inputs.
-    assert!(s.submit_force("f0", "g1", "x", 2, false).is_err());
+    assert!(s.submit_message("f0", "g1", "x", 2, false).is_err());
     s.on_event(hook("go", None, 1_010), 2, 2);
-    assert!(s.submit_force("f1", "g1", "and this", 2, false).is_ok());
+    assert!(s.submit_message("f1", "g1", "and this", 2, false).is_ok());
     s.on_log(entry("u1", "t1", "go", 1_020), 3, 2);
     // Another one, sent while the agent works.
     assert!(s.has_unsent_input(4));
@@ -1137,7 +1137,7 @@ fn a_prompt_sent_at_the_terminal_is_no_draft_during_its_turn() {
     // A letter more was typed before that hook was read.
     s.on_event(hook("and more", None, 1_040), 5, 6);
     assert!(s.has_unsent_input(7));
-    assert!(s.submit_force("f2", "g1", "x", 7, false).is_err());
+    assert!(s.submit_message("f2", "g1", "x", 7, false).is_err());
 
     let mut s = ChatSession::new("g1".into(), 0);
     s.on_event(started(), 1, 0);
@@ -1145,7 +1145,7 @@ fn a_prompt_sent_at_the_terminal_is_no_draft_during_its_turn() {
     s.mark_pasted("r1", std::time::Instant::now(), 1_000);
     s.on_event(hook("go", None, 1_010), 2, 1);
     assert!(s.has_unsent_input(1));
-    force(&mut s, "f1", "and this", 1_020);
+    message(&mut s, "f1", "and this", 1_020);
     s.on_event(hook("and this", None, 1_030), 3, 1);
     assert!(s.has_unsent_input(1));
 }
@@ -1173,7 +1173,7 @@ fn a_prompt_an_esc_put_back_is_a_draft() {
         }
         assert!(!s.has_unsent_input(2));
         s.on_key(ESC);
-        assert!(s.submit_force("f1", "g1", "x", 2, false).is_err());
+        assert!(s.submit_message("f1", "g1", "x", 2, false).is_err());
         // Text typed after it and deleted again leaves the prompt there, and
         // Ctrl+U deletes one line of it.
         s.input_emptied(4);
@@ -1202,7 +1202,7 @@ fn a_prompt_an_esc_put_back_is_a_draft() {
     s.on_key(ESC);
     s.on_key(CTRL_C);
     assert_eq!(
-        s.submit_force("f1", "g1", "from the app", 2, false)
+        s.submit_message("f1", "g1", "from the app", 2, false)
             .unwrap(),
         Submitted::Busy("from the app".into())
     );

@@ -215,28 +215,23 @@ pub enum ReceiptKind {
 /// while the agent works).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Deliver {
-    /// `force_send` (`chat.force_send`): written to the agent's input while
-    /// it works, instead of being refused.
-    ForceSend,
+    /// `queue` (`chat.queue`): given to the agent at once when it can be,
+    /// also while it works, else kept until it can (session-v1 §J).
+    Queue,
 }
 
 impl Deliver {
-    /// `queue`, reserved for a future `chat.queue`: refused today
-    /// (`invalid_request`), as any value not listed here is.
-    pub const RESERVED_QUEUE: &'static str = "queue";
-
     pub fn as_str(self) -> &'static str {
         match self {
-            Deliver::ForceSend => "force_send",
+            Deliver::Queue => "queue",
         }
     }
 
-    /// The mode a `deliver` value names; `None` for any other (the
-    /// reserved `queue` included), which a host refuses
-    /// (`invalid_request`).
+    /// The mode a `deliver` value names; `None` for any other, which a host
+    /// refuses (`invalid_request`).
     pub fn parse(value: &str) -> Option<Deliver> {
         match value {
-            "force_send" => Some(Deliver::ForceSend),
+            "queue" => Some(Deliver::Queue),
             _ => None,
         }
     }
@@ -245,7 +240,7 @@ impl Deliver {
     /// `chat.<value>`.
     pub fn feature(self) -> &'static str {
         match self {
-            Deliver::ForceSend => super::revision::CHAT_FORCE_SEND,
+            Deliver::Queue => super::revision::CHAT_QUEUE,
         }
     }
 }
@@ -796,12 +791,11 @@ pub enum Op {
             skip_serializing_if = "Option::is_none"
         )]
         expected_controller: Option<Controller>,
-        /// A `prompt`'s delivery mode (`Deliver`): `force_send` with
-        /// `chat.force_send`. A JSON string (another type doesn't decode);
-        /// the host refuses a value it doesn't know, the reserved `queue`
-        /// included, or one beside another kind (`invalid_request`). An
-        /// admission parameter like `acquire`, outside the digest and the
-        /// immutable request.
+        /// A `prompt`'s delivery mode (`Deliver`): `queue` with
+        /// `chat.queue`. A JSON string (another type doesn't decode); the
+        /// host refuses a value it doesn't know, or one beside another kind
+        /// (`invalid_request`). An admission parameter like `acquire`,
+        /// outside the digest and the immutable request.
         #[serde(
             default,
             deserialize_with = "present",
@@ -1500,7 +1494,8 @@ fn check_terminal(
 
 /// chat-v1: requests (`open`, `close`, `submit`) carry their binding and must
 /// pass `chat::wire::parse_inbound`; `agentId` is a session id and a submit's
-/// `requestId` is the §6 `request_id` (UUID v4). Host messages carry none.
+/// `requestId` is the §6 `request_id` (UUID v4). `history`, `cancel` and
+/// `send_anyway` carry theirs too. Host messages carry none.
 fn check_chat(data: Option<&Value>, binding: Option<&Binding>) -> Result<(), DecodeError> {
     let (m, op) = family_head(data)?;
     let env: crate::session::chat::ChatEnvelope = serde_json::from_value(Value::Object(m.clone()))
@@ -1518,6 +1513,12 @@ fn check_chat(data: Option<&Value>, binding: Option<&Binding>) -> Result<(), Dec
         // runtime checks their selector and fields (§B: `invalid_request`
         // in the conversation, not a decoding error).
         "history" => BindingUse::Read,
+        // The waiting message `requestId` is taken back (§J, `chat.queue`):
+        // no lease.
+        "cancel" => BindingUse::Read,
+        // The messages that wait go in spite of the text typed at the
+        // terminal (§J "Send Anyway"): no lease.
+        "send_anyway" => BindingUse::Read,
         "submit" if SEND_ACQUIRE_FIELDS.iter().any(|f| m.contains_key(*f)) => {
             if m.contains_key("approval") {
                 return Err(fail(None, format!("agentChat: {REMOVED_IN_R8}")));
@@ -1541,6 +1542,21 @@ fn check_chat(data: Option<&Value>, binding: Option<&Binding>) -> Result<(), Dec
     require_binding(binding, use_)?;
     let bad = |e: String| fail(None, format!("agentChat: {e}"));
     if op == "history" {
+        return check(is_session_id(&env.agent_id), "agentId").map_err(bad);
+    }
+    if op == "cancel" {
+        check(is_session_id(&env.agent_id), "agentId").map_err(bad)?;
+        let request_id = env.body.get("requestId").and_then(Value::as_str);
+        return uuid(request_id.unwrap_or_default(), "requestId").map_err(bad);
+    }
+    if op == "send_anyway" {
+        // It names the session and nothing else.
+        const FIELDS: [&str; 5] = ["v", "op", "conversationId", "agentId", "binding"];
+        check(
+            m.keys().all(|k| FIELDS.contains(&k.as_str())),
+            "send_anyway",
+        )
+        .map_err(bad)?;
         return check(is_session_id(&env.agent_id), "agentId").map_err(bad);
     }
     crate::session::chat::parse_inbound(&env).map_err(bad)?;
@@ -1657,6 +1673,70 @@ fn nullable<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Opti
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// chat-v1's `cancel` (`chat.queue`, session-v1 §J): with its session's
+    /// binding and no lease, naming the message by its `request_id`.
+    #[test]
+    fn a_chat_cancel_names_its_session_and_the_message() {
+        let cancel = json!({"type": "agentChat", "data": {"v": 1, "op": "cancel",
+            "conversationId": "c1", "agentId": "ses-abcdefgh2345",
+            "requestId": "44444444-4444-4444-8444-000000000001",
+            "binding": {"target": {"account_id": "acct-1", "atem_device_id": "host-a",
+                "host_trust_gen": 1, "session_id": "ses-abcdefgh2345",
+                "process_gen": "22222222-2222-4222-8222-222222222222"},
+                "attachment_gen": "33333333-3333-4333-8333-333333333333"}}});
+        let read = decode(cancel.to_string().as_bytes()).unwrap();
+        assert_eq!(to_value(&read), cancel);
+        for (field, broken) in [
+            ("/data/binding", Value::Null),
+            ("/data/binding/lease_epoch", json!(7)),
+            ("/data/requestId", json!("r1")),
+            ("/data/requestId", Value::Null),
+            ("/data/agentId", json!("s1")),
+        ] {
+            let mut message = cancel.clone();
+            let (parent, name) = field.rsplit_once('/').unwrap();
+            let parent = message.pointer_mut(parent).unwrap();
+            if broken.is_null() {
+                parent.as_object_mut().unwrap().remove(name);
+            } else {
+                parent[name] = broken;
+            }
+            decode(message.to_string().as_bytes()).expect_err(field);
+        }
+    }
+
+    /// chat-v1's `send_anyway` (`chat.queue`, session-v1 §J): its session's
+    /// binding without a lease, and no other field.
+    #[test]
+    fn a_chat_send_anyway_names_its_session_and_nothing_else() {
+        let send = json!({"type": "agentChat", "data": {"v": 1, "op": "send_anyway",
+            "conversationId": "c1", "agentId": "ses-abcdefgh2345",
+            "binding": {"target": {"account_id": "acct-1", "atem_device_id": "host-a",
+                "host_trust_gen": 1, "session_id": "ses-abcdefgh2345",
+                "process_gen": "22222222-2222-4222-8222-222222222222"},
+                "attachment_gen": "33333333-3333-4333-8333-333333333333"}}});
+        let read = decode(send.to_string().as_bytes()).unwrap();
+        assert_eq!(to_value(&read), send);
+        for (field, broken) in [
+            ("/data/binding/lease_epoch", json!(7)),
+            ("/data/agentId", json!("s1")),
+            (
+                "/data/requestId",
+                json!("44444444-4444-4444-8444-000000000001"),
+            ),
+            ("/data/text", json!("x")),
+            ("/data/acquire", json!(true)),
+        ] {
+            let mut message = send.clone();
+            let (parent, name) = field.rsplit_once('/').unwrap();
+            message.pointer_mut(parent).unwrap()[name] = broken;
+            decode(message.to_string().as_bytes()).expect_err(field);
+        }
+        let mut message = send.clone();
+        message["data"].as_object_mut().unwrap().remove("binding");
+        decode(message.to_string().as_bytes()).expect_err("no binding");
+    }
 
     fn descriptor(extra: Value) -> Value {
         let mut value = json!({

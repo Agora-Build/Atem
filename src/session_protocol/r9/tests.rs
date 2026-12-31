@@ -1490,6 +1490,25 @@ fn services_are_busy_while_the_control_state_is_unchecked() {
     rig.attached("bot-3");
 }
 
+/// A service that is away when the control state can't be checked any more has
+/// its waiting message rejected as a connected one's.
+#[test]
+fn an_unchecked_control_state_revokes_the_waiting_message_of_a_service_that_is_away() {
+    let mut rig = Rig::new();
+    rig.link_up();
+    rig.connect("bot-1", bot());
+    let id = a_message_waits(&mut rig, "bot-1");
+    rig.link_down();
+    rig.advance(1000);
+    assert_eq!(
+        rig.rt.host.kept(SID).len(),
+        1,
+        "it waits without its sender"
+    );
+    rig.run(|e, p| ((), e.set_services_unchecked(true, p)));
+    assert_not_given(&rig, id);
+}
+
 /// Review N1 (ruling T35d): while the control state is unchecked, the
 /// device list still decides first: an expired service gets its final
 /// `unauthorized`, never the retryable `busy`; a service the list admits
@@ -2417,6 +2436,81 @@ fn a_group_scoped_bot_sees_only_the_sessions_of_its_groups() {
     assert_eq!(rig.list("ch-proj"), vec![SID.to_string()]);
 }
 
+/// `handle`'s chat message (session-v1 §J) waits on `SID`, whose agent runs a
+/// task: its request.
+fn a_message_waits(rig: &mut Rig, handle: &str) -> &'static str {
+    use crate::session_protocol::host::WaitReason;
+    let id = "aaaaaaaa-0000-4000-8000-0000000000e1";
+    rig.rt.host.set_wait_reason(SID, Some(WaitReason::Task));
+    let binding = rig.binding(handle, SID);
+    rig.send(
+        handle,
+        &json!({"type": "session", "data": {"v": 1, "op": "submit",
+            "id": "aaaaaaaa-0000-4000-8000-0000000000e2", "binding": binding,
+            "request_id": id, "kind": "prompt", "payload": {"text": "when you can"},
+            "acquire": true, "deliver": "queue"}}),
+    );
+    assert_eq!(rig.rt.host.kept(SID).len(), 1);
+    id
+}
+
+/// The message `id` won't be given: its sender may no more.
+fn assert_not_given(rig: &Rig, id: &str) {
+    let receipt = rig.rt.host.receipt(id).unwrap();
+    assert_eq!(
+        (receipt.state, receipt.detail.as_deref()),
+        (r8::ReceiptState::Rejected, Some("control revoked"))
+    );
+    assert!(rig.rt.host.kept(SID).is_empty());
+}
+
+/// A session leaves the group a bot is scoped to while its message waits
+/// there: the message isn't given, and the bot hears of the session only that
+/// its list is without it.
+#[test]
+fn a_waiting_message_whose_session_leaves_its_bots_scope_isnt_given() {
+    let wall = r9log::host_now().wall_ms;
+    let (mine, other) = (r9log::group_id("mine"), r9log::group_id("other"));
+    let mut rig = Rig::with(|log| {
+        log.add_service_groups(
+            "svc-proj",
+            &[HOST],
+            Some(&[mine.as_str()]),
+            None,
+            &["prompt", "view"],
+            wall + 3_600_000,
+        );
+    });
+    rig.link_up();
+    rig.connect(
+        "ch-proj",
+        Identity::service("svc-proj", r9log::auth("svc-proj")),
+    );
+    let moved = |rig: &mut Rig, group: &str| {
+        rig.rt.host.registry_rescope(SID, Some(group.to_string()));
+        let effects = rig.rt.host.take_effects();
+        rig.run(|_, _| ((), effects));
+        rig.pump();
+    };
+    moved(&mut rig, &mine);
+    let id = a_message_waits(&mut rig, "ch-proj");
+    rig.events("ch-proj");
+    moved(&mut rig, &other);
+    let fx = rig.rt.host.advance(rig.now.mono);
+    rig.run(|_, _| ((), fx));
+    rig.pump();
+    assert_not_given(&rig, id);
+    let mut heard = rig.events("ch-proj");
+    heard.retain(|e| !matches!(e, CEvent::Registry(_)));
+    let [CEvent::Session(m)] = heard.as_slice() else {
+        panic!("{heard:?}");
+    };
+    assert!(
+        matches!(&m.op, R8Op::Sessions { sessions, .. } if sessions.is_empty()),
+        "{m:?}"
+    );
+}
+
 /// Several sessions' groups handed to the session host at once
 /// (`registry_rescope_all`; §4, §R9.6): a bot whose `groups` scope lost
 /// one of them and gained
@@ -3008,6 +3102,44 @@ fn an_issuers_demotion_carried_in_a_hello_fences_its_browser() {
     a_carried_issuer_change_fences_its_browser(|log| {
         log.set_native_roles("dev-phone", &["view"]);
     });
+}
+
+/// The issuer is removed while its browser is away and the browser's message
+/// waits: it isn't given.
+#[test]
+fn an_issuers_removal_revokes_the_waiting_message_of_a_browser_that_is_away() {
+    let mut rig = Rig::new();
+    rig.link_up();
+    let wall = rig.now.host.wall_ms;
+    let (grant, key) = rig.log.grant(
+        "dev-phone",
+        "aaaaaaaa-1111-4111-8111-0000000000c4",
+        HOST,
+        1,
+        Some(SID),
+        &["view", "prompt"],
+        wall,
+        wall + 600_000,
+    );
+    rig.connect("browser", Identity::browser(grant, key).unwrap());
+    let id = a_message_waits(&mut rig, "browser");
+    rig.link_down();
+    rig.link_up();
+    rig.log.remove("dev-phone");
+    let client_log = rig.log.log.clone();
+    rig.advance(1000);
+    assert_eq!(
+        rig.rt.host.kept(SID).len(),
+        1,
+        "it waits without its sender"
+    );
+    rig.connect_with(
+        "mac",
+        Identity::native(r9log::MAC, r9log::auth(r9log::MAC)),
+        Some(&client_log),
+    );
+    rig.attached("mac");
+    assert_not_given(&rig, id);
 }
 
 /// The rig's clock starts no earlier than the revoked grants' high-water

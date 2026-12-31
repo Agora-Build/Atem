@@ -68,6 +68,27 @@ impl Held {
         }
     }
 }
+/// A step of Send Anyway.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AsideStep {
+    /// The agent's input is empty: the broker answers with the next message, or
+    /// with `no_message`.
+    Next,
+    /// It is over. Where the typed text is; none: it wasn't touched. One that
+    /// is back counts as one more terminal input.
+    Over { draft: Option<Draft> },
+}
+
+/// Where a typed text is after a Send Anyway (chat-v1's `draft`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Draft {
+    /// In the agent's input again.
+    Back,
+    /// A key at the terminal brings it back.
+    SetAside,
+}
 /// The local frontend's notice when a tool like a waiting approval's call
 /// ran: it may have been answered in the agent's own dialog, which only the
 /// person there can say. The frontend puts its prefix for `{prefix}`.
@@ -349,17 +370,26 @@ pub enum BrokerMsg {
         not_after: Option<u64>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         release_approvals: bool,
-        /// A force send written while the agent works (`chat.force_send`):
-        /// the worker's chat pairs the agent's records of it
-        /// (`ChatSession::delivered_write`).
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        force_send: bool,
-        /// A force send's request: the worker's chat names it on the
+        /// A chat message written while the agent works: the worker's chat
+        /// pairs the agent's records of it (`ChatSession::delivered_write`).
+        /// `force_send` is what the workers that run know it by.
+        #[serde(
+            rename = "force_send",
+            default,
+            skip_serializing_if = "std::ops::Not::not"
+        )]
+        mid_turn: bool,
+        /// A mid-turn message's request: the worker's chat names it on the
         /// agent's record of it (an adopting broker's history then does).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request_id: Option<String>,
+        /// A chat message: it was accepted when it was sent, and may go long
+        /// after its sender's lease, so a change of control drops nothing of
+        /// it. A worker that doesn't know this goes by `input_epoch`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        message: bool,
         /// A command of the agent's own (`/`) that a device sent, beside
-        /// `force_send`: its `write_result` says what became of it
+        /// `mid_turn`: its `write_result` says what became of it
         /// (`worker_command`). Only for a worker whose `hello` has
         /// `commands`.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -369,6 +399,25 @@ pub enum BrokerMsg {
     /// turn that runs → `write_result`, once the agent's input box is back
     /// or the menu didn't close.
     CloseMenu {
+        seq: u64,
+    },
+    /// Send Anyway (`worker_aside`), offered with `prompts_held`'s `aside`:
+    /// sets the text typed at the terminal aside for `messages` chat messages,
+    /// each a `paste` at an `aside` `next`, and puts it back → `aside`.
+    SetAside {
+        seq: u64,
+        messages: usize,
+    },
+    /// The answer to the `aside` `next` of `set_aside` `seq` when no message goes:
+    /// the typed text is put back.
+    NoMessage {
+        seq: u64,
+    },
+    /// The write `seq`, sent next, goes in while a draft is set aside
+    /// (`prompts_held`'s `draft_aside`), which Claude Code brings back after the
+    /// Enter: broker and worker count that as one terminal input, and
+    /// `input_emptied` follows if the box stays empty.
+    BesideADraft {
         seq: u64,
     },
     /// A `model` switch (designs/agent-auth.md §5): `/model <model>` typed
@@ -538,6 +587,11 @@ impl std::fmt::Debug for BrokerMsg {
                 ..
             } => write!(f, "Model(seq {seq}, epoch {input_epoch}, {model})"),
             BrokerMsg::CloseMenu { seq } => write!(f, "CloseMenu(seq {seq})"),
+            BrokerMsg::SetAside { seq, messages } => {
+                write!(f, "SetAside(seq {seq}, {messages} messages)")
+            }
+            BrokerMsg::NoMessage { seq } => write!(f, "NoMessage(seq {seq})"),
+            BrokerMsg::BesideADraft { seq } => write!(f, "BesideADraft(seq {seq})"),
             BrokerMsg::SetInputEpoch { epoch } => write!(f, "SetInputEpoch({epoch})"),
             BrokerMsg::Resize { rows, cols } => write!(f, "Resize({rows}x{cols})"),
             BrokerMsg::Stop => f.write_str("Stop"),
@@ -760,16 +814,24 @@ pub enum WorkerMsg {
     /// typed is no draft any more.
     InputEmptied {
         input_count: u64,
+        /// Nor is a prompt that an Esc put back into it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        all: bool,
+    },
+    /// How `set_aside` `seq` goes on.
+    Aside {
+        seq: u64,
+        step: AsideStep,
     },
     /// Chat prompts are held back now, and why (`None`: no longer): sent on
-    /// every change and on connecting. The broker refuses a force send
-    /// meanwhile (`busy`) rather than have it consumed.
+    /// every change and on connecting. A chat message waits at the broker
+    /// meanwhile rather than be consumed.
     PromptsHeld {
         why: Option<Held>,
         /// A question that holds every chat prompt and `model` switch, to
         /// a ready agent too (Codex's plan and rate-limit prompts, shown
         /// after a turn ended), which the broker refuses too; else a
-        /// question holds force sends only (an approval always holds every
+        /// question holds mid-turn messages only (an approval always holds every
         /// one). Written only when on.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         all: bool,
@@ -778,6 +840,14 @@ pub enum WorkerMsg {
         /// `why`; written only when on.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         menu: bool,
+        /// The input box holds text that `set_aside` can put aside without
+        /// losing anything. Written only when on.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        aside: bool,
+        /// Claude Code holds a draft that was set aside: told before the
+        /// `input_emptied` of the empty box. Written only when on.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        draft_aside: bool,
     },
     /// The agent's permission prompt waits for a decision (its hook runs):
     /// what the card shows, redacted (`worker_approvals`). Sent only while a
@@ -1146,8 +1216,9 @@ mod tests {
                 input_epoch: 3,
                 not_after: None,
                 release_approvals: false,
-                force_send: false,
+                mid_turn: false,
                 request_id: None,
+                message: false,
                 command: false,
             },
             BrokerMsg::write_until(5, b"x", 3, Some(123_456_789), true),
@@ -1157,8 +1228,9 @@ mod tests {
                 input_epoch: 3,
                 not_after: Some(987_654_321),
                 release_approvals: true,
-                force_send: true,
+                mid_turn: true,
                 request_id: Some("f1".into()),
+                message: true,
                 command: false,
             },
             BrokerMsg::SetInputEpoch { epoch: 4 },
@@ -1203,6 +1275,7 @@ mod tests {
                 not_after: Some(9),
                 command: None,
             },
+            BrokerMsg::BesideADraft { seq: 6 },
         ];
         for message in messages {
             let line = encode_broker(&message);
@@ -1240,21 +1313,48 @@ mod tests {
             },
             WorkerMsg::SignIn { needed: false },
             WorkerMsg::CredentialRefresh { seq: 7 },
-            WorkerMsg::InputEmptied { input_count: 5 },
+            WorkerMsg::InputEmptied {
+                input_count: 5,
+                all: false,
+            },
+            WorkerMsg::InputEmptied {
+                input_count: 6,
+                all: true,
+            },
+            WorkerMsg::Aside {
+                seq: 4,
+                step: AsideStep::Next,
+            },
+            WorkerMsg::Aside {
+                seq: 4,
+                step: AsideStep::Over {
+                    draft: Some(Draft::SetAside),
+                },
+            },
+            WorkerMsg::Aside {
+                seq: 4,
+                step: AsideStep::Over { draft: None },
+            },
             WorkerMsg::PromptsHeld {
                 why: Some(Held::Question),
                 all: false,
                 menu: false,
+                aside: false,
+                draft_aside: false,
             },
             WorkerMsg::PromptsHeld {
                 why: Some(Held::Question),
                 all: true,
                 menu: false,
+                aside: false,
+                draft_aside: false,
             },
             WorkerMsg::PromptsHeld {
                 why: None,
                 all: false,
                 menu: false,
+                aside: false,
+                draft_aside: false,
             },
             WorkerMsg::output(b"x", 9),
             WorkerMsg::Screen {
@@ -1368,8 +1468,9 @@ mod tests {
             input_epoch: 0,
             not_after: None,
             release_approvals: false,
-            force_send: false,
+            mid_turn: false,
             request_id: None,
+            message: false,
             command: false,
         };
         assert!(decode_broker(&encode_broker(&paste(MAX_PASTE))).is_ok());
@@ -1426,8 +1527,9 @@ mod tests {
             input_epoch: 0,
             not_after: None,
             release_approvals: false,
-            force_send: false,
+            mid_turn: false,
             request_id: None,
+            message: false,
             command: false,
         };
         let deny = BrokerMsg::ApprovalDecision {

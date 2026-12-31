@@ -6,8 +6,9 @@
 //! (`sign_key_statement`), a custodian's open of a `key_needed` hint
 //! (`KeyHint.open`) and a phone's native mail. Before the fix, the grant and the handshake held the log's lock
 //! through the prompt and a UI thread reading the log blocked. The same
-//! native handshake also checks `WelcomeInfo.verifier` and
-//! `send_host_enc_key_new`.
+//! native handshake also checks `WelcomeInfo.verifier`,
+//! `send_host_enc_key_new` and what an app hears of the chat messages that
+//! wait.
 // The provider-taking calls are the UniFFI layer's (default feature).
 #![cfg(feature = "uniffi")]
 
@@ -1682,4 +1683,223 @@ fn send_cancel_query_and_interrupt_through_the_binding() {
     let refused = conn.on_frame(reply, 1_000).unwrap_err();
     assert_eq!(refused.code(), "malformed");
     assert!(conn.is_closed());
+}
+
+/// A `deliver: "queue"` sent with `acquire` while host work holds the lease
+/// is taken without it (session-v1 §F): the app gets the `accepted` receipt,
+/// the lease outcome says it holds none, and the connection carries on. A
+/// prompt without `deliver` is `lease_held`, as before.
+#[test]
+fn a_message_that_waits_is_taken_without_the_lease() {
+    use atem_client_ffi::types::{ClientEvent, Deliver};
+    use serde_json::Value;
+    const SES: &str = "ses-aaaaaaaaaaaa";
+    const RID: &str = "bbbbbbbb-0000-4000-8000-0000000000c1";
+    let log = log_l();
+    let mut core = host_core();
+    core.host_work = true;
+    let mut host = HostConn::new(&mut core);
+    let conn = phone();
+    let init = conn.start(log.clone(), 1_000).unwrap();
+    let accept = host.on_frame(&mut core, &init).frames.remove(0);
+    let finish = conn
+        .on_accept(accept, log.clone(), Prompting::new(), 1_000)
+        .unwrap();
+    let first = host.on_frame(&mut core, &finish).frames.remove(0);
+    conn.on_welcome(first, log, 1_000).unwrap();
+    let list = conn.list(1_000).unwrap();
+    for frame in host.on_frame(&mut core, &list.frame).frames {
+        conn.on_frame(frame, 1_000).unwrap();
+    }
+
+    let mut send = |rid: &str, deliver| {
+        let out = conn
+            .submit_prompt(SES.into(), rid.into(), "x".into(), vec![], deliver, 1_000)
+            .unwrap();
+        let mut events = Vec::new();
+        for frame in host.on_frame(&mut core, &out.frame).frames {
+            events.extend(conn.on_frame(frame, 1_000).unwrap());
+        }
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, ClientEvent::Lease { outcome, .. }
+                if outcome == "no_lease")),
+            "{events:?}"
+        );
+        assert!(!conn.lease(SES.into(), 1_000).unwrap().controls);
+        events
+    };
+    for rid in [RID, "bbbbbbbb-0000-4000-8000-0000000000c2"] {
+        let events = send(rid, Some(Deliver::Queue));
+        let receipt = events.iter().find_map(|e| match e {
+            ClientEvent::Session { op, json, .. } if op == "receipt" => {
+                serde_json::from_str::<Value>(json).ok()
+            }
+            _ => None,
+        });
+        let receipt = receipt.expect("the receipt reaches the app");
+        assert_eq!(receipt["data"]["state"], "accepted");
+        assert_eq!(receipt["data"]["request_id"], rid);
+        assert!(receipt["data"].get("lease").is_none());
+    }
+    let events = send("bbbbbbbb-0000-4000-8000-0000000000c3", None);
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, ClientEvent::Error { code, .. }
+        if code == "lease_held"))
+    );
+}
+
+/// The FFI's `receipt_query` for a session that isn't in the list takes the
+/// `process_gen` the message was sent to; without it the session is unknown.
+#[test]
+fn receipt_query_takes_the_process_gen_of_a_session_out_of_the_list() {
+    let log = log_l();
+    let mut core = host_core();
+    let mut host = HostConn::new(&mut core);
+    let conn = phone();
+    let init = conn.start(log.clone(), 1_000).unwrap();
+    let accept = host.on_frame(&mut core, &init).frames.remove(0);
+    let finish = conn
+        .on_accept(accept, log.clone(), Prompting::new(), 1_000)
+        .unwrap();
+    let first = host.on_frame(&mut core, &finish).frames.remove(0);
+    conn.on_welcome(first, log, 1_000).unwrap();
+    let ask = |process_gen: Option<String>| {
+        conn.receipt_query(
+            "ses-aaaaaaaaaaaa".into(),
+            vec!["bbbbbbbb-0000-4000-8000-0000000000d1".into()],
+            1_000,
+            process_gen,
+        )
+    };
+    assert!(ask(None).is_err());
+    let query = ask(Some("22222222-2222-4222-8222-222222222222".into())).unwrap();
+    let frame = host.on_frame(&mut core, &query.frame).frames.remove(0);
+    let events = conn.on_frame(frame, 1_000).unwrap();
+    assert!(events.iter().any(|e| matches!(e,
+        atem_client_ffi::types::ClientEvent::Session { op, .. } if op == "receipts")));
+}
+
+/// What the host says of the chat messages that wait (`chat.queue`,
+/// session-v1 §J) reaches the app as it came, each one event and in the
+/// conversation's order (no resync): `waiting` in `opened` and in `status`,
+/// `waiting`, `waiting_gone`, `cancel_result` and `send_anyway_result`. The
+/// app's `cancel` and `send_anyway`, built with the session's read binding,
+/// pass the host's check.
+#[test]
+fn the_app_hears_of_the_messages_that_wait() {
+    use atem_client::session::items::ACTIVITY_FEATURE;
+    use atem_client_ffi::types::ClientEvent;
+    use serde_json::{Value, json};
+    const SES: &str = "ses-aaaaaaaaaaaa";
+    const ONE: &str = "44444444-4444-4444-8444-000000000001";
+    const TWO: &str = "44444444-4444-4444-8444-000000000002";
+    fn chat(sequence: u64, op: &str, fields: Value) -> Value {
+        let mut data = json!({"v": 1, "op": op, "conversationId": "c1", "agentId": SES,
+            "generation": "22222222-2222-4222-8222-222222222222", "sequence": sequence});
+        data.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        json!({"type": "agentChat", "data": data})
+    }
+    fn events() -> Vec<Value> {
+        let status = |n: u64, reason: &str| {
+            json!({"state": "working", "since": 1_760_500_000_000_u64,
+                   "waiting": {"n": n, "reason": reason}})
+        };
+        let mut typing = status(2, "typing");
+        typing["waiting"]["anyway"] = json!(true);
+        let file = json!({"file_id": "66666666-6666-4666-8666-000000000001",
+            "name": "report.pdf", "size": 3, "media_type": "application/pdf"});
+        vec![
+            chat(
+                0,
+                "opened",
+                json!({"status": status(1, "task"), "waiting": [ONE],
+                       "unavailable": [], "approvalRules": []}),
+            ),
+            chat(
+                1,
+                "waiting",
+                json!({"requestId": ONE, "text": "read this", "files": [file],
+                       "at": 1_760_500_000_100_u64}),
+            ),
+            chat(
+                2,
+                "waiting",
+                json!({"requestId": TWO, "text": "then lint", "at": 1_760_500_000_200_u64}),
+            ),
+            chat(3, "status", typing),
+            chat(
+                4,
+                "waiting_gone",
+                json!({"requestId": TWO, "outcome": "cancelled"}),
+            ),
+            chat(
+                5,
+                "cancel_result",
+                json!({"requestId": TWO, "outcome": "cancelled"}),
+            ),
+            chat(
+                6,
+                "waiting_gone",
+                json!({"requestId": ONE, "outcome": "given"}),
+            ),
+            chat(
+                7,
+                "send_anyway_result",
+                json!({"outcome": "done", "draft": "back"}),
+            ),
+            chat(8, "send_anyway_result", json!({"outcome": "not_possible"})),
+        ]
+    }
+
+    let log = log_l();
+    let mut core = host_core();
+    core.welcome_override = Some(|w| w.features.push(ACTIVITY_FEATURE.into()));
+    // The stand-in host has no chat: it sends these for an item request.
+    core.items = Some(|_, _, _| events());
+    let mut host = HostConn::new(&mut core);
+    let conn = phone();
+    let init = conn.start(log.clone(), 1_000).unwrap();
+    let accept = host.on_frame(&mut core, &init).frames.remove(0);
+    let finish = conn
+        .on_accept(accept, log.clone(), Prompting::new(), 1_000)
+        .unwrap();
+    let first = host.on_frame(&mut core, &finish).frames.remove(0);
+    conn.on_welcome(first, log, 1_000).unwrap();
+    let list = conn.list(1_000).unwrap();
+    for frame in host.on_frame(&mut core, &list.frame).frames {
+        conn.on_frame(frame, 1_000).unwrap();
+    }
+
+    let open = conn.chat_open(SES.into(), "c1".into(), 1_000).unwrap();
+    assert!(host.on_frame(&mut core, &open.frame).frames.is_empty());
+    let ask = conn.send_activity_list(None, 0, 1_000).unwrap();
+    let frames = host.on_frame(&mut core, &ask.frame).frames;
+    assert_eq!(frames.len(), events().len());
+    for (frame, sent) in frames.into_iter().zip(events()) {
+        let got = conn.on_frame(frame, 1_000).unwrap();
+        let [ClientEvent::Family { family, op, json }] = got.as_slice() else {
+            panic!("one family event: {got:?}");
+        };
+        assert_eq!(family, "agentChat");
+        assert_eq!(op.as_deref(), sent["data"]["op"].as_str());
+        assert_eq!(serde_json::from_str::<Value>(json).unwrap(), sent);
+    }
+
+    let binding = conn.binding_json(SES.into(), false, 1_000).unwrap();
+    let binding: Value = serde_json::from_str(&binding).unwrap();
+    let cancel = json!({"type": "agentChat", "data": {"v": 1, "op": "cancel",
+        "conversationId": "c1", "agentId": SES, "requestId": ONE, "binding": binding}});
+    let send_anyway = json!({"type": "agentChat", "data": {"v": 1, "op": "send_anyway",
+        "conversationId": "c1", "agentId": SES, "binding": binding}});
+    for request in [cancel, send_anyway] {
+        let frame = conn.send_json(request.to_string(), 1_000).unwrap();
+        // (The stand-in answers a chat request it takes with nothing.)
+        assert!(host.on_frame(&mut core, &frame).frames.is_empty());
+    }
 }

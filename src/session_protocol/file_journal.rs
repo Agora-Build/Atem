@@ -192,6 +192,9 @@ enum Disk {
         /// it, so every other record is written as before.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         provenance: Option<Provenance>,
+        /// Written for a chat message only (§J).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        queue: bool,
     },
     Rejected {
         seq: u64,
@@ -247,6 +250,7 @@ impl Disk {
                 principal,
                 control_gen,
                 provenance,
+                queue,
             } => Disk::Accepted {
                 seq,
                 request_id,
@@ -258,6 +262,7 @@ impl Disk {
                 principal,
                 control_gen,
                 provenance,
+                queue,
             },
             Record::Rejected {
                 request_id,
@@ -322,6 +327,7 @@ impl Disk {
                 principal,
                 control_gen,
                 provenance,
+                queue,
             } => (
                 seq,
                 Record::Accepted {
@@ -334,6 +340,7 @@ impl Disk {
                     principal,
                     control_gen,
                     provenance,
+                    queue,
                 },
             ),
             Disk::Rejected {
@@ -1324,6 +1331,7 @@ impl FileJournal {
                     principal: s.principal,
                     control_gen: s.control_gen,
                     provenance: s.provenance,
+                    queue: s.queue,
                 },
             )?);
             let transition =

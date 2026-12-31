@@ -39,12 +39,12 @@
 //! (final screen) until reaped `EXITED_KEEP` later. A worker connection that
 //! closes without an exit leaves the session `interrupted`, its record kept.
 
-use super::adopt::{self, Adoption, SpawnRequest, WorkerHandle};
+use super::adopt::{self, Adoption, Pasted, SpawnRequest, WorkerHandle};
 #[cfg(test)]
 use super::protocol::LaunchEnv;
 use super::protocol::SessionSummary;
 use super::worker_approvals::Event as ApprovalEvent;
-use super::worker_protocol::{Activity, WorkerMsg, WorkerRecord, unb64};
+use super::worker_protocol::{Activity, AsideStep, Draft, WorkerMsg, WorkerRecord, unb64};
 use crate::chat::adapter::{AgentEvent, LogItem};
 use crate::chat::session::{ChatSession, Out};
 use crate::chat::wire::CloseReason;
@@ -222,12 +222,20 @@ pub struct BrokerSession {
     pub models: Vec<String>,
     pub sign_in: bool,
     /// Why the worker holds chat prompts back now (`prompts_held`), as it
-    /// last said: a force send is refused meanwhile.
+    /// last said: a chat message waits meanwhile.
     pub held: Option<super::worker_protocol::Held>,
     /// The held question holds every chat prompt and `model` switch, to a
     /// ready agent too (`prompts_held`'s `all`: Codex's plan and rate-limit
     /// prompts): each is refused `busy` meanwhile.
     pub held_all: bool,
+    /// The text typed in the terminal can be set aside (`prompts_held`'s
+    /// `aside`), and how a Send Anyway went on, by its number.
+    pub can_set_aside: bool,
+    /// The agent holds a draft that was set aside (`prompts_held`'s
+    /// `draft_aside`): its input is empty, and may have text again after the next
+    /// Enter.
+    draft_aside: bool,
+    aside_steps: Vec<(u64, AsideStep)>,
     /// The worker follows commands typed from the chat (an older one gets
     /// none).
     pub commands: bool,
@@ -342,6 +350,9 @@ impl BrokerSession {
             sign_in: false,
             held: None,
             held_all: false,
+            can_set_aside: false,
+            draft_aside: false,
+            aside_steps: Vec::new(),
             commands: false,
             menu_closed_at: None,
             model_writes: Default::default(),
@@ -482,6 +493,8 @@ impl BrokerSession {
         // A worker says on connecting.
         self.held = None;
         self.held_all = false;
+        self.can_set_aside = false;
+        self.draft_aside = false;
         let exited = handle.info.exited.clone();
         self.worker = Some(handle);
         if !synced {
@@ -820,6 +833,35 @@ impl BrokerSession {
         Ok(seq)
     }
 
+    /// Sets the text typed at the terminal aside for `messages` chat messages
+    /// (Send Anyway); the number its steps name.
+    pub fn set_aside(&mut self, messages: usize) -> anyhow::Result<u64> {
+        let Some(worker) = self.worker.as_ref().filter(|_| self.is_live()) else {
+            anyhow::bail!("The session has ended");
+        };
+        let seq = self.next_seq;
+        worker.set_aside(seq, messages)?;
+        self.next_seq += 1;
+        Ok(seq)
+    }
+
+    /// No message follows the `next` of the Send Anyway `seq`.
+    pub fn no_message(&self, seq: u64) {
+        if let Some(worker) = &self.worker {
+            let _ = worker.no_message(seq);
+        }
+    }
+
+    /// The number of the next write.
+    pub fn next_write(&self) -> u64 {
+        self.next_seq
+    }
+
+    /// How a Send Anyway went on.
+    pub fn take_aside(&mut self) -> Vec<(u64, AsideStep)> {
+        std::mem::take(&mut self.aside_steps)
+    }
+
     /// Writes `bytes`, typed at the terminal, here or in an app.
     pub fn write_tagged(
         &mut self,
@@ -865,37 +907,36 @@ impl BrokerSession {
     /// the current input epoch (and `not_after`, as `write_tagged`); its
     /// sequence number.
     pub fn paste(&mut self, text: &str, not_after: Option<u64>) -> anyhow::Result<u64> {
-        self.paste_with(text, not_after, None, false)
+        self.paste_with(text, not_after, Pasted::Prompt)
     }
 
-    /// A force send's busy write (`chat.force_send`) of `request_id`: as
-    /// `paste`, and the worker's chat pairs the agent's records of it.
-    pub fn paste_force(
-        &mut self,
-        text: &str,
-        not_after: Option<u64>,
-        request_id: &str,
-    ) -> anyhow::Result<u64> {
-        self.paste_with(text, not_after, Some(request_id), false)
+    /// A chat message to a ready agent, as `paste`, whoever has control.
+    pub fn paste_message(&mut self, text: &str) -> anyhow::Result<u64> {
+        self.paste_with(text, None, Pasted::Message)
     }
 
-    /// The command `text` of `request_id`, as `paste_force`; answered once
-    /// it is known what became of it (`worker_command`).
+    /// The chat message `request_id` into a running turn: as `paste_message`,
+    /// and the worker's chat pairs the agent's records of it.
+    pub fn paste_mid_turn(&mut self, text: &str, request_id: &str) -> anyhow::Result<u64> {
+        self.paste_with(text, None, Pasted::MidTurn(request_id))
+    }
+
+    /// The command `text` of `request_id`; answered once it is known what
+    /// became of it (`worker_command`).
     pub fn command(
         &mut self,
         text: &str,
         not_after: Option<u64>,
         request_id: &str,
     ) -> anyhow::Result<u64> {
-        self.paste_with(text, not_after, Some(request_id), true)
+        self.paste_with(text, not_after, Pasted::Command(request_id))
     }
 
     fn paste_with(
         &mut self,
         text: &str,
         not_after: Option<u64>,
-        force_send: Option<&str>,
-        command: bool,
+        what: Pasted,
     ) -> anyhow::Result<u64> {
         if !self.is_live() {
             anyhow::bail!("The session has ended");
@@ -903,13 +944,11 @@ impl BrokerSession {
         let worker = self.worker.as_ref().expect("live");
         let seq = self.next_seq;
         let release = self.releases_approvals();
-        let epoch = self.input_epoch;
-        match force_send {
-            Some(request_id) if command => {
-                worker.command_until(seq, text, epoch, not_after, release, request_id)?
-            }
-            _ => worker.paste_until(seq, text, epoch, not_after, release, force_send)?,
+        if self.draft_aside {
+            worker.beside_a_draft(seq)?;
+            self.input_count = self.input_count.saturating_add(1);
         }
+        worker.paste_until(seq, text, self.input_epoch, not_after, release, what)?;
         self.next_seq += 1;
         self.in_flight.insert(seq, (text.len(), WriteTag::Host));
         self.last_used = Instant::now();
@@ -949,6 +988,10 @@ impl BrokerSession {
         }
         let worker = self.worker.as_ref().expect("live");
         let seq = self.next_seq;
+        if self.draft_aside {
+            worker.beside_a_draft(seq)?;
+            self.input_count = self.input_count.saturating_add(1);
+        }
         worker.model_until(seq, model, self.input_epoch, not_after, command)?;
         self.next_seq += 1;
         self.in_flight.insert(seq, (model.len(), WriteTag::Host));
@@ -1059,6 +1102,7 @@ impl BrokerSession {
             attached,
             // Remote control leases come with the session host.
             remote_control: None,
+            waiting: 0,
             exited: self.exit_status.clone(),
             rows,
             cols,
@@ -1342,12 +1386,33 @@ impl BrokerSession {
                     }
                 }
             },
-            WorkerMsg::InputEmptied { input_count } => {
+            WorkerMsg::InputEmptied { input_count, all } => {
                 self.input_count = self.input_count.max(input_count);
-                self.chat.input_emptied(input_count);
+                if all {
+                    self.chat.input_is_empty(input_count);
+                } else {
+                    self.chat.input_emptied(input_count);
+                }
             }
-            WorkerMsg::PromptsHeld { why, all, menu } => {
+            WorkerMsg::Aside { seq, step } => {
+                let back = AsideStep::Over {
+                    draft: Some(Draft::Back),
+                };
+                if step == back {
+                    self.input_count = self.input_count.saturating_add(1);
+                }
+                self.aside_steps.push((seq, step));
+            }
+            WorkerMsg::PromptsHeld {
+                why,
+                all,
+                menu,
+                aside,
+                draft_aside,
+            } => {
                 self.held = why;
+                self.can_set_aside = aside;
+                self.draft_aside = draft_aside;
                 self.held_all = all && why == Some(super::worker_protocol::Held::Question);
                 if let Some(out) = self.chat.set_menu(menu) {
                     self.chat_out.push(out);

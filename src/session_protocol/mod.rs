@@ -41,3 +41,5 @@ mod host_work_tests;
 mod persistence_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod waiting_tests;

@@ -474,6 +474,12 @@ fn one_authority_check_per_request() {
         need("agentChat", json!({"op": "submit", "text": "x"})),
         Need::Op(Op::Prompt)
     );
+    // A waiting message is taken back with the right to send one
+    // (`chat.queue`, session-v1 §J).
+    assert_eq!(
+        need("agentChat", json!({"op": "cancel"})),
+        Need::Op(Op::Prompt)
+    );
     // Fails closed: anything the map doesn't name is refused, never
     // skipped (unknown ops, kinds and families, host messages).
     for (family, data) in [
@@ -577,6 +583,12 @@ fn one_authority_check_per_request() {
     // And `activity_list` (designs/messages-and-tasks.md §12).
     assert_eq!(
         need("session", json!({"op": "activity_list"})),
+        Need::Manage
+    );
+    // And chat-v1's `send_anyway` (session-v1 §J); that the device holds
+    // `control` is the host's check.
+    assert_eq!(
+        need("agentChat", json!({"op": "send_anyway"})),
         Need::Manage
     );
     assert_eq!(

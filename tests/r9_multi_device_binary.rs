@@ -1537,11 +1537,12 @@ fn a_phones_file_survives_a_cut_and_goes_with_its_prompt() {
     }
 }
 
-/// Files alone are a message of their own, without a text; a force send
-/// takes files into a working agent's turn; and a prompt whose file went
-/// while it waited is refused before anything is typed.
+/// Files alone are a message of their own, without a text; a chat message
+/// takes files into a working agent's turn, and keeps them from when it is
+/// given; and a prompt whose file went while it waited is refused before
+/// anything is typed.
 #[test]
-fn files_go_alone_by_force_send_and_never_half() {
+fn files_go_alone_into_a_turn_and_never_half() {
     let rig = Rig::new();
     let (sid, fake) = rig.agent();
     let mut router = Router::new(&rig.astation);
@@ -1561,7 +1562,7 @@ fn files_go_alone_by_force_send_and_never_half() {
         up.id
     };
     let alone = upload(&mut p, &mut router, "alone.txt");
-    let forced = upload(&mut p, &mut router, "forced.png");
+    let mid_turn = upload(&mut p, &mut router, "midturn.png");
     let gone = upload(&mut p, &mut router, "gone.txt");
     let send = |p: &mut Dev, router: &mut Router, text: &str, file: &str, deliver: bool| {
         let rid = uuid();
@@ -1569,7 +1570,7 @@ fn files_go_alone_by_force_send_and_never_half() {
             "kind": "prompt", "request_id": rid, "acquire": true,
             "payload": {"text": text, "files": [file]}});
         if deliver {
-            data["deliver"] = json!("force_send");
+            data["deliver"] = json!("queue");
         }
         p.send(router, json!({"type": "session", "data": data}));
         rid
@@ -1590,7 +1591,7 @@ fn files_go_alone_by_force_send_and_never_half() {
     assert_eq!(message["files"][0]["name"], "alone.txt", "{message}");
     assert_eq!(message["requestId"], first.as_str(), "{message}");
 
-    // While it works: one waits its turn, one goes in by force.
+    // While it works: one waits its turn, one goes into this one.
     let waits = send(&mut p, &mut router, "and this", &gone, false);
     receipt(&mut p, &mut router, &waits, "accepted");
     // It is a message's file from then on.
@@ -1602,12 +1603,29 @@ fn files_go_alone_by_force_send_and_never_half() {
     };
     let refused = up.ask(&mut p, &mut router, "file_drop", json!({ "file_id": gone }));
     assert_eq!(refused["code"], "invalid_request", "{refused}");
-    let force = send(&mut p, &mut router, "look at it now", &forced, true);
-    let done = receipt(&mut p, &mut router, &force, "completed");
-    assert_eq!(done["detail"], "delivered while busy", "{done}");
-    agent_input(&fake, "/forced.png (10 bytes, application/octet-stream)");
-
+    // The agent asks something, so the chat message waits.
+    std::fs::write(fake.join("question-1"), "").unwrap();
+    agent_event(&fake, "question 1");
+    std::thread::sleep(Duration::from_millis(800));
     let files = rig.sandbox.config().join("runtime/files").join(&sid);
+    let kept_from = || -> Value {
+        let about = std::fs::read(files.join(format!("{mid_turn}.json"))).unwrap();
+        serde_json::from_slice::<Value>(&about).unwrap()["named_at"].clone()
+    };
+    let message = send(&mut p, &mut router, "look at it now", &mid_turn, true);
+    p.wait(&mut router, |v| {
+        v["op"] == "waiting" && v["requestId"] == message.as_str()
+    });
+    let sent = kept_from();
+    std::fs::write(fake.join("answer-1"), "").unwrap();
+    let done = receipt(&mut p, &mut router, &message, "completed");
+    assert_eq!(done["detail"], "delivered while busy", "{done}");
+    agent_input(&fake, "/midturn.png (11 bytes, application/octet-stream)");
+    assert!(
+        kept_from().as_u64() > sent.as_u64(),
+        "from when it is given"
+    );
+
     std::fs::remove_dir_all(files.join(&gone)).unwrap();
     std::fs::write(fake.join("complete"), "").unwrap();
     receipt(&mut p, &mut router, &first, "completed");
@@ -1616,7 +1634,7 @@ fn files_go_alone_by_force_send_and_never_half() {
         message["parts"][0]["markdown"], "look at it now",
         "{message}"
     );
-    assert_eq!(message["files"][0]["name"], "forced.png", "{message}");
+    assert_eq!(message["files"][0]["name"], "midturn.png", "{message}");
     let refused = receipt(&mut p, &mut router, &waits, "rejected");
     assert_eq!(
         refused["detail"], "a file is no longer on this host; send it again",

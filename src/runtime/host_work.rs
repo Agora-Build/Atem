@@ -1303,6 +1303,11 @@ pub struct RollbackOf {
 }
 
 impl WorkRecord {
+    /// Whether it is a rollback task that waits for its turn.
+    pub fn rolls_back_next(&self) -> bool {
+        self.rollback_of.is_some() && self.state.status == Status::Delivered
+    }
+
     /// A record of `task`, Delivered, admitted under `admission`: from
     /// `from_session`, at the session its target names, if it names one.
     pub fn new(

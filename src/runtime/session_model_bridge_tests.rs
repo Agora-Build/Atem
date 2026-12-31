@@ -5,6 +5,7 @@ use super::*;
 use crate::runtime::adopt::{Adoption, SpawnRequest};
 use crate::runtime::broker::{InProcess, Launcher};
 use crate::runtime::protocol::LaunchEnv;
+use crate::session_protocol::host::WaitReason;
 use std::path::PathBuf;
 
 const WAIT: Duration = Duration::from_secs(60);
@@ -431,7 +432,7 @@ async fn a_switch_is_refused_while_an_approval_input_or_a_dialog_waits() {
     stopped(sessions.remove(&id).unwrap()).await;
 }
 
-// ── Force send with a worker that never said why it holds prompts ──
+// ── A chat message and a question on the screen ──
 
 /// Sends `data` from the controller; the session-v1 reply to it, if one.
 fn submit_reply(rig: &mut Rig, data: Value, cx: &mut Cx) -> Value {
@@ -458,11 +459,10 @@ fn submit_reply(rig: &mut Rig, data: Value, cx: &mut Cx) -> Value {
     reply
 }
 
-/// A question on the screen refuses a force send only while the agent
-/// works, at admission; to a ready agent it goes as today's prompt, with
-/// today's holds.
+/// A question on the screen keeps a chat message only while the agent works;
+/// the agent ready, the message goes as a prompt.
 #[tokio::test]
-async fn a_question_refuses_a_force_send_only_while_the_agent_works() {
+async fn a_question_keeps_a_message_only_while_the_agent_works() {
     use crate::chat::adapter::AgentEvent;
     use crate::runtime::worker_protocol::Held;
     let _profile = crate::test_profile::temp();
@@ -483,7 +483,7 @@ async fn a_question_refuses_a_force_send_only_while_the_agent_works() {
         let session = cx.sessions.get_mut(&id).unwrap();
         until(session, "its worker's word", |s| s.chat_v1).await;
         session.held = Some(Held::Question);
-        assert_eq!(force_send_block(session, false), None, "ready");
+        assert_eq!(wait_reason(session, false, false), None, "ready");
         session.chat.on_event(
             AgentEvent::PromptSubmitted {
                 text: "typed".into(),
@@ -494,27 +494,35 @@ async fn a_question_refuses_a_force_send_only_while_the_agent_works() {
             session.input_count,
         );
         assert_eq!(
-            force_send_block(session, false),
-            Some(DETAIL_QUESTION_ON_SCREEN)
+            wait_reason(session, false, false),
+            Some(WaitReason::Question)
         );
-        assert_eq!(force_send_block(session, true), Some(DETAIL_TASK_RUNNING));
+        assert_eq!(wait_reason(session, true, false), Some(WaitReason::Task));
     }
-    // Through the host: refused at admission while the agent works.
+    // Through the host: taken, and kept while the agent works. A plain prompt is
+    // taken as in any working turn.
     rig.bridge.sync_state(&id, &mut cx);
     let binding = rig.binding(&sid, Some(lease));
     let reply = submit_reply(
         &mut rig,
         json!({"v": 1, "op": "submit", "id": uuid::Uuid::new_v4().to_string(),
                "binding": binding, "request_id": uuid::Uuid::new_v4().to_string(),
-               "kind": "prompt", "payload": {"text": "also this"}, "deliver": "force_send"}),
+               "kind": "prompt", "payload": {"text": "a plain one"}}),
         &mut cx,
     );
-    assert_eq!(
-        (&reply["code"], &reply["detail"]),
-        (&json!("busy"), &json!(DETAIL_QUESTION_ON_SCREEN)),
-        "{reply}"
+    assert_eq!(reply["state"], "accepted", "{reply}");
+    let request_id = uuid::Uuid::new_v4().to_string();
+    let reply = submit_reply(
+        &mut rig,
+        json!({"v": 1, "op": "submit", "id": uuid::Uuid::new_v4().to_string(),
+               "binding": binding, "request_id": request_id,
+               "kind": "prompt", "payload": {"text": "say hi"}, "deliver": "queue"}),
+        &mut cx,
     );
-    // Its agent ready again: today's prompt, run to its end.
+    assert_eq!(reply["state"], "accepted", "{reply}");
+    assert_eq!(rig.bridge.host().kept(&sid).len(), 1);
+    assert!(!rig.bridge.prompts.contains_key(&request_id));
+    // Its agent ready again: a prompt, run to its end.
     {
         let session = cx.sessions.get_mut(&id).unwrap();
         session.chat.on_event(
@@ -522,18 +530,10 @@ async fn a_question_refuses_a_force_send_only_while_the_agent_works() {
             2,
             session.input_count,
         );
-        assert_eq!(force_send_block(session, false), None, "ready again");
+        assert_eq!(wait_reason(session, false, false), None, "ready again");
         session.held = None;
     }
     rig.bridge.sync_state(&id, &mut cx);
-    let request_id = uuid::Uuid::new_v4().to_string();
-    let binding = rig.binding(&sid, Some(lease));
-    rig.send(
-        json!({"v": 1, "op": "submit", "id": uuid::Uuid::new_v4().to_string(),
-               "binding": binding, "request_id": request_id, "kind": "prompt",
-               "payload": {"text": "say hi"}, "deliver": "force_send"}),
-        &mut cx,
-    );
     assert!(
         rig.bridge.prompts.contains_key(&request_id),
         "a plain prompt"
@@ -542,11 +542,10 @@ async fn a_question_refuses_a_force_send_only_while_the_agent_works() {
 }
 
 /// Codex's plan-implementation and rate-limit prompts show while the agent
-/// reads ready (`prompts_held` with `all`): a plain prompt, a `model`
-/// switch and a force send are all refused `busy` with the question's text
-/// at admission, nothing recorded. A question that holds force sends only
-/// (one shown during a turn) leaves a plain prompt to a ready agent as it
-/// was.
+/// reads ready (`prompts_held` with `all`): a plain prompt and a `model`
+/// switch are refused `busy` with the question's text at admission, nothing
+/// recorded; a chat message waits. A question of a running turn leaves a plain
+/// prompt to a ready agent as it was.
 #[tokio::test]
 async fn a_question_shown_while_ready_holds_every_prompt_and_model_switch() {
     use crate::runtime::worker_protocol::Held;
@@ -570,8 +569,8 @@ async fn a_question_shown_while_ready_holds_every_prompt_and_model_switch() {
         session.held = Some(Held::Question);
         session.held_all = true;
         assert_eq!(
-            force_send_block(session, false),
-            Some(DETAIL_QUESTION_ON_SCREEN),
+            wait_reason(session, false, false),
+            Some(WaitReason::ReadyQuestion),
             "ready too"
         );
     }
@@ -589,19 +588,28 @@ async fn a_question_shown_while_ready_holds_every_prompt_and_model_switch() {
     for data in [
         submit("prompt", json!({"text": "go on"}), None),
         submit("model", json!({"model": "opus"}), None),
-        submit("prompt", json!({"text": "go on"}), Some("force_send")),
     ] {
         let request_id = data["request_id"].as_str().unwrap().to_string();
         let reply = submit_reply(&mut rig, data, &mut cx);
         assert_eq!(
             (&reply["code"], &reply["detail"]),
-            (&json!("busy"), &json!(DETAIL_QUESTION_ON_SCREEN)),
+            (
+                &json!("busy"),
+                &json!(
+                    "the agent is asking a question in the terminal; answer it there, then send"
+                )
+            ),
             "{reply}"
         );
         assert!(rig.bridge.host().receipt(&request_id).is_none(), "recorded");
     }
-    // A question shown during a turn holds force sends only: today's prompt
-    // to a ready agent goes.
+    let data = submit("prompt", json!({"text": "go on"}), Some("queue"));
+    let reply = submit_reply(&mut rig, data, &mut cx);
+    assert_eq!(reply["state"], "accepted", "{reply}");
+    let kept = rig.bridge.host().kept(&sid)[0].request_id.clone();
+    let controller = rig.controller.clone();
+    let (_, effects) = rig.bridge.host.cancel(&controller, &sid, &kept);
+    rig.bridge.exec(effects, &mut cx);
     cx.sessions.get_mut(&id).unwrap().held_all = false;
     rig.bridge.sync_state(&id, &mut cx);
     let data = submit("prompt", json!({"text": "say hi"}), None);

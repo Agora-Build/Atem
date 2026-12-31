@@ -4,6 +4,7 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 use super::adapter::{Outcome, Part};
+use super::files::FileRef;
 use super::session::{ChatMessage, CoverageState, Hole, Origin, Out, Role, State, Status};
 
 // The inbound chat-v1 envelope and its parse live in the shared client
@@ -114,6 +115,16 @@ struct MessageBody<'a> {
     after_message_id: Option<Option<&'a str>>,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WaitingBody<'a> {
+    request_id: &'a str,
+    text: &'a str,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    files: Vec<FileBody<'a>>,
+    at: u64,
+}
+
 /// A file of a user message, snake_case as r8's additions are.
 #[derive(Serialize)]
 struct FileBody<'a> {
@@ -218,21 +229,56 @@ fn message_body<'a>(
             task_id: &t.task_id,
             prompt: t.prompt.as_deref(),
         }),
-        files: m
-            .files
-            .iter()
-            .map(|f| FileBody {
-                file_id: &f.file_id,
-                name: &f.name,
-                size: f.size,
-                media_type: &f.media_type,
-                removed: f.removed(),
-            })
-            .collect(),
+        files: m.files.iter().map(file_body).collect(),
         history: history.then_some(true),
         page_id,
         after_message_id,
     }
+}
+
+fn file_body(f: &FileRef) -> FileBody<'_> {
+    FileBody {
+        file_id: &f.file_id,
+        name: &f.name,
+        size: f.size,
+        media_type: &f.media_type,
+        removed: f.removed(),
+    }
+}
+
+/// A chat message that waits (session-v1 §J).
+pub struct WaitingMessage<'a> {
+    pub request_id: &'a str,
+    /// As `message` shows it.
+    pub text: &'a str,
+    pub files: &'a [FileRef],
+    /// When the host took it (unix ms).
+    pub at: u64,
+}
+
+/// `waiting{requestId, text, files?, at}`; `head`: the generation and the
+/// sequence.
+pub fn waiting(
+    conv: &str,
+    agent: &str,
+    (generation, sequence): (&str, u64),
+    message: WaitingMessage,
+) -> ChatEnvelope {
+    envelope(
+        conv,
+        agent,
+        "waiting",
+        Some(Head {
+            generation,
+            sequence,
+        }),
+        WaitingBody {
+            request_id: message.request_id,
+            text: message.text,
+            files: message.files.iter().map(file_body).collect(),
+            at: message.at,
+        },
+    )
 }
 
 fn envelope(

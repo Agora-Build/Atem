@@ -53,13 +53,19 @@ otherwise (`host feature not available`) before anything is sealed.
 
 - **A task that started and is still running:** the Esc. The
   rollback task goes to the **same session** and runs **next**: right
-  after the stopped turn, ahead of the messages and tasks already waiting there
+  after the stopped turn, ahead of the messages (another agent's and the chat's)
+  and tasks already waiting there
   (**owner decision 2026-12-15, agreed with Astation, #120 7808168877**; the
   order on a session is host-work-v1 §4 "Dispatch"). A durable
   interrupt intent is stored with the rollback task (host-work-v1 §11.6,
   "Stops"), so the stop also lands when the turn isn't shown running yet (its
   prompt just pasted) or is being rebound after a restart: once per turn, and
   an Esc that wrote nothing is written again.
+- **The chat's messages** wait for the rollback task also while the host isn't
+  ready (`host not ready`: after a start or a reconnect, until the Station is
+  synced). They go before it while its sender is on hold, and while a device has
+  control of the session, as an open chat keeps it: the rollback task waits for
+  that, `agent not ready` (session-v1 §J, "Order").
 - **A task whose turn is over:** no Esc. The rollback task goes
   the same way. This is the owner's "done means a new task".
 - **A task that never started** (no attempt of it reached `executing`), or

@@ -2162,6 +2162,7 @@ fn a_runtime_of_another_worker_protocol_is_kept() {
                             status: "ready".into(),
                             attached: false,
                             remote_control: None,
+                            waiting: 0,
                             exited: None,
                             rows: 24,
                             cols: 80,

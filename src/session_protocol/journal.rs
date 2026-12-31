@@ -33,7 +33,8 @@ pub enum Record {
     /// control generation at admission (admission metadata: ids only, in
     /// neither the digest nor the immutable request). `provenance` only on
     /// a `host-work` prompt (session-v1 R9.14 item 2), admission metadata
-    /// too.
+    /// too; `queue` only on a chat message (`deliver: "queue"`, §J), which
+    /// may wait.
     Accepted {
         request_id: String,
         target: Target,
@@ -44,6 +45,7 @@ pub enum Record {
         principal: String,
         control_gen: u64,
         provenance: Option<Provenance>,
+        queue: bool,
     },
     /// A later state of a recorded request. `result` only on a prompt's
     /// `completed` (r8 §D): its turn's ids (the outcome is `detail`).
@@ -465,6 +467,8 @@ pub struct Stored {
     /// The task and sender of a `host-work` prompt (R9.14 item
     /// 2); `None` for every other request.
     pub provenance: Option<Provenance>,
+    /// A chat message (`deliver: "queue"`): while `accepted` it waits.
+    pub queue: bool,
     /// The turn a `host-work` prompt started (`Record::TurnStarted`, R9.14
     /// items 5, 6); `None` for every other request.
     pub turn: Option<TurnIds>,
@@ -525,6 +529,7 @@ pub fn replay(records: Vec<Record>) -> Result<Replayed, JournalError> {
                 principal,
                 control_gen,
                 provenance,
+                queue,
             } => {
                 if out.receipts.contains_key(&request_id) {
                     return Err(JournalError(format!("request {request_id} admitted twice")));
@@ -544,6 +549,7 @@ pub fn replay(records: Vec<Record>) -> Result<Replayed, JournalError> {
                     principal,
                     control_gen,
                     provenance,
+                    queue,
                     turn: None,
                 };
                 out.receipts.insert(request_id, stored);
@@ -575,6 +581,7 @@ pub fn replay(records: Vec<Record>) -> Result<Replayed, JournalError> {
                     principal: refused_principal(provenance.as_ref()),
                     control_gen: 0,
                     provenance,
+                    queue: false,
                     turn: None,
                 };
                 out.receipts.insert(request_id, stored);
@@ -682,6 +689,7 @@ mod tests {
             principal: "p1".into(),
             control_gen: 1,
             provenance: None,
+            queue: false,
         }
     }
 

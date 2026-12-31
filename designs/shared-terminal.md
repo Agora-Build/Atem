@@ -218,7 +218,9 @@ Control is a session-v1 lease (`acquire`, `renew`, `release`). While a remote
 viewer holds it, the local status row says who: `Astation` (one of its apps),
 `Integration` or `Browser`; and `Task` during a turn Atem started for a task or a
 message, whoever sent it. Otherwise it says `Local`. Local typing takes control
-back, and so does the Atem prefix followed by `g`, without typing. A takeover, a
+back, and so does the Atem prefix followed by `g`, without typing. `2 waiting`
+beside it is how many chat messages wait for the agent
+([agent-chat-host.md](agent-chat-host.md)). A takeover, a
 release, expiry and the end of the process end the lease too. Taking control
 preserves the CLI's unfinished input.
 
@@ -234,6 +236,13 @@ before writing. A write that has already started cannot be rolled back.
 not mean an agent accepted a prompt or finished a turn. Missing acknowledgements
 after disconnect are unknown outcomes and must never cause automatic input
 retries. `error {terminal_id?, message}` reports request/stream failures.
+
+While a Send Anyway runs ([agent-chat-host.md](agent-chat-host.md)), input typed
+here or by a viewer waits until it is over, about 10 s at most, and `written` comes
+then. If the text typed before isn't back in the agent's input box, or a dialog is
+up, only the text of that input goes into the box, without its Enter, its control
+keys and its escape sequences, and the answer is the same. An Esc ends the Send
+Anyway and goes to the agent at once.
 
 Resize and Stop require the same lease as typing. Accepted sizes are 2..200
 rows and 2..400 columns. A remote controller owns the canonical size; local

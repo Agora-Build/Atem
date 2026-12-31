@@ -11,6 +11,7 @@ use crate::runtime::host_work::{
     may_send_task,
 };
 use crate::runtime::workspace_launch::ResolvedWorkspace;
+use crate::session_protocol::host::WaitReason;
 use crate::session_protocol::r9::HostWorkError;
 use atem_client::principal::{Authority, Need, Op};
 use atem_client::session::framing;
@@ -2098,6 +2099,14 @@ impl HostBridge {
         crate::runtime::collab::prune_counters(&store.db, now)
     }
 
+    /// The sessions the last run left a waiting rollback task on; none while
+    /// the store isn't open or can't be read.
+    pub(super) fn stored_rollbacks(&self) -> Option<HashSet<String>> {
+        let tasks = self.work.store.as_ref()?.active_tasks().ok()?;
+        let next = tasks.iter().filter(|r| r.rolls_back_next());
+        Some(next.map(|r| r.session_id().to_string()).collect())
+    }
+
     /// One scheduling pass. It runs only while hosting runs.
     fn schedule_work(&mut self, cx: &mut Cx) -> anyhow::Result<()> {
         #[cfg(debug_assertions)]
@@ -2140,6 +2149,7 @@ impl HostBridge {
         for mut r in tasks {
             self.schedule_delegated(&mut r, &mut occupied, &mut waits, now_d, cx)?;
         }
+        self.waiting.rollbacks = Some(waits.rollbacks);
         // The interrupt intents (design I.5.7), after every task's record
         // was settled above: what they change, they read fresh.
         self.carry_out_intents(cx)?;
@@ -2256,8 +2266,8 @@ impl HostBridge {
     /// restart too (`prompt_tags`). A failed write records nothing (the task
     /// waits, `agent not ready`, the error logged by the caller), so an
     /// attempt that can't be made leaves no tag or pause behind; the next one
-    /// draws a fresh tag. Unless the prompt only `delivers` something, a
-    /// force send is refused from here on (`force_send_block`).
+    /// draws a fresh tag. Unless the prompt only `delivers` something, a chat
+    /// message waits from here on (`wait_reason`).
     fn record_prompt_pause(
         &mut self,
         sid: &str,
@@ -2295,9 +2305,8 @@ impl HostBridge {
             return recorded;
         }
         self.view_pauses.insert(sid.to_string(), pauses);
-        if !delivers && let Some(per) = self.per.get_mut(sid) {
-            per.force_block = Some(DETAIL_TASK_RUNNING);
-            self.host.set_force_send_block(sid, per.force_block);
+        if !delivers {
+            self.host.set_wait_reason(sid, Some(WaitReason::Task));
         }
         Ok(())
     }
@@ -3261,6 +3270,15 @@ provider = "claude"
         fn work(&self, task: &WorkTask) -> WorkRecord {
             stored_record(self, &task.task_id)
         }
+
+        /// Carries out what the session host asked for.
+        fn run(&mut self, effects: Vec<Effect>) {
+            let mut cx = Cx {
+                client: &self.app.astation_client,
+                sessions: &mut self.sessions,
+            };
+            self.bridge.exec(effects, &mut cx);
+        }
     }
 
     impl Drop for LocalRig {
@@ -3471,10 +3489,10 @@ provider = "claude"
         });
     }
 
-    /// A task's turn refuses force sends for as long as it runs, past the
-    /// day its pause lasts too.
+    /// A task's turn keeps chat messages for as long as it runs, past the day
+    /// its pause lasts too.
     #[test]
-    fn a_tasks_turn_refuses_force_sends_past_its_pauses_day() {
+    fn a_tasks_turn_keeps_messages_past_its_pauses_day() {
         local_test(async |root| {
             let mut rig = LocalRig::new(root).await;
             let sent = rig.task();
@@ -3488,12 +3506,125 @@ provider = "claude"
                 .await;
             for _ in 0..2 {
                 rig.until(|_| true).await;
-                let block = rig.bridge.per[&sid].force_block;
-                assert_eq!(block, Some(DETAIL_TASK_RUNNING));
+                assert_eq!(rig.bridge.host.wait_reason(&sid), Some(WaitReason::Task));
             }
             std::fs::write(rig.fake.join("complete"), "").unwrap();
-            rig.until(|r| r.bridge.per[&sid].force_block.is_none())
+            rig.until(|r| r.bridge.host.wait_reason(&sid).is_none())
                 .await;
+        });
+    }
+
+    /// `principal`'s chat message to the rig's session, its rights as
+    /// `authority` has them.
+    fn message_from(rig: &mut LocalRig, principal: &str, authority: Option<Authority>) {
+        let att = uuid::Uuid::new_v4().to_string();
+        let attach = Attach {
+            client: principal.into(),
+            principal: principal.into(),
+            attachment_gen: att.clone(),
+            permissions: vec![Permission::View, Permission::Control],
+            authorization_ms: 60_000,
+        };
+        let now = rig.bridge.clock.now();
+        let effects = rig.bridge.host.connect(attach).unwrap();
+        if let Some(authority) = authority {
+            rig.bridge.host.scope_attachment(&att, authority);
+        }
+        rig.bridge.host.welcome_r9(&att, now).unwrap();
+        rig.run(effects);
+        chat_message(rig, &att);
+    }
+
+    /// The attachment `att` sends FROM_THE_CHAT, which waits.
+    fn chat_message(rig: &mut LocalRig, att: &str) {
+        let id = uuid::Uuid::new_v4().to_string();
+        let now = rig.bridge.clock.now();
+        let (mut binding, _) = (rig.bridge.host)
+            .binding_for_work(att, &rig.agent())
+            .unwrap();
+        binding.lease_epoch = None;
+        let submit = json!({"type": "session", "data": {"v": 1, "op": "submit",
+            "id": uuid::Uuid::new_v4().to_string(), "binding": binding, "request_id": id,
+            "kind": "prompt", "payload": {"text": "FROM_THE_CHAT"},
+            "acquire": true, "deliver": "queue"}});
+        let effects = (rig.bridge.host).receive(att, submit.to_string().as_bytes(), now);
+        rig.run(effects);
+        assert_eq!(rig.bridge.host.kept(rig.sid.as_str()).len(), 1);
+    }
+
+    /// A service's message waits as long as the group of its session can't be
+    /// told (a restart, a changed group whose document isn't here yet), and is
+    /// refused once the session is known to be in none of its groups.
+    #[test]
+    fn a_services_message_waits_while_its_sessions_group_cant_be_told() {
+        local_test(async |root| {
+            let mut rig = LocalRig::new(root).await;
+            let sid = rig.sid.clone();
+            rig.joins(&sid).await;
+            let sent = rig.task();
+            rig.enqueue(&sent);
+            rig.until(|r| r.work(&sent).state.in_turn()).await;
+            let group = rig.bridge.group_of(sid.as_str()).unwrap();
+            let mut may = rig_service("svc-rig");
+            may.scope.as_mut().unwrap().groups = Some(vec![group.clone()]);
+            message_from(&mut rig, "service:svc-rig", Some(may));
+            let waits = |r: &LocalRig| r.bridge.host.kept(r.sid.as_str()).len() == 1;
+
+            // The group's document goes, and with it the session's group.
+            let document = group_document();
+            let state = root.join("runtime");
+            let kept = state.join(crate::runtime::group_documents::DIR);
+            std::fs::remove_file(kept.join(document.repos_hash().to_hex())).unwrap();
+            document_station(&mut rig, root);
+            rig.until(|r| r.bridge.host.session_group(r.sid.as_str()).is_none())
+                .await;
+            idle(&mut rig, 500).await;
+            assert!(waits(&rig));
+
+            // It is back.
+            keep_document(root, &document);
+            document_station(&mut rig, root);
+            let is_in = |r: &LocalRig| r.bridge.host.session_group(r.sid.as_str()) == Some(&group);
+            rig.until(is_in).await;
+            idle(&mut rig, 500).await;
+            assert!(waits(&rig));
+
+            // The session is in another repo.
+            let other = Some("github.com/a/b".to_string());
+            rig.bridge.repos.session(sid.as_str(), other, None);
+            rig.until(|r| !waits(r)).await;
+        });
+    }
+
+    /// The next runtime knows a task's turn by its pause on disk alone, once
+    /// the task's receipt says no more what became of it: that is read before
+    /// a chat message that waits can go into the turn.
+    #[test]
+    fn a_message_after_a_restart_waits_for_the_tasks_pause() {
+        local_test(async |root| {
+            let mut rig = LocalRig::new(root).await;
+            let sent = rig.task();
+            rig.enqueue(&sent);
+            rig.until(|r| r.work(&sent).state.in_turn()).await;
+            let sid = rig.sid.to_string();
+            message_from(&mut rig, "member:dev-phone", None);
+            let attempt = rig.work(&sent).attempt_id.unwrap();
+            let unknown = DispatchReport::Unknown;
+            let effects = rig.bridge.host.dispatch_report(&attempt, unknown);
+            rig.run(effects);
+            restart(&mut rig, &root.join("runtime/rig-profile"), |_| {});
+            // As a session adopted before it left it: the list was asked then.
+            let own = HashSet::from(["member:dev-phone".to_string()]);
+            rig.bridge.host.set_members(Some(own));
+            let given = |r: &LocalRig| {
+                let input = std::fs::read_to_string(r.fake.join("input"));
+                input.unwrap().contains("FROM_THE_CHAT")
+            };
+            idle(&mut rig, 500).await;
+            assert_eq!(rig.bridge.host.kept(&sid).len(), 1, "into the task's turn");
+            assert_eq!(rig.bridge.host.wait_reason(&sid), Some(WaitReason::Task));
+            std::fs::write(rig.fake.join("complete"), "").unwrap();
+            rig.until(given).await;
         });
     }
 
@@ -3823,6 +3954,21 @@ provider = "claude"
     /// then; here the records go before the next broker opens, so it never
     /// runs held.
     fn restart_reconciled(rig: &mut LocalRig) {
+        let profile = rig.root.clone();
+        restart(rig, &profile, |root| {
+            std::fs::remove_file(root.join("pairing/membership.fault")).unwrap();
+            let mirror = root.join("runtime/journal/membership_fault");
+            if mirror.exists() {
+                std::fs::remove_file(mirror).unwrap();
+            }
+        });
+    }
+
+    /// The broker goes with no clean close and the next one opens over the
+    /// same journal, store and `runtime.toml`, the rig's sessions adopted as
+    /// their workers run, the list pinned in `profile` opened; `between`
+    /// changes the files before that.
+    fn restart(rig: &mut LocalRig, profile: &Path, between: impl FnOnce(&Path)) {
         let root = rig.root.clone();
         let config = rig.bridge.work.config.clone();
         // The journal is the old broker's until it goes.
@@ -3833,13 +3979,11 @@ provider = "claude"
         )
         .unwrap();
         drop(std::mem::replace(&mut rig.bridge, scratch));
-        std::fs::remove_file(root.join("pairing/membership.fault")).unwrap();
-        let mirror = root.join("runtime/journal/membership_fault");
-        if mirror.exists() {
-            std::fs::remove_file(mirror).unwrap();
-        }
-        let mut bridge =
-            HostBridge::open(&root.join("runtime/journal"), None, Clock::default()).unwrap();
+        between(&root);
+        // The last run's host again: a new identity would end what waits.
+        let sources = crate::profile::Sources::in_dir(profile);
+        let journal = root.join("runtime/journal");
+        let mut bridge = HostBridge::open(&journal, Some(&sources), Clock::default()).unwrap();
         bridge.work.config = config;
         bridge.work.store = Some(Store::open(&root.join("runtime")).unwrap());
         rig.bridge = bridge;
@@ -3855,8 +3999,6 @@ provider = "claude"
             },
             &mut cx
         ));
-        rig.bridge.pairing = Some(crate::paths::ProfilePaths::in_dir(&root).pairing);
-        rig.bridge.reopen_list_if_changed(&mut cx);
         rig.bridge.pairing = None;
         let list = rig.bridge.membership.as_ref().expect("the pinned list");
         assert!(list.held().is_none() && list.faulted().is_none() && !list.is_frozen());

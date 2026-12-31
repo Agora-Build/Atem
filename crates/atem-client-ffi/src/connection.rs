@@ -706,7 +706,7 @@ impl ClientConnection {
 
     /// The session's binding for terminal-v1/chat-v1 messages the app
     /// builds: a read binding (`mutation` false: subscribe, open, history,
-    /// ack), or a mutation binding carrying the held lease's epoch
+    /// cancel, send_anyway, ack), or a mutation binding carrying the held lease's epoch
     /// (`mutation` true: terminal input, resize; none without the lease).
     pub fn binding_json(&self, session_id: String, mutation: bool, now_ms: u64) -> Option<String> {
         let inner = self.lock();
@@ -741,12 +741,13 @@ impl ClientConnection {
     /// held (r8 §F). `request_id` is a UUID v4 the app keeps for
     /// `receipt_query`. `deliver` names its delivery mode (refused
     /// `Request` "host feature not available" unless the welcome lists
-    /// `chat.<mode>`): `ForceSend` (`deliver: "force_send"`,
-    /// `chat.force_send`) is written to a working agent at once, its receipt
-    /// `completed` with `delivered while busy` and no `result`, and to a
-    /// ready one is today's prompt; `None`, today's prompt. `files` are the
-    /// ids of files uploaded with `send_file_open` and `send_file_put`,
-    /// usually none; beside them `text` may be empty.
+    /// `chat.<mode>`): `Queue` (`deliver: "queue"`, `chat.queue`) is today's
+    /// prompt to a ready agent, is written to a working one at once, its
+    /// receipt `completed` with `delivered while busy` and no `result`, and
+    /// is kept, its receipt `accepted`, while the agent can't take it;
+    /// `None`, today's prompt. `files` are the ids of files uploaded with
+    /// `send_file_open` and `send_file_put`, usually none; beside them
+    /// `text` may be empty.
     pub fn submit_prompt(
         &self,
         session_id: String,
@@ -905,13 +906,16 @@ impl ClientConnection {
     }
 
     /// `receipt_query` (after a reconnect: what became of these requests).
+    /// `process_gen`, the one they were sent to, is used only when the
+    /// session is no longer in the list.
     pub fn receipt_query(
         &self,
         session_id: String,
         request_ids: Vec<String>,
         now_ms: u64,
+        process_gen: Option<String>,
     ) -> Result<Outgoing> {
-        self.request(|a| a.receipt_query(&session_id, &request_ids, now_ms))
+        self.request(|a| a.receipt_query(&session_id, &request_ids, now_ms, process_gen.as_deref()))
     }
 
     /// `approval_seen` (§R9.9): only when the card was rendered in a
@@ -1213,7 +1217,7 @@ impl ClientConnection {
     }
 
     /// Any other session-family message the app built (terminal-v1 input,
-    /// chat-v1 history, …), sealed as one record.
+    /// chat-v1 history and cancel, …), sealed as one record.
     pub fn send_json(&self, message_json: String, now_ms: u64) -> Result<Vec<u8>> {
         let message = strict(&message_json)?;
         let mut inner = self.lock();

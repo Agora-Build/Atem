@@ -300,6 +300,9 @@ pub struct SessionSummary {
     /// turns: a task's, a message's).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_control: Option<String>,
+    /// The chat messages that wait for the agent (session-v1 §J).
+    #[serde(default)]
+    pub waiting: usize,
     /// The exit status once the process has ended, or why the session
     /// isn't running.
     pub exited: Option<String>,
@@ -856,6 +859,7 @@ mod tests {
             status: "unknown".into(),
             attached: true,
             remote_control: None,
+            waiting: 0,
             exited: None,
             rows: 24,
             cols: 80,

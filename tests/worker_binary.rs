@@ -625,7 +625,73 @@ printf ' Bash command\n $ touch made.txt\n Do you want to proceed?\n > 1. Yes\n 
 while read l; do echo "got:$l"; done
 "#;
 
+/// Claude Code's question (`AskUserQuestion`), with no hook involved.
+const CLAUDE_ASKS: &str = r#"#!/bin/sh
+echo ready
+printf ' Tea or coffee?\n > 1. Tea\n   2. Coffee\n   3. Chat about this\n Enter to select\n'
+while read l; do echo "got:$l"; done
+"#;
+
+/// Claude Code with its input box (`fixtures/approvals/fake-agent.py`).
+const CLAUDE_BOX: &str = r#"#!/bin/sh
+export FAKE_DIR="$(dirname "$0")/fake"
+mkdir -p "$FAKE_DIR"
+: > "$FAKE_DIR/box"
+: > "$FAKE_DIR/stash"
+echo ready
+exec /usr/bin/python3 -I "@FAKE@" "$@"
+"#;
+
 impl Approving {
+    /// `CLAUDE_BOX`, ready for its first prompt.
+    fn boxed(sid: &str) -> Self {
+        let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/approvals");
+        let fake = fake.join("fake-agent.py");
+        let agent = CLAUDE_BOX.replace("@FAKE@", fake.to_str().unwrap());
+        let mut t = Self::start_as(sid, &agent, "claude");
+        t.broker
+            .until(|m, _| m["op"] == "activity" && m["state"] == "ready");
+        t
+    }
+
+    fn fake(&self, name: &str) -> PathBuf {
+        self.go.with_file_name("fake").join(name)
+    }
+
+    /// What `CLAUDE_BOX` did.
+    fn events(&self) -> String {
+        std::fs::read_to_string(self.fake("events")).unwrap()
+    }
+
+    fn did(&self, event: &str) -> bool {
+        self.events().lines().any(|line| line == event)
+    }
+
+    /// Keys typed at this machine's terminal.
+    fn types(&mut self, seq: u64, keys: &[u8]) {
+        self.broker.write(seq, keys, 0);
+    }
+
+    /// Waits until Send Anyway is offered, or is no more.
+    fn offered(&mut self, offered: bool) {
+        self.broker.until(|m, _| {
+            m["op"] == "prompts_held" && m["aside"].as_bool().unwrap_or(false) == offered
+        });
+    }
+
+    fn set_aside(&mut self, seq: u64, messages: usize) {
+        self.broker
+            .send(json!({"op": "set_aside", "seq": seq, "messages": messages}));
+    }
+
+    /// The next step of the Send Anyway `seq`, and what came before it.
+    fn aside(&mut self, seq: u64) -> (Value, Vec<Value>) {
+        let mut seen = self
+            .broker
+            .until(|m, _| m["op"] == "aside" && m["seq"] == seq);
+        (seen.pop().unwrap()["step"].clone(), seen)
+    }
+
     fn start(sid: &str) -> Self {
         Self::start_with(sid, APPROVING)
     }
@@ -712,13 +778,16 @@ impl Approving {
 
     /// The paste's result: consumed with `APPROVAL_IN_DIALOG`, nothing written.
     fn assert_held(&mut self, seq: u64, text: &str) {
+        self.assert_held_by(seq, text, "approval dialog is open");
+    }
+
+    /// Consumed, with `why`.
+    fn assert_held_by(&mut self, seq: u64, text: &str, why: &str) {
         let result = self.broker.result(seq);
         assert_eq!(result["consumed"], true, "{result}");
         assert_eq!(result["bytes_written"], 0, "{result}");
         assert!(
-            result["error"]
-                .as_str()
-                .is_some_and(|e| e.contains("approval dialog is open")),
+            result["error"].as_str().is_some_and(|e| e.contains(why)),
             "{result}"
         );
         // Whatever comes next on the screen, the prompt's bytes never do.
@@ -923,6 +992,19 @@ fn a_prompt_is_held_while_claudes_dialog_is_on_the_screen() {
     t.assert_held(1, "pasted-at-claudes-dialog");
 }
 
+/// The last word on a chat message that goes into a turn is the worker's: with
+/// a question on the screen it is given back, nothing written.
+#[test]
+fn a_message_into_a_turn_is_held_while_the_agent_asks() {
+    let mut t = Approving::start_as("ses-mmmmmmmm5555", CLAUDE_ASKS, "claude");
+    t.screen_shows("Enter to select");
+    t.broker.send(
+        json!({"op": "paste", "seq": 1, "text": "pasted-at-the-question", "input_epoch": 0,
+               "force_send": true}),
+    );
+    t.assert_held_by(1, "pasted-at-the-question", "asking a question");
+}
+
 /// Claude, through the real hook script: call A's PreToolUse, A's request,
 /// then same-command B's PostToolUse note, all while the approvals pass is
 /// held; it draws no dialog (the screen backstop can't help).
@@ -942,6 +1024,375 @@ while read l; do echo "got:$l"; done
 /// Finding 3 at the worker (#81 6510022266): A's new request and B's
 /// result read in one pass. A is bound to its own call before B's result
 /// is weighed, so it stays open, and a chat prompt writes nothing.
+/// Send Anyway would replace a draft that Claude Code holds already: it isn't
+/// offered then, also not while a list stands on the box and covers the row
+/// that says so.
+#[test]
+fn a_draft_set_aside_before_is_remembered_under_a_list() {
+    let mut t = Approving::boxed("ses-bbbbbbbb2222");
+    t.types(1, b"an older one");
+    t.offered(true);
+    t.types(2, b"\x13");
+    t.offered(false);
+    t.types(3, b"/mod");
+    t.screen_shows("Switch model");
+    std::thread::sleep(Duration::from_millis(1500));
+    t.set_aside(4, 1);
+    let (step, before) = t.aside(4);
+    assert_eq!(step, json!({"over": {"draft": null}}));
+    let offered = |m: &Value| m["op"] == "prompts_held" && m["aside"] == true;
+    assert!(!before.iter().any(offered), "{before:?}");
+    // The person brings the older one back: that can be set aside again.
+    t.types(5, b"\x7f\x7f\x7f\x7f");
+    t.types(6, b"\x13");
+    t.offered(true);
+    let stashed = |line: &&str| line.starts_with("stashed ");
+    let events = t.events();
+    let stashed: Vec<&str> = events.lines().filter(stashed).collect();
+    assert_eq!(stashed, ["stashed an older one"]);
+}
+
+/// What the worker says until it answers this: whether it told that the input is
+/// empty.
+fn told_empty(t: &mut Approving) -> bool {
+    t.broker.send(json!({"op": "request_screen"}));
+    let said = t.broker.until(|m, _| m["op"] == "screen");
+    said.iter().any(|m| m["op"] == "input_emptied")
+}
+
+fn emptied(t: &mut Approving) -> Value {
+    let said = t.broker.until(|m, _| m["op"] == "input_emptied");
+    said.last().unwrap().clone()
+}
+
+/// A message while a draft is set aside, as the broker gives one.
+fn message_beside(t: &mut Approving, seq: u64, text: &str) {
+    t.broker.send(json!({"op": "beside_a_draft", "seq": seq}));
+    t.paste_claude(seq, text);
+}
+
+fn agent_signal(t: &Approving, signal: libc::c_int) {
+    let (pid, started) = t._cleanup.agent.unwrap();
+    assert_eq!(start_time(pid), Some(started));
+    unsafe { libc::kill(pid as libc::pid_t, signal) };
+}
+
+/// A box seen empty holds nothing, whatever the keys left in it: here a draft that
+/// Claude Code brought back by itself and the person deleted. An agent that
+/// hangs shows the box before the last key, which says nothing.
+#[test]
+fn a_box_seen_empty_holds_nothing() {
+    let mut t = Approving::boxed("ses-dddddddd2222");
+    t.types(1, b"half a thought");
+    t.types(2, b"\x13");
+    t.types(3, b"do this first");
+    t.types(4, b"\r");
+    t.screen_shows("❯ half a thought");
+    std::thread::sleep(Duration::from_millis(1500));
+    t.types(5, &[0x7f; 14]);
+    let told = emptied(&mut t);
+    assert_eq!(
+        (&told["input_count"], &told["all"]),
+        (&json!(5), &json!(true))
+    );
+    agent_signal(&t, libc::SIGSTOP);
+    t.types(6, b"and then");
+    std::thread::sleep(Duration::from_millis(5500));
+    assert!(!told_empty(&mut t));
+    agent_signal(&t, libc::SIGCONT);
+    t.screen_shows("❯ and then");
+}
+
+/// A draft set aside leaves an empty box, which takes a message. Claude Code
+/// brings the draft back after its Enter, so the input counts as unsent until
+/// the box was drawn since: with the draft, or empty.
+#[test]
+fn a_draft_set_aside_leaves_an_empty_box_to_a_message() {
+    let mut t = Approving::boxed("ses-dddddddd3333");
+    let aside = |m: &Value| m["op"] == "prompts_held" && m["draft_aside"] == true;
+    t.types(1, b"!ls");
+    t.types(2, b"\x13");
+    let said = t.broker.until(|m, _| m["op"] == "input_emptied");
+    assert!(said.iter().any(aside), "told before: {said:?}");
+    assert_eq!(said.last().unwrap()["input_count"], 2);
+    // It stays aside: the next one may go.
+    message_beside(&mut t, 3, "First");
+    let said = t.broker.until(|m, _| m["op"] == "input_emptied");
+    let at = said.iter().position(|m| m["op"] == "write_result");
+    assert_eq!(said[at.unwrap()]["ok"], true, "{said:?}");
+    assert_eq!(said.last().unwrap()["input_count"], 3);
+    // One that isn't written leaves nothing either.
+    message_beside(&mut t, 4, "\u{1b}");
+    assert_eq!(emptied(&mut t)["input_count"], 4);
+    // An agent that hangs shows the empty box still, for as long as it takes.
+    t.types(5, b"\x13");
+    t.types(6, b"\x7f\x7f\x7f");
+    t.types(7, b"half a thought");
+    t.types(8, b"\x13");
+    assert_eq!(emptied(&mut t)["input_count"], 8);
+    agent_signal(&t, libc::SIGSTOP);
+    message_beside(&mut t, 9, "Second");
+    assert_eq!(t.broker.result(9)["ok"], true);
+    std::thread::sleep(Duration::from_millis(5500));
+    assert!(!told_empty(&mut t));
+    agent_signal(&t, libc::SIGCONT);
+    // The draft is back: typed text, which can be set aside.
+    t.offered(true);
+    assert!(!told_empty(&mut t));
+}
+
+/// Claude Code may take 2 s to bring a draft back after an Enter, whoever sends
+/// it: the box is empty until then, and nothing is written into it.
+#[test]
+fn a_draft_that_comes_back_late_isnt_missed() {
+    let mut t = Approving::boxed("ses-dddddddd4444");
+    std::fs::write(t.fake("stash"), "late").unwrap();
+    let comes_back = |t: &mut Approving| {
+        let there = |m: &Value| m["op"] == "prompts_held" && m["aside"] == true;
+        let said = t.broker.until(|m, _| there(m));
+        let empty = said.iter().any(|m| m["op"] == "input_emptied");
+        assert!(!empty, "{said:?}");
+    };
+    t.types(1, b"half a thought");
+    t.types(2, b"\x13");
+    assert_eq!(emptied(&mut t)["input_count"], 2);
+    message_beside(&mut t, 3, "First");
+    comes_back(&mut t);
+    // The person's own Enter.
+    t.types(4, b"\x13");
+    assert_eq!(emptied(&mut t)["input_count"], 4);
+    t.types(5, b"now this");
+    t.types(6, b"\r");
+    comes_back(&mut t);
+    // An agent that hangs meanwhile takes the message later.
+    t.types(7, b"\x13");
+    assert_eq!(emptied(&mut t)["input_count"], 7);
+    agent_signal(&t, libc::SIGSTOP);
+    message_beside(&mut t, 8, "Second");
+    std::thread::sleep(Duration::from_millis(3500));
+    agent_signal(&t, libc::SIGCONT);
+    comes_back(&mut t);
+}
+
+/// A Send Anyway that a Stop ends right after its message: the draft comes back
+/// later all the same.
+#[test]
+fn a_draft_comes_back_after_a_stopped_send_anyway() {
+    let mut t = Approving::boxed("ses-dddddddd6666");
+    std::fs::write(t.fake("stash"), "late").unwrap();
+    t.types(1, b"half a thought");
+    t.offered(true);
+    t.set_aside(2, 1);
+    assert_eq!(t.aside(2).0, "next");
+    t.paste_claude(3, "From the phone");
+    assert_eq!(t.broker.result(3)["ok"], true);
+    t.types(4, b"\x1b");
+    assert_eq!(t.aside(2).0, json!({"over": {"draft": "set_aside"}}));
+    let there = |m: &Value| m["op"] == "prompts_held" && m["aside"] == true;
+    let said = t.broker.until(|m, _| there(m));
+    let empty = said.iter().any(|m| m["op"] == "input_emptied");
+    assert!(!empty, "{said:?}");
+}
+
+/// The runtime ends before the message that it said goes in beside a draft: the
+/// box is still empty, and the next runtime hears of it.
+#[test]
+fn a_message_lost_with_the_broker_holds_nothing() {
+    let mut t = Approving::boxed("ses-dddddddd5555");
+    t.types(1, b"!ls");
+    t.types(2, b"\x13");
+    assert_eq!(emptied(&mut t)["input_count"], 2);
+    t.broker.send(json!({"op": "beside_a_draft", "seq": 3}));
+    t.broker.stream.shutdown(std::net::Shutdown::Both).unwrap();
+    let socket = t.socket.clone();
+    t.broker = Broker::adopt(&socket).0;
+    let snapshot = t.broker.until(|m, _| m["op"] == "chat_snapshot").pop();
+    assert_eq!(snapshot.unwrap()["input_count"], 3);
+    let told = emptied(&mut t);
+    assert_eq!(
+        (&told["input_count"], &told["all"]),
+        (&json!(3), &json!(true))
+    );
+}
+
+/// A message that waits in the worker, until it is known what a command just
+/// typed does, isn't joined to what somebody types at the terminal meanwhile.
+#[test]
+fn a_message_behind_a_command_isnt_joined_to_what_is_typed() {
+    let mut t = Approving::boxed("ses-cccccccc2222");
+    // Its line stays in the box: nothing is known for 2 s.
+    t.broker.send(
+        json!({"op": "paste", "seq": 1, "text": "/stuck", "input_epoch": 0,
+        "mid_turn": true, "request_id": "a", "command": true}),
+    );
+    t.screen_shows("❯ /stuck");
+    t.paste_claude(2, "From the phone");
+    t.types(3, b" and more");
+    let result = t.broker.result(2);
+    assert_eq!(result["consumed"], true, "{result}");
+    t.screen_shows("❯ /stuck and more");
+    t.types(4, b"\r");
+    assert!(within(5, || t.did("typed /stuck and more")));
+    // Nothing is left: the next one goes.
+    t.paste_claude(5, "From the phone");
+    assert_eq!(t.broker.result(5)["ok"], true);
+}
+
+/// Keys typed during a Send Anyway whose text doesn't come back: an Enter among
+/// them would send them alone, so only their text goes into the box, a paste as
+/// one.
+#[test]
+fn keys_typed_meanwhile_dont_go_alone() {
+    let mut t = Approving::boxed("ses-bbbbbbbb3333");
+    std::fs::write(t.fake("stash"), "kept").unwrap();
+    t.types(1, b"delete the old files but");
+    t.offered(true);
+    t.set_aside(2, 1);
+    assert_eq!(t.aside(2).0, "next");
+    t.types(3, b" not");
+    t.types(4, b"\x1b[D\x1b[200~ the te");
+    t.types(5, b"sts\x1b[201~");
+    t.types(6, b"\r");
+    t.types(7, b"\x15");
+    t.paste_claude(8, "From the phone");
+    assert_eq!(t.aside(2).0, json!({"over": {"draft": "set_aside"}}));
+    for seq in 3..=7 {
+        assert_eq!(t.broker.result(seq)["ok"], true);
+    }
+    t.screen_shows("❯  not the tests");
+    // What is typed now goes in after it, at once.
+    t.types(9, b" please");
+    t.screen_shows("❯  not the tests please");
+    assert!(!t.events().contains("typed"), "{}", t.events());
+    let input = std::fs::read(t.fake("input")).unwrap();
+    let input = String::from_utf8_lossy(&input);
+    assert!(input.contains(" not\x1b[200~ the tests\x1b[201~ please"));
+    t.types(10, b"\r");
+    assert!(within(5, || t.did("typed  not the tests please")));
+}
+
+/// Control of the session changes during a Send Anyway: that drops the keys of
+/// the controller before, not those typed at this machine's terminal.
+#[test]
+fn keys_typed_meanwhile_outlive_a_change_of_control() {
+    let mut t = Approving::boxed("ses-bbbbbbbb6666");
+    t.types(1, b"fix the login");
+    t.offered(true);
+    t.set_aside(2, 1);
+    assert_eq!(t.aside(2).0, "next");
+    t.types(3, b" page");
+    t.broker.send(
+        json!({"op": "write", "seq": 4, "bytes": STANDARD.encode(b" nothing"),
+        "input_epoch": 0, "not_after": u64::MAX >> 1}),
+    );
+    t.broker.send(json!({"op": "set_input_epoch", "epoch": 3}));
+    t.broker
+        .send(json!({"op": "paste", "seq": 5, "text": "First", "input_epoch": 3}));
+    assert_eq!(t.aside(2).0, json!({"over": {"draft": "back"}}));
+    let mut dropped = [None, None];
+    t.broker.until(|m, _| {
+        if let (true, Some(seq @ 3..=4)) = (m["op"] == "write_result", m["seq"].as_u64()) {
+            dropped[seq as usize - 3] = Some(m["dropped"] == true);
+        }
+        dropped.iter().all(Option::is_some)
+    });
+    assert_eq!(dropped, [Some(false), Some(true)]);
+    t.screen_shows("❯ fix the login page");
+}
+
+/// The app's Stop during a Send Anyway reaches the agent at once: no other
+/// message goes, and of the keys typed meanwhile the text is kept.
+#[test]
+fn a_stop_ends_a_send_anyway() {
+    let mut t = Approving::boxed("ses-bbbbbbbb7777");
+    t.types(1, b"fix the login");
+    t.offered(true);
+    t.set_aside(2, 1);
+    assert_eq!(t.aside(2).0, "next");
+    t.types(3, b"now");
+    t.types(4, b"\r");
+    t.types(5, b"\x1b");
+    // It was on its way: it isn't joined to what the box holds now.
+    t.paste_claude(6, "From the phone");
+    assert_eq!(t.aside(2).0, json!({"over": {"draft": "set_aside"}}));
+    let mut of = [Value::Null, Value::Null];
+    t.broker.until(|m, _| {
+        if let (true, Some(seq @ 5..=6)) = (m["op"] == "write_result", m["seq"].as_u64()) {
+            of[seq as usize - 5] = m.clone();
+        }
+        !of.contains(&Value::Null)
+    });
+    assert_eq!(
+        (&of[0]["ok"], &of[1]["consumed"]),
+        (&json!(true), &json!(true))
+    );
+    t.screen_shows("❯ now");
+    let events = t.events();
+    assert!(events.contains("\nrewind\n"), "the Esc: {events}");
+    assert!(!events.contains("typed"), "{events}");
+    // The next one goes as always.
+    let input = std::fs::read(t.fake("input")).unwrap();
+    assert!(!String::from_utf8_lossy(&input).contains("From the phone"));
+    t.paste_claude(7, "Again");
+    assert_eq!(t.broker.result(7)["ok"], true);
+}
+
+/// The runtime ends during a Send Anyway: what was typed at this machine's
+/// terminal goes to the agent all the same, and the next runtime knows of it.
+#[test]
+fn keys_typed_meanwhile_outlive_the_broker() {
+    let mut t = Approving::boxed("ses-bbbbbbbb5555");
+    t.types(1, b"fix the login");
+    t.offered(true);
+    t.set_aside(2, 2);
+    assert_eq!(t.aside(2).0, "next");
+    t.types(3, b" page");
+    t.types(4, b"\r");
+    t.types(5, b"and the");
+    // A remote controller's go with the runtime.
+    t.broker.send(
+        json!({"op": "write", "seq": 6, "bytes": STANDARD.encode(b" nothing"),
+        "input_epoch": 0, "not_after": u64::MAX >> 1}),
+    );
+    t.broker.stream.shutdown(std::net::Shutdown::Both).unwrap();
+    let socket = t.socket.clone();
+    t.broker = Broker::adopt(&socket).0;
+    let snapshot = t.broker.until(|m, _| m["op"] == "chat_snapshot").pop();
+    assert_eq!(snapshot.unwrap()["input_count"], 4);
+    assert!(within(10, || t.did("typed fix the login page")));
+    t.screen_shows("❯ and the");
+    t.types(1, b" rest");
+    t.screen_shows("❯ and the rest");
+}
+
+/// A question that comes up during a Send Anyway doesn't get the keys typed
+/// before: their text goes into the box after it.
+#[test]
+fn keys_typed_meanwhile_answer_no_question() {
+    let mut t = Approving::boxed("ses-bbbbbbbb4444");
+    t.types(1, b"fix the login");
+    t.offered(true);
+    t.set_aside(2, 2);
+    assert_eq!(t.aside(2).0, "next");
+    t.types(3, b" page");
+    t.types(4, b"\r");
+    t.paste_claude(5, "First");
+    assert_eq!(t.aside(2).0, "next");
+    std::fs::write(t.fake("question-1"), "").unwrap();
+    let (over, _) = t.aside(2);
+    assert_eq!(over, json!({"over": {"draft": "set_aside"}}));
+    assert_eq!(t.broker.result(4)["ok"], true);
+    // These do answer it.
+    t.types(6, b"1");
+    assert!(within(5, || t.did("into the question 1")));
+    std::thread::sleep(Duration::from_millis(500));
+    std::fs::write(t.fake("answer-1"), "").unwrap();
+    t.screen_shows("❯  page");
+    let events = t.events();
+    assert_eq!(events.matches("into the question").count(), 1, "{events}");
+    assert!(!events.contains("typed"), "{events}");
+}
+
 #[test]
 #[cfg_attr(
     not(debug_assertions),

@@ -397,14 +397,14 @@ impl ChatFiles {
     }
 
     /// The checks that ended since the last pass, and the files whose time
-    /// is over.
-    pub fn pass(&mut self, now_ms: u64, out: &mut Pass) {
+    /// is over, but for those of a message that `waits`.
+    pub fn pass(&mut self, now_ms: u64, waits: &dyn Fn(&Key) -> bool, out: &mut Pass) {
         while let Ok((key, checked)) = self.checks.1.try_recv() {
             self.checked(&key, checked, out);
         }
         if now_ms >= self.cleaned_at.saturating_add(CLEAN_EVERY_MS) || now_ms < self.cleaned_at {
             self.cleaned_at = now_ms;
-            self.clean(now_ms, out);
+            self.clean(now_ms, waits, out);
         }
     }
 
@@ -436,7 +436,7 @@ impl ChatFiles {
             .extend(waiting.into_iter().map(|asked| (asked, answer.clone())));
     }
 
-    fn clean(&mut self, now_ms: u64, out: &mut Pass) {
+    fn clean(&mut self, now_ms: u64, waits: &dyn Fn(&Key) -> bool, out: &mut Pass) {
         let over: Vec<Key> = self
             .kept
             .iter()
@@ -446,6 +446,7 @@ impl ChatFiles {
                 None => now_ms >= k.about.opened_at.saturating_add(self.limits.unnamed_ms),
             })
             .map(|(key, _)| key.clone())
+            .filter(|key| !waits(key))
             .collect();
         for key in over {
             self.forget(&key, out);

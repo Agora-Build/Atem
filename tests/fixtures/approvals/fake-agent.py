@@ -45,7 +45,8 @@
 #   question-<n>        Claude's AskUserQuestion: its PreToolUse fires and its
 #                       selector is drawn ("question <n>"); answer-<n> ends
 #                       the call (PostToolUse, the screen cleared; "answered
-#                       <n>")
+#                       <n>"); beside `box` it takes the keys typed meanwhile
+#                       ("into the question <keys>")
 #   box                 there at the start: it draws Claude Code 2.1.357's input
 #                       box, and a prompt that starts with "/" is a command of
 #                       its own, logged as Claude logs it: /context prints
@@ -64,6 +65,15 @@
 #                       else interrupts the running turn, else opens the
 #                       rewind menu ("rewind"); while a file `deaf` exists, a
 #                       menu takes no Escape
+#   stash               beside `box`: keys typed go into the box, and an Enter
+#                       there sends it ("typed <text>"). A "/" line has the list of commands on
+#                       the box, over the row that says "draft stashed". Ctrl+S sets its text aside ("stashed
+#                       <text>", "draft stashed" above the box), or brings one
+#                       back into an empty box; after a prompt was sent, pasted
+#                       or typed, the text comes back by itself, but for a "!" or "/" line. While
+#                       the file says "stuck", Ctrl+S does nothing; "kept", the
+#                       text never comes back; "late", it does so 2 s after the
+#                       prompt
 # What it saw, in $FAKE_DIR: argv (its arguments, a JSON list), input (every
 # byte its terminal delivered),
 # events (one line per thing it did: "started", "input <bytes>", "asked <n>", "answer <n>
@@ -328,10 +338,52 @@ def signed_out(turn):
 
 boxed = os.path.exists(os.path.join(ctl, "box"))
 menu, in_box, later_commands = 0, "", []
+stashed = ""
+returns_at = None
+def stash_mode():
+    try:
+        return open(os.path.join(ctl, "stash")).read().strip() or "works"
+    except FileNotFoundError:
+        return None
+def box_keys(data):
+    """Keys typed into the box, one after the other."""
+    global in_box, stashed, returns_at
+    text = data.decode("utf-8", "replace")
+    if menu or not all(c.isprintable() or c in "\r\x13\x7f" for c in text):
+        return False
+    for c in text:
+        if c == "\r" and in_box:
+            line, in_box = in_box, ""
+            text_taken()
+            events.write("typed %s\n" % line)
+            begin_turn(line)
+        elif c == "\x7f":
+            in_box = in_box[:-1]
+        elif c == "\x13" and stash_mode() != "stuck":
+            if in_box:
+                events.write("stashed %s\n" % in_box)
+                in_box, stashed = "", in_box
+            elif stash_mode() != "kept":
+                in_box, stashed, returns_at = stashed, "", None
+        elif c.isprintable():
+            in_box += c
+    draw()
+    return True
+def text_taken():
+    """A prompt was sent: a text set aside comes back."""
+    global returns_at
+    if stashed and stashed[0] not in "!/" and stash_mode() != "kept":
+        returns_at = time.time() + (2 if stash_mode() == "late" else 0)
+        text_returns()
+def text_returns():
+    global in_box, stashed, returns_at
+    if returns_at and time.time() >= returns_at:
+        in_box, stashed, returns_at = stashed + in_box, "", None
+        return True
 RULE = "\u2500" * 40
 def draw(printed=""):
     """The whole screen, as Claude Code's looks at the bottom."""
-    if not boxed:
+    if not boxed or questions:
         return
     if menu:
         lines = ["    Verbose output                              off",
@@ -339,7 +391,11 @@ def draw(printed=""):
                  "  \u2193 to navigate \u00b7 esc to go back"]
     else:
         held = in_box or ("Press up to edit queued messages" if later_commands else "")
-        lines = [printed, RULE, "\u276f " + held, RULE, "  ? for shortcuts"]
+        sign, held = ("!", held[1:]) if held.startswith("!") else ("\u276f", held)
+        above = "%40s" % ("draft stashed" if stashed else "")
+        if in_box.startswith("/") and stash_mode():
+            above = "  \u276f /model             Switch model"
+        lines = [printed, above, RULE, sign + " " + held, RULE, "  ? for shortcuts"]
     os.write(1, ("\x1b[2J\x1b[H" + "\r\n".join(lines)).encode("utf-8"))
 def record_command(text):
     name, _, given = text.partition(" ")
@@ -387,6 +443,9 @@ def command(text):
 def keys(data):
     """Keys on their own, to a box or a menu."""
     global menu, in_box
+    if questions and data and START not in data:
+        events.write("into the question %s\n" % data.decode("utf-8", "replace"))
+        return True
     if data == b"\x1b" and menu:
         if os.path.exists(os.path.join(ctl, "deaf")):
             events.write("deaf\n")
@@ -410,11 +469,11 @@ def keys(data):
     draw()
     return True
 
+asked, questions = set(), set()
 draw()
 transcribed = 0
 commands_run = set()
 queued = []  # (text, stamp, mode) of input Claude queued during the turn
-asked, questions = set(), set()
 
 def begin_turn(text):
     global n_turns
@@ -448,6 +507,8 @@ START, END = b"\x1b[200~", b"\x1b[201~\r"
 buf = b""
 while True:
     ready, _, _ = select.select([0], [], [], 0.02)
+    if text_returns():
+        draw()
     if ready:
         # Hooks that ended before this input arrived are logged first, so
         # the events show which came first.
@@ -472,6 +533,7 @@ while True:
                 events.write("into the menu %s\n" % text)
                 continue
             text, in_box = in_box + text, ""
+            text_taken()
             if boxed and text.startswith("/"):
                 command(text)
                 continue
@@ -489,9 +551,10 @@ while True:
                      "content": tagged(text).strip()})
                 queued.append((text, stamp, mode))
                 events.write("queued %s\n" % text)
+                draw()
                 continue
             begin_turn(text)
-        if boxed and keys(buf):
+        if boxed and buf and START not in buf and (keys(buf) or stash_mode() and box_keys(buf)):
             buf = b""
         typed = os.path.join(ctl, "typed")
         if buf.endswith(b"\r") and os.path.exists(typed):
@@ -510,6 +573,11 @@ while True:
             os.write(1, ("Set model to %s\r\n" % name).encode("utf-8"))
             draw("Set model to " + name)
             events.write("model %s\n" % name)
+    elif boxed and stash_mode() and START in buf and buf.endswith(END[:-1]):
+        # A paste of the person's, without an Enter.
+        in_box += buf.replace(START, b"").replace(END[:-1], b"").decode("utf-8", "replace")
+        buf = b""
+        draw()
     if os.path.exists(os.path.join(ctl, "exit")):
         break
     # A real child of the agent exercises the runtime's peer-pid ancestry.
@@ -602,6 +670,7 @@ while True:
             fire("PostToolUse", {"tool_name": "AskUserQuestion", "tool_use_id": "toolu-q" + n,
                                  "tool_response": {"answers": {"Which one?": "Red"}}})
             os.write(1, b"\x1b[2J\x1b[H")
+            draw()
             events.write("answered %s\n" % n)
     for name in sorted(os.listdir(ctl)):
         if name.startswith("ask-") and name.endswith(".json"):

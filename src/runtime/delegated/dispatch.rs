@@ -29,7 +29,9 @@
 //!   ready`) doesn't hold its session (§11.6), so later tasks of other
 //!   senders may pass it; the sender's own later tasks there wait behind it,
 //!   so one sender's tasks keep their order. Its reason is its agent's while
-//!   that one waits too ([`before_the_host`]).
+//!   that one waits too ([`before_the_host`]). A rollback that waits for the
+//!   host keeps its place before its session's chat messages
+//!   ([`Waits::rollbacks`]).
 //!
 //! The events of design I.3.3 reach a task through the start check's
 //! conditions (`may_start`): its sender's grant expiring and its control
@@ -51,6 +53,18 @@ pub(super) struct Waits {
     /// that waits without holding the session: its later tasks there wait
     /// behind it.
     by_sender: HashMap<(String, String), Reason>,
+    /// The sessions whose chat messages wait for a rollback task: also while that
+    /// waits for the host, not while its sender is held.
+    pub rollbacks: HashSet<String>,
+}
+
+impl Waits {
+    /// `r` waits; if it is a rollback, its session's chat messages wait for it.
+    fn rollback(&mut self, r: &WorkRecord) {
+        if r.rolls_back_next() {
+            self.rollbacks.insert(r.session_id().to_owned());
+        }
+    }
 }
 
 impl HostBridge {
@@ -133,6 +147,9 @@ impl HostBridge {
         // No reading of the delegated clock: nothing is compared with a
         // deadline, so nothing starts.
         let Some(now_d) = now_d else {
+            if self.delegated_session_blocker(r, cx) != Some(Reason::NoAgentRunning) {
+                waits.rollback(r);
+            }
             return self.give(r, Reason::HostNotReady);
         };
         let placed = self.place(r, cx.sessions);
@@ -173,10 +190,14 @@ impl HostBridge {
             _ if occupied.contains(&sid) => Some(Reason::AgentWorking),
             blocker => blocker,
         };
+        let runs = blocker != Some(Reason::NoAgentRunning);
+        if runs && held.as_ref().is_none_or(|h| *h == Reason::HostNotReady) {
+            waits.rollback(r);
+        }
         if let Some(reason) = held {
             return self.give(r, before_the_host(reason, blocker));
         }
-        if blocker != Some(Reason::NoAgentRunning) {
+        if runs {
             occupied.insert(sid.clone());
         }
         if let Some(reason) = blocker {
@@ -538,13 +559,11 @@ impl HostBridge {
         {
             return Some(Reason::AgentWorking);
         }
-        // Typed input, a question on the screen, a controller at its
-        // terminal.
-        let held = s.chat.has_unsent_input(s.draft_count())
-            || super::super::prompt_block(s).is_some()
-            || self.host.prompt_block(sid).is_some()
-            || (self.host.lease_holder(sid))
-                .is_some_and(|h| Some(h) != self.host_work_attachment());
+        // Typed input, a question on the screen, chat messages that wait (they
+        // go first, but after a rollback), a controller at its terminal.
+        let held = super::super::wait_reason(s, false, false).is_some()
+            || (r.rollback_of.is_none() && !self.host.kept(sid).is_empty())
+            || self.device_has_control(sid);
         held.then_some(Reason::AgentNotReady)
     }
 }

@@ -1,5 +1,5 @@
 //! What the tests with the REAL Claude Code and Codex CLIs share
-//! (`tests/approvals_real_agents.rs`, `tests/force_send_capture.rs`): the
+//! (`tests/approvals_real_agents.rs`, `tests/mid_turn_capture.rs`): the
 //! rig (a temp profile, the real `atem runtime` and its workers, a fake
 //! Astation on the runtime's link and an authenticated r9 channel of a
 //! native member, with the fake relay collecting host-signed R9.9 hints),

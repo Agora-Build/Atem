@@ -29,10 +29,12 @@ use super::mcp_servers::Servers;
 use super::session_model::SignInWatch;
 use super::typed::Typed;
 use super::worker_approvals::{Approvals, Event as ApprovalEvent};
+use super::worker_aside::{self, Aside, Do, Input, Seen};
 use super::worker_command::{CLEAR_KEYS, Close, Commands, Looked};
 use super::worker_protocol::{
-    APPROVAL_HANDED, APPROVAL_IN_DIALOG, Activity, BrokerMsg, Held, MAX_LINE, MAX_OUTPUT,
-    WorkerMsg, WorkerRecord, WorkerSpec, b64, decode_broker, encode_worker, write_bytes,
+    APPROVAL_HANDED, APPROVAL_IN_DIALOG, Activity, AsideStep, BrokerMsg, Draft, Held, MAX_LINE,
+    MAX_OUTPUT, WorkerMsg, WorkerRecord, WorkerSpec, b64, decode_broker, encode_worker,
+    write_bytes,
 };
 use crate::chat::adapter::{AgentAdapter, AgentEvent, Capabilities, LogItem};
 use crate::chat::approvals::Agent;
@@ -40,7 +42,7 @@ use crate::chat::session::{ChatSession, State};
 use crate::pty_session::{FencedOutcome, PtyEvent, PtyHandle, PtyInput, SpawnSpec};
 use crate::session::{Provider, SessionId};
 use crate::session_protocol::host::{
-    DETAIL_MENU_NOT_CLOSED, DETAIL_MENU_OPEN, DETAIL_UNKNOWN_COMMAND,
+    DETAIL_MENU_NOT_CLOSED, DETAIL_MENU_OPEN, DETAIL_UNKNOWN_COMMAND, DETAIL_UNSENT_INPUT,
 };
 use crate::terminal_share::SharedTerminal;
 use anyhow::{Context, Result, anyhow, bail};
@@ -65,6 +67,8 @@ const HANDSHAKE: Duration = Duration::from_secs(2);
 pub const ANOTHER_BROKER: &str = "another broker is connected to this worker";
 /// How often the chat adapter is read.
 const CHAT_POLL: Duration = Duration::from_millis(200);
+/// How often a Send Anyway is looked at while the agent draws nothing.
+const ASIDE_POLL: Duration = Duration::from_millis(20);
 /// Input after the one that released a waiting hook (which is consumed) is
 /// consumed too while the released hooks still run, at most this long (they
 /// notice within ~100 ms): the user saw only Codex's hook wait, never its
@@ -660,7 +664,7 @@ struct Worker {
     dialog_on_screen: bool,
     /// The agent asks a question on the canonical screen
     /// (`chat::claude::question_on_screen`, `chat::codex::question_on_screen`):
-    /// force sends are held (an Enter would pick an answer).
+    /// mid-turn messages are held (an Enter would pick an answer).
     question_on_screen: bool,
     /// The agent asks one while it may read ready
     /// (`chat::codex::ready_question_on_screen`): every chat prompt and
@@ -682,9 +686,37 @@ struct Worker {
     /// The terminal input count when that menu opened, until the input box is
     /// back.
     menu_from: Option<u64>,
-    /// Force sends written to the agent (`paste` with `force_send`): seq →
+    /// A Send Anyway that runs.
+    aside: Option<Aside>,
+    /// The input box holds text that can be set aside, as last told to the
+    /// broker.
+    aside_offered: bool,
+    /// Claude Code holds a draft that was set aside, by a Send Anyway or by a
+    /// Ctrl+S typed at the terminal: true until its screen says otherwise.
+    stashed: bool,
+    /// `stashed`, as last told to the broker.
+    stash_told: bool,
+    /// A text that went in while a draft was set aside: the box says whether
+    /// that is back only after this.
+    entered: Option<Entered>,
+    /// A Send Anyway asked for the next message, and the broker didn't answer
+    /// yet.
+    next_asked: bool,
+    /// What the input box shows, and since when.
+    seen: Option<(Seen, Instant)>,
+    /// Text typed during a Send Anyway, until the box takes it.
+    kept_text: Vec<KeptText>,
+    /// When the last key went to the agent's input, typed at the terminal or
+    /// the worker's own.
+    typed_at: Option<Instant>,
+    /// When the agent drew last.
+    drawn_at: Option<Instant>,
+    /// The last write with text for the agent's input, while the agent drew
+    /// nothing since: its box shows what was there before.
+    undrawn: Option<u64>,
+    /// Mid-turn messages written to the agent (`paste` with `mid_turn`): seq →
     /// (text, when), until their write's outcome.
-    force_pastes: std::collections::HashMap<u64, (String, i64)>,
+    mid_turn_pastes: std::collections::HashMap<u64, (String, i64)>,
     share: SharedTerminal,
     /// The agent's output for the session log.
     log: super::session_log::SessionLog,
@@ -723,6 +755,21 @@ struct Worker {
     cred: Option<WorkerCred>,
     /// The MCP servers its agent has, until it ends.
     mcp: Servers,
+}
+
+/// A text that goes in, with its Enter, while a draft is set aside.
+struct Entered {
+    write: u64,
+    /// When it went in: the agent's first drawing after it, if that is later.
+    /// None: it is on its way.
+    at: Option<Instant>,
+}
+
+/// Text typed during a Send Anyway that the agent's input couldn't take yet.
+struct KeptText {
+    text: Vec<u8>,
+    /// Of a remote controller: its input epoch and its lease's deadline.
+    fence: Option<(u64, u64)>,
 }
 
 /// A `credentials` session's key proxy, its credential's refreshes, and a
@@ -971,7 +1018,18 @@ pub async fn serve(spec: WorkerSpec, listener: UnixListener, options: WorkerOpti
         held: (None, false),
         commands: Commands::default(),
         menu_from: None,
-        force_pastes: Default::default(),
+        aside: None,
+        aside_offered: false,
+        stashed: false,
+        stash_told: false,
+        entered: None,
+        next_asked: false,
+        seen: None,
+        kept_text: Vec::new(),
+        typed_at: None,
+        drawn_at: None,
+        undrawn: None,
+        mid_turn_pastes: Default::default(),
         offset: 0,
         dropped: 0,
         has_chat: adapter.is_some(),
@@ -1127,6 +1185,15 @@ impl Worker {
     }
 
     fn send(&mut self, message: &WorkerMsg) {
+        if let WorkerMsg::WriteResult { seq, ok: false, .. } = message
+            && (self.entered.as_ref()).is_some_and(|e| e.write == *seq && e.at.is_none())
+        {
+            self.entered = None;
+            self.typed_at = Some(Instant::now());
+        }
+        if let WorkerMsg::WriteResult { seq, ok: false, .. } = message {
+            self.not_typed(*seq);
+        }
         if let Some(conn) = &self.conn {
             conn.send(message);
         }
@@ -1162,12 +1229,7 @@ impl Worker {
             state: self.activity,
         });
         self.held = self.holds_now();
-        let (why, all) = self.held;
-        conn.send(&WorkerMsg::PromptsHeld {
-            why,
-            all: all && why == Some(Held::Question),
-            menu: self.chat.status().menu,
-        });
+        conn.send(&self.prompts_held());
         self.conn = Some(conn);
         if self.adapter.is_some() || !self.chat_backlog.is_empty() {
             // The snapshot covers what the backlog held (the worker's chat
@@ -1233,14 +1295,7 @@ impl Worker {
                         Some(Err(text)) => self.send(&WorkerMsg::Error { text }),
                         None => {
                             // The broker went away; the agent keeps running.
-                            // Its approvals went with it: the agent asks.
-                            self.release_approvals();
-                            self.consume = None;
-                            self.commands.broker_gone();
-                            if let Some(cred) = self.cred.as_mut() {
-                                cred.refreshes.disconnected();
-                            }
-                            self.conn = None;
+                            self.broker_gone();
                         }
                     }
                 }
@@ -1261,8 +1316,12 @@ impl Worker {
                         }
                     }
                 }
+                _ = tokio::time::sleep(ASIDE_POLL), if self.aside.is_some() => {}
                 _ = poll.tick() => {
                     self.poll_chat();
+                    if self.aside.is_none() {
+                        self.follow_draft();
+                    }
                     self.follow_commands();
                     self.poll_approvals();
                     self.refresh_credential();
@@ -1272,6 +1331,7 @@ impl Worker {
                     }
                 }
             }
+            self.follow_aside();
             self.resync();
         }
     }
@@ -1293,17 +1353,42 @@ impl Worker {
                 Ok(Err(text)) => self.send(&WorkerMsg::Error { text }),
                 Err(TryRecvError::Empty) => return false,
                 Err(TryRecvError::Disconnected) => {
-                    self.release_approvals();
-                    self.consume = None;
-                    self.commands.broker_gone();
-                    if let Some(cred) = self.cred.as_mut() {
-                        cred.refreshes.disconnected();
-                    }
-                    self.conn = None;
+                    self.broker_gone();
                     return false;
                 }
             }
         }
+    }
+
+    /// Its approvals went with it (the agent asks), and what it sent.
+    fn broker_gone(&mut self) {
+        self.release_approvals();
+        self.consume = None;
+        self.commands.broker_gone();
+        self.next_asked = false;
+        if let Some(entered) = &mut self.entered
+            && entered.at.is_none()
+        {
+            // The message itself may not come any more.
+            let now = Some(Instant::now());
+            (entered.at, self.typed_at) = (now, now);
+        }
+        if let Some(aside) = &mut self.aside {
+            aside.broker_gone();
+            for keys in &mut aside.keys {
+                // Counted now, for the next broker, which nobody of these
+                // tells what became of them.
+                if let BrokerMsg::Write { seq, bytes, .. } = keys
+                    && counts(std::mem::replace(seq, OWN_KEYS), bytes)
+                {
+                    self.input.count_input();
+                }
+            }
+        }
+        if let Some(cred) = self.cred.as_mut() {
+            cred.refreshes.disconnected();
+        }
+        self.conn = None;
     }
 
     async fn flush_conn(&self) {
@@ -1332,6 +1417,12 @@ impl Worker {
             Some(PtyEvent::Output(bytes)) => {
                 let start = self.offset;
                 let text = self.share.process(&mut self.parser, &self.input, &bytes);
+                self.drawn_at = Some(Instant::now());
+                if self.undrawn.take().is_some()
+                    && let Some(Entered { at: Some(at), .. }) = &mut self.entered
+                {
+                    *at = Instant::now();
+                }
                 self.log.append(&text);
                 type Check = fn(&str) -> bool;
                 type InputBox = fn(&str) -> Option<&str>;
@@ -1364,6 +1455,7 @@ impl Worker {
                         self.question_on_screen = question(&contents);
                         self.ready_question_on_screen = ready_question(&contents);
                         self.hold_prompts();
+                        self.follow_draft();
                     }
                     if self
                         .sign_in_watch
@@ -1386,16 +1478,33 @@ impl Worker {
             }
             // The worker's own keys: nobody waits for their outcome.
             Some(PtyEvent::Fenced {
-                sequence: OWN_KEYS, ..
-            }) => {}
+                sequence: OWN_KEYS,
+                outcome,
+            }) => {
+                if !matches!(outcome, FencedOutcome::Written(_)) {
+                    self.not_typed(OWN_KEYS);
+                }
+            }
             Some(PtyEvent::Fenced { sequence, outcome }) => {
+                if let Some(entered) = &mut self.entered
+                    && entered.write == sequence
+                    && matches!(outcome, FencedOutcome::Written(_))
+                {
+                    let now = Some(Instant::now());
+                    (entered.at, self.typed_at) = (now, now);
+                    self.undrawn = Some(sequence);
+                }
+                if let Some(aside) = &mut self.aside {
+                    let ok = matches!(outcome, FencedOutcome::Written(_));
+                    aside.written(sequence, ok, Instant::now());
+                }
                 if !matches!(outcome, FencedOutcome::Written(_)) {
                     self.commands.not_written(sequence);
                 } else if self.commands.written(sequence, Instant::now()) {
                     // Answered once it is known what became of it.
                     return;
                 }
-                if let Some((text, at_ms)) = self.force_pastes.remove(&sequence)
+                if let Some((text, at_ms)) = self.mid_turn_pastes.remove(&sequence)
                     && !matches!(outcome, FencedOutcome::Written(_))
                 {
                     // Not written after all: nothing of the agent's is it.
@@ -1417,6 +1526,7 @@ impl Worker {
                             let count = self.input.count_input();
                             let keys = format!("/model {model}");
                             self.typed.on_input(keys.as_bytes(), count, false);
+                            self.types(OWN_KEYS, keys.as_bytes());
                         }
                         _ => {}
                     }
@@ -1459,6 +1569,9 @@ impl Worker {
     fn agent_exited(&mut self, status: String) {
         self.events = None;
         self.commands.exited();
+        self.aside = None;
+        self.entered = None;
+        self.kept_text.clear();
         self.poll_chat();
         if let Some(mut approvals) = self.approvals.take() {
             let events = approvals.process_ended();
@@ -1493,13 +1606,50 @@ impl Worker {
 
     /// Handles one broker message; true when the worker should end now. A
     /// message for the agent waits while it isn't known what a command just
-    /// typed does (at most 2 s, `follow_commands`).
+    /// typed does (at most 2 s, `follow_commands`). While a typed text is set
+    /// aside, keys wait until it is back, and only the message that was asked
+    /// for goes. An Esc, the app's Stop, waits for nothing: it ends that.
     fn broker_message(&mut self, message: BrokerMsg) -> bool {
+        if let BrokerMsg::Write { bytes, .. } = &message
+            && write_bytes(bytes).is_ok_and(|bytes| bytes == b"\x1b")
+            && let Some(aside) = &self.aside
+        {
+            let draft = aside.stopped();
+            self.aside_over(draft);
+        }
+        let answer = matches!(
+            message,
+            BrokerMsg::Paste { .. } | BrokerMsg::NoMessage { .. }
+        ) && std::mem::take(&mut self.next_asked);
+        match (&mut self.aside, &message) {
+            (Some(aside), BrokerMsg::Write { .. }) => {
+                aside.keys.push(message);
+                return false;
+            }
+            (Some(aside), BrokerMsg::Paste { seq, .. }) if aside.takes() => {
+                aside.writes(*seq, Instant::now());
+            }
+            // Too late: the typed text may be back in the box.
+            (aside, BrokerMsg::Paste { seq, .. } | BrokerMsg::Model { seq, .. })
+                if aside.is_some() || answer =>
+            {
+                self.send(&consumed(*seq, DETAIL_UNSENT_INPUT));
+                return false;
+            }
+            _ => {}
+        }
+        if let BrokerMsg::Write { seq, bytes, .. } = &message
+            && !self.kept_text.is_empty()
+            && counts(*seq, bytes)
+        {
+            // It was typed before these keys.
+            self.write_kept_text();
+        }
         let held = self.held_why().is_some();
         if matches!(message, BrokerMsg::Paste { .. } | BrokerMsg::Model { .. })
             && self.commands.waits(Instant::now(), held)
         {
-            self.commands.wait(message);
+            self.commands.wait(message, self.input.input_count());
             return false;
         }
         self.handle(message)
@@ -1509,10 +1659,10 @@ impl Worker {
         // Counted as the broker counted it, whether it is written or not:
         // the marks compare the two counts.
         let mut counted = false;
-        if let BrokerMsg::Write { bytes, .. } = &message
-            && let Ok(bytes) = write_bytes(bytes)
-            && crate::pty_session::may_leave_a_draft(&bytes)
+        if let BrokerMsg::Write { seq, bytes, .. } = &message
+            && counts(*seq, bytes)
         {
+            let bytes = write_bytes(bytes).unwrap_or_default();
             self.chat.on_input(&bytes, self.input.count_input());
             counted = true;
         }
@@ -1538,16 +1688,10 @@ impl Worker {
         // Enter would answer it (a release or a hook's end not yet passed
         // on is latched first).
         self.latch_dialogs();
-        let force = matches!(
-            &message,
-            BrokerMsg::Paste {
-                force_send: true,
-                ..
-            }
-        );
+        let mid_turn = matches!(&message, BrokerMsg::Paste { mid_turn: true, .. });
         if let BrokerMsg::Paste { seq, .. } | BrokerMsg::Model { seq, .. } = &message
             && let (Some(why), all) = self.holds_now()
-            && (all || force)
+            && (all || mid_turn)
         {
             self.send(&consumed(*seq, why.consumed_text()));
             return false;
@@ -1597,10 +1741,10 @@ impl Worker {
             } => {
                 let result = write_bytes(&bytes)
                     .map_err(|e| anyhow!(e))
-                    .and_then(|bytes| self.admit(input_epoch).map(|()| bytes));
+                    .and_then(|bytes| self.admit(input_epoch).map(|_| bytes));
                 match result {
                     Ok(bytes) => {
-                        self.typed_at_the_terminal(&bytes);
+                        self.typed_at_the_terminal(seq, &bytes);
                         match self.input.write_fenced(bytes, input_epoch, seq, not_after) {
                             Ok(()) => self.input_sent(),
                             Err(error) => self.send(&failed(seq, error.to_string())),
@@ -1614,28 +1758,29 @@ impl Worker {
                 text,
                 input_epoch,
                 not_after,
-                force_send,
+                mid_turn,
                 request_id,
+                message,
                 command,
                 ..
-            } => match self.admit(input_epoch) {
-                Ok(()) => match if force_send {
+            } => match self.admit(if message { OWN_EPOCH } else { input_epoch }) {
+                Ok(epoch) => match if mid_turn {
                     self.input
-                        .paste_fenced_force(&text, input_epoch, seq, not_after)
+                        .paste_fenced_mid_turn(&text, epoch, seq, not_after)
                 } else {
-                    self.input.paste_fenced(&text, input_epoch, seq, not_after)
+                    self.input.paste_fenced(&text, epoch, seq, not_after)
                 } {
                     Ok(()) => {
                         if command {
                             let request_id = request_id.unwrap_or_default();
                             self.commands.typed(seq, request_id, text, now_ms());
-                        } else if force_send {
+                        } else if mid_turn {
                             // Written while the agent works: its records
                             // pair with it here as at the broker.
                             let at_ms = now_ms();
                             self.chat
                                 .delivered_write(&text, at_ms, Instant::now(), request_id);
-                            self.force_pastes.insert(seq, (text, at_ms));
+                            self.mid_turn_pastes.insert(seq, (text, at_ms));
                         }
                         self.input_sent()
                     }
@@ -1653,6 +1798,13 @@ impl Worker {
             BrokerMsg::CloseMenu { seq } => {
                 self.commands.close(seq, Instant::now());
                 self.close_menu();
+            }
+            BrokerMsg::SetAside { seq, messages } => self.set_aside(seq, messages),
+            BrokerMsg::BesideADraft { seq } => self.enters_beside_a_draft(seq),
+            BrokerMsg::NoMessage { seq } => {
+                if let Some(aside) = self.aside.as_mut().filter(|a| a.seq == seq) {
+                    aside.no_more();
+                }
             }
             BrokerMsg::SetInputEpoch { epoch } => {
                 self.input.raise_input_epoch(epoch);
@@ -1804,14 +1956,32 @@ impl Worker {
         let input_count = self.input.input_count();
         if self.chat.input_mark() >= from {
             self.chat.input_emptied(input_count);
-            self.send(&WorkerMsg::InputEmptied { input_count });
+            self.tell_draft();
+            self.send(&WorkerMsg::InputEmptied {
+                input_count,
+                all: false,
+            });
         }
+    }
+
+    /// `keys` go to the agent's input, as the write `seq`.
+    fn types(&mut self, seq: u64, keys: &[u8]) {
+        self.typed_at = Some(Instant::now());
+        if !crate::pty_session::typed_text(keys).is_empty() {
+            self.undrawn = Some(seq);
+        }
+    }
+
+    /// The write `seq` didn't reach the agent.
+    fn not_typed(&mut self, seq: u64) {
+        self.undrawn.take_if(|write| *write == seq);
     }
 
     /// Terminal input on its way to the agent, counted already: whether it
     /// leaves a draft. Before the session starts `ChatSession::on_input` tells
     /// too, and a dialog or a question on the screen takes its answer.
-    fn typed_at_the_terminal(&mut self, bytes: &[u8]) {
+    fn typed_at_the_terminal(&mut self, seq: u64, bytes: &[u8]) {
+        self.types(seq, bytes);
         let state = self.chat.status().state;
         let input_count = self.input.input_count();
         let counts = crate::pty_session::may_leave_a_draft(bytes);
@@ -1841,6 +2011,8 @@ impl Worker {
         if counts {
             self.answer_from = None;
         }
+        // Ctrl+S, before the screen shows what it did.
+        self.stashed |= bytes.contains(&0x13) && self.program() == Some(Provider::Claude);
         let typing = std::mem::replace(&mut self.typing, counts && bytes != b"\x12");
         let cleared = self.chat.on_key(bytes);
         let emptied = if bytes == b"\x03" {
@@ -1856,10 +2028,22 @@ impl Worker {
         } else {
             false
         };
-        if emptied {
+        if self.stashed && counts {
+            // This key may have brought it back: there is text until the box
+            // is seen without (`box_rests`).
+            self.typed.is_back(input_count);
+            let on_its_way = (self.entered.as_ref()).is_some_and(|e| e.at.is_none());
+            if bytes.contains(&b'\r') && !on_its_way {
+                self.entered_already();
+            }
+        } else if emptied {
             self.typed = Typed::default();
             self.chat.input_emptied(input_count);
-            self.send(&WorkerMsg::InputEmptied { input_count });
+            self.tell_draft();
+            self.send(&WorkerMsg::InputEmptied {
+                input_count,
+                all: false,
+            });
         }
     }
 
@@ -1875,10 +2059,10 @@ impl Worker {
         let menu = self.commands.menu(now, why.is_some());
         // An approval, a menu, or a question shown while the agent may read
         // ready, holds every chat prompt and `model` switch; any other
-        // question force sends only (a prompt to a ready agent keeps today's
+        // question mid-turn messages only (a prompt to a ready agent keeps today's
         // holds).
         self.input.hold_prompts(all || menu);
-        self.input.hold_force_sends(why == Some(Held::Question));
+        self.input.hold_mid_turn(why == Some(Held::Question));
         let menu_changed = self.chat.set_menu(menu).is_some();
         if menu {
             let input_count = self.input.input_count();
@@ -1891,11 +2075,287 @@ impl Worker {
         }
         if menu_changed || (why, all) != self.held {
             self.held = (why, all);
-            self.send(&WorkerMsg::PromptsHeld {
-                why,
-                all: all && why == Some(Held::Question),
-                menu,
-            });
+            self.send(&self.prompts_held());
+        }
+    }
+
+    fn prompts_held(&self) -> WorkerMsg {
+        let (why, all) = self.held;
+        WorkerMsg::PromptsHeld {
+            why,
+            all: all && why == Some(Held::Question),
+            menu: self.chat.status().menu,
+            aside: self.aside_offered,
+            draft_aside: self.stash_told,
+        }
+    }
+
+    // ── Send Anyway (`worker_aside`) ──
+
+    fn program(&self) -> Option<Provider> {
+        Some(match self.adapter.as_ref()? {
+            ChatAdapter::Claude(_) => Provider::Claude,
+            ChatAdapter::Codex(_) => Provider::Codex,
+        })
+    }
+
+    /// What the agent's input box shows.
+    fn input_box(&self) -> Option<Seen> {
+        Some(worker_aside::look(self.parser.screen(), self.program()?))
+    }
+
+    /// The screen changed, or some time went by: looks at the text typed at the
+    /// terminal, and tells the broker whether it can be set aside.
+    fn follow_draft(&mut self) {
+        let now = Instant::now();
+        let typed = self.stashed || self.chat.has_unsent_input(self.input.input_count());
+        let seen = (typed || self.aside.is_some())
+            .then(|| self.input_box())
+            .flatten();
+        if self.seen.as_ref().map(|(seen, _)| seen) != seen.as_ref() {
+            self.seen = seen.clone().map(|seen| (seen, now));
+        }
+        self.stashed |= seen.as_ref().is_some_and(|s| s.stashed == Some(true));
+        let free = self.input_takes_keys();
+        if let (Some(aside), Some(seen)) = (&mut self.aside, &seen) {
+            aside.on_screen(seen.clone(), now);
+        } else if free {
+            self.box_rests(now);
+        }
+        self.tell_draft();
+    }
+
+    /// Tells the broker of the draft in the box and of the one set aside, if that
+    /// is new.
+    fn tell_draft(&mut self) {
+        let offered = self.aside.is_none()
+            && !self.stashed
+            && self.kept_text.is_empty()
+            && self.input_takes_keys()
+            && (self.seen.as_ref()).is_some_and(|(seen, _)| seen.can_be_set_aside());
+        // A Send Anyway looks after its own.
+        let stashed = self.stashed && self.aside.is_none();
+        if (offered, stashed) != (self.aside_offered, self.stash_told) {
+            (self.aside_offered, self.stash_told) = (offered, stashed);
+            self.send(&self.prompts_held());
+        }
+    }
+
+    /// What the box shows once the last key is done: whether a draft is still
+    /// set aside, and whether anything is left.
+    fn box_rests(&mut self, now: Instant) {
+        let Some((seen, since)) = &self.seen else {
+            return;
+        };
+        let rests = worker_aside::rests(*since, self.typed_at, self.drawn_at, now);
+        let is_known = |entered: &Entered| {
+            (entered.at).is_some_and(|at| worker_aside::is_known(seen, *since, at, now))
+        };
+        if !rests || self.undrawn.is_some() || !self.entered.as_ref().is_none_or(is_known) {
+            return;
+        }
+        self.entered = None;
+        if !self.kept_text.is_empty() {
+            return self.write_kept_text();
+        }
+        if seen.stashed == Some(false) {
+            self.stashed = false;
+        }
+        let input_count = self.input.input_count();
+        let unsent = self.typed.is_there() || self.chat.has_unsent_input(input_count);
+        if unsent && seen.input == Input::Empty {
+            self.input_is_empty(input_count);
+        }
+    }
+
+    /// The box was seen empty: nothing typed is left in it. A draft may still be
+    /// set aside, which the broker hears first.
+    fn input_is_empty(&mut self, input_count: u64) {
+        self.typed = Typed::default();
+        self.chat.input_is_empty(input_count);
+        self.tell_draft();
+        self.send(&WorkerMsg::InputEmptied {
+            input_count,
+            all: true,
+        });
+    }
+
+    /// `BesideADraft`: from now on there may be text in the box, until that is
+    /// seen without.
+    fn enters_beside_a_draft(&mut self, seq: u64) {
+        let input_count = self.input.count_input();
+        self.typed.is_back(input_count);
+        self.entered = Some(Entered {
+            write: seq,
+            at: None,
+        });
+    }
+
+    /// An Enter just went in while a draft is set aside, no message of the
+    /// broker's.
+    fn entered_already(&mut self) {
+        self.entered = Some(Entered {
+            write: OWN_KEYS,
+            at: Some(Instant::now()),
+        });
+    }
+
+    /// The keys go into the agent's input: no dialog, question or menu takes
+    /// them.
+    fn input_takes_keys(&self) -> bool {
+        self.held_why().is_none() && !self.chat.status().menu
+    }
+
+    fn set_aside(&mut self, seq: u64, messages: usize) {
+        self.follow_draft();
+        let free = self.aside.is_none()
+            && !self.stashed
+            && self.kept_text.is_empty()
+            && self.exited.is_none();
+        let (Some(program), Some(seen), true) = (self.program(), self.seen.clone(), free) else {
+            let step = AsideStep::Over { draft: None };
+            return self.send(&WorkerMsg::Aside { seq, step });
+        };
+        let now = Instant::now();
+        self.aside = Some(Aside::new(seq, messages, program, seen, self.typed_at, now));
+        self.follow_aside();
+    }
+
+    /// Goes on with a Send Anyway.
+    fn follow_aside(&mut self) {
+        while let Some(aside) = &self.aside {
+            let seq = aside.seq;
+            let held = !self.input_takes_keys();
+            let step = (self.aside.as_mut()).and_then(|a| a.step(Instant::now(), held));
+            match step {
+                None => return,
+                Some(Do::Press(key)) => self.press(key),
+                Some(Do::Next) => {
+                    self.next_asked = true;
+                    self.send(&WorkerMsg::Aside {
+                        seq,
+                        step: AsideStep::Next,
+                    });
+                }
+                Some(Do::Over(draft)) => self.aside_over(draft),
+            }
+        }
+    }
+
+    /// The draft is where `draft` says. What was typed meanwhile goes in as it
+    /// was typed, if the text is in the box and takes the keys; else only its
+    /// text does, once the box can take it: an Enter would send that alone, or
+    /// answer a dialog.
+    fn aside_over(&mut self, draft: Option<Draft>) {
+        let Some(aside) = self.aside.take() else {
+            return;
+        };
+        match draft {
+            // Counted as the broker counts it, at `Over`.
+            Some(Draft::Back) => {
+                let input_count = self.input.count_input();
+                self.typed.is_back(input_count);
+                self.stashed = false;
+            }
+            Some(Draft::SetAside) if self.program() == Some(Provider::Claude) => {
+                self.stashed = true;
+                // A message may have gone just now.
+                self.entered_already();
+            }
+            Some(Draft::SetAside) => self.stashed = false,
+            None => {}
+        }
+        self.send(&WorkerMsg::Aside {
+            seq: aside.seq,
+            step: AsideStep::Over { draft },
+        });
+        if draft != Some(Draft::SetAside) && self.input_takes_keys() {
+            for mut keys in aside.keys {
+                // This machine's keys: control may have changed since.
+                if let BrokerMsg::Write {
+                    input_epoch,
+                    not_after: None,
+                    ..
+                } = &mut keys
+                {
+                    *input_epoch = self.input.input_epoch().max(*input_epoch);
+                }
+                self.broker_message(keys);
+            }
+        } else {
+            self.keep_text(aside.keys);
+        }
+        self.follow_draft();
+    }
+
+    /// Keeps the text of `keys` for the box.
+    fn keep_text(&mut self, keys: Vec<BrokerMsg>) {
+        let mut counted = 0;
+        let mut kept: Vec<KeptText> = Vec::new();
+        for keys in keys {
+            let BrokerMsg::Write {
+                seq,
+                bytes,
+                input_epoch,
+                not_after,
+                ..
+            } = keys
+            else {
+                continue;
+            };
+            if counts(seq, &bytes) {
+                self.input.count_input();
+            }
+            let bytes = match write_bytes(&bytes) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    self.send(&failed(seq, error));
+                    continue;
+                }
+            };
+            counted += u64::from(crate::pty_session::may_leave_a_draft(&bytes));
+            if not_after.is_some()
+                && let Err(error) = self.admit(input_epoch)
+            {
+                self.refused(seq, error);
+                continue;
+            }
+            self.send(&written(seq, bytes.len()));
+            let fence = not_after.map(|deadline| (input_epoch, deadline));
+            // A long paste comes in parts.
+            match kept.last_mut() {
+                Some(last) if last.fence.is_some() == fence.is_some() => {
+                    last.text.extend(bytes);
+                    last.fence = fence;
+                }
+                _ => kept.push(KeptText { text: bytes, fence }),
+            }
+        }
+        for kept in &mut kept {
+            kept.text = crate::pty_session::typed_text(&kept.text);
+        }
+        kept.retain(|kept| !kept.text.is_empty());
+        let input_count = self.input.input_count();
+        if !kept.is_empty() {
+            self.typed.is_back(input_count);
+            self.kept_text.extend(kept);
+        } else if counted > 0 {
+            self.typed_nothing(input_count - counted);
+        }
+    }
+
+    /// The text kept goes into the box, if that is there and takes it. A
+    /// controller's whose lease is over doesn't.
+    fn write_kept_text(&mut self) {
+        if self.aside.is_some() || !self.commands.box_is_there() || !self.input_takes_keys() {
+            return;
+        }
+        let now = crate::pty_session::monotonic_ns();
+        for KeptText { text, fence } in std::mem::take(&mut self.kept_text) {
+            let valid = |(epoch, deadline)| epoch >= self.input.input_epoch() && deadline > now;
+            if fence.is_none_or(valid) {
+                self.press_until(&text, fence);
+            }
         }
     }
 
@@ -1907,10 +2367,18 @@ impl Worker {
         self.close_menu();
         loop {
             let held = self.held_why().is_some();
-            let Some(message) = self.commands.next_waiting(Instant::now(), held) else {
+            let next = self.commands.next_waiting(Instant::now(), held);
+            let Some((message, input_count)) = next else {
                 return;
             };
             self.hold_prompts();
+            if let BrokerMsg::Paste { seq, .. } | BrokerMsg::Model { seq, .. } = &message
+                && self.typed.since(input_count)
+            {
+                // The text would be joined to what was typed meanwhile.
+                self.send(&consumed(*seq, DETAIL_UNSENT_INPUT));
+                continue;
+            }
             self.handle(message);
         }
     }
@@ -1978,8 +2446,16 @@ impl Worker {
 
     /// Writes keys of the worker's own, under no controller's epoch.
     fn press(&mut self, keys: &[u8]) {
+        self.press_until(keys, None);
+    }
+
+    /// `press`, for a controller with its input epoch and its lease's deadline.
+    fn press_until(&mut self, keys: &[u8], fence: Option<(u64, u64)>) {
+        self.types(OWN_KEYS, keys);
         let keys = keys.to_vec();
-        if let Err(error) = self.input.write_fenced(keys, u64::MAX, OWN_KEYS, None) {
+        let (epoch, not_after) = fence.map_or((OWN_EPOCH, None), |(e, at)| (e, Some(at)));
+        if let Err(error) = self.input.write_fenced(keys, epoch, OWN_KEYS, not_after) {
+            self.not_typed(OWN_KEYS);
             eprintln!("atem worker: could not press a key: {error}");
         }
     }
@@ -2158,16 +2634,19 @@ impl Worker {
     }
 
     /// A write or paste may go on: the agent runs and `input_epoch` is not
-    /// older than the current epoch (a newer one becomes current).
-    fn admit(&mut self, input_epoch: u64) -> Result<()> {
+    /// older than the current epoch (a newer one becomes current, but for
+    /// `OWN_EPOCH`). The epoch it goes under.
+    fn admit(&mut self, input_epoch: u64) -> Result<u64> {
         if self.exited.is_some() {
             bail!("the agent exited");
         }
         if input_epoch < self.input.input_epoch() {
             return Err(anyhow!(StaleEpoch));
         }
-        self.input.raise_input_epoch(input_epoch);
-        Ok(())
+        if input_epoch != OWN_EPOCH {
+            self.input.raise_input_epoch(input_epoch);
+        }
+        Ok(input_epoch)
     }
 
     fn refused(&mut self, seq: u64, error: anyhow::Error) {
@@ -2512,6 +2991,10 @@ struct Consume {
 /// The sequence number of the keys the worker presses itself.
 const OWN_KEYS: u64 = u64::MAX;
 
+/// The input epoch of what no change of control drops: the worker's own keys and
+/// chat messages.
+const OWN_EPOCH: u64 = u64::MAX;
+
 fn written(seq: u64, bytes_written: usize) -> WorkerMsg {
     WorkerMsg::WriteResult {
         seq,
@@ -2522,6 +3005,12 @@ fn written(seq: u64, bytes_written: usize) -> WorkerMsg {
         consumed: false,
         error: None,
     }
+}
+
+/// Whether the write `seq` of `bytes` is one more terminal input: it may leave a
+/// draft, and wasn't counted yet (`broker_gone`).
+fn counts(seq: u64, bytes: &str) -> bool {
+    seq != OWN_KEYS && write_bytes(bytes).is_ok_and(|b| crate::pty_session::may_leave_a_draft(&b))
 }
 
 /// Input consumed (nothing written) because it handed a waiting approval to
@@ -2644,7 +3133,7 @@ pub async fn run_worker(state: PathBuf, session_id: String) -> Result<()> {
 
 /// Why chat prompts are held, and whether every one (and every `model`
 /// switch) is: an approval always; a question shown while the agent may
-/// read ready (`ready_question`) too; any other question holds force sends
+/// read ready (`ready_question`) too; any other question holds mid-turn messages
 /// only.
 fn holds(approval: bool, question: bool, ready_question: bool) -> (Option<Held>, bool) {
     if approval {
@@ -2998,7 +3487,7 @@ mod hold_tests {
 
     /// An approval holds every chat prompt and `model` switch; a question
     /// shown while the agent may read ready (Codex's plan and rate-limit
-    /// prompts) too; any other question force sends only.
+    /// prompts) too; any other question mid-turn messages only.
     #[test]
     fn what_each_sign_holds() {
         assert_eq!(holds(false, false, false), (None, false));

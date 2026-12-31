@@ -403,6 +403,7 @@ mod tests {
                 status: "unknown".into(),
                 attached: true,
                 remote_control: None,
+                waiting: 0,
                 exited: None,
                 rows,
                 cols,

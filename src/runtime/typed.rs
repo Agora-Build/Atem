@@ -53,6 +53,25 @@ impl Typed {
         (self.length == 0 && !self.edited).then(|| self.from.take().unwrap_or(before))
     }
 
+    /// A text that was set aside is in the input again, or comes back into it by
+    /// itself, after the `input_count`th input.
+    pub fn is_back(&mut self, input_count: u64) {
+        if self.from.is_none() {
+            self.from = Some(input_count.saturating_sub(1));
+            self.length = 1;
+            self.edited = true;
+        }
+    }
+
+    pub fn is_there(&self) -> bool {
+        self.from.is_some()
+    }
+
+    /// Text typed after the `input_count`th input is there.
+    pub fn since(&self, input_count: u64) -> bool {
+        self.from.is_some_and(|from| from >= input_count)
+    }
+
     /// Of `input_count` inputs, those up to which nothing is left: what a
     /// turn that ends now leaves is no draft of theirs.
     pub fn sent(&self, input_count: u64) -> u64 {
@@ -114,6 +133,16 @@ mod tests {
         typed.on_input(b"n", 1, true);
         typed.on_input(b"\t", 2, true);
         assert_eq!(typed.sent(2), 2);
+    }
+
+    #[test]
+    fn only_what_was_typed_after_an_input_is_since_it() {
+        let mut typed = Typed::default();
+        typed.on_input(b"n", 4, false);
+        typed.on_input(b"o", 5, false);
+        assert!(typed.since(3) && !typed.since(4));
+        typed.on_input(b"\r", 6, false);
+        assert!(!typed.since(3));
     }
 
     /// A Backspace held a little longer than the text leaves nothing either.

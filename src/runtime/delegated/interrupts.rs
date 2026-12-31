@@ -473,6 +473,7 @@ impl HostBridge {
                 Ok(())
             })();
             stored.map_err(crate::runtime::store_busy::store_busy("rollback task"))?;
+            self.rollback_stored(&plan);
             // It may have taken a native's early stop: a held one gets its
             // place on the next admission pass.
             self.work.native_held_due = true;
@@ -623,6 +624,14 @@ impl HostBridge {
                     && s.state == crate::runtime::broker::SessionState::Running
                     && self.repos.repo_of(s.id.as_str()).is_none()
             })
+    }
+
+    /// `plan`'s rollback task was stored: the chat messages that wait on its
+    /// session wait for it too, from now on.
+    pub(super) fn rollback_stored(&mut self, plan: &InterruptPlan) {
+        if let (Some(r), Some(next)) = (&plan.rollback, &mut self.waiting.rollbacks) {
+            next.insert(r.session_id().to_string());
+        }
     }
 
     /// `plan`'s Esc, when its turn runs as the session's current turn, as

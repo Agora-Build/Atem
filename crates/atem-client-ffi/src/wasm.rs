@@ -4770,7 +4770,7 @@ impl ClientConnection {
     pub fn release(&self, session_id: String, now_ms: f64) -> JsResult<JsValue> {
         ok(self.0.release(session_id, ms(now_ms)?))
     }
-    /// The two optional arguments are last: `deliver` (`"force_send"`), then
+    /// The two optional arguments are last: `deliver` (`"queue"`), then
     /// `files` (the ids of uploaded files, an array of strings).
     #[wasm_bindgen(js_name = submitPrompt)]
     pub fn submit_prompt(
@@ -4782,10 +4782,10 @@ impl ClientConnection {
         deliver: Option<String>,
         files: Option<Vec<String>>,
     ) -> JsResult<JsValue> {
-        // `"force_send"`, or `undefined`/`null` for today's prompt.
+        // `"queue"`, or `undefined`/`null` for today's prompt.
         let deliver = match deliver.as_deref() {
             None => None,
-            Some("force_send") => Some(Deliver::ForceSend),
+            Some("queue") => Some(Deliver::Queue),
             Some(_) => return Err(bad("unknown deliver mode")),
         };
         let files = files.unwrap_or_default();
@@ -4907,8 +4907,11 @@ impl ClientConnection {
         session_id: String,
         request_ids: Vec<String>,
         now_ms: f64,
+        process_gen: Option<String>,
     ) -> JsResult<JsValue> {
-        ok(self.0.receipt_query(session_id, request_ids, ms(now_ms)?))
+        ok(self
+            .0
+            .receipt_query(session_id, request_ids, ms(now_ms)?, process_gen))
     }
     #[wasm_bindgen(js_name = approvalSeen)]
     pub fn approval_seen(

@@ -196,7 +196,7 @@ impl View {
     }
 
     /// The status row (`Atem | Claude|Codex | Local|Astation|… | C12M43D84 |
-    /// Station ✓|✗ …`).
+    /// 2 waiting | Station ✓|✗ …`, the messages only while some wait).
     pub fn status_line(&self) -> Line<'static> {
         let prefix = self.ui.prefix.label();
         if self.ui.help {
@@ -251,8 +251,12 @@ impl View {
         let disk = self.summary.as_ref().and_then(|s| now.disks.get(&s.cwd));
         let mut row = vec![Span::raw(format!("Atem | {provider} | {control} | "))];
         row.extend(health::spans(&now, disk.copied()));
+        let waiting = match self.summary.as_ref().map_or(0, |s| s.waiting) {
+            0 => String::new(),
+            n => format!(" | {n} waiting"),
+        };
         row.push(Span::raw(format!(
-            " | Station {link}{list}{notice} | {prefix} then ?:help"
+            "{waiting} | Station {link}{list}{notice} | {prefix} then ?:help"
         )));
         row.into()
     }
@@ -772,6 +776,7 @@ mod tests {
             status: "unknown".into(),
             attached: true,
             remote_control: None,
+            waiting: 0,
             exited: None,
             rows: 4,
             cols: 20,
@@ -882,6 +887,15 @@ mod tests {
         view.apply(RuntimeMsg::Station { connected: true });
         let mut remote = summary(SID);
         remote.remote_control = Some("Astation".into());
+        remote.waiting = 2;
+        view.apply(RuntimeMsg::Session {
+            session: remote.clone(),
+        });
+        assert_eq!(
+            view.status_line().to_string(),
+            "Atem | Codex | Astation | C--M--D-- | 2 waiting | Station ✓ | Ctrl+] then ?:help"
+        );
+        remote.waiting = 0;
         view.apply(RuntimeMsg::Session { session: remote });
         assert_eq!(
             view.status_line().to_string(),

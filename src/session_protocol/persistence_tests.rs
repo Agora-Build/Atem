@@ -410,6 +410,7 @@ fn a_run_stopped_before_its_recovery_never_vouches_for_a_crash() {
             principal: "c1".into(),
             control_gen: 1,
             provenance: None,
+            queue: false,
         })
         .unwrap();
     }
@@ -664,6 +665,7 @@ fn recovered_work_is_resolved_before_a_connect_changes_control() {
         principal: "c1".into(),
         control_gen: 1,
         provenance: None,
+        queue: false,
     })
     .unwrap();
     let mut host =

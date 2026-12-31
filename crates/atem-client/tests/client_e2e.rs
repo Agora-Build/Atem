@@ -30,7 +30,7 @@ use atem_client::push::{
 use atem_client::restore::{Enrollment, Freshness, RestoreError, RestoreFlow, UserNotice};
 use atem_client::session::client::ReplyOutcome;
 use atem_client::session::files::{ChatFile, FileState};
-use atem_client::session::wire::{Deliver, Op, ReceiptState};
+use atem_client::session::wire::{Deliver, Op, ReceiptState, SessionMessage};
 use atem_client::{KeyId, SignedObject};
 use serde_json::{Value, json};
 use support::host::{HostConn, HostCore, HostSession};
@@ -432,6 +432,7 @@ fn a_phone_a_desktop_a_bot_and_a_browser_use_the_host() {
             SES_A,
             &["bbbbbbbb-0000-4000-8000-000000000001".into()],
             now(),
+            None,
         )
         .unwrap();
     let ev = exchange(&mut p, &mut pw, &frame, now(), |e| {
@@ -550,6 +551,7 @@ fn a_phone_a_desktop_a_bot_and_a_browser_use_the_host() {
             SES_A,
             &["bbbbbbbb-0000-4000-8000-000000000002".into()],
             now(),
+            None,
         )
         .unwrap();
     let ev = exchange(&mut b, &mut bw, &frame, now(), |e| {
@@ -637,19 +639,75 @@ fn a_phone_a_desktop_a_bot_and_a_browser_use_the_host() {
     assert!(phone.connect(&mut pw2).is_ok());
 }
 
-/// `chat.force_send` (session-v1 §6): a prompt marked `deliver:
-/// "force_send"` goes only to a host listing the feature, and a hand-built
-/// one too (`send`); the receipt a working agent gives it (`delivered
-/// while busy`, no `result`) reads as any other.
+/// A sender asks what became of its message when the session is no longer in
+/// the list (session-v1 §6): with the `process_gen` it was sent to. In the
+/// list, the session's own is used, whatever is given.
 #[test]
-fn a_force_send_goes_only_to_a_host_listing_it() {
+fn a_receipt_query_reaches_a_session_out_of_the_list() {
+    let world = World::new(&L);
+    let log = world.log(&L);
+    let now = || world.mono();
+    let phone = Device::native(&world, "dev-phone", log);
+    let rid = "bbbbbbbb-0000-4000-8000-0000000000e1";
+    let query = |p: &mut Attached, wire: &mut Wire, process_gen: &str| {
+        let (_, frame) = p
+            .receipt_query(SES_A, &[rid.into()], now(), Some(process_gen))
+            .unwrap();
+        let ev = exchange(p, wire, &frame, now(), |e| {
+            e.iter()
+                .any(|e| matches!(e, Event::Session(m) if matches!(m.op, Op::Receipts { .. })))
+        });
+        ev.iter()
+            .find_map(|e| match e {
+                Event::Session(SessionMessage {
+                    op: Op::Receipts { receipts },
+                    ..
+                }) => Some(receipts.iter().map(|r| r.state).collect::<Vec<_>>()),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let mut wire = world.tcp();
+    let mut p = phone.connect(&mut wire).unwrap();
+    list(&mut p, &mut wire, now());
+    let sent_to = p.target(SES_A).unwrap().process_gen;
+    let (_, frame) = p
+        .submit_prompt(SES_A, rid, "npm test", &[], None, now())
+        .unwrap();
+    exchange(&mut p, &mut wire, &frame, now(), |e| {
+        has_receipt(e, ReceiptState::Completed)
+    });
+    let other = "99999999-9999-4999-8999-999999999999";
+    assert_eq!(query(&mut p, &mut wire, other), [ReceiptState::Completed]);
+
+    // A new connection that has no list: the host answers for that target.
+    let mut wire = world.tcp();
+    let mut p = phone.connect(&mut wire).unwrap();
+    assert!(p.target(SES_A).is_none());
+    assert_eq!(
+        p.receipt_query(SES_A, &[rid.into()], now(), None).err(),
+        Some(ConnectError::Request("unknown session"))
+    );
+    assert_eq!(
+        query(&mut p, &mut wire, &sent_to),
+        [ReceiptState::Completed]
+    );
+    assert!(query(&mut p, &mut wire, other).is_empty());
+}
+
+/// `chat.queue` (session-v1 §6): a prompt marked `deliver: "queue"` goes
+/// only to a host listing the feature, and a hand-built one too (`send`);
+/// the receipt a working agent gives it (`delivered while busy`, no
+/// `result`) reads as any other.
+#[test]
+fn a_queue_prompt_goes_only_to_a_host_listing_it() {
     let world = World::new(&L);
     let log = world.log(&L);
     let now = || world.mono();
     let phone = Device::native(&world, "dev-phone", log);
     let mut wire = world.tcp();
     let mut p = phone.connect(&mut wire).unwrap();
-    assert!(p.welcome().features.iter().any(|f| f == "chat.force_send"));
+    assert!(p.welcome().features.iter().any(|f| f == "chat.queue"));
     list(&mut p, &mut wire, now());
     let (_, frame) = p
         .submit_prompt(
@@ -657,7 +715,7 @@ fn a_force_send_goes_only_to_a_host_listing_it() {
             "bbbbbbbb-0000-4000-8000-0000000000f1",
             "also run the linter",
             &[],
-            Some(Deliver::ForceSend),
+            Some(Deliver::Queue),
             now(),
         )
         .unwrap();
@@ -667,8 +725,8 @@ fn a_force_send_goes_only_to_a_host_listing_it() {
     assert!(ev.iter().any(|e| matches!(e, Event::Session(m)
         if matches!(&m.op, Op::Receipt(r) if r.state == ReceiptState::Completed
             && r.detail.as_deref() == Some("delivered while busy") && r.result.is_none()))));
-    // A hand-built one names a mode whose feature the welcome lists:
-    // `queue` (reserved for `chat.queue`) isn't, so it is never sent.
+    // A hand-built one names a mode whose feature the welcome lists: one
+    // nobody defines isn't, so it is never sent.
     let binding = serde_json::to_value(p.binding(SES_A, now()).unwrap()).unwrap();
     let hand_built = |deliver: &str| {
         json!({"type": "session", "data": {"v": 1, "op": "submit",
@@ -677,13 +735,13 @@ fn a_force_send_goes_only_to_a_host_listing_it() {
             "payload": {"text": "x"}, "deliver": deliver}})
     };
     assert_eq!(
-        p.send(&hand_built("queue"), now()).err(),
+        p.send(&hand_built("later"), now()).err(),
         Some(ConnectError::Request("host feature not available"))
     );
     // A host without it is never sent the mark: refused before anything is
     // sealed, and the channel carries on.
     world.core.lock().unwrap().welcome_override =
-        Some(|w| w.features.retain(|f| f != "chat.force_send"));
+        Some(|w| w.features.retain(|f| f != "chat.queue"));
     let mut wire = world.tcp();
     let mut p = phone.connect(&mut wire).unwrap();
     list(&mut p, &mut wire, now());
@@ -693,7 +751,7 @@ fn a_force_send_goes_only_to_a_host_listing_it() {
             "bbbbbbbb-0000-4000-8000-0000000000f2",
             "also run the linter",
             &[],
-            Some(Deliver::ForceSend),
+            Some(Deliver::Queue),
             now(),
         )
         .err(),
@@ -703,7 +761,7 @@ fn a_force_send_goes_only_to_a_host_listing_it() {
     let hand_built = json!({"type": "session", "data": {"v": 1, "op": "submit",
         "id": "11111111-1111-4111-8111-0000000000fa", "binding": binding,
         "request_id": "bbbbbbbb-0000-4000-8000-0000000000fa", "kind": "prompt",
-        "payload": {"text": "x"}, "acquire": true, "deliver": "force_send"}});
+        "payload": {"text": "x"}, "acquire": true, "deliver": "queue"}});
     assert_eq!(
         p.send(&hand_built, now()).err(),
         Some(ConnectError::Request("host feature not available"))

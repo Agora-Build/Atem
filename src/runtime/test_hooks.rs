@@ -96,8 +96,8 @@
 //! 7's stand-in `ATEM_TEST_CUSTODY_PUTS` is gone: a copy the agent never
 //! wrote, stored at the Station, would read as one the host never wrote.
 //!
-//! For chat force send's capture with the real agents
-//! (`tests/force_send_capture.rs`):
+//! For the capture of messages sent during a turn, with the real agents
+//! (`tests/mid_turn_capture.rs`):
 //! - `ATEM_TEST_CHAT_PASTE=<dir>`, read once by the runtime: each pass the
 //!   broker takes `<dir>/paste-<n>.json` (`{session_id, text}`) in name
 //!   order, each removed as it is taken, and pastes `text` into that
@@ -1437,7 +1437,7 @@ mod tests {
         assert_eq!(std::fs::read_dir(chat.path()).unwrap().count(), 0);
     }
 
-    /// Release builds compile the chat force send capture's hooks out.
+    /// Release builds compile the mid-turn capture's hooks out.
     #[cfg(not(debug_assertions))]
     #[test]
     fn chat_paste_and_hook_events_are_off_in_release() {

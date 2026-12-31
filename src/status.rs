@@ -2741,6 +2741,7 @@ pub(crate) mod tests {
             status: status.into(),
             attached: false,
             remote_control: None,
+            waiting: 0,
             exited: None,
             rows: 24,
             cols: 80,
