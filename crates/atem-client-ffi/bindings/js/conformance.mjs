@@ -4354,7 +4354,7 @@ check("commands: each statement read, signed with a fresh confirmation and finis
     const e = throwsCode(() => new m.CommandRequest(c.frozen ? frozen : log, cmdStatement(c.fields), "k"), c.detail);
     eq(e.kind, "request", c.name);
   }
-  eq(cmd.texts.length, 144);
+  eq(cmd.texts.length, 164);
   for (const c of cmd.texts) eq(m.commandTextProblem(c.text) ?? null, c.problem, c.name);
 });
 check("commands: each message a host sends, read or refused with why", () => {

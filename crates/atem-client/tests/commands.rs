@@ -250,7 +250,7 @@ fn the_vectors_texts() {
         let problem = check_text(s(&case["text"])).err().map(problem_name);
         assert_eq!(problem, case["problem"].as_str(), "{}", case["name"]);
     }
-    assert_eq!(all(&v["texts"]).len(), 144);
+    assert_eq!(all(&v["texts"]).len(), 164);
 }
 
 /// Every character there is that shows as nothing or as a space is refused

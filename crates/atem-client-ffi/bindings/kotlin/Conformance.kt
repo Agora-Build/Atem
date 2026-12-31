@@ -5018,7 +5018,7 @@ fun main(args: Array<String>) {
             }
             eq(refused, c["detail"], c["name"].s())
         }
-        eq(cmd["texts"].arr().size, 144)
+        eq(cmd["texts"].arr().size, 164)
         for (c in cmd["texts"].arr()) eq(commandTextProblem(c["text"].s())?.name?.lowercase(), c["problem"], c["name"].s())
     }
     check("commands: each message a host sends, read or refused with why") {
