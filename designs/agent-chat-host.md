@@ -641,9 +641,9 @@ message waits. Only a rollback task goes before the messages.
 - `task` holds while the task prompt's terminal pause does (durable across a
   restart, `Pause::delivers` for the turns that are no task's): the turn's last
   answer is the task's result. It holds too, after all the others, while a
-  rollback task is next on the session (`Waiting::rollbacks`), and none while another device
-  has control (`rollback_next`); one that waits for its sender or for the host holds
-  nothing.
+  rollback task is next on the session (`Waiting::rollbacks`): also one that waits
+  for the host, not one whose sender is on hold, and none while another device has
+  control (`rollback_next`).
 - `question` is what an Enter would answer: Claude's
   `AskUserQuestion`/`ExitPlanMode` from its PreToolUse to its end, or its
   selector on the screen (`chat::claude::question_on_screen`); Codex 0.173's

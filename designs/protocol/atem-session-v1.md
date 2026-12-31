@@ -1699,9 +1699,10 @@ string naming how the prompt meets a busy agent:
   (§F).
 - **Order.** While a message is kept, later ones line up behind it, whoever sent
   them. Tasks and other agents' messages wait until none is kept; only a
-  rollback task goes before the messages (host-work-v1 §4 "Dispatch"). Not
-  while another device has control, as an open chat keeps it: the rollback waits for
-  that itself, and the messages go. A change
+  rollback task goes before the messages (host-work-v1 §4 "Dispatch"), also while
+  it waits for the host (after a start, until the Station is synced). Not while its
+  sender is on hold, nor while another device has control, as an open chat keeps it:
+  the rollback waits for that itself, and the messages go. A change
   of control after a message was taken doesn't hold it back, and drops nothing
   of it while it is being written.
 - **Never kept**, refused as a prompt is (§6, §F): a sender without the right
