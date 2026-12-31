@@ -568,8 +568,9 @@ uploads nothing again.
 To open a message's file on an own device (`view` is enough, no lease):
 
 1. A chat message's `files` have `file_id`, `name`, `size`, `media_type` and
-   `digest`, or `removed: true` when the host hasn't the file any more. When the
-   device has a file with that `digest`, open it. A file of 0 bytes needs no
+   `digest`, or `removed: true` when the host hasn't the file any more. One with
+   neither (its record on the host is lost) is shown and can't be opened. When
+   the device has a file with that `digest`, open it. A file of 0 bytes needs no
    request.
 2. Send `send_file_get` from `offset` 0. The answer is a `ClientEvent::Session`
    with `op` `file_data` and `re` the request's `id`; the `data` of its `json` has
@@ -584,7 +585,7 @@ To open a message's file on an own device (`view` is enough, no lease):
 | `code` | what the app does |
 |---|---|
 | `busy` | asks again once the pieces before it came, or after a second when none is due |
-| `file_gone` | drops what it has and says that the file is no longer on the host |
+| `file_gone` | drops what it has and says that the host no longer has the file, or can't read it |
 | `file_changed` | the same, in the middle of a file too: the agent changed the file on the host, which has no other copy |
 | `unknown_session`, `stale_target` | the session isn't on the host any more, or started again: lists again |
 | `forbidden` | an integration or a browser grant asked |

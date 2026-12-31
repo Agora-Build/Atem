@@ -14,10 +14,10 @@
 //! a path also keeps Claude from reading a pasted line that is an image's
 //! path as an attached image, which would change the prompt's text.
 use std::borrow::Cow;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use atem_client::session::files::{is_file_name, is_media_type};
-use atem_client::session::wire::{is_digest, is_session_id, is_uuid_v4};
+use atem_client::session::files::{ChatFile, is_file_name, is_media_type};
+use atem_client::session::wire::{is_session_id, is_uuid_v4};
 use serde::{Deserialize, Serialize};
 
 const HEADER: &str = "Files from the sender, saved on this machine:";
@@ -25,6 +25,12 @@ const HEADER: &str = "Files from the sender, saved on this machine:";
 /// The folder of every session's files in the runtime's state directory:
 /// `<state>/files/<session>/<file id>/<name>`.
 pub const FOLDER: &str = "files";
+
+/// Where a file's record stands in its session's folder: beside its
+/// directory.
+pub fn record(session: &Path, file_id: &str) -> PathBuf {
+    session.join(format!("{file_id}.json"))
+}
 
 /// The files one message shows, at most: a record may hold several sends.
 const MAX_SHOWN: usize = 100;
@@ -54,22 +60,18 @@ impl FileRef {
     pub fn digest(&self) -> Option<String> {
         #[derive(Deserialize)]
         struct Record {
-            file: Digest,
-        }
-        #[derive(Deserialize)]
-        struct Digest {
-            digest: String,
+            file: ChatFile,
         }
         if self.removed() {
             return None;
         }
-        let session = Path::new(&self.path).parent()?.parent()?;
-        let record = session.join(format!("{}.json", self.file_id));
+        let record = record(Path::new(&self.path).parent()?.parent()?, &self.file_id);
         let meta = std::fs::symlink_metadata(&record).ok()?;
         let small = meta.is_file() && meta.len() <= MAX_RECORD;
         let bytes = small.then(|| std::fs::read(record).ok())??;
         let record: Record = serde_json::from_slice(&bytes).ok()?;
-        Some(record.file.digest).filter(|d| is_digest(d))
+        let good = record.file.check().is_ok();
+        good.then_some(record.file.digest)
     }
 
     /// What it adds to its message's size, its digest's 64 bytes among it.

@@ -603,8 +603,8 @@ Every host takes them.
 - **In the chat**, the user message carries `files: [{file_id, name, size,
   media_type, digest?, removed?}]`, live and in history, for every viewer:
   `digest` as `file_open` named it, or `removed: true` once the file is no
-  longer on the host. Its text is the sender's own; a message of files alone has
-  no parts.
+  longer on the host; neither when the host has lost what `file_open` said of it.
+  Its text is the sender's own; a message of files alone has no parts.
 - **Reading a message's file** (`file_get`), on a device that has no file with
   its `digest`:
   - **Who**: a native member that sees the session (`view`; no `control`, no
@@ -617,14 +617,15 @@ Every host takes them.
     the device goes on with the bytes it hasn't.
   - **Pace**: the device reads one file at a time and keeps at most 2 requests
     unanswered, so that messages and the terminal go in between. `busy`: more
-    than its channel takes now, or the disk didn't answer; ask again once the
-    pieces before it came, or after a second when none is due.
+    than that or than its channel takes now, or the file was written to just
+    then; ask again once the pieces before it came, or after a second when none
+    is due.
   - **The bytes are the ones that were sent.** The host compares the file with
     its digest before the first piece and again whenever the disk says it was
     written to, before or during a read. Else the answer is `file_changed`, also in
     the middle of a file: the agent may edit it, and the host keeps no other copy.
-    `file_gone`: this host has no such file of a message. The device compares the
-    whole with the `digest`, too, and drops what differs.
+    `file_gone`: this host has no such file of a message, or can't read it. The
+    device compares the whole with the `digest`, too, and drops what differs.
 - Files don't go through the host's mailbox: a prompt with files needs the host
   online.
 
@@ -1002,7 +1003,7 @@ Errors are answered in the family of the request:
 | `no_space` | the host has no room for the file (§6 "Files"); nothing older is removed to make room |
 | `digest_mismatch` | the bytes aren't the file `file_open` named; the host dropped them |
 | `files_not_ready` | a prompt names files the host doesn't have ready from this principal for this session; `file_ids` lists them |
-| `file_gone` | a `file_get`: this host has no such file of a message, or no longer |
+| `file_gone` | a `file_get`: this host has no such file of a message, no longer, or can't read it |
 | `file_changed` | a `file_get`: the file on the host isn't the one that was sent |
 
 ## 8. Fixtures

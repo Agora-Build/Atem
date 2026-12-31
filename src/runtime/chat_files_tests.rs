@@ -145,6 +145,16 @@ impl Rig {
         self.ask(session, "member:mac", FileRequest::Get { file_id, offset })
     }
 
+    /// Waits for the end of the checks.
+    fn checked(&mut self, out: &mut Pass) {
+        let until = Instant::now() + Duration::from_secs(20);
+        while out.answers.is_empty() {
+            assert!(Instant::now() < until, "no answer");
+            std::thread::sleep(Duration::from_millis(1));
+            self.files.pass(self.now, &|_| false, out);
+        }
+    }
+
     /// Whether the store judged file `n`, as its last check left it.
     fn judged(&self, n: u32) -> Option<bool> {
         let kept = &self.files.kept[&(SES.to_string(), id(n))];
@@ -684,6 +694,8 @@ fn an_older_sessions_file_is_found_by_its_id() {
     assert_eq!(rig.get(NEXT, 1, 0).data(), b"sent before");
     let own = file(1, "b.txt", b"sent now");
     rig.ask(NEXT, ME, FileRequest::Open(own));
+    // Its upload has begun; no message has it yet.
+    assert_eq!(rig.get(NEXT, 1, 0).data(), b"sent before");
     let put = FileRequest::Put {
         file_id: id(1),
         offset: 0,
@@ -707,11 +719,7 @@ fn a_file_the_agent_changed_is_not_given() {
     rig.files.named(SES, &[id(1)], rig.now);
     let path = PathBuf::from(&rig.refs(SES, 1).unwrap()[0].path);
     let rest = PIECE_BYTES as u64;
-    let write = |bytes: &[u8]| {
-        // A clock tick after the last write.
-        std::thread::sleep(Duration::from_millis(20));
-        std::fs::write(&path, bytes).unwrap();
-    };
+    let write = |bytes: &[u8]| std::fs::write(&path, bytes).unwrap();
     assert_eq!(rig.get(SES, 1, 0).data().len(), PIECE_BYTES);
     // Halfway: as long as before, and longer.
     let mut other = sent.clone();
@@ -725,7 +733,7 @@ fn a_file_the_agent_changed_is_not_given() {
     write(&sent);
     assert_eq!(rig.get(SES, 1, rest).data(), [7; 5]);
 
-    // Gone, a link and a folder in its place.
+    // Gone; a link, a folder and a pipe in its place.
     let aside = path.with_file_name("aside");
     std::fs::rename(&path, &aside).unwrap();
     assert_eq!(rig.get(SES, 1, 0).code(), ErrorCode::FileGone);
@@ -735,14 +743,44 @@ fn a_file_the_agent_changed_is_not_given() {
     std::fs::create_dir(&path).unwrap();
     assert_eq!(rig.get(SES, 1, 0).code(), ErrorCode::FileGone);
     std::fs::remove_dir(&path).unwrap();
+    let pipe = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+    assert_eq!(rig.get(SES, 1, 0).code(), ErrorCode::FileGone);
+    std::fs::remove_file(&path).unwrap();
     std::fs::rename(&aside, &path).unwrap();
     assert_eq!(rig.get(SES, 1, 0).data().len(), PIECE_BYTES);
 }
 
-/// Two pieces asked for while the file is compared are both answered by the
-/// one check.
+/// A write that ended as a piece was read keeps the piece back.
 #[test]
-fn pieces_asked_for_during_the_check_come_after_it() {
+fn a_piece_read_as_the_file_changed_is_not_given() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a");
+    std::fs::write(&path, b"sent").unwrap();
+    let (disk, _) = open(&path).unwrap();
+    // As close to the last write as it gets.
+    for _ in 0..10 {
+        std::fs::write(&path, b"sent").unwrap();
+        let (stamp, _) = check(&path, "", false).unwrap();
+        assert_eq!(read_as(&disk, stamp, 1, 3), Some(b"ent".to_vec()));
+        std::fs::write(&path, b"else").unwrap();
+        assert_eq!(read_as(&disk, stamp, 1, 3), None);
+    }
+}
+
+/// A device asks again only for what may pass.
+#[test]
+fn a_file_that_cant_be_read_is_gone() {
+    let code = |errno| not_read(&io::Error::from_raw_os_error(errno)).0;
+    for errno in [libc::ENOENT, libc::ELOOP, libc::EACCES, libc::ENXIO] {
+        assert_eq!(code(errno), ErrorCode::FileGone, "{errno}");
+    }
+    assert_eq!(code(libc::EMFILE), ErrorCode::Busy);
+}
+
+/// A rig whose file 1, of two pieces, a message has, not compared yet since
+/// the restart.
+fn unchecked() -> Rig {
     let mut rig = Rig::new();
     let sent = vec![7; PIECE_BYTES + 5];
     rig.open(&file(1, "a.bin", &sent));
@@ -750,26 +788,92 @@ fn pieces_asked_for_during_the_check_come_after_it() {
     rig.put(1, PIECE_BYTES as u64, &sent[PIECE_BYTES..]);
     rig.files.named(SES, &[id(1)], rig.now);
     rig.restart();
+    rig
+}
+
+/// Pieces asked for while the file is compared are answered by the one
+/// check: two of each device, whose others are refused at once.
+#[test]
+fn pieces_asked_for_during_the_check_come_after_it() {
+    let mut rig = unchecked();
     let mut out = Pass::default();
-    for (re, offset) in [("1", 0), ("2", PIECE_BYTES as u64)] {
-        let (file_id, asked) = (id(1), asked_as(re));
-        let get = FileRequest::Get { file_id, offset };
+    let last = PIECE_BYTES as u64;
+    for (device, re, offset) in [("a", 1, 0), ("a", 2, last), ("a", 3, 0), ("b", 4, last)] {
+        let get = FileRequest::Get {
+            file_id: id(1),
+            offset,
+        };
+        let asked = Asked {
+            attachment: device.into(),
+            re: re.to_string(),
+        };
         rig.files.handle(SES, ME, get, asked, rig.now, &mut out);
     }
+    let (refused, answer) = out.answers.pop().unwrap();
+    assert_eq!(refused, asked_as("3"));
+    assert_eq!(answer.unwrap_err().0, ErrorCode::Busy);
     assert!(out.answers.is_empty(), "compared first");
-    let until = Instant::now() + Duration::from_secs(20);
-    while out.answers.is_empty() {
-        assert!(Instant::now() < until, "no answer");
-        std::thread::sleep(Duration::from_millis(1));
-        rig.files.pass(rig.now, &|_| false, &mut out);
-    }
-    let offsets: Vec<(String, u64)> = (out.answers.iter())
+    rig.checked(&mut out);
+    let given: Vec<(String, u64)> = (out.answers.iter())
         .map(|(asked, answer)| match answer {
             Ok(Op::FileData { offset, .. }) => (asked.re.clone(), *offset),
             other => panic!("{other:?}"),
         })
         .collect();
-    assert_eq!(offsets, [("1".into(), 0), ("2".into(), PIECE_BYTES as u64)]);
+    assert_eq!(
+        given,
+        [("1".into(), 0), ("2".into(), last), ("4".into(), last)]
+    );
+    assert!(rig.files.reads.is_empty());
+}
+
+/// A file written to during its check isn't checked again and again: the
+/// device is told to ask once more.
+#[test]
+fn a_file_written_to_during_its_check_is_asked_for_again() {
+    let mut rig = unchecked();
+    let path = rig.folder().join(id(1)).join("a.bin");
+    let mut out = Pass::default();
+    let get = || FileRequest::Get {
+        file_id: id(1),
+        offset: 0,
+    };
+    rig.files
+        .handle(SES, ME, get(), asked_as("1"), rig.now, &mut out);
+    // The check's end, taken in only after the next write.
+    let wait = Duration::from_secs(20);
+    let (key, checked) = rig.files.checks.1.recv_timeout(wait).unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    std::fs::write(&path, bytes).unwrap();
+    rig.files.checked(&key, checked, &mut out);
+    assert_eq!(out.answers[0].1.as_ref().unwrap_err().0, ErrorCode::Busy);
+    assert!(rig.files.kept.values().all(|k| k.checking.is_none()));
+    assert_eq!(rig.get(SES, 1, 0).data().len(), PIECE_BYTES);
+}
+
+/// A message's file that went is said to be gone to who would send it again,
+/// also while a check of it runs.
+#[test]
+fn a_file_that_went_during_its_check_is_not_ready() {
+    let mut rig = unchecked();
+    let path = rig.folder().join(id(1)).join("a.bin");
+    let sent = std::fs::read(&path).unwrap();
+    let get = FileRequest::Get {
+        file_id: id(1),
+        offset: 0,
+    };
+    let mut out = Pass::default();
+    rig.files
+        .handle(SES, ME, get, asked_as("get"), rig.now, &mut out);
+    assert!(out.answers.is_empty());
+    std::fs::remove_file(&path).unwrap();
+    let open = FileRequest::Open(file(1, "a.bin", &sent));
+    rig.files
+        .handle(SES, ME, open, asked_as("open"), rig.now, &mut out);
+    assert_eq!(out.answers.len(), 1);
+    let code = out.answers[0].1.as_ref().unwrap_err().0;
+    assert_eq!(code, ErrorCode::RequestIdReused);
+    assert!(out.ready.is_empty());
 }
 
 /// A message's file says its digest while it is on the host, from its record
