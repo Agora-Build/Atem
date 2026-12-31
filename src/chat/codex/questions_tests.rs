@@ -187,9 +187,45 @@ fn long_words_are_known_by_their_end_or_their_placeholder() {
     assert!(shows(&tail).holds(1, &lines.join("\n")));
     assert!(!shows(&tail).holds(1, &lines[..8].join("\n")));
     assert!(!shows("wer").holds(1, &lines.join("\n")));
+    // Short lines: from the beginning of one of them.
+    let short = "1\n2\n3\n4\n5\n6\n7\n18";
+    assert!(shows("3\n    4\n    5\n    6\n    7\n    18").holds(1, short));
+    assert!(!shows("8").holds(1, short));
     let long = "é".repeat(1001);
     assert!(shows("[Pasted Content 1001 chars]").holds(1, &long));
     assert!(!shows("[Pasted Content 1002 chars]").holds(1, &long));
+}
+
+/// Codex draws a joined emoji as one character two columns wide, and what follows
+/// it there; the terminal's model has its parts side by side, the second one under
+/// what follows.
+#[test]
+fn joined_emoji_are_known_by_their_first() {
+    let shows = |notes: &str| {
+        let mut parser = vt100::Parser::new(24, 80, 0);
+        let mut column = 5;
+        let mut drawn = String::from("  › ");
+        for (text, wide) in clusters(notes) {
+            drawn += &format!("\x1b[{column}G{text}");
+            column += if wide { 2 } else { 1 };
+        }
+        parser.process(drawn.as_bytes());
+        let row = parser.screen().rows(0, 80).next().unwrap();
+        let shown = row.strip_prefix("  › ").unwrap().to_string();
+        let screen = WORDS_NARROW.replace("As large as a bucket,\n    or larger", &shown);
+        look(&screen, &ask()).unwrap()
+    };
+    for words in [
+        "👍🏽 for me",
+        "👩\u{200d}💻 at work",
+        "❤\u{fe0f}\u{200d}🔥👍🏽🎉 so",
+        "yes 👩\u{200d}💻",
+        "🎉🎉",
+    ] {
+        assert!(shows(words).holds(1, words), "{words}");
+    }
+    assert!(!shows("👍🏽 for me").holds(1, "👍🏽 for you"));
+    assert!(!shows("👍 for me").holds(1, "🎉 for me"));
 }
 
 #[test]
@@ -268,4 +304,17 @@ fn another_screen_is_not_the_question() {
         &format!("  {}", quoted.replace('\n', "\n  ")),
     );
     assert!(look(&shown, &quoting).unwrap().untouched(0, 2));
+}
+
+/// Codex's characters: emoji with what is joined to them, else one each.
+fn clusters(text: &str) -> Vec<(String, bool)> {
+    let mut clusters: Vec<(String, bool)> = Vec::new();
+    for c in text.chars() {
+        let joins = matches!(c, '\u{200d}' | '\u{fe0f}' | '🏽');
+        match clusters.last_mut() {
+            Some((last, _)) if joins || last.ends_with('\u{200d}') => last.push(c),
+            _ => clusters.push((c.into(), c >= '\u{2600}')),
+        }
+    }
+    clusters
 }

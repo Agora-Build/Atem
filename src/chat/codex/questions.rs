@@ -173,9 +173,25 @@ pub struct View {
     /// be others.
     enter: bool,
     escape: bool,
+    /// Tab empties the notes and leaves them.
+    clears: bool,
 }
 
+/// What a key changes in a view: the question, the marked option, and whether the
+/// notes are there.
+pub type Place = (usize, Option<usize>, bool);
+
 impl View {
+    pub fn place(&self) -> Place {
+        let marked = self.marked.map(|(at, _)| at);
+        (self.question, marked, self.notes.is_some())
+    }
+
+    /// The notes stand there, and Tab takes them away.
+    pub fn clears(&self) -> bool {
+        self.clears && self.notes.is_some()
+    }
+
     /// The question `at` of `of` as Codex first shows it, those before it
     /// answered. Else somebody at the terminal was there.
     pub fn untouched(&self, at: usize, of: usize) -> bool {
@@ -198,13 +214,17 @@ impl View {
             return false;
         };
         let count = words.chars().count();
-        let all = plain(words);
+        let from_a_line = || {
+            let mut lines = words.match_indices('\n');
+            lines.any(|(at, _)| drawn(&words[at + 1..]) == shown)
+        };
+        let part = || shown.chars().count() >= PART && drawn(words).ends_with(shown);
         self.question == at
             && self.marked.is_some_and(|(_, own)| own)
             && if count > LONG_PASTE {
                 shown == format!("[PastedContent{count}chars]")
             } else {
-                shown == all || (shown.chars().count() >= PART && all.ends_with(shown))
+                shown == drawn(words) || !shown.is_empty() && (part() || from_a_line())
             }
     }
 
@@ -222,6 +242,23 @@ pub fn plain(text: &str) -> String {
             || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{feff}' | '\u{fe00}'..='\u{fe0f}')
     };
     text.chars().filter(|c| !unseen(*c)).collect()
+}
+
+/// `text` as far as the screen can be trusted with it: of emoji beside each other
+/// the first one. Codex draws a joined emoji (a skin tone, a profession) as one
+/// character two columns wide; the terminal's model has its parts side by side,
+/// and what Codex draws next covers all but the first.
+fn drawn(text: &str) -> String {
+    let is_emoji = |c| matches!(c, '\u{2190}'..='\u{2bff}' | '\u{1f000}'..='\u{1faff}');
+    let is_tag = |c| matches!(c, '\u{e0000}'..='\u{e007f}');
+    let mut behind_one = false;
+    let mut shown = plain(text);
+    shown.retain(|c| {
+        let covered = is_tag(c) || behind_one && is_emoji(c);
+        behind_one = covered || is_emoji(c);
+        !covered
+    });
+    shown
 }
 
 /// The question's first line: `Question 1/2 (2 unanswered)`.
@@ -323,18 +360,19 @@ pub fn look(screen: &str, ask: &Ask) -> Option<View> {
 
 fn view(lines: &[&str], keys: &[&str], header: Header, ask: &Ask) -> Option<View> {
     let asked = &ask.asked[header.question];
-    let expected = plain(&asked.question);
+    let expected = drawn(&asked.question);
     let mut rest = lines.iter().peekable();
-    let mut shown = String::new();
-    while header.paged || shown != expected {
+    let mut text = String::new();
+    while header.paged || drawn(&text) != expected {
         if header.paged && rest.peek().is_none_or(|l| row(l).is_some()) {
             break;
         }
-        shown.push_str(&plain(rest.next()?));
-        if !header.paged && !expected.starts_with(&shown) {
+        text.push_str(rest.next()?);
+        if !header.paged && !expected.starts_with(&drawn(&text)) {
             return None;
         }
     }
+    let shown = drawn(&text);
     if shown.is_empty() || !expected.contains(&shown) {
         return None;
     }
@@ -352,7 +390,7 @@ fn view(lines: &[&str], keys: &[&str], header: Header, ask: &Ask) -> Option<View
             // The words of a row may break after the first one.
             let head: String = label.split_whitespace().next()?.chars().take(8).collect();
             let follows = numbers.last().is_none_or(|last| last + 1 == number);
-            if !follows || !plain(text).starts_with(&plain(&head)) {
+            if !follows || !drawn(text).starts_with(&drawn(&head)) {
                 return None;
             }
             numbers.push(number);
@@ -378,7 +416,7 @@ fn view(lines: &[&str], keys: &[&str], header: Header, ask: &Ask) -> Option<View
     let notes = if keys.iter().any(|k| k.trim().ends_with(" to clear notes")) {
         let (first, more) = below.split_first()?;
         let words = first.strip_prefix('›')?;
-        Some(plain(words) + &more.iter().map(|l| plain(l)).collect::<String>())
+        Some(drawn(&[&[words], more].concat().concat()))
     } else if below.is_empty() {
         None
     } else {
@@ -391,6 +429,7 @@ fn view(lines: &[&str], keys: &[&str], header: Header, ask: &Ask) -> Option<View
         notes,
         enter: key("enter to submit answer") || key("enter to submit all"),
         escape: key("esc to interrupt"),
+        clears: key("tab or esc to clear notes"),
     })
 }
 

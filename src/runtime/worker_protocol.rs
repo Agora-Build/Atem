@@ -10,6 +10,7 @@
 
 use crate::chat::adapter::{AgentEvent, LogItem};
 use crate::runtime::protocol::LaunchEnv;
+use crate::session_protocol::host::{DETAIL_ANSWER_STUCK, DETAIL_ANSWERED_THERE};
 use crate::session_protocol::wire::{
     AlwaysRule, ApprovalCloseReason, ApprovalDecision, MAX_APPROVAL_MESSAGE_BYTES,
 };
@@ -882,12 +883,12 @@ pub enum WorkerMsg {
         request_id: String,
         outcome: ApplyOutcome,
     },
-    /// Somebody at the terminal is answering this question, or no longer is: an
-    /// answer of an app is refused meanwhile (Codex, whose questions the
-    /// worker answers by typing).
+    /// Something is in the way of an answer to this question, or no longer is: an
+    /// app's is refused meanwhile (Codex, whose questions the worker answers by
+    /// typing).
     ApprovalBusy {
         request_id: String,
-        busy: bool,
+        busy: Option<InTheWay>,
     },
     /// What the terminal answered to a question, before its `approval_closed`.
     ApprovalAnswers {
@@ -949,9 +950,31 @@ pub enum ApplyOutcome {
     /// Never handed over: unknown or closed request, a rule that wasn't
     /// offered, or the file couldn't be written (nothing reached the agent).
     NotDelivered,
+    /// Something is in the way: not typed, or not to its end. The question gets
+    /// a new card.
+    Busy(InTheWay),
+}
+
+/// What is in the way of an answer that the worker would type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InTheWay {
     /// Somebody at the terminal is answering, or the screen isn't clearly the
-    /// question: not typed, or not to its end. The question gets a new card.
-    Busy,
+    /// question.
+    Somebody,
+    /// An app's answer was typed in part: Codex didn't take its last key, or what
+    /// it left still stands there.
+    Stuck,
+}
+
+impl InTheWay {
+    /// What the app hears.
+    pub fn detail(self) -> &'static str {
+        match self {
+            InTheWay::Somebody => DETAIL_ANSWERED_THERE,
+            InTheWay::Stuck => DETAIL_ANSWER_STUCK,
+        }
+    }
 }
 
 impl WorkerMsg {
@@ -1488,7 +1511,7 @@ mod tests {
             },
             WorkerMsg::ApprovalBusy {
                 request_id: "a1".into(),
-                busy: true,
+                busy: Some(InTheWay::Stuck),
             },
             WorkerMsg::ApprovalAnswers {
                 request_id: "a1".into(),

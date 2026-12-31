@@ -1413,6 +1413,40 @@ fn every_key_at_the_terminal_keeps_an_answer_out() {
     agent_event(&fake, "prompt turn-2 Hurry");
 }
 
+/// Codex takes the key of an answer late: the answer is refused, and no other is
+/// typed on top of it, also when the key was taken. The terminal ends it.
+#[test]
+fn no_answer_goes_behind_a_key_codex_hasnt_taken() {
+    let (rig, sid, fake, mut terminal) = codex_rig(110);
+    let mut router = Router::new(&rig.astation);
+    let mut p = on(&mut router, &rig.log, "phone", &phone(), &sid);
+    let answer = json!({"decision": "answer", "answers": [{"options": [1]}, {"options": [0]}]});
+    let stuck = "an answer is stuck in the terminal; finish it there";
+    codex_asks(&fake, 1);
+    let ap = approval_id(&p.asked(&mut router));
+    std::fs::write(fake.join("hold"), "").unwrap();
+    let given = p.answer(&mut router, &sid, &ap, answer.clone());
+    let refused = p.receipt(&mut router, &given, "rejected");
+    let ap = approval_id(&p.asked(&mut router));
+    for hold in [true, false] {
+        p.answer(&mut router, &sid, &ap, answer.clone());
+        let busy = p.refused(&mut router);
+        assert_eq!(busy["code"], "busy", "{busy}");
+        assert_eq!(busy["detail"], stuck);
+        if hold {
+            std::fs::remove_file(fake.join("hold")).unwrap();
+            terminal.shows("Question 2/2");
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+    assert_eq!(refused["detail"], stuck);
+    assert_eq!(keys_of(&fake, 1), ["'2'"]);
+    terminal.send(b"1");
+    assert_eq!(p.closed(&mut router, &ap), "answered_terminal");
+    let card = p.card(&mut router, &ap, "answered_terminal");
+    assert_eq!(card["answers"], answer["answers"]);
+}
+
 /// "Implement this plan?": its card comes after the turn's end, the status is
 /// `waiting` and a message waits. A yes is Codex's first entry. A no with words
 /// sends them ahead of what waits.

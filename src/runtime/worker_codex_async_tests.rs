@@ -125,7 +125,10 @@ fn an_answer_that_finds_no_free_box_is_refused_and_asked_for_again() {
     answers(&mut asks, &drink, 1, now);
     let (keys, events) = asks.step(false, now + SHOWN, ASKED_MS);
     assert_eq!(keys, None);
-    assert_eq!(events[0], applied(&drink, ApplyOutcome::Busy));
+    assert_eq!(
+        events[0],
+        applied(&drink, ApplyOutcome::Busy(InTheWay::Somebody))
+    );
     let [(new, approval)] = &cards(&events)[..] else {
         panic!("{events:?}")
     };

@@ -698,9 +698,13 @@ lease (appendix §G).
   - While somebody at the terminal is answering (another option is marked, a text
     begun, a later question of the card open), an answer is refused `busy` with
     `detail: "somebody is answering in the terminal"`, and the card stays. When
-    they begin while Atem types, or the screen doesn't show what a key should have
-    done, the receipt is `rejected` with that `detail` and the question comes
-    again as a new approval.
+    they begin while Atem types, the receipt is `rejected` with that `detail` and
+    the question comes again as a new approval.
+  - When the terminal doesn't show what a key of Atem's should have done, the
+    `detail` of that `rejected` is `an answer is stuck in the terminal; finish it
+    there`. The new approval refuses an answer with it too (`busy`), until nothing
+    of the first one is left on the screen: Atem takes words out again that Codex
+    shows otherwise; the rest is for the person at the terminal.
   - `deny` is an Escape: Codex ends its turn. The `message` of a `deny` is the
     answer to each question of the card, as own words, and Codex works on.
   - The chat card has what Codex got, `answers` beside `answered_terminal` too.

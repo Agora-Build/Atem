@@ -66,7 +66,9 @@ use super::delegated::sync::Clocks;
 use super::session_group::{Groups, LocalGroups, SessionRepos};
 use super::session_model;
 use super::worker_approvals::Event as ApprovalEvent;
-use super::worker_protocol::{Activity as WorkerActivity, ApplyOutcome, HeldRule, RuleGrant};
+use super::worker_protocol::{
+    Activity as WorkerActivity, ApplyOutcome, HeldRule, InTheWay, RuleGrant,
+};
 use crate::app::App;
 use crate::chat::adapter::{ApprovalCard, ApprovalCardState};
 use crate::chat::approvals::shown_answers;
@@ -77,11 +79,11 @@ use crate::runtime::session_group::Place;
 use crate::session::{Provider, SessionId};
 use crate::session_protocol::file_journal::FileJournal;
 use crate::session_protocol::host::{
-    AdoptedChat, Attach, ChatReply, DETAIL_ANSWERED_THERE, DETAIL_DELIVERED_WHILE_BUSY,
-    DETAIL_MENU_CLOSED, DETAIL_MENU_NOT_CLOSED, DETAIL_SENT_AS_COMMAND, DETAIL_TURN_DONE,
-    DETAIL_TURN_INTERRUPTED, DETAIL_UNKNOWN_COMMAND, DispatchReport, Effect, HostConfig,
-    HostContext, HostInterrupt, LEASE_EPOCH_BLOCK, LEASE_MS, Origin, RECONCILE_MS, Reconciled,
-    SessionHost, SessionSpec, random_ids, reconcile_turn,
+    AdoptedChat, Attach, ChatReply, DETAIL_DELIVERED_WHILE_BUSY, DETAIL_MENU_CLOSED,
+    DETAIL_MENU_NOT_CLOSED, DETAIL_SENT_AS_COMMAND, DETAIL_TURN_DONE, DETAIL_TURN_INTERRUPTED,
+    DETAIL_UNKNOWN_COMMAND, DispatchReport, Effect, HostConfig, HostContext, HostInterrupt,
+    LEASE_EPOCH_BLOCK, LEASE_MS, Origin, RECONCILE_MS, Reconciled, SessionHost, SessionSpec,
+    random_ids, reconcile_turn,
 };
 use crate::session_protocol::journal::TurnIds;
 use crate::session_protocol::membership::{
@@ -4592,11 +4594,11 @@ impl HostBridge {
                             }
                         }
                         // Not typed, or not to its end: its new card follows.
-                        ApplyOutcome::Busy => {
+                        ApplyOutcome::Busy(why) => {
                             self.card_state(&id, ApprovalCardState::Closed, cx);
                             let receipt = self.approvals.get(&id).and_then(|a| a.receipt.clone());
                             let refused = DispatchReport::Refused {
-                                detail: DETAIL_ANSWERED_THERE.into(),
+                                detail: why.detail().into(),
                             };
                             receipt
                                 .map(|rid| self.host.dispatch_report(&rid, refused))
@@ -4608,7 +4610,7 @@ impl HostBridge {
                 }
                 ApprovalEvent::Busy { request_id, busy } => {
                     if let Some(id) = self.approval_of(sid, &request_id) {
-                        self.host.approval_busy(&id, busy);
+                        (self.host).approval_busy(&id, busy.map(InTheWay::detail));
                     }
                 }
                 ApprovalEvent::Answers {

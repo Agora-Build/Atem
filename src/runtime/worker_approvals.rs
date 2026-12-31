@@ -87,7 +87,7 @@ use crate::chat::adapter::ToolResultKind;
 use crate::chat::approvals::{self, Agent, Ancestry, Asker, HookAgent, Request, SessionRule};
 use crate::chat::claude::{Dialog, QUESTION_TOOLS};
 use crate::chat::codex::adapter::CodexDialog;
-use crate::runtime::worker_protocol::{ApplyOutcome, HeldRule, RuleGrant};
+use crate::runtime::worker_protocol::{ApplyOutcome, HeldRule, InTheWay, RuleGrant};
 use crate::session_protocol::host::ApprovalInfo;
 use crate::session_protocol::wire::{ApprovalCloseReason, ApprovalDecision, MAX_SESSION_RULES};
 use atem_client::session::questions::QuestionAnswer;
@@ -156,9 +156,11 @@ pub enum Event {
     /// session already holds `MAX_SESSION_RULES`: allowed once, not kept
     /// (reported before its `Applied`).
     RuleNotKept { request_id: String },
-    /// Somebody at the terminal is answering, or no longer is
-    /// (`worker_codex_asks`, as the next).
-    Busy { request_id: String, busy: bool },
+    /// What is in the way of an answer (`worker_codex_asks`, as the next).
+    Busy {
+        request_id: String,
+        busy: Option<InTheWay>,
+    },
     /// What the terminal answered, before its `Closed`.
     Answers {
         request_id: String,

@@ -732,8 +732,8 @@ principal holds `prompt`; show a plan as Markdown.
   `message` of a `deny`, and the agent plans again.
 - `deny` without a `message`: the person doesn't answer.
 - `invalid_request` leaves the card pending, its `detail` says what doesn't fit.
-- `busy` leaves it pending too: somebody is answering in the terminal, or the
-  answer would be a message and one can't go in now.
+- `busy` leaves it pending too: somebody is answering in the terminal, an answer
+  is stuck there, or the answer would be a message and one can't go in now.
 - Codex works on, or is ready, while a card with `request_user_input_async` is
   pending: the status isn't `waiting`, there may be several, and messages go in. The
   answer shows as the user's message.

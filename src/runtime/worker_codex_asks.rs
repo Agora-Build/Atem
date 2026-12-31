@@ -6,7 +6,8 @@
 //! (`chat::codex::{questions,plan}`): what is to be answered must stand there as
 //! the key before left it. If it doesn't within `SHOWN`, or somebody types at the
 //! terminal, nothing more is typed: the answer is refused (`Busy`) and the
-//! question gets a new card.
+//! question gets a new card. What was typed of it is still there, or Codex may
+//! take it yet: no other answer goes in until that is settled ([`Left`]).
 //!
 //! Which call a question belongs to is known from Codex's hook before it is on
 //! the screen; what Codex was told, from the hook after it. The card goes by
@@ -22,10 +23,10 @@ use std::time::{Duration, Instant};
 
 use super::worker_approvals::{BOX_BACK, Event};
 use super::worker_codex_async::AsyncAsks;
-use super::worker_protocol::ApplyOutcome;
+use super::worker_protocol::{ApplyOutcome, InTheWay};
 use crate::chat::approvals::{ASK, PLAN, asked, shown_answers, summary};
 use crate::chat::codex::plan::{self, Menu, menu};
-use crate::chat::codex::questions::{Ask, Got, Sign, TOOL, View, look, plain, same};
+use crate::chat::codex::questions::{Ask, Got, Place, Sign, TOOL, View, look, plain, same};
 use crate::pty_session::paste_bytes;
 use crate::session_protocol::host::ApprovalInfo;
 use crate::session_protocol::wire::{ApprovalCloseReason, ApprovalDecision};
@@ -45,6 +46,8 @@ const RESTS: Duration = Duration::from_millis(200);
 const COMES: Duration = Duration::from_secs(5);
 
 const UP: &[u8] = b"\x1b[A";
+const DOWN: &[u8] = b"\x1b[B";
+const TAB: &[u8] = b"\t";
 const ESCAPE: &[u8] = b"\x1b";
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -84,12 +87,32 @@ struct Question {
     came: Instant,
     state: State,
     view: Option<Shown>,
-    /// Somebody is answering, as the apps know it; and since when it is
+    /// What is in the way of an answer, as the apps know it; and since when it is
     /// otherwise.
-    busy: bool,
+    busy: Option<InTheWay>,
     otherwise: Option<Instant>,
+    left: Option<Left>,
     /// Since when the input box stands in its place.
     box_since: Option<Instant>,
+}
+
+/// What a refused answer left on the screen. Gone when the question is as Codex
+/// first shows it, or something changed there and a person goes on.
+struct Left {
+    /// What stood there at its last key, until something else does: Codex may
+    /// take that key yet.
+    before: Option<Place>,
+    /// The next key that takes it out again.
+    undo: Option<Undo>,
+    /// A person pressed a key since: the rest is theirs.
+    person: bool,
+}
+
+enum Undo {
+    /// The words in the notes.
+    Words,
+    /// The option for own words, marked.
+    Mark,
 }
 
 /// What the person answered.
@@ -124,18 +147,17 @@ struct Typing {
     next: Next,
     /// When the last key was pressed, or the answer came.
     since: Instant,
-    /// A key was pressed.
-    begun: bool,
+    /// What stood there at the last key. `None`: no key was pressed, or it was no
+    /// question's.
+    before: Option<Place>,
 }
 
 #[derive(Default)]
 pub struct Asks {
     questions: Vec<Question>,
     typing: Option<Typing>,
-    /// When a key of the person's went to the terminal that types something, and
-    /// when any did.
+    /// When a key of the person's went to the terminal.
     persons_key: Option<Instant>,
-    any_key: Option<Instant>,
     /// Those Codex doesn't wait for.
     later: AsyncAsks,
 }
@@ -175,6 +197,13 @@ impl Shown {
         match self {
             Shown::Question(view) => view.stops(),
             Shown::Plan(menu) => menu.stops(),
+        }
+    }
+
+    fn place(&self) -> Place {
+        match self {
+            Shown::Question(view) => view.place(),
+            Shown::Plan(menu) => menu.place(),
         }
     }
 
@@ -232,8 +261,9 @@ impl Question {
             came: now,
             state: State::Coming,
             view: None,
-            busy: false,
+            busy: None,
             otherwise: None,
+            left: None,
             box_since: None,
         })
     }
@@ -256,14 +286,14 @@ impl Question {
         }
     }
 
-    /// Its card, and whether somebody is answering.
+    /// Its card, and what is in the way of an answer.
     fn told(&self, now_ms: i64) -> Vec<Event> {
         let mut events = vec![Event::Request {
             request_id: self.request_id.clone(),
             waited_ms: (now_ms - self.at_ms).max(0) as u64,
             info: self.info.clone(),
         }];
-        events.extend(self.busy.then(|| self.told_busy()));
+        events.extend(self.busy.map(|_| self.told_busy()));
         events
     }
 
@@ -277,6 +307,43 @@ impl Question {
     fn untouched(&self) -> bool {
         let view = self.view.as_ref();
         view.is_some_and(|v| v.untouched(0, self.what.count()))
+    }
+
+    fn in_the_way(&self) -> Option<InTheWay> {
+        match self.left {
+            Some(_) => Some(InTheWay::Stuck),
+            None => (!self.untouched()).then_some(InTheWay::Somebody),
+        }
+    }
+
+    /// Whether what a refused answer left is still there.
+    fn settle(&mut self) {
+        let untouched = self.untouched();
+        let place = self.view.as_ref().map(Shown::place);
+        self.left.take_if(|left| {
+            // Half a drawing says nothing.
+            left.before
+                .take_if(|before| place.is_some_and(|p| p != *before));
+            left.before.is_none() && (left.person || untouched)
+        });
+    }
+
+    /// The key that takes the next part of it out, once that part stands there.
+    fn undo(&mut self) -> Option<&'static [u8]> {
+        let view = self.view.as_ref().and_then(Shown::view)?;
+        let left = self.left.as_mut().filter(|left| !left.person)?;
+        match left.undo.as_ref()? {
+            Undo::Words if view.clears() => {
+                left.undo = Some(Undo::Mark);
+                Some(TAB)
+            }
+            // From the last option on to the first.
+            Undo::Mark if view.takes_words(view.question) => {
+                left.undo = None;
+                Some(DOWN)
+            }
+            _ => None,
+        }
     }
 
     /// Ended without the card's answer being the one.
@@ -380,7 +447,8 @@ impl Asks {
                 return true;
             }
             let typed = self.typing.take_if(|t| t.call == q.call);
-            let escaped = typed.is_some_and(|t| matches!(t.wanted, Wanted::Escape) && t.begun);
+            let escaped =
+                typed.is_some_and(|t| matches!(t.wanted, Wanted::Escape) && t.before.is_some());
             events.extend(if escaped && interrupted {
                 Some(q.applied(ApplyOutcome::Ok))
             } else {
@@ -440,6 +508,7 @@ impl Asks {
         let mut events = Vec::new();
         for q in &mut self.questions {
             q.view = q.what.look(screen);
+            q.settle();
             if input_box && q.view.is_none() {
                 q.box_since.get_or_insert(now);
             } else {
@@ -457,10 +526,16 @@ impl Asks {
     /// person goes on instead.
     pub fn person_types(&mut self, now: Instant, now_ms: i64) -> Vec<Event> {
         self.persons_key = Some(now);
+        for q in &mut self.questions {
+            if let Some(left) = &mut q.left {
+                left.person = true;
+            }
+            q.settle();
+        }
         match &self.typing {
             Some(typing) if typing.next != Next::Told => {
                 let call = typing.call.clone();
-                self.refuse(&call, now_ms)
+                self.refuse(&call, InTheWay::Somebody, now_ms)
             }
             _ => Vec::new(),
         }
@@ -489,9 +564,15 @@ impl Asks {
         if q.state != State::Open {
             return Some(vec![q.applied(ApplyOutcome::NotDelivered)]);
         }
+        // Codex trims them too, and shows only the last lines.
+        let typed = |text: &str| typeable(text).trim().to_string();
         let own = |text: &str| QuestionAnswer {
             options: Vec::new(),
-            text: Some(text.to_string()),
+            text: Some(typed(text)),
+        };
+        let given = |answer: &QuestionAnswer| QuestionAnswer {
+            options: answer.options.clone(),
+            text: answer.text.as_deref().map(typed),
         };
         let wanted = match (decision, message, answers) {
             (ApprovalDecision::AllowOnce, ..) if q.is_plan() => Wanted::Yes,
@@ -501,7 +582,7 @@ impl Asks {
             (ApprovalDecision::Answer, _, Some(answers))
                 if !q.is_plan() && answers.len() == q.what.count() =>
             {
-                Wanted::Answers(answers.to_vec())
+                Wanted::Answers(answers.iter().map(given).collect())
             }
             // The words answer every question: Codex takes no answer without one.
             (ApprovalDecision::Deny, Some(words), _) => {
@@ -516,7 +597,10 @@ impl Asks {
             draft && matches!(wanted, Wanted::Message(_)) || self.persons_key.is_some_and(types);
         // Only the question on the screen is answered, one at a time.
         if self.typing.is_some() || types {
-            return Some(self.refuse(&call, now_ms));
+            return Some(self.refuse(&call, InTheWay::Somebody, now_ms));
+        }
+        if q.left.is_some() {
+            return Some(self.refuse(&call, InTheWay::Stuck, now_ms));
         }
         q.state = State::Answered;
         self.typing = Some(Typing {
@@ -525,30 +609,42 @@ impl Asks {
             at: 0,
             next: Next::Question,
             since: now,
-            begun: false,
+            before: None,
         });
         Some(Vec::new())
     }
 
-    /// Somebody at the terminal is answering, or the screen isn't what it should
-    /// be: the app's answer is refused, and the question gets a new card.
-    fn refuse(&mut self, call: &str, now_ms: i64) -> Vec<Event> {
+    /// The app's answer is refused, and the question gets a new card.
+    fn refuse(&mut self, call: &str, why: InTheWay, now_ms: i64) -> Vec<Event> {
         let typed = self.typing.take_if(|t| t.call == call);
         let Some(at) = self.questions.iter().position(|q| q.call == call) else {
             return Vec::new();
         };
         let q = &mut self.questions[at];
         // The plan was refused, and its message can't go in.
-        if q.view.is_none() && typed.is_some_and(|t| t.next == Next::Box) {
+        if q.view.is_none() && typed.as_ref().is_some_and(|t| t.next == Next::Box) {
             let outcome = q.applied(ApplyOutcome::NotDelivered);
             self.questions.remove(at);
             return vec![outcome];
         }
-        let mut events = vec![q.applied(ApplyOutcome::Busy)];
+        if let Some(typed) = typed.filter(|t| t.before.is_some()) {
+            let since = |at: Instant| at >= typed.since;
+            q.left = Some(Left {
+                before: typed.before,
+                undo: match typed.next {
+                    Next::Words => Some(Undo::Words),
+                    Next::Marked => Some(Undo::Mark),
+                    _ => None,
+                },
+                person: self.persons_key.is_some_and(since),
+            });
+            q.settle();
+        }
+        let mut events = vec![q.applied(ApplyOutcome::Busy(why))];
         q.request_id = new_id();
         q.info.approval_id = Some(new_id());
         q.state = State::Open;
-        q.busy = !q.untouched();
+        q.busy = q.in_the_way();
         q.otherwise = None;
         events.extend(q.told(now_ms));
         events
@@ -607,7 +703,7 @@ impl Asks {
         }
         let mut gone = None;
         for q in self.questions.iter_mut().filter(|q| q.state == State::Open) {
-            let busy = !q.untouched();
+            let busy = q.in_the_way();
             if busy == q.busy {
                 q.otherwise = None;
             } else if now.duration_since(*q.otherwise.get_or_insert(now)) >= RESTS {
@@ -629,8 +725,12 @@ impl Asks {
             };
             events.extend(self.over(|q| q.call == call, reason));
         }
-        let (keys, more) = self.next_key(free, now, now_ms);
+        let (mut keys, more) = self.next_key(free, now, now_ms);
         events.extend(more);
+        if keys.is_none() && self.typing.is_none() {
+            let undo = self.questions.iter_mut().find_map(Question::undo);
+            keys = undo.map(<[u8]>::to_vec);
+        }
         // The person's last key may have opened a question in the terminal.
         let rests = |at: Instant| now.duration_since(at) >= PERSONS_KEY;
         let free = free
@@ -670,7 +770,7 @@ impl Asks {
         if !ready {
             // The last key took the question from the screen.
             let taken = typing.next == Next::Told && shown.is_none();
-            let touched = !typing.begun && shown.is_some();
+            let touched = typing.before.is_none() && shown.is_some();
             // Nothing says a plan's no but the box in the menu's place.
             if taken && matches!(typing.wanted, Wanted::Escape) && q.is_plan() {
                 if q.box_since.is_none() && waited < TOLD {
@@ -688,7 +788,11 @@ impl Asks {
                 return (None, vec![unknown]);
             }
             let refused = !taken && (touched || waited >= SHOWN);
-            let events = refused.then(|| self.refuse(&call, now_ms));
+            let why = match typing.before {
+                Some(_) => InTheWay::Stuck,
+                None => InTheWay::Somebody,
+            };
+            let events = refused.then(|| self.refuse(&call, why, now_ms));
             return (None, events.unwrap_or_default());
         }
         let after = |at: usize| {
@@ -711,16 +815,14 @@ impl Asks {
                 (paste_bytes(&text), Next::Told)
             }
             (Wanted::Escape | Wanted::Message(_), _) if !shown.is_some_and(Shown::stops) => {
-                return (None, self.refuse(&call, now_ms));
+                return (None, self.refuse(&call, InTheWay::Somebody, now_ms));
             }
             (Wanted::Escape, _) => (ESCAPE.to_vec(), Next::Told),
             (Wanted::Message(_), _) => (ESCAPE.to_vec(), Next::Box),
             (Wanted::Answers(_), Next::Marked) => {
-                let words = typeable(words.unwrap_or_default());
-                (
-                    format!("\x1b[200~{words}\x1b[201~").into_bytes(),
-                    Next::Words,
-                )
+                let words = words.unwrap_or_default();
+                let paste = format!("\x1b[200~{words}\x1b[201~");
+                (paste.into_bytes(), Next::Words)
             }
             (Wanted::Answers(_), Next::Words) => (b"\r".to_vec(), after(at)),
             (Wanted::Answers(_), _) if words.is_some() => (UP.to_vec(), Next::Marked),
@@ -734,7 +836,7 @@ impl Asks {
         }
         typing.next = next;
         typing.since = now;
-        typing.begun = true;
+        typing.before = shown.map(Shown::place).or(typing.before);
         (Some(keys), events)
     }
 }

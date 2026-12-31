@@ -3,7 +3,7 @@
 //! item of the rollout. No hook tells of the menu or answers it, so the worker
 //! types the answer (`runtime::worker_codex_asks`).
 
-use super::questions::plain;
+use super::questions::{Place, plain};
 
 /// What its card is called.
 pub const TOOL: &str = "plan";
@@ -34,6 +34,10 @@ impl Menu {
 
     pub fn stops(&self) -> bool {
         self.escape
+    }
+
+    pub fn place(&self) -> Place {
+        (0, Some(self.marked), false)
     }
 }
 

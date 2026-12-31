@@ -1271,14 +1271,24 @@ so the session's worker types the answer.
   into one that has just come.
 - **The screen** (`chat::codex::questions::look`) shows which question of the call
   stands there, which option is marked and what the notes hold. It is compared
-  without spaces and line breaks, so it reads the same in a narrow terminal. A view
-  that isn't clearly the question counts as somebody answering.
+  without spaces and line breaks, so it reads the same in a narrow terminal, and of
+  emoji beside each other by the first one: Codex draws a joined emoji as one
+  character, the terminal's model as several. A view that isn't clearly the question
+  counts as somebody answering.
 - **Typing** (`worker_codex_asks`) is one key at a time, each only when the screen
   shows what the key before had to do, at most 2 s later: the digit of an option;
   for own words Up (to "None of the above"), the paste, then Enter, with the words
   read back from the notes first. Any key of the person's stops it, not the mouse
   or the window's focus. A paste over 1000 characters shows as "[Pasted Content …
-  chars]", which counts too.
+  chars]", which counts too. The notes show their last six rows: the end of the
+  words counts when it is long enough, or begins with a line of theirs.
+- **A key that did nothing** may be taken later. No other answer is typed behind it:
+  the question takes none until something else stands there, and that is the question
+  as Codex first shows it, or the person's own doing. When Codex really ignored the
+  key, the question is answered in the terminal. Words that don't read back are taken
+  out again if the person pressed no key: with Tab, only while the view says that it
+  clears the notes, then Down to the first option. Not with Escape, which ends the
+  turn when the notes are gone.
 - **Prompts** wait from the hook on, at most 5 s for a question that never comes
   (a call Codex refuses has no `PostToolUse`), and while its view is on the screen.
 - **The plan** is the rollout's item `Plan`; its menu
@@ -1314,4 +1324,5 @@ so the session's worker types the answer.
 The words and keys of the view and the menu, and the message with an answer, are from
 a capture of Codex 0.180.0. Only from its source: the 2 minutes, "Submit with
 unanswered questions?", the paging of a long question, the placeholder of a long
-paste, and the look of a question that is open in the terminal.
+paste, Tab and Down after words that don't read back, how Codex draws a joined emoji,
+and the look of a question that is open in the terminal.

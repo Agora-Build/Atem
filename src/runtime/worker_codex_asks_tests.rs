@@ -25,6 +25,8 @@ struct Codex {
     given: Vec<Vec<String>>,
     over: bool,
     escaped: bool,
+    /// What the notes show other than was pasted.
+    garbled: Option<&'static str>,
 }
 
 impl Codex {
@@ -46,10 +48,13 @@ impl Codex {
         }
         let all = if n == 2 { "all" } else { "answer" };
         text + &match &self.notes {
-            Some(notes) => format!(
-                "\n  ──────\n  › {}\n  ──────\n\n  tab or esc to clear notes | enter to submit {all}\n",
-                notes.replace('\n', "\n    ")
-            ),
+            Some(notes) => {
+                let rows: Vec<&str> = self.garbled.unwrap_or(notes).lines().collect();
+                let shown = rows[rows.len().saturating_sub(6)..].join("\n    ");
+                format!(
+                    "\n  ──────\n  › {shown}\n  ──────\n\n  tab or esc to clear notes | enter to submit {all}\n"
+                )
+            }
             None => format!(
                 "\n  tab to add notes | enter to submit {all} | ←/→ to navigate questions | esc to interrupt\n"
             ),
@@ -78,6 +83,8 @@ impl Codex {
         }
         match keys {
             UP => self.marked = (self.marked + 2) % 3,
+            b"\x1b[B" => self.marked = (self.marked + 1) % 3,
+            b"\t" if self.notes.is_some() => self.notes = None,
             b"\x1b" => self.escaped = true,
             b"\r" => self.gives(),
             [digit @ b'1'..=b'3'] => {
@@ -224,7 +231,7 @@ impl T {
         let events = std::mem::take(&mut self.events).into_iter();
         let heard = events.map(|e| match e {
             Event::Request { waited_ms, .. } => format!("card {waited_ms}"),
-            Event::Busy { busy, .. } => format!("busy {busy}"),
+            Event::Busy { busy, .. } => format!("busy {busy:?}"),
             Event::Closed { reason, .. } => format!("closed {reason:?}"),
             Event::Applied { outcome, .. } => format!("applied {outcome:?}"),
             Event::Answers { answers, .. } => format!("got {}", json!(answers)),
@@ -307,7 +314,8 @@ fn no_key_goes_before_the_last_one_is_seen() {
     assert_eq!(t.pressed.len(), 2);
 }
 
-/// It never came: not typed again, and the question has a new card.
+/// It is not pressed again, and the question has a new card. Codex may take the
+/// key yet: a runtime that comes back hears that the terminal has to finish it.
 #[test]
 fn a_key_that_does_nothing_ends_it() {
     let mut t = T::new();
@@ -317,19 +325,106 @@ fn a_key_that_does_nothing_ends_it() {
     while t.asks.typing() {
         assert!(!t.step());
     }
-    assert_eq!(t.heard(), ["card 2500", "applied Busy", "card 3000"]);
-    // The question on the screen is as it was: it can be answered.
-    let again = t.asks.again(4_000);
-    let [
-        Event::Request {
-            request_id, info, ..
-        },
-    ] = &again[..]
-    else {
-        panic!("{again:?}")
-    };
-    assert_ne!(*request_id, first);
-    assert!(info.approval_id.is_some());
+    let refused = ["applied Busy(Stuck)", "card 3000", "busy Some(Stuck)"];
+    assert_eq!(t.heard()[1..], refused);
+    t.events = t.asks.again(4_000);
+    assert_ne!(t.card(), first);
+    assert_eq!(t.heard(), ["card 3000", "busy Some(Stuck)"]);
+    // The person moves the mark and back: Codex takes keys, and no other is due.
+    t.asks.person_types(t.now, 4_000);
+    for key in [DOWN, UP] {
+        t.codex.press(key);
+        t.draws();
+    }
+    t.runs(SOON);
+    assert_eq!(t.heard(), ["busy None"]);
+    t.now += PERSONS_KEY;
+    t.answers(&[option(0), option(0)]);
+    assert!(t.step());
+}
+
+/// Codex took a key late: nothing is typed on top of it, and the question takes
+/// no answer from here, also when its first one has got ours.
+#[test]
+fn no_answer_goes_behind_a_key_codex_hasnt_taken() {
+    let mut t = T::new();
+    t.answers(&[option(1), option(0)]);
+    assert!(t.step());
+    t.runs(SHOWN + SOON);
+    let refused = ["applied Busy(Stuck)", "card 3000", "busy Some(Stuck)"];
+    assert_eq!(t.heard()[1..], refused);
+    // Drawn again as it was.
+    t.shows("");
+    t.draws();
+    t.runs(SOON);
+    t.answers(&[option(1), option(0)]);
+    assert!(!t.step());
+    assert_eq!(t.heard(), refused);
+    t.codex.press(b"2");
+    t.draws();
+    t.runs(SOON);
+    t.answers(&[option(1), option(0)]);
+    assert!(!t.step());
+    assert_eq!(t.heard(), refused);
+    assert_eq!(t.pressed, [b"2"]);
+    // The person goes on: it is theirs.
+    t.now += PERSONS_KEY;
+    let events = t.asks.person_types(t.now, 4_000);
+    assert!(events.is_empty());
+    t.codex.press(UP);
+    t.draws();
+    t.runs(SOON);
+    assert_eq!(t.heard(), ["busy Some(Somebody)"]);
+}
+
+/// Words that don't stand in the notes as they were sent are taken out again, and
+/// the question is as it was. Not after a key of the person's.
+#[test]
+fn words_that_dont_fit_are_taken_out_again() {
+    let paste = b"\x1b[200~Mine\x1b[201~";
+    let mut t = T::new();
+    t.codex.garbled = Some("Mi?e");
+    t.answers(&[words("Mine"), option(0)]);
+    t.runs(SHOWN + SOON);
+    assert_eq!(t.pressed, [UP, paste, b"\t", b"\x1b[B"]);
+    t.runs(SOON);
+    let refused = ["applied Busy(Stuck)", "card 3000", "busy Some(Stuck)"];
+    assert_eq!(t.heard()[1..], [&refused[..], &["busy None"]].concat());
+    t.answers(&[option(1), option(0)]);
+    t.runs(SOON);
+    assert_eq!(t.pressed[4..], [b"2", b"1"]);
+
+    let mut t = T::new();
+    t.codex.garbled = Some("Mi?e");
+    t.answers(&[words("Mine"), option(0)]);
+    t.runs(SOON);
+    let events = t.asks.person_types(t.now, 4_000);
+    t.events.extend(events);
+    t.runs(SHOWN + SOON);
+    assert_eq!(t.pressed, [UP, paste]);
+    let theirs = ["applied Busy(Somebody)", "card 3000", "busy Some(Somebody)"];
+    assert_eq!(t.heard()[1..], theirs);
+
+    // Up came late, and nothing was pasted.
+    let mut t = T::new();
+    t.answers(&[words("Mine"), option(0)]);
+    assert!(t.step());
+    t.runs(SHOWN + SOON);
+    t.codex.press(UP);
+    t.draws();
+    t.runs(SOON);
+    assert_eq!(t.pressed, [UP, b"\x1b[B"]);
+    assert_eq!(t.heard().last().unwrap(), "busy None");
+}
+
+/// Of many short lines the last six show.
+#[test]
+fn words_of_many_short_lines_go_in() {
+    let mut t = T::new();
+    t.answers(&[words("1\n2\n3\n4\n5\n6\n7\n8\n"), option(0)]);
+    t.runs(SOON);
+    t.sign(t.codex.told());
+    assert_eq!(t.heard(), ["card 2500", "applied Ok"]);
 }
 
 #[test]
@@ -360,7 +455,7 @@ fn somebody_answering_in_the_terminal_is_left_alone() {
     t.codex.press(UP);
     t.draws();
     t.runs(SOON);
-    assert_eq!(t.heard(), ["card 2500", "busy true"]);
+    assert_eq!(t.heard(), ["card 2500", "busy Some(Somebody)"]);
     assert_eq!(t.asks.again(4_000).len(), 2);
     // Another broker opens it, and an answer crosses.
     t.events = t.asks.again(4_000);
@@ -370,10 +465,10 @@ fn somebody_answering_in_the_terminal_is_left_alone() {
         t.heard(),
         [
             "card 3000",
-            "busy true",
-            "applied Busy",
+            "busy Some(Somebody)",
+            "applied Busy(Somebody)",
             "card 3000",
-            "busy true"
+            "busy Some(Somebody)"
         ]
     );
     assert!(t.pressed.is_empty());
@@ -381,7 +476,7 @@ fn somebody_answering_in_the_terminal_is_left_alone() {
     t.codex.marked = 0;
     t.draws();
     t.runs(SOON);
-    assert_eq!(t.heard(), ["busy false"]);
+    assert_eq!(t.heard(), ["busy None"]);
     t.sign(got(
         json!({"answers": {"drink": {"answers": ["Tea", "user_note: hot"]},
         "size": {"answers": []}}}),
@@ -404,7 +499,13 @@ fn a_key_of_the_persons_ends_the_typing() {
     assert_eq!(t.pressed, [b"2"]);
     assert_eq!(
         t.heard(),
-        ["card 2500", "applied Busy", "card 3000", "busy true"]
+        [
+            "card 2500",
+            "applied Busy(Somebody)",
+            "card 3000",
+            "busy Some(Stuck)",
+            "busy Some(Somebody)"
+        ]
     );
 
     // Just before the answer: the screen doesn't show it yet.
@@ -414,7 +515,10 @@ fn a_key_of_the_persons_ends_the_typing() {
     t.answers(&[option(1), option(1)]);
     t.runs(SOON);
     assert!(t.pressed.is_empty());
-    assert_eq!(t.heard(), ["card 2500", "applied Busy", "card 3000"]);
+    assert_eq!(
+        t.heard(),
+        ["card 2500", "applied Busy(Somebody)", "card 3000"]
+    );
 }
 
 /// The terminal's answer won: the card says what Codex got.
@@ -454,7 +558,7 @@ fn the_card_closes_with_its_question() {
     let mut t = T::new();
     t.shows(BOX);
     t.runs(BOX_BACK - RESTS);
-    assert_eq!(t.heard(), ["card 2500", "busy true"]);
+    assert_eq!(t.heard(), ["card 2500", "busy Some(Somebody)"]);
     t.runs(RESTS * 2);
     assert_eq!(t.heard(), ["closed AnsweredTerminal"]);
 
@@ -627,7 +731,10 @@ fn a_no_with_words_waits_for_no_draft() {
     t.decides_beside(true, deny, Some("Name it water.txt"), None);
     t.runs(SOON);
     assert!(t.pressed.is_empty());
-    assert_eq!(t.heard(), ["card 3000", "applied Busy", "card 3000"]);
+    assert_eq!(
+        t.heard(),
+        ["card 3000", "applied Busy(Somebody)", "card 3000"]
+    );
     // One that Atem didn't know of: the plan is refused, the words don't go.
     t.decides(deny, Some("Name it water.txt"), None);
     assert!(t.step());
@@ -643,11 +750,14 @@ fn an_answer_to_the_plan_in_the_terminal_closes_its_card() {
     let mut t = planned();
     t.shows(&MENU.replace("› 1.", "  1.").replace("  2.", "› 2."));
     t.runs(SOON);
-    assert_eq!(t.heard(), ["card 3000", "busy true"]);
+    assert_eq!(t.heard(), ["card 3000", "busy Some(Somebody)"]);
     t.decides(ApprovalDecision::AllowOnce, None, None);
     t.runs(SOON);
     assert!(t.pressed.is_empty());
-    assert_eq!(t.heard(), ["applied Busy", "card 3000", "busy true"]);
+    assert_eq!(
+        t.heard(),
+        ["applied Busy(Somebody)", "card 3000", "busy Some(Somebody)"]
+    );
 
     // A yes, and one with a new conversation.
     for sign in [prompt(plan::YES), Sign::Another] {
@@ -663,7 +773,10 @@ fn an_answer_to_the_plan_in_the_terminal_closes_its_card() {
     let mut t = planned();
     t.shows(BOX);
     t.runs(BOX_BACK + SOON);
-    assert_eq!(t.heard(), ["card 3000", "busy true", "closed Interrupted"]);
+    assert_eq!(
+        t.heard(),
+        ["card 3000", "busy Some(Somebody)", "closed Interrupted"]
+    );
 }
 
 /// Codex shows no menu when a message waits for the turn's end, nor after a turn

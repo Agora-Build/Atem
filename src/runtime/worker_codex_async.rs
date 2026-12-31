@@ -13,7 +13,7 @@ use std::time::Instant;
 
 use super::worker_approvals::Event;
 use super::worker_codex_asks::{SHOWN, new_id, typeable};
-use super::worker_protocol::ApplyOutcome;
+use super::worker_protocol::{ApplyOutcome, InTheWay};
 use crate::chat::approvals::shown_answers;
 use crate::chat::codex::async_questions::{AsyncQuestion, TOOL, replies, shown};
 use crate::pty_session::paste_bytes;
@@ -203,7 +203,7 @@ impl AsyncAsks {
         for q in &mut self.questions {
             let waited = |(_, since): &mut (String, Instant)| now.duration_since(*since) >= SHOWN;
             if q.message.take_if(waited).is_some() {
-                events.push(q.applied(ApplyOutcome::Busy));
+                events.push(q.applied(ApplyOutcome::Busy(InTheWay::Somebody)));
                 q.request_id = new_id();
                 q.info.approval_id = Some(new_id());
                 events.push(q.told(now_ms));
