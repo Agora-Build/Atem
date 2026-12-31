@@ -506,6 +506,8 @@ pub struct R9Host {
     link: Option<u64>,
     chans: BTreeMap<String, Chan>,
     by_attachment: HashMap<String, String>,
+    /// Attachments that ended since [`R9Host::take_ended`].
+    ended: Vec<String>,
     /// One `init` a second per link (§R9.7a: "per transport" is the link).
     limiter: InitLimiter,
     unknown: HashSet<String>,
@@ -1132,6 +1134,7 @@ impl R9Host {
             link: None,
             chans: BTreeMap::new(),
             by_attachment: HashMap::new(),
+            ended: Vec::new(),
             limiter: InitLimiter::new(),
             unknown: HashSet::new(),
             unknown_order: VecDeque::new(),
@@ -1285,6 +1288,11 @@ impl R9Host {
             .collect()
     }
 
+    /// The attachments that ended since the last call, however they did.
+    pub fn take_ended(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.ended)
+    }
+
     // ── The link ──
 
     /// Atem's link authenticated (generation `link_gen`): channels may
@@ -1334,7 +1342,8 @@ impl R9Host {
                 effects.extend(parts.host.disconnect(&a.attachment));
             }
         }
-        self.by_attachment.clear();
+        self.ended
+            .extend(self.by_attachment.drain().map(|(att, _)| att));
         self.unknown.clear();
         self.unknown_order.clear();
         self.link = None;
@@ -1465,6 +1474,7 @@ impl R9Host {
         match chan.phase {
             Phase::Open(a) => {
                 self.by_attachment.remove(&a.attachment);
+                self.ended.push(a.attachment.clone());
                 parts.host.disconnect(&a.attachment)
             }
             _ => Vec::new(),
@@ -1606,6 +1616,7 @@ impl R9Host {
             Phase::Open(mut a) => {
                 a.channel.close();
                 self.by_attachment.remove(&a.attachment);
+                self.ended.push(a.attachment.clone());
                 parts.host.disconnect(&a.attachment)
             }
             _ => Vec::new(),
@@ -2205,6 +2216,7 @@ impl R9Host {
             a.channel.close();
             chan.close.get_or_insert(reason::CLOSED);
             self.by_attachment.remove(&a.attachment);
+            self.ended.push(a.attachment.clone());
             log(&format!(
                 "{} closed: the device list is held at entry {} (action `{}`), which this build doesn't know",
                 a.authority.name(),
@@ -3661,9 +3673,10 @@ impl R9Host {
     /// error (a fence's, if one was noted for its principal) is the last
     /// record, then the channel closes.
     pub fn close_attachment(&mut self, att: &str, now_mono: u64) {
-        let Some(handle) = self.by_attachment.remove(att) else {
+        let Some((ended, handle)) = self.by_attachment.remove_entry(att) else {
             return;
         };
+        self.ended.push(ended);
         let Some(chan) = self.chans.get_mut(&handle) else {
             return;
         };
@@ -3732,6 +3745,7 @@ impl R9Host {
             if let Phase::Open(a) = std::mem::replace(&mut chan.phase, Phase::Closing) {
                 self.dead.push(a.attachment.clone());
                 self.by_attachment.remove(&a.attachment);
+                self.ended.push(a.attachment.clone());
             }
         }
     }
