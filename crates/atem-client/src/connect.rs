@@ -477,6 +477,7 @@ impl AwaitWelcome {
             items: HashMap::new(),
             activity: false,
             channel: self.channel,
+            attached_ms: now_ms,
             authorization_deadline: now_ms + lifetime,
             head: welcome.head,
             pending_recovery: welcome.pending_recovery.clone(),
@@ -634,6 +635,8 @@ pub struct Attached {
     carriage: Carriage,
     head: Head,
     pending_recovery: Vec<PendingRecovery>,
+    /// When the welcome came.
+    attached_ms: u64,
     authorization_deadline: u64,
     registry: RegistryClient,
     chat: ChatClient,
@@ -1591,9 +1594,14 @@ impl Attached {
     /// connection only. `list` is the app's, at its head. Refused, before the
     /// person is asked, as the host would refuse it: without `host.commands`
     /// in the welcome, on another account's list, or for a device without
-    /// `control` or `manage`.
-    pub fn commands_on_request(&self, list: &Membership) -> Result<CommandRequest, ConnectError> {
-        self.command_request(list, CommandKind::On)
+    /// `control` or `manage` or with a key that isn't P-256. The host takes it
+    /// for five minutes from `now_ms` on.
+    pub fn commands_on_request(
+        &self,
+        list: &Membership,
+        now_ms: u64,
+    ) -> Result<CommandRequest, ConnectError> {
+        self.command_request(list, CommandKind::On, now_ms)
     }
 
     /// The statement that runs `text` in the folder of the session
@@ -1606,6 +1614,7 @@ impl Attached {
         list: &Membership,
         session_id: &str,
         text: &str,
+        now_ms: u64,
     ) -> Result<CommandRequest, ConnectError> {
         let target = self
             .target(session_id)
@@ -1613,16 +1622,16 @@ impl Attached {
         let run = CommandRun {
             session_id: target.session_id,
             process_gen: target.process_gen,
-            run_id: new_id(),
             text: text.to_owned(),
         };
-        self.command_request(list, CommandKind::Run(run))
+        self.command_request(list, CommandKind::Run(run), now_ms)
     }
 
     fn command_request(
         &self,
         list: &Membership,
         kind: CommandKind,
+        now_ms: u64,
     ) -> Result<CommandRequest, ConnectError> {
         if !commands_allowed(&self.welcome.features) {
             return Err(ConnectError::Request("host feature not available"));
@@ -1638,6 +1647,8 @@ impl Attached {
             signer: signer.to_owned(),
             host_id: self.welcome.atem_device_id.clone(),
             channel_id: self.channel_id().to_owned(),
+            age_ms: now_ms.saturating_sub(self.attached_ms),
+            run_id: new_id(),
             kind,
         };
         command_request(list, command).map_err(|refusal| ConnectError::Request(refusal.detail()))
@@ -1742,7 +1753,8 @@ impl Attached {
 
     /// A `host.commands` request, however it was built: read as the host
     /// reads it, sent only to a host that advertised `host.commands` and
-    /// tracked until its answer comes. At most 64 wait at once.
+    /// tracked until its answer comes. At most 64 wait at once; one that only
+    /// stops something is never held up by them.
     fn send_commands_message(
         &mut self,
         message: &Value,
@@ -1756,7 +1768,8 @@ impl Attached {
         if self.id_pending(request.id()) {
             return Err(ConnectError::Request("duplicate host.commands request id"));
         }
-        if self.commands.len() >= 64 {
+        let waiting = self.commands.values().filter(|r| !r.only_stops()).count();
+        if !request.only_stops() && waiting >= 64 {
             return Err(ConnectError::Request("too many host.commands requests"));
         }
         let frame = self.seal(message, now_ms)?;

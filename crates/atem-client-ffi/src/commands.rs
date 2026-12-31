@@ -10,7 +10,7 @@
 //!   time) with the device's key, and sends what `finish(signature)`
 //!   returns (`send_commands_set`, `send_command_run`); `sign_command` signs
 //!   and finishes in one call. A statement fits only the connection it was
-//!   built on.
+//!   built on, and the host takes it for five minutes.
 //! - `ClientConnection::send_command_open`, `send_command_stop` and
 //!   `send_command_read` need no statement, nor does turning commands off.
 //! - [`command_text_problem`] says while the person types why a text can't
@@ -44,9 +44,13 @@ unit_enum! {
         TooLong,
         /// A control character other than line feed and tab.
         ControlCharacter,
-        /// A character that changes the reading direction (U+202A to U+202E,
-        /// U+2066 to U+2069): the person wouldn't read what runs.
-        DirectionCharacter,
+        /// One that a person doesn't see, where no text needs it: a format
+        /// character (a direction mark, U+200B, …), a line separator, a stray
+        /// variation selector. What it stands beside wouldn't read as it runs.
+        HiddenCharacter,
+        /// A space other than the ordinary one (U+00A0, U+3000, …), which the
+        /// shell doesn't take for a space. The app can offer to replace them.
+        OtherSpace,
     }
 }
 
@@ -59,7 +63,8 @@ pub fn command_text_problem(text: String) -> Option<CommandTextProblem> {
         core::TextProblem::Empty => CommandTextProblem::Empty,
         core::TextProblem::TooLong => CommandTextProblem::TooLong,
         core::TextProblem::ControlCharacter => CommandTextProblem::ControlCharacter,
-        core::TextProblem::DirectionCharacter => CommandTextProblem::DirectionCharacter,
+        core::TextProblem::HiddenCharacter => CommandTextProblem::HiddenCharacter,
+        core::TextProblem::OtherSpace => CommandTextProblem::OtherSpace,
     })
 }
 
@@ -75,6 +80,10 @@ io_record! {
         pub host_id: String,
         /// The channel it goes over, new with every connection.
         pub channel_id: String,
+        /// How long after the connection's welcome it was built, in ms.
+        pub age_ms: u64,
+        /// A new UUID v4. The run's id, by which `CommandRun` names it.
+        pub run_id: String,
         /// What runs; none: the statement turns commands on.
         pub run: Option<CommandRunStatement>,
     }
@@ -85,8 +94,6 @@ io_record! {
     pub struct CommandRunStatement {
         pub session_id: String,
         pub process_gen: String,
-        /// The run's id, a new UUID v4.
-        pub run_id: String,
         /// Exactly what runs.
         pub text: String,
     }
@@ -98,12 +105,13 @@ fn statement_info(command: &core::Command) -> CommandStatement {
         signer: command.signer.clone(),
         host_id: command.host_id.clone(),
         channel_id: command.channel_id.clone(),
+        age_ms: command.age_ms,
+        run_id: command.run_id.clone(),
         run: match &command.kind {
             core::CommandKind::On => None,
             core::CommandKind::Run(run) => Some(CommandRunStatement {
                 session_id: run.session_id.clone(),
                 process_gen: run.process_gen.clone(),
-                run_id: run.run_id.clone(),
                 text: run.text.clone(),
             }),
         },
@@ -116,12 +124,13 @@ fn command_of(statement: CommandStatement) -> core::Command {
         signer: statement.signer,
         host_id: statement.host_id,
         channel_id: statement.channel_id,
+        age_ms: statement.age_ms,
+        run_id: statement.run_id,
         kind: match statement.run {
             None => core::CommandKind::On,
             Some(run) => core::CommandKind::Run(core::CommandRun {
                 session_id: run.session_id,
                 process_gen: run.process_gen,
-                run_id: run.run_id,
                 text: run.text,
             }),
         },
@@ -145,9 +154,10 @@ pub fn command_statement_read(statement: Vec<u8>) -> Result<CommandStatement> {
 /// Refused (`Request`, its `detail` the host's words) before the person is
 /// asked, as the host would refuse it: a statement outside the reader's rules
 /// (the reason, as `text has a control character`), another account than the
-/// log's or a frozen log (`the signature doesn't fit`), and a signer without
+/// log's or a frozen log (`the signature doesn't fit`), a signer without
 /// `control` at the log's head (`needs control`), or without `manage` for the
-/// switch (`needs manage`).
+/// switch (`needs manage`), and one whose key isn't P-256 (`the signer's
+/// auth_key isn't P-256`).
 #[cfg_attr(feature = "uniffi", derive(uniffi::Object))]
 pub struct CommandRequest {
     request: core::CommandRequest,
@@ -217,7 +227,7 @@ impl CommandRequest {
     }
 
     /// The statement with its signature, ready to send: `signature` (64
-    /// bytes; P-256 `r‖s`, either S) normalized to low S, once it verifies
+    /// bytes, `r‖s`, either S) normalized to low S, once it verifies
     /// under the signer's key in the log over the held statement
     /// (`Invalid{bad_signature}` otherwise).
     pub fn finish(&self, signature: Vec<u8>) -> Result<CredSigned> {

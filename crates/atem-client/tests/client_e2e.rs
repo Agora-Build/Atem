@@ -5124,12 +5124,12 @@ mod commands_ops {
                 vec![runs.to_json()]
             }
             CommandsRequest::Run { signed, .. } => {
-                let CommandKind::Run(asked) = Command::parse(&signed.statement).unwrap().kind
-                else {
+                let command = Command::parse(&signed.statement).unwrap();
+                let CommandKind::Run(asked) = command.kind else {
                     panic!("a run");
                 };
                 let other = run(OTHER, "make", RunState::TimedOut);
-                let started = run(&asked.run_id, &asked.text, RunState::Running);
+                let started = run(&command.run_id, &asked.text, RunState::Running);
                 vec![
                     CommandChanged::new(None, &asked.session_id, other)
                         .unwrap()
@@ -5213,9 +5213,9 @@ mod commands_ops {
         let mut wire = world.tcp();
         let mut attached = mac.connect(&mut wire).unwrap();
         list(&mut attached, &mut wire, now());
-        assert_eq!(refusal(attached.commands_on_request(&log)), NONE);
+        assert_eq!(refusal(attached.commands_on_request(&log, now())), NONE);
         assert_eq!(
-            refusal(attached.command_run_request(&log, SES_A, "ls")),
+            refusal(attached.command_run_request(&log, SES_A, "ls", now())),
             NONE
         );
         assert_eq!(refusal(attached.send_commands_set(None, now())), NONE);
@@ -5247,13 +5247,13 @@ mod commands_ops {
         let mut wire = world.tcp();
         let mut attached = mac.connect(&mut wire).unwrap();
         assert_eq!(
-            refusal(attached.command_run_request(&log, SES_A, "ls")),
+            refusal(attached.command_run_request(&log, SES_A, "ls", now())),
             "unknown session"
         );
         list(&mut attached, &mut wire, now());
 
         // The switch: for this host and this connection.
-        let request = attached.commands_on_request(&log).unwrap();
+        let request = attached.commands_on_request(&log, now()).unwrap();
         let on = sign(&world, "dev-mac", &request);
         let principal = Principal::Native {
             device_id: "dev-mac".into(),
@@ -5265,10 +5265,14 @@ mod commands_ops {
         let got = ask(&mut attached, &mut wire, sent, now());
         assert!(Commands::from_data(&got[0]).unwrap().on);
 
-        // A run: the statement holds the session's process_gen and a new
-        // run_id, and the text as it was given.
+        // A run: the statement holds the session's process_gen, a new run_id,
+        // the text as it was given, and how long ago the welcome came.
         let text = "cargo test\n\tnaïve";
-        let request = attached.command_run_request(&log, SES_A, text).unwrap();
+        let at = now();
+        let build = |at| attached.command_run_request(&log, SES_A, text, at).unwrap();
+        let request = build(at);
+        let run_id = request.statement().run_id.clone();
+        assert_ne!(run_id, command.run_id);
         let CommandKind::Run(asked) = request.statement().kind.clone() else {
             panic!("a run");
         };
@@ -5280,8 +5284,11 @@ mod commands_ops {
             ),
             (SES_A, "22222222-2222-4222-8222-222222222222", text)
         );
-        let again = attached.command_run_request(&log, SES_A, text).unwrap();
-        assert_ne!(again.statement(), request.statement(), "a new run_id");
+        let again = build(at + 7_000);
+        assert_ne!(again.statement().run_id, run_id);
+        let age = request.statement().age_ms;
+        assert_eq!(again.statement().age_ms, age + 7_000);
+        assert_eq!(build(0).statement().age_ms, 0, "never below 0");
         let signed = sign(&world, "dev-mac", &request);
         let sent = attached.send_command_run(&signed, now()).unwrap();
         let got = ask(&mut attached, &mut wire, sent, now());
@@ -5291,17 +5298,15 @@ mod commands_ops {
         let started = CommandChanged::from_data(&got[1]).unwrap().run;
         assert_eq!(
             (started.run_id, started.text.as_str(), started.state),
-            (asked.run_id.clone(), text, RunState::Running)
+            (run_id.clone(), text, RunState::Running)
         );
 
         let sent = attached
-            .send_command_read(SES_A, &asked.run_id, 0, now())
+            .send_command_read(SES_A, &run_id, 0, now())
             .unwrap();
         let got = ask(&mut attached, &mut wire, sent, now());
         assert_eq!(CommandText::from_data(&got[0]).unwrap().next, 3);
-        let sent = attached
-            .send_command_stop(SES_A, &asked.run_id, now())
-            .unwrap();
+        let sent = attached.send_command_stop(SES_A, &run_id, now()).unwrap();
         let got = ask(&mut attached, &mut wire, sent, now());
         assert_eq!(
             CommandChanged::from_data(&got[0]).unwrap().run.state,
@@ -5334,17 +5339,24 @@ mod commands_ops {
         let mut attached = phone.connect(&mut wire).unwrap();
         list(&mut attached, &mut wire, now());
         assert_eq!(
-            refusal(attached.command_run_request(&log, SES_A, "ls \u{202E}")),
-            "text has a character that changes the reading direction"
+            refusal(attached.command_run_request(&log, SES_A, "ls \u{202E}", now())),
+            "text has a hidden character"
         );
-        assert_eq!(refusal(attached.commands_on_request(&log)), "needs manage");
-        assert!(attached.command_run_request(&log, SES_A, "ls").is_ok());
+        assert_eq!(
+            refusal(attached.commands_on_request(&log, now())),
+            "needs manage"
+        );
+        assert!(
+            attached
+                .command_run_request(&log, SES_A, "ls", now())
+                .is_ok()
+        );
 
         let bot = Device::service(&world, "svc-discord", log.clone());
         let mut wire = world.tcp();
         let attached = bot.connect(&mut wire).unwrap();
         assert_eq!(
-            refusal(attached.commands_on_request(&log)),
+            refusal(attached.commands_on_request(&log, now())),
             "only the owner's devices"
         );
     }
@@ -5410,5 +5422,28 @@ mod commands_ops {
         });
         assert_eq!(error_code(&events).as_deref(), Some("forbidden"));
         attached.send(&request, now()).unwrap();
+    }
+
+    /// At most 64 requests wait at once, and none of them keeps a person from
+    /// stopping a run or turning commands off.
+    #[test]
+    fn a_stop_never_waits_for_a_place() {
+        let world = World::new(&L);
+        serve(&world, honest);
+        let now = || world.mono();
+        let mac = Device::native(&world, "dev-mac", world.log(&L));
+        let mut attached = mac.connect(&mut world.tcp()).unwrap();
+        for _ in 0..70 {
+            attached.send_command_stop(SES_A, RUN, now()).unwrap();
+        }
+        for _ in 0..64 {
+            attached.send_command_read(SES_A, RUN, 0, now()).unwrap();
+        }
+        assert_eq!(
+            refusal(attached.send_command_open(None, now())),
+            "too many host.commands requests"
+        );
+        attached.send_command_stop(SES_A, RUN, now()).unwrap();
+        attached.send_commands_set(None, now()).unwrap();
     }
 }

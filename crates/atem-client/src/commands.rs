@@ -5,29 +5,38 @@
 //! [`crate::session::commands`].
 //!
 //! ```text
-//! atem-command-v1 = enc(label, account, signer, host_id, channel_id, kind,
-//!                       session_id, process_gen, run_id, text)
+//! atem-command-v1 = enc(label, account, signer, host_id, channel_id,
+//!                       u64(age_ms), kind, session_id, process_gen, run_id,
+//!                       text)
 //! ```
 //!
-//! `kind` is `on` (turn the switch on; the last four fields are empty) or
-//! `run`. `signer` is the device of the channel it goes over and
-//! `channel_id` that channel's, which is new with every connection: a
-//! statement fits no other one. The statement is its own signing input,
-//! signed by the signer's `auth_key`: 64 bytes, low S.
+//! `kind` is `on` (turn the switch on; `session_id`, `process_gen` and `text`
+//! are empty) or `run`. `signer` is the device of the channel it goes over
+//! and `channel_id` that channel's, which is new with every connection: a
+//! statement fits no other one. `age_ms` is how long after the channel's
+//! welcome it was built, so a host refuses one that was held back
+//! ([`Command::check_age`]). The statement is its own signing input, signed by
+//! the signer's P-256 `auth_key`: 64 bytes, low S.
 //!
 //! **The app** builds it on the open connection
 //! ([`crate::connect::Attached::command_run_request`]), shows the person the
 //! text of the held statement ([`CommandRequest::statement`]), signs and
 //! sends it. **The host** checks it with [`verify_command`] against its
-//! committed device list.
+//! committed device list, then its age.
 //!
 //! Vectors: `designs/protocol/fixtures/session/commands-v1.json`
 //! (`scripts/gen-command-vectors.py`).
+use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
+
 use crate::account_key::SignedStatement;
+use crate::canonical::MAX_SAFE_INTEGER;
 use crate::channel::Principal;
 use crate::domain::{SignLabel, SigningInput};
 use crate::encoding::dec;
-use crate::keys::{PublicKey, normalize_signature};
+use crate::identity::{
+    is_attached, is_blank_like, is_variation_selector, is_visible, joiner_in_place, tag_sequences,
+};
+use crate::keys::{Alg, PublicKey, normalize_signature};
 use crate::membership::entry::id_ok;
 use crate::membership::{MemberStatus, Membership, Role};
 use crate::session::r9::{SessionError, code};
@@ -40,6 +49,12 @@ pub const MAX_TEXT_BYTES: usize = 16 * 1024;
 /// the ids.
 pub const MAX_STATEMENT_BYTES: usize = 32 * 1024;
 
+/// A host takes a statement for at most this long after it was built.
+pub const MAX_DELAY_MS: u64 = 5 * 60 * 1000;
+
+/// An app's count of a statement's age is at most this far ahead of the host's.
+pub const MAX_AHEAD_MS: u64 = 30 * 1000;
+
 /// `atem-command-v1`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Command {
@@ -51,6 +66,12 @@ pub struct Command {
     pub host_id: String,
     /// The channel it goes over: 32 lowercase hex characters.
     pub channel_id: String,
+    /// How long after the channel's welcome it was built, in ms, by the app's
+    /// clock: at most 2^53-1.
+    pub age_ms: u64,
+    /// A new UUID v4 of the app's, also with `on`: a host takes each once in
+    /// a connection.
+    pub run_id: String,
     pub kind: CommandKind,
 }
 
@@ -67,8 +88,6 @@ pub enum CommandKind {
 pub struct CommandRun {
     pub session_id: String,
     pub process_gen: String,
-    /// A new UUID v4 of the app's.
-    pub run_id: String,
     /// Exactly what runs.
     pub text: String,
 }
@@ -90,8 +109,11 @@ pub enum TextProblem {
     TooLong,
     /// A control character other than line feed and tab.
     ControlCharacter,
-    /// A character that changes the reading direction.
-    DirectionCharacter,
+    /// A character that a person doesn't see, where no text needs it.
+    HiddenCharacter,
+    /// A space other than the ordinary one (U+0020), which the shell doesn't
+    /// take for a space.
+    OtherSpace,
 }
 
 impl TextProblem {
@@ -101,29 +123,66 @@ impl TextProblem {
             TextProblem::Empty => "text is empty",
             TextProblem::TooLong => "text is over 16 KiB",
             TextProblem::ControlCharacter => "text has a control character",
-            TextProblem::DirectionCharacter => {
-                "text has a character that changes the reading direction"
-            }
+            TextProblem::HiddenCharacter => "text has a hidden character",
+            TextProblem::OtherSpace => "text has a space other than the ordinary one",
         }
     }
 }
 
 /// The rule of a command's text, so that what the person reads is what runs:
-/// 1 byte to 16 KiB, no control character but line feed and tab, none that
-/// changes the reading direction.
+/// 1 byte to 16 KiB, no control character but line feed and tab, no hidden
+/// character, no space but the ordinary one.
+///
+/// Hidden is what shows as nothing ([`is_blank_like`]): format characters, the
+/// direction marks among them, line and paragraph separators, variation
+/// selectors, other default-ignorable characters and U+2800. Allowed is what
+/// real text needs, by the rules of a display name ([`crate::identity`]): U+200C
+/// and U+200D between two visible characters, a variation selector right after
+/// a visible one, the tags of a flag. The characters on both sides of a U+200C
+/// or a U+200D aren't ASCII, nor is the one before a variation selector: what
+/// the shell gives a meaning is ASCII, and none of them hides beside it.
 pub fn check_text(text: &str) -> Result<(), TextProblem> {
-    let direction = |c| matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
+    let space = |c: char| c.general_category() == GeneralCategory::SpaceSeparator;
     if text.is_empty() {
         Err(TextProblem::Empty)
     } else if text.len() > MAX_TEXT_BYTES {
         Err(TextProblem::TooLong)
     } else if has_control(text) {
         Err(TextProblem::ControlCharacter)
-    } else if text.chars().any(direction) {
-        Err(TextProblem::DirectionCharacter)
+    } else if text.is_ascii() {
+        Ok(())
+    } else if has_hidden(text) {
+        Err(TextProblem::HiddenCharacter)
+    } else if text.chars().any(|c| c != ' ' && space(c)) {
+        Err(TextProblem::OtherSpace)
     } else {
         Ok(())
     }
+}
+
+/// A character that shows as nothing, a space aside, where no text needs it.
+/// `text` has no control character but line feed and tab.
+fn has_hidden(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    let tags = tag_sequences(&chars);
+    let needed = |i: usize| match chars[i] {
+        '\u{200c}' | '\u{200d}' => {
+            let before = chars[..i].iter().rev().find(|c| !is_attached(**c));
+            joiner_in_place(&chars, &tags, i)
+                && !before.is_some_and(char::is_ascii)
+                && !chars[i + 1].is_ascii()
+        }
+        c if is_variation_selector(c) => {
+            i > 0 && is_visible(chars[i - 1]) && !chars[i - 1].is_ascii()
+        }
+        _ => tags[i],
+    };
+    chars.iter().enumerate().any(|(i, c)| {
+        is_blank_like(*c)
+            && !matches!(c, '\n' | '\t')
+            && c.general_category() != GeneralCategory::SpaceSeparator
+            && !needed(i)
+    })
 }
 
 /// A control character other than line feed and tab.
@@ -152,19 +211,25 @@ fn field(
 impl Command {
     /// What its signer signs: the statement itself, under its label.
     pub fn signing_input(&self) -> SigningInput {
-        let run: [&str; 4] = match &self.kind {
-            CommandKind::On => ["", "", "", ""],
-            CommandKind::Run(run) => [&run.session_id, &run.process_gen, &run.run_id, &run.text],
+        let (session_id, process_gen, text) = match &self.kind {
+            CommandKind::On => ("", "", ""),
+            CommandKind::Run(run) => (&*run.session_id, &*run.process_gen, &*run.text),
         };
-        let mut fields = vec![
-            self.account.as_bytes(),
-            self.signer.as_bytes(),
-            self.host_id.as_bytes(),
-            self.channel_id.as_bytes(),
-            self.kind.as_str().as_bytes(),
-        ];
-        fields.extend(run.map(str::as_bytes));
-        SigningInput::fields(SignLabel::Command, &fields)
+        SigningInput::fields(
+            SignLabel::Command,
+            &[
+                self.account.as_bytes(),
+                self.signer.as_bytes(),
+                self.host_id.as_bytes(),
+                self.channel_id.as_bytes(),
+                &self.age_ms.to_be_bytes(),
+                self.kind.as_str().as_bytes(),
+                session_id.as_bytes(),
+                process_gen.as_bytes(),
+                self.run_id.as_bytes(),
+                text.as_bytes(),
+            ],
+        )
     }
 
     /// The exact bytes.
@@ -189,6 +254,7 @@ impl Command {
             signer,
             host_id,
             channel_id,
+            age_ms,
             kind,
             session_id,
             process_gen,
@@ -196,48 +262,75 @@ impl Command {
             text,
         ] = fields[..]
         else {
-            return Err("a command statement has 10 fields");
+            return Err("a command statement has 11 fields");
+        };
+        let account = field(account, |t| !t.is_empty(), "account is empty or not UTF-8")?;
+        let signer = field(signer, id_ok, "signer is outside the id rule")?;
+        let host_id = field(host_id, id_ok, "host_id is outside the id rule")?;
+        let channel_id = field(
+            channel_id,
+            is_channel_id,
+            "channel_id isn't 32 lowercase hex characters",
+        )?;
+        let age_ms = u64::from_be_bytes(age_ms.try_into().map_err(|_| "age_ms isn't 8 bytes")?);
+        if age_ms > MAX_SAFE_INTEGER {
+            return Err("age_ms is above 2^53-1");
+        }
+        let session = match kind {
+            b"on" if !session_id.is_empty() => return Err("session_id isn't empty with on"),
+            b"on" if !process_gen.is_empty() => return Err("process_gen isn't empty with on"),
+            b"on" => None,
+            b"run" => Some((
+                field(session_id, is_session_id, "session_id isn't a session id")?,
+                field(
+                    process_gen,
+                    is_uuid_v4,
+                    "process_gen isn't a lowercase UUID v4",
+                )?,
+            )),
+            _ => return Err("kind isn't on or run"),
+        };
+        let run_id = field(run_id, is_uuid_v4, "run_id isn't a lowercase UUID v4")?;
+        let kind = match session {
+            None if text.is_empty() => CommandKind::On,
+            None => return Err("text isn't empty with on"),
+            Some((session_id, process_gen)) => {
+                let text = field(text, |_| true, "text isn't UTF-8")?;
+                check_text(&text).map_err(TextProblem::reason)?;
+                CommandKind::Run(CommandRun {
+                    session_id,
+                    process_gen,
+                    text,
+                })
+            }
         };
         Ok(Command {
-            account: field(account, |t| !t.is_empty(), "account is empty or not UTF-8")?,
-            signer: field(signer, id_ok, "signer is outside the id rule")?,
-            host_id: field(host_id, id_ok, "host_id is outside the id rule")?,
-            channel_id: field(
-                channel_id,
-                is_channel_id,
-                "channel_id isn't 32 lowercase hex characters",
-            )?,
-            kind: match kind {
-                b"on" => {
-                    for (field, why) in [
-                        (session_id, "session_id isn't empty with on"),
-                        (process_gen, "process_gen isn't empty with on"),
-                        (run_id, "run_id isn't empty with on"),
-                        (text, "text isn't empty with on"),
-                    ] {
-                        if !field.is_empty() {
-                            return Err(why);
-                        }
-                    }
-                    CommandKind::On
-                }
-                b"run" => CommandKind::Run(CommandRun {
-                    session_id: field(session_id, is_session_id, "session_id isn't a session id")?,
-                    process_gen: field(
-                        process_gen,
-                        is_uuid_v4,
-                        "process_gen isn't a lowercase UUID v4",
-                    )?,
-                    run_id: field(run_id, is_uuid_v4, "run_id isn't a lowercase UUID v4")?,
-                    text: {
-                        let text = field(text, |_| true, "text isn't UTF-8")?;
-                        check_text(&text).map_err(TextProblem::reason)?;
-                        text
-                    },
-                }),
-                _ => return Err("kind isn't on or run"),
-            },
+            account,
+            signer,
+            host_id,
+            channel_id,
+            age_ms,
+            run_id,
+            kind,
         })
+    }
+
+    /// The host's check of a statement's age, after [`verify_command`]:
+    /// `elapsed_ms` is how long ago the host sent this channel's welcome. The
+    /// app and the host count from the same welcome, each by a clock that goes
+    /// on while the machine sleeps and doesn't jump when the time is set, so
+    /// neither has to know the time of day. Refused when more than
+    /// [`MAX_DELAY_MS`] lie between, since it was held back on its way or
+    /// confirmed too late, and when it is more than [`MAX_AHEAD_MS`] ahead of
+    /// the host's count, which would let it be held back for longer.
+    pub fn check_age(&self, elapsed_ms: u64) -> Result<(), Refusal> {
+        if elapsed_ms > self.age_ms.saturating_add(MAX_DELAY_MS) {
+            Err(Refusal::TooLongAgo)
+        } else if self.age_ms > elapsed_ms.saturating_add(MAX_AHEAD_MS) {
+            Err(Refusal::TimeDoesntFit)
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -252,9 +345,17 @@ pub enum Refusal {
     NeedsControl,
     /// The device doesn't hold `manage` at the list's head.
     NeedsManage,
+    /// The builder's: the device's `auth_key` can't sign one. (At a host such
+    /// a signature doesn't fit.)
+    NotP256,
     /// The signature, the signer, the account, the host or the channel isn't
     /// right, or the list is frozen.
     SignatureDoesntFit,
+    /// It reached the host too long after it was built
+    /// ([`Command::check_age`]).
+    TooLongAgo,
+    /// Its age is ahead of the host's count (the same check).
+    TimeDoesntFit,
 }
 
 impl Refusal {
@@ -262,6 +363,7 @@ impl Refusal {
     pub const fn code(self) -> &'static str {
         match self {
             Refusal::Invalid(_) => code::INVALID_REQUEST,
+            Refusal::TooLongAgo | Refusal::TimeDoesntFit => code::STALE_TARGET,
             _ => code::FORBIDDEN,
         }
     }
@@ -272,7 +374,10 @@ impl Refusal {
             Refusal::Invalid(why) => why,
             Refusal::NeedsControl => "needs control",
             Refusal::NeedsManage => "needs manage",
+            Refusal::NotP256 => "the signer's auth_key isn't P-256",
             Refusal::SignatureDoesntFit => "the signature doesn't fit",
+            Refusal::TooLongAgo => "confirmed too long ago",
+            Refusal::TimeDoesntFit => "its time doesn't fit",
         }
     }
 
@@ -326,9 +431,12 @@ pub fn check_rights(list: &Membership, principal: &Principal, manage: bool) -> R
 /// 2. the list isn't frozen and the signer is this channel's device
 ///    (`the signature doesn't fit`), with `control` at the list's head
 ///    (`needs control`), for `on` with `manage` too (`needs manage`);
-/// 3. the signature, by the signer's `auth_key` over the exact bytes;
+/// 3. the signature, by the signer's P-256 `auth_key` over the exact bytes;
 /// 4. the account, the host and the channel. For 3 and 4: `the signature
 ///    doesn't fit`.
+///
+/// Its age is [`Command::check_age`]'s, which a host asks only for a statement
+/// it hasn't taken yet.
 pub fn verify_command(
     list: &Membership,
     principal: &Principal,
@@ -342,6 +450,9 @@ pub fn verify_command(
         return Err(Refusal::SignatureDoesntFit);
     }
     let key = device_key(list, &command.signer, command.kind == CommandKind::On)?;
+    if key.alg() != Alg::P256 {
+        return Err(Refusal::SignatureDoesntFit);
+    }
     let input = command.signing_input();
     debug_assert_eq!(input.as_bytes(), signed.statement);
     key.verify(&input, &signed.signature)
@@ -368,7 +479,8 @@ pub struct CommandRequest {
 }
 
 /// The request for `command`, checked as the host will: the reader's rules,
-/// the account (`list`'s) and the signer's rights at `list`'s head. An app
+/// the account (`list`'s), the signer's rights at `list`'s head and its key,
+/// which is P-256. An app
 /// builds one on its connection, which fills in everything but the text
 /// ([`crate::connect::Attached::command_run_request`]).
 pub fn command_request(list: &Membership, command: Command) -> Result<CommandRequest, Refusal> {
@@ -378,6 +490,9 @@ pub fn command_request(list: &Membership, command: Command) -> Result<CommandReq
         return Err(Refusal::SignatureDoesntFit);
     }
     let key = device_key(list, &command.signer, command.kind == CommandKind::On)?;
+    if key.alg() != Alg::P256 {
+        return Err(Refusal::NotP256);
+    }
     Ok(CommandRequest {
         command,
         input,
