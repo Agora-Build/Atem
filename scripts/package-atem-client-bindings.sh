@@ -234,6 +234,11 @@ FILES+=("$CHAT_FILES_VECTOR")
 LOAD_VECTOR="atem-client-${VERSION}-session-load-v1.json"
 cp designs/protocol/fixtures/session/load-v1.json "$OUT/$LOAD_VECTOR"
 FILES+=("$LOAD_VECTOR")
+# The owner's commands (session-v1 R9.19): the signed statement and the
+# messages, read and refused.
+COMMANDS_VECTOR="atem-client-${VERSION}-session-commands-v1.json"
+cp designs/protocol/fixtures/session/commands-v1.json "$OUT/$COMMANDS_VECTOR"
+FILES+=("$COMMANDS_VECTOR")
 # A host's identity (designs/atem-identity.md): the atem_id rule (ASCII
 # only) and the display_name rule, for apps that check or show them.
 IDENTITY_VECTOR="atem-client-${VERSION}-session-identity-v1.json"

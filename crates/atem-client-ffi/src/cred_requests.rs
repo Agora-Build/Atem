@@ -597,10 +597,10 @@ pub fn host_lock_result_message(re: String, counter: u64) -> Result<String> {
     canonical(&result.to_json())
 }
 
-pub(crate) fn lock_of(lock: CredSigned) -> SignedStatement {
+pub(crate) fn statement_of(signed: CredSigned) -> SignedStatement {
     SignedStatement {
-        statement: lock.statement,
-        signature: lock.signature,
+        statement: signed.statement,
+        signature: signed.signature,
     }
 }
 

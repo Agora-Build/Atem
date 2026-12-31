@@ -7,7 +7,8 @@
 # (fixtures/host-work/requests-v1.json), the account
 # Credentials vectors (fixtures/credentials/credentials-v1.json, with
 # credentials/device-list-v1.json as the device list), the host lock vectors
-# (fixtures/credentials/host-lock-v1.json, over the same list) and the
+# (fixtures/credentials/host-lock-v1.json, over the same list), the owner's
+# commands (fixtures/session/commands-v1.json, over the same list) and the
 # credential request, lock state and automatic unlock vectors
 # (fixtures/credentials/cred-requests-v1.json, over that list with hosts of
 # their own):
