@@ -709,9 +709,9 @@ since it alone sees the input box; the text never leaves it.
   and so do a command and a task. Claude Code brings the draft back by itself after
   the next Enter, whoever sends it, but for a `!` or `/` line. So that Enter counts
   as text typed, at the runtime with the write (`BesideADraft`), and nothing else is
-  written until the agent has drawn since and the box is seen, a second later at the
-  earliest: with the draft, which is typed text again (`typing`), or empty. A command
-  is never kept, so it is refused meanwhile.
+  written until the agent has drawn since and the box is seen: with the draft, which
+  is typed text again (`typing`), or empty for 3 s, since Claude Code takes up to 2 s
+  to bring it back. A command is never kept, so it is refused meanwhile.
 - **The keys** (measured with Claude Code 2.1.358 and codex-cli 0.180.0): Ctrl+S
   in Claude Code; Ctrl+C in Codex, which would quit or stop the turn on an empty
   box. Each is pressed only for the text the box shows in the same step, and

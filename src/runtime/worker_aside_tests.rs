@@ -524,6 +524,36 @@ fn a_narrow_terminal_says_only_what_it_shows() {
     assert_eq!(says(&cut, "fix it", 60), None);
 }
 
+/// After an Enter beside a draft set aside, the box tells what became of that:
+/// the draft is back, or the box stays empty for 3 s, from its last change on.
+#[test]
+fn an_empty_box_waits_for_its_draft() {
+    let start = Instant::now();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    let see = |input, stashed| Seen { input, stashed };
+    let text = || Input::Text("fix it".into());
+    let empty = see(Input::Empty, Some(true));
+    assert!(!is_known(&empty, at(0), at(1000), at(3999)));
+    assert!(is_known(&empty, at(0), at(1000), at(4000)));
+    assert!(!is_known(&empty, at(2500), at(1000), at(5499)));
+    assert!(is_known(&empty, at(2500), at(1000), at(5500)));
+    assert!(is_known(
+        &see(text(), Some(false)),
+        at(1100),
+        at(1000),
+        at(1200)
+    ));
+    // The message itself, before its Enter; a row that tells nothing.
+    for stashed in [Some(true), None] {
+        assert!(!is_known(
+            &see(text(), stashed),
+            at(1100),
+            at(1000),
+            at(1200)
+        ));
+    }
+}
+
 /// What the box shows counts once the agent drew what the last key did.
 #[test]
 fn a_box_that_wasnt_drawn_since_the_last_key_says_nothing() {

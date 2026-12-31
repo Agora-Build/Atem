@@ -44,6 +44,9 @@ const KEY: Duration = Duration::from_secs(1);
 /// an empty box, has nothing to draw. One that hangs draws nothing either: after
 /// text the worker waits until it draws.
 const SILENT: Duration = Duration::from_secs(5);
+/// Claude Code brings a draft back by itself within this long after an Enter:
+/// about 2 s, measured, and a second more.
+const RETURNS: Duration = Duration::from_secs(3);
 /// How long bringing the draft back may take.
 const BACK: Duration = Duration::from_secs(4);
 
@@ -155,6 +158,14 @@ pub fn rests(since: Instant, typed: Option<Instant>, drawn: Option<Instant>, now
         waited >= KEY && (drawn.is_some_and(|drawn| drawn > at) || waited >= SILENT)
     };
     now.saturating_duration_since(since) >= DRAWN && typed.is_none_or(done)
+}
+
+/// An Enter went in at `entered` while a draft was set aside, and the box shows
+/// `seen` since `since`: whether that is all that comes of it. The draft is back,
+/// or doesn't come any more.
+pub fn is_known(seen: &Seen, since: Instant, entered: Instant, now: Instant) -> bool {
+    let back = matches!(seen.input, Input::Text(_)) && seen.stashed == Some(false);
+    back || now.saturating_duration_since(since.max(entered)) >= RETURNS
 }
 
 fn box_input(

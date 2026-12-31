@@ -1065,6 +1065,12 @@ fn emptied(t: &mut Approving) -> Value {
     said.last().unwrap().clone()
 }
 
+/// A message while a draft is set aside, as the broker gives one.
+fn message_beside(t: &mut Approving, seq: u64, text: &str) {
+    t.broker.send(json!({"op": "beside_a_draft", "seq": seq}));
+    t.paste_claude(seq, text);
+}
+
 fn agent_signal(t: &Approving, signal: libc::c_int) {
     let (pid, started) = t._cleanup.agent.unwrap();
     assert_eq!(start_time(pid), Some(started));
@@ -1109,18 +1115,14 @@ fn a_draft_set_aside_leaves_an_empty_box_to_a_message() {
     let said = t.broker.until(|m, _| m["op"] == "input_emptied");
     assert!(said.iter().any(aside), "told before: {said:?}");
     assert_eq!(said.last().unwrap()["input_count"], 2);
-    let message = |t: &mut Approving, seq: u64, text: &str| {
-        t.broker.send(json!({"op": "beside_a_draft", "seq": seq}));
-        t.paste_claude(seq, text);
-    };
     // It stays aside: the next one may go.
-    message(&mut t, 3, "First");
+    message_beside(&mut t, 3, "First");
     let said = t.broker.until(|m, _| m["op"] == "input_emptied");
     let at = said.iter().position(|m| m["op"] == "write_result");
     assert_eq!(said[at.unwrap()]["ok"], true, "{said:?}");
     assert_eq!(said.last().unwrap()["input_count"], 3);
     // One that isn't written leaves nothing either.
-    message(&mut t, 4, "\u{1b}");
+    message_beside(&mut t, 4, "\u{1b}");
     assert_eq!(emptied(&mut t)["input_count"], 4);
     // An agent that hangs shows the empty box still, for as long as it takes.
     t.types(5, b"\x13");
@@ -1129,7 +1131,7 @@ fn a_draft_set_aside_leaves_an_empty_box_to_a_message() {
     t.types(8, b"\x13");
     assert_eq!(emptied(&mut t)["input_count"], 8);
     agent_signal(&t, libc::SIGSTOP);
-    message(&mut t, 9, "Second");
+    message_beside(&mut t, 9, "Second");
     assert_eq!(t.broker.result(9)["ok"], true);
     std::thread::sleep(Duration::from_millis(5500));
     assert!(!told_empty(&mut t));
@@ -1137,6 +1139,59 @@ fn a_draft_set_aside_leaves_an_empty_box_to_a_message() {
     // The draft is back: typed text, which can be set aside.
     t.offered(true);
     assert!(!told_empty(&mut t));
+}
+
+/// Claude Code may take 2 s to bring a draft back after an Enter, whoever sends
+/// it: the box is empty until then, and nothing is written into it.
+#[test]
+fn a_draft_that_comes_back_late_isnt_missed() {
+    let mut t = Approving::boxed("ses-dddddddd4444");
+    std::fs::write(t.fake("stash"), "late").unwrap();
+    let comes_back = |t: &mut Approving| {
+        let there = |m: &Value| m["op"] == "prompts_held" && m["aside"] == true;
+        let said = t.broker.until(|m, _| there(m));
+        let empty = said.iter().any(|m| m["op"] == "input_emptied");
+        assert!(!empty, "{said:?}");
+    };
+    t.types(1, b"half a thought");
+    t.types(2, b"\x13");
+    assert_eq!(emptied(&mut t)["input_count"], 2);
+    message_beside(&mut t, 3, "First");
+    comes_back(&mut t);
+    // The person's own Enter.
+    t.types(4, b"\x13");
+    assert_eq!(emptied(&mut t)["input_count"], 4);
+    t.types(5, b"now this");
+    t.types(6, b"\r");
+    comes_back(&mut t);
+    // An agent that hangs meanwhile takes the message later.
+    t.types(7, b"\x13");
+    assert_eq!(emptied(&mut t)["input_count"], 7);
+    agent_signal(&t, libc::SIGSTOP);
+    message_beside(&mut t, 8, "Second");
+    std::thread::sleep(Duration::from_millis(3500));
+    agent_signal(&t, libc::SIGCONT);
+    comes_back(&mut t);
+}
+
+/// A Send Anyway that a Stop ends right after its message: the draft comes back
+/// later all the same.
+#[test]
+fn a_draft_comes_back_after_a_stopped_send_anyway() {
+    let mut t = Approving::boxed("ses-dddddddd6666");
+    std::fs::write(t.fake("stash"), "late").unwrap();
+    t.types(1, b"half a thought");
+    t.offered(true);
+    t.set_aside(2, 1);
+    assert_eq!(t.aside(2).0, "next");
+    t.paste_claude(3, "From the phone");
+    assert_eq!(t.broker.result(3)["ok"], true);
+    t.types(4, b"\x1b");
+    assert_eq!(t.aside(2).0, json!({"over": {"draft": "set_aside"}}));
+    let there = |m: &Value| m["op"] == "prompts_held" && m["aside"] == true;
+    let said = t.broker.until(|m, _| there(m));
+    let empty = said.iter().any(|m| m["op"] == "input_emptied");
+    assert!(!empty, "{said:?}");
 }
 
 /// A message that waits in the worker, until it is known what a command just

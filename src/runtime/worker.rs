@@ -757,13 +757,12 @@ struct Worker {
     mcp: Servers,
 }
 
-/// How far a text is that went in while a draft was set aside.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Entered {
-    /// This write is on its way.
-    Writes(u64),
-    /// It is written; the agent is to draw what that did.
-    Written,
+/// A text that goes in, with its Enter, while a draft is set aside.
+struct Entered {
+    write: u64,
+    /// When it went in: the agent's first drawing after it, if that is later.
+    /// None: it is on its way.
+    at: Option<Instant>,
 }
 
 /// Text typed during a Send Anyway that the agent's input couldn't take yet.
@@ -1187,7 +1186,7 @@ impl Worker {
 
     fn send(&mut self, message: &WorkerMsg) {
         if let WorkerMsg::WriteResult { seq, ok: false, .. } = message
-            && self.entered == Some(Entered::Writes(*seq))
+            && (self.entered.as_ref()).is_some_and(|e| e.write == *seq && e.at.is_none())
         {
             self.entered = None;
             self.typed_at = Some(Instant::now());
@@ -1412,8 +1411,11 @@ impl Worker {
                 let start = self.offset;
                 let text = self.share.process(&mut self.parser, &self.input, &bytes);
                 self.drawn_at = Some(Instant::now());
-                self.undrawn = None;
-                self.entered.take_if(|entered| *entered == Entered::Written);
+                if self.undrawn.take().is_some()
+                    && let Some(Entered { at: Some(at), .. }) = &mut self.entered
+                {
+                    *at = Instant::now();
+                }
                 self.log.append(&text);
                 type Check = fn(&str) -> bool;
                 type InputBox = fn(&str) -> Option<&str>;
@@ -1477,11 +1479,13 @@ impl Worker {
                 }
             }
             Some(PtyEvent::Fenced { sequence, outcome }) => {
-                if self.entered == Some(Entered::Writes(sequence))
+                if let Some(entered) = &mut self.entered
+                    && entered.write == sequence
                     && matches!(outcome, FencedOutcome::Written(_))
                 {
-                    self.entered = Some(Entered::Written);
-                    self.typed_at = Some(Instant::now());
+                    let now = Some(Instant::now());
+                    (entered.at, self.typed_at) = (now, now);
+                    self.undrawn = Some(sequence);
                 }
                 if let Some(aside) = &mut self.aside {
                     let ok = matches!(outcome, FencedOutcome::Written(_));
@@ -2021,6 +2025,10 @@ impl Worker {
             // This key may have brought it back: there is text until the box
             // is seen without (`box_rests`).
             self.typed.is_back(input_count);
+            let on_its_way = (self.entered.as_ref()).is_some_and(|e| e.at.is_none());
+            if bytes.contains(&b'\r') && !on_its_way {
+                self.entered_already();
+            }
         } else if emptied {
             self.typed = Typed::default();
             self.chat.input_emptied(input_count);
@@ -2133,9 +2141,13 @@ impl Worker {
             return;
         };
         let rests = worker_aside::rests(*since, self.typed_at, self.drawn_at, now);
-        if self.entered.is_some() || self.undrawn.is_some() || !rests {
+        let is_known = |entered: &Entered| {
+            (entered.at).is_some_and(|at| worker_aside::is_known(seen, *since, at, now))
+        };
+        if !rests || self.undrawn.is_some() || !self.entered.as_ref().is_none_or(is_known) {
             return;
         }
+        self.entered = None;
         if !self.kept_text.is_empty() {
             return self.write_kept_text();
         }
@@ -2166,7 +2178,19 @@ impl Worker {
     fn enters_beside_a_draft(&mut self, seq: u64) {
         let input_count = self.input.count_input();
         self.typed.is_back(input_count);
-        self.entered = Some(Entered::Writes(seq));
+        self.entered = Some(Entered {
+            write: seq,
+            at: None,
+        });
+    }
+
+    /// An Enter just went in while a draft is set aside, no message of the
+    /// broker's.
+    fn entered_already(&mut self) {
+        self.entered = Some(Entered {
+            write: OWN_KEYS,
+            at: Some(Instant::now()),
+        });
     }
 
     /// The keys go into the agent's input: no dialog, question or menu takes
@@ -2226,7 +2250,12 @@ impl Worker {
                 self.typed.is_back(input_count);
                 self.stashed = false;
             }
-            Some(Draft::SetAside) => self.stashed = self.program() == Some(Provider::Claude),
+            Some(Draft::SetAside) if self.program() == Some(Provider::Claude) => {
+                self.stashed = true;
+                // A message may have gone just now.
+                self.entered_already();
+            }
+            Some(Draft::SetAside) => self.stashed = false,
             None => {}
         }
         self.send(&WorkerMsg::Aside {

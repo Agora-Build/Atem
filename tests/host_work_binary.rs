@@ -5757,7 +5757,7 @@ fn a_draft_that_comes_back_by_itself_makes_messages_wait() {
 fn a_draft_set_aside_holds_no_message() {
     let rig = message_rig(Some("tool"));
     private(&rig.fake.join("box"), "");
-    private(&rig.fake.join("stash"), "");
+    private(&rig.fake.join("stash"), "late");
     let complete = || std::fs::write(rig.fake.join("complete"), "").unwrap();
     let mut r = Router::new(&rig.astation);
     let (mut mac, sid) = ready_session(&rig, &mut r);

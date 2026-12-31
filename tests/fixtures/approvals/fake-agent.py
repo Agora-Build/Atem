@@ -72,7 +72,8 @@
 #                       back into an empty box; after a prompt was sent, pasted
 #                       or typed, the text comes back by itself, but for a "!" or "/" line. While
 #                       the file says "stuck", Ctrl+S does nothing; "kept", the
-#                       text never comes back
+#                       text never comes back; "late", it does so 2 s after the
+#                       prompt
 # What it saw, in $FAKE_DIR: argv (its arguments, a JSON list), input (every
 # byte its terminal delivered),
 # events (one line per thing it did: "started", "input <bytes>", "asked <n>", "answer <n>
@@ -338,6 +339,7 @@ def signed_out(turn):
 boxed = os.path.exists(os.path.join(ctl, "box"))
 menu, in_box, later_commands = 0, "", []
 stashed = ""
+returns_at = None
 def stash_mode():
     try:
         return open(os.path.join(ctl, "stash")).read().strip() or "works"
@@ -345,7 +347,7 @@ def stash_mode():
         return None
 def box_keys(data):
     """Keys typed into the box, one after the other."""
-    global in_box, stashed
+    global in_box, stashed, returns_at
     text = data.decode("utf-8", "replace")
     if menu or not all(c.isprintable() or c in "\r\x13\x7f" for c in text):
         return False
@@ -362,16 +364,22 @@ def box_keys(data):
                 events.write("stashed %s\n" % in_box)
                 in_box, stashed = "", in_box
             elif stash_mode() != "kept":
-                in_box, stashed = stashed, ""
+                in_box, stashed, returns_at = stashed, "", None
         elif c.isprintable():
             in_box += c
     draw()
     return True
 def text_taken():
     """A prompt was sent: a text set aside comes back."""
-    global in_box, stashed
+    global returns_at
     if stashed and stashed[0] not in "!/" and stash_mode() != "kept":
-        in_box, stashed = stashed, ""
+        returns_at = time.time() + (2 if stash_mode() == "late" else 0)
+        text_returns()
+def text_returns():
+    global in_box, stashed, returns_at
+    if returns_at and time.time() >= returns_at:
+        in_box, stashed, returns_at = stashed + in_box, "", None
+        return True
 RULE = "\u2500" * 40
 def draw(printed=""):
     """The whole screen, as Claude Code's looks at the bottom."""
@@ -499,6 +507,8 @@ START, END = b"\x1b[200~", b"\x1b[201~\r"
 buf = b""
 while True:
     ready, _, _ = select.select([0], [], [], 0.02)
+    if text_returns():
+        draw()
     if ready:
         # Hooks that ended before this input arrived are logged first, so
         # the events show which came first.
