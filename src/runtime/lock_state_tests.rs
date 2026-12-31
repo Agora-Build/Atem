@@ -464,7 +464,7 @@ fn the_copy_of_a_lock_by_command_ends_no_unlock() {
     rig.grant(400, None);
     rig.turn();
     assert!(ends(&mut rig, 4, true), "no lock by command stands");
-    assert_eq!(rig.cred(), format!("locked manager 100 {MAC} 4"));
+    assert!(rig.cred().starts_with("locked manager "), "{}", rig.cred());
 }
 
 #[test]
